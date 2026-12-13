@@ -211,10 +211,10 @@ fn build_wasmtime_engine(pooling: bool) -> Result<Engine> {
     config.native_unwind_info(false);
     if pooling {
         let mut pool = PoolingAllocationConfig::default();
-        pool.total_component_instances(64);
-        pool.total_core_instances(256);
-        pool.total_memories(128);
-        pool.total_tables(128);
+        pool.total_component_instances(24);
+        pool.total_core_instances(96);
+        pool.total_memories(32);
+        pool.total_tables(48);
         pool.max_memory_size(128 * 1024 * 1024);
         pool.max_memories_per_component(8);
         pool.max_tables_per_component(16);
@@ -229,7 +229,9 @@ pub struct NanocellEngine {
     engine: Engine,
     cache: AotCache,
     brush_linker: Arc<Linker<BrushState>>,
+    brush_wasm_path: RwLock<Option<PathBuf>>,
     brush_pre: RwLock<Option<Arc<CommandPre<BrushState>>>>,
+    brush_init_lock: std::sync::Mutex<()>,
     registry: Arc<EngineRegistry>,
     default_devices: Arc<VirtualDeviceRegistry>,
     default_memory_limit_bytes: usize,
@@ -278,7 +280,9 @@ impl NanocellEngine {
             engine,
             cache,
             brush_linker: Arc::new(brush_linker),
+            brush_wasm_path: RwLock::new(None),
             brush_pre: RwLock::new(None),
+            brush_init_lock: std::sync::Mutex::new(()),
             registry,
             default_devices: Arc::new(create_default_device_registry(
                 DefaultDevicesOptions::default(),
@@ -294,15 +298,15 @@ impl NanocellEngine {
         Ok(instance)
     }
 
-    /// Load `brush.wasm` and all available default RIIR toolbox components from `wasm_dir`.
+    /// Register `brush.wasm` and all available default WASI 0.3 toolbox components from `wasm_dir`.
+    /// Components are loaded lazily on first use so unused tools consume zero RSS.
     pub fn load_from_wasm_dir(&self, wasm_dir: &Path) -> Result<Vec<AotLoadStats>> {
-        let mut stats = Vec::new();
         let brush_path = wasm_dir.join("brush.wasm");
         if brush_path.exists() {
-            stats.push(self.load_brush_file(&brush_path)?);
+            *self.brush_wasm_path.write().unwrap() = Some(brush_path);
+            *self.brush_pre.write().unwrap() = None;
         }
-        stats.extend(self.registry.register_default_toolbox(wasm_dir)?);
-        Ok(stats)
+        self.registry.register_default_toolbox(wasm_dir)
     }
 
     pub fn load_brush_file(&self, brush_wasm_path: &Path) -> Result<AotLoadStats> {
@@ -310,8 +314,29 @@ impl NanocellEngine {
             self.cache
                 .load_from_file(&self.engine, "brush", brush_wasm_path)?;
         let pre = Arc::new(CommandPre::new(self.brush_linker.instantiate_pre(&comp)?)?);
+        *self.brush_wasm_path.write().unwrap() = Some(brush_wasm_path.to_path_buf());
         *self.brush_pre.write().unwrap() = Some(pre);
         Ok(stats)
+    }
+
+    fn get_or_load_brush(&self) -> Result<Arc<CommandPre<BrushState>>> {
+        if let Some(pre) = self.brush_pre.read().unwrap().clone() {
+            return Ok(pre);
+        }
+        let _guard = self.brush_init_lock.lock().unwrap();
+        if let Some(pre) = self.brush_pre.read().unwrap().clone() {
+            return Ok(pre);
+        }
+        let path = self
+            .brush_wasm_path
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| wasmtime::format_err!("brush.wasm not loaded in NanocellEngine"))?;
+        let (comp, _stats) = self.cache.load_from_file(&self.engine, "brush", &path)?;
+        let pre = Arc::new(CommandPre::new(self.brush_linker.instantiate_pre(&comp)?)?);
+        *self.brush_pre.write().unwrap() = Some(Arc::clone(&pre));
+        Ok(pre)
     }
 
     pub fn registry(&self) -> &Arc<EngineRegistry> {
@@ -348,12 +373,7 @@ impl NanocellEngine {
         script: &str,
         opts: ExecOptions,
     ) -> Result<RawExecResult> {
-        let brush_pre = self
-            .brush_pre
-            .read()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| wasmtime::format_err!("brush.wasm not loaded in NanocellEngine"))?;
+        let brush_pre = self.get_or_load_brush()?;
 
         let t0 = Instant::now();
         let cwd = normalize_path(&opts.cwd).unwrap_or_else(|_| "/".to_string());

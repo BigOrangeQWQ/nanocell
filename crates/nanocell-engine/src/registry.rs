@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use nanocell_vfs::VirtualDeviceRegistry;
 use wasmtime::component::{Linker, ResourceTable};
@@ -82,22 +82,108 @@ pub fn extract_exit_code(res: wasmtime::Result<wasmtime::Result<Result<(), ()>>>
     }
 }
 
+/// Lazily deserializes and pre-instantiates a WASI 0.3 component on first use.
+///
+/// Hot path is a single lock-free `OnceLock::get()`. Concurrent first-time callers
+/// synchronize via `init_lock` so each `.cwasm` file is mapped and linked at most once.
+pub struct LazyCommandPre {
+    name: String,
+    wasm_path: Option<PathBuf>,
+    engine: Engine,
+    cache: AotCache,
+    linker: Arc<Linker<ChildState>>,
+    loaded: OnceLock<Arc<CommandPre<ChildState>>>,
+    init_lock: Mutex<()>,
+}
+
+impl LazyCommandPre {
+    pub fn from_loaded(
+        name: impl Into<String>,
+        engine: Engine,
+        cache: AotCache,
+        linker: Arc<Linker<ChildState>>,
+        pre: Arc<CommandPre<ChildState>>,
+    ) -> Self {
+        let loaded = OnceLock::new();
+        let _ = loaded.set(pre);
+        Self {
+            name: name.into(),
+            wasm_path: None,
+            engine,
+            cache,
+            linker,
+            loaded,
+            init_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn lazy_file(
+        name: impl Into<String>,
+        wasm_path: PathBuf,
+        engine: Engine,
+        cache: AotCache,
+        linker: Arc<Linker<ChildState>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            wasm_path: Some(wasm_path),
+            engine,
+            cache,
+            linker,
+            loaded: OnceLock::new(),
+            init_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.get().is_some()
+    }
+
+    pub fn get_or_load(&self) -> Result<Arc<CommandPre<ChildState>>> {
+        if let Some(pre) = self.loaded.get() {
+            return Ok(Arc::clone(pre));
+        }
+        let _guard = self.init_lock.lock().unwrap();
+        if let Some(pre) = self.loaded.get() {
+            return Ok(Arc::clone(pre));
+        }
+        let path = self
+            .wasm_path
+            .as_deref()
+            .ok_or_else(|| wasmtime::format_err!("component '{}' has no wasm path", self.name))?;
+        let (comp, _stats) = self.cache.load_from_file(&self.engine, &self.name, path)?;
+        let pre = Arc::new(CommandPre::new(self.linker.instantiate_pre(&comp)?)?);
+        let _ = self.loaded.set(Arc::clone(&pre));
+        Ok(pre)
+    }
+
+    pub async fn resolve(self: &Arc<Self>) -> Result<Arc<CommandPre<ChildState>>> {
+        if let Some(pre) = self.loaded.get() {
+            return Ok(Arc::clone(pre));
+        }
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || this.get_or_load())
+            .await
+            .map_err(|e| wasmtime::format_err!("component load task failed: {e}"))?
+    }
+}
+
 #[derive(Clone)]
 pub enum BinarySpec {
     Direct {
-        pre: Arc<CommandPre<ChildState>>,
+        pre: Arc<LazyCommandPre>,
         /// Prefix prepended before user args. If empty, defaults to `[cmd_name]`.
         argv_prefix: Vec<String>,
         component_name: String,
     },
     GrepAdapter {
-        rg_pre: Arc<CommandPre<ChildState>>,
+        rg_pre: Arc<LazyCommandPre>,
     },
     RgWrapper {
-        rg_pre: Arc<CommandPre<ChildState>>,
+        rg_pre: Arc<LazyCommandPre>,
     },
     SortWrapper {
-        coreutils_pre: Arc<CommandPre<ChildState>>,
+        coreutils_pre: Arc<LazyCommandPre>,
     },
     EnvBuiltin,
     NativeBuiltin(NativeBuiltinKind),
@@ -246,6 +332,26 @@ impl EngineRegistry {
         Ok((pre, stats))
     }
 
+    fn make_lazy_child_pre(&self, name: &str, wasm_path: PathBuf) -> Arc<LazyCommandPre> {
+        Arc::new(LazyCommandPre::lazy_file(
+            name,
+            wasm_path,
+            self.engine.clone(),
+            self.cache.clone(),
+            Arc::clone(&self.child_linker),
+        ))
+    }
+
+    fn wrap_loaded_pre(&self, name: &str, pre: Arc<CommandPre<ChildState>>) -> Arc<LazyCommandPre> {
+        Arc::new(LazyCommandPre::from_loaded(
+            name,
+            self.engine.clone(),
+            self.cache.clone(),
+            Arc::clone(&self.child_linker),
+            pre,
+        ))
+    }
+
     /// Dynamically register any third-party WASI 0.3 `.wasm` file at runtime under `cmd_name`.
     pub fn register_wasm_file(
         &self,
@@ -257,13 +363,14 @@ impl EngineRegistry {
             .component_name
             .unwrap_or_else(|| cmd_name.to_string());
         let (pre, stats) = self.load_child_pre(&comp_name, wasm_path)?;
+        let lazy = self.wrap_loaded_pre(&comp_name, pre);
         let prefix = opts
             .argv_prefix
             .unwrap_or_else(|| vec![cmd_name.to_string()]);
         self.entries.write().unwrap().insert(
             cmd_name.to_string(),
             BinarySpec::Direct {
-                pre,
+                pre: lazy,
                 argv_prefix: prefix,
                 component_name: comp_name,
             },
@@ -282,13 +389,14 @@ impl EngineRegistry {
             .component_name
             .unwrap_or_else(|| cmd_name.to_string());
         let (pre, stats) = self.load_child_pre_bytes(&comp_name, wasm_bytes)?;
+        let lazy = self.wrap_loaded_pre(&comp_name, pre);
         let prefix = opts
             .argv_prefix
             .unwrap_or_else(|| vec![cmd_name.to_string()]);
         self.entries.write().unwrap().insert(
             cmd_name.to_string(),
             BinarySpec::Direct {
-                pre,
+                pre: lazy,
                 argv_prefix: prefix,
                 component_name: comp_name,
             },
@@ -296,34 +404,31 @@ impl EngineRegistry {
         Ok(stats)
     }
 
-    /// Register all 9 pure-Rust RIIR WASI 0.3 toolbox components (`coreutils`, `rg` + GNU `grep`,
-    /// `sed`, `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`) from `wasm_dir`.
+    /// Lazily register all 10 pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg` + GNU `grep`,
+    /// `sed`, `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `monty`) from `wasm_dir`.
+    /// Components are only mapped and linked on first command invocation.
     pub fn register_default_toolbox(&self, wasm_dir: &Path) -> Result<Vec<AotLoadStats>> {
-        let mut all_stats = Vec::new();
+        let all_stats = Vec::new();
+        let mut g = self.entries.write().unwrap();
 
         // 0. Fast native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity)
-        {
-            let mut g = self.entries.write().unwrap();
-            for (name, kind) in [
-                ("column", NativeBuiltinKind::Column),
-                ("rev", NativeBuiltinKind::Rev),
-                ("stat", NativeBuiltinKind::Stat),
-                ("mktemp", NativeBuiltinKind::Mktemp),
-                ("nl", NativeBuiltinKind::Nl),
-                ("wc", NativeBuiltinKind::Wc),
-            ] {
-                g.entry(name.to_string())
-                    .or_insert(BinarySpec::NativeBuiltin(kind));
-            }
-            g.entry("env".to_string()).or_insert(BinarySpec::EnvBuiltin);
+        for (name, kind) in [
+            ("column", NativeBuiltinKind::Column),
+            ("rev", NativeBuiltinKind::Rev),
+            ("stat", NativeBuiltinKind::Stat),
+            ("mktemp", NativeBuiltinKind::Mktemp),
+            ("nl", NativeBuiltinKind::Nl),
+            ("wc", NativeBuiltinKind::Wc),
+        ] {
+            g.entry(name.to_string())
+                .or_insert(BinarySpec::NativeBuiltin(kind));
         }
+        g.entry("env".to_string()).or_insert(BinarySpec::EnvBuiltin);
 
         // 1. uutils/coreutils (78-in-1 multicall)
         let cu_path = wasm_dir.join("coreutils.wasm");
         if cu_path.exists() {
-            let (pre, st) = self.load_child_pre("uutils-coreutils", &cu_path)?;
-            all_stats.push(st);
-            let mut g = self.entries.write().unwrap();
+            let pre = self.make_lazy_child_pre("uutils-coreutils", cu_path);
             for &cmd in UUTILS_COREUTILS_COMMANDS {
                 if cmd == "sort" {
                     g.entry("sort".to_string())
@@ -343,9 +448,7 @@ impl EngineRegistry {
         // 2. ripgrep (`rg` + GNU-compatible `grep` adapter)
         let rg_path = wasm_dir.join("rg.wasm");
         if rg_path.exists() {
-            let (pre, st) = self.load_child_pre("ripgrep", &rg_path)?;
-            all_stats.push(st);
-            let mut g = self.entries.write().unwrap();
+            let pre = self.make_lazy_child_pre("ripgrep", rg_path);
             g.entry("rg".to_string()).or_insert_with(|| BinarySpec::RgWrapper {
                 rg_pre: Arc::clone(&pre),
             });
@@ -356,25 +459,18 @@ impl EngineRegistry {
         // 3. uutils/sed
         let sed_path = wasm_dir.join("sed.wasm");
         if sed_path.exists() {
-            let (pre, st) = self.load_child_pre("uutils-sed", &sed_path)?;
-            all_stats.push(st);
-            self.entries
-                .write()
-                .unwrap()
-                .entry("sed".to_string())
-                .or_insert(BinarySpec::Direct {
-                    pre,
-                    argv_prefix: vec!["sed".to_string()],
-                    component_name: "uutils-sed".to_string(),
-                });
+            let pre = self.make_lazy_child_pre("uutils-sed", sed_path);
+            g.entry("sed".to_string()).or_insert(BinarySpec::Direct {
+                pre,
+                argv_prefix: vec!["sed".to_string()],
+                component_name: "uutils-sed".to_string(),
+            });
         }
 
         // 4. uutils/diffutils (`diff` + `cmp`)
         let diff_path = wasm_dir.join("diffutils.wasm");
         if diff_path.exists() {
-            let (pre, st) = self.load_child_pre("uutils-diffutils", &diff_path)?;
-            all_stats.push(st);
-            let mut g = self.entries.write().unwrap();
+            let pre = self.make_lazy_child_pre("uutils-diffutils", diff_path);
             for cmd in ["diff", "cmp"] {
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
                     pre: Arc::clone(&pre),
@@ -387,25 +483,18 @@ impl EngineRegistry {
         // 5. awk-rs
         let awk_path = wasm_dir.join("awk-rs.wasm");
         if awk_path.exists() {
-            let (pre, st) = self.load_child_pre("awk-rs", &awk_path)?;
-            all_stats.push(st);
-            self.entries
-                .write()
-                .unwrap()
-                .entry("awk".to_string())
-                .or_insert(BinarySpec::Direct {
-                    pre,
-                    argv_prefix: vec!["awk".to_string()],
-                    component_name: "awk-rs".to_string(),
-                });
+            let pre = self.make_lazy_child_pre("awk-rs", awk_path);
+            g.entry("awk".to_string()).or_insert(BinarySpec::Direct {
+                pre,
+                argv_prefix: vec!["awk".to_string()],
+                component_name: "awk-rs".to_string(),
+            });
         }
 
         // 6. jaq (`jq` + `jaq`)
         let jaq_path = wasm_dir.join("jaq.wasm");
         if jaq_path.exists() {
-            let (pre, st) = self.load_child_pre("jaq", &jaq_path)?;
-            all_stats.push(st);
-            let mut g = self.entries.write().unwrap();
+            let pre = self.make_lazy_child_pre("jaq", jaq_path);
             for cmd in ["jq", "jaq"] {
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
                     pre: Arc::clone(&pre),
@@ -418,57 +507,40 @@ impl EngineRegistry {
         // 7. nanocell-find
         let find_path = wasm_dir.join("find.wasm");
         if find_path.exists() {
-            let (pre, st) = self.load_child_pre("nanocell-find", &find_path)?;
-            all_stats.push(st);
-            self.entries
-                .write()
-                .unwrap()
-                .entry("find".to_string())
-                .or_insert(BinarySpec::Direct {
-                    pre,
-                    argv_prefix: vec!["find".to_string()],
-                    component_name: "nanocell-find".to_string(),
-                });
+            let pre = self.make_lazy_child_pre("nanocell-find", find_path);
+            g.entry("find".to_string()).or_insert(BinarySpec::Direct {
+                pre,
+                argv_prefix: vec!["find".to_string()],
+                component_name: "nanocell-find".to_string(),
+            });
         }
 
         // 8. nanocell-tar
         let tar_path = wasm_dir.join("tar.wasm");
         if tar_path.exists() {
-            let (pre, st) = self.load_child_pre("nanocell-tar", &tar_path)?;
-            all_stats.push(st);
-            self.entries
-                .write()
-                .unwrap()
-                .entry("tar".to_string())
-                .or_insert(BinarySpec::Direct {
-                    pre,
-                    argv_prefix: vec!["tar".to_string()],
-                    component_name: "nanocell-tar".to_string(),
-                });
+            let pre = self.make_lazy_child_pre("nanocell-tar", tar_path);
+            g.entry("tar".to_string()).or_insert(BinarySpec::Direct {
+                pre,
+                argv_prefix: vec!["tar".to_string()],
+                component_name: "nanocell-tar".to_string(),
+            });
         }
 
         // 9. nanocell-strings
         let strings_path = wasm_dir.join("strings.wasm");
         if strings_path.exists() {
-            let (pre, st) = self.load_child_pre("nanocell-strings", &strings_path)?;
-            all_stats.push(st);
-            self.entries
-                .write()
-                .unwrap()
-                .entry("strings".to_string())
-                .or_insert(BinarySpec::Direct {
-                    pre,
-                    argv_prefix: vec!["strings".to_string()],
-                    component_name: "nanocell-strings".to_string(),
-                });
+            let pre = self.make_lazy_child_pre("nanocell-strings", strings_path);
+            g.entry("strings".to_string()).or_insert(BinarySpec::Direct {
+                pre,
+                argv_prefix: vec!["strings".to_string()],
+                component_name: "nanocell-strings".to_string(),
+            });
         }
 
         // 10. nanocell-monty (WASI 0.3 Python 3 sandbox -> `python3` & `python`)
         let monty_path = wasm_dir.join("monty.wasm");
         if monty_path.exists() {
-            let (pre, st) = self.load_child_pre("nanocell-monty", &monty_path)?;
-            all_stats.push(st);
-            let mut g = self.entries.write().unwrap();
+            let pre = self.make_lazy_child_pre("nanocell-monty", monty_path);
             for cmd in ["python3", "python"] {
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
                     pre: Arc::clone(&pre),

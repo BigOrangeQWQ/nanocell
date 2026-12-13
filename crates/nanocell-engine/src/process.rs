@@ -319,11 +319,20 @@ async fn run_env_builtin(
         Some(BinarySpec::Direct {
             pre, argv_prefix, ..
         }) => {
+            let resolved = match pre.resolve().await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("nanocell: load component error: {e}\n").as_bytes())
+                        .await;
+                    return 126;
+                }
+            };
             let mut full_args = Vec::with_capacity(argv_prefix.len() + sub_args.len());
             full_args.extend(argv_prefix);
             full_args.extend(sub_args.iter().cloned());
             run_child_component(
-                &pre,
+                &resolved,
                 &ctx,
                 &full_args,
                 stdin_pipe,
@@ -334,8 +343,17 @@ async fn run_env_builtin(
             .await
         }
         Some(BinarySpec::GrepAdapter { rg_pre }) => {
+            let resolved = match rg_pre.resolve().await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("nanocell: load component error: {e}\n").as_bytes())
+                        .await;
+                    return 126;
+                }
+            };
             run_grep_adapter(
-                &rg_pre,
+                &resolved,
                 &ctx,
                 sub_args,
                 has_stdin,
@@ -488,97 +506,68 @@ impl process::Host for BrushState {
                     BinarySpec::Direct {
                         pre, argv_prefix, ..
                     } => {
-                        let mut full_args = Vec::with_capacity(argv_prefix.len() + req_args.len());
-                        full_args.extend(argv_prefix);
-                        full_args.extend(req_args);
-                        run_child_component(
-                            &pre,
-                            &child_ctx,
-                            &full_args,
-                            stdin_for_task.clone(),
-                            stdout_for_task.clone(),
-                            stderr_for_task.clone(),
-                            extra_fds_child,
-                        )
-                        .await
-                    }
-                    BinarySpec::GrepAdapter { rg_pre } => {
-                        run_grep_adapter(
-                            &rg_pre,
-                            &child_ctx,
-                            &req_args,
-                            has_stdin,
-                            stdin_for_task.clone(),
-                            stdout_for_task.clone(),
-                            stderr_for_task.clone(),
-                            extra_fds_child,
-                        )
-                        .await
-                    }
-                    BinarySpec::RgWrapper { rg_pre } => {
-                        let mut full_args = Vec::with_capacity(2 + req_args.len());
-                        full_args.push("rg".to_string());
-                        full_args.push("--no-config".to_string());
-                        full_args.extend(req_args);
-                        let cap_stderr = BytePipe::new(None);
-                        let cap_stderr_drain = cap_stderr.clone();
-                        let drain_handle = tokio::spawn(async move {
-                            cap_stderr_drain.drain_all_async().await
-                        });
-                        let raw_code = run_child_component(
-                            &rg_pre,
-                            &child_ctx,
-                            &full_args,
-                            stdin_for_task.clone(),
-                            stdout_for_task.clone(),
-                            cap_stderr.clone(),
-                            extra_fds_child,
-                        )
-                        .await;
-                        cap_stderr.close_write();
-                        let err_bytes = drain_handle.await.unwrap_or_default();
-                        if !err_bytes.is_empty() {
-                            let _ = stderr_for_task.write_all_async(&err_bytes).await;
-                        }
-                        if raw_code == 1 && !err_bytes.is_empty() {
-                            2
-                        } else {
-                            raw_code
+                        match pre.resolve().await {
+                            Ok(resolved) => {
+                                let mut full_args = Vec::with_capacity(argv_prefix.len() + req_args.len());
+                                full_args.extend(argv_prefix);
+                                full_args.extend(req_args);
+                                run_child_component(
+                                    &resolved,
+                                    &child_ctx,
+                                    &full_args,
+                                    stdin_for_task.clone(),
+                                    stdout_for_task.clone(),
+                                    stderr_for_task.clone(),
+                                    extra_fds_child,
+                                )
+                                .await
+                            }
+                            Err(e) => {
+                                let _ = stderr_for_task
+                                    .write_all_async(
+                                        format!("nanocell: load component error: {e}\n").as_bytes(),
+                                    )
+                                    .await;
+                                126
+                            }
                         }
                     }
-                    BinarySpec::SortWrapper { coreutils_pre } => {
-                        let mut full_args = Vec::with_capacity(2 + req_args.len());
-                        full_args.push("coreutils".to_string());
-                        full_args.push("sort".to_string());
-                        full_args.extend(req_args.iter().cloned());
-                        let is_check = req_args.iter().any(|a| {
-                            a == "-c"
-                                || a == "-C"
-                                || a == "--check"
-                                || a.starts_with("--check=")
-                                || (a.starts_with('-')
-                                    && !a.starts_with("--")
-                                    && (a.contains('c') || a.contains('C')))
-                        });
-                        if !is_check {
-                            run_child_component(
-                                &coreutils_pre,
+                    BinarySpec::GrepAdapter { rg_pre } => match rg_pre.resolve().await {
+                        Ok(resolved) => {
+                            run_grep_adapter(
+                                &resolved,
                                 &child_ctx,
-                                &full_args,
+                                &req_args,
+                                has_stdin,
                                 stdin_for_task.clone(),
                                 stdout_for_task.clone(),
                                 stderr_for_task.clone(),
                                 extra_fds_child,
                             )
                             .await
-                        } else {
+                        }
+                        Err(e) => {
+                            let _ = stderr_for_task
+                                .write_all_async(
+                                    format!("nanocell: load component error: {e}\n").as_bytes(),
+                                )
+                                .await;
+                            126
+                        }
+                    },
+                    BinarySpec::RgWrapper { rg_pre } => match rg_pre.resolve().await {
+                        Ok(resolved) => {
+                            let mut full_args = Vec::with_capacity(2 + req_args.len());
+                            full_args.push("rg".to_string());
+                            full_args.push("--no-config".to_string());
+                            full_args.extend(req_args);
                             let cap_stderr = BytePipe::new(None);
                             let cap_stderr_drain = cap_stderr.clone();
                             let drain_handle = tokio::spawn(async move {
                                 cap_stderr_drain.drain_all_async().await
                             });
-                            let code = run_child_component(
-                                &coreutils_pre,
+                            let raw_code = run_child_component(
+                                &resolved,
                                 &child_ctx,
                                 &full_args,
                                 stdin_for_task.clone(),
@@ -589,19 +578,97 @@ impl process::Host for BrushState {
                             .await;
                             cap_stderr.close_write();
                             let err_bytes = drain_handle.await.unwrap_or_default();
-                            if code != 0
-                                && String::from_utf8_lossy(&err_bytes)
-                                    .contains("sort-error-disorder")
-                            {
-                                if let Some(msg) = format_sort_disorder(&child_ctx, &req_args) {
-                                    let _ = stderr_for_task.write_all_async(msg.as_bytes()).await;
-                                } else if !err_bytes.is_empty() {
-                                    let _ = stderr_for_task.write_all_async(&err_bytes).await;
-                                }
-                            } else if !err_bytes.is_empty() {
+                            if !err_bytes.is_empty() {
                                 let _ = stderr_for_task.write_all_async(&err_bytes).await;
                             }
-                            code
+                            if raw_code == 1 && !err_bytes.is_empty() {
+                                2
+                            } else {
+                                raw_code
+                            }
+                        }
+                        Err(e) => {
+                            let _ = stderr_for_task
+                                .write_all_async(
+                                    format!("nanocell: load component error: {e}\n").as_bytes(),
+                                )
+                                .await;
+                            126
+                        }
+                    },
+                    BinarySpec::SortWrapper { coreutils_pre } => {
+                        match coreutils_pre.resolve().await {
+                            Ok(resolved) => {
+                                let mut full_args = Vec::with_capacity(2 + req_args.len());
+                                full_args.push("coreutils".to_string());
+                                full_args.push("sort".to_string());
+                                full_args.extend(req_args.iter().cloned());
+                                let is_check = req_args.iter().any(|a| {
+                                    a == "-c"
+                                        || a == "-C"
+                                        || a == "--check"
+                                        || a.starts_with("--check=")
+                                        || (a.starts_with('-')
+                                            && !a.starts_with("--")
+                                            && (a.contains('c') || a.contains('C')))
+                                });
+                                if !is_check {
+                                    run_child_component(
+                                        &resolved,
+                                        &child_ctx,
+                                        &full_args,
+                                        stdin_for_task.clone(),
+                                        stdout_for_task.clone(),
+                                        stderr_for_task.clone(),
+                                        extra_fds_child,
+                                    )
+                                    .await
+                                } else {
+                                    let cap_stderr = BytePipe::new(None);
+                                    let cap_stderr_drain = cap_stderr.clone();
+                                    let drain_handle = tokio::spawn(async move {
+                                        cap_stderr_drain.drain_all_async().await
+                                    });
+                                    let code = run_child_component(
+                                        &resolved,
+                                        &child_ctx,
+                                        &full_args,
+                                        stdin_for_task.clone(),
+                                        stdout_for_task.clone(),
+                                        cap_stderr.clone(),
+                                        extra_fds_child,
+                                    )
+                                    .await;
+                                    cap_stderr.close_write();
+                                    let err_bytes = drain_handle.await.unwrap_or_default();
+                                    if code != 0
+                                        && String::from_utf8_lossy(&err_bytes)
+                                            .contains("sort-error-disorder")
+                                    {
+                                        if let Some(msg) = format_sort_disorder(&child_ctx, &req_args)
+                                        {
+                                            let _ = stderr_for_task
+                                                .write_all_async(msg.as_bytes())
+                                                .await;
+                                        } else if !err_bytes.is_empty() {
+                                            let _ = stderr_for_task
+                                                .write_all_async(&err_bytes)
+                                                .await;
+                                        }
+                                    } else if !err_bytes.is_empty() {
+                                        let _ = stderr_for_task.write_all_async(&err_bytes).await;
+                                    }
+                                    code
+                                }
+                            }
+                            Err(e) => {
+                                let _ = stderr_for_task
+                                    .write_all_async(
+                                        format!("nanocell: load component error: {e}\n").as_bytes(),
+                                    )
+                                    .await;
+                                126
+                            }
                         }
                     }
                     BinarySpec::EnvBuiltin => {
