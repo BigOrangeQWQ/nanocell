@@ -10,7 +10,7 @@ Nanocell executes agent workloads across **three tiers**, all sharing the exact 
 
 ![Nanocell Architecture](./assets/architecture.jpg)
 
-- **L1 — In-Process Sandboxes**: Runs TypeScript/JavaScript via [QuickJS](https://bellard.org/quickjs/) (with Node.js native type stripping) and Python 3 via [Monty](https://github.com/pydantic/monty) with hard memory limits and CPU preemption. Also exposed inside shell scripts as `node`/`qjs` and `python3`.
+- **L1 — In-Process Sandboxes**: Runs TypeScript/JavaScript natively via [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) (`rquickjs`) + [Oxc](https://oxc.rs/) type stripping and Python 3 in-process via [Monty](https://github.com/pydantic/monty) inside `@nanocell/native`, with hard memory limits, CPU preemption, and zero child processes. Also exposed inside shell scripts as `node`/`qjs` and `python3`.
 - **L2 — Native WASI 0.3 Shell & Rust Toolbox**: Runs a forked [Brush](https://github.com/reubeno/brush) Bash 5 shell and 10 pure-Rust WASI 0.3 CLI components (90+ commands: `uutils/coreutils`, `ripgrep`/`grep`, `sed`, `awk`, `diffutils`, `jaq`/`jq`, `find`, `tar`, `strings`, `xargs`, `gzip`/`gunzip`/`zcat`, and in-WASI `monty`) on **[Wasmtime](https://github.com/bytecodealliance/wasmtime)** via zero-copy N-API bindings (`@nanocell/native`) with Cranelift AOT caching and epoch preemption — achieving sub-millisecond multi-stage pipelines without containers or VM boot.
 - **L3 — Optional Wasm-Linux Fallback**: Powered by [unkernel](https://github.com/pithings/unkernel) (`@nanocell/runtime-wasm-os`, optional peer dependency). Boots a real Linux kernel in WebAssembly lazily only when a command requires Linux (or escalates on `exit 127`), mounting the same VFS at `/work` over 9p. Omit the package or pass `l3: false` / `--no-l3` for a strict L1+L2 deployment with zero Linux VM overhead.
 - **Transactional SQLite VFS & Security Layer**: Embedded [SQLite](https://www.sqlite.org/) POSIX filesystem with content-addressed (CAS) deduplication, instant snapshots and rollback (`--atomic`), storage quotas, and Copy-on-Write host directory overlays (`--dir` / `--commit`) so host files stay untouched until committed. All tiers enforce uniform `rw` / `ro` / `deny` path policies, support custom `/dev/*` devices, and share a single `registerTool()` host bridge.
@@ -36,7 +36,7 @@ await using cell = createNanocell({
 // Register one host tool callable from L1, L2, and L3
 cell.registerTool('sign', (req) => ({ exitCode: 0, stdout: `SIG:${req.args.join('-')}\n` }));
 
-// L1 (QuickJS TS, ~0.25ms): compute and write to /work/data.json
+// L1 (QuickJS-NG TS, ~0.12ms): compute and write to /work/data.json
 await cell.execJs(`
   const sig = await tools.call('sign', ['v1']);
   fs.writeFile('/work/data.json', JSON.stringify({ sig: sig.stdout.trim(), items: [3, 1, 2] }));
@@ -95,14 +95,14 @@ Measured locally via `pnpm bench` on Apple M5 (`darwin-arm64`, Node.js v24.15.0,
 
 | Workload | Tier | Avg | p50 | p95 | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
-| TypeScript compute (`QuickJS`) | L1 | **0.25 ms** | 0.22 ms | 0.37 ms | Native type stripping + sandboxed eval |
-| Python 3 compute (`Monty`) | L1 | **0.12 ms** | 0.09 ms | 0.19 ms | Rust Python micro-VM |
-| `echo hello` (`Brush`) | L2 | **0.14 ms** | 0.14 ms | 0.21 ms | Wasmtime 51 via N-API v3 |
-| 4-stage pipeline (`cat \| sort \| uniq -c \| awk`) | L2 | **0.44 ms** | 0.43 ms | 0.50 ms | Pure-Rust WASI 0.3 components |
-| `jq` + `rg` search pipeline | L2 | **0.75 ms** | 0.74 ms | 0.84 ms | 50-item JSON filter + regex match |
-| 2 MiB stdin → `wc -c` | L2 | **2.66 ms** | — | — | Zero-copy pinned `Buffer` (~752 MiB/s) |
-| Native SQLite VFS (`500 × 1 KiB` files) | VFS | **7.56 ms** | — | — | Read `3.44 ms` · Snapshot `0.69 ms` · Rollback `1.93 ms` |
-| `uname -s` (`unkernel` Wasm-Linux) | L3 | **0.80 ms** | 0.80 ms | — | Lazy cold boot `120.6 ms` (only if L3 invoked) |
+| TypeScript compute (`QuickJS-NG` + `Oxc`) | L1 | **0.12 ms** | 0.11 ms | 0.17 ms | Native Oxc type stripping + in-process eval |
+| Python 3 compute (`Monty`) | L1 | **0.04 ms** | 0.03 ms | 0.06 ms | In-process Rust Python micro-VM (zero child procs) |
+| `echo hello` (`Brush`) | L2 | **0.14 ms** | 0.14 ms | 0.18 ms | Wasmtime 51 via N-API v3 |
+| 4-stage pipeline (`cat \| sort \| uniq -c \| awk`) | L2 | **0.51 ms** | 0.50 ms | 0.56 ms | Pure-Rust WASI 0.3 components |
+| `jq` + `rg` search pipeline | L2 | **0.91 ms** | 0.90 ms | 0.98 ms | 50-item JSON filter + regex match |
+| 2 MiB stdin → `wc -c` | L2 | **2.70 ms** | — | — | Zero-copy pinned `Buffer` (~741 MiB/s) |
+| Native SQLite VFS (`500 × 1 KiB` files) | VFS | **10.25 ms** | — | — | Read `6.90 ms` · Snapshot `0.74 ms` · Rollback `2.10 ms` |
+| `uname -s` (`unkernel` Wasm-Linux) | L3 | **0.82 ms** | 0.83 ms | — | Lazy cold boot `112.3 ms` (only if L3 invoked) |
 
 ### Memory Footprint
 
@@ -111,9 +111,9 @@ Measured in isolated Node.js processes (`Physical Footprint` = private dirty RAM
 | Configuration | Physical Footprint | Total RSS | V8 Heap Used | Notes |
 | --- | ---: | ---: | ---: | --- |
 | Node.js baseline | 13.4 MiB | 46.8 MiB | 4.7 MiB | Empty Node.js process |
-| L2 Shell only (after 50 pipelines) | **25.8 MiB** | 87.0 MiB | 7.3 MiB | Only **+12.4 MiB** private RAM over empty Node |
-| L1 + L2 (`QuickJS` + `Monty` + `Brush`) | **51.2 MiB** | 118.5 MiB | 14.2 MiB | Full minimal deployment (`--no-l3`) |
-| Full L1 + L2 + L3 (`unkernel` 128 MiB guest) | **180.2 MiB** | 209.4 MiB | 12.1 MiB | Only allocated after first L3 command |
+| L2 Shell only (after 50 pipelines) | **26.3 MiB** | 89.2 MiB | 7.3 MiB | Only **+12.9 MiB** private RAM over empty Node |
+| L1 + L2 (`QuickJS-NG` + `Oxc` + `Monty` + `Brush`) | **26.5 MiB** | 93.6 MiB | 7.4 MiB | Full minimal deployment (`--no-l3`), **+0.2 MiB** over L2 |
+| Full L1 + L2 + L3 (`unkernel` 128 MiB guest) | **179.6 MiB** | 209.1 MiB | 12.1 MiB | Only allocated after first L3 command |
 
 ### Shell Conformance
 
@@ -145,6 +145,6 @@ pnpm test
 - **Built on**:
   - [Wasmtime](https://github.com/bytecodealliance/wasmtime) & [napi-rs](https://github.com/napi-rs/napi-rs) — WASI 0.3 execution engine and zero-copy Node.js native bindings.
   - [Brush](https://github.com/reubeno/brush), [uutils](https://github.com/uutils/coreutils), [ripgrep](https://github.com/BurntSushi/ripgrep), and [jaq](https://github.com/01mf02/jaq) — pure-Rust Bash 5 shell and CLI toolchain.
-  - [QuickJS](https://bellard.org/quickjs/) ([quickjs-emscripten](https://github.com/justjake/quickjs-emscripten)) & [Pydantic Monty](https://github.com/pydantic/monty) — in-process JS/TS and Python sandboxes.
+  - [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) ([rquickjs](https://github.com/DelSkayn/rquickjs)), [Oxc](https://oxc.rs/), & [Pydantic Monty](https://github.com/pydantic/monty) — native in-process JS/TS and Python sandboxes.
   - [SQLite](https://www.sqlite.org/) & [unkernel](https://github.com/pithings/unkernel) — transactional VFS backing store and optional Wasm-Linux L3 runtime.
 - *See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the complete list of bundled components, upstream licenses, and copyright notices.*

@@ -32,7 +32,9 @@ This repository bundles precompiled WebAssembly (WASI 0.3) components under `pac
 | [napi-rs/napi-rs](https://github.com/napi-rs/napi-rs) (`napi`, `napi-derive`, `napi-build`) | MIT | Zero-copy Node.js N-API v3 bindings (`crates/nanocell-napi`). |
 | [rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) & [SQLite](https://www.sqlite.org/copyright.html) | MIT (SQLite: Public Domain) | Embedded SQLite VFS with CAS deduplication, snapshots, and CoW overlay. |
 | [tokio-rs/tokio](https://github.com/tokio-rs/tokio) | MIT | Async runtime driving concurrent WASI 0.3 pipelines and host pipes. |
-| [justjake/quickjs-emscripten](https://github.com/justjake/quickjs-emscripten) & [QuickJS](https://bellard.org/quickjs/) | MIT | L1 JavaScript/TypeScript sandbox (`@nanocell/runtime-quickjs`). |
+| [DelSkayn/rquickjs](https://github.com/DelSkayn/rquickjs) & [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) | MIT | Native in-process L1 JavaScript/TypeScript sandbox inside `crates/nanocell-napi` (`@nanocell/runtime-quickjs`). |
+| [oxc-project/oxc](https://github.com/oxc-project/oxc) (`oxc_parser`, `oxc_semantic`, `oxc_transformer`, `oxc_codegen`) | MIT | Native Rust TypeScript type stripping inside `crates/nanocell-napi`. |
+| [pydantic/monty](https://github.com/pydantic/monty) (`monty`, `monty-types`) | MIT AND Python-2.0.1 | Native in-process L1 Python 3 sandbox inside `crates/nanocell-napi` (`@nanocell/runtime-monty`). |
 | [astral-sh/ruff](https://github.com/astral-sh/ruff) (`ruff_python_parser`, `ruff_python_ast`, `ruff_python_codegen`) | MIT | Transitive parser dependency of `monty`. |
 
 ### Weak Copyleft / Dual-Licensed Transitive Rust Crates
