@@ -51,6 +51,22 @@ importers:
       '@nanocell/wasi-host':
         specifier: workspace:*
         version: link:../wasi-host
+    optionalDependencies:
+      '@nanocell/native-darwin-arm64':
+        specifier: workspace:*
+        version: link:npm/darwin-arm64
+      '@nanocell/native-linux-arm64-gnu':
+        specifier: workspace:*
+        version: link:npm/linux-arm64-gnu
+      '@nanocell/native-linux-x64-gnu':
+        specifier: workspace:*
+        version: link:npm/linux-x64-gnu
+
+  packages/native/npm/darwin-arm64: {}
+
+  packages/native/npm/linux-arm64-gnu: {}
+
+  packages/native/npm/linux-x64-gnu: {}
 
   packages/runtime-brush:
     dependencies:

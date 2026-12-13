@@ -28,9 +28,9 @@
     "@nanocell/wasi-host": "workspace:*"
   },
   "optionalDependencies": {
-    "@nanocell/native-darwin-arm64": "0.0.1",
-    "@nanocell/native-linux-x64-gnu": "0.0.1",
-    "@nanocell/native-linux-arm64-gnu": "0.0.1"
+    "@nanocell/native-darwin-arm64": "workspace:*",
+    "@nanocell/native-linux-x64-gnu": "workspace:*",
+    "@nanocell/native-linux-arm64-gnu": "workspace:*"
   },
   "engines": {
     "node": ">=22.18.0"
