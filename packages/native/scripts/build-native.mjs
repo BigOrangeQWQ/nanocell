@@ -10,6 +10,7 @@
  *   node scripts/build-native.mjs --target aarch64-apple-darwin
  *   node scripts/build-native.mjs --target x86_64-unknown-linux-gnu
  *   node scripts/build-native.mjs --target aarch64-unknown-linux-gnu
+ *   node scripts/build-native.mjs --target x86_64-pc-windows-msvc
  *   node scripts/build-native.mjs --stage-only             # copy existing binary into npm/<platform>/
  */
 
@@ -35,6 +36,10 @@ const TARGET_MAP = {
     platformTag: 'linux-arm64-gnu',
     artifactName: 'libnanocell_napi.so',
   },
+  'x86_64-pc-windows-msvc': {
+    platformTag: 'win32-x64-msvc',
+    artifactName: 'nanocell_napi.dll',
+  },
 };
 
 function detectHostTarget() {
@@ -46,6 +51,9 @@ function detectHostTarget() {
   }
   if (process.platform === 'linux' && process.arch === 'arm64') {
     return 'aarch64-unknown-linux-gnu';
+  }
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    return 'x86_64-pc-windows-msvc';
   }
   throw new Error(
     `Unsupported host platform ${process.platform}-${process.arch}. Pass --target explicitly.`

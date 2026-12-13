@@ -1,0 +1,25 @@
+{
+  "name": "@nanocell/native-win32-x64-msvc",
+  "version": "0.0.1",
+  "description": "Prebuilt Windows x64 (MSVC) N-API v3 binary for @nanocell/native",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "nanocell.win32-x64-msvc.node",
+  "files": [
+    "nanocell.win32-x64-msvc.node"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BigOrangeQWQ/nanocell.git",
+    "directory": "packages/native/npm/win32-x64-msvc"
+  },
+  "homepage": "https://github.com/BigOrangeQWQ/nanocell#readme",
+  "publishConfig": {
+    "access": "public"
+  }
+}

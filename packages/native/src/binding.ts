@@ -324,8 +324,14 @@ function resolvePlatformTriple(): { platformTag: string; packageName: string } {
       packageName: '@nanocell/native-linux-arm64-gnu',
     };
   }
+  if (platform === 'win32' && arch === 'x64') {
+    return {
+      platformTag: 'win32-x64-msvc',
+      packageName: '@nanocell/native-win32-x64-msvc',
+    };
+  }
   throw new Error(
-    `Unsupported platform for @nanocell/native: ${platform}-${arch} (supported: darwin-arm64, linux-x64-gnu, linux-arm64-gnu)`
+    `Unsupported platform for @nanocell/native: ${platform}-${arch} (supported: darwin-arm64, linux-x64-gnu, linux-arm64-gnu, win32-x64-msvc)`
   );
 }
 

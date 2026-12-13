@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Build all 3 native targets and run pnpm publish --dry-run without publishing'
+        description: 'Build all 4 native targets and run pnpm publish --dry-run without publishing'
         required: false
         type: boolean
         default: true
@@ -41,6 +41,9 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             platform_tag: linux-arm64-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform_tag: win32-x64-msvc
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -106,12 +109,19 @@ jobs:
           name: native-linux-arm64-gnu
           path: packages/native/npm/linux-arm64-gnu
 
+      - name: Download win32-x64-msvc binary
+        uses: actions/download-artifact@v4
+        with:
+          name: native-win32-x64-msvc
+          path: packages/native/npm/win32-x64-msvc
+
       - name: Verify staged native binaries
         run: |
           ls -lh \
             packages/native/npm/darwin-arm64/nanocell.darwin-arm64.node \
             packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node \
-            packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node
+            packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node \
+            packages/native/npm/win32-x64-msvc/nanocell.win32-x64-msvc.node
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -165,4 +175,5 @@ jobs:
             --generate-notes \
             packages/native/npm/darwin-arm64/nanocell.darwin-arm64.node \
             packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node \
-            packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node
+            packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node \
+            packages/native/npm/win32-x64-msvc/nanocell.win32-x64-msvc.node

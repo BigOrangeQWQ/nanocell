@@ -20,6 +20,7 @@
     "build:native:darwin-arm64": "node scripts/build-native.mjs --target aarch64-apple-darwin",
     "build:native:linux-x64-gnu": "node scripts/build-native.mjs --target x86_64-unknown-linux-gnu",
     "build:native:linux-arm64-gnu": "node scripts/build-native.mjs --target aarch64-unknown-linux-gnu",
+    "build:native:win32-x64-msvc": "node scripts/build-native.mjs --target x86_64-pc-windows-msvc",
     "stage:npm": "node scripts/build-native.mjs --stage-only",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
@@ -30,7 +31,8 @@
   "optionalDependencies": {
     "@nanocell/native-darwin-arm64": "workspace:*",
     "@nanocell/native-linux-x64-gnu": "workspace:*",
-    "@nanocell/native-linux-arm64-gnu": "workspace:*"
+    "@nanocell/native-linux-arm64-gnu": "workspace:*",
+    "@nanocell/native-win32-x64-msvc": "workspace:*"
   },
   "engines": {
     "node": ">=22.18.0"
