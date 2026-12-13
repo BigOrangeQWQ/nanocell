@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -8,8 +9,8 @@ use nanocell_engine::{EngineOptions, ExecOptions, NanocellEngine, SharedVfs};
 use nanocell_vfs::{MkdirOptions, SqliteVfs, Vfs, WriteFileOptions, dirname};
 use serde_json::Value;
 
-const JUST_BASH_FIXTURES_DIR: &str = "/Users/bigorangeqwq/.gemini/antigravity-cli/brain/2fea9e70-feeb-47d3-9887-03d64e23712a/scratch/conformance/just-bash/packages/just-bash/src/comparison-tests/fixtures";
-const OILS_SPEC_DIR: &str = "/Users/bigorangeqwq/.gemini/antigravity-cli/brain/2fea9e70-feeb-47d3-9887-03d64e23712a/scratch/conformance/oils/spec";
+const DEFAULT_MIN_JUST_BASH_PCT: f64 = 95.0;
+const DEFAULT_MIN_OILS_PCT: f64 = 86.0;
 
 const OILS_TARGET_SPECS: &[&str] = &[
     "pipeline.test.sh",
@@ -226,10 +227,36 @@ fn should_skip_oils_code(code: &str) -> bool {
     false
 }
 
-async fn run_just_bash(engine: &NanocellEngine, dump_fails: bool) -> (usize, usize, usize, usize) {
+struct SuiteResult {
+    passed: usize,
+    total: usize,
+    timed_out: usize,
+    errored: usize,
+    skipped: usize,
+    perfect_suites: usize,
+    total_suites: usize,
+    elapsed_secs: f64,
+    suite_rows: Vec<(String, usize, usize, usize)>,
+}
+
+impl SuiteResult {
+    fn pct(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.passed as f64 / self.total as f64) * 100.0
+        }
+    }
+}
+
+async fn run_just_bash(
+    engine: &NanocellEngine,
+    fixtures_dir: &Path,
+    dump_fails: bool,
+) -> SuiteResult {
     println!("================ just-bash Fixtures (Wasmtime 51 L2 only) ================");
-    let mut files: Vec<PathBuf> = fs::read_dir(JUST_BASH_FIXTURES_DIR)
-        .expect("read just-bash fixtures dir")
+    let mut files: Vec<PathBuf> = fs::read_dir(fixtures_dir)
+        .unwrap_or_else(|e| panic!("failed to read just-bash fixtures dir '{}': {e}", fixtures_dir.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.file_name()
@@ -243,6 +270,8 @@ async fn run_just_bash(engine: &NanocellEngine, dump_fails: bool) -> (usize, usi
     let mut passed = 0usize;
     let mut timed_out = 0usize;
     let mut errored = 0usize;
+    let mut perfect_suites = 0usize;
+    let mut suite_rows = Vec::new();
 
     let t0 = Instant::now();
     for path in &files {
@@ -375,6 +404,10 @@ async fn run_just_bash(engine: &NanocellEngine, dump_fails: bool) -> (usize, usi
         } else {
             (f_pass as f64 / data.len() as f64) * 100.0
         };
+        if f_pass == data.len() {
+            perfect_suites += 1;
+        }
+        suite_rows.push((short.clone(), f_pass, data.len(), f_to));
         if f_pass < data.len() {
             println!(
                 "  {short:<36} {:>3}/{:<3} ({pct:5.1}%){}{}",
@@ -389,28 +422,47 @@ async fn run_just_bash(engine: &NanocellEngine, dump_fails: bool) -> (usize, usi
         }
     }
 
+    let elapsed_secs = t0.elapsed().as_secs_f64();
     let pct = (passed as f64 / total.max(1) as f64) * 100.0;
     println!(
-        "TOTAL just-bash: {passed}/{total} ({pct:.1}%) | fail={} timeout={timed_out} err={errored} | elapsed={:.2}s\n",
+        "TOTAL just-bash: {passed}/{total} ({pct:.1}%) | 100% suites={perfect_suites}/{} | fail={} timeout={timed_out} err={errored} | elapsed={elapsed_secs:.2}s\n",
+        files.len(),
         total - passed - timed_out - errored,
-        t0.elapsed().as_secs_f64()
     );
-    (passed, total, timed_out, errored)
+    SuiteResult {
+        passed,
+        total,
+        timed_out,
+        errored,
+        skipped: 0,
+        perfect_suites,
+        total_suites: files.len(),
+        elapsed_secs,
+        suite_rows,
+    }
 }
 
-async fn run_oils_spec(engine: &NanocellEngine, dump_fails: bool) -> (usize, usize, usize, usize) {
+async fn run_oils_spec(
+    engine: &NanocellEngine,
+    oils_spec_dir: &Path,
+    dump_fails: bool,
+) -> SuiteResult {
     println!("================ oils/spec Bash 5 (Wasmtime 51 L2) ================");
     let mut total = 0usize;
     let mut passed = 0usize;
     let mut timed_out = 0usize;
     let mut skipped = 0usize;
+    let mut perfect_suites = 0usize;
+    let mut total_suites = 0usize;
+    let mut suite_rows = Vec::new();
     let t0 = Instant::now();
 
     for &fname in OILS_TARGET_SPECS {
-        let full = Path::new(OILS_SPEC_DIR).join(fname);
+        let full = oils_spec_dir.join(fname);
         if !full.exists() {
             continue;
         }
+        total_suites += 1;
         let raw = fs::read_to_string(&full).unwrap();
         let cases = parse_oils_spec(&raw);
 
@@ -497,9 +549,14 @@ async fn run_oils_spec(engine: &NanocellEngine, dump_fails: bool) -> (usize, usi
         } else {
             (f_pass as f64 / f_run as f64) * 100.0
         };
+        if f_run > 0 && f_pass == f_run {
+            perfect_suites += 1;
+        }
+        let short = fname.replace(".test.sh", "");
+        suite_rows.push((short.clone(), f_pass, f_run, f_to));
         println!(
             "  {:<26} {:>3}/{:<3} ({pct:5.1}%){}",
-            fname.replace(".test.sh", ""),
+            short,
             f_pass,
             f_run,
             if f_to > 0 { format!(" [TO:{f_to}]") } else { String::new() }
@@ -509,16 +566,145 @@ async fn run_oils_spec(engine: &NanocellEngine, dump_fails: bool) -> (usize, usi
         }
     }
 
+    let elapsed_secs = t0.elapsed().as_secs_f64();
     let pct = (passed as f64 / total.max(1) as f64) * 100.0;
     println!(
-        "TOTAL oils/spec: {passed}/{total} ({pct:.1}%) | skipped={skipped} timeout={timed_out} | elapsed={:.2}s",
-        t0.elapsed().as_secs_f64()
+        "TOTAL oils/spec: {passed}/{total} ({pct:.1}%) | skipped={skipped} timeout={timed_out} | elapsed={elapsed_secs:.2}s"
     );
-    (passed, total, timed_out, skipped)
+    SuiteResult {
+        passed,
+        total,
+        timed_out,
+        errored: 0,
+        skipped,
+        perfect_suites,
+        total_suites,
+        elapsed_secs,
+        suite_rows,
+    }
+}
+
+struct RunnerConfig {
+    just_bash_dir: Option<PathBuf>,
+    oils_spec_dir: Option<PathBuf>,
+    min_just_bash_pct: f64,
+    min_oils_pct: f64,
+    dump_fails: bool,
+    summary_out: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+}
+
+fn parse_config() -> RunnerConfig {
+    let mut cfg = RunnerConfig {
+        just_bash_dir: std::env::var("JUST_BASH_FIXTURES_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        oils_spec_dir: std::env::var("OILS_SPEC_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        min_just_bash_pct: std::env::var("MIN_JUST_BASH_PCT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_MIN_JUST_BASH_PCT),
+        min_oils_pct: std::env::var("MIN_OILS_PCT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_MIN_OILS_PCT),
+        dump_fails: std::env::var("DUMP_FAILS").is_ok(),
+        summary_out: std::env::var("GITHUB_STEP_SUMMARY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        json_out: None,
+    };
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--just-bash-dir" if i + 1 < args.len() => {
+                i += 1;
+                cfg.just_bash_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--oils-spec-dir" if i + 1 < args.len() => {
+                i += 1;
+                cfg.oils_spec_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--min-just-bash-pct" if i + 1 < args.len() => {
+                i += 1;
+                cfg.min_just_bash_pct = args[i].parse().expect("invalid --min-just-bash-pct");
+            }
+            "--min-oils-pct" if i + 1 < args.len() => {
+                i += 1;
+                cfg.min_oils_pct = args[i].parse().expect("invalid --min-oils-pct");
+            }
+            "--summary-out" if i + 1 < args.len() => {
+                i += 1;
+                cfg.summary_out = Some(PathBuf::from(&args[i]));
+            }
+            "--json-out" if i + 1 < args.len() => {
+                i += 1;
+                cfg.json_out = Some(PathBuf::from(&args[i]));
+            }
+            "--dump-fails" => {
+                cfg.dump_fails = true;
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    if cfg.just_bash_dir.is_none() && cfg.oils_spec_dir.is_none() {
+        eprintln!(
+            "Usage: cargo run --release -p nanocell-engine --example conformance_runner -- \\\n  \
+             --just-bash-dir <path/to/just-bash/comparison-tests/fixtures> \\\n  \
+             --oils-spec-dir <path/to/oils/spec> \\\n  \
+             [--min-just-bash-pct 95.0] [--min-oils-pct 86.0] [--summary-out <md>] [--json-out <json>] [--dump-fails]"
+        );
+        std::process::exit(2);
+    }
+
+    cfg
+}
+
+fn format_markdown_summary(
+    jb: Option<&SuiteResult>,
+    oils: Option<&SuiteResult>,
+    cfg: &RunnerConfig,
+) -> String {
+    let mut md = String::new();
+    md.push_str("## Shell Conformance Coverage (L2 Wasmtime 51)\n\n");
+    md.push_str("| Suite | Passed / Total | Pass Rate | Gate | 100% Files | Timeouts | Elapsed |\n");
+    md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    if let Some(r) = jb {
+        let status = if r.total > 0 && r.pct() >= cfg.min_just_bash_pct { "✅" } else { "❌" };
+        md.push_str(&format!(
+            "| `vercel-labs/just-bash` | **{} / {}** | **{:.1}%** | {status} >= {:.1}% | {} / {} | {} | {:.2}s |\n",
+            r.passed, r.total, r.pct(), cfg.min_just_bash_pct, r.perfect_suites, r.total_suites, r.timed_out, r.elapsed_secs
+        ));
+    }
+    if let Some(r) = oils {
+        let status = if r.total > 0 && r.pct() >= cfg.min_oils_pct { "✅" } else { "❌" };
+        md.push_str(&format!(
+            "| `oils-for-unix/oils/spec` | **{} / {}** | **{:.1}%** | {status} >= {:.1}% | {} / {} | {} | {:.2}s |\n",
+            r.passed, r.total, r.pct(), cfg.min_oils_pct, r.perfect_suites, r.total_suites, r.timed_out, r.elapsed_secs
+        ));
+    }
+    md.push('\n');
+
+    if let Some(r) = oils {
+        md.push_str("<details><summary>oils/spec per-file breakdown</summary>\n\n");
+        md.push_str("| Spec | Passed / Run | Pass Rate |\n| --- | ---: | ---: |\n");
+        for (name, p, t, to) in &r.suite_rows {
+            let pct = if *t == 0 { 100.0 } else { (*p as f64 / *t as f64) * 100.0 };
+            let to_note = if *to > 0 { format!(" (TO:{to})") } else { String::new() };
+            md.push_str(&format!("| `{name}` | {p} / {t}{to_note} | {pct:.1}% |\n"));
+        }
+        md.push_str("\n</details>\n");
+    }
+
+    md
 }
 
 #[tokio::main]
 async fn main() {
+    let cfg = parse_config();
     let engine = NanocellEngine::new(EngineOptions {
         wasm_dir: Some(wasm_dir()),
         aot_cache: true,
@@ -527,17 +713,90 @@ async fn main() {
     })
     .expect("init NanocellEngine");
 
-    let dump_fails = std::env::var("DUMP_FAILS").is_ok();
-    let (jb_pass, jb_total, jb_to, jb_err) = run_just_bash(&engine, dump_fails).await;
-    let (oils_pass, oils_total, oils_to, _oils_skip) = run_oils_spec(&engine, dump_fails).await;
+    let jb = match cfg.just_bash_dir.as_deref() {
+        Some(dir) => Some(run_just_bash(&engine, dir, cfg.dump_fails).await),
+        None => None,
+    };
+    let oils = match cfg.oils_spec_dir.as_deref() {
+        Some(dir) => Some(run_oils_spec(&engine, dir, cfg.dump_fails).await),
+        None => None,
+    };
 
-    println!("\n=== Phase 2 Conformance Gate Summary ===");
-    println!(
-        "  just-bash: {jb_pass}/{jb_total} ({:.1}%) [gate >= 939/981 (95.7%), to={jb_to}, err={jb_err}]",
-        (jb_pass as f64 / jb_total.max(1) as f64) * 100.0
-    );
-    println!(
-        "  oils/spec: {oils_pass}/{oils_total} ({:.1}%) [gate >= 520/598 (87.0%), to={oils_to}]",
-        (oils_pass as f64 / oils_total.max(1) as f64) * 100.0
-    );
+    let mut failed_gate = false;
+    println!("\n=== Conformance Gate Summary ===");
+    if let Some(r) = jb.as_ref() {
+        let ok = r.total > 0 && r.pct() >= cfg.min_just_bash_pct;
+        if !ok {
+            failed_gate = true;
+        }
+        println!(
+            "  just-bash: {}/{} ({:.1}%) [gate >= {:.1}%, 100% suites={}/{}, to={}, err={}] {}",
+            r.passed,
+            r.total,
+            r.pct(),
+            cfg.min_just_bash_pct,
+            r.perfect_suites,
+            r.total_suites,
+            r.timed_out,
+            r.errored,
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    if let Some(r) = oils.as_ref() {
+        let ok = r.total > 0 && r.pct() >= cfg.min_oils_pct;
+        if !ok {
+            failed_gate = true;
+        }
+        println!(
+            "  oils/spec: {}/{} ({:.1}%) [gate >= {:.1}%, skipped={}, to={}] {}",
+            r.passed,
+            r.total,
+            r.pct(),
+            cfg.min_oils_pct,
+            r.skipped,
+            r.timed_out,
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+
+    if let Some(summary_path) = cfg.summary_out.as_deref() {
+        let md = format_markdown_summary(jb.as_ref(), oils.as_ref(), &cfg);
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(summary_path)
+            .expect("open summary output file");
+        f.write_all(md.as_bytes()).expect("write summary output");
+    }
+
+    if let Some(json_path) = cfg.json_out.as_deref() {
+        let payload = serde_json::json!({
+            "justBash": jb.as_ref().map(|r| serde_json::json!({
+                "passed": r.passed,
+                "total": r.total,
+                "passRatePct": (r.pct() * 10.0).round() / 10.0,
+                "perfectSuites": r.perfect_suites,
+                "totalSuites": r.total_suites,
+                "timedOut": r.timed_out,
+                "errored": r.errored,
+                "elapsedSecs": (r.elapsed_secs * 100.0).round() / 100.0,
+            })),
+            "oilsSpec": oils.as_ref().map(|r| serde_json::json!({
+                "passed": r.passed,
+                "total": r.total,
+                "passRatePct": (r.pct() * 10.0).round() / 10.0,
+                "perfectSuites": r.perfect_suites,
+                "totalSuites": r.total_suites,
+                "skipped": r.skipped,
+                "timedOut": r.timed_out,
+                "elapsedSecs": (r.elapsed_secs * 100.0).round() / 100.0,
+            })),
+        });
+        fs::write(json_path, serde_json::to_string_pretty(&payload).unwrap())
+            .expect("write json output");
+    }
+
+    if failed_gate {
+        std::process::exit(1);
+    }
 }
