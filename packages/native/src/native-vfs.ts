@@ -19,8 +19,25 @@ import type { AuditSink, PolicyVfsOptions } from '@nanocell/wasi-host';
 import {
   loadNativeBinding,
   type JsDiffEntry,
+  type JsMountInfo,
   type NativeVfsHandle,
 } from './binding.js';
+
+export type HostMountMode = 'cow' | 'ro';
+
+export interface HostMountInfo {
+  guestPath: string;
+  hostDir: string;
+  mode: HostMountMode;
+}
+
+export interface MountHostDirOptions {
+  guestPath: string;
+  hostDir: string;
+  mode?: HostMountMode;
+  upperFilename?: string;
+  quota?: VfsQuota;
+}
 
 const VFS_ERR_RE = /^\[VFS_ERR:([A-Z]+):([^:]*):([^\]]*)\] (.*)$/s;
 
@@ -151,7 +168,8 @@ export class NativeVfsAdapter implements InodeVfs {
             this.native,
             opts.rules,
             opts.defaultAccess ?? 'rw',
-            onAudit
+            onAudit,
+            opts.excludeSecrets ?? false
           )
         )
     );
@@ -351,18 +369,44 @@ export class NativeVfsAdapter implements InodeVfs {
     return wrapVfs(() => this.native.readdirInode(ino));
   }
 
-  // ==================== Overlay Helpers ====================
+  // ==================== Dynamic Host Mounts & Overlay Helpers ====================
+
+  mountHostDir(opts: MountHostDirOptions): void {
+    wrapVfs(() =>
+      this.native.mountHostDir(
+        opts.guestPath,
+        opts.hostDir,
+        opts.mode ?? 'cow',
+        opts.upperFilename,
+        opts.quota
+      )
+    );
+  }
+
+  unmount(guestPath: string): void {
+    wrapVfs(() => this.native.unmount(guestPath));
+  }
+
+  listMounts(): HostMountInfo[] {
+    return wrapVfs(() =>
+      this.native.listMounts().map((m: JsMountInfo) => ({
+        guestPath: m.guestPath,
+        hostDir: m.hostDir,
+        mode: m.mode,
+      }))
+    );
+  }
 
   hasOverlay(): boolean {
     return this.native.hasOverlay();
   }
 
-  diffFromLower(): DiffEntry[] {
-    return wrapVfs(() => mapDiffEntries(this.native.diffFromHost()));
+  diffFromLower(guestPath?: string): DiffEntry[] {
+    return wrapVfs(() => mapDiffEntries(this.native.diffFromHost(guestPath)));
   }
 
-  commitToHost(opts?: { checkCaseConflicts?: boolean }): CommitResult {
-    return wrapVfs(() => this.native.commitToHost(opts?.checkCaseConflicts));
+  commitToHost(opts?: { checkCaseConflicts?: boolean; guestPath?: string }): CommitResult {
+    return wrapVfs(() => this.native.commitToHost(opts?.checkCaseConflicts, opts?.guestPath));
   }
 
   close(): void {

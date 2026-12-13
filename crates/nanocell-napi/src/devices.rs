@@ -32,7 +32,7 @@ pub struct JsDeviceCallResponse {
 }
 
 type JsDeviceTsfn =
-    ThreadsafeFunction<JsDeviceCallRequest, JsDeviceCallResponse, JsDeviceCallRequest, Status, false>;
+    ThreadsafeFunction<JsDeviceCallRequest, JsDeviceCallResponse, JsDeviceCallRequest, Status, false, true>;
 
 fn parse_vfs_error_code(code: &str) -> VfsErrorCode {
     match code {

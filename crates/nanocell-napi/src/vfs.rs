@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -160,6 +161,14 @@ impl From<SnapshotInfo> for JsSnapshotInfo {
             node_count: s.node_count as u32,
         }
     }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsMountInfo {
+    pub guest_path: String,
+    pub host_dir: String,
+    pub mode: String,
 }
 
 #[napi(object)]
@@ -550,11 +559,164 @@ impl Vfs for SharedOverlayAdapter {
     }
 }
 
+struct SharedMountAdapter(Arc<Mutex<MountVfs>>);
+
+impl Vfs for SharedMountAdapter {
+    fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_file(path)
+    }
+    fn read_text_file(&mut self, path: &str) -> VfsResult<String> {
+        self.0.lock().unwrap().read_text_file(path)
+    }
+    fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().write_file(path, data, opts)
+    }
+    fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
+        self.0.lock().unwrap().append_file(path, data)
+    }
+    fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
+        self.0.lock().unwrap().truncate(path, length)
+    }
+    fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_at(path, offset, length)
+    }
+    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().read_at_into(path, offset, dst)
+    }
+    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().write_at(path, offset, data)
+    }
+    fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().mkdir(path, opts)
+    }
+    fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
+        self.0.lock().unwrap().readdir(path)
+    }
+    fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
+        self.0.lock().unwrap().rmdir(path, recursive)
+    }
+    fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().stat(path)
+    }
+    fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().lstat(path)
+    }
+    fn exists(&mut self, path: &str) -> bool {
+        self.0.lock().unwrap().exists(path)
+    }
+    fn unlink(&mut self, path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().unlink(path)
+    }
+    fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().rm(path, opts)
+    }
+    fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().rename(old_path, new_path)
+    }
+    fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().copy_file(src, dst)
+    }
+    fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
+        self.0.lock().unwrap().chmod(path, mode)
+    }
+    fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
+        self.0.lock().unwrap().utimes(path, atime_ms, mtime_ms)
+    }
+    fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().symlink(target, link_path)
+    }
+    fn readlink(&mut self, path: &str) -> VfsResult<String> {
+        self.0.lock().unwrap().readlink(path)
+    }
+    fn realpath(&mut self, path: &str) -> VfsResult<String> {
+        self.0.lock().unwrap().realpath(path)
+    }
+    fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().link(existing_path, new_path)
+    }
+    fn begin_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().begin_tx()
+    }
+    fn commit_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().commit_tx()
+    }
+    fn rollback_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().rollback_tx()
+    }
+    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
+        self.0.lock().unwrap().snapshot(name)
+    }
+    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
+        self.0.lock().unwrap().list_snapshots()
+    }
+    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().rollback(snapshot_id)
+    }
+    fn diff(
+        &mut self,
+        from_snapshot_id: &str,
+        to_snapshot_id: Option<&str>,
+    ) -> VfsResult<Vec<DiffEntry>> {
+        self.0.lock().unwrap().diff(from_snapshot_id, to_snapshot_id)
+    }
+    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().delete_snapshot(snapshot_id)
+    }
+    fn get_rev(&mut self) -> VfsResult<i64> {
+        self.0.lock().unwrap().get_rev()
+    }
+    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
+        self.0.lock().unwrap().get_changes_since(rev)
+    }
+    fn gc(&mut self) -> VfsResult<GcResult> {
+        self.0.lock().unwrap().gc()
+    }
+    fn supports_inode(&self) -> bool {
+        self.0.lock().unwrap().supports_inode()
+    }
+    fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
+        self.0.lock().unwrap().open_inode(path, follow_last)
+    }
+    fn close_inode(&mut self, ino: i64) {
+        self.0.lock().unwrap().close_inode(ino)
+    }
+    fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().stat_inode(ino)
+    }
+    fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_inode_at(ino, offset, length)
+    }
+    fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().read_inode_at_into(ino, offset, dst)
+    }
+    fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().write_inode_at(ino, offset, data)
+    }
+    fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().append_inode(ino, data)
+    }
+    fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
+        self.0.lock().unwrap().truncate_inode(ino, length)
+    }
+    fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
+        self.0.lock().unwrap().readdir_inode(ino)
+    }
+}
+
+#[derive(Clone)]
+struct OverlayMountRecord {
+    host_dir: String,
+    mode: String,
+    overlay: Arc<Mutex<OverlayVfs>>,
+}
+
 /// Rust-resident VFS handle shared zero-copy between L2 Wasmtime (`SharedVfs`) and Node.js/TS (L1/L3).
 #[napi]
 pub struct NativeVfs {
     pub(crate) inner: SharedVfs,
-    overlay: Option<Arc<Mutex<OverlayVfs>>>,
+    mount_root: Arc<Mutex<MountVfs>>,
+    overlays: Arc<Mutex<HashMap<String, OverlayMountRecord>>>,
+    primary_mount: Arc<Mutex<Option<String>>>,
     device_policy: Option<DevicePolicyChecker>,
 }
 
@@ -583,9 +745,14 @@ impl NativeVfs {
             ..Default::default()
         })
         .map_err(vfs_err_to_napi)?;
+        let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(vfs))));
         Ok(Self {
-            inner: Arc::new(Mutex::new(Box::new(vfs))),
-            overlay: None,
+            inner: Arc::new(Mutex::new(Box::new(SharedMountAdapter(Arc::clone(
+                &mount_root,
+            ))))),
+            mount_root,
+            overlays: Arc::new(Mutex::new(HashMap::new())),
+            primary_mount: Arc::new(Mutex::new(None)),
             device_policy: None,
         })
     }
@@ -594,9 +761,14 @@ impl NativeVfs {
     #[napi(factory)]
     pub fn memory() -> Result<Self> {
         let vfs = MemoryVfs::new();
+        let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(vfs))));
         Ok(Self {
-            inner: Arc::new(Mutex::new(Box::new(vfs))),
-            overlay: None,
+            inner: Arc::new(Mutex::new(Box::new(SharedMountAdapter(Arc::clone(
+                &mount_root,
+            ))))),
+            mount_root,
+            overlays: Arc::new(Mutex::new(HashMap::new())),
+            primary_mount: Arc::new(Mutex::new(None)),
             device_policy: None,
         })
     }
@@ -615,7 +787,7 @@ impl NativeVfs {
             .filter(|s| !s.is_empty() && *s != ":memory:")
             .map(PathBuf::from);
         let overlay = OverlayVfs::new(OverlayVfsOptions {
-            lower_dir: PathBuf::from(lower_dir),
+            lower_dir: PathBuf::from(&lower_dir),
             upper: None,
             upper_options: SqliteVfsOptions {
                 filename: upper_path,
@@ -626,34 +798,52 @@ impl NativeVfs {
         .map_err(vfs_err_to_napi)?;
         let shared_overlay = Arc::new(Mutex::new(overlay));
 
-        let mp = mount_point.unwrap_or_else(|| "/".to_string());
-        let root_vfs: Box<dyn Vfs> = if mp == "/" {
-            Box::new(SharedOverlayAdapter(Arc::clone(&shared_overlay)))
+        let raw_mp = mount_point.unwrap_or_else(|| "/".to_string());
+        let mp = nanocell_vfs::normalize_path(&raw_mp).map_err(vfs_err_to_napi)?;
+        let mount_root = if mp == "/" {
+            Arc::new(Mutex::new(MountVfs::new(Box::new(SharedOverlayAdapter(
+                Arc::clone(&shared_overlay),
+            )))))
         } else {
             let root_mem = SqliteVfs::in_memory().map_err(vfs_err_to_napi)?;
             let mut mount = MountVfs::new(Box::new(root_mem));
             mount
                 .mount(&mp, Box::new(SharedOverlayAdapter(Arc::clone(&shared_overlay))))
                 .map_err(vfs_err_to_napi)?;
-            Box::new(mount)
+            Arc::new(Mutex::new(mount))
         };
 
+        let mut overlays = HashMap::new();
+        overlays.insert(
+            mp.clone(),
+            OverlayMountRecord {
+                host_dir: lower_dir,
+                mode: "cow".to_string(),
+                overlay: shared_overlay,
+            },
+        );
+
         Ok(Self {
-            inner: Arc::new(Mutex::new(root_vfs)),
-            overlay: Some(shared_overlay),
+            inner: Arc::new(Mutex::new(Box::new(SharedMountAdapter(Arc::clone(
+                &mount_root,
+            ))))),
+            mount_root,
+            overlays: Arc::new(Mutex::new(overlays)),
+            primary_mount: Arc::new(Mutex::new(Some(mp))),
             device_policy: None,
         })
     }
 
     /// Wrap an existing `NativeVfs` with a capability-enforcing `PolicyVfs` sharing the same
-    /// underlying storage (zero duplication).
+    /// underlying storage and live mount table (zero duplication).
     #[napi(factory)]
     pub fn with_policy(
         base: &NativeVfs,
         rules: Vec<JsFsPolicyRule>,
         default_access: Option<String>,
         #[napi(ts_arg_type = "((event: JsPolicyAuditEvent) => void) | undefined")]
-        on_audit: Option<ThreadsafeFunction<JsPolicyAuditEvent, (), JsPolicyAuditEvent, Status, false>>,
+        on_audit: Option<ThreadsafeFunction<JsPolicyAuditEvent, (), JsPolicyAuditEvent, Status, false, true>>,
+        exclude_secrets: Option<bool>,
     ) -> Result<Self> {
         let mut parsed_rules = Vec::with_capacity(rules.len());
         for r in rules {
@@ -725,6 +915,7 @@ impl NativeVfs {
             PolicyVfsOptions {
                 rules: parsed_rules,
                 default_access: default_level,
+                exclude_secrets: exclude_secrets.unwrap_or(false),
                 on_audit: audit_cb,
             },
         )
@@ -732,7 +923,9 @@ impl NativeVfs {
 
         Ok(Self {
             inner: Arc::new(Mutex::new(Box::new(policy_vfs))),
-            overlay: base.overlay.clone(),
+            mount_root: Arc::clone(&base.mount_root),
+            overlays: Arc::clone(&base.overlays),
+            primary_mount: Arc::clone(&base.primary_mount),
             device_policy: Some(dev_checker),
         })
     }
@@ -1187,21 +1380,174 @@ impl NativeVfs {
         Ok(list.into_iter().map(Into::into).collect())
     }
 
-    // ==================== Overlay CoW Host Operations ====================
+    // ==================== Dynamic Host Mounts & Overlay CoW Operations ====================
 
+    /// Dynamically mount a host directory at `guest_path` with `mode` (`"cow"` or `"ro"`).
+    /// Immediately visible across L1, L2 Wasmtime, and L3 without restarting the sandbox.
     #[napi]
-    pub fn has_overlay(&self) -> bool {
-        self.overlay.is_some()
+    pub fn mount_host_dir(
+        &self,
+        guest_path: String,
+        host_dir: String,
+        mode: Option<String>,
+        upper_filename: Option<String>,
+        quota: Option<JsVfsQuota>,
+    ) -> Result<()> {
+        let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
+        if norm_guest == "/" || norm_guest == "/dev" || norm_guest.starts_with("/dev/") {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("cannot mount host directory at reserved path '{norm_guest}'"),
+            ));
+        }
+
+        let effective_mode = match mode.as_deref().unwrap_or("cow") {
+            "cow" => "cow",
+            "ro" => "ro",
+            other => {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!("invalid mount mode '{other}' (expected 'cow' or 'ro')"),
+                ));
+            }
+        };
+
+        let upper_path = upper_filename
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != ":memory:")
+            .map(PathBuf::from);
+        let overlay = OverlayVfs::new(OverlayVfsOptions {
+            lower_dir: PathBuf::from(&host_dir),
+            upper: None,
+            upper_options: SqliteVfsOptions {
+                filename: upper_path,
+                quota: quota.map(Into::into).unwrap_or_default(),
+                ..Default::default()
+            },
+        })
+        .map_err(vfs_err_to_napi)?;
+        let shared_overlay = Arc::new(Mutex::new(overlay));
+
+        let mounted_vfs: Box<dyn Vfs> = if effective_mode == "ro" {
+            let ro_policy = PolicyVfs::new(
+                SharedOverlayAdapter(Arc::clone(&shared_overlay)),
+                PolicyVfsOptions {
+                    rules: Vec::new(),
+                    default_access: FsAccessLevel::Ro,
+                    exclude_secrets: false,
+                    on_audit: None,
+                },
+            )
+            .map_err(vfs_err_to_napi)?;
+            Box::new(ro_policy)
+        } else {
+            Box::new(SharedOverlayAdapter(Arc::clone(&shared_overlay)))
+        };
+
+        self.mount_root
+            .lock()
+            .unwrap()
+            .mount(&norm_guest, mounted_vfs)
+            .map_err(vfs_err_to_napi)?;
+
+        {
+            let mut ovs = self.overlays.lock().unwrap();
+            ovs.insert(
+                norm_guest.clone(),
+                OverlayMountRecord {
+                    host_dir,
+                    mode: effective_mode.to_string(),
+                    overlay: shared_overlay,
+                },
+            );
+        }
+        {
+            let mut pm = self.primary_mount.lock().unwrap();
+            if pm.is_none() && effective_mode == "cow" {
+                *pm = Some(norm_guest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Dynamically unmount a previously mounted guest path.
+    #[napi]
+    pub fn unmount(&self, guest_path: String) -> Result<()> {
+        let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
+        self.mount_root
+            .lock()
+            .unwrap()
+            .unmount(&norm_guest)
+            .map_err(vfs_err_to_napi)?;
+        let fallback = {
+            let mut ovs = self.overlays.lock().unwrap();
+            ovs.remove(&norm_guest);
+            ovs.iter()
+                .find(|(_, r)| r.mode == "cow")
+                .map(|(k, _)| k.clone())
+        };
+        let mut pm = self.primary_mount.lock().unwrap();
+        if pm.as_deref() == Some(norm_guest.as_str()) {
+            *pm = fallback;
+        }
+        Ok(())
+    }
+
+    /// List all currently mounted host directories.
+    #[napi]
+    pub fn list_mounts(&self) -> Vec<JsMountInfo> {
+        let mut out: Vec<JsMountInfo> = self
+            .overlays
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(guest_path, rec)| JsMountInfo {
+                guest_path: guest_path.clone(),
+                host_dir: rec.host_dir.clone(),
+                mode: rec.mode.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.guest_path.cmp(&b.guest_path));
+        out
+    }
+
+    fn resolve_overlay_for(&self, guest_path: Option<String>) -> Result<Arc<Mutex<OverlayVfs>>> {
+        let ovs = self.overlays.lock().unwrap();
+        let target_key = match guest_path {
+            Some(gp) => nanocell_vfs::normalize_path(&gp).map_err(vfs_err_to_napi)?,
+            None => self
+                .primary_mount
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| {
+                    Error::new(
+                        Status::GenericFailure,
+                        "no CoW host mount active (initialize with hostDir/mounts or call mountHostDir)",
+                    )
+                })?,
+        };
+        let rec = ovs.get(&target_key).ok_or_else(|| {
+            Error::new(
+                Status::GenericFailure,
+                format!("no host overlay mounted at '{target_key}'"),
+            )
+        })?;
+        Ok(Arc::clone(&rec.overlay))
     }
 
     #[napi]
-    pub fn diff_from_host(&self) -> Result<Vec<JsDiffEntry>> {
-        let Some(ov) = &self.overlay else {
-            return Err(Error::new(
-                Status::GenericFailure,
-                "diffFromHost() requires NativeVfs to be initialized with overlay()",
-            ));
-        };
+    pub fn has_overlay(&self) -> bool {
+        self.overlays
+            .lock()
+            .unwrap()
+            .values()
+            .any(|r| r.mode == "cow")
+    }
+
+    #[napi]
+    pub fn diff_from_host(&self, guest_path: Option<String>) -> Result<Vec<JsDiffEntry>> {
+        let ov = self.resolve_overlay_for(guest_path)?;
         let list = ov
             .lock()
             .unwrap()
@@ -1211,13 +1557,12 @@ impl NativeVfs {
     }
 
     #[napi]
-    pub fn commit_to_host(&self, check_case_conflicts: Option<bool>) -> Result<JsCommitResult> {
-        let Some(ov) = &self.overlay else {
-            return Err(Error::new(
-                Status::GenericFailure,
-                "commitToHost() requires NativeVfs to be initialized with overlay()",
-            ));
-        };
+    pub fn commit_to_host(
+        &self,
+        check_case_conflicts: Option<bool>,
+        guest_path: Option<String>,
+    ) -> Result<JsCommitResult> {
+        let ov = self.resolve_overlay_for(guest_path)?;
         ov.lock()
             .unwrap()
             .commit_to_host(check_case_conflicts)

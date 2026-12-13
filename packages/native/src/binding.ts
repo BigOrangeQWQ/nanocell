@@ -75,6 +75,12 @@ export interface JsGcResult {
   freedBytes: number;
 }
 
+export interface JsMountInfo {
+  guestPath: string;
+  hostDir: string;
+  mode: 'cow' | 'ro';
+}
+
 export interface JsCommitResult {
   added: number;
   modified: number;
@@ -237,9 +243,18 @@ export interface NativeVfsHandle {
   appendInode(ino: number, data: Uint8Array): number;
   truncateInode(ino: number, length?: number): void;
   readdirInode(ino: number): JsVfsDirent[];
+  mountHostDir(
+    guestPath: string,
+    hostDir: string,
+    mode?: 'cow' | 'ro',
+    upperFilename?: string,
+    quota?: JsVfsQuota
+  ): void;
+  unmount(guestPath: string): void;
+  listMounts(): JsMountInfo[];
   hasOverlay(): boolean;
-  diffFromHost(): JsDiffEntry[];
-  commitToHost(checkCaseConflicts?: boolean): JsCommitResult;
+  diffFromHost(guestPath?: string): JsDiffEntry[];
+  commitToHost(checkCaseConflicts?: boolean, guestPath?: string): JsCommitResult;
 }
 
 export interface NativeVfsConstructor {
@@ -255,7 +270,8 @@ export interface NativeVfsConstructor {
     base: NativeVfsHandle,
     rules: JsFsPolicyRule[],
     defaultAccess?: string,
-    onAudit?: (event: JsPolicyAuditEvent) => void
+    onAudit?: (event: JsPolicyAuditEvent) => void,
+    excludeSecrets?: boolean
   ): NativeVfsHandle;
 }
 

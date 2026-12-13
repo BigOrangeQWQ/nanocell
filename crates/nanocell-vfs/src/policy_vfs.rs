@@ -42,6 +42,7 @@ pub type AuditCallback = Arc<dyn Fn(FsAuditEvent) + Send + Sync>;
 pub struct PolicyVfsOptions {
     pub rules: Vec<FsPolicyRule>,
     pub default_access: FsAccessLevel,
+    pub exclude_secrets: bool,
     pub on_audit: Option<AuditCallback>,
 }
 
@@ -50,9 +51,52 @@ impl Default for PolicyVfsOptions {
         Self {
             rules: Vec::new(),
             default_access: FsAccessLevel::Rw,
+            exclude_secrets: false,
             on_audit: None,
         }
     }
+}
+
+/// Returns `true` when `norm_path` refers to a common secret/credential file or directory
+/// (opt-in via `PolicyVfsOptions::exclude_secrets`).
+pub fn is_secret_path(norm_path: &str) -> bool {
+    for raw_seg in norm_path.split('/').filter(|s| !s.is_empty()) {
+        let seg = raw_seg.to_ascii_lowercase();
+        if matches!(
+            seg.as_str(),
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".npmrc"
+                | ".netrc"
+                | ".pypirc"
+                | "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+        ) {
+            return true;
+        }
+        if seg == ".env"
+            || (seg.starts_with(".env.")
+                && !matches!(
+                    seg.as_str(),
+                    ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+                ))
+        {
+            return true;
+        }
+        if seg.ends_with(".pem")
+            || seg.ends_with(".key")
+            || seg.ends_with(".p12")
+            || seg.ends_with(".pfx")
+            || seg.ends_with(".jks")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 struct InodeMeta {
@@ -65,6 +109,7 @@ pub struct PolicyVfs<V: Vfs = Box<dyn Vfs>> {
     inner: V,
     rules: Vec<FsPolicyRule>,
     default_access: FsAccessLevel,
+    exclude_secrets: bool,
     on_audit: Option<AuditCallback>,
     inode_access: HashMap<i64, InodeMeta>,
 }
@@ -83,6 +128,7 @@ impl<V: Vfs> PolicyVfs<V> {
             inner,
             rules,
             default_access: opts.default_access,
+            exclude_secrets: opts.exclude_secrets,
             on_audit: opts.on_audit,
             inode_access: HashMap::new(),
         })
@@ -98,6 +144,9 @@ impl<V: Vfs> PolicyVfs<V> {
 
     pub fn resolve_access(&self, input_path: &str) -> VfsResult<FsAccessLevel> {
         let norm = normalize_path(input_path)?;
+        if self.exclude_secrets && is_secret_path(&norm) {
+            return Ok(FsAccessLevel::Deny);
+        }
         for rule in &self.rules {
             if is_subpath_or_equal(&norm, &rule.prefix)? {
                 return Ok(rule.access);
