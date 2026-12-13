@@ -1,8 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import * as clocks from '@bytecodealliance/preview3-shim/clocks';
-import * as random from '@bytecodealliance/preview3-shim/random';
 import { normalizePath, type Vfs } from '@nanocell/vfs';
 import type { AuditSink } from './audit.js';
 import { createManagedMonotonicClock } from './clocks.js';
@@ -29,6 +27,21 @@ import {
 
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 const DEFAULT_MAX_OPEN_HANDLES = 256;
+
+let preview3ShimsPromise: Promise<{
+  clocks: typeof import('@bytecodealliance/preview3-shim/clocks');
+  random: typeof import('@bytecodealliance/preview3-shim/random');
+}> | null = null;
+
+function loadPreview3Shims() {
+  if (!preview3ShimsPromise) {
+    preview3ShimsPromise = Promise.all([
+      import('@bytecodealliance/preview3-shim/clocks'),
+      import('@bytecodealliance/preview3-shim/random'),
+    ]).then(([clocks, random]) => ({ clocks, random }));
+  }
+  return preview3ShimsPromise;
+}
 
 class DummyTerminalInput {}
 class DummyTerminalOutput {}
@@ -387,6 +400,7 @@ export class WasiHost implements ChildRunDelegate {
       ...(opts.env ?? {}),
     });
 
+    const { clocks, random } = await loadPreview3Shims();
     const imports: Record<string, unknown> = {
       'wasi:cli/environment': {
         getEnvironment: () => envPairs,
@@ -628,6 +642,7 @@ export class WasiHost implements ChildRunDelegate {
       ...opts.env,
     });
 
+    const { clocks, random } = await loadPreview3Shims();
     const imports: Record<string, unknown> = {
       'wasi:cli/environment': {
         getEnvironment: () => envPairs,

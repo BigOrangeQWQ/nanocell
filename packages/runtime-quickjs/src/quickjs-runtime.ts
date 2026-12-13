@@ -1,10 +1,9 @@
 import { stripTypeScriptTypes } from 'node:module';
 import { performance } from 'node:perf_hooks';
-import {
-  newQuickJSWASMModuleFromVariant,
-  type QuickJSContext,
-  type QuickJSHandle,
-  type QuickJSWASMModule,
+import type {
+  QuickJSContext,
+  QuickJSHandle,
+  QuickJSWASMModule,
 } from 'quickjs-emscripten-core';
 import { joinPath, normalizePath, type Vfs } from '@nanocell/vfs';
 import {
@@ -25,8 +24,9 @@ let sharedQuickJsPromise: Promise<QuickJSWASMModule> | null = null;
 
 function loadQuickJsModule(): Promise<QuickJSWASMModule> {
   if (!sharedQuickJsPromise) {
-    sharedQuickJsPromise = newQuickJSWASMModuleFromVariant(
-      import('@jitl/quickjs-wasmfile-release-sync')
+    sharedQuickJsPromise = import('quickjs-emscripten-core').then(
+      ({ newQuickJSWASMModuleFromVariant }) =>
+        newQuickJSWASMModuleFromVariant(import('@jitl/quickjs-wasmfile-release-sync'))
     );
   }
   return sharedQuickJsPromise;

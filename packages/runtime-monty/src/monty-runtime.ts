@@ -1,12 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import {
-  Monty,
-  MontyCrashedError,
-  MontyFileHandle,
-  MontyRuntimeError,
-  NOT_HANDLED,
-  type OsCallback,
-} from '@pydantic/monty';
+import type { Monty, OsCallback } from '@pydantic/monty';
 import { VfsError, joinPath, normalizePath, type Vfs } from '@nanocell/vfs';
 import {
   HostAbortedError,
@@ -22,6 +15,16 @@ const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 const DEFAULT_MAX_RECURSION_DEPTH = 500;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+type MontyModule = typeof import('@pydantic/monty');
+let sharedMontyModPromise: Promise<MontyModule> | null = null;
+
+function loadMontyModule(): Promise<MontyModule> {
+  if (!sharedMontyModPromise) {
+    sharedMontyModPromise = import('@pydantic/monty');
+  }
+  return sharedMontyModPromise;
+}
 
 export interface MontyExecOptions {
   /** Working directory for relative `Path` / `open()` operations. Default: `'/'`. */
@@ -120,7 +123,8 @@ function rethrowAsPythonFriendlyError(err: unknown): never {
 function createVfsOsCallback(
   vfs: Vfs,
   cwd: string,
-  env: Record<string, string>
+  env: Record<string, string>,
+  montyMod: MontyModule
 ): OsCallback {
   const resolve = (raw: unknown): string => {
     const p = String(raw ?? '');
@@ -291,10 +295,10 @@ function createVfsOsCallback(
               throw new VfsError('EISDIR', `Is a directory: ${p}`, { path: p });
             }
           }
-          return new MontyFileHandle(p, mode);
+          return new montyMod.MontyFileHandle(p, mode);
         }
         default:
-          return NOT_HANDLED;
+          return montyMod.NOT_HANDLED;
       }
     } catch (err) {
       rethrowAsPythonFriendlyError(err);
@@ -329,15 +333,19 @@ export class MontyRuntime {
     if (this.pool) return this.pool;
     if (this.poolPromise) return this.poolPromise;
     this.closed = false;
-    this.poolPromise = Monty.create({
-      minProcesses: 1,
-      maxProcesses: 2,
-      feedDurationLimitGrace: 0.25,
-      turnDurationLimitGrace: 0.25,
-    }).then((p) => {
-      this.pool = p;
-      return p;
-    });
+    this.poolPromise = loadMontyModule()
+      .then(({ Monty }) =>
+        Monty.create({
+          minProcesses: 1,
+          maxProcesses: 2,
+          feedDurationLimitGrace: 0.25,
+          turnDurationLimitGrace: 0.25,
+        })
+      )
+      .then((p) => {
+        this.pool = p;
+        return p;
+      });
     try {
       return await this.poolPromise;
     } catch (err) {
@@ -388,7 +396,7 @@ export class MontyRuntime {
           ? opts.stdin
           : textDecoder.decode(opts.stdin);
 
-    const pool = await this.getPool();
+    const [montyMod, pool] = await Promise.all([loadMontyModule(), this.getPool()]);
     const timeoutSecs =
       opts.timeoutMs !== undefined && opts.timeoutMs > 0 ? opts.timeoutMs / 1000 : undefined;
 
@@ -412,7 +420,7 @@ export class MontyRuntime {
     opts.signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const osCallback = createVfsOsCallback(this.host.vfs, cwd, env);
+      const osCallback = createVfsOsCallback(this.host.vfs, cwd, env, montyMod);
       const externalLookup: Record<string, unknown> = {
         stdin_text: stdinText,
         argv: opts.argv ?? [scriptName],
@@ -486,8 +494,9 @@ export class MontyRuntime {
       }
 
       const isMontyTimeout =
-        (err instanceof MontyCrashedError && Boolean((err as { timedOut?: boolean }).timedOut)) ||
-        (err instanceof MontyRuntimeError &&
+        (err instanceof montyMod.MontyCrashedError &&
+          Boolean((err as { timedOut?: boolean }).timedOut)) ||
+        (err instanceof montyMod.MontyRuntimeError &&
           timeoutSecs !== undefined &&
           /TimeoutError|time limit|duration/i.test(err.message));
 
