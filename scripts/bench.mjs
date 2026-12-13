@@ -6,7 +6,8 @@
  *   pnpm bench
  *   node scripts/bench.mjs [--no-l3] [--json]
  */
-import { spawnSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
@@ -33,10 +34,44 @@ function stats(samples) {
   };
 }
 
+function getPhysicalFootprintMiB() {
+  try {
+    if (process.platform === 'darwin') {
+      const out = execSync(`vmmap -summary ${process.pid}`, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const m = out.match(/Physical footprint:\s+([0-9.]+)([KMG])/);
+      if (m) {
+        const val = Number(m[1]);
+        if (m[2] === 'K') return Number((val / 1024).toFixed(1));
+        if (m[2] === 'M') return Number(val.toFixed(1));
+        if (m[2] === 'G') return Number((val * 1024).toFixed(1));
+      }
+    } else if (process.platform === 'linux' && fs.existsSync('/proc/self/smaps_rollup')) {
+      const text = fs.readFileSync('/proc/self/smaps_rollup', 'utf8');
+      const m = text.match(/^Pss:\s+(\d+)\s+kB/m);
+      if (m) return Number((Number(m[1]) / 1024).toFixed(1));
+    }
+  } catch {
+    // ignore if vmmap/procfs unavailable
+  }
+  return null;
+}
+
+function captureMem() {
+  const m = process.memoryUsage();
+  const physicalMiB = getPhysicalFootprintMiB();
+  return {
+    rssMiB: mb(m.rss),
+    heapMiB: mb(m.heapUsed),
+    ...(physicalMiB !== null ? { physicalMiB } : {}),
+  };
+}
+
 async function runMemProbe(mode) {
   if (mode === 'baseline') {
-    const m = process.memoryUsage();
-    console.log(JSON.stringify({ rssMiB: mb(m.rss), heapMiB: mb(m.heapUsed) }));
+    console.log(JSON.stringify(captureMem()));
     return;
   }
 
@@ -48,9 +83,9 @@ async function runMemProbe(mode) {
     for (let i = 0; i < 50; i++) {
       await cell.execBash(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
     }
-    const m = process.memoryUsage();
+    const mem = captureMem();
     await cell.close();
-    console.log(JSON.stringify({ rssMiB: mb(m.rss), heapMiB: mb(m.heapUsed) }));
+    console.log(JSON.stringify(mem));
     return;
   }
 
@@ -62,18 +97,18 @@ async function runMemProbe(mode) {
     for (let i = 0; i < 50; i++) {
       await cell.execBash(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
     }
-    const m = process.memoryUsage();
+    const mem = captureMem();
     await cell.close();
-    console.log(JSON.stringify({ rssMiB: mb(m.rss), heapMiB: mb(m.heapUsed) }));
+    console.log(JSON.stringify(mem));
     return;
   }
 
   if (mode === 'l1-l2-l3') {
     const cell = createNanocell();
     await cell.execLinux('uname -s');
-    const m = process.memoryUsage();
+    const mem = captureMem();
     await cell.close();
-    console.log(JSON.stringify({ rssMiB: mb(m.rss), heapMiB: mb(m.heapUsed) }));
+    console.log(JSON.stringify(mem));
     return;
   }
 }
@@ -321,25 +356,22 @@ if (speed.l3Unkernel) {
   );
 }
 
+const fmtMem = (m) => {
+  const phys = m.physicalMiB !== undefined ? `  physical=${m.physicalMiB} MiB` : '';
+  return `RSS=${m.rssMiB} MiB${phys}  heap=${m.heapMiB} MiB`;
+};
+
 console.log('\nMemory Footprint (isolated processes):');
 if (memory.baselineNode) {
-  console.log(
-    `  Node.js baseline                   RSS=${memory.baselineNode.rssMiB} MiB  heap=${memory.baselineNode.heapMiB} MiB`
-  );
+  console.log(`  Node.js baseline                   ${fmtMem(memory.baselineNode)}`);
 }
 if (memory.l2Only) {
-  console.log(
-    `  L2 Wasmtime 51 (after 50 pipes)    RSS=${memory.l2Only.rssMiB} MiB  heap=${memory.l2Only.heapMiB} MiB`
-  );
+  console.log(`  L2 Wasmtime 51 (after 50 pipes)    ${fmtMem(memory.l2Only)}`);
 }
 if (memory.l1AndL2) {
-  console.log(
-    `  L1 + L2 (QuickJS + Monty + Brush)  RSS=${memory.l1AndL2.rssMiB} MiB  heap=${memory.l1AndL2.heapMiB} MiB`
-  );
+  console.log(`  L1 + L2 (QuickJS + Monty + Brush)  ${fmtMem(memory.l1AndL2)}`);
 }
 if (memory.l1L2L3) {
-  console.log(
-    `  Full L1 + L2 + L3 (unkernel 128M)  RSS=${memory.l1L2L3.rssMiB} MiB  heap=${memory.l1L2L3.heapMiB} MiB`
-  );
+  console.log(`  Full L1 + L2 + L3 (unkernel 128M)  ${fmtMem(memory.l1L2L3)}`);
 }
 console.log('');

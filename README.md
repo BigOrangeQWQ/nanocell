@@ -88,25 +88,25 @@ Measured locally via `pnpm bench` on Apple M5 (`darwin-arm64`, Node.js v24.15.0,
 
 | Workload | Tier | Avg | p50 | p95 | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
-| TypeScript compute (`QuickJS`) | L1 | **0.26 ms** | 0.23 ms | 0.46 ms | Native type stripping + sandboxed eval |
-| Python 3 compute (`Monty`) | L1 | **0.14 ms** | 0.09 ms | 0.19 ms | Rust Python micro-VM |
-| `echo hello` (`Brush`) | L2 | **0.15 ms** | 0.14 ms | 0.21 ms | Wasmtime 51 via N-API v3 |
-| 4-stage pipeline (`cat \| sort \| uniq -c \| awk`) | L2 | **0.46 ms** | 0.45 ms | 0.55 ms | Pure-Rust WASI 0.3 components |
-| `jq` + `rg` search pipeline | L2 | **0.76 ms** | 0.74 ms | 0.85 ms | 50-item JSON filter + regex match |
-| 2 MiB stdin → `wc -c` | L2 | **2.58 ms** | — | — | Zero-copy pinned `Buffer` (~775 MiB/s) |
-| Native SQLite VFS (`500 × 1 KiB` files) | VFS | **7.65 ms** | — | — | Read `3.39 ms` · Snapshot `0.75 ms` · Rollback `1.92 ms` |
-| `uname -s` (`unkernel` Wasm-Linux) | L3 | **0.84 ms** | 0.89 ms | — | Lazy cold boot `120.4 ms` (only if L3 invoked) |
+| TypeScript compute (`QuickJS`) | L1 | **0.25 ms** | 0.22 ms | 0.37 ms | Native type stripping + sandboxed eval |
+| Python 3 compute (`Monty`) | L1 | **0.12 ms** | 0.09 ms | 0.19 ms | Rust Python micro-VM |
+| `echo hello` (`Brush`) | L2 | **0.14 ms** | 0.14 ms | 0.21 ms | Wasmtime 51 via N-API v3 |
+| 4-stage pipeline (`cat \| sort \| uniq -c \| awk`) | L2 | **0.44 ms** | 0.43 ms | 0.50 ms | Pure-Rust WASI 0.3 components |
+| `jq` + `rg` search pipeline | L2 | **0.75 ms** | 0.74 ms | 0.84 ms | 50-item JSON filter + regex match |
+| 2 MiB stdin → `wc -c` | L2 | **2.66 ms** | — | — | Zero-copy pinned `Buffer` (~752 MiB/s) |
+| Native SQLite VFS (`500 × 1 KiB` files) | VFS | **7.56 ms** | — | — | Read `3.44 ms` · Snapshot `0.69 ms` · Rollback `1.93 ms` |
+| `uname -s` (`unkernel` Wasm-Linux) | L3 | **0.80 ms** | 0.80 ms | — | Lazy cold boot `120.6 ms` (only if L3 invoked) |
 
 ### Memory Footprint
 
-Measured in isolated Node.js processes (`process.memoryUsage()`):
+Measured in isolated Node.js processes (`Physical Footprint` = private dirty RAM via `vmmap`; `RSS` also includes clean, OS-evictable read-only `.cwasm`/`.node` `mmap` pages):
 
-| Configuration | Total RSS | V8 Heap Used | Notes |
-| --- | ---: | ---: | --- |
-| Node.js baseline | 46.3 MiB | 4.4 MiB | Empty Node.js process |
-| L2 Shell only (after 50 pipelines) | **137.2 MiB** | 9.4 MiB | Wasmtime 51 engine + 11 AOT WASI components |
-| L1 + L2 (`QuickJS` + `Monty` + `Brush`) | **163.1 MiB** | 12.5 MiB | Full minimal deployment (`--no-l3`) |
-| Full L1 + L2 + L3 (`unkernel` 128 MiB guest) | **230.5 MiB** | 13.8 MiB | Only allocated after first L3 command |
+| Configuration | Physical Footprint | Total RSS | V8 Heap Used | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Node.js baseline | 13.4 MiB | 46.8 MiB | 4.7 MiB | Empty Node.js process |
+| L2 Shell only (after 50 pipelines) | **25.8 MiB** | 87.0 MiB | 7.3 MiB | Only **+12.4 MiB** private RAM over empty Node |
+| L1 + L2 (`QuickJS` + `Monty` + `Brush`) | **51.2 MiB** | 118.5 MiB | 14.2 MiB | Full minimal deployment (`--no-l3`) |
+| Full L1 + L2 + L3 (`unkernel` 128 MiB guest) | **180.2 MiB** | 209.4 MiB | 12.1 MiB | Only allocated after first L3 command |
 
 ### Shell Conformance (L2 Only — Zero Linux VM)
 
