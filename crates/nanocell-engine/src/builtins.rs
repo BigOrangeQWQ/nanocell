@@ -13,6 +13,9 @@ pub enum NativeBuiltinKind {
     Mktemp,
     Nl,
     Wc,
+    Gzip,
+    Gunzip,
+    Zcat,
 }
 
 fn resolve_path(cwd: &str, p: &str) -> String {
@@ -93,6 +96,15 @@ pub async fn run_native_builtin(
         }
         NativeBuiltinKind::Wc => {
             run_wc(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
+        }
+        NativeBuiltinKind::Gzip => {
+            run_gzip_family(GzipFlavor::Gzip, ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
+        }
+        NativeBuiltinKind::Gunzip => {
+            run_gzip_family(GzipFlavor::Gunzip, ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
+        }
+        NativeBuiltinKind::Zcat => {
+            run_gzip_family(GzipFlavor::Zcat, ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
         }
     }
 }
@@ -1234,4 +1246,319 @@ pub fn format_sort_disorder(ctx: &ChildRunContext, args: &[String]) -> Option<St
         }
     }
     None
+}
+
+// ==================== `gzip` / `gunzip` / `zcat` ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GzipFlavor {
+    Gzip,
+    Gunzip,
+    Zcat,
+}
+
+fn gzip_compress(input: &[u8], level: u32) -> Result<Vec<u8>, String> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::new(level.min(9)));
+    enc.write_all(input).map_err(|e| e.to_string())?;
+    enc.finish().map_err(|e| e.to_string())
+}
+
+fn gzip_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read as _;
+
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dec = MultiGzDecoder::new(input);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn strip_gzip_suffix(path: &str) -> Option<String> {
+    if let Some(stem) = path.strip_suffix(".gz").or_else(|| path.strip_suffix(".GZ")) {
+        if !stem.is_empty() {
+            return Some(stem.to_string());
+        }
+    }
+    if let Some(stem) = path.strip_suffix(".tgz").or_else(|| path.strip_suffix(".TGZ")) {
+        if !stem.is_empty() {
+            return Some(format!("{stem}.tar"));
+        }
+    }
+    if let Some(stem) = path.strip_suffix(".z").or_else(|| path.strip_suffix(".Z")) {
+        if !stem.is_empty() {
+            return Some(stem.to_string());
+        }
+    }
+    None
+}
+
+async fn run_gzip_family(
+    flavor: GzipFlavor,
+    ctx: &ChildRunContext,
+    args: &[String],
+    stdin_pipe: &BytePipe,
+    stdout_pipe: &BytePipe,
+    stderr_pipe: &BytePipe,
+    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
+) -> i32 {
+    let cmd_name = match flavor {
+        GzipFlavor::Gzip => "gzip",
+        GzipFlavor::Gunzip => "gunzip",
+        GzipFlavor::Zcat => "zcat",
+    };
+
+    let mut decompress = matches!(flavor, GzipFlavor::Gunzip | GzipFlavor::Zcat);
+    let mut to_stdout = matches!(flavor, GzipFlavor::Zcat);
+    let mut keep = false;
+    let mut force = false;
+    let mut quiet = false;
+    let mut test_only = false;
+    let mut level: u32 = 6;
+    let mut files: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            match a.as_str() {
+                "--decompress" | "--uncompress" => decompress = true,
+                "--stdout" | "--to-stdout" => to_stdout = true,
+                "--keep" => keep = true,
+                "--force" => force = true,
+                "--quiet" => quiet = true,
+                "--test" => {
+                    test_only = true;
+                    decompress = true;
+                }
+                "--fast" => level = 1,
+                "--best" => level = 9,
+                "--no-name" | "--name" | "--verbose" => {}
+                other => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("{cmd_name}: unrecognized option '{other}'\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'd' => decompress = true,
+                    'c' => to_stdout = true,
+                    'k' => keep = true,
+                    'f' => force = true,
+                    'q' => quiet = true,
+                    't' => {
+                        test_only = true;
+                        decompress = true;
+                    }
+                    '1'..='9' => level = ch.to_digit(10).unwrap_or(6),
+                    'n' | 'N' | 'v' => {}
+                    other => {
+                        let _ = stderr_pipe
+                            .write_all_async(format!("{cmd_name}: invalid option -- '{other}'\n").as_bytes())
+                            .await;
+                        return 1;
+                    }
+                }
+            }
+            continue;
+        }
+        files.push(a.clone());
+    }
+
+    if files.is_empty() {
+        let input = stdin_pipe.drain_all_async().await;
+        let res = if decompress {
+            gzip_decompress(&input)
+        } else {
+            gzip_compress(&input, level)
+        };
+        return match res {
+            Ok(out) => {
+                if !test_only && !out.is_empty() {
+                    let _ = stdout_pipe.write_all_async(&out).await;
+                }
+                0
+            }
+            Err(e) => {
+                if !quiet {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("{cmd_name}: stdin: {e}\n").as_bytes())
+                        .await;
+                }
+                1
+            }
+        };
+    }
+
+    let mut exit_code = 0;
+    let mut stdin_consumed = false;
+    for f in &files {
+        if f == "-" {
+            let input = if !stdin_consumed {
+                stdin_consumed = true;
+                stdin_pipe.drain_all_async().await
+            } else {
+                Vec::new()
+            };
+            let res = if decompress {
+                gzip_decompress(&input)
+            } else {
+                gzip_compress(&input, level)
+            };
+            match res {
+                Ok(out) => {
+                    if !test_only && !out.is_empty() {
+                        let _ = stdout_pipe.write_all_async(&out).await;
+                    }
+                }
+                Err(e) => {
+                    exit_code = 1;
+                    if !quiet {
+                        let _ = stderr_pipe
+                            .write_all_async(format!("{cmd_name}: stdin: {e}\n").as_bytes())
+                            .await;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut full = resolve_path(&ctx.cwd, f);
+        let mut from_extra_fd = false;
+        let input_res: Result<(Vec<u8>, Option<u32>), String> =
+            if let Some(rest) = full.strip_prefix("/dev/fd/") {
+                if let Ok(fd_num) = rest.parse::<u32>() {
+                    if let Some((pipe, _)) = extra_fds.get(&fd_num) {
+                        from_extra_fd = true;
+                        Ok((pipe.drain_all_async().await, None))
+                    } else {
+                        Err("No such file or directory".to_string())
+                    }
+                } else {
+                    Err("No such file or directory".to_string())
+                }
+            } else {
+                let mut vfs = ctx.vfs.lock().unwrap();
+                if decompress && !vfs.exists(&full) && !full.ends_with(".gz") {
+                    let with_gz = format!("{full}.gz");
+                    if vfs.exists(&with_gz) {
+                        full = with_gz;
+                    }
+                }
+                let mode = vfs.stat(&full).ok().map(|s| s.mode);
+                vfs.read_file(&full)
+                    .map(|b| (b, mode))
+                    .map_err(|e| e.message)
+            };
+
+        let (input, src_mode) = match input_res {
+            Ok(v) => v,
+            Err(msg) => {
+                exit_code = 1;
+                if !quiet {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("{cmd_name}: {f}: {msg}\n").as_bytes())
+                        .await;
+                }
+                continue;
+            }
+        };
+
+        let transformed = if decompress {
+            gzip_decompress(&input)
+        } else {
+            gzip_compress(&input, level)
+        };
+        let out = match transformed {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                exit_code = 1;
+                if !quiet {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("{cmd_name}: {f}: {e}\n").as_bytes())
+                        .await;
+                }
+                continue;
+            }
+        };
+
+        if test_only {
+            continue;
+        }
+
+        if to_stdout || from_extra_fd {
+            if !out.is_empty() {
+                let _ = stdout_pipe.write_all_async(&out).await;
+            }
+            continue;
+        }
+
+        let dst_path = if decompress {
+            match strip_gzip_suffix(&full) {
+                Some(p) => p,
+                None => {
+                    exit_code = 1;
+                    if !quiet {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("{cmd_name}: {f}: unknown suffix -- ignored\n").as_bytes(),
+                            )
+                            .await;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            format!("{full}.gz")
+        };
+
+        let write_res: Result<(), String> = {
+            let mut vfs = ctx.vfs.lock().unwrap();
+            if !force && vfs.exists(&dst_path) {
+                Err(format!("{dst_path}: already exists"))
+            } else {
+                match vfs.write_file(
+                    &dst_path,
+                    &out,
+                    WriteFileOptions {
+                        mode: src_mode,
+                        recursive: false,
+                    },
+                ) {
+                    Ok(()) => {
+                        if !keep {
+                            let _ = vfs.unlink(&full);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e.message),
+                }
+            }
+        };
+
+        if let Err(msg) = write_res {
+            exit_code = 1;
+            if !quiet {
+                let _ = stderr_pipe
+                    .write_all_async(format!("{cmd_name}: {msg}\n").as_bytes())
+                    .await;
+            }
+        }
+    }
+
+    exit_code
 }

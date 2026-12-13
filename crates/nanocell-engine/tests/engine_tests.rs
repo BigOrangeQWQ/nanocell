@@ -285,6 +285,7 @@ async fn policy_vfs_and_explicit_dev_rules_and_touch_times() {
                     access: FsAccessLevel::Deny,
                 },
             ],
+            exclude_secrets: false,
             on_audit: None,
         },
     )
@@ -482,6 +483,7 @@ async fn monty_wasm_python3_in_l2_pipelines_and_policy() {
                 },
             ],
             default_access: FsAccessLevel::Rw,
+            exclude_secrets: false,
             on_audit: None,
         },
     )
@@ -549,4 +551,176 @@ while True:
     assert!(t0.elapsed().as_millis() < 1500);
     assert_eq!(vfs.lock().unwrap().read_text_file("/work/out.txt").unwrap(), "60");
     println!("[monty.wasm L2 python3] all checks + epoch timeout rollback passed in {:.2}ms!", t0.elapsed().as_secs_f64() * 1000.0);
+}
+
+#[tokio::test]
+async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
+    let engine = make_engine();
+    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+    vfs.lock()
+        .unwrap()
+        .mkdir(
+            "/work",
+            nanocell_vfs::MkdirOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+    // Register a host command to verify `xargs -P` can invoke HostCommandHandler tools too.
+    let handler: nanocell_engine::HostCommandHandler = Arc::new(|req| {
+        Box::pin(async move {
+            if req.command == "host-tag" {
+                Some(nanocell_engine::HostCommandResponse {
+                    exit_code: 0,
+                    stdout: format!("HOST({})\n", req.args.join(",")).into_bytes(),
+                    stderr: Vec::new(),
+                })
+            } else {
+                None
+            }
+        })
+    });
+
+    // 1. Concurrent builtin infinite loops -> SIGPIPE (141) without deadlock or timeout
+    let sigpipe_res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            while true; do echo loop-w; done | head -n 3
+            echo "W_PS=${PIPESTATUS[*]}"
+            for ((i=0; ; i++)); do echo "f$i"; done | head -n 3
+            echo "F_PS=${PIPESTATUS[*]}"
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(3000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sigpipe_res.exit_code, 0, "stderr={}", sigpipe_res.stderr);
+    assert!(
+        sigpipe_res
+            .stdout
+            .contains("loop-w\nloop-w\nloop-w\nW_PS=141 0\n"),
+        "stdout={}",
+        sigpipe_res.stdout
+    );
+    assert!(
+        sigpipe_res.stdout.contains("f0\nf1\nf2\nF_PS=141 0\n"),
+        "stdout={}",
+        sigpipe_res.stdout
+    );
+
+    // 2. Default & named `coproc`, plus `exec 3> >(cmd)` followed immediately by
+    //    `cat`, `echo x | cat`, and `printf "" | xargs -r` (regression test for
+    //    LocalTaskGuard vs `wait_progress` single-threaded scheduler deadlock).
+    let coproc_res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            coproc { tr a-z A-Z; }
+            echo default-coproc >&"${COPROC[1]}"
+            eval "exec ${COPROC[1]}>&-"
+            cat <&"${COPROC[0]}"
+
+            coproc UPPER { tr a-z A-Z; }
+            echo named-coproc >&"${UPPER[1]}"
+            eval "exec ${UPPER[1]}>&-"
+            cat <&"${UPPER[0]}"
+
+            exec 3> >(tr a-z A-Z > /work/psub3.txt)
+            echo exec-psub-ok >&3
+            exec 3>&-
+            sleep 0.05
+            cat /work/psub3.txt
+            echo post-exec-pipe | cat
+            printf "" | xargs -r echo NEVER_PRINTED
+            echo AFTER_EMPTY_XARGS
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(3000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(coproc_res.exit_code, 0, "stderr={}", coproc_res.stderr);
+    assert!(coproc_res.stdout.contains("DEFAULT-COPROC\n"), "stdout={}", coproc_res.stdout);
+    assert!(coproc_res.stdout.contains("NAMED-COPROC\n"), "stdout={}", coproc_res.stdout);
+    assert!(coproc_res.stdout.contains("EXEC-PSUB-OK\n"), "stdout={}", coproc_res.stdout);
+    assert!(coproc_res.stdout.contains("post-exec-pipe\n"), "stdout={}", coproc_res.stdout);
+    assert!(coproc_res.stdout.contains("AFTER_EMPTY_XARGS\n"), "stdout={}", coproc_res.stdout);
+    assert!(!coproc_res.stdout.contains("NEVER_PRINTED"), "stdout={}", coproc_res.stdout);
+
+    // 3. `xargs` flags: -0, -d, -I{}, -n, -L, -P (parallel + HostCommandHandler), -r, -E, quotes
+    let xargs_res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            mkdir -p /work/xdir
+            touch "/work/xdir/space name.txt" /work/xdir/plain.txt
+            find /work/xdir -type f -print0 | xargs -0 -n 1 basename | sort
+            printf "a,b,c," | xargs -d , -n 2 echo delim:
+            printf "one\ntwo\nSTOP\nthree\n" | xargs -E STOP echo eof:
+            printf "1 2\n3 4\n5\n" | xargs -L 2 echo lines:
+            printf "'hello world' foo\n" | xargs -n 1 echo tok:
+            printf "alpha\nbeta\ngamma\n" | xargs -P 3 -I{} host-tag {} | sort
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(3000),
+                host_handler: Some(handler),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(xargs_res.exit_code, 0, "stderr={}", xargs_res.stderr);
+    assert!(xargs_res.stdout.contains("plain.txt\nspace name.txt\n"), "stdout={}", xargs_res.stdout);
+    assert!(xargs_res.stdout.contains("delim: a b\ndelim: c\n"), "stdout={}", xargs_res.stdout);
+    assert!(xargs_res.stdout.contains("eof: one two\n"), "stdout={}", xargs_res.stdout);
+    assert!(!xargs_res.stdout.contains("three"), "stdout={}", xargs_res.stdout);
+    assert!(xargs_res.stdout.contains("lines: 1 2 3 4\nlines: 5\n"), "stdout={}", xargs_res.stdout);
+    assert!(xargs_res.stdout.contains("tok: hello world\ntok: foo\n"), "stdout={}", xargs_res.stdout);
+    assert!(
+        xargs_res
+            .stdout
+            .contains("HOST(alpha)\nHOST(beta)\nHOST(gamma)\n"),
+        "stdout={}",
+        xargs_res.stdout
+    );
+
+    // 4. `gzip` / `gunzip` / `zcat`: pipes, concatenated gzip streams, -t, -k, -c, VFS file roundtrip
+    let gzip_res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            echo pipe-gzip-ok | gzip -9 | gunzip
+            (echo part1 | gzip; echo part2 | gzip) | zcat
+            echo file-payload > /work/sample.txt
+            gzip -k /work/sample.txt
+            gzip -t /work/sample.txt.gz && echo TEST_OK
+            zcat /work/sample.txt.gz
+            rm /work/sample.txt
+            gunzip /work/sample.txt.gz
+            cat /work/sample.txt
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(3000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(gzip_res.exit_code, 0, "stderr={}", gzip_res.stderr);
+    assert!(gzip_res.stdout.contains("pipe-gzip-ok\n"), "stdout={}", gzip_res.stdout);
+    assert!(gzip_res.stdout.contains("part1\npart2\n"), "stdout={}", gzip_res.stdout);
+    assert!(gzip_res.stdout.contains("TEST_OK\n"), "stdout={}", gzip_res.stdout);
+    assert!(gzip_res.stdout.contains("file-payload\nfile-payload\n"), "stdout={}", gzip_res.stdout);
 }

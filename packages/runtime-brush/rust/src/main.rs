@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use brush_builtins::{BuiltinSet, ShellBuilderExt};
 use brush_core::{
     ExecutionResult, Shell,
-    extensions::{DefaultErrorFormatter, DefaultTaskSpawner, ProcessLauncher, ShellExtensionsImpl},
+    extensions::{DefaultErrorFormatter, ProcessLauncher, ShellExtensionsImpl, TaskSpawner},
     openfiles::OpenFile,
     processes::{ChildProcess, LaunchRequest},
     sys::pipes::{HostPipeOps, set_host_pipe_ops},
+    tasks::TaskHandle,
 };
 
 use nanocell::host::process::{self, Child, FdMode, ReadResult, SpawnRequest};
@@ -88,7 +89,25 @@ const IO_CHUNK_BYTES: usize = 64 * 1024;
 /// polling twice can never suspend the runtime while a sibling task still has work.
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static LIVE_CHILDREN: AtomicUsize = AtomicUsize::new(0);
+static LIVE_LOCAL_TASKS: AtomicUsize = AtomicUsize::new(0);
 static IDLE_STATE: Mutex<Option<(u64, HashSet<u64>)>> = Mutex::new(None);
+
+struct LocalTaskGuard;
+
+impl LocalTaskGuard {
+    fn enter() -> Self {
+        LIVE_LOCAL_TASKS.fetch_add(1, Ordering::Relaxed);
+        mark_progress();
+        Self
+    }
+}
+
+impl Drop for LocalTaskGuard {
+    fn drop(&mut self) {
+        LIVE_LOCAL_TASKS.fetch_sub(1, Ordering::Relaxed);
+        mark_progress();
+    }
+}
 
 #[inline]
 fn mark_progress() {
@@ -551,10 +570,16 @@ async fn drive_child(
             continue;
         }
 
-        // Always give sibling local tokio tasks (e.g. `<(cmd)` / `>(cmd)` subshells or
-        // adjacent pipeline stages that have not called `process::spawn` yet) cooperative
-        // turns before blocking the single-threaded tokio executor in host `wait_progress`.
-        let yield_budget = if had_local_wouldblock { 4 } else { 2 };
+        // Always give sibling local tokio tasks (e.g. builtin/compound/function pipeline stages
+        // or `<(cmd)` / `>(cmd)` subshells) cooperative turns before blocking the single-threaded
+        // tokio executor in host `wait_progress`.
+        let yield_budget = if LIVE_LOCAL_TASKS.load(Ordering::Relaxed) > 0 {
+            64
+        } else if had_local_wouldblock {
+            4
+        } else {
+            2
+        };
         if local_yields < yield_budget {
             local_yields += 1;
             tokio::task::yield_now().await;
@@ -585,8 +610,42 @@ async fn drive_child(
     }
 }
 
+/// Concurrent cooperative task spawner for `brush.wasm`: unlike bare-wasm
+/// `DefaultTaskSpawner::spawn_blocking` (which awaits the entire stage inline before
+/// spawning downstream pipeline stages), this spawns compound/function/builtin pipeline
+/// stages concurrently on tokio so `while true; do echo x; done | head -n 3` and
+/// concurrent multi-stage compound pipelines receive live backpressure & `SIGPIPE`.
+#[derive(Clone, Default)]
+struct NanocellTaskSpawner;
+
+impl TaskSpawner for NanocellTaskSpawner {
+    fn spawn<F>(&self, future: F) -> TaskHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let guard = LocalTaskGuard::enter();
+        let jh = tokio::spawn(async move {
+            let _guard = guard;
+            future.await
+        });
+        TaskHandle::from_future(async move {
+            jh.await
+                .map_err(|err| brush_core::Error::from(brush_core::ErrorKind::TaskError(Box::new(err))))
+        })
+    }
+
+    fn spawn_blocking<F>(&self, future: F) -> impl std::future::Future<Output = TaskHandle<F::Output>> + Send + use<F>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + Sync + 'static,
+    {
+        std::future::ready(self.spawn(future))
+    }
+}
+
 type NanocellExtensions =
-    ShellExtensionsImpl<DefaultErrorFormatter, NanocellProcessLauncher, DefaultTaskSpawner>;
+    ShellExtensionsImpl<DefaultErrorFormatter, NanocellProcessLauncher, NanocellTaskSpawner>;
 
 async fn run_script(script: &str) -> Result<i32, Box<dyn std::error::Error>> {
     let mut shell = Shell::builder_with_extensions::<NanocellExtensions>()
@@ -597,6 +656,9 @@ async fn run_script(script: &str) -> Result<i32, Box<dyn std::error::Error>> {
         .await?;
 
     let result = shell.run_dash_c_command(script).await?;
+    // Drop the top-level shell BEFORE draining background children so any remaining parent
+    // open FDs (e.g. unclosed `COPROC[1]` or `exec 3> >(cmd)`) close and deliver EOF cleanly.
+    drop(shell);
 
     // Yield once so any detached `>(cmd)` subshell task spawned by a builtin (e.g. `echo hi > >(tr ...)`)
     // gets a turn to launch its child process before we check `LIVE_CHILDREN`.

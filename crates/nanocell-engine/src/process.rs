@@ -385,6 +385,648 @@ async fn run_env_builtin(
     }
 }
 
+fn unescape_xargs_delim(s: &str) -> Option<u8> {
+    if let Some(rest) = s.strip_prefix('\\') {
+        match rest {
+            "n" => Some(b'\n'),
+            "t" => Some(b'\t'),
+            "r" => Some(b'\r'),
+            "0" => Some(0),
+            "\\" => Some(b'\\'),
+            _ => rest.as_bytes().first().copied(),
+        }
+    } else {
+        s.as_bytes().first().copied()
+    }
+}
+
+fn parse_xargs_default_items(input: &[u8]) -> Result<Vec<String>, String> {
+    let text = String::from_utf8_lossy(input);
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            in_token = true;
+            let mut closed = false;
+            for q in chars.by_ref() {
+                if q == '\'' {
+                    closed = true;
+                    break;
+                }
+                if q == '\n' {
+                    return Err("xargs: unmatched single quote".to_string());
+                }
+                cur.push(q);
+            }
+            if !closed {
+                return Err("xargs: unmatched single quote".to_string());
+            }
+        } else if c == '"' {
+            in_token = true;
+            let mut closed = false;
+            for q in chars.by_ref() {
+                if q == '"' {
+                    closed = true;
+                    break;
+                }
+                if q == '\n' {
+                    return Err("xargs: unmatched double quote".to_string());
+                }
+                cur.push(q);
+            }
+            if !closed {
+                return Err("xargs: unmatched double quote".to_string());
+            }
+        } else if c == '\\' {
+            in_token = true;
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            }
+        } else if c.is_ascii_whitespace() {
+            if in_token {
+                items.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            in_token = true;
+            cur.push(c);
+        }
+    }
+    if in_token {
+        items.push(cur);
+    }
+    Ok(items)
+}
+
+fn parse_xargs_delim_items(input: &[u8], delim: u8) -> Vec<String> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = if input.last() == Some(&delim) {
+        &input[..input.len() - 1]
+    } else {
+        input
+    };
+    trimmed
+        .split(|&b| b == delim)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+fn parse_xargs_line_items(input: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(input);
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .map(|line| line.trim_start_matches([' ', '\t']))
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+async fn run_xargs_invocation(
+    registry: &EngineRegistry,
+    host_handler: &Option<HostCommandHandler>,
+    ctx: &ChildRunContext,
+    cmd_name: &str,
+    sub_args: &[String],
+    stdout_pipe: BytePipe,
+    stderr_pipe: BytePipe,
+) -> i32 {
+    let empty_stdin = BytePipe::from_bytes(&[]);
+    let extra_fds = BTreeMap::new();
+
+    match registry.get(cmd_name) {
+        Some(BinarySpec::Direct {
+            pre, argv_prefix, ..
+        }) => match pre.resolve().await {
+            Ok(resolved) => {
+                let mut full_args = Vec::with_capacity(argv_prefix.len() + sub_args.len());
+                full_args.extend(argv_prefix);
+                full_args.extend(sub_args.iter().cloned());
+                run_child_component(
+                    &resolved,
+                    ctx,
+                    &full_args,
+                    empty_stdin,
+                    stdout_pipe,
+                    stderr_pipe,
+                    extra_fds,
+                )
+                .await
+            }
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("xargs: load component error: {e}\n").as_bytes())
+                    .await;
+                126
+            }
+        },
+        Some(BinarySpec::GrepAdapter { rg_pre }) => match rg_pre.resolve().await {
+            Ok(resolved) => {
+                run_grep_adapter(
+                    &resolved,
+                    ctx,
+                    sub_args,
+                    false,
+                    empty_stdin,
+                    stdout_pipe,
+                    stderr_pipe,
+                    extra_fds,
+                )
+                .await
+            }
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("xargs: load component error: {e}\n").as_bytes())
+                    .await;
+                126
+            }
+        },
+        Some(BinarySpec::RgWrapper { rg_pre }) => match rg_pre.resolve().await {
+            Ok(resolved) => {
+                let mut full_args = Vec::with_capacity(2 + sub_args.len());
+                full_args.push("rg".to_string());
+                full_args.push("--no-config".to_string());
+                full_args.extend(sub_args.iter().cloned());
+                run_child_component(
+                    &resolved,
+                    ctx,
+                    &full_args,
+                    empty_stdin,
+                    stdout_pipe,
+                    stderr_pipe,
+                    extra_fds,
+                )
+                .await
+            }
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("xargs: load component error: {e}\n").as_bytes())
+                    .await;
+                126
+            }
+        },
+        Some(BinarySpec::SortWrapper { coreutils_pre }) => match coreutils_pre.resolve().await {
+            Ok(resolved) => {
+                let mut full_args = Vec::with_capacity(2 + sub_args.len());
+                full_args.push("coreutils".to_string());
+                full_args.push("sort".to_string());
+                full_args.extend(sub_args.iter().cloned());
+                run_child_component(
+                    &resolved,
+                    ctx,
+                    &full_args,
+                    empty_stdin,
+                    stdout_pipe,
+                    stderr_pipe,
+                    extra_fds,
+                )
+                .await
+            }
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("xargs: load component error: {e}\n").as_bytes())
+                    .await;
+                126
+            }
+        },
+        Some(BinarySpec::EnvBuiltin) => {
+            run_env_builtin(
+                registry,
+                ctx.clone(),
+                sub_args,
+                false,
+                empty_stdin,
+                stdout_pipe,
+                stderr_pipe,
+                extra_fds,
+            )
+            .await
+        }
+        Some(BinarySpec::NativeBuiltin(kind)) => {
+            run_native_builtin(
+                kind,
+                ctx,
+                sub_args,
+                empty_stdin,
+                stdout_pipe,
+                stderr_pipe,
+                extra_fds,
+            )
+            .await
+        }
+        _ => {
+            if let Some(handler) = host_handler {
+                let host_req = HostCommandRequest {
+                    command: cmd_name.to_string(),
+                    args: sub_args.to_vec(),
+                    env: ctx.env.clone(),
+                    cwd: ctx.cwd.clone(),
+                    stdin: Vec::new(),
+                };
+                match handler(host_req).await {
+                    Some(resp) => {
+                        if !resp.stdout.is_empty() {
+                            let _ = stdout_pipe.write_all_async(&resp.stdout).await;
+                        }
+                        if !resp.stderr.is_empty() {
+                            let _ = stderr_pipe.write_all_async(&resp.stderr).await;
+                        }
+                        resp.exit_code
+                    }
+                    None => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("xargs: {cmd_name}: No such file or directory\n").as_bytes(),
+                            )
+                            .await;
+                        127
+                    }
+                }
+            } else {
+                let _ = stderr_pipe
+                    .write_all_async(
+                        format!("xargs: {cmd_name}: No such file or directory\n").as_bytes(),
+                    )
+                    .await;
+                127
+            }
+        }
+    }
+}
+
+async fn run_xargs_builtin(
+    registry: &Arc<EngineRegistry>,
+    host_handler: &Option<HostCommandHandler>,
+    ctx: &ChildRunContext,
+    args: &[String],
+    stdin_pipe: BytePipe,
+    stdout_pipe: BytePipe,
+    stderr_pipe: BytePipe,
+) -> i32 {
+    let mut null_delim = false;
+    let mut custom_delim: Option<u8> = None;
+    let mut replace_str: Option<String> = None;
+    let mut max_args: Option<usize> = None;
+    let mut max_lines: Option<usize> = None;
+    let mut max_procs: usize = 1;
+    let mut no_run_if_empty = false;
+    let mut verbose = false;
+    let mut eof_str: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        if a == "-0" || a == "--null" {
+            null_delim = true;
+            i += 1;
+        } else if a == "-r" || a == "--no-run-if-empty" {
+            no_run_if_empty = true;
+            i += 1;
+        } else if a == "-t" || a == "--verbose" {
+            verbose = true;
+            i += 1;
+        } else if a == "-d" || a == "--delimiter" {
+            if i + 1 >= args.len() {
+                let _ = stderr_pipe
+                    .write_all_async(b"xargs: option requires an argument -- 'd'\n")
+                    .await;
+                return 1;
+            }
+            i += 1;
+            custom_delim = unescape_xargs_delim(&args[i]);
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("--delimiter=").or_else(|| a.strip_prefix("-d")) {
+            custom_delim = unescape_xargs_delim(val);
+            i += 1;
+        } else if a == "-I" {
+            if i + 1 >= args.len() {
+                let _ = stderr_pipe
+                    .write_all_async(b"xargs: option requires an argument -- 'I'\n")
+                    .await;
+                return 1;
+            }
+            i += 1;
+            replace_str = Some(args[i].clone());
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("-I") {
+            replace_str = Some(val.to_string());
+            i += 1;
+        } else if a == "--replace" {
+            replace_str = Some("{}".to_string());
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("--replace=") {
+            replace_str = Some(if val.is_empty() { "{}".to_string() } else { val.to_string() });
+            i += 1;
+        } else if a == "-n" || a == "--max-args" {
+            if i + 1 >= args.len() {
+                let _ = stderr_pipe
+                    .write_all_async(b"xargs: option requires an argument -- 'n'\n")
+                    .await;
+                return 1;
+            }
+            i += 1;
+            match args[i].parse::<usize>() {
+                Ok(n) if n > 0 => max_args = Some(n),
+                _ => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: invalid number for -n: '{}'\n", args[i]).as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("--max-args=").or_else(|| a.strip_prefix("-n")) {
+            match val.parse::<usize>() {
+                Ok(n) if n > 0 => max_args = Some(n),
+                _ => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: invalid number for -n: '{val}'\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+            i += 1;
+        } else if a == "-L" || a == "--max-lines" {
+            if i + 1 >= args.len() {
+                let _ = stderr_pipe
+                    .write_all_async(b"xargs: option requires an argument -- 'L'\n")
+                    .await;
+                return 1;
+            }
+            i += 1;
+            match args[i].parse::<usize>() {
+                Ok(n) if n > 0 => max_lines = Some(n),
+                _ => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: invalid number for -L: '{}'\n", args[i]).as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("--max-lines=").or_else(|| a.strip_prefix("-L")) {
+            match val.parse::<usize>() {
+                Ok(n) if n > 0 => max_lines = Some(n),
+                _ => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: invalid number for -L: '{val}'\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+            i += 1;
+        } else if a == "-P" || a == "--max-procs" {
+            if i + 1 >= args.len() {
+                let _ = stderr_pipe
+                    .write_all_async(b"xargs: option requires an argument -- 'P'\n")
+                    .await;
+                return 1;
+            }
+            i += 1;
+            match args[i].parse::<usize>() {
+                Ok(0) => max_procs = 16,
+                Ok(n) => max_procs = n.min(64),
+                Err(_) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: invalid number for -P: '{}'\n", args[i]).as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("--max-procs=").or_else(|| a.strip_prefix("-P")) {
+            match val.parse::<usize>() {
+                Ok(0) => max_procs = 16,
+                Ok(n) => max_procs = n.min(64),
+                Err(_) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: invalid number for -P: '{val}'\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+            i += 1;
+        } else if a == "-E" || a == "--eof" {
+            if i + 1 < args.len() {
+                i += 1;
+                eof_str = Some(args[i].clone());
+            }
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("-E").or_else(|| a.strip_prefix("--eof=")) {
+            eof_str = Some(val.to_string());
+            i += 1;
+        } else {
+            let _ = stderr_pipe
+                .write_all_async(format!("xargs: invalid option '{a}'\n").as_bytes())
+                .await;
+            return 1;
+        }
+    }
+
+    let (cmd_name, base_args): (String, Vec<String>) = if i < args.len() {
+        let name = args[i].rsplit('/').next().unwrap_or(&args[i]).to_string();
+        (name, args[i + 1..].to_vec())
+    } else {
+        ("echo".to_string(), Vec::new())
+    };
+
+    let stdin_bytes = stdin_pipe.drain_all_async().await;
+
+    let mut invocations: Vec<Vec<String>> = Vec::new();
+    if let Some(repl) = replace_str {
+        let items = if null_delim {
+            parse_xargs_delim_items(&stdin_bytes, 0)
+        } else if let Some(d) = custom_delim {
+            parse_xargs_delim_items(&stdin_bytes, d)
+        } else {
+            parse_xargs_line_items(&stdin_bytes)
+        };
+        for item in items {
+            if let Some(eof) = &eof_str && &item == eof {
+                break;
+            }
+            let replaced: Vec<String> = base_args
+                .iter()
+                .map(|arg| arg.replace(&repl, &item))
+                .collect();
+            invocations.push(replaced);
+        }
+    } else if let Some(lines_per) = max_lines {
+        let lines = parse_xargs_line_items(&stdin_bytes);
+        let mut batch_args: Vec<String> = Vec::new();
+        let mut line_count = 0;
+        for line in lines {
+            if let Some(eof) = &eof_str && &line == eof {
+                break;
+            }
+            match parse_xargs_default_items(line.as_bytes()) {
+                Ok(mut toks) => batch_args.append(&mut toks),
+                Err(msg) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("{msg}\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+            line_count += 1;
+            if line_count >= lines_per {
+                let mut full = base_args.clone();
+                full.append(&mut batch_args);
+                invocations.push(full);
+                line_count = 0;
+            }
+        }
+        if !batch_args.is_empty() {
+            let mut full = base_args.clone();
+            full.append(&mut batch_args);
+            invocations.push(full);
+        }
+    } else {
+        let raw_items = if null_delim {
+            parse_xargs_delim_items(&stdin_bytes, 0)
+        } else if let Some(d) = custom_delim {
+            parse_xargs_delim_items(&stdin_bytes, d)
+        } else {
+            match parse_xargs_default_items(&stdin_bytes) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("{msg}\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            }
+        };
+
+        let mut items = Vec::with_capacity(raw_items.len());
+        for item in raw_items {
+            if let Some(eof) = &eof_str && &item == eof {
+                break;
+            }
+            items.push(item);
+        }
+
+        if items.is_empty() {
+            if !no_run_if_empty {
+                invocations.push(base_args.clone());
+            }
+        } else {
+            let chunk_size = max_args.unwrap_or(4096);
+            for chunk in items.chunks(chunk_size) {
+                let mut full = Vec::with_capacity(base_args.len() + chunk.len());
+                full.extend(base_args.iter().cloned());
+                full.extend(chunk.iter().cloned());
+                invocations.push(full);
+            }
+        }
+    }
+
+    if invocations.is_empty() {
+        return 0;
+    }
+
+    if max_procs <= 1 || invocations.len() == 1 {
+        let mut final_code = 0;
+        for inv_args in invocations {
+            if verbose {
+                let line = if inv_args.is_empty() {
+                    format!("{cmd_name}\n")
+                } else {
+                    format!("{cmd_name} {}\n", inv_args.join(" "))
+                };
+                let _ = stderr_pipe.write_all_async(line.as_bytes()).await;
+            }
+            let code = run_xargs_invocation(
+                registry,
+                host_handler,
+                ctx,
+                &cmd_name,
+                &inv_args,
+                stdout_pipe.clone(),
+                stderr_pipe.clone(),
+            )
+            .await;
+            if code == 127 || code == 126 {
+                return code;
+            }
+            if code == 255 {
+                return 124;
+            }
+            if code != 0 {
+                final_code = 123;
+            }
+        }
+        return final_code;
+    }
+
+    // Parallel execution (`-P N`): bound concurrency with Semaphore and flush outputs atomically
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_procs));
+    let mut join_set = tokio::task::JoinSet::new();
+    for inv_args in invocations {
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let reg = Arc::clone(registry);
+        let hh = host_handler.clone();
+        let c = ctx.clone();
+        let cmd = cmd_name.clone();
+        let out_pipe = stdout_pipe.clone();
+        let err_pipe = stderr_pipe.clone();
+        join_set.spawn(async move {
+            let _permit = permit;
+            if verbose {
+                let line = if inv_args.is_empty() {
+                    format!("{cmd}\n")
+                } else {
+                    format!("{cmd} {}\n", inv_args.join(" "))
+                };
+                let _ = err_pipe.write_all_async(line.as_bytes()).await;
+            }
+            let cap_out = BytePipe::new(None);
+            let cap_err = BytePipe::new(None);
+            let cap_out_r = cap_out.clone();
+            let cap_err_r = cap_err.clone();
+            let out_drain = tokio::spawn(async move { cap_out_r.drain_all_async().await });
+            let err_drain = tokio::spawn(async move { cap_err_r.drain_all_async().await });
+            let code = run_xargs_invocation(&reg, &hh, &c, &cmd, &inv_args, cap_out.clone(), cap_err.clone()).await;
+            cap_out.close_write();
+            cap_err.close_write();
+            let ob = out_drain.await.unwrap_or_default();
+            let eb = err_drain.await.unwrap_or_default();
+            if !ob.is_empty() {
+                let _ = out_pipe.write_all_async(&ob).await;
+            }
+            if !eb.is_empty() {
+                let _ = err_pipe.write_all_async(&eb).await;
+            }
+            code
+        });
+    }
+
+    let mut final_code = 0;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(127) => final_code = 127,
+            Ok(126) if final_code != 127 => final_code = 126,
+            Ok(255) if final_code < 124 => final_code = 124,
+            Ok(c) if c != 0 && final_code == 0 => final_code = 123,
+            Ok(_) => {}
+            Err(_) if final_code == 0 => final_code = 123,
+            Err(_) => {}
+        }
+    }
+    final_code
+}
+
 impl process::Host for BrushState {
     fn spawn(&mut self, req: SpawnRequest) -> wasmtime::Result<Result<Resource<HostChild>, String>> {
         let cmd_name = resolve_command_name(&req).to_string();
@@ -500,6 +1142,7 @@ impl process::Host for BrushState {
             let req_args = req.args.clone();
             let has_stdin = req.has_stdin;
             let registry_for_task = Arc::clone(&self.registry);
+            let host_handler_for_task = self.host_handler.clone();
 
             tokio::spawn(async move {
                 let code = match spec {
@@ -681,6 +1324,18 @@ impl process::Host for BrushState {
                             stdout_for_task.clone(),
                             stderr_for_task.clone(),
                             extra_fds_child,
+                        )
+                        .await
+                    }
+                    BinarySpec::XargsBuiltin => {
+                        run_xargs_builtin(
+                            &registry_for_task,
+                            &host_handler_for_task,
+                            &child_ctx,
+                            &req_args,
+                            stdin_for_task.clone(),
+                            stdout_for_task.clone(),
+                            stderr_for_task.clone(),
                         )
                         .await
                     }

@@ -186,6 +186,7 @@ pub enum BinarySpec {
         coreutils_pre: Arc<LazyCommandPre>,
     },
     EnvBuiltin,
+    XargsBuiltin,
     NativeBuiltin(NativeBuiltinKind),
 }
 
@@ -419,11 +420,15 @@ impl EngineRegistry {
             ("mktemp", NativeBuiltinKind::Mktemp),
             ("nl", NativeBuiltinKind::Nl),
             ("wc", NativeBuiltinKind::Wc),
+            ("gzip", NativeBuiltinKind::Gzip),
+            ("gunzip", NativeBuiltinKind::Gunzip),
+            ("zcat", NativeBuiltinKind::Zcat),
         ] {
             g.entry(name.to_string())
                 .or_insert(BinarySpec::NativeBuiltin(kind));
         }
         g.entry("env".to_string()).or_insert(BinarySpec::EnvBuiltin);
+        g.entry("xargs".to_string()).or_insert(BinarySpec::XargsBuiltin);
 
         // 1. uutils/coreutils (78-in-1 multicall)
         let cu_path = wasm_dir.join("coreutils.wasm");
