@@ -10,7 +10,8 @@
   "scripts": {
     "build": "pnpm -r build",
     "test": "pnpm -r test",
-    "bench": "pnpm --filter @nanocell/vfs bench",
+    "bench": "node scripts/bench.mjs",
+    "bench:vfs": "pnpm --filter @nanocell/vfs bench",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {
