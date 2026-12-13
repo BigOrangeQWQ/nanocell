@@ -29,6 +29,20 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Build @nanocell/vfs for Rust-TS interop test
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @nanocell/vfs build
+
       - name: Run cargo test
         run: cargo test --workspace --release
 
