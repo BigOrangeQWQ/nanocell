@@ -1,0 +1,1230 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use napi::bindgen_prelude::*;
+use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
+use napi_derive::napi;
+use nanocell_engine::{DevicePolicyChecker, SharedVfs};
+use nanocell_vfs::{
+    CommitResult, DiffEntry, FileType, FsAccessLevel, FsAuditEvent, FsPolicyRule, GcResult,
+    MemoryVfs, MkdirOptions, MountVfs, OverlayVfs, OverlayVfsOptions, PolicyVfs, PolicyVfsOptions,
+    RmOptions, SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange, VfsDirent, VfsError,
+    VfsErrorCode, VfsQuota, VfsResult, VfsStat, WriteFileOptions,
+};
+
+/// Encode a `VfsError` into a N-API error whose message preserves `code`, `syscall`, and `path`
+/// so the TS wrapper can reconstruct a typed `VfsError` instance with zero fidelity loss.
+pub fn vfs_err_to_napi(err: VfsError) -> Error {
+    let code = err.code.as_str();
+    let syscall = err.syscall.as_deref().unwrap_or("");
+    let path = err.path.as_deref().unwrap_or("");
+    Error::new(
+        Status::GenericFailure,
+        format!("[VFS_ERR:{code}:{syscall}:{path}] {}", err.message),
+    )
+}
+
+#[napi(object)]
+#[derive(Clone, Default)]
+pub struct JsVfsQuota {
+    pub max_file_size: Option<i64>,
+    pub max_total_size: Option<i64>,
+    pub max_nodes: Option<u32>,
+}
+
+impl From<JsVfsQuota> for VfsQuota {
+    fn from(q: JsVfsQuota) -> Self {
+        Self {
+            max_file_size: q.max_file_size.filter(|&v| v >= 0).map(|v| v as u64),
+            max_total_size: q.max_total_size.filter(|&v| v >= 0).map(|v| v as u64),
+            max_nodes: q.max_nodes.map(|v| v as usize),
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Clone, Default)]
+pub struct JsWriteFileOptions {
+    pub mode: Option<u32>,
+    pub recursive: Option<bool>,
+}
+
+#[napi(object)]
+#[derive(Clone, Default)]
+pub struct JsMkdirOptions {
+    pub recursive: Option<bool>,
+    pub mode: Option<u32>,
+}
+
+#[napi(object)]
+#[derive(Clone, Default)]
+pub struct JsRmOptions {
+    pub recursive: Option<bool>,
+    pub force: Option<bool>,
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsVfsStat {
+    pub ino: i64,
+    #[napi(js_name = "type")]
+    pub file_type: String,
+    pub mode: u32,
+    pub size: i64,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub atime_ms: i64,
+    pub mtime_ms: i64,
+    pub ctime_ms: i64,
+    pub rev: i64,
+}
+
+impl From<VfsStat> for JsVfsStat {
+    fn from(s: VfsStat) -> Self {
+        Self {
+            ino: s.ino,
+            file_type: s.file_type.as_str().to_string(),
+            mode: s.mode,
+            size: s.size as i64,
+            uid: s.uid,
+            gid: s.gid,
+            nlink: s.nlink,
+            atime_ms: s.atime_ms,
+            mtime_ms: s.mtime_ms,
+            ctime_ms: s.ctime_ms,
+            rev: s.rev,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsVfsDirent {
+    pub name: String,
+    #[napi(js_name = "type")]
+    pub file_type: String,
+    pub ino: i64,
+}
+
+impl From<VfsDirent> for JsVfsDirent {
+    fn from(d: VfsDirent) -> Self {
+        Self {
+            name: d.name,
+            file_type: d.file_type.as_str().to_string(),
+            ino: d.ino,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsVfsChange {
+    pub rev: i64,
+    pub path: String,
+    pub op: String,
+    #[napi(js_name = "type")]
+    pub file_type: String,
+    pub mtime_ms: i64,
+}
+
+impl From<VfsChange> for JsVfsChange {
+    fn from(c: VfsChange) -> Self {
+        Self {
+            rev: c.rev,
+            path: c.path,
+            op: c.op.as_str().to_string(),
+            file_type: c.file_type.as_str().to_string(),
+            mtime_ms: c.mtime_ms,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsSnapshotInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub rev: i64,
+    pub created_at: i64,
+    pub node_count: u32,
+}
+
+impl From<SnapshotInfo> for JsSnapshotInfo {
+    fn from(s: SnapshotInfo) -> Self {
+        Self {
+            id: s.id,
+            name: s.name,
+            rev: s.rev,
+            created_at: s.created_at,
+            node_count: s.node_count as u32,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsDiffEntry {
+    pub path: String,
+    pub kind: String,
+    #[napi(js_name = "type")]
+    pub file_type: String,
+    pub old_size: Option<i64>,
+    pub new_size: Option<i64>,
+    pub old_hash: Option<String>,
+    pub new_hash: Option<String>,
+}
+
+impl From<DiffEntry> for JsDiffEntry {
+    fn from(d: DiffEntry) -> Self {
+        Self {
+            path: d.path,
+            kind: d.kind.as_str().to_string(),
+            file_type: d.file_type.as_str().to_string(),
+            old_size: d.old_size.map(|v| v as i64),
+            new_size: d.new_size.map(|v| v as i64),
+            old_hash: d.old_hash.flatten(),
+            new_hash: d.new_hash.flatten(),
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsGcResult {
+    pub removed_blobs: u32,
+    pub freed_bytes: i64,
+}
+
+impl From<GcResult> for JsGcResult {
+    fn from(g: GcResult) -> Self {
+        Self {
+            removed_blobs: g.removed_blobs as u32,
+            freed_bytes: g.freed_bytes as i64,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsCommitResult {
+    pub added: u32,
+    pub modified: u32,
+    pub deleted: u32,
+}
+
+impl From<CommitResult> for JsCommitResult {
+    fn from(c: CommitResult) -> Self {
+        Self {
+            added: c.added as u32,
+            modified: c.modified as u32,
+            deleted: c.deleted as u32,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsFsPolicyRule {
+    pub prefix: String,
+    pub access: String,
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsPolicyAuditEvent {
+    pub ts: i64,
+    pub kind: String,
+    pub path: String,
+    pub op: String,
+    pub reason: String,
+}
+
+impl From<FsAuditEvent> for JsPolicyAuditEvent {
+    fn from(e: FsAuditEvent) -> Self {
+        Self {
+            ts: e.ts,
+            kind: e.kind,
+            path: e.path,
+            op: e.op,
+            reason: e.reason,
+        }
+    }
+}
+
+fn parse_access_level(s: &str) -> Result<FsAccessLevel> {
+    match s {
+        "rw" => Ok(FsAccessLevel::Rw),
+        "ro" => Ok(FsAccessLevel::Ro),
+        "deny" => Ok(FsAccessLevel::Deny),
+        other => Err(Error::new(
+            Status::InvalidArg,
+            format!("invalid FsAccessLevel: '{other}' (expected 'rw' | 'ro' | 'deny')"),
+        )),
+    }
+}
+
+/// Shared wrapper around `Arc<Mutex<Box<dyn Vfs>>>` implementing `Vfs` so `PolicyVfs` can wrap an
+/// existing `NativeVfs` without duplicating or moving ownership out of `cell.vfs`.
+struct SharedVfsAdapter(SharedVfs);
+
+impl Vfs for SharedVfsAdapter {
+    fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_file(path)
+    }
+    fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().write_file(path, data, opts)
+    }
+    fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
+        self.0.lock().unwrap().append_file(path, data)
+    }
+    fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
+        self.0.lock().unwrap().truncate(path, length)
+    }
+    fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_at(path, offset, length)
+    }
+    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().read_at_into(path, offset, dst)
+    }
+    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().write_at(path, offset, data)
+    }
+    fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().mkdir(path, opts)
+    }
+    fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
+        self.0.lock().unwrap().readdir(path)
+    }
+    fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
+        self.0.lock().unwrap().rmdir(path, recursive)
+    }
+    fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().stat(path)
+    }
+    fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().lstat(path)
+    }
+    fn exists(&mut self, path: &str) -> bool {
+        self.0.lock().unwrap().exists(path)
+    }
+    fn unlink(&mut self, path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().unlink(path)
+    }
+    fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().rm(path, opts)
+    }
+    fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().rename(old_path, new_path)
+    }
+    fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().copy_file(src, dst)
+    }
+    fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
+        self.0.lock().unwrap().chmod(path, mode)
+    }
+    fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
+        self.0.lock().unwrap().utimes(path, atime_ms, mtime_ms)
+    }
+    fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().symlink(target, link_path)
+    }
+    fn readlink(&mut self, path: &str) -> VfsResult<String> {
+        self.0.lock().unwrap().readlink(path)
+    }
+    fn realpath(&mut self, path: &str) -> VfsResult<String> {
+        self.0.lock().unwrap().realpath(path)
+    }
+    fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().link(existing_path, new_path)
+    }
+    fn begin_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().begin_tx()
+    }
+    fn commit_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().commit_tx()
+    }
+    fn rollback_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().rollback_tx()
+    }
+    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
+        self.0.lock().unwrap().snapshot(name)
+    }
+    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
+        self.0.lock().unwrap().list_snapshots()
+    }
+    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().rollback(snapshot_id)
+    }
+    fn diff(
+        &mut self,
+        from_snapshot_id: &str,
+        to_snapshot_id: Option<&str>,
+    ) -> VfsResult<Vec<DiffEntry>> {
+        self.0.lock().unwrap().diff(from_snapshot_id, to_snapshot_id)
+    }
+    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().delete_snapshot(snapshot_id)
+    }
+    fn get_rev(&mut self) -> VfsResult<i64> {
+        self.0.lock().unwrap().get_rev()
+    }
+    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
+        self.0.lock().unwrap().get_changes_since(rev)
+    }
+    fn gc(&mut self) -> VfsResult<GcResult> {
+        self.0.lock().unwrap().gc()
+    }
+    fn supports_inode(&self) -> bool {
+        self.0.lock().unwrap().supports_inode()
+    }
+    fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
+        self.0.lock().unwrap().open_inode(path, follow_last)
+    }
+    fn close_inode(&mut self, ino: i64) {
+        self.0.lock().unwrap().close_inode(ino)
+    }
+    fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().stat_inode(ino)
+    }
+    fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_inode_at(ino, offset, length)
+    }
+    fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().read_inode_at_into(ino, offset, dst)
+    }
+    fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().write_inode_at(ino, offset, data)
+    }
+    fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().append_inode(ino, data)
+    }
+    fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
+        self.0.lock().unwrap().truncate_inode(ino, length)
+    }
+    fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
+        self.0.lock().unwrap().readdir_inode(ino)
+    }
+}
+
+/// Shared wrapper around `OverlayVfs` so `MountVfs` can mount it at `/work` while `NativeVfs`
+/// still retains direct access to `diff_from_lower()` and `commit_to_host()`.
+struct SharedOverlayAdapter(Arc<Mutex<OverlayVfs>>);
+
+impl Vfs for SharedOverlayAdapter {
+    fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_file(path)
+    }
+    fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().write_file(path, data, opts)
+    }
+    fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
+        self.0.lock().unwrap().append_file(path, data)
+    }
+    fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
+        self.0.lock().unwrap().truncate(path, length)
+    }
+    fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_at(path, offset, length)
+    }
+    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().read_at_into(path, offset, dst)
+    }
+    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().write_at(path, offset, data)
+    }
+    fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().mkdir(path, opts)
+    }
+    fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
+        self.0.lock().unwrap().readdir(path)
+    }
+    fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
+        self.0.lock().unwrap().rmdir(path, recursive)
+    }
+    fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().stat(path)
+    }
+    fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().lstat(path)
+    }
+    fn exists(&mut self, path: &str) -> bool {
+        self.0.lock().unwrap().exists(path)
+    }
+    fn unlink(&mut self, path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().unlink(path)
+    }
+    fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
+        self.0.lock().unwrap().rm(path, opts)
+    }
+    fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().rename(old_path, new_path)
+    }
+    fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().copy_file(src, dst)
+    }
+    fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
+        self.0.lock().unwrap().chmod(path, mode)
+    }
+    fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
+        self.0.lock().unwrap().utimes(path, atime_ms, mtime_ms)
+    }
+    fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().symlink(target, link_path)
+    }
+    fn readlink(&mut self, path: &str) -> VfsResult<String> {
+        self.0.lock().unwrap().readlink(path)
+    }
+    fn realpath(&mut self, path: &str) -> VfsResult<String> {
+        self.0.lock().unwrap().realpath(path)
+    }
+    fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().link(existing_path, new_path)
+    }
+    fn begin_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().begin_tx()
+    }
+    fn commit_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().commit_tx()
+    }
+    fn rollback_tx(&mut self) -> VfsResult<()> {
+        self.0.lock().unwrap().rollback_tx()
+    }
+    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
+        self.0.lock().unwrap().snapshot(name)
+    }
+    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
+        self.0.lock().unwrap().list_snapshots()
+    }
+    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().rollback(snapshot_id)
+    }
+    fn diff(
+        &mut self,
+        from_snapshot_id: &str,
+        to_snapshot_id: Option<&str>,
+    ) -> VfsResult<Vec<DiffEntry>> {
+        self.0.lock().unwrap().diff(from_snapshot_id, to_snapshot_id)
+    }
+    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.0.lock().unwrap().delete_snapshot(snapshot_id)
+    }
+    fn get_rev(&mut self) -> VfsResult<i64> {
+        self.0.lock().unwrap().get_rev()
+    }
+    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
+        self.0.lock().unwrap().get_changes_since(rev)
+    }
+    fn gc(&mut self) -> VfsResult<GcResult> {
+        self.0.lock().unwrap().gc()
+    }
+    fn supports_inode(&self) -> bool {
+        self.0.lock().unwrap().supports_inode()
+    }
+    fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
+        self.0.lock().unwrap().open_inode(path, follow_last)
+    }
+    fn close_inode(&mut self, ino: i64) {
+        self.0.lock().unwrap().close_inode(ino)
+    }
+    fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
+        self.0.lock().unwrap().stat_inode(ino)
+    }
+    fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+        self.0.lock().unwrap().read_inode_at(ino, offset, length)
+    }
+    fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().read_inode_at_into(ino, offset, dst)
+    }
+    fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().write_inode_at(ino, offset, data)
+    }
+    fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
+        self.0.lock().unwrap().append_inode(ino, data)
+    }
+    fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
+        self.0.lock().unwrap().truncate_inode(ino, length)
+    }
+    fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
+        self.0.lock().unwrap().readdir_inode(ino)
+    }
+}
+
+/// Rust-resident VFS handle shared zero-copy between L2 Wasmtime (`SharedVfs`) and Node.js/TS (L1/L3).
+#[napi]
+pub struct NativeVfs {
+    pub(crate) inner: SharedVfs,
+    overlay: Option<Arc<Mutex<OverlayVfs>>>,
+    device_policy: Option<DevicePolicyChecker>,
+}
+
+impl NativeVfs {
+    pub(crate) fn shared(&self) -> SharedVfs {
+        Arc::clone(&self.inner)
+    }
+
+    pub(crate) fn device_policy(&self) -> Option<DevicePolicyChecker> {
+        self.device_policy.clone()
+    }
+}
+
+#[napi]
+impl NativeVfs {
+    /// Create a SQLite-backed CAS VFS (`filename` = `undefined` or `':memory:'` for in-memory).
+    #[napi(factory)]
+    pub fn sqlite(filename: Option<String>, quota: Option<JsVfsQuota>) -> Result<Self> {
+        let path_opt = filename
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != ":memory:")
+            .map(PathBuf::from);
+        let vfs = SqliteVfs::new(SqliteVfsOptions {
+            filename: path_opt,
+            quota: quota.map(Into::into).unwrap_or_default(),
+            ..Default::default()
+        })
+        .map_err(vfs_err_to_napi)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Box::new(vfs))),
+            overlay: None,
+            device_policy: None,
+        })
+    }
+
+    /// Create a pure in-memory VFS.
+    #[napi(factory)]
+    pub fn memory() -> Result<Self> {
+        let vfs = MemoryVfs::new();
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Box::new(vfs))),
+            overlay: None,
+            device_policy: None,
+        })
+    }
+
+    /// Create a Copy-on-Write `OverlayVfs` over `lower_dir`, optionally mounted at `mount_point`
+    /// (e.g. `"/work"`) on top of an in-memory root `SqliteVfs`.
+    #[napi(factory)]
+    pub fn overlay(
+        lower_dir: String,
+        upper_filename: Option<String>,
+        quota: Option<JsVfsQuota>,
+        mount_point: Option<String>,
+    ) -> Result<Self> {
+        let upper_path = upper_filename
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != ":memory:")
+            .map(PathBuf::from);
+        let overlay = OverlayVfs::new(OverlayVfsOptions {
+            lower_dir: PathBuf::from(lower_dir),
+            upper: None,
+            upper_options: SqliteVfsOptions {
+                filename: upper_path,
+                quota: quota.map(Into::into).unwrap_or_default(),
+                ..Default::default()
+            },
+        })
+        .map_err(vfs_err_to_napi)?;
+        let shared_overlay = Arc::new(Mutex::new(overlay));
+
+        let mp = mount_point.unwrap_or_else(|| "/".to_string());
+        let root_vfs: Box<dyn Vfs> = if mp == "/" {
+            Box::new(SharedOverlayAdapter(Arc::clone(&shared_overlay)))
+        } else {
+            let root_mem = SqliteVfs::in_memory().map_err(vfs_err_to_napi)?;
+            let mut mount = MountVfs::new(Box::new(root_mem));
+            mount
+                .mount(&mp, Box::new(SharedOverlayAdapter(Arc::clone(&shared_overlay))))
+                .map_err(vfs_err_to_napi)?;
+            Box::new(mount)
+        };
+
+        Ok(Self {
+            inner: Arc::new(Mutex::new(root_vfs)),
+            overlay: Some(shared_overlay),
+            device_policy: None,
+        })
+    }
+
+    /// Wrap an existing `NativeVfs` with a capability-enforcing `PolicyVfs` sharing the same
+    /// underlying storage (zero duplication).
+    #[napi(factory)]
+    pub fn with_policy(
+        base: &NativeVfs,
+        rules: Vec<JsFsPolicyRule>,
+        default_access: Option<String>,
+        #[napi(ts_arg_type = "((event: JsPolicyAuditEvent) => void) | undefined")]
+        on_audit: Option<ThreadsafeFunction<JsPolicyAuditEvent, (), JsPolicyAuditEvent, Status, false>>,
+    ) -> Result<Self> {
+        let mut parsed_rules = Vec::with_capacity(rules.len());
+        for r in rules {
+            parsed_rules.push(FsPolicyRule {
+                prefix: r.prefix,
+                access: parse_access_level(&r.access)?,
+            });
+        }
+        let default_level = match default_access.as_deref() {
+            Some(s) => parse_access_level(s)?,
+            None => FsAccessLevel::Rw,
+        };
+
+        let audit_cb = on_audit.map(|tsfn| {
+            let cb: nanocell_vfs::AuditCallback = Arc::new(move |ev: FsAuditEvent| {
+                let _ = tsfn.call(ev.into(), ThreadsafeFunctionCallMode::NonBlocking);
+            });
+            cb
+        });
+
+        let policy_rules_for_dev = parsed_rules.clone();
+        let audit_for_dev = audit_cb.clone();
+        let dev_checker: DevicePolicyChecker = Arc::new(move |device_path: &str, write: bool| {
+            let norm = nanocell_vfs::normalize_path(device_path).map_err(|e| e.code)?;
+            // Longest-prefix explicit match for `/dev/*` (ignoring defaultAccess)
+            let mut matched: Option<(usize, FsAccessLevel)> = None;
+            for rule in &policy_rules_for_dev {
+                let rp = nanocell_vfs::normalize_path(&rule.prefix).map_err(|e| e.code)?;
+                if nanocell_vfs::is_subpath_or_equal(&norm, &rp).map_err(|e| e.code)?
+                    && matched.is_none_or(|(best_len, _)| rp.len() > best_len)
+                {
+                    matched = Some((rp.len(), rule.access));
+                }
+            }
+            if let Some((_, access)) = matched {
+                match access {
+                    FsAccessLevel::Deny => {
+                        if let Some(cb) = &audit_for_dev {
+                            cb(FsAuditEvent {
+                                ts: nanocell_vfs::types::now_ms(),
+                                kind: "fs.deny".to_string(),
+                                path: norm.clone(),
+                                op: if write { "deviceWrite" } else { "deviceRead" }.to_string(),
+                                reason: "denied by explicit device policy".to_string(),
+                            });
+                        }
+                        return Err(VfsErrorCode::Eacces);
+                    }
+                    FsAccessLevel::Ro if write => {
+                        if let Some(cb) = &audit_for_dev {
+                            cb(FsAuditEvent {
+                                ts: nanocell_vfs::types::now_ms(),
+                                kind: "fs.deny".to_string(),
+                                path: norm.clone(),
+                                op: "deviceWrite".to_string(),
+                                reason: "read-only device policy".to_string(),
+                            });
+                        }
+                        return Err(VfsErrorCode::Erofs);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+
+        let policy_vfs = PolicyVfs::new(
+            SharedVfsAdapter(Arc::clone(&base.inner)),
+            PolicyVfsOptions {
+                rules: parsed_rules,
+                default_access: default_level,
+                on_audit: audit_cb,
+            },
+        )
+        .map_err(vfs_err_to_napi)?;
+
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Box::new(policy_vfs))),
+            overlay: base.overlay.clone(),
+            device_policy: Some(dev_checker),
+        })
+    }
+
+    // ==================== Zero-Copy File I/O ====================
+
+    /// Zero-copy read: transfers Rust `Vec<u8>` directly to V8 via `napi_create_external_buffer`.
+    #[napi]
+    pub fn read_file(&self, path: String) -> Result<Buffer> {
+        let bytes = self
+            .inner
+            .lock()
+            .unwrap()
+            .read_file(&path)
+            .map_err(vfs_err_to_napi)?;
+        Ok(Buffer::from(bytes))
+    }
+
+    #[napi]
+    pub fn read_text_file(&self, path: String) -> Result<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .read_text_file(&path)
+            .map_err(vfs_err_to_napi)
+    }
+
+    /// Zero-copy write: borrows V8 `Buffer`/`Uint8Array` backing memory directly as `&[u8]`.
+    #[napi]
+    pub fn write_file(
+        &self,
+        path: String,
+        data: Either<BufferSlice, String>,
+        opts: Option<JsWriteFileOptions>,
+    ) -> Result<()> {
+        let wopts = WriteFileOptions {
+            mode: opts.as_ref().and_then(|o| o.mode),
+            recursive: opts.as_ref().and_then(|o| o.recursive).unwrap_or(false),
+        };
+        let slice: &[u8] = match &data {
+            Either::A(buf) => buf.as_ref(),
+            Either::B(s) => s.as_bytes(),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .write_file(&path, slice, wopts)
+            .map_err(vfs_err_to_napi)
+    }
+
+    /// Zero-copy append: borrows V8 `Buffer`/`Uint8Array` directly as `&[u8]`.
+    #[napi]
+    pub fn append_file(&self, path: String, data: Either<BufferSlice, String>) -> Result<()> {
+        let slice: &[u8] = match &data {
+            Either::A(buf) => buf.as_ref(),
+            Either::B(s) => s.as_bytes(),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .append_file(&path, slice)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn truncate(&self, path: String, length: Option<i64>) -> Result<()> {
+        let len = length.unwrap_or(0).max(0) as u64;
+        self.inner
+            .lock()
+            .unwrap()
+            .truncate(&path, len)
+            .map_err(vfs_err_to_napi)
+    }
+
+    /// Zero-copy range read returning external `Buffer`.
+    #[napi]
+    pub fn read_at(&self, path: String, offset: i64, length: u32) -> Result<Buffer> {
+        let bytes = self
+            .inner
+            .lock()
+            .unwrap()
+            .read_at(&path, offset.max(0) as u64, length as usize)
+            .map_err(vfs_err_to_napi)?;
+        Ok(Buffer::from(bytes))
+    }
+
+    /// Zero-allocation direct read from SQLite page cache straight into caller's JS `Uint8Array`.
+    #[napi]
+    pub fn read_at_into(
+        &self,
+        path: String,
+        offset: i64,
+        mut dst: Uint8ArraySlice,
+    ) -> Result<u32> {
+        let slice: &mut [u8] = unsafe { dst.as_mut() };
+        let n = self
+            .inner
+            .lock()
+            .unwrap()
+            .read_at_into(&path, offset.max(0) as u64, slice)
+            .map_err(vfs_err_to_napi)?;
+        Ok(n as u32)
+    }
+
+    /// Zero-copy range write borrowing JS `Uint8Array` / `Buffer`.
+    #[napi]
+    pub fn write_at(&self, path: String, offset: i64, data: BufferSlice) -> Result<u32> {
+        let n = self
+            .inner
+            .lock()
+            .unwrap()
+            .write_at(&path, offset.max(0) as u64, data.as_ref())
+            .map_err(vfs_err_to_napi)?;
+        Ok(n as u32)
+    }
+
+    // ==================== Directory & Node Operations ====================
+
+    #[napi]
+    pub fn mkdir(&self, path: String, opts: Option<JsMkdirOptions>) -> Result<()> {
+        let mopts = MkdirOptions {
+            recursive: opts.as_ref().and_then(|o| o.recursive).unwrap_or(false),
+            mode: opts.as_ref().and_then(|o| o.mode),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .mkdir(&path, mopts)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn readdir(&self, path: String) -> Result<Vec<JsVfsDirent>> {
+        let list = self
+            .inner
+            .lock()
+            .unwrap()
+            .readdir(&path)
+            .map_err(vfs_err_to_napi)?;
+        Ok(list.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub fn rmdir(&self, path: String, recursive: Option<bool>) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .rmdir(&path, recursive.unwrap_or(false))
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn stat(&self, path: String) -> Result<JsVfsStat> {
+        self.inner
+            .lock()
+            .unwrap()
+            .stat(&path)
+            .map(Into::into)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn lstat(&self, path: String) -> Result<JsVfsStat> {
+        self.inner
+            .lock()
+            .unwrap()
+            .lstat(&path)
+            .map(Into::into)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn exists(&self, path: String) -> bool {
+        self.inner.lock().unwrap().exists(&path)
+    }
+
+    #[napi]
+    pub fn unlink(&self, path: String) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .unlink(&path)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn rm(&self, path: String, opts: Option<JsRmOptions>) -> Result<()> {
+        let ropts = RmOptions {
+            recursive: opts.as_ref().and_then(|o| o.recursive).unwrap_or(false),
+            force: opts.as_ref().and_then(|o| o.force).unwrap_or(false),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .rm(&path, ropts)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn rename(&self, old_path: String, new_path: String) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .rename(&old_path, &new_path)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn copy_file(&self, src: String, dst: String) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .copy_file(&src, &dst)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn chmod(&self, path: String, mode: u32) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .chmod(&path, mode)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn utimes(&self, path: String, atime_ms: i64, mtime_ms: i64) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .utimes(&path, atime_ms, mtime_ms)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn symlink(&self, target: String, link_path: String) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .symlink(&target, &link_path)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn readlink(&self, path: String) -> Result<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .readlink(&path)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn realpath(&self, path: String) -> Result<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .realpath(&path)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn link(&self, existing_path: String, new_path: String) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .link(&existing_path, &new_path)
+            .map_err(vfs_err_to_napi)
+    }
+
+    // ==================== Transactions, Snapshots, Diff & GC ====================
+
+    #[napi]
+    pub fn begin_tx(&self) -> Result<()> {
+        self.inner.lock().unwrap().begin_tx().map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn commit_tx(&self) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .commit_tx()
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn rollback_tx(&self) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .rollback_tx()
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn snapshot(&self, name: Option<String>) -> Result<JsSnapshotInfo> {
+        self.inner
+            .lock()
+            .unwrap()
+            .snapshot(name.as_deref())
+            .map(Into::into)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn list_snapshots(&self) -> Result<Vec<JsSnapshotInfo>> {
+        let list = self
+            .inner
+            .lock()
+            .unwrap()
+            .list_snapshots()
+            .map_err(vfs_err_to_napi)?;
+        Ok(list.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub fn rollback(&self, snapshot_id: String) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .rollback(&snapshot_id)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn diff(
+        &self,
+        from_snapshot_id: String,
+        to_snapshot_id: Option<String>,
+    ) -> Result<Vec<JsDiffEntry>> {
+        let list = self
+            .inner
+            .lock()
+            .unwrap()
+            .diff(&from_snapshot_id, to_snapshot_id.as_deref())
+            .map_err(vfs_err_to_napi)?;
+        Ok(list.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub fn delete_snapshot(&self, snapshot_id: String) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .delete_snapshot(&snapshot_id)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn get_rev(&self) -> Result<i64> {
+        self.inner.lock().unwrap().get_rev().map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn get_changes_since(&self, rev: i64) -> Result<Vec<JsVfsChange>> {
+        let list = self
+            .inner
+            .lock()
+            .unwrap()
+            .get_changes_since(rev)
+            .map_err(vfs_err_to_napi)?;
+        Ok(list.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub fn gc(&self) -> Result<JsGcResult> {
+        self.inner
+            .lock()
+            .unwrap()
+            .gc()
+            .map(Into::into)
+            .map_err(vfs_err_to_napi)
+    }
+
+    // ==================== Inode Operations ====================
+
+    #[napi]
+    pub fn open_inode(&self, path: String, follow_last: Option<bool>) -> Result<i64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .open_inode(&path, follow_last.unwrap_or(true))
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn close_inode(&self, ino: i64) {
+        self.inner.lock().unwrap().close_inode(ino);
+    }
+
+    #[napi]
+    pub fn stat_inode(&self, ino: i64) -> Result<JsVfsStat> {
+        self.inner
+            .lock()
+            .unwrap()
+            .stat_inode(ino)
+            .map(Into::into)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn read_inode_at(&self, ino: i64, offset: i64, length: u32) -> Result<Buffer> {
+        let bytes = self
+            .inner
+            .lock()
+            .unwrap()
+            .read_inode_at(ino, offset.max(0) as u64, length as usize)
+            .map_err(vfs_err_to_napi)?;
+        Ok(Buffer::from(bytes))
+    }
+
+    #[napi]
+    pub fn write_inode_at(&self, ino: i64, offset: i64, data: BufferSlice) -> Result<u32> {
+        let n = self
+            .inner
+            .lock()
+            .unwrap()
+            .write_inode_at(ino, offset.max(0) as u64, data.as_ref())
+            .map_err(vfs_err_to_napi)?;
+        Ok(n as u32)
+    }
+
+    #[napi]
+    pub fn append_inode(&self, ino: i64, data: BufferSlice) -> Result<u32> {
+        let n = self
+            .inner
+            .lock()
+            .unwrap()
+            .append_inode(ino, data.as_ref())
+            .map_err(vfs_err_to_napi)?;
+        Ok(n as u32)
+    }
+
+    #[napi]
+    pub fn truncate_inode(&self, ino: i64, length: Option<i64>) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .truncate_inode(ino, length.unwrap_or(0).max(0) as u64)
+            .map_err(vfs_err_to_napi)
+    }
+
+    #[napi]
+    pub fn readdir_inode(&self, ino: i64) -> Result<Vec<JsVfsDirent>> {
+        let list = self
+            .inner
+            .lock()
+            .unwrap()
+            .readdir_inode(ino)
+            .map_err(vfs_err_to_napi)?;
+        Ok(list.into_iter().map(Into::into).collect())
+    }
+
+    // ==================== Overlay CoW Host Operations ====================
+
+    #[napi]
+    pub fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    #[napi]
+    pub fn diff_from_host(&self) -> Result<Vec<JsDiffEntry>> {
+        let Some(ov) = &self.overlay else {
+            return Err(Error::new(
+                Status::GenericFailure,
+                "diffFromHost() requires NativeVfs to be initialized with overlay()",
+            ));
+        };
+        let list = ov
+            .lock()
+            .unwrap()
+            .diff_from_lower()
+            .map_err(vfs_err_to_napi)?;
+        Ok(list.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub fn commit_to_host(&self, check_case_conflicts: Option<bool>) -> Result<JsCommitResult> {
+        let Some(ov) = &self.overlay else {
+            return Err(Error::new(
+                Status::GenericFailure,
+                "commitToHost() requires NativeVfs to be initialized with overlay()",
+            ));
+        };
+        ov.lock()
+            .unwrap()
+            .commit_to_host(check_case_conflicts)
+            .map(Into::into)
+            .map_err(vfs_err_to_napi)
+    }
+}
+
+#[allow(dead_code)]
+fn _file_type_check(_: FileType) {}

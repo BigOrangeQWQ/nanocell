@@ -1,0 +1,31 @@
+export type AuditEvent =
+  | { ts: number; kind: 'exec.start'; component: string; args: string[] }
+  | { ts: number; kind: 'exec.end'; component: string; exitCode: number; durationMs: number }
+  | { ts: number; kind: 'exec.timeout'; component: string; timeoutMs: number }
+  | { ts: number; kind: 'exec.abort'; component: string }
+  | { ts: number; kind: 'fs.denied'; path: string; op: string; reason: string }
+  | { ts: number; kind: 'fs.quota'; path: string; limit: string }
+  | { ts: number; kind: 'stream.truncated'; stream: 'stdout' | 'stderr'; maxBytes: number }
+  | { ts: number; kind: 'tool.call'; command: string; args: string[]; exitCode: number; durationMs: number };
+
+export type AuditSink = (event: AuditEvent) => void;
+
+export class MemoryAuditLog {
+  private readonly events: AuditEvent[] = [];
+
+  readonly sink: AuditSink = (event) => {
+    this.events.push(event);
+  };
+
+  list(): readonly AuditEvent[] {
+    return this.events;
+  }
+
+  byKind<K extends AuditEvent['kind']>(kind: K): Extract<AuditEvent, { kind: K }>[] {
+    return this.events.filter((e): e is Extract<AuditEvent, { kind: K }> => e.kind === kind);
+  }
+
+  clear(): void {
+    this.events.length = 0;
+  }
+}

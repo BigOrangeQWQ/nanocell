@@ -1,0 +1,501 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+
+use nanocell_vfs::VirtualDeviceRegistry;
+use wasmtime::component::{Linker, ResourceTable};
+use wasmtime::{Engine, Result, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime_wasi::p3::bindings::CommandPre;
+use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxView, WasiView};
+
+use crate::aot::{AotCache, AotLoadStats};
+use crate::builtins::NativeBuiltinKind;
+use crate::fs_p3::{
+    DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, HasNanocellFs, NanocellFsState, NanocellFsView,
+    ProcessDevIo, SharedVfs, add_to_linker as add_fs_to_linker,
+};
+use crate::pipes::BytePipe;
+
+pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+
+/// All 78 GNU coreutils bundled in `uutils/coreutils` (`feat_wasm`).
+pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
+    "arch", "base32", "base64", "basename", "basenc", "cat", "cksum", "b2sum", "md5sum", "sha1sum",
+    "sha224sum", "sha256sum", "sha384sum", "sha512sum", "comm", "cp", "csplit", "cut", "date",
+    "dd", "dir", "dircolors", "dirname", "echo", "expand", "expr", "factor", "false", "fmt",
+    "fold", "head", "hostid", "join", "link", "ln", "ls", "mkdir", "mktemp", "mv", "nl", "nproc",
+    "numfmt", "od", "paste", "pathchk", "pr", "printenv", "printf", "ptx", "pwd", "readlink",
+    "realpath", "rm", "rmdir", "seq", "shred", "shuf", "sleep", "sort", "split", "sum", "tac",
+    "tail", "tee", "test", "touch", "tr", "true", "truncate", "tsort", "tty", "uname", "unexpand",
+    "uniq", "unlink", "vdir", "wc", "yes",
+];
+
+pub struct ChildState {
+    pub wasi: WasiCtx,
+    pub table: ResourceTable,
+    pub fs: NanocellFsState,
+    pub limits: StoreLimits,
+}
+
+impl WasiView for ChildState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
+    }
+}
+
+impl HasNanocellFs for ChildState {
+    fn nanocell_fs(&mut self) -> NanocellFsView<'_> {
+        NanocellFsView {
+            state: &mut self.fs,
+            table: &mut self.table,
+        }
+    }
+}
+
+pub fn link_base_wasi<T: WasiView + HasNanocellFs + 'static>(linker: &mut Linker<T>) -> Result<()> {
+    // WASI 0.2 proxy interfaces (io/error, io/streams, clocks, random, cli/stdio) for hybrid components like coreutils.
+    // Exposes ZERO OS filesystem interfaces.
+    wasmtime_wasi::p2::add_to_linker_proxy_interfaces_async(linker)?;
+    wasmtime_wasi::p3::cli::add_to_linker(linker)?;
+    wasmtime_wasi::p3::clocks::add_to_linker(linker)?;
+    wasmtime_wasi::p3::random::add_to_linker(linker)?;
+    add_fs_to_linker(linker)?;
+    Ok(())
+}
+
+pub fn extract_exit_code(res: wasmtime::Result<wasmtime::Result<Result<(), ()>>>) -> i32 {
+    match res {
+        Ok(Ok(Ok(()))) => 0,
+        Ok(Ok(Err(()))) => 1,
+        Ok(Err(e)) | Err(e) => {
+            if let Some(exit) = e.downcast_ref::<I32Exit>() {
+                exit.0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum BinarySpec {
+    Direct {
+        pre: Arc<CommandPre<ChildState>>,
+        /// Prefix prepended before user args. If empty, defaults to `[cmd_name]`.
+        argv_prefix: Vec<String>,
+        component_name: String,
+    },
+    GrepAdapter {
+        rg_pre: Arc<CommandPre<ChildState>>,
+    },
+    RgWrapper {
+        rg_pre: Arc<CommandPre<ChildState>>,
+    },
+    SortWrapper {
+        coreutils_pre: Arc<CommandPre<ChildState>>,
+    },
+    EnvBuiltin,
+    NativeBuiltin(NativeBuiltinKind),
+}
+
+#[derive(Debug, Clone)]
+pub struct HostCommandRequest {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+    pub stdin: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostCommandResponse {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub type HostCommandFuture = Pin<Box<dyn Future<Output = Option<HostCommandResponse>> + Send>>;
+pub type HostCommandHandler = Arc<dyn Fn(HostCommandRequest) -> HostCommandFuture + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ChildRunContext {
+    pub engine: Engine,
+    pub vfs: SharedVfs,
+    pub devices: Arc<VirtualDeviceRegistry>,
+    pub device_policy: Option<DevicePolicyChecker>,
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub max_open_handles: usize,
+    pub memory_limit_bytes: usize,
+}
+
+pub async fn run_child_component(
+    pre: &CommandPre<ChildState>,
+    ctx: &ChildRunContext,
+    args: &[String],
+    stdin_pipe: BytePipe,
+    stdout_pipe: BytePipe,
+    stderr_pipe: BytePipe,
+    extra_fds: std::collections::BTreeMap<u32, (BytePipe, bool)>,
+) -> i32 {
+    let mut builder = WasiCtx::builder();
+    builder
+        .args(args)
+        .envs(&ctx.env)
+        .stdin(stdin_pipe.clone())
+        .stdout(stdout_pipe.clone())
+        .stderr(stderr_pipe.clone());
+
+    let dev_io = ProcessDevIo {
+        stdin_pipe: Some(stdin_pipe.clone()),
+        stdout_pipe: Some(stdout_pipe.clone()),
+        stderr_pipe: Some(stderr_pipe.clone()),
+        stdout_capture: None,
+        stderr_capture: None,
+        extra_fds,
+    };
+
+    let state = ChildState {
+        wasi: builder.build(),
+        table: ResourceTable::new(),
+        fs: NanocellFsState::new(
+            Arc::clone(&ctx.vfs),
+            Arc::clone(&ctx.devices),
+            dev_io,
+            ctx.device_policy.clone(),
+            ctx.cwd.clone(),
+            ctx.max_open_handles,
+        ),
+        limits: StoreLimitsBuilder::new()
+            .memory_size(ctx.memory_limit_bytes)
+            .instances(64)
+            .tables(64)
+            .build(),
+    };
+
+    let mut store = Store::new(&ctx.engine, state);
+    store.limiter(|s| &mut s.limits);
+    store.epoch_deadline_async_yield_and_update(1);
+
+    match pre.instantiate_async(&mut store).await {
+        Ok(cmd) => {
+            let res = store
+                .run_concurrent(async move |s| cmd.wasi_cli_run().call_run(s).await)
+                .await;
+            extract_exit_code(res)
+        }
+        Err(e) => {
+            let _ = stderr_pipe.try_write_chunk(format!("nanocell: instantiate error: {e}\n").as_bytes());
+            126
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RegisterWasmOptions {
+    pub argv_prefix: Option<Vec<String>>,
+    pub component_name: Option<String>,
+}
+
+/// Dynamic registry of WASI 0.3 CLI components (both built-in RIIR toolbox and user-supplied `.wasm`).
+pub struct EngineRegistry {
+    engine: Engine,
+    cache: AotCache,
+    child_linker: Arc<Linker<ChildState>>,
+    entries: RwLock<HashMap<String, BinarySpec>>,
+}
+
+impl EngineRegistry {
+    pub fn new(engine: Engine, cache: AotCache) -> Result<Self> {
+        let mut child_linker = Linker::<ChildState>::new(&engine);
+        link_base_wasi(&mut child_linker)?;
+        Ok(Self {
+            engine,
+            cache,
+            child_linker: Arc::new(child_linker),
+            entries: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn cache(&self) -> &AotCache {
+        &self.cache
+    }
+
+    pub fn load_child_pre(&self, name: &str, wasm_path: &Path) -> Result<(Arc<CommandPre<ChildState>>, AotLoadStats)> {
+        let (comp, stats) = self.cache.load_from_file(&self.engine, name, wasm_path)?;
+        let pre = Arc::new(CommandPre::new(self.child_linker.instantiate_pre(&comp)?)?);
+        Ok((pre, stats))
+    }
+
+    pub fn load_child_pre_bytes(
+        &self,
+        name: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<(Arc<CommandPre<ChildState>>, AotLoadStats)> {
+        let (comp, stats) = self.cache.load_from_bytes(&self.engine, name, wasm_bytes)?;
+        let pre = Arc::new(CommandPre::new(self.child_linker.instantiate_pre(&comp)?)?);
+        Ok((pre, stats))
+    }
+
+    /// Dynamically register any third-party WASI 0.3 `.wasm` file at runtime under `cmd_name`.
+    pub fn register_wasm_file(
+        &self,
+        cmd_name: &str,
+        wasm_path: &Path,
+        opts: RegisterWasmOptions,
+    ) -> Result<AotLoadStats> {
+        let comp_name = opts
+            .component_name
+            .unwrap_or_else(|| cmd_name.to_string());
+        let (pre, stats) = self.load_child_pre(&comp_name, wasm_path)?;
+        let prefix = opts
+            .argv_prefix
+            .unwrap_or_else(|| vec![cmd_name.to_string()]);
+        self.entries.write().unwrap().insert(
+            cmd_name.to_string(),
+            BinarySpec::Direct {
+                pre,
+                argv_prefix: prefix,
+                component_name: comp_name,
+            },
+        );
+        Ok(stats)
+    }
+
+    /// Dynamically register any third-party WASI 0.3 `.wasm` bytes at runtime under `cmd_name`.
+    pub fn register_wasm_bytes(
+        &self,
+        cmd_name: &str,
+        wasm_bytes: &[u8],
+        opts: RegisterWasmOptions,
+    ) -> Result<AotLoadStats> {
+        let comp_name = opts
+            .component_name
+            .unwrap_or_else(|| cmd_name.to_string());
+        let (pre, stats) = self.load_child_pre_bytes(&comp_name, wasm_bytes)?;
+        let prefix = opts
+            .argv_prefix
+            .unwrap_or_else(|| vec![cmd_name.to_string()]);
+        self.entries.write().unwrap().insert(
+            cmd_name.to_string(),
+            BinarySpec::Direct {
+                pre,
+                argv_prefix: prefix,
+                component_name: comp_name,
+            },
+        );
+        Ok(stats)
+    }
+
+    /// Register all 9 pure-Rust RIIR WASI 0.3 toolbox components (`coreutils`, `rg` + GNU `grep`,
+    /// `sed`, `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`) from `wasm_dir`.
+    pub fn register_default_toolbox(&self, wasm_dir: &Path) -> Result<Vec<AotLoadStats>> {
+        let mut all_stats = Vec::new();
+
+        // 0. Fast native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity)
+        {
+            let mut g = self.entries.write().unwrap();
+            for (name, kind) in [
+                ("column", NativeBuiltinKind::Column),
+                ("rev", NativeBuiltinKind::Rev),
+                ("stat", NativeBuiltinKind::Stat),
+                ("mktemp", NativeBuiltinKind::Mktemp),
+                ("nl", NativeBuiltinKind::Nl),
+                ("wc", NativeBuiltinKind::Wc),
+            ] {
+                g.entry(name.to_string())
+                    .or_insert(BinarySpec::NativeBuiltin(kind));
+            }
+            g.entry("env".to_string()).or_insert(BinarySpec::EnvBuiltin);
+        }
+
+        // 1. uutils/coreutils (78-in-1 multicall)
+        let cu_path = wasm_dir.join("coreutils.wasm");
+        if cu_path.exists() {
+            let (pre, st) = self.load_child_pre("uutils-coreutils", &cu_path)?;
+            all_stats.push(st);
+            let mut g = self.entries.write().unwrap();
+            for &cmd in UUTILS_COREUTILS_COMMANDS {
+                if cmd == "sort" {
+                    g.entry("sort".to_string())
+                        .or_insert_with(|| BinarySpec::SortWrapper {
+                            coreutils_pre: Arc::clone(&pre),
+                        });
+                    continue;
+                }
+                g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
+                    pre: Arc::clone(&pre),
+                    argv_prefix: vec!["coreutils".to_string(), cmd.to_string()],
+                    component_name: "uutils-coreutils".to_string(),
+                });
+            }
+        }
+
+        // 2. ripgrep (`rg` + GNU-compatible `grep` adapter)
+        let rg_path = wasm_dir.join("rg.wasm");
+        if rg_path.exists() {
+            let (pre, st) = self.load_child_pre("ripgrep", &rg_path)?;
+            all_stats.push(st);
+            let mut g = self.entries.write().unwrap();
+            g.entry("rg".to_string()).or_insert_with(|| BinarySpec::RgWrapper {
+                rg_pre: Arc::clone(&pre),
+            });
+            g.entry("grep".to_string())
+                .or_insert_with(|| BinarySpec::GrepAdapter { rg_pre: pre });
+        }
+
+        // 3. uutils/sed
+        let sed_path = wasm_dir.join("sed.wasm");
+        if sed_path.exists() {
+            let (pre, st) = self.load_child_pre("uutils-sed", &sed_path)?;
+            all_stats.push(st);
+            self.entries
+                .write()
+                .unwrap()
+                .entry("sed".to_string())
+                .or_insert(BinarySpec::Direct {
+                    pre,
+                    argv_prefix: vec!["sed".to_string()],
+                    component_name: "uutils-sed".to_string(),
+                });
+        }
+
+        // 4. uutils/diffutils (`diff` + `cmp`)
+        let diff_path = wasm_dir.join("diffutils.wasm");
+        if diff_path.exists() {
+            let (pre, st) = self.load_child_pre("uutils-diffutils", &diff_path)?;
+            all_stats.push(st);
+            let mut g = self.entries.write().unwrap();
+            for cmd in ["diff", "cmp"] {
+                g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
+                    pre: Arc::clone(&pre),
+                    argv_prefix: vec!["diffutils".to_string(), cmd.to_string()],
+                    component_name: "uutils-diffutils".to_string(),
+                });
+            }
+        }
+
+        // 5. awk-rs
+        let awk_path = wasm_dir.join("awk-rs.wasm");
+        if awk_path.exists() {
+            let (pre, st) = self.load_child_pre("awk-rs", &awk_path)?;
+            all_stats.push(st);
+            self.entries
+                .write()
+                .unwrap()
+                .entry("awk".to_string())
+                .or_insert(BinarySpec::Direct {
+                    pre,
+                    argv_prefix: vec!["awk".to_string()],
+                    component_name: "awk-rs".to_string(),
+                });
+        }
+
+        // 6. jaq (`jq` + `jaq`)
+        let jaq_path = wasm_dir.join("jaq.wasm");
+        if jaq_path.exists() {
+            let (pre, st) = self.load_child_pre("jaq", &jaq_path)?;
+            all_stats.push(st);
+            let mut g = self.entries.write().unwrap();
+            for cmd in ["jq", "jaq"] {
+                g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
+                    pre: Arc::clone(&pre),
+                    argv_prefix: vec![cmd.to_string()],
+                    component_name: "jaq".to_string(),
+                });
+            }
+        }
+
+        // 7. nanocell-find
+        let find_path = wasm_dir.join("find.wasm");
+        if find_path.exists() {
+            let (pre, st) = self.load_child_pre("nanocell-find", &find_path)?;
+            all_stats.push(st);
+            self.entries
+                .write()
+                .unwrap()
+                .entry("find".to_string())
+                .or_insert(BinarySpec::Direct {
+                    pre,
+                    argv_prefix: vec!["find".to_string()],
+                    component_name: "nanocell-find".to_string(),
+                });
+        }
+
+        // 8. nanocell-tar
+        let tar_path = wasm_dir.join("tar.wasm");
+        if tar_path.exists() {
+            let (pre, st) = self.load_child_pre("nanocell-tar", &tar_path)?;
+            all_stats.push(st);
+            self.entries
+                .write()
+                .unwrap()
+                .entry("tar".to_string())
+                .or_insert(BinarySpec::Direct {
+                    pre,
+                    argv_prefix: vec!["tar".to_string()],
+                    component_name: "nanocell-tar".to_string(),
+                });
+        }
+
+        // 9. nanocell-strings
+        let strings_path = wasm_dir.join("strings.wasm");
+        if strings_path.exists() {
+            let (pre, st) = self.load_child_pre("nanocell-strings", &strings_path)?;
+            all_stats.push(st);
+            self.entries
+                .write()
+                .unwrap()
+                .entry("strings".to_string())
+                .or_insert(BinarySpec::Direct {
+                    pre,
+                    argv_prefix: vec!["strings".to_string()],
+                    component_name: "nanocell-strings".to_string(),
+                });
+        }
+
+        // 10. nanocell-monty (WASI 0.3 Python 3 sandbox -> `python3` & `python`)
+        let monty_path = wasm_dir.join("monty.wasm");
+        if monty_path.exists() {
+            let (pre, st) = self.load_child_pre("nanocell-monty", &monty_path)?;
+            all_stats.push(st);
+            let mut g = self.entries.write().unwrap();
+            for cmd in ["python3", "python"] {
+                g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
+                    pre: Arc::clone(&pre),
+                    argv_prefix: vec![cmd.to_string()],
+                    component_name: "nanocell-monty".to_string(),
+                });
+            }
+        }
+
+        Ok(all_stats)
+    }
+
+    pub fn get(&self, cmd_name: &str) -> Option<BinarySpec> {
+        self.entries.read().unwrap().get(cmd_name).cloned()
+    }
+
+    pub fn has(&self, cmd_name: &str) -> bool {
+        self.entries.read().unwrap().contains_key(cmd_name)
+    }
+
+    pub fn list_commands(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.entries.read().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    }
+}
+
+pub fn default_max_open_handles() -> usize {
+    DEFAULT_MAX_OPEN_HANDLES
+}

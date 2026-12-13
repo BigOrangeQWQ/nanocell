@@ -1,0 +1,366 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+export interface JsVfsQuota {
+  maxFileSize?: number;
+  maxTotalSize?: number;
+  maxNodes?: number;
+}
+
+export interface JsWriteFileOptions {
+  mode?: number;
+  recursive?: boolean;
+}
+
+export interface JsMkdirOptions {
+  recursive?: boolean;
+  mode?: number;
+}
+
+export interface JsRmOptions {
+  recursive?: boolean;
+  force?: boolean;
+}
+
+export interface JsVfsStat {
+  ino: number;
+  type: 'file' | 'dir' | 'symlink';
+  mode: number;
+  size: number;
+  uid: number;
+  gid: number;
+  nlink: number;
+  atimeMs: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  rev: number;
+}
+
+export interface JsVfsDirent {
+  name: string;
+  type: 'file' | 'dir' | 'symlink';
+  ino: number;
+}
+
+export interface JsVfsChange {
+  rev: number;
+  path: string;
+  op: 'create' | 'modify' | 'delete' | 'chmod' | 'rename';
+  type: 'file' | 'dir' | 'symlink';
+  mtimeMs: number;
+}
+
+export interface JsSnapshotInfo {
+  id: string;
+  name: string | null;
+  rev: number;
+  createdAt: number;
+  nodeCount: number;
+}
+
+export interface JsDiffEntry {
+  path: string;
+  kind: 'added' | 'modified' | 'deleted';
+  type: 'file' | 'dir' | 'symlink';
+  oldSize?: number;
+  newSize?: number;
+  oldHash?: string;
+  newHash?: string;
+}
+
+export interface JsGcResult {
+  removedBlobs: number;
+  freedBytes: number;
+}
+
+export interface JsCommitResult {
+  added: number;
+  modified: number;
+  deleted: number;
+}
+
+export interface JsFsPolicyRule {
+  prefix: string;
+  access: 'rw' | 'ro' | 'deny';
+}
+
+export interface JsPolicyAuditEvent {
+  ts: number;
+  kind: string;
+  path: string;
+  op: string;
+  reason: string;
+}
+
+export interface JsDeviceCallRequest {
+  op: 'open' | 'read' | 'write' | 'close';
+  path: string;
+  handleId: number;
+  read?: boolean;
+  write?: boolean;
+  truncate?: boolean;
+  offset?: number;
+  maxBytes?: number;
+  data?: Buffer;
+}
+
+export interface JsDeviceCallResponse {
+  handleId?: number;
+  data?: Buffer;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface JsEngineOptions {
+  wasmDir?: string;
+  aotCache?: boolean;
+  aotCacheDir?: string;
+  epochTickMs?: number;
+  defaultMemoryLimitBytes?: number;
+  poolingAllocator?: boolean;
+}
+
+export interface JsAotLoadStats {
+  name: string;
+  cacheHit: boolean;
+  loadMs: number;
+  cwasmBytes: number;
+}
+
+export interface JsRegisterWasmOptions {
+  argvPrefix?: string[];
+  componentName?: string;
+}
+
+export interface JsEngineAuditEvent {
+  ts: number;
+  kind: string;
+  component: string;
+  exitCode?: number;
+  timedOut: boolean;
+  durationMs: number;
+  detail?: string;
+}
+
+export interface JsExecStats {
+  durationMs: number;
+  peakOpenHandles: number;
+  leakedHandlesAfterTeardown: number;
+}
+
+export interface JsExecResult {
+  exitCode: number;
+  stdoutBytes: Buffer;
+  stderrBytes: Buffer;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  stats: JsExecStats;
+}
+
+export interface JsHostCommandRequest {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  cwd: string;
+  stdin: Buffer;
+}
+
+export interface JsHostCommandResponse {
+  exitCode: number;
+  stdout?: Buffer | string;
+  stderr?: Buffer | string;
+}
+
+export interface JsExecOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  stdin?: Buffer | string;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  maxOpenHandles?: number;
+  memoryLimitBytes?: number;
+  atomic?: boolean;
+  rollbackOnNonZeroExit?: boolean;
+  onStdoutChunk?: (chunk: Buffer) => void;
+  onStderrChunk?: (chunk: Buffer) => void;
+  onAudit?: (event: JsEngineAuditEvent) => void;
+  hostHandler?: (
+    req: JsHostCommandRequest
+  ) => Promise<JsHostCommandResponse | null | undefined>;
+}
+
+export interface NativeVfsHandle {
+  readFile(path: string): Buffer;
+  readTextFile(path: string): string;
+  writeFile(path: string, data: Uint8Array | string, opts?: JsWriteFileOptions): void;
+  appendFile(path: string, data: Uint8Array | string): void;
+  truncate(path: string, length?: number): void;
+  readAt(path: string, offset: number, length: number): Buffer;
+  readAtInto(path: string, offset: number, dst: Uint8Array): number;
+  writeAt(path: string, offset: number, data: Uint8Array): number;
+  mkdir(path: string, opts?: JsMkdirOptions): void;
+  readdir(path: string): JsVfsDirent[];
+  rmdir(path: string, recursive?: boolean): void;
+  stat(path: string): JsVfsStat;
+  lstat(path: string): JsVfsStat;
+  exists(path: string): boolean;
+  unlink(path: string): void;
+  rm(path: string, opts?: JsRmOptions): void;
+  rename(oldPath: string, newPath: string): void;
+  copyFile(src: string, dst: string): void;
+  chmod(path: string, mode: number): void;
+  utimes(path: string, atimeMs: number, mtimeMs: number): void;
+  symlink(target: string, linkPath: string): void;
+  readlink(path: string): string;
+  realpath(path: string): string;
+  link(existingPath: string, newPath: string): void;
+  beginTx(): void;
+  commitTx(): void;
+  rollbackTx(): void;
+  snapshot(name?: string): JsSnapshotInfo;
+  listSnapshots(): JsSnapshotInfo[];
+  rollback(snapshotId: string): void;
+  diff(fromSnapshotId: string, toSnapshotId?: string): JsDiffEntry[];
+  deleteSnapshot(snapshotId: string): void;
+  getRev(): number;
+  getChangesSince(rev: number): JsVfsChange[];
+  gc(): JsGcResult;
+  openInode(path: string, followLast?: boolean): number;
+  closeInode(ino: number): void;
+  statInode(ino: number): JsVfsStat;
+  readInodeAt(ino: number, offset: number, length: number): Buffer;
+  writeInodeAt(ino: number, offset: number, data: Uint8Array): number;
+  appendInode(ino: number, data: Uint8Array): number;
+  truncateInode(ino: number, length?: number): void;
+  readdirInode(ino: number): JsVfsDirent[];
+  hasOverlay(): boolean;
+  diffFromHost(): JsDiffEntry[];
+  commitToHost(checkCaseConflicts?: boolean): JsCommitResult;
+}
+
+export interface NativeVfsConstructor {
+  sqlite(filename?: string, quota?: JsVfsQuota): NativeVfsHandle;
+  memory(): NativeVfsHandle;
+  overlay(
+    lowerDir: string,
+    upperFilename?: string,
+    quota?: JsVfsQuota,
+    mountPoint?: string
+  ): NativeVfsHandle;
+  withPolicy(
+    base: NativeVfsHandle,
+    rules: JsFsPolicyRule[],
+    defaultAccess?: string,
+    onAudit?: (event: JsPolicyAuditEvent) => void
+  ): NativeVfsHandle;
+}
+
+export interface NativeDeviceRegistryHandle {
+  registerJsDevice(
+    devicePath: string,
+    deviceType: string,
+    handler: (req: JsDeviceCallRequest) => JsDeviceCallResponse
+  ): void;
+  unregister(devicePath: string): boolean;
+}
+
+export interface NativeAbortHandleBinding {
+  abort(): void;
+  isAborted(): boolean;
+}
+
+export interface NativeEngineHandle {
+  createAbortHandle(): NativeAbortHandleBinding;
+  listCommands(): string[];
+  hasCommand(cmdName: string): boolean;
+  registerWasmFile(
+    cmdName: string,
+    wasmPath: string,
+    opts?: JsRegisterWasmOptions
+  ): JsAotLoadStats;
+  registerWasmBytes(
+    cmdName: string,
+    wasmBytes: Buffer,
+    opts?: JsRegisterWasmOptions
+  ): Promise<JsAotLoadStats>;
+  execBash(
+    vfs: NativeVfsHandle,
+    script: string,
+    opts?: JsExecOptions,
+    devices?: NativeDeviceRegistryHandle,
+    abortHandle?: NativeAbortHandleBinding
+  ): Promise<JsExecResult>;
+}
+
+export interface NativeAddonBinding {
+  NativeVfs: NativeVfsConstructor;
+  NativeDeviceRegistry: new (randomSeed?: number) => NativeDeviceRegistryHandle;
+  NativeEngine: new (opts?: JsEngineOptions) => NativeEngineHandle;
+}
+
+let cachedBinding: NativeAddonBinding | null = null;
+
+function resolvePlatformTriple(): { platformTag: string; packageName: string } {
+  const { platform, arch } = process;
+  if (platform === 'darwin' && arch === 'arm64') {
+    return {
+      platformTag: 'darwin-arm64',
+      packageName: '@nanocell/native-darwin-arm64',
+    };
+  }
+  if (platform === 'linux' && arch === 'x64') {
+    return {
+      platformTag: 'linux-x64-gnu',
+      packageName: '@nanocell/native-linux-x64-gnu',
+    };
+  }
+  if (platform === 'linux' && arch === 'arm64') {
+    return {
+      platformTag: 'linux-arm64-gnu',
+      packageName: '@nanocell/native-linux-arm64-gnu',
+    };
+  }
+  throw new Error(
+    `Unsupported platform for @nanocell/native: ${platform}-${arch} (supported: darwin-arm64, linux-x64-gnu, linux-arm64-gnu)`
+  );
+}
+
+export function loadNativeBinding(): NativeAddonBinding {
+  if (cachedBinding) {
+    return cachedBinding;
+  }
+
+  const req = createRequire(import.meta.url);
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const { platformTag, packageName } = resolvePlatformTriple();
+
+  const localCandidates = [
+    path.resolve(__dirname, `../native/nanocell.${platformTag}.node`),
+    path.resolve(__dirname, `../npm/${platformTag}/nanocell.${platformTag}.node`),
+    path.resolve(__dirname, `../../native/nanocell.${platformTag}.node`),
+    path.resolve(__dirname, `../native/nanocell.node`),
+  ];
+
+  for (const p of localCandidates) {
+    if (fs.existsSync(p)) {
+      cachedBinding = req(p) as NativeAddonBinding;
+      return cachedBinding;
+    }
+  }
+
+  try {
+    cachedBinding = req(packageName) as NativeAddonBinding;
+    return cachedBinding;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Unable to locate @nanocell/native binary for ${platformTag}.\n` +
+        `Tried local paths:\n${localCandidates.map((p) => `  - ${p}`).join('\n')}\n` +
+        `And optional package '${packageName}': ${detail}`
+    );
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "@nanocell/native",
+  "version": "0.0.1",
+  "type": "module",
+  "description": "Zero-copy Node.js N-API v3 bindings for nanocell-vfs and nanocell-engine (Wasmtime 51)",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "scripts"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:native": "node scripts/build-native.mjs",
+    "build:native:debug": "node scripts/build-native.mjs --debug",
+    "build:native:darwin-arm64": "node scripts/build-native.mjs --target aarch64-apple-darwin",
+    "build:native:linux-x64-gnu": "node scripts/build-native.mjs --target x86_64-unknown-linux-gnu",
+    "build:native:linux-arm64-gnu": "node scripts/build-native.mjs --target aarch64-unknown-linux-gnu",
+    "stage:npm": "node scripts/build-native.mjs --stage-only",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@nanocell/vfs": "workspace:*",
+    "@nanocell/wasi-host": "workspace:*"
+  },
+  "optionalDependencies": {
+    "@nanocell/native-darwin-arm64": "0.0.1",
+    "@nanocell/native-linux-x64-gnu": "0.0.1",
+    "@nanocell/native-linux-arm64-gnu": "0.0.1"
+  },
+  "license": "MIT"
+}

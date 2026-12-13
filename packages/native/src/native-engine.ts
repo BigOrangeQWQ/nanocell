@@ -1,0 +1,407 @@
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { VfsError } from '@nanocell/vfs';
+import {
+  HostAbortedError,
+  HostTimeoutError,
+  type AuditSink,
+  type HostCommandBus,
+  type VirtualDeviceInstance,
+  type VirtualDeviceIoContext,
+  type VirtualDeviceSpec,
+} from '@nanocell/wasi-host';
+import {
+  loadNativeBinding,
+  type JsAotLoadStats,
+  type JsDeviceCallRequest,
+  type JsDeviceCallResponse,
+  type JsEngineOptions,
+  type JsExecOptions,
+  type JsExecStats,
+  type JsHostCommandRequest,
+  type JsHostCommandResponse,
+  type JsRegisterWasmOptions,
+  type NativeDeviceRegistryHandle,
+  type NativeEngineHandle,
+} from './binding.js';
+import type { NativeVfsAdapter } from './native-vfs.js';
+
+const textDecoder = new TextDecoder();
+
+export interface NativeBashExecOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  stdin?: Uint8Array | string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  maxOutputBytes?: number;
+  maxOpenHandles?: number;
+  memoryLimitBytes?: number;
+  atomic?: boolean;
+  rollbackOnNonZeroExit?: boolean;
+  onStdoutChunk?: (chunk: Uint8Array) => void;
+  onStderrChunk?: (chunk: Uint8Array) => void;
+  onAudit?: AuditSink;
+  commandBus?: HostCommandBus;
+  devices?: NativeDeviceRegistryAdapter;
+}
+
+export interface NativeBashExecResult {
+  exitCode: number;
+  /** Lazily decoded UTF-8 string view over `stdoutBytes` (0 extra decode if untouched). */
+  readonly stdout: string;
+  /** Lazily decoded UTF-8 string view over `stderrBytes` (0 extra decode if untouched). */
+  readonly stderr: string;
+  /** Zero-copy V8 external Buffer transferred directly from Rust (`0 memcpy`). */
+  readonly stdoutBytes: Buffer;
+  /** Zero-copy V8 external Buffer transferred directly from Rust (`0 memcpy`). */
+  readonly stderrBytes: Buffer;
+  readonly stdoutTruncated: boolean;
+  readonly stderrTruncated: boolean;
+  readonly stats: JsExecStats;
+}
+
+/**
+ * Create a `NativeBashExecResult` whose `.stdout` and `.stderr` are enumerable lazy getters
+ * backed by the zero-copy external `Buffer`s (`stdoutBytes` / `stderrBytes`).
+ */
+function createLazyExecResult(
+  exitCode: number,
+  stdoutBytes: Buffer,
+  stderrBytes: Buffer,
+  stdoutTruncated: boolean,
+  stderrTruncated: boolean,
+  stats: JsExecStats
+): NativeBashExecResult {
+  let cachedStdout: string | undefined;
+  let cachedStderr: string | undefined;
+
+  const res = {
+    exitCode,
+    stdoutBytes,
+    stderrBytes,
+    stdoutTruncated,
+    stderrTruncated,
+    stats,
+  } as NativeBashExecResult;
+
+  Object.defineProperty(res, 'stdout', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (cachedStdout === undefined) {
+        cachedStdout = stdoutBytes.byteLength === 0 ? '' : textDecoder.decode(stdoutBytes);
+      }
+      return cachedStdout;
+    },
+  });
+
+  Object.defineProperty(res, 'stderr', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (cachedStderr === undefined) {
+        cachedStderr = stderrBytes.byteLength === 0 ? '' : textDecoder.decode(stderrBytes);
+      }
+      return cachedStderr;
+    },
+  });
+
+  return res;
+}
+
+/**
+ * Wrapper around Rust's `NativeDeviceRegistry` that runs standard `/dev/*` devices natively in
+ * Rust (0 JS crossings) while cleanly bridging custom JS `VirtualDeviceSpec` registrations.
+ */
+export class NativeDeviceRegistryAdapter {
+  readonly native: NativeDeviceRegistryHandle;
+  private nextHandleId = 1;
+  private readonly openInstances = new Map<
+    number,
+    { inst: VirtualDeviceInstance; ctx: VirtualDeviceIoContext; consumedOnce: boolean }
+  >();
+
+  constructor(opts: { randomSeed?: number } = {}) {
+    const binding = loadNativeBinding();
+    this.native = new binding.NativeDeviceRegistry(opts.randomSeed);
+  }
+
+  register(devicePath: string, spec: VirtualDeviceSpec): void {
+    const devType = spec.type ?? 'character-device';
+    this.native.registerJsDevice(
+      devicePath,
+      devType,
+      (req: JsDeviceCallRequest): JsDeviceCallResponse => {
+        try {
+          if (req.op === 'open') {
+            const ctx: VirtualDeviceIoContext = {
+              path: req.path,
+              chunkSize: 64 * 1024,
+            };
+            const inst = spec.open(
+              {
+                read: Boolean(req.read),
+                write: Boolean(req.write),
+                truncate: Boolean(req.truncate),
+              },
+              ctx
+            );
+            const id = this.nextHandleId++;
+            this.openInstances.set(id, { inst, ctx, consumedOnce: false });
+            return { handleId: id };
+          }
+          const entry = this.openInstances.get(req.handleId);
+          if (!entry) {
+            return { errorCode: 'EBADF', errorMessage: 'device handle closed' };
+          }
+          if (req.op === 'read') {
+            if (!entry.inst.read || entry.consumedOnce) {
+              return { data: Buffer.alloc(0) };
+            }
+            const chunk = entry.inst.read(BigInt(req.offset ?? 0), entry.ctx);
+            if (!chunk) {
+              entry.consumedOnce = true;
+              return { data: Buffer.alloc(0) };
+            }
+            if (chunk instanceof Uint8Array) {
+              entry.consumedOnce = true;
+              if (chunk.byteLength === 0) {
+                return { data: Buffer.alloc(0) };
+              }
+              const buf = Buffer.isBuffer(chunk)
+                ? chunk
+                : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+              return { data: buf };
+            }
+            // AsyncIterable fallback is not synchronous; signal EOF cleanly
+            entry.consumedOnce = true;
+            return { data: Buffer.alloc(0) };
+          }
+          if (req.op === 'write') {
+            if (entry.inst.write && req.data) {
+              entry.inst.write(req.data, entry.ctx);
+            }
+            return {};
+          }
+          if (req.op === 'close') {
+            this.openInstances.delete(req.handleId);
+            entry.inst.close?.();
+            return {};
+          }
+          return {};
+        } catch (err) {
+          if (err instanceof VfsError) {
+            return { errorCode: err.code, errorMessage: err.message };
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          return { errorCode: 'EIO', errorMessage: msg };
+        }
+      }
+    );
+  }
+
+  unregister(devicePath: string): boolean {
+    return this.native.unregister(devicePath);
+  }
+}
+
+function defaultWasmDir(): string {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(__dirname, '../../runtime-brush/wasm');
+}
+
+function toZeroCopyBuffer(data: Uint8Array | string): Buffer | string {
+  if (typeof data === 'string') return data;
+  if (Buffer.isBuffer(data)) return data;
+  return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+}
+
+/**
+ * High-performance Wasmtime 51 L2 engine exposed to Node.js via N-API v3.
+ * Share one instance across `Nanocell` sessions to reuse `mmap`'d `.cwasm` AOT code and pooling slots.
+ */
+export class NativeWasmEngine {
+  readonly native: NativeEngineHandle;
+
+  constructor(opts: JsEngineOptions = {}) {
+    const binding = loadNativeBinding();
+    this.native = new binding.NativeEngine({
+      wasmDir: opts.wasmDir ?? defaultWasmDir(),
+      aotCache: opts.aotCache ?? true,
+      aotCacheDir: opts.aotCacheDir,
+      epochTickMs: opts.epochTickMs ?? 10,
+      defaultMemoryLimitBytes: opts.defaultMemoryLimitBytes,
+      poolingAllocator: opts.poolingAllocator ?? true,
+    });
+  }
+
+  listCommands(): string[] {
+    return this.native.listCommands();
+  }
+
+  hasCommand(cmdName: string): boolean {
+    return this.native.hasCommand(cmdName);
+  }
+
+  registerWasmFile(
+    cmdName: string,
+    wasmPath: string,
+    opts?: JsRegisterWasmOptions
+  ): JsAotLoadStats {
+    return this.native.registerWasmFile(cmdName, wasmPath, opts);
+  }
+
+  async registerWasmBytes(
+    cmdName: string,
+    wasmBytes: Uint8Array,
+    opts?: JsRegisterWasmOptions
+  ): Promise<JsAotLoadStats> {
+    const buf = Buffer.isBuffer(wasmBytes)
+      ? wasmBytes
+      : Buffer.from(wasmBytes.buffer, wasmBytes.byteOffset, wasmBytes.byteLength);
+    return this.native.registerWasmBytes(cmdName, buf, opts);
+  }
+
+  async execBash(
+    vfs: NativeVfsAdapter,
+    script: string,
+    opts: NativeBashExecOptions = {}
+  ): Promise<NativeBashExecResult> {
+    const abortHandle = opts.signal ? this.native.createAbortHandle() : undefined;
+    let onAbort: (() => void) | undefined;
+    if (opts.signal && abortHandle) {
+      if (opts.signal.aborted) {
+        throw new HostAbortedError('Execution aborted before start');
+      }
+      onAbort = () => abortHandle.abort();
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const commandBus = opts.commandBus;
+    const hostHandler = commandBus
+      ? async (req: JsHostCommandRequest): Promise<JsHostCommandResponse | null> => {
+          if (!commandBus.has(req.command)) {
+            return null;
+          }
+          const resp = await commandBus.dispatch({
+            command: req.command,
+            args: req.args,
+            env: req.env,
+            cwd: req.cwd,
+            stdin: req.stdin,
+          });
+          if (!resp) return null;
+          return {
+            exitCode: resp.exitCode,
+            stdout:
+              resp.stdout === undefined ? undefined : toZeroCopyBuffer(resp.stdout),
+            stderr:
+              resp.stderr === undefined ? undefined : toZeroCopyBuffer(resp.stderr),
+          };
+        }
+      : undefined;
+
+    const onAudit = opts.onAudit
+      ? (ev: {
+          ts: number;
+          kind: string;
+          component: string;
+          exitCode?: number;
+          timedOut: boolean;
+          durationMs: number;
+          detail?: string;
+        }) => {
+          if (ev.timedOut) {
+            opts.onAudit!({
+              ts: ev.ts,
+              kind: 'exec.timeout',
+              component: ev.component,
+              timeoutMs: opts.timeoutMs ?? 0,
+            });
+          } else if (ev.kind === 'exec.abort') {
+            opts.onAudit!({
+              ts: ev.ts,
+              kind: 'exec.abort',
+              component: ev.component,
+            });
+          } else {
+            opts.onAudit!({
+              ts: ev.ts,
+              kind: 'exec.end',
+              component: ev.component,
+              exitCode: ev.exitCode ?? 0,
+              durationMs: ev.durationMs,
+            });
+          }
+        }
+      : undefined;
+
+    opts.onAudit?.({
+      ts: Date.now(),
+      kind: 'exec.start',
+      component: 'brush-wasip3',
+      args: ['brush', '-c', script],
+    });
+
+    const jsOpts: JsExecOptions = {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdin: opts.stdin !== undefined ? toZeroCopyBuffer(opts.stdin) : undefined,
+      timeoutMs: opts.timeoutMs,
+      maxOutputBytes: opts.maxOutputBytes,
+      maxOpenHandles: opts.maxOpenHandles,
+      memoryLimitBytes: opts.memoryLimitBytes,
+      atomic: opts.atomic,
+      rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+      onStdoutChunk: opts.onStdoutChunk
+        ? (chunk: Buffer) => opts.onStdoutChunk!(chunk)
+        : undefined,
+      onStderrChunk: opts.onStderrChunk
+        ? (chunk: Buffer) => opts.onStderrChunk!(chunk)
+        : undefined,
+      onAudit,
+      hostHandler,
+    };
+
+    try {
+      const raw = await this.native.execBash(
+        vfs.native,
+        script,
+        jsOpts,
+        opts.devices?.native,
+        abortHandle
+      );
+
+      if (raw.timedOut) {
+        throw new HostTimeoutError(opts.timeoutMs ?? 0);
+      }
+      if (raw.aborted) {
+        throw new HostAbortedError('Execution aborted by AbortSignal');
+      }
+
+      return createLazyExecResult(
+        raw.exitCode,
+        raw.stdoutBytes,
+        raw.stderrBytes,
+        raw.stdoutTruncated,
+        raw.stderrTruncated,
+        raw.stats
+      );
+    } finally {
+      if (opts.signal && onAbort) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+}
+
+let sharedDefaultEngine: NativeWasmEngine | null = null;
+
+/** Process-wide shared Wasmtime 51 engine (shares mmap'd `.cwasm` AOT code + pooling slots). */
+export function getSharedNativeEngine(opts?: JsEngineOptions): NativeWasmEngine {
+  if (!sharedDefaultEngine) {
+    sharedDefaultEngine = new NativeWasmEngine(opts);
+  }
+  return sharedDefaultEngine;
+}

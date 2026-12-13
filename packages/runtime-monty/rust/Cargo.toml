@@ -1,0 +1,17 @@
+[package]
+name = "nanocell-monty-wasm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+monty = "1.7.0"
+monty-types = "1.7.0"
+
+[patch.crates-io]
+stacker = { path = "stacker-wasm-shim" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

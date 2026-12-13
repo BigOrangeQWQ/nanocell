@@ -1,0 +1,56 @@
+package nanocell:host@0.1.0;
+
+interface process {
+  enum fd-mode {
+    read,
+    write,
+  }
+
+  record spawn-request {
+    program: string,
+    argv0: string,
+    args: list<string>,
+    env: list<tuple<string, string>>,
+    cwd: string,
+    has-stdin: bool,
+    extra-fds: list<tuple<u32, fd-mode>>,
+    /// Optional host-kernel pipe IDs for zero-copy splicing between child processes.
+    stdin-pipe: option<u32>,
+    stdout-pipe: option<u32>,
+    stderr-pipe: option<u32>,
+    /// Inherited extra FDs backed by host-kernel pipes: `(fd, pipe-id, mode)`.
+    extra-fd-pipes: list<tuple<u32, u32, fd-mode>>,
+  }
+
+  variant read-result {
+    data(list<u8>),
+    pending,
+    eof,
+  }
+
+  resource child {
+    write-stdin: func(chunk: list<u8>) -> result<bool, string>;
+    close-stdin: func();
+    write-fd: func(fd: u32, chunk: list<u8>) -> result<bool, string>;
+    close-fd: func(fd: u32);
+    try-read-stdout: func(max-bytes: u32) -> read-result;
+    try-read-stderr: func(max-bytes: u32) -> read-result;
+    try-read-fd: func(fd: u32, max-bytes: u32) -> read-result;
+    try-wait: func() -> option<s32>;
+  }
+
+  spawn: func(req: spawn-request) -> result<child, string>;
+  get-progress-seq: func() -> u64;
+  wait-progress: async func(since-seq: u64) -> u64;
+
+  /// Host-kernel pipes for zero-copy multi-stage Bash pipeline splicing.
+  create-pipe: func() -> u32;
+  pipe-write: func(id: u32, chunk: list<u8>) -> result<_, string>;
+  pipe-try-read: func(id: u32, max-bytes: u32) -> read-result;
+  pipe-close-read: func(id: u32);
+  pipe-close-write: func(id: u32);
+}
+
+world nanocell-brush {
+  import process;
+}

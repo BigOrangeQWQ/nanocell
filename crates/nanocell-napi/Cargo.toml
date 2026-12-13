@@ -1,0 +1,21 @@
+[package]
+name = "nanocell-napi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy Node.js N-API v3 native bindings for nanocell-vfs and nanocell-engine (Wasmtime 51)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nanocell-vfs.workspace = true
+nanocell-engine.workspace = true
+napi = { version = "3", features = ["async", "tokio_rt", "napi9", "serde-json"] }
+napi-derive = "3"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+napi-build = "2"

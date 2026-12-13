@@ -1,0 +1,13 @@
+[package]
+name = "nanocell-find"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+globset = "0.4"
+walkdir = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

@@ -1,0 +1,518 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{VfsError, VfsErrorCode, VfsResult};
+use crate::path::normalize_path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VirtualDeviceType {
+    CharacterDevice,
+    Fifo,
+    RegularFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VirtualDirEntryType {
+    Directory,
+    CharacterDevice,
+    Fifo,
+    RegularFile,
+}
+
+impl From<VirtualDeviceType> for VirtualDirEntryType {
+    fn from(v: VirtualDeviceType) -> Self {
+        match v {
+            VirtualDeviceType::CharacterDevice => Self::CharacterDevice,
+            VirtualDeviceType::Fifo => Self::Fifo,
+            VirtualDeviceType::RegularFile => Self::RegularFile,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDirEntry {
+    pub name: String,
+    pub entry_type: VirtualDirEntryType,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VirtualDeviceOpenFlags {
+    pub read: bool,
+    pub write: bool,
+    pub truncate: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultDevicesOptions {
+    /// Optional deterministic SplitMix64 PRNG seed for `/dev/urandom` & `/dev/random`.
+    /// When `None`, uses OS CSPRNG (`getrandom`).
+    pub random_seed: Option<u64>,
+}
+
+/// Exact SplitMix64 byte filler matching `packages/wasi-host/src/devices.ts` bit-for-bit.
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn fill_bytes(&mut self, buf: &mut [u8]) {
+        let mut i = 0;
+        while i + 8 <= buf.len() {
+            let z = self.next_u64();
+            buf[i..i + 8].copy_from_slice(&z.to_le_bytes());
+            i += 8;
+        }
+        if i < buf.len() {
+            let bytes = self.next_u64().to_le_bytes();
+            let rem = buf.len() - i;
+            buf[i..].copy_from_slice(&bytes[..rem]);
+        }
+    }
+}
+
+/// Runtime-opened virtual device instance.
+pub trait VirtualDeviceInstance: Send {
+    fn device_type(&self) -> VirtualDeviceType;
+    fn size(&self) -> u64 {
+        0
+    }
+    /// Optional hook run before pulling bytes in `write_via_stream` (e.g. `/dev/full` fails immediately).
+    fn on_write_start(&mut self) -> VfsResult<()> {
+        Ok(())
+    }
+    /// Read up to `max_bytes` from this device. Returning an empty `Vec` signals EOF.
+    fn read_chunk(&mut self, offset: u64, max_bytes: usize) -> VfsResult<Vec<u8>>;
+    /// Consume a chunk written by the guest.
+    fn write_chunk(&mut self, chunk: &[u8]) -> VfsResult<()>;
+    /// Called when the guest closes/drops this descriptor.
+    fn close(&mut self) {}
+}
+
+/// Factory/specification for a registered virtual device path.
+pub trait VirtualDeviceSpec: Send + Sync {
+    fn device_type(&self) -> VirtualDeviceType {
+        VirtualDeviceType::CharacterDevice
+    }
+    fn stat_size(&self) -> u64 {
+        0
+    }
+    fn open(&self, flags: VirtualDeviceOpenFlags) -> VfsResult<Box<dyn VirtualDeviceInstance>>;
+}
+
+/// Pluggable userspace `devfs` registry supporting parent chaining (`create_child_overlay`)
+/// so per-child `/dev/fd/<n>` virtual pipes overlay the shared host device table with zero leakage.
+#[derive(Clone)]
+pub struct VirtualDeviceRegistry {
+    parent: Option<Arc<VirtualDeviceRegistry>>,
+    specs: BTreeMap<String, Arc<dyn VirtualDeviceSpec>>,
+}
+
+impl Default for VirtualDeviceRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtualDeviceRegistry {
+    pub fn new() -> Self {
+        Self {
+            parent: None,
+            specs: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_parent(parent: Arc<VirtualDeviceRegistry>) -> Self {
+        Self {
+            parent: Some(parent),
+            specs: BTreeMap::new(),
+        }
+    }
+
+    pub fn register(
+        &mut self,
+        device_path: &str,
+        spec: Arc<dyn VirtualDeviceSpec>,
+    ) -> VfsResult<&mut Self> {
+        let norm = normalize_path(device_path)?;
+        if norm == "/" {
+            return Err(VfsError::new(
+                VfsErrorCode::Einval,
+                "Cannot register a virtual device at root \"/\"",
+            ));
+        }
+        self.specs.insert(norm, spec);
+        Ok(self)
+    }
+
+    pub fn unregister(&mut self, device_path: &str) -> VfsResult<bool> {
+        let norm = normalize_path(device_path)?;
+        Ok(self.specs.remove(&norm).is_some())
+    }
+
+    pub fn get(&self, device_path: &str) -> Option<Arc<dyn VirtualDeviceSpec>> {
+        let norm = normalize_path(device_path).ok()?;
+        if let Some(spec) = self.specs.get(&norm) {
+            return Some(spec.clone());
+        }
+        self.parent.as_ref().and_then(|p| p.get(&norm))
+    }
+
+    pub fn has(&self, device_path: &str) -> bool {
+        self.get(device_path).is_some()
+    }
+
+    fn collect_all_paths(&self, out: &mut BTreeMap<String, Arc<dyn VirtualDeviceSpec>>) {
+        if let Some(parent) = &self.parent {
+            parent.collect_all_paths(out);
+        }
+        for (p, spec) in &self.specs {
+            out.insert(p.clone(), spec.clone());
+        }
+    }
+
+    /// True if `dir_path` is a virtual ancestor directory of at least one registered device (e.g. `/dev`, `/dev/fd`).
+    pub fn is_directory(&self, dir_path: &str) -> bool {
+        let Ok(norm) = normalize_path(dir_path) else {
+            return false;
+        };
+        if norm == "/" {
+            return false;
+        }
+        let prefix = format!("{norm}/");
+        if self.specs.keys().any(|p| p.starts_with(&prefix)) {
+            return true;
+        }
+        self.parent
+            .as_ref()
+            .is_some_and(|p| p.is_directory(&norm))
+    }
+
+    /// List direct children (virtual subdirectories + devices) under `dir_path`.
+    pub fn list_directory(&self, dir_path: &str) -> Vec<VirtualDirEntry> {
+        let Ok(norm) = normalize_path(dir_path) else {
+            return Vec::new();
+        };
+        let prefix = if norm == "/" {
+            "/".to_string()
+        } else {
+            format!("{norm}/")
+        };
+        let mut all = BTreeMap::new();
+        self.collect_all_paths(&mut all);
+
+        let mut children: BTreeMap<String, VirtualDirEntryType> = BTreeMap::new();
+        for (p, spec) in all {
+            let Some(rest) = p.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            if let Some(slash_idx) = rest.find('/') {
+                let sub_dir = &rest[..slash_idx];
+                children.insert(sub_dir.to_string(), VirtualDirEntryType::Directory);
+            } else {
+                children.insert(rest.to_string(), spec.device_type().into());
+            }
+        }
+        children
+            .into_iter()
+            .map(|(name, entry_type)| VirtualDirEntry { name, entry_type })
+            .collect()
+    }
+
+    /// Top-level virtual directories (e.g. `["/dev"]`) for preopen exposure when `cwd != "/"`.
+    pub fn top_level_dirs(&self) -> Vec<String> {
+        let mut all = BTreeMap::new();
+        self.collect_all_paths(&mut all);
+        let mut tops = BTreeSet::new();
+        for p in all.keys() {
+            if let Some(seg) = p.trim_start_matches('/').split('/').next() {
+                if !seg.is_empty() {
+                    tops.insert(format!("/{seg}"));
+                }
+            }
+        }
+        tops.into_iter().collect()
+    }
+
+    /// Create a lightweight child overlay inheriting all devices from `self`.
+    pub fn create_child_overlay(self: &Arc<Self>) -> Self {
+        Self::with_parent(Arc::clone(self))
+    }
+}
+
+// ==================== Built-in POSIX Standard Devices ====================
+
+struct NullDevice;
+impl VirtualDeviceInstance for NullDevice {
+    fn device_type(&self) -> VirtualDeviceType {
+        VirtualDeviceType::CharacterDevice
+    }
+    fn read_chunk(&mut self, _offset: u64, _max_bytes: usize) -> VfsResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn write_chunk(&mut self, _chunk: &[u8]) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+struct NullSpec;
+impl VirtualDeviceSpec for NullSpec {
+    fn open(&self, _flags: VirtualDeviceOpenFlags) -> VfsResult<Box<dyn VirtualDeviceInstance>> {
+        Ok(Box::new(NullDevice))
+    }
+}
+
+struct ZeroDevice;
+impl VirtualDeviceInstance for ZeroDevice {
+    fn device_type(&self) -> VirtualDeviceType {
+        VirtualDeviceType::CharacterDevice
+    }
+    fn read_chunk(&mut self, _offset: u64, max_bytes: usize) -> VfsResult<Vec<u8>> {
+        Ok(vec![0u8; max_bytes.min(64 * 1024)])
+    }
+    fn write_chunk(&mut self, _chunk: &[u8]) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+struct ZeroSpec;
+impl VirtualDeviceSpec for ZeroSpec {
+    fn open(&self, _flags: VirtualDeviceOpenFlags) -> VfsResult<Box<dyn VirtualDeviceInstance>> {
+        Ok(Box::new(ZeroDevice))
+    }
+}
+
+struct FullDevice;
+impl VirtualDeviceInstance for FullDevice {
+    fn device_type(&self) -> VirtualDeviceType {
+        VirtualDeviceType::CharacterDevice
+    }
+    fn on_write_start(&mut self) -> VfsResult<()> {
+        Err(VfsError::new(
+            VfsErrorCode::Enospc,
+            "no space left on device",
+        ))
+    }
+    fn read_chunk(&mut self, _offset: u64, max_bytes: usize) -> VfsResult<Vec<u8>> {
+        Ok(vec![0u8; max_bytes.min(64 * 1024)])
+    }
+    fn write_chunk(&mut self, _chunk: &[u8]) -> VfsResult<()> {
+        Err(VfsError::new(
+            VfsErrorCode::Enospc,
+            "no space left on device",
+        ))
+    }
+}
+
+struct FullSpec;
+impl VirtualDeviceSpec for FullSpec {
+    fn open(&self, _flags: VirtualDeviceOpenFlags) -> VfsResult<Box<dyn VirtualDeviceInstance>> {
+        Ok(Box::new(FullDevice))
+    }
+}
+
+enum RandomSource {
+    Seeded(Arc<Mutex<SplitMix64>>),
+    OsRandom,
+}
+
+impl Clone for RandomSource {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Seeded(s) => Self::Seeded(Arc::clone(s)),
+            Self::OsRandom => Self::OsRandom,
+        }
+    }
+}
+
+struct RandomDevice {
+    src: RandomSource,
+}
+
+impl VirtualDeviceInstance for RandomDevice {
+    fn device_type(&self) -> VirtualDeviceType {
+        VirtualDeviceType::CharacterDevice
+    }
+    fn read_chunk(&mut self, _offset: u64, max_bytes: usize) -> VfsResult<Vec<u8>> {
+        let mut buf = vec![0u8; max_bytes.min(64 * 1024)];
+        match &self.src {
+            RandomSource::Seeded(prng) => prng.lock().unwrap().fill_bytes(&mut buf),
+            RandomSource::OsRandom => {
+                getrandom::fill(&mut buf)
+                    .map_err(|e| VfsError::new(VfsErrorCode::Eio, format!("getrandom: {e}")))?;
+            }
+        }
+        Ok(buf)
+    }
+    fn write_chunk(&mut self, _chunk: &[u8]) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+struct RandomSpec {
+    src: RandomSource,
+}
+
+impl VirtualDeviceSpec for RandomSpec {
+    fn open(&self, _flags: VirtualDeviceOpenFlags) -> VfsResult<Box<dyn VirtualDeviceInstance>> {
+        Ok(Box::new(RandomDevice {
+            src: self.src.clone(),
+        }))
+    }
+}
+
+struct TtySpec;
+impl VirtualDeviceSpec for TtySpec {
+    fn open(&self, _flags: VirtualDeviceOpenFlags) -> VfsResult<Box<dyn VirtualDeviceInstance>> {
+        Err(VfsError::new(
+            VfsErrorCode::Enxio,
+            "no controlling terminal",
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum StdioAliasKind {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+/// Placeholder stdio alias device (overridden per-process by `nanocell-engine` when wiring real pipes).
+struct StdioPlaceholderDevice(StdioAliasKind);
+impl VirtualDeviceInstance for StdioPlaceholderDevice {
+    fn device_type(&self) -> VirtualDeviceType {
+        VirtualDeviceType::CharacterDevice
+    }
+    fn read_chunk(&mut self, _offset: u64, _max_bytes: usize) -> VfsResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn write_chunk(&mut self, _chunk: &[u8]) -> VfsResult<()> {
+        match self.0 {
+            StdioAliasKind::Stdin => Err(VfsError::new(
+                VfsErrorCode::Ebadf,
+                "/dev/stdin is not writable",
+            )),
+            StdioAliasKind::Stdout | StdioAliasKind::Stderr => Ok(()),
+        }
+    }
+}
+
+struct StdioAliasSpec(StdioAliasKind);
+impl VirtualDeviceSpec for StdioAliasSpec {
+    fn open(&self, _flags: VirtualDeviceOpenFlags) -> VfsResult<Box<dyn VirtualDeviceInstance>> {
+        Ok(Box::new(StdioPlaceholderDevice(self.0)))
+    }
+}
+
+/// Register the standard POSIX/Linux virtual devices on a `VirtualDeviceRegistry`:
+/// `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/urandom`, `/dev/random`, `/dev/tty`,
+/// `/dev/stdin` (`/dev/fd/0`), `/dev/stdout` (`/dev/fd/1`), `/dev/stderr` (`/dev/fd/2`).
+pub fn register_default_devices(
+    registry: &mut VirtualDeviceRegistry,
+    opts: DefaultDevicesOptions,
+) -> VfsResult<()> {
+    let random_src = match opts.random_seed {
+        Some(seed) => RandomSource::Seeded(Arc::new(Mutex::new(SplitMix64::new(seed)))),
+        None => RandomSource::OsRandom,
+    };
+    let random_spec: Arc<dyn VirtualDeviceSpec> = Arc::new(RandomSpec { src: random_src });
+    let stdin_spec: Arc<dyn VirtualDeviceSpec> = Arc::new(StdioAliasSpec(StdioAliasKind::Stdin));
+    let stdout_spec: Arc<dyn VirtualDeviceSpec> = Arc::new(StdioAliasSpec(StdioAliasKind::Stdout));
+    let stderr_spec: Arc<dyn VirtualDeviceSpec> = Arc::new(StdioAliasSpec(StdioAliasKind::Stderr));
+
+    registry.register("/dev/null", Arc::new(NullSpec))?;
+    registry.register("/dev/zero", Arc::new(ZeroSpec))?;
+    registry.register("/dev/full", Arc::new(FullSpec))?;
+    registry.register("/dev/urandom", Arc::clone(&random_spec))?;
+    registry.register("/dev/random", random_spec)?;
+    registry.register("/dev/tty", Arc::new(TtySpec))?;
+    registry.register("/dev/stdin", Arc::clone(&stdin_spec))?;
+    registry.register("/dev/fd/0", stdin_spec)?;
+    registry.register("/dev/stdout", Arc::clone(&stdout_spec))?;
+    registry.register("/dev/fd/1", stdout_spec)?;
+    registry.register("/dev/stderr", Arc::clone(&stderr_spec))?;
+    registry.register("/dev/fd/2", stderr_spec)?;
+    Ok(())
+}
+
+pub fn create_default_device_registry(opts: DefaultDevicesOptions) -> VirtualDeviceRegistry {
+    let mut reg = VirtualDeviceRegistry::new();
+    register_default_devices(&mut reg, opts).expect("default device paths are valid");
+    reg
+}
+
+/// Helper for simple static-content custom devices (useful in tests & host extensions).
+pub struct StaticDeviceSpec {
+    pub device_type: VirtualDeviceType,
+    pub content: Vec<u8>,
+}
+
+struct StaticDeviceInstance {
+    device_type: VirtualDeviceType,
+    content: Vec<u8>,
+    eof: bool,
+}
+
+impl VirtualDeviceInstance for StaticDeviceInstance {
+    fn device_type(&self) -> VirtualDeviceType {
+        self.device_type
+    }
+    fn size(&self) -> u64 {
+        self.content.len() as u64
+    }
+    fn read_chunk(&mut self, offset: u64, max_bytes: usize) -> VfsResult<Vec<u8>> {
+        if self.eof {
+            return Ok(Vec::new());
+        }
+        let off = offset as usize;
+        if off >= self.content.len() {
+            self.eof = true;
+            return Ok(Vec::new());
+        }
+        let end = (off + max_bytes).min(self.content.len());
+        let out = self.content[off..end].to_vec();
+        if end >= self.content.len() {
+            self.eof = true;
+        }
+        Ok(out)
+    }
+    fn write_chunk(&mut self, _chunk: &[u8]) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+impl VirtualDeviceSpec for StaticDeviceSpec {
+    fn device_type(&self) -> VirtualDeviceType {
+        self.device_type
+    }
+    fn stat_size(&self) -> u64 {
+        self.content.len() as u64
+    }
+    fn open(&self, _flags: VirtualDeviceOpenFlags) -> VfsResult<Box<dyn VirtualDeviceInstance>> {
+        Ok(Box::new(StaticDeviceInstance {
+            device_type: self.device_type,
+            content: self.content.clone(),
+            eof: false,
+        }))
+    }
+}

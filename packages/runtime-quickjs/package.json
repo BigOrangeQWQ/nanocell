@@ -1,0 +1,27 @@
+{
+  "name": "@nanocell/runtime-quickjs",
+  "version": "0.0.1",
+  "type": "module",
+  "description": "L1 runtime: QuickJS-WASM sandbox for TypeScript/JavaScript agent tools over @nanocell/vfs and @nanocell/wasi-host",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
+    "@nanocell/vfs": "workspace:*",
+    "@nanocell/wasi-host": "workspace:*",
+    "quickjs-emscripten-core": "^0.32.0"
+  },
+  "license": "MIT"
+}

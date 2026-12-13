@@ -1,0 +1,12 @@
+[package]
+name = "nanocell-jaq"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+jaq-all = { version = "0.4.0", default-features = false, features = ["formats", "std-all"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

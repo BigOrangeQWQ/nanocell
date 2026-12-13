@@ -1,0 +1,22 @@
+{
+  "name": "@nanocell/vfs",
+  "version": "0.0.1",
+  "type": "module",
+  "description": "SQLite-backed POSIX virtual filesystem with CAS chunking, snapshots, and CoW overlay for nanocell",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "bench": "pnpm build && node bench/vfs.bench.mjs"
+  },
+  "license": "MIT"
+}

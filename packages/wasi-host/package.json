@@ -1,0 +1,25 @@
+{
+  "name": "@nanocell/wasi-host",
+  "version": "0.0.1",
+  "type": "module",
+  "description": "WASI 0.3 Meta Framework host layer: handle state machine, stream primitives, policy guard, timeout cancellation, audit & command bus",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@nanocell/vfs": "workspace:*",
+    "@bytecodealliance/preview3-shim": "^0.15.0"
+  },
+  "license": "MIT"
+}

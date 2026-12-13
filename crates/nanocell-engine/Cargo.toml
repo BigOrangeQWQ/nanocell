@@ -1,0 +1,20 @@
+[package]
+name = "nanocell-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wasmtime 51 dynamic WASI 0.3 component assembler, custom VFS/devfs host, Tokio process pipes, and AOT cache for nanocell"
+
+[dependencies]
+nanocell-vfs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+libc.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

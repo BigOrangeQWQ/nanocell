@@ -1,0 +1,43 @@
+{
+  "name": "@nanocell/core",
+  "version": "0.0.1",
+  "type": "module",
+  "description": "Nanocell unified orchestrator, tiered L1/L2/L3 router, capability policy guard, and CLI",
+  "bin": {
+    "nanocell": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@nanocell/native": "workspace:*",
+    "@nanocell/runtime-brush": "workspace:*",
+    "@nanocell/runtime-monty": "workspace:*",
+    "@nanocell/runtime-quickjs": "workspace:*",
+    "@nanocell/vfs": "workspace:*",
+    "@nanocell/wasi-host": "workspace:*"
+  },
+  "peerDependencies": {
+    "@nanocell/runtime-wasm-os": "workspace:*"
+  },
+  "peerDependenciesMeta": {
+    "@nanocell/runtime-wasm-os": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@nanocell/runtime-wasm-os": "workspace:*"
+  },
+  "license": "MIT"
+}

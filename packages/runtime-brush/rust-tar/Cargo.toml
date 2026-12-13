@@ -1,0 +1,13 @@
+[package]
+name = "nanocell-tar"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

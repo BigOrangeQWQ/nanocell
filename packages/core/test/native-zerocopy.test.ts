@@ -1,0 +1,145 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  HostAbortedError,
+  NativeVfsAdapter,
+  VfsError,
+  createNanocell,
+} from '../src/index.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const STRINGS_WASM_PATH = path.resolve(__dirname, '../../runtime-brush/wasm/strings.wasm');
+
+describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
+  it('streams 2 MiB pinned stdin zero-copy (>4KiB path) and small stdin (<=4KiB path), returning zero-copy external Buffer stdoutBytes with lazy stdout', async () => {
+    await using cell = createNanocell({ l3: false });
+
+    // Small stdin (<= 4 KiB copy fast path)
+    const small = await cell.execBash('tr a-z A-Z', {
+      stdin: Buffer.from('hello zero-copy\n'),
+    });
+    expect(small.exitCode).toBe(0);
+    expect(Buffer.isBuffer(small.stdoutBytes)).toBe(true);
+    expect(small.stdout).toBe('HELLO ZERO-COPY\n');
+
+    // Large 2 MiB stdin (> 4 KiB pinned V8 Buffer zero-copy path)
+    const bigStdin = Buffer.alloc(2 * 1024 * 1024, 0x41); // 2 MiB of 'A'
+    const t0 = performance.now();
+    const bigRes = await cell.execBash('wc -c', { stdin: bigStdin });
+    const ms = performance.now() - t0;
+    expect(bigRes.exitCode).toBe(0);
+    expect(Buffer.isBuffer(bigRes.stdoutBytes)).toBe(true);
+    expect(bigRes.stdout.trim()).toBe(String(2 * 1024 * 1024));
+    console.log(`[Zero-copy 2 MiB pinned Buffer stdin -> Wasmtime wc -c] ${ms.toFixed(2)} ms`);
+  });
+
+  it('supports zero-allocation NativeVfs.readAtInto straight from SQLite page cache into JS Uint8Array + structured VfsError', () => {
+    using vfs = NativeVfsAdapter.sqlite();
+    vfs.mkdir('/work', { recursive: true });
+    const payload = Buffer.alloc(128 * 1024);
+    for (let i = 0; i < payload.length; i++) {
+      payload[i] = i & 0xff;
+    }
+    vfs.writeFile('/work/blob.bin', payload);
+
+    // Direct read into caller-allocated JS Uint8Array (0 intermediate Buffer allocation)
+    const dst = new Uint8Array(4096);
+    const n = vfs.readAtInto('/work/blob.bin', 65500, dst);
+    expect(n).toBe(4096);
+    expect(Buffer.compare(Buffer.from(dst), payload.subarray(65500, 65500 + 4096))).toBe(0);
+
+    // Structured VfsError fidelity
+    let caught: unknown;
+    try {
+      vfs.readFile('/work/does-not-exist.bin');
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(VfsError);
+    expect((caught as VfsError).code).toBe('ENOENT');
+  });
+
+  it('delivers micro-batched streaming chunks via onStdoutChunk without data loss', async () => {
+    await using cell = createNanocell({ l3: false });
+    const chunks: Uint8Array[] = [];
+    const res = await cell.execBash('seq 1 1000', {
+      onStdoutChunk: (chunk) => {
+        expect(Buffer.isBuffer(chunk)).toBe(true);
+        chunks.push(chunk);
+      },
+    });
+    expect(res.exitCode).toBe(0);
+    const reassembled = Buffer.concat(chunks).toString('utf8');
+    expect(reassembled).toBe(res.stdout);
+    expect(reassembled.startsWith('1\n2\n3\n')).toBe(true);
+    expect(reassembled.endsWith('999\n1000\n')).toBe(true);
+    // Micro-batching should coalesce 1000 lines into far fewer than 1000 N-API callbacks
+    expect(chunks.length).toBeLessThan(100);
+  });
+
+  it('aborts infinite CPU loops cleanly via AbortSignal with atomic VFS rollback', async () => {
+    await using cell = createNanocell({ l3: false });
+    cell.vfs.writeFile('/work/state.txt', 'original\n');
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 40);
+
+    const t0 = performance.now();
+    await expect(
+      cell.execBash('echo mutated > /work/state.txt; while true; do :; done', {
+        signal: ac.signal,
+        atomic: true,
+      })
+    ).rejects.toThrow(HostAbortedError);
+    const elapsed = performance.now() - t0;
+
+    expect(elapsed).toBeLessThan(500);
+    expect(cell.vfs.readTextFile('/work/state.txt')).toBe('original\n');
+    console.log(`[Zero-polling AbortSignal hard abort + atomic rollback] ${elapsed.toFixed(2)} ms`);
+  });
+
+  it('dynamically compiles & registers third-party .wasm bytes asynchronously (zero-copy pinned Buffer)', async () => {
+    await using cell = createNanocell({ l3: false });
+    const wasmBytes = fs.readFileSync(STRINGS_WASM_PATH);
+    const stats = await cell.registerWasmBytes('dyn-strings-napi', wasmBytes);
+    expect(stats.name).toBe('dyn-strings-napi');
+    expect(stats.cwasmBytes).toBeGreaterThan(0);
+
+    cell.vfs.writeFile(
+      '/work/dyn.bin',
+      Buffer.from([0x00, 0x01, ...Buffer.from('napi-dynamic-wasm-ok'), 0x00, 0xff])
+    );
+    const res = await cell.execBash('dyn-strings-napi /work/dyn.bin');
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout.trim()).toBe('napi-dynamic-wasm-ok');
+  });
+
+  it('benchmarks 20x 4-stage pipeline from Node.js 24 via N-API v3 vs legacy JCO', async () => {
+    const script = `cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`;
+
+    // 1. Rust Wasmtime 51 N-API v3 (default)
+    await using nativeCell = createNanocell({ l3: false });
+    nativeCell.vfs.writeFile('/work/words.txt', 'banana\napple\ncherry\napple\nbanana\napple\n');
+    // Warmup
+    const w0 = await nativeCell.execBash(script);
+    expect(w0.stdout).toBe('apple:3\nbanana:2\ncherry:1\n');
+
+    const nativeTimes: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      const t0 = performance.now();
+      const r = await nativeCell.execBash(script);
+      nativeTimes.push(performance.now() - t0);
+      expect(r.exitCode).toBe(0);
+      expect(r.stdout).toBe('apple:3\nbanana:2\ncherry:1\n');
+    }
+    const nativeAvg = nativeTimes.reduce((a, b) => a + b, 0) / nativeTimes.length;
+    const rssMb = process.memoryUsage().rss / (1024 * 1024);
+
+    console.log(
+      `[Node.js 24 -> N-API v3 -> Wasmtime 51 (20x 4-stage pipeline)] avg=${nativeAvg.toFixed(2)}ms min=${Math.min(...nativeTimes).toFixed(2)}ms RSS=${rssMb.toFixed(1)}MiB`
+    );
+    expect(nativeAvg).toBeLessThan(10);
+  });
+});
