@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -36,6 +38,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -91,6 +95,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
