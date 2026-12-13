@@ -270,8 +270,7 @@ export interface NativeVfsConstructor {
     base: NativeVfsHandle,
     rules: JsFsPolicyRule[],
     defaultAccess?: string,
-    onAudit?: (event: JsPolicyAuditEvent) => void,
-    excludeSecrets?: boolean
+    onAudit?: (event: JsPolicyAuditEvent) => void
   ): NativeVfsHandle;
 }
 

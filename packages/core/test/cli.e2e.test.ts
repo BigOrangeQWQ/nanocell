@@ -225,14 +225,6 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
         fs.readFileSync(path.join(outDir, 'exported-artifacts', 'nested', 'b.txt'), 'utf8')
       ).toBe('art2\n');
 
-      // `--exclude-secrets` blocks pulling .env
-      const pullSecret = runCli(
-        ['pull', '--exclude-secrets', '/work/.env', path.join(outDir, 'leaked.env')],
-        { env }
-      );
-      expect(pullSecret.status).toBe(1);
-      expect(fs.existsSync(path.join(outDir, 'leaked.env'))).toBe(false);
-
       // 5. `pull --commit` writes staged CoW changes back to host and clears diff
       const commitRes = runCli(['pull', '--commit', '--json'], { env });
       expect(commitRes.status).toBe(0);

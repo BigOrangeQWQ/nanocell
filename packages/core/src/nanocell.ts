@@ -164,8 +164,8 @@ export interface MountRequestOutcome {
 
 export interface NanocellFsOptions {
   /**
-   * Whether to execute against the raw host-privileged VFS, bypassing `PolicyVfs`,
-   * `excludeSecrets`, and policy audit logging.
+   * Whether to execute against the raw host-privileged VFS, bypassing `PolicyVfs`
+   * and policy audit logging.
    * Default: `false` (enforces sandbox policy, identical to what sandbox code sees).
    */
   privileged?: boolean;
@@ -191,7 +191,7 @@ export interface NanocellSeedFilesOptions extends NanocellFsOptions {
   /**
    * Whether to execute against the raw host-privileged VFS while seeding files.
    * Default: `true` (host bootstrap seeding can write into read-only or policy-restricted paths).
-   * Pass `false` to enforce `PolicyVfs` and `excludeSecrets`.
+   * Pass `false` to enforce `PolicyVfs`.
    */
   privileged?: boolean;
 }
@@ -233,12 +233,12 @@ export interface NanocellFsOps {
  * Policy-aware sandbox filesystem facade exposed at `cell.fs`.
  * Relative paths resolve against `cell.workDir`; absolute paths start at sandbox root `'/'`.
  * Pass `{ privileged: true }` per call, or use `cell.fs.privileged.*` to operate on the raw
- * host-privileged VFS (bypassing `PolicyVfs` and `excludeSecrets`).
+ * host-privileged VFS (bypassing `PolicyVfs`).
  */
 export interface NanocellFs extends NanocellFsOps {
   /**
    * Host-privileged filesystem view with `privileged: true` by default
-   * (bypasses `PolicyVfs`, `excludeSecrets`, and policy audit logging).
+   * (bypasses `PolicyVfs` and policy audit logging).
    */
   readonly privileged: NanocellFsOps;
 }
@@ -273,12 +273,6 @@ export interface NanocellOptions {
   workDir?: string;
   /** Capability policy enforced uniformly across L1, L2, and L3. */
   policy?: PolicyVfsOptions;
-  /**
-   * Opt-in protection denying access to common secret/credential files
-   * (`.env`, `.env.*`, `*.pem`, `*.key`, `.ssh`, `.aws`, etc.) across L1, L2, and L3.
-   * Default: `false`.
-   */
-  excludeSecrets?: boolean;
   /**
    * Host-side approval callback invoked when sandbox code calls `nanocell-mount` / `host.requestMount`
    * (or `cell.requestMount`). When omitted, dynamic mount requests fail closed (`'deny'`).
@@ -594,15 +588,13 @@ export class Nanocell {
       this.vfs.mkdir(this.workDir, { recursive: true });
     }
 
-    const effectivePolicy: PolicyVfsOptions | undefined =
-      opts.policy || opts.excludeSecrets
-        ? {
-            rules: opts.policy?.rules ?? [],
-            defaultAccess: opts.policy?.defaultAccess ?? 'rw',
-            excludeSecrets: opts.excludeSecrets ?? opts.policy?.excludeSecrets ?? false,
-            onAudit: opts.policy?.onAudit,
-          }
-        : undefined;
+    const effectivePolicy: PolicyVfsOptions | undefined = opts.policy
+      ? {
+          rules: opts.policy.rules,
+          defaultAccess: opts.policy.defaultAccess ?? 'rw',
+          onAudit: opts.policy.onAudit,
+        }
+      : undefined;
 
     this.nativeExecVfs =
       this.nativeVfs && effectivePolicy

@@ -56,7 +56,6 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
   it('supports cell.fs.* with relative/absolute paths and privileged option toggling PolicyVfs', async () => {
     await using cell = createNanocell({
       l3: false,
-      excludeSecrets: true,
       policy: {
         rules: [
           { prefix: '/work/ro', access: 'ro' },
@@ -85,12 +84,11 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     cell.fs.rm('sub/nested/moved.txt');
     expect(cell.fs.exists('sub/nested/moved.txt')).toBe(false);
 
-    // Privileged write into policy-restricted (ro, deny, secret) paths succeeds
+    // Privileged write into policy-restricted (ro, deny) paths succeeds
     cell.fs.writeFile('ro/spec.txt', 'v1\n', { recursive: true, privileged: true });
     cell.fs.writeFile('secret/token.txt', 'TOP_SECRET\n', { recursive: true, privileged: true });
-    cell.fs.writeFile('.env', 'API_KEY=123\n', { privileged: true });
 
-    // Default (privileged: false) enforces PolicyVfs + excludeSecrets
+    // Default (privileged: false) enforces PolicyVfs
     expect(cell.fs.readTextFile('ro/spec.txt')).toBe('v1\n');
     expect(() => cell.fs.writeFile('ro/spec.txt', 'mutated')).toThrow(VfsError);
     expect(() => cell.fs.appendFile('ro/spec.txt', 'x')).toThrow(VfsError);
@@ -98,17 +96,14 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
 
     expect(cell.fs.exists('secret/token.txt')).toBe(false);
     expect(() => cell.fs.readTextFile('secret/token.txt')).toThrow(VfsError);
-    expect(cell.fs.exists('.env')).toBe(false);
-    expect(() => cell.fs.readTextFile('.env')).toThrow(VfsError);
-    expect(cell.fs.listDir().map((e) => e.name)).not.toContain('.env');
     expect(cell.fs.listDir().map((e) => e.name)).not.toContain('secret');
 
-    // Passing { privileged: true } bypasses PolicyVfs + excludeSecrets
+    // Passing { privileged: true } bypasses PolicyVfs
     expect(cell.fs.exists('secret/token.txt', { privileged: true })).toBe(true);
     expect(cell.fs.readTextFile('secret/token.txt', { privileged: true })).toBe('TOP_SECRET\n');
-    expect(cell.fs.exists('.env', { privileged: true })).toBe(true);
-    expect(cell.fs.readTextFile('.env', { privileged: true })).toBe('API_KEY=123\n');
-    expect(cell.fs.listDir(undefined, { privileged: true }).map((e) => e.name)).toContain('.env');
+    expect(cell.fs.listDir(undefined, { privileged: true }).map((e) => e.name)).toContain(
+      'secret'
+    );
     cell.fs.writeFile('ro/spec.txt', 'v2\n', { privileged: true });
     expect(cell.fs.readTextFile('ro/spec.txt')).toBe('v2\n');
     cell.fs.rm('secret/token.txt', { privileged: true });
@@ -118,9 +113,11 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
   it('supports cell.seedFiles and cell.fs.seedFiles with privileged default true and opt-in policy enforcement', async () => {
     await using cell = createNanocell({
       l3: false,
-      excludeSecrets: true,
       policy: {
-        rules: [{ prefix: '/work/ro', access: 'ro' }],
+        rules: [
+          { prefix: '/work/ro', access: 'ro' },
+          { prefix: '/work/denied', access: 'deny' },
+        ],
       },
     });
 
@@ -144,15 +141,15 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(cell.fs.readTextFile('/work/fixtures/a.txt')).toBe('alpha\n');
     expect(cell.fs.readTextFile('/work/fixtures/nested/b.txt')).toBe('beta\n');
 
-    // Opt-in policy enforcement (`privileged: false`) rejects writes into ro and secret paths
+    // Opt-in policy enforcement (`privileged: false`) rejects writes into ro and deny paths
     expect(() =>
       cell.seedFiles({ 'ro/blocked.txt': 'nope' }, { privileged: false })
     ).toThrow(VfsError);
     expect(() =>
-      cell.fs.seedFiles({ '.env': 'SECRET=1' }, { privileged: false })
+      cell.fs.seedFiles({ 'denied/blocked.txt': 'nope' }, { privileged: false })
     ).toThrow(VfsError);
     expect(cell.fs.exists('ro/blocked.txt', { privileged: true })).toBe(false);
-    expect(cell.fs.exists('.env', { privileged: true })).toBe(false);
+    expect(cell.fs.exists('denied/blocked.txt', { privileged: true })).toBe(false);
 
     // Works seamlessly with snapshots & diff
     const snap = cell.snapshot('seeded');
@@ -283,7 +280,6 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
   it('supports createNanocell({ files }) with mode, cell.fs.privileged view, and POSIX meta/symlink ops', async () => {
     await using cell = createNanocell({
       l3: false,
-      excludeSecrets: true,
       policy: {
         rules: [
           { prefix: '/work/ro', access: 'ro' },
@@ -293,7 +289,6 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       files: {
         'ro/config.json': '{"v":1}\n',
         'secret/api.key': 'KEY_XYZ\n',
-        '.env': 'TOKEN=abc\n',
         'bin/hello.sh': {
           content: '#!/bin/sh\necho seeded-exec-ok\n',
           mode: 0o755,
@@ -309,16 +304,16 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(runScript.exitCode).toBe(0);
     expect(runScript.stdout.trim()).toBe('seeded-exec-ok');
 
-    // cell.fs.privileged.* bypasses PolicyVfs + excludeSecrets without per-call options
+    // cell.fs.privileged.* bypasses PolicyVfs without per-call options
     expect(cell.fs.exists('secret/api.key')).toBe(false);
-    expect(cell.fs.exists('.env')).toBe(false);
     expect(cell.fs.privileged.exists('secret/api.key')).toBe(true);
     expect(cell.fs.privileged.readTextFile('secret/api.key')).toBe('KEY_XYZ\n');
-    expect(cell.fs.privileged.readTextFile('.env')).toBe('TOKEN=abc\n');
     cell.fs.privileged.writeFile('ro/config.json', '{"v":2}\n');
     expect(cell.fs.readTextFile('ro/config.json')).toBe('{"v":2}\n');
     // Explicit { privileged: false } still overrides the privileged view
-    expect(() => cell.fs.privileged.readTextFile('.env', { privileged: false })).toThrow(VfsError);
+    expect(() => cell.fs.privileged.readTextFile('secret/api.key', { privileged: false })).toThrow(
+      VfsError
+    );
 
     // POSIX metadata & symlink helpers on cell.fs
     cell.fs.chmod('bin/hello.sh', 0o644);

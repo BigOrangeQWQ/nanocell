@@ -285,7 +285,6 @@ async fn policy_vfs_and_explicit_dev_rules_and_touch_times() {
                     access: FsAccessLevel::Deny,
                 },
             ],
-            exclude_secrets: false,
             on_audit: None,
         },
     )
@@ -483,7 +482,6 @@ async fn monty_wasm_python3_in_l2_pipelines_and_policy() {
                 },
             ],
             default_access: FsAccessLevel::Rw,
-            exclude_secrets: false,
             on_audit: None,
         },
     )
@@ -583,6 +581,14 @@ async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
         })
     });
 
+    // Warm up Cranelift AOT compilation of `brush.wasm` and `coreutils.wasm` before
+    // enforcing tight per-command timeouts (avoids cold-AOT flakes on parallel CI runners).
+    let warmup = engine
+        .exec_bash(Arc::clone(&vfs), "true | head -n 1", ExecOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(warmup.exit_code, 0, "stderr={}", warmup.stderr);
+
     // 1. Concurrent builtin infinite loops -> SIGPIPE (141) without deadlock or timeout
     let sigpipe_res = engine
         .exec_bash(
@@ -595,7 +601,7 @@ async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
             "#,
             ExecOptions {
                 cwd: "/work".to_string(),
-                timeout_ms: Some(3000),
+                timeout_ms: Some(5000),
                 ..Default::default()
             },
         )

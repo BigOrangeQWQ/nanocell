@@ -168,8 +168,7 @@ export class NativeVfsAdapter implements InodeVfs {
             this.native,
             opts.rules,
             opts.defaultAccess ?? 'rw',
-            onAudit,
-            opts.excludeSecrets ?? false
+            onAudit
           )
         )
     );

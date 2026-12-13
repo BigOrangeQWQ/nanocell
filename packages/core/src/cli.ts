@@ -46,7 +46,6 @@ Exec Options:
   --timeout <ms>                           Execution timeout in milliseconds
   --mem <mb>                               Memory limit in MiB (L1 QuickJS/Monty or L3 guest RAM)
   --atomic                                 Snapshot VFS before execution and rollback on timeout/error
-  --exclude-secrets                        Block access to .env, *.pem, *.key, .ssh, .aws, etc.
 
 Mount / Pull / Swap Options:
   --ro / --cow                             Mount mode for \`mount\` (default: cow)
@@ -133,7 +132,6 @@ interface ParsedCli {
   fresh: boolean;
   list: boolean;
   rmName?: string;
-  excludeSecrets: boolean;
   cwd?: string;
   timeoutMs?: number;
   memMiB?: number;
@@ -169,7 +167,6 @@ function parseArgs(argv: string[]): ParsedCli {
   let fresh = false;
   let list = false;
   let rmName: string | undefined;
-  let excludeSecrets = false;
   let cwd: string | undefined;
   let timeoutMs: number | undefined;
   let memMiB: number | undefined;
@@ -219,8 +216,6 @@ function parseArgs(argv: string[]): ParsedCli {
       const v = args[++i];
       if (!v) throw new Error(`Missing sandbox name for ${a}`);
       rmName = v;
-    } else if (a === '--exclude-secrets') {
-      excludeSecrets = true;
     } else if (a === '--cwd') {
       cwd = args[++i];
     } else if (a === '--timeout') {
@@ -258,7 +253,6 @@ function parseArgs(argv: string[]): ParsedCli {
     fresh,
     list,
     rmName,
-    excludeSecrets,
     cwd,
     timeoutMs,
     memMiB,
@@ -272,7 +266,7 @@ function parseArgs(argv: string[]): ParsedCli {
 
 function openPersistedSandbox(
   sandboxName: string,
-  opts: { excludeSecrets?: boolean; noL3?: boolean; memMiB?: number } = {}
+  opts: { noL3?: boolean; memMiB?: number } = {}
 ): { cell: Nanocell; mounts: PersistedMount[] } {
   const paths = ensureSandboxDir(sandboxName);
   const state = loadSandboxState(sandboxName);
@@ -287,7 +281,6 @@ function openPersistedSandbox(
   const cell = createNanocell({
     sqliteFilename: paths.vfsPath,
     mounts: mountConfigs.length > 0 ? mountConfigs : undefined,
-    excludeSecrets: opts.excludeSecrets,
     l3: opts.noL3 ? false : opts.memMiB ? { memoryMiB: opts.memMiB } : undefined,
   });
 
@@ -529,7 +522,6 @@ async function handlePullSubcommand(parsed: ParsedCli, sandboxName: string): Pro
   }
 
   const { cell, mounts } = openPersistedSandbox(sandboxName, {
-    excludeSecrets: parsed.excludeSecrets,
     noL3: true,
   });
 
@@ -593,12 +585,11 @@ async function handlePullSubcommand(parsed: ParsedCli, sandboxName: string): Pro
       const normGuest = guestPath.startsWith('/')
         ? normalizePath(guestPath)
         : joinPath(cell.workDir, guestPath);
-      const privileged = !parsed.excludeSecrets;
-      const st = cell.fs.stat(normGuest, { privileged });
+      const st = cell.fs.stat(normGuest, { privileged: true });
       if (st.type !== 'file') {
         throw new Error(`Cannot stream non-file '${normGuest}' (type: ${st.type}) to stdout`);
       }
-      const bytes = cell.fs.readFile(normGuest, { privileged });
+      const bytes = cell.fs.readFile(normGuest, { privileged: true });
       process.stdout.on('error', (err) => {
         if (isBrokenPipeError(err)) {
           process.exit(0);
@@ -614,12 +605,7 @@ async function handlePullSubcommand(parsed: ParsedCli, sandboxName: string): Pro
       return;
     }
 
-    const res = extractGuestPath(
-      cell,
-      guestPath,
-      hostDestArg,
-      !parsed.excludeSecrets
-    );
+    const res = extractGuestPath(cell, guestPath, hostDestArg, true);
 
     if (parsed.json) {
       console.log(JSON.stringify({ sandbox: sandboxName, ...res }, null, 2));
@@ -753,7 +739,6 @@ async function handleExecSubcommand(parsed: ParsedCli, sandboxName: string): Pro
   }
 
   const { cell } = openPersistedSandbox(sandboxName, {
-    excludeSecrets: parsed.excludeSecrets,
     noL3: parsed.noL3,
     memMiB: parsed.memMiB,
   });

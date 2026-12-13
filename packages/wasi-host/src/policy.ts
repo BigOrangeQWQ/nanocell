@@ -34,62 +34,8 @@ export interface PolicyVfsOptions {
   rules: FsPolicyRule[];
   /** Default access level when no rule matches. Default: `'rw'`. */
   defaultAccess?: FsAccessLevel;
-  /**
-   * Opt-in filter denying access to common secret/credential files
-   * (`.env`, `.env.*` except `.example`/`.sample`/`.template`/`.dist`,
-   * `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `.ssh`, `.aws`, `.gnupg`,
-   * `.kube`, `.npmrc`, `.netrc`, `.pypirc`, `id_rsa`, `id_ed25519`, etc.).
-   * Default: `false`.
-   */
-  excludeSecrets?: boolean;
   /** Optional audit sink notified whenever an operation is denied. */
   onAudit?: AuditSink;
-}
-
-const SECRET_EXACT_SEGMENTS = new Set([
-  '.ssh',
-  '.aws',
-  '.gnupg',
-  '.kube',
-  '.npmrc',
-  '.netrc',
-  '.pypirc',
-  'id_rsa',
-  'id_ed25519',
-  'id_ecdsa',
-  'id_dsa',
-]);
-
-const SAFE_ENV_TEMPLATES = new Set([
-  '.env.example',
-  '.env.sample',
-  '.env.template',
-  '.env.dist',
-]);
-
-const SECRET_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx', '.jks'];
-
-/**
- * Returns `true` when `normPath` refers to a common secret/credential file or directory
- * (matches Rust `nanocell_vfs::is_secret_path`).
- */
-export function isSecretPath(normPath: string): boolean {
-  for (const rawSeg of normPath.split('/')) {
-    if (!rawSeg) continue;
-    const seg = rawSeg.toLowerCase();
-    if (SECRET_EXACT_SEGMENTS.has(seg)) {
-      return true;
-    }
-    if (seg === '.env' || (seg.startsWith('.env.') && !SAFE_ENV_TEMPLATES.has(seg))) {
-      return true;
-    }
-    for (const ext of SECRET_EXTENSIONS) {
-      if (seg.endsWith(ext)) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 /**
@@ -105,14 +51,12 @@ export class PolicyVfs implements InodeVfs {
   private readonly inner: Vfs;
   private readonly rules: FsPolicyRule[];
   private readonly defaultAccess: FsAccessLevel;
-  private readonly excludeSecrets: boolean;
   private readonly onAudit?: AuditSink;
   private readonly inodeAccess = new Map<number, { path: string; writable: boolean }>();
 
   constructor(inner: Vfs, opts: PolicyVfsOptions) {
     this.inner = inner;
     this.defaultAccess = opts.defaultAccess ?? 'rw';
-    this.excludeSecrets = opts.excludeSecrets ?? false;
     this.onAudit = opts.onAudit;
     this.rules = opts.rules
       .map((r) => ({ prefix: normalizePath(r.prefix), access: r.access }))
@@ -121,9 +65,6 @@ export class PolicyVfs implements InodeVfs {
 
   resolveAccess(inputPath: string): FsAccessLevel {
     const norm = normalizePath(inputPath);
-    if (this.excludeSecrets && isSecretPath(norm)) {
-      return 'deny';
-    }
     for (const rule of this.rules) {
       if (isSubpathOrEqual(norm, rule.prefix)) {
         return rule.access;

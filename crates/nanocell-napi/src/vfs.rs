@@ -843,7 +843,6 @@ impl NativeVfs {
         default_access: Option<String>,
         #[napi(ts_arg_type = "((event: JsPolicyAuditEvent) => void) | undefined")]
         on_audit: Option<ThreadsafeFunction<JsPolicyAuditEvent, (), JsPolicyAuditEvent, Status, false, true>>,
-        exclude_secrets: Option<bool>,
     ) -> Result<Self> {
         let mut parsed_rules = Vec::with_capacity(rules.len());
         for r in rules {
@@ -915,7 +914,6 @@ impl NativeVfs {
             PolicyVfsOptions {
                 rules: parsed_rules,
                 default_access: default_level,
-                exclude_secrets: exclude_secrets.unwrap_or(false),
                 on_audit: audit_cb,
             },
         )
@@ -1434,7 +1432,6 @@ impl NativeVfs {
                 PolicyVfsOptions {
                     rules: Vec::new(),
                     default_access: FsAccessLevel::Ro,
-                    exclude_secrets: false,
                     on_audit: None,
                 },
             )

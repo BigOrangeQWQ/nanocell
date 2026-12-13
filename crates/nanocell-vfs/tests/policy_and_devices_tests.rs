@@ -59,7 +59,6 @@ fn policy_vfs_blocks_symlink_and_hardlink_escapes() {
                 },
             ],
             default_access: FsAccessLevel::Rw,
-            exclude_secrets: false,
             on_audit: Some(Arc::new(move |ev| {
                 events_cb.lock().unwrap().push(ev);
             })),
@@ -270,7 +269,6 @@ fn devfs_3_policy_explicit_access_for_dev_under_default_deny() {
                     access: FsAccessLevel::Deny,
                 },
             ],
-            exclude_secrets: false,
             on_audit: None,
         },
     )
@@ -336,96 +334,4 @@ fn devfs_4_child_overlay_isolates_per_child_fd_devices() {
         .map(|e| e.name)
         .collect();
     assert_eq!(custom_names, vec!["custom"]);
-}
-
-#[test]
-fn policy_vfs_exclude_secrets_is_opt_in_and_blocks_symlinks() {
-    let setup = || {
-        let mut raw = SqliteVfs::in_memory().unwrap();
-        let rec = WriteFileOptions {
-            recursive: true,
-            mode: None,
-        };
-        raw.write_file("/work/.env", b"API_KEY=secret", rec.clone()).unwrap();
-        raw.write_file("/work/.env.local", b"TOKEN=secret", rec.clone()).unwrap();
-        raw.write_file("/work/.env.example", b"API_KEY=changeme", rec.clone()).unwrap();
-        raw.write_file("/work/sub/cert.pem", b"PEM", rec.clone()).unwrap();
-        raw.write_file("/work/.ssh/id_rsa", b"SSHKEY", rec.clone()).unwrap();
-        raw.write_file("/work/readme.txt", b"hello", rec).unwrap();
-        raw.symlink("/work/.env", "/work/link-to-env").unwrap();
-        raw
-    };
-
-    // Opt-in disabled (default): .env and keys remain accessible
-    let raw_open = setup();
-    let mut policy_open = PolicyVfs::new(
-        raw_open,
-        PolicyVfsOptions {
-            rules: vec![],
-            default_access: FsAccessLevel::Rw,
-            exclude_secrets: false,
-            on_audit: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(policy_open.read_text_file("/work/.env").unwrap(), "API_KEY=secret");
-    assert_eq!(policy_open.read_text_file("/work/sub/cert.pem").unwrap(), "PEM");
-
-    // Opt-in enabled: secrets are denied and hidden from readdir, symlinks cannot bypass
-    let raw_strict = setup();
-    let mut policy_strict = PolicyVfs::new(
-        raw_strict,
-        PolicyVfsOptions {
-            rules: vec![],
-            default_access: FsAccessLevel::Rw,
-            exclude_secrets: true,
-            on_audit: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        policy_strict.read_file("/work/.env").unwrap_err().code,
-        VfsErrorCode::Eacces
-    );
-    assert_eq!(
-        policy_strict.read_file("/work/.env.local").unwrap_err().code,
-        VfsErrorCode::Eacces
-    );
-    assert_eq!(
-        policy_strict.read_file("/work/sub/cert.pem").unwrap_err().code,
-        VfsErrorCode::Eacces
-    );
-    assert_eq!(
-        policy_strict.read_file("/work/.ssh/id_rsa").unwrap_err().code,
-        VfsErrorCode::Eacces
-    );
-    assert_eq!(
-        policy_strict.read_file("/work/link-to-env").unwrap_err().code,
-        VfsErrorCode::Eacces
-    );
-    assert!(!policy_strict.exists("/work/.env"));
-    assert!(!policy_strict.exists("/work/link-to-env"));
-
-    // Safe templates & normal files remain readable
-    assert_eq!(
-        policy_strict.read_text_file("/work/.env.example").unwrap(),
-        "API_KEY=changeme"
-    );
-    assert_eq!(
-        policy_strict.read_text_file("/work/readme.txt").unwrap(),
-        "hello"
-    );
-
-    // readdir hides denied secret entries
-    let names: Vec<String> = policy_strict
-        .readdir("/work")
-        .unwrap()
-        .into_iter()
-        .map(|d| d.name)
-        .collect();
-    assert!(!names.contains(&".env".to_string()));
-    assert!(!names.contains(&".env.local".to_string()));
-    assert!(!names.contains(&".ssh".to_string()));
-    assert!(names.contains(&".env.example".to_string()));
-    assert!(names.contains(&"readme.txt".to_string()));
 }
