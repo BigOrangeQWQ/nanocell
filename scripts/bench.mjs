@@ -92,8 +92,8 @@ async function runMemProbe(mode) {
   if (mode === 'l1-l2') {
     const cell = createNanocell({ l3: false });
     cell.vfs.writeFile('/work/words.txt', 'banana\napple\ncherry\napple\nbanana\napple\n');
-    await cell.runJs(`const x: number = 21 * 2; fs.writeFile('/work/js.txt', String(x)); return x;`);
-    await cell.runPy(`sum(x * x for x in range(10))`);
+    await cell.execJs(`const x: number = 21 * 2; fs.writeFile('/work/js.txt', String(x)); return x;`);
+    await cell.execPy(`sum(x * x for x in range(10))`);
     for (let i = 0; i < 50; i++) {
       await cell.execBash(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
     }
@@ -142,8 +142,8 @@ async function runSpeedBenchmarks() {
   );
 
   // Warmup L1 JS, L1 Py, L2
-  await cell.runJs(`const n: number = 6 * 7; return n;`);
-  await cell.runPy(`sum(range(10))`);
+  await cell.execJs(`const n: number = 6 * 7; return n;`);
+  await cell.execPy(`sum(range(10))`);
   await cell.execBash('echo warmup');
   await cell.execBash(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
   await cell.execBash(`jq -r '.items[] | select(.active) | .name' /work/data.json | rg 'item-2'`);
@@ -152,7 +152,7 @@ async function runSpeedBenchmarks() {
   const l1JsSamples = [];
   for (let i = 0; i < 50; i++) {
     const t0 = performance.now();
-    const r = await cell.runJs(`const x: number = ${i} * 2; return x;`);
+    const r = await cell.execJs(`const x: number = ${i} * 2; return x;`);
     if (r.exitCode !== 0) throw new Error(r.error ?? 'L1 JS failed');
     l1JsSamples.push(performance.now() - t0);
   }
@@ -161,7 +161,7 @@ async function runSpeedBenchmarks() {
   const l1PySamples = [];
   for (let i = 0; i < 50; i++) {
     const t0 = performance.now();
-    const r = await cell.runPy(`sum(x * x for x in range(20))`);
+    const r = await cell.execPy(`sum(x * x for x in range(20))`);
     if (r.exitCode !== 0) throw new Error(r.error ?? 'L1 Py failed');
     l1PySamples.push(performance.now() - t0);
   }

@@ -1,9 +1,13 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import {
   NativeDeviceRegistryAdapter,
   NativeVfsAdapter,
   NativeWasmEngine,
   getSharedNativeEngine,
   isNativeVfsAdapter,
+  type HostMountInfo,
+  type HostMountMode,
   type JsAotLoadStats,
   type JsRegisterWasmOptions,
 } from '@nanocell/native';
@@ -11,16 +15,23 @@ import {
   MountVfs,
   OverlayVfs,
   SqliteVfs,
+  joinPath,
   normalizePath,
   type CommitResult,
   type DiffEntry,
+  type MkdirOptions,
+  type RmOptions,
   type SnapshotInfo,
   type Vfs,
+  type VfsDirent,
   type VfsQuota,
+  type VfsStat,
+  type WriteFileOptions,
 } from '@nanocell/vfs';
 import {
   HostCommandBus,
   MemoryAuditLog,
+  PolicyVfs,
   WasiHost,
   type AuditSink,
   type DefaultDevicesOptions,
@@ -51,7 +62,13 @@ import {
   type L3RuntimeLike,
   type L3RuntimeOptions,
 } from './l3-loader.js';
-import { selectShellTier, type ExecutionTier, type RequestedTier } from './router.js';
+import {
+  isMontyUnsupportedError,
+  isQuickJsUnsupportedError,
+  selectShellTier,
+  type ExecutionTier,
+  type RequestedTier,
+} from './router.js';
 import { createMontyShellHandler, createQuickJsShellHandler } from './shell-shims.js';
 
 export type NanocellL3Config =
@@ -66,21 +83,209 @@ export type NanocellL3Config =
       moduleSpecifier?: string;
     });
 
+export interface NanocellMountConfig {
+  /** Host directory path to mount into the sandbox. */
+  hostDir: string;
+  /** Guest mount path inside the sandbox (e.g. `'/work'`, `'/mnt/data'`). */
+  guestPath: string;
+  /** Mount mode: `'cow'` (Copy-on-Write overlay, default) or `'ro'` (read-only). */
+  mode?: HostMountMode;
+  /**
+   * Shorthand for read-only mount (`true` => `'ro'`, `false` => `'cow'`).
+   * Coexists with `mode`; throws if both are specified with conflicting values.
+   */
+  ro?: boolean;
+  /** Optional SQLite backing file for the CoW upper layer. Default: `':memory:'`. */
+  upperDbFilename?: string;
+}
+
+export interface MountRequestOptions {
+  hostDir: string;
+  guestPath?: string;
+  /** Requested mount mode: `'ro'` (default) or `'cow'`. */
+  mode?: HostMountMode;
+  /**
+   * Shorthand for read-only mount request (`true` => `'ro'`, `false` => `'cow'`).
+   * Coexists with `mode`; throws if both are specified with conflicting values.
+   */
+  ro?: boolean;
+  reason?: string;
+}
+
+function resolveMountMode(
+  opts: { mode?: HostMountMode; ro?: boolean },
+  defaultMode: HostMountMode
+): HostMountMode {
+  if (opts.mode !== undefined && opts.mode !== 'cow' && opts.mode !== 'ro') {
+    throw new Error(`Invalid mount mode '${String(opts.mode)}' (expected 'cow' or 'ro')`);
+  }
+  if (opts.ro !== undefined) {
+    const roMode: HostMountMode = opts.ro ? 'ro' : 'cow';
+    if (opts.mode !== undefined && opts.mode !== roMode) {
+      throw new Error(
+        `Conflicting mount options: mode='${opts.mode}' disagrees with ro=${String(opts.ro)}`
+      );
+    }
+    return roMode;
+  }
+  return opts.mode ?? defaultMode;
+}
+
+export interface MountRequest {
+  hostDir: string;
+  guestPath: string;
+  mode: HostMountMode;
+  reason?: string;
+}
+
+export type MountDecision = HostMountMode | 'deny';
+
+export type MountDecisionResult =
+  | MountDecision
+  | {
+      decision: MountDecision;
+      /** Optional override for the guest mount point. */
+      guestPath?: string;
+      /** Optional human-readable reason (used when denying). */
+      reason?: string;
+    };
+
+export type MountRequestHandler = (
+  req: MountRequest
+) => MountDecisionResult | Promise<MountDecisionResult>;
+
+export interface MountRequestOutcome {
+  granted: boolean;
+  mode: MountDecision;
+  hostDir: string;
+  guestPath: string;
+  reason?: string;
+}
+
+export interface NanocellFsOptions {
+  /**
+   * Whether to execute against the raw host-privileged VFS, bypassing `PolicyVfs`,
+   * `excludeSecrets`, and policy audit logging.
+   * Default: `false` (enforces sandbox policy, identical to what sandbox code sees).
+   */
+  privileged?: boolean;
+}
+
+export type SeedFileValue =
+  | string
+  | Uint8Array
+  | {
+      content: string | Uint8Array;
+      /** Optional POSIX file mode (e.g. `0o755` for executable scripts). */
+      mode?: number;
+    };
+
+export type SeedFilesMap = Record<string, SeedFileValue>;
+
+export interface NanocellSeedFilesOptions extends NanocellFsOptions {
+  /**
+   * Base directory used to resolve relative keys in `files` (absolute paths starting with `'/'`
+   * are used as-is). Default: `cell.workDir` (`'/work'`).
+   */
+  baseDir?: string;
+  /**
+   * Whether to execute against the raw host-privileged VFS while seeding files.
+   * Default: `true` (host bootstrap seeding can write into read-only or policy-restricted paths).
+   * Pass `false` to enforce `PolicyVfs` and `excludeSecrets`.
+   */
+  privileged?: boolean;
+}
+
+export interface NanocellAtomicOptions {
+  /** Optional snapshot label used for the temporary atomic checkpoint. */
+  label?: string;
+}
+
+/**
+ * Ergonomic sandbox filesystem operations.
+ * Relative paths resolve against `cell.workDir`; absolute paths start at sandbox root `'/'`.
+ */
+export interface NanocellFsOps {
+  readFile(filePath: string, opts?: NanocellFsOptions): Uint8Array;
+  readTextFile(filePath: string, opts?: NanocellFsOptions): string;
+  writeFile(
+    filePath: string,
+    data: Uint8Array | string,
+    opts?: WriteFileOptions & NanocellFsOptions
+  ): void;
+  appendFile(filePath: string, data: Uint8Array | string, opts?: NanocellFsOptions): void;
+  listDir(dirPath?: string, opts?: NanocellFsOptions): VfsDirent[];
+  stat(filePath: string, opts?: NanocellFsOptions): VfsStat;
+  lstat(filePath: string, opts?: NanocellFsOptions): VfsStat;
+  exists(filePath: string, opts?: NanocellFsOptions): boolean;
+  mkdir(dirPath: string, opts?: MkdirOptions & NanocellFsOptions): void;
+  rm(filePath: string, opts?: RmOptions & NanocellFsOptions): void;
+  rename(oldPath: string, newPath: string, opts?: NanocellFsOptions): void;
+  copyFile(src: string, dst: string, opts?: NanocellFsOptions): void;
+  chmod(filePath: string, mode: number, opts?: NanocellFsOptions): void;
+  symlink(target: string, linkPath: string, opts?: NanocellFsOptions): void;
+  readlink(filePath: string, opts?: NanocellFsOptions): string;
+  realpath(filePath: string, opts?: NanocellFsOptions): string;
+  seedFiles(files: SeedFilesMap, opts?: NanocellSeedFilesOptions): void;
+}
+
+/**
+ * Policy-aware sandbox filesystem facade exposed at `cell.fs`.
+ * Relative paths resolve against `cell.workDir`; absolute paths start at sandbox root `'/'`.
+ * Pass `{ privileged: true }` per call, or use `cell.fs.privileged.*` to operate on the raw
+ * host-privileged VFS (bypassing `PolicyVfs` and `excludeSecrets`).
+ */
+export interface NanocellFs extends NanocellFsOps {
+  /**
+   * Host-privileged filesystem view with `privileged: true` by default
+   * (bypasses `PolicyVfs`, `excludeSecrets`, and policy audit logging).
+   */
+  readonly privileged: NanocellFsOps;
+}
+
 export interface NanocellOptions {
   /** Provide a custom VFS instance (caller retains ownership unless `ownVfs: true`). */
   vfs?: Vfs;
   /** SQLite backing file path (WAL mode) or `':memory:'` (default). Ignored if `vfs` or `hostDir` is provided. */
   sqliteFilename?: string;
-  /** Optional host directory to mount read-only under `workDir` via `OverlayVfs` (Copy-on-Write isolation). */
+  /** Optional host directory to mount under `workDir` via `OverlayVfs` (Copy-on-Write by default). */
   hostDir?: string;
+  /** Mount mode for `hostDir`: `'cow'` (default) or `'ro'` (read-only). */
+  hostDirMode?: HostMountMode;
+  /**
+   * Shorthand for mounting `hostDir` read-only (`true` => `'ro'`, `false` => `'cow'`).
+   * Coexists with `hostDirMode`; throws if both are specified with conflicting values.
+   */
+  hostDirRo?: boolean;
   /** Optional SQLite file for OverlayVfs upper layer when `hostDir` is used. Default: `':memory:'`. */
   overlayDbFilename?: string;
+  /** Optional additional host directories to mount at startup (`ro` or `cow`). */
+  mounts?: NanocellMountConfig[];
+  /**
+   * Optional initial files to pre-populate into the sandbox VFS on startup
+   * (equivalent to calling `cell.seedFiles(opts.files)` after initialization).
+   * Relative keys resolve against `workDir`; runs with host-privileged VFS access.
+   */
+  files?: SeedFilesMap;
   /** VFS storage quota applied when Nanocell constructs the VFS. */
   quota?: VfsQuota;
   /** Shared working directory exposed identically across L1, L2, and L3. Default: `'/work'`. */
   workDir?: string;
   /** Capability policy enforced uniformly across L1, L2, and L3. */
   policy?: PolicyVfsOptions;
+  /**
+   * Opt-in protection denying access to common secret/credential files
+   * (`.env`, `.env.*`, `*.pem`, `*.key`, `.ssh`, `.aws`, etc.) across L1, L2, and L3.
+   * Default: `false`.
+   */
+  excludeSecrets?: boolean;
+  /**
+   * Host-side approval callback invoked when sandbox code calls `nanocell-mount` / `host.requestMount`
+   * (or `cell.requestMount`). When omitted, dynamic mount requests fail closed (`'deny'`).
+   */
+  onMountRequest?: MountRequestHandler;
+  /** Register `nanocell-mount` and `host.requestMount` commands on `HostCommandBus` (default `true`). */
+  registerMountCommand?: boolean;
   /** Optional custom `VirtualDeviceRegistry` (`devfs`) or default device options (e.g. `{ randomSeed }`). */
   devices?: VirtualDeviceRegistry;
   deviceOptions?: DefaultDevicesOptions;
@@ -106,9 +311,15 @@ export interface NanocellOptions {
 }
 
 export interface NanocellExecOptions {
-  /** Execution tier: `'auto'` (default), `'l1'` (QuickJS TS/JS), `'l2'` (brush + RIIR), `'l3'` (unkernel Linux). */
+  /** Execution tier: `'auto'` (default), `'l1'` (QuickJS TS/JS), `'py'` (Monty Python), `'l2'` (brush + RIIR), `'l3'` (unkernel Linux). */
   tier?: RequestedTier;
-  /** When `tier: 'auto'` and L2 returns exit 127 (command not found), escalate automatically to L3. Default: `true`. */
+  /**
+   * Automatically escalate to L3 when:
+   * - `tier: 'auto'` and L2 hits exit 127 (command not found) or Monty/QuickJS unsupported errors
+   * - `tier: 'py'` and Monty hits `ModuleNotFoundError` / `NotImplementedError`
+   * - `tier: 'l1'` and QuickJS hits ESM module syntax or missing Node.js globals (`require`, `process`, `Buffer`, `fetch`, etc.)
+   * Default: `true`.
+   */
   fallbackToL3?: boolean;
   /** Working directory (default `cell.workDir`, i.e. `'/work'`). */
   cwd?: string;
@@ -131,7 +342,7 @@ export interface NanocellExecOptions {
 
 export interface NanocellExecResult {
   tier: ExecutionTier | 'py';
-  escalatedFrom?: ExecutionTier;
+  escalatedFrom?: ExecutionTier | 'py';
   exitCode: number;
   stdout: string;
   stderr: string;
@@ -139,11 +350,21 @@ export interface NanocellExecResult {
   readonly stdoutBytes?: Uint8Array;
   /** Zero-copy V8 external Buffer transferred from Rust Wasmtime L2 (`0 memcpy`). */
   readonly stderrBytes?: Uint8Array;
-  /** Populated for L1 QuickJS executions that return a value. */
+  /** Populated for L1 QuickJS / Monty executions that return a value. */
   value?: unknown;
+  /** Guest error message if an L1 QuickJS / Monty execution threw (undefined on success). */
+  error?: string;
   stdoutTruncated?: boolean;
   stderrTruncated?: boolean;
   durationMs: number;
+}
+
+export interface NanocellJsExecResult extends QuickJsExecResult {
+  tier: 'l1';
+}
+
+export interface NanocellPyExecResult extends MontyExecResult {
+  tier: 'py';
 }
 
   /**
@@ -155,7 +376,10 @@ export interface NanocellExecResult {
    * - L3 (optional fallback): `@nanocell/runtime-wasm-os` (lazy 128 MiB minimal `unkernel` Wasm-Linux)
    */
 export class Nanocell {
+  /** Raw host-privileged VFS backing this sandbox (bypasses `PolicyVfs`). Prefer `cell.fs` for normal operations. */
   readonly vfs: Vfs;
+  /** Ergonomic sandbox filesystem facade (`privileged: false` by default; pass `{ privileged: true }` to bypass `PolicyVfs`). */
+  readonly fs: NanocellFs;
   readonly host: WasiHost;
   readonly commandBus: HostCommandBus;
   readonly devices: VirtualDeviceRegistry;
@@ -168,10 +392,17 @@ export class Nanocell {
   readonly l3Available: boolean;
 
   private readonly overlayVfs: OverlayVfs | null;
+  private readonly jsMountVfs: MountVfs | null;
+  private readonly jsOverlays = new Map<
+    string,
+    { hostDir: string; mode: HostMountMode; overlay: OverlayVfs }
+  >();
   private readonly nativeVfs: NativeVfsAdapter | null;
   private readonly nativeExecVfs: NativeVfsAdapter | null;
   private readonly nativeDevices: NativeDeviceRegistryAdapter | null;
   private readonly customNativeEngine?: NativeWasmEngine;
+  private readonly quota?: VfsQuota;
+  private readonly onMountRequest?: MountRequestHandler;
   private readonly maxOpenHandles?: number;
   private readonly maxOutputBytes?: number;
   private readonly ownsVfs: boolean;
@@ -231,26 +462,69 @@ export class Nanocell {
     }
 
     this.customNativeEngine = opts.nativeEngine;
+    this.quota = opts.quota;
+    this.onMountRequest = opts.onMountRequest;
     this.maxOpenHandles = opts.maxOpenHandles;
     this.maxOutputBytes = opts.maxOutputBytes;
     const useNative = opts.useNative !== false;
 
+    const hostDirMode = resolveMountMode(
+      { mode: opts.hostDirMode, ro: opts.hostDirRo },
+      'cow'
+    );
+
     if (opts.vfs) {
       this.vfs = opts.vfs;
       this.overlayVfs = opts.vfs instanceof OverlayVfs ? opts.vfs : null;
+      this.jsMountVfs = opts.vfs instanceof MountVfs ? opts.vfs : null;
       this.nativeVfs = useNative && isNativeVfsAdapter(opts.vfs) ? opts.vfs : null;
       this.ownsVfs = false;
     } else if (opts.hostDir) {
       if (useNative) {
-        const nativeOverlay = NativeVfsAdapter.overlay({
-          lowerDir: opts.hostDir,
-          upperFilename: opts.overlayDbFilename ?? ':memory:',
-          quota: opts.quota,
-          mountPoint: this.workDir,
-        });
-        this.vfs = nativeOverlay;
+        if (hostDirMode === 'ro' && this.workDir !== '/') {
+          const nativeSqlite = NativeVfsAdapter.sqlite({
+            filename: ':memory:',
+            quota: opts.quota,
+          });
+          this.vfs = nativeSqlite;
+          this.overlayVfs = null;
+          this.jsMountVfs = null;
+          this.nativeVfs = nativeSqlite;
+          this.mount({
+            hostDir: opts.hostDir,
+            guestPath: this.workDir,
+            mode: 'ro',
+            upperDbFilename: opts.overlayDbFilename,
+          });
+        } else {
+          const nativeOverlay = NativeVfsAdapter.overlay({
+            lowerDir: opts.hostDir,
+            upperFilename: opts.overlayDbFilename ?? ':memory:',
+            quota: opts.quota,
+            mountPoint: this.workDir,
+          });
+          const effectiveNative =
+            hostDirMode === 'ro'
+              ? nativeOverlay.withPolicy({ rules: [], defaultAccess: 'ro' })
+              : nativeOverlay;
+          this.vfs = effectiveNative;
+          this.overlayVfs = null;
+          this.jsMountVfs = null;
+          this.nativeVfs = effectiveNative;
+        }
+      } else if (hostDirMode === 'ro' && this.workDir !== '/') {
+        const rootMem = new SqliteVfs({ filename: ':memory:' });
+        const mount = new MountVfs({ '/': rootMem });
+        this.vfs = mount;
         this.overlayVfs = null;
-        this.nativeVfs = nativeOverlay;
+        this.jsMountVfs = mount;
+        this.nativeVfs = null;
+        this.mount({
+          hostDir: opts.hostDir,
+          guestPath: this.workDir,
+          mode: 'ro',
+          upperDbFilename: opts.overlayDbFilename,
+        });
       } else {
         const overlay = new OverlayVfs({
           lowerDir: opts.hostDir,
@@ -262,10 +536,21 @@ export class Nanocell {
         this.overlayVfs = overlay;
         this.nativeVfs = null;
         if (this.workDir === '/') {
-          this.vfs = overlay;
+          this.vfs =
+            hostDirMode === 'ro'
+              ? new PolicyVfs(overlay, { rules: [], defaultAccess: 'ro' })
+              : overlay;
+          this.jsMountVfs = null;
         } else {
           const rootMem = new SqliteVfs({ filename: ':memory:' });
-          this.vfs = new MountVfs({ '/': rootMem, [this.workDir]: overlay });
+          const mount = new MountVfs({ '/': rootMem, [this.workDir]: overlay });
+          this.vfs = mount;
+          this.jsMountVfs = mount;
+          this.jsOverlays.set(this.workDir, {
+            hostDir: path.resolve(opts.hostDir),
+            mode: 'cow',
+            overlay,
+          });
         }
       }
       this.ownsVfs = true;
@@ -277,16 +562,31 @@ export class Nanocell {
         });
         this.vfs = nativeSqlite;
         this.nativeVfs = nativeSqlite;
+        this.jsMountVfs = null;
       } else {
         const sqlite = new SqliteVfs({
           filename: opts.sqliteFilename ?? ':memory:',
           quota: opts.quota,
         });
-        this.vfs = sqlite;
+        if (opts.mounts && opts.mounts.length > 0) {
+          const mount = new MountVfs({ '/': sqlite });
+          this.vfs = mount;
+          this.jsMountVfs = mount;
+        } else {
+          this.vfs = sqlite;
+          this.jsMountVfs = null;
+        }
         this.nativeVfs = null;
       }
       this.overlayVfs = null;
       this.ownsVfs = true;
+    }
+
+    // Apply initial declarative host mounts before ensuring workDir exists
+    if (opts.mounts && opts.mounts.length > 0) {
+      for (const m of opts.mounts) {
+        this.mount(m);
+      }
     }
 
     // Ensure shared workDir exists so L1, L2, and L3 observe identical absolute paths
@@ -294,9 +594,19 @@ export class Nanocell {
       this.vfs.mkdir(this.workDir, { recursive: true });
     }
 
+    const effectivePolicy: PolicyVfsOptions | undefined =
+      opts.policy || opts.excludeSecrets
+        ? {
+            rules: opts.policy?.rules ?? [],
+            defaultAccess: opts.policy?.defaultAccess ?? 'rw',
+            excludeSecrets: opts.excludeSecrets ?? opts.policy?.excludeSecrets ?? false,
+            onAudit: opts.policy?.onAudit,
+          }
+        : undefined;
+
     this.nativeExecVfs =
-      this.nativeVfs && opts.policy
-        ? this.nativeVfs.withPolicy(opts.policy, this.auditSink)
+      this.nativeVfs && effectivePolicy
+        ? this.nativeVfs.withPolicy(effectivePolicy, this.auditSink)
         : this.nativeVfs;
     this.nativeDevices = this.nativeVfs
       ? new NativeDeviceRegistryAdapter({ randomSeed: opts.deviceOptions?.randomSeed })
@@ -305,7 +615,7 @@ export class Nanocell {
     this.commandBus = new HostCommandBus({ onAudit: this.auditSink });
     this.host = new WasiHost({
       vfs: this.vfs,
-      policy: opts.policy,
+      policy: effectivePolicy,
       commandBus: this.commandBus,
       devices: opts.devices,
       deviceOptions: opts.deviceOptions,
@@ -314,6 +624,72 @@ export class Nanocell {
       maxOutputBytes: opts.maxOutputBytes,
     });
     this.devices = this.host.devices;
+
+    const resolveGuestPath = (p: string): string =>
+      p.startsWith('/') ? normalizePath(p) : joinPath(this.workDir, p);
+    const createFsView = (defaultPrivileged: boolean): NanocellFsOps => {
+      const pickVfs = (privileged?: boolean): Vfs =>
+        (privileged ?? defaultPrivileged) ? this.vfs : this.host.vfs;
+      return {
+        readFile: (filePath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).readFile(resolveGuestPath(filePath)),
+        readTextFile: (filePath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).readTextFile(resolveGuestPath(filePath)),
+        writeFile: (filePath, data, fsOpts) =>
+          pickVfs(fsOpts?.privileged).writeFile(resolveGuestPath(filePath), data, {
+            recursive: fsOpts?.recursive,
+            mode: fsOpts?.mode,
+          }),
+        appendFile: (filePath, data, fsOpts) =>
+          pickVfs(fsOpts?.privileged).appendFile(resolveGuestPath(filePath), data),
+        listDir: (dirPath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).readdir(resolveGuestPath(dirPath ?? this.workDir)),
+        stat: (filePath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).stat(resolveGuestPath(filePath)),
+        lstat: (filePath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).lstat(resolveGuestPath(filePath)),
+        exists: (filePath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).exists(resolveGuestPath(filePath)),
+        mkdir: (dirPath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).mkdir(resolveGuestPath(dirPath), {
+            recursive: fsOpts?.recursive,
+            mode: fsOpts?.mode,
+          }),
+        rm: (filePath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).rm(resolveGuestPath(filePath), {
+            recursive: fsOpts?.recursive,
+            force: fsOpts?.force,
+          }),
+        rename: (oldPath, newPath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).rename(resolveGuestPath(oldPath), resolveGuestPath(newPath)),
+        copyFile: (src, dst, fsOpts) =>
+          pickVfs(fsOpts?.privileged).copyFile(resolveGuestPath(src), resolveGuestPath(dst)),
+        chmod: (filePath, mode, fsOpts) =>
+          pickVfs(fsOpts?.privileged).chmod(resolveGuestPath(filePath), mode),
+        symlink: (target, linkPath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).symlink(target, resolveGuestPath(linkPath)),
+        readlink: (filePath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).readlink(resolveGuestPath(filePath)),
+        realpath: (filePath, fsOpts) =>
+          pickVfs(fsOpts?.privileged).realpath(resolveGuestPath(filePath)),
+        seedFiles: (files, seedOpts) => {
+          this.seedFiles(files, seedOpts);
+        },
+      };
+    };
+
+    this.fs = {
+      ...createFsView(false),
+      privileged: createFsView(true),
+    };
+
+    if (opts.files) {
+      this.seedFiles(opts.files);
+    }
+
+    if (opts.registerMountCommand !== false) {
+      this.registerMountCommands();
+    }
 
     if (opts.registerShellInterpreters !== false) {
       const qjsHandler = createQuickJsShellHandler(
@@ -431,20 +807,28 @@ export class Nanocell {
     return this._l3?.booted ?? false;
   }
 
-  /** Run TypeScript/JavaScript code directly on L1 (`@nanocell/runtime-quickjs`). */
-  async runJs(code: string, opts: QuickJsExecOptions = {}): Promise<QuickJsExecResult> {
-    return this.l1.exec(code, {
+  /** Execute TypeScript/JavaScript code directly on L1 (`@nanocell/runtime-quickjs`). */
+  async execJs(code: string, opts: QuickJsExecOptions = {}): Promise<NanocellJsExecResult> {
+    const res = await this.l1.exec(code, {
       cwd: this.workDir,
       ...opts,
     });
+    return {
+      tier: 'l1',
+      ...res,
+    };
   }
 
-  /** Run Python code directly on L1 (`@nanocell/runtime-monty`). */
-  async runPy(code: string, opts: MontyExecOptions = {}): Promise<MontyExecResult> {
-    return this.py.exec(code, {
+  /** Execute Python code directly on L1 (`@nanocell/runtime-monty`). */
+  async execPy(code: string, opts: MontyExecOptions = {}): Promise<NanocellPyExecResult> {
+    const res = await this.py.exec(code, {
       cwd: this.workDir,
       ...opts,
     });
+    return {
+      tier: 'py',
+      ...res,
+    };
   }
 
   /** Run a bash script directly on L2 (Rust Wasmtime 51 zero-copy engine by default, with JS fallback for custom VFS). */
@@ -524,64 +908,153 @@ export class Nanocell {
 
   /**
    * Unified tiered execution entry point:
-   * - `tier: 'l1'` -> QuickJS-WASM TS/JS sandbox
+   * - `tier: 'l1'` -> QuickJS-WASM TS/JS sandbox (auto-escalates unsupported Node/ESM APIs to L3 when available)
+   * - `tier: 'py'` -> Monty Python sandbox (auto-escalates `ModuleNotFoundError` / `NotImplementedError` to L3 when available)
    * - `tier: 'l2'` -> Brush + RIIR WASI 0.3 toolbox
    * - `tier: 'l3'` -> Minimal `unkernel` Wasm-Linux
    * - `tier: 'auto'` (default) -> Routes Linux/archive/missing-in-L2 workloads to L3,
-   *   runs fast Bash + RIIR on L2, and optionally escalates exit-127 commands to L3.
+   *   runs fast Bash + RIIR on L2, and optionally escalates exit-127 or Monty/QuickJS unsupported errors to L3.
    */
   async exec(scriptOrCode: string, opts: NanocellExecOptions = {}): Promise<NanocellExecResult> {
     const requested = opts.tier ?? 'auto';
+    // Native Linux PATH excluding `/run/kw/bin` so L3 escalations from L1/L2 interpreters
+    // run a real Linux `python3`/`node` instead of looping back into Nanocell's HostCommandBus shims.
+    const l3NativeEnv = (extra?: Record<string, string>): Record<string, string> => ({
+      PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+      ...(extra ?? {}),
+    });
+    const isMissingInL3 = (res: NanocellExecResult): boolean =>
+      res.exitCode === 127 ||
+      (res.exitCode !== 0 &&
+        /(?:not found|No such file or directory)/i.test(res.stderr) &&
+        !res.stdout);
+
     if (requested === 'l1') {
-      const res = await this.runJs(scriptOrCode, {
-        cwd: opts.cwd ?? this.workDir,
-        env: opts.env,
-        stdin: opts.stdin,
-        timeoutMs: opts.timeoutMs,
-        signal: opts.signal,
-        maxOutputBytes: opts.maxOutputBytes,
-        onStdoutChunk: opts.onStdoutChunk,
-        onStderrChunk: opts.onStderrChunk,
-        atomic: opts.atomic,
-        rollbackOnError: opts.rollbackOnNonZeroExit ?? true,
-        ...(opts.quickjs ?? {}),
-      });
-      return {
-        tier: 'l1',
-        exitCode: res.exitCode,
-        value: res.value,
-        stdout: res.stdout,
-        stderr: res.stderr,
-        stdoutTruncated: res.stdoutTruncated,
-        stderrTruncated: res.stderrTruncated,
-        durationMs: res.durationMs,
-      };
+      const allowFallback = opts.fallbackToL3 !== false && this.l3Available;
+      const preSnap = allowFallback ? this.vfs.snapshot('__nanocell_l1_escalate') : null;
+      try {
+        const res = await this.execJs(scriptOrCode, {
+          cwd: opts.cwd ?? this.workDir,
+          env: opts.env,
+          stdin: opts.stdin,
+          timeoutMs: opts.timeoutMs,
+          signal: opts.signal,
+          maxOutputBytes: opts.maxOutputBytes,
+          onStdoutChunk: opts.onStdoutChunk,
+          onStderrChunk: opts.onStderrChunk,
+          atomic: opts.atomic,
+          rollbackOnError: opts.rollbackOnNonZeroExit ?? true,
+          ...(opts.quickjs ?? {}),
+        });
+
+        if (
+          allowFallback &&
+          res.exitCode !== 0 &&
+          isQuickJsUnsupportedError(res.error ?? res.stderr)
+        ) {
+          if (preSnap) {
+            this.vfs.rollback(preSnap.id);
+          }
+          const usesEsm = /\b(?:import|export)\b/.test(scriptOrCode);
+          const nodeArgv: readonly [string, ...string[]] = usesEsm
+            ? ['node', '--input-type=module', '-e', scriptOrCode]
+            : ['node', '-e', scriptOrCode];
+          try {
+            const l3Res = await this.execLinux(nodeArgv, {
+              cwd: opts.cwd ?? this.workDir,
+              env: l3NativeEnv(opts.env),
+              stdin: opts.stdin,
+              timeoutMs: opts.timeoutMs,
+              signal: opts.signal,
+              maxOutputBytes: opts.maxOutputBytes,
+              atomic: opts.atomic,
+              rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+            });
+            if (!isMissingInL3(l3Res)) {
+              return {
+                ...l3Res,
+                escalatedFrom: 'l1',
+              };
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!/ENOENT|not found|No such file/i.test(msg)) {
+              throw err;
+            }
+          }
+        }
+        return res;
+      } finally {
+        if (preSnap) {
+          try {
+            this.vfs.deleteSnapshot(preSnap.id);
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
 
     if (requested === 'py') {
-      const res = await this.runPy(scriptOrCode, {
-        cwd: opts.cwd ?? this.workDir,
-        env: opts.env,
-        stdin: opts.stdin,
-        timeoutMs: opts.timeoutMs,
-        signal: opts.signal,
-        maxOutputBytes: opts.maxOutputBytes,
-        onStdoutChunk: opts.onStdoutChunk,
-        onStderrChunk: opts.onStderrChunk,
-        atomic: opts.atomic,
-        rollbackOnError: opts.rollbackOnNonZeroExit ?? true,
-        ...(opts.monty ?? {}),
-      });
-      return {
-        tier: 'py',
-        exitCode: res.exitCode,
-        value: res.value,
-        stdout: res.stdout,
-        stderr: res.stderr,
-        stdoutTruncated: res.stdoutTruncated,
-        stderrTruncated: res.stderrTruncated,
-        durationMs: res.durationMs,
-      };
+      const allowFallback = opts.fallbackToL3 !== false && this.l3Available;
+      const preSnap = allowFallback ? this.vfs.snapshot('__nanocell_py_escalate') : null;
+      try {
+        const res = await this.execPy(scriptOrCode, {
+          cwd: opts.cwd ?? this.workDir,
+          env: opts.env,
+          stdin: opts.stdin,
+          timeoutMs: opts.timeoutMs,
+          signal: opts.signal,
+          maxOutputBytes: opts.maxOutputBytes,
+          onStdoutChunk: opts.onStdoutChunk,
+          onStderrChunk: opts.onStderrChunk,
+          atomic: opts.atomic,
+          rollbackOnError: opts.rollbackOnNonZeroExit ?? true,
+          ...(opts.monty ?? {}),
+        });
+
+        if (
+          allowFallback &&
+          res.exitCode !== 0 &&
+          isMontyUnsupportedError(res.error ?? res.stderr)
+        ) {
+          if (preSnap) {
+            this.vfs.rollback(preSnap.id);
+          }
+          try {
+            const l3Res = await this.execLinux(['python3', '-c', scriptOrCode], {
+              cwd: opts.cwd ?? this.workDir,
+              env: l3NativeEnv(opts.env),
+              stdin: opts.stdin,
+              timeoutMs: opts.timeoutMs,
+              signal: opts.signal,
+              maxOutputBytes: opts.maxOutputBytes,
+              atomic: opts.atomic,
+              rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+            });
+            if (!isMissingInL3(l3Res)) {
+              return {
+                ...l3Res,
+                escalatedFrom: 'py',
+              };
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!/ENOENT|not found|No such file/i.test(msg)) {
+              throw err;
+            }
+          }
+        }
+        return res;
+      } finally {
+        if (preSnap) {
+          try {
+            this.vfs.deleteSnapshot(preSnap.id);
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
 
     const chosen = selectShellTier(scriptOrCode, requested, {
@@ -600,7 +1073,8 @@ export class Nanocell {
       });
     }
 
-    // Run on L2 first; if `tier === 'auto'`, L3 is available, and `fallbackToL3 !== false`, escalate on exit 127
+    // Run on L2 first; if `tier === 'auto'`, L3 is available, and `fallbackToL3 !== false`,
+    // escalate on exit 127 (command not found) or Monty/QuickJS unsupported errors.
     const allowFallback = requested === 'auto' && opts.fallbackToL3 !== false && this.l3Available;
     const preSnap = allowFallback ? this.vfs.snapshot('__nanocell_l2_escalate') : null;
 
@@ -618,13 +1092,18 @@ export class Nanocell {
         rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
       });
 
-      if (allowFallback && l2Res.exitCode === 127 && /command not found/i.test(l2Res.stderr)) {
+      const isCmdNotFound = l2Res.exitCode === 127 && /command not found/i.test(l2Res.stderr);
+      const isInterpreterUnsupported =
+        l2Res.exitCode !== 0 &&
+        (isMontyUnsupportedError(l2Res.stderr) || isQuickJsUnsupportedError(l2Res.stderr));
+
+      if (allowFallback && (isCmdNotFound || isInterpreterUnsupported)) {
         if (preSnap) {
           this.vfs.rollback(preSnap.id);
         }
         const l3Res = await this.execLinux(scriptOrCode, {
           cwd: opts.cwd ?? this.workDir,
-          env: opts.env,
+          env: isInterpreterUnsupported ? l3NativeEnv(opts.env) : opts.env,
           stdin: opts.stdin,
           timeoutMs: opts.timeoutMs,
           signal: opts.signal,
@@ -632,6 +1111,9 @@ export class Nanocell {
           atomic: opts.atomic,
           rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
         });
+        if (isInterpreterUnsupported && isMissingInL3(l3Res)) {
+          return l2Res;
+        }
         return {
           ...l3Res,
           escalatedFrom: 'l2',
@@ -650,10 +1132,68 @@ export class Nanocell {
     }
   }
 
-  // --- VFS Snapshot / Rollback / Overlay helpers ---
+  // --- VFS Seeding / Snapshot / Rollback / Overlay helpers ---
+
+  /**
+   * Bulk-write initial files into the sandbox filesystem (creating parent directories automatically).
+   * Relative keys resolve against `opts.baseDir ?? cell.workDir`; absolute keys start at `'/'`.
+   * Values may be `string`, `Uint8Array`, or `{ content, mode }` (e.g. `{ content, mode: 0o755 }`).
+   * Runs against the raw host-privileged VFS by default (`privileged: true`) so host code can seed
+   * read-only or policy-restricted paths; pass `{ privileged: false }` to enforce `PolicyVfs`.
+   */
+  seedFiles(files: SeedFilesMap, opts?: NanocellSeedFilesOptions): this {
+    const baseDir = normalizePath(opts?.baseDir ?? this.workDir);
+    const targetVfs = opts?.privileged === false ? this.host.vfs : this.vfs;
+    for (const [rawPath, entry] of Object.entries(files)) {
+      const targetPath = rawPath.startsWith('/')
+        ? normalizePath(rawPath)
+        : joinPath(baseDir, rawPath);
+      if (typeof entry === 'string' || entry instanceof Uint8Array) {
+        targetVfs.writeFile(targetPath, entry, { recursive: true });
+      } else {
+        targetVfs.writeFile(targetPath, entry.content, {
+          recursive: true,
+          mode: entry.mode,
+        });
+      }
+    }
+    return this;
+  }
+
+  /**
+   * Run a multi-step sync or async workflow inside a VFS snapshot transaction.
+   * Automatically rolls back all VFS mutations if `fn` throws or rejects, and removes
+   * the temporary snapshot once finished.
+   */
+  async atomic<T>(
+    fn: (cell: this) => Promise<T> | T,
+    opts?: NanocellAtomicOptions
+  ): Promise<T> {
+    const snap = this.vfs.snapshot(opts?.label ?? '__nanocell_atomic');
+    try {
+      return await fn(this);
+    } catch (err) {
+      try {
+        this.vfs.rollback(snap.id);
+      } catch {
+        // Preserve original error if rollback fails
+      }
+      throw err;
+    } finally {
+      try {
+        this.vfs.deleteSnapshot(snap.id);
+      } catch {
+        // ignore snapshot cleanup error
+      }
+    }
+  }
 
   snapshot(label?: string): SnapshotInfo {
     return this.vfs.snapshot(label);
+  }
+
+  listSnapshots(): SnapshotInfo[] {
+    return this.vfs.listSnapshots();
   }
 
   rollback(snapshotId: string): void {
@@ -664,26 +1204,338 @@ export class Nanocell {
     return this.vfs.diff(fromSnapshotId, toSnapshotId);
   }
 
-  /** Diff staged CoW changes against `hostDir` (only available when created with `hostDir`). */
-  diffFromHost(): DiffEntry[] {
-    if (this.nativeVfs?.hasOverlay()) {
-      return this.nativeVfs.diffFromLower();
-    }
-    if (!this.overlayVfs) {
-      throw new Error('diffFromHost() requires Nanocell to be initialized with `hostDir`');
-    }
-    return this.overlayVfs.diffFromLower();
+  deleteSnapshot(snapshotId: string): void {
+    this.vfs.deleteSnapshot(snapshotId);
   }
 
-  /** Commit staged CoW changes back to `hostDir` (only available when created with `hostDir`). */
-  commitToHost(): CommitResult {
-    if (this.nativeVfs?.hasOverlay()) {
-      return this.nativeVfs.commitToHost();
+  /** Diff staged CoW changes against a mounted host directory (defaults to primary CoW mount). */
+  diffFromHost(guestPath?: string): DiffEntry[] {
+    if (this.nativeVfs) {
+      if (!this.nativeVfs.hasOverlay() && !guestPath) {
+        throw new Error('diffFromHost() requires at least one CoW host mount');
+      }
+      return this.nativeVfs.diffFromLower(guestPath);
     }
-    if (!this.overlayVfs) {
-      throw new Error('commitToHost() requires Nanocell to be initialized with `hostDir`');
+    if (guestPath) {
+      const rec = this.jsOverlays.get(normalizePath(guestPath));
+      if (!rec) {
+        throw new Error(`No host overlay mounted at '${guestPath}'`);
+      }
+      return rec.overlay.diffFromLower();
     }
-    return this.overlayVfs.commitToHost();
+    if (this.overlayVfs) {
+      return this.overlayVfs.diffFromLower();
+    }
+    for (const rec of this.jsOverlays.values()) {
+      if (rec.mode === 'cow') return rec.overlay.diffFromLower();
+    }
+    throw new Error('diffFromHost() requires Nanocell to be initialized with `hostDir` or a CoW mount');
+  }
+
+  /** Commit staged CoW changes back to the mounted host directory (defaults to primary CoW mount). */
+  commitToHost(opts?: { checkCaseConflicts?: boolean; guestPath?: string }): CommitResult {
+    if (this.nativeVfs) {
+      if (!this.nativeVfs.hasOverlay() && !opts?.guestPath) {
+        throw new Error('commitToHost() requires at least one CoW host mount');
+      }
+      return this.nativeVfs.commitToHost(opts);
+    }
+    if (opts?.guestPath) {
+      const rec = this.jsOverlays.get(normalizePath(opts.guestPath));
+      if (!rec) {
+        throw new Error(`No host overlay mounted at '${opts.guestPath}'`);
+      }
+      return rec.overlay.commitToHost();
+    }
+    if (this.overlayVfs) {
+      return this.overlayVfs.commitToHost();
+    }
+    for (const rec of this.jsOverlays.values()) {
+      if (rec.mode === 'cow') return rec.overlay.commitToHost();
+    }
+    throw new Error('commitToHost() requires Nanocell to be initialized with `hostDir` or a CoW mount');
+  }
+
+  // --- Dynamic Host Directory Mounts ---
+
+  /**
+   * Dynamically mount a host directory at `guestPath` (`'cow'` or `'ro'`).
+   * Immediately visible across L1, L2, and L3 without restarting the sandbox.
+   */
+  mount(cfg: NanocellMountConfig): HostMountInfo {
+    const absHost = path.resolve(cfg.hostDir);
+    const normGuest = normalizePath(cfg.guestPath);
+    const mode: HostMountMode = resolveMountMode(cfg, 'cow');
+
+    if (this.nativeVfs) {
+      this.nativeVfs.mountHostDir({
+        guestPath: normGuest,
+        hostDir: absHost,
+        mode,
+        upperFilename: cfg.upperDbFilename,
+        quota: this.quota,
+      });
+      return { guestPath: normGuest, hostDir: absHost, mode };
+    }
+
+    if (!this.jsMountVfs) {
+      throw new Error(
+        'Dynamic mount() requires native VFS (default) or a MountVfs root in non-native mode'
+      );
+    }
+    if (normGuest === '/' || normGuest === '/dev' || normGuest.startsWith('/dev/')) {
+      throw new Error(`Cannot mount host directory at reserved path '${normGuest}'`);
+    }
+    const overlay = new OverlayVfs({
+      lowerDir: absHost,
+      upperOptions: {
+        filename: cfg.upperDbFilename ?? ':memory:',
+        quota: this.quota,
+      },
+    });
+    const childVfs: Vfs =
+      mode === 'ro'
+        ? new PolicyVfs(overlay, { rules: [], defaultAccess: 'ro' })
+        : overlay;
+    this.jsMountVfs.mount(normGuest, childVfs);
+    this.jsOverlays.set(normGuest, { hostDir: absHost, mode, overlay });
+    return { guestPath: normGuest, hostDir: absHost, mode };
+  }
+
+  /** Dynamically unmount a previously mounted host directory at `guestPath`. */
+  unmount(guestPath: string): void {
+    const normGuest = normalizePath(guestPath);
+    if (this.nativeVfs) {
+      this.nativeVfs.unmount(normGuest);
+    } else if (this.jsMountVfs) {
+      this.jsMountVfs.unmount(normGuest);
+      this.jsOverlays.delete(normGuest);
+    } else {
+      throw new Error('Dynamic unmount() requires native VFS or a MountVfs root');
+    }
+    this.auditSink({
+      ts: Date.now(),
+      kind: 'mount.unmounted',
+      guestPath: normGuest,
+    });
+  }
+
+  /** List all currently active host directory mounts. */
+  listMounts(): HostMountInfo[] {
+    if (this.nativeVfs) {
+      return this.nativeVfs.listMounts();
+    }
+    return Array.from(this.jsOverlays.entries())
+      .map(([guestPath, rec]) => ({
+        guestPath,
+        hostDir: rec.hostDir,
+        mode: rec.mode,
+      }))
+      .sort((a, b) => a.guestPath.localeCompare(b.guestPath));
+  }
+
+  /**
+   * Request mounting a host directory through the host's `onMountRequest` approval handler.
+   * Always fails closed (`'deny'`) when no `onMountRequest` handler is configured.
+   */
+  async requestMount(req: MountRequestOptions): Promise<MountRequestOutcome> {
+    const absHost = path.resolve(req.hostDir);
+    const baseName =
+      path.basename(absHost).replace(/[^a-zA-Z0-9._-]/g, '_') || 'host';
+    const guestPath = normalizePath(req.guestPath ?? `/mnt/${baseName}`);
+    const requestedMode: HostMountMode = resolveMountMode(req, 'ro');
+
+    if (guestPath === '/' || guestPath === '/dev' || guestPath.startsWith('/dev/')) {
+      const reason = `cannot mount at reserved guest path '${guestPath}'`;
+      this.auditSink({ ts: Date.now(), kind: 'mount.denied', hostDir: absHost, guestPath, reason });
+      return { granted: false, mode: 'deny', hostDir: absHost, guestPath, reason };
+    }
+
+    if (!fs.existsSync(absHost) || !fs.statSync(absHost).isDirectory()) {
+      const reason = `host directory does not exist: ${absHost}`;
+      this.auditSink({ ts: Date.now(), kind: 'mount.denied', hostDir: absHost, guestPath, reason });
+      return { granted: false, mode: 'deny', hostDir: absHost, guestPath, reason };
+    }
+
+    this.auditSink({
+      ts: Date.now(),
+      kind: 'mount.requested',
+      hostDir: absHost,
+      guestPath,
+      mode: requestedMode,
+      reason: req.reason,
+    });
+
+    if (!this.onMountRequest) {
+      const reason = 'mount request denied (no host approval handler configured)';
+      this.auditSink({ ts: Date.now(), kind: 'mount.denied', hostDir: absHost, guestPath, reason });
+      return { granted: false, mode: 'deny', hostDir: absHost, guestPath, reason };
+    }
+
+    const rawDecision = await this.onMountRequest({
+      hostDir: absHost,
+      guestPath,
+      mode: requestedMode,
+      reason: req.reason,
+    });
+
+    const normalized =
+      typeof rawDecision === 'string'
+        ? { decision: rawDecision }
+        : rawDecision;
+    const finalGuest = normalized.guestPath ? normalizePath(normalized.guestPath) : guestPath;
+
+    if (normalized.decision === 'deny') {
+      const reason = normalized.reason ?? 'denied by host policy';
+      this.auditSink({
+        ts: Date.now(),
+        kind: 'mount.denied',
+        hostDir: absHost,
+        guestPath: finalGuest,
+        reason,
+      });
+      return { granted: false, mode: 'deny', hostDir: absHost, guestPath: finalGuest, reason };
+    }
+
+    const finalMode: HostMountMode = normalized.decision;
+    this.mount({ hostDir: absHost, guestPath: finalGuest, mode: finalMode });
+    this.auditSink({
+      ts: Date.now(),
+      kind: 'mount.granted',
+      hostDir: absHost,
+      guestPath: finalGuest,
+      mode: finalMode,
+    });
+    return {
+      granted: true,
+      mode: finalMode,
+      hostDir: absHost,
+      guestPath: finalGuest,
+    };
+  }
+
+  private registerMountCommands(): void {
+    const parseMountArgs = (
+      args: string[]
+    ):
+      | { action: 'list'; json: boolean }
+      | { action: 'mount'; hostDir: string; guestPath?: string; mode: HostMountMode; reason?: string; json: boolean }
+      | { action: 'error'; message: string } => {
+      if (args.length === 0) {
+        return {
+          action: 'error',
+          message: 'usage: nanocell-mount list | nanocell-mount <hostDir> [guestPath] [--ro|--cow] [--reason <text>]',
+        };
+      }
+      if (args[0] === 'list' || args[0] === '--list') {
+        return { action: 'list', json: args.includes('--json') };
+      }
+      // Allow a single JSON payload argument for programmatic L1 `tools.call('host.requestMount', [JSON.stringify(...)])`
+      if (args.length === 1 && args[0]!.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(args[0]!) as {
+            hostDir?: string;
+            guestPath?: string;
+            mode?: HostMountMode;
+            ro?: boolean;
+            reason?: string;
+          };
+          if (!parsed.hostDir) {
+            return { action: 'error', message: 'JSON payload missing required field "hostDir"' };
+          }
+          const mode: HostMountMode = resolveMountMode(parsed, 'ro');
+          return {
+            action: 'mount',
+            hostDir: parsed.hostDir,
+            guestPath: parsed.guestPath,
+            mode,
+            reason: parsed.reason,
+            json: true,
+          };
+        } catch (err) {
+          return {
+            action: 'error',
+            message: `invalid JSON mount request: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+
+      let mode: HostMountMode = 'ro';
+      let reason: string | undefined;
+      let json = false;
+      const positional: string[] = [];
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]!;
+        if (a === '--ro') {
+          mode = 'ro';
+        } else if (a === '--cow') {
+          mode = 'cow';
+        } else if (a === '--json') {
+          json = true;
+        } else if (a === '--reason') {
+          reason = args[++i];
+        } else {
+          positional.push(a);
+        }
+      }
+      if (!positional[0]) {
+        return { action: 'error', message: 'missing <hostDir> argument' };
+      }
+      return {
+        action: 'mount',
+        hostDir: positional[0],
+        guestPath: positional[1],
+        mode,
+        reason,
+        json,
+      };
+    };
+
+    const makeHandler = (forceJson: boolean): HostCommandHandler => async (req) => {
+      const parsed = parseMountArgs(req.args);
+      if (parsed.action === 'error') {
+        return {
+          exitCode: 2,
+          stderr: `${parsed.message}\n`,
+        };
+      }
+      if (parsed.action === 'list') {
+        const mounts = this.listMounts();
+        if (forceJson || parsed.json) {
+          return { exitCode: 0, stdout: `${JSON.stringify(mounts)}\n` };
+        }
+        const lines = mounts.map((m) => `${m.guestPath}\t${m.mode}\t${m.hostDir}`);
+        return { exitCode: 0, stdout: lines.length ? `${lines.join('\n')}\n` : '' };
+      }
+
+      const outcome = await this.requestMount({
+        hostDir: parsed.hostDir,
+        guestPath: parsed.guestPath,
+        mode: parsed.mode,
+        reason: parsed.reason,
+      });
+
+      if (forceJson || parsed.json) {
+        return {
+          exitCode: outcome.granted ? 0 : 1,
+          stdout: `${JSON.stringify(outcome)}\n`,
+          stderr: outcome.granted ? '' : `mount denied: ${outcome.reason ?? 'denied'}\n`,
+        };
+      }
+      if (!outcome.granted) {
+        return {
+          exitCode: 1,
+          stderr: `mount denied: ${outcome.reason ?? 'denied'}\n`,
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: `mounted ${outcome.hostDir} at ${outcome.guestPath} (${outcome.mode})\n`,
+      };
+    };
+
+    this.commandBus.register('nanocell-mount', makeHandler(false));
+    this.commandBus.register('host.requestMount', makeHandler(true));
   }
 
   async close(): Promise<void> {

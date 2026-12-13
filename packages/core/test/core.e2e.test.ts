@@ -252,7 +252,7 @@ print(f'py_sum={sum(nums)}')
       await using cell = createNanocell({ hostDir });
 
       // Edit with L1 QuickJS, then mutate with L2 Brush
-      await cell.runJs(`
+      await cell.execJs(`
         const cfg = JSON.parse(fs.readFile('/work/config.json'));
         cfg.env = 'prod';
         fs.writeFile('/work/config.json', JSON.stringify(cfg) + '\\n');
@@ -291,9 +291,9 @@ print(f'py_sum={sum(nums)}')
     expect(minimal.l3Booted).toBe(false);
 
     // L1 JS/TS, L1 Python, and L2 Bash + RIIR all work normally
-    const jsRes = await minimal.runJs('return 6 * 7;');
+    const jsRes = await minimal.execJs('return 6 * 7;');
     expect(jsRes.value).toBe(42);
-    const pyRes = await minimal.runPy('sum([10, 20, 12])');
+    const pyRes = await minimal.execPy('sum([10, 20, 12])');
     expect(pyRes.value).toBe(42);
 
     // Heuristic L3 commands (like `uname`) stay on L2 instead of trying to boot unkernel
@@ -398,5 +398,58 @@ print(f'py_sum={sum(nums)}')
     expect(res.stdout).toContain('deep-procsub\n');
     expect(res.stdout).toContain('DIFF_EQUAL\n');
     expect(res.stdout).toContain('OUT\n');
+  });
+
+  it('supports advanced L2 Bash pipes (coproc, exec 3> >(), builtin loop SIGPIPE, xargs, gzip/gunzip/zcat) without L3', async () => {
+    await using cell = createNanocell({ l3: false });
+    cell.registerTool('tag', (req) => ({
+      exitCode: 0,
+      stdout: `TAG(${req.args.join(',')})\n`,
+    }));
+
+    const res = await cell.exec(`
+      echo "===SIGPIPE==="
+      while true; do echo loop-x; done | head -n 3
+      echo "PS=\${PIPESTATUS[*]}"
+
+      echo "===COPROC==="
+      coproc UPPER { tr a-z A-Z; }
+      echo hello-coproc >&"\${UPPER[1]}"
+      eval "exec \${UPPER[1]}>&-"
+      cat <&"\${UPPER[0]}"
+
+      echo "===EXEC_PSUB==="
+      exec 3> >(tr a-z A-Z > /work/psub3.txt)
+      echo hello-exec-psub >&3
+      exec 3>&-
+      sleep 0.05
+      cat /work/psub3.txt
+
+      echo "===XARGS==="
+      mkdir -p /work/xf
+      touch "/work/xf/a b.txt" /work/xf/c.txt
+      find /work/xf -type f -print0 | xargs -0 -n 1 basename | sort
+      printf "x\\ny\\nz\\n" | xargs -P 3 -I{} tag {} | sort
+      printf "" | xargs -r echo NEVER_PRINTED
+
+      echo "===GZIP==="
+      echo compressed-pipe-ok | gzip | gunzip
+      echo file-gz-ok > /work/g.txt
+      gzip -k /work/g.txt
+      zcat /work/g.txt.gz
+      rm /work/g.txt
+      gunzip /work/g.txt.gz
+      cat /work/g.txt
+    `);
+
+    expect(res.tier).toBe('l2');
+    expect(cell.l3Booted).toBe(false);
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain('===SIGPIPE===\nloop-x\nloop-x\nloop-x\nPS=141 0\n');
+    expect(res.stdout).toContain('===COPROC===\nHELLO-COPROC\n');
+    expect(res.stdout).toContain('===EXEC_PSUB===\nHELLO-EXEC-PSUB\n');
+    expect(res.stdout).toContain('===XARGS===\na b.txt\nc.txt\nTAG(x)\nTAG(y)\nTAG(z)\n');
+    expect(res.stdout).not.toContain('NEVER_PRINTED');
+    expect(res.stdout).toContain('===GZIP===\ncompressed-pipe-ok\nfile-gz-ok\nfile-gz-ok\n');
   });
 });

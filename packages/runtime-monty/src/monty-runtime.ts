@@ -111,9 +111,19 @@ function toBytes(value: unknown): Uint8Array {
   throw new TypeError('Expected bytes or string');
 }
 
+const VFS_CODE_TO_PYTHON_EXC: Record<string, string> = {
+  ENOENT: 'FileNotFoundError',
+  EACCES: 'PermissionError',
+  EROFS: 'PermissionError',
+  EEXIST: 'FileExistsError',
+  EISDIR: 'IsADirectoryError',
+  ENOTDIR: 'NotADirectoryError',
+};
+
 function rethrowAsPythonFriendlyError(err: unknown): never {
   if (err instanceof VfsError) {
     const e = new Error(`[Errno ${err.code}] ${err.message}`);
+    e.name = VFS_CODE_TO_PYTHON_EXC[err.code] ?? 'OSError';
     (e as { code?: string }).code = err.code;
     throw e;
   }
