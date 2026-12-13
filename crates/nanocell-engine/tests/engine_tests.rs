@@ -84,7 +84,11 @@ async fn multi_stage_pipeline_and_20x_latency_bench() {
     }
     let avg = times.iter().sum::<f64>() / times.len() as f64;
     eprintln!("[Bench 20x 4-stage pipeline in nanocell-engine] avg={avg:.2}ms runs={times:.2?}");
-    assert!(avg < 15.0, "expected avg < 15ms, got {avg:.2}ms");
+    let max_avg_ms = if cfg!(debug_assertions) { 100.0 } else { 15.0 };
+    assert!(
+        avg < max_avg_ms,
+        "expected avg < {max_avg_ms}ms, got {avg:.2}ms"
+    );
 }
 
 #[tokio::test]

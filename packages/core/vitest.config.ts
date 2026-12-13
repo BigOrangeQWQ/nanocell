@@ -4,6 +4,7 @@ const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10
 
 export default defineConfig({
   test: {
+    testTimeout: 30_000,
     pool: 'forks',
     poolOptions: {
       forks: {

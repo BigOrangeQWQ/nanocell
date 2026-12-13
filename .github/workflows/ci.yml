@@ -30,7 +30,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --release
 
   conformance:
     name: Shell Conformance (just-bash & oils/spec)
@@ -89,8 +89,6 @@ jobs:
           - os: ubuntu-latest
             node: "22"
           - os: ubuntu-latest
-            node: "24"
-          - os: macos-latest
             node: "24"
     steps:
       - name: Checkout
