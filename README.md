@@ -1,11 +1,18 @@
 # nanocell
 
-Lightweight, zero-Linux-kernel / zero-Docker TypeScript sandbox monorepo for AI Agent tools and shell scripts (Node.js 24+).
+> **Inspired by [Cloudflare Computer](https://github.com/cloudflare/computer)**: Nanocell is a lightweight, local-first deployment of a sandboxed execution environment for AI Agent tools and scripts.
 
-## Deployment Modes
+## Architecture
+- **L2 Layer**: Combines [Brush](https://github.com/reubeno/brush) with a suite of RIIR (Rust-in-I-Rust) CLI tools for a high-performance shell environment.
+- **unkernel (L3)**: Lightweight Wasm-Linux runtime for complex workloads.
+- **FileSystem**: Powered by [SQLite](https://www.sqlite.org/).
 
-- **Minimal (L1 + L2 only, no Linux VM)**: Install only `@nanocell/core` (does **not** pull `@nanocell/runtime-wasm-os` / `unkernel`). All L1 JS/TS (`QuickJS`), L1 Python (`Monty`), and L2 Bash + 84+ RIIR tools work out of the box; `tier: 'auto'` stays strictly on L2. You can also enforce minimal mode at runtime via `createNanocell({ l3: false })` or `nanocell --no-l3` / `NANOCELL_NO_L3=1`.
-- **Full (+ optional L3 Wasm-Linux fallback)**: Also install `@nanocell/runtime-wasm-os`. `@nanocell/core` auto-detects and dynamically imports it **only** when an L3 command is actually routed or escalated.
+## References & Credits
+- **Inspired by**: [Cloudflare Computer](https://github.com/cloudflare/computer) and [SQLite-Repo](https://github.com/cloudflare/dofs).
+- **Engines**: 
+    - [Brush](https://github.com/reubeno/brush) (Bash)
+    - [Monty](https://github.com/pydantic/monty) (Python)
+- *See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for full attribution.*
 
 ## Quickstart (SDK)
 
@@ -58,12 +65,10 @@ nanocell exec --dir ./my-repo --atomic --commit 'sed -i "s/foo/bar/g" /work/READ
 ```
 
 ## Development
-
 Requires **Node.js 24+** and **pnpm 10+**.
 
 ```bash
 pnpm install
 pnpm build
-pnpm typecheck
 pnpm test
 ```
