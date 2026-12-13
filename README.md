@@ -8,22 +8,7 @@
 
 Nanocell executes agent workloads across **three tiers**, all sharing the exact same virtual filesystem, path-level security policy, virtual devices, and host tool bus:
 
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│                       @nanocell/core (SDK & CLI)                        │
-│        Auto Router  ·  Host Tool Bus  ·  Policy Guard  ·  Audit         │
-├──────────────────────┬───────────────────────────┬──────────────────────┤
-│   L1: Micro-VMs      │   L2: WASI 0.3 Shell      │  L3: Wasm-Linux      │
-│   (~ms in-process)   │   (sub-ms, Wasmtime 51)   │  (optional, lazy)    │
-│                      │                           │                      │
-│ • QuickJS (TS / JS)  │ • Brush (Bash 5)          │ • unkernel           │
-│ • Monty (Python 3)   │ • 88+ Rust CLI tools      │   (Linux in Wasm)    │
-│                      │   (coreutils, rg, jq,     │ • 9p VFS mount       │
-│                      │    sed, awk, find, tar…)  │ • Auto-escalated     │
-├──────────────────────┴───────────────────────────┴──────────────────────┤
-│          SQLite POSIX VFS (CAS · Snapshots · CoW Host Overlay)          │
-└─────────────────────────────────────────────────────────────────────────┘
-```
+![Nanocell Architecture](./assets/architecture.jpg)
 
 - **L1 — In-Process Sandboxes**: Runs TypeScript/JavaScript via [QuickJS](https://bellard.org/quickjs/) (with Node.js native type stripping) and Python 3 via [Monty](https://github.com/pydantic/monty) with hard memory limits and CPU preemption. Also exposed inside shell scripts as `node`/`qjs` and `python3`.
 - **L2 — Native WASI 0.3 Shell & Rust Toolbox**: Runs a forked [Brush](https://github.com/reubeno/brush) Bash 5 shell and 10 pure-Rust WASI 0.3 CLI components (88+ commands: `uutils/coreutils`, `ripgrep`/`grep`, `sed`, `awk`, `diffutils`, `jaq`/`jq`, `find`, `tar`, `strings`, and in-WASI `monty`) on **[Wasmtime](https://github.com/bytecodealliance/wasmtime)** via zero-copy N-API bindings (`@nanocell/native`) with Cranelift AOT caching and epoch preemption — achieving sub-millisecond multi-stage pipelines without containers or VM boot.
