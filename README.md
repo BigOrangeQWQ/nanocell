@@ -27,13 +27,17 @@ await using cell = createNanocell({
       { prefix: '/work/ro', access: 'ro' },
     ],
   },
+  // Pre-seed initial files into the sandbox VFS (privileged bootstrap; works for ro paths)
+  files: {
+    'ro/config.json': '{"env":"prod"}\n',
+  },
 });
 
 // Register one host tool callable from L1, L2, and L3
 cell.registerTool('sign', (req) => ({ exitCode: 0, stdout: `SIG:${req.args.join('-')}\n` }));
 
-// L1 (QuickJS TS, ~2ms): compute and write to /work/data.json
-await cell.runJs(`
+// L1 (QuickJS TS, ~0.25ms): compute and write to /work/data.json
+await cell.execJs(`
   const sig = await tools.call('sign', ['v1']);
   fs.writeFile('/work/data.json', JSON.stringify({ sig: sig.stdout.trim(), items: [3, 1, 2] }));
 `);
@@ -43,26 +47,44 @@ const l2 = await cell.exec(`jq -r '.items[]' /work/data.json | sort -n`);
 
 // L3 (unkernel Wasm-Linux): auto-routed for Linux kernel workloads
 const l3 = await cell.exec(`tar -czf /work/out.tar.gz -C /work data.json && uname -s`);
+
+// Policy-aware filesystem facade (`cell.fs.privileged.*` or `{ privileged: true }` bypasses PolicyVfs)
+const config = cell.fs.readTextFile('ro/config.json');
 ```
 
 ## Quickstart (CLI)
 
+The CLI operates on a persistent sandbox (stored in `~/.nanocell/sandboxes/<name>/`) with just **5 commands**: `exec`, `mount`, `unmount`, `pull`, and `swap`.
+
 ```bash
-# L1 TypeScript/JavaScript & Python
-nanocell js 'const x: number = 21 * 2; console.log(x); return x;'
-nanocell py 'sum(x * x for x in range(5))'
-
-# L2 Bash + Rust CLI toolbox + shell-triggered node/qjs/python3
+# Execute Bash + Rust CLI toolbox (L2), TypeScript/JS (L1), Python (L1), or Wasm-Linux (L3)
 nanocell exec 'printf "b\na\nb\n" | sort | uniq -c; node -p "6*7"; python3 -c "print(6*7)"'
+nanocell exec --tier l1 'const x: number = 21 * 2; console.log(x); return x;'
+nanocell exec --tier py 'sum(x * x for x in range(5))'
+nanocell exec --tier l3 'uname -a'
+nanocell exec --no-l3 'echo "minimal L1+L2 deployment"'
 
-# Minimal L1+L2 mode (never loads or boots L3)
-nanocell exec --no-l3 'echo "minimal deployment"'
+# Explicitly mount host directories (CoW by default, or --ro) & manage mounts
+nanocell mount ./my-repo /work
+nanocell mount ./docs /mnt/docs --ro
+nanocell mount                           # list active mounts
+nanocell unmount /mnt/docs
 
-# L3 minimal Wasm-Linux (requires optional @nanocell/runtime-wasm-os)
-nanocell linux 'uname -a'
+# Edit safely in CoW isolation, inspect diffs, extract files, or commit back to host
+nanocell exec 'sed -i "s/foo/bar/g" /work/README.md && echo done > /work/out.txt'
+nanocell pull /work/out.txt ./out.txt    # copy file or directory out of sandbox
+nanocell pull --diff                     # preview staged CoW changes
+nanocell pull --commit                   # apply staged CoW changes to host
 
-# Safe Copy-on-Write host directory editing (host stays untouched until --commit)
-nanocell exec --dir ./my-repo --atomic --commit 'sed -i "s/foo/bar/g" /work/README.md'
+# Pipe host stdin/stdout directly into and out of the sandbox (or run a host script file via -f)
+cat data.json | nanocell exec 'jq -r .items[]' | sort
+cat data.json | nanocell exec -f transform.ts
+cat script.sh | nanocell exec            # pipe script via stdin (or `nanocell exec -`)
+nanocell pull /work/out.txt - | tr a-z A-Z
+
+# Switch sandboxes or wipe & start fresh so state never accumulates
+nanocell swap task-2                     # switch active sandbox
+nanocell swap --fresh                    # wipe & recreate current sandbox
 ```
 
 ## Benchmarks

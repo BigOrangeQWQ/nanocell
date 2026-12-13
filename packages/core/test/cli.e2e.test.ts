@@ -9,90 +9,418 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, '../dist/cli.js');
 const supportsL3 = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24;
 
-function runCli(args: string[]) {
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function runCli(
+  args: string[],
+  opts: { cwd?: string; env?: Record<string, string>; input?: string | Buffer } = {}
+) {
   // Intentionally invoke plain `node dist/cli.js` WITHOUT `--experimental-wasm-jspi`
   // to prove transparent JSPI auto-bootstrap works for global `npm install -g` users!
   return spawnSync(process.execPath, [CLI_PATH, ...args], {
+    cwd: opts.cwd,
+    env: {
+      ...process.env,
+      ...opts.env,
+    },
+    input: opts.input,
     encoding: 'utf8',
     timeout: 25_000,
   });
 }
 
-describe('nanocell CLI end-to-end (plain node without manual JSPI flags)', () => {
-  it('runs `info`, `js` (L1), `exec` (L2 RIIR), `linux` (L3 unkernel), and `--dir --commit`', () => {
-    // 1. info
-    const infoRes = runCli(['info']);
-    expect(infoRes.status).toBe(0);
-    const info = JSON.parse(infoRes.stdout);
-    expect(info.tiers.l1).toContain('QuickJS');
-    expect(info.tiers.l2).toContain('RIIR');
-    expect(info.tiers.l3).toContain('unkernel');
-
-    // 2. L1 TypeScript execution
-    const jsRes = runCli(['js', '--json', 'const n: number = 21 * 2; console.log("ok"); return n;']);
-    expect(jsRes.status).toBe(0);
-    const jsJson = JSON.parse(jsRes.stdout);
-    expect(jsJson.tier).toBe('l1');
-    expect(jsJson.value).toBe(42);
-    expect(jsJson.stdout).toBe('ok\n');
-
-    // 2b. L1 Python (@pydantic/monty) execution
-    const pyRes = runCli(['py', '--json', 'print("hi-py"); sum(x * x for x in range(5))']);
-    expect(pyRes.status).toBe(0);
-    const pyJson = JSON.parse(pyRes.stdout);
-    expect(pyJson.tier).toBe('py');
-    expect(pyJson.value).toBe(30);
-    expect(pyJson.stdout).toBe('hi-py\n');
-
-    // 3. L2 Bash + RIIR pipeline + shell-triggered `node` & `python3` (native Wasmtime 51, no JSPI required)
-    const l2Res = runCli([
-      'exec',
-      '--json',
-      `printf "b\\na\\nb\\n" | sort | uniq -c | awk '{print $1 ":" $2}'; node -p "6*7"; python3 -c "print(6*7)"`,
-    ]);
-    expect(l2Res.status).toBe(0);
-    const l2Json = JSON.parse(l2Res.stdout);
-    expect(l2Json.tier).toBe('l2');
-    expect(l2Json.stdout).toBe('1:a\n2:b\n42\n42\n');
-
-    // 4. L3 unkernel Wasm-Linux (auto-bootstraps JSPI transparently on Node 24+)
-    if (supportsL3) {
-      const l3Res = runCli(['linux', 'uname -s']);
-      expect(l3Res.status).toBe(0);
-      expect(l3Res.stdout.trim()).toBe('Linux');
-    }
-
-    // 4b. Minimal mode (`--no-l3`): disables L3 cleanly in `info`, `exec`, and `linux`
-    const minInfoRes = runCli(['info', '--no-l3']);
-    expect(minInfoRes.status).toBe(0);
-    const minInfo = JSON.parse(minInfoRes.stdout);
-    expect(minInfo.l3Available).toBe(false);
-    expect(minInfo.tiers.l3).toContain('disabled');
-
-    const minExecRes = runCli(['exec', '--no-l3', '--json', 'echo minimal-ok']);
-    expect(minExecRes.status).toBe(0);
-    expect(JSON.parse(minExecRes.stdout).tier).toBe('l2');
-
-    const minLinuxRes = runCli(['linux', '--no-l3', 'uname -s']);
-    expect(minLinuxRes.status).toBe(1);
-    expect(minLinuxRes.stderr).toContain('disabled');
-
-    // 5. Safe --dir CoW overlay + --commit
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-cli-dir-'));
+describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swap)', () => {
+  it('runs exec across L1 (ts/py), L2 (RIIR), and L3 (unkernel), persists VFS state, and rejects removed subcommands', () => {
+    const fakeHome = makeTempDir('nanocell-cli-home-');
+    const hostCwd = makeTempDir('nanocell-cli-cwd-');
     try {
-      fs.writeFileSync(path.join(tmpDir, 'msg.txt'), 'before\n');
+      fs.writeFileSync(path.join(hostCwd, 'host-only.txt'), 'do-not-auto-mount\n');
+      const env = { NANOCELL_HOME: fakeHome };
 
-      // Without --commit: host dir untouched
-      const dryRes = runCli(['exec', '--dir', tmpDir, 'echo after > /work/msg.txt']);
-      expect(dryRes.status).toBe(0);
-      expect(fs.readFileSync(path.join(tmpDir, 'msg.txt'), 'utf8')).toBe('before\n');
+      // 1. Removed subcommands fail cleanly with exit 2
+      for (const removed of ['info', 'js', 'py', 'linux', 'trust', 'untrust']) {
+        const r = runCli([removed], { cwd: hostCwd, env });
+        expect(r.status).toBe(2);
+        expect(r.stderr).toContain(`Unknown subcommand: ${removed}`);
+      }
 
-      // With --commit: host dir updated
-      const commitRes = runCli(['exec', '--dir', tmpDir, '--commit', 'echo after > /work/msg.txt']);
-      expect(commitRes.status).toBe(0);
-      expect(fs.readFileSync(path.join(tmpDir, 'msg.txt'), 'utf8')).toBe('after\n');
+      // 2. CWD is never auto-mounted
+      const noAutoMount = runCli(
+        ['exec', '--no-l3', 'test ! -f /work/host-only.txt && echo ISOLATED'],
+        { cwd: hostCwd, env }
+      );
+      expect(noAutoMount.status).toBe(0);
+      expect(noAutoMount.stdout.trim()).toBe('ISOLATED');
+
+      // 3. L1 TypeScript execution via `exec --tier l1`
+      const jsRes = runCli(
+        [
+          'exec',
+          '--tier',
+          'l1',
+          '--json',
+          'const n: number = 21 * 2; console.log("ok"); fs.writeFile("/work/from-js.txt", String(n)); return n;',
+        ],
+        { env }
+      );
+      expect(jsRes.status).toBe(0);
+      const jsJson = JSON.parse(jsRes.stdout);
+      expect(jsJson.sandbox).toBe('default');
+      expect(jsJson.tier).toBe('l1');
+      expect(jsJson.value).toBe(42);
+      expect(jsJson.stdout).toBe('ok\n');
+
+      // 4. L1 Python execution via `exec --tier py` (sees file written in previous `exec`!)
+      const pyRes = runCli(
+        [
+          'exec',
+          '--tier',
+          'py',
+          '--json',
+          'from pathlib import Path; v = int(Path("/work/from-js.txt").read_text()); print("hi-py"); v + sum(x * x for x in range(5))',
+        ],
+        { env }
+      );
+      expect(pyRes.status).toBe(0);
+      const pyJson = JSON.parse(pyRes.stdout);
+      expect(pyJson.tier).toBe('py');
+      expect(pyJson.value).toBe(72);
+      expect(pyJson.stdout).toBe('hi-py\n');
+
+      // 5. L2 Bash + RIIR pipeline + shell-triggered `node` & `python3`
+      const l2Res = runCli(
+        [
+          'exec',
+          '--no-l3',
+          '--json',
+          `printf "b\\na\\nb\\n" | sort | uniq -c | awk '{print $1 ":" $2}'; node -p "6*7"; python3 -c "print(6*7)"`,
+        ],
+        { env }
+      );
+      expect(l2Res.status).toBe(0);
+      const l2Json = JSON.parse(l2Res.stdout);
+      expect(l2Json.tier).toBe('l2');
+      expect(l2Json.stdout).toBe('1:a\n2:b\n42\n42\n');
+
+      // 6. L3 unkernel Wasm-Linux via `exec --tier l3` (auto-bootstraps JSPI on Node 24+)
+      if (supportsL3) {
+        const l3Res = runCli(['exec', '--tier', 'l3', 'uname -s'], { env });
+        expect(l3Res.status).toBe(0);
+        expect(l3Res.stdout.trim()).toBe('Linux');
+      }
+
+      // 7. Minimal mode (`--no-l3`): disables L3 cleanly
+      const minL3 = runCli(['exec', '--no-l3', '--tier', 'l3', 'uname -s'], { env });
+      expect(minL3.status).toBe(1);
+      expect(minL3.stderr).toContain('disabled');
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+      fs.rmSync(hostCwd, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('supports mount, unmount, pull (extract / --diff / --commit), and swap (--fresh / named sandboxes)', () => {
+    const fakeHome = makeTempDir('nanocell-cli-store-');
+    const repoDir = makeTempDir('nanocell-cli-repo-');
+    const docsDir = makeTempDir('nanocell-cli-docs-');
+    const outDir = makeTempDir('nanocell-cli-out-');
+    try {
+      fs.writeFileSync(path.join(repoDir, 'msg.txt'), 'before\n');
+      fs.writeFileSync(path.join(repoDir, 'obsolete.txt'), 'delete-me\n');
+      fs.writeFileSync(path.join(repoDir, '.env'), 'SECRET=hidden\n');
+      fs.writeFileSync(path.join(docsDir, 'guide.md'), '# Guide\n');
+
+      const env = { NANOCELL_HOME: fakeHome };
+
+      // 1. Mount repoDir at default `/work` (CoW) and docsDir at `/mnt/docs` (ro)
+      const m1 = runCli(['mount', repoDir, '--json'], { env });
+      expect(m1.status).toBe(0);
+      expect(JSON.parse(m1.stdout)).toMatchObject({
+        sandbox: 'default',
+        guestPath: '/work',
+        mode: 'cow',
+      });
+
+      const m2 = runCli(['mount', docsDir, '/mnt/docs', '--ro', '--json'], { env });
+      expect(m2.status).toBe(0);
+      expect(JSON.parse(m2.stdout)).toMatchObject({
+        guestPath: '/mnt/docs',
+        mode: 'ro',
+      });
+
+      const listMounts = runCli(['mount', '--json'], { env });
+      expect(listMounts.status).toBe(0);
+      expect(JSON.parse(listMounts.stdout).mounts).toHaveLength(2);
+
+      // 2. Edit inside CoW mount & verify RO mount blocks writes; write artifacts in root VFS
+      const editRes = runCli(
+        [
+          'exec',
+          '--no-l3',
+          `
+            cat /mnt/docs/guide.md
+            echo nope > /mnt/docs/guide.md 2>/dev/null; echo "RO_RC=$?"
+            echo after > /work/msg.txt
+            echo fresh > /work/new.txt
+            rm /work/obsolete.txt
+          `,
+        ],
+        { env }
+      );
+      expect(editRes.status).toBe(0);
+      expect(editRes.stdout).toContain('# Guide');
+      expect(editRes.stdout).toContain('RO_RC=1');
+
+      const artRes = runCli(
+        [
+          'exec',
+          '--no-l3',
+          '--cwd',
+          '/',
+          `
+            mkdir -p /artifacts/nested
+            echo art1 > /artifacts/a.txt
+            echo art2 > /artifacts/nested/b.txt
+          `,
+        ],
+        { env }
+      );
+      expect(artRes.status).toBe(0);
+
+      // Host repo is completely untouched until `pull --commit`
+      expect(fs.readFileSync(path.join(repoDir, 'msg.txt'), 'utf8')).toBe('before\n');
+      expect(fs.existsSync(path.join(repoDir, 'obsolete.txt'))).toBe(true);
+      expect(fs.existsSync(path.join(repoDir, 'new.txt'))).toBe(false);
+
+      // 3. `pull --diff` shows persisted CoW changes across CLI invocations
+      const diffRes = runCli(['pull', '--diff', '--json'], { env });
+      expect(diffRes.status).toBe(0);
+      const diffPayload = JSON.parse(diffRes.stdout);
+      expect(diffPayload.mounts).toHaveLength(1);
+      expect(
+        diffPayload.mounts[0].changes.map((d: { kind: string; path: string }) => `${d.kind}:${d.path}`).sort()
+      ).toEqual(['added:/new.txt', 'deleted:/obsolete.txt', 'modified:/msg.txt']);
+
+      // 4. `pull <guest> <dest>` extracts both a single file and a recursive directory to host
+      const pullFile = runCli(
+        ['pull', '/work/new.txt', path.join(outDir, 'pulled.txt'), '--json'],
+        { env }
+      );
+      expect(pullFile.status).toBe(0);
+      expect(JSON.parse(pullFile.stdout).files).toBe(1);
+      expect(fs.readFileSync(path.join(outDir, 'pulled.txt'), 'utf8')).toBe('fresh\n');
+
+      const pullDir = runCli(
+        ['pull', '/artifacts', path.join(outDir, 'exported-artifacts'), '--json'],
+        { env }
+      );
+      expect(pullDir.status).toBe(0);
+      expect(JSON.parse(pullDir.stdout).files).toBe(2);
+      expect(
+        fs.readFileSync(path.join(outDir, 'exported-artifacts', 'a.txt'), 'utf8')
+      ).toBe('art1\n');
+      expect(
+        fs.readFileSync(path.join(outDir, 'exported-artifacts', 'nested', 'b.txt'), 'utf8')
+      ).toBe('art2\n');
+
+      // `--exclude-secrets` blocks pulling .env
+      const pullSecret = runCli(
+        ['pull', '--exclude-secrets', '/work/.env', path.join(outDir, 'leaked.env')],
+        { env }
+      );
+      expect(pullSecret.status).toBe(1);
+      expect(fs.existsSync(path.join(outDir, 'leaked.env'))).toBe(false);
+
+      // 5. `pull --commit` writes staged CoW changes back to host and clears diff
+      const commitRes = runCli(['pull', '--commit', '--json'], { env });
+      expect(commitRes.status).toBe(0);
+      expect(JSON.parse(commitRes.stdout).committed[0]).toMatchObject({
+        guestPath: '/work',
+        added: 1,
+        modified: 1,
+        deleted: 1,
+      });
+      expect(fs.readFileSync(path.join(repoDir, 'msg.txt'), 'utf8')).toBe('after\n');
+      expect(fs.readFileSync(path.join(repoDir, 'new.txt'), 'utf8')).toBe('fresh\n');
+      expect(fs.existsSync(path.join(repoDir, 'obsolete.txt'))).toBe(false);
+
+      const diffAfter = runCli(['pull', '--diff', '--json'], { env });
+      expect(diffAfter.status).toBe(0);
+      expect(JSON.parse(diffAfter.stdout).mounts[0].changes).toEqual([]);
+
+      // 6. `unmount` removes mount cleanly
+      const um = runCli(['unmount', '/mnt/docs', '--json'], { env });
+      expect(um.status).toBe(0);
+      expect(JSON.parse(um.stdout).removed).toBe(true);
+      const afterUm = runCli(
+        ['exec', '--no-l3', 'cat /mnt/docs/guide.md 2>/dev/null; echo "RC=$?"'],
+        { env }
+      );
+      expect(afterUm.stdout).toContain('RC=1');
+
+      // 7. `swap <name>` switches to an isolated sandbox; `swap --fresh` wipes state
+      const sw2 = runCli(['swap', 'task2', '--json'], { env });
+      expect(sw2.status).toBe(0);
+      expect(JSON.parse(sw2.stdout).sandbox).toBe('task2');
+
+      const task2Check = runCli(
+        ['exec', '--no-l3', 'test ! -f /artifacts/a.txt && echo FRESH_TASK2 > /work/t2.txt && cat /work/t2.txt'],
+        { env }
+      );
+      expect(task2Check.status).toBe(0);
+      expect(task2Check.stdout.trim()).toBe('FRESH_TASK2');
+
+      // `swap --list` shows both sandboxes with `task2` active
+      const listSb = runCli(['swap', '--list', '--json'], { env });
+      expect(listSb.status).toBe(0);
+      const sbList = JSON.parse(listSb.stdout) as Array<{ name: string; active: boolean }>;
+      expect(sbList.find((s) => s.name === 'task2')?.active).toBe(true);
+      expect(sbList.find((s) => s.name === 'default')?.active).toBe(false);
+
+      // `swap --fresh` wipes current active sandbox (`task2`)
+      const freshRes = runCli(['swap', '--fresh', '--json'], { env });
+      expect(freshRes.status).toBe(0);
+      expect(JSON.parse(freshRes.stdout)).toMatchObject({ sandbox: 'task2', fresh: true });
+      const afterFresh = runCli(
+        ['exec', '--no-l3', 'test ! -f /work/t2.txt && echo WIPED_OK'],
+        { env }
+      );
+      expect(afterFresh.status).toBe(0);
+      expect(afterFresh.stdout.trim()).toBe('WIPED_OK');
+
+      // Switching back to `default` preserves its state; `swap --rm task2` deletes task2
+      expect(runCli(['swap', 'default'], { env }).status).toBe(0);
+      const defaultStillHasArtifacts = runCli(['exec', '--no-l3', 'cat /artifacts/a.txt'], { env });
+      expect(defaultStillHasArtifacts.status).toBe(0);
+      expect(defaultStillHasArtifacts.stdout.trim()).toBe('art1');
+
+      const rmSb = runCli(['swap', '--rm', 'task2', '--json'], { env });
+      expect(rmSb.status).toBe(0);
+      expect(JSON.parse(rmSb.stdout)).toMatchObject({ name: 'task2', deleted: true, active: 'default' });
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      fs.rmSync(docsDir, { recursive: true, force: true });
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('supports host pipes: stdin data, stdin script, pull to stdout (-), and streaming EPIPE abort', () => {
+    const fakeHome = makeTempDir('nanocell-cli-pipe-');
+    try {
+      const env = { NANOCELL_HOME: fakeHome };
+
+      // 1. Host stdin piped as data into L2 Bash/RIIR, L1 JS, and L1 Python
+      const l2Pipe = runCli(['exec', '--no-l3', 'sort | uniq -c | awk \'{print $1 ":" $2}\''], {
+        env,
+        input: 'b\na\nb\n',
+      });
+      expect(l2Pipe.status).toBe(0);
+      expect(l2Pipe.stdout).toBe('1:a\n2:b\n');
+
+      const jsPipe = runCli(
+        ['exec', '--tier', 'l1', 'console.log(JSON.parse(stdin).x * 2)'],
+        { env, input: '{"x":21}' }
+      );
+      expect(jsPipe.status).toBe(0);
+      expect(jsPipe.stdout.trim()).toBe('42');
+
+      const pyPipe = runCli(
+        ['exec', '--tier', 'py', 'print(sum(int(x) for x in stdin_text.split(",")))'],
+        { env, input: '10,20,12' }
+      );
+      expect(pyPipe.status).toBe(0);
+      expect(pyPipe.stdout.trim()).toBe('42');
+
+      // 2. Host binary stdin written into sandbox VFS and streamed back out with `pull <path> -`
+      const binPayload = Buffer.from([0x00, 0x01, 0x02, 0xfe, 0xff, 0x42]);
+      const pushBin = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'exec', '--no-l3', 'cat > /work/blob.bin'],
+        { env: { ...process.env, ...env }, input: binPayload, timeout: 15_000 }
+      );
+      expect(pushBin.status).toBe(0);
+
+      const pullBin = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'pull', '/work/blob.bin', '-'],
+        { env: { ...process.env, ...env }, timeout: 15_000 }
+      );
+      expect(pullBin.status).toBe(0);
+      expect(Buffer.compare(pullBin.stdout, binPayload)).toBe(0);
+
+      // 3. Script piped via stdin (no script arg and explicit `-`)
+      const scriptStdin = runCli(['exec', '--no-l3'], {
+        env,
+        input: 'echo piped-script-ok > /work/ps.txt\ncat /work/ps.txt\n',
+      });
+      expect(scriptStdin.status).toBe(0);
+      expect(scriptStdin.stdout.trim()).toBe('piped-script-ok');
+
+      const dashScript = runCli(['exec', '--no-l3', '-'], {
+        env,
+        input: 'echo dash-script-ok\n',
+      });
+      expect(dashScript.status).toBe(0);
+      expect(dashScript.stdout.trim()).toBe('dash-script-ok');
+
+      // 4. Streaming stdout -> host `head -n 3` aborts cleanly on EPIPE without hanging
+      if (process.platform !== 'win32') {
+        const hostPipe = spawnSync(
+          'sh',
+          [
+            '-c',
+            `"${process.execPath}" "${CLI_PATH}" exec --no-l3 'yes stream-pipe-ok' | head -n 3`,
+          ],
+          { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 10_000 }
+        );
+        expect(hostPipe.status).toBe(0);
+        expect(hostPipe.stdout).toBe('stream-pipe-ok\nstream-pipe-ok\nstream-pipe-ok\n');
+      }
+
+      // 5. `-f` / `--file` executes host .sh, .ts, and .py files (auto-inferring tier + accepting piped stdin)
+      const scriptsDir = makeTempDir('nanocell-cli-scripts-');
+      try {
+        const shFile = path.join(scriptsDir, 'job.sh');
+        const tsFile = path.join(scriptsDir, 'calc.ts');
+        const pyFile = path.join(scriptsDir, 'sum.py');
+        fs.writeFileSync(shFile, 'tr a-z A-Z\n');
+        fs.writeFileSync(
+          tsFile,
+          'const data: { n: number } = JSON.parse(stdin); console.log(data.n * 3); return data.n * 3;\n'
+        );
+        fs.writeFileSync(
+          pyFile,
+          'nums = [int(x) for x in stdin_text.strip().split(",")]\nprint(sum(nums))\nsum(nums)\n'
+        );
+
+        const shRun = runCli(['exec', '--no-l3', '-f', shFile], { env, input: 'hello-file\n' });
+        expect(shRun.status).toBe(0);
+        expect(shRun.stdout).toBe('HELLO-FILE\n');
+
+        const tsRun = runCli(['exec', '-f', tsFile, '--json'], { env, input: '{"n":14}' });
+        expect(tsRun.status).toBe(0);
+        expect(JSON.parse(tsRun.stdout)).toMatchObject({ tier: 'l1', value: 42, stdout: '42\n' });
+
+        const pyRun = runCli(['exec', '--file', pyFile, '--json'], { env, input: '10,12,20\n' });
+        expect(pyRun.status).toBe(0);
+        expect(JSON.parse(pyRun.stdout)).toMatchObject({ tier: 'py', value: 42, stdout: '42\n' });
+
+        // Missing file & conflict with inline script fail cleanly
+        const missingRes = runCli(['exec', '-f', path.join(scriptsDir, 'nope.sh')], { env });
+        expect(missingRes.status).toBe(1);
+        expect(missingRes.stderr).toContain('does not exist');
+
+        const conflictRes = runCli(['exec', '-f', shFile, 'echo extra'], { env });
+        expect(conflictRes.status).toBe(1);
+        expect(conflictRes.stderr).toContain('Cannot specify both');
+      } finally {
+        fs.rmSync(scriptsDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
     }
   }, 30_000);
 });

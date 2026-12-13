@@ -1,6 +1,7 @@
 export * from './l3-loader.js';
 export * from './nanocell.js';
 export * from './router.js';
+export * from './sandbox-store.js';
 export * from './shell-shims.js';
 export {
   MemoryVfs,
@@ -8,9 +9,16 @@ export {
   OverlayVfs,
   SqliteVfs,
   VfsError,
+  type CommitResult,
   type DiffEntry,
+  type MkdirOptions,
+  type RmOptions,
+  type SnapshotInfo,
   type Vfs,
+  type VfsDirent,
   type VfsQuota,
+  type VfsStat,
+  type WriteFileOptions,
 } from '@nanocell/vfs';
 export {
   HostAbortedError,
@@ -41,6 +49,9 @@ export {
   NativeWasmEngine,
   getSharedNativeEngine,
   isNativeVfsAdapter,
+  type HostMountInfo,
+  type HostMountMode,
+  type MountHostDirOptions,
   type NativeBashExecOptions,
   type NativeBashExecResult,
 } from '@nanocell/native';

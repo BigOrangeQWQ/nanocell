@@ -1,47 +1,107 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { joinPath, normalizePath } from '@nanocell/vfs';
 import {
+  HostAbortedError,
   createNanocell,
+  deleteSandbox,
+  ensureSandboxDir,
   isL3PackageAvailable,
-  UUTILS_COREUTILS_COMMANDS,
+  listSandboxes,
+  loadSandboxState,
+  removeAllSandboxMounts,
+  removeSandboxMount,
+  resolveSandboxName,
+  swapSandbox,
+  upsertSandboxMount,
+  type HostMountMode,
+  type Nanocell,
+  type NanocellMountConfig,
+  type PersistedMount,
   type RequestedTier,
 } from './index.js';
 
 const VERSION = '0.0.1';
 
 function printHelp(): void {
-  console.log(`nanocell v${VERSION} — lightweight tiered TypeScript sandbox (L1 QuickJS+Monty / L2 Brush+RIIR / L3 unkernel)
+  console.log(`nanocell v${VERSION} — lightweight tiered sandbox CLI (L1 QuickJS+Monty / L2 Brush+RIIR / L3 unkernel)
 
 Usage:
-  nanocell exec [options] <script>     Run shell script (auto-routes L2 <-> L3, with \`node\`/\`qjs\`/\`python3\`)
-  nanocell js [options] <code>         Run TypeScript/JavaScript on L1 (QuickJS-WASM)
-  nanocell py [options] <code>         Run Python on L1 (@pydantic/monty)
-  nanocell linux [options] <cmd>       Run command directly on L3 (optional unkernel Wasm-Linux)
-  nanocell info                        Show runtime environment and available tiers
+  nanocell exec [options] [script|-]       Run script/code in the active sandbox (pipes stdin as data, or script if omitted/'-')
+  nanocell mount [options] <host> [guest]  Mount host directory into the active sandbox (default: CoW)
+  nanocell mount                           List active mounts in the current sandbox
+  nanocell unmount [options] <guest>       Unmount a guest path (or --all)
+  nanocell pull [options] <guest> [dest|-] Copy file/dir from sandbox to host (use '-' to stream file to stdout)
+  nanocell pull --diff [guest]             Preview staged CoW changes against host mount(s)
+  nanocell pull --commit [guest]           Commit staged CoW changes back to host mount(s)
+  nanocell swap [name] [--fresh]           Switch active sandbox, or wipe & recreate (--fresh)
 
-Options:
-  --tier <auto|l1|py|l2|l3> Execution tier for \`exec\` (default: auto)
-  --no-l3                   Disable optional L3 fallback (strict minimal L1+L2 mode; also NANOCELL_NO_L3=1)
-  --dir <path>              Mount host directory via CoW OverlayVfs at /work (safe until --commit)
-  --db <path>               SQLite VFS backing file path (WAL mode; default :memory:)
-  --cwd <path>              Initial working directory (default: /work)
-  --timeout <ms>            Execution timeout in milliseconds
-  --mem <mb>                Memory limit in MiB (L1 QuickJS/Monty limit or L3 guest RAM)
-  --atomic                  Snapshot VFS before execution and rollback on timeout/error
-  --commit                  With --dir: commit CoW changes back to host directory on exit 0
-  --json                    Print structured JSON result
-  -h, --help                Show this help
-  -v, --version             Show version
+Exec Options:
+  -f, --file <path>                        Read script/code from a host file (auto-infers tier for .ts/.js/.py)
+  --tier <auto|l1|py|l2|l3>                Execution tier (default: auto)
+  --no-l3                                  Disable optional L3 fallback (also NANOCELL_NO_L3=1)
+  --cwd <path>                             Working directory inside sandbox (default: /work)
+  --timeout <ms>                           Execution timeout in milliseconds
+  --mem <mb>                               Memory limit in MiB (L1 QuickJS/Monty or L3 guest RAM)
+  --atomic                                 Snapshot VFS before execution and rollback on timeout/error
+  --exclude-secrets                        Block access to .env, *.pem, *.key, .ssh, .aws, etc.
+
+Mount / Pull / Swap Options:
+  --ro / --cow                             Mount mode for \`mount\` (default: cow)
+  --all                                    Unmount all mounts (\`unmount --all\`)
+  --diff                                   Preview staged CoW changes (\`pull --diff [guest]\`)
+  --commit                                 Commit staged CoW changes back to host (\`pull --commit [guest]\`)
+  --fresh                                  Wipe & recreate target sandbox (\`swap [name] --fresh\`)
+  --list                                   List mounts (\`mount --list\`) or sandboxes (\`swap --list\`)
+  --rm <name>                              Delete a named sandbox (\`swap --rm <name>\`)
+
+Global Options:
+  --sandbox <name>                         Use a specific sandbox for this command (default: active)
+  --json                                   Print structured JSON output
+  -h, --help                               Show this help
+  -v, --version                            Show version
+
+Pipe Examples:
+  cat data.json | nanocell exec 'jq -r .items[]' | sort
+  cat data.json | nanocell exec -f transform.ts
+  cat script.sh | nanocell exec
+  nanocell pull /work/out.json - | jq .
 `);
+}
+
+function isBrokenPipeError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const code = (err as { code?: unknown }).code;
+  return code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED';
+}
+
+async function readAllStdin(): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string));
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+}
+
+function writeStreamChunk(stream: NodeJS.WriteStream, chunk: Uint8Array): boolean {
+  if (stream.destroyed || !stream.writable) return false;
+  try {
+    stream.write(chunk);
+    return true;
+  } catch (err) {
+    if (isBrokenPipeError(err)) return false;
+    throw err;
+  }
 }
 
 function ensureJspiIfNeeded(parsed: ParsedCli): void {
   // JSPI (`WebAssembly.Suspending`) is only required by optional L3 (`@nanocell/runtime-wasm-os` / `unkernel`, Node 24+).
   // L1 (QuickJS/Monty) and L2 (Brush + RIIR on Rust Wasmtime 51) run natively without V8 JSPI.
+  if (parsed.subcommand !== 'exec') return;
   if (parsed.noL3) return;
   if (parsed.tier === 'l1' || parsed.tier === 'py' || parsed.tier === 'l2') return;
-  if (parsed.subcommand !== 'linux' && parsed.subcommand !== 'exec') return;
   if (!isL3PackageAvailable()) return;
   if ('Suspending' in WebAssembly) return;
   if (process.env.NANOCELL_JSPI_REEXEC === '1') return;
@@ -62,16 +122,25 @@ function ensureJspiIfNeeded(parsed: ParsedCli): void {
 
 interface ParsedCli {
   subcommand: string;
+  sandbox?: string;
+  file?: string;
   tier: RequestedTier;
-  hostDir?: string;
-  db?: string;
+  tierExplicit: boolean;
+  mountMode?: HostMountMode;
+  all: boolean;
+  diff: boolean;
+  commit: boolean;
+  fresh: boolean;
+  list: boolean;
+  rmName?: string;
+  excludeSecrets: boolean;
   cwd?: string;
   timeoutMs?: number;
   memMiB?: number;
   atomic: boolean;
-  commit: boolean;
   json: boolean;
   noL3: boolean;
+  positional: string[];
   payload: string;
 }
 
@@ -87,21 +156,24 @@ function parseArgs(argv: string[]): ParsedCli {
   }
 
   const subcommand = args[0]!;
-  let tier: RequestedTier =
-    subcommand === 'js'
-      ? 'l1'
-      : subcommand === 'py'
-        ? 'py'
-        : subcommand === 'linux'
-          ? 'l3'
-          : 'auto';
-  let hostDir: string | undefined;
-  let db: string | undefined;
+  let sandbox: string | undefined;
+  let file: string | undefined;
+  let tier: RequestedTier = 'auto';
+  let tierExplicit = false;
+  let mountMode: HostMountMode | undefined;
+  let sawRo = false;
+  let sawCow = false;
+  let all = false;
+  let diff = false;
+  let commit = false;
+  let fresh = false;
+  let list = false;
+  let rmName: string | undefined;
+  let excludeSecrets = false;
   let cwd: string | undefined;
   let timeoutMs: number | undefined;
   let memMiB: number | undefined;
   let atomic = false;
-  let commit = false;
   let json = false;
   let noL3 = process.env.NANOCELL_NO_L3 === '1';
   const positional: string[] = [];
@@ -112,16 +184,43 @@ function parseArgs(argv: string[]): ParsedCli {
       positional.push(...args.slice(i + 1));
       break;
     }
-    if (a === '--tier') {
+    if (a === '--sandbox') {
+      const v = args[++i];
+      if (!v) throw new Error('Missing value for --sandbox');
+      sandbox = v;
+    } else if (a === '-f' || a === '--file') {
+      const v = args[++i];
+      if (!v) throw new Error(`Missing path for ${a}`);
+      file = v;
+    } else if (a === '--tier') {
       const v = args[++i];
       if (v !== 'auto' && v !== 'l1' && v !== 'py' && v !== 'l2' && v !== 'l3') {
         throw new Error(`Invalid --tier: ${v}`);
       }
       tier = v;
-    } else if (a === '--dir') {
-      hostDir = path.resolve(args[++i] ?? '');
-    } else if (a === '--db') {
-      db = path.resolve(args[++i] ?? '');
+      tierExplicit = true;
+    } else if (a === '--ro') {
+      sawRo = true;
+      mountMode = 'ro';
+    } else if (a === '--cow') {
+      sawCow = true;
+      mountMode = 'cow';
+    } else if (a === '--all') {
+      all = true;
+    } else if (a === '--diff') {
+      diff = true;
+    } else if (a === '--commit') {
+      commit = true;
+    } else if (a === '--fresh') {
+      fresh = true;
+    } else if (a === '--list') {
+      list = true;
+    } else if (a === '--rm' || a === '--delete') {
+      const v = args[++i];
+      if (!v) throw new Error(`Missing sandbox name for ${a}`);
+      rmName = v;
+    } else if (a === '--exclude-secrets') {
+      excludeSecrets = true;
     } else if (a === '--cwd') {
       cwd = args[++i];
     } else if (a === '--timeout') {
@@ -130,8 +229,6 @@ function parseArgs(argv: string[]): ParsedCli {
       memMiB = Number(args[++i]);
     } else if (a === '--atomic') {
       atomic = true;
-    } else if (a === '--commit') {
-      commit = true;
     } else if (a === '--json') {
       json = true;
     } else if (a === '--no-l3') {
@@ -144,99 +241,637 @@ function parseArgs(argv: string[]): ParsedCli {
     }
   }
 
+  if (sawRo && sawCow) {
+    throw new Error('Conflicting flags: cannot pass both --ro and --cow');
+  }
+
   return {
     subcommand,
+    sandbox,
+    file,
     tier,
-    hostDir,
-    db,
+    tierExplicit,
+    mountMode,
+    all,
+    diff,
+    commit,
+    fresh,
+    list,
+    rmName,
+    excludeSecrets,
     cwd,
     timeoutMs,
     memMiB,
     atomic,
-    commit,
     json,
     noL3,
+    positional,
     payload: positional.join(' '),
   };
 }
 
-async function main(): Promise<void> {
-  const parsed = parseArgs(process.argv);
+function openPersistedSandbox(
+  sandboxName: string,
+  opts: { excludeSecrets?: boolean; noL3?: boolean; memMiB?: number } = {}
+): { cell: Nanocell; mounts: PersistedMount[] } {
+  const paths = ensureSandboxDir(sandboxName);
+  const state = loadSandboxState(sandboxName);
 
-  if (parsed.subcommand === 'info') {
-    const l3Installed = isL3PackageAvailable();
-    const l3Available = !parsed.noL3 && l3Installed;
-    const info = {
-      version: VERSION,
-      node: process.version,
-      jspiEnabled: 'Suspending' in WebAssembly,
-      l3Available,
-      tiers: {
-        l1: '@nanocell/runtime-quickjs (QuickJS-WASM + Node.js native stripTypeScriptTypes)',
-        py: '@nanocell/runtime-monty (@pydantic/monty minimal Rust Python sandbox)',
-        l2: `@nanocell/runtime-brush (brush WASI 0.3 + ${UUTILS_COREUTILS_COMMANDS.length + 10} RIIR tools + node/qjs/python3)`,
-        l3: parsed.noL3
-          ? 'disabled (--no-l3 / minimal L1+L2 mode)'
-          : l3Installed
-            ? '@nanocell/runtime-wasm-os (optional, installed — minimal 128 MiB unkernel Wasm-Linux)'
-            : 'not installed (minimal L1+L2 mode; install @nanocell/runtime-wasm-os to enable)',
-      },
-    };
-    console.log(JSON.stringify(info, null, 2));
+  const mountConfigs: NanocellMountConfig[] = state.mounts.map((m) => ({
+    hostDir: m.hostDir,
+    guestPath: m.guestPath,
+    mode: m.mode,
+    upperDbFilename: m.mode === 'cow' ? paths.overlayPath(m.id) : undefined,
+  }));
+
+  const cell = createNanocell({
+    sqliteFilename: paths.vfsPath,
+    mounts: mountConfigs.length > 0 ? mountConfigs : undefined,
+    excludeSecrets: opts.excludeSecrets,
+    l3: opts.noL3 ? false : opts.memMiB ? { memoryMiB: opts.memMiB } : undefined,
+  });
+
+  return { cell, mounts: state.mounts };
+}
+
+function handleMountSubcommand(parsed: ParsedCli, sandboxName: string): void {
+  if (parsed.list || parsed.positional.length === 0) {
+    const state = loadSandboxState(sandboxName);
+    if (parsed.json) {
+      console.log(
+        JSON.stringify(
+          {
+            sandbox: sandboxName,
+            mounts: state.mounts.map((m) => ({
+              guestPath: m.guestPath,
+              hostDir: m.hostDir,
+              mode: m.mode,
+            })),
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+    if (state.mounts.length === 0) {
+      console.log(`(no mounts in sandbox '${sandboxName}')`);
+      return;
+    }
+    for (const m of state.mounts) {
+      console.log(`${m.guestPath}\t${m.mode}\t${m.hostDir}`);
+    }
     return;
   }
 
-  if (
-    parsed.subcommand !== 'exec' &&
-    parsed.subcommand !== 'js' &&
-    parsed.subcommand !== 'py' &&
-    parsed.subcommand !== 'linux'
-  ) {
-    console.error(`Unknown subcommand: ${parsed.subcommand}`);
-    printHelp();
+  const hostDir = parsed.positional[0]!;
+  const guestPath = parsed.positional[1];
+  const mode: HostMountMode = parsed.mountMode ?? 'cow';
+
+  const { mount, replaced } = upsertSandboxMount(sandboxName, {
+    hostDir,
+    guestPath,
+    mode,
+  });
+
+  if (parsed.json) {
+    console.log(
+      JSON.stringify(
+        {
+          sandbox: sandboxName,
+          guestPath: mount.guestPath,
+          hostDir: mount.hostDir,
+          mode: mount.mode,
+          replaced,
+        },
+        null,
+        2
+      )
+    );
+  } else {
+    const verb = replaced ? 'Remounted' : 'Mounted';
+    console.log(`${verb} ${mount.hostDir} at ${mount.guestPath} (${mount.mode}) in '${sandboxName}'`);
+  }
+}
+
+function handleUnmountSubcommand(parsed: ParsedCli, sandboxName: string): void {
+  if (parsed.all) {
+    const removed = removeAllSandboxMounts(sandboxName);
+    if (parsed.json) {
+      console.log(
+        JSON.stringify(
+          {
+            sandbox: sandboxName,
+            unmounted: removed.map((m) => ({
+              guestPath: m.guestPath,
+              hostDir: m.hostDir,
+              mode: m.mode,
+            })),
+          },
+          null,
+          2
+        )
+      );
+    } else if (removed.length === 0) {
+      console.log(`(no mounts to unmount in sandbox '${sandboxName}')`);
+    } else {
+      console.log(`Unmounted ${removed.length} mount(s) from '${sandboxName}'`);
+    }
+    return;
+  }
+
+  const guestPath = parsed.positional[0];
+  if (!guestPath) {
+    console.error('Missing <guestPath> argument for `nanocell unmount` (or pass --all)');
     process.exit(2);
   }
 
-  if (!parsed.payload) {
-    console.error(`Missing script/code argument for \`nanocell ${parsed.subcommand}\``);
-    process.exit(2);
+  const res = removeSandboxMount(sandboxName, guestPath);
+  if (!res.removed) {
+    if (parsed.json) {
+      console.log(
+        JSON.stringify({ sandbox: sandboxName, guestPath: normalizePath(guestPath), removed: false }, null, 2)
+      );
+    } else {
+      console.error(`No mount found at '${normalizePath(guestPath)}' in sandbox '${sandboxName}'`);
+    }
+    process.exit(1);
   }
 
-  ensureJspiIfNeeded(parsed);
+  if (parsed.json) {
+    console.log(
+      JSON.stringify(
+        {
+          sandbox: sandboxName,
+          guestPath: res.mount!.guestPath,
+          hostDir: res.mount!.hostDir,
+          removed: true,
+        },
+        null,
+        2
+      )
+    );
+  } else {
+    console.log(`Unmounted ${res.mount!.guestPath} from '${sandboxName}'`);
+  }
+}
 
-  const cell = createNanocell({
-    hostDir: parsed.hostDir,
-    sqliteFilename: parsed.hostDir ? undefined : parsed.db,
-    overlayDbFilename: parsed.hostDir ? parsed.db : undefined,
-    l3: parsed.noL3 ? false : parsed.memMiB ? { memoryMiB: parsed.memMiB } : undefined,
+function extractGuestPath(
+  cell: Nanocell,
+  rawGuestPath: string,
+  rawHostDest: string | undefined,
+  privileged: boolean
+): { guestPath: string; hostDest: string; files: number; dirs: number; bytes: number } {
+  const normGuest = rawGuestPath.startsWith('/')
+    ? normalizePath(rawGuestPath)
+    : joinPath(cell.workDir, rawGuestPath);
+  const rootStat = cell.fs.stat(normGuest, { privileged });
+
+  let files = 0;
+  let dirs = 0;
+  let bytes = 0;
+
+  const copyFileOut = (vfsFilePath: string, hostFilePath: string, mode: number): void => {
+    fs.mkdirSync(path.dirname(hostFilePath), { recursive: true });
+    const data = cell.fs.readFile(vfsFilePath, { privileged });
+    fs.writeFileSync(hostFilePath, data);
+    if (process.platform !== 'win32' && (mode & 0o777) !== 0) {
+      try {
+        fs.chmodSync(hostFilePath, mode & 0o777);
+      } catch {
+        // ignore chmod errors on host FS
+      }
+    }
+    files += 1;
+    bytes += data.byteLength;
+  };
+
+  if (rootStat.type === 'file') {
+    const baseName = path.basename(normGuest);
+    let destFile: string;
+    if (!rawHostDest) {
+      destFile = path.resolve(baseName);
+    } else {
+      const resolved = path.resolve(rawHostDest);
+      destFile =
+        fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()
+          ? path.join(resolved, baseName)
+          : resolved;
+    }
+    copyFileOut(normGuest, destFile, rootStat.mode);
+    return { guestPath: normGuest, hostDest: destFile, files, dirs, bytes };
+  }
+
+  if (rootStat.type === 'dir') {
+    const defaultDirName = normGuest === '/' ? 'sandbox-root' : path.basename(normGuest);
+    const destRoot = path.resolve(rawHostDest ?? defaultDirName);
+    fs.mkdirSync(destRoot, { recursive: true });
+    dirs += 1;
+
+    const walk = (vfsDir: string, hostDir: string): void => {
+      for (const entry of cell.fs.listDir(vfsDir, { privileged })) {
+        const childVfs = joinPath(vfsDir, entry.name);
+        const childHost = path.join(hostDir, entry.name);
+        const lst = cell.fs.lstat(childVfs, { privileged });
+        if (lst.type === 'dir') {
+          fs.mkdirSync(childHost, { recursive: true });
+          dirs += 1;
+          walk(childVfs, childHost);
+        } else if (lst.type === 'file') {
+          copyFileOut(childVfs, childHost, lst.mode);
+        } else if (lst.type === 'symlink') {
+          try {
+            const targetStat = cell.fs.stat(childVfs, { privileged });
+            if (targetStat.type === 'file') {
+              copyFileOut(childVfs, childHost, targetStat.mode);
+            }
+          } catch {
+            // Skip dangling or policy-denied symlinks
+          }
+        }
+      }
+    };
+
+    walk(normGuest, destRoot);
+    return { guestPath: normGuest, hostDest: destRoot, files, dirs, bytes };
+  }
+
+  throw new Error(`Unsupported file type '${rootStat.type}' at '${normGuest}'`);
+}
+
+function selectCowMounts(
+  mounts: PersistedMount[],
+  guestPathArg: string | undefined,
+  sandboxName: string
+): PersistedMount[] {
+  if (guestPathArg) {
+    const norm = normalizePath(guestPathArg);
+    const match = mounts.find((m) => m.guestPath === norm);
+    if (!match) {
+      throw new Error(`No mount found at '${norm}' in sandbox '${sandboxName}'`);
+    }
+    if (match.mode !== 'cow') {
+      throw new Error(`Mount '${norm}' is read-only (mode: ro); no CoW changes to diff or commit`);
+    }
+    return [match];
+  }
+
+  const cowMounts = mounts.filter((m) => m.mode === 'cow');
+  if (cowMounts.length === 0) {
+    throw new Error(`No CoW host mounts active in sandbox '${sandboxName}'`);
+  }
+  return cowMounts;
+}
+
+async function handlePullSubcommand(parsed: ParsedCli, sandboxName: string): Promise<void> {
+  if (parsed.diff && parsed.commit) {
+    throw new Error('Conflicting flags: cannot pass both --diff and --commit');
+  }
+
+  const { cell, mounts } = openPersistedSandbox(sandboxName, {
+    excludeSecrets: parsed.excludeSecrets,
+    noL3: true,
   });
 
   try {
-    const res = await cell.exec(parsed.payload, {
-      tier: parsed.tier,
-      cwd: parsed.cwd,
-      timeoutMs: parsed.timeoutMs,
-      atomic: parsed.atomic,
-      rollbackOnNonZeroExit: parsed.atomic,
-      quickjs: parsed.memMiB ? { memoryLimitBytes: parsed.memMiB * 1024 * 1024 } : undefined,
-      monty: parsed.memMiB ? { memoryLimitBytes: parsed.memMiB * 1024 * 1024 } : undefined,
-    });
+    if (parsed.diff) {
+      const targets = selectCowMounts(mounts, parsed.positional[0], sandboxName);
+      const results = targets.map((m) => ({
+        guestPath: m.guestPath,
+        hostDir: m.hostDir,
+        changes: cell.diffFromHost(m.guestPath),
+      }));
 
-    let committed = false;
-    if (parsed.commit && parsed.hostDir && res.exitCode === 0) {
-      cell.commitToHost();
-      committed = true;
+      if (parsed.json) {
+        console.log(JSON.stringify({ sandbox: sandboxName, mounts: results }, null, 2));
+      } else {
+        for (const r of results) {
+          console.log(`${r.guestPath} -> ${r.hostDir}`);
+          if (r.changes.length === 0) {
+            console.log('  (no changes)');
+            continue;
+          }
+          for (const d of r.changes) {
+            const tag = d.kind === 'added' ? 'A' : d.kind === 'modified' ? 'M' : 'D';
+            console.log(`  [${tag}] ${d.path}`);
+          }
+        }
+      }
+      return;
     }
+
+    if (parsed.commit) {
+      const targets = selectCowMounts(mounts, parsed.positional[0], sandboxName);
+      const committed = targets.map((m) => ({
+        guestPath: m.guestPath,
+        hostDir: m.hostDir,
+        ...cell.commitToHost({ guestPath: m.guestPath }),
+      }));
+
+      if (parsed.json) {
+        console.log(JSON.stringify({ sandbox: sandboxName, committed }, null, 2));
+      } else {
+        for (const c of committed) {
+          console.log(
+            `Committed ${c.guestPath} -> ${c.hostDir} (+${c.added} ~${c.modified} -${c.deleted})`
+          );
+        }
+      }
+      return;
+    }
+
+    const guestPath = parsed.positional[0];
+    if (!guestPath) {
+      console.error(
+        'Missing <guestPath> argument for `nanocell pull` (or pass --diff / --commit)'
+      );
+      process.exit(2);
+    }
+
+    const hostDestArg = parsed.positional[1];
+    if (hostDestArg === '-') {
+      const normGuest = guestPath.startsWith('/')
+        ? normalizePath(guestPath)
+        : joinPath(cell.workDir, guestPath);
+      const privileged = !parsed.excludeSecrets;
+      const st = cell.fs.stat(normGuest, { privileged });
+      if (st.type !== 'file') {
+        throw new Error(`Cannot stream non-file '${normGuest}' (type: ${st.type}) to stdout`);
+      }
+      const bytes = cell.fs.readFile(normGuest, { privileged });
+      process.stdout.on('error', (err) => {
+        if (isBrokenPipeError(err)) {
+          process.exit(0);
+        }
+        throw err;
+      });
+      await new Promise<void>((resolve, reject) => {
+        process.stdout.write(bytes, (err) => {
+          if (err && !isBrokenPipeError(err)) reject(err);
+          else resolve();
+        });
+      });
+      return;
+    }
+
+    const res = extractGuestPath(
+      cell,
+      guestPath,
+      hostDestArg,
+      !parsed.excludeSecrets
+    );
 
     if (parsed.json) {
-      console.log(JSON.stringify({ ...res, committed }, null, 2));
+      console.log(JSON.stringify({ sandbox: sandboxName, ...res }, null, 2));
     } else {
-      if (res.stdout) process.stdout.write(res.stdout);
-      if (res.stderr) process.stderr.write(res.stderr);
+      console.log(
+        `Pulled ${res.guestPath} -> ${res.hostDest} (${res.files} file(s), ${res.bytes} bytes)`
+      );
     }
-    process.exitCode = res.exitCode;
   } finally {
     await cell.close();
+  }
+}
+
+function handleSwapSubcommand(parsed: ParsedCli): void {
+  if (parsed.rmName) {
+    const res = deleteSandbox(parsed.rmName);
+    if (parsed.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.deleted) {
+      console.log(`Deleted sandbox '${res.name}' (active: '${res.active}')`);
+    } else {
+      console.log(`Sandbox '${res.name}' does not exist (active: '${res.active}')`);
+    }
+    return;
+  }
+
+  if (parsed.list || (!parsed.fresh && parsed.positional.length === 0)) {
+    const sandboxes = listSandboxes();
+    if (parsed.json) {
+      console.log(JSON.stringify(sandboxes, null, 2));
+      return;
+    }
+    for (const s of sandboxes) {
+      const marker = s.active ? '*' : ' ';
+      console.log(`${marker} ${s.name}\tmounts=${s.mountCount}\t${s.dir}`);
+    }
+    return;
+  }
+
+  const targetName = parsed.positional[0];
+  const res = swapSandbox(targetName, { fresh: parsed.fresh });
+  if (parsed.json) {
+    console.log(
+      JSON.stringify(
+        {
+          sandbox: res.name,
+          previous: res.previous,
+          fresh: res.fresh,
+          dir: res.paths.dir,
+        },
+        null,
+        2
+      )
+    );
+  } else if (res.fresh) {
+    console.log(`Swapped to fresh sandbox '${res.name}'`);
+  } else {
+    console.log(`Switched active sandbox to '${res.name}'`);
+  }
+}
+
+function inferFileExecutionHints(filePath: string): {
+  tier?: RequestedTier;
+  jsLanguage?: 'ts' | 'js';
+  filename: string;
+} {
+  const ext = path.extname(filePath).toLowerCase();
+  const filename = path.basename(filePath);
+  if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
+    return { tier: 'l1', jsLanguage: 'ts', filename };
+  }
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+    return { tier: 'l1', jsLanguage: 'js', filename };
+  }
+  if (ext === '.py') {
+    return { tier: 'py', filename };
+  }
+  return { filename };
+}
+
+async function handleExecSubcommand(parsed: ParsedCli, sandboxName: string): Promise<void> {
+  if (parsed.file && parsed.payload) {
+    throw new Error('Cannot specify both -f/--file and an inline <script> argument');
+  }
+
+  let effectiveTier = parsed.tier;
+  let jsLanguage: 'ts' | 'js' | undefined;
+  let scriptFilename: string | undefined;
+  let resolvedFilePath: string | undefined;
+
+  if (parsed.file) {
+    resolvedFilePath = path.resolve(parsed.file);
+    if (!fs.existsSync(resolvedFilePath)) {
+      throw new Error(`Script file does not exist: ${resolvedFilePath}`);
+    }
+    if (!fs.statSync(resolvedFilePath).isFile()) {
+      throw new Error(`Script path is not a regular file: ${resolvedFilePath}`);
+    }
+    const hints = inferFileExecutionHints(resolvedFilePath);
+    scriptFilename = hints.filename;
+    jsLanguage = hints.jsLanguage;
+    if (!parsed.tierExplicit && hints.tier) {
+      effectiveTier = hints.tier;
+    }
+  }
+
+  // Re-exec with JSPI (if needed for L3) BEFORE reading process.stdin so piped stdin is preserved!
+  ensureJspiIfNeeded({ ...parsed, tier: effectiveTier });
+
+  const stdinIsPiped = !process.stdin.isTTY;
+  let script = resolvedFilePath ? fs.readFileSync(resolvedFilePath, 'utf8') : parsed.payload;
+  let stdinData: Buffer | undefined;
+
+  if (!resolvedFilePath && (!script || script === '-')) {
+    if (!stdinIsPiped) {
+      console.error(
+        'Missing <script> argument for `nanocell exec` (pass -f <file> or pipe a script via stdin)'
+      );
+      process.exit(2);
+    }
+    const rawScript = await readAllStdin();
+    script = rawScript.toString('utf8');
+    if (!script.trim()) {
+      return;
+    }
+  } else if (stdinIsPiped) {
+    const buf = await readAllStdin();
+    if (buf.byteLength > 0) {
+      stdinData = buf;
+    }
+  }
+
+  const { cell } = openPersistedSandbox(sandboxName, {
+    excludeSecrets: parsed.excludeSecrets,
+    noL3: parsed.noL3,
+    memMiB: parsed.memMiB,
+  });
+
+  const ac = new AbortController();
+  let stdoutBroken = false;
+  let streamedStdout = false;
+  let streamedStderr = false;
+
+  const onStdoutError = (err: Error) => {
+    if (isBrokenPipeError(err)) {
+      stdoutBroken = true;
+      ac.abort();
+      return;
+    }
+    throw err;
+  };
+  const onStderrError = (err: Error) => {
+    if (isBrokenPipeError(err)) return;
+    throw err;
+  };
+
+  if (!parsed.json) {
+    process.stdout.on('error', onStdoutError);
+    process.stderr.on('error', onStderrError);
+  }
+
+  try {
+    const res = await cell.exec(script, {
+      tier: effectiveTier,
+      cwd: parsed.cwd,
+      stdin: stdinData,
+      timeoutMs: parsed.timeoutMs,
+      signal: ac.signal,
+      atomic: parsed.atomic,
+      rollbackOnNonZeroExit: parsed.atomic,
+      onStdoutChunk: parsed.json
+        ? undefined
+        : (chunk) => {
+            streamedStdout = true;
+            if (!stdoutBroken && !writeStreamChunk(process.stdout, chunk)) {
+              stdoutBroken = true;
+              ac.abort();
+            }
+          },
+      onStderrChunk: parsed.json
+        ? undefined
+        : (chunk) => {
+            streamedStderr = true;
+            writeStreamChunk(process.stderr, chunk);
+          },
+      quickjs:
+        parsed.memMiB || jsLanguage || scriptFilename
+          ? {
+              memoryLimitBytes: parsed.memMiB ? parsed.memMiB * 1024 * 1024 : undefined,
+              language: jsLanguage,
+              filename: scriptFilename,
+            }
+          : undefined,
+      monty:
+        parsed.memMiB || scriptFilename
+          ? {
+              memoryLimitBytes: parsed.memMiB ? parsed.memMiB * 1024 * 1024 : undefined,
+              scriptName: scriptFilename,
+            }
+          : undefined,
+    });
+
+    if (parsed.json) {
+      console.log(JSON.stringify({ sandbox: sandboxName, ...res }, null, 2));
+    } else {
+      if (!streamedStdout && res.stdout && !stdoutBroken) {
+        writeStreamChunk(process.stdout, Buffer.from(res.stdout, 'utf8'));
+      }
+      if (!streamedStderr && res.stderr) {
+        writeStreamChunk(process.stderr, Buffer.from(res.stderr, 'utf8'));
+      }
+    }
+    process.exitCode = stdoutBroken ? 0 : res.exitCode;
+  } catch (err) {
+    if (stdoutBroken && (err instanceof HostAbortedError || isBrokenPipeError(err))) {
+      process.exitCode = 0;
+      return;
+    }
+    throw err;
+  } finally {
+    if (!parsed.json) {
+      process.stdout.off('error', onStdoutError);
+      process.stderr.off('error', onStderrError);
+    }
+    await cell.close();
+  }
+}
+
+async function main(): Promise<void> {
+  const parsed = parseArgs(process.argv);
+  const sandboxName = resolveSandboxName(parsed.sandbox);
+
+  switch (parsed.subcommand) {
+    case 'exec':
+      await handleExecSubcommand(parsed, sandboxName);
+      return;
+    case 'mount':
+      handleMountSubcommand(parsed, sandboxName);
+      return;
+    case 'unmount':
+      handleUnmountSubcommand(parsed, sandboxName);
+      return;
+    case 'pull':
+      await handlePullSubcommand(parsed, sandboxName);
+      return;
+    case 'swap':
+      handleSwapSubcommand(parsed);
+      return;
+    default:
+      console.error(`Unknown subcommand: ${parsed.subcommand}`);
+      printHelp();
+      process.exit(2);
   }
 }
 
