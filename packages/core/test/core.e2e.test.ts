@@ -71,10 +71,10 @@ describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)',
       expect(l3.stdout).toContain('2:alpha\n1:beta\nSIG[L2]\n');
       expect(l3.stdout).toContain('SIG[L3]\n');
 
-      // 4. Back in VFS / L1: artifacts created inside Linux are immediately visible in SQLite VFS
-      expect(cell.vfs.exists('/work/bundle.tar.gz')).toBe(true);
-      expect(cell.vfs.stat('/work/bundle.tar.gz').size).toBeGreaterThan(20);
-      expect(cell.vfs.readTextFile('/work/extracted/top.txt')).toBe('2:alpha\n1:beta\nSIG[L2]\n');
+      // 4. Back in VFS / cell.fs: artifacts created inside Linux are immediately visible in SQLite VFS
+      expect(cell.fs.exists('bundle.tar.gz')).toBe(true);
+      expect(cell.fs.stat('bundle.tar.gz').size).toBeGreaterThan(20);
+      expect(cell.fs.readTextFile('extracted/top.txt')).toBe('2:alpha\n1:beta\nSIG[L2]\n');
       expect(cell.audit.byKind('tool.call')).toHaveLength(3);
     },
     30_000
@@ -85,26 +85,20 @@ describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)',
       policy: {
         rules: [{ prefix: '/work/secrets', access: 'deny' }],
       },
-    });
-
-    cell.vfs.mkdir('/work/secrets', { recursive: true });
-    cell.vfs.writeFile('/work/secrets/key.txt', 'NO_LEAK\n');
-    cell.vfs.writeFile('/work/nums.json', '[30, 10, 20]\n');
-    cell.vfs.writeFile(
-      '/work/double.ts',
-      `const nums: number[] = JSON.parse(fs.readFile('/work/nums.json'));
+      files: {
+        'secrets/key.txt': 'NO_LEAK\n',
+        'nums.json': '[30, 10, 20]\n',
+        'double.ts': `const nums: number[] = JSON.parse(fs.readFile('/work/nums.json'));
 for (const n of nums) console.log(n * 2);
-`
-    );
-    cell.vfs.writeFile(
-      '/work/sum_py.py',
-      `import json
+`,
+        'sum_py.py': `import json
 from pathlib import Path
 nums = json.loads(Path('/work/nums.json').read_text())
 Path('/work/py_sum.txt').write_text(str(sum(nums)))
 print(f'py_sum={sum(nums)}')
-`
-    );
+`,
+      },
+    });
 
     const res = await cell.exec(`
       echo "===NODE_E==="
@@ -139,7 +133,7 @@ print(f'py_sum={sum(nums)}')
     expect(res.stdout).toContain('NODE_DENY_OK\n');
     expect(res.stdout).toContain('PY_DENY_OK\n');
     expect(res.stdout).not.toContain('NO_LEAK');
-    expect(cell.vfs.readTextFile('/work/py_sum.txt')).toBe('60');
+    expect(cell.fs.readTextFile('py_sum.txt')).toBe('60');
   });
 
   it.runIf(supportsL3)(
@@ -166,13 +160,12 @@ print(f'py_sum={sum(nums)}')
             { prefix: '/work/ro', access: 'ro' },
           ],
         },
+        files: {
+          'secrets/key.txt': 'SUPER_SECRET\n',
+          'ro/spec.txt': 'v1\n',
+          'state.txt': 'clean\n',
+        },
       });
-
-      cell.vfs.mkdir('/work/secrets', { recursive: true });
-      cell.vfs.writeFile('/work/secrets/key.txt', 'SUPER_SECRET\n');
-      cell.vfs.mkdir('/work/ro', { recursive: true });
-      cell.vfs.writeFile('/work/ro/spec.txt', 'v1\n');
-      cell.vfs.writeFile('/work/state.txt', 'clean\n');
 
       // Policy blocked identically in L1
       const l1Pol = await cell.exec(
@@ -218,7 +211,7 @@ print(f'py_sum={sum(nums)}')
           atomic: true,
         })
       ).rejects.toThrow(HostTimeoutError);
-      expect(cell.vfs.readTextFile('/work/state.txt')).toBe('clean\n');
+      expect(cell.fs.readTextFile('state.txt')).toBe('clean\n');
 
       await expect(
         cell.exec('echo l2-dirty > /work/state.txt; sleep 3600', {
@@ -227,7 +220,7 @@ print(f'py_sum={sum(nums)}')
           atomic: true,
         })
       ).rejects.toThrow(HostTimeoutError);
-      expect(cell.vfs.readTextFile('/work/state.txt')).toBe('clean\n');
+      expect(cell.fs.readTextFile('state.txt')).toBe('clean\n');
 
       await expect(
         cell.exec('echo l3-dirty > /work/state.txt; sleep 30', {
@@ -236,9 +229,9 @@ print(f'py_sum={sum(nums)}')
           atomic: true,
         })
       ).rejects.toThrow(HostTimeoutError);
-      expect(cell.vfs.readTextFile('/work/state.txt')).toBe('clean\n');
+      expect(cell.fs.readTextFile('state.txt')).toBe('clean\n');
 
-      expect(cell.vfs.readTextFile('/work/ro/spec.txt')).toBe('v1\n');
+      expect(cell.fs.readTextFile('ro/spec.txt')).toBe('v1\n');
     },
     30_000
   );
@@ -452,4 +445,133 @@ print(f'py_sum={sum(nums)}')
     expect(res.stdout).not.toContain('NEVER_PRINTED');
     expect(res.stdout).toContain('===GZIP===\ncompressed-pipe-ok\nfile-gz-ok\nfile-gz-ok\n');
   });
+
+  it('runs a full agent workflow using seedFiles, cell.fs, cell.mount({ ro }), cell.atomic(), L1 JS/Py, and L2 pipes', async () => {
+    const refDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-e2e-ref-'));
+    try {
+      fs.writeFileSync(path.join(refDir, 'weights.json'), '{"alpha":3,"beta":5}\n');
+
+      await using cell = createNanocell({
+        l3: false,
+        policy: {
+          rules: [
+            { prefix: '/work/ro', access: 'ro' },
+            { prefix: '/work/private', access: 'deny' },
+          ],
+        },
+        files: {
+          'ro/schema.json': '{"version":1}\n',
+          'private/token.txt': 'HOST_ONLY_TOKEN\n',
+        },
+      });
+
+      // Dynamically mount reference data read-only and verify writes are rejected
+      cell.mount({ hostDir: refDir, guestPath: '/mnt/ref', ro: true });
+      expect(cell.fs.readTextFile('/mnt/ref/weights.json').trim()).toBe('{"alpha":3,"beta":5}');
+      expect(cell.fs.exists('private/token.txt')).toBe(false);
+      expect(cell.fs.privileged.readTextFile('private/token.txt').trim()).toBe('HOST_ONLY_TOKEN');
+
+      // Seed additional input data via chainable cell.seedFiles
+      cell.seedFiles({
+        'events.ndjson': '{"k":"alpha","n":2}\n{"k":"beta","n":4}\n{"k":"alpha","n":1}\n',
+      });
+
+      // Successful multi-step atomic workflow combining L1 Py + L1 JS + L2 Bash + gzip
+      const summary = await cell.atomic(async (tx) => {
+        const py = await tx.execPy(`
+import json
+from pathlib import Path
+weights = json.loads(Path('/mnt/ref/weights.json').read_text())
+totals = {}
+for line in Path('/work/events.ndjson').read_text().splitlines():
+    row = json.loads(line)
+    totals[row['k']] = totals.get(row['k'], 0) + row['n'] * weights[row['k']]
+Path('/work/totals.json').write_text(json.dumps(totals))
+totals
+`);
+        expect(py.exitCode).toBe(0);
+        expect(py.value).toEqual({ alpha: 9, beta: 20 });
+
+        const js = await tx.execJs(`
+          const totals = JSON.parse(fs.readFile('/work/totals.json'));
+          const schema = JSON.parse(fs.readFile('/work/ro/schema.json'));
+          const out = { v: schema.version, sum: totals.alpha + totals.beta };
+          fs.writeFile('/work/report.json', JSON.stringify(out) + '\\n');
+          return out.sum;
+        `);
+        expect(js.exitCode).toBe(0);
+        expect(js.value).toBe(29);
+
+        const sh = await tx.execBash(`
+          gzip -k /work/report.json
+          zcat /work/report.json.gz | jq -r '"v=" + (.v|tostring) + ",sum=" + (.sum|tostring)'
+        `);
+        expect(sh.exitCode).toBe(0);
+        return sh.stdout.trim();
+      });
+
+      expect(summary).toBe('v=1,sum=29');
+      expect(cell.fs.exists('report.json.gz')).toBe(true);
+
+      // Failed atomic transaction rolls back changes across L1 + L2 cleanly
+      await expect(
+        cell.atomic(async (tx) => {
+          tx.fs.writeFile('report.json', '{"corrupted":true}\n');
+          await tx.execBash('rm /work/report.json.gz');
+          throw new Error('simulated-agent-failure');
+        })
+      ).rejects.toThrow('simulated-agent-failure');
+
+      expect(cell.fs.exists('report.json.gz')).toBe(true);
+      expect(JSON.parse(cell.fs.readTextFile('report.json'))).toEqual({ v: 1, sum: 29 });
+
+      cell.unmount('/mnt/ref');
+      expect(cell.listMounts()).toEqual([]);
+    } finally {
+      fs.rmSync(refDir, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(supportsL3)(
+    'rolls back partial VFS writes on L1 Monty/QuickJS unsupported features and handles real L3 fallback gracefully',
+    async () => {
+      await using cell = createNanocell({
+        files: { 'checkpoint.txt': 'clean\n' },
+      });
+
+      // Monty hits ModuleNotFoundError on `import sqlite3` after mutating /work/checkpoint.txt.
+      // Nanocell rolls back the partial write before escalating to L3 (and if the minimal L3 image
+      // has no python3 binary, cleanly preserves the original Monty error without leaving dirty VFS state).
+      const pyRes = await cell.exec(
+        `from pathlib import Path\nPath('/work/checkpoint.txt').write_text('dirty')\nimport sqlite3\n`,
+        { tier: 'py' }
+      );
+      expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
+      expect(cell.l3Booted).toBe(true);
+      if (pyRes.tier === 'l3') {
+        expect(pyRes.escalatedFrom).toBe('py');
+        expect(pyRes.exitCode).toBe(0);
+      } else {
+        expect(pyRes.tier).toBe('py');
+        expect(pyRes.exitCode).toBe(1);
+        expect(pyRes.error).toContain('ModuleNotFoundError');
+      }
+
+      // QuickJS hits Node global `process` after mutating /work/checkpoint.txt -> rolled back cleanly.
+      const jsRes = await cell.exec(
+        `fs.writeFile('/work/checkpoint.txt', 'dirty'); return process.version;`,
+        { tier: 'l1' }
+      );
+      expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
+      if (jsRes.tier === 'l3') {
+        expect(jsRes.escalatedFrom).toBe('l1');
+        expect(jsRes.exitCode).toBe(0);
+      } else {
+        expect(jsRes.tier).toBe('l1');
+        expect(jsRes.exitCode).toBe(1);
+        expect(jsRes.error).toContain('process');
+      }
+    },
+    30_000
+  );
 });
