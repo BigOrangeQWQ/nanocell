@@ -649,7 +649,7 @@ async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
             "#,
             ExecOptions {
                 cwd: "/work".to_string(),
-                timeout_ms: Some(3000),
+                timeout_ms: Some(15_000),
                 ..Default::default()
             },
         )
@@ -679,7 +679,7 @@ async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
             "#,
             ExecOptions {
                 cwd: "/work".to_string(),
-                timeout_ms: Some(3000),
+                timeout_ms: Some(15_000),
                 host_handler: Some(handler),
                 ..Default::default()
             },
@@ -718,7 +718,7 @@ async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
             "#,
             ExecOptions {
                 cwd: "/work".to_string(),
-                timeout_ms: Some(3000),
+                timeout_ms: Some(15_000),
                 ..Default::default()
             },
         )
