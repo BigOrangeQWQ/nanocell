@@ -2,10 +2,27 @@
   "name": "@nanocell/native-linux-x64-gnu",
   "version": "0.0.1",
   "description": "Prebuilt Linux x64 (glibc) N-API v3 binary for @nanocell/native",
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "libc": ["glibc"],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
   "main": "nanocell.linux-x64-gnu.node",
-  "files": ["nanocell.linux-x64-gnu.node"],
-  "license": "MIT"
+  "files": [
+    "nanocell.linux-x64-gnu.node"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BigOrangeQWQ/nanocell.git",
+    "directory": "packages/native/npm/linux-x64-gnu"
+  },
+  "homepage": "https://github.com/BigOrangeQWQ/nanocell#readme",
+  "publishConfig": {
+    "access": "public"
+  }
 }

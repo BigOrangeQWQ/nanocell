@@ -25,5 +25,14 @@
   "engines": {
     "node": ">=24.0.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BigOrangeQWQ/nanocell.git",
+    "directory": "packages/runtime-wasm-os"
+  },
+  "homepage": "https://github.com/BigOrangeQWQ/nanocell#readme",
+  "publishConfig": {
+    "access": "public"
+  }
 }

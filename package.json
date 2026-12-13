@@ -12,7 +12,8 @@
     "test": "pnpm -r test",
     "bench": "node scripts/bench.mjs",
     "bench:vfs": "pnpm --filter @nanocell/vfs bench",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm -r typecheck",
+    "version:set": "node scripts/set-version.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

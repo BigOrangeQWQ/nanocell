@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build all 3 native targets and run pnpm publish --dry-run without publishing'
+        required: false
+        type: boolean
+        default: true
+      version:
+        description: 'Optional semver override for manual dispatch (e.g. 0.1.0)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-native:
+    name: Build native (${{ matrix.platform_tag }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform_tag: darwin-arm64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform_tag: linux-x64-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform_tag: linux-arm64-gnu
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build native N-API addon (${{ matrix.target }})
+        run: node packages/native/scripts/build-native.mjs --target ${{ matrix.target }}
+
+      - name: Upload native binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform_tag }}
+          path: packages/native/npm/${{ matrix.platform_tag }}/nanocell.${{ matrix.platform_tag }}.node
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    needs: [build-native]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: 'https://registry.npmjs.org'
+          cache: pnpm
+
+      - name: Download darwin-arm64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: native-darwin-arm64
+          path: packages/native/npm/darwin-arm64
+
+      - name: Download linux-x64-gnu binary
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x64-gnu
+          path: packages/native/npm/linux-x64-gnu
+
+      - name: Download linux-arm64-gnu binary
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-arm64-gnu
+          path: packages/native/npm/linux-arm64-gnu
+
+      - name: Verify staged native binaries
+        run: |
+          ls -lh \
+            packages/native/npm/darwin-arm64/nanocell.darwin-arm64.node \
+            packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node \
+            packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Sync version with release tag
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
+            node scripts/set-version.mjs "${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            node scripts/set-version.mjs "${{ inputs.version }}"
+          fi
+
+      - name: Build and typecheck packages
+        run: |
+          pnpm build
+          pnpm typecheck
+
+      - name: Verify Linux x64 smoke test
+        run: |
+          mkdir -p packages/native/native
+          cp packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node packages/native/native/
+          pnpm test
+
+      - name: Publish packages (dry-run)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: pnpm -r publish --access public --no-git-checks --dry-run
+
+      - name: Publish packages to npm
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo "::error::Missing NPM_TOKEN repository secret. Add a Granular Access Token in Settings -> Secrets -> Actions."
+            exit 1
+          fi
+          TAG_FLAG=""
+          VER=$(node -p "require('./package.json').version")
+          if [[ "$VER" == *"-"* ]]; then
+            TAG_FLAG="--tag next"
+          fi
+          pnpm -r publish --access public --no-git-checks --provenance $TAG_FLAG
+
+      - name: Create GitHub Release
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            packages/native/npm/darwin-arm64/nanocell.darwin-arm64.node \
+            packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node \
+            packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node
