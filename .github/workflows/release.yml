@@ -88,7 +88,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: 'https://registry.npmjs.org'
           cache: pnpm
 
       - name: Download darwin-arm64 binary
@@ -153,11 +152,13 @@ jobs:
       - name: Publish packages to npm
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo "::error::Missing NPM_TOKEN repository secret. Add a Granular Access Token in Settings -> Secrets -> Actions."
-            exit 1
+          if [[ -n "$NPM_TOKEN" ]]; then
+            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" >> ~/.npmrc
+            echo "Authenticating to npm via NPM_TOKEN secret"
+          else
+            echo "Authenticating to npm via GitHub Actions OIDC Trusted Publishing"
           fi
           TAG_FLAG=""
           VER=$(node -p "require('./package.json').version")
