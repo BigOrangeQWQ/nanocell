@@ -18,5 +18,8 @@
     "test": "vitest run",
     "bench": "pnpm build && node bench/vfs.bench.mjs"
   },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "license": "MIT"
 }

@@ -4,6 +4,10 @@ import { HostTimeoutError, MemoryAuditLog, createWasiHost } from '@nanocell/wasi
 import { FsError } from 'unkernel';
 import { NanocellUnkernelFs, WasmOsRuntime } from '../src/index.js';
 
+const supportsL3 =
+  Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24 &&
+  'Suspending' in WebAssembly;
+
 describe('@nanocell/runtime-wasm-os (L3 unkernel Wasm-Linux)', () => {
   it('adapts SqliteVfs + PolicyVfs to unkernel 9p Fs interface with open-unlink and errno mapping', () => {
     using vfs = new SqliteVfs();
@@ -54,7 +58,7 @@ describe('@nanocell/runtime-wasm-os (L3 unkernel Wasm-Linux)', () => {
     }
   });
 
-  it(
+  it.runIf(supportsL3)(
     'lazily boots real Wasm-Linux (unkernel), mounts SqliteVfs+PolicyVfs via 9p, bridges HostCommandBus, and rolls back on timeout',
     async () => {
       using vfs = new SqliteVfs();

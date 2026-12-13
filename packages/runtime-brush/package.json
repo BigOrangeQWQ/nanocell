@@ -25,5 +25,8 @@
     "@nanocell/vfs": "workspace:*",
     "@nanocell/wasi-host": "workspace:*"
   },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "license": "MIT"
 }

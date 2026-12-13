@@ -21,5 +21,8 @@
     "@nanocell/vfs": "workspace:*",
     "@bytecodealliance/preview3-shim": "^0.15.0"
   },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "license": "MIT"
 }

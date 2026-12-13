@@ -116,7 +116,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
     expect(res.stdout.trim()).toBe('napi-dynamic-wasm-ok');
   });
 
-  it('benchmarks 20x 4-stage pipeline from Node.js 24 via N-API v3 vs legacy JCO', async () => {
+  it('benchmarks 20x 4-stage pipeline from Node.js via N-API v3 vs legacy JCO', async () => {
     const script = `cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`;
 
     // 1. Rust Wasmtime 51 N-API v3 (default)
@@ -138,7 +138,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
     const rssMb = process.memoryUsage().rss / (1024 * 1024);
 
     console.log(
-      `[Node.js 24 -> N-API v3 -> Wasmtime 51 (20x 4-stage pipeline)] avg=${nativeAvg.toFixed(2)}ms min=${Math.min(...nativeTimes).toFixed(2)}ms RSS=${rssMb.toFixed(1)}MiB`
+      `[Node.js -> N-API v3 -> Wasmtime 51 (20x 4-stage pipeline)] avg=${nativeAvg.toFixed(2)}ms min=${Math.min(...nativeTimes).toFixed(2)}ms RSS=${rssMb.toFixed(1)}MiB`
     );
     expect(nativeAvg).toBeLessThan(10);
   });

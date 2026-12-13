@@ -32,5 +32,8 @@
     "@nanocell/native-linux-x64-gnu": "0.0.1",
     "@nanocell/native-linux-arm64-gnu": "0.0.1"
   },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "license": "MIT"
 }

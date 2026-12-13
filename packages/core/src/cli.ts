@@ -36,12 +36,18 @@ Options:
 `);
 }
 
-function ensureJspiForSubcommand(subcommand: string): void {
-  if (subcommand === 'js' || subcommand === 'py' || subcommand === 'info' || subcommand === 'help') {
-    return;
-  }
+function ensureJspiIfNeeded(parsed: ParsedCli): void {
+  // JSPI (`WebAssembly.Suspending`) is only required by optional L3 (`@nanocell/runtime-wasm-os` / `unkernel`, Node 24+).
+  // L1 (QuickJS/Monty) and L2 (Brush + RIIR on Rust Wasmtime 51) run natively without V8 JSPI.
+  if (parsed.noL3) return;
+  if (parsed.tier === 'l1' || parsed.tier === 'py' || parsed.tier === 'l2') return;
+  if (parsed.subcommand !== 'linux' && parsed.subcommand !== 'exec') return;
+  if (!isL3PackageAvailable()) return;
   if ('Suspending' in WebAssembly) return;
   if (process.env.NANOCELL_JSPI_REEXEC === '1') return;
+
+  const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10);
+  if (nodeMajor < 24) return;
 
   const res = spawnSync(
     process.execPath,
@@ -166,7 +172,7 @@ async function main(): Promise<void> {
       jspiEnabled: 'Suspending' in WebAssembly,
       l3Available,
       tiers: {
-        l1: '@nanocell/runtime-quickjs (QuickJS-WASM + Node 24 stripTypeScriptTypes)',
+        l1: '@nanocell/runtime-quickjs (QuickJS-WASM + Node.js native stripTypeScriptTypes)',
         py: '@nanocell/runtime-monty (@pydantic/monty minimal Rust Python sandbox)',
         l2: `@nanocell/runtime-brush (brush WASI 0.3 + ${UUTILS_COREUTILS_COMMANDS.length + 10} RIIR tools + node/qjs/python3)`,
         l3: parsed.noL3
@@ -196,7 +202,7 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  ensureJspiForSubcommand(parsed.subcommand);
+  ensureJspiIfNeeded(parsed);
 
   const cell = createNanocell({
     hostDir: parsed.hostDir,

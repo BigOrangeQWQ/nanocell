@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, '../dist/cli.js');
+const supportsL3 = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24;
 
 function runCli(args: string[]) {
   // Intentionally invoke plain `node dist/cli.js` WITHOUT `--experimental-wasm-jspi`
@@ -43,7 +44,7 @@ describe('nanocell CLI end-to-end (plain node without manual JSPI flags)', () =>
     expect(pyJson.value).toBe(30);
     expect(pyJson.stdout).toBe('hi-py\n');
 
-    // 3. L2 Bash + RIIR pipeline + shell-triggered `node` & `python3` (auto-bootstraps JSPI transparently!)
+    // 3. L2 Bash + RIIR pipeline + shell-triggered `node` & `python3` (native Wasmtime 51, no JSPI required)
     const l2Res = runCli([
       'exec',
       '--json',
@@ -54,10 +55,12 @@ describe('nanocell CLI end-to-end (plain node without manual JSPI flags)', () =>
     expect(l2Json.tier).toBe('l2');
     expect(l2Json.stdout).toBe('1:a\n2:b\n42\n42\n');
 
-    // 4. L3 unkernel Wasm-Linux
-    const l3Res = runCli(['linux', 'uname -s']);
-    expect(l3Res.status).toBe(0);
-    expect(l3Res.stdout.trim()).toBe('Linux');
+    // 4. L3 unkernel Wasm-Linux (auto-bootstraps JSPI transparently on Node 24+)
+    if (supportsL3) {
+      const l3Res = runCli(['linux', 'uname -s']);
+      expect(l3Res.status).toBe(0);
+      expect(l3Res.stdout.trim()).toBe('Linux');
+    }
 
     // 4b. Minimal mode (`--no-l3`): disables L3 cleanly in `info`, `exec`, and `linux`
     const minInfoRes = runCli(['info', '--no-l3']);

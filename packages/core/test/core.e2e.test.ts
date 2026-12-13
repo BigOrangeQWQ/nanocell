@@ -4,8 +4,12 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HostTimeoutError, L3UnavailableError, createNanocell } from '../src/index.js';
 
+const supportsL3 =
+  Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24 &&
+  'Suspending' in WebAssembly;
+
 describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)', () => {
-  it(
+  it.runIf(supportsL3)(
     'collaborates seamlessly across L1 -> L2 -> L3 on identical /work/* paths and shared HostCommandBus',
     async () => {
       await using cell = createNanocell();
@@ -138,7 +142,7 @@ print(f'py_sum={sum(nums)}')
     expect(cell.vfs.readTextFile('/work/py_sum.txt')).toBe('60');
   });
 
-  it(
+  it.runIf(supportsL3)(
     'escalates unknown L2 commands automatically to L3 when tier is auto',
     async () => {
       await using cell = createNanocell();
@@ -152,7 +156,7 @@ print(f'py_sum={sum(nums)}')
     30_000
   );
 
-  it(
+  it.runIf(supportsL3)(
     'enforces identical PolicyVfs rules and atomic timeout rollback across L1, L2, and L3',
     async () => {
       await using cell = createNanocell({

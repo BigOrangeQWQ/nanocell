@@ -23,5 +23,8 @@
     "@nanocell/wasi-host": "workspace:*",
     "@pydantic/monty": "^1.7.0"
   },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "license": "MIT"
 }

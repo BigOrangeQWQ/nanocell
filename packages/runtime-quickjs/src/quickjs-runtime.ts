@@ -33,7 +33,7 @@ function loadQuickJsModule(): Promise<QuickJSWASMModule> {
 }
 
 export interface QuickJsExecOptions {
-  /** Treat input as TypeScript (strips types via Node 24 native `stripTypeScriptTypes`) or JS. Default: `'ts'`. */
+  /** Treat input as TypeScript (strips types via Node.js native `stripTypeScriptTypes`) or JS. Default: `'ts'`. */
   language?: 'ts' | 'js';
   /** Environment variables exposed as frozen `env` global. */
   env?: Record<string, string>;
@@ -147,7 +147,7 @@ function extractBytesArg(vm: QuickJSContext, handle: QuickJSHandle): Uint8Array 
 
 function prepareSourceCode(code: string, language: 'ts' | 'js'): string {
   // Wrap in an async IIFE *before* stripping TS types so top-level `return` and `await`
-  // are valid TypeScript syntax for Node 24's `stripTypeScriptTypes`.
+  // are valid TypeScript syntax for Node.js native `stripTypeScriptTypes`.
   const wrapped = `(async () => {\n${code}\n})()`;
   if (language === 'ts') {
     return stripTypeScriptTypes(wrapped, { mode: 'strip', sourceUrl: undefined });
