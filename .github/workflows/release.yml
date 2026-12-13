@@ -138,6 +138,7 @@ jobs:
         run: |
           pnpm build
           pnpm typecheck
+          cp README.md packages/core/README.md
 
       - name: Verify Linux x64 smoke test
         run: |

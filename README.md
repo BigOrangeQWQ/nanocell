@@ -11,7 +11,7 @@ Nanocell executes agent workloads across **three tiers**, all sharing the exact 
 ![Nanocell Architecture](./assets/architecture.jpg)
 
 - **L1 — In-Process Sandboxes**: Runs TypeScript/JavaScript via [QuickJS](https://bellard.org/quickjs/) (with Node.js native type stripping) and Python 3 via [Monty](https://github.com/pydantic/monty) with hard memory limits and CPU preemption. Also exposed inside shell scripts as `node`/`qjs` and `python3`.
-- **L2 — Native WASI 0.3 Shell & Rust Toolbox**: Runs a forked [Brush](https://github.com/reubeno/brush) Bash 5 shell and 10 pure-Rust WASI 0.3 CLI components (88+ commands: `uutils/coreutils`, `ripgrep`/`grep`, `sed`, `awk`, `diffutils`, `jaq`/`jq`, `find`, `tar`, `strings`, and in-WASI `monty`) on **[Wasmtime](https://github.com/bytecodealliance/wasmtime)** via zero-copy N-API bindings (`@nanocell/native`) with Cranelift AOT caching and epoch preemption — achieving sub-millisecond multi-stage pipelines without containers or VM boot.
+- **L2 — Native WASI 0.3 Shell & Rust Toolbox**: Runs a forked [Brush](https://github.com/reubeno/brush) Bash 5 shell and 10 pure-Rust WASI 0.3 CLI components (90+ commands: `uutils/coreutils`, `ripgrep`/`grep`, `sed`, `awk`, `diffutils`, `jaq`/`jq`, `find`, `tar`, `strings`, `xargs`, `gzip`/`gunzip`/`zcat`, and in-WASI `monty`) on **[Wasmtime](https://github.com/bytecodealliance/wasmtime)** via zero-copy N-API bindings (`@nanocell/native`) with Cranelift AOT caching and epoch preemption — achieving sub-millisecond multi-stage pipelines without containers or VM boot.
 - **L3 — Optional Wasm-Linux Fallback**: Powered by [unkernel](https://github.com/pithings/unkernel) (`@nanocell/runtime-wasm-os`, optional peer dependency). Boots a real Linux kernel in WebAssembly lazily only when a command requires Linux (or escalates on `exit 127`), mounting the same VFS at `/work` over 9p. Omit the package or pass `l3: false` / `--no-l3` for a strict L1+L2 deployment with zero Linux VM overhead.
 - **Transactional SQLite VFS & Security Layer**: Embedded [SQLite](https://www.sqlite.org/) POSIX filesystem with content-addressed (CAS) deduplication, instant snapshots and rollback (`--atomic`), storage quotas, and Copy-on-Write host directory overlays (`--dir` / `--commit`) so host files stay untouched until committed. All tiers enforce uniform `rw` / `ro` / `deny` path policies, support custom `/dev/*` devices, and share a single `registerTool()` host bridge.
 
@@ -115,7 +115,7 @@ Measured in isolated Node.js processes (`Physical Footprint` = private dirty RAM
 | L1 + L2 (`QuickJS` + `Monty` + `Brush`) | **51.2 MiB** | 118.5 MiB | 14.2 MiB | Full minimal deployment (`--no-l3`) |
 | Full L1 + L2 + L3 (`unkernel` 128 MiB guest) | **180.2 MiB** | 209.4 MiB | 12.1 MiB | Only allocated after first L3 command |
 
-### Shell Conformance (L2 Only — Zero Linux VM)
+### Shell Conformance
 
 Continuously verified in CI against real GNU Bash 5 reference suites:
 
