@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/native-linux-arm64-gnu",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Prebuilt Linux arm64 (glibc) N-API v3 binary for @nanocell/native",
   "os": [
     "linux"

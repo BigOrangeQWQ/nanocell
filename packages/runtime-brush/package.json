@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/runtime-brush",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "module",
   "description": "L2 runtime: Rust brush-core + RIIR toolbox + monty Python compiled to WASI 0.3 Components on Wasmtime 51",
   "exports": {

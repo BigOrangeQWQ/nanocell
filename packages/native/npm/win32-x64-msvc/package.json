@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/native-win32-x64-msvc",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Prebuilt Windows x64 (MSVC) N-API v3 binary for @nanocell/native",
   "os": [
     "win32"
