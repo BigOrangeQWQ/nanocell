@@ -311,10 +311,113 @@ export interface NativeEngineHandle {
   ): Promise<JsExecResult>;
 }
 
+export interface JsL1VfsRequest {
+  op: string;
+  path: string;
+  path2?: string;
+  data?: Buffer;
+  offset?: number;
+  recursive?: boolean;
+  force?: boolean;
+}
+
+export interface JsL1VfsResponse {
+  ok?: boolean;
+  text?: string;
+  data?: Buffer;
+  json?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface NativeL1AbortHandleBinding {
+  abort(): void;
+  isAborted(): boolean;
+}
+
+export interface JsQuickJsExecOptions {
+  language?: 'ts' | 'js';
+  cwd?: string;
+  filename?: string;
+  env?: Record<string, string>;
+  stdin?: string;
+  argv?: string[];
+  toolNames?: string[];
+  timeoutMs?: number;
+  memoryLimitBytes?: number;
+  maxStackSizeBytes?: number;
+  maxOutputBytes?: number;
+  onStdoutChunk?: (chunk: Buffer) => void;
+  onStderrChunk?: (chunk: Buffer) => void;
+  hostHandler?: (
+    req: JsHostCommandRequest
+  ) => Promise<JsHostCommandResponse | null | undefined>;
+  vfsBridge?: (req: JsL1VfsRequest) => JsL1VfsResponse;
+}
+
+export interface JsQuickJsExecResult {
+  exitCode: number;
+  valueJson?: string;
+  error?: string;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  durationMs: number;
+}
+
+export interface JsMontyExecOptions {
+  cwd?: string;
+  scriptName?: string;
+  env?: Record<string, string>;
+  stdin?: string;
+  argv?: string[];
+  inputsJson?: string;
+  toolNames?: string[];
+  timeoutMs?: number;
+  memoryLimitBytes?: number;
+  maxRecursionDepth?: number;
+  maxOutputBytes?: number;
+  onStdoutChunk?: (chunk: Buffer) => void;
+  onStderrChunk?: (chunk: Buffer) => void;
+  hostHandler?: (
+    req: JsHostCommandRequest
+  ) => Promise<JsHostCommandResponse | null | undefined>;
+  vfsBridge?: (req: JsL1VfsRequest) => JsL1VfsResponse;
+}
+
+export interface JsMontyExecResult {
+  exitCode: number;
+  valueJson?: string;
+  error?: string;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  durationMs: number;
+}
+
 export interface NativeAddonBinding {
   NativeVfs: NativeVfsConstructor;
   NativeDeviceRegistry: new (randomSeed?: number) => NativeDeviceRegistryHandle;
   NativeEngine: new (opts?: JsEngineOptions) => NativeEngineHandle;
+  NativeL1AbortHandle: new () => NativeL1AbortHandleBinding;
+  execQuickjs(
+    code: string,
+    opts?: JsQuickJsExecOptions,
+    nativeVfs?: NativeVfsHandle,
+    abortHandle?: NativeL1AbortHandleBinding
+  ): Promise<JsQuickJsExecResult>;
+  execMonty(
+    code: string,
+    opts?: JsMontyExecOptions,
+    nativeVfs?: NativeVfsHandle,
+    abortHandle?: NativeL1AbortHandleBinding
+  ): Promise<JsMontyExecResult>;
 }
 
 let cachedBinding: NativeAddonBinding | null = null;

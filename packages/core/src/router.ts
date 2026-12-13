@@ -26,6 +26,7 @@ const MONTY_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
 
 const QUICKJS_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
   /['"]import['"],?\s+and\s+['"]export['"]\s+cannot be used outside of module code/i,
+  /\b(?:import|export)\b.*(?:top level|module|outside)/i,
   /\bcould not load module\b/i,
   /ReferenceError:\s*['"]?(?:require|process|Buffer|fetch|__dirname|__filename|module|exports|URL|ReadableStream|WebAssembly)['"]?\s+is not defined/i,
 ];

@@ -2,7 +2,7 @@
   "name": "@nanocell/runtime-monty",
   "version": "0.1.0",
   "type": "module",
-  "description": "L1 Python runtime: @pydantic/monty minimal Rust/WASI Python sandbox over @nanocell/vfs and @nanocell/wasi-host",
+  "description": "L1 Python runtime: native Rust Monty sandbox inside @nanocell/native over @nanocell/vfs and @nanocell/wasi-host",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -19,9 +19,9 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@nanocell/native": "workspace:*",
     "@nanocell/vfs": "workspace:*",
-    "@nanocell/wasi-host": "workspace:*",
-    "@pydantic/monty": "^1.7.0"
+    "@nanocell/wasi-host": "workspace:*"
   },
   "engines": {
     "node": ">=22.18.0"

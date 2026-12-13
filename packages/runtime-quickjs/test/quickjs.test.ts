@@ -4,7 +4,7 @@ import { HostTimeoutError, MemoryAuditLog, createWasiHost } from '@nanocell/wasi
 import { QuickJsRuntime } from '../src/index.js';
 
 describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
-  it('executes TypeScript code via Node.js native stripTypeScriptTypes with return value, console, env & cwd', async () => {
+  it('executes TypeScript code via native Oxc type stripping with return value, console, env & cwd', async () => {
     using vfs = new SqliteVfs();
     const qjs = new QuickJsRuntime(vfs);
 

@@ -742,7 +742,10 @@ export class Nanocell {
   /** Lazily instantiated L1 QuickJS runtime (JS/TS). */
   get l1(): QuickJsRuntime {
     if (!this._l1) {
-      this._l1 = new QuickJsRuntime(this.host, { onAudit: this.auditSink });
+      this._l1 = new QuickJsRuntime(this.host, {
+        onAudit: this.auditSink,
+        nativeVfs: this.nativeExecVfs ?? undefined,
+      });
     }
     return this._l1;
   }
@@ -750,7 +753,10 @@ export class Nanocell {
   /** Lazily instantiated L1 Monty runtime (minimal Python sandbox). */
   get py(): MontyRuntime {
     if (!this._py) {
-      this._py = new MontyRuntime(this.host, { onAudit: this.auditSink });
+      this._py = new MontyRuntime(this.host, {
+        onAudit: this.auditSink,
+        nativeVfs: this.nativeExecVfs ?? undefined,
+      });
     }
     return this._py;
   }
@@ -939,15 +945,16 @@ export class Nanocell {
           ...(opts.quickjs ?? {}),
         });
 
+        const errText = res.error ?? res.stderr;
+        const usesEsm = /^\s*(?:import|export)\s/m.test(scriptOrCode);
         if (
           allowFallback &&
           res.exitCode !== 0 &&
-          isQuickJsUnsupportedError(res.error ?? res.stderr)
+          (isQuickJsUnsupportedError(errText) || (usesEsm && /SyntaxError/i.test(errText)))
         ) {
           if (preSnap) {
             this.vfs.rollback(preSnap.id);
           }
-          const usesEsm = /\b(?:import|export)\b/.test(scriptOrCode);
           const nodeArgv: readonly [string, ...string[]] = usesEsm
             ? ['node', '--input-type=module', '-e', scriptOrCode]
             : ['node', '-e', scriptOrCode];

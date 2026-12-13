@@ -151,9 +151,9 @@ pub struct JsHostCommandResponse {
     pub stderr: Option<Either<Buffer, String>>,
 }
 
-type JsChunkTsfn = ThreadsafeFunction<Buffer, (), Buffer, Status, false>;
+pub(crate) type JsChunkTsfn = ThreadsafeFunction<Buffer, (), Buffer, Status, false>;
 type JsAuditTsfn = ThreadsafeFunction<JsEngineAuditEvent, (), JsEngineAuditEvent, Status, false>;
-type JsHostCmdTsfn = ThreadsafeFunction<
+pub(crate) type JsHostCmdTsfn = ThreadsafeFunction<
     JsHostCommandRequest,
     Promise<Option<JsHostCommandResponse>>,
     JsHostCommandRequest,
@@ -203,7 +203,7 @@ impl NativeAbortHandle {
     }
 }
 
-struct MicroBatcher {
+pub(crate) struct MicroBatcher {
     buf: Vec<u8>,
     last_flush: Instant,
     tsfn: Arc<JsChunkTsfn>,
@@ -248,7 +248,7 @@ impl MicroBatcher {
         }
     }
 
-    fn take_flush(&mut self) -> Option<(Arc<JsChunkTsfn>, Vec<u8>)> {
+    pub(crate) fn take_flush(&mut self) -> Option<(Arc<JsChunkTsfn>, Vec<u8>)> {
         if !self.buf.is_empty() {
             let batch = std::mem::take(&mut self.buf);
             self.last_flush = Instant::now();
@@ -259,7 +259,7 @@ impl MicroBatcher {
     }
 }
 
-fn make_batched_chunk_callback(
+pub(crate) fn make_batched_chunk_callback(
     tsfn: Option<JsChunkTsfn>,
 ) -> (Option<OutputChunkCallback>, Option<Arc<Mutex<MicroBatcher>>>) {
     match tsfn {
@@ -275,7 +275,7 @@ fn make_batched_chunk_callback(
     }
 }
 
-fn make_host_handler(tsfn: Option<JsHostCmdTsfn>) -> Option<HostCommandHandler> {
+pub(crate) fn make_host_handler(tsfn: Option<JsHostCmdTsfn>) -> Option<HostCommandHandler> {
     tsfn.map(|f| {
         let f = Arc::new(f);
         let handler: HostCommandHandler = Arc::new(move |req: HostCommandRequest| {
