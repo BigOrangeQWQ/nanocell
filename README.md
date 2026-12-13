@@ -3,15 +3,12 @@
 > **Inspired by [Cloudflare Computer](https://github.com/cloudflare/computer)**: Nanocell is a lightweight, local-first deployment of a sandboxed execution environment for AI Agent tools and scripts.
 
 ## Architecture
-- **L2 Layer**: Combines [Brush](https://github.com/reubeno/brush) with a suite of RIIR (Rust-in-I-Rust) CLI tools for a high-performance shell environment.
+- **L2 Layer**: Combines [Brush](https://github.com/reubeno/brush) with a suite of Rust CLI tools for a high-performance shell environment.
 - **unkernel (L3)**: Lightweight Wasm-Linux runtime for complex workloads.
 - **FileSystem**: Powered by [SQLite](https://www.sqlite.org/).
 
 ## References & Credits
-- **Inspired by**: [Cloudflare Computer](https://github.com/cloudflare/computer) and [SQLite-Repo](https://github.com/cloudflare/dofs).
-- **Engines**: 
-    - [Brush](https://github.com/reubeno/brush) (Bash)
-    - [Monty](https://github.com/pydantic/monty) (Python)
+- **Inspired by**: [Cloudflare Computer](https://github.com/cloudflare/computer).
 - *See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for full attribution.*
 
 ## Quickstart (SDK)
