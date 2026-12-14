@@ -1,8 +1,20 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
+  bundledBoot,
+  bundledKernelUrl,
   createKernel,
+  createImageFromKwsparse,
+  directBackend,
+  fetchDistro,
+  loadKernelModule,
+  openDisk,
+  type BlockDevice,
   type CommandsOption,
   type CreateKernelOptions,
+  type FetchDistroProgress,
   type HostCommand,
   type HostCommandContext,
   type KernelHandle,
@@ -19,18 +31,92 @@ import { NanocellUnkernelFs } from './vfs-adapter.js';
 
 const DEFAULT_MOUNT_PATH = '/work';
 const DEFAULT_MEMORY_MIB = 128;
+/** Debian's `apt` needs headroom (installing git peaks above the 128 MiB busybox baseline). */
+const DISTRO_MEMORY_MIB = 256;
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
+/** unkernel bounds a session by this handshake/runtime timeout; nanocell owns cancellation. */
+const DEFAULT_SESSION_TIMEOUT_MS = 60 * 60 * 1000;
 const textEncoder = new TextEncoder();
+
+/**
+ * Guest-side shim for `/usr/local/bin/git`: Debian ships `curl` but not `git`, so install it
+ * through the image's own package helper the first time it is invoked, then run the real binary.
+ */
+const GIT_SHIM = `#!/bin/sh
+# nanocell: install git on first use, then run the real binary.
+if [ ! -x /usr/bin/git ]; then
+  if [ -x /usr/local/sbin/kw-apt-install ]; then
+    helper=/usr/local/sbin/kw-apt-install
+  elif [ -x /etc/kw-apk-install ]; then
+    helper=/etc/kw-apk-install
+  else
+    echo "git: not installed in this Linux image" >&2
+    exit 127
+  fi
+  $helper git >&2 || {
+    echo "git: could not install git; enable L3 networking (l3.kernelOptions.net) and retry" >&2
+    exit 127
+  }
+fi
+exec /usr/bin/git "$@"
+`;
+
+function defaultDataDiskPath(distro: WasmOsDistroName): string {
+  const cacheRoot = process.env.XDG_CACHE_HOME?.trim() || path.join(os.homedir(), '.cache');
+  return path.join(cacheRoot, 'nanocell', 'l3', `${distro}-data.img`);
+}
+
+/**
+ * Linux userland behind L3:
+ * - `'debian'` (default): Debian slim with real `curl`, `wget`, `apt`, bash and friends.
+ * - `'alpine'`: Alpine minirootfs with `apk` and a busybox `curl` shim.
+ * - `'busybox'`: unkernel's bundled base initramfs, no distro.
+ */
+export type WasmOsDistroName = 'debian' | 'alpine' | 'busybox';
+
+const DISTRO_NAMES: readonly WasmOsDistroName[] = ['debian', 'alpine', 'busybox'];
+const DEFAULT_DISTRO: WasmOsDistroName = 'debian';
+
+function isDistroName(value: unknown): value is WasmOsDistroName {
+  return typeof value === 'string' && (DISTRO_NAMES as readonly string[]).includes(value);
+}
 
 export interface WasmOsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
   /** Guest mount point inside Linux where `@nanocell/vfs` is mounted via 9p. Default: `'/work'`. */
   mountPath?: string;
   /** VFS subtree prefix exposed at `mountPath`. Default: `'/'` (entire VFS). */
   vfsBasePrefix?: string;
-  /** Guest Linux RAM in MiB. Default: `128` (overridable; unkernel floor is 46 MiB). */
+  /** Guest Linux RAM in MiB. Default: `256` for the named distro images, `128` for `'busybox'`. */
   memoryMiB?: number;
-  /** Optional Linux distro image (e.g. Alpine/Debian erofs/ext4). Omit to use unkernel's bundled busybox base initramfs. */
-  distro?: CreateKernelOptions['distro'];
+  /**
+   * Linux userland to boot:
+   * - `'debian'` (default): real curl/wget/apt userland (~74 MiB image, downloaded once and cached).
+   * - `'alpine'`: ~4 MiB Alpine image with apk.
+   * - `'busybox'`: unkernel's bundled base initramfs (no download, no distro tools).
+   * - an erofs/ext4 image path or URL is passed to `unkernel` as-is.
+   *
+   * When omitted, `NANOCELL_L3_DISTRO` overrides the default.
+   */
+  distro?: WasmOsDistroName | CreateKernelOptions['distro'];
+  /** Cache directory for downloaded distro images. Default: unkernel's (`~/.cache/unkernel`). */
+  distroCacheDir?: string;
+  /** Progress callback for the one-time distro image download. */
+  onDistroProgress?: (progress: FetchDistroProgress) => void;
+  /**
+   * Keep userland changes (for example `apt-get install git`) across boots by attaching
+   * unkernel's persistent data disk. `true` (default for the named `debian`/`alpine` images)
+   * stores the disk at `$XDG_CACHE_HOME/nanocell/l3/<distro>-data.img` (or `~/.cache/...`);
+   * a string sets an explicit path; `false` keeps every boot ephemeral.
+   */
+  persist?: boolean | string;
+  /**
+   * Give the guest an `eth0` over the host's sockets (unkernel `directBackend()`), so `curl`,
+   * `apt-get` and `git` can reach the network. Default `true`; pass `false` (or an explicit
+   * `kernelOptions.net`) for an offline sandbox.
+   */
+  network?: boolean;
+  /** Optional diagnostics sink for non-fatal problems (e.g. a locked data disk falling back to ephemeral). */
+  onWarning?: (message: string) => void;
   /** Enable kwemu runtime JIT (default `true`). */
   jit?: boolean;
   /** Optional extra `unkernel` createKernel options. */
@@ -106,13 +192,21 @@ export class WasmOsRuntime {
   readonly mountPath: string;
   private readonly vfsBasePrefix: string;
   private readonly memoryMiB: number;
-  private readonly distro?: CreateKernelOptions['distro'];
+  private readonly distro: WasmOsDistroName | CreateKernelOptions['distro'];
+  private readonly distroCacheDir?: string;
+  private readonly onDistroProgress?: (progress: FetchDistroProgress) => void;
+  private readonly persist?: boolean | string;
+  private readonly network: boolean;
+  private readonly onWarning?: (message: string) => void;
   private readonly jit: boolean;
   private readonly extraKernelOptions?: Partial<CreateKernelOptions>;
   private readonly onAudit?: AuditSink;
 
   private kernel: KernelHandle | null = null;
   private bootPromise: Promise<KernelHandle> | null = null;
+  private distroPromise: Promise<CreateKernelOptions['distro']> | null = null;
+  private kernelModule: WebAssembly.Module | null = null;
+  private dataDisk: BlockDevice | null = null;
   private syncedCommands = new Set<string>();
   private lastObservedVfsRev: number | null = null;
   private stopped = false;
@@ -121,8 +215,13 @@ export class WasmOsRuntime {
     const {
       mountPath = DEFAULT_MOUNT_PATH,
       vfsBasePrefix = '/',
-      memoryMiB = DEFAULT_MEMORY_MIB,
+      memoryMiB,
       distro,
+      distroCacheDir,
+      onDistroProgress,
+      persist,
+      network = true,
+      onWarning,
       jit = true,
       kernelOptions,
       ...hostOpts
@@ -134,8 +233,18 @@ export class WasmOsRuntime {
         : new WasiHost({ vfs: vfsOrHost, ...hostOpts });
     this.mountPath = normalizePath(mountPath);
     this.vfsBasePrefix = normalizePath(vfsBasePrefix);
-    this.memoryMiB = memoryMiB;
-    this.distro = distro;
+    const envDistro = process.env.NANOCELL_L3_DISTRO?.trim();
+    this.distro = distro ?? (envDistro ? envDistro : DEFAULT_DISTRO);
+    this.memoryMiB =
+      memoryMiB ??
+      (isDistroName(this.distro) && this.distro !== 'busybox'
+        ? DISTRO_MEMORY_MIB
+        : DEFAULT_MEMORY_MIB);
+    this.distroCacheDir = distroCacheDir;
+    this.onDistroProgress = onDistroProgress;
+    this.persist = persist;
+    this.network = network;
+    this.onWarning = onWarning ?? ((message) => console.warn(message));
     this.jit = jit;
     this.extraKernelOptions = kernelOptions;
     this.onAudit = hostOpts.onAudit;
@@ -143,6 +252,111 @@ export class WasmOsRuntime {
 
   get booted(): boolean {
     return this.kernel !== null;
+  }
+
+  /**
+   * Resolve the configured `distro` option into what `unkernel.createKernel()` expects,
+   * downloading a named image (Debian/Alpine) once per process and caching it on disk.
+   */
+  private async resolveDistro(): Promise<CreateKernelOptions['distro']> {
+    if (this.distroPromise) return this.distroPromise;
+    this.distroPromise = (async () => {
+      const setting = this.distro;
+      if (setting === 'busybox') {
+        return undefined;
+      }
+      if (isDistroName(setting)) {
+        try {
+          return await fetchDistro(setting, {
+            ...(this.distroCacheDir ? { cacheDir: this.distroCacheDir } : {}),
+            ...(this.onDistroProgress ? { onProgress: this.onDistroProgress } : {}),
+          });
+        } catch (err) {
+          throw new Error(
+            `L3 ${setting} image is not available: ${err instanceof Error ? err.message : String(err)}. ` +
+              `Pre-populate the unkernel cache (\`UNKERNEL_CACHE_DIR\`) or pass \`distro: 'busybox'\` ` +
+              `to use unkernel's bundled base shell instead.`,
+            { cause: err }
+          );
+        }
+      }
+      return setting;
+    })();
+    return this.distroPromise;
+  }
+
+  /**
+   * Attach unkernel's persistent data disk (labelled `kwdata`) so distro changes — such as a
+   * lazy `apt-get install git` — survive the next boot. Falls back to an ephemeral overlay.
+   */
+  private async prepareDataDisk(
+    distroName: WasmOsDistroName | undefined
+  ): Promise<{ kernel?: WebAssembly.Module; disk?: BlockDevice }> {
+    if (!distroName || this.persist === false) return {};
+    let diskPath =
+      typeof this.persist === 'string' && this.persist.length > 0
+        ? this.persist
+        : defaultDataDiskPath(distroName);
+    try {
+      try {
+        await fs.mkdir(path.dirname(diskPath), { recursive: true });
+      } catch (err) {
+        // Sandboxes (and read-only homes) may not allow `~/.cache`; fall back to a temp dir
+        // unless the caller pinned an explicit path.
+        if (typeof this.persist === 'string' && this.persist.length > 0) throw err;
+        diskPath = path.join(
+          os.tmpdir(),
+          `nanocell-l3-${process.getuid?.() ?? 'user'}`,
+          path.basename(diskPath)
+        );
+        await fs.mkdir(path.dirname(diskPath), { recursive: true });
+      }
+      if (!this.kernelModule) {
+        this.kernelModule = await loadKernelModule(bundledKernelUrl);
+      }
+      const kernel = this.kernelModule;
+      let exists = true;
+      try {
+        await fs.access(diskPath);
+      } catch {
+        exists = false;
+      }
+      if (!exists) {
+        const template = bundledBoot(kernel).datadisk;
+        if (!template) return { kernel };
+        try {
+          await createImageFromKwsparse(diskPath, template);
+        } catch (err) {
+          // Another process may have created the same disk concurrently.
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        }
+      }
+      const disk = await openDisk(diskPath);
+      return { kernel, disk };
+    } catch (err) {
+      this.onWarning?.(
+        `L3 persistent disk ${diskPath} is unavailable (${
+          err instanceof Error ? err.message : String(err)
+        }); booting with an ephemeral root overlay.`
+      );
+      return {};
+    }
+  }
+
+  /** Install the lazy `git` shim so Debian/Alpine can fetch git on first use (and keep it when persisted). */
+  private async installToolShims(vm: KernelHandle): Promise<void> {
+    const script = [
+      'if [ -d /usr/local/bin ] && [ ! -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then',
+      '  cat > /usr/local/bin/git && chmod 0755 /usr/local/bin/git',
+      'fi',
+      'true',
+    ].join('\n');
+    try {
+      // `/usr/local/bin` belongs to root on the distro images, so write the shim as root.
+      await vm.exec('/bin/sh', ['-c', script], { cwd: '/', input: GIT_SHIM, user: 'root' });
+    } catch {
+      // A shim is a convenience; never fail the boot because of it.
+    }
   }
 
   private buildHostCommandBridge(name: string): HostCommand {
@@ -182,6 +396,10 @@ export class WasmOsRuntime {
 
     this.stopped = false;
     this.bootPromise = (async () => {
+      const distro = await this.resolveDistro();
+      const distroName =
+        isDistroName(this.distro) && this.distro !== 'busybox' ? this.distro : undefined;
+      const persisted = await this.prepareDataDisk(distroName);
       const vfsAdapter = new NanocellUnkernelFs(this.host.vfs, this.vfsBasePrefix);
       const initialCommands: CommandsOption = {};
       for (const name of this.host.commandBus.list()) {
@@ -189,10 +407,17 @@ export class WasmOsRuntime {
         this.syncedCommands.add(name);
       }
 
+      const kernelOptions: Partial<CreateKernelOptions> = { ...(this.extraKernelOptions ?? {}) };
+      if (this.network && kernelOptions.net === undefined) {
+        kernelOptions.net = directBackend();
+      }
+
       const vm = await createKernel({
+        ...(persisted.kernel ? { kernel: persisted.kernel } : {}),
+        ...(persisted.disk ? { disks: [persisted.disk] } : {}),
         memoryMiB: this.memoryMiB,
         cpus: 1,
-        distro: this.distro,
+        distro,
         jit: this.jit,
         display: false,
         sound: false,
@@ -202,9 +427,14 @@ export class WasmOsRuntime {
           [this.mountPath]: vfsAdapter,
         },
         commands: initialCommands,
-        ...(this.extraKernelOptions ?? {}),
+        ...kernelOptions,
       });
 
+      if (distroName) {
+        await this.installToolShims(vm);
+      }
+
+      this.dataDisk = persisted.disk ?? null;
       this.kernel = vm;
       this.lastObservedVfsRev = this.host.rawVfs.getRev();
       return vm;
@@ -287,6 +517,7 @@ export class WasmOsRuntime {
         input: opts.stdin,
         maxBuffer: opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
         signal: abortController.signal,
+        timeout: opts.timeoutMs ?? DEFAULT_SESSION_TIMEOUT_MS,
       });
 
       exitCode = res.exitCode ?? (res.signal !== null ? 128 + res.signal : 1);
@@ -359,6 +590,13 @@ export class WasmOsRuntime {
     this.lastObservedVfsRev = null;
     if (vm) {
       await vm.stop({ code: 0, reason: 'nanocell shutdown' });
+    }
+    const disk = this.dataDisk;
+    this.dataDisk = null;
+    try {
+      (disk as { close?: () => void } | null)?.close?.();
+    } catch {
+      // unkernel may already have closed the disk with the VM.
     }
   }
 

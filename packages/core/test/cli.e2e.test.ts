@@ -23,6 +23,9 @@ function runCli(
     cwd: opts.cwd,
     env: {
       ...process.env,
+      // Keep the CLI suite offline: use unkernel's bundled base shell instead of the
+      // default Debian image download (the Debian default is opt-in via NANOCELL_TEST_L3_IMAGE).
+      NANOCELL_L3_DISTRO: 'busybox',
       ...opts.env,
     },
     input: opts.input,

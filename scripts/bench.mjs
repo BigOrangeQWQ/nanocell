@@ -372,6 +372,6 @@ if (memory.l1AndL2) {
   console.log(`  L1 + L2 (QuickJS + Monty + Brush)  ${fmtMem(memory.l1AndL2)}`);
 }
 if (memory.l1L2L3) {
-  console.log(`  Full L1 + L2 + L3 (unkernel 128M)  ${fmtMem(memory.l1L2L3)}`);
+  console.log(`  Full L1 + L2 + L3 (unkernel Debian)  ${fmtMem(memory.l1L2L3)}`);
 }
 console.log('');

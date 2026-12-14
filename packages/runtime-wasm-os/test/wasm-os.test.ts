@@ -86,6 +86,9 @@ describe('@nanocell/runtime-wasm-os (L3 unkernel Wasm-Linux)', () => {
 
       const linux = new WasmOsRuntime(host, {
         mountPath: '/work',
+        // Tests exercise the 9p/command bridge, so stay on the bundled base shell:
+        // the default Debian image is a ~74 MiB one-time download.
+        distro: 'busybox',
         onAudit: audit.sink,
       });
 
@@ -147,5 +150,36 @@ describe('@nanocell/runtime-wasm-os (L3 unkernel Wasm-Linux)', () => {
       }
     },
     30_000
+  );
+
+  // Opt-in: downloads the ~74 MiB Debian image once. Run with `NANOCELL_TEST_L3_IMAGE=1`.
+  it.runIf(supportsL3 && Boolean(process.env.NANOCELL_TEST_L3_IMAGE))(
+    'ships the default Debian userland with a real curl and apt',
+    async () => {
+      using vfs = new SqliteVfs();
+      const host = createWasiHost({ vfs });
+      const linux = new WasmOsRuntime(host, {
+        mountPath: '/work',
+        distro: 'debian',
+        persist: false,
+        network: false,
+      });
+      try {
+        const res = await linux.exec(`
+          curl --version | head -n 1
+          cat /etc/debian_version
+          command -v apt-get
+          command -v git
+        `);
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).toMatch(/^curl \d+\.\d+/m);
+        expect(res.stdout).toContain('/usr/bin/apt-get');
+        // `git` itself is apt-installed on first use; the shim must be on PATH.
+        expect(res.stdout).toContain('/usr/local/bin/git');
+      } finally {
+        await linux.stop();
+      }
+    },
+    180_000
   );
 });

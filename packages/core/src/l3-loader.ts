@@ -37,10 +37,18 @@ export interface L3RuntimeOptions {
   mountPath?: string;
   /** VFS subtree prefix exposed at `mountPath`. Default: `'/'`. */
   vfsBasePrefix?: string;
-  /** Guest Linux RAM in MiB. Default: `128`. */
+  /** Guest Linux RAM in MiB. Default: `256` for Debian/Alpine images, `128` for `'busybox'`. */
   memoryMiB?: number;
-  /** Optional Linux distro image (e.g. Alpine/Debian erofs/ext4). Omit for bundled busybox initramfs. */
-  distro?: unknown;
+  /**
+   * Linux userland for L3: `'debian'` (default, carries `curl`/`apt`), `'alpine'`, `'busybox'`
+   * (unkernel's bundled base shell, no download), or a custom erofs/ext4 image path or URL.
+   * `NANOCELL_L3_DISTRO` overrides the default when this option is omitted.
+   */
+  distro?: string;
+  /** Give the L3 guest network access over host sockets (default `true`; `false` keeps it offline). */
+  network?: boolean;
+  /** Keep L3 userland changes across boots via unkernel's persistent data disk (default `true` for Debian/Alpine; a path or `false`). */
+  persist?: boolean | string;
   /** Enable kwemu runtime JIT (default `true`). */
   jit?: boolean;
   /** Optional extra `unkernel` createKernel options. */

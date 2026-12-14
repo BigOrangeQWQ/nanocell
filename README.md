@@ -12,7 +12,7 @@ Nanocell executes agent workloads across **three tiers**, all sharing the exact 
 
 - **L1 — In-Process Sandboxes**: Runs TypeScript/JavaScript natively via [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) (`rquickjs`) + [Oxc](https://oxc.rs/) type stripping and Python 3 in-process via [Monty](https://github.com/pydantic/monty) inside `@nanocell/native`, with hard memory limits, CPU preemption, and zero child processes. Also exposed inside shell scripts as `node`/`qjs` and `python3`.
 - **L2 — Native WASI 0.3 Shell & Rust Toolbox**: Runs a forked [Brush](https://github.com/reubeno/brush) Bash 5 shell and 10 pure-Rust WASI 0.3 CLI components (90+ commands: `uutils/coreutils`, `ripgrep`/`grep`, `sed`, `awk`, `diffutils`, `jaq`/`jq`, `find`, `tar`, `strings`, `xargs`, `gzip`/`gunzip`/`zcat`, and in-WASI `monty`) on **[Wasmtime](https://github.com/bytecodealliance/wasmtime)** via zero-copy N-API bindings (`@nanocell/native`) with Cranelift AOT caching and epoch preemption — achieving sub-millisecond multi-stage pipelines without containers or VM boot.
-- **L3 — Optional Wasm-Linux Fallback**: Powered by [unkernel](https://github.com/pithings/unkernel) (`@nanocell/runtime-wasm-os`, optional peer dependency). Boots a real Linux kernel in WebAssembly lazily only when a command requires Linux (or escalates on `exit 127`), mounting the same VFS at `/work` over 9p. Omit the package or pass `l3: false` / `--no-l3` for a strict L1+L2 deployment with zero Linux VM overhead.
+- **L3 — Optional Wasm-Linux Fallback**: Powered by [unkernel](https://github.com/pithings/unkernel) (`@nanocell/runtime-wasm-os`, optional peer dependency). Boots a real Linux kernel in WebAssembly lazily only when a command requires Linux (or escalates on `exit 127`), mounting the same VFS at `/work` over 9p. The default userland is **Debian slim** (downloaded once, ~74 MiB, then cached), so `curl`, `wget`, `apt`, `bash`, `vim-tiny`, `htop` and friends work out of the box. Guest networking is **on by default** over the host's sockets (`l3: { network: false }` for an offline guest), and a preinstalled `git` shim installs git through the image's own `apt` on first use — changes persist across boots through unkernel's data disk (`l3: { persist: false }` to keep every boot ephemeral). Use `l3: { distro: 'alpine' | 'busybox' }` for a ~4 MiB Alpine image or unkernel's bundled base shell, `l3: { distro: '<path-or-url>' }` for a custom erofs/ext4 image, and `NANOCELL_L3_DISTRO` to override the default per process. Omit the package or pass `l3: false` / `--no-l3` for a strict L1+L2 deployment with zero Linux VM overhead.
 - **Transactional SQLite VFS & Security Layer**: Embedded [SQLite](https://www.sqlite.org/) POSIX filesystem with content-addressed (CAS) deduplication, instant snapshots and rollback (`--atomic`), storage quotas, and Copy-on-Write host directory overlays (`--dir` / `--commit`) so host files stay untouched until committed. All tiers enforce uniform `rw` / `ro` / `deny` path policies, support custom `/dev/*` devices, and share a single `registerTool()` host bridge.
 
 ## Quickstart (SDK)
@@ -102,7 +102,7 @@ Measured locally via `pnpm bench` on Apple M5 (`darwin-arm64`, Node.js v24.15.0,
 | `jq` + `rg` search pipeline | L2 | **0.91 ms** | 0.90 ms | 0.98 ms | 50-item JSON filter + regex match |
 | 2 MiB stdin → `wc -c` | L2 | **2.70 ms** | — | — | Zero-copy pinned `Buffer` (~741 MiB/s) |
 | Native SQLite VFS (`500 × 1 KiB` files) | VFS | **10.25 ms** | — | — | Read `6.90 ms` · Snapshot `0.74 ms` · Rollback `2.10 ms` |
-| `uname -s` (`unkernel` Wasm-Linux) | L3 | **0.82 ms** | 0.83 ms | — | Lazy cold boot `112.3 ms` (only if L3 invoked) |
+| `uname -s` (`unkernel` Wasm-Linux, default Debian userland) | L3 | **3.24 ms** | 2.14 ms | — | Lazy cold boot `226.7 ms` from the cached image (only if L3 invoked); `NANOCELL_L3_DISTRO=busybox` benchmarks the minimal base shell instead |
 
 ### Memory Footprint
 
@@ -113,7 +113,7 @@ Measured in isolated Node.js processes (`Physical Footprint` = private dirty RAM
 | Node.js baseline | 13.4 MiB | 46.8 MiB | 4.7 MiB | Empty Node.js process |
 | L2 Shell only (after 50 pipelines) | **26.3 MiB** | 89.2 MiB | 7.3 MiB | Only **+12.9 MiB** private RAM over empty Node |
 | L1 + L2 (`QuickJS-NG` + `Oxc` + `Monty` + `Brush`) | **26.5 MiB** | 93.6 MiB | 7.4 MiB | Full minimal deployment (`--no-l3`), **+0.2 MiB** over L2 |
-| Full L1 + L2 + L3 (`unkernel` 128 MiB guest) | **179.6 MiB** | 209.1 MiB | 12.1 MiB | Only allocated after first L3 command |
+| Full L1 + L2 + L3 (`unkernel` 256 MiB guest, Debian userland) | **210.6 MiB** | 254.0 MiB | 13.4 MiB | Only allocated after first L3 command |
 
 ### Conformance & Test Suites
 
