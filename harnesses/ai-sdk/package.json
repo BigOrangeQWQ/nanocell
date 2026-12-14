@@ -1,0 +1,71 @@
+{
+  "name": "@nanocell/ai-sdk",
+  "version": "0.2.1",
+  "type": "module",
+  "description": "Nanocell sandbox adapters for Vercel AI SDK (@ai-sdk/tool-bash, @ai-sdk/harness) and bash-tool — a drop-in local Rust/WASI/Linux upgrade to just-bash",
+  "keywords": [
+    "nanocell",
+    "ai-sdk",
+    "vercel",
+    "bash-tool",
+    "just-bash",
+    "sandbox",
+    "wasi",
+    "agent"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@nanocell/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "@ai-sdk/harness": "^1.0.0",
+    "@ai-sdk/tool-bash": "^2.0.0",
+    "bash-tool": "^1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@ai-sdk/harness": {
+      "optional": true
+    },
+    "@ai-sdk/tool-bash": {
+      "optional": true
+    },
+    "bash-tool": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@ai-sdk/harness": "^1.0.209",
+    "@ai-sdk/tool-bash": "^2.0.5",
+    "bash-tool": "^1.3.19"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BigOrangeQWQ/nanocell.git",
+    "directory": "harnesses/ai-sdk"
+  },
+  "homepage": "https://github.com/BigOrangeQWQ/nanocell#readme",
+  "publishConfig": {
+    "access": "public"
+  }
+}
