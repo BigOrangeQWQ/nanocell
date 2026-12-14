@@ -81,6 +81,7 @@ jobs:
           cargo run --release -p nanocell-engine --example conformance_runner -- \
             --just-bash-dir /tmp/conformance/just-bash/packages/just-bash/src/comparison-tests/fixtures \
             --oils-spec-dir /tmp/conformance/oils/spec \
+            --harness-env \
             --min-just-bash-pct 95.0 \
             --min-oils-pct 92.0 \
             --json-out conformance-results.json

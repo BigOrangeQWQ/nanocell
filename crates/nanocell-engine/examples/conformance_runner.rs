@@ -202,7 +202,12 @@ fn parse_oils_spec(content: &str) -> Vec<OilsCase> {
     cases
 }
 
-fn should_skip_oils_code(code: &str) -> bool {
+/// Whether an oils case needs parts of the harness that this runner doesn't provide.
+///
+/// `harness_env` says that `$TMP` (a writable VFS scratch directory) and `$SH` (the
+/// sandbox's `bash` command) are exported to the case, so cases that only need those
+/// can run.
+fn should_skip_oils_code(code: &str, harness_env: bool) -> bool {
     if code.contains("$REPO_ROOT")
         || code.contains("argv.py")
         || code.contains("printenv.py")
@@ -210,7 +215,8 @@ fn should_skip_oils_code(code: &str) -> bool {
     {
         return true;
     }
-    for token in ["$SH", "$TMP"] {
+    let unavailable: &[&str] = if harness_env { &[] } else { &["$SH", "$TMP"] };
+    for &token in unavailable {
         let mut start = 0;
         while let Some(pos) = code[start..].find(token) {
             let after = start + pos + token.len();
@@ -446,8 +452,20 @@ async fn run_oils_spec(
     engine: &NanocellEngine,
     oils_spec_dir: &Path,
     dump_fails: bool,
+    harness_env: bool,
 ) -> SuiteResult {
     println!("================ oils/spec Bash 5 (Wasmtime 51 L2) ================");
+    // The oils harness exports a handful of variables to each case: a writable scratch
+    // directory and the shell under test. Cases that don't need anything else can run.
+    let harness_env_vars: BTreeMap<String, String> = if harness_env {
+        BTreeMap::from([
+            ("TMP".to_string(), "/work/_tmp".to_string()),
+            ("TMPDIR".to_string(), "/work/_tmp".to_string()),
+            ("SH".to_string(), "bash".to_string()),
+        ])
+    } else {
+        BTreeMap::new()
+    };
     let mut total = 0usize;
     let mut passed = 0usize;
     let mut timed_out = 0usize;
@@ -489,7 +507,10 @@ async fn run_oils_spec(
             let exp_out = c.bash_stdout.or(c.exp_stdout);
             let exp_status = c.bash_status.or(c.exp_status).unwrap_or(0);
 
-            if c.skip_for_bash || exp_out.is_none() || should_skip_oils_code(&code) {
+            if c.skip_for_bash
+                || exp_out.is_none()
+                || should_skip_oils_code(&code, harness_env)
+            {
                 skipped += 1;
                 continue;
             }
@@ -505,6 +526,7 @@ async fn run_oils_spec(
                     &code,
                     ExecOptions {
                         cwd: "/work".to_string(),
+                        env: harness_env_vars.clone(),
                         timeout_ms: Some(2000),
                         ..Default::default()
                     },
@@ -590,6 +612,8 @@ struct RunnerConfig {
     min_just_bash_pct: f64,
     min_oils_pct: f64,
     dump_fails: bool,
+    /// Export `$TMP` (a writable VFS scratch dir) to oils cases that need one.
+    harness_env: bool,
     summary_out: Option<PathBuf>,
     json_out: Option<PathBuf>,
 }
@@ -607,6 +631,7 @@ fn parse_config() -> RunnerConfig {
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_MIN_OILS_PCT),
         dump_fails: std::env::var("DUMP_FAILS").is_ok(),
+        harness_env: std::env::var("OILS_HARNESS_ENV").is_ok(),
         summary_out: std::env::var("GITHUB_STEP_SUMMARY").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         json_out: None,
     };
@@ -641,6 +666,9 @@ fn parse_config() -> RunnerConfig {
             }
             "--dump-fails" => {
                 cfg.dump_fails = true;
+            }
+            "--harness-env" => {
+                cfg.harness_env = true;
             }
             other => {
                 eprintln!("Unknown argument: {other}");
@@ -718,7 +746,7 @@ async fn main() {
         None => None,
     };
     let oils = match cfg.oils_spec_dir.as_deref() {
-        Some(dir) => Some(run_oils_spec(&engine, dir, cfg.dump_fails).await),
+        Some(dir) => Some(run_oils_spec(&engine, dir, cfg.dump_fails, cfg.harness_env).await),
         None => None,
     };
 
