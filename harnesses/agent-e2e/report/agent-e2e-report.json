@@ -1,0 +1,238 @@
+{
+  "scenario": "python-project (L1 + L2 + L3, uv/curl/git)",
+  "goal": "Make the wordstat Python project's test suite pass (uv + pytest), fetch the README badge page with curl, and commit the fix with git.",
+  "finished": true,
+  "stopReason": "finished",
+  "finishSummary": "tests pass, downloaded docs/example.html, committed e24a609 (clean tree)",
+  "steps": 15,
+  "wallMilliseconds": 8849,
+  "commandMilliseconds": 8819,
+  "commands": 11,
+  "actions": {
+    "list": 1,
+    "exec": 11,
+    "read": 1,
+    "write": 2
+  },
+  "tiers": {
+    "l2": {
+      "count": 5,
+      "milliseconds": 74
+    },
+    "py": {
+      "count": 1,
+      "milliseconds": 0
+    },
+    "l3": {
+      "count": 5,
+      "milliseconds": 8745
+    }
+  },
+  "escalations": 0,
+  "checks": [
+    {
+      "name": "agent finished within its step budget",
+      "passed": true,
+      "detail": "finished"
+    },
+    {
+      "name": "used L2 commands",
+      "passed": true,
+      "detail": "l2, py, l3"
+    },
+    {
+      "name": "used L1 Python (monty)",
+      "passed": true,
+      "detail": "l2, py, l3"
+    },
+    {
+      "name": "used L3 Linux",
+      "passed": true,
+      "detail": "l2, py, l3"
+    },
+    {
+      "name": "at least one failing test run before fixing",
+      "passed": true,
+      "detail": "exit 1"
+    },
+    {
+      "name": "final test run passes",
+      "passed": true,
+      "detail": "4 passed in 0.08s"
+    },
+    {
+      "name": "the agent wrote the corrected source",
+      "passed": true
+    },
+    {
+      "name": "curl fetched the README page in L3",
+      "passed": true,
+      "detail": "577"
+    },
+    {
+      "name": "fetched page is in the shared VFS",
+      "passed": true
+    },
+    {
+      "name": "git commit exists",
+      "passed": true,
+      "detail": "e24a609 fix(wordstat): count words correctly and report the top word"
+    },
+    {
+      "name": "L3 was booted exactly once and stayed up",
+      "passed": true
+    },
+    {
+      "name": "a transient failure was not fatal",
+      "passed": true
+    }
+  ],
+  "transcript": [
+    {
+      "step": 1,
+      "action": "list",
+      "command": "list src/wordstat",
+      "exitCode": 0,
+      "durationMs": 0,
+      "stdout": "__init__.py\ncore.py",
+      "stderr": ""
+    },
+    {
+      "step": 2,
+      "action": "exec",
+      "command": "cat README.md",
+      "tier": "l2",
+      "exitCode": 0,
+      "durationMs": 16,
+      "stdout": "# wordstat\n\nTiny word statistics helpers used by the agent E2E scenario.\n\n## Install / test\n\n```bash\nuv run --with pytest python -m pytest -q\n```\n\nThe public API is `wordstat.core.words`, `top_words` and `summarize`.\nSee https://example.com for the page the scenario fetches with curl.\n",
+      "stderr": ""
+    },
+    {
+      "step": 3,
+      "action": "exec",
+      "command": "text = \"one,two three\"\nimport re\nws = re.findall(r\"[A-Za-z']+\", text)\nprint(\"words:\", len(ws))\ncounts = {}\nfor w in [\"red\", \"blue\", \"red\", \"green\", \"red\"]:\n    counts[w] = counts.get(w, 0) + 1\nbest = max(counts, key=lambda w: counts[w])\nprint(\"top:\", best)",
+      "tier": "py",
+      "exitCode": 0,
+      "durationMs": 0,
+      "stdout": "words: 3\ntop: red\n",
+      "stderr": ""
+    },
+    {
+      "step": 4,
+      "action": "exec",
+      "command": "uv run --with pytest python -m pytest -q",
+      "tier": "l3",
+      "exitCode": 1,
+      "durationMs": 2686,
+      "stdout": ".FF.                                                                     [100%]\n=================================== FAILURES ===================================\n______________ test_summarize_counts_words_not_whitespace_tokens _______________\n\n    def test_summarize_counts_words_not_whitespace_tokens():\n>       assert summarize(\"one,two three\")[\"total\"] == 3\nE       assert 2 == 3\n\ntests/test_core.py:9: AssertionError\n___________________ test_summarize_reports_most_common_word ____________________\n\n    def test_summarize_reports_most_common_word():\n>       assert summarize(\"red blue red green red\")[\"top\"] == \"red\"\nE       AssertionError: assert 3 == 'red'\n\ntests/test_core.py:13: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_core.py::test_summarize_counts_words_not_whitespace_tokens\nFAILED tests/test_core.py::test_summarize_reports_most_common_word - Assertio...\n2 failed, 2 passed in 0.21s\n",
+      "stderr": "Using CPython 3.15.3\nCreating virtual environment at: .venv\n"
+    },
+    {
+      "step": 5,
+      "action": "read",
+      "command": "read src/wordstat/core.py",
+      "exitCode": 0,
+      "durationMs": 0,
+      "stdout": "\"\"\"Word statistics used by the wordstat CLI.\"\"\"\n\nfrom collections import Counter\nimport re\n\n_WORD_RE = re.compile(r\"[A-Za-z']+\")\n\n\ndef words(text: str) -> list[str]:\n    \"\"\"Split *text* into lowercase words, dropping punctuation.\"\"\"\n    return [word.lower() for word in _WORD_RE.findall(text)]\n\n\ndef top_words(text: str, limit: int = 3) -> list[tuple[str, int]]:\n    \"\"\"Return the *limit* most common words, most common first.\"\"\"\n    return Counter(words(text)).most_common(limit)\n\n\ndef summarize(text: str) -> dict:\n    \"\"\"Return total word count, distinct word count and the most common word.\"\"\"\n    tokens = text.split()\n    counts = Counter(words(text))\n    top = counts.most_common(1)\n    return {\n        \"total\": len(tokens),\n        \"unique\": len(counts),\n        \"top\": top[0][1] if top else \"\",\n    }\n",
+      "stderr": ""
+    },
+    {
+      "step": 6,
+      "action": "write",
+      "command": "write src/wordstat/core.py",
+      "exitCode": 0,
+      "durationMs": 0,
+      "stdout": "816 bytes",
+      "stderr": ""
+    },
+    {
+      "step": 7,
+      "action": "exec",
+      "command": "rg -n \"total|top\\[\" src/wordstat/core.py",
+      "tier": "l2",
+      "exitCode": 0,
+      "durationMs": 13,
+      "stdout": "20:    \"\"\"Return total word count, distinct word count and the most common word.\"\"\"\n25:        \"total\": len(words(text)),\n27:        \"top\": top[0][1] if top else \"\",\n",
+      "stderr": ""
+    },
+    {
+      "step": 8,
+      "action": "exec",
+      "command": "uv run --with pytest python -m pytest -q",
+      "tier": "l3",
+      "exitCode": 1,
+      "durationMs": 2625,
+      "stdout": "..F.                                                                     [100%]\n=================================== FAILURES ===================================\n___________________ test_summarize_reports_most_common_word ____________________\n\n    def test_summarize_reports_most_common_word():\n>       assert summarize(\"red blue red green red\")[\"top\"] == \"red\"\nE       AssertionError: assert 3 == 'red'\n\ntests/test_core.py:13: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_core.py::test_summarize_reports_most_common_word - Assertio...\n1 failed, 3 passed in 0.16s\n",
+      "stderr": ""
+    },
+    {
+      "step": 9,
+      "action": "write",
+      "command": "write src/wordstat/core.py",
+      "exitCode": 0,
+      "durationMs": 0,
+      "stdout": "816 bytes",
+      "stderr": ""
+    },
+    {
+      "step": 10,
+      "action": "exec",
+      "command": "rg -n \"total|top\\[\" src/wordstat/core.py",
+      "tier": "l2",
+      "exitCode": 0,
+      "durationMs": 2,
+      "stdout": "20:    \"\"\"Return total word count, distinct word count and the most common word.\"\"\"\n25:        \"total\": len(words(text)),\n27:        \"top\": top[0][0] if top else \"\",\n",
+      "stderr": ""
+    },
+    {
+      "step": 11,
+      "action": "exec",
+      "command": "uv run --with pytest python -m pytest -q",
+      "tier": "l3",
+      "exitCode": 0,
+      "durationMs": 2164,
+      "stdout": "....                                                                     [100%]\n4 passed in 0.08s\n",
+      "stderr": ""
+    },
+    {
+      "step": 12,
+      "action": "exec",
+      "command": "mkdir -p docs && curl -sS -o docs/example.html https://example.com && wc -c < docs/example.html",
+      "tier": "l3",
+      "exitCode": 0,
+      "durationMs": 1118,
+      "stdout": "577\n",
+      "stderr": ""
+    },
+    {
+      "step": 13,
+      "action": "exec",
+      "command": "git init -q && git add -A && git -c user.email=agent@nanocell.local -c user.name=\"nanocell agent\" commit -qm \"fix(wordstat): count words correctly and report the top word\" && git log --oneline -1 && git status --porcelain",
+      "tier": "l3",
+      "exitCode": 0,
+      "durationMs": 152,
+      "stdout": "e24a609 fix(wordstat): count words correctly and report the top word\n",
+      "stderr": ""
+    },
+    {
+      "step": 14,
+      "action": "exec",
+      "command": "git status --porcelain | wc -l",
+      "tier": "l2",
+      "exitCode": 0,
+      "durationMs": 38,
+      "stdout": "0\n",
+      "stderr": ""
+    },
+    {
+      "step": 15,
+      "action": "exec",
+      "command": "ls docs; echo; git log --oneline -1",
+      "tier": "l2",
+      "exitCode": 0,
+      "durationMs": 5,
+      "stdout": "example.html\n\ne24a609 fix(wordstat): count words correctly and report the top word\n",
+      "stderr": ""
+    }
+  ]
+}

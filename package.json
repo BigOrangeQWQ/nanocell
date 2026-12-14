@@ -14,7 +14,8 @@
     "bench": "node scripts/bench.mjs",
     "bench:vfs": "pnpm --filter @nanocell/vfs bench",
     "typecheck": "pnpm -r typecheck",
-    "version:set": "node scripts/set-version.mjs"
+    "version:set": "node scripts/set-version.mjs",
+    "e2e:agent": "pnpm --filter @nanocell/agent-e2e build && pnpm --filter @nanocell/agent-e2e e2e"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

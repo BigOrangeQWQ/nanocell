@@ -1,0 +1,32 @@
+{
+  "name": "@nanocell/agent-e2e",
+  "version": "0.2.1",
+  "private": true,
+  "type": "module",
+  "description": "Simulated-agent end-to-end framework for Nanocell: deterministic agent policies drive real L1/L2/L3 commands against seeded projects",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "e2e": "node --experimental-wasm-jspi dist/run.js"
+  },
+  "dependencies": {
+    "@nanocell/core": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "license": "MIT"
+}
