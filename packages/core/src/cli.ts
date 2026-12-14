@@ -23,7 +23,7 @@ import {
   type RequestedTier,
 } from './index.js';
 
-const VERSION = '0.1.2';
+const VERSION = '0.2.0';
 
 function printHelp(): void {
   console.log(`nanocell v${VERSION} — lightweight tiered sandbox CLI (L1 QuickJS+Monty / L2 Brush+RIIR / L3 unkernel)

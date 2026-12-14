@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/core",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "type": "module",
   "description": "Nanocell unified orchestrator, tiered L1/L2/L3 router, capability policy guard, and CLI",
   "bin": {
