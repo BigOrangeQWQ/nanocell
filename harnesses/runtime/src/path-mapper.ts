@@ -140,6 +140,12 @@ export class PathMapper {
       return byAlias;
     }
 
+    // 2b. Reserved sandbox virtual directories (`/usr/bin`, `/dev`) always stay inside
+    // the sandbox VFS and must never be redirected into `/host/...` when host-root browsing is active.
+    if (isSubpathOrEqual(posix, '/usr/bin') || isSubpathOrEqual(posix, '/dev')) {
+      return posix;
+    }
+
     // 3. Check if it is a host path covered by a host mount (handles macOS `/var` -> `/private/var`)
     const fromHost = this.fromHostPath(expanded, opts);
     if (fromHost !== undefined) {

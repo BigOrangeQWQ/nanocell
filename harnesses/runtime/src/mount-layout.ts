@@ -115,8 +115,14 @@ export function isSubpathOrEqual(candidate: string, prefix: string): boolean {
 function isReservedMirrorPath(posixPath: string): boolean {
   const norm = normalizePath(posixPath);
   if (norm === '/') return true;
+  // Only the reserved roots themselves are off-limits. A descendant such as
+  // `/tmp/ci/repo`, `/home/runner/work/repo`, or `/mnt/c/Users/alice/repo` is an
+  // ordinary host path and must still receive a host-path mirror symlink — notably
+  // on Linux, where `os.tmpdir()` and CI workspaces live under `/tmp` and `/home`.
+  // Creating a mirror *inside* a reserved root never clobbers that root, and
+  // `tryCreateMirrorSymlink` already refuses to overwrite any existing sandbox path.
   for (const prefix of RESERVED_MIRROR_PREFIXES) {
-    if (isSubpathOrEqual(norm, prefix)) {
+    if (norm === prefix) {
       return true;
     }
   }
@@ -455,6 +461,14 @@ export class MountLayout {
     for (const entry of this.entries.values()) {
       // Allow nested mount aliases under `/host` host-root (MountVfs longest-prefix shadows `/host`)
       if (entry.kind === 'host-root' && isSubpathOrEqual(norm, entry.canonicalGuestPath)) {
+        continue;
+      }
+      // Allow host-path mirrors inside the ephemeral `/tmp` mount. On Linux the OS
+      // temp directory is `/tmp`, so a temp workspace's own host path (e.g.
+      // `/tmp/ci/repo`) lands under this guest mount. Such a symlink is stored in the
+      // memory mount and resolves across mounts (see MountVfs `resolve_across_mounts`),
+      // so it never shadows sandbox internals or the reserved `/tmp` root itself.
+      if (entry.kind === 'tmp' && isSubpathOrEqual(norm, entry.canonicalGuestPath)) {
         continue;
       }
       if (
