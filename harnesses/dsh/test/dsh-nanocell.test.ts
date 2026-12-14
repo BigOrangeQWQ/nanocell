@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import * as vm from 'node:vm';
 import * as React from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { Context } from '@deepseek-ai/cordis';
+import { Context, Service } from '@deepseek-ai/cordis';
 import { FsError } from '@deepseek-ai/dsh-fs';
 import { parsePatch } from '@deepseek-ai/dsh-fs-patch';
 import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox';
@@ -1756,6 +1756,97 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
       await fiber.dispose();
       await policyDisposer();
       await sessionsDisposer();
+    }
+  });
+
+  it('hot-swaps cleanly onto fs and shell without restarting when previous sandbox providers unload asynchronously', async () => {
+    const base = makeTempDir('dsh-nc-hotswap-');
+    const workspaceDir = path.join(base, 'repo');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, 'hello.txt'), 'hotswap-ok\n');
+
+    class LegacyFs extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'fs');
+        ctx.effect(() => async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      }
+    }
+    class LegacyShell extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'shell');
+        ctx.effect(() => async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      }
+    }
+
+    const ctx = new Context();
+    const oldFs = ctx.plugin(LegacyFs);
+    const oldShell = ctx.plugin(LegacyShell);
+    let workingDirProvider = '';
+    let toolFsActive = false;
+    let toolBashActive = false;
+
+    const wd = ctx.inject(['fs'], (scope) => {
+      const currentFs = scope.get('fs');
+      workingDirProvider = currentFs?.constructor?.name ?? '';
+      scope.provide('workingDirectory' as never, { ok: true } as never);
+      scope.effect(() => async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        workingDirProvider = '';
+      });
+    });
+    const toolFs = ctx.inject(['fs', 'workingDirectory' as never], (scope) => {
+      toolFsActive = true;
+      scope.effect(() => () => {
+        toolFsActive = false;
+      });
+    });
+    const toolBash = ctx.inject(['shell', 'workingDirectory' as never], (scope) => {
+      toolBashActive = true;
+      scope.effect(() => () => {
+        toolBashActive = false;
+      });
+    });
+
+    await Promise.all([oldFs, oldShell, wd, toolFs, toolBash]);
+    expect(workingDirProvider).toBe('LegacyFs');
+    expect(toolFsActive).toBe(true);
+    expect(toolBashActive).toBe(true);
+
+    // Simulate live cordis.patch.yml apply: disable old providers AND load dshNanocell concurrently
+    const d1 = oldFs.dispose();
+    const d2 = oldShell.dispose();
+    const nc = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mode: 'workspace-write',
+    });
+
+    try {
+      await Promise.all([d1, d2, nc]);
+      // Wait for microtask slot handoff + dependent re-activation
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(ctx.get('fs')).toBeInstanceOf(NanocellFileSystem);
+      expect(ctx.get('shell')).toBeInstanceOf(NanocellShellExecutor);
+      expect(workingDirProvider).toBe('NanocellFileSystem');
+      expect(toolFsActive).toBe(true);
+      expect(toolBashActive).toBe(true);
+
+      // Verify both hot-swapped providers actually serve live file & shell calls
+      const target = await ctx.fs.resolve('hello.txt');
+      expect(await ctx.fs.readText(target)).toBe('hotswap-ok\n');
+      const run = await (await ctx.shell.execute(ctx.shell.resolve({ command: 'cat hello.txt' }))).result();
+      expect(run.exitCode).toBe(0);
+      expect(run.stdout.text).toBe('hotswap-ok\n');
+    } finally {
+      await nc.dispose();
+      await toolBash.dispose();
+      await toolFs.dispose();
+      await wd.dispose();
     }
   });
 });

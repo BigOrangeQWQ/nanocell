@@ -93,6 +93,63 @@ export {
   type WorkspaceSyncMode,
 } from '@nanocell/harness-runtime';
 
+function isServiceSlotOccupied(ctx: Context, serviceName: string): boolean {
+  const rawGet = ctx.get as unknown as (name: string, strict?: boolean) => unknown;
+  return rawGet.call(ctx, serviceName, false) !== undefined;
+}
+
+/**
+ * Mount a Cordis service provider (`NanocellFileSystem` or `NanocellShellExecutor`) once
+ * the target service slot (`'fs'` or `'shell'`) is free.
+ *
+ * During a live hot-swap (`cordis.patch.yml` disabling `fs-sandbox` / `bash-sandbox` and
+ * inserting `dsh-nanocell` without restarting DSH), the outgoing provider's fiber may still
+ * be in `FiberState.UNLOADING` running async disposers when `dshNanocell.apply()` runs.
+ * Calling `ctx.plugin(provider)` immediately would throw `service "fs" has been registered`
+ * and leave `dsh-nanocell` permanently FAILED once the old provider finishes unloading.
+ * Waiting for `internal/service` to clear the slot makes live hot-swapping seamless.
+ */
+function mountProviderWhenSlotFree(
+  ctx: Context,
+  serviceName: 'fs' | 'shell',
+  plugin: Plugin
+): void {
+  if (!isServiceSlotOccupied(ctx, serviceName)) {
+    ctx.plugin(plugin);
+    return;
+  }
+
+  let mounted = false;
+  let disposed = false;
+  let stopListener: (() => void) | undefined;
+
+  const tryMount = (): void => {
+    if (mounted || disposed) return;
+    if (isServiceSlotOccupied(ctx, serviceName)) return;
+    mounted = true;
+    stopListener?.();
+    stopListener = undefined;
+    ctx.plugin(plugin);
+  };
+
+  ctx.effect(
+    () => () => {
+      disposed = true;
+      stopListener?.();
+      stopListener = undefined;
+    },
+    `nanocell:await-${serviceName}-slot`
+  );
+
+  stopListener = ctx.on('internal/service', (name, value) => {
+    if (name !== serviceName || value !== undefined) return;
+    queueMicrotask(tryMount);
+  });
+
+  // Catch the edge case where the slot cleared right before the listener attached
+  queueMicrotask(tryMount);
+}
+
 /**
  * DeepSeek Harness (Cordis) umbrella plugin for Nanocell.
  *
@@ -114,10 +171,10 @@ export const dshNanocell: Plugin.Object<NanocellPluginConfig> = {
     const resolved = resolvePluginConfig(rawConfig);
     ctx.plugin(NanocellService, rawConfig);
     if (resolved.provideFs) {
-      ctx.plugin(NanocellFileSystem);
+      mountProviderWhenSlotFree(ctx, 'fs', NanocellFileSystem);
     }
     if (resolved.provideShell) {
-      ctx.plugin(NanocellShellExecutor);
+      mountProviderWhenSlotFree(ctx, 'shell', NanocellShellExecutor);
     }
     if (resolved.provideAccessTool) {
       registerHostAccessTool(ctx);
