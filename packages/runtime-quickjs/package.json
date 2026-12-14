@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/runtime-quickjs",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "L1 runtime: native QuickJS-NG sandbox for TypeScript/JavaScript agent tools over @nanocell/native, @nanocell/vfs, and @nanocell/wasi-host",
   "exports": {

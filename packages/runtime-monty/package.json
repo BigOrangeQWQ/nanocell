@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/runtime-monty",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "L1 Python runtime: native Rust Monty sandbox inside @nanocell/native over @nanocell/vfs and @nanocell/wasi-host",
   "exports": {
