@@ -115,19 +115,34 @@ Measured in isolated Node.js processes (`Physical Footprint` = private dirty RAM
 | L1 + L2 (`QuickJS-NG` + `Oxc` + `Monty` + `Brush`) | **26.5 MiB** | 93.6 MiB | 7.4 MiB | Full minimal deployment (`--no-l3`), **+0.2 MiB** over L2 |
 | Full L1 + L2 + L3 (`unkernel` 128 MiB guest) | **179.6 MiB** | 209.1 MiB | 12.1 MiB | Only allocated after first L3 command |
 
-### Shell Conformance
+### Conformance & Test Suites
 
-Continuously verified in CI against real GNU Bash 5 reference suites:
+Continuously verified in CI against external GNU Bash 5 reference suites and Nanocell's own Rust + TypeScript test suites:
+
+#### Shell Conformance (GNU Bash 5 Reference Suites)
 
 | Corpus | Passed / Total | Pass Rate | 100% Suites | Runtime |
 | --- | ---: | ---: | ---: | ---: |
 | [`vercel-labs/just-bash`](https://github.com/vercel-labs/just-bash) | **981 / 981** | **100.0%** | 57 / 57 | 0.54 s |
 | [`oils-for-unix/oils/spec`](https://github.com/oils-for-unix/oils) (29 Bash 5 specs) | **570 / 601** | **94.8%** | 15 / 28 | 0.67 s |
 
-Reproduce speed & memory numbers on your own hardware:
+#### Nanocell Unit, Fuzzing & End-to-End Suites
+
+| Suite | Layer | Passed | Coverage |
+| --- | --- | ---: | --- |
+| `nanocell-vfs` (Rust) | VFS & Policy | **27 / 27** | POSIX contracts, SQLite CAS/snapshots, CoW overlay, Windows filename guards, `/host` diff exclusion, 500-step differential fuzzer, `/dev/*` & Rust–TS `.db` interop |
+| `nanocell-engine` (Rust) | L2 Wasmtime 51 | **9 / 9** | 90+ WASI 0.3 toolbox commands, multi-stage pipes, `coproc`, process substitution, `xargs`/`gzip`, `SIGPIPE`, epoch timeout & atomic rollback, in-WASI `monty` |
+| `@nanocell/vfs` & `@nanocell/wasi-host` | TS VFS & Host | **45 / 45** | TS VFS contracts, 500-step differential fuzzer, Windows `/host/mnt/<drive>` mapping, WASI handle state machine, policy guard, devices & clocks |
+| `@nanocell/runtime-quickjs` & `runtime-monty` | L1 In-Process | **12 / 12** | Native QuickJS-NG + Oxc TS/JS and Monty Python 3, VFS/tool bridge, memory & CPU limits, atomic rollback |
+| `@nanocell/runtime-brush` & `runtime-wasm-os` | L2 & L3 Runtimes | **20 / 20** | L2 Bash + RIIR pipelines, adversarial isolation & corpus tests, L3 lazy `unkernel` Wasm-Linux 9p mount & timeout rollback |
+| `@nanocell/core` | SDK, N-API & CLI | **34 / 34** | L1/L2/L3 auto-routing & fallback, zero-copy N-API v3 & `AbortSignal`, persistent 5-command CLI & host pipes, dynamic mounts, aliases & scoped policy views |
+| `@nanocell/harness-runtime` & `harness-dsh` | Agent Harnesses | **17 / 17** | 3-layer mount layout, browse-only `/host` (`list` policy), session host-access grants & DSH integration |
+
+Reproduce speed, memory & test numbers on your own hardware:
 
 ```bash
 pnpm build && pnpm bench
+pnpm test && cargo test --release --workspace
 ```
 
 ## Development
