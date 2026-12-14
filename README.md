@@ -15,6 +15,28 @@ Nanocell executes agent workloads across **three tiers**, all sharing the exact 
 - **L3 — Optional Wasm-Linux Fallback**: Powered by [unkernel](https://github.com/pithings/unkernel) (`@nanocell/runtime-wasm-os`, optional peer dependency). Boots a real Linux kernel in WebAssembly lazily only when a command requires Linux (or escalates on `exit 127`), mounting the same VFS at `/work` over 9p. The default userland is **Debian slim** (downloaded once, ~74 MiB, then cached), so `curl`, `wget`, `apt`, `bash`, `vim-tiny`, `htop` and friends work out of the box. Guest networking is **on by default** over the host's sockets (`l3: { network: false }` for an offline guest), and a preinstalled `git` shim installs git through the image's own `apt` on first use — changes persist across boots through unkernel's data disk (`l3: { persist: false }` to keep every boot ephemeral). Use `l3: { distro: 'alpine' | 'busybox' }` for a ~4 MiB Alpine image or unkernel's bundled base shell, `l3: { distro: '<path-or-url>' }` for a custom erofs/ext4 image, and `NANOCELL_L3_DISTRO` to override the default per process. Omit the package or pass `l3: false` / `--no-l3` for a strict L1+L2 deployment with zero Linux VM overhead.
 - **Transactional SQLite VFS & Security Layer**: Embedded [SQLite](https://www.sqlite.org/) POSIX filesystem with content-addressed (CAS) deduplication, instant snapshots and rollback (`--atomic`), storage quotas, and Copy-on-Write host directory overlays (`--dir` / `--commit`) so host files stay untouched until committed. All tiers enforce uniform `rw` / `ro` / `deny` path policies, support custom `/dev/*` devices, and share a single `registerTool()` host bridge.
 
+## Agent Harnesses & Integrations
+
+Nanocell ships first-party adapters for popular AI agent frameworks and harnesses:
+
+- **Vercel AI SDK & `bash-tool` ([`@nanocell/ai-sdk`](./harnesses/ai-sdk))** — Drop-in local, containerless upgrade to `just-bash` (981/981 `just-bash` conformance + 90+ Rust WASI CLI tools, QuickJS/Monty L1, SQLite CoW snapshots, and optional L3 Linux). Supports both **`bash-tool`** (AI SDK v6 & v7) and **`@ai-sdk/tool-bash` / `@ai-sdk/harness`** (AI SDK v7 `Experimental_SandboxSession` / `HarnessV1NetworkSandboxSession`):
+  ```ts
+  // With `bash-tool` (AI SDK v6 & v7)
+  import { createBashTool } from 'bash-tool';
+  import { createBashToolSandbox } from '@nanocell/ai-sdk';
+
+  await using sandbox = createBashToolSandbox({ l3: false });
+  const { tools } = await createBashTool({ sandbox, files: { 'data.json': '{"items":[3,1,2]}\n' } });
+
+  // With `@ai-sdk/tool-bash` & `@ai-sdk/harness` (AI SDK v7)
+  import { createBashTool as createAiSdkBashTool } from '@ai-sdk/tool-bash';
+  import { createNanocellSandboxSession } from '@nanocell/ai-sdk';
+
+  await using session = await createNanocellSandboxSession({ l3: false });
+  const bash = createAiSdkBashTool(); // pass `experimental_sandbox: session.restricted()`
+  ```
+- **DeepSeek Harness / DSH ([`@nanocell/dsh-nanocell`](./harnesses/dsh))** — Cordis plugin providing a consistent cross-platform Linux Bash environment (macOS, Linux, and Windows) and policy-guarded sandboxed filesystem for DeepSeek Harness, with 3-layer CoW/RO mount isolation, browse-only `/host` discovery, interactive session host-access grants, and live plugin hot-swap (built on [`@nanocell/harness-runtime`](./harnesses/runtime)).
+
 ## Quickstart (SDK)
 
 ```ts
@@ -124,7 +146,7 @@ Continuously verified in CI against external GNU Bash 5 reference suites and Nan
 | Corpus | Passed / Total | Pass Rate | 100% Suites | Runtime |
 | --- | ---: | ---: | ---: | ---: |
 | [`vercel-labs/just-bash`](https://github.com/vercel-labs/just-bash) | **981 / 981** | **100.0%** | 57 / 57 | 0.54 s |
-| [`oils-for-unix/oils/spec`](https://github.com/oils-for-unix/oils) (29 Bash 5 specs) | **570 / 601** | **94.8%** | 15 / 28 | 0.67 s |
+| [`oils-for-unix/oils/spec`](https://github.com/oils-for-unix/oils) (29 Bash 5 specs, `$TMP`/`$SH` harness env) | **677 / 735** | **92.1%** | 8 / 29 | 0.77 s |
 
 #### Nanocell Unit, Fuzzing & End-to-End Suites
 
@@ -135,8 +157,10 @@ Continuously verified in CI against external GNU Bash 5 reference suites and Nan
 | `@nanocell/vfs` & `@nanocell/wasi-host` | TS VFS & Host | **45 / 45** | TS VFS contracts, 500-step differential fuzzer, Windows `/host/mnt/<drive>` mapping, WASI handle state machine, policy guard, devices & clocks |
 | `@nanocell/runtime-quickjs` & `runtime-monty` | L1 In-Process | **12 / 12** | Native QuickJS-NG + Oxc TS/JS and Monty Python 3, VFS/tool bridge, memory & CPU limits, atomic rollback |
 | `@nanocell/runtime-brush` & `runtime-wasm-os` | L2 & L3 Runtimes | **20 / 20** | L2 Bash + RIIR pipelines, adversarial isolation & corpus tests, L3 lazy `unkernel` Wasm-Linux 9p mount & timeout rollback |
-| `@nanocell/core` | SDK, N-API & CLI | **34 / 34** | L1/L2/L3 auto-routing & fallback, zero-copy N-API v3 & `AbortSignal`, persistent 5-command CLI & host pipes, dynamic mounts, aliases & scoped policy views |
-| `@nanocell/harness-runtime` & `harness-dsh` | Agent Harnesses | **17 / 17** | 3-layer mount layout, browse-only `/host` (`list` policy), session host-access grants & DSH integration |
+| `@nanocell/core` | SDK, N-API & CLI | **42 / 43** (1 skipped) | L1/L2/L3 auto-routing & fallback, zero-copy N-API v3 & `AbortSignal`, persistent 5-command CLI & host pipes, dynamic mounts, aliases & scoped policy views |
+| `@nanocell/harness-runtime` & `dsh-nanocell` | Agent Harnesses | **25 / 25** | 3-layer mount layout, browse-only `/host` (`list` policy), session host-access grants & DSH integration |
+| `@nanocell/ai-sdk` | Vercel AI SDK | **7 / 7** | `bash-tool` `Sandbox` (AI SDK v6/v7) & `@ai-sdk/tool-bash` / `@ai-sdk/harness` `SandboxSession` (v7), streaming `spawn`, `PolicyVfs`, CoW snapshots |
+| `@nanocell/agent-e2e` | Agent Simulation E2E | **4 / 4** (3 offline + 1 L3 run, `NANOCELL_E2E_L3=1`) | One cell, 15 steps: L1 Monty reasoning → L2 `rg`/review → L3 `uv run pytest` repair loop (2 iterations), `curl` a page, `git` commit |
 
 Reproduce speed, memory & test numbers on your own hardware:
 
