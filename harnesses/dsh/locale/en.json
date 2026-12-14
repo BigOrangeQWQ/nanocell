@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Nanocell sandbox",
-    "description": "Run the agent's files and shell commands inside a Nanocell sandbox: a transactional SQLite virtual filesystem plus an L2 WASI Brush shell, replacing the local filesystem and shell providers."
+    "title": "Nanocell Sandbox",
+    "description": "Run agent file operations and shell commands in a lightweight Nanocell sandbox, delivering a consistent cross-platform Linux Bash environment and core CLI toolchain across macOS, Linux, and Windows with on-demand host folder permissions."
   },
   "panel": {
     "title": "Host Access",
