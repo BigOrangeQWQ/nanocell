@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/runtime-wasm-os",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "description": "L3 runtime: unkernel (Wasm-Linux) lazy fallback adapter with @nanocell/vfs & PolicyVfs integration",
   "exports": {

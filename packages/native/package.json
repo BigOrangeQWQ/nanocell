@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/native",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "description": "Zero-copy Node.js N-API v3 bindings for nanocell-vfs and nanocell-engine (Wasmtime 51)",
   "exports": {
