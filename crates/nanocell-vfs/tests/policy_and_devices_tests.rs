@@ -335,3 +335,101 @@ fn devfs_4_child_overlay_isolates_per_child_fd_devices() {
         .collect();
     assert_eq!(custom_names, vec!["custom"]);
 }
+
+#[test]
+fn policy_vfs_list_level_allows_metadata_but_blocks_content_reads_and_writes() {
+    let mut raw = SqliteVfs::in_memory().unwrap();
+    raw.mkdir(
+        "/host/docs",
+        MkdirOptions {
+            recursive: true,
+            mode: None,
+        },
+    )
+    .unwrap();
+    raw.mkdir(
+        "/host/docs/approved",
+        MkdirOptions {
+            recursive: true,
+            mode: None,
+        },
+    )
+    .unwrap();
+    raw.write_file("/host/docs/secret.txt", b"hidden-body", WriteFileOptions::default())
+        .unwrap();
+    raw.write_file(
+        "/host/docs/approved/ok.txt",
+        b"readable-body",
+        WriteFileOptions::default(),
+    )
+    .unwrap();
+
+    let events: Arc<Mutex<Vec<FsAuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+
+    let mut policy = PolicyVfs::new(
+        raw,
+        PolicyVfsOptions {
+            rules: vec![
+                FsPolicyRule {
+                    prefix: "/host".to_string(),
+                    access: FsAccessLevel::List,
+                },
+                FsPolicyRule {
+                    prefix: "/host/docs/approved".to_string(),
+                    access: FsAccessLevel::Ro,
+                },
+            ],
+            default_access: FsAccessLevel::Ro,
+            on_audit: Some(Arc::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            })),
+        },
+    )
+    .unwrap();
+
+    // Directory browsing & stat are allowed under `List`
+    let names: Vec<String> = policy
+        .readdir("/host/docs")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.contains(&"secret.txt".to_string()));
+    assert!(names.contains(&"approved".to_string()));
+    let st = policy.stat("/host/docs/secret.txt").unwrap();
+    assert_eq!(st.size, 11);
+
+    // Content reads and writes are blocked with `"list-only rule"`
+    assert_eq!(
+        policy.read_file("/host/docs/secret.txt").unwrap_err().code,
+        VfsErrorCode::Eacces
+    );
+    assert_eq!(
+        policy.read_at("/host/docs/secret.txt", 0, 4).unwrap_err().code,
+        VfsErrorCode::Eacces
+    );
+    let ino = policy.open_inode("/host/docs/secret.txt", true).unwrap();
+    assert_eq!(
+        policy.read_inode_at(ino, 0, 4).unwrap_err().code,
+        VfsErrorCode::Eacces
+    );
+    policy.close_inode(ino);
+
+    assert_eq!(
+        policy
+            .write_file("/host/docs/new.txt", b"x", WriteFileOptions::default())
+            .unwrap_err()
+            .code,
+        VfsErrorCode::Erofs
+    );
+
+    // Longer prefix `Ro` overrides `List`
+    assert_eq!(
+        policy.read_text_file("/host/docs/approved/ok.txt").unwrap(),
+        "readable-body"
+    );
+
+    let audit = events.lock().unwrap();
+    assert!(audit.iter().any(|e| e.reason == "list-only rule" && e.path == "/host/docs/secret.txt"));
+}

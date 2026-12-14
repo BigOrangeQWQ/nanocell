@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { HostMountMode } from '@nanocell/native';
-import { normalizePath } from '@nanocell/vfs';
+import { normalizePath, toHostGuestPath } from '@nanocell/vfs';
 
 export const DEFAULT_SANDBOX_NAME = 'default';
 
@@ -183,7 +183,13 @@ function canonicalizeExistingHostDir(hostDir: string): string {
   return fs.realpathSync(abs);
 }
 
+const WINDOWS_DRIVE_ROOT_RE = /^[a-zA-Z]:[\\/]?$/;
+
 function pickDefaultGuestPath(absHost: string, existingMounts: PersistedMount[]): string {
+  // Windows drive roots (`C:\`, `D:\`) default to `/host/mnt/<drive>`; Unix root `/` defaults to `/host`.
+  if (WINDOWS_DRIVE_ROOT_RE.test(absHost) || absHost === '/') {
+    return toHostGuestPath(absHost);
+  }
   const occupied = new Set(existingMounts.map((m) => m.guestPath));
   if (!occupied.has('/work')) {
     return '/work';

@@ -10,6 +10,7 @@ import {
   VfsError,
   isVfsError,
   normalizePath,
+  toHostGuestPath,
   type Vfs,
 } from '../src/index.js';
 
@@ -376,6 +377,67 @@ describe('MountVfs (Unified Multi-VFS Mount Table)', () => {
       expect(() => mount.rm('/tmp', { recursive: true })).toThrowError(/EACCES/);
     } finally {
       mount.close();
+    }
+  });
+
+  it('excludes /host and /host/mnt/* mounts from composite snapshot diff', () => {
+    const root = new SqliteVfs();
+    const workspace = new SqliteVfs();
+    const hostC = new SqliteVfs();
+    const mount = new MountVfs({
+      '/': root,
+      '/work': workspace,
+      '/host/mnt/c': hostC,
+    });
+
+    try {
+      const snap = mount.snapshot('before');
+      mount.writeFile('/sandbox.txt', 's');
+      mount.writeFile('/work/app.ts', 'w');
+      mount.writeFile('/host/mnt/c/ignored.txt', 'h');
+
+      expect(mount.diff(snap.id).map((d) => d.path)).toEqual(['/sandbox.txt', '/work/app.ts']);
+    } finally {
+      mount.close();
+    }
+  });
+});
+
+describe('Windows host path mapping & filename validation', () => {
+  it('maps Windows drives and host paths into /host namespace', () => {
+    expect(toHostGuestPath('C:\\')).toBe('/host/mnt/c');
+    expect(toHostGuestPath('C:/')).toBe('/host/mnt/c');
+    expect(toHostGuestPath('D:\\Users\\alice\\my repo')).toBe('/host/mnt/d/Users/alice/my repo');
+    expect(toHostGuestPath('/')).toBe('/host');
+    expect(toHostGuestPath('/Users/alice/repo')).toBe('/host/Users/alice/repo');
+  });
+
+  it('rejects illegal Windows filenames on OverlayVfs while allowing internal spaces like "xx yy"', () => {
+    const hostDir = createTempDir('nanocell-win-names-');
+    try {
+      const overlay = new OverlayVfs({ lowerDir: hostDir, validateWindowsFilenames: true });
+      try {
+        overlay.mkdir('/Program Files/xx yy', { recursive: true });
+        overlay.writeFile('/Program Files/xx yy/hello world.txt', 'ok');
+        expect(overlay.readTextFile('/Program Files/xx yy/hello world.txt')).toBe('ok');
+
+        for (const bad of [
+          '/bad:name.txt',
+          '/wild*card.txt',
+          '/what?.txt',
+          '/trailing ',
+          '/trailing.',
+          '/CON',
+          '/nul.txt',
+          '/COM1.log',
+        ]) {
+          expect(() => overlay.writeFile(bad, 'nope')).toThrowError(/EINVAL/);
+        }
+      } finally {
+        overlay.close();
+      }
+    } finally {
+      fs.rmSync(hostDir, { recursive: true, force: true });
     }
   });
 });

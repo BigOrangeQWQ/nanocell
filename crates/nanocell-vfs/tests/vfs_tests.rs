@@ -562,3 +562,146 @@ fn mount_vfs_routes_cross_mount_copy_rename_and_protects_mount_point() {
         .unwrap_err();
     assert_eq!(err.code, VfsErrorCode::Eacces);
 }
+
+#[test]
+fn overlay_validates_windows_filenames_while_allowing_internal_spaces() {
+    let host_dir = TempDir::new().unwrap();
+    let mut opts = OverlayVfsOptions::new(host_dir.path());
+    opts.validate_windows_filenames = true;
+    let mut overlay = OverlayVfs::new(opts).unwrap();
+
+    // Internal and leading spaces are valid in both POSIX and Windows NTFS
+    overlay
+        .mkdir(
+            "/Program Files/xx yy",
+            MkdirOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+    overlay
+        .write_file(
+            "/Program Files/xx yy/hello world.txt",
+            b"ok",
+            WriteFileOptions::default(),
+        )
+        .unwrap();
+    overlay
+        .write_file("/ leading.txt", b"ok", WriteFileOptions::default())
+        .unwrap();
+    assert_eq!(
+        overlay
+            .read_text_file("/Program Files/xx yy/hello world.txt")
+            .unwrap(),
+        "ok"
+    );
+
+    // Forbidden characters, control chars, trailing space/dot, and Win32 reserved names are rejected
+    for bad in [
+        "/bad:name.txt",
+        "/wild*card.txt",
+        "/what?.txt",
+        "/pipe|file.txt",
+        "/angle<file>.txt",
+        "/quote\"file.txt",
+        "/back\\slash.txt",
+        "/ctrl\x01char.txt",
+        "/trailing ",
+        "/trailing.",
+        "/CON",
+        "/nul.txt",
+        "/dir/COM1.log",
+        "/dir/lpt9",
+    ] {
+        let err = overlay
+            .write_file(
+                bad,
+                b"nope",
+                WriteFileOptions {
+                    recursive: true,
+                    mode: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, VfsErrorCode::Einval, "expected EINVAL for {bad}");
+    }
+
+    assert_eq!(
+        overlay
+            .mkdir("/bad:dir", MkdirOptions::default())
+            .unwrap_err()
+            .code,
+        VfsErrorCode::Einval
+    );
+    assert_eq!(
+        overlay.rename("/ leading.txt", "/bad?.txt").unwrap_err().code,
+        VfsErrorCode::Einval
+    );
+    assert_eq!(
+        overlay.symlink("/ leading.txt", "/CON").unwrap_err().code,
+        VfsErrorCode::Einval
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn overlay_diff_and_case_check_do_not_scan_untouched_host_subtrees() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let host_dir = TempDir::new().unwrap();
+    fs::write(host_dir.path().join("keep.txt"), "base").unwrap();
+    let untouched_dir = host_dir.path().join("unreadable_system_dir");
+    fs::create_dir(&untouched_dir).unwrap();
+    fs::write(untouched_dir.join("secret.bin"), "locked").unwrap();
+    // Make sibling directory unreadable so any full lower tree walk would fail with EACCES
+    fs::set_permissions(&untouched_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = std::panic::catch_unwind(|| {
+        let mut overlay = OverlayVfs::new(OverlayVfsOptions::new(host_dir.path())).unwrap();
+        assert!(overlay.diff_from_lower().unwrap().is_empty());
+        assert!(overlay.detect_case_conflicts().unwrap().is_empty());
+
+        overlay
+            .write_file("/added.txt", b"hello", WriteFileOptions::default())
+            .unwrap();
+        let diffs = overlay.diff_from_lower().unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "/added.txt");
+        assert!(overlay.detect_case_conflicts().unwrap().is_empty());
+    });
+
+    // Restore permissions so TempDir cleanup succeeds
+    let _ = fs::set_permissions(&untouched_dir, fs::Permissions::from_mode(0o755));
+    result.unwrap();
+}
+
+#[test]
+fn mount_vfs_diff_excludes_host_namespace_mounts() {
+    let root = SqliteVfs::in_memory().unwrap();
+    let workspace = SqliteVfs::in_memory().unwrap();
+    let host_drive = SqliteVfs::in_memory().unwrap();
+
+    let mut mount = MountVfs::new(Box::new(root));
+    mount.mount("/work", Box::new(workspace)).unwrap();
+    mount.mount("/host/mnt/c", Box::new(host_drive)).unwrap();
+
+    let snap = mount.snapshot(Some("before")).unwrap();
+    mount
+        .write_file("/sandbox.txt", b"s", WriteFileOptions::default())
+        .unwrap();
+    mount
+        .write_file("/work/app.ts", b"w", WriteFileOptions::default())
+        .unwrap();
+    mount
+        .write_file("/host/mnt/c/ignored.txt", b"h", WriteFileOptions::default())
+        .unwrap();
+
+    let paths: Vec<String> = mount
+        .diff(&snap.id, None)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    assert_eq!(paths, vec!["/sandbox.txt", "/work/app.ts"]);
+}

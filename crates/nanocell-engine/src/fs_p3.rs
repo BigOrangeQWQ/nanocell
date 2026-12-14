@@ -1561,8 +1561,15 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                                 return Ok(Err(vfs_err_to_wasi(e)));
                             }
                         } else if flags.contains(DescriptorFlags::WRITE) {
-                            // Ensure PolicyVfs write check fires at open time (e.g. ro file)
+                            // Ensure PolicyVfs write check fires at open time (e.g. ro or list-only file)
                             if let Err(e) = g.write_at(&target, 0, &[]) {
+                                return Ok(Err(vfs_err_to_wasi(e)));
+                            }
+                        } else if st.file_type != FileType::Dir
+                            && flags.contains(DescriptorFlags::READ)
+                        {
+                            // Ensure PolicyVfs content-read check fires at open time (e.g. list-only file)
+                            if let Err(e) = g.read_at(&target, 0, 0) {
                                 return Ok(Err(vfs_err_to_wasi(e)));
                             }
                         }

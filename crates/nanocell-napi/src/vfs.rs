@@ -265,10 +265,11 @@ fn parse_access_level(s: &str) -> Result<FsAccessLevel> {
     match s {
         "rw" => Ok(FsAccessLevel::Rw),
         "ro" => Ok(FsAccessLevel::Ro),
+        "list" => Ok(FsAccessLevel::List),
         "deny" => Ok(FsAccessLevel::Deny),
         other => Err(Error::new(
             Status::InvalidArg,
-            format!("invalid FsAccessLevel: '{other}' (expected 'rw' | 'ro' | 'deny')"),
+            format!("invalid FsAccessLevel: '{other}' (expected 'rw' | 'ro' | 'list' | 'deny')"),
         )),
     }
 }
@@ -781,6 +782,7 @@ impl NativeVfs {
         upper_filename: Option<String>,
         quota: Option<JsVfsQuota>,
         mount_point: Option<String>,
+        validate_windows_filenames: Option<bool>,
     ) -> Result<Self> {
         let upper_path = upper_filename
             .as_deref()
@@ -794,6 +796,7 @@ impl NativeVfs {
                 quota: quota.map(Into::into).unwrap_or_default(),
                 ..Default::default()
             },
+            validate_windows_filenames: validate_windows_filenames.unwrap_or(cfg!(windows)),
         })
         .map_err(vfs_err_to_napi)?;
         let shared_overlay = Arc::new(Mutex::new(overlay));
@@ -822,6 +825,11 @@ impl NativeVfs {
                 overlay: shared_overlay,
             },
         );
+        let initial_primary = if nanocell_vfs::is_host_namespace_path(&mp) {
+            None
+        } else {
+            Some(mp)
+        };
 
         Ok(Self {
             inner: Arc::new(Mutex::new(Box::new(SharedMountAdapter(Arc::clone(
@@ -829,7 +837,7 @@ impl NativeVfs {
             ))))),
             mount_root,
             overlays: Arc::new(Mutex::new(overlays)),
-            primary_mount: Arc::new(Mutex::new(Some(mp))),
+            primary_mount: Arc::new(Mutex::new(initial_primary)),
             device_policy: None,
         })
     }
@@ -1390,6 +1398,7 @@ impl NativeVfs {
         mode: Option<String>,
         upper_filename: Option<String>,
         quota: Option<JsVfsQuota>,
+        validate_windows_filenames: Option<bool>,
     ) -> Result<()> {
         let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
         if norm_guest == "/" || norm_guest == "/dev" || norm_guest.starts_with("/dev/") {
@@ -1422,6 +1431,7 @@ impl NativeVfs {
                 quota: quota.map(Into::into).unwrap_or_default(),
                 ..Default::default()
             },
+            validate_windows_filenames: validate_windows_filenames.unwrap_or(cfg!(windows)),
         })
         .map_err(vfs_err_to_napi)?;
         let shared_overlay = Arc::new(Mutex::new(overlay));
@@ -1460,10 +1470,97 @@ impl NativeVfs {
         }
         {
             let mut pm = self.primary_mount.lock().unwrap();
-            if pm.is_none() && effective_mode == "cow" {
+            if pm.is_none()
+                && effective_mode == "cow"
+                && !nanocell_vfs::is_host_namespace_path(&norm_guest)
+            {
                 *pm = Some(norm_guest);
             }
         }
+        Ok(())
+    }
+
+    /// Dynamically mount an in-memory ephemeral VFS (e.g. for `/tmp`) at `guest_path`.
+    /// When `quota` is provided, uses an in-memory `SqliteVfs` that enforces the quota;
+    /// otherwise uses a pure-Rust `MemoryVfs`. Immediately visible across L1, L2, and L3.
+    #[napi]
+    pub fn mount_memory(&self, guest_path: String, quota: Option<JsVfsQuota>) -> Result<()> {
+        let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
+        if norm_guest == "/" || norm_guest == "/dev" || norm_guest.starts_with("/dev/") {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("cannot mount memory VFS at reserved path '{norm_guest}'"),
+            ));
+        }
+
+        let has_quota = quota.as_ref().is_some_and(|q| {
+            q.max_file_size.is_some() || q.max_total_size.is_some() || q.max_nodes.is_some()
+        });
+        let mounted_vfs: Box<dyn Vfs> = if has_quota {
+            let vfs = SqliteVfs::new(SqliteVfsOptions {
+                filename: None,
+                quota: quota.map(Into::into).unwrap_or_default(),
+                ..Default::default()
+            })
+            .map_err(vfs_err_to_napi)?;
+            Box::new(vfs)
+        } else {
+            Box::new(MemoryVfs::new())
+        };
+
+        self.mount_root
+            .lock()
+            .unwrap()
+            .mount(&norm_guest, mounted_vfs)
+            .map_err(vfs_err_to_napi)?;
+        Ok(())
+    }
+
+    /// Mount an alias path pointing to the exact same underlying overlay instance as an existing
+    /// host mount (zero duplication). Useful when host `/` is mounted at `/host` and `/host/<cwd>`
+    /// must share the exact same live CoW upper as `/home/agent/workspace`.
+    #[napi]
+    pub fn mount_alias(&self, alias_guest_path: String, existing_guest_path: String) -> Result<()> {
+        let norm_alias = nanocell_vfs::normalize_path(&alias_guest_path).map_err(vfs_err_to_napi)?;
+        let norm_existing =
+            nanocell_vfs::normalize_path(&existing_guest_path).map_err(vfs_err_to_napi)?;
+        if norm_alias == "/" || norm_alias == "/dev" || norm_alias.starts_with("/dev/") {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("cannot mount alias at reserved path '{norm_alias}'"),
+            ));
+        }
+
+        let rec = {
+            let ovs = self.overlays.lock().unwrap();
+            ovs.get(&norm_existing).cloned().ok_or_else(|| {
+                Error::new(
+                    Status::GenericFailure,
+                    format!("no host mount found at '{norm_existing}'"),
+                )
+            })?
+        };
+
+        let mounted_vfs: Box<dyn Vfs> = if rec.mode == "ro" {
+            let ro_policy = PolicyVfs::new(
+                SharedOverlayAdapter(Arc::clone(&rec.overlay)),
+                PolicyVfsOptions {
+                    rules: Vec::new(),
+                    default_access: FsAccessLevel::Ro,
+                    on_audit: None,
+                },
+            )
+            .map_err(vfs_err_to_napi)?;
+            Box::new(ro_policy)
+        } else {
+            Box::new(SharedOverlayAdapter(Arc::clone(&rec.overlay)))
+        };
+
+        self.mount_root
+            .lock()
+            .unwrap()
+            .mount(&norm_alias, mounted_vfs)
+            .map_err(vfs_err_to_napi)?;
         Ok(())
     }
 
@@ -1480,7 +1577,7 @@ impl NativeVfs {
             let mut ovs = self.overlays.lock().unwrap();
             ovs.remove(&norm_guest);
             ovs.iter()
-                .find(|(_, r)| r.mode == "cow")
+                .find(|(k, r)| r.mode == "cow" && !nanocell_vfs::is_host_namespace_path(k))
                 .map(|(k, _)| k.clone())
         };
         let mut pm = self.primary_mount.lock().unwrap();
@@ -1538,8 +1635,8 @@ impl NativeVfs {
         self.overlays
             .lock()
             .unwrap()
-            .values()
-            .any(|r| r.mode == "cow")
+            .iter()
+            .any(|(k, r)| r.mode == "cow" && !nanocell_vfs::is_host_namespace_path(k))
     }
 
     #[napi]
@@ -1564,6 +1661,16 @@ impl NativeVfs {
             .unwrap()
             .commit_to_host(check_case_conflicts)
             .map(Into::into)
+            .map_err(vfs_err_to_napi)
+    }
+
+    /// Discard all staged CoW changes on a mounted host overlay without touching the host directory.
+    #[napi]
+    pub fn discard_overlay(&self, guest_path: Option<String>) -> Result<()> {
+        let ov = self.resolve_overlay_for(guest_path)?;
+        ov.lock()
+            .unwrap()
+            .discard_overlay()
             .map_err(vfs_err_to_napi)
     }
 }

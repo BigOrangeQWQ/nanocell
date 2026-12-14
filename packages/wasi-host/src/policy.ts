@@ -22,7 +22,7 @@ import type { AuditSink } from './audit.js';
 
 const MAX_SYMLINK_DEPTH = 40;
 
-export type FsAccessLevel = 'rw' | 'ro' | 'deny';
+export type FsAccessLevel = 'rw' | 'ro' | 'list' | 'deny';
 
 export interface FsPolicyRule {
   prefix: string;
@@ -52,7 +52,10 @@ export class PolicyVfs implements InodeVfs {
   private readonly rules: FsPolicyRule[];
   private readonly defaultAccess: FsAccessLevel;
   private readonly onAudit?: AuditSink;
-  private readonly inodeAccess = new Map<number, { path: string; writable: boolean }>();
+  private readonly inodeAccess = new Map<
+    number,
+    { path: string; readable: boolean; writable: boolean }
+  >();
 
   constructor(inner: Vfs, opts: PolicyVfsOptions) {
     this.inner = inner;
@@ -123,11 +126,26 @@ export class PolicyVfs implements InodeVfs {
     return acc;
   }
 
+  private checkPathMeta(normPath: string, op: string): void {
+    const access = this.resolveAccess(normPath);
+    if (access === 'deny') {
+      this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: normPath, op, reason: 'deny rule' });
+      throw new VfsError('EACCES', 'access denied by capability policy', { path: normPath, syscall: op });
+    }
+  }
+
   private checkPathRead(normPath: string, op: string): void {
     const access = this.resolveAccess(normPath);
     if (access === 'deny') {
       this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: normPath, op, reason: 'deny rule' });
       throw new VfsError('EACCES', 'access denied by capability policy', { path: normPath, syscall: op });
+    }
+    if (access === 'list') {
+      this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: normPath, op, reason: 'list-only rule' });
+      throw new VfsError('EACCES', 'read access denied under list-only capability policy', {
+        path: normPath,
+        syscall: op,
+      });
     }
   }
 
@@ -137,10 +155,27 @@ export class PolicyVfs implements InodeVfs {
       this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: normPath, op, reason: 'deny rule' });
       throw new VfsError('EACCES', 'access denied by capability policy', { path: normPath, syscall: op });
     }
+    if (access === 'list') {
+      this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: normPath, op, reason: 'list-only rule' });
+      throw new VfsError('EROFS', 'write access denied under list-only capability policy', {
+        path: normPath,
+        syscall: op,
+      });
+    }
     if (access === 'ro') {
       this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: normPath, op, reason: 'read-only rule' });
       throw new VfsError('EROFS', 'read-only path under capability policy', { path: normPath, syscall: op });
     }
+  }
+
+  private assertMeta(path: string, op: string, followLast = true): string {
+    const lexical = normalizePath(path);
+    this.checkPathMeta(lexical, op);
+    const effective = this.resolveEffectivePath(lexical, followLast);
+    if (effective !== lexical) {
+      this.checkPathMeta(effective, op);
+    }
+    return effective;
   }
 
   private assertRead(path: string, op: string, followLast = true): string {
@@ -166,13 +201,16 @@ export class PolicyVfs implements InodeVfs {
   // ==================== InodeVfs ====================
 
   openInode(path: string, followLast = true): number {
-    const effective = this.assertRead(path, 'openInode', followLast);
+    const effective = this.assertMeta(path, 'openInode', followLast);
     if (!isInodeVfs(this.inner)) {
       throw new VfsError('EINVAL', 'inner VFS does not support inode handles', { path });
     }
     const ino = this.inner.openInode(path, followLast);
-    const writable = this.resolveAccess(normalizePath(path)) === 'rw' && this.resolveAccess(effective) === 'rw';
-    this.inodeAccess.set(ino, { path: effective, writable });
+    const lexAccess = this.resolveAccess(normalizePath(path));
+    const effAccess = this.resolveAccess(effective);
+    const readable = (lexAccess === 'rw' || lexAccess === 'ro') && (effAccess === 'rw' || effAccess === 'ro');
+    const writable = lexAccess === 'rw' && effAccess === 'rw';
+    this.inodeAccess.set(ino, { path: effective, readable, writable });
     return ino;
   }
 
@@ -190,6 +228,14 @@ export class PolicyVfs implements InodeVfs {
 
   readInodeAt(ino: number, offset: number, length: number): Uint8Array {
     if (!isInodeVfs(this.inner)) throw new VfsError('EINVAL', 'inner VFS does not support inode handles');
+    const meta = this.inodeAccess.get(ino);
+    if (meta && !meta.readable) {
+      this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: meta.path, op: 'readInodeAt', reason: 'list-only rule' });
+      throw new VfsError('EACCES', 'read access denied under list-only capability policy', {
+        path: meta.path,
+        syscall: 'readInodeAt',
+      });
+    }
     return this.inner.readInodeAt(ino, offset, length);
   }
 
@@ -274,7 +320,7 @@ export class PolicyVfs implements InodeVfs {
   }
 
   readdir(path: string): VfsDirent[] {
-    const effective = this.assertRead(path, 'readdir', true);
+    const effective = this.assertMeta(path, 'readdir', true);
     return this.inner.readdir(path).filter((entry) => {
       const child = joinPath(effective, entry.name);
       return this.resolveAccess(child) !== 'deny';
@@ -287,12 +333,12 @@ export class PolicyVfs implements InodeVfs {
   }
 
   stat(path: string): VfsStat {
-    this.assertRead(path, 'stat', true);
+    this.assertMeta(path, 'stat', true);
     return this.inner.stat(path);
   }
 
   lstat(path: string): VfsStat {
-    this.assertRead(path, 'lstat', false);
+    this.assertMeta(path, 'lstat', false);
     return this.inner.lstat(path);
   }
 
@@ -346,14 +392,14 @@ export class PolicyVfs implements InodeVfs {
   }
 
   readlink(path: string): string {
-    this.assertRead(path, 'readlink', false);
+    this.assertMeta(path, 'readlink', false);
     return this.inner.readlink(path);
   }
 
   realpath(path: string): string {
-    this.assertRead(path, 'realpath', true);
+    this.assertMeta(path, 'realpath', true);
     const resolved = this.inner.realpath(path);
-    this.checkPathRead(resolved, 'realpath');
+    this.checkPathMeta(resolved, 'realpath');
     return resolved;
   }
 

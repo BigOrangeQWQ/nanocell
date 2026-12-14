@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { joinPath, normalizePath } from '@nanocell/vfs';
+import { isHostNamespacePath, joinPath, normalizePath } from '@nanocell/vfs';
 import {
   HostAbortedError,
   createNanocell,
@@ -509,9 +509,9 @@ function selectCowMounts(
     return [match];
   }
 
-  const cowMounts = mounts.filter((m) => m.mode === 'cow');
+  const cowMounts = mounts.filter((m) => m.mode === 'cow' && !isHostNamespacePath(m.guestPath));
   if (cowMounts.length === 0) {
-    throw new Error(`No CoW host mounts active in sandbox '${sandboxName}'`);
+    throw new Error(`No workspace CoW mounts active in sandbox '${sandboxName}'`);
   }
   return cowMounts;
 }

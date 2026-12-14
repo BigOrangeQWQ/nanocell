@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
 import { VfsError } from './errors.js';
-import { dirname, joinPath, normalizePath, splitPath } from './path.js';
+import { dirname, joinPath, normalizePath, splitPath, validateWindowsPath } from './path.js';
 import { SqliteVfs, type SqliteVfsOptions } from './sqlite-vfs.js';
 import type {
   DiffEntry,
@@ -27,6 +27,11 @@ export interface OverlayVfsOptions {
   upper?: SqliteVfs;
   /** Options to construct an internal SqliteVfs if `upper` is not passed. */
   upperOptions?: SqliteVfsOptions;
+  /**
+   * Reject Windows/NTFS-illegal filename segments on write/mkdir/rename/link/symlink.
+   * Defaults to `process.platform === 'win32'`.
+   */
+  validateWindowsFilenames?: boolean;
 }
 
 export interface CommitResult {
@@ -72,8 +77,10 @@ function hostStatToVfsStat(st: fs.Stats): VfsStat {
  */
 export class OverlayVfs implements Vfs {
   private readonly lowerDirReal: string;
+  private readonly lowerDirPrefix: string;
   private readonly upper: SqliteVfs;
   private readonly ownsUpper: boolean;
+  private readonly validateWindowsFilenames: boolean;
 
   constructor(opts: OverlayVfsOptions) {
     if (!fs.existsSync(opts.lowerDir)) {
@@ -84,12 +91,22 @@ export class OverlayVfs implements Vfs {
       throw new VfsError('ENOTDIR', 'lowerDir must be a directory', { path: opts.lowerDir });
     }
     this.lowerDirReal = fs.realpathSync(opts.lowerDir);
+    this.lowerDirPrefix = this.lowerDirReal.endsWith(nodePath.sep)
+      ? this.lowerDirReal
+      : this.lowerDirReal + nodePath.sep;
+    this.validateWindowsFilenames = opts.validateWindowsFilenames ?? process.platform === 'win32';
     if (opts.upper) {
       this.upper = opts.upper;
       this.ownsUpper = false;
     } else {
       this.upper = new SqliteVfs(opts.upperOptions);
       this.ownsUpper = true;
+    }
+  }
+
+  private checkTargetPath(normPath: string, syscall: string): void {
+    if (this.validateWindowsFilenames) {
+      validateWindowsPath(normPath, syscall);
     }
   }
 
@@ -106,7 +123,7 @@ export class OverlayVfs implements Vfs {
     const norm = normalizePath(vfsPath);
     const rel = norm === '/' ? '' : norm.slice(1);
     const joined = nodePath.resolve(this.lowerDirReal, rel);
-    if (joined !== this.lowerDirReal && !joined.startsWith(this.lowerDirReal + nodePath.sep)) {
+    if (joined !== this.lowerDirReal && !joined.startsWith(this.lowerDirPrefix)) {
       throw new VfsError('EACCES', 'path escapes lowerDir boundary', { path: vfsPath });
     }
     return joined;
@@ -115,7 +132,7 @@ export class OverlayVfs implements Vfs {
   private assertLowerTargetInsideRoot(hostPath: string, vfsPath: string): void {
     try {
       const real = fs.realpathSync(hostPath);
-      if (real !== this.lowerDirReal && !real.startsWith(this.lowerDirReal + nodePath.sep)) {
+      if (real !== this.lowerDirReal && !real.startsWith(this.lowerDirPrefix)) {
         throw new VfsError('EACCES', 'host symlink escapes lowerDir boundary', { path: vfsPath });
       }
     } catch (err) {
@@ -266,13 +283,13 @@ export class OverlayVfs implements Vfs {
 
   writeFile(path: string, data: Uint8Array | string, opts: WriteFileOptions = {}): void {
     const norm = normalizePath(path);
+    this.checkTargetPath(norm, 'writeFile');
     this.upper.transaction(() => {
       if (opts.recursive) {
         const parent = dirname(norm);
         if (parent !== '/') this.mkdir(parent, { recursive: true });
-      } else {
-        this.ensureParentDirsInUpper(norm);
       }
+      this.ensureParentDirsInUpper(norm);
 
       if (!this.existsInUpper(norm)) {
         const lowerSt = this.statLower(norm);
@@ -290,6 +307,7 @@ export class OverlayVfs implements Vfs {
 
   appendFile(path: string, data: Uint8Array | string): void {
     const norm = normalizePath(path);
+    this.checkTargetPath(norm, 'appendFile');
     this.upper.transaction(() => {
       if (!this.existsInUpper(norm) && this.hasLowerEntry(norm)) {
         this.copyUp(norm);
@@ -337,6 +355,9 @@ export class OverlayVfs implements Vfs {
 
   mkdir(path: string, opts: MkdirOptions = {}): void {
     const norm = normalizePath(path);
+    if (norm !== '/') {
+      this.checkTargetPath(norm, 'mkdir');
+    }
     if (norm === '/') {
       if (opts.recursive) return;
       throw new VfsError('EEXIST', 'file already exists', { path: '/', syscall: 'mkdir' });
@@ -536,6 +557,7 @@ export class OverlayVfs implements Vfs {
     if (srcNorm === '/' || dstNorm === '/') {
       throw new VfsError('EINVAL', 'cannot rename root directory', { path: oldPath, syscall: 'rename' });
     }
+    this.checkTargetPath(dstNorm, 'rename');
     if (srcNorm === dstNorm) {
       this.lstat(srcNorm);
       return;
@@ -606,6 +628,7 @@ export class OverlayVfs implements Vfs {
 
   symlink(target: string, linkPath: string): void {
     const norm = normalizePath(linkPath);
+    this.checkTargetPath(norm, 'symlink');
     this.upper.transaction(() => {
       this.ensureParentDirsInUpper(norm);
       if (this.upper.getWhiteout(norm)?.kind === 'whiteout') {
@@ -647,6 +670,7 @@ export class OverlayVfs implements Vfs {
   link(existingPath: string, newPath: string): void {
     const srcNorm = normalizePath(existingPath);
     const dstNorm = normalizePath(newPath);
+    this.checkTargetPath(dstNorm, 'link');
     this.upper.transaction(() => {
       if (!this.existsInUpper(srcNorm)) this.copyUp(srcNorm);
       this.ensureParentDirsInUpper(dstNorm);
@@ -659,50 +683,22 @@ export class OverlayVfs implements Vfs {
 
   // ==================== Overlay Diff, Commit & Discard ====================
 
-  private walkLowerTree(): Map<string, { type: FileType; size: number; hash: string | null }> {
-    const map = new Map<string, { type: FileType; size: number; hash: string | null }>();
-    const queue: Array<{ hostDir: string; vfsDir: string }> = [{ hostDir: this.lowerDirReal, vfsDir: '/' }];
-    while (queue.length > 0) {
-      const { hostDir, vfsDir } = queue.shift()!;
-      for (const entry of fs.readdirSync(hostDir, { withFileTypes: true })) {
-        const hostChild = nodePath.join(hostDir, entry.name);
-        const vfsChild = joinPath(vfsDir, entry.name);
-        const lst = fs.lstatSync(hostChild);
-        if (!isSupportedHostStat(lst)) continue;
-        const type = hostStatToFileType(lst);
-        if (type === 'dir') {
-          map.set(vfsChild, { type: 'dir', size: 0, hash: null });
-          queue.push({ hostDir: hostChild, vfsDir: vfsChild });
-        } else if (type === 'symlink') {
-          map.set(vfsChild, { type: 'symlink', size: lst.size, hash: `symlink:${fs.readlinkSync(hostChild)}` });
-        } else {
-          const buf = fs.readFileSync(hostChild);
-          map.set(vfsChild, {
-            type: 'file',
-            size: buf.byteLength,
-            hash: sha256(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)),
-          });
-        }
-      }
-    }
-    return map;
-  }
-
-  private walkMergedTree(): Map<string, { type: FileType; size: number; hash: string | null }> {
+  /** Walk ONLY the SQLite upper layer (never scans the host filesystem). */
+  private walkUpperTree(): Map<string, { type: FileType; size: number; hash: string | null }> {
     const map = new Map<string, { type: FileType; size: number; hash: string | null }>();
     const queue: string[] = ['/'];
     while (queue.length > 0) {
       const vfsDir = queue.shift()!;
-      for (const entry of this.readdir(vfsDir)) {
+      for (const entry of this.upper.readdir(vfsDir)) {
         const vfsChild = joinPath(vfsDir, entry.name);
         if (entry.type === 'dir') {
           map.set(vfsChild, { type: 'dir', size: 0, hash: null });
           queue.push(vfsChild);
         } else if (entry.type === 'symlink') {
-          const target = this.readlink(vfsChild);
+          const target = this.upper.readlink(vfsChild);
           map.set(vfsChild, { type: 'symlink', size: target.length, hash: `symlink:${target}` });
         } else {
-          const bytes = this.readFile(vfsChild);
+          const bytes = this.upper.readFile(vfsChild);
           map.set(vfsChild, { type: 'file', size: bytes.byteLength, hash: sha256(bytes) });
         }
       }
@@ -710,34 +706,146 @@ export class OverlayVfs implements Vfs {
     return map;
   }
 
-  /** Compute exact diff of current overlay state relative to the untouched host `lowerDir`. */
-  diffFromLower(): DiffEntry[] {
-    const lowerMap = this.walkLowerTree();
-    const mergedMap = this.walkMergedTree();
-    const allPaths = new Set<string>([...lowerMap.keys(), ...mergedMap.keys()]);
+  /** Collect paths present in the SQLite upper layer without reading file bytes. */
+  private listUpperPaths(): string[] {
+    const paths: string[] = [];
+    const queue: string[] = ['/'];
+    while (queue.length > 0) {
+      const vfsDir = queue.shift()!;
+      for (const entry of this.upper.readdir(vfsDir)) {
+        const vfsChild = joinPath(vfsDir, entry.name);
+        if (entry.type === 'dir') {
+          queue.push(vfsChild);
+        }
+        paths.push(vfsChild);
+      }
+    }
+    return paths;
+  }
 
-    const diffs: DiffEntry[] = [];
-    for (const p of Array.from(allPaths).sort()) {
-      const oldItem = lowerMap.get(p);
-      const newItem = mergedMap.get(p);
-      if (!oldItem && newItem) {
-        diffs.push({
+  /** Summarize a single host lower path (no recursive tree walk). */
+  private summarizeLowerEntry(
+    hostPath: string
+  ): { type: FileType; size: number; hash: string | null } | null {
+    let lst: fs.Stats;
+    try {
+      lst = fs.lstatSync(hostPath);
+    } catch {
+      return null;
+    }
+    if (!isSupportedHostStat(lst)) return null;
+    const type = hostStatToFileType(lst);
+    if (type === 'dir') {
+      return { type: 'dir', size: 0, hash: null };
+    }
+    if (type === 'symlink') {
+      return { type: 'symlink', size: lst.size, hash: `symlink:${fs.readlinkSync(hostPath)}` };
+    }
+    const buf = fs.readFileSync(hostPath);
+    return {
+      type: 'file',
+      size: buf.byteLength,
+      hash: sha256(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)),
+    };
+  }
+
+  /** Collect deleted lower entries ONLY under a path explicitly marked whiteout/opaque in upper. */
+  private collectDeletedLowerSubtree(
+    vfsRoot: string,
+    includeRoot: boolean,
+    upperMap: Map<string, { type: FileType; size: number; hash: string | null }>,
+    diffs: Map<string, DiffEntry>
+  ): void {
+    const hostRoot = this.toLowerPath(vfsRoot);
+    let rootLst: fs.Stats;
+    try {
+      rootLst = fs.lstatSync(hostRoot);
+    } catch {
+      return;
+    }
+    if (!isSupportedHostStat(rootLst)) return;
+
+    const queue: Array<{ hostDir: string; vfsDir: string }> = [];
+    const rootType = hostStatToFileType(rootLst);
+
+    if (includeRoot && !upperMap.has(vfsRoot) && !diffs.has(vfsRoot)) {
+      const oldItem = this.summarizeLowerEntry(hostRoot);
+      if (oldItem) {
+        diffs.set(vfsRoot, {
+          path: vfsRoot,
+          kind: 'deleted',
+          type: oldItem.type,
+          oldSize: oldItem.size,
+          oldHash: oldItem.hash,
+        });
+      }
+    }
+    if (rootType === 'dir') {
+      queue.push({ hostDir: hostRoot, vfsDir: vfsRoot });
+    }
+
+    while (queue.length > 0) {
+      const { hostDir, vfsDir } = queue.shift()!;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(hostDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        const hostChild = nodePath.join(hostDir, entry.name);
+        const vfsChild = joinPath(vfsDir, entry.name);
+        let lst: fs.Stats;
+        try {
+          lst = fs.lstatSync(hostChild);
+        } catch {
+          continue;
+        }
+        if (!isSupportedHostStat(lst)) continue;
+        const ft = hostStatToFileType(lst);
+        if (!upperMap.has(vfsChild) && !diffs.has(vfsChild)) {
+          const oldItem = this.summarizeLowerEntry(hostChild);
+          if (oldItem) {
+            diffs.set(vfsChild, {
+              path: vfsChild,
+              kind: 'deleted',
+              type: oldItem.type,
+              oldSize: oldItem.size,
+              oldHash: oldItem.hash,
+            });
+          }
+        }
+        if (ft === 'dir') {
+          queue.push({ hostDir: hostChild, vfsDir: vfsChild });
+        }
+      }
+    }
+  }
+
+  /**
+   * Compute exact diff of staged upper-layer mutations relative to `lowerDir`
+   * without scanning untouched host directories or files.
+   */
+  diffFromLower(): DiffEntry[] {
+    const upperMap = this.walkUpperTree();
+    const whiteouts = this.upper.listWhiteouts();
+    const diffs = new Map<string, DiffEntry>();
+
+    for (const [p, newItem] of upperMap.entries()) {
+      const hostPath = this.toLowerPath(p);
+      const oldItem = this.summarizeLowerEntry(hostPath);
+      if (!oldItem) {
+        diffs.set(p, {
           path: p,
           kind: 'added',
           type: newItem.type,
           newSize: newItem.size,
           newHash: newItem.hash,
         });
-      } else if (oldItem && !newItem) {
-        diffs.push({
-          path: p,
-          kind: 'deleted',
-          type: oldItem.type,
-          oldSize: oldItem.size,
-          oldHash: oldItem.hash,
-        });
-      } else if (oldItem && newItem && (oldItem.type !== newItem.type || oldItem.hash !== newItem.hash)) {
-        diffs.push({
+      } else if (oldItem.type === 'dir' && newItem.type === 'dir') {
+        continue;
+      } else if (oldItem.type !== newItem.type || oldItem.hash !== newItem.hash) {
+        diffs.set(p, {
           path: p,
           kind: 'modified',
           type: newItem.type,
@@ -748,27 +856,84 @@ export class OverlayVfs implements Vfs {
         });
       }
     }
-    return diffs;
+
+    for (const w of whiteouts) {
+      this.collectDeletedLowerSubtree(w.path, w.kind === 'whiteout', upperMap, diffs);
+    }
+
+    return Array.from(diffs.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, v]) => v);
   }
 
   /**
    * Detect case-insensitive path collisions (e.g. `/README.md` vs `/readme.md`)
-   * before writing onto macOS/Windows host filesystems.
+   * using only upper-layer paths and immediate parent directories (zero file reads).
    */
   detectCaseConflicts(): Array<[string, string]> {
-    const merged = this.walkMergedTree();
-    const byLower = new Map<string, string>();
+    const upperPaths = this.listUpperPaths();
+    if (upperPaths.length === 0) return [];
+
     const conflicts: Array<[string, string]> = [];
-    for (const p of Array.from(merged.keys()).sort()) {
-      const lowerKey = p.toLowerCase();
-      const prev = byLower.get(lowerKey);
-      if (prev && prev !== p) {
-        conflicts.push([prev, p]);
-      } else {
-        byLower.set(lowerKey, p);
+    const seen = new Set<string>();
+    const byParent = new Map<string, string[]>();
+    for (const p of upperPaths) {
+      const parent = dirname(p);
+      let list = byParent.get(parent);
+      if (!list) {
+        list = [];
+        byParent.set(parent, list);
+      }
+      list.push(p);
+    }
+
+    for (const [parent, upperChildren] of byParent.entries()) {
+      upperChildren.sort();
+      const byLower = new Map<string, string>();
+
+      for (const child of upperChildren) {
+        const key = child.toLowerCase();
+        const prev = byLower.get(key);
+        if (prev && prev !== child) {
+          const pairKey = `${prev}\0${child}`;
+          if (!seen.has(pairKey)) {
+            seen.add(pairKey);
+            conflicts.push([prev, child]);
+          }
+        } else {
+          byLower.set(key, child);
+        }
+      }
+
+      const parentIsOpaque = this.upper.getWhiteout(parent)?.kind === 'opaque';
+      if (!parentIsOpaque && !this.isHiddenInLower(parent)) {
+        const hostParent = this.toLowerPath(parent);
+        let lowerNames: string[] = [];
+        try {
+          lowerNames = fs.readdirSync(hostParent);
+        } catch {
+          lowerNames = [];
+        }
+        const lowerChildren = lowerNames
+          .map((name) => joinPath(parent, name))
+          .filter((childVfs) => !this.isHiddenInLower(childVfs))
+          .sort();
+        for (const child of lowerChildren) {
+          const key = child.toLowerCase();
+          const prev = byLower.get(key);
+          if (prev && prev !== child) {
+            const pair: [string, string] = prev < child ? [prev, child] : [child, prev];
+            const pairKey = `${pair[0]}\0${pair[1]}`;
+            if (!seen.has(pairKey)) {
+              seen.add(pairKey);
+              conflicts.push(pair);
+            }
+          }
+        }
       }
     }
-    return conflicts;
+
+    return conflicts.sort(([a1, a2], [b1, b2]) => a1.localeCompare(b1) || a2.localeCompare(b2));
   }
 
   /**
@@ -814,11 +979,27 @@ export class OverlayVfs implements Vfs {
     for (const d of writes) {
       const hostPath = this.toLowerPath(d.path);
       if (d.type === 'dir') {
+        try {
+          if (!fs.lstatSync(hostPath).isDirectory()) {
+            fs.rmSync(hostPath, { force: true });
+          }
+        } catch {
+          // does not exist
+        }
         fs.mkdirSync(hostPath, { recursive: true });
       } else if (d.type === 'symlink') {
         if (fs.existsSync(hostPath)) fs.rmSync(hostPath, { recursive: true, force: true });
-        fs.symlinkSync(this.readlink(d.path), hostPath);
+        if (process.platform !== 'win32') {
+          fs.symlinkSync(this.readlink(d.path), hostPath);
+        }
       } else {
+        try {
+          if (fs.lstatSync(hostPath).isDirectory()) {
+            fs.rmSync(hostPath, { recursive: true, force: true });
+          }
+        } catch {
+          // does not exist
+        }
         fs.mkdirSync(nodePath.dirname(hostPath), { recursive: true });
         const bytes = this.readFile(d.path);
         const st = this.stat(d.path);

@@ -4,7 +4,8 @@ use uuid::Uuid;
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::path::{
-    is_subpath_or_equal, join_path, normalize_path, resolve_symlink_target, split_path,
+    is_host_namespace_path, is_subpath_or_equal, join_path, normalize_path,
+    resolve_symlink_target, split_path,
 };
 use crate::types::{
     DiffEntry, FileType, GcResult, MkdirOptions, RmOptions, SnapshotInfo, Vfs, VfsChange,
@@ -563,6 +564,12 @@ impl Vfs for MountVfs {
 
         let mut all_diffs = Vec::new();
         for m in &mut self.mounts {
+            // Snapshot diffs cover sandbox + workspace mounts only; exclude `/host` mounts
+            // so host trees (e.g. `/host/mnt/c`) and `/host/...` workspace aliases are never
+            // scanned or duplicated in diff output.
+            if is_host_namespace_path(&m.mount_point) {
+                continue;
+            }
             if let Some(from_cid) = from_children.get(&m.mount_point) {
                 let to_cid = to_children
                     .as_ref()

@@ -89,7 +89,7 @@ export interface JsCommitResult {
 
 export interface JsFsPolicyRule {
   prefix: string;
-  access: 'rw' | 'ro' | 'deny';
+  access: 'rw' | 'ro' | 'list' | 'deny';
 }
 
 export interface JsPolicyAuditEvent {
@@ -248,13 +248,17 @@ export interface NativeVfsHandle {
     hostDir: string,
     mode?: 'cow' | 'ro',
     upperFilename?: string,
-    quota?: JsVfsQuota
+    quota?: JsVfsQuota,
+    validateWindowsFilenames?: boolean
   ): void;
+  mountMemory(guestPath: string, quota?: JsVfsQuota): void;
+  mountAlias(aliasGuestPath: string, existingGuestPath: string): void;
   unmount(guestPath: string): void;
   listMounts(): JsMountInfo[];
   hasOverlay(): boolean;
   diffFromHost(guestPath?: string): JsDiffEntry[];
   commitToHost(checkCaseConflicts?: boolean, guestPath?: string): JsCommitResult;
+  discardOverlay(guestPath?: string): void;
 }
 
 export interface NativeVfsConstructor {
@@ -264,7 +268,8 @@ export interface NativeVfsConstructor {
     lowerDir: string,
     upperFilename?: string,
     quota?: JsVfsQuota,
-    mountPoint?: string
+    mountPoint?: string,
+    validateWindowsFilenames?: boolean
   ): NativeVfsHandle;
   withPolicy(
     base: NativeVfsHandle,

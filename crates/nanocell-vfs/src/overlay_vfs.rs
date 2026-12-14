@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink as unix_symlink};
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
-use crate::path::{dirname, join_path, normalize_path, split_path};
+use crate::path::{dirname, join_path, normalize_path, split_path, validate_windows_path};
 use crate::sqlite_vfs::{SqliteVfs, SqliteVfsOptions, sha256_hex};
 use crate::types::{
     CommitResult, DiffEntry, DiffKind, FileType, GcResult, MkdirOptions, RmOptions, SnapshotInfo,
@@ -20,6 +20,9 @@ pub struct OverlayVfsOptions {
     pub upper: Option<SqliteVfs>,
     /// Options to construct an internal SqliteVfs if `upper` is `None`.
     pub upper_options: SqliteVfsOptions,
+    /// Reject Windows/NTFS-illegal filename segments on write/mkdir/rename/link/symlink.
+    /// Defaults to `cfg!(windows)`.
+    pub validate_windows_filenames: bool,
 }
 
 impl OverlayVfsOptions {
@@ -28,6 +31,7 @@ impl OverlayVfsOptions {
             lower_dir: lower_dir.into(),
             upper: None,
             upper_options: SqliteVfsOptions::default(),
+            validate_windows_filenames: cfg!(windows),
         }
     }
 }
@@ -129,6 +133,7 @@ struct TreeSummaryEntry {
 pub struct OverlayVfs {
     lower_dir_real: PathBuf,
     upper: SqliteVfs,
+    validate_windows_filenames: bool,
 }
 
 impl OverlayVfs {
@@ -154,7 +159,15 @@ impl OverlayVfs {
         Ok(Self {
             lower_dir_real,
             upper,
+            validate_windows_filenames: opts.validate_windows_filenames,
         })
+    }
+
+    fn check_target_path(&self, norm_path: &str, syscall: &str) -> VfsResult<()> {
+        if self.validate_windows_filenames {
+            validate_windows_path(norm_path).map_err(|e| e.with_syscall(syscall))?;
+        }
+        Ok(())
     }
 
     pub fn lower_dir(&self) -> &Path {
@@ -410,66 +423,13 @@ impl OverlayVfs {
         Ok(())
     }
 
-    fn walk_lower_tree(&self) -> VfsResult<BTreeMap<String, TreeSummaryEntry>> {
-        let mut map = BTreeMap::new();
-        let mut queue = VecDeque::new();
-        queue.push_back((self.lower_dir_real.clone(), "/".to_string()));
-        while let Some((host_dir, vfs_dir)) = queue.pop_front() {
-            for entry in fs::read_dir(&host_dir)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let host_child = entry.path();
-                let vfs_child = join_path(&[&vfs_dir, &name])?;
-                let lst = fs::symlink_metadata(&host_child)?;
-                if !is_supported_host_meta(&lst) {
-                    continue;
-                }
-                match host_meta_to_file_type(&lst) {
-                    FileType::Dir => {
-                        map.insert(
-                            vfs_child.clone(),
-                            TreeSummaryEntry {
-                                file_type: FileType::Dir,
-                                size: 0,
-                                hash: None,
-                            },
-                        );
-                        queue.push_back((host_child, vfs_child));
-                    }
-                    FileType::Symlink => {
-                        let target = fs::read_link(&host_child)?.to_string_lossy().into_owned();
-                        map.insert(
-                            vfs_child,
-                            TreeSummaryEntry {
-                                file_type: FileType::Symlink,
-                                size: lst.len(),
-                                hash: Some(format!("symlink:{target}")),
-                            },
-                        );
-                    }
-                    FileType::File => {
-                        let bytes = fs::read(&host_child)?;
-                        map.insert(
-                            vfs_child,
-                            TreeSummaryEntry {
-                                file_type: FileType::File,
-                                size: bytes.len() as u64,
-                                hash: Some(sha256_hex(&bytes)),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        Ok(map)
-    }
-
-    fn walk_merged_tree(&mut self) -> VfsResult<BTreeMap<String, TreeSummaryEntry>> {
+    /// Walk ONLY the SQLite upper layer (never touches the host filesystem).
+    fn walk_upper_tree(&mut self) -> VfsResult<BTreeMap<String, TreeSummaryEntry>> {
         let mut map = BTreeMap::new();
         let mut queue = VecDeque::new();
         queue.push_back("/".to_string());
         while let Some(vfs_dir) = queue.pop_front() {
-            let entries = self.readdir(&vfs_dir)?;
+            let entries = self.upper.readdir(&vfs_dir)?;
             for entry in entries {
                 let vfs_child = join_path(&[&vfs_dir, &entry.name])?;
                 match entry.file_type {
@@ -485,7 +445,7 @@ impl OverlayVfs {
                         queue.push_back(vfs_child);
                     }
                     FileType::Symlink => {
-                        let target = self.readlink(&vfs_child)?;
+                        let target = self.upper.readlink(&vfs_child)?;
                         map.insert(
                             vfs_child,
                             TreeSummaryEntry {
@@ -496,7 +456,7 @@ impl OverlayVfs {
                         );
                     }
                     FileType::File => {
-                        let bytes = self.read_file(&vfs_child)?;
+                        let bytes = self.upper.read_file(&vfs_child)?;
                         map.insert(
                             vfs_child,
                             TreeSummaryEntry {
@@ -512,74 +472,274 @@ impl OverlayVfs {
         Ok(map)
     }
 
-    /// Compute exact diff of current overlay state relative to the untouched host `lower_dir`.
-    pub fn diff_from_lower(&mut self) -> VfsResult<Vec<DiffEntry>> {
-        let lower_map = self.walk_lower_tree()?;
-        let merged_map = self.walk_merged_tree()?;
-        let mut all_paths: Vec<String> = lower_map
-            .keys()
-            .chain(merged_map.keys())
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        all_paths.sort();
-
-        let mut diffs = Vec::new();
-        for p in all_paths {
-            match (lower_map.get(&p), merged_map.get(&p)) {
-                (None, Some(n)) => diffs.push(DiffEntry {
-                    path: p,
-                    kind: DiffKind::Added,
-                    file_type: n.file_type,
-                    old_size: None,
-                    new_size: Some(n.size),
-                    old_hash: None,
-                    new_hash: Some(n.hash.clone()),
-                }),
-                (Some(o), None) => diffs.push(DiffEntry {
-                    path: p,
-                    kind: DiffKind::Deleted,
-                    file_type: o.file_type,
-                    old_size: Some(o.size),
-                    new_size: None,
-                    old_hash: Some(o.hash.clone()),
-                    new_hash: None,
-                }),
-                (Some(o), Some(n)) => {
-                    if o.file_type != n.file_type || o.hash != n.hash {
-                        diffs.push(DiffEntry {
-                            path: p,
-                            kind: DiffKind::Modified,
-                            file_type: n.file_type,
-                            old_size: Some(o.size),
-                            new_size: Some(n.size),
-                            old_hash: Some(o.hash.clone()),
-                            new_hash: Some(n.hash.clone()),
-                        });
-                    }
+    /// Collect paths present in the SQLite upper layer without reading file bytes.
+    fn list_upper_paths(&mut self) -> VfsResult<Vec<String>> {
+        let mut paths = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back("/".to_string());
+        while let Some(vfs_dir) = queue.pop_front() {
+            let entries = self.upper.readdir(&vfs_dir)?;
+            for entry in entries {
+                let vfs_child = join_path(&[&vfs_dir, &entry.name])?;
+                if entry.file_type == FileType::Dir {
+                    queue.push_back(vfs_child.clone());
                 }
-                (None, None) => {}
+                paths.push(vfs_child);
             }
         }
-        Ok(diffs)
+        Ok(paths)
     }
 
-    /// Detect case-insensitive path collisions (e.g. `/README.md` vs `/readme.md`).
-    pub fn detect_case_conflicts(&mut self) -> VfsResult<Vec<(String, String)>> {
-        let merged = self.walk_merged_tree()?;
-        let mut by_lower: HashMap<String, String> = HashMap::new();
-        let mut conflicts = Vec::new();
-        for p in merged.keys() {
-            let lower_key = p.to_lowercase();
-            if let Some(prev) = by_lower.get(&lower_key) {
-                if prev != p {
-                    conflicts.push((prev.clone(), p.clone()));
-                }
-            } else {
-                by_lower.insert(lower_key, p.clone());
+    /// Summarize a single host lower path (no recursive tree walk).
+    fn summarize_lower_entry(&self, host_path: &Path) -> VfsResult<Option<TreeSummaryEntry>> {
+        let lst = match fs::symlink_metadata(host_path) {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
+        };
+        if !is_supported_host_meta(&lst) {
+            return Ok(None);
+        }
+        match host_meta_to_file_type(&lst) {
+            FileType::Dir => Ok(Some(TreeSummaryEntry {
+                file_type: FileType::Dir,
+                size: 0,
+                hash: None,
+            })),
+            FileType::Symlink => {
+                let target = fs::read_link(host_path)?.to_string_lossy().into_owned();
+                Ok(Some(TreeSummaryEntry {
+                    file_type: FileType::Symlink,
+                    size: lst.len(),
+                    hash: Some(format!("symlink:{target}")),
+                }))
+            }
+            FileType::File => {
+                let bytes = fs::read(host_path)?;
+                Ok(Some(TreeSummaryEntry {
+                    file_type: FileType::File,
+                    size: bytes.len() as u64,
+                    hash: Some(sha256_hex(&bytes)),
+                }))
             }
         }
+    }
+
+    /// Collect deleted lower entries ONLY under a path explicitly marked whiteout/opaque in upper.
+    fn collect_deleted_lower_subtree(
+        &self,
+        vfs_root: &str,
+        include_root: bool,
+        upper_map: &BTreeMap<String, TreeSummaryEntry>,
+        diffs: &mut BTreeMap<String, DiffEntry>,
+    ) -> VfsResult<()> {
+        let host_root = self.to_lower_path(vfs_root)?;
+        let root_lst = match fs::symlink_metadata(&host_root) {
+            Ok(m) if is_supported_host_meta(&m) => m,
+            _ => return Ok(()),
+        };
+
+        let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
+        let root_type = host_meta_to_file_type(&root_lst);
+
+        if include_root {
+            if !upper_map.contains_key(vfs_root) && !diffs.contains_key(vfs_root) {
+                if let Some(old_entry) = self.summarize_lower_entry(&host_root)? {
+                    diffs.insert(
+                        vfs_root.to_string(),
+                        DiffEntry {
+                            path: vfs_root.to_string(),
+                            kind: DiffKind::Deleted,
+                            file_type: old_entry.file_type,
+                            old_size: Some(old_entry.size),
+                            new_size: None,
+                            old_hash: Some(old_entry.hash),
+                            new_hash: None,
+                        },
+                    );
+                }
+            }
+        }
+        if root_type == FileType::Dir {
+            queue.push_back((host_root, vfs_root.to_string()));
+        }
+
+        while let Some((host_dir, vfs_dir)) = queue.pop_front() {
+            let entries = match fs::read_dir(&host_dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let host_child = entry.path();
+                let vfs_child = join_path(&[&vfs_dir, &name])?;
+                let lst = match fs::symlink_metadata(&host_child) {
+                    Ok(m) if is_supported_host_meta(&m) => m,
+                    _ => continue,
+                };
+                let ft = host_meta_to_file_type(&lst);
+                if !upper_map.contains_key(&vfs_child) && !diffs.contains_key(&vfs_child) {
+                    if let Some(old_entry) = self.summarize_lower_entry(&host_child)? {
+                        diffs.insert(
+                            vfs_child.clone(),
+                            DiffEntry {
+                                path: vfs_child.clone(),
+                                kind: DiffKind::Deleted,
+                                file_type: old_entry.file_type,
+                                old_size: Some(old_entry.size),
+                                new_size: None,
+                                old_hash: Some(old_entry.hash),
+                                new_hash: None,
+                            },
+                        );
+                    }
+                }
+                if ft == FileType::Dir {
+                    queue.push_back((host_child, vfs_child));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute exact diff of staged upper-layer mutations relative to `lower_dir`
+    /// without scanning untouched host directories or files.
+    pub fn diff_from_lower(&mut self) -> VfsResult<Vec<DiffEntry>> {
+        let upper_map = self.walk_upper_tree()?;
+        let whiteouts = self.upper.list_whiteouts()?;
+        let mut diffs: BTreeMap<String, DiffEntry> = BTreeMap::new();
+
+        // 1. Compare every upper-layer node against its single corresponding lower path
+        for (p, new_entry) in &upper_map {
+            let host_path = self.to_lower_path(p)?;
+            let old_entry = self.summarize_lower_entry(&host_path)?;
+            match old_entry {
+                None => {
+                    diffs.insert(
+                        p.clone(),
+                        DiffEntry {
+                            path: p.clone(),
+                            kind: DiffKind::Added,
+                            file_type: new_entry.file_type,
+                            old_size: None,
+                            new_size: Some(new_entry.size),
+                            old_hash: None,
+                            new_hash: Some(new_entry.hash.clone()),
+                        },
+                    );
+                }
+                Some(old_entry) => {
+                    if old_entry.file_type == FileType::Dir
+                        && new_entry.file_type == FileType::Dir
+                    {
+                        continue;
+                    }
+                    if old_entry.file_type != new_entry.file_type
+                        || old_entry.hash != new_entry.hash
+                    {
+                        diffs.insert(
+                            p.clone(),
+                            DiffEntry {
+                                path: p.clone(),
+                                kind: DiffKind::Modified,
+                                file_type: new_entry.file_type,
+                                old_size: Some(old_entry.size),
+                                new_size: Some(new_entry.size),
+                                old_hash: Some(old_entry.hash),
+                                new_hash: Some(new_entry.hash.clone()),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Process explicit whiteout & opaque tombstones (never walks untouched host trees)
+        for w in whiteouts {
+            match w.kind {
+                WhiteoutKind::Whiteout => {
+                    self.collect_deleted_lower_subtree(&w.path, true, &upper_map, &mut diffs)?;
+                }
+                WhiteoutKind::Opaque => {
+                    self.collect_deleted_lower_subtree(&w.path, false, &upper_map, &mut diffs)?;
+                }
+            }
+        }
+
+        Ok(diffs.into_values().collect())
+    }
+
+    /// Detect case-insensitive path collisions (e.g. `/README.md` vs `/readme.md`)
+    /// using only upper-layer paths and immediate parent directories (zero file reads).
+    pub fn detect_case_conflicts(&mut self) -> VfsResult<Vec<(String, String)>> {
+        let upper_paths = self.list_upper_paths()?;
+        if upper_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut conflicts = Vec::new();
+        let mut seen_conflicts: HashSet<(String, String)> = HashSet::new();
+        let mut by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for p in &upper_paths {
+            let parent = dirname(p)?;
+            by_parent.entry(parent).or_default().push(p.clone());
+        }
+
+        for (parent, mut upper_children) in by_parent {
+            upper_children.sort();
+            let mut by_lower: HashMap<String, String> = HashMap::new();
+
+            for child in &upper_children {
+                let key = child.to_lowercase();
+                if let Some(prev) = by_lower.get(&key) {
+                    if prev != child {
+                        let pair = (prev.clone(), child.clone());
+                        if seen_conflicts.insert(pair.clone()) {
+                            conflicts.push(pair);
+                        }
+                    }
+                } else {
+                    by_lower.insert(key, child.clone());
+                }
+            }
+
+            let parent_is_opaque = self
+                .upper
+                .get_whiteout(&parent)?
+                .is_some_and(|w| w.kind == WhiteoutKind::Opaque);
+            if !parent_is_opaque && !self.is_hidden_in_lower(&parent)? {
+                let host_parent = self.to_lower_path(&parent)?;
+                if let Ok(entries) = fs::read_dir(&host_parent) {
+                    let mut lower_children: Vec<String> = Vec::new();
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if let Ok(child_vfs) = join_path(&[&parent, &name]) {
+                            if !self.is_hidden_in_lower(&child_vfs)? {
+                                lower_children.push(child_vfs);
+                            }
+                        }
+                    }
+                    lower_children.sort();
+                    for child in lower_children {
+                        let key = child.to_lowercase();
+                        if let Some(prev) = by_lower.get(&key) {
+                            if prev != &child {
+                                let pair = if prev < &child {
+                                    (prev.clone(), child.clone())
+                                } else {
+                                    (child.clone(), prev.clone())
+                                };
+                                if seen_conflicts.insert(pair.clone()) {
+                                    conflicts.push(pair);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        conflicts.sort();
         Ok(conflicts)
     }
 
@@ -629,6 +789,11 @@ impl OverlayVfs {
             let host_path = self.to_lower_path(&d.path)?;
             match d.file_type {
                 FileType::Dir => {
+                    if let Ok(meta) = fs::symlink_metadata(&host_path) {
+                        if !meta.is_dir() {
+                            fs::remove_file(&host_path)?;
+                        }
+                    }
                     fs::create_dir_all(&host_path)?;
                 }
                 FileType::Symlink => {
@@ -648,6 +813,11 @@ impl OverlayVfs {
                     }
                 }
                 FileType::File => {
+                    if let Ok(meta) = fs::symlink_metadata(&host_path) {
+                        if meta.is_dir() {
+                            fs::remove_dir_all(&host_path)?;
+                        }
+                    }
                     if let Some(parent) = host_path.parent() {
                         fs::create_dir_all(parent)?;
                     }
@@ -725,6 +895,7 @@ impl Vfs for OverlayVfs {
 
     fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
         let norm = normalize_path(path)?;
+        self.check_target_path(&norm, "writeFile")?;
         self.begin_tx()?;
         let res = (|| -> VfsResult<()> {
             if opts.recursive {
@@ -738,9 +909,8 @@ impl Vfs for OverlayVfs {
                         },
                     )?;
                 }
-            } else {
-                self.ensure_parent_dirs_in_upper(&norm)?;
             }
+            self.ensure_parent_dirs_in_upper(&norm)?;
 
             if !self.exists_in_upper(&norm) {
                 if let Some(lower_st) = self.stat_lower(&norm)? {
@@ -782,6 +952,7 @@ impl Vfs for OverlayVfs {
 
     fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
         let norm = normalize_path(path)?;
+        self.check_target_path(&norm, "appendFile")?;
         self.begin_tx()?;
         let res = (|| -> VfsResult<()> {
             if !self.exists_in_upper(&norm) && self.has_lower_entry(&norm)? {
@@ -862,6 +1033,9 @@ impl Vfs for OverlayVfs {
 
     fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
         let norm = normalize_path(path)?;
+        if norm != "/" {
+            self.check_target_path(&norm, "mkdir")?;
+        }
         if norm == "/" {
             if opts.recursive {
                 return Ok(());
@@ -1145,6 +1319,7 @@ impl Vfs for OverlayVfs {
                     .with_syscall("rename"),
             );
         }
+        self.check_target_path(&dst_norm, "rename")?;
         if src_norm == dst_norm {
             self.lstat(&src_norm)?;
             return Ok(());
@@ -1235,6 +1410,7 @@ impl Vfs for OverlayVfs {
 
     fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
         let norm = normalize_path(link_path)?;
+        self.check_target_path(&norm, "symlink")?;
         self.begin_tx()?;
         let res = (|| -> VfsResult<()> {
             self.ensure_parent_dirs_in_upper(&norm)?;
@@ -1297,6 +1473,7 @@ impl Vfs for OverlayVfs {
     fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
         let src_norm = normalize_path(existing_path)?;
         let dst_norm = normalize_path(new_path)?;
+        self.check_target_path(&dst_norm, "link")?;
         self.begin_tx()?;
         let res = (|| -> VfsResult<()> {
             if !self.exists_in_upper(&src_norm) {

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { VfsError } from './errors.js';
 import {
   dirname,
+  isHostNamespacePath,
   isSubpathOrEqual,
   joinPath,
   normalizePath,
@@ -505,6 +506,10 @@ export class MountVfs implements InodeVfs {
 
     const combined: DiffEntry[] = [];
     for (const entry of this.mounts) {
+      // Snapshot diffs cover sandbox + workspace mounts only; exclude `/host` mounts
+      // so host trees (e.g. `/host/mnt/c`) and `/host/...` workspace aliases are never
+      // scanned or duplicated in diff output.
+      if (isHostNamespacePath(entry.mountPoint)) continue;
       const fromChild = fromSnap.childSnapshots.get(entry.mountPoint);
       if (!fromChild) continue;
       const toChild = toSnap?.childSnapshots.get(entry.mountPoint);

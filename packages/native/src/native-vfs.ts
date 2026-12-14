@@ -37,6 +37,7 @@ export interface MountHostDirOptions {
   mode?: HostMountMode;
   upperFilename?: string;
   quota?: VfsQuota;
+  validateWindowsFilenames?: boolean;
 }
 
 const VFS_ERR_RE = /^\[VFS_ERR:([A-Z]+):([^:]*):([^\]]*)\] (.*)$/s;
@@ -129,6 +130,7 @@ export class NativeVfsAdapter implements InodeVfs {
     upperFilename?: string;
     quota?: VfsQuota;
     mountPoint?: string;
+    validateWindowsFilenames?: boolean;
   }): NativeVfsAdapter {
     const binding = loadNativeBinding();
     return wrapVfs(
@@ -138,7 +140,8 @@ export class NativeVfsAdapter implements InodeVfs {
             opts.lowerDir,
             opts.upperFilename,
             opts.quota,
-            opts.mountPoint
+            opts.mountPoint,
+            opts.validateWindowsFilenames
           )
         )
     );
@@ -377,9 +380,18 @@ export class NativeVfsAdapter implements InodeVfs {
         opts.hostDir,
         opts.mode ?? 'cow',
         opts.upperFilename,
-        opts.quota
+        opts.quota,
+        opts.validateWindowsFilenames
       )
     );
+  }
+
+  mountMemory(guestPath: string, quota?: VfsQuota): void {
+    wrapVfs(() => this.native.mountMemory(guestPath, quota));
+  }
+
+  mountAlias(aliasGuestPath: string, existingGuestPath: string): void {
+    wrapVfs(() => this.native.mountAlias(aliasGuestPath, existingGuestPath));
   }
 
   unmount(guestPath: string): void {
@@ -406,6 +418,10 @@ export class NativeVfsAdapter implements InodeVfs {
 
   commitToHost(opts?: { checkCaseConflicts?: boolean; guestPath?: string }): CommitResult {
     return wrapVfs(() => this.native.commitToHost(opts?.checkCaseConflicts, opts?.guestPath));
+  }
+
+  discardOverlay(guestPath?: string): void {
+    wrapVfs(() => this.native.discardOverlay(guestPath));
   }
 
   close(): void {

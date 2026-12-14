@@ -12,9 +12,11 @@ import {
   type JsRegisterWasmOptions,
 } from '@nanocell/native';
 import {
+  MemoryVfs,
   MountVfs,
   OverlayVfs,
   SqliteVfs,
+  isHostNamespacePath,
   joinPath,
   normalizePath,
   type CommitResult,
@@ -97,6 +99,11 @@ export interface NanocellMountConfig {
   ro?: boolean;
   /** Optional SQLite backing file for the CoW upper layer. Default: `':memory:'`. */
   upperDbFilename?: string;
+  /**
+   * Reject Windows/NTFS-illegal filename segments on write/mkdir/rename/link/symlink.
+   * Defaults to `process.platform === 'win32'`.
+   */
+  validateWindowsFilenames?: boolean;
 }
 
 export interface MountRequestOptions {
@@ -241,6 +248,20 @@ export interface NanocellFs extends NanocellFsOps {
    * (bypasses `PolicyVfs` and policy audit logging).
    */
   readonly privileged: NanocellFsOps;
+}
+
+/**
+ * Lightweight zero-copy policy-scoped view over an existing {@link Nanocell} instance.
+ * Shares the parent cell's live mount table, VFS storage, command bus, and devices,
+ * while enforcing an independent per-call or per-session `PolicyVfs`.
+ */
+export interface NanocellPolicyView {
+  /** Policy-enforced VFS handle sharing the parent cell's storage. */
+  readonly vfs: Vfs;
+  /** Policy-enforced ergonomic filesystem facade. */
+  readonly fs: NanocellFsOps;
+  /** Execute a Bash script on L2 under this scoped policy. */
+  execBash(script: string, opts?: BrushExecOptions): Promise<NanocellExecResult>;
 }
 
 export interface NanocellOptions {
@@ -619,56 +640,11 @@ export class Nanocell {
 
     const resolveGuestPath = (p: string): string =>
       p.startsWith('/') ? normalizePath(p) : joinPath(this.workDir, p);
-    const createFsView = (defaultPrivileged: boolean): NanocellFsOps => {
-      const pickVfs = (privileged?: boolean): Vfs =>
-        (privileged ?? defaultPrivileged) ? this.vfs : this.host.vfs;
-      return {
-        readFile: (filePath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).readFile(resolveGuestPath(filePath)),
-        readTextFile: (filePath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).readTextFile(resolveGuestPath(filePath)),
-        writeFile: (filePath, data, fsOpts) =>
-          pickVfs(fsOpts?.privileged).writeFile(resolveGuestPath(filePath), data, {
-            recursive: fsOpts?.recursive,
-            mode: fsOpts?.mode,
-          }),
-        appendFile: (filePath, data, fsOpts) =>
-          pickVfs(fsOpts?.privileged).appendFile(resolveGuestPath(filePath), data),
-        listDir: (dirPath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).readdir(resolveGuestPath(dirPath ?? this.workDir)),
-        stat: (filePath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).stat(resolveGuestPath(filePath)),
-        lstat: (filePath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).lstat(resolveGuestPath(filePath)),
-        exists: (filePath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).exists(resolveGuestPath(filePath)),
-        mkdir: (dirPath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).mkdir(resolveGuestPath(dirPath), {
-            recursive: fsOpts?.recursive,
-            mode: fsOpts?.mode,
-          }),
-        rm: (filePath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).rm(resolveGuestPath(filePath), {
-            recursive: fsOpts?.recursive,
-            force: fsOpts?.force,
-          }),
-        rename: (oldPath, newPath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).rename(resolveGuestPath(oldPath), resolveGuestPath(newPath)),
-        copyFile: (src, dst, fsOpts) =>
-          pickVfs(fsOpts?.privileged).copyFile(resolveGuestPath(src), resolveGuestPath(dst)),
-        chmod: (filePath, mode, fsOpts) =>
-          pickVfs(fsOpts?.privileged).chmod(resolveGuestPath(filePath), mode),
-        symlink: (target, linkPath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).symlink(target, resolveGuestPath(linkPath)),
-        readlink: (filePath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).readlink(resolveGuestPath(filePath)),
-        realpath: (filePath, fsOpts) =>
-          pickVfs(fsOpts?.privileged).realpath(resolveGuestPath(filePath)),
-        seedFiles: (files, seedOpts) => {
-          this.seedFiles(files, seedOpts);
-        },
-      };
-    };
+    const createFsView = (defaultPrivileged: boolean): NanocellFsOps =>
+      this.buildFsOps((privileged?: boolean): Vfs =>
+        (privileged ?? defaultPrivileged) ? this.vfs : this.host.vfs
+      );
+    void resolveGuestPath;
 
     this.fs = {
       ...createFsView(false),
@@ -702,6 +678,143 @@ export class Nanocell {
         this.commandBus.register('python', montyHandler);
       }
     }
+  }
+
+  private buildFsOps(pickVfs: (privileged?: boolean) => Vfs): NanocellFsOps {
+    const resolveGuestPath = (p: string): string =>
+      p.startsWith('/') ? normalizePath(p) : joinPath(this.workDir, p);
+    return {
+      readFile: (filePath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).readFile(resolveGuestPath(filePath)),
+      readTextFile: (filePath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).readTextFile(resolveGuestPath(filePath)),
+      writeFile: (filePath, data, fsOpts) =>
+        pickVfs(fsOpts?.privileged).writeFile(resolveGuestPath(filePath), data, {
+          recursive: fsOpts?.recursive,
+          mode: fsOpts?.mode,
+        }),
+      appendFile: (filePath, data, fsOpts) =>
+        pickVfs(fsOpts?.privileged).appendFile(resolveGuestPath(filePath), data),
+      listDir: (dirPath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).readdir(resolveGuestPath(dirPath ?? this.workDir)),
+      stat: (filePath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).stat(resolveGuestPath(filePath)),
+      lstat: (filePath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).lstat(resolveGuestPath(filePath)),
+      exists: (filePath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).exists(resolveGuestPath(filePath)),
+      mkdir: (dirPath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).mkdir(resolveGuestPath(dirPath), {
+          recursive: fsOpts?.recursive,
+          mode: fsOpts?.mode,
+        }),
+      rm: (filePath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).rm(resolveGuestPath(filePath), {
+          recursive: fsOpts?.recursive,
+          force: fsOpts?.force,
+        }),
+      rename: (oldPath, newPath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).rename(resolveGuestPath(oldPath), resolveGuestPath(newPath)),
+      copyFile: (src, dst, fsOpts) =>
+        pickVfs(fsOpts?.privileged).copyFile(resolveGuestPath(src), resolveGuestPath(dst)),
+      chmod: (filePath, mode, fsOpts) =>
+        pickVfs(fsOpts?.privileged).chmod(resolveGuestPath(filePath), mode),
+      symlink: (target, linkPath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).symlink(target, resolveGuestPath(linkPath)),
+      readlink: (filePath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).readlink(resolveGuestPath(filePath)),
+      realpath: (filePath, fsOpts) =>
+        pickVfs(fsOpts?.privileged).realpath(resolveGuestPath(filePath)),
+      seedFiles: (files, seedOpts) => {
+        this.seedFiles(files, seedOpts);
+      },
+    };
+  }
+
+  /**
+   * Create a zero-copy policy-scoped view over this sandbox sharing its live mount table,
+   * VFS storage, devices, and command bus under an independent `PolicyVfs`.
+   */
+  withPolicy(policy: PolicyVfsOptions): NanocellPolicyView {
+    const combinedAudit: AuditSink = (ev) => {
+      this.auditSink(ev);
+      policy.onAudit?.(ev);
+    };
+    const effectivePolicy: PolicyVfsOptions = {
+      rules: policy.rules,
+      defaultAccess: policy.defaultAccess ?? 'rw',
+      onAudit: combinedAudit,
+    };
+
+    const scopedNativeVfs = this.nativeVfs
+      ? this.nativeVfs.withPolicy(effectivePolicy, combinedAudit)
+      : null;
+    const scopedVfs: Vfs = scopedNativeVfs ?? new PolicyVfs(this.vfs, effectivePolicy);
+    const scopedFs = this.buildFsOps((privileged) => (privileged ? this.vfs : scopedVfs));
+
+    return {
+      vfs: scopedVfs,
+      fs: scopedFs,
+      execBash: async (script: string, opts: BrushExecOptions = {}): Promise<NanocellExecResult> => {
+        if (scopedNativeVfs) {
+          const res = await this.getNativeEngine().execBash(scopedNativeVfs, script, {
+            cwd: opts.cwd ?? this.workDir,
+            env: opts.env,
+            stdin: opts.stdin,
+            timeoutMs: opts.timeoutMs,
+            signal: opts.signal,
+            maxOutputBytes: opts.maxOutputBytes ?? this.maxOutputBytes,
+            maxOpenHandles: opts.maxOpenHandles ?? this.maxOpenHandles,
+            atomic: opts.atomic,
+            rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+            onStdoutChunk: opts.onStdoutChunk,
+            onStderrChunk: opts.onStderrChunk,
+            onAudit: combinedAudit,
+            commandBus: this.commandBus,
+            devices: this.nativeDevices ?? undefined,
+          });
+          return {
+            tier: 'l2',
+            exitCode: res.exitCode,
+            get stdout() {
+              return res.stdout;
+            },
+            get stderr() {
+              return res.stderr;
+            },
+            stdoutBytes: res.stdoutBytes,
+            stderrBytes: res.stderrBytes,
+            stdoutTruncated: res.stdoutTruncated,
+            stderrTruncated: res.stderrTruncated,
+            durationMs: res.stats.durationMs,
+          };
+        }
+
+        const scopedHost = new WasiHost({
+          vfs: this.vfs,
+          policy: effectivePolicy,
+          commandBus: this.commandBus,
+          devices: this.devices,
+          onAudit: combinedAudit,
+          maxOpenHandles: this.maxOpenHandles,
+          maxOutputBytes: this.maxOutputBytes,
+        });
+        const brush = new BrushRuntime(scopedHost);
+        const res = await brush.exec(script, {
+          cwd: this.workDir,
+          ...opts,
+        });
+        return {
+          tier: 'l2',
+          exitCode: res.exitCode,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          stdoutTruncated: res.stdoutTruncated,
+          stderrTruncated: res.stderrTruncated,
+          durationMs: res.stats.durationMs,
+        };
+      },
+    };
   }
 
   /** Register a host JS/TS tool callable uniformly from L1 (`tools.call`), L2 (`brush`), and L3 (`unkernel`). */
@@ -1225,8 +1338,8 @@ export class Nanocell {
     if (this.overlayVfs) {
       return this.overlayVfs.diffFromLower();
     }
-    for (const rec of this.jsOverlays.values()) {
-      if (rec.mode === 'cow') return rec.overlay.diffFromLower();
+    for (const [gp, rec] of this.jsOverlays.entries()) {
+      if (rec.mode === 'cow' && !isHostNamespacePath(gp)) return rec.overlay.diffFromLower();
     }
     throw new Error('diffFromHost() requires Nanocell to be initialized with `hostDir` or a CoW mount');
   }
@@ -1244,18 +1357,106 @@ export class Nanocell {
       if (!rec) {
         throw new Error(`No host overlay mounted at '${opts.guestPath}'`);
       }
-      return rec.overlay.commitToHost();
+      return rec.overlay.commitToHost({ checkCaseConflicts: opts.checkCaseConflicts });
     }
     if (this.overlayVfs) {
-      return this.overlayVfs.commitToHost();
+      return this.overlayVfs.commitToHost({ checkCaseConflicts: opts?.checkCaseConflicts });
     }
-    for (const rec of this.jsOverlays.values()) {
-      if (rec.mode === 'cow') return rec.overlay.commitToHost();
+    for (const [gp, rec] of this.jsOverlays.entries()) {
+      if (rec.mode === 'cow' && !isHostNamespacePath(gp)) {
+        return rec.overlay.commitToHost({ checkCaseConflicts: opts?.checkCaseConflicts });
+      }
     }
     throw new Error('commitToHost() requires Nanocell to be initialized with `hostDir` or a CoW mount');
   }
 
+  /** Discard staged CoW changes on a mounted host overlay without modifying the host directory. */
+  discardOverlay(guestPath?: string): void {
+    if (this.nativeVfs) {
+      if (!this.nativeVfs.hasOverlay() && !guestPath) {
+        throw new Error('discardOverlay() requires at least one CoW host mount');
+      }
+      this.nativeVfs.discardOverlay(guestPath);
+      return;
+    }
+    if (guestPath) {
+      const rec = this.jsOverlays.get(normalizePath(guestPath));
+      if (!rec) {
+        throw new Error(`No host overlay mounted at '${guestPath}'`);
+      }
+      rec.overlay.discardOverlay();
+      return;
+    }
+    if (this.overlayVfs) {
+      this.overlayVfs.discardOverlay();
+      return;
+    }
+    for (const [gp, rec] of this.jsOverlays.entries()) {
+      if (rec.mode === 'cow' && !isHostNamespacePath(gp)) {
+        rec.overlay.discardOverlay();
+        return;
+      }
+    }
+    throw new Error('discardOverlay() requires Nanocell to be initialized with `hostDir` or a CoW mount');
+  }
+
   // --- Dynamic Host Directory Mounts ---
+
+  /**
+   * Dynamically mount an ephemeral in-memory VFS (e.g. for `/tmp`) at `guestPath`.
+   * Changes inside this mount never enter CoW overlays or root SQLite persistence.
+   */
+  mountMemory(guestPath: string, opts?: { quota?: VfsQuota }): void {
+    const normGuest = normalizePath(guestPath);
+    if (normGuest === '/' || normGuest === '/dev' || normGuest.startsWith('/dev/')) {
+      throw new Error(`Cannot mount memory VFS at reserved path '${normGuest}'`);
+    }
+    if (this.nativeVfs) {
+      this.nativeVfs.mountMemory(normGuest, opts?.quota);
+      return;
+    }
+    if (!this.jsMountVfs) {
+      throw new Error(
+        'Dynamic mountMemory() requires native VFS (default) or a MountVfs root in non-native mode'
+      );
+    }
+    const memVfs: Vfs =
+      opts?.quota &&
+      (opts.quota.maxFileSize !== undefined ||
+        opts.quota.maxTotalSize !== undefined ||
+        opts.quota.maxNodes !== undefined)
+        ? new SqliteVfs({ filename: ':memory:', quota: opts.quota })
+        : new MemoryVfs();
+    this.jsMountVfs.mount(normGuest, memVfs);
+  }
+
+  /**
+   * Mount an additional guest path pointing to the exact same underlying overlay instance
+   * as an existing host mount (zero duplication).
+   */
+  mountAlias(aliasGuestPath: string, existingGuestPath: string): void {
+    const normAlias = normalizePath(aliasGuestPath);
+    const normExisting = normalizePath(existingGuestPath);
+    if (normAlias === '/' || normAlias === '/dev' || normAlias.startsWith('/dev/')) {
+      throw new Error(`Cannot mount alias at reserved path '${normAlias}'`);
+    }
+    if (this.nativeVfs) {
+      this.nativeVfs.mountAlias(normAlias, normExisting);
+      return;
+    }
+    if (!this.jsMountVfs) {
+      throw new Error('Dynamic mountAlias() requires native VFS or a MountVfs root');
+    }
+    const rec = this.jsOverlays.get(normExisting);
+    if (!rec) {
+      throw new Error(`No host overlay mounted at '${normExisting}'`);
+    }
+    const childVfs: Vfs =
+      rec.mode === 'ro'
+        ? new PolicyVfs(rec.overlay, { rules: [], defaultAccess: 'ro' })
+        : rec.overlay;
+    this.jsMountVfs.mount(normAlias, childVfs);
+  }
 
   /**
    * Dynamically mount a host directory at `guestPath` (`'cow'` or `'ro'`).
@@ -1273,6 +1474,7 @@ export class Nanocell {
         mode,
         upperFilename: cfg.upperDbFilename,
         quota: this.quota,
+        validateWindowsFilenames: cfg.validateWindowsFilenames,
       });
       return { guestPath: normGuest, hostDir: absHost, mode };
     }
@@ -1291,6 +1493,7 @@ export class Nanocell {
         filename: cfg.upperDbFilename ?? ':memory:',
         quota: this.quota,
       },
+      validateWindowsFilenames: cfg.validateWindowsFilenames,
     });
     const childVfs: Vfs =
       mode === 'ro'
