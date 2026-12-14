@@ -1,0 +1,159 @@
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { createNanocell } from '../src/index.js';
+import {
+  DockerRuntime,
+  buildDockerCreateArgs,
+  buildDockerExecArgs,
+  isDockerAvailable,
+} from '../src/l3/docker-runtime.js';
+
+function isDockerDaemonReachable(): boolean {
+  if (process.env.NANOCELL_TEST_DOCKER !== '1') return false;
+  if (!isDockerAvailable()) return false;
+  try {
+    const res = spawnSync('docker', ['info'], {
+      stdio: 'ignore',
+      timeout: 3000,
+    });
+    return res.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+const hasLiveDocker = isDockerDaemonReachable();
+
+describe('L3 Docker Sidecar Runtime', () => {
+  it('builds hardened docker create args with cap-drop, pids/mem/cpu limits, network toggle, and deny masking', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-docker-unit-'));
+    try {
+      const secretFile = path.join(tmpDir, 'secret.env');
+      const secretDir = path.join(tmpDir, 'private');
+      fs.writeFileSync(secretFile, 'KEY=secret\n');
+      fs.mkdirSync(secretDir);
+
+      const args = buildDockerCreateArgs({
+        image: 'debian:bookworm-slim',
+        cellId: 'test-cell-1',
+        hostWorkDir: tmpDir,
+        mountPath: '/work',
+        network: false,
+        memory: '256m',
+        cpus: '1.5',
+        pidsLimit: 128,
+        readOnlyPaths: ['/opt/ref'],
+        writablePaths: ['/var/cache/work'],
+        denyPaths: [secretFile, secretDir],
+        bridgeHostDir: '/tmp/nc-bus-456',
+      });
+
+      expect(args[0]).toBe('create');
+      expect(args).toContain('--init');
+      expect(args).toContain('--cap-drop=ALL');
+      expect(args).toContain('--security-opt=no-new-privileges');
+      expect(args).toContain('--network=none');
+      expect(args).toContain('256m');
+      expect(args).toContain('1.5');
+      expect(args).toContain('128');
+      expect(args).toContain('nanocell.managed=1');
+      expect(args).toContain('nanocell.cell=test-cell-1');
+      expect(args).toContain(`${tmpDir}:/work:rw`);
+      expect(args).toContain('/dev/null:/work/secret.env:ro');
+      expect(args).toContain('--mount');
+      expect(args).toContain('type=tmpfs,destination=/work/private');
+      expect(args).toContain('/tmp/nc-bus-456:/run/nanocell-bus:rw');
+      expect(args.slice(-3)).toEqual(['debian:bookworm-slim', 'sleep', 'infinity']);
+
+      // Online mode omits --network=none
+      const onlineArgs = buildDockerCreateArgs({
+        image: 'alpine:3.20',
+        cellId: 'test-cell-2',
+        hostWorkDir: tmpDir,
+        mountPath: '/work',
+        network: true,
+        memory: '512m',
+        cpus: '2',
+        pidsLimit: 256,
+      });
+      expect(onlineArgs).not.toContain('--network=none');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds docker exec args with cwd, env, and command argv', () => {
+    const args = buildDockerExecArgs({
+      containerId: 'deadbeef1234',
+      cwd: '/work/sub',
+      env: { FOO: 'bar', BAZ: '1' },
+      commandArgv: ['/bin/sh', '-c', 'echo hi'],
+    });
+    expect(args).toEqual([
+      'exec',
+      '-i',
+      '-w',
+      '/work/sub',
+      '-e',
+      'FOO=bar',
+      '-e',
+      'BAZ=1',
+      'deadbeef1234',
+      '/bin/sh',
+      '-c',
+      'echo hi',
+    ]);
+  });
+
+  it('can be injected explicitly via l3.factory without enabling multi-backend routing by default', async () => {
+    expect(isDockerAvailable('/nonexistent/path/to/docker-binary')).toBe(false);
+
+    await using dockerCell = createNanocell({
+      l3: {
+        factory: (host, opts) =>
+          new DockerRuntime(host, {
+            image: 'alpine:3.20',
+            mountPath: opts.mountPath,
+            vfsBasePrefix: opts.vfsBasePrefix,
+            network: false,
+            onAudit: opts.onAudit,
+          }),
+      },
+    });
+    expect(dockerCell.l3Available).toBe(true);
+    const l3 = await dockerCell.getL3();
+    expect(l3).toBeInstanceOf(DockerRuntime);
+    expect(l3.booted).toBe(false);
+  });
+
+  it.runIf(hasLiveDocker)(
+    'executes commands inside a live Docker sidecar container with VFS sync and cleanup',
+    async () => {
+      await using cell = createNanocell({
+        files: { 'hello.txt': 'from-nanocell-docker\n' },
+        l3: {
+          factory: (host, opts) =>
+            new DockerRuntime(host, {
+              image: 'alpine:3.20',
+              mountPath: opts.mountPath,
+              vfsBasePrefix: opts.vfsBasePrefix,
+              network: false,
+              onAudit: opts.onAudit,
+            }),
+        },
+      });
+      const res = await cell.exec('cat hello.txt && echo created-in-docker > out.txt', {
+        tier: 'l3',
+        timeoutMs: 30_000,
+      });
+      expect(res.tier).toBe('l3');
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toContain('from-nanocell-docker\n');
+      expect(cell.fs.readTextFile('out.txt')).toBe('created-in-docker\n');
+    },
+    60_000
+  );
+});
