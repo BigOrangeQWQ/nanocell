@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/dsh-nanocell",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "DeepSeek Harness (Cordis) plugin replacing ctx.fs and ctx.shell with Nanocell sandboxed VFS and L2 Brush execution",
   "keywords": [

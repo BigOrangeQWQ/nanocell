@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/vfs",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "SQLite-backed POSIX virtual filesystem with CAS chunking, snapshots, and CoW overlay for nanocell",
   "exports": {
