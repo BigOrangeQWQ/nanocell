@@ -185,6 +185,17 @@ export class MountLayout {
     return this.list().filter((e) => e.kind === kind);
   }
 
+  /** Check whether a path already exists inside the sandbox VFS (privileged, bypassing policy). */
+  guestPathExists(guestPath: string): boolean {
+    const norm = normalizePath(guestPath);
+    try {
+      this.cell.fs.privileged.lstat(norm);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   findByHostDir(hostDir: string): ManagedMountEntry | undefined {
     const resolved = path.resolve(hostDir);
     let canonical = resolved;

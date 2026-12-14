@@ -135,9 +135,27 @@ export class PathMapper {
 
     // 2. Check if this path is already under a known guest canonical mount or alias
     const posix = toPosixHostPath(expanded);
-    const byAlias = this.rewriteGuestAlias(posix);
+    const byAlias = this.rewriteGuestAliasWithKind(posix);
     if (byAlias !== undefined) {
-      return byAlias;
+      // On Linux (where `os.tmpdir()` is `/tmp`), real host paths such as
+      // `/tmp/project/file.txt` share the `/tmp` prefix with the sandbox's
+      // ephemeral memory `/tmp` mount. When host-root browsing is active and
+      // the path does not exist inside sandbox `/tmp`, let real host paths
+      // fall through to `fromHostPath` (`/host/tmp/...`) instead of returning
+      // ENOENT from empty sandbox `/tmp`.
+      if (
+        byAlias.kind === 'tmp' &&
+        posix !== this.layout.tmpPath &&
+        this.layout.getByKind('host-root').length > 0 &&
+        !this.layout.guestPathExists(posix) &&
+        isExistingHostTmpPath(expanded, this.layout)
+      ) {
+        const fromHost = this.fromHostPath(expanded, opts);
+        if (fromHost !== undefined) {
+          return fromHost;
+        }
+      }
+      return byAlias.target;
     }
 
     // 2b. Reserved sandbox virtual directories (`/usr/bin`, `/dev`) always stay inside
@@ -165,23 +183,37 @@ export class PathMapper {
   }
 
   private rewriteGuestAlias(normPath: string): string | undefined {
+    return this.rewriteGuestAliasWithKind(normPath)?.target;
+  }
+
+  private rewriteGuestAliasWithKind(
+    normPath: string
+  ): { target: string; kind: ManagedMountEntry['kind'] } | undefined {
     // Check canonical guest paths and aliases, longest prefix first
-    const pairs: Array<{ prefix: string; target: string }> = [];
+    const pairs: Array<{
+      prefix: string;
+      target: string;
+      kind: ManagedMountEntry['kind'];
+    }> = [];
     for (const entry of this.layout.list()) {
-      pairs.push({ prefix: entry.canonicalGuestPath, target: entry.canonicalGuestPath });
+      pairs.push({
+        prefix: entry.canonicalGuestPath,
+        target: entry.canonicalGuestPath,
+        kind: entry.kind,
+      });
       for (const alias of entry.aliases) {
-        pairs.push({ prefix: alias, target: entry.canonicalGuestPath });
+        pairs.push({ prefix: alias, target: entry.canonicalGuestPath, kind: entry.kind });
       }
       for (const mountAlias of entry.mountAliases) {
-        pairs.push({ prefix: mountAlias, target: entry.canonicalGuestPath });
+        pairs.push({ prefix: mountAlias, target: entry.canonicalGuestPath, kind: entry.kind });
       }
     }
     pairs.sort((a, b) => b.prefix.length - a.prefix.length);
 
-    for (const { prefix, target } of pairs) {
+    for (const { prefix, target, kind } of pairs) {
       const matched = matchUnderPrefix(normPath, prefix, target);
       if (matched !== undefined) {
-        return matched;
+        return { target: matched, kind };
       }
     }
     return undefined;
@@ -193,6 +225,33 @@ export class PathMapper {
       .filter((e) => e.hostDir !== undefined)
       .sort((a, b) => (b.hostDir?.length ?? 0) - (a.hostDir?.length ?? 0));
   }
+}
+
+function hostPathExists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isExistingHostTmpPath(hostPath: string, layout: MountLayout): boolean {
+  if (hostPathExists(hostPath)) {
+    return true;
+  }
+  const parentHost = path.dirname(hostPath);
+  const parentPosix = toPosixHostPath(parentHost);
+  if (
+    parentHost !== hostPath &&
+    parentPosix !== layout.tmpPath &&
+    isSubpathOrEqual(parentPosix, layout.tmpPath) &&
+    hostPathExists(parentHost) &&
+    !layout.guestPathExists(parentPosix)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isWindowsDrivePath(p: string): boolean {

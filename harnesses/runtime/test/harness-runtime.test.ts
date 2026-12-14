@@ -380,4 +380,51 @@ describe('@nanocell/harness-runtime', () => {
 
     store.dispose();
   });
+
+  it('maps real host paths under /tmp to /host when browseHostRoot is enabled while keeping sandbox /tmp scratch files ephemeral', async () => {
+    const tmpBase = fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
+    const tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'nc-linux-tmp-host-'));
+    const wsDir = path.join(tmpRoot, 'workspace');
+    const hostDocsDir = path.join(tmpRoot, 'host-docs');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(hostDocsDir, { recursive: true });
+    fs.writeFileSync(path.join(hostDocsDir, 'alpha.txt'), 'secret\n');
+
+    try {
+      await using hc = new HarnessCell({
+        workspaceDir: wsDir,
+        mountHostRoot: true,
+        workspaceSync: 'staged-cow',
+      });
+
+      // 1. Workspace under /tmp maps to canonical /home/agent/workspace
+      expect(hc.paths.toGuestPath(wsDir)).toBe('/home/agent/workspace');
+
+      // 2. Real host directory & file under /tmp map to /host/... instead of empty sandbox /tmp
+      const guestDocs = hc.paths.toGuestPath(hostDocsDir);
+      expect(guestDocs.startsWith('/host/')).toBe(true);
+      expect(guestDocs.endsWith('/host-docs')).toBe(true);
+
+      const guestAlpha = hc.paths.toGuestPath(path.join(hostDocsDir, 'alpha.txt'));
+      expect(guestAlpha.startsWith('/host/')).toBe(true);
+      expect(guestAlpha.endsWith('/host-docs/alpha.txt')).toBe(true);
+
+      // 3. New file inside existing host /tmp dir maps to /host/...
+      const guestNewInHost = hc.paths.toGuestPath(path.join(hostDocsDir, 'created.txt'));
+      expect(guestNewInHost.startsWith('/host/')).toBe(true);
+      expect(guestNewInHost.endsWith('/host-docs/created.txt')).toBe(true);
+
+      // 4. Sandbox scratch files under /tmp stay in ephemeral sandbox /tmp
+      expect(hc.paths.toGuestPath('/tmp')).toBe('/tmp');
+      expect(hc.paths.toGuestPath('/tmp/nc-ephemeral-scratch-only.txt')).toBe(
+        '/tmp/nc-ephemeral-scratch-only.txt'
+      );
+
+      // 5. Files already written inside sandbox /tmp stay in sandbox /tmp
+      hc.cell.fs.privileged.writeFile('/tmp/nc-in-sandbox.txt', 'hello\n');
+      expect(hc.paths.toGuestPath('/tmp/nc-in-sandbox.txt')).toBe('/tmp/nc-in-sandbox.txt');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
