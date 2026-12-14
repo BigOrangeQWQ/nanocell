@@ -29,6 +29,7 @@ const MAX_SYMLINK_DEPTH = 40;
 export interface MountEntry {
   mountPoint: string;
   vfs: Vfs;
+  virtualMount?: boolean;
 }
 
 interface ResolvedMount {
@@ -68,11 +69,15 @@ export class MountVfs implements InodeVfs {
     }
   }
 
-  mount(mountPoint: string, vfs: Vfs): void {
+  mount(mountPoint: string, vfs: Vfs, opts?: { virtual?: boolean }): void {
     const norm = normalizePath(mountPoint);
     this.mounts = this.mounts.filter((m) => m.mountPoint !== norm);
-    this.mounts.push({ mountPoint: norm, vfs });
+    this.mounts.push({ mountPoint: norm, vfs, virtualMount: opts?.virtual === true });
     this.mounts.sort((a, b) => b.mountPoint.length - a.mountPoint.length);
+  }
+
+  mountVirtual(mountPoint: string, vfs: Vfs): void {
+    this.mount(mountPoint, vfs, { virtual: true });
   }
 
   unmount(mountPoint: string): void {
@@ -461,6 +466,7 @@ export class MountVfs implements InodeVfs {
     let totalNodes = 0;
 
     for (const entry of this.mounts) {
+      if (entry.virtualMount) continue;
       const childSnap = entry.vfs.snapshot(name);
       childSnapshots.set(entry.mountPoint, childSnap.id);
       totalNodes += childSnap.nodeCount;
@@ -487,6 +493,7 @@ export class MountVfs implements InodeVfs {
       throw new VfsError('ENOENT', `composite snapshot not found: ${snapshotId}`, { syscall: 'rollback' });
     }
     for (const entry of this.mounts) {
+      if (entry.virtualMount) continue;
       const childId = snap.childSnapshots.get(entry.mountPoint);
       if (childId) {
         entry.vfs.rollback(childId);
@@ -506,10 +513,10 @@ export class MountVfs implements InodeVfs {
 
     const combined: DiffEntry[] = [];
     for (const entry of this.mounts) {
-      // Snapshot diffs cover sandbox + workspace mounts only; exclude `/host` mounts
-      // so host trees (e.g. `/host/mnt/c`) and `/host/...` workspace aliases are never
-      // scanned or duplicated in diff output.
-      if (isHostNamespacePath(entry.mountPoint)) continue;
+      // Snapshot diffs cover sandbox + workspace mounts only; exclude virtual mounts
+      // (e.g. `/usr/bin`) and `/host` mounts so host trees (e.g. `/host/mnt/c`) and
+      // `/host/...` workspace aliases are never scanned or duplicated in diff output.
+      if (entry.virtualMount || isHostNamespacePath(entry.mountPoint)) continue;
       const fromChild = fromSnap.childSnapshots.get(entry.mountPoint);
       if (!fromChild) continue;
       const toChild = toSnap?.childSnapshots.get(entry.mountPoint);
@@ -541,7 +548,7 @@ export class MountVfs implements InodeVfs {
   }
 
   getRev(): number {
-    return this.mounts.reduce((acc, m) => acc + m.vfs.getRev(), 0);
+    return this.mounts.reduce((acc, m) => (m.virtualMount ? acc : acc + m.vfs.getRev()), 0);
   }
 
   getChangesSince(rev: number): VfsChange[] {
@@ -553,6 +560,7 @@ export class MountVfs implements InodeVfs {
     let freedBytes = 0;
     const seen = new Set<Vfs>();
     for (const m of this.mounts) {
+      if (m.virtualMount) continue;
       if (seen.has(m.vfs)) continue;
       seen.add(m.vfs);
       const res = m.vfs.gc();
@@ -565,6 +573,7 @@ export class MountVfs implements InodeVfs {
   close(): void {
     const seen = new Set<Vfs>();
     for (const m of this.mounts) {
+      if (m.virtualMount) continue;
       if (seen.has(m.vfs)) continue;
       seen.add(m.vfs);
       m.vfs.close();

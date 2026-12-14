@@ -670,7 +670,10 @@ export class NanocellService extends Service {
     }
 
     // Apply session grants & hard-deny rules when not in danger-full-access mode
-    const extraRules: Array<{ prefix: string; access: MountAccessLevel }> = [];
+    const extraRules: Array<{ prefix: string; access: MountAccessLevel }> = [
+      // Virtual CLI catalog is always readable and never writable in any sandbox mode
+      { prefix: '/usr/bin', access: 'ro' },
+    ];
     if (policy.mode !== 'danger-full-access') {
       for (const grant of activeGrants) {
         const grantedLevel: MountAccessLevel =

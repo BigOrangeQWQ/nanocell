@@ -46,6 +46,7 @@ export function buildNanocellPromptSection(svc: NanocellService): string {
     `- You are executing inside a Nanocell sandbox (WASI Bash 5 shell over an isolated virtual filesystem).`,
     `- Default working directory & workspace: \`${workspaceGuest}\` (\`~/workspace\`). Shell commands and relative file paths start in this workspace by default. Relative paths, \`~/workspace/...\`, \`${workspaceGuest}/...\`, and the host workspace path all refer to the same live workspace files.`,
     `- Temporary scratch directory: \`${cfg.tmpPath}\` is writable in memory and isolated from the host workspace.`,
+    `- Available CLI tools: all installed sandbox CLIs across execution tiers (L1/L2/L3) are mounted in the read-only virtual directory \`/usr/bin\`. Query available tools via \`ls /usr/bin\`, \`which <cmd>\`, or reading \`/usr/bin/<cmd>\` (which reports the backing tier) before assuming a command exists or is missing.`,
   ];
 
   if (cfg.browseHostRoot) {
@@ -94,6 +95,7 @@ export function buildNanocellRuntimeContext(
     `- Workspace (default CWD): ${workspaceGuest} (~/workspace) -> host: ${workspaceHost} (${wsMode})`,
     `- DSH config: ${joinPath(cfg.agentHome, '.dsh')} (${dshMode})`,
     `- Temp scratch: ${cfg.tmpPath} (${policy.mode === 'read-only' ? 'ro' : 'rw'}, ephemeral)`,
+    `- Available CLIs: /usr/bin (ro, virtual directory listing all available L1/L2/L3 CLI tools; inspect with \`ls /usr/bin\` or \`which <cmd>\`)`,
   ];
 
   if (cfg.browseHostRoot) {

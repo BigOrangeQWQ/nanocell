@@ -17,6 +17,7 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 struct MountEntry {
     mount_point: String,
     vfs: Box<dyn Vfs>,
+    virtual_mount: bool,
 }
 
 struct CompositeSnapshot {
@@ -30,7 +31,7 @@ pub struct MountVfs {
     mounts: Vec<MountEntry>,
     snapshots: HashMap<String, CompositeSnapshot>,
     next_virtual_ino: i64,
-    virtual_inodes: HashMap<i64, (String, i64)>,
+    virtual_inodes: HashMap<i64, (String, String, i64)>,
 }
 
 impl MountVfs {
@@ -39,6 +40,7 @@ impl MountVfs {
             mounts: vec![MountEntry {
                 mount_point: "/".to_string(),
                 vfs: root,
+                virtual_mount: false,
             }],
             snapshots: HashMap::new(),
             next_virtual_ino: 1,
@@ -47,11 +49,28 @@ impl MountVfs {
     }
 
     pub fn mount(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
+        self.mount_inner(mount_point, vfs, false)
+    }
+
+    /// Mount an ephemeral virtual filesystem (such as `/usr/bin`) that is visible to
+    /// reads/stats/readdir across the VFS but excluded from snapshots, diffs, revisions,
+    /// transactions, and GC so it never perturbs user/workspace VFS state.
+    pub fn mount_virtual(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
+        self.mount_inner(mount_point, vfs, true)
+    }
+
+    fn mount_inner(
+        &mut self,
+        mount_point: &str,
+        vfs: Box<dyn Vfs>,
+        virtual_mount: bool,
+    ) -> VfsResult<()> {
         let norm = normalize_path(mount_point)?;
         self.mounts.retain(|m| m.mount_point != norm);
         self.mounts.push(MountEntry {
             mount_point: norm,
             vfs,
+            virtual_mount,
         });
         self.mounts
             .sort_by(|a, b| b.mount_point.len().cmp(&a.mount_point.len()));
@@ -460,6 +479,9 @@ impl Vfs for MountVfs {
 
     fn begin_tx(&mut self) -> VfsResult<()> {
         for m in &mut self.mounts {
+            if m.virtual_mount {
+                continue;
+            }
             m.vfs.begin_tx()?;
         }
         Ok(())
@@ -467,6 +489,9 @@ impl Vfs for MountVfs {
 
     fn commit_tx(&mut self) -> VfsResult<()> {
         for m in &mut self.mounts {
+            if m.virtual_mount {
+                continue;
+            }
             m.vfs.commit_tx()?;
         }
         Ok(())
@@ -474,6 +499,9 @@ impl Vfs for MountVfs {
 
     fn rollback_tx(&mut self) -> VfsResult<()> {
         for m in &mut self.mounts {
+            if m.virtual_mount {
+                continue;
+            }
             let _ = m.vfs.rollback_tx();
         }
         Ok(())
@@ -485,6 +513,9 @@ impl Vfs for MountVfs {
         let mut total_nodes = 0usize;
         let mut total_rev = 0i64;
         for m in &mut self.mounts {
+            if m.virtual_mount {
+                continue;
+            }
             let info = m.vfs.snapshot(name)?;
             total_nodes += info.node_count;
             total_rev += info.rev;
@@ -526,6 +557,9 @@ impl Vfs for MountVfs {
             .child_snapshots
             .clone();
         for m in &mut self.mounts {
+            if m.virtual_mount {
+                continue;
+            }
             if let Some(cid) = child_snaps.get(&m.mount_point) {
                 m.vfs.rollback(cid)?;
             }
@@ -564,10 +598,10 @@ impl Vfs for MountVfs {
 
         let mut all_diffs = Vec::new();
         for m in &mut self.mounts {
-            // Snapshot diffs cover sandbox + workspace mounts only; exclude `/host` mounts
-            // so host trees (e.g. `/host/mnt/c`) and `/host/...` workspace aliases are never
-            // scanned or duplicated in diff output.
-            if is_host_namespace_path(&m.mount_point) {
+            // Snapshot diffs cover sandbox + workspace mounts only; exclude virtual mounts
+            // (e.g. `/usr/bin`) and `/host` mounts so host trees (e.g. `/host/mnt/c`) and
+            // `/host/...` workspace aliases are never scanned or duplicated in diff output.
+            if m.virtual_mount || is_host_namespace_path(&m.mount_point) {
                 continue;
             }
             if let Some(from_cid) = from_children.get(&m.mount_point) {
@@ -606,6 +640,9 @@ impl Vfs for MountVfs {
     fn get_rev(&mut self) -> VfsResult<i64> {
         let mut total = 0i64;
         for m in &mut self.mounts {
+            if m.virtual_mount {
+                continue;
+            }
             total += m.vfs.get_rev()?;
         }
         Ok(total)
@@ -614,6 +651,9 @@ impl Vfs for MountVfs {
     fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
         let mut out = Vec::new();
         for m in &mut self.mounts {
+            if m.virtual_mount {
+                continue;
+            }
             for mut ch in m.vfs.get_changes_since(rev)? {
                 if m.mount_point != "/" {
                     ch.path = join_path(&[&m.mount_point, &ch.path])?;
@@ -628,6 +668,9 @@ impl Vfs for MountVfs {
     fn gc(&mut self) -> VfsResult<GcResult> {
         let mut res = GcResult::default();
         for m in &mut self.mounts {
+            if m.virtual_mount {
+                continue;
+            }
             let g = m.vfs.gc()?;
             res.removed_blobs += g.removed_blobs;
             res.freed_bytes += g.freed_bytes;
@@ -640,7 +683,7 @@ impl Vfs for MountVfs {
     }
 
     fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, follow_last, 0)?;
+        let (idx, inner, resolved) = self.resolve_across_mounts(path, follow_last, 0)?;
         if !self.mounts[idx].vfs.supports_inode() {
             return Err(VfsError::new(
                 VfsErrorCode::Einval,
@@ -652,12 +695,12 @@ impl Vfs for MountVfs {
         let mp = self.mounts[idx].mount_point.clone();
         let v_ino = self.next_virtual_ino;
         self.next_virtual_ino += 1;
-        self.virtual_inodes.insert(v_ino, (mp, inner_ino));
+        self.virtual_inodes.insert(v_ino, (mp, resolved, inner_ino));
         Ok(v_ino)
     }
 
     fn close_inode(&mut self, ino: i64) {
-        if let Some((mp, inner_ino)) = self.virtual_inodes.remove(&ino) {
+        if let Some((mp, _, inner_ino)) = self.virtual_inodes.remove(&ino) {
             if let Some(idx) = self.mount_idx_by_point(&mp) {
                 self.mounts[idx].vfs.close_inode(inner_ino);
             }
@@ -665,7 +708,7 @@ impl Vfs for MountVfs {
     }
 
     fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
-        let (mp, inner_ino) = self
+        let (mp, _, inner_ino) = self
             .virtual_inodes
             .get(&ino)
             .cloned()
@@ -677,7 +720,7 @@ impl Vfs for MountVfs {
     }
 
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        let (mp, inner_ino) = self
+        let (mp, _, inner_ino) = self
             .virtual_inodes
             .get(&ino)
             .cloned()
@@ -691,7 +734,7 @@ impl Vfs for MountVfs {
     }
 
     fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        let (mp, inner_ino) = self
+        let (mp, _, inner_ino) = self
             .virtual_inodes
             .get(&ino)
             .cloned()
@@ -705,7 +748,7 @@ impl Vfs for MountVfs {
     }
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        let (mp, inner_ino) = self
+        let (mp, _, inner_ino) = self
             .virtual_inodes
             .get(&ino)
             .cloned()
@@ -717,7 +760,7 @@ impl Vfs for MountVfs {
     }
 
     fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
-        let (mp, inner_ino) = self
+        let (mp, _, inner_ino) = self
             .virtual_inodes
             .get(&ino)
             .cloned()
@@ -729,7 +772,7 @@ impl Vfs for MountVfs {
     }
 
     fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
-        let (mp, inner_ino) = self
+        let (mp, _, inner_ino) = self
             .virtual_inodes
             .get(&ino)
             .cloned()
@@ -741,7 +784,7 @@ impl Vfs for MountVfs {
     }
 
     fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
-        let (mp, inner_ino) = self
+        let (mp, full_path, inner_ino) = self
             .virtual_inodes
             .get(&ino)
             .cloned()
@@ -749,6 +792,22 @@ impl Vfs for MountVfs {
         let idx = self
             .mount_idx_by_point(&mp)
             .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
-        self.mounts[idx].vfs.readdir_inode(inner_ino)
+        let list = self.mounts[idx].vfs.readdir_inode(inner_ino)?;
+        let extra = self.direct_child_mount_names(&full_path)?;
+        if extra.is_empty() {
+            return Ok(list);
+        }
+        let mut merged: BTreeMap<String, VfsDirent> = BTreeMap::new();
+        for e in list {
+            merged.insert(e.name.clone(), e);
+        }
+        for name in extra {
+            merged.entry(name.clone()).or_insert(VfsDirent {
+                name,
+                file_type: FileType::Dir,
+                ino: 0,
+            });
+        }
+        Ok(merged.into_values().collect())
     }
 }

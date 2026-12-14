@@ -1,5 +1,8 @@
 pub mod aot;
 pub mod builtins;
+pub mod builtins_fs;
+pub mod builtins_inspect;
+pub mod builtins_zip;
 pub mod engine;
 pub mod fs_p3;
 pub mod grep_adapter;

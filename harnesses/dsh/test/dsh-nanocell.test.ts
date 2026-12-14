@@ -1482,6 +1482,8 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
       const sectionText = sections.get('nanocell:sandbox')!.text();
       expect(sectionText).toContain('/home/agent/workspace');
       expect(sectionText).toContain('nanocell_request_host_access');
+      expect(sectionText).toContain('/usr/bin');
+      expect(sectionText).toContain('ls /usr/bin');
 
       // Dynamic context includes session workspace and updates live when grants change
       const beforeGrant = contexts.get('nanocell:workspace')!.text({
@@ -1489,7 +1491,35 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
       });
       expect(beforeGrant).toContain(fs.realpathSync(workspaceDir));
       expect(beforeGrant).toContain('/home/agent/workspace');
+      expect(beforeGrant).toContain('/usr/bin');
       expect(beforeGrant).not.toContain('Authorized extra host folders');
+
+      // Virtual /usr/bin CLI catalog is accessible via BOTH ctx.fs and ctx.shell even with browseHostRoot=true
+      const usrBinTarget = await ctx.fs.resolve('/usr/bin');
+      const usrBinEntries = (await ctx.fs.listDir(usrBinTarget)).map((e) => e.name);
+      expect(usrBinEntries).toContain('node');
+      expect(usrBinEntries).toContain('jq');
+      expect(usrBinEntries).toContain('unzip');
+      expect(usrBinEntries).toContain('which');
+      expect(usrBinEntries).toContain('bash');
+      const jqStubTarget = await ctx.fs.resolve('/usr/bin/jq');
+      expect(await ctx.fs.readText(jqStubTarget)).toContain('# tier: l2');
+      // Writing to /usr/bin must be denied
+      const forbiddenBinFile = await ctx.fs.resolve('/usr/bin/malicious');
+      await expect(
+        ctx.fs.writeText(forbiddenBinFile, 'bad', { kind: 'createIfAbsent' })
+      ).rejects.toMatchObject({ code: 'FS_SANDBOX_DENIED' });
+
+      const cliCheck = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: 'ls /usr/bin | grep -E "^(node|jq|unzip|du|df|tree|file|xxd|which|bash)$" | sort && which unzip && bash -c "echo SUB_OK"',
+          })
+        )
+      ).result();
+      expect(cliCheck.exitCode).toBe(0);
+      expect(cliCheck.stdout.text).toContain('/usr/bin/unzip\n');
+      expect(cliCheck.stdout.text).toContain('SUB_OK\n');
 
       ctx.nanocell.accessGrants.setGrant('sess-p', extraDir, 'write');
       const afterGrant = contexts.get('nanocell:workspace')!.text({

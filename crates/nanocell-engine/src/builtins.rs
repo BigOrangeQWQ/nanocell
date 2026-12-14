@@ -16,6 +16,14 @@ pub enum NativeBuiltinKind {
     Gzip,
     Gunzip,
     Zcat,
+    Du,
+    Df,
+    Chmod,
+    Tree,
+    File,
+    Xxd,
+    Zip,
+    Unzip,
 }
 
 fn resolve_path(cwd: &str, p: &str) -> String {
@@ -105,6 +113,38 @@ pub async fn run_native_builtin(
         }
         NativeBuiltinKind::Zcat => {
             run_gzip_family(GzipFlavor::Zcat, ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
+        }
+        NativeBuiltinKind::Du => {
+            crate::builtins_fs::run_du(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Df => {
+            crate::builtins_fs::run_df(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Chmod => {
+            crate::builtins_fs::run_chmod(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Tree => {
+            crate::builtins_fs::run_tree(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::File => {
+            crate::builtins_inspect::run_file(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Xxd => {
+            crate::builtins_inspect::run_xxd(
+                ctx,
+                args,
+                &stdin_pipe,
+                &stdout_pipe,
+                &stderr_pipe,
+                &extra_fds,
+            )
+            .await
+        }
+        NativeBuiltinKind::Zip => {
+            crate::builtins_zip::run_zip(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Unzip => {
+            crate::builtins_zip::run_unzip(ctx, args, &stdout_pipe, &stderr_pipe).await
         }
     }
 }

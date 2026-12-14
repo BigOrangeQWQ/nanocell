@@ -1516,6 +1516,61 @@ impl NativeVfs {
         Ok(())
     }
 
+    /// Mount (or atomically replace) a read-only in-memory virtual directory (e.g. `/usr/bin`)
+    /// populated with executable (`0o755`) text stub files. Excluded from snapshots, diffs,
+    /// revisions, and GC so it never perturbs workspace or sandbox state.
+    #[napi]
+    pub fn mount_virtual_files(
+        &self,
+        guest_path: String,
+        files: HashMap<String, String>,
+    ) -> Result<()> {
+        let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
+        if norm_guest == "/" || norm_guest == "/dev" || norm_guest.starts_with("/dev/") {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("cannot mount virtual files at reserved path '{norm_guest}'"),
+            ));
+        }
+
+        let mut mem = MemoryVfs::new();
+        let mut sorted: Vec<(String, String)> = files.into_iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, content) in sorted {
+            let rel = name.trim_start_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            let file_path = format!("/{rel}");
+            mem.write_file(
+                &file_path,
+                content.as_bytes(),
+                WriteFileOptions {
+                    recursive: true,
+                    mode: Some(0o755),
+                },
+            )
+            .map_err(vfs_err_to_napi)?;
+        }
+
+        let ro_policy = PolicyVfs::new(
+            mem,
+            PolicyVfsOptions {
+                rules: Vec::new(),
+                default_access: FsAccessLevel::Ro,
+                on_audit: None,
+            },
+        )
+        .map_err(vfs_err_to_napi)?;
+
+        self.mount_root
+            .lock()
+            .unwrap()
+            .mount_virtual(&norm_guest, Box::new(ro_policy))
+            .map_err(vfs_err_to_napi)?;
+        Ok(())
+    }
+
     /// Mount an alias path pointing to the exact same underlying overlay instance as an existing
     /// host mount (zero duplication). Useful when host `/` is mounted at `/host` and `/host/<cwd>`
     /// must share the exact same live CoW upper as `/home/agent/workspace`.
