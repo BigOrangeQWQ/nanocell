@@ -1,0 +1,10 @@
+{
+  "meta": {
+    "title": "Nanocell sandbox",
+    "description": "Run the agent's files and shell commands inside a Nanocell sandbox: a transactional SQLite virtual filesystem plus an L2 WASI Brush shell, replacing the local filesystem and shell providers."
+  },
+  "panel": {
+    "title": "Host Access",
+    "description": "Approve or revoke session-scoped read/write permissions for host directories outside the workspace."
+  }
+}

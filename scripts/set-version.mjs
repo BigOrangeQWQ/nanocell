@@ -40,6 +40,8 @@ const packageJsonPaths = [
   'packages/native/npm/linux-x64-gnu/package.json',
   'packages/native/npm/linux-arm64-gnu/package.json',
   'packages/native/npm/win32-x64-msvc/package.json',
+  'harnesses/runtime/package.json',
+  'harnesses/dsh/package.json',
 ];
 
 for (const rel of packageJsonPaths) {

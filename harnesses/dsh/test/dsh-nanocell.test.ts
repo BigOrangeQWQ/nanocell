@@ -1,0 +1,1731 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import * as vm from 'node:vm';
+import * as React from 'react';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Context } from '@deepseek-ai/cordis';
+import { FsError } from '@deepseek-ai/dsh-fs';
+import { parsePatch } from '@deepseek-ai/dsh-fs-patch';
+import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox';
+import type { SessionId } from '@deepseek-ai/dsh-session';
+import dshNanocell, {
+  BoundedOutputCollector,
+  NANOCELL_ACCESS_CHANNEL,
+  NANOCELL_ACCESS_DECIDE,
+  NANOCELL_ACCESS_LIST,
+  NANOCELL_ACCESS_REVOKE,
+  NANOCELL_ACCESS_SET_GRANT,
+  NanocellFileSystem,
+  NanocellService,
+  NanocellShellExecutor,
+  toPosixHostPath,
+} from '../src/index.js';
+import * as accessClient from '../src/client/index.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('@nanocell/dsh-nanocell Cordis plugin', () => {
+  it('registers ctx.nanocell, ctx.fs, and ctx.shell and reclaims all resources on Cordis dispose/reload', async () => {
+    const base = makeTempDir('dsh-nc-lifecycle-');
+    const workspaceDir = path.join(base, 'repo');
+    const dshHomeDir = path.join(base, '.dsh');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, 'hello.txt'), 'world\n');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: dshHomeDir,
+      mode: 'workspace-write',
+    });
+    await fiber;
+
+    expect(ctx.get('nanocell')).toBeInstanceOf(NanocellService);
+    expect(ctx.get('fs')).toBeInstanceOf(NanocellFileSystem);
+    expect(ctx.get('shell')).toBeInstanceOf(NanocellShellExecutor);
+    expect(ctx.fs.sandboxMode).toBe('workspace-write');
+    expect(ctx.shell.sandboxMode).toBe('workspace-write');
+    expect(ctx.shell.program).toEqual({ dialect: 'bash', executable: 'brush' });
+
+    // Materialize a cell via ctx.fs
+    const target = await ctx.fs.resolve('hello.txt');
+    expect(await ctx.fs.readText(target)).toBe('world\n');
+    expect(ctx.nanocell.manager.size).toBe(1);
+
+    // Reloading the plugin must dispose the old cell and start clean
+    const oldCell = ctx.nanocell.listCells()[0]!.cell;
+    await fiber.restart();
+    expect(oldCell.isDisposed).toBe(true);
+    expect(ctx.get('nanocell')).toBeInstanceOf(NanocellService);
+    expect(ctx.nanocell.manager.size).toBe(0);
+
+    // Full Cordis disposal removes all services and reclaims cells
+    const target2 = await ctx.fs.resolve('hello.txt');
+    expect(await ctx.fs.readText(target2)).toBe('world\n');
+    const secondCell = ctx.nanocell.listCells()[0]!.cell;
+    await fiber.dispose();
+    expect(secondCell.isDisposed).toBe(true);
+    expect(ctx.get('nanocell')).toBeUndefined();
+    expect(ctx.get('fs')).toBeUndefined();
+    expect(ctx.get('shell')).toBeUndefined();
+  });
+
+  it('keeps ctx.fs and ctx.shell atomically consistent across aliases, /tmp, and ~/.dsh', async () => {
+    const base = makeTempDir('dsh-nc-shared-');
+    const workspaceDir = path.join(base, 'repo');
+    const dshHomeDir = path.join(base, '.dsh');
+    const extraDir = path.join(base, 'ref-docs');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+    fs.mkdirSync(extraDir, { recursive: true });
+
+    fs.writeFileSync(path.join(workspaceDir, 'seed.txt'), 'seed\n');
+    fs.writeFileSync(path.join(dshHomeDir, 'settings.json'), '{"ok":true}\n');
+    fs.writeFileSync(path.join(dshHomeDir, '.credentials.yaml'), 'secret: 123\n');
+    fs.writeFileSync(path.join(extraDir, 'note.txt'), 'reference\n');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: dshHomeDir,
+      extraMounts: [{ hostDir: extraDir, mode: 'ro' }],
+      mode: 'workspace-write',
+      workspaceSync: 'auto-commit',
+    });
+    await fiber;
+
+    try {
+      const canonicalWs = fs.realpathSync(workspaceDir);
+      const posixWs = toPosixHostPath(canonicalWs);
+      const posixExtra = toPosixHostPath(fs.realpathSync(extraDir));
+
+      // All path spellings resolve to the EXACT same opaque FsTargetKey
+      const tRel = await ctx.fs.resolve('seed.txt');
+      const tTilde = await ctx.fs.resolve('~/workspace/seed.txt');
+      const tHost = await ctx.fs.resolve(path.join(workspaceDir, 'seed.txt'));
+      const tHostPrefix = await ctx.fs.resolve(`/host${posixWs}/seed.txt`);
+      expect(tRel.targetKey).toBe(tTilde.targetKey);
+      expect(tRel.targetKey).toBe(tHost.targetKey);
+      expect(tRel.targetKey).toBe(tHostPrefix.targetKey);
+      // processPath returns canonical host OS path so DSH workspace.attachSession(sessionId)
+      // matches realpathNormalize(header.cwd) === workspace.path across multiple sessions
+      expect(ctx.fs.processPath(tRel)).toBe(path.join(canonicalWs, 'seed.txt'));
+      expect(ctx.fs.processPathFromHostPath(path.join(workspaceDir, 'seed.txt'))).toBe(
+        path.join(canonicalWs, 'seed.txt')
+      );
+      const tTmp = await ctx.fs.resolve('/tmp/ephemeral.txt');
+      expect(ctx.fs.processPath(tTmp)).toBe('/tmp/ephemeral.txt');
+
+      // Write via ctx.fs -> immediately visible in ctx.shell AND committed to host disk
+      const newTarget = await ctx.fs.resolve('from-fs.txt');
+      await ctx.fs.writeText(newTarget, 'hello from fs\n', { kind: 'createIfAbsent' });
+      expect(fs.readFileSync(path.join(workspaceDir, 'from-fs.txt'), 'utf8')).toBe('hello from fs\n');
+
+      const spec = ctx.shell.resolve({
+        command: [
+          'cat ~/workspace/from-fs.txt',
+          'echo "hello from shell" > ~/workspace/from-shell.txt',
+          `cat "${posixExtra}/note.txt"`,
+          'cat ~/.dsh/settings.json',
+          'tmpf=$(mktemp /tmp/dsh.XXXXXX) && echo "tmp-ok" > "$tmpf" && cat "$tmpf"',
+        ].join(' && '),
+      });
+      const exec = await ctx.shell.execute(spec);
+      const run = await exec.result();
+      expect(run.exitCode).toBe(0);
+      expect(run.timedOut).toBe(false);
+      expect(run.aborted).toBe(false);
+      expect(run.sandbox).toEqual({
+        mode: 'workspace-write',
+        denied: false,
+        enforcement: 'full',
+      });
+      expect(run.stdout.text).toContain('hello from fs');
+      expect(run.stdout.text).toContain('reference');
+      expect(run.stdout.text).toContain('{"ok":true}');
+      expect(run.stdout.text).toContain('tmp-ok');
+
+      // Shell write immediately visible via ctx.fs AND on host disk
+      const shellTarget = await ctx.fs.resolve('from-shell.txt');
+      expect(await ctx.fs.readText(shellTarget)).toBe('hello from shell\n');
+      expect(fs.readFileSync(path.join(workspaceDir, 'from-shell.txt'), 'utf8')).toBe(
+        'hello from shell\n'
+      );
+
+      // ~/.dsh/.credentials.yaml is blocked in BOTH ctx.fs and ctx.shell
+      const credTarget = await ctx.fs.resolve('~/.dsh/.credentials.yaml');
+      await expect(ctx.fs.readText(credTarget)).rejects.toMatchObject({
+        code: 'FS_PERMISSION_DENIED',
+      });
+      const credShell = await (
+        await ctx.shell.execute(ctx.shell.resolve({ command: 'cat ~/.dsh/.credentials.yaml' }))
+      ).result();
+      expect(credShell.exitCode).not.toBe(0);
+      expect(credShell.sandbox?.denied).toBe(true);
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('implements full DSH FileSystem contract: guards, editText, patchText, moveFile, deleteFile, streaming, binary rejection, locks', async () => {
+    const workspaceDir = makeTempDir('dsh-nc-fs-contract-');
+    fs.writeFileSync(path.join(workspaceDir, 'crlf.txt'), 'line1\r\nline2\r\nline3\r\n');
+    fs.writeFileSync(path.join(workspaceDir, 'bin.dat'), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mode: 'workspace-write',
+    });
+    await fiber;
+
+    try {
+      const crlfTarget = await ctx.fs.resolve('crlf.txt');
+      const binTarget = await ctx.fs.resolve('bin.dat');
+      const wsDir = await ctx.fs.resolve('.');
+
+      expect(ctx.fs.contains(wsDir, crlfTarget)).toBe(true);
+      expect(ctx.fs.fileUrl(crlfTarget)).toBe(
+        pathToFileURL(path.join(fs.realpathSync(workspaceDir), 'crlf.txt')).href
+      );
+
+      // listDir sorted & content-free
+      const entries = await ctx.fs.listDir(wsDir);
+      expect(entries.map((e) => e.name)).toEqual(['bin.dat', 'crlf.txt']);
+
+      // Binary rejection on readText & streamText
+      await expect(ctx.fs.readText(binTarget)).rejects.toMatchObject({ code: 'FS_NOT_TEXT' });
+      const binStream = await ctx.fs.streamText(binTarget);
+      await expect(
+        (async () => {
+          for await (const _ of binStream) {
+            // drain
+          }
+        })()
+      ).rejects.toMatchObject({ code: 'FS_NOT_TEXT' });
+
+      // readBytes & readByteRange & FS_TOO_LARGE
+      expect(Array.from(await ctx.fs.readBytes(binTarget, undefined, 16))).toEqual([0, 1, 2, 255]);
+      await expect(ctx.fs.readBytes(binTarget, undefined, 2)).rejects.toMatchObject({
+        code: 'FS_TOO_LARGE',
+      });
+      expect(
+        Array.from(await ctx.fs.readByteRange(binTarget, { offset: 1, length: 2 }))
+      ).toEqual([1, 2]);
+
+      // streamText reads full text cleanly
+      let streamed = '';
+      for await (const chunk of await ctx.fs.streamText(crlfTarget)) {
+        streamed += chunk;
+      }
+      expect(streamed).toBe('line1\r\nline2\r\nline3\r\n');
+
+      // writeText guards: createIfAbsent on existing -> FS_NOT_OBSERVED
+      await expect(
+        ctx.fs.writeText(crlfTarget, 'x', { kind: 'createIfAbsent' })
+      ).rejects.toMatchObject({ code: 'FS_NOT_OBSERVED' });
+
+      // editText preserves CRLF on disk & returns LF-normalized before/after
+      const info1 = await ctx.fs.stat(crlfTarget);
+      expect(info1?.type).toBe('file');
+      const editOut = await ctx.fs.editText(
+        crlfTarget,
+        { oldString: 'line2', newString: 'LINE_TWO', replaceAll: false },
+        { version: info1!.version }
+      );
+      expect(editOut.before).toBe('line1\nline2\nline3\n');
+      expect(editOut.after).toBe('line1\nLINE_TWO\nline3\n');
+      expect(fs.readFileSync(path.join(workspaceDir, 'crlf.txt'), 'utf8')).toBe(
+        'line1\r\nLINE_TWO\r\nline3\r\n'
+      );
+
+      // Stale version fails with FS_STALE_VERSION
+      await expect(
+        ctx.fs.editText(
+          crlfTarget,
+          { oldString: 'line1', newString: 'L1', replaceAll: false },
+          { version: info1!.version }
+        )
+      ).rejects.toMatchObject({ code: 'FS_STALE_VERSION' });
+
+      // Concurrent edit serialization: only one wins with the same version
+      const [r1, r2] = await Promise.allSettled([
+        ctx.fs.editText(
+          crlfTarget,
+          { oldString: 'line1', newString: 'first', replaceAll: false },
+          { version: editOut.version }
+        ),
+        ctx.fs.editText(
+          crlfTarget,
+          { oldString: 'line1', newString: 'second', replaceAll: false },
+          { version: editOut.version }
+        ),
+      ]);
+      const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+      const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+        code: 'FS_STALE_VERSION',
+      });
+
+      // patchText using real @deepseek-ai/dsh-fs-patch parser
+      const currentInfo = await ctx.fs.stat(crlfTarget);
+      const parsed = parsePatch(
+        [
+          '*** Begin Patch',
+          '*** Update File: crlf.txt',
+          '@@',
+          ' LINE_TWO',
+          '-line3',
+          '+line3-patched',
+          '*** End Patch',
+        ].join('\n')
+      );
+      expect(parsed).toHaveLength(1);
+      const op = parsed[0]!;
+      expect(op.kind).toBe('update');
+      if (op.kind === 'update') {
+        const patchOut = await ctx.fs.patchText(crlfTarget, op.hunks, {
+          version: currentInfo!.version,
+        });
+        expect(patchOut.after).toContain('line3-patched');
+        expect(fs.readFileSync(path.join(workspaceDir, 'crlf.txt'), 'utf8')).toContain(
+          'line3-patched\r\n'
+        );
+
+        // moveFile to new path + delete source
+        const movedTarget = await ctx.fs.resolve('moved.txt');
+        const moveRes = await ctx.fs.moveFile(crlfTarget, movedTarget, {
+          expectedSource: { version: patchOut.version },
+          expectedDestination: { kind: 'createIfAbsent' },
+        });
+        expect(moveRes.sourceDeleted).toBe(true);
+        expect(await ctx.fs.stat(crlfTarget)).toBeUndefined();
+        expect(await ctx.fs.readText(movedTarget)).toContain('line3-patched');
+
+        // moveFile to self -> FS_SAME_TARGET
+        await expect(ctx.fs.moveFile(movedTarget, movedTarget, {})).rejects.toMatchObject({
+          code: 'FS_SAME_TARGET',
+        });
+
+        // deleteFile removes file
+        const delRes = await ctx.fs.deleteFile(movedTarget, {
+          version: moveRes.destination.version,
+        });
+        expect(delRes.before).toContain('line3-patched');
+        expect(await ctx.fs.stat(movedTarget)).toBeUndefined();
+      }
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('enforces per-call SandboxExecutionPolicy (read-only vs workspace-write + additionalWritableRoots)', async () => {
+    const base = makeTempDir('dsh-nc-policy-');
+    const workspaceDir = path.join(base, 'repo');
+    const extraWritable = path.join(base, 'shared-out');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(extraWritable, { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, 'a.txt'), 'initial\n');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mode: 'read-only',
+    });
+    await fiber;
+
+    try {
+      const target = await ctx.fs.resolve('a.txt');
+
+      // 1. Default read-only blocks ctx.fs.writeText with FS_SANDBOX_DENIED
+      await expect(ctx.fs.writeText(target, 'blocked\n')).rejects.toBeInstanceOf(FsError);
+      await expect(ctx.fs.writeText(target, 'blocked\n')).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+
+      // 2. Default read-only blocks ctx.shell write and reports sandbox.denied = true
+      const roShell = await (
+        await ctx.shell.execute(ctx.shell.resolve({ command: 'echo blocked > ~/workspace/a.txt' }))
+      ).result();
+      expect(roShell.exitCode).not.toBe(0);
+      expect(roShell.sandbox).toEqual({
+        mode: 'read-only',
+        denied: true,
+        enforcement: 'full',
+      });
+
+      // 3. Per-call workspace-write with additionalWritableRoots allows both workspace and extra root
+      const writePolicy: SandboxExecutionPolicy = {
+        mode: 'workspace-write',
+        workspaceRoot: workspaceDir,
+        additionalWritableRoots: [extraWritable],
+      };
+      await ctx.fs.writeText(target, 'allowed\n', undefined, undefined, writePolicy);
+      expect(fs.readFileSync(path.join(workspaceDir, 'a.txt'), 'utf8')).toBe('allowed\n');
+
+      const extraPosix = toPosixHostPath(fs.realpathSync(extraWritable));
+      const extraShell = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: `echo "extra-ok" > "${extraPosix}/out.txt"`,
+            sandboxPolicy: writePolicy,
+          })
+        )
+      ).result();
+      expect(extraShell.exitCode).toBe(0);
+      expect(extraShell.sandbox?.denied).toBe(false);
+      expect(fs.readFileSync(path.join(extraWritable, 'out.txt'), 'utf8').trim()).toBe('extra-ok');
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('supports ShellExecutor env scrubbing, dshEnv precedence, incremental reads, timeout, and abort', async () => {
+    const workspaceDir = makeTempDir('dsh-nc-shell-');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mode: 'workspace-write',
+    });
+    await fiber;
+
+    try {
+      // Warm up L2 AOT cache before timed tests
+      const warm = await (await ctx.shell.execute(ctx.shell.resolve({ command: 'echo warm' }))).result();
+      expect(warm.exitCode).toBe(0);
+
+      // dshEnv overrides caller env DSH_* entries
+      const envSpec = ctx.shell.resolve({
+        command: 'echo "$DSH_SESSION_ID:$CUSTOM_VAR:$HOME:$TMPDIR"',
+        env: {
+          DSH_SESSION_ID: 'spoofed',
+          CUSTOM_VAR: 'hello',
+        },
+        dshEnv: {
+          DSH_SESSION_ID: 'trusted-123',
+        },
+      });
+      const envProc = await ctx.shell.execute(envSpec);
+      const envRes = await envProc.result();
+      expect(envRes.exitCode).toBe(0);
+      expect(envRes.stdout.text.trim()).toBe('trusted-123:hello:/home/agent:/tmp');
+
+      // Non-zero exit resolves cleanly (does not reject)
+      const nzRes = await (
+        await ctx.shell.execute(ctx.shell.resolve({ command: 'echo err >&2; exit 7' }))
+      ).result();
+      expect(nzRes.exitCode).toBe(7);
+      expect(nzRes.stderr.text.trim()).toBe('err');
+
+      // Incremental readOutput vs non-consuming observed
+      const ioProc = await ctx.shell.execute(
+        ctx.shell.resolve({ command: 'echo out1; echo err1 >&2' })
+      );
+      await ioProc.done;
+      const delta1 = ioProc.readOutput();
+      expect(delta1.delta).toContain('out1');
+      expect(delta1.delta).toContain('[stderr]\nerr1');
+      // Second readOutput delivers no duplicate bytes
+      const delta2 = ioProc.readOutput();
+      expect(delta2.delta).toBe('');
+      // Independent observed reader still sees full streams from byte 0
+      expect(ioProc.observed.stdout.readFrom(0).text.trim()).toBe('out1');
+      expect(ioProc.observed.stderr.readFrom(0).text.trim()).toBe('err1');
+
+      // Pre-aborted caller signal -> aborted: true, timedOut: false
+      const ac = new AbortController();
+      ac.abort();
+      const abortRes = await (
+        await ctx.shell.execute(ctx.shell.resolve({ command: 'echo never', signal: ac.signal }))
+      ).result();
+      expect(abortRes.aborted).toBe(true);
+      expect(abortRes.timedOut).toBe(false);
+      expect(abortRes.exitCode).toBeNull();
+
+      // Timeout -> timedOut: true, aborted: false
+      const timeoutRes = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: 'i=0; while [ $i -lt 500000 ]; do i=$((i + 1)); done',
+            timeoutMs: 150,
+          })
+        )
+      ).result();
+      expect(timeoutRes.timedOut).toBe(true);
+      expect(timeoutRes.aborted).toBe(false);
+      expect(timeoutRes.timeoutMs).toBe(150);
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('isolates concurrent sessions in staged-cow mode without leaking to host disk', async () => {
+    const workspaceDir = makeTempDir('dsh-nc-staged-');
+    fs.writeFileSync(path.join(workspaceDir, 'state.txt'), 'init\n');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mode: 'workspace-write',
+      workspaceSync: 'staged-cow',
+    });
+    await fiber;
+
+    try {
+      const policyA: SandboxExecutionPolicy = {
+        mode: 'workspace-write',
+        workspaceRoot: workspaceDir,
+        sessionId: 'sess-alpha' as SessionId,
+      };
+      const policyB: SandboxExecutionPolicy = {
+        mode: 'workspace-write',
+        workspaceRoot: workspaceDir,
+        sessionId: 'sess-beta' as SessionId,
+      };
+
+      await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: 'echo alpha > ~/workspace/state.txt',
+            sandboxPolicy: policyA,
+          })
+        )
+      ).result();
+
+      const readB = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: 'cat ~/workspace/state.txt',
+            sandboxPolicy: policyB,
+          })
+        )
+      ).result();
+
+      expect(readB.stdout.text.trim()).toBe('init');
+      expect(fs.readFileSync(path.join(workspaceDir, 'state.txt'), 'utf8')).toBe('init\n');
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('BoundedOutputCollector retains exact tail and marks lossy when offsets slide out', () => {
+    const col = new BoundedOutputCollector(5);
+    col.appendText('abc');
+    const r1 = col.readFrom(0);
+    expect(r1).toEqual({ text: 'abc', nextOffset: 3, lossy: false });
+
+    col.appendText('defghij'); // total = 10, retained tail = 'fghij' (offset 5..10)
+    const r2 = col.readFrom(r1.nextOffset); // offset 3 < headOffset 5 -> lossy!
+    expect(r2).toEqual({ text: 'fghij', nextOffset: 10, lossy: true });
+
+    const r3 = col.readFrom(r2.nextOffset);
+    expect(r3).toEqual({ text: '', nextOffset: 10, lossy: false });
+    expect(col.toCollectedOutput()).toEqual({ text: 'fghij', truncated: true });
+  });
+
+  it('preserves lstat symlink detection via host paths, enforces writeBytes & editText errors, and guards denied moveFile source', async () => {
+    const base = makeTempDir('dsh-nc-edge-');
+    const workspaceDir = path.join(base, 'repo');
+    const dshHomeDir = path.join(base, '.dsh');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, 'real.txt'), 'foo bar foo\n');
+    fs.symlinkSync('real.txt', path.join(workspaceDir, 'link.txt'));
+    fs.writeFileSync(path.join(dshHomeDir, 'settings.json'), '{"ro":true}\n');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: dshHomeDir,
+      mode: 'workspace-write',
+    });
+    await fiber;
+
+    try {
+      // lstat on in-workspace symlink returns 'symlink' via BOTH relative and raw host path
+      const lRel = await ctx.fs.lstat('link.txt');
+      const lHost = await ctx.fs.lstat(path.join(workspaceDir, 'link.txt'));
+      expect(lRel?.type).toBe('symlink');
+      expect(lHost?.type).toBe('symlink');
+
+      // lstat on regular file via host path returns 'file' (intermediate mirror symlink is followed)
+      const lFile = await ctx.fs.lstat(path.join(workspaceDir, 'real.txt'));
+      expect(lFile?.type).toBe('file');
+      expect(await ctx.fs.lstat('nonexistent.txt')).toBeUndefined();
+
+      // writeBytes stores arbitrary binary verbatim
+      const binTarget = await ctx.fs.resolve('raw.bin');
+      const payload = new Uint8Array([0x00, 0xde, 0xad, 0xbe, 0xef]);
+      const wb = await ctx.fs.writeBytes(binTarget, payload, { kind: 'createIfAbsent' });
+      expect(wb.operation).toBe('create');
+      expect(Array.from(await ctx.fs.readBytes(binTarget, undefined, 64))).toEqual(
+        Array.from(payload)
+      );
+
+      // editText: FS_AMBIGUOUS_EDIT, replaceAll, FS_EDIT_NOT_FOUND
+      const realTarget = await ctx.fs.resolve('real.txt');
+      await expect(
+        ctx.fs.editText(realTarget, { oldString: 'foo', newString: 'baz', replaceAll: false })
+      ).rejects.toMatchObject({ code: 'FS_AMBIGUOUS_EDIT' });
+      await expect(
+        ctx.fs.editText(realTarget, { oldString: 'missing', newString: 'x', replaceAll: false })
+      ).rejects.toMatchObject({ code: 'FS_EDIT_NOT_FOUND' });
+      const repAll = await ctx.fs.editText(realTarget, {
+        oldString: 'foo',
+        newString: 'baz',
+        replaceAll: true,
+      });
+      expect(repAll.after).toBe('baz bar baz\n');
+
+      // moveFile from read-only ~/.dsh to writable ~/workspace MUST fail with FS_SANDBOX_DENIED
+      // and MUST NOT leave a copied destination behind
+      const roSrc = await ctx.fs.resolve('~/.dsh/settings.json');
+      const dst = await ctx.fs.resolve('copied-from-dsh.json');
+      await expect(ctx.fs.moveFile(roSrc, dst, {})).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+      expect(await ctx.fs.stat(dst)).toBeUndefined();
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('kills and awaits in-flight shell executions on Cordis fiber.dispose() and delegates to ctx.sandboxPolicy when present', async () => {
+    const workspaceDir = makeTempDir('dsh-nc-dispose-inflight-');
+    fs.writeFileSync(path.join(workspaceDir, 'f.txt'), 'ok\n');
+
+    const ctx = new Context();
+
+    // Provide a lightweight sandboxPolicy service in Cordis to verify dynamic delegation
+    let dynamicMode: 'read-only' | 'workspace-write' = 'read-only';
+    const policyDisposer = ctx.provide('sandboxPolicy', {
+      get defaultMode() {
+        return dynamicMode;
+      },
+      workspaceRoot: workspaceDir,
+      resolve: () => ({
+        mode: dynamicMode,
+        workspaceRoot: workspaceDir,
+      }),
+    } as never);
+
+    const fiber = ctx.plugin(dshNanocell, {
+      mountDshHome: false,
+    });
+    await fiber;
+
+    try {
+      expect(ctx.fs.sandboxMode).toBe('read-only');
+      expect(ctx.shell.sandboxMode).toBe('read-only');
+
+      const t = await ctx.fs.resolve('f.txt');
+      await expect(ctx.fs.writeText(t, 'no\n')).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+
+      // Switch policy dynamically to workspace-write
+      dynamicMode = 'workspace-write';
+      await ctx.fs.writeText(t, 'yes\n');
+      expect(await ctx.fs.readText(t)).toBe('yes\n');
+
+      // Warm up L2 then start a long-running command and dispose plugin mid-flight
+      await (await ctx.shell.execute(ctx.shell.resolve({ command: 'echo warm' }))).result();
+      const longProc = await ctx.shell.execute(
+        ctx.shell.resolve({
+          command: 'i=0; while [ $i -lt 2000000 ]; do i=$((i + 1)); done',
+          onExpiry: 'none',
+        })
+      );
+
+      await fiber.dispose();
+      await longProc.done;
+      expect(longProc.status).toBe('killed');
+      expect(ctx.get('nanocell')).toBeUndefined();
+    } finally {
+      await policyDisposer();
+    }
+  });
+
+  it('allows browse-only host discovery while enforcing Option C auto-prompt approval, parent-dir promotion, write upgrade, and revoke', async () => {
+    const base = makeTempDir('dsh-nc-browse-approve-');
+    const workspaceDir = path.join(base, 'workspace');
+    const hostDocsDir = path.join(base, 'host-docs');
+    const hardDenyDir = path.join(base, 'vault');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(hostDocsDir, { recursive: true });
+    fs.mkdirSync(hardDenyDir, { recursive: true });
+
+    const docA = path.join(hostDocsDir, 'alpha.txt');
+    const docB = path.join(hostDocsDir, 'beta.txt');
+    const vaultKey = path.join(hardDenyDir, 'master.key');
+    fs.writeFileSync(path.join(workspaceDir, 'local.txt'), 'ws-free\n');
+    fs.writeFileSync(docA, 'alpha-secret\n');
+    fs.writeFileSync(docB, 'beta-secret\n');
+    fs.writeFileSync(vaultKey, 'never-expose\n');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mode: 'workspace-write',
+      browseHostRoot: true,
+      autoPromptOnAccess: true,
+      hardDenyHostPaths: [hardDenyDir],
+    });
+    await fiber;
+
+    try {
+      const posixDocs = toPosixHostPath(fs.realpathSync(hostDocsDir));
+
+      // 1. Workspace & /tmp remain 100% exempt from approval
+      const wsTarget = await ctx.fs.resolve('local.txt');
+      expect(await ctx.fs.readText(wsTarget)).toBe('ws-free\n');
+      await ctx.fs.writeText(wsTarget, 'ws-updated\n');
+      expect(fs.readFileSync(path.join(workspaceDir, 'local.txt'), 'utf8')).toBe('ws-updated\n');
+
+      // 2. Browsing external host directories works WITHOUT approval in BOTH ctx.fs and ctx.shell
+      const docsDirTarget = await ctx.fs.resolve(hostDocsDir);
+      const listed = await ctx.fs.listDir(docsDirTarget);
+      expect(listed.map((e) => e.name)).toEqual(['alpha.txt', 'beta.txt']);
+
+      const docATarget = await ctx.fs.resolve(docA);
+      const docAStat = await ctx.fs.stat(docATarget);
+      expect(docAStat?.type).toBe('file');
+      expect(docAStat?.size).toBe(13);
+
+      const lsShell = await (
+        await ctx.shell.execute(ctx.shell.resolve({ command: `ls "/host${posixDocs}"` }))
+      ).result();
+      expect(lsShell.exitCode).toBe(0);
+      expect(lsShell.stdout.text).toContain('alpha.txt');
+      expect(lsShell.stdout.text).toContain('beta.txt');
+
+      // 3. Shell content read before approval is blocked with sandbox.denied=true AND actionable hint
+      const catBefore = await (
+        await ctx.shell.execute(ctx.shell.resolve({ command: `cat "/host${posixDocs}/alpha.txt"` }))
+      ).result();
+      expect(catBefore.exitCode).not.toBe(0);
+      expect(catBefore.sandbox?.denied).toBe(true);
+      expect(catBefore.stderr.text).toContain('nanocell_request_host_access');
+      expect(catBefore.stderr.text).toContain('host read access required');
+
+      // 4. Option C auto-prompt: ctx.fs.readText pauses for approval, auto-promoted to hostDocsDir
+      const readPromise = ctx.fs.readText(docATarget);
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Non-owner RPC caller must be rejected
+      const forbidden = await ctx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_LIST,
+        {},
+        { principal: { kind: 'guest' } }
+      );
+      expect(forbidden.ok).toBe(false);
+
+      const listRes = await ctx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_LIST,
+        {},
+        { principal: { kind: 'owner' } }
+      );
+      expect(listRes.ok).toBe(true);
+      if (!listRes.ok) throw new Error('expected ok');
+      const snap = listRes.value as { pending: Array<{ id: string; grantDir: string; access: string }> };
+      expect(snap.pending).toHaveLength(1);
+      expect(snap.pending[0]!.grantDir).toBe(fs.realpathSync(hostDocsDir));
+      expect(snap.pending[0]!.access).toBe('read');
+
+      // Approve read via RPC -> readPromise immediately resolves!
+      const decideRead = await ctx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_DECIDE,
+        { requestId: snap.pending[0]!.id, decision: 'allow-read' },
+        { principal: { kind: 'owner' } }
+      );
+      expect(decideRead.ok).toBe(true);
+      expect(await readPromise).toBe('alpha-secret\n');
+
+      // Sibling file in the SAME auto-promoted parent directory is immediately readable (no second prompt!)
+      const docBTarget = await ctx.fs.resolve(docB);
+      expect(await ctx.fs.readText(docBTarget)).toBe('beta-secret\n');
+
+      // Shell cat also succeeds immediately under the session read grant
+      const catAfter = await (
+        await ctx.shell.execute(ctx.shell.resolve({ command: `cat "/host${posixDocs}/beta.txt"` }))
+      ).result();
+      expect(catAfter.exitCode).toBe(0);
+      expect(catAfter.stdout.text).toBe('beta-secret\n');
+
+      // 5. Write triggers upgrade prompt -> allow-write dynamically mounts CoW and commits to host
+      const writePromise = ctx.fs.writeText(docATarget, 'alpha-edited\n');
+      await new Promise((r) => setTimeout(r, 15));
+
+      const pendingWrite = ctx.nanocell.accessGrants.snapshot().pending;
+      expect(pendingWrite).toHaveLength(1);
+      expect(pendingWrite[0]!.access).toBe('write');
+
+      await ctx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_DECIDE,
+        { requestId: pendingWrite[0]!.id, decision: 'allow-write' },
+        { principal: { kind: 'owner' } }
+      );
+      await writePromise;
+      expect(fs.readFileSync(docA, 'utf8')).toBe('alpha-edited\n');
+
+      // 6. Hard-denied path stays blocked even if attempted directly
+      const vaultTarget = await ctx.fs.resolve(vaultKey);
+      await expect(ctx.fs.readText(vaultTarget)).rejects.toMatchObject({
+        code: 'FS_PERMISSION_DENIED',
+      });
+      await expect(ctx.fs.writeText(vaultTarget, 'pwn')).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+
+      // 7. Revoke via RPC immediately unmounts CoW and restores browse-only `'list'`
+      const revokeRes = await ctx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_REVOKE,
+        { sessionId: '__default__', grantDir: hostDocsDir },
+        { principal: { kind: 'owner' } }
+      );
+      expect(revokeRes.ok).toBe(true);
+
+      const catRevoked = await (
+        await ctx.shell.execute(ctx.shell.resolve({ command: `cat "/host${posixDocs}/alpha.txt"` }))
+      ).result();
+      expect(catRevoked.exitCode).not.toBe(0);
+      expect(catRevoked.sandbox?.denied).toBe(true);
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('supports explicit nanocell_request_host_access tool and autoPromptOnAccess=false guidance', async () => {
+    const base = makeTempDir('dsh-nc-tool-access-');
+    const workspaceDir = path.join(base, 'workspace');
+    const extDir = path.join(base, 'external');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(extDir, { recursive: true });
+    const extFile = path.join(extDir, 'data.txt');
+    fs.writeFileSync(extFile, 'v1\n');
+
+    const ctx = new Context();
+    // Register a mock DSH `tools` service to capture tool registration & disposal
+    const registeredTools = new Map<
+      string,
+      { execute: (args: Record<string, unknown>, toolCtx?: { sessionId?: string }) => Promise<unknown> }
+    >();
+    const toolsDisposer = ctx.provide('tools' as never, {
+      register(def: {
+        name: string;
+        execute: (args: Record<string, unknown>, toolCtx?: { sessionId?: string }) => Promise<unknown>;
+      }) {
+        registeredTools.set(def.name, def);
+        return () => {
+          registeredTools.delete(def.name);
+        };
+      },
+    } as never);
+
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mode: 'workspace-write',
+      browseHostRoot: true,
+      autoPromptOnAccess: false,
+      provideAccessTool: true,
+    });
+    await fiber;
+
+    try {
+      expect(registeredTools.has('nanocell_request_host_access')).toBe(true);
+
+      // With autoPromptOnAccess: false, direct ctx.fs.readText fails immediately with tool hint
+      const target = await ctx.fs.resolve(extFile);
+      await expect(ctx.fs.readText(target)).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+
+      // Model explicitly invokes nanocell_request_host_access for write access
+      const tool = registeredTools.get('nanocell_request_host_access')!;
+      const toolCall = tool.execute({
+        path: extFile,
+        access: 'write',
+        reason: 'Update external data file',
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const pending = ctx.nanocell.accessGrants.snapshot().pending;
+      expect(pending).toHaveLength(1);
+      expect(pending[0]!.source).toBe('tool');
+
+      ctx.nanocell.accessGrants.decide(pending[0]!.id, 'allow-write');
+      const rawToolResult = (await toolCall) as { content: string };
+      const toolResult = JSON.parse(rawToolResult.content) as {
+        granted: boolean;
+        grantedAccess: string;
+        grantDir: string;
+        guestPath: string;
+      };
+      expect(toolResult.granted).toBe(true);
+      expect(toolResult.grantedAccess).toBe('write');
+      expect(toolResult.grantDir).toBe(fs.realpathSync(extDir));
+
+      // Shell write to the newly granted directory succeeds and commits to host
+      const posixExt = toPosixHostPath(fs.realpathSync(extDir));
+      const shWrite = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({ command: `echo "v2-from-shell" > "/host${posixExt}/data.txt"` })
+        )
+      ).result();
+      expect(shWrite.exitCode).toBe(0);
+      expect(fs.readFileSync(extFile, 'utf8').trim()).toBe('v2-from-shell');
+    } finally {
+      await fiber.dispose();
+      // Cordis disposal MUST unregister the tool cleanly
+      expect(registeredTools.has('nanocell_request_host_access')).toBe(false);
+      await toolsDisposer();
+    }
+  });
+
+  it('wires DSH Web right-sidebar Access Panel client plugin end-to-end with auto-open, decide, and revoke', async () => {
+    const base = makeTempDir('dsh-nc-client-panel-');
+    const workspaceDir = path.join(base, 'workspace');
+    const hostDir = path.join(base, 'shared-host');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(hostDir, { recursive: true });
+    const hostFile = path.join(hostDir, 'doc.md');
+    fs.writeFileSync(hostFile, '# Hello\n');
+
+    // 1. Boot server-side plugin with mock Cordis `connection` RPC bridge
+    const rpcHandlers = new Map<
+      string,
+      (
+        method: string,
+        payload: unknown,
+        signal?: AbortSignal,
+        peer?: { principal?: { kind?: string } }
+      ) => Promise<unknown>
+    >();
+    const serverCtx = new Context();
+    const serverWebDisposer = serverCtx.provide('webServer' as never, {
+      register: () => () => {},
+    } as never);
+    const serverConnDisposer = serverCtx.provide('connection' as never, {
+      rpc: {
+        handle(
+          channel: string,
+          handler: (
+            method: string,
+            payload: unknown,
+            signal?: AbortSignal,
+            peer?: { principal?: { kind?: string } }
+          ) => Promise<unknown>
+        ) {
+          rpcHandlers.set(channel, handler);
+          return () => {
+            rpcHandlers.delete(channel);
+          };
+        },
+      },
+    } as never);
+
+    const serverFiber = serverCtx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      browseHostRoot: true,
+    });
+    await serverFiber;
+    expect(rpcHandlers.has(NANOCELL_ACCESS_CHANNEL)).toBe(true);
+
+    // 2. Boot client-side panel plugin wired to server's RPC handler + DSH right-sidebar slots & locale
+    const clientCtx = new Context();
+    const openedTabs: Array<{ sessionId: string; kind: string }> = [];
+    const registeredRightTabs: Array<{
+      id: string;
+      kind: string;
+      keepMounted?: boolean;
+      title: () => string;
+    }> = [];
+    const registeredSlots = new Map<
+      string,
+      { meta: { name: string; key?: string; inject: (sid?: string) => unknown }; component: unknown; disposed: boolean }
+    >();
+    let activeLang: 'en' | 'zh' = 'zh';
+    const registeredLocales = new Map<string, Record<string, Record<string, string>>>();
+    let localeDisposed = false;
+    let tabDisposed = false;
+    let expanded = false;
+    let toggledExpandedCount = 0;
+
+    const clientDisposers = [
+      clientCtx.provide('connection' as never, {
+        state: {
+          getSnapshot: () => 'connected',
+          subscribe: () => () => {},
+        },
+        rpc: {
+          call: async (channel: string, method: string, payload?: unknown) => {
+            // Enforce DSH `@deepseek-ai/dsh-client-connection` target validation rules
+            expect(channel).toMatch(/^\/[A-Za-z0-9._~-]+$/);
+            expect(method).toMatch(/^[A-Za-z0-9_$.-]+$/);
+            const handler = rpcHandlers.get(channel);
+            if (!handler) throw new Error(`No handler for ${channel}`);
+            const result = (await handler(
+              method,
+              payload,
+              new AbortController().signal,
+              { principal: { kind: 'owner' } }
+            )) as { ok: boolean; value?: unknown; error?: { code: string; message: string; details: unknown } };
+            if (!result.ok) {
+              expect(result.error?.details).toBeDefined();
+            }
+            return result;
+          },
+        },
+      } as never),
+      clientCtx.provide('locale' as never, {
+        register: (ns: string, dicts: Record<string, Record<string, string>>) => {
+          registeredLocales.set(ns, dicts);
+          return () => {
+            localeDisposed = true;
+            registeredLocales.delete(ns);
+          };
+        },
+        bind: (ns: string) => (key: string, params?: Record<string, string | number>) => {
+          let text = registeredLocales.get(ns)?.[activeLang]?.[key] ?? key;
+          if (params) {
+            for (const [k, v] of Object.entries(params)) {
+              text = text.replaceAll(`{${k}}`, String(v));
+            }
+          }
+          return text;
+        },
+      } as never),
+      clientCtx.provide('sidebarRight' as never, {
+        mounted: {
+          getSnapshot: () => 'sess-ui',
+          subscribe: () => () => {},
+        },
+        isExpanded: () => expanded,
+        toggleExpanded: () => {
+          expanded = !expanded;
+          toggledExpandedCount += 1;
+        },
+        active: () => (expanded ? { kind: accessClient.NANOCELL_PANEL_KIND } : undefined),
+        openTabIn: (sessionId: string, kind: string) => {
+          expanded = true;
+          openedTabs.push({ sessionId, kind });
+        },
+      } as never),
+      clientCtx.provide('sidebarRightTabs' as never, {
+        register: (tab: {
+          id: string;
+          kind: string;
+          keepMounted?: boolean;
+          title: () => string;
+        }) => {
+          registeredRightTabs.push(tab);
+          return () => {
+            tabDisposed = true;
+          };
+        },
+      } as never),
+      clientCtx.provide('slots' as never, {
+        inject: (_name: string, cb: () => () => void) => cb(),
+        register: (
+          meta: { name: string; key?: string; inject: (sid?: string) => unknown },
+          component: unknown
+        ) => {
+          const rec = { meta, component, disposed: false };
+          registeredSlots.set(meta.name, rec);
+          return () => {
+            rec.disposed = true;
+          };
+        },
+      } as never),
+    ];
+
+    const clientFiber = clientCtx.plugin(accessClient);
+    await clientFiber;
+
+    try {
+      expect(registeredRightTabs).toHaveLength(1);
+      expect(registeredRightTabs[0]!.kind).toBe(accessClient.NANOCELL_PANEL_KIND);
+      expect(registeredRightTabs[0]!.keepMounted).toBe(true);
+      // Dynamic locale switching via DSH ctx.locale
+      expect(registeredRightTabs[0]!.title()).toBe('宿主机权限');
+      activeLang = 'en';
+      expect(registeredRightTabs[0]!.title()).toBe('Host Access');
+
+      // All 4 DSH UI slots registered: tab body, live tab title chip, inline tool card, and composer dock
+      expect(registeredSlots.has('sidebar.right.pane.tab')).toBe(true);
+      expect(registeredSlots.has('sidebar.right.pane.tab.title')).toBe(true);
+      expect(registeredSlots.has('tool.call.toolview')).toBe(true);
+      expect(registeredSlots.get('tool.call.toolview')!.meta.key).toBe('nanocell_request_host_access');
+      expect(registeredSlots.has('conversation.input.dock')).toBe(true);
+      expect(accessClient.MAX_VISIBLE_QUEUE_ITEMS).toBe(5);
+      expect(accessClient.AccessIcon({ size: 14 }).props.width).toBe(14);
+      expect(accessClient.NANOCELL_DSH_CSS).toContain('--dsw-alias-label-primary');
+
+      const paneSlot = registeredSlots.get('sidebar.right.pane.tab')!;
+      const titleSlot = registeredSlots.get('sidebar.right.pane.tab.title')!;
+      const toolSlot = registeredSlots.get('tool.call.toolview')!;
+      const dockSlot = registeredSlots.get('conversation.input.dock')!;
+
+      const panelProps = {
+        sessionId: 'sess-ui',
+        ...(paneSlot.meta.inject('sess-ui') as Omit<accessClient.AccessPanelProps, 'sessionId'>),
+      };
+      const titleProps = {
+        sessionId: 'sess-ui',
+        ...(titleSlot.meta.inject('sess-ui') as Omit<accessClient.AccessTabTitleProps, 'sessionId'>),
+      };
+      const toolProps = toolSlot.meta.inject('sess-ui') as Omit<
+        accessClient.AccessToolCardProps,
+        'phase' | 'block' | 'sessionId'
+      >;
+      const dockProps = {
+        sessionId: 'sess-ui',
+        ...(dockSlot.meta.inject('sess-ui') as Omit<accessClient.AccessDockProps, 'sessionId'>),
+      };
+
+      expect(titleProps.store).toBe(panelProps.store);
+      expect(toolProps.store).toBe(panelProps.store);
+      expect(typeof toolProps.onDecide).toBe('function');
+      expect(typeof dockProps.onDecide).toBe('function');
+      expect(dockProps.isSidebarOpen()).toBe(false);
+
+      // Initial refresh populates default mounted scopes (workspace, /tmp, /host browse-only)
+      await panelProps.onRefresh();
+      const st0 = panelProps.store.getSnapshot();
+      expect(st0.mounts.some((m) => m.kind === 'workspace' && m.access === 'rw')).toBe(true);
+      expect(st0.mounts.some((m) => m.kind === 'host-root' && m.access === 'list')).toBe(true);
+
+      // Shell Permission denied on /host/... auto-enqueues into the Permission Denied Queue
+      const uiSessionPolicy: SandboxExecutionPolicy = {
+        mode: 'workspace-write',
+        workspaceRoot: workspaceDir,
+        sessionId: 'sess-ui' as SessionId,
+      };
+      const posixHostDir = toPosixHostPath(fs.realpathSync(hostDir));
+      const deniedShell = await (
+        await serverCtx.shell.execute(
+          serverCtx.shell.resolve({
+            command: `cat "/host${posixHostDir}/doc.md"`,
+            sandboxPolicy: uiSessionPolicy,
+          })
+        )
+      ).result();
+      expect(deniedShell.exitCode).not.toBe(0);
+      expect(deniedShell.sandbox?.denied).toBe(true);
+
+      // Refresh store -> detects shell-enqueued pending request and auto-opens right-sidebar panel!
+      await panelProps.onRefresh();
+      expect(openedTabs).toEqual([{ sessionId: 'sess-ui', kind: accessClient.NANOCELL_PANEL_KIND }]);
+      expect(dockProps.isSidebarOpen()).toBe(true);
+      const st1 = panelProps.store.getSnapshot();
+      expect(st1.snapshot.pending).toHaveLength(1);
+      expect(st1.snapshot.pending[0]!.source).toBe('shell');
+      expect(st1.pendingPulse).toBeGreaterThan(0);
+      expect(accessClient.filterSnapshotForSession(st1.snapshot, 'other-session').pending).toHaveLength(0);
+
+      // Clicking dock toggles right sidebar when already open
+      dockProps.toggleSidebar();
+      expect(toggledExpandedCount).toBe(1);
+      expect(dockProps.isSidebarOpen()).toBe(false);
+
+      // Approve from inline dock -> grants read access & updates grants + history
+      const pendingId = st1.snapshot.pending[0]!.id;
+      expect(await dockProps.onDecide(pendingId, 'allow-read')).toBe(true);
+
+      const st2 = panelProps.store.getSnapshot();
+      expect(st2.snapshot.pending).toHaveLength(0);
+      expect(st2.snapshot.grants).toHaveLength(1);
+      expect(st2.snapshot.grants[0]!.access).toBe('read');
+      expect(st2.snapshot.history).toHaveLength(1);
+      const grantedDir = st2.snapshot.grants[0]!.grantDir;
+      expect(grantedDir).toBe(fs.realpathSync(hostDir));
+
+      // Smooth RO -> RW switch via onSetGrant (sliding pill) enables host writes
+      expect(await panelProps.onSetGrant('sess-ui', grantedDir, 'write')).toBe(true);
+      expect(panelProps.store.getSnapshot().snapshot.grants[0]!.access).toBe('write');
+      const writeAfterUpgrade = await (
+        await serverCtx.shell.execute(
+          serverCtx.shell.resolve({
+            command: `echo "# Updated" > "/host${posixHostDir}/doc.md"`,
+            sandboxPolicy: uiSessionPolicy,
+          })
+        )
+      ).result();
+      expect(writeAfterUpgrade.exitCode).toBe(0);
+      expect(fs.readFileSync(hostFile, 'utf8').trim()).toBe('# Updated');
+
+      // Smooth RW -> RO downgrade via onSetGrant unmounts CoW write layer while preserving read access
+      expect(await panelProps.onSetGrant('sess-ui', grantedDir, 'read')).toBe(true);
+      expect(panelProps.store.getSnapshot().snapshot.grants[0]!.access).toBe('read');
+      const readAfterDowngrade = await (
+        await serverCtx.shell.execute(
+          serverCtx.shell.resolve({
+            command: `cat "/host${posixHostDir}/doc.md"`,
+            sandboxPolicy: uiSessionPolicy,
+          })
+        )
+      ).result();
+      expect(readAfterDowngrade.exitCode).toBe(0);
+      expect(readAfterDowngrade.stdout.text).toContain('# Updated');
+      const writeAfterDowngrade = await (
+        await serverCtx.shell.execute(
+          serverCtx.shell.resolve({
+            command: `echo "nope" > "/host${posixHostDir}/doc.md"`,
+            sandboxPolicy: uiSessionPolicy,
+          })
+        )
+      ).result();
+      expect(writeAfterDowngrade.exitCode).not.toBe(0);
+      expect(writeAfterDowngrade.sandbox?.denied).toBe(true);
+
+      // Direct RPC NANOCELL_ACCESS_SET_GRANT also rejects non-owner callers
+      const forbiddenSet = await serverCtx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_SET_GRANT,
+        { sessionId: 'sess-ui', grantDir: grantedDir, access: 'write' },
+        { principal: { kind: 'guest' } }
+      );
+      expect(forbiddenSet.ok).toBe(false);
+
+      // Revoke from panel store -> clears grant on server
+      expect(await panelProps.onRevoke('sess-ui', grantedDir)).toBe(true);
+      expect(panelProps.store.getSnapshot().snapshot.grants).toHaveLength(0);
+    } finally {
+      await clientFiber.dispose();
+      expect(tabDisposed).toBe(true);
+      expect(localeDisposed).toBe(true);
+      for (const rec of registeredSlots.values()) {
+        expect(rec.disposed).toBe(true);
+      }
+      for (const d of clientDisposers) await d();
+
+      await serverFiber.dispose();
+      expect(rpcHandlers.has(NANOCELL_ACCESS_CHANNEL)).toBe(false);
+      await serverConnDisposer();
+      await serverWebDisposer();
+    }
+  });
+
+  it('supports creating multiple DSH sessions under the same CWD without failing workspace attach', async () => {
+    const workspaceDir = makeTempDir('dsh-nc-same-cwd-');
+    fs.writeFileSync(path.join(workspaceDir, 'README.md'), 'hello\n');
+    const canonicalWs = fs.realpathSync(workspaceDir);
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mode: 'workspace-write',
+      isolation: 'session',
+      workspaceSync: 'auto-commit',
+    });
+    await fiber;
+
+    try {
+      // Simulate DSH session.create + workspace.attachSession for Session 1 and Session 2 on the SAME CWD
+      const resolved1 = await ctx.fs.resolve(workspaceDir, { cwd: workspaceDir });
+      const headerCwd1 = ctx.fs.processPath(resolved1);
+      expect(fs.realpathSync(headerCwd1)).toBe(canonicalWs);
+
+      const s1Run = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: 'echo "from-s1" > s1.txt && cat README.md',
+            workdir: headerCwd1,
+            sandboxPolicy: {
+              mode: 'workspace-write',
+              workspaceRoot: workspaceDir,
+              sessionId: 'sess-1' as SessionId,
+            },
+          })
+        )
+      ).result();
+      expect(s1Run.exitCode).toBe(0);
+      expect(s1Run.stdout.text).toBe('hello\n');
+
+      // Second session in the EXACT same workspace directory must resolve to the same canonical host CWD
+      const resolved2 = await ctx.fs.resolve(workspaceDir, { cwd: workspaceDir });
+      const headerCwd2 = ctx.fs.processPath(resolved2);
+      expect(headerCwd2).toBe(canonicalWs);
+      expect(fs.realpathSync(headerCwd2)).toBe(canonicalWs);
+
+      const s2Run = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: 'cat s1.txt && echo "from-s2" > s2.txt',
+            workdir: headerCwd2,
+            sandboxPolicy: {
+              mode: 'workspace-write',
+              workspaceRoot: workspaceDir,
+              sessionId: 'sess-2' as SessionId,
+            },
+          })
+        )
+      ).result();
+      expect(s2Run.exitCode).toBe(0);
+      expect(s2Run.stdout.text).toBe('from-s1\n');
+      expect(fs.readFileSync(path.join(workspaceDir, 's2.txt'), 'utf8')).toBe('from-s2\n');
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('builds a unified compact folder tree with Radix single-chain compression and middle ellipsis', () => {
+    const { roots, virtualMounts } = accessClient.buildCompactFolderTree(
+      [
+        {
+          sessionId: 's1',
+          grantDir: '/Users/alice/projects/xx/yy',
+          access: 'read',
+          grantedAt: 1,
+        },
+        {
+          sessionId: 's1',
+          grantDir: '/Users/alice/projects/xx/zz/a/b/c/d/e/target',
+          access: 'write',
+          grantedAt: 2,
+        },
+      ],
+      [
+        {
+          kind: 'workspace',
+          hostDir: '/Users/alice/projects/xx',
+          guestPath: '/home/agent/workspace',
+          access: 'rw',
+          editable: false,
+        },
+        {
+          kind: 'tmp',
+          guestPath: '/tmp',
+          access: 'rw',
+          editable: false,
+        },
+        {
+          kind: 'host-root',
+          guestPath: '/host',
+          access: 'list',
+          editable: false,
+        },
+      ]
+    );
+
+    // Virtual scopes stay cleanly separated from host folder tree
+    expect(virtualMounts.map((m) => m.guestPath)).toEqual(['/tmp', '/host']);
+
+    // Host root compresses ~/projects/xx into ONE root carrying the workspace mount,
+    // with 2 children: `yy` (grant RO) and deeply nested `zz/a/b/c/d/e/target` collapsed into 1 chain!
+    expect(roots).toHaveLength(1);
+    const root = roots[0]!;
+    expect(root.segments).toEqual(['~', 'projects', 'xx']);
+    expect(root.mount?.kind).toBe('workspace');
+    expect(root.activeCount).toBe(3);
+    expect(root.children).toHaveLength(2);
+
+    const yy = root.children[0]!;
+    const zzDeep = root.children[1]!;
+    expect(yy.segments).toEqual(['yy']);
+    expect(yy.grant?.access).toBe('read');
+    expect(zzDeep.segments).toEqual(['zz', 'a', 'b', 'c', 'd', 'e', 'target']);
+    expect(zzDeep.grant?.access).toBe('write');
+    expect(zzDeep.children).toHaveLength(0);
+
+    // Long chain folds intermediate folders into expandable `…` pill
+    const folded = accessClient.formatCompactSegments(zzDeep.segments);
+    expect(folded.collapsed).toBe(true);
+    expect(folded.head).toEqual(['zz']);
+    expect(folded.hidden).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(folded.tail).toEqual(['target']);
+
+    const expanded = accessClient.formatCompactSegments(zzDeep.segments, { expanded: true });
+    expect(expanded.collapsed).toBe(false);
+    expect(expanded.head).toEqual(['zz', 'a', 'b', 'c', 'd', 'e', 'target']);
+
+    // Long single folder name uses middle-ellipsis preserving prefix and suffix
+    const shortName = accessClient.compactSegmentName('enterprise-monorepo-billing-service', 18);
+    expect(shortName.length).toBeLessThanOrEqual(18);
+    expect(shortName.startsWith('enterprise')).toBe(true);
+    expect(shortName.endsWith('service')).toBe(true);
+    expect(shortName).toContain('…');
+
+    // Intermediate folder WITH its own permission stays unmerged while compressing its deep child chain
+    const nestedPerm = accessClient.buildCompactFolderTree(
+      [
+        { sessionId: 's1', grantDir: 'C:\\Users\\alice\\repo\\zz', access: 'read', grantedAt: 1 },
+        {
+          sessionId: 's1',
+          grantDir: 'C:\\Users\\alice\\repo\\zz\\deep\\nested\\pkg',
+          access: 'write',
+          grantedAt: 2,
+        },
+      ],
+      []
+    );
+    expect(nestedPerm.roots).toHaveLength(1);
+    expect(nestedPerm.roots[0]!.segments).toEqual(['~', 'repo', 'zz']);
+    expect(nestedPerm.roots[0]!.grant?.access).toBe('read');
+    expect(nestedPerm.roots[0]!.children).toHaveLength(1);
+    expect(nestedPerm.roots[0]!.children[0]!.segments).toEqual(['deep', 'nested', 'pkg']);
+    expect(nestedPerm.roots[0]!.children[0]!.grant?.access).toBe('write');
+  });
+
+  it('emits a self-contained DSH __ModuleLoader__ web bundle at exports["./client"].default', () => {
+    const pkgDir = path.resolve(import.meta.dirname, '..');
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8')) as {
+      name: string;
+      exports: Record<string, { default?: string }>;
+    };
+    const clientRel = pkgJson.exports['./client']?.default;
+    expect(clientRel).toBe('./dist/client.js');
+
+    const bundlePath = path.resolve(pkgDir, clientRel!);
+    expect(fs.existsSync(bundlePath)).toBe(true);
+    expect(fs.existsSync(`${bundlePath}.map`)).toBe(true);
+
+    const code = fs.readFileSync(bundlePath, 'utf8');
+    const factories = new Map<string, (req: (spec: string) => unknown) => Record<string, unknown>>();
+    vm.runInNewContext(code, {
+      window: {
+        __ModuleLoader__: {
+          load(handoff: { id: string; factory: (req: (spec: string) => unknown) => Record<string, unknown> }) {
+            factories.set(handoff.id, handoff.factory);
+          },
+        },
+      },
+    });
+
+    const factory = factories.get(pkgJson.name);
+    expect(typeof factory).toBe('function');
+
+    const requiredSpecs: string[] = [];
+    const surface = factory!((spec) => {
+      requiredSpecs.push(spec);
+      if (spec === 'react') return React;
+      throw new Error(`Unexpected external require: ${spec}`);
+    });
+
+    expect(requiredSpecs).toEqual(['react']);
+    expect(surface[Symbol.toStringTag]).toBe('Module');
+    expect(typeof surface.apply).toBe('function');
+    expect(surface.inject).toEqual(['slots', 'locale', 'sidebarRightTabs', 'sidebarRight', 'connection']);
+  });
+
+  it('registers Nanocell workspace guidance with ctx.systemPrompt and defaults shell CWD to workspace', async () => {
+    const base = makeTempDir('dsh-nc-prompt-');
+    const workspaceDir = path.join(base, 'ws');
+    const extraDir = path.join(base, 'notes');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(extraDir, { recursive: true });
+
+    const sections = new Map<string, { text: () => string; disposed: boolean }>();
+    const contexts = new Map<
+      string,
+      { text: (ctx?: { session?: { id?: string; meta?: { cwd?: string } } }) => string; disposed: boolean }
+    >();
+
+    const ctx = new Context();
+    const spDisposer = ctx.provide('systemPrompt' as never, {
+      section(def: { name: string; text: () => string }) {
+        const rec = { text: def.text, disposed: false };
+        sections.set(def.name, rec);
+        return () => {
+          rec.disposed = true;
+        };
+      },
+      context(def: {
+        name: string;
+        text: (c?: { session?: { id?: string; meta?: { cwd?: string } } }) => string;
+      }) {
+        const rec = { text: def.text, disposed: false };
+        contexts.set(def.name, rec);
+        return () => {
+          rec.disposed = true;
+        };
+      },
+    } as never);
+
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      browseHostRoot: true,
+    });
+    await fiber;
+
+    try {
+      expect(sections.has('nanocell:sandbox')).toBe(true);
+      expect(contexts.has('nanocell:workspace')).toBe(true);
+
+      const sectionText = sections.get('nanocell:sandbox')!.text();
+      expect(sectionText).toContain('/home/agent/workspace');
+      expect(sectionText).toContain('nanocell_request_host_access');
+
+      // Dynamic context includes session workspace and updates live when grants change
+      const beforeGrant = contexts.get('nanocell:workspace')!.text({
+        session: { id: 'sess-p', meta: { cwd: workspaceDir } },
+      });
+      expect(beforeGrant).toContain(fs.realpathSync(workspaceDir));
+      expect(beforeGrant).toContain('/home/agent/workspace');
+      expect(beforeGrant).not.toContain('Authorized extra host folders');
+
+      ctx.nanocell.accessGrants.setGrant('sess-p', extraDir, 'write');
+      const afterGrant = contexts.get('nanocell:workspace')!.text({
+        session: { id: 'sess-p', meta: { cwd: workspaceDir } },
+      });
+      expect(afterGrant).toContain('Authorized extra host folders');
+      expect(afterGrant).toContain(`${fs.realpathSync(extraDir)} (rw)`);
+
+      // Shell defaults to workspace even when workdir is omitted, blank, or non-existent
+      for (const workdir of [undefined, '   ', '/nonexistent/dir/path']) {
+        const run = await (
+          await ctx.shell.execute(
+            ctx.shell.resolve({
+              command: 'pwd && printf "%s" "$PWD"',
+              ...(workdir !== undefined ? { workdir } : {}),
+            })
+          )
+        ).result();
+        expect(run.exitCode).toBe(0);
+        expect(run.stdout.text).toBe('/home/agent/workspace\n/home/agent/workspace');
+      }
+    } finally {
+      await fiber.dispose();
+      expect(sections.get('nanocell:sandbox')?.disposed).toBe(true);
+      expect(contexts.get('nanocell:workspace')?.disposed).toBe(true);
+      await spDisposer();
+    }
+  });
+
+  it('reclaims injected client <style> tag when installNanocellStyles disposer runs', () => {
+    let mountedEl: { attrs: Record<string, string>; textContent: string; removed: boolean; setAttribute(k: string, v: string): void; remove(): void } | null = null;
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      head: {
+        querySelector: () => (mountedEl && !mountedEl.removed ? mountedEl : null),
+        appendChild: (el: typeof mountedEl) => {
+          mountedEl = el;
+        },
+      },
+      createElement: () => {
+        const el = {
+          attrs: {} as Record<string, string>,
+          textContent: '',
+          removed: false,
+          setAttribute(k: string, v: string) {
+            this.attrs[k] = v;
+          },
+          remove() {
+            this.removed = true;
+          },
+        };
+        return el;
+      },
+    };
+    try {
+      const dispose1 = accessClient.installNanocellStyles();
+      const dispose2 = accessClient.installNanocellStyles();
+      expect(mountedEl).not.toBeNull();
+      expect(mountedEl!.attrs['data-plugin']).toBe('@nanocell/dsh-nanocell');
+      expect(mountedEl!.removed).toBe(false);
+
+      dispose1();
+      expect(mountedEl!.removed).toBe(false);
+      dispose2();
+      expect(mountedEl!.removed).toBe(true);
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  });
+
+  it('adapts all 3 DSH composer sandbox modes (read-only, workspace-write, danger-full-access) live across fs, shell, .dsh, host, and panel RPC', async () => {
+    const base = makeTempDir('dsh-nc-3modes-');
+    const workspaceDir = path.join(base, 'workspace');
+    const dshHomeDir = path.join(base, '.dsh');
+    const outsideDir = path.join(base, 'outside-host');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, 'app.txt'), 'init-ws\n');
+    fs.writeFileSync(path.join(dshHomeDir, 'config.json'), '{"v":1}\n');
+    fs.writeFileSync(path.join(dshHomeDir, '.credentials.yaml'), 'tok: abc\n');
+    fs.writeFileSync(path.join(outsideDir, 'ext.txt'), 'init-ext\n');
+
+    let activeMode: 'read-only' | 'workspace-write' | 'danger-full-access' = 'read-only';
+    const sessionObj = { id: 'sess-modes' as SessionId, meta: { cwd: workspaceDir } };
+
+    const ctx = new Context();
+    const sessionsDisposer = ctx.provide('sessions' as never, {
+      get: (sid: string) => (sid === 'sess-modes' ? sessionObj : undefined),
+    } as never);
+    const policyDisposer = ctx.provide('sandboxPolicy' as never, {
+      get defaultMode() {
+        return activeMode;
+      },
+      workspaceRoot: workspaceDir,
+      resolve: () => ({
+        mode: activeMode,
+        workspaceRoot: workspaceDir,
+        sessionId: 'sess-modes' as SessionId,
+      }),
+    } as never);
+
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: dshHomeDir,
+      mountDshHome: true,
+      browseHostRoot: true,
+      autoPromptOnAccess: false,
+      workspaceSync: 'auto-commit',
+    });
+    await fiber;
+
+    try {
+      const posixOutside = toPosixHostPath(fs.realpathSync(outsideDir));
+      const modePolicy = (): SandboxExecutionPolicy => ({
+        mode: activeMode,
+        workspaceRoot: workspaceDir,
+        sessionId: 'sess-modes' as SessionId,
+      });
+
+      // 1. 仅可查看 (`read-only`): workspace RO, .dsh RO, /host browse-only
+      const listRO = await ctx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_LIST,
+        { sessionId: 'sess-modes' },
+        { principal: { kind: 'owner' } }
+      );
+      expect(listRO.ok).toBe(true);
+      if (listRO.ok) {
+        const val = listRO.value as { mode: string; mounts: Array<{ kind: string; access: string }> };
+        expect(val.mode).toBe('read-only');
+        expect(val.mounts.find((m) => m.kind === 'workspace')?.access).toBe('ro');
+        expect(val.mounts.find((m) => m.kind === 'dsh-home')?.access).toBe('ro');
+        expect(val.mounts.find((m) => m.kind === 'host-root')?.access).toBe('list');
+      }
+      const wsTarget = await ctx.fs.resolve('app.txt');
+      expect(await ctx.fs.readText(wsTarget)).toBe('init-ws\n');
+      await expect(
+        ctx.fs.writeText(wsTarget, 'blocked', undefined, { sandboxPolicy: modePolicy() })
+      ).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+
+      // 2. 工作区内修改 (`workspace-write`): workspace RW, .dsh RO, /host browse-only
+      activeMode = 'workspace-write';
+      const listWW = await ctx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_LIST,
+        { sessionId: 'sess-modes' },
+        { principal: { kind: 'owner' } }
+      );
+      expect(listWW.ok).toBe(true);
+      if (listWW.ok) {
+        const val = listWW.value as { mode: string; mounts: Array<{ kind: string; access: string }> };
+        expect(val.mode).toBe('workspace-write');
+        expect(val.mounts.find((m) => m.kind === 'workspace')?.access).toBe('rw');
+        expect(val.mounts.find((m) => m.kind === 'dsh-home')?.access).toBe('ro');
+        expect(val.mounts.find((m) => m.kind === 'host-root')?.access).toBe('list');
+      }
+      await ctx.fs.writeText(wsTarget, 'ws-edited\n', undefined, { sandboxPolicy: modePolicy() });
+      expect(fs.readFileSync(path.join(workspaceDir, 'app.txt'), 'utf8')).toBe('ws-edited\n');
+      const dshTarget = await ctx.fs.resolve('~/.dsh/config.json');
+      await expect(
+        ctx.fs.writeText(dshTarget, '{"v":2}', undefined, { sandboxPolicy: modePolicy() })
+      ).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+
+      // 3. 完全权限 (`danger-full-access`): workspace RW, host RW, .dsh RW (no prompts!)
+      activeMode = 'danger-full-access';
+      const listFull = await ctx.nanocell.handleAccessRpc(
+        NANOCELL_ACCESS_LIST,
+        { sessionId: 'sess-modes' },
+        { principal: { kind: 'owner' } }
+      );
+      expect(listFull.ok).toBe(true);
+      if (listFull.ok) {
+        const val = listFull.value as { mode: string; mounts: Array<{ kind: string; access: string }> };
+        expect(val.mode).toBe('danger-full-access');
+        expect(val.mounts.find((m) => m.kind === 'workspace')?.access).toBe('rw');
+        expect(val.mounts.find((m) => m.kind === 'dsh-home')?.access).toBe('rw');
+        expect(val.mounts.find((m) => m.kind === 'host-root')?.access).toBe('rw');
+      }
+
+      // Write to .dsh via ctx.fs AND read/write .dsh via ctx.shell -> commits to host disk
+      await ctx.fs.writeText(dshTarget, '{"v":2}\n', undefined, { sandboxPolicy: modePolicy() });
+      expect(fs.readFileSync(path.join(dshHomeDir, 'config.json'), 'utf8')).toBe('{"v":2}\n');
+
+      const dshShellWrite = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: 'echo "full-dsh" > ~/.dsh/from-shell.txt && cat ~/.dsh/.credentials.yaml',
+            sandboxPolicy: modePolicy(),
+          })
+        )
+      ).result();
+      expect(dshShellWrite.exitCode).toBe(0);
+      expect(dshShellWrite.stdout.text).toContain('tok: abc');
+      expect(fs.readFileSync(path.join(dshHomeDir, 'from-shell.txt'), 'utf8').trim()).toBe('full-dsh');
+
+      // Read AND write arbitrary host path outside workspace via ctx.fs AND ctx.shell -> commits to host disk!
+      const extTarget = await ctx.fs.resolve(path.join(outsideDir, 'ext.txt'));
+      expect(await ctx.fs.readText(extTarget)).toBe('init-ext\n');
+      await ctx.fs.writeText(extTarget, 'ext-fs-rw\n', undefined, { sandboxPolicy: modePolicy() });
+      expect(fs.readFileSync(path.join(outsideDir, 'ext.txt'), 'utf8')).toBe('ext-fs-rw\n');
+
+      const hostShellWrite = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: `echo "ext-shell-rw" > "/host${posixOutside}/from-shell.txt"`,
+            sandboxPolicy: modePolicy(),
+          })
+        )
+      ).result();
+      expect(hostShellWrite.exitCode).toBe(0);
+      expect(fs.readFileSync(path.join(outsideDir, 'from-shell.txt'), 'utf8').trim()).toBe('ext-shell-rw');
+
+      // 4. Switching BACK to `workspace-write` immediately re-locks `.dsh` to RO and `/host` to list!
+      activeMode = 'workspace-write';
+      await expect(
+        ctx.fs.writeText(dshTarget, '{"v":3}', undefined, { sandboxPolicy: modePolicy() })
+      ).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+      const hostCatBack = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: `cat "/host${posixOutside}/ext.txt"`,
+            sandboxPolicy: modePolicy(),
+          })
+        )
+      ).result();
+      expect(hostCatBack.exitCode).not.toBe(0);
+      expect(hostCatBack.sandbox?.denied).toBe(true);
+    } finally {
+      await fiber.dispose();
+      await policyDisposer();
+      await sessionsDisposer();
+    }
+  });
+});

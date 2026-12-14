@@ -1,0 +1,115 @@
+{
+  "name": "@nanocell/dsh-nanocell",
+  "version": "0.1.1",
+  "type": "module",
+  "description": "DeepSeek Harness (Cordis) plugin replacing ctx.fs and ctx.shell with Nanocell sandboxed VFS and L2 Brush execution",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "nanocell",
+    "sandbox"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "import": "./dist/protocol.js",
+      "default": "./dist/protocol.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-tool"
+      ]
+    }
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "locale"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/bundle-client.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-fs-patch": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-timeout": "^0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "~3.20.0",
+    "@nanocell/core": "workspace:*",
+    "@nanocell/harness-runtime": "workspace:*"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-fs": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-sandbox": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-sandbox-policy": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-shell": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-subprocess": "^0.3.0-rc.1",
+    "react": "^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-sandbox-policy": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-subprocess": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-brand": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-error": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-fs": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-sandbox": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-sandbox-policy": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-session": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-shell": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-subprocess": "^0.3.0-rc.1",
+    "@types/react": "^19.0.0",
+    "esbuild": "^0.28.2",
+    "react": "^19.0.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BigOrangeQWQ/nanocell.git",
+    "directory": "harnesses/dsh"
+  },
+  "homepage": "https://github.com/BigOrangeQWQ/nanocell#readme",
+  "publishConfig": {
+    "access": "public"
+  }
+}

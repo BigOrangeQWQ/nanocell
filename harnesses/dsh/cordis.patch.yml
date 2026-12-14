@@ -1,0 +1,13 @@
+# Nanocell owns the filesystem (`ctx.fs`) and shell (`ctx.shell`) seams, so the
+# shipped sandbox providers must step aside: Cordis refuses a second provider for
+# an already registered service.
+- id: fs-sandbox
+  disabled: true
+
+- id: bash-sandbox
+  disabled: true
+
+- insert:
+    - id: dsh-nanocell
+      name: '@nanocell/dsh-nanocell'
+      config: {}

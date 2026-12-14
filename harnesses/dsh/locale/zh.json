@@ -1,0 +1,10 @@
+{
+  "meta": {
+    "title": "Nanocell 沙箱",
+    "description": "把智能体的文件读写和 shell 命令放进 Nanocell 沙箱执行：事务化 SQLite 虚拟文件系统加 L2 WASI Brush shell，替换本机的文件系统与 shell 提供者。"
+  },
+  "panel": {
+    "title": "宿主机访问权限",
+    "description": "审批或撤销工作区之外宿主机目录的会话级读写授权。"
+  }
+}
