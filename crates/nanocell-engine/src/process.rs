@@ -1999,13 +1999,18 @@ impl process::Host for BrushState {
 impl<U> process::HostWithStore<U> for ProcessData {
     async fn wait_progress(store: &Accessor<U, Self>, since_seq: u64) -> wasmtime::Result<u64> {
         let mut rx = store.with(|mut view| view.get().progress_rx.clone());
+        // Bound the suspension so single-threaded guest local tasks inside `brush.wasm`
+        // (e.g. `echo`/`printf`/subshells waiting to close a pipe FD) can never deadlock
+        // permanently if host child pollers enter `wait_progress` before the local task runs.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
         loop {
             let cur = *rx.borrow_and_update();
             if cur > since_seq {
                 return Ok(cur);
             }
-            if rx.changed().await.is_err() {
-                return Ok(cur);
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return Ok(*rx.borrow_and_update()),
             }
         }
     }
