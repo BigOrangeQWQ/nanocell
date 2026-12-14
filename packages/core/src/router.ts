@@ -6,10 +6,67 @@ export type RequestedTier = 'auto' | 'py' | ExecutionTier;
  * and should route straight to L3 (`unkernel` Wasm-Linux) when `tier: 'auto'`.
  */
 const L3_COMMAND_PATTERNS: readonly RegExp[] = [
-  /(?:^|[;&|(\s])(?:bzip2|xz|unzip|zip|patch|ps|free|dmesg|mount|umount|ip|ifconfig|ping|wget|curl|vi|ash|git|apk|apt|apt-get|make|gcc|cc)(?:$|\s)/,
+  /(?:^|[;&|(\s])(?:bzip2|xz|patch|ps|free|dmesg|mount|umount|ip|ifconfig|ping|wget|vi|ash|apk|apt|apt-get|make|gcc|cc)(?:$|\s)/,
+  /(?:^|[;&|(\s])git\s+(?:(?:-C|-c|--git-dir|--work-tree)\s+\S+\s+|(?:--git-dir|--work-tree|--no-pager|--bare)\S*\s+)*(?:add|am|apply|archive|bisect|checkout|cherry-pick|clean|clone|commit|daemon|fetch|gc|init|merge|mv|notes|pull|push|rebase|reflog|remote\s+(?:add|remove|rm|rename|set-url|prune|update)|reset|restore|revert|rm|sparse-checkout|stash|submodule|switch|worktree)\b/,
   /\/proc\/|\/sys\/|\/dev\/(?!null\b|zero\b|full\b|urandom\b|random\b|tty\b|stdin\b|stdout\b|stderr\b|fd\/)/,
   /(?:^|[;&|(\s])uname\b/,
 ];
+
+/**
+ * Known L3 Wasm-Linux CLI tools advertised in the virtual `/usr/bin` catalog when L3 is enabled
+ * (populated lazily without booting the Linux VM).
+ */
+const L3_COMMON_COMMANDS = [
+  'ash',
+  'bunzip2',
+  'bzcat',
+  'bzip2',
+  'chgrp',
+  'chown',
+  'dmesg',
+  'free',
+  'hostname',
+  'id',
+  'ip',
+  'kill',
+  'mount',
+  'patch',
+  'ping',
+  'ps',
+  'top',
+  'umount',
+  'unxz',
+  'uptime',
+  'vi',
+  'watch',
+  'wget',
+  'whoami',
+  'xz',
+  'xzcat',
+] as const;
+
+export const L3_DISTRO_COMMANDS: Readonly<Record<'debian' | 'alpine' | 'busybox', readonly string[]>> = {
+  debian: Array.from(
+    new Set([
+      ...L3_COMMON_COMMANDS,
+      'apt',
+      'apt-cache',
+      'apt-get',
+      'curl',
+      'dash',
+      'dpkg',
+      'git',
+      'gpg',
+      'lsblk',
+      'lscpu',
+      'su',
+    ])
+  ).sort(),
+  alpine: Array.from(
+    new Set([...L3_COMMON_COMMANDS, 'apk', 'busybox', 'curl', 'git', 'ifconfig'])
+  ).sort(),
+  busybox: Array.from(new Set([...L3_COMMON_COMMANDS, 'busybox', 'ifconfig'])).sort(),
+};
 
 export interface SelectShellTierOptions {
   /** Whether optional L3 (`@nanocell/runtime-wasm-os`) is enabled and available. Default: `true`. */
@@ -30,6 +87,34 @@ const QUICKJS_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
   /\bcould not load module\b/i,
   /ReferenceError:\s*['"]?(?:require|process|Buffer|fetch|__dirname|__filename|module|exports|URL|ReadableStream|WebAssembly)['"]?\s+is not defined/i,
 ];
+
+const CURL_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
+  /curl:\s*\(1\)\s*Protocol\s+"[^"]+"\s+not supported/i,
+  /curl:\s*\(2\)\s*.*\b(?:is|are)\s+not supported\b/i,
+  /curl:\s*\(2\)\s*option\s+-[-\w]+:\s*is unknown\b/i,
+];
+
+const GIT_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
+  /nanocell-git:\s*unsupported in L2 read-only mode \(requires L3\):/i,
+];
+
+/**
+ * Returns `true` when an L2 `nanocell-curl` error indicates an unsupported protocol or CLI option
+ * that should automatically escalate to full `curl` on L3.
+ */
+export function isCurlUnsupportedError(text: string): boolean {
+  if (!text) return false;
+  return CURL_UNSUPPORTED_PATTERNS.some((re) => re.test(text));
+}
+
+/**
+ * Returns `true` when an L2 `gitoxide` (`nanocell-git`) error indicates a write, network,
+ * or unsupported read-only subcommand/flag that should automatically escalate to full `git` on L3.
+ */
+export function isGitUnsupportedError(text: string): boolean {
+  if (!text) return false;
+  return GIT_UNSUPPORTED_PATTERNS.some((re) => re.test(text));
+}
 
 /**
  * Returns `true` when a Monty (L1/L2 Python) error indicates a missing module (`ModuleNotFoundError` /

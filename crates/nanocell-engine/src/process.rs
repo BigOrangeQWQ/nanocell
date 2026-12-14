@@ -1,20 +1,21 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use nanocell_vfs::VirtualDeviceRegistry;
+use nanocell_vfs::{FileType, VirtualDeviceRegistry, join_path, normalize_path};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle};
 use wasmtime::component::{Accessor, HasData, Linker, Resource, ResourceTable};
-use wasmtime::StoreLimits;
+use wasmtime::{Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::builtins::{format_sort_disorder, run_native_builtin};
-use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView};
+use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo};
 use crate::grep_adapter::run_grep_adapter;
 use crate::pipes::{BytePipe, PipeReadState, ProgressNotifier};
 use crate::registry::{
     BinarySpec, ChildRunContext, EngineRegistry, HostCommandHandler, HostCommandRequest,
-    run_child_component,
+    extract_exit_code, run_child_component,
 };
 
 pub mod bindings {
@@ -190,7 +191,10 @@ pub struct BrushState {
     pub fs: NanocellFsState,
     pub limits: StoreLimits,
     pub registry: Arc<EngineRegistry>,
+    pub brush_pre: Arc<CommandPre<BrushState>>,
+    pub shell_depth: usize,
     pub host_handler: Option<HostCommandHandler>,
+    pub allow_network: bool,
     pub memory_limit_bytes: usize,
     pub notifier: ProgressNotifier,
     pub progress_rx: watch::Receiver<u64>,
@@ -246,8 +250,394 @@ fn resolve_command_name(req: &SpawnRequest) -> &str {
     raw.rsplit('/').next().unwrap_or(raw)
 }
 
-async fn run_env_builtin(
+const MAX_SHELL_DEPTH: usize = 16;
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+async fn run_which_builtin(
     registry: &EngineRegistry,
+    ctx: &ChildRunContext,
+    args: &[String],
+    stdout_pipe: &BytePipe,
+    stderr_pipe: &BytePipe,
+) -> i32 {
+    let mut show_all = false;
+    let mut silent = false;
+    let mut targets: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'a' => show_all = true,
+                    's' => silent = true,
+                    other => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("which: illegal option -- {other}\n").as_bytes(),
+                            )
+                            .await;
+                        return 2;
+                    }
+                }
+            }
+            continue;
+        }
+        targets.push(a.clone());
+    }
+
+    if targets.is_empty() {
+        return 1;
+    }
+
+    let path_env = ctx
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("/bin:/usr/bin");
+
+    let mut out = String::new();
+    let mut all_found = true;
+
+    for cmd in &targets {
+        if cmd.is_empty() {
+            all_found = false;
+            continue;
+        }
+        let mut matches: Vec<String> = Vec::new();
+        if cmd.contains('/') {
+            let full = if cmd.starts_with('/') {
+                normalize_path(cmd).unwrap_or_else(|_| cmd.clone())
+            } else {
+                join_path(&[&ctx.cwd, cmd]).unwrap_or_else(|_| cmd.clone())
+            };
+            let ok = ctx
+                .vfs
+                .lock()
+                .unwrap()
+                .stat(&full)
+                .is_ok_and(|st| {
+                    st.file_type == FileType::File
+                        && (st.mode & 0o111 != 0
+                            || full.starts_with("/usr/bin/")
+                            || full.starts_with("/bin/"))
+                });
+            if ok {
+                matches.push(cmd.clone());
+            }
+        } else {
+            for dir in path_env.split(':') {
+                let (dir_vfs, display_prefix) = if dir.is_empty() || dir == "." {
+                    (ctx.cwd.clone(), ".".to_string())
+                } else if dir.starts_with('/') {
+                    let norm = normalize_path(dir).unwrap_or_else(|_| dir.to_string());
+                    (norm.clone(), dir.trim_end_matches('/').to_string())
+                } else {
+                    let joined = join_path(&[&ctx.cwd, dir]).unwrap_or_else(|_| dir.to_string());
+                    (joined, dir.trim_end_matches('/').to_string())
+                };
+                let cand_vfs = join_path(&[&dir_vfs, cmd]).unwrap_or_else(|_| format!("{dir_vfs}/{cmd}"));
+                let ok = ctx
+                    .vfs
+                    .lock()
+                    .unwrap()
+                    .stat(&cand_vfs)
+                    .is_ok_and(|st| {
+                        st.file_type == FileType::File
+                            && (st.mode & 0o111 != 0
+                                || cand_vfs.starts_with("/usr/bin/")
+                                || cand_vfs.starts_with("/bin/"))
+                    });
+                if ok {
+                    let disp = if display_prefix.is_empty() {
+                        format!("/{cmd}")
+                    } else {
+                        format!("{display_prefix}/{cmd}")
+                    };
+                    if !matches.contains(&disp) {
+                        matches.push(disp);
+                    }
+                    if !show_all {
+                        break;
+                    }
+                }
+            }
+            if matches.is_empty() && registry.has(cmd) {
+                matches.push(format!("/usr/bin/{cmd}"));
+            }
+        }
+
+        if matches.is_empty() {
+            all_found = false;
+        } else if !silent {
+            for m in matches {
+                out.push_str(&m);
+                out.push('\n');
+            }
+        }
+    }
+
+    if !out.is_empty() {
+        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+    }
+    if all_found { 0 } else { 1 }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_shell_builtin(
+    registry: &Arc<EngineRegistry>,
+    brush_pre: &Arc<CommandPre<BrushState>>,
+    host_handler: &Option<HostCommandHandler>,
+    depth: usize,
+    ctx: &ChildRunContext,
+    cmd_name: &str,
+    args: &[String],
+    stdin_pipe: BytePipe,
+    stdout_pipe: BytePipe,
+    stderr_pipe: BytePipe,
+    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
+) -> i32 {
+    if depth >= MAX_SHELL_DEPTH {
+        let _ = stderr_pipe
+            .write_all_async(format!("{cmd_name}: maximum shell nesting depth exceeded\n").as_bytes())
+            .await;
+        return 126;
+    }
+
+    let mut dash_c = false;
+    let mut dash_s = false;
+    let mut set_lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "--version" {
+            let _ = stdout_pipe
+                .write_all_async(b"GNU bash, version 5.2.0(1)-release (nanocell-brush)\n")
+                .await;
+            return 0;
+        }
+        if a == "--norc" || a == "--noprofile" || a == "--login" || a == "--posix" {
+            i += 1;
+            continue;
+        }
+        if a == "--verbose" {
+            set_lines.push("set -v".to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--rcfile" || a == "--init-file" {
+            i += 2;
+            continue;
+        }
+        if a == "-" {
+            i += 1;
+            break;
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            let sign = a.as_bytes()[0] as char;
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0;
+            while j < chars.len() {
+                let ch = chars[j];
+                match ch {
+                    'c' if sign == '-' => dash_c = true,
+                    's' if sign == '-' => dash_s = true,
+                    'e' | 'u' | 'x' | 'f' | 'a' | 'v' | 'n' => {
+                        set_lines.push(format!("set {sign}{ch}"));
+                    }
+                    'l' | 'p' | 'i' => {}
+                    'o' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        let opt_name = if !rest.is_empty() {
+                            rest
+                        } else if i + 1 < args.len() {
+                            i += 1;
+                            args[i].clone()
+                        } else {
+                            let _ = stderr_pipe
+                                .write_all_async(
+                                    format!("{cmd_name}: {sign}o: option requires an argument\n")
+                                        .as_bytes(),
+                                )
+                                .await;
+                            return 2;
+                        };
+                        if opt_name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            set_lines.push(format!("set {sign}o {opt_name}"));
+                        }
+                        break;
+                    }
+                    other => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("{cmd_name}: {sign}{other}: invalid option\n").as_bytes(),
+                            )
+                            .await;
+                        return 2;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    let remaining = &args[i..];
+    let (raw_script, pos_args, child_stdin): (String, Vec<String>, BytePipe) = if dash_c {
+        let Some(cmd_str) = remaining.first() else {
+            let _ = stderr_pipe
+                .write_all_async(format!("{cmd_name}: -c: option requires an argument\n").as_bytes())
+                .await;
+            return 2;
+        };
+        // Per POSIX/Bash: `sh -c cmd [arg0 [arg1 ...]]`
+        let pos = if remaining.len() > 2 {
+            remaining[2..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (cmd_str.clone(), pos, stdin_pipe)
+    } else if !dash_s && !remaining.is_empty() {
+        let script_path = &remaining[0];
+        let full = if script_path.starts_with('/') {
+            normalize_path(script_path).unwrap_or_else(|_| script_path.clone())
+        } else {
+            join_path(&[&ctx.cwd, script_path]).unwrap_or_else(|_| script_path.clone())
+        };
+        let read_res = ctx.vfs.lock().unwrap().read_file(&full);
+        let bytes = match read_res {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(
+                        format!("{cmd_name}: cannot open '{script_path}': {}\n", e.message)
+                            .as_bytes(),
+                    )
+                    .await;
+                return 127;
+            }
+        };
+        let script_str = String::from_utf8_lossy(&bytes).into_owned();
+        (script_str, remaining[1..].to_vec(), stdin_pipe)
+    } else {
+        let bytes = stdin_pipe.drain_all_async().await;
+        let script_str = String::from_utf8_lossy(&bytes).into_owned();
+        (script_str, remaining.to_vec(), BytePipe::from_bytes(&[]))
+    };
+
+    let clean_script = raw_script.strip_prefix('\u{FEFF}').unwrap_or(&raw_script);
+    let cwd = normalize_path(&ctx.cwd).unwrap_or_else(|_| "/".to_string());
+    let mut effective_script = String::new();
+    if cwd != "/" {
+        effective_script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(&cwd)));
+    }
+    for sl in &set_lines {
+        effective_script.push_str(sl);
+        effective_script.push('\n');
+    }
+    if !pos_args.is_empty() {
+        effective_script.push_str("set --");
+        for p in &pos_args {
+            effective_script.push(' ');
+            effective_script.push_str(&shell_single_quote(p));
+        }
+        effective_script.push('\n');
+    }
+    effective_script.push_str(clean_script);
+
+    let mut builder = WasiCtx::builder();
+    builder
+        .args(&["brush", "-c", &effective_script])
+        .envs(&ctx.env)
+        .stdin(child_stdin.clone())
+        .stdout(stdout_pipe.clone())
+        .stderr(stderr_pipe.clone());
+
+    let dev_io = ProcessDevIo {
+        stdin_pipe: Some(child_stdin),
+        stdout_pipe: Some(stdout_pipe.clone()),
+        stderr_pipe: Some(stderr_pipe.clone()),
+        stdout_capture: None,
+        stderr_capture: None,
+        extra_fds,
+    };
+
+    let fs_state = NanocellFsState::new(
+        Arc::clone(&ctx.vfs),
+        Arc::clone(&ctx.devices),
+        dev_io,
+        ctx.device_policy.clone(),
+        "/".to_string(),
+        ctx.max_open_handles,
+    );
+
+    let (notifier, progress_rx) = ProgressNotifier::new();
+    let state = BrushState {
+        wasi: builder.build(),
+        table: ResourceTable::new(),
+        fs: fs_state,
+        limits: StoreLimitsBuilder::new()
+            .memory_size(ctx.memory_limit_bytes)
+            .instances(64)
+            .tables(64)
+            .build(),
+        registry: Arc::clone(registry),
+        brush_pre: Arc::clone(brush_pre),
+        shell_depth: depth + 1,
+        host_handler: host_handler.clone(),
+        allow_network: ctx.allow_network,
+        memory_limit_bytes: ctx.memory_limit_bytes,
+        notifier,
+        progress_rx,
+        child_abort_handles: Vec::new(),
+        host_pipes: Arc::new(Mutex::new(HostPipeTable::default())),
+    };
+
+    let mut store = Store::new(&ctx.engine, state);
+    store.limiter(|s| &mut s.limits);
+    store.epoch_deadline_async_yield_and_update(1);
+
+    match brush_pre.instantiate_async(&mut store).await {
+        Ok(cmd) => {
+            let res = store
+                .run_concurrent(async move |s| cmd.wasi_cli_run().call_run(s).await)
+                .await;
+            extract_exit_code(res)
+        }
+        Err(e) => {
+            let _ = stderr_pipe
+                .write_all_async(format!("{cmd_name}: instantiate error: {e}\n").as_bytes())
+                .await;
+            126
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_env_builtin(
+    registry: &Arc<EngineRegistry>,
+    brush_pre: &Arc<CommandPre<BrushState>>,
+    host_handler: &Option<HostCommandHandler>,
+    shell_depth: usize,
     mut ctx: ChildRunContext,
     args: &[String],
     has_stdin: bool,
@@ -376,11 +766,62 @@ async fn run_env_builtin(
             )
             .await
         }
+        Some(BinarySpec::WhichBuiltin) => {
+            run_which_builtin(registry, &ctx, sub_args, &stdout_pipe, &stderr_pipe).await
+        }
+        Some(BinarySpec::ShellBuiltin) => {
+            run_shell_builtin(
+                registry,
+                brush_pre,
+                host_handler,
+                shell_depth,
+                &ctx,
+                sub_cmd,
+                sub_args,
+                stdin_pipe,
+                stdout_pipe,
+                stderr_pipe,
+                extra_fds,
+            )
+            .await
+        }
         _ => {
-            let _ = stderr_pipe
-                .write_all_async(format!("env: '{sub_cmd}': No such file or directory\n").as_bytes())
-                .await;
-            127
+            if let Some(handler) = host_handler {
+                let stdin_bytes = stdin_pipe.drain_all_async().await;
+                let host_req = HostCommandRequest {
+                    command: sub_cmd.to_string(),
+                    args: sub_args.to_vec(),
+                    env: ctx.env.clone(),
+                    cwd: ctx.cwd.clone(),
+                    stdin: stdin_bytes,
+                };
+                match handler(host_req).await {
+                    Some(resp) => {
+                        if !resp.stdout.is_empty() {
+                            let _ = stdout_pipe.write_all_async(&resp.stdout).await;
+                        }
+                        if !resp.stderr.is_empty() {
+                            let _ = stderr_pipe.write_all_async(&resp.stderr).await;
+                        }
+                        resp.exit_code
+                    }
+                    None => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("env: '{sub_cmd}': No such file or directory\n").as_bytes(),
+                            )
+                            .await;
+                        127
+                    }
+                }
+            } else {
+                let _ = stderr_pipe
+                    .write_all_async(
+                        format!("env: '{sub_cmd}': No such file or directory\n").as_bytes(),
+                    )
+                    .await;
+                127
+            }
         }
     }
 }
@@ -486,9 +927,12 @@ fn parse_xargs_line_items(input: &[u8]) -> Vec<String> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_xargs_invocation(
-    registry: &EngineRegistry,
+    registry: &Arc<EngineRegistry>,
+    brush_pre: &Arc<CommandPre<BrushState>>,
     host_handler: &Option<HostCommandHandler>,
+    shell_depth: usize,
     ctx: &ChildRunContext,
     cmd_name: &str,
     sub_args: &[String],
@@ -596,9 +1040,31 @@ async fn run_xargs_invocation(
         Some(BinarySpec::EnvBuiltin) => {
             run_env_builtin(
                 registry,
+                brush_pre,
+                host_handler,
+                shell_depth,
                 ctx.clone(),
                 sub_args,
                 false,
+                empty_stdin,
+                stdout_pipe,
+                stderr_pipe,
+                extra_fds,
+            )
+            .await
+        }
+        Some(BinarySpec::WhichBuiltin) => {
+            run_which_builtin(registry, ctx, sub_args, &stdout_pipe, &stderr_pipe).await
+        }
+        Some(BinarySpec::ShellBuiltin) => {
+            run_shell_builtin(
+                registry,
+                brush_pre,
+                host_handler,
+                shell_depth,
+                ctx,
+                cmd_name,
+                sub_args,
                 empty_stdin,
                 stdout_pipe,
                 stderr_pipe,
@@ -658,9 +1124,12 @@ async fn run_xargs_invocation(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_xargs_builtin(
     registry: &Arc<EngineRegistry>,
+    brush_pre: &Arc<CommandPre<BrushState>>,
     host_handler: &Option<HostCommandHandler>,
+    shell_depth: usize,
     ctx: &ChildRunContext,
     args: &[String],
     stdin_pipe: BytePipe,
@@ -949,7 +1418,9 @@ async fn run_xargs_builtin(
             }
             let code = run_xargs_invocation(
                 registry,
+                brush_pre,
                 host_handler,
+                shell_depth,
                 ctx,
                 &cmd_name,
                 &inv_args,
@@ -976,6 +1447,7 @@ async fn run_xargs_builtin(
     for inv_args in invocations {
         let permit = sem.clone().acquire_owned().await.unwrap();
         let reg = Arc::clone(registry);
+        let bp = Arc::clone(brush_pre);
         let hh = host_handler.clone();
         let c = ctx.clone();
         let cmd = cmd_name.clone();
@@ -997,7 +1469,18 @@ async fn run_xargs_builtin(
             let cap_err_r = cap_err.clone();
             let out_drain = tokio::spawn(async move { cap_out_r.drain_all_async().await });
             let err_drain = tokio::spawn(async move { cap_err_r.drain_all_async().await });
-            let code = run_xargs_invocation(&reg, &hh, &c, &cmd, &inv_args, cap_out.clone(), cap_err.clone()).await;
+            let code = run_xargs_invocation(
+                &reg,
+                &bp,
+                &hh,
+                shell_depth,
+                &c,
+                &cmd,
+                &inv_args,
+                cap_out.clone(),
+                cap_err.clone(),
+            )
+            .await;
             cap_out.close_write();
             cap_err.close_write();
             let ob = out_drain.await.unwrap_or_default();
@@ -1138,11 +1621,15 @@ impl process::Host for BrushState {
                 env: req.env.clone(),
                 max_open_handles: self.fs.max_open_handles,
                 memory_limit_bytes: self.memory_limit_bytes,
+                allow_network: self.allow_network,
             };
             let req_args = req.args.clone();
             let has_stdin = req.has_stdin;
             let registry_for_task = Arc::clone(&self.registry);
+            let brush_pre_for_task = Arc::clone(&self.brush_pre);
+            let shell_depth = self.shell_depth;
             let host_handler_for_task = self.host_handler.clone();
+            let cmd_name_for_task = cmd_name.clone();
 
             tokio::spawn(async move {
                 let code = match spec {
@@ -1317,6 +1804,9 @@ impl process::Host for BrushState {
                     BinarySpec::EnvBuiltin => {
                         run_env_builtin(
                             &registry_for_task,
+                            &brush_pre_for_task,
+                            &host_handler_for_task,
+                            shell_depth,
                             child_ctx,
                             &req_args,
                             has_stdin,
@@ -1330,12 +1820,40 @@ impl process::Host for BrushState {
                     BinarySpec::XargsBuiltin => {
                         run_xargs_builtin(
                             &registry_for_task,
+                            &brush_pre_for_task,
                             &host_handler_for_task,
+                            shell_depth,
                             &child_ctx,
                             &req_args,
                             stdin_for_task.clone(),
                             stdout_for_task.clone(),
                             stderr_for_task.clone(),
+                        )
+                        .await
+                    }
+                    BinarySpec::WhichBuiltin => {
+                        run_which_builtin(
+                            &registry_for_task,
+                            &child_ctx,
+                            &req_args,
+                            &stdout_for_task,
+                            &stderr_for_task,
+                        )
+                        .await
+                    }
+                    BinarySpec::ShellBuiltin => {
+                        run_shell_builtin(
+                            &registry_for_task,
+                            &brush_pre_for_task,
+                            &host_handler_for_task,
+                            shell_depth,
+                            &child_ctx,
+                            &cmd_name_for_task,
+                            &req_args,
+                            stdin_for_task.clone(),
+                            stdout_for_task.clone(),
+                            stderr_for_task.clone(),
+                            extra_fds_child,
                         )
                         .await
                     }

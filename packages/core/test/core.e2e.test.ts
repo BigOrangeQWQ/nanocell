@@ -1,8 +1,20 @@
+import { execFileSync } from 'node:child_process';
+import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { HostTimeoutError, L3UnavailableError, createNanocell } from '../src/index.js';
+import {
+  HostTimeoutError,
+  L3UnavailableError,
+  createNanocell,
+  selectShellTier,
+} from '../src/index.js';
+
+// Keep the suite hermetic and fast: L3 tests run on unkernel's bundled base shell instead of
+// downloading the default ~74 MiB Debian image. The Debian default is covered by
+// `NANOCELL_TEST_L3_IMAGE=1` (see @nanocell/runtime-wasm-os tests).
+process.env.NANOCELL_L3_DISTRO = 'busybox';
 
 const supportsL3 =
   Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24 &&
@@ -529,6 +541,225 @@ totals
       expect(cell.listMounts()).toEqual([]);
     } finally {
       fs.rmSync(refDir, { recursive: true, force: true });
+    }
+  });
+
+  it('provides du/df/chmod/tree/file/xxd/zip/unzip/which/sh/bash on L2 and mounts all L1/L2/L3 CLIs in read-only /usr/bin', async () => {
+    // 1. Router keeps zip/unzip on L2 even when L3 is available
+    expect(selectShellTier('zip -r out.zip dir && unzip -l out.zip', 'auto', { l3Available: true })).toBe('l2');
+
+    // 2. L1 + L2 sandbox (l3: false) mounts L1 & L2 CLIs in /usr/bin and omits L3-only CLIs
+    await using cell = createNanocell({
+      l3: false,
+      files: {
+        'notes.txt': 'hello nanocell\n',
+        'sub/data.json': '{"ok":true}\n',
+        'run.sh': '#!/bin/sh\necho "FROM_SH:$1"\n',
+      },
+    });
+    cell.registerTool('my-custom-cli', (req) => ({
+      exitCode: 0,
+      stdout: `CUSTOM:${req.args.join(',')}\n`,
+    }));
+
+    const binNames = cell.fs.listDir('/usr/bin').map((e) => e.name);
+    for (const expected of [
+      'node',
+      'qjs',
+      'python3',
+      'my-custom-cli',
+      'du',
+      'df',
+      'chmod',
+      'tree',
+      'file',
+      'xxd',
+      'zip',
+      'unzip',
+      'which',
+      'sh',
+      'bash',
+      'brush',
+      'jq',
+      'rg',
+      'tar',
+      'gzip',
+      'curl',
+      'git',
+    ]) {
+      expect(binNames).toContain(expected);
+    }
+    expect(binNames).not.toContain('apt');
+    expect(binNames).not.toContain('ps');
+
+    // Stub metadata identifies backing tier(s)
+    expect(cell.fs.readTextFile('/usr/bin/node')).toContain('# tier: l1');
+    expect(cell.fs.readTextFile('/usr/bin/jq')).toContain('# tier: l2');
+    expect(cell.fs.readTextFile('/usr/bin/curl')).toContain('# tier: l2');
+    expect(cell.fs.readTextFile('/usr/bin/git')).toContain('# tier: l2');
+    expect(cell.fs.readTextFile('/usr/bin/python3')).toContain('# tier: l1, l2');
+    expect(cell.fs.readTextFile('/usr/bin/my-custom-cli')).toContain('# tier: l1');
+
+    // /usr/bin is strictly read-only and does not pollute snapshot diffs
+    expect(() => cell.fs.writeFile('/usr/bin/evil', 'nope')).toThrow();
+    const snap = cell.snapshot('before-ops');
+
+    const res = await cell.exec(`
+      set -e
+      ls /usr/bin | grep -E '^(node|jq|unzip|which|bash|du|df|tree|file|xxd)$' | sort
+      which node jq unzip bash my-custom-cli
+      command -v jq
+      du -sb /work/notes.txt
+      df -h /work
+      chmod +x /work/run.sh
+      tree -L 2 --noreport /work
+      file -b --mime-type /work/sub/data.json
+      printf 'hi' | xxd -p
+      zip -rq /work/pkg.zip notes.txt sub
+      unzip -q /work/pkg.zip -d /work/out
+      cat /work/out/sub/data.json
+      bash -c 'echo "BASH_OK:$1"' _ world
+      sh /work/run.sh ok
+      my-custom-cli a b
+      if touch /usr/bin/nope 2>/dev/null; then echo "WRITABLE_BUG"; exit 1; else echo "RO_OK"; fi
+    `);
+    expect(res.tier).toBe('l2');
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain('/usr/bin/node\n/usr/bin/jq\n/usr/bin/unzip\n/usr/bin/bash\n/usr/bin/my-custom-cli\n');
+    expect(res.stdout).toContain('application/json\n');
+    expect(res.stdout).toContain('6869\n');
+    expect(res.stdout).toContain('BASH_OK:world\n');
+    expect(res.stdout).toContain('FROM_SH:ok\n');
+    expect(res.stdout).toContain('CUSTOM:a,b\n');
+    expect(res.stdout).toContain('RO_OK\n');
+
+    const diffs = cell.diff(snap.id);
+    expect(diffs.some((d) => d.path.startsWith('/usr/bin'))).toBe(false);
+
+    // 3. L3-enabled sandbox advertises L3 distro CLIs in /usr/bin lazily without booting L3
+    const mockL3Factory = async () => ({
+      booted: false,
+      exec: async () => ({ exitCode: 0, signal: null, stdout: '', stderr: '', durationMs: 1 }),
+      stop: async () => {},
+    });
+    await using debianCell = createNanocell({
+      l3: { distro: 'debian', factory: mockL3Factory },
+    });
+    expect(debianCell.l3Booted).toBe(false);
+    const debianBins = debianCell.fs.listDir('/usr/bin').map((e) => e.name);
+    expect(debianBins).toContain('apt');
+    expect(debianBins).toContain('curl');
+    expect(debianBins).toContain('git');
+    expect(debianBins).toContain('node');
+    expect(debianBins).toContain('unzip');
+    expect(debianCell.fs.readTextFile('/usr/bin/git')).toContain('# tier: l2, l3');
+    expect(debianCell.fs.readTextFile('/usr/bin/curl')).toContain('# tier: l2, l3');
+    expect(debianCell.fs.readTextFile('/usr/bin/apt')).toContain('# tier: l3');
+    expect(debianCell.l3Booted).toBe(false);
+
+    await using alpineCell = createNanocell({
+      l3: { distro: 'alpine', factory: mockL3Factory },
+    });
+    const alpineBins = alpineCell.fs.listDir('/usr/bin').map((e) => e.name);
+    expect(alpineBins).toContain('apk');
+    expect(alpineBins).toContain('git');
+    expect(alpineBins).not.toContain('apt');
+    expect(alpineCell.l3Booted).toBe(false);
+  });
+
+  it('runs curl and read-only git in L2 and automatically escalates unsupported invocations to L3 with snapshot rollback', async () => {
+    // 1. Router keeps curl and read-only git on L2, while routing write/network git directly to L3
+    expect(selectShellTier('curl -s https://example.com', 'auto', { l3Available: true })).toBe('l2');
+    expect(selectShellTier('git status -s && git log --oneline', 'auto', { l3Available: true })).toBe('l2');
+    expect(selectShellTier('git diff HEAD~1', 'auto', { l3Available: true })).toBe('l2');
+    expect(selectShellTier('git commit -m "hi"', 'auto', { l3Available: true })).toBe('l3');
+    expect(selectShellTier('git push origin main', 'auto', { l3Available: true })).toBe('l3');
+
+    // 2. Start a local HTTP server for L2 curl verification
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(`HELLO_L2_CURL:${req.method}:${req.url}\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    // 3. Create a real temporary git repo so L2 gitoxide can inspect it and trigger L3 fallback
+    const gitRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-core-git-'));
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Tester',
+      GIT_AUTHOR_EMAIL: 'tester@example.com',
+      GIT_COMMITTER_NAME: 'Tester',
+      GIT_COMMITTER_EMAIL: 'tester@example.com',
+    };
+    execFileSync('git', ['init', '-b', 'main'], { cwd: gitRepoDir, env: gitEnv });
+    fs.writeFileSync(path.join(gitRepoDir, 'checkpoint.txt'), 'clean\n');
+    execFileSync('git', ['add', 'checkpoint.txt'], { cwd: gitRepoDir, env: gitEnv });
+    execFileSync('git', ['commit', '-m', 'init repo'], { cwd: gitRepoDir, env: gitEnv });
+
+    // 4. Create a mock L3 runtime to verify seamless L2 -> L3 escalation + VFS rollback
+    const l3Calls: string[] = [];
+    const mockL3Factory = async () => ({
+      booted: true,
+      exec: async (cmd: string | readonly [string, ...string[]]) => {
+        const text = Array.isArray(cmd) ? cmd.join(' ') : String(cmd);
+        l3Calls.push(text);
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: `L3_HANDLED:${text}\n`,
+          stderr: '',
+          durationMs: 1,
+        };
+      },
+      stop: async () => {},
+    });
+
+    try {
+      await using cell = createNanocell({
+        hostDir: gitRepoDir,
+        l3: { factory: mockL3Factory },
+      });
+
+      // Normal HTTP GET stays completely in L2 (0 L3 calls!)
+      const okCurl = await cell.exec(`curl -s http://127.0.0.1:${port}/ping`);
+      expect(okCurl.tier).toBe('l2');
+      expect(okCurl.exitCode).toBe(0);
+      expect(okCurl.stdout).toBe('HELLO_L2_CURL:GET:/ping\n');
+      expect(l3Calls).toHaveLength(0);
+
+      // Unsupported curl option (--proxy) mutates file first, fails in L2, rolls back VFS, and escalates to L3!
+      const fallbackCurl = await cell.exec(
+        `echo dirty > checkpoint.txt && curl --proxy http://127.0.0.1:9999 http://127.0.0.1:${port}/ping`
+      );
+      expect(fallbackCurl.tier).toBe('l3');
+      expect(fallbackCurl.escalatedFrom).toBe('l2');
+      expect(fallbackCurl.exitCode).toBe(0);
+      expect(fallbackCurl.stdout).toContain('L3_HANDLED:');
+      expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
+
+      // Read-only git commands stay in L2 (gitoxide WASI 0.3)
+      const gitRead = await cell.exec('git --version && git log --oneline -n 1 && git branch');
+      expect(gitRead.tier).toBe('l2');
+      expect(gitRead.exitCode).toBe(0);
+      expect(gitRead.stdout).toContain('nanocell-gitoxide');
+      expect(gitRead.stdout).toContain('init repo');
+      expect(gitRead.stdout).toContain('* main');
+
+      // Unsupported git write-flag (`git branch -d foo` starts in L2 because `branch` can be read-only)
+      // hits L2 sentinel -> rolls back VFS -> automatically escalates to L3!
+      const fallbackGit = await cell.exec(
+        `echo dirty > checkpoint.txt && git branch -d feature-x`
+      );
+      expect(fallbackGit.tier).toBe('l3');
+      expect(fallbackGit.escalatedFrom).toBe('l2');
+      expect(fallbackGit.exitCode).toBe(0);
+      expect(fallbackGit.stdout).toContain('L3_HANDLED:');
+      expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(gitRepoDir, { recursive: true, force: true });
     }
   });
 

@@ -730,3 +730,401 @@ async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
     assert!(gzip_res.stdout.contains("TEST_OK\n"), "stdout={}", gzip_res.stdout);
     assert!(gzip_res.stdout.contains("file-payload\nfile-payload\n"), "stdout={}", gzip_res.stdout);
 }
+
+#[tokio::test]
+async fn l2_new_builtins_du_df_chmod_tree_file_xxd_zip_unzip_which_and_shell_aliases() {
+    let engine = make_engine();
+    let vfs = make_vfs();
+    {
+        let mut g = vfs.lock().unwrap();
+        g.mkdir(
+            "/work/proj/sub",
+            nanocell_vfs::MkdirOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+        g.write_file("/work/proj/a.txt", b"hello world\n", WriteFileOptions::default())
+            .unwrap();
+        g.write_file(
+            "/work/proj/data.json",
+            br#"{"name":"nanocell","ok":true}"#,
+            WriteFileOptions::default(),
+        )
+        .unwrap();
+        g.write_file(
+            "/work/proj/script.py",
+            b"#!/usr/bin/env python3\nprint('hi')\n",
+            WriteFileOptions::default(),
+        )
+        .unwrap();
+        g.write_file(
+            "/work/proj/img.png",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR",
+            WriteFileOptions::default(),
+        )
+        .unwrap();
+        g.write_file(
+            "/work/proj/sub/nested.txt",
+            b"nested-content-12345\n",
+            WriteFileOptions::default(),
+        )
+        .unwrap();
+        g.write_file(
+            "/work/proj/run.sh",
+            b"#!/bin/sh\necho \"SCRIPT:$1:$2\"\n",
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o644),
+            },
+        )
+        .unwrap();
+    }
+
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            set -e
+            echo "===DU==="
+            du -sb /work/proj/a.txt
+            du -sh /work/proj
+            du -d 1 /work/proj
+
+            echo "===DF==="
+            df -h /work
+            df -T /work
+
+            echo "===CHMOD==="
+            chmod +x /work/proj/run.sh
+            stat -c '%a' /work/proj/run.sh
+            chmod 640 /work/proj/a.txt
+            stat -c '%a' /work/proj/a.txt
+
+            echo "===TREE==="
+            tree -L 2 --noreport /work/proj
+            tree -J --noreport /work/proj | jq -r '.[0].type'
+
+            echo "===FILE==="
+            file -b /work/proj/img.png
+            file -b --mime-type /work/proj/data.json
+            file -b /work/proj/script.py
+            file -b /work/proj/sub
+
+            echo "===XXD==="
+            printf 'ABC' | xxd -p
+            printf '414243' | xxd -r -p
+            echo ""
+            printf 'hello' | xxd | xxd -r
+            echo ""
+
+            echo "===ZIP==="
+            cd /work/proj
+            zip -rq /work/bundle.zip a.txt sub
+            unzip -l /work/bundle.zip
+            unzip -t /work/bundle.zip
+            unzip -p /work/bundle.zip a.txt
+            unzip -q /work/bundle.zip -d /work/extracted
+            cat /work/extracted/sub/nested.txt
+
+            echo "===WHICH==="
+            which jq
+            which unzip
+            which sh bash
+            which ./run.sh
+            if which definitely_missing_cmd_xyz; then echo "BAD"; else echo "MISSING_OK"; fi
+
+            echo "===SHELL==="
+            bash -c 'echo "BASH_C:$1:$2"' _ foo bar
+            sh /work/proj/run.sh alpha beta
+            echo 'echo STDIN_SH_OK' | sh
+            printf 'one\ntwo\n' | xargs -I{} sh -c 'echo "XARGS:{}"'
+            env FOO=bar bash -c 'echo "ENV_SH:$FOO"'
+            bash -c "sh -c 'echo NESTED_SH_OK'"
+            if sh -e -c 'false; echo SHOULD_NOT_PRINT'; then echo "BAD_E"; else echo "ERREXIT_OK"; fi
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.exit_code, 0, "stderr={}\nstdout={}", res.stderr, res.stdout);
+    assert!(res.stdout.contains("12\t/work/proj/a.txt\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("nanocell-vfs"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("sqlitevfs"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===CHMOD===\n755\n640\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("├── a.txt\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("directory\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("PNG image data\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("application/json\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("Python script"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("414243\nABC\nhello\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("sub/nested.txt"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("No errors detected"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("nested-content-12345\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("/usr/bin/jq\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("/usr/bin/unzip\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("/usr/bin/sh\n/usr/bin/bash\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("./run.sh\nMISSING_OK\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("BASH_C:foo:bar\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("SCRIPT:alpha:beta\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("STDIN_SH_OK\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("XARGS:one\nXARGS:two\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("ENV_SH:bar\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("NESTED_SH_OK\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("ERREXIT_OK\n"), "stdout={}", res.stdout);
+    assert!(!res.stdout.contains("SHOULD_NOT_PRINT"), "stdout={}", res.stdout);
+}
+
+#[tokio::test]
+async fn l2_curl_wasm_http_and_network_policy_and_fallback_diagnostics() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let engine = make_engine();
+    assert!(engine.registry().has("curl"), "curl.wasm must register curl");
+
+    // Start a lightweight local HTTP/1.1 echo server
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let has_hdr = req.to_ascii_lowercase().contains("x-test: nano");
+                let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let resp_body = format!("OK|{first_line}|hdr={has_hdr}|body={body_part}\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let vfs = make_vfs();
+    vfs.lock()
+        .unwrap()
+        .mkdir("/work", nanocell_vfs::MkdirOptions { recursive: true, mode: None })
+        .unwrap();
+
+    // 1. GET, POST + custom header, and -o file write into VFS
+    let script = format!(
+        r#"
+        set -e
+        curl -s http://{addr}/hello
+        curl -s -X POST -H 'X-Test: nano' -d 'k=v' http://{addr}/submit
+        curl -s -o /work/saved.txt http://{addr}/file
+        cat /work/saved.txt
+        "#
+    );
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            &script,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr={}\nstdout={}", res.stderr, res.stdout);
+    assert!(res.stdout.contains("OK|GET /hello HTTP/1.1|hdr=false|body="), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("OK|POST /submit HTTP/1.1|hdr=true|body=k=v"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("OK|GET /file HTTP/1.1|hdr=false|body="), "stdout={}", res.stdout);
+
+    // 2. Network disabled (`allow_network: false`) rejects outbound HTTP cleanly
+    let offline_res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            &format!("curl -sS http://{addr}/blocked"),
+            ExecOptions {
+                cwd: "/work".to_string(),
+                allow_network: false,
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(offline_res.exit_code, 0, "offline curl must fail");
+
+    // 3. Unsupported option / protocol produces diagnostic recognized by L2->L3 escalation
+    let unsup_flag = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            &format!("curl --proxy http://127.0.0.1:9999 http://{addr}/"),
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(unsup_flag.exit_code, 0);
+    assert!(
+        unsup_flag.stderr.contains("is not supported"),
+        "stderr={}",
+        unsup_flag.stderr
+    );
+
+    let unsup_proto = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            "curl ftp://example.com/file.txt",
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(unsup_proto.exit_code, 0);
+    assert!(
+        unsup_proto.stderr.contains("not supported"),
+        "stderr={}",
+        unsup_proto.stderr
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn l2_git_wasm_gitoxide_readonly_and_l3_fallback_sentinel() {
+    let engine = make_engine();
+    assert!(engine.registry().has("git"), "git.wasm must register git");
+
+    // Prepare a real temporary git repo on disk using host git
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanocell-git-l2-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let run_host_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&tmp_dir)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("host git must be installed for fixture setup");
+        assert!(
+            out.status.success(),
+            "host git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_host_git(&["init", "-b", "main"]);
+    std::fs::write(tmp_dir.join("README.md"), "line1\nline2\n").unwrap();
+    run_host_git(&["add", "README.md"]);
+    run_host_git(&["commit", "-m", "initial commit"]);
+    std::fs::write(tmp_dir.join("README.md"), "line1\nline2\nline3\n").unwrap();
+    std::fs::write(tmp_dir.join("app.txt"), "hello\n").unwrap();
+    run_host_git(&["add", "README.md", "app.txt"]);
+    run_host_git(&["commit", "-m", "second commit"]);
+    // Working-tree modification + untracked file
+    std::fs::write(tmp_dir.join("README.md"), "line1\nline2-edited\nline3\n").unwrap();
+    std::fs::write(tmp_dir.join("untracked.txt"), "new\n").unwrap();
+
+    let overlay = nanocell_vfs::OverlayVfs::new(nanocell_vfs::OverlayVfsOptions::new(&tmp_dir))
+        .unwrap();
+    let mut mount_vfs = nanocell_vfs::MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
+    mount_vfs.mount("/work", Box::new(overlay)).unwrap();
+    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mount_vfs)));
+
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            set -e
+            echo "===VER==="
+            git --version
+            echo "===REVPARSE==="
+            git rev-parse --is-inside-work-tree
+            git rev-parse --abbrev-ref HEAD
+            echo "===STATUS==="
+            git status -s
+            echo "===LOG==="
+            git log --oneline -n 2
+            echo "===DIFF==="
+            git diff
+            echo "===BRANCH==="
+            git branch
+            echo "===LSFILES==="
+            git ls-files
+            echo "===CATFILE==="
+            git cat-file -t HEAD
+            git cat-file -p HEAD:app.txt
+            echo "===BLAME==="
+            git blame README.md
+            echo "===COUNT==="
+            git rev-list --count HEAD
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.exit_code, 0, "stderr={}\nstdout={}", res.stderr, res.stdout);
+    assert!(res.stdout.contains("nanocell-gitoxide"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===REVPARSE===\ntrue\nmain\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("README.md"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("?? untracked.txt"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("second commit"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("initial commit"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("-line2\n+line2-edited\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("* main"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("app.txt\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===CATFILE===\ncommit\nhello\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("Tester"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===COUNT===\n2\n"), "stdout={}", res.stdout);
+
+    // Write/network subcommands emit the L3 fallback sentinel
+    let write_res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            "git commit -m 'nope'",
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(write_res.exit_code, 0);
+    assert!(
+        write_res.stderr.contains("nanocell-git: unsupported in L2 read-only mode (requires L3):"),
+        "stderr={}",
+        write_res.stderr
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

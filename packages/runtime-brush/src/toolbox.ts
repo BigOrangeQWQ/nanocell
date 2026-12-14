@@ -20,6 +20,8 @@ export const DEFAULT_TOOLBOX_WASM_FILES = [
   'tar.wasm',
   'strings.wasm',
   'monty.wasm',
+  'curl.wasm',
+  'git.wasm',
 ] as const;
 
 /** All 78 GNU coreutils bundled in `uutils/coreutils` (`feat_wasm`). */
@@ -103,6 +105,61 @@ export const UUTILS_COREUTILS_COMMANDS = [
   'wc',
   'yes',
 ] as const;
+
+/** Engine-native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity). */
+export const L2_NATIVE_BUILTIN_COMMANDS = [
+  'bash',
+  'brush',
+  'chmod',
+  'column',
+  'df',
+  'du',
+  'env',
+  'file',
+  'gunzip',
+  'gzip',
+  'mktemp',
+  'nl',
+  'rev',
+  'sh',
+  'stat',
+  'tree',
+  'unzip',
+  'wc',
+  'which',
+  'xargs',
+  'xxd',
+  'zcat',
+  'zip',
+] as const;
+
+/** Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`. */
+export const L2_WASM_TOOLBOX_COMMANDS = [
+  'awk',
+  'cmp',
+  'curl',
+  'diff',
+  'find',
+  'git',
+  'grep',
+  'jaq',
+  'jq',
+  'python',
+  'python3',
+  'rg',
+  'sed',
+  'strings',
+  'tar',
+] as const;
+
+/** Complete sorted list of default L2 CLI commands available in the Nanocell toolbox. */
+export const L2_DEFAULT_TOOLBOX_COMMANDS: readonly string[] = Array.from(
+  new Set<string>([
+    ...UUTILS_COREUTILS_COMMANDS,
+    ...L2_NATIVE_BUILTIN_COMMANDS,
+    ...L2_WASM_TOOLBOX_COMMANDS,
+  ])
+).sort();
 
 /**
  * Legacy compatibility no-op: the pure-Rust RIIR WASI 0.3 toolbox (`coreutils`, `rg` + GNU `grep`,

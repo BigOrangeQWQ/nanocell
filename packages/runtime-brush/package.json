@@ -18,7 +18,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "build:wasm": "cargo +nightly build --manifest-path rust/Cargo.toml --target wasm32-wasip3 --release && cp rust/target/wasm32-wasip3/release/nanocell-brush-probe.wasm wasm/brush.wasm",
-    "build:strings": "cargo +nightly build --manifest-path rust-strings/Cargo.toml --target wasm32-wasip3 --release && cp rust-strings/target/wasm32-wasip3/release/nanocell-strings.wasm wasm/strings.wasm"
+    "build:strings": "cargo +nightly build --manifest-path rust-strings/Cargo.toml --target wasm32-wasip3 --release && cp rust-strings/target/wasm32-wasip3/release/nanocell-strings.wasm wasm/strings.wasm",
+    "build:curl": "cargo +nightly build --manifest-path ../../Cargo.toml -p nanocell-curl --bin curl-wasi --target wasm32-wasip3 --release --features wasi && cp ../../target/wasm32-wasip3/release/curl-wasi.wasm wasm/curl.wasm",
+    "build:git": "cargo +nightly build --manifest-path rust-git/Cargo.toml --target wasm32-wasip3 --release && cp rust-git/target/wasm32-wasip3/release/nanocell-git.wasm wasm/git.wasm"
   },
   "dependencies": {
     "@nanocell/native": "workspace:*",

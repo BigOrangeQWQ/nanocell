@@ -52,7 +52,11 @@ import {
   type MontyExecOptions,
   type MontyExecResult,
 } from '@nanocell/runtime-monty';
-import { BrushRuntime, type BrushExecOptions } from '@nanocell/runtime-brush';
+import {
+  BrushRuntime,
+  L2_DEFAULT_TOOLBOX_COMMANDS,
+  type BrushExecOptions,
+} from '@nanocell/runtime-brush';
 import {
   DEFAULT_L3_MODULE,
   L3UnavailableError,
@@ -65,6 +69,9 @@ import {
   type L3RuntimeOptions,
 } from './l3-loader.js';
 import {
+  L3_DISTRO_COMMANDS,
+  isCurlUnsupportedError,
+  isGitUnsupportedError,
   isMontyUnsupportedError,
   isQuickJsUnsupportedError,
   selectShellTier,
@@ -76,7 +83,10 @@ import { createMontyShellHandler, createQuickJsShellHandler } from './shell-shim
 export type NanocellL3Config =
   | false
   | L3RuntimeLike
-  | (Pick<L3RuntimeOptions, 'memoryMiB' | 'distro' | 'jit' | 'kernelOptions'> & {
+  | (Pick<
+      L3RuntimeOptions,
+      'memoryMiB' | 'distro' | 'network' | 'persist' | 'jit' | 'kernelOptions'
+    > & {
       /** Set `false` to explicitly disable L3 even when `@nanocell/runtime-wasm-os` is installed. */
       enabled?: boolean;
       /** Custom L3 runtime factory (overrides dynamic import of `@nanocell/runtime-wasm-os`). */
@@ -349,6 +359,8 @@ export interface NanocellExecOptions {
   atomic?: boolean;
   /** Also rollback VFS on non-zero exit when `atomic: true`. */
   rollbackOnNonZeroExit?: boolean;
+  /** Allow outbound HTTP/HTTPS requests from L2 WASI HTTP tools (`curl`). Defaults to `l3.network` or `true`. */
+  allowNetwork?: boolean;
   /** L1 QuickJS-specific options when `tier: 'l1'`. */
   quickjs?: Pick<QuickJsExecOptions, 'language' | 'memoryLimitBytes' | 'maxStackSizeBytes' | 'filename'>;
   /** L1 Monty-specific options when `tier: 'py'`. */
@@ -388,7 +400,7 @@ export interface NanocellPyExecResult extends MontyExecResult {
    * - Capability & microkernel layer: `@nanocell/wasi-host` (`PolicyVfs`, `HostCommandBus`, `AuditLog`)
    * - L1: `@nanocell/runtime-quickjs` (TS/JS QuickJS-WASM) + `@nanocell/runtime-monty` (Python)
    * - L2: `@nanocell/runtime-brush` (Bash + 84+ pure-Rust RIIR WASI 0.3 tools)
-   * - L3 (optional fallback): `@nanocell/runtime-wasm-os` (lazy 128 MiB minimal `unkernel` Wasm-Linux)
+   * - L3 (optional fallback): `@nanocell/runtime-wasm-os` (lazy `unkernel` Wasm-Linux, Debian userland by default)
    */
 export class Nanocell {
   /** Raw host-privileged VFS backing this sandbox (bypasses `PolicyVfs`). Prefer `cell.fs` for normal operations. */
@@ -427,7 +439,7 @@ export class Nanocell {
   private readonly l3Factory?: L3RuntimeFactory;
   private readonly l3RuntimeOpts: Pick<
     L3RuntimeOptions,
-    'memoryMiB' | 'distro' | 'jit' | 'kernelOptions'
+    'memoryMiB' | 'distro' | 'network' | 'persist' | 'jit' | 'kernelOptions'
   >;
   private readonly ownsL3: boolean;
 
@@ -467,6 +479,8 @@ export class Nanocell {
       this.l3RuntimeOpts = {
         memoryMiB: l3Cfg?.memoryMiB,
         distro: l3Cfg?.distro,
+        network: l3Cfg?.network,
+        persist: l3Cfg?.persist,
         jit: l3Cfg?.jit,
         kernelOptions: l3Cfg?.kernelOptions,
       };
@@ -583,14 +597,9 @@ export class Nanocell {
           filename: opts.sqliteFilename ?? ':memory:',
           quota: opts.quota,
         });
-        if (opts.mounts && opts.mounts.length > 0) {
-          const mount = new MountVfs({ '/': sqlite });
-          this.vfs = mount;
-          this.jsMountVfs = mount;
-        } else {
-          this.vfs = sqlite;
-          this.jsMountVfs = null;
-        }
+        const mount = new MountVfs({ '/': sqlite });
+        this.vfs = mount;
+        this.jsMountVfs = mount;
         this.nativeVfs = null;
       }
       this.overlayVfs = null;
@@ -678,6 +687,8 @@ export class Nanocell {
         this.commandBus.register('python', montyHandler);
       }
     }
+
+    this.syncVirtualBin();
   }
 
   private buildFsOps(pickVfs: (privileged?: boolean) => Vfs): NanocellFsOps {
@@ -767,6 +778,7 @@ export class Nanocell {
             maxOpenHandles: opts.maxOpenHandles ?? this.maxOpenHandles,
             atomic: opts.atomic,
             rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+            allowNetwork: opts.allowNetwork ?? this.l3RuntimeOpts.network,
             onStdoutChunk: opts.onStdoutChunk,
             onStderrChunk: opts.onStderrChunk,
             onAudit: combinedAudit,
@@ -820,6 +832,7 @@ export class Nanocell {
   /** Register a host JS/TS tool callable uniformly from L1 (`tools.call`), L2 (`brush`), and L3 (`unkernel`). */
   registerTool(name: string, handler: HostCommandHandler): this {
     this.commandBus.register(name, handler);
+    this.syncVirtualBin();
     return this;
   }
 
@@ -836,16 +849,101 @@ export class Nanocell {
     wasmPath: string,
     opts?: JsRegisterWasmOptions
   ): JsAotLoadStats {
-    return this.getNativeEngine().registerWasmFile(cmdName, wasmPath, opts);
+    const stats = this.getNativeEngine().registerWasmFile(cmdName, wasmPath, opts);
+    this.syncVirtualBin();
+    return stats;
   }
 
   /** Dynamically compile & register any third-party WASI 0.3 `.wasm` bytes (zero-copy pinned Buffer). */
-  registerWasmBytes(
+  async registerWasmBytes(
     cmdName: string,
     wasmBytes: Uint8Array,
     opts?: JsRegisterWasmOptions
   ): Promise<JsAotLoadStats> {
-    return this.getNativeEngine().registerWasmBytes(cmdName, wasmBytes, opts);
+    const stats = await this.getNativeEngine().registerWasmBytes(cmdName, wasmBytes, opts);
+    this.syncVirtualBin();
+    return stats;
+  }
+
+  /**
+   * Return the sorted list of all CLI command names currently available across L1, L2,
+   * and (when enabled) L3 — matching the entries mounted in the read-only virtual `/usr/bin` directory.
+   */
+  listCommands(): string[] {
+    return Array.from(this.collectCliCatalog().keys()).sort();
+  }
+
+  private collectCliCatalog(): Map<string, Set<'l1' | 'l2' | 'l3'>> {
+    const catalog = new Map<string, Set<'l1' | 'l2' | 'l3'>>();
+    const add = (name: string, tier: 'l1' | 'l2' | 'l3') => {
+      if (!name || name.includes('/') || name.startsWith('host.')) return;
+      let tiers = catalog.get(name);
+      if (!tiers) {
+        tiers = new Set();
+        catalog.set(name, tiers);
+      }
+      tiers.add(tier);
+    };
+
+    // L1: HostCommandBus commands (`node`, `qjs`, `nanocell-mount`, custom tools, JS `python`/`python3`)
+    for (const cmd of this.commandBus.list()) {
+      add(cmd, 'l1');
+    }
+    // Monty Python (`python` / `python3`) is always available as L1 Python as well as L2 WASI
+    add('python', 'l1');
+    add('python3', 'l1');
+
+    // L2: Native Wasmtime 51 RIIR + coreutils + builtins + shell aliases + custom Wasm components
+    const l2Commands =
+      this.nativeVfs || this.customNativeEngine
+        ? this.getNativeEngine().listCommands()
+        : L2_DEFAULT_TOOLBOX_COMMANDS;
+    for (const cmd of l2Commands) {
+      add(cmd, 'l2');
+    }
+
+    // L3: Optional Wasm-Linux userland CLIs (advertised lazily without booting L3)
+    if (this.l3Available) {
+      const rawDistro =
+        typeof this.l3RuntimeOpts.distro === 'string'
+          ? this.l3RuntimeOpts.distro
+          : process.env.NANOCELL_L3_DISTRO?.trim() || 'debian';
+      const distroKey: 'debian' | 'alpine' | 'busybox' =
+        rawDistro === 'alpine' || rawDistro === 'busybox' ? rawDistro : 'debian';
+      for (const cmd of L3_DISTRO_COMMANDS[distroKey]) {
+        add(cmd, 'l3');
+      }
+    }
+
+    return catalog;
+  }
+
+  /**
+   * Mount (or refresh) the read-only virtual `/usr/bin` directory containing executable stub
+   * entries for every available L1, L2, and L3 CLI so LLMs and shell tools (`ls /usr/bin`,
+   * `which`, `command -v`, `cat /usr/bin/<cmd>`) can discover tools accurately.
+   */
+  private syncVirtualBin(): void {
+    const catalog = this.collectCliCatalog();
+    const files: Record<string, string> = {};
+    for (const name of Array.from(catalog.keys()).sort()) {
+      const tiers = Array.from(catalog.get(name)!).sort();
+      files[name] = `#!/usr/bin/env nanocell\n# command: ${name}\n# tier: ${tiers.join(', ')}\n`;
+    }
+
+    if (this.nativeVfs) {
+      this.nativeVfs.mountVirtualFiles('/usr/bin', files);
+      return;
+    }
+
+    if (this.jsMountVfs) {
+      const mem = new MemoryVfs();
+      for (const [name, content] of Object.entries(files)) {
+        mem.writeFile(`/${name}`, content, { recursive: true, mode: 0o755 });
+      }
+      const ro = new PolicyVfs(mem, { rules: [], defaultAccess: 'ro' });
+      this.jsMountVfs.mountVirtual('/usr/bin', ro);
+    }
   }
 
   private getNativeEngine(): NativeWasmEngine {
@@ -955,6 +1053,7 @@ export class Nanocell {
         maxOpenHandles: opts.maxOpenHandles ?? this.maxOpenHandles,
         atomic: opts.atomic,
         rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+        allowNetwork: opts.allowNetwork ?? this.l3RuntimeOpts.network,
         onStdoutChunk: opts.onStdoutChunk,
         onStderrChunk: opts.onStderrChunk,
         onAudit: this.auditSink,
@@ -982,6 +1081,7 @@ export class Nanocell {
 
     const res = await this.l2.exec(script, {
       cwd: this.workDir,
+      allowNetwork: this.l3RuntimeOpts.network,
       ...opts,
     });
     return {
@@ -1202,14 +1302,18 @@ export class Nanocell {
         onStderrChunk: opts.onStderrChunk,
         atomic: opts.atomic,
         rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+        allowNetwork: opts.allowNetwork,
       });
 
       const isCmdNotFound = l2Res.exitCode === 127 && /command not found/i.test(l2Res.stderr);
       const isInterpreterUnsupported =
         l2Res.exitCode !== 0 &&
         (isMontyUnsupportedError(l2Res.stderr) || isQuickJsUnsupportedError(l2Res.stderr));
+      const isL2ToolUnsupported =
+        l2Res.exitCode !== 0 &&
+        (isCurlUnsupportedError(l2Res.stderr) || isGitUnsupportedError(l2Res.stderr));
 
-      if (allowFallback && (isCmdNotFound || isInterpreterUnsupported)) {
+      if (allowFallback && (isCmdNotFound || isInterpreterUnsupported || isL2ToolUnsupported)) {
         if (preSnap) {
           this.vfs.rollback(preSnap.id);
         }
@@ -1223,7 +1327,7 @@ export class Nanocell {
           atomic: opts.atomic,
           rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
         });
-        if (isInterpreterUnsupported && isMissingInL3(l3Res)) {
+        if ((isInterpreterUnsupported || isL2ToolUnsupported) && isMissingInL3(l3Res)) {
           return l2Res;
         }
         return {

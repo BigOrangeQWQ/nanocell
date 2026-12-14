@@ -39,6 +39,7 @@ export interface NativeBashExecOptions {
   memoryLimitBytes?: number;
   atomic?: boolean;
   rollbackOnNonZeroExit?: boolean;
+  allowNetwork?: boolean;
   onStdoutChunk?: (chunk: Uint8Array) => void;
   onStderrChunk?: (chunk: Uint8Array) => void;
   onAudit?: AuditSink;
@@ -354,6 +355,7 @@ export class NativeWasmEngine {
       memoryLimitBytes: opts.memoryLimitBytes,
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+      allowNetwork: opts.allowNetwork,
       onStdoutChunk: opts.onStdoutChunk
         ? (chunk: Buffer) => opts.onStdoutChunk!(chunk)
         : undefined,

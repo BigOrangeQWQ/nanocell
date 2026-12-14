@@ -48,7 +48,14 @@ export {
 } from '@nanocell/wasi-host';
 export { QuickJsRuntime, type QuickJsExecOptions, type QuickJsExecResult } from '@nanocell/runtime-quickjs';
 export { MontyRuntime, type MontyExecOptions, type MontyExecResult } from '@nanocell/runtime-monty';
-export { BrushRuntime, registerDefaultToolbox, UUTILS_COREUTILS_COMMANDS } from '@nanocell/runtime-brush';
+export {
+  BrushRuntime,
+  L2_DEFAULT_TOOLBOX_COMMANDS,
+  L2_NATIVE_BUILTIN_COMMANDS,
+  L2_WASM_TOOLBOX_COMMANDS,
+  registerDefaultToolbox,
+  UUTILS_COREUTILS_COMMANDS,
+} from '@nanocell/runtime-brush';
 export {
   NativeDeviceRegistryAdapter,
   NativeVfsAdapter,

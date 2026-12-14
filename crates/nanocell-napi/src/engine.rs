@@ -172,6 +172,7 @@ pub struct JsExecOptions {
     pub memory_limit_bytes: Option<u32>,
     pub atomic: Option<bool>,
     pub rollback_on_non_zero_exit: Option<bool>,
+    pub allow_network: Option<bool>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
     pub on_stdout_chunk: Option<JsChunkTsfn>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
@@ -471,6 +472,9 @@ impl NativeEngine {
             }
             if let Some(rb) = o.rollback_on_non_zero_exit {
                 exec_opts.rollback_on_non_zero_exit = rb;
+            }
+            if let Some(net) = o.allow_network {
+                exec_opts.allow_network = net;
             }
             let (out_cb, out_b) = make_batched_chunk_callback(o.on_stdout_chunk);
             let (err_cb, err_b) = make_batched_chunk_callback(o.on_stderr_chunk);

@@ -191,6 +191,7 @@ export interface JsExecOptions {
   memoryLimitBytes?: number;
   atomic?: boolean;
   rollbackOnNonZeroExit?: boolean;
+  allowNetwork?: boolean;
   onStdoutChunk?: (chunk: Buffer) => void;
   onStderrChunk?: (chunk: Buffer) => void;
   onAudit?: (event: JsEngineAuditEvent) => void;
@@ -252,6 +253,7 @@ export interface NativeVfsHandle {
     validateWindowsFilenames?: boolean
   ): void;
   mountMemory(guestPath: string, quota?: JsVfsQuota): void;
+  mountVirtualFiles(guestPath: string, files: Record<string, string>): void;
   mountAlias(aliasGuestPath: string, existingGuestPath: string): void;
   unmount(guestPath: string): void;
   listMounts(): JsMountInfo[];

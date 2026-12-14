@@ -1,0 +1,15 @@
+[package]
+name = "nanocell-git"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gix = { version = "0.91.0", default-features = false, features = ["sha1", "basic", "status", "dirwalk", "blame", "excludes", "attributes"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+
+[patch.crates-io]
+memmap2 = { path = "vendor/memmap2" }

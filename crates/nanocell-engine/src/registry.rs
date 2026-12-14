@@ -9,6 +9,7 @@ use wasmtime::component::{Linker, ResourceTable};
 use wasmtime::{Engine, Result, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxView, WasiView};
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
 
 use crate::aot::{AotCache, AotLoadStats};
 use crate::builtins::NativeBuiltinKind;
@@ -32,10 +33,23 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
     "uniq", "unlink", "vdir", "wc", "yes",
 ];
 
+pub struct NanocellHttpHooks {
+    pub allow_network: bool,
+}
+
+impl WasiHttpHooks for NanocellHttpHooks {
+    fn is_supported_scheme(&mut self, scheme: &http::uri::Scheme) -> bool {
+        self.allow_network
+            && (*scheme == http::uri::Scheme::HTTP || *scheme == http::uri::Scheme::HTTPS)
+    }
+}
+
 pub struct ChildState {
     pub wasi: WasiCtx,
     pub table: ResourceTable,
     pub fs: NanocellFsState,
+    pub http: WasiHttpCtx,
+    pub http_hooks: NanocellHttpHooks,
     pub limits: StoreLimits,
 }
 
@@ -53,6 +67,16 @@ impl HasNanocellFs for ChildState {
         NanocellFsView {
             state: &mut self.fs,
             table: &mut self.table,
+        }
+    }
+}
+
+impl WasiHttpView for ChildState {
+    fn http(&mut self) -> WasiHttpCtxView<'_> {
+        WasiHttpCtxView {
+            ctx: &mut self.http,
+            table: &mut self.table,
+            hooks: &mut self.http_hooks,
         }
     }
 }
@@ -187,6 +211,8 @@ pub enum BinarySpec {
     },
     EnvBuiltin,
     XargsBuiltin,
+    WhichBuiltin,
+    ShellBuiltin,
     NativeBuiltin(NativeBuiltinKind),
 }
 
@@ -219,6 +245,7 @@ pub struct ChildRunContext {
     pub env: Vec<(String, String)>,
     pub max_open_handles: usize,
     pub memory_limit_bytes: usize,
+    pub allow_network: bool,
 }
 
 pub async fn run_child_component(
@@ -258,6 +285,10 @@ pub async fn run_child_component(
             ctx.cwd.clone(),
             ctx.max_open_handles,
         ),
+        http: WasiHttpCtx::new(),
+        http_hooks: NanocellHttpHooks {
+            allow_network: ctx.allow_network,
+        },
         limits: StoreLimitsBuilder::new()
             .memory_size(ctx.memory_limit_bytes)
             .instances(64)
@@ -294,6 +325,7 @@ pub struct EngineRegistry {
     engine: Engine,
     cache: AotCache,
     child_linker: Arc<Linker<ChildState>>,
+    http_child_linker: Arc<Linker<ChildState>>,
     entries: RwLock<HashMap<String, BinarySpec>>,
 }
 
@@ -301,10 +333,14 @@ impl EngineRegistry {
     pub fn new(engine: Engine, cache: AotCache) -> Result<Self> {
         let mut child_linker = Linker::<ChildState>::new(&engine);
         link_base_wasi(&mut child_linker)?;
+        let mut http_child_linker = Linker::<ChildState>::new(&engine);
+        link_base_wasi(&mut http_child_linker)?;
+        wasmtime_wasi_http::p3::add_to_linker(&mut http_child_linker)?;
         Ok(Self {
             engine,
             cache,
             child_linker: Arc::new(child_linker),
+            http_child_linker: Arc::new(http_child_linker),
             entries: RwLock::new(HashMap::new()),
         })
     }
@@ -340,6 +376,16 @@ impl EngineRegistry {
             self.engine.clone(),
             self.cache.clone(),
             Arc::clone(&self.child_linker),
+        ))
+    }
+
+    fn make_lazy_http_child_pre(&self, name: &str, wasm_path: PathBuf) -> Arc<LazyCommandPre> {
+        Arc::new(LazyCommandPre::lazy_file(
+            name,
+            wasm_path,
+            self.engine.clone(),
+            self.cache.clone(),
+            Arc::clone(&self.http_child_linker),
         ))
     }
 
@@ -423,12 +469,25 @@ impl EngineRegistry {
             ("gzip", NativeBuiltinKind::Gzip),
             ("gunzip", NativeBuiltinKind::Gunzip),
             ("zcat", NativeBuiltinKind::Zcat),
+            ("du", NativeBuiltinKind::Du),
+            ("df", NativeBuiltinKind::Df),
+            ("chmod", NativeBuiltinKind::Chmod),
+            ("tree", NativeBuiltinKind::Tree),
+            ("file", NativeBuiltinKind::File),
+            ("xxd", NativeBuiltinKind::Xxd),
+            ("zip", NativeBuiltinKind::Zip),
+            ("unzip", NativeBuiltinKind::Unzip),
         ] {
             g.entry(name.to_string())
                 .or_insert(BinarySpec::NativeBuiltin(kind));
         }
         g.entry("env".to_string()).or_insert(BinarySpec::EnvBuiltin);
         g.entry("xargs".to_string()).or_insert(BinarySpec::XargsBuiltin);
+        g.entry("which".to_string()).or_insert(BinarySpec::WhichBuiltin);
+        for shell_name in ["sh", "bash", "brush"] {
+            g.entry(shell_name.to_string())
+                .or_insert(BinarySpec::ShellBuiltin);
+        }
 
         // 1. uutils/coreutils (78-in-1 multicall)
         let cu_path = wasm_dir.join("coreutils.wasm");
@@ -553,6 +612,28 @@ impl EngineRegistry {
                     component_name: "nanocell-monty".to_string(),
                 });
             }
+        }
+
+        // 11. nanocell-curl (WASI 0.3 `wasi:http/client` HTTP/HTTPS client -> `curl`)
+        let curl_path = wasm_dir.join("curl.wasm");
+        if curl_path.exists() {
+            let pre = self.make_lazy_http_child_pre("nanocell-curl", curl_path);
+            g.entry("curl".to_string()).or_insert(BinarySpec::Direct {
+                pre,
+                argv_prefix: vec!["curl".to_string()],
+                component_name: "nanocell-curl".to_string(),
+            });
+        }
+
+        // 12. nanocell-git (WASI 0.3 gitoxide read-only `git` CLI -> `git`)
+        let git_path = wasm_dir.join("git.wasm");
+        if git_path.exists() {
+            let pre = self.make_lazy_child_pre("nanocell-git", git_path);
+            g.entry("git".to_string()).or_insert(BinarySpec::Direct {
+                pre,
+                argv_prefix: vec!["git".to_string()],
+                component_name: "nanocell-git".to_string(),
+            });
         }
 
         Ok(all_stats)

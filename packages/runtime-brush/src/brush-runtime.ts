@@ -51,6 +51,8 @@ export interface BrushExecOptions {
   atomic?: boolean;
   /** Rollback VFS on non-zero exit when `atomic: true`. */
   rollbackOnNonZeroExit?: boolean;
+  /** Allow outbound HTTP/HTTPS requests from L2 WASI HTTP tools (`curl`). Default: `true`. */
+  allowNetwork?: boolean;
 }
 
 export type BrushExecResult = WasiRunResult;
@@ -235,6 +237,7 @@ export class BrushRuntime {
         maxOpenHandles: opts.maxOpenHandles ?? this.host.maxOpenHandles,
         atomic: opts.atomic,
         rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+        allowNetwork: opts.allowNetwork,
         onStdoutChunk: opts.onStdoutChunk,
         onStderrChunk: opts.onStderrChunk,
         onAudit: this.host.auditSink,
@@ -262,6 +265,7 @@ export class BrushRuntime {
       maxOpenHandles: opts.maxOpenHandles ?? this.host.maxOpenHandles,
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+      allowNetwork: opts.allowNetwork,
       onStdoutChunk: opts.onStdoutChunk,
       onStderrChunk: opts.onStderrChunk,
       onAudit: this.host.auditSink,

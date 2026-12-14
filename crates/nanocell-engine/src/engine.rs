@@ -135,6 +135,8 @@ pub struct ExecOptions {
     pub devices: Option<Arc<VirtualDeviceRegistry>>,
     pub device_policy: Option<DevicePolicyChecker>,
     pub host_handler: Option<HostCommandHandler>,
+    /// Allow L2 HTTP components (`curl.wasm`) to send outgoing `wasi:http` requests. Default: `true`.
+    pub allow_network: bool,
 }
 
 impl Default for ExecOptions {
@@ -157,6 +159,7 @@ impl Default for ExecOptions {
             devices: None,
             device_policy: None,
             host_handler: None,
+            allow_network: true,
         }
     }
 }
@@ -464,7 +467,10 @@ impl NanocellEngine {
                 .tables(64)
                 .build(),
             registry: Arc::clone(&self.registry),
+            brush_pre: Arc::clone(&brush_pre),
+            shell_depth: 0,
             host_handler: opts.host_handler.clone(),
+            allow_network: opts.allow_network,
             memory_limit_bytes: mem_limit,
             notifier,
             progress_rx,
