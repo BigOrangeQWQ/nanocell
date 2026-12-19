@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Build all 4 native targets and run pnpm publish --dry-run without publishing'
+        description: 'Build all native/FFI/toolbox artifacts and run pnpm publish --dry-run without publishing'
         required: false
         type: boolean
         default: true
       version:
-        description: 'Optional semver override for manual dispatch (e.g. 0.1.0)'
+        description: 'Optional semver override for manual dispatch (e.g. 0.2.3)'
         required: false
         type: string
         default: ''
@@ -25,8 +25,128 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-native:
-    name: Build native (${{ matrix.platform_tag }})
+  prepare:
+    name: Resolve Release Version & Verify ABI
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify C-ABI header and L2 toolbox
+        run: |
+          node scripts/verify-ffi-header.mjs
+          node scripts/package-toolbox.mjs --verify-only
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+          else
+            VER=$(node -p "require('./package.json').version")
+          fi
+          echo "Resolved release version: $VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+  build-native-linux:
+    name: Build Linux (${{ matrix.platform_tag }}, glibc 2.28)
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ${{ matrix.container }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
+            target: x86_64-unknown-linux-gnu
+            platform_tag: linux-x64-gnu
+          - os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+            target: aarch64-unknown-linux-gnu
+            platform_tag: linux-arm64-gnu
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform_tag }}-manylinux228
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build native N-API addon (${{ matrix.target }})
+        run: node packages/native/scripts/build-native.mjs --target ${{ matrix.target }}
+
+      - name: Build and package C-ABI FFI SDK (${{ matrix.target }})
+        run: node scripts/build-ffi.mjs --target ${{ matrix.target }} --version "${{ needs.prepare.outputs.version }}" --archive
+
+      - name: Verify glibc <= 2.28 symbol baseline
+        env:
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const tag = process.env.PLATFORM_TAG;
+            const ver = process.env.RELEASE_VERSION;
+            const files = [
+              `packages/native/npm/${tag}/nanocell.${tag}.node`,
+              `dist/ffi/nanocell-ffi-${ver}-${tag}/lib/libnanocell_ffi.so`,
+            ];
+            for (const f of files) {
+              const out = execFileSync("objdump", ["-T", f], { encoding: "utf8" });
+              const versions = [...new Set([...out.matchAll(/GLIBC_(\d+)\.(\d+)/g)].map((m) => [Number(m[1]), Number(m[2])]))];
+              const bad = versions.filter(([maj, min]) => maj > 2 || (maj === 2 && min > 28));
+              if (bad.length > 0) {
+                throw new Error(`${f} requires glibc > 2.28: ${bad.map((v) => v.join(".")).join(", ")}`);
+              }
+              console.log(`[glibc-check] OK: ${f}`);
+            }
+          '
+
+      - name: Run C11 FFI smoke test (L1 + L2)
+        run: node scripts/test-ffi-smoke.mjs --from-dist
+
+      - name: Upload native N-API binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform_tag }}
+          path: packages/native/npm/${{ matrix.platform_tag }}/nanocell.${{ matrix.platform_tag }}.node
+          if-no-files-found: error
+
+      - name: Upload C-ABI FFI SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffi-${{ matrix.platform_tag }}
+          path: dist/ffi/*.tar.gz
+          if-no-files-found: error
+
+  build-native-desktop:
+    name: Build Desktop (${{ matrix.platform_tag }})
+    needs: [prepare]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -35,12 +155,6 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             platform_tag: darwin-arm64
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            platform_tag: linux-x64-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            platform_tag: linux-arm64-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform_tag: win32-x64-msvc
@@ -55,25 +169,74 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform_tag }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24"
 
+      - name: Setup MSVC developer environment
+        if: ${{ runner.os == 'Windows' }}
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Build native N-API addon (${{ matrix.target }})
         run: node packages/native/scripts/build-native.mjs --target ${{ matrix.target }}
 
-      - name: Upload native binary artifact
+      - name: Build and package C-ABI FFI SDK (${{ matrix.target }})
+        run: node scripts/build-ffi.mjs --target ${{ matrix.target }} --version "${{ needs.prepare.outputs.version }}" --archive
+
+      - name: Run C11 FFI smoke test (L1 + L2)
+        run: node scripts/test-ffi-smoke.mjs --from-dist
+
+      - name: Upload native N-API binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform_tag }}
           path: packages/native/npm/${{ matrix.platform_tag }}/nanocell.${{ matrix.platform_tag }}.node
           if-no-files-found: error
 
+      - name: Upload C-ABI FFI SDK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffi-${{ matrix.platform_tag }}
+          path: |
+            dist/ffi/*.tar.gz
+            dist/ffi/*.zip
+          if-no-files-found: error
+
+  package-toolbox:
+    name: Package L2 WASI 0.3 Toolbox
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Package platform-independent L2 toolbox
+        run: node scripts/package-toolbox.mjs --version "${{ needs.prepare.outputs.version }}"
+
+      - name: Upload L2 toolbox artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: l2-toolbox
+          path: |
+            dist/toolbox/nanocell-l2-toolbox-*.tar.gz
+            dist/toolbox/nanocell-l2-toolbox-*.zip
+            dist/toolbox/toolbox-manifest.json
+          if-no-files-found: error
+
   publish:
-    name: Publish to npm
-    needs: [build-native]
+    name: Publish npm & GitHub Release
+    needs: [prepare, build-native-linux, build-native-desktop, package-toolbox]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -90,48 +253,69 @@ jobs:
           node-version: "24"
           cache: pnpm
 
-      - name: Download darwin-arm64 binary
+      - name: Download darwin-arm64 N-API binary
         uses: actions/download-artifact@v4
         with:
           name: native-darwin-arm64
           path: packages/native/npm/darwin-arm64
 
-      - name: Download linux-x64-gnu binary
+      - name: Download linux-x64-gnu N-API binary
         uses: actions/download-artifact@v4
         with:
           name: native-linux-x64-gnu
           path: packages/native/npm/linux-x64-gnu
 
-      - name: Download linux-arm64-gnu binary
+      - name: Download linux-arm64-gnu N-API binary
         uses: actions/download-artifact@v4
         with:
           name: native-linux-arm64-gnu
           path: packages/native/npm/linux-arm64-gnu
 
-      - name: Download win32-x64-msvc binary
+      - name: Download win32-x64-msvc N-API binary
         uses: actions/download-artifact@v4
         with:
           name: native-win32-x64-msvc
           path: packages/native/npm/win32-x64-msvc
 
-      - name: Verify staged native binaries
+      - name: Download FFI SDK & L2 toolbox release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ffi-*
+          merge-multiple: true
+          path: dist/release-assets
+
+      - name: Download L2 toolbox bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: l2-toolbox
+          path: dist/release-assets
+
+      - name: Stage N-API binaries & compute SHA256SUMS.txt
         run: |
-          ls -lh \
+          cp \
             packages/native/npm/darwin-arm64/nanocell.darwin-arm64.node \
             packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node \
             packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node \
-            packages/native/npm/win32-x64-msvc/nanocell.win32-x64-msvc.node
+            packages/native/npm/win32-x64-msvc/nanocell.win32-x64-msvc.node \
+            dist/release-assets/
+          node scripts/generate-checksums.mjs \
+            --out dist/release-assets/SHA256SUMS.txt \
+            --dir dist/release-assets
+          ls -lh dist/release-assets
+          cat dist/release-assets/SHA256SUMS.txt
+
+      - name: Upload consolidated release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ needs.prepare.outputs.version }}
+          path: dist/release-assets/*
+          if-no-files-found: error
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Sync version with release tag
-        run: |
-          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
-            node scripts/set-version.mjs "${GITHUB_REF_NAME#v}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            node scripts/set-version.mjs "${{ inputs.version }}"
-          fi
+      - name: Sync version across workspace packages
+        run: node scripts/set-version.mjs "${{ needs.prepare.outputs.version }}"
 
       - name: Build and typecheck packages
         run: |
@@ -161,7 +345,7 @@ jobs:
             echo "Authenticating to npm via GitHub Actions OIDC Trusted Publishing"
           fi
           TAG_FLAG=""
-          VER=$(node -p "require('./package.json').version")
+          VER="${{ needs.prepare.outputs.version }}"
           if [[ "$VER" == *"-"* ]]; then
             TAG_FLAG="--tag next"
           fi
@@ -175,7 +359,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            packages/native/npm/darwin-arm64/nanocell.darwin-arm64.node \
-            packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node \
-            packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node \
-            packages/native/npm/win32-x64-msvc/nanocell.win32-x64-msvc.node
+            dist/release-assets/*

@@ -7,20 +7,23 @@ Guidance for AI coding agents and contributors working in the `nanocell` reposit
 Nanocell is a local-first, containerless sandbox for AI agents built on a tiered execution model over a single transactional SQLite POSIX virtual filesystem:
 
 - **L1 (In-Process)**: TypeScript/JavaScript via QuickJS (`@nanocell/runtime-quickjs`) and Python 3 via Pydantic Monty (`@nanocell/runtime-monty`), with memory limits, CPU preemption, and automatic fallback to L3 when unsupported imports/features are used.
-- **L2 (Native WASI 0.3)**: Forked Brush Bash 5 shell + pure-Rust WASI 0.3 CLI components (`coreutils`, `rg`, `sed`, `awk`, `diffutils`, `jaq`, `find`, `tar`, `strings`, `monty`, plus engine-native `xargs` and `gzip`/`gunzip`/`zcat`) executed on Wasmtime 51 via N-API v3 (`crates/nanocell-engine`, `crates/nanocell-napi`, `@nanocell/native`, `@nanocell/runtime-brush`).
+- **L2 (Native WASI 0.3)**: Forked Brush Bash 5 shell + pure-Rust WASI 0.3 CLI components (`coreutils`, `rg`, `sed`, `awk`, `diffutils`, `jaq`, `find`, `tar`, `strings`, `monty`, `curl`, `git`, plus engine-native builtins) executed on Wasmtime 51 via N-API v3 (`crates/nanocell-engine`, `crates/nanocell-napi`, `@nanocell/native`, `@nanocell/runtime-brush`) or the standalone C-ABI FFI library (`crates/nanocell-core`, `crates/nanocell-ffi`).
 - **L3 (Optional Wasm-Linux)**: Lazy on-demand Linux fallback powered by `unkernel` (`@nanocell/runtime-wasm-os`, optional peer dependency, Node.js 24+ with JSPI). Defaults to a cached Debian slim userland (real `curl`/`apt`) with host networking on and a persistent data disk under `~/.cache/nanocell/l3/`; a preinstalled `git` shim apt-installs git on first use. Pass `l3: { distro: 'alpine' | 'busybox' }` (or `NANOCELL_L3_DISTRO`) for the ~4 MiB Alpine image or unkernel's bundled base shell, `l3: { network: false }` to keep the guest offline, and `l3: { persist: false }` for an ephemeral root overlay.
 - **VFS & Policy Layer**: Transactional SQLite VFS with CAS deduplication, snapshots/rollback, CoW/RO host directory overlays, virtual `/dev/*` devices, and uniform `PolicyVfs` (`rw` / `ro` / `deny`) shared across Rust (`crates/nanocell-vfs`) and TypeScript (`@nanocell/vfs`, `@nanocell/wasi-host`).
 
 ## Repository Layout
 
 - `crates/nanocell-vfs` — Rust SQLite/Memory/Overlay/Mount/Policy VFS & DevFS.
-- `crates/nanocell-engine` — Wasmtime 51 WASI 0.3 engine, AOT cache, process pipes, epoch preemption, and native async builtins (`xargs`, `gzip`/`gunzip`/`zcat`).
+- `crates/nanocell-engine` — Wasmtime 51 WASI 0.3 engine, AOT cache, process pipes, epoch preemption, and native async builtins (`xargs`, `gzip`/`gunzip`/`zcat`, etc.).
+- `crates/nanocell-core` — Pure-Rust sandbox orchestrator (L1 QuickJS/Monty + L2 Wasmtime, binary-safe PTC, staged external tools, network policy).
+- `crates/nanocell-ffi` — Panic-safe C-ABI dynamic library (`nanocell_ffi.{dll,so,dylib}`) and header (`include/nanocell_ffi.h`) for non-Node hosts (C#, C/C++, Go, Python).
 - `crates/nanocell-napi` — N-API v3 bindings exposed as `@nanocell/native`.
+- `crates/nanocell-curl` — Lightweight curl-compatible HTTP client (host test binary + `wasm32-wasip3` `curl.wasm`).
 - `packages/native` — JS wrapper & platform optionalDependencies (`packages/native/npm/*`).
 - `packages/vfs`, `packages/wasi-host` — TS VFS, policy guard, audit log, and host command bus.
 - `packages/runtime-quickjs`, `packages/runtime-monty`, `packages/runtime-brush`, `packages/runtime-wasm-os` — Tier runtimes.
 - `packages/core` — Unified `@nanocell/core` SDK (`createNanocell`), L1/L2/L3 router, and persistent-sandbox `nanocell` CLI.
-- `scripts/` — Version synchronization (`set-version.mjs`), benchmarks (`bench.mjs`), and conformance helpers.
+- `scripts/` — FFI SDK packaging (`build-ffi.mjs`), C-ABI verification & smoke tests (`verify-ffi-header.mjs`, `test-ffi-smoke.mjs`), L2 WASI toolbox build/packaging (`build-l2-wasm.mjs`, `package-toolbox.mjs`), release checksums (`generate-checksums.mjs`), version sync (`set-version.mjs`), and benchmarks (`bench.mjs`).
 
 ## Build, Test & Release Commands
 
@@ -32,6 +35,13 @@ pnpm install
 pnpm --filter @nanocell/native build:native   # Rebuild Rust N-API addon after editing crates/*
 pnpm build                     # Build all workspace TS packages
 pnpm typecheck                 # Typecheck all workspace packages
+
+# Cross-language C-ABI FFI SDK & L2 toolbox bundles
+pnpm verify:ffi                # Verify crates/nanocell-ffi exports match include/nanocell_ffi.h
+pnpm verify:toolbox            # Verify all 13 L2 .wasm components match TS and Rust registries
+pnpm build:ffi                 # Build and archive nanocell-ffi SDK bundle into dist/ffi/
+pnpm package:toolbox           # Package platform-independent L2 .wasm toolbox into dist/toolbox/
+pnpm test:ffi:smoke            # Compile and run crates/nanocell-ffi/tests/c_smoke.c against dist/ bundles
 
 # Tests
 pnpm test                      # Run all Vitest suites across packages/*
@@ -49,7 +59,7 @@ pnpm version:set <semver>      # Sync all package.json files and CLI VERSION con
 
 - **Public SDK style**: Keep `@nanocell/core` organized under Style 1 namespaces (`cell.exec*`, `cell.fs.*` + `cell.fs.privileged.*`, `cell.seedFiles`, `cell.atomic`, `cell.snapshot`/`rollback`/`diff`, `cell.mount`/`unmount`/`listMounts`/`requestMount`). Always enforce `PolicyVfs` by default on `cell.fs.*` and require explicit `{ privileged: true }` or `cell.fs.privileged.*` to bypass policy.
 - **CLI minimalism**: Keep the CLI focused on the 5 persistent-sandbox commands (`exec`, `mount`, `unmount`, `pull`, `swap`), supporting host `stdin`/`stdout` pipes and `exec -f/--file`.
-- **Native / WASI changes**: Whenever editing `crates/*`, rebuild the local native addon (`pnpm --filter @nanocell/native build:native`) before running `pnpm test`.
+- **Native / WASI changes**: Whenever editing `crates/*`, rebuild the local native addon (`pnpm --filter @nanocell/native build:native`) before running `pnpm test`. When editing `crates/nanocell-ffi`, keep `include/nanocell_ffi.h` in sync and run `pnpm verify:ffi` + `pnpm test:ffi:smoke`.
 - **Cold-AOT test stability**: Tests that enforce tight `timeoutMs` limits on Wasmtime L2 executions should warm up `brush.wasm` / `coreutils.wasm` first (or use generous vitest `testTimeout`) so parallel CI runners do not flake during cold Cranelift compilation.
 - **Verification**: Run `pnpm build`, `pnpm typecheck`, `pnpm test`, and (when Rust code changed) `cargo test --release --workspace` before committing.
 

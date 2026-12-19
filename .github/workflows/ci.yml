@@ -14,6 +14,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  toolbox-and-abi-check:
+    name: FFI Header & L2 Toolbox Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify C-ABI header matches Rust exports
+        run: node scripts/verify-ffi-header.mjs
+
+      - name: Verify L2 WASI 0.3 toolbox integrity
+        run: node scripts/package-toolbox.mjs --verify-only
+
   rust-test:
     name: Rust Workspace Tests
     runs-on: ubuntu-latest
@@ -45,6 +65,43 @@ jobs:
 
       - name: Run cargo test
         run: cargo test --workspace --release
+
+  ffi-smoke:
+    name: C-ABI FFI Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup MSVC developer environment
+        if: ${{ runner.os == 'Windows' }}
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and package nanocell-ffi SDK
+        run: node scripts/build-ffi.mjs --archive
+
+      - name: Package L2 WASI 0.3 toolbox
+        run: node scripts/package-toolbox.mjs
+
+      - name: Run standalone C11 FFI smoke test (L1 + L2)
+        run: node scripts/test-ffi-smoke.mjs --from-dist
 
   conformance:
     name: Shell Conformance (just-bash & oils/spec)
