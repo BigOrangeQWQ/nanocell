@@ -1,0 +1,1071 @@
+//! Pure-Rust Nanocell runtime & session orchestrator.
+//!
+//! Coordinates a shared Wasmtime L2 engine + Tokio runtime with per-session isolated
+//! SQLite VFS workspaces, `PolicyVfs` rules, `NetworkPolicy`, binary-safe PTC tools,
+//! and extensible staged external host tools.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+
+use nanocell_engine::{
+    EngineOptions, ExecAbortHandle, ExecOptions, HostCommandHandler, NanocellEngine, NetworkPolicy,
+    SharedVfs,
+};
+use nanocell_vfs::{
+    FsAccessLevel, FsPolicyRule, MkdirOptions, PolicyVfs, PolicyVfsOptions, RmOptions, SqliteVfs,
+    SqliteVfsOptions, Vfs, VfsDirent, VfsError, VfsErrorCode, VfsQuota, VfsResult, VfsStat,
+    WriteFileOptions,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::l1_common::{L1AbortHandle, L1VfsOps, SharedVfsL1Adapter, resolve_vfs_path};
+use crate::monty::{
+    DEFAULT_MONTY_MAX_RECURSION_DEPTH, DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions,
+    exec_monty,
+};
+use crate::ptc::{
+    PtcRegistry, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
+    build_bash_ptc_bridge, generate_python_stubs, generate_typescript_stubs,
+};
+use crate::quickjs::{
+    DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
+    DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions, exec_quickjs,
+};
+use crate::staging::{StagedToolHandler, StagedToolRegistry, StagedToolSpec};
+
+/// Execution tier / language requested for a sandbox run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecTier {
+    /// Automatic selection (defaults to L2 Bash).
+    #[default]
+    Auto,
+    /// L1 QuickJS-NG with Oxc TypeScript type stripping.
+    Ts,
+    /// L1 QuickJS-NG plain JavaScript.
+    Js,
+    /// L1 Monty Python 3 micro-VM.
+    Py,
+    /// L2 Wasmtime WASI 0.3 Brush Bash + Rust toolbox.
+    Bash,
+    /// L3 Wasm-Linux micro-VM (reserved for Stage 2 pure-Rust `unkernel-rs` integration).
+    L3,
+}
+
+/// Process-wide configuration for [`NanocellRuntime`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeConfig {
+    /// Directory containing `brush.wasm` and WASI 0.3 toolbox `.wasm` files.
+    pub wasm_dir: Option<PathBuf>,
+    /// Enable on-disk Cranelift AOT `.cwasm` cache. Default: `true`.
+    #[serde(default = "default_true")]
+    pub aot_cache: bool,
+    /// Optional custom AOT cache directory.
+    pub aot_cache_dir: Option<PathBuf>,
+    /// Default Wasm linear memory limit in bytes per L2 store.
+    pub default_memory_limit_bytes: Option<usize>,
+    /// Optional Tokio worker thread count (defaults to `max(cpus / 2, 1)`).
+    pub worker_threads: Option<usize>,
+    /// Optional root directory for staged external tool temporary directories.
+    pub staging_root: Option<PathBuf>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            wasm_dir: None,
+            aot_cache: true,
+            aot_cache_dir: None,
+            default_memory_limit_bytes: None,
+            worker_threads: None,
+            staging_root: None,
+        }
+    }
+}
+
+/// Per-session sandbox workspace configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionConfig {
+    /// SQLite backing file path, or `None` / `":memory:"` for in-memory workspace.
+    pub sqlite_filename: Option<String>,
+    /// Working directory inside the VFS. Default: `"/work"`.
+    #[serde(default = "default_work_dir")]
+    pub work_dir: String,
+    /// Optional VFS storage quota (max total bytes, max files, max single file size).
+    pub quota: Option<VfsQuota>,
+    /// Optional path access policy rules (`rw`, `ro`, `deny`).
+    #[serde(default)]
+    pub policy_rules: Vec<FsPolicyRule>,
+    /// Default VFS access level when no rule matches. Default: `Rw`.
+    #[serde(default = "default_rw")]
+    pub default_access: FsAccessLevel,
+    /// Outbound network access control policy.
+    #[serde(default)]
+    pub network_policy: NetworkPolicy,
+    /// L1/L2 memory limit in bytes (default 32 MiB for L1, 128 MiB for L2).
+    pub memory_limit_bytes: Option<usize>,
+    /// Default stdout/stderr output capture limit in bytes. Default: 256 KiB.
+    pub max_output_bytes: Option<usize>,
+}
+
+fn default_work_dir() -> String {
+    "/work".to_string()
+}
+
+fn default_rw() -> FsAccessLevel {
+    FsAccessLevel::Rw
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            sqlite_filename: None,
+            work_dir: default_work_dir(),
+            quota: None,
+            policy_rules: Vec::new(),
+            default_access: FsAccessLevel::Rw,
+            network_policy: NetworkPolicy::default(),
+            memory_limit_bytes: None,
+            max_output_bytes: None,
+        }
+    }
+}
+
+/// Request payload for [`NanocellSession::exec`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionExecRequest {
+    pub code: String,
+    #[serde(default)]
+    pub tier: ExecTier,
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub timeout_ms: Option<u64>,
+    pub memory_limit_bytes: Option<usize>,
+    pub max_output_bytes: Option<usize>,
+    #[serde(default)]
+    pub atomic: bool,
+    #[serde(default)]
+    pub rollback_on_non_zero_exit: bool,
+    pub filename: Option<String>,
+}
+
+/// Unified execution result across L1 (TS/JS/Py) and L2 (Bash).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionExecResult {
+    pub tier: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub value_json: Option<String>,
+    pub error: Option<String>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+    pub aborted: bool,
+    pub duration_ms: f64,
+}
+
+/// Combined cancellation handle able to abort both L1 (QuickJS/Monty) and L2 (Wasmtime epoch).
+#[derive(Clone)]
+pub struct CombinedAbortHandle {
+    l1: L1AbortHandle,
+    l2: ExecAbortHandle,
+}
+
+impl CombinedAbortHandle {
+    pub fn abort(&self) {
+        self.l1.abort();
+        self.l2.abort();
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.l1.is_aborted() || self.l2.is_aborted()
+    }
+}
+
+/// Process-wide pure-Rust Nanocell runtime shared across all active sandbox sessions.
+pub struct NanocellRuntime {
+    engine: Arc<NanocellEngine>,
+    tokio_rt: tokio::runtime::Runtime,
+    staging_root: Option<PathBuf>,
+}
+
+impl NanocellRuntime {
+    pub fn new(config: RuntimeConfig) -> Result<Self, String> {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let workers = config.worker_threads.unwrap_or_else(|| (cpus / 2).max(1));
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("nanocell-core-worker")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build Tokio runtime: {e}"))?;
+
+        let engine = NanocellEngine::new(EngineOptions {
+            wasm_dir: config.wasm_dir,
+            aot_cache: config.aot_cache,
+            aot_cache_dir: config.aot_cache_dir,
+            default_memory_limit_bytes: config
+                .default_memory_limit_bytes
+                .unwrap_or(nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES),
+            ..EngineOptions::default()
+        })
+        .map_err(|e| format!("failed to initialize NanocellEngine: {e:#}"))?;
+
+        Ok(Self {
+            engine: Arc::new(engine),
+            tokio_rt,
+            staging_root: config.staging_root,
+        })
+    }
+
+    pub fn engine(&self) -> &Arc<NanocellEngine> {
+        &self.engine
+    }
+
+    pub fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.tokio_rt.handle().clone()
+    }
+
+    pub fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
+        self.tokio_rt.block_on(fut)
+    }
+
+    pub fn create_abort_handle(&self) -> CombinedAbortHandle {
+        CombinedAbortHandle {
+            l1: L1AbortHandle::new(),
+            l2: self.engine.create_abort_handle(),
+        }
+    }
+
+    /// Create an isolated sandbox session with its own VFS, policy, and tool registries.
+    pub fn create_session(&self, config: SessionConfig) -> Result<NanocellSession, String> {
+        let filename = config
+            .sqlite_filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ":memory:")
+            .map(PathBuf::from);
+        let mut sqlite = SqliteVfs::new(SqliteVfsOptions {
+            filename,
+            quota: config.quota.unwrap_or_default(),
+            ..SqliteVfsOptions::default()
+        })
+        .map_err(|e| format!("failed to create SQLite VFS: {e}"))?;
+
+        let work_dir = resolve_vfs_path("/", &config.work_dir);
+        if work_dir != "/" && !sqlite.exists(&work_dir) {
+            sqlite
+                .mkdir(
+                    &work_dir,
+                    MkdirOptions {
+                        recursive: true,
+                        mode: None,
+                    },
+                )
+                .map_err(|e| format!("failed to create workDir '{work_dir}': {e}"))?;
+        }
+        // Standard inbox directory for media/files staged into the sandbox by the host.
+        if !sqlite.exists("/inbox") {
+            let _ = sqlite.mkdir(
+                "/inbox",
+                MkdirOptions {
+                    recursive: true,
+                    mode: None,
+                },
+            );
+        }
+
+        let boxed: Box<dyn Vfs> = if !config.policy_rules.is_empty()
+            || config.default_access != FsAccessLevel::Rw
+        {
+            let policy = PolicyVfs::new(
+                sqlite,
+                PolicyVfsOptions {
+                    rules: config.policy_rules.clone(),
+                    default_access: config.default_access,
+                    on_audit: None,
+                },
+            )
+            .map_err(|e| format!("failed to initialize PolicyVfs: {e}"))?;
+            Box::new(policy)
+        } else {
+            Box::new(sqlite)
+        };
+
+        let vfs: SharedVfs = Arc::new(Mutex::new(boxed));
+
+        Ok(NanocellSession {
+            engine: Arc::clone(&self.engine),
+            vfs,
+            work_dir,
+            network_policy: RwLock::new(Arc::new(config.network_policy)),
+            ptc_registry: Arc::new(PtcRegistry::new()),
+            staged_registry: Arc::new(StagedToolRegistry::new(self.staging_root.clone())),
+            cli_handler: RwLock::new(None),
+            default_memory_limit_bytes: config.memory_limit_bytes,
+            default_max_output_bytes: config
+                .max_output_bytes
+                .unwrap_or(DEFAULT_QUICKJS_MAX_OUTPUT_BYTES),
+        })
+    }
+}
+
+/// An isolated sandbox workspace belonging to a single conversation/agent session.
+pub struct NanocellSession {
+    engine: Arc<NanocellEngine>,
+    vfs: SharedVfs,
+    work_dir: String,
+    network_policy: RwLock<Arc<NetworkPolicy>>,
+    ptc_registry: Arc<PtcRegistry>,
+    staged_registry: Arc<StagedToolRegistry>,
+    cli_handler: RwLock<Option<HostCommandHandler>>,
+    default_memory_limit_bytes: Option<usize>,
+    default_max_output_bytes: usize,
+}
+
+impl NanocellSession {
+    pub fn work_dir(&self) -> &str {
+        &self.work_dir
+    }
+
+    pub fn shared_vfs(&self) -> SharedVfs {
+        Arc::clone(&self.vfs)
+    }
+
+    /// Hot-update the outbound network policy for subsequent executions in this session.
+    pub fn set_network_policy(&self, policy: NetworkPolicy) {
+        if let Ok(mut guard) = self.network_policy.write() {
+            *guard = Arc::new(policy);
+        }
+    }
+
+    pub fn network_policy(&self) -> Arc<NetworkPolicy> {
+        self.network_policy
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(NetworkPolicy::default()))
+    }
+
+    /// Register or update PTC tool specifications.
+    pub fn register_ptc_tools(&self, specs: Vec<PtcToolSpec>) {
+        self.ptc_registry.upsert_specs(specs);
+    }
+
+    /// Set the callback invoked when sandbox code calls a registered PTC tool.
+    pub fn set_ptc_handler(&self, handler: Option<PtcToolHandler>) {
+        self.ptc_registry.set_handler(handler);
+    }
+
+    /// Register or update staged external heavy tools.
+    pub fn register_staged_tools(&self, specs: Vec<StagedToolSpec>) {
+        self.staged_registry.upsert_specs(specs);
+    }
+
+    /// Set the callback invoked by the staged external tool bridge after VFS export.
+    pub fn set_staged_handler(&self, handler: Option<StagedToolHandler>) {
+        self.staged_registry.set_handler(handler);
+    }
+
+    /// Set an optional fallback CLI handler for legacy `HostCommandBus` commands.
+    pub fn set_cli_handler(&self, handler: Option<HostCommandHandler>) {
+        if let Ok(mut guard) = self.cli_handler.write() {
+            *guard = handler;
+        }
+    }
+
+    /// List all PTC + staged external tool specs exposed in this session.
+    pub fn all_tool_specs(&self) -> Vec<PtcToolSpec> {
+        let mut specs = self.ptc_registry.list_specs();
+        for staged in self.staged_registry.list_ptc_specs() {
+            if !specs.iter().any(|s| s.name == staged.name) {
+                specs.push(staged);
+            }
+        }
+        specs
+    }
+
+    /// Generate TypeScript or Python ambient stubs for all registered PTC & staged tools.
+    pub fn generate_stubs(&self, language: &str) -> String {
+        let specs = self.all_tool_specs();
+        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+            generate_python_stubs(&specs)
+        } else {
+            generate_typescript_stubs(&specs)
+        }
+    }
+
+    fn build_unified_ptc_handler(&self) -> PtcToolHandler {
+        let vfs = Arc::clone(&self.vfs);
+        let staged = Arc::clone(&self.staged_registry);
+        let ptc = Arc::clone(&self.ptc_registry);
+        Arc::new(move |req: PtcToolRequest| {
+            let vfs = Arc::clone(&vfs);
+            let staged = Arc::clone(&staged);
+            let ptc = Arc::clone(&ptc);
+            Box::pin(async move {
+                if staged.has_tool(&req.tool) {
+                    return staged
+                        .try_execute(&vfs, &req.tool, req.args, &req.cwd)
+                        .await;
+                }
+                if let Some(h) = ptc.handler() {
+                    return h(req).await;
+                }
+                Some(PtcToolResponse::err(format!(
+                    "PTC tool '{}' has no registered host handler",
+                    req.tool
+                )))
+            })
+        })
+    }
+
+    /// Execute code or shell script in this sandbox session.
+    pub async fn exec(
+        &self,
+        req: SessionExecRequest,
+        stdin_bytes: Vec<u8>,
+        abort: Option<CombinedAbortHandle>,
+    ) -> Result<SessionExecResult, String> {
+        let cwd = req
+            .cwd
+            .as_deref()
+            .map(|c| resolve_vfs_path(&self.work_dir, c))
+            .unwrap_or_else(|| self.work_dir.clone());
+        let max_output = req
+            .max_output_bytes
+            .unwrap_or(self.default_max_output_bytes);
+        let ptc_names: Vec<String> = self
+            .all_tool_specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let unified_ptc = self.build_unified_ptc_handler();
+        let legacy_cli = self.cli_handler.read().ok().and_then(|g| g.clone());
+
+        match req.tier {
+            ExecTier::Ts | ExecTier::Js => {
+                let lang = if req.tier == ExecTier::Ts { "ts" } else { "js" };
+                let snap_id = self.maybe_snapshot(req.atomic)?;
+                let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&self.vfs)));
+                let res = exec_quickjs(
+                    req.code,
+                    l1_vfs,
+                    QuickJsExecOptions {
+                        language: lang.to_string(),
+                        cwd,
+                        filename: req.filename.unwrap_or_else(|| format!("main.{lang}")),
+                        env: req.env,
+                        stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
+                        argv: vec![format!("main.{lang}")],
+                        cli_tool_names: ptc_names.clone(),
+                        ptc_tool_names: ptc_names,
+                        timeout_ms: req.timeout_ms.or(Some(60_000)),
+                        memory_limit_bytes: req
+                            .memory_limit_bytes
+                            .or(self.default_memory_limit_bytes)
+                            .unwrap_or(DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES),
+                        max_stack_size_bytes: DEFAULT_QUICKJS_MAX_STACK_BYTES,
+                        max_output_bytes: max_output,
+                        on_stdout_chunk: None,
+                        on_stderr_chunk: None,
+                        cli_handler: Some(build_bash_ptc_bridge(
+                            Arc::clone(&unified_ptc),
+                            legacy_cli,
+                        )),
+                        ptc_handler: Some(unified_ptc),
+                        abort_handle: abort.map(|a| a.l1),
+                        wrap_async_iife: true,
+                    },
+                )
+                .await;
+                let res = match res {
+                    Ok(r) => {
+                        let should_rb = r.timed_out
+                            || r.aborted
+                            || (req.rollback_on_non_zero_exit && r.exit_code != 0);
+                        self.finish_snapshot(snap_id, should_rb);
+                        r
+                    }
+                    Err(e) => {
+                        self.finish_snapshot(snap_id, true);
+                        return Err(e);
+                    }
+                };
+                Ok(SessionExecResult {
+                    tier: lang.to_string(),
+                    exit_code: res.exit_code,
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    value_json: res.value_json,
+                    error: res.error,
+                    stdout_truncated: res.stdout_truncated,
+                    stderr_truncated: res.stderr_truncated,
+                    timed_out: res.timed_out,
+                    aborted: res.aborted,
+                    duration_ms: res.duration_ms,
+                })
+            }
+            ExecTier::Py => {
+                let snap_id = self.maybe_snapshot(req.atomic)?;
+                let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&self.vfs)));
+                let res = exec_monty(
+                    req.code,
+                    l1_vfs,
+                    MontyExecOptions {
+                        cwd,
+                        script_name: req.filename.unwrap_or_else(|| "main.py".to_string()),
+                        env: req.env,
+                        stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
+                        argv: vec!["main.py".to_string()],
+                        inputs_json: None,
+                        cli_tool_names: ptc_names.clone(),
+                        ptc_tool_names: ptc_names,
+                        timeout_ms: req.timeout_ms.or(Some(60_000)),
+                        memory_limit_bytes: req
+                            .memory_limit_bytes
+                            .or(self.default_memory_limit_bytes)
+                            .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES),
+                        max_recursion_depth: DEFAULT_MONTY_MAX_RECURSION_DEPTH,
+                        max_output_bytes: max_output,
+                        on_stdout_chunk: None,
+                        on_stderr_chunk: None,
+                        cli_handler: Some(build_bash_ptc_bridge(
+                            Arc::clone(&unified_ptc),
+                            legacy_cli,
+                        )),
+                        ptc_handler: Some(unified_ptc),
+                        abort_handle: abort.map(|a| a.l1),
+                    },
+                )
+                .await;
+                let res = match res {
+                    Ok(r) => {
+                        let should_rb = r.timed_out
+                            || r.aborted
+                            || (req.rollback_on_non_zero_exit && r.exit_code != 0);
+                        self.finish_snapshot(snap_id, should_rb);
+                        r
+                    }
+                    Err(e) => {
+                        self.finish_snapshot(snap_id, true);
+                        return Err(e);
+                    }
+                };
+                Ok(SessionExecResult {
+                    tier: "py".to_string(),
+                    exit_code: res.exit_code,
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    value_json: res.value_json,
+                    error: res.error,
+                    stdout_truncated: res.stdout_truncated,
+                    stderr_truncated: res.stderr_truncated,
+                    timed_out: res.timed_out,
+                    aborted: res.aborted,
+                    duration_ms: res.duration_ms,
+                })
+            }
+            ExecTier::Auto | ExecTier::Bash => {
+                let net_policy = self.network_policy();
+                let bridge = build_bash_ptc_bridge(unified_ptc, legacy_cli);
+                let exec_opts = ExecOptions {
+                    cwd,
+                    env: req.env,
+                    stdin: stdin_bytes,
+                    timeout_ms: req.timeout_ms.or(Some(60_000)),
+                    abort_handle: abort.map(|a| a.l2),
+                    max_output_bytes: max_output,
+                    memory_limit_bytes: req.memory_limit_bytes.or(self.default_memory_limit_bytes),
+                    atomic: req.atomic,
+                    rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                    host_handler: Some(bridge),
+                    allow_network: net_policy.allow_network,
+                    network_policy: Some(net_policy),
+                    ..ExecOptions::default()
+                };
+                let res = self
+                    .engine
+                    .exec_bash(Arc::clone(&self.vfs), &req.code, exec_opts)
+                    .await
+                    .map_err(|e| format!("L2 bash execution failed: {e}"))?;
+                Ok(SessionExecResult {
+                    tier: "bash".to_string(),
+                    exit_code: res.exit_code,
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    value_json: None,
+                    error: None,
+                    stdout_truncated: res.stdout_truncated,
+                    stderr_truncated: res.stderr_truncated,
+                    timed_out: res.timed_out,
+                    aborted: res.aborted,
+                    duration_ms: res.stats.duration_ms,
+                })
+            }
+            ExecTier::L3 => Err(
+                "L3 pure-Rust Wasm-Linux runtime is reserved for Stage 2 and not enabled in this build"
+                    .to_string(),
+            ),
+        }
+    }
+
+    // ==================== VFS Facade ====================
+
+    pub fn vfs_write_file(&self, path: &str, data: &[u8], recursive: bool) -> VfsResult<()> {
+        let full = resolve_vfs_path(&self.work_dir, path);
+        let mut g = self
+            .vfs
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+        g.write_file(
+            &full,
+            data,
+            WriteFileOptions {
+                recursive,
+                mode: None,
+            },
+        )
+    }
+
+    pub fn vfs_read_file(&self, path: &str) -> VfsResult<Vec<u8>> {
+        let full = resolve_vfs_path(&self.work_dir, path);
+        let mut g = self
+            .vfs
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+        g.read_file(&full)
+    }
+
+    pub fn vfs_stat(&self, path: &str) -> VfsResult<VfsStat> {
+        let full = resolve_vfs_path(&self.work_dir, path);
+        let mut g = self
+            .vfs
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+        g.stat(&full)
+    }
+
+    pub fn vfs_list_dir(&self, path: &str) -> VfsResult<Vec<VfsDirent>> {
+        let full = resolve_vfs_path(&self.work_dir, path);
+        let mut g = self
+            .vfs
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+        g.readdir(&full)
+    }
+
+    pub fn vfs_mkdir(&self, path: &str, recursive: bool) -> VfsResult<()> {
+        let full = resolve_vfs_path(&self.work_dir, path);
+        let mut g = self
+            .vfs
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+        g.mkdir(
+            &full,
+            MkdirOptions {
+                recursive,
+                mode: None,
+            },
+        )
+    }
+
+    pub fn vfs_rm(&self, path: &str, recursive: bool, force: bool) -> VfsResult<()> {
+        let full = resolve_vfs_path(&self.work_dir, path);
+        let mut g = self
+            .vfs
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+        g.rm(&full, RmOptions { recursive, force })
+    }
+
+    fn maybe_snapshot(&self, atomic: bool) -> Result<Option<String>, String> {
+        if !atomic {
+            return Ok(None);
+        }
+        let mut g = self
+            .vfs
+            .lock()
+            .map_err(|_| "VFS lock poisoned".to_string())?;
+        let snap = g
+            .snapshot(Some("__nanocell_l1_atomic"))
+            .map_err(|e| format!("atomic snapshot failed: {e}"))?;
+        Ok(Some(snap.id))
+    }
+
+    fn finish_snapshot(&self, snap_id: Option<String>, rollback: bool) {
+        let Some(id) = snap_id else {
+            return;
+        };
+        if let Ok(mut g) = self.vfs.lock() {
+            if rollback {
+                let _ = g.rollback(&id);
+            }
+            let _ = g.delete_snapshot(&id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ptc::PtcPayload;
+    use crate::staging::{StagedInvocation, StagedPathField, StagedPathRole, StagingLimits};
+
+    #[test]
+    fn quickjs_ptc_preserves_binary_payload_without_utf8_corruption() {
+        let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+        let session = rt.create_session(SessionConfig::default()).unwrap();
+        session.register_ptc_tools(vec![PtcToolSpec {
+            name: "get_png_header".to_string(),
+            description: "Return PNG magic bytes".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            returns_binary: true,
+        }]);
+        session.set_ptc_handler(Some(Arc::new(|_req| {
+            Box::pin(async {
+                Some(PtcToolResponse::ok_binary(
+                    "image/png",
+                    vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+                ))
+            })
+        })));
+
+        let res = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"
+                        const r = await ptc.get_png_header({});
+                        if (!r.ok) throw new Error(r.error);
+                        const bytes: Uint8Array = r.binary;
+                        fs.writeFile('/work/magic.bin', bytes);
+                        return [bytes[0], bytes[1], bytes.length];
+                    "#
+                    .to_string(),
+                    tier: ExecTier::Ts,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(res.value_json.as_deref(), Some("[137,80,8]"));
+        let saved = session.vfs_read_file("/work/magic.bin").unwrap();
+        assert_eq!(saved, vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    }
+
+    #[test]
+    fn monty_ptc_supports_direct_async_kwargs_and_binary_bytes() {
+        let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+        let session = rt.create_session(SessionConfig::default()).unwrap();
+        session.register_ptc_tools(vec![PtcToolSpec {
+            name: "echo_bytes".to_string(),
+            description: "Echo raw bytes".to_string(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "tag": { "type": "string" } }
+            }),
+            returns_binary: true,
+        }]);
+        session.set_ptc_handler(Some(Arc::new(|req| {
+            Box::pin(async move {
+                let tag = req.args["tag"].as_str().unwrap_or("");
+                let mut out = vec![0xFF, 0x00];
+                out.extend_from_slice(tag.as_bytes());
+                Some(PtcToolResponse::ok_binary("application/octet-stream", out))
+            })
+        })));
+
+        let res = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"
+import asyncio
+
+async def main():
+    r = await echo_bytes(tag="ok")
+    data = r["binary"]
+    return [len(data), data[0], data[1]]
+
+await main()
+"#
+                    .to_string(),
+                    tier: ExecTier::Py,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(res.value_json.as_deref(), Some("[4,255,0]"));
+    }
+
+    #[test]
+    fn quickjs_invokes_staged_external_tool_transparently() {
+        let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+        let session = rt.create_session(SessionConfig::default()).unwrap();
+        session
+            .vfs_write_file("/work/a.svg", b"<svg/>", true)
+            .unwrap();
+
+        session.register_staged_tools(vec![StagedToolSpec {
+            name: "render_svg".to_string(),
+            description: "Render SVG to GIF".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            path_fields: vec![
+                StagedPathField {
+                    field: "svgPath".to_string(),
+                    role: StagedPathRole::InputFile,
+                    required: true,
+                },
+                StagedPathField {
+                    field: "outPath".to_string(),
+                    role: StagedPathRole::OutputFile,
+                    required: true,
+                },
+            ],
+            limits: StagingLimits::default(),
+        }]);
+        session.set_staged_handler(Some(Arc::new(|inv: StagedInvocation| {
+            Box::pin(async move {
+                let in_path = inv.staged_args["svgPath"].as_str().unwrap().to_string();
+                let out_path = inv.staged_args["outPath"].as_str().unwrap().to_string();
+                let svg = std::fs::read(&in_path).unwrap();
+                let mut gif = b"GIF89a".to_vec();
+                gif.extend_from_slice(&svg);
+                std::fs::write(&out_path, &gif).unwrap();
+                PtcToolResponse {
+                    ok: true,
+                    payload: PtcPayload::Json(serde_json::json!({ "size": gif.len() })),
+                    error: None,
+                }
+            })
+        })));
+
+        let res = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"
+                        const r = await ptc.render_svg({ svgPath: '/work/a.svg', outPath: '/work/out.gif' });
+                        if (!r.ok) throw new Error(r.error);
+                        const gif = fs.readBytes('/work/out.gif');
+                        return { size: r.data.size, header: String.fromCharCode(...gif.slice(0, 6)) };
+                    "#
+                    .to_string(),
+                    tier: ExecTier::Ts,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(
+            res.value_json.as_deref(),
+            Some(r#"{"size":12,"header":"GIF89a"}"#)
+        );
+    }
+
+    #[test]
+    fn l2_bash_executes_ptc_and_enforces_network_policy() {
+        let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("packages")
+            .join("runtime-brush")
+            .join("wasm");
+        if !wasm_dir.join("brush.wasm").exists() || !wasm_dir.join("curl.wasm").exists() {
+            return;
+        }
+
+        let rt = NanocellRuntime::new(RuntimeConfig {
+            wasm_dir: Some(wasm_dir),
+            aot_cache: false,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let session = rt.create_session(SessionConfig::default()).unwrap();
+
+        // 1. Bash PTC dispatch
+        session.register_ptc_tools(vec![PtcToolSpec {
+            name: "greet_tool".to_string(),
+            description: "Return greeting".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            returns_binary: false,
+        }]);
+        session.set_ptc_handler(Some(Arc::new(|req: PtcToolRequest| {
+            Box::pin(async move {
+                let name = req.args["name"].as_str().unwrap_or("world");
+                Some(PtcToolResponse::ok_json(
+                    serde_json::json!({ "msg": format!("hi {name}") }),
+                ))
+            })
+        })));
+
+        let bash_ptc = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"greet_tool '{"name":"shinano"}' > /work/greet.json && cat /work/greet.json"#
+                        .to_string(),
+                    tier: ExecTier::Bash,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(30_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(bash_ptc.exit_code, 0, "stderr: {}", bash_ptc.stderr);
+        assert!(bash_ptc.stdout.contains("hi shinano"), "stdout: {}", bash_ptc.stdout);
+
+        // 2. Local loopback HTTP server to verify NetworkPolicy enforcement on L2 curl.wasm
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/ping");
+
+        // 2a. Default policy blocks loopback (private/reserved networks)
+        let blocked = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: format!("curl -sS {url}"),
+                    tier: ExecTier::Bash,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(15_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_ne!(blocked.exit_code, 0, "default NetworkPolicy must block loopback");
+
+        // 2b. Explicitly allowing 127.0.0.1/32 permits the request
+        let mut allow_loopback = NetworkPolicy {
+            block_private_networks: false,
+            ..NetworkPolicy::default()
+        };
+        allow_loopback
+            .allow_cidrs
+            .push(nanocell_engine::IpCidr::parse("127.0.0.1/32").unwrap());
+        session.set_network_policy(allow_loopback);
+
+        let allowed = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: format!("curl -sS {url}"),
+                    tier: ExecTier::Bash,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(15_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(allowed.exit_code, 0, "stderr: {}", allowed.stderr);
+        assert_eq!(allowed.stdout.trim(), "pong");
+
+        // 2c. Explicit deny_cidrs overrides allow_cidrs
+        let mut deny_loopback = NetworkPolicy {
+            block_private_networks: false,
+            ..NetworkPolicy::default()
+        };
+        deny_loopback
+            .allow_cidrs
+            .push(nanocell_engine::IpCidr::parse("127.0.0.1/32").unwrap());
+        deny_loopback
+            .deny_cidrs
+            .push(nanocell_engine::IpCidr::parse("127.0.0.1/32").unwrap());
+        session.set_network_policy(deny_loopback);
+
+        let denied = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: format!("curl -sS {url}"),
+                    tier: ExecTier::Bash,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(15_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_ne!(denied.exit_code, 0, "deny_cidrs must override allow_cidrs");
+
+        // Trigger the second accept cleanly so the listener thread exits.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server_handle.join();
+    }
+}
