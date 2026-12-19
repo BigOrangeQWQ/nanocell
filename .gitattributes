@@ -1,0 +1,19 @@
+* text=auto eol=lf
+
+*.wasm binary
+*.cwasm binary
+*.node binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.lib binary
+*.pdb binary
+*.exe binary
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.ico binary
+*.gz binary
+*.zip binary
+*.tar binary
+*.db binary
