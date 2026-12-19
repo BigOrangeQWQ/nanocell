@@ -1,0 +1,255 @@
+#!/usr/bin/env node
+/**
+ * Cross-compile in-repo L2 WASI 0.3 (`wasm32-wasip3`) toolbox components.
+ *
+ * Designed for both local rebuilds and per-component parallel CI matrix jobs
+ * in `.github/workflows/l2-toolbox.yml`.
+ *
+ * Usage:
+ *   node scripts/build-l2-wasm.mjs --list
+ *   node scripts/build-l2-wasm.mjs --component find
+ *   node scripts/build-l2-wasm.mjs --component curl --toolchain nightly-2026-10-01
+ *   node scripts/build-l2-wasm.mjs --all --out-dir dist/l2-components
+ *   node scripts/build-l2-wasm.mjs --component brush --brush-dir ../brush
+ */
+
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+
+const WASM_TARGET = 'wasm32-wasip3';
+const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
+
+const COMPONENTS = {
+  find: {
+    outputName: 'find.wasm',
+    manifestPath: 'packages/runtime-brush/rust-find/Cargo.toml',
+    extraCargoArgs: [],
+    rustflags: null,
+    builtPath: 'packages/runtime-brush/rust-find/target/wasm32-wasip3/release/nanocell-find.wasm',
+    inRepoDefault: true,
+  },
+  jaq: {
+    outputName: 'jaq.wasm',
+    manifestPath: 'packages/runtime-brush/rust-jaq/Cargo.toml',
+    extraCargoArgs: [],
+    rustflags: null,
+    builtPath: 'packages/runtime-brush/rust-jaq/target/wasm32-wasip3/release/nanocell-jaq.wasm',
+    inRepoDefault: true,
+  },
+  tar: {
+    outputName: 'tar.wasm',
+    manifestPath: 'packages/runtime-brush/rust-tar/Cargo.toml',
+    extraCargoArgs: [],
+    rustflags: null,
+    builtPath: 'packages/runtime-brush/rust-tar/target/wasm32-wasip3/release/nanocell-tar.wasm',
+    inRepoDefault: true,
+  },
+  strings: {
+    outputName: 'strings.wasm',
+    manifestPath: 'packages/runtime-brush/rust-strings/Cargo.toml',
+    extraCargoArgs: [],
+    rustflags: null,
+    builtPath:
+      'packages/runtime-brush/rust-strings/target/wasm32-wasip3/release/nanocell-strings.wasm',
+    inRepoDefault: true,
+  },
+  git: {
+    outputName: 'git.wasm',
+    manifestPath: 'packages/runtime-brush/rust-git/Cargo.toml',
+    extraCargoArgs: [],
+    rustflags: null,
+    builtPath: 'packages/runtime-brush/rust-git/target/wasm32-wasip3/release/nanocell-git.wasm',
+    inRepoDefault: true,
+  },
+  curl: {
+    outputName: 'curl.wasm',
+    manifestPath: 'Cargo.toml',
+    extraCargoArgs: ['-p', 'nanocell-curl', '--bin', 'curl-wasi', '--features', 'wasi'],
+    rustflags: null,
+    builtPath: 'target/wasm32-wasip3/release/curl-wasi.wasm',
+    inRepoDefault: true,
+  },
+  monty: {
+    outputName: 'monty.wasm',
+    manifestPath: 'packages/runtime-monty/rust/Cargo.toml',
+    extraCargoArgs: [],
+    rustflags: '-C link-arg=-zstack-size=4194304',
+    builtPath:
+      'packages/runtime-monty/rust/target/wasm32-wasip3/release/nanocell-monty-wasm.wasm',
+    inRepoDefault: true,
+  },
+  brush: {
+    outputName: 'brush.wasm',
+    manifestPath: 'packages/runtime-brush/rust/Cargo.toml',
+    extraCargoArgs: [],
+    rustflags: null,
+    builtPath:
+      'packages/runtime-brush/rust/target/wasm32-wasip3/release/nanocell-brush-probe.wasm',
+    inRepoDefault: false,
+  },
+};
+
+function verifyWasmFile(filePath) {
+  const stat = fs.statSync(filePath);
+  if (stat.size < 8) {
+    throw new Error(`Built wasm file is unexpectedly small (${stat.size} bytes): ${filePath}`);
+  }
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const header = Buffer.alloc(4);
+    fs.readSync(fd, header, 0, 4, 0);
+    if (!header.equals(WASM_MAGIC)) {
+      throw new Error(`Invalid WebAssembly magic header in ${filePath}`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function buildComponent(name, { toolchain, outDir, brushDir }) {
+  const spec = COMPONENTS[name];
+  if (!spec) {
+    throw new Error(
+      `Unknown L2 component '${name}'. Available: ${Object.keys(COMPONENTS).join(', ')}`
+    );
+  }
+
+  const manifestAbs = path.join(repoRoot, spec.manifestPath);
+  let originalBrushManifest = null;
+
+  if (name === 'brush' && brushDir) {
+    const resolvedBrushDir = path.resolve(repoRoot, brushDir);
+    const coreDir = path.join(resolvedBrushDir, 'brush-core');
+    const builtinsDir = path.join(resolvedBrushDir, 'brush-builtins');
+    if (!fs.existsSync(coreDir) || !fs.existsSync(builtinsDir)) {
+      throw new Error(
+        `--brush-dir '${resolvedBrushDir}' must contain both 'brush-core' and 'brush-builtins'.`
+      );
+    }
+    const manifestDir = path.dirname(manifestAbs);
+    const relCore = path.relative(manifestDir, coreDir).split(path.sep).join('/');
+    const relBuiltins = path.relative(manifestDir, builtinsDir).split(path.sep).join('/');
+    originalBrushManifest = fs.readFileSync(manifestAbs, 'utf8');
+    const patched = originalBrushManifest
+      .replace(/brush-core\s*=\s*\{\s*path\s*=\s*"[^"]+"\s*\}/, `brush-core = { path = "${relCore}" }`)
+      .replace(
+        /brush-builtins\s*=\s*\{\s*path\s*=\s*"[^"]+"\s*\}/,
+        `brush-builtins = { path = "${relBuiltins}" }`
+      );
+    fs.writeFileSync(manifestAbs, patched, 'utf8');
+  }
+
+  try {
+    const cargoArgs = [];
+    if (toolchain) {
+      cargoArgs.push(`+${toolchain}`);
+    }
+    cargoArgs.push(
+      'build',
+      '--manifest-path',
+      spec.manifestPath,
+      '--target',
+      WASM_TARGET,
+      '--release',
+      ...spec.extraCargoArgs
+    );
+
+    const env = { ...process.env };
+    if (spec.rustflags) {
+      env.RUSTFLAGS = env.RUSTFLAGS ? `${env.RUSTFLAGS} ${spec.rustflags}` : spec.rustflags;
+    }
+
+    console.log(`[build-l2-wasm] (${name}) cargo ${cargoArgs.join(' ')}`);
+    const res = spawnSync('cargo', cargoArgs, {
+      cwd: repoRoot,
+      env,
+      stdio: 'inherit',
+    });
+    if (res.error) {
+      throw new Error(`Failed to execute cargo: ${res.error.message}`);
+    }
+    if (res.status !== 0) {
+      process.exit(res.status ?? 1);
+    }
+  } finally {
+    if (originalBrushManifest !== null) {
+      fs.writeFileSync(manifestAbs, originalBrushManifest, 'utf8');
+    }
+  }
+
+  const builtAbs = path.join(repoRoot, spec.builtPath);
+  if (!fs.existsSync(builtAbs)) {
+    throw new Error(`Expected built wasm artifact not found at ${builtAbs}`);
+  }
+  verifyWasmFile(builtAbs);
+
+  fs.mkdirSync(outDir, { recursive: true });
+  const destAbs = path.join(outDir, spec.outputName);
+  fs.copyFileSync(builtAbs, destAbs);
+  const sizeMb = (fs.statSync(destAbs).size / (1024 * 1024)).toFixed(2);
+  console.log(
+    `[build-l2-wasm] staged ${spec.outputName} (${sizeMb} MB) -> ${path.relative(repoRoot, destAbs)}`
+  );
+}
+
+const argv = process.argv.slice(2);
+const requested = [];
+let buildAll = false;
+let listOnly = false;
+let toolchain = 'nightly';
+let outDir = path.join(repoRoot, 'packages/runtime-brush/wasm');
+let brushDir = null;
+
+for (let i = 0; i < argv.length; i++) {
+  const arg = argv[i];
+  if (arg === '--component' && i + 1 < argv.length) {
+    requested.push(argv[++i]);
+  } else if (arg === '--all') {
+    buildAll = true;
+  } else if (arg === '--list') {
+    listOnly = true;
+  } else if (arg === '--toolchain' && i + 1 < argv.length) {
+    toolchain = argv[++i];
+  } else if (arg === '--out-dir' && i + 1 < argv.length) {
+    outDir = path.resolve(repoRoot, argv[++i]);
+  } else if (arg === '--brush-dir' && i + 1 < argv.length) {
+    brushDir = argv[++i];
+  } else if (arg === '--help' || arg === '-h') {
+    console.log(
+      'Usage: node scripts/build-l2-wasm.mjs (--component <name> | --all | --list) [--toolchain <nightly>] [--out-dir <dir>] [--brush-dir <dir>]'
+    );
+    process.exit(0);
+  } else {
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+}
+
+if (listOnly) {
+  const summary = Object.entries(COMPONENTS).map(([name, spec]) => ({
+    name,
+    outputName: spec.outputName,
+    manifestPath: spec.manifestPath,
+    inRepoDefault: spec.inRepoDefault,
+  }));
+  console.log(JSON.stringify(summary, null, 2));
+  process.exit(0);
+}
+
+const targets = buildAll
+  ? Object.entries(COMPONENTS)
+      .filter(([, spec]) => spec.inRepoDefault)
+      .map(([name]) => name)
+  : requested;
+
+if (targets.length === 0) {
+  throw new Error('Specify --component <name> or --all (or --list to view components).');
+}
+
+for (const name of targets) {
+  buildComponent(name, { toolchain, outDir, brushDir });
+}
