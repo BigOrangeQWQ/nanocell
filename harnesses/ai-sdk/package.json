@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/ai-sdk",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "type": "module",
   "description": "Nanocell sandbox adapters for Vercel AI SDK (@ai-sdk/tool-bash, @ai-sdk/harness) and bash-tool — a drop-in local Rust/WASI/Linux upgrade to just-bash",
   "keywords": [

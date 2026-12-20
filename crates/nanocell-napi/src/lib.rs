@@ -7,7 +7,7 @@ pub mod monty;
 pub mod quickjs;
 pub mod vfs;
 
-use crate::l1_common::MontyTrackingAllocator;
+use nanocell_core::MontyTrackingAllocator;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: MontyTrackingAllocator = MontyTrackingAllocator;

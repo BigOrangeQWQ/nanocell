@@ -3,23 +3,30 @@ resolver = "3"
 members = [
     "crates/nanocell-vfs",
     "crates/nanocell-engine",
+    "crates/nanocell-core",
+    "crates/nanocell-ffi",
     "crates/nanocell-napi",
     "crates/nanocell-curl",
 ]
 exclude = [
     "packages/runtime-brush/rust",
+    "packages/runtime-brush/rust-find",
+    "packages/runtime-brush/rust-jaq",
+    "packages/runtime-brush/rust-tar",
+    "packages/runtime-brush/rust-strings",
     "packages/runtime-brush/rust-git",
     "packages/runtime-monty/rust",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
 nanocell-vfs = { path = "crates/nanocell-vfs" }
 nanocell-engine = { path = "crates/nanocell-engine" }
+nanocell-core = { path = "crates/nanocell-core" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

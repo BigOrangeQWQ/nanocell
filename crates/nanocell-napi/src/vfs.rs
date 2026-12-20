@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use nanocell_engine::{DevicePolicyChecker, SharedVfs};
+use nanocell_engine::{DevicePolicyChecker, SharedVfs, build_device_policy_checker};
 use nanocell_vfs::{
     CommitResult, DiffEntry, FileType, FsAccessLevel, FsAuditEvent, FsPolicyRule, GcResult,
     MemoryVfs, MkdirOptions, MountVfs, OverlayVfs, OverlayVfsOptions, PolicyVfs, PolicyVfsOptions,
     RmOptions, SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange, VfsDirent, VfsError,
-    VfsErrorCode, VfsQuota, VfsResult, VfsStat, WriteFileOptions,
+    VfsQuota, VfsResult, VfsStat, WriteFileOptions,
 };
 
 /// Encode a `VfsError` into a N-API error whose message preserves `code`, `syscall`, and `path`
@@ -871,51 +871,7 @@ impl NativeVfs {
             cb
         });
 
-        let policy_rules_for_dev = parsed_rules.clone();
-        let audit_for_dev = audit_cb.clone();
-        let dev_checker: DevicePolicyChecker = Arc::new(move |device_path: &str, write: bool| {
-            let norm = nanocell_vfs::normalize_path(device_path).map_err(|e| e.code)?;
-            // Longest-prefix explicit match for `/dev/*` (ignoring defaultAccess)
-            let mut matched: Option<(usize, FsAccessLevel)> = None;
-            for rule in &policy_rules_for_dev {
-                let rp = nanocell_vfs::normalize_path(&rule.prefix).map_err(|e| e.code)?;
-                if nanocell_vfs::is_subpath_or_equal(&norm, &rp).map_err(|e| e.code)?
-                    && matched.is_none_or(|(best_len, _)| rp.len() > best_len)
-                {
-                    matched = Some((rp.len(), rule.access));
-                }
-            }
-            if let Some((_, access)) = matched {
-                match access {
-                    FsAccessLevel::Deny => {
-                        if let Some(cb) = &audit_for_dev {
-                            cb(FsAuditEvent {
-                                ts: nanocell_vfs::types::now_ms(),
-                                kind: "fs.deny".to_string(),
-                                path: norm.clone(),
-                                op: if write { "deviceWrite" } else { "deviceRead" }.to_string(),
-                                reason: "denied by explicit device policy".to_string(),
-                            });
-                        }
-                        return Err(VfsErrorCode::Eacces);
-                    }
-                    FsAccessLevel::Ro if write => {
-                        if let Some(cb) = &audit_for_dev {
-                            cb(FsAuditEvent {
-                                ts: nanocell_vfs::types::now_ms(),
-                                kind: "fs.deny".to_string(),
-                                path: norm.clone(),
-                                op: "deviceWrite".to_string(),
-                                reason: "read-only device policy".to_string(),
-                            });
-                        }
-                        return Err(VfsErrorCode::Erofs);
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        });
+        let dev_checker = build_device_policy_checker(parsed_rules.clone(), audit_cb.clone());
 
         let policy_vfs = PolicyVfs::new(
             SharedVfsAdapter(Arc::clone(&base.inner)),

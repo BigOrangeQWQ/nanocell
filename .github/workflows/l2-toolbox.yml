@@ -1,0 +1,277 @@
+name: L2 WASI Toolbox
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/nanocell-curl/**'
+      - 'packages/runtime-brush/rust-*/**'
+      - 'packages/runtime-monty/rust/**'
+      - 'packages/runtime-brush/wasm/**'
+      - 'scripts/build-l2-wasm.mjs'
+      - 'scripts/package-toolbox.mjs'
+      - '.github/workflows/l2-toolbox.yml'
+  pull_request:
+    paths:
+      - 'crates/nanocell-curl/**'
+      - 'packages/runtime-brush/rust-*/**'
+      - 'packages/runtime-monty/rust/**'
+      - 'packages/runtime-brush/wasm/**'
+      - 'scripts/build-l2-wasm.mjs'
+      - 'scripts/package-toolbox.mjs'
+      - '.github/workflows/l2-toolbox.yml'
+  workflow_dispatch:
+    inputs:
+      nightly_toolchain:
+        description: 'Rust nightly toolchain channel/date for wasm32-wasip3 (e.g. nightly or nightly-2026-10-01)'
+        required: false
+        type: string
+        default: 'nightly'
+      toolbox_version:
+        description: 'Optional version label for the packaged toolbox (defaults to package.json version)'
+        required: false
+        type: string
+        default: ''
+      brush_repo:
+        description: 'Optional GitHub repo (owner/name) of forked brush source to rebuild brush.wasm'
+        required: false
+        type: string
+        default: ''
+      brush_ref:
+        description: 'Git ref (branch/tag/SHA) to check out when brush_repo is specified'
+        required: false
+        type: string
+        default: 'main'
+      publish_release:
+        description: 'Publish standalone l2-toolbox-v<version> GitHub Release on workflow_dispatch'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: l2-toolbox-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-in-repo-components:
+    name: Build WASI 0.3 (${{ matrix.component }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: find
+            workspace_dir: packages/runtime-brush/rust-find
+          - component: jaq
+            workspace_dir: packages/runtime-brush/rust-jaq
+          - component: tar
+            workspace_dir: packages/runtime-brush/rust-tar
+          - component: strings
+            workspace_dir: packages/runtime-brush/rust-strings
+          - component: git
+            workspace_dir: packages/runtime-brush/rust-git
+          - component: curl
+            workspace_dir: .
+          - component: monty
+            workspace_dir: packages/runtime-monty/rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust nightly (wasm32-wasip3)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.nightly_toolchain || 'nightly' }}
+          targets: wasm32-wasip3
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: l2-wasm-${{ matrix.component }}-${{ inputs.nightly_toolchain || 'nightly' }}
+          workspaces: ${{ matrix.workspace_dir }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cross-compile ${{ matrix.component }} to wasm32-wasip3
+        env:
+          COMPONENT: ${{ matrix.component }}
+          NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain || 'nightly' }}
+        run: |
+          if [[ ! "$NIGHTLY_TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid nightly_toolchain: $NIGHTLY_TOOLCHAIN" >&2
+            exit 1
+          fi
+          node scripts/build-l2-wasm.mjs \
+            --component "$COMPONENT" \
+            --toolchain "$NIGHTLY_TOOLCHAIN" \
+            --out-dir dist/l2-overrides
+
+      - name: Upload built component
+        uses: actions/upload-artifact@v4
+        with:
+          name: l2-wasm-${{ matrix.component }}
+          path: dist/l2-overrides/*.wasm
+          if-no-files-found: error
+
+  build-brush:
+    name: Build WASI 0.3 (brush)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.brush_repo != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout nanocell
+        uses: actions/checkout@v4
+        with:
+          path: nanocell
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Checkout forked brush source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.brush_repo }}
+          ref: ${{ inputs.brush_ref || 'main' }}
+          path: brush
+
+      - name: Setup Rust nightly (wasm32-wasip3)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.nightly_toolchain || 'nightly' }}
+          targets: wasm32-wasip3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cross-compile brush to wasm32-wasip3
+        working-directory: nanocell
+        env:
+          NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain || 'nightly' }}
+        run: |
+          if [[ ! "$NIGHTLY_TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid nightly_toolchain: $NIGHTLY_TOOLCHAIN" >&2
+            exit 1
+          fi
+          node scripts/build-l2-wasm.mjs \
+            --component brush \
+            --brush-dir ../brush \
+            --toolchain "$NIGHTLY_TOOLCHAIN" \
+            --out-dir dist/l2-overrides
+
+      - name: Upload built brush.wasm
+        uses: actions/upload-artifact@v4
+        with:
+          name: l2-wasm-brush
+          path: nanocell/dist/l2-overrides/brush.wasm
+          if-no-files-found: error
+
+  assemble-and-verify:
+    name: Assemble & Verify L2 Toolbox
+    permissions:
+      contents: write
+    needs: [build-in-repo-components, build-brush]
+    if: ${{ !failure() && !cancelled() && needs.build-in-repo-components.result == 'success' && (needs.build-brush.result == 'success' || needs.build-brush.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust stable (for FFI smoke verification)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download rebuilt WASI 0.3 components
+        uses: actions/download-artifact@v4
+        with:
+          pattern: l2-wasm-*
+          merge-multiple: true
+          path: dist/l2-overrides
+
+      - name: Resolve toolbox version
+        id: ver
+        env:
+          INPUT_TOOLBOX_VERSION: ${{ inputs.toolbox_version }}
+        run: |
+          if [[ -n "$INPUT_TOOLBOX_VERSION" ]]; then
+            VER="$INPUT_TOOLBOX_VERSION"
+          else
+            VER=$(node -p "require('./package.json').version")
+          fi
+          VER="${VER#v}"
+          if [[ ! "$VER" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "Invalid toolbox version label: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Package assembled L2 toolbox
+        env:
+          TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          node scripts/package-toolbox.mjs \
+            --override-dir dist/l2-overrides \
+            --version "$TOOLBOX_VERSION"
+          unzip -t dist/toolbox/nanocell-l2-toolbox-*.zip
+
+      - name: Build nanocell-ffi and smoke-test assembled toolbox
+        env:
+          TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          node scripts/build-ffi.mjs --version "$TOOLBOX_VERSION" --archive
+          node scripts/test-ffi-smoke.mjs --from-dist
+
+      - name: Generate toolbox checksums
+        run: |
+          node scripts/generate-checksums.mjs \
+            --out dist/toolbox/SHA256SUMS.txt \
+            dist/toolbox/nanocell-l2-toolbox-*.tar.gz \
+            dist/toolbox/nanocell-l2-toolbox-*.zip \
+            dist/toolbox/toolbox-manifest.json
+          cat dist/toolbox/SHA256SUMS.txt
+
+      - name: Upload assembled L2 toolbox bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanocell-l2-toolbox-${{ steps.ver.outputs.version }}
+          path: |
+            dist/toolbox/nanocell-l2-toolbox-*.tar.gz
+            dist/toolbox/nanocell-l2-toolbox-*.zip
+            dist/toolbox/toolbox-manifest.json
+            dist/toolbox/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish standalone L2 toolbox GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          TAG="l2-toolbox-v${TOOLBOX_VERSION}"
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "Nanocell L2 Toolbox v${TOOLBOX_VERSION}" \
+            --generate-notes \
+            dist/toolbox/nanocell-l2-toolbox-*.tar.gz \
+            dist/toolbox/nanocell-l2-toolbox-*.zip \
+            dist/toolbox/toolbox-manifest.json \
+            dist/toolbox/SHA256SUMS.txt

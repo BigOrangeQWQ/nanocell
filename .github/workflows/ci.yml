@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -14,6 +17,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  toolbox-and-abi-check:
+    name: FFI Header & L2 Toolbox Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify C-ABI header matches Rust exports
+        run: node scripts/verify-ffi-header.mjs
+
+      - name: Verify L2 WASI 0.3 toolbox integrity
+        run: node scripts/package-toolbox.mjs --verify-only
+
   rust-test:
     name: Rust Workspace Tests
     runs-on: ubuntu-latest
@@ -25,9 +48,13 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-rust-test
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -43,8 +70,57 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @nanocell/vfs build
 
+      - name: Run cargo clippy
+        run: cargo clippy -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
+
       - name: Run cargo test
         run: cargo test --workspace --release
+
+  ffi-smoke:
+    name: C-ABI FFI Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-ffi-smoke-${{ matrix.os }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup MSVC developer environment
+        if: ${{ runner.os == 'Windows' }}
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and package nanocell-ffi SDK
+        run: node scripts/build-ffi.mjs --archive
+
+      - name: Run Rust FFI unit tests
+        run: cargo test -p nanocell-ffi --lib --release
+
+      - name: Package L2 WASI 0.3 toolbox
+        run: node scripts/package-toolbox.mjs
+
+      - name: Verify L2 toolbox ZIP archive integrity (Linux)
+        if: ${{ runner.os == 'Linux' }}
+        run: unzip -t dist/toolbox/nanocell-l2-toolbox-*.zip
+
+      - name: Run standalone C11 FFI smoke test (L1 + L2)
+        run: node scripts/test-ffi-smoke.mjs --from-dist
 
   conformance:
     name: Shell Conformance (just-bash & oils/spec)
@@ -60,6 +136,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-conformance
 
       - name: Fetch vercel-labs/just-bash fixtures
         run: |
@@ -116,6 +194,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-node-test
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

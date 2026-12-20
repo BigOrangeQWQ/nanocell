@@ -21,6 +21,7 @@ use crate::aot::{AotCache, AotLoadStats};
 use crate::fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, NanocellFsState, ProcessDevIo, SharedVfs,
 };
+use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{
     BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, ProgressNotifier,
 };
@@ -137,6 +138,9 @@ pub struct ExecOptions {
     pub host_handler: Option<HostCommandHandler>,
     /// Allow L2 HTTP components (`curl.wasm`) to send outgoing `wasi:http` requests. Default: `true`.
     pub allow_network: bool,
+    /// Optional granular network access control policy (CIDR/domain allow & deny + proxy).
+    /// When `Some`, supersedes `allow_network`.
+    pub network_policy: Option<Arc<NetworkPolicy>>,
 }
 
 impl Default for ExecOptions {
@@ -160,6 +164,7 @@ impl Default for ExecOptions {
             device_policy: None,
             host_handler: None,
             allow_network: true,
+            network_policy: None,
         }
     }
 }
@@ -183,6 +188,8 @@ pub struct RawExecResult {
     pub timed_out: bool,
     pub aborted: bool,
     pub stats: ExecStats,
+    pub network_blocked_count: usize,
+    pub network_blocked_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +204,8 @@ pub struct ExecResult {
     pub timed_out: bool,
     pub aborted: bool,
     pub stats: ExecStats,
+    pub network_blocked_count: usize,
+    pub network_blocked_targets: Vec<String>,
 }
 
 fn shell_single_quote(value: &str) -> String {
@@ -211,7 +220,10 @@ fn build_wasmtime_engine(pooling: bool) -> Result<Engine> {
     config.memory_init_cow(true);
     config.cranelift_opt_level(OptLevel::SpeedAndSize);
     config.generate_address_map(false);
-    config.native_unwind_info(false);
+    // Wasmtime requires native unwind info on Windows (x64 SEH / `.pdata`) and rejects disabling it.
+    if !cfg!(target_os = "windows") {
+        config.native_unwind_info(false);
+    }
     if pooling {
         let mut pool = PoolingAllocationConfig::default();
         pool.total_component_instances(24);
@@ -239,11 +251,17 @@ pub struct NanocellEngine {
     default_devices: Arc<VirtualDeviceRegistry>,
     default_memory_limit_bytes: usize,
     ticker_stop: Arc<AtomicBool>,
+    ticker_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for NanocellEngine {
     fn drop(&mut self) {
         self.ticker_stop.store(true, Ordering::Relaxed);
+        if let Ok(mut slot) = self.ticker_handle.lock()
+            && let Some(handle) = slot.take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -269,7 +287,7 @@ impl NanocellEngine {
         let stop_flag = Arc::clone(&ticker_stop);
         let ticker_engine = engine.clone();
         let tick_ms = opts.epoch_tick_ms.max(1);
-        std::thread::Builder::new()
+        let ticker_join = std::thread::Builder::new()
             .name("nanocell-epoch-ticker".to_string())
             .spawn(move || {
                 while !stop_flag.load(Ordering::Relaxed) {
@@ -292,6 +310,7 @@ impl NanocellEngine {
             )),
             default_memory_limit_bytes: opts.default_memory_limit_bytes,
             ticker_stop,
+            ticker_handle: std::sync::Mutex::new(Some(ticker_join)),
         };
 
         if let Some(wasm_dir) = &opts.wasm_dir {
@@ -456,6 +475,12 @@ impl NanocellEngine {
             .memory_limit_bytes
             .unwrap_or(self.default_memory_limit_bytes);
 
+        let effective_net_policy = opts
+            .network_policy
+            .clone()
+            .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(opts.allow_network)));
+        let network_blocks = Arc::new(NetworkBlockTracker::default());
+
         let (notifier, progress_rx) = ProgressNotifier::new();
         let state = BrushState {
             wasi: builder.build(),
@@ -470,7 +495,8 @@ impl NanocellEngine {
             brush_pre: Arc::clone(&brush_pre),
             shell_depth: 0,
             host_handler: opts.host_handler.clone(),
-            allow_network: opts.allow_network,
+            network_policy: effective_net_policy,
+            network_blocks: Arc::clone(&network_blocks),
             memory_limit_bytes: mem_limit,
             notifier,
             progress_rx,
@@ -572,6 +598,7 @@ impl NanocellEngine {
 
         let (stdout_bytes, stdout_truncated) = stdout_cap.take_bytes();
         let (stderr_bytes, stderr_truncated) = stderr_cap.take_bytes();
+        let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
 
         Ok(RawExecResult {
             exit_code,
@@ -586,6 +613,8 @@ impl NanocellEngine {
                 peak_open_handles: peak,
                 leaked_handles_after_teardown: leaked,
             },
+            network_blocked_count,
+            network_blocked_targets,
         })
     }
 
@@ -611,6 +640,8 @@ impl NanocellEngine {
             timed_out: raw.timed_out,
             aborted: raw.aborted,
             stats: raw.stats,
+            network_blocked_count: raw.network_blocked_count,
+            network_blocked_targets: raw.network_blocked_targets,
         })
     }
 }

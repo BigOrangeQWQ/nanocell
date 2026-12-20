@@ -822,10 +822,10 @@ impl OverlayVfs {
                         fs::create_dir_all(parent)?;
                     }
                     let bytes = self.read_file(&d.path)?;
-                    let st = self.stat(&d.path)?;
                     fs::write(&host_path, &bytes)?;
                     #[cfg(unix)]
                     {
+                        let st = self.stat(&d.path)?;
                         let _ = fs::set_permissions(&host_path, fs::Permissions::from_mode(st.mode));
                     }
                 }
