@@ -10,7 +10,7 @@ pub mod staging;
 
 pub use l1_common::{
     L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, MontyTrackingAllocator,
-    SharedVfsL1Adapter, resolve_vfs_path,
+    SharedVfsL1Adapter, is_monty_allocator_installed, resolve_vfs_path, without_monty_tracking,
 };
 pub use monty::{
     DEFAULT_MONTY_MAX_OUTPUT_BYTES, DEFAULT_MONTY_MAX_RECURSION_DEPTH,

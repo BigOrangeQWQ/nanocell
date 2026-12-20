@@ -124,23 +124,17 @@ impl PtcRegistry {
         }
     }
 
-    pub fn clear_specs(&self) {
-        if let Ok(mut guard) = self.specs.write() {
-            guard.clear();
-        }
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.specs
+            .read()
+            .map(|g| g.iter().any(|s| s.name == name))
+            .unwrap_or(false)
     }
 
     pub fn list_specs(&self) -> Vec<PtcToolSpec> {
         self.specs
             .read()
             .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn list_names(&self) -> Vec<String> {
-        self.specs
-            .read()
-            .map(|g| g.iter().map(|s| s.name.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -157,6 +151,73 @@ impl PtcRegistry {
 
 /// Check whether `name` is a valid JavaScript/Python identifier safe for direct binding.
 pub fn is_valid_identifier(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "__proto__",
+        "prototype",
+        "constructor",
+        "arguments",
+        "eval",
+        // Shared JS & Python keywords / literals
+        "and",
+        "as",
+        "assert",
+        "async",
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "def",
+        "default",
+        "del",
+        "delete",
+        "do",
+        "elif",
+        "else",
+        "enum",
+        "except",
+        "export",
+        "extends",
+        "false",
+        "False",
+        "finally",
+        "for",
+        "from",
+        "function",
+        "global",
+        "if",
+        "import",
+        "in",
+        "instanceof",
+        "is",
+        "lambda",
+        "let",
+        "new",
+        "None",
+        "nonlocal",
+        "not",
+        "null",
+        "or",
+        "pass",
+        "raise",
+        "return",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "true",
+        "True",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+    ];
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -164,7 +225,7 @@ pub fn is_valid_identifier(name: &str) -> bool {
     if !(first.is_ascii_alphabetic() || first == '_') {
         return false;
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_') && !RESERVED.contains(&name)
 }
 
 /// Generate TypeScript ambient declarations (`declare namespace ptc`) from [`PtcToolSpec`]s.
@@ -325,8 +386,16 @@ fn schema_to_py_params(schema: &Value) -> String {
             opt_parts.push(format!("{k}: {py_ty} | None = None"));
         }
     }
-    req_parts.extend(opt_parts);
-    req_parts.join(", ")
+    if req_parts.is_empty() && opt_parts.is_empty() {
+        return String::new();
+    }
+    // Monty direct PTC bindings dispatch by keyword arguments (or a single dict),
+    // so emit keyword-only signatures to prevent silent positional-arg mismatches.
+    let mut all = Vec::with_capacity(1 + req_parts.len() + opt_parts.len());
+    all.push("*".to_string());
+    all.extend(req_parts);
+    all.extend(opt_parts);
+    all.join(", ")
 }
 
 fn json_schema_field_to_py(schema: &Value) -> String {
@@ -467,6 +536,13 @@ mod tests {
         assert!(ts.contains("Promise<PtcResult<Uint8Array>>"));
 
         let py = generate_python_stubs(&specs);
-        assert!(py.contains("async def fetch_media(media_id: int, mode: str | None = None) -> dict[str, Any]:"));
+        assert!(py.contains(
+            "async def fetch_media(*, media_id: int, mode: str | None = None) -> dict[str, Any]:"
+        ));
+
+        assert!(!is_valid_identifier("__proto__"));
+        assert!(!is_valid_identifier("import"));
+        assert!(!is_valid_identifier("return"));
+        assert!(is_valid_identifier("fetch_media"));
     }
 }

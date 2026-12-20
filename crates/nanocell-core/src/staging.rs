@@ -11,18 +11,20 @@
 //! 6. Verifying outputs (rejecting symlinks, enforcing file count & size quotas) and
 //!    atomically committing outputs back into VFS via snapshot rollback protection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use nanocell_engine::SharedVfs;
-use nanocell_vfs::{WriteFileOptions, dirname, normalize_path};
+use nanocell_vfs::{WriteFileOptions, normalize_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::l1_common::resolve_vfs_path;
 use crate::ptc::{PtcPayload, PtcToolResponse, PtcToolSpec};
@@ -34,6 +36,9 @@ const DEFAULT_MAX_TOTAL_OUTPUT_BYTES: u64 = 100 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_FILES: usize = 64;
 const DEFAULT_STAGING_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_MAX_CONCURRENT: usize = 4;
+const MAX_INPUT_FILES: usize = 512;
+const MAX_INPUT_DIRS: usize = 512;
+const MAX_STAGING_DIR_DEPTH: usize = 32;
 
 /// Role of a VFS path parameter inside a staged external tool's JSON arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +245,20 @@ impl StagedToolRegistry {
         raw_args: Value,
         cwd: &str,
     ) -> Option<PtcToolResponse> {
+        self.try_execute_with_cancel(vfs, tool_name, raw_args, cwd, None)
+            .await
+    }
+
+    /// Execute a registered staged external tool with an optional caller cancellation flag
+    /// checked before committing outputs back into `vfs`.
+    pub async fn try_execute_with_cancel(
+        &self,
+        vfs: &SharedVfs,
+        tool_name: &str,
+        raw_args: Value,
+        cwd: &str,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Option<PtcToolResponse> {
         let (spec, sem) = {
             let guard = self.tools.read().ok()?;
             let entry = guard.get(tool_name)?;
@@ -254,7 +273,7 @@ impl StagedToolRegistry {
             }
         };
 
-        let _permit = match sem.acquire_owned().await {
+        let permit = match sem.acquire_owned().await {
             Ok(p) => p,
             Err(_) => {
                 return Some(PtcToolResponse::err(format!(
@@ -264,243 +283,66 @@ impl StagedToolRegistry {
         };
 
         Some(
-            self.run_isolated(vfs, &spec, handler, raw_args, cwd)
+            self.run_isolated(vfs, spec, handler, raw_args, cwd.to_string(), permit, cancel_flag)
                 .await,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_isolated(
         &self,
         vfs: &SharedVfs,
-        spec: &StagedToolSpec,
+        spec: StagedToolSpec,
         handler: StagedToolHandler,
         raw_args: Value,
-        cwd: &str,
+        cwd: String,
+        permit: OwnedSemaphorePermit,
+        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> PtcToolResponse {
-        // 1. Create unique per-invocation empty temporary directory (auto-removed on drop).
-        let temp_dir = match &self.staging_root {
-            Some(root) => {
-                if let Err(e) = std::fs::create_dir_all(root) {
-                    return PtcToolResponse::err(format!("failed to prepare staging root: {e}"));
-                }
-                tempfile::Builder::new()
-                    .prefix("nanocell-stage-")
-                    .tempdir_in(root)
-            }
-            None => tempfile::Builder::new()
-                .prefix("nanocell-stage-")
-                .tempdir(),
-        };
-        let temp_dir = match temp_dir {
-            Ok(d) => d,
+        // 1 & 2. Export VFS inputs on a blocking worker so Tokio async threads are never stalled.
+        let vfs_prep = Arc::clone(vfs);
+        let staging_root = self.staging_root.clone();
+        let spec_prep = spec.clone();
+        let prepared = match tokio::task::spawn_blocking(move || {
+            prepare_staging(&vfs_prep, &spec_prep, raw_args, &cwd, staging_root.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(msg)) => return PtcToolResponse::err(msg),
             Err(e) => {
-                return PtcToolResponse::err(format!("failed to create staging directory: {e}"));
+                return PtcToolResponse::err(format!("staging export worker panicked: {e}"));
             }
         };
-        let staging_path = temp_dir.path().to_path_buf();
 
-        let mut staged_args = raw_args;
-        let mut input_mappings = BTreeMap::new();
-        let mut output_mappings = BTreeMap::new();
-        let mut output_specs: Vec<(StagedPathRole, String, PathBuf)> = Vec::new();
-        let mut total_input_bytes = 0u64;
-        let mut counter = 0usize;
+        let PreparedStaging {
+            temp_dir,
+            invocation,
+            output_specs,
+        } = prepared;
+        let temp_dir = Arc::new(temp_dir);
 
-        // 2. Validate paths and export VFS inputs into staging directory.
-        for pf in &spec.path_fields {
-            let field_val = get_json_path(&staged_args, &pf.field).cloned();
-            let Some(val) = field_val else {
-                if pf.required {
-                    return PtcToolResponse::err(format!(
-                        "missing required path field '{}' for tool '{}'",
-                        pf.field, spec.name
-                    ));
-                }
-                continue;
-            };
-            if val.is_null() {
-                if pf.required {
-                    return PtcToolResponse::err(format!(
-                        "required path field '{}' cannot be null",
-                        pf.field
-                    ));
-                }
-                continue;
-            }
-
-            match pf.role {
-                StagedPathRole::InputFile => {
-                    let Some(raw_path) = val.as_str() else {
-                        return PtcToolResponse::err(format!(
-                            "field '{}' must be a VFS file path string",
-                            pf.field
-                        ));
-                    };
-                    let vfs_path = match validate_user_vfs_path(cwd, raw_path) {
-                        Ok(p) => p,
-                        Err(msg) => return PtcToolResponse::err(msg),
-                    };
-                    let staged_file = match export_vfs_file(
-                        vfs,
-                        &vfs_path,
-                        &staging_path,
-                        counter,
-                        spec.limits.max_input_file_bytes,
-                        spec.limits.max_total_input_bytes,
-                        &mut total_input_bytes,
-                    ) {
-                        Ok(p) => p,
-                        Err(msg) => return PtcToolResponse::err(msg),
-                    };
-                    counter += 1;
-                    input_mappings.insert(vfs_path, staged_file.clone());
-                    let _ = set_json_path(
-                        &mut staged_args,
-                        &pf.field,
-                        Value::String(staged_file.to_string_lossy().into_owned()),
-                    );
-                }
-                StagedPathRole::InputDir => {
-                    let Some(raw_path) = val.as_str() else {
-                        return PtcToolResponse::err(format!(
-                            "field '{}' must be a VFS directory path string",
-                            pf.field
-                        ));
-                    };
-                    let vfs_path = match validate_user_vfs_path(cwd, raw_path) {
-                        Ok(p) => p,
-                        Err(msg) => return PtcToolResponse::err(msg),
-                    };
-                    let staged_dir = match export_vfs_dir(
-                        vfs,
-                        &vfs_path,
-                        &staging_path,
-                        counter,
-                        spec.limits.max_input_file_bytes,
-                        spec.limits.max_total_input_bytes,
-                        &mut total_input_bytes,
-                    ) {
-                        Ok(p) => p,
-                        Err(msg) => return PtcToolResponse::err(msg),
-                    };
-                    counter += 1;
-                    input_mappings.insert(vfs_path, staged_dir.clone());
-                    let _ = set_json_path(
-                        &mut staged_args,
-                        &pf.field,
-                        Value::String(staged_dir.to_string_lossy().into_owned()),
-                    );
-                }
-                StagedPathRole::InputFileArray => {
-                    let Some(arr) = val.as_array() else {
-                        return PtcToolResponse::err(format!(
-                            "field '{}' must be an array of VFS file paths",
-                            pf.field
-                        ));
-                    };
-                    let mut rewritten = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let Some(raw_path) = item.as_str() else {
-                            return PtcToolResponse::err(format!(
-                                "every element of '{}' must be a VFS file path string",
-                                pf.field
-                            ));
-                        };
-                        let vfs_path = match validate_user_vfs_path(cwd, raw_path) {
-                            Ok(p) => p,
-                            Err(msg) => return PtcToolResponse::err(msg),
-                        };
-                        let staged_file = match export_vfs_file(
-                            vfs,
-                            &vfs_path,
-                            &staging_path,
-                            counter,
-                            spec.limits.max_input_file_bytes,
-                            spec.limits.max_total_input_bytes,
-                            &mut total_input_bytes,
-                        ) {
-                            Ok(p) => p,
-                            Err(msg) => return PtcToolResponse::err(msg),
-                        };
-                        counter += 1;
-                        input_mappings.insert(vfs_path, staged_file.clone());
-                        rewritten.push(Value::String(staged_file.to_string_lossy().into_owned()));
-                    }
-                    let _ = set_json_path(&mut staged_args, &pf.field, Value::Array(rewritten));
-                }
-                StagedPathRole::OutputFile => {
-                    let Some(raw_path) = val.as_str() else {
-                        return PtcToolResponse::err(format!(
-                            "field '{}' must be a VFS output path string",
-                            pf.field
-                        ));
-                    };
-                    let vfs_path = match validate_user_vfs_path(cwd, raw_path) {
-                        Ok(p) => p,
-                        Err(msg) => return PtcToolResponse::err(msg),
-                    };
-                    let safe_name = sanitize_filename(&vfs_path, "output.bin");
-                    let staged_target = staging_path.join(format!("out_{counter}_{safe_name}"));
-                    counter += 1;
-                    output_mappings.insert(vfs_path.clone(), staged_target.clone());
-                    output_specs.push((
-                        StagedPathRole::OutputFile,
-                        vfs_path,
-                        staged_target.clone(),
-                    ));
-                    let _ = set_json_path(
-                        &mut staged_args,
-                        &pf.field,
-                        Value::String(staged_target.to_string_lossy().into_owned()),
-                    );
-                }
-                StagedPathRole::OutputDir => {
-                    let Some(raw_path) = val.as_str() else {
-                        return PtcToolResponse::err(format!(
-                            "field '{}' must be a VFS output directory path string",
-                            pf.field
-                        ));
-                    };
-                    let vfs_path = match validate_user_vfs_path(cwd, raw_path) {
-                        Ok(p) => p,
-                        Err(msg) => return PtcToolResponse::err(msg),
-                    };
-                    let staged_dir = staging_path.join(format!("outdir_{counter}"));
-                    if let Err(e) = std::fs::create_dir_all(&staged_dir) {
-                        return PtcToolResponse::err(format!(
-                            "failed to create staged output directory: {e}"
-                        ));
-                    }
-                    counter += 1;
-                    output_mappings.insert(vfs_path.clone(), staged_dir.clone());
-                    output_specs.push((StagedPathRole::OutputDir, vfs_path, staged_dir.clone()));
-                    let _ = set_json_path(
-                        &mut staged_args,
-                        &pf.field,
-                        Value::String(staged_dir.to_string_lossy().into_owned()),
-                    );
-                }
-            }
-        }
-
-        // 3. Invoke host external tool callback with timeout enforcement.
-        let invocation = StagedInvocation {
-            tool: spec.name.clone(),
-            staging_dir: staging_path.clone(),
-            staged_args,
-            input_mappings,
-            output_mappings,
-            timeout_ms: spec.limits.timeout_ms,
-        };
+        // 3. Keep `temp_dir` and `permit` alive inside the spawned handler task so a timeout
+        // never deletes files under a still-running external process or bypasses `max_concurrent`.
+        let temp_for_task = Arc::clone(&temp_dir);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<PtcToolResponse>();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let resp = handler(invocation).await;
+            let _ = done_tx.send(resp);
+            let _ = tokio::task::spawn_blocking(move || drop(temp_for_task)).await;
+        });
 
         let host_resp = if spec.limits.timeout_ms > 0 {
-            match tokio::time::timeout(
-                Duration::from_millis(spec.limits.timeout_ms),
-                handler(invocation),
-            )
-            .await
+            match tokio::time::timeout(Duration::from_millis(spec.limits.timeout_ms), done_rx).await
             {
-                Ok(resp) => resp,
+                Ok(Ok(resp)) => resp,
+                Ok(Err(_)) => {
+                    return PtcToolResponse::err(format!(
+                        "staged external tool '{}' handler terminated unexpectedly",
+                        spec.name
+                    ));
+                }
                 Err(_) => {
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' timed out after {} ms",
@@ -509,18 +351,44 @@ impl StagedToolRegistry {
                 }
             }
         } else {
-            handler(invocation).await
+            match done_rx.await {
+                Ok(resp) => resp,
+                Err(_) => {
+                    return PtcToolResponse::err(format!(
+                        "staged external tool '{}' handler terminated unexpectedly",
+                        spec.name
+                    ));
+                }
+            }
         };
 
         if !host_resp.ok {
+            let _ = tokio::task::spawn_blocking(move || drop(temp_dir)).await;
             return host_resp;
         }
 
-        // 4. Validate and atomically commit declared outputs back to VFS.
+        if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            let _ = tokio::task::spawn_blocking(move || drop(temp_dir)).await;
+            return PtcToolResponse::err(format!(
+                "staged external tool '{}' aborted before committing outputs",
+                spec.name
+            ));
+        }
+
+        // 4. Validate outputs, commit atomically inside a VFS transaction, and drop `temp_dir`
+        // all on a blocking worker.
         if !output_specs.is_empty() {
-            match commit_staged_outputs(vfs, &output_specs, &spec.limits) {
-                Ok(committed) => {
-                    // Attach committed VFS output list when host returned JSON object.
+            let vfs_commit = Arc::clone(vfs);
+            let limits = spec.limits.clone();
+            let commit_res = tokio::task::spawn_blocking(move || {
+                let res = commit_staged_outputs(&vfs_commit, &output_specs, &limits);
+                drop(temp_dir);
+                res
+            })
+            .await;
+
+            match commit_res {
+                Ok(Ok(committed)) => {
                     if let PtcPayload::Json(Value::Object(mut map)) = host_resp.payload {
                         map.entry("stagedOutputs".to_string())
                             .or_insert_with(|| serde_json::json!(committed));
@@ -531,12 +399,192 @@ impl StagedToolRegistry {
                         };
                     }
                 }
-                Err(msg) => return PtcToolResponse::err(msg),
+                Ok(Err(msg)) => return PtcToolResponse::err(msg),
+                Err(e) => {
+                    return PtcToolResponse::err(format!("staging commit worker panicked: {e}"));
+                }
             }
+        } else {
+            let _ = tokio::task::spawn_blocking(move || drop(temp_dir)).await;
         }
 
         host_resp
     }
+}
+
+struct PreparedStaging {
+    temp_dir: tempfile::TempDir,
+    invocation: StagedInvocation,
+    output_specs: Vec<(StagedPathRole, String, PathBuf)>,
+}
+
+fn prepare_staging(
+    vfs: &SharedVfs,
+    spec: &StagedToolSpec,
+    raw_args: Value,
+    cwd: &str,
+    staging_root: Option<&Path>,
+) -> Result<PreparedStaging, String> {
+    let temp_dir = match staging_root {
+        Some(root) => {
+            std::fs::create_dir_all(root)
+                .map_err(|e| format!("failed to prepare staging root: {e}"))?;
+            tempfile::Builder::new()
+                .prefix("nanocell-stage-")
+                .tempdir_in(root)
+        }
+        None => tempfile::Builder::new()
+            .prefix("nanocell-stage-")
+            .tempdir(),
+    }
+    .map_err(|e| format!("failed to create staging directory: {e}"))?;
+    let staging_path = temp_dir.path().to_path_buf();
+
+    let mut staged_args = raw_args;
+    let mut input_mappings = BTreeMap::new();
+    let mut output_mappings = BTreeMap::new();
+    let mut output_specs: Vec<(StagedPathRole, String, PathBuf)> = Vec::new();
+    let mut total_input_bytes = 0u64;
+    let mut counter = 0usize;
+
+    for pf in &spec.path_fields {
+        let field_val = get_json_path(&staged_args, &pf.field).cloned();
+        let Some(val) = field_val else {
+            if pf.required {
+                return Err(format!(
+                    "missing required path field '{}' for tool '{}'",
+                    pf.field, spec.name
+                ));
+            }
+            continue;
+        };
+        if val.is_null() {
+            if pf.required {
+                return Err(format!("required path field '{}' cannot be null", pf.field));
+            }
+            continue;
+        }
+
+        match pf.role {
+            StagedPathRole::InputFile => {
+                let raw_path = val
+                    .as_str()
+                    .ok_or_else(|| format!("field '{}' must be a VFS file path string", pf.field))?;
+                let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let staged_file = export_vfs_file(
+                    vfs,
+                    &vfs_path,
+                    &staging_path,
+                    counter,
+                    spec.limits.max_input_file_bytes,
+                    spec.limits.max_total_input_bytes,
+                    &mut total_input_bytes,
+                )?;
+                counter += 1;
+                input_mappings.insert(vfs_path, staged_file.clone());
+                let _ = set_json_path(
+                    &mut staged_args,
+                    &pf.field,
+                    Value::String(staged_file.to_string_lossy().into_owned()),
+                );
+            }
+            StagedPathRole::InputDir => {
+                let raw_path = val.as_str().ok_or_else(|| {
+                    format!("field '{}' must be a VFS directory path string", pf.field)
+                })?;
+                let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let staged_dir = export_vfs_dir(
+                    vfs,
+                    &vfs_path,
+                    &staging_path,
+                    counter,
+                    spec.limits.max_input_file_bytes,
+                    spec.limits.max_total_input_bytes,
+                    &mut total_input_bytes,
+                )?;
+                counter += 1;
+                input_mappings.insert(vfs_path, staged_dir.clone());
+                let _ = set_json_path(
+                    &mut staged_args,
+                    &pf.field,
+                    Value::String(staged_dir.to_string_lossy().into_owned()),
+                );
+            }
+            StagedPathRole::InputFileArray => {
+                let arr = val.as_array().ok_or_else(|| {
+                    format!("field '{}' must be an array of VFS file paths", pf.field)
+                })?;
+                let mut rewritten = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let raw_path = item.as_str().ok_or_else(|| {
+                        format!("every element of '{}' must be a VFS file path string", pf.field)
+                    })?;
+                    let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                    let staged_file = export_vfs_file(
+                        vfs,
+                        &vfs_path,
+                        &staging_path,
+                        counter,
+                        spec.limits.max_input_file_bytes,
+                        spec.limits.max_total_input_bytes,
+                        &mut total_input_bytes,
+                    )?;
+                    counter += 1;
+                    input_mappings.insert(vfs_path, staged_file.clone());
+                    rewritten.push(Value::String(staged_file.to_string_lossy().into_owned()));
+                }
+                let _ = set_json_path(&mut staged_args, &pf.field, Value::Array(rewritten));
+            }
+            StagedPathRole::OutputFile => {
+                let raw_path = val.as_str().ok_or_else(|| {
+                    format!("field '{}' must be a VFS output path string", pf.field)
+                })?;
+                let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let safe_name = sanitize_filename(&vfs_path, "output.bin");
+                let staged_target = staging_path.join(format!("out_{counter}_{safe_name}"));
+                counter += 1;
+                output_mappings.insert(vfs_path.clone(), staged_target.clone());
+                output_specs.push((StagedPathRole::OutputFile, vfs_path, staged_target.clone()));
+                let _ = set_json_path(
+                    &mut staged_args,
+                    &pf.field,
+                    Value::String(staged_target.to_string_lossy().into_owned()),
+                );
+            }
+            StagedPathRole::OutputDir => {
+                let raw_path = val.as_str().ok_or_else(|| {
+                    format!("field '{}' must be a VFS output directory path string", pf.field)
+                })?;
+                let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let staged_dir = staging_path.join(format!("outdir_{counter}"));
+                std::fs::create_dir_all(&staged_dir)
+                    .map_err(|e| format!("failed to create staged output directory: {e}"))?;
+                counter += 1;
+                output_mappings.insert(vfs_path.clone(), staged_dir.clone());
+                output_specs.push((StagedPathRole::OutputDir, vfs_path, staged_dir.clone()));
+                let _ = set_json_path(
+                    &mut staged_args,
+                    &pf.field,
+                    Value::String(staged_dir.to_string_lossy().into_owned()),
+                );
+            }
+        }
+    }
+
+    let invocation = StagedInvocation {
+        tool: spec.name.clone(),
+        staging_dir: staging_path,
+        staged_args,
+        input_mappings,
+        output_mappings,
+        timeout_ms: spec.limits.timeout_ms,
+    };
+
+    Ok(PreparedStaging {
+        temp_dir,
+        invocation,
+        output_specs,
+    })
 }
 
 fn validate_user_vfs_path(cwd: &str, raw: &str) -> Result<String, String> {
@@ -553,12 +601,40 @@ fn validate_user_vfs_path(cwd: &str, raw: &str) -> Result<String, String> {
     {
         return Err(format!("host filesystem path '{trimmed}' is not permitted; use VFS paths"));
     }
-    let resolved = resolve_vfs_path(cwd, trimmed);
-    let normalized = normalize_path(&resolved).map_err(|e| format!("invalid VFS path '{raw}': {e}"))?;
+    let normalized =
+        resolve_vfs_path(cwd, trimmed).map_err(|e| format!("invalid VFS path '{raw}': {e}"))?;
     if normalized == "/dev" || normalized.starts_with("/dev/") {
         return Err(format!("virtual device path '{normalized}' cannot be staged"));
     }
     Ok(normalized)
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn sanitize_filename(vfs_path: &str, fallback: &str) -> String {
@@ -567,23 +643,61 @@ fn sanitize_filename(vfs_path: &str, fallback: &str) -> String {
         .next()
         .unwrap_or(fallback)
         .trim();
-    let cleaned: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() {
+    let clean_chars = |s: &str, max_len: usize| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(max_len)
+            .collect()
+    };
+    let trimmed_dots = base.trim_matches('.');
+    if trimmed_dots.is_empty() {
+        return fallback.to_string();
+    }
+    let (raw_stem, raw_ext) = match trimmed_dots.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 16 => (s, Some(e)),
+        _ => (trimmed_dots, None),
+    };
+    let mut stem = clean_chars(raw_stem, 48);
+    if stem.is_empty() || is_windows_reserved_stem(&stem) {
+        stem = format!("_{stem}");
+    }
+    if let Some(ext) = raw_ext {
+        let ext_clean = clean_chars(ext, 16);
+        if !ext_clean.is_empty() {
+            return format!("{stem}.{ext_clean}");
+        }
+    }
+    if stem == "_" {
         fallback.to_string()
     } else {
-        trimmed.to_string()
+        stem
     }
+}
+
+fn allocate_unique_name(base: String, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_ascii_lowercase()) {
+        return base;
+    }
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (base.as_str(), None),
+    };
+    for idx in 1usize.. {
+        let candidate = match ext {
+            Some(e) => format!("{stem}_{idx}.{e}"),
+            None => format!("{stem}_{idx}"),
+        };
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 fn export_vfs_file(
@@ -650,11 +764,16 @@ fn export_vfs_dir(
     std::fs::create_dir_all(&dest_root)
         .map_err(|e| format!("failed to create staged input dir: {e}"))?;
 
-    let mut stack: Vec<(String, PathBuf)> = vec![(vfs_dir.to_string(), dest_root.clone())];
+    let mut stack: Vec<(String, PathBuf, usize)> = vec![(vfs_dir.to_string(), dest_root.clone(), 0)];
     let mut file_count = 0usize;
-    const MAX_INPUT_FILES: usize = 512;
+    let mut dir_count = 0usize;
 
-    while let Some((cur_vfs, cur_host)) = stack.pop() {
+    while let Some((cur_vfs, cur_host, depth)) = stack.pop() {
+        if depth > MAX_STAGING_DIR_DEPTH {
+            return Err(format!(
+                "staged input directory '{vfs_dir}' exceeds max depth ({MAX_STAGING_DIR_DEPTH})"
+            ));
+        }
         let entries = {
             let mut guard = vfs
                 .lock()
@@ -663,6 +782,7 @@ fn export_vfs_dir(
                 .readdir(&cur_vfs)
                 .map_err(|e| format!("cannot list VFS input directory '{cur_vfs}': {e}"))?
         };
+        let mut used_names = HashSet::with_capacity(entries.len());
 
         for entry in entries {
             let child_vfs = if cur_vfs == "/" {
@@ -670,13 +790,20 @@ fn export_vfs_dir(
             } else {
                 format!("{cur_vfs}/{}", entry.name)
             };
-            let safe_name = sanitize_filename(&entry.name, "entry");
+            let safe_name =
+                allocate_unique_name(sanitize_filename(&entry.name, "entry"), &mut used_names);
             let child_host = cur_host.join(&safe_name);
             match entry.file_type {
                 nanocell_vfs::FileType::Dir => {
+                    dir_count += 1;
+                    if dir_count > MAX_INPUT_DIRS {
+                        return Err(format!(
+                            "staged input directory '{vfs_dir}' exceeds max directory limit ({MAX_INPUT_DIRS})"
+                        ));
+                    }
                     std::fs::create_dir_all(&child_host)
                         .map_err(|e| format!("failed to create staged input subdir: {e}"))?;
-                    stack.push((child_vfs, child_host));
+                    stack.push((child_vfs, child_host, depth + 1));
                 }
                 nanocell_vfs::FileType::File => {
                     file_count += 1;
@@ -689,6 +816,20 @@ fn export_vfs_dir(
                         let mut guard = vfs
                             .lock()
                             .map_err(|_| "VFS mutex poisoned while staging input dir".to_string())?;
+                        let st = guard
+                            .stat(&child_vfs)
+                            .map_err(|e| format!("cannot stat VFS input '{child_vfs}': {e}"))?;
+                        if st.size > max_file_bytes {
+                            return Err(format!(
+                                "VFS input '{child_vfs}' ({} bytes) exceeds max input file limit ({max_file_bytes} bytes)",
+                                st.size
+                            ));
+                        }
+                        if running_total.saturating_add(st.size) > max_total_bytes {
+                            return Err(format!(
+                                "total staged input size exceeds limit ({max_total_bytes} bytes)"
+                            ));
+                        }
                         guard
                             .read_file(&child_vfs)
                             .map_err(|e| format!("failed to read VFS input '{child_vfs}': {e}"))?
@@ -719,6 +860,21 @@ fn export_vfs_dir(
     Ok(dest_root)
 }
 
+fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed opening staged output '{label}': {e}"))?;
+    let mut out = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("failed reading staged output '{label}': {e}"))?;
+    if (out.len() as u64) > max_bytes {
+        return Err(format!(
+            "staged output '{label}' exceeds max file limit ({max_bytes} bytes)"
+        ));
+    }
+    Ok(out)
+}
+
 fn commit_staged_outputs(
     vfs: &SharedVfs,
     outputs: &[(StagedPathRole, String, PathBuf)],
@@ -730,11 +886,16 @@ fn commit_staged_outputs(
     for (role, vfs_target, host_path) in outputs {
         match role {
             StagedPathRole::OutputFile => {
-                if !host_path.exists() {
-                    continue;
-                }
-                let meta = std::fs::symlink_metadata(host_path)
-                    .map_err(|e| format!("cannot inspect staged output for '{vfs_target}': {e}"))?;
+                // Use `symlink_metadata` directly so broken symlinks are caught and rejected.
+                let meta = match std::fs::symlink_metadata(host_path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "cannot inspect staged output for '{vfs_target}': {e}"
+                        ));
+                    }
+                };
                 if !meta.file_type().is_file() {
                     return Err(format!(
                         "staged output for '{vfs_target}' must be a regular file (symlinks/dirs prohibited)"
@@ -747,21 +908,20 @@ fn commit_staged_outputs(
                         limits.max_output_file_bytes
                     ));
                 }
-                total_bytes = total_bytes.saturating_add(meta.len());
-                if total_bytes > limits.max_total_output_bytes {
-                    return Err(format!(
-                        "total staged output size exceeds limit ({} bytes)",
-                        limits.max_total_output_bytes
-                    ));
-                }
                 if staged_files.len() >= limits.max_output_files {
                     return Err(format!(
                         "staged output file count exceeds limit ({})",
                         limits.max_output_files
                     ));
                 }
-                let data = std::fs::read(host_path)
-                    .map_err(|e| format!("failed reading staged output for '{vfs_target}': {e}"))?;
+                let data = read_bounded_file(host_path, limits.max_output_file_bytes, vfs_target)?;
+                total_bytes = total_bytes.saturating_add(data.len() as u64);
+                if total_bytes > limits.max_total_output_bytes {
+                    return Err(format!(
+                        "total staged output size exceeds limit ({} bytes)",
+                        limits.max_total_output_bytes
+                    ));
+                }
                 staged_files.push((vfs_target.clone(), data));
             }
             StagedPathRole::OutputDir => {
@@ -770,6 +930,7 @@ fn commit_staged_outputs(
                     host_path,
                     vfs_target,
                     limits,
+                    0,
                     &mut total_bytes,
                     &mut staged_files,
                 )?;
@@ -784,33 +945,16 @@ fn commit_staged_outputs(
         return Ok(Vec::new());
     }
 
-    // Atomic commit into VFS via snapshot rollback protection.
+    // Atomic commit via VFS transaction (preserves open inodes/FDs unlike snapshot rollback).
     let mut guard = vfs
         .lock()
         .map_err(|_| "VFS mutex poisoned while committing staged outputs".to_string())?;
-    let snap = guard
-        .snapshot(Some("__nanocell_stage_commit"))
-        .map_err(|e| format!("failed to snapshot VFS before committing staged outputs: {e}"))?;
+    guard
+        .begin_tx()
+        .map_err(|e| format!("failed to begin VFS transaction for staged outputs: {e}"))?;
 
     let mut committed = Vec::with_capacity(staged_files.len());
     for (target_path, data) in &staged_files {
-        if let Ok(parent) = dirname(target_path)
-            && parent != "/"
-            && !guard.exists(&parent)
-            && let Err(e) = guard.mkdir(
-                &parent,
-                nanocell_vfs::MkdirOptions {
-                    recursive: true,
-                    mode: None,
-                },
-            )
-        {
-            let _ = guard.rollback(&snap.id);
-            let _ = guard.delete_snapshot(&snap.id);
-            return Err(format!(
-                "failed to create parent directory '{parent}' for '{target_path}': {e}"
-            ));
-        }
         if let Err(e) = guard.write_file(
             target_path,
             data,
@@ -819,15 +963,17 @@ fn commit_staged_outputs(
                 mode: None,
             },
         ) {
-            let _ = guard.rollback(&snap.id);
-            let _ = guard.delete_snapshot(&snap.id);
+            let _ = guard.rollback_tx();
             return Err(format!(
                 "failed to commit staged output '{target_path}' to VFS: {e}"
             ));
         }
         committed.push(target_path.clone());
     }
-    let _ = guard.delete_snapshot(&snap.id);
+    if let Err(e) = guard.commit_tx() {
+        let _ = guard.rollback_tx();
+        return Err(format!("failed to commit staged outputs transaction: {e}"));
+    }
     Ok(committed)
 }
 
@@ -836,9 +982,15 @@ fn collect_staged_dir_files(
     dir: &Path,
     vfs_dir: &str,
     limits: &StagingLimits,
+    depth: usize,
     total_bytes: &mut u64,
     out: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
+    if depth > MAX_STAGING_DIR_DEPTH {
+        return Err(format!(
+            "staged output directory exceeds max depth ({MAX_STAGING_DIR_DEPTH})"
+        ));
+    }
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("failed reading staged output directory: {e}"))?;
     let mut paths = Vec::new();
@@ -855,7 +1007,7 @@ fn collect_staged_dir_files(
             return Err("symlinks in staged output directory are prohibited".to_string());
         }
         if meta.file_type().is_dir() {
-            collect_staged_dir_files(root, &path, vfs_dir, limits, total_bytes, out)?;
+            collect_staged_dir_files(root, &path, vfs_dir, limits, depth + 1, total_bytes, out)?;
         } else if meta.file_type().is_file() {
             if out.len() >= limits.max_output_files {
                 return Err(format!(
@@ -867,13 +1019,6 @@ fn collect_staged_dir_files(
                 return Err(format!(
                     "staged output file exceeds max size limit ({} bytes)",
                     limits.max_output_file_bytes
-                ));
-            }
-            *total_bytes = total_bytes.saturating_add(meta.len());
-            if *total_bytes > limits.max_total_output_bytes {
-                return Err(format!(
-                    "total staged output size exceeds limit ({} bytes)",
-                    limits.max_total_output_bytes
                 ));
             }
             let rel = path
@@ -891,8 +1036,14 @@ fn collect_staged_dir_files(
             };
             let normalized = normalize_path(&vfs_target)
                 .map_err(|e| format!("invalid staged output target path '{vfs_target}': {e}"))?;
-            let bytes = std::fs::read(&path)
-                .map_err(|e| format!("failed reading staged output '{rel_posix}': {e}"))?;
+            let bytes = read_bounded_file(&path, limits.max_output_file_bytes, &rel_posix)?;
+            *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if *total_bytes > limits.max_total_output_bytes {
+                return Err(format!(
+                    "total staged output size exceeds limit ({} bytes)",
+                    limits.max_total_output_bytes
+                ));
+            }
             out.push((normalized, bytes));
         }
     }
@@ -1075,5 +1226,115 @@ mod tests {
             .unwrap();
         assert!(!resp.ok);
         assert!(resp.error.unwrap_or_default().contains("not permitted"));
+    }
+
+    #[tokio::test]
+    async fn staged_dir_disambiguates_names_preserves_extensions_and_respects_cancel() {
+        let vfs = make_policy_vfs();
+        {
+            let mut g = vfs.lock().unwrap();
+            g.mkdir(
+                "/work/indir",
+                nanocell_vfs::MkdirOptions {
+                    recursive: true,
+                    mode: None,
+                },
+            )
+            .unwrap();
+            // Two non-ASCII names that collide under ASCII sanitization + Windows reserved name
+            g.write_file("/work/indir/报告.txt", b"one", WriteFileOptions::default())
+                .unwrap();
+            g.write_file("/work/indir/照片.txt", b"two", WriteFileOptions::default())
+                .unwrap();
+            g.write_file("/work/indir/CON.txt", b"win", WriteFileOptions::default())
+                .unwrap();
+            let long_name = format!("/work/indir/{}.pdf", "x".repeat(80));
+            g.write_file(&long_name, b"pdf-bytes", WriteFileOptions::default())
+                .unwrap();
+        }
+
+        let registry = StagedToolRegistry::new(None);
+        registry.upsert_specs(vec![StagedToolSpec {
+            name: "dir_tool".to_string(),
+            description: "Process input dir into output dir".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            path_fields: vec![
+                StagedPathField {
+                    field: "inDir".to_string(),
+                    role: StagedPathRole::InputDir,
+                    required: true,
+                },
+                StagedPathField {
+                    field: "outDir".to_string(),
+                    role: StagedPathRole::OutputDir,
+                    required: true,
+                },
+            ],
+            limits: StagingLimits::default(),
+        }]);
+        registry.set_handler(Some(Arc::new(|inv: StagedInvocation| {
+            Box::pin(async move {
+                let in_dir = PathBuf::from(inv.staged_args["inDir"].as_str().unwrap());
+                let out_dir = PathBuf::from(inv.staged_args["outDir"].as_str().unwrap());
+                let names: Vec<String> = std::fs::read_dir(&in_dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(names.len(), 4, "no colliding files should overwrite each other");
+                assert!(
+                    names.iter().any(|n| n.ends_with(".pdf")),
+                    "extension must be preserved on long filenames: {names:?}"
+                );
+                assert!(
+                    !names.iter().any(|n| n.eq_ignore_ascii_case("CON.txt")),
+                    "Windows reserved device name must be prefixed: {names:?}"
+                );
+                std::fs::write(out_dir.join("result.txt"), b"done").unwrap();
+                PtcToolResponse::ok_json(serde_json::json!({ "count": names.len() }))
+            })
+        })));
+
+        let ok = registry
+            .try_execute(
+                &vfs,
+                "dir_tool",
+                serde_json::json!({ "inDir": "/work/indir", "outDir": "/work/outdir" }),
+                "/work",
+            )
+            .await
+            .unwrap();
+        assert!(ok.ok, "unexpected error: {:?}", ok.error);
+        assert_eq!(
+            vfs.lock().unwrap().read_text_file("/work/outdir/result.txt").unwrap(),
+            "done"
+        );
+
+        // Cancelled execution must NOT commit staged outputs back to VFS
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancelled = registry
+            .try_execute_with_cancel(
+                &vfs,
+                "dir_tool",
+                serde_json::json!({ "inDir": "/work/indir", "outDir": "/work/cancelled_out" }),
+                "/work",
+                Some(cancel),
+            )
+            .await
+            .unwrap();
+        assert!(!cancelled.ok);
+        assert!(!vfs.lock().unwrap().exists("/work/cancelled_out/result.txt"));
+
+        // Overlong VFS path must be rejected instead of falling back to `/`
+        let overlong = format!("/{}", "a".repeat(300));
+        let rejected = registry
+            .try_execute(
+                &vfs,
+                "dir_tool",
+                serde_json::json!({ "inDir": overlong, "outDir": "/work/bad_out" }),
+                "/work",
+            )
+            .await
+            .unwrap();
+        assert!(!rejected.ok);
     }
 }

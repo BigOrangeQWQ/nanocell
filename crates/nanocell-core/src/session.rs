@@ -5,12 +5,14 @@
 //! and extensible staged external host tools.
 
 use std::collections::BTreeMap;
+use std::mem::ManuallyDrop;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nanocell_engine::{
-    EngineOptions, ExecAbortHandle, ExecOptions, HostCommandHandler, NanocellEngine, NetworkPolicy,
-    SharedVfs,
+    DevicePolicyChecker, EngineOptions, ExecAbortHandle, ExecOptions, HostCommandHandler,
+    NanocellEngine, NetworkPolicy, SharedVfs, build_device_policy_checker,
 };
 use nanocell_vfs::{
     FsAccessLevel, FsPolicyRule, MkdirOptions, PolicyVfs, PolicyVfsOptions, RmOptions, SqliteVfs,
@@ -49,7 +51,7 @@ pub enum ExecTier {
     Py,
     /// L2 Wasmtime WASI 0.3 Brush Bash + Rust toolbox.
     Bash,
-    /// L3 Wasm-Linux micro-VM (reserved for Stage 2 pure-Rust `unkernel-rs` integration).
+    /// L3 Wasm-Linux micro-VM (not enabled in pure-Rust builds).
     L3,
 }
 
@@ -196,8 +198,21 @@ impl CombinedAbortHandle {
 /// Process-wide pure-Rust Nanocell runtime shared across all active sandbox sessions.
 pub struct NanocellRuntime {
     engine: Arc<NanocellEngine>,
-    tokio_rt: tokio::runtime::Runtime,
+    tokio_rt: ManuallyDrop<tokio::runtime::Runtime>,
     staging_root: Option<PathBuf>,
+}
+
+impl Drop for NanocellRuntime {
+    fn drop(&mut self) {
+        // SAFETY: `Drop::drop` runs once and `tokio_rt` is never accessed afterward.
+        let rt = unsafe { ManuallyDrop::take(&mut self.tokio_rt) };
+        // Avoid Tokio's drop panic when `NanocellRuntime` is dropped inside an async context.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            rt.shutdown_background();
+        } else {
+            drop(rt);
+        }
+    }
 }
 
 impl NanocellRuntime {
@@ -226,7 +241,7 @@ impl NanocellRuntime {
 
         Ok(Self {
             engine: Arc::new(engine),
-            tokio_rt,
+            tokio_rt: ManuallyDrop::new(tokio_rt),
             staging_root: config.staging_root,
         })
     }
@@ -265,7 +280,8 @@ impl NanocellRuntime {
         })
         .map_err(|e| format!("failed to create SQLite VFS: {e}"))?;
 
-        let work_dir = resolve_vfs_path("/", &config.work_dir);
+        let work_dir = resolve_vfs_path("/", &config.work_dir)
+            .map_err(|e| format!("invalid workDir '{}': {e}", config.work_dir))?;
         if work_dir != "/" && !sqlite.exists(&work_dir) {
             sqlite
                 .mkdir(
@@ -287,6 +303,12 @@ impl NanocellRuntime {
                 },
             );
         }
+
+        let device_policy = if !config.policy_rules.is_empty() {
+            Some(build_device_policy_checker(config.policy_rules.clone(), None))
+        } else {
+            None
+        };
 
         let boxed: Box<dyn Vfs> = if !config.policy_rules.is_empty()
             || config.default_access != FsAccessLevel::Rw
@@ -310,6 +332,7 @@ impl NanocellRuntime {
         Ok(NanocellSession {
             engine: Arc::clone(&self.engine),
             vfs,
+            device_policy,
             work_dir,
             network_policy: RwLock::new(Arc::new(config.network_policy)),
             ptc_registry: Arc::new(PtcRegistry::new()),
@@ -327,6 +350,7 @@ impl NanocellRuntime {
 pub struct NanocellSession {
     engine: Arc<NanocellEngine>,
     vfs: SharedVfs,
+    device_policy: Option<DevicePolicyChecker>,
     work_dir: String,
     network_policy: RwLock<Arc<NetworkPolicy>>,
     ptc_registry: Arc<PtcRegistry>,
@@ -407,7 +431,7 @@ impl NanocellSession {
         }
     }
 
-    fn build_unified_ptc_handler(&self) -> PtcToolHandler {
+    fn build_unified_ptc_handler(&self, cancel_flag: Arc<AtomicBool>) -> PtcToolHandler {
         let vfs = Arc::clone(&self.vfs);
         let staged = Arc::clone(&self.staged_registry);
         let ptc = Arc::clone(&self.ptc_registry);
@@ -415,19 +439,24 @@ impl NanocellSession {
             let vfs = Arc::clone(&vfs);
             let staged = Arc::clone(&staged);
             let ptc = Arc::clone(&ptc);
+            let cancel = Arc::clone(&cancel_flag);
             Box::pin(async move {
                 if staged.has_tool(&req.tool) {
                     return staged
-                        .try_execute(&vfs, &req.tool, req.args, &req.cwd)
+                        .try_execute_with_cancel(&vfs, &req.tool, req.args, &req.cwd, Some(cancel))
                         .await;
                 }
-                if let Some(h) = ptc.handler() {
-                    return h(req).await;
+                if ptc.has_tool(&req.tool) {
+                    if let Some(h) = ptc.handler() {
+                        return h(req).await;
+                    }
+                    return Some(PtcToolResponse::err(format!(
+                        "PTC tool '{}' has no registered host handler",
+                        req.tool
+                    )));
                 }
-                Some(PtcToolResponse::err(format!(
-                    "PTC tool '{}' has no registered host handler",
-                    req.tool
-                )))
+                // Return `None` for unregistered names so CLI fallback & Bash POSIX `127` work.
+                None
             })
         })
     }
@@ -439,26 +468,36 @@ impl NanocellSession {
         stdin_bytes: Vec<u8>,
         abort: Option<CombinedAbortHandle>,
     ) -> Result<SessionExecResult, String> {
-        let cwd = req
-            .cwd
-            .as_deref()
-            .map(|c| resolve_vfs_path(&self.work_dir, c))
-            .unwrap_or_else(|| self.work_dir.clone());
+        let cwd = match req.cwd.as_deref() {
+            Some(c) => resolve_vfs_path(&self.work_dir, c)
+                .map_err(|e| format!("invalid cwd '{c}': {e}"))?,
+            None => self.work_dir.clone(),
+        };
         let max_output = req
             .max_output_bytes
             .unwrap_or(self.default_max_output_bytes);
+        // Normalize `timeout_ms`: `Some(0)` disables timeout uniformly across L1 and L2;
+        // `None` applies the 60s default.
+        let effective_timeout_ms = match req.timeout_ms {
+            Some(0) => None,
+            Some(ms) => Some(ms),
+            None => Some(60_000),
+        };
         let ptc_names: Vec<String> = self
             .all_tool_specs()
             .into_iter()
             .map(|s| s.name)
             .collect();
-        let unified_ptc = self.build_unified_ptc_handler();
+        let exec_cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_on_exit = CancelOnExitGuard(Arc::clone(&exec_cancel));
+        let unified_ptc = self.build_unified_ptc_handler(Arc::clone(&exec_cancel));
         let legacy_cli = self.cli_handler.read().ok().and_then(|g| g.clone());
 
         match req.tier {
             ExecTier::Ts | ExecTier::Js => {
                 let lang = if req.tier == ExecTier::Ts { "ts" } else { "js" };
-                let snap_id = self.maybe_snapshot(req.atomic)?;
+                let filename = req.filename.unwrap_or_else(|| format!("main.{lang}"));
+                let mut snap_guard = AtomicSnapshotGuard::enter(&self.vfs, req.atomic)?;
                 let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&self.vfs)));
                 let res = exec_quickjs(
                     req.code,
@@ -466,13 +505,13 @@ impl NanocellSession {
                     QuickJsExecOptions {
                         language: lang.to_string(),
                         cwd,
-                        filename: req.filename.unwrap_or_else(|| format!("main.{lang}")),
+                        filename: filename.clone(),
                         env: req.env,
                         stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
-                        argv: vec![format!("main.{lang}")],
+                        argv: vec![filename],
                         cli_tool_names: ptc_names.clone(),
                         ptc_tool_names: ptc_names,
-                        timeout_ms: req.timeout_ms.or(Some(60_000)),
+                        timeout_ms: effective_timeout_ms,
                         memory_limit_bytes: req
                             .memory_limit_bytes
                             .or(self.default_memory_limit_bytes)
@@ -491,16 +530,17 @@ impl NanocellSession {
                     },
                 )
                 .await;
+                exec_cancel.store(true, Ordering::SeqCst);
                 let res = match res {
                     Ok(r) => {
                         let should_rb = r.timed_out
                             || r.aborted
                             || (req.rollback_on_non_zero_exit && r.exit_code != 0);
-                        self.finish_snapshot(snap_id, should_rb);
+                        snap_guard.finish(should_rb);
                         r
                     }
                     Err(e) => {
-                        self.finish_snapshot(snap_id, true);
+                        snap_guard.finish(true);
                         return Err(e);
                     }
                 };
@@ -519,21 +559,22 @@ impl NanocellSession {
                 })
             }
             ExecTier::Py => {
-                let snap_id = self.maybe_snapshot(req.atomic)?;
+                let script_name = req.filename.unwrap_or_else(|| "main.py".to_string());
+                let mut snap_guard = AtomicSnapshotGuard::enter(&self.vfs, req.atomic)?;
                 let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&self.vfs)));
                 let res = exec_monty(
                     req.code,
                     l1_vfs,
                     MontyExecOptions {
                         cwd,
-                        script_name: req.filename.unwrap_or_else(|| "main.py".to_string()),
+                        script_name: script_name.clone(),
                         env: req.env,
                         stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
-                        argv: vec!["main.py".to_string()],
+                        argv: vec![script_name],
                         inputs_json: None,
                         cli_tool_names: ptc_names.clone(),
                         ptc_tool_names: ptc_names,
-                        timeout_ms: req.timeout_ms.or(Some(60_000)),
+                        timeout_ms: effective_timeout_ms,
                         memory_limit_bytes: req
                             .memory_limit_bytes
                             .or(self.default_memory_limit_bytes)
@@ -551,16 +592,17 @@ impl NanocellSession {
                     },
                 )
                 .await;
+                exec_cancel.store(true, Ordering::SeqCst);
                 let res = match res {
                     Ok(r) => {
                         let should_rb = r.timed_out
                             || r.aborted
                             || (req.rollback_on_non_zero_exit && r.exit_code != 0);
-                        self.finish_snapshot(snap_id, should_rb);
+                        snap_guard.finish(should_rb);
                         r
                     }
                     Err(e) => {
-                        self.finish_snapshot(snap_id, true);
+                        snap_guard.finish(true);
                         return Err(e);
                     }
                 };
@@ -585,14 +627,14 @@ impl NanocellSession {
                     cwd,
                     env: req.env,
                     stdin: stdin_bytes,
-                    timeout_ms: req.timeout_ms.or(Some(60_000)),
+                    timeout_ms: effective_timeout_ms,
                     abort_handle: abort.map(|a| a.l2),
                     max_output_bytes: max_output,
                     memory_limit_bytes: req.memory_limit_bytes.or(self.default_memory_limit_bytes),
                     atomic: req.atomic,
                     rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                    device_policy: self.device_policy.clone(),
                     host_handler: Some(bridge),
-                    allow_network: net_policy.allow_network,
                     network_policy: Some(net_policy),
                     ..ExecOptions::default()
                 };
@@ -616,8 +658,7 @@ impl NanocellSession {
                 })
             }
             ExecTier::L3 => Err(
-                "L3 pure-Rust Wasm-Linux runtime is reserved for Stage 2 and not enabled in this build"
-                    .to_string(),
+                "L3 Wasm-Linux runtime is not enabled in pure-Rust builds".to_string(),
             ),
         }
     }
@@ -625,7 +666,7 @@ impl NanocellSession {
     // ==================== VFS Facade ====================
 
     pub fn vfs_write_file(&self, path: &str, data: &[u8], recursive: bool) -> VfsResult<()> {
-        let full = resolve_vfs_path(&self.work_dir, path);
+        let full = resolve_vfs_path(&self.work_dir, path)?;
         let mut g = self
             .vfs
             .lock()
@@ -641,7 +682,7 @@ impl NanocellSession {
     }
 
     pub fn vfs_read_file(&self, path: &str) -> VfsResult<Vec<u8>> {
-        let full = resolve_vfs_path(&self.work_dir, path);
+        let full = resolve_vfs_path(&self.work_dir, path)?;
         let mut g = self
             .vfs
             .lock()
@@ -650,7 +691,7 @@ impl NanocellSession {
     }
 
     pub fn vfs_stat(&self, path: &str) -> VfsResult<VfsStat> {
-        let full = resolve_vfs_path(&self.work_dir, path);
+        let full = resolve_vfs_path(&self.work_dir, path)?;
         let mut g = self
             .vfs
             .lock()
@@ -659,7 +700,7 @@ impl NanocellSession {
     }
 
     pub fn vfs_list_dir(&self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        let full = resolve_vfs_path(&self.work_dir, path);
+        let full = resolve_vfs_path(&self.work_dir, path)?;
         let mut g = self
             .vfs
             .lock()
@@ -668,7 +709,7 @@ impl NanocellSession {
     }
 
     pub fn vfs_mkdir(&self, path: &str, recursive: bool) -> VfsResult<()> {
-        let full = resolve_vfs_path(&self.work_dir, path);
+        let full = resolve_vfs_path(&self.work_dir, path)?;
         let mut g = self
             .vfs
             .lock()
@@ -683,30 +724,52 @@ impl NanocellSession {
     }
 
     pub fn vfs_rm(&self, path: &str, recursive: bool, force: bool) -> VfsResult<()> {
-        let full = resolve_vfs_path(&self.work_dir, path);
+        let full = resolve_vfs_path(&self.work_dir, path)?;
         let mut g = self
             .vfs
             .lock()
             .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
         g.rm(&full, RmOptions { recursive, force })
     }
+}
 
-    fn maybe_snapshot(&self, atomic: bool) -> Result<Option<String>, String> {
+struct CancelOnExitGuard(Arc<AtomicBool>);
+
+impl Drop for CancelOnExitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// RAII atomic snapshot guard that rolls back and deletes the temporary snapshot if the
+/// owning execution future is dropped before completing.
+struct AtomicSnapshotGuard {
+    vfs: SharedVfs,
+    snap_id: Option<String>,
+}
+
+impl AtomicSnapshotGuard {
+    fn enter(vfs: &SharedVfs, atomic: bool) -> Result<Self, String> {
         if !atomic {
-            return Ok(None);
+            return Ok(Self {
+                vfs: Arc::clone(vfs),
+                snap_id: None,
+            });
         }
-        let mut g = self
-            .vfs
+        let mut g = vfs
             .lock()
             .map_err(|_| "VFS lock poisoned".to_string())?;
         let snap = g
             .snapshot(Some("__nanocell_l1_atomic"))
             .map_err(|e| format!("atomic snapshot failed: {e}"))?;
-        Ok(Some(snap.id))
+        Ok(Self {
+            vfs: Arc::clone(vfs),
+            snap_id: Some(snap.id),
+        })
     }
 
-    fn finish_snapshot(&self, snap_id: Option<String>, rollback: bool) {
-        let Some(id) = snap_id else {
+    fn finish(&mut self, rollback: bool) {
+        let Some(id) = self.snap_id.take() else {
             return;
         };
         if let Ok(mut g) = self.vfs.lock() {
@@ -715,6 +778,12 @@ impl NanocellSession {
             }
             let _ = g.delete_snapshot(&id);
         }
+    }
+}
+
+impl Drop for AtomicSnapshotGuard {
+    fn drop(&mut self) {
+        self.finish(true);
     }
 }
 
@@ -1067,5 +1136,114 @@ await main()
         // Trigger the second accept cleanly so the listener thread exits.
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = server_handle.join();
+    }
+
+    #[tokio::test]
+    async fn runtime_drop_inside_async_context_and_session_policy_and_cli_fallback() {
+        // Creating and dropping `NanocellRuntime` inside `#[tokio::test]` must not panic.
+        let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("packages")
+            .join("runtime-brush")
+            .join("wasm");
+        let rt = NanocellRuntime::new(RuntimeConfig {
+            wasm_dir: wasm_dir.join("brush.wasm").exists().then_some(wasm_dir.clone()),
+            aot_cache: false,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+
+        let session = rt
+            .create_session(SessionConfig {
+                policy_rules: vec![FsPolicyRule {
+                    prefix: "/dev/urandom".to_string(),
+                    access: FsAccessLevel::Deny,
+                }],
+                ..SessionConfig::default()
+            })
+            .unwrap();
+        session.vfs_write_file("/work/keep.txt", b"ok", true).unwrap();
+
+        // 1. Invalid path in `vfs_rm` must return Err and never wipe `/work`
+        assert!(session.vfs_rm("", true, true).is_err());
+        assert!(session.vfs_rm("bad\0name", true, true).is_err());
+        assert_eq!(session.vfs_read_file("/work/keep.txt").unwrap(), b"ok");
+
+        // 2. Atomic rollback on TS non-zero exit restores VFS
+        let rb = session
+            .exec(
+                SessionExecRequest {
+                    code: "fs.writeFile('/work/keep.txt', 'dirty'); throw new Error('boom');"
+                        .to_string(),
+                    tier: ExecTier::Ts,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: true,
+                    rollback_on_non_zero_exit: true,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rb.exit_code, 1);
+        assert_eq!(session.vfs_read_file("/work/keep.txt").unwrap(), b"ok");
+
+        // 3. L2 Bash: unknown command returns POSIX 127, `set_cli_handler` is reachable,
+        // and `/dev/urandom` Deny rule is enforced via `device_policy`.
+        if wasm_dir.join("brush.wasm").exists() {
+            session.set_cli_handler(Some(Arc::new(|req| {
+                Box::pin(async move {
+                    if req.command == "my_cli" {
+                        Some(nanocell_engine::HostCommandResponse {
+                            exit_code: 0,
+                            stdout: b"cli-ok\n".to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    } else {
+                        None
+                    }
+                })
+            })));
+
+            let bash_res = session
+                .exec(
+                    SessionExecRequest {
+                        code: "my_cli; no_such_cmd_xyz 2>/dev/null; echo NOTFOUND:$?; head -c 4 /dev/urandom 2>/dev/null; echo DEV:$?"
+                            .to_string(),
+                        tier: ExecTier::Bash,
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        timeout_ms: Some(30_000),
+                        memory_limit_bytes: None,
+                        max_output_bytes: None,
+                        atomic: false,
+                        rollback_on_non_zero_exit: false,
+                        filename: None,
+                    },
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(bash_res.stdout.contains("cli-ok"), "stdout: {}", bash_res.stdout);
+            assert!(
+                bash_res.stdout.contains("NOTFOUND:127"),
+                "unknown cmd must exit 127, stdout: {}",
+                bash_res.stdout
+            );
+            assert!(
+                !bash_res.stdout.contains("DEV:0"),
+                "/dev/urandom must be denied by device_policy, stdout: {}",
+                bash_res.stdout
+            );
+        }
+        drop(session);
+        drop(rt);
     }
 }

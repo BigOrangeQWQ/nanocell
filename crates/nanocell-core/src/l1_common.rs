@@ -19,8 +19,33 @@ thread_local! {
     static THREAD_MONTY_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
+static MONTY_ALLOCATOR_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if [`MontyTrackingAllocator`] is active as the process global allocator.
+pub fn is_monty_allocator_installed() -> bool {
+    MONTY_ALLOCATOR_INSTALLED.load(Ordering::Relaxed)
+}
+
+/// Run `f` with thread-scoped Monty memory tracking temporarily suspended so cross-thread
+/// host allocations/drops (e.g. PTC payloads moving between Monty and Tokio threads) do not
+/// skew `monty_types::LIVE_MEMORY`.
+pub fn without_monty_tracking<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRACK_MONTY_ALLOC.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TRACK_MONTY_ALLOC.with(|c| c.replace(false));
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Global allocator wrapper delegating to `System` while tracking live bytes only on
 /// threads actively running a Monty Python sandbox (single TLS bool check on other threads).
+///
+/// shortcut: `monty_types::LIVE_MEMORY` is an upstream process-global atomic shared by all
+/// concurrent Monty threads; upgrade to per-VM accounting once upstream `monty` supports it.
 pub struct MontyTrackingAllocator;
 
 fn saturating_sub_live(sz: usize) {
@@ -43,6 +68,9 @@ fn saturating_sub_live(sz: usize) {
 // updates thread-local / relaxed atomic counters without performing allocations.
 unsafe impl GlobalAlloc for MontyTrackingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !MONTY_ALLOCATOR_INSTALLED.load(Ordering::Relaxed) {
+            MONTY_ALLOCATOR_INSTALLED.store(true, Ordering::Relaxed);
+        }
         // SAFETY: Forwarded directly to the system allocator with caller-verified layout.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() && TRACK_MONTY_ALLOC.with(Cell::get) {
@@ -215,11 +243,26 @@ pub trait L1VfsOps: Send + Sync {
 }
 
 /// Resolve a potentially relative path against `cwd` inside the virtual filesystem.
-pub fn resolve_vfs_path(cwd: &str, raw: &str) -> String {
+///
+/// Rejects empty paths, embedded NUL bytes, overlong segments, and excessive depth instead
+/// of silently falling back to `"/"` or `cwd`.
+pub fn resolve_vfs_path(cwd: &str, raw: &str) -> VfsResult<String> {
+    if raw.is_empty() {
+        return Err(VfsError::new(
+            VfsErrorCode::Einval,
+            "VFS path cannot be empty",
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(VfsError::new(
+            VfsErrorCode::Einval,
+            "VFS path cannot contain NUL byte",
+        ));
+    }
     if raw.starts_with('/') {
-        normalize_path(raw).unwrap_or_else(|_| "/".to_string())
+        normalize_path(raw)
     } else {
-        join_path(&[cwd, raw]).unwrap_or_else(|_| cwd.to_string())
+        join_path(&[cwd, raw])
     }
 }
 
@@ -315,5 +358,24 @@ impl L1VfsOps for SharedVfsL1Adapter {
 
     fn readlink(&self, path: &str) -> VfsResult<String> {
         self.0.lock().map_err(|_| lock_err())?.readlink(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_vfs_path_rejects_empty_nul_and_overlong_segments() {
+        assert_eq!(resolve_vfs_path("/work", "a/b.txt").unwrap(), "/work/a/b.txt");
+        assert_eq!(resolve_vfs_path("/work", "/etc/hosts").unwrap(), "/etc/hosts");
+        assert_eq!(resolve_vfs_path("/work", ".").unwrap(), "/work");
+
+        assert!(resolve_vfs_path("/work", "").is_err());
+        assert!(resolve_vfs_path("/work", "foo\0bar").is_err());
+        assert!(resolve_vfs_path("/work", "/foo\0bar").is_err());
+        let long_seg = "a".repeat(300);
+        assert!(resolve_vfs_path("/work", &long_seg).is_err());
+        assert!(resolve_vfs_path("/work", &format!("/{long_seg}")).is_err());
     }
 }

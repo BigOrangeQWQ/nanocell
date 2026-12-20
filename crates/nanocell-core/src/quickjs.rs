@@ -23,6 +23,9 @@ use crate::ptc::{PtcPayload, PtcToolHandler, PtcToolRequest, PtcToolResponse, is
 pub const DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_QUICKJS_MAX_STACK_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_QUICKJS_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_JS_BYTES_ARRAY_LEN: usize = 16 * 1024 * 1024;
+const MAX_CLI_TOOL_ARGS: usize = 4096;
+const MAX_INFLIGHT_TOOL_CALLS: usize = 64;
 
 /// Configuration for a pure-Rust L1 QuickJS / TypeScript execution.
 pub struct QuickJsExecOptions {
@@ -112,16 +115,18 @@ fn format_console_arg<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> String {
                 f.to_string()
             }
         }
-        _ => ctx
-            .json_stringify(val.clone())
-            .ok()
-            .flatten()
-            .and_then(|s| s.to_string().ok())
-            .unwrap_or_else(|| "[object Object]".to_string()),
+        _ => match ctx.json_stringify(val.clone()) {
+            Ok(Some(s)) => s.to_string().unwrap_or_else(|_| "[object Object]".to_string()),
+            Ok(None) => "[object Object]".to_string(),
+            Err(_) => {
+                let _ = ctx.catch();
+                "[object Object]".to_string()
+            }
+        },
     }
 }
 
-fn extract_bytes_arg<'js>(val: &Value<'js>) -> Result<Vec<u8>, String> {
+fn extract_bytes_arg<'js>(val: &Value<'js>, max_bytes: usize) -> Result<Vec<u8>, String> {
     if let Some(s) = val.as_string() {
         return s
             .to_string()
@@ -143,8 +148,14 @@ fn extract_bytes_arg<'js>(val: &Value<'js>) -> Result<Vec<u8>, String> {
             }
         }
         if let Some(arr) = val.as_array() {
-            let mut out = Vec::with_capacity(arr.len());
-            for i in 0..arr.len() {
+            let len = arr.len();
+            if len > max_bytes {
+                return Err(format!(
+                    "Byte array length ({len}) exceeds limit ({max_bytes} bytes)"
+                ));
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
                 let n: i32 = arr.get(i).unwrap_or(0);
                 out.push((n & 0xff) as u8);
             }
@@ -248,21 +259,27 @@ fn format_caught_error<'js>(ctx: &Ctx<'js>) -> String {
             return name;
         }
     }
-    ctx.json_stringify(caught)
-        .ok()
-        .flatten()
-        .and_then(|s| s.to_string().ok())
-        .unwrap_or_else(|| "JavaScript execution error".to_string())
+    match ctx.json_stringify(caught) {
+        Ok(Some(s)) => s
+            .to_string()
+            .unwrap_or_else(|_| "JavaScript execution error".to_string()),
+        Ok(None) => "JavaScript execution error".to_string(),
+        Err(_) => {
+            let _ = ctx.catch();
+            "JavaScript execution error".to_string()
+        }
+    }
 }
 
-fn value_to_json_opt<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Option<String> {
+fn value_to_json_opt<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<Option<String>, String> {
     if val.is_undefined() {
-        return None;
+        return Ok(None);
     }
-    ctx.json_stringify(val)
-        .ok()
-        .flatten()
-        .and_then(|s| s.to_string().ok())
+    match ctx.json_stringify(val) {
+        Ok(Some(s)) => s.to_string().map(Some).map_err(|e| e.to_string()),
+        Ok(None) => Ok(None),
+        Err(_) => Err(format_caught_error(ctx)),
+    }
 }
 
 fn make_uint8_array<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> rquickjs::Result<Value<'js>> {
@@ -337,15 +354,27 @@ struct QuickJsRunParams {
     tokio_handle: tokio::runtime::Handle,
     stdout_cap: Arc<Mutex<L1OutputCapture>>,
     stderr_cap: Arc<Mutex<L1OutputCapture>>,
+    memory_limit_bytes: usize,
     abort_flag: Arc<AtomicBool>,
     aborted_flag_hit: Arc<AtomicBool>,
     timed_out_flag: Arc<AtomicBool>,
     deadline: Option<Instant>,
 }
 
-enum QuickJsPhase1 {
-    Done(i32, Option<String>, Option<String>),
-    InspectPromise,
+struct QuickJsRunCleanupGuard<'js> {
+    handles: Rc<RefCell<Vec<tokio::task::JoinHandle<()>>>>,
+    pending: Rc<RefCell<HashMap<u32, (Function<'js>, Function<'js>)>>>,
+}
+
+impl Drop for QuickJsRunCleanupGuard<'_> {
+    fn drop(&mut self) {
+        for h in self.handles.borrow_mut().drain(..) {
+            h.abort();
+        }
+        // Release pending JS resolve/reject handles before Context/Runtime drop so
+        // closures bound on `globals` do not form a GC cycle across Rust's Rc.
+        self.pending.borrow_mut().clear();
+    }
 }
 
 fn push_capture(cap: &Arc<Mutex<L1OutputCapture>>, bytes: &[u8]) {
@@ -354,7 +383,10 @@ fn push_capture(cap: &Arc<Mutex<L1OutputCapture>>, bytes: &[u8]) {
     }
 }
 
-fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPhase1 {
+fn run_quickjs_in_ctx<'js>(
+    ctx: Ctx<'js>,
+    params: QuickJsRunParams,
+) -> (i32, Option<String>, Option<String>) {
     let QuickJsRunParams {
         code,
         cwd,
@@ -370,18 +402,20 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
         tokio_handle,
         stdout_cap,
         stderr_cap,
+        memory_limit_bytes,
         abort_flag,
         aborted_flag_hit,
         timed_out_flag,
         deadline,
     } = params;
 
+    let max_bytes_arg = memory_limit_bytes.min(MAX_JS_BYTES_ARRAY_LEN);
     let globals = ctx.globals();
 
     // 1. Bind `console`
     let console_obj = match Object::new(ctx.clone()) {
         Ok(o) => o,
-        Err(_) => return QuickJsPhase1::Done(1, None, Some("Failed to initialize console".into())),
+        Err(_) => return (1, None, Some("Failed to initialize console".into())),
     };
     for (method, cap_arc) in [
         ("log", Arc::clone(&stdout_cap)),
@@ -409,21 +443,27 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
     // 2. Bind `fs`
     let fs_obj = match Object::new(ctx.clone()) {
         Ok(o) => o,
-        Err(_) => return QuickJsPhase1::Done(1, None, Some("Failed to initialize fs".into())),
+        Err(_) => return (1, None, Some("Failed to initialize fs".into())),
     };
-    bind_fs_methods(&ctx, &fs_obj, &vfs, &cwd);
+    bind_fs_methods(&ctx, &fs_obj, &vfs, &cwd, max_bytes_arg);
     let _ = globals.set("fs", fs_obj);
 
-    // 3. Shared async host reply channel for `tools` & `ptc`
+    // 3. Shared async host reply channel for `tools` & `ptc` (aborts orphan tasks on drop)
     let (reply_tx, reply_rx) = mpsc::channel::<AsyncHostReply>();
     let pending_promises: Rc<RefCell<HashMap<u32, (Function<'js>, Function<'js>)>>> =
         Rc::new(RefCell::new(HashMap::new()));
+    let spawned_handles: Rc<RefCell<Vec<tokio::task::JoinHandle<()>>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let _cleanup_guard = QuickJsRunCleanupGuard {
+        handles: Rc::clone(&spawned_handles),
+        pending: Rc::clone(&pending_promises),
+    };
     let next_call_id = Rc::new(RefCell::new(1u32));
 
     // 3a. Legacy CLI `tools` (+ binary-safe `tools.callBytes`)
     let tools_obj = match Object::new(ctx.clone()) {
         Ok(o) => o,
-        Err(_) => return QuickJsPhase1::Done(1, None, Some("Failed to initialize tools".into())),
+        Err(_) => return (1, None, Some("Failed to initialize tools".into())),
     };
     {
         let names_json = serde_json::to_string(&cli_tool_names).unwrap_or_else(|_| "[]".into());
@@ -435,6 +475,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
     }
     for (method_name, binary_stdout) in [("call", false), ("callBytes", true)] {
         let pending_map = Rc::clone(&pending_promises);
+        let handles_vec = Rc::clone(&spawned_handles);
         let id_gen = Rc::clone(&next_call_id);
         let tx = reply_tx.clone();
         let handler = cli_handler.clone();
@@ -448,10 +489,23 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                   args_val: Opt<Value<'js>>,
                   stdin_val: Opt<Value<'js>>|
                   -> rquickjs::Result<Promise<'js>> {
+                if pending_map.borrow().len() >= MAX_INFLIGHT_TOOL_CALLS {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "Too many concurrent in-flight tool calls",
+                    ));
+                }
                 let args: Vec<String> = match args_val.0 {
                     Some(v) if !v.is_undefined() && !v.is_null() => {
                         if let Some(arr) = v.as_array() {
-                            (0..arr.len())
+                            let len = arr.len();
+                            if len > MAX_CLI_TOOL_ARGS {
+                                return Err(throw_type_error(
+                                    &ctx,
+                                    &format!("Tool args length ({len}) exceeds limit ({MAX_CLI_TOOL_ARGS})"),
+                                ));
+                            }
+                            (0..len)
                                 .map(|i| {
                                     arr.get::<Value<'js>>(i)
                                         .map(|el| format_console_arg(&ctx, &el))
@@ -466,7 +520,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                 };
                 let stdin_bytes = match stdin_val.0 {
                     Some(v) if !v.is_undefined() && !v.is_null() => {
-                        extract_bytes_arg(&v).map_err(|m| throw_type_error(&ctx, &m))?
+                        extract_bytes_arg(&v, max_bytes_arg).map_err(|m| throw_type_error(&ctx, &m))?
                     }
                     _ => Vec::new(),
                 };
@@ -490,7 +544,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                     stdin: stdin_bytes,
                 };
                 let h_opt = handler.clone();
-                handle.spawn(async move {
+                let jh = handle.spawn(async move {
                     let response = match h_opt {
                         Some(h) => h(req).await,
                         None => None,
@@ -502,6 +556,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                         response,
                     });
                 });
+                handles_vec.borrow_mut().push(jh);
 
                 Ok(promise)
             },
@@ -514,7 +569,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
     // 3b. Native binary-safe PTC namespace: `ptc.list()`, `ptc.call(name, args?, binary?)`, `ptc.<tool>(args?, binary?)`
     let ptc_obj = match Object::new(ctx.clone()) {
         Ok(o) => o,
-        Err(_) => return QuickJsPhase1::Done(1, None, Some("Failed to initialize ptc".into())),
+        Err(_) => return (1, None, Some("Failed to initialize ptc".into())),
     };
     {
         let names_json = serde_json::to_string(&ptc_tool_names).unwrap_or_else(|_| "[]".into());
@@ -524,32 +579,42 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
             let _ = ptc_obj.set("list", f);
         }
     }
-    let dispatch_ptc_js = |ctx: &Ctx<'js>,
+    let dispatch_ptc_js = move |ctx: &Ctx<'js>,
                            tool: String,
                            args_val: Opt<Value<'js>>,
                            bin_val: Opt<Value<'js>>,
                            pending_map: &Rc<RefCell<HashMap<u32, (Function<'js>, Function<'js>)>>>,
+                           handles_vec: &Rc<RefCell<Vec<tokio::task::JoinHandle<()>>>>,
                            id_gen: &Rc<RefCell<u32>>,
                            tx: &mpsc::Sender<AsyncHostReply>,
                            handler: &Option<PtcToolHandler>,
                            cwd_c: &str,
                            handle: &tokio::runtime::Handle|
      -> rquickjs::Result<Promise<'js>> {
+        if pending_map.borrow().len() >= MAX_INFLIGHT_TOOL_CALLS {
+            return Err(throw_type_error(
+                ctx,
+                "Too many concurrent in-flight tool calls",
+            ));
+        }
         let args_json = match args_val.0 {
             Some(v) if !v.is_undefined() && !v.is_null() => {
-                let serialized = ctx
-                    .json_stringify(v)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.to_string().ok())
-                    .unwrap_or_else(|| "{}".to_string());
-                serde_json::from_str(&serialized).unwrap_or_else(|_| serde_json::json!({}))
+                let serialized = match ctx.json_stringify(v) {
+                    Ok(Some(s)) => s.to_string().map_err(|e| throw_type_error(ctx, &e.to_string()))?,
+                    Ok(None) => "{}".to_string(),
+                    Err(_) => {
+                        let msg = format_caught_error(ctx);
+                        return Err(throw_type_error(ctx, &format!("PTC args must be JSON-serializable: {msg}")));
+                    }
+                };
+                serde_json::from_str(&serialized)
+                    .map_err(|e| throw_type_error(ctx, &format!("Invalid PTC args JSON: {e}")))?
             }
             _ => serde_json::json!({}),
         };
         let binary_input = match bin_val.0 {
             Some(v) if !v.is_undefined() && !v.is_null() => {
-                Some(extract_bytes_arg(&v).map_err(|m| throw_type_error(ctx, &m))?)
+                Some(extract_bytes_arg(&v, max_bytes_arg).map_err(|m| throw_type_error(ctx, &m))?)
             }
             _ => None,
         };
@@ -572,7 +637,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
             cwd: cwd_c.to_string(),
         };
         let h_opt = handler.clone();
-        handle.spawn(async move {
+        let jh = handle.spawn(async move {
             let response = match h_opt {
                 Some(h) => h(req).await,
                 None => None,
@@ -583,12 +648,14 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                 response,
             });
         });
+        handles_vec.borrow_mut().push(jh);
 
         Ok(promise)
     };
 
     {
         let pending_map = Rc::clone(&pending_promises);
+        let handles_vec = Rc::clone(&spawned_handles);
         let id_gen = Rc::clone(&next_call_id);
         let tx = reply_tx.clone();
         let handler = ptc_handler.clone();
@@ -607,6 +674,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                     args_val,
                     bin_val,
                     &pending_map,
+                    &handles_vec,
                     &id_gen,
                     &tx,
                     &handler,
@@ -624,6 +692,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
             continue;
         }
         let pending_map = Rc::clone(&pending_promises);
+        let handles_vec = Rc::clone(&spawned_handles);
         let id_gen = Rc::clone(&next_call_id);
         let tx = reply_tx.clone();
         let handler = ptc_handler.clone();
@@ -642,6 +711,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                     args_val,
                     bin_val,
                     &pending_map,
+                    &handles_vec,
                     &id_gen,
                     &tx,
                     &handler,
@@ -685,21 +755,40 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
         Err(_) => {
             if abort_flag.load(Ordering::Relaxed) {
                 aborted_flag_hit.store(true, Ordering::Relaxed);
-                return QuickJsPhase1::Done(1, None, None);
+                return (1, None, None);
             }
             if timed_out_flag.load(Ordering::Relaxed) {
-                return QuickJsPhase1::Done(1, None, None);
+                return (1, None, None);
             }
             let msg = format_caught_error(&ctx);
             push_capture(&stderr_cap, format!("{msg}\n").as_bytes());
-            return QuickJsPhase1::Done(1, None, Some(msg));
+            return (1, None, Some(msg));
         }
     };
 
-    let Some(top_promise) = top_val.into_promise() else {
-        return QuickJsPhase1::Done(0, None, None);
+    let serialize_result = |ctx: &Ctx<'js>, val: Value<'js>| -> (i32, Option<String>, Option<String>) {
+        match value_to_json_opt(ctx, val) {
+            Ok(json) => (0, json, None),
+            Err(msg) => {
+                if abort_flag.load(Ordering::Relaxed) {
+                    aborted_flag_hit.store(true, Ordering::Relaxed);
+                    return (1, None, None);
+                }
+                if timed_out_flag.load(Ordering::Relaxed) {
+                    return (1, None, None);
+                }
+                push_capture(&stderr_cap, format!("{msg}\n").as_bytes());
+                (1, None, Some(msg))
+            }
+        }
     };
-    let _ = globals.set("__nanocell_top__", top_promise.clone());
+
+    let Some(top_promise) = top_val.clone().into_promise() else {
+        if let Err(job_err) = ctx.drain_jobs() {
+            let _ = job_err.into_value(&ctx);
+        }
+        return serialize_result(&ctx, top_val);
+    };
 
     // 6. Drive QuickJS microtasks interleaved with async host replies
     let settle_reply = |ctx: &Ctx<'js>, reply: AsyncHostReply| match reply {
@@ -716,14 +805,26 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                 None => reject_with_error(ctx, &reject, &format!("Tool not found: {command}")),
                 Some(resp) => {
                     let Ok(obj) = Object::new(ctx.clone()) else {
+                        let _ = ctx.catch();
                         let _ = reject.call::<_, ()>(("Failed to allocate tool response object",));
                         return;
                     };
                     let _ = obj.set("exitCode", resp.exit_code);
                     let _ = obj.set("stderr", String::from_utf8_lossy(&resp.stderr).into_owned());
                     if binary_stdout {
-                        if let Ok(arr) = make_uint8_array(ctx, resp.stdout) {
-                            let _ = obj.set("stdoutBytes", arr);
+                        match make_uint8_array(ctx, resp.stdout) {
+                            Ok(arr) => {
+                                let _ = obj.set("stdoutBytes", arr);
+                            }
+                            Err(_) => {
+                                let _ = ctx.catch();
+                                reject_with_error(
+                                    ctx,
+                                    &reject,
+                                    "Failed to allocate binary tool stdout (memory limit exceeded)",
+                                );
+                                return;
+                            }
                         }
                     } else {
                         let _ = obj.set("stdout", String::from_utf8_lossy(&resp.stdout).into_owned());
@@ -744,6 +845,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                 None => reject_with_error(ctx, &reject, &format!("PTC tool not found: {tool}")),
                 Some(resp) => {
                     let Ok(obj) = Object::new(ctx.clone()) else {
+                        let _ = ctx.catch();
                         let _ = reject.call::<_, ()>(("Failed to allocate PTC response object",));
                         return;
                     };
@@ -752,20 +854,48 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                         let _ = obj.set("error", err);
                     }
                     match resp.payload {
-                        PtcPayload::Json(v) => {
-                            if let Ok(raw) = serde_json::to_string(&v)
-                                && let Ok(parsed) = ctx.json_parse(raw)
-                            {
-                                let _ = obj.set("data", parsed);
+                        PtcPayload::Json(v) => match serde_json::to_string(&v) {
+                            Ok(raw) => match ctx.json_parse(raw) {
+                                Ok(parsed) => {
+                                    let _ = obj.set("data", parsed);
+                                }
+                                Err(_) => {
+                                    let _ = ctx.catch();
+                                    reject_with_error(
+                                        ctx,
+                                        &reject,
+                                        "Failed to materialize PTC JSON payload (memory limit exceeded)",
+                                    );
+                                    return;
+                                }
+                            },
+                            Err(e) => {
+                                reject_with_error(
+                                    ctx,
+                                    &reject,
+                                    &format!("Failed to serialize PTC JSON payload: {e}"),
+                                );
+                                return;
                             }
-                        }
+                        },
                         PtcPayload::Text(s) => {
                             let _ = obj.set("data", s);
                         }
                         PtcPayload::Binary { media_type, data } => {
                             let _ = obj.set("mediaType", media_type);
-                            if let Ok(arr) = make_uint8_array(ctx, data) {
-                                let _ = obj.set("binary", arr);
+                            match make_uint8_array(ctx, data) {
+                                Ok(arr) => {
+                                    let _ = obj.set("binary", arr);
+                                }
+                                Err(_) => {
+                                    let _ = ctx.catch();
+                                    reject_with_error(
+                                        ctx,
+                                        &reject,
+                                        "Failed to materialize PTC binary payload (memory limit exceeded)",
+                                    );
+                                    return;
+                                }
                             }
                         }
                     }
@@ -789,7 +919,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
             timed_out_flag.store(true, Ordering::Relaxed);
         }
         if aborted_flag_hit.load(Ordering::Relaxed) || timed_out_flag.load(Ordering::Relaxed) {
-            return QuickJsPhase1::Done(1, None, None);
+            return (1, None, None);
         }
         if top_promise.state() != PromiseState::Pending {
             break;
@@ -812,7 +942,7 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
                 let now = Instant::now();
                 if now >= dl {
                     timed_out_flag.store(true, Ordering::Relaxed);
-                    return QuickJsPhase1::Done(1, None, None);
+                    return (1, None, None);
                 }
                 (dl - now).min(Duration::from_millis(20))
             }
@@ -824,20 +954,36 @@ fn run_quickjs_in_ctx<'js>(ctx: Ctx<'js>, params: QuickJsRunParams) -> QuickJsPh
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if abort_flag.load(Ordering::Relaxed) {
                     aborted_flag_hit.store(true, Ordering::Relaxed);
-                    return QuickJsPhase1::Done(1, None, None);
+                    return (1, None, None);
                 }
                 if let Some(dl) = deadline
                     && Instant::now() >= dl
                 {
                     timed_out_flag.store(true, Ordering::Relaxed);
-                    return QuickJsPhase1::Done(1, None, None);
+                    return (1, None, None);
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    QuickJsPhase1::InspectPromise
+    // Inspect local `top_promise` directly while memory limit and interrupt handler remain active.
+    match top_promise.result::<Value<'js>>() {
+        Some(Ok(val)) => serialize_result(&ctx, val),
+        Some(Err(_)) => {
+            if abort_flag.load(Ordering::Relaxed) {
+                aborted_flag_hit.store(true, Ordering::Relaxed);
+                return (1, None, None);
+            }
+            if timed_out_flag.load(Ordering::Relaxed) {
+                return (1, None, None);
+            }
+            let msg = format_caught_error(&ctx);
+            push_capture(&stderr_cap, format!("{msg}\n").as_bytes());
+            (1, None, Some(msg))
+        }
+        None => (0, None, None),
+    }
 }
 
 fn reject_with_error<'js>(ctx: &Ctx<'js>, reject: &Function<'js>, msg: &str) {
@@ -850,14 +996,20 @@ fn reject_with_error<'js>(ctx: &Ctx<'js>, reject: &Function<'js>, msg: &str) {
     let _ = reject.call::<_, ()>((msg,));
 }
 
-fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1VfsOps>, cwd: &str) {
+fn bind_fs_methods<'js>(
+    ctx: &Ctx<'js>,
+    fs_obj: &Object<'js>,
+    vfs: &Arc<dyn L1VfsOps>,
+    cwd: &str,
+    max_bytes_arg: usize,
+) {
     {
         let vfs = Arc::clone(vfs);
         let cwd = cwd.to_string();
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String| -> rquickjs::Result<String> {
-                let full = resolve_vfs_path(&cwd, &p);
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
                 vfs.read_text_file(&full).map_err(|e| throw_vfs_error(&ctx, e))
             },
         ) {
@@ -870,7 +1022,7 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String| -> rquickjs::Result<Value<'js>> {
-                let full = resolve_vfs_path(&cwd, &p);
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
                 let bytes = vfs.read_file(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
                 make_uint8_array(&ctx, bytes)
             },
@@ -884,8 +1036,9 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String, data: Value<'js>| -> rquickjs::Result<()> {
-                let full = resolve_vfs_path(&cwd, &p);
-                let bytes = extract_bytes_arg(&data).map_err(|m| throw_type_error(&ctx, &m))?;
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
+                let bytes = extract_bytes_arg(&data, max_bytes_arg)
+                    .map_err(|m| throw_type_error(&ctx, &m))?;
                 vfs.write_file(&full, &bytes)
                     .map_err(|e| throw_vfs_error(&ctx, e))
             },
@@ -899,8 +1052,9 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String, data: Value<'js>| -> rquickjs::Result<()> {
-                let full = resolve_vfs_path(&cwd, &p);
-                let bytes = extract_bytes_arg(&data).map_err(|m| throw_type_error(&ctx, &m))?;
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
+                let bytes = extract_bytes_arg(&data, max_bytes_arg)
+                    .map_err(|m| throw_type_error(&ctx, &m))?;
                 vfs.append_file(&full, &bytes)
                     .map_err(|e| throw_vfs_error(&ctx, e))
             },
@@ -914,7 +1068,7 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String| -> rquickjs::Result<bool> {
-                let full = resolve_vfs_path(&cwd, &p);
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
                 vfs.exists(&full).map_err(|e| throw_vfs_error(&ctx, e))
             },
         ) {
@@ -927,7 +1081,7 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String| -> rquickjs::Result<Value<'js>> {
-                let full = resolve_vfs_path(&cwd, &p);
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
                 let st = vfs.stat(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
                 ctx.json_parse(vfs_stat_to_json(&st).to_string())
             },
@@ -941,7 +1095,7 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String| -> rquickjs::Result<Value<'js>> {
-                let full = resolve_vfs_path(&cwd, &p);
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
                 let st = vfs.lstat(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
                 ctx.json_parse(vfs_stat_to_json(&st).to_string())
             },
@@ -955,7 +1109,8 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: Opt<String>| -> rquickjs::Result<Value<'js>> {
-                let full = resolve_vfs_path(&cwd, p.0.as_deref().unwrap_or("."));
+                let full = resolve_vfs_path(&cwd, p.0.as_deref().unwrap_or("."))
+                    .map_err(|e| throw_vfs_error(&ctx, e))?;
                 let entries = vfs.readdir(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
                 let names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
                 ctx.json_parse(serde_json::to_string(&names).unwrap_or_else(|_| "[]".into()))
@@ -970,7 +1125,8 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: Opt<String>| -> rquickjs::Result<Value<'js>> {
-                let full = resolve_vfs_path(&cwd, p.0.as_deref().unwrap_or("."));
+                let full = resolve_vfs_path(&cwd, p.0.as_deref().unwrap_or("."))
+                    .map_err(|e| throw_vfs_error(&ctx, e))?;
                 let entries = vfs.readdir(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
                 let arr: Vec<serde_json::Value> = entries
                     .into_iter()
@@ -995,7 +1151,7 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String, opts: Opt<Object<'js>>| -> rquickjs::Result<()> {
-                let full = resolve_vfs_path(&cwd, &p);
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
                 let recursive = opts
                     .0
                     .and_then(|o| o.get::<_, Option<bool>>("recursive").ok().flatten())
@@ -1013,7 +1169,7 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String, opts: Opt<Object<'js>>| -> rquickjs::Result<()> {
-                let full = resolve_vfs_path(&cwd, &p);
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
                 let (recursive, force) = match opts.0 {
                     Some(o) => (
                         o.get::<_, Option<bool>>("recursive").ok().flatten().unwrap_or(false),
@@ -1034,8 +1190,8 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, from: String, to: String| -> rquickjs::Result<()> {
-                let f1 = resolve_vfs_path(&cwd, &from);
-                let f2 = resolve_vfs_path(&cwd, &to);
+                let f1 = resolve_vfs_path(&cwd, &from).map_err(|e| throw_vfs_error(&ctx, e))?;
+                let f2 = resolve_vfs_path(&cwd, &to).map_err(|e| throw_vfs_error(&ctx, e))?;
                 vfs.rename(&f1, &f2).map_err(|e| throw_vfs_error(&ctx, e))
             },
         ) {
@@ -1048,7 +1204,7 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, target: String, link_path: String| -> rquickjs::Result<()> {
-                let lp = resolve_vfs_path(&cwd, &link_path);
+                let lp = resolve_vfs_path(&cwd, &link_path).map_err(|e| throw_vfs_error(&ctx, e))?;
                 vfs.symlink(&target, &lp)
                     .map_err(|e| throw_vfs_error(&ctx, e))
             },
@@ -1062,7 +1218,7 @@ fn bind_fs_methods<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>, vfs: &Arc<dyn L1Vf
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, p: String| -> rquickjs::Result<String> {
-                let full = resolve_vfs_path(&cwd, &p);
+                let full = resolve_vfs_path(&cwd, &p).map_err(|e| throw_vfs_error(&ctx, e))?;
                 vfs.readlink(&full).map_err(|e| throw_vfs_error(&ctx, e))
             },
         ) {
@@ -1096,22 +1252,29 @@ pub async fn exec_quickjs(
             match strip_typescript_types_oxc(&wrapped, &opts.filename) {
                 Ok(stripped) => stripped,
                 Err(err_msg) => {
-                    let stderr_text = format!("{err_msg}\n");
-                    if let Some(cb) = &opts.on_stderr_chunk {
-                        cb(stderr_text.as_bytes());
+                    // If user code contains ESM `import`/`export` inside an async IIFE, let QuickJS
+                    // emit its standard module error (used by TS L3 fallback).
+                    let lower = err_msg.to_ascii_lowercase();
+                    if lower.contains("import") || lower.contains("export") {
+                        wrapped
+                    } else {
+                        let stderr_text = format!("{err_msg}\n");
+                        if let Some(cb) = &opts.on_stderr_chunk {
+                            cb(stderr_text.as_bytes());
+                        }
+                        return Ok(QuickJsExecResult {
+                            exit_code: 1,
+                            value_json: None,
+                            error: Some(err_msg),
+                            stdout: String::new(),
+                            stderr: stderr_text,
+                            stdout_truncated: false,
+                            stderr_truncated: false,
+                            timed_out: false,
+                            aborted: abort_flag.load(Ordering::Relaxed),
+                            duration_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        });
                     }
-                    return Ok(QuickJsExecResult {
-                        exit_code: 1,
-                        value_json: None,
-                        error: Some(err_msg),
-                        stdout: String::new(),
-                        stderr: stderr_text,
-                        stdout_truncated: false,
-                        stderr_truncated: false,
-                        timed_out: false,
-                        aborted: abort_flag.load(Ordering::Relaxed),
-                        duration_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    });
                 }
             }
         } else {
@@ -1158,7 +1321,7 @@ pub async fn exec_quickjs(
             opts.on_stderr_chunk,
         )));
 
-        let phase1 = ctx.with(|ctx| {
+        let (exit_code, value_json, error_msg) = ctx.with(|ctx| {
             run_quickjs_in_ctx(
                 ctx,
                 QuickJsRunParams {
@@ -1176,6 +1339,7 @@ pub async fn exec_quickjs(
                     tokio_handle,
                     stdout_cap: Arc::clone(&stdout_cap),
                     stderr_cap: Arc::clone(&stderr_cap),
+                    memory_limit_bytes: opts.memory_limit_bytes,
                     abort_flag: Arc::clone(&abort_flag),
                     aborted_flag_hit: Arc::clone(&aborted_flag_hit),
                     timed_out_flag: Arc::clone(&timed_out_flag),
@@ -1183,35 +1347,6 @@ pub async fn exec_quickjs(
                 },
             )
         });
-
-        // Relax memory limit outside `ctx.with` before serializing return value / error.
-        rt.set_memory_limit(usize::MAX);
-
-        let (exit_code, value_json, error_msg) = match phase1 {
-            QuickJsPhase1::Done(code, val, err) => (code, val, err),
-            QuickJsPhase1::InspectPromise => ctx.with(|ctx| {
-                let top_val: rquickjs::Result<Value<'_>> = ctx.globals().get("__nanocell_top__");
-                let Some(top_promise) = top_val.ok().and_then(|v| v.into_promise()) else {
-                    return (0, None, None);
-                };
-                match top_promise.result::<Value<'_>>() {
-                    Some(Ok(val)) => (0, value_to_json_opt(&ctx, val), None),
-                    Some(Err(_)) => {
-                        if abort_flag.load(Ordering::Relaxed) {
-                            aborted_flag_hit.store(true, Ordering::Relaxed);
-                            return (1, None, None);
-                        }
-                        if timed_out_flag.load(Ordering::Relaxed) {
-                            return (1, None, None);
-                        }
-                        let msg = format_caught_error(&ctx);
-                        push_capture(&stderr_cap, format!("{msg}\n").as_bytes());
-                        (1, None, Some(msg))
-                    }
-                    None => (0, None, None),
-                }
-            }),
-        };
 
         drop(ctx);
         drop(rt);
@@ -1242,4 +1377,138 @@ pub async fn exec_quickjs(
     })
     .await
     .map_err(|e| format!("QuickJS worker panicked: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l1_common::SharedVfsL1Adapter;
+    use nanocell_vfs::{MkdirOptions, SqliteVfs, Vfs, WriteFileOptions};
+
+    type TestVfs = Arc<Mutex<Box<dyn Vfs>>>;
+
+    fn make_l1_vfs() -> (TestVfs, Arc<dyn L1VfsOps>) {
+        let mut sqlite = SqliteVfs::in_memory().unwrap();
+        sqlite
+            .mkdir(
+                "/work",
+                MkdirOptions {
+                    recursive: true,
+                    mode: None,
+                },
+            )
+            .unwrap();
+        sqlite
+            .write_file("/work/keep.txt", b"safe", WriteFileOptions::default())
+            .unwrap();
+        let shared: Arc<Mutex<Box<dyn Vfs>>> = Arc::new(Mutex::new(Box::new(sqlite)));
+        let ops: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&shared)));
+        (shared, ops)
+    }
+
+    #[tokio::test]
+    async fn quickjs_blocks_tojson_oom_and_top_promise_hijack() {
+        let (_, vfs) = make_l1_vfs();
+
+        // 1. `toJSON()` cannot escape `memory_limit_bytes`
+        let oom = exec_quickjs(
+            r#"
+                return {
+                    toJSON() {
+                        const a = [];
+                        for (let i = 0; i < 64; i++) a.push(new Uint8Array(256 * 1024));
+                        return "bypassed";
+                    }
+                };
+            "#
+            .to_string(),
+            Arc::clone(&vfs),
+            QuickJsExecOptions {
+                memory_limit_bytes: 2 * 1024 * 1024,
+                ..QuickJsExecOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(oom.exit_code, 0, "toJSON OOM bypass must fail");
+
+        // 2. Overwriting `globalThis.__nanocell_top__` cannot forge exit_code 0
+        let hijack = exec_quickjs(
+            r#"
+                await Promise.resolve();
+                (globalThis as any).__nanocell_top__ = null;
+                throw new Error("fatal");
+            "#
+            .to_string(),
+            Arc::clone(&vfs),
+            QuickJsExecOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hijack.exit_code, 1);
+        assert!(hijack.error.unwrap_or_default().contains("fatal"));
+    }
+
+    #[tokio::test]
+    async fn quickjs_rejects_sparse_arrays_invalid_paths_and_supports_sync_eval() {
+        let (shared, vfs) = make_l1_vfs();
+
+        // 1. Sparse array cannot trigger 4 GiB host allocation
+        let sparse = exec_quickjs(
+            r#"
+                let writeBlocked = false;
+                try { fs.writeFile('/work/x', new Array(2 ** 32 - 1)); } catch { writeBlocked = true; }
+                let toolBlocked = false;
+                try { await tools.call('echo', new Array(100000)); } catch { toolBlocked = true; }
+                return { writeBlocked, toolBlocked };
+            "#
+            .to_string(),
+            Arc::clone(&vfs),
+            QuickJsExecOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sparse.exit_code, 0, "stderr: {}", sparse.stderr);
+        assert_eq!(
+            sparse.value_json.as_deref(),
+            Some(r#"{"writeBlocked":true,"toolBlocked":true}"#)
+        );
+
+        // 2. Invalid path in `fs.rm` does not fall back to deleting `/work`
+        let bad_rm = exec_quickjs(
+            r#"
+                let emptyErr = false;
+                try { fs.rm('', { recursive: true, force: true }); } catch { emptyErr = true; }
+                let longErr = false;
+                try { fs.rm('a'.repeat(300), { recursive: true, force: true }); } catch { longErr = true; }
+                return { emptyErr, longErr };
+            "#
+            .to_string(),
+            Arc::clone(&vfs),
+            QuickJsExecOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_rm.exit_code, 0, "stderr: {}", bad_rm.stderr);
+        assert_eq!(
+            bad_rm.value_json.as_deref(),
+            Some(r#"{"emptyErr":true,"longErr":true}"#)
+        );
+        assert!(shared.lock().unwrap().exists("/work/keep.txt"));
+
+        // 3. `wrap_async_iife: false` preserves sync return values
+        let sync_res = exec_quickjs(
+            "6 * 7".to_string(),
+            Arc::clone(&vfs),
+            QuickJsExecOptions {
+                language: "js".to_string(),
+                wrap_async_iife: false,
+                ..QuickJsExecOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync_res.exit_code, 0);
+        assert_eq!(sync_res.value_json.as_deref(), Some("42"));
+    }
 }
