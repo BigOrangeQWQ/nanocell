@@ -59,4 +59,20 @@ if (updatedCli !== cliSrc) {
   fs.writeFileSync(cliPath, updatedCli);
 }
 
-console.log(`Updated ${packageJsonPaths.length} package.json files and CLI version to ${version}`);
+const cargoTomlPath = path.join(repoRoot, 'Cargo.toml');
+const cargoSrc = fs.readFileSync(cargoTomlPath, 'utf8');
+const updatedCargo = cargoSrc.replace(
+  /(\[workspace\.package\]\r?\n(?:(?!\[)[^\r\n]*\r?\n)*?version\s*=\s*")[^"]+(")/,
+  `$1${version}$2`,
+);
+if (updatedCargo === cargoSrc && !cargoSrc.includes(`version = "${version}"`)) {
+  console.error('Failed to update [workspace.package] version in Cargo.toml');
+  process.exit(1);
+}
+if (updatedCargo !== cargoSrc) {
+  fs.writeFileSync(cargoTomlPath, updatedCargo);
+}
+
+console.log(
+  `Updated ${packageJsonPaths.length} package.json files, CLI version, and Cargo.toml workspace version to ${version}`,
+);

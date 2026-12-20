@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/harness-runtime",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "type": "module",
   "description": "Framework-agnostic sandbox mount layout, symlink path mirroring, policy views, and lifecycle management for Nanocell agent harnesses",
   "main": "./dist/index.js",

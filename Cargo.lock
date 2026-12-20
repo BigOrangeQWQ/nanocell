@@ -1686,7 +1686,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nanocell-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "monty",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-curl"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-engine"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1759,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-ffi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "nanocell-core",
  "serde_json",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-napi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "nanocell-core",
  "nanocell-engine",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-vfs"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "rusqlite",
