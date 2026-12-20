@@ -124,6 +124,13 @@ int32_t nanocell_session_register_ptc_tools(
     NanocellBuffer* out_error
 );
 
+int32_t nanocell_session_replace_ptc_tools(
+    const NanocellSessionHandle* session,
+    const uint8_t* specs_json_ptr,
+    size_t specs_json_len,
+    NanocellBuffer* out_error
+);
+
 int32_t nanocell_session_set_ptc_handler(
     const NanocellSessionHandle* session,
     NanocellPtcCallback callback,
@@ -137,6 +144,13 @@ int32_t nanocell_session_set_ptc_handler_ex(
 );
 
 int32_t nanocell_session_register_staged_tools(
+    const NanocellSessionHandle* session,
+    const uint8_t* specs_json_ptr,
+    size_t specs_json_len,
+    NanocellBuffer* out_error
+);
+
+int32_t nanocell_session_replace_staged_tools(
     const NanocellSessionHandle* session,
     const uint8_t* specs_json_ptr,
     size_t specs_json_len,
@@ -187,6 +201,15 @@ NanocellBuffer nanocell_session_vfs_read(
     const NanocellSessionHandle* session,
     const uint8_t* path_ptr,
     size_t path_len,
+    NanocellBuffer* out_error
+);
+
+NanocellBuffer nanocell_session_vfs_read_range(
+    const NanocellSessionHandle* session,
+    const uint8_t* path_ptr,
+    size_t path_len,
+    uint64_t offset,
+    size_t max_len,
     NanocellBuffer* out_error
 );
 

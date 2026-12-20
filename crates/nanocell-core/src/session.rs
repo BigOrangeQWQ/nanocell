@@ -34,7 +34,9 @@ use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
     DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions, exec_quickjs,
 };
-use crate::staging::{StagedToolHandler, StagedToolRegistry, StagedToolSpec};
+use crate::staging::{
+    StagedToolHandler, StagedToolRegistry, StagedToolSpec, clean_stale_staging_dirs,
+};
 
 /// Execution tier / language requested for a sandbox run.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +74,10 @@ pub struct RuntimeConfig {
     pub worker_threads: Option<usize>,
     /// Optional root directory for staged external tool temporary directories.
     pub staging_root: Option<PathBuf>,
+    /// Remove stale `nanocell-stage-*` subdirectories under `staging_root` on runtime startup.
+    /// Default: `false`.
+    #[serde(default)]
+    pub clean_staging_root_on_start: bool,
 }
 
 fn default_true() -> bool {
@@ -87,6 +93,7 @@ impl Default for RuntimeConfig {
             default_memory_limit_bytes: None,
             worker_threads: None,
             staging_root: None,
+            clean_staging_root_on_start: false,
         }
     }
 }
@@ -242,6 +249,12 @@ impl NanocellRuntime {
             ..EngineOptions::default()
         })
         .map_err(|e| format!("failed to initialize NanocellEngine: {e:#}"))?;
+
+        if config.clean_staging_root_on_start
+            && let Some(root) = config.staging_root.as_deref()
+        {
+            clean_stale_staging_dirs(root);
+        }
 
         Ok(Self {
             engine: Arc::new(engine),
@@ -407,6 +420,11 @@ impl NanocellSession {
         self.ptc_registry.upsert_specs(specs);
     }
 
+    /// Atomically replace all registered PTC tool specifications (empty `Vec` clears all).
+    pub fn replace_ptc_tools(&self, specs: Vec<PtcToolSpec>) {
+        self.ptc_registry.replace_specs(specs);
+    }
+
     /// Set the callback invoked when sandbox code calls a registered PTC tool.
     pub fn set_ptc_handler(&self, handler: Option<PtcToolHandler>) {
         self.ptc_registry.set_handler(handler);
@@ -415,6 +433,11 @@ impl NanocellSession {
     /// Register or update staged external heavy tools.
     pub fn register_staged_tools(&self, specs: Vec<StagedToolSpec>) {
         self.staged_registry.upsert_specs(specs);
+    }
+
+    /// Atomically replace all registered staged external tools (empty `Vec` clears all).
+    pub fn replace_staged_tools(&self, specs: Vec<StagedToolSpec>) {
+        self.staged_registry.replace_specs(specs);
     }
 
     /// Set the callback invoked by the staged external tool bridge after VFS export.
@@ -735,6 +758,17 @@ impl NanocellSession {
             .lock()
             .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
         g.read_file(&full)
+    }
+
+    /// Read at most `max_len` bytes starting at `offset` from a VFS file without loading the
+    /// entire file into memory. Returns an empty `Vec` when `offset >= file_size` or `max_len == 0`.
+    pub fn vfs_read_range(&self, path: &str, offset: u64, max_len: usize) -> VfsResult<Vec<u8>> {
+        let full = resolve_vfs_path(&self.work_dir, path)?;
+        let mut g = self
+            .vfs
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+        g.read_at(&full, offset, max_len)
     }
 
     pub fn vfs_stat(&self, path: &str) -> VfsResult<VfsStat> {
@@ -1455,5 +1489,80 @@ await main()
             .unwrap();
         assert_eq!(next.exit_code, 0);
         assert_eq!(next.value_json.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn replace_tools_and_vfs_read_range_and_startup_staging_clean() {
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join("nanocell-stage-stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("x"), b"1").unwrap();
+
+        let rt = NanocellRuntime::new(RuntimeConfig {
+            staging_root: Some(root.path().to_path_buf()),
+            clean_staging_root_on_start: true,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        assert!(!stale.exists(), "clean_staging_root_on_start must clean stale stage dir");
+
+        let session = rt.create_session(SessionConfig::default()).unwrap();
+
+        // 1. `replace_ptc_tools` and `replace_staged_tools` atomically remove old tools
+        session.register_ptc_tools(vec![
+            PtcToolSpec {
+                name: "tool_a".to_string(),
+                description: "A".to_string(),
+                parameters_schema: serde_json::json!({ "type": "object" }),
+                returns_binary: false,
+            },
+            PtcToolSpec {
+                name: "tool_b".to_string(),
+                description: "B".to_string(),
+                parameters_schema: serde_json::json!({ "type": "object" }),
+                returns_binary: false,
+            },
+        ]);
+        assert!(session.generate_stubs("ts").contains("tool_a"));
+        assert!(session.generate_stubs("ts").contains("tool_b"));
+
+        session.replace_ptc_tools(vec![PtcToolSpec {
+            name: "tool_c".to_string(),
+            description: "C".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            returns_binary: false,
+        }]);
+        let stubs_after = session.generate_stubs("ts");
+        assert!(!stubs_after.contains("tool_a"));
+        assert!(!stubs_after.contains("tool_b"));
+        assert!(stubs_after.contains("tool_c"));
+
+        session.replace_ptc_tools(Vec::new());
+        assert!(session.all_tool_specs().is_empty());
+
+        // 2. `vfs_read_range` supports offset/max_len slicing, EOF, and 0-length reads
+        session
+            .vfs_write_file("/work/range.bin", b"0123456789abcdef", true)
+            .unwrap();
+        assert_eq!(
+            session.vfs_read_range("/work/range.bin", 0, 4).unwrap(),
+            b"0123"
+        );
+        assert_eq!(
+            session.vfs_read_range("/work/range.bin", 10, 100).unwrap(),
+            b"abcdef"
+        );
+        assert!(
+            session
+                .vfs_read_range("/work/range.bin", 999, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            session
+                .vfs_read_range("/work/range.bin", 0, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

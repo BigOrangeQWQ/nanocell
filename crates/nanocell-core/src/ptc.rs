@@ -145,6 +145,21 @@ impl PtcRegistry {
         }
     }
 
+    /// Atomically replace the entire registered PTC tool table (pass an empty `Vec` to clear).
+    pub fn replace_specs(&self, new_specs: Vec<PtcToolSpec>) {
+        let mut deduped: Vec<PtcToolSpec> = Vec::with_capacity(new_specs.len());
+        for spec in new_specs {
+            if let Some(existing) = deduped.iter_mut().find(|s| s.name == spec.name) {
+                *existing = spec;
+            } else {
+                deduped.push(spec);
+            }
+        }
+        if let Ok(mut guard) = self.specs.write() {
+            *guard = deduped;
+        }
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.specs
             .read()

@@ -717,6 +717,41 @@ pub unsafe extern "C" fn nanocell_session_register_ptc_tools(
     unsafe { finish_status(res, out_error, "nanocell_session_register_ptc_tools") }
 }
 
+/// Atomically replaces all PTC tool specs on `session` (empty slice or `"[]"` clears all).
+///
+/// # Safety
+/// `session` must be a live handle, `(specs_json_ptr, specs_json_len)` readable when
+/// `specs_json_len > 0`, and `out_error` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_replace_ptc_tools(
+    session: *const NanocellSessionHandle,
+    specs_json_ptr: *const u8,
+    specs_json_len: usize,
+    out_error: *mut NanocellBuffer,
+) -> i32 {
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { clear_error(out_error) };
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if session.is_null() {
+            return Err("session handle is null".to_string());
+        }
+        // SAFETY: Caller provides a live `NanocellSessionHandle`.
+        let sess = unsafe { &*session };
+        let specs = if specs_json_len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: Caller passes valid UTF-8 JSON slice for this call.
+            let raw = unsafe { str_from_raw(specs_json_ptr, specs_json_len) }?;
+            serde_json::from_str::<Vec<PtcToolSpec>>(raw)
+                .map_err(|e| format!("invalid PtcToolSpec[] JSON: {e}"))?
+        };
+        sess.inner.replace_ptc_tools(specs);
+        Ok(())
+    }));
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { finish_status(res, out_error, "nanocell_session_replace_ptc_tools") }
+}
+
 unsafe fn install_ptc_handler(
     session: *const NanocellSessionHandle,
     callback: Option<PtcCallbackKind>,
@@ -875,6 +910,41 @@ pub unsafe extern "C" fn nanocell_session_register_staged_tools(
     }));
     // SAFETY: Caller guarantees `out_error` is null or writable.
     unsafe { finish_status(res, out_error, "nanocell_session_register_staged_tools") }
+}
+
+/// Atomically replaces all staged external tool specs on `session` (empty slice or `"[]"` clears all).
+///
+/// # Safety
+/// `session` must be a live handle, `(specs_json_ptr, specs_json_len)` readable when
+/// `specs_json_len > 0`, and `out_error` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_replace_staged_tools(
+    session: *const NanocellSessionHandle,
+    specs_json_ptr: *const u8,
+    specs_json_len: usize,
+    out_error: *mut NanocellBuffer,
+) -> i32 {
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { clear_error(out_error) };
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if session.is_null() {
+            return Err("session handle is null".to_string());
+        }
+        // SAFETY: Caller provides a live `NanocellSessionHandle`.
+        let sess = unsafe { &*session };
+        let specs = if specs_json_len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: Caller passes valid UTF-8 JSON slice for this call.
+            let raw = unsafe { str_from_raw(specs_json_ptr, specs_json_len) }?;
+            serde_json::from_str::<Vec<StagedToolSpec>>(raw)
+                .map_err(|e| format!("invalid StagedToolSpec[] JSON: {e}"))?
+        };
+        sess.inner.replace_staged_tools(specs);
+        Ok(())
+    }));
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { finish_status(res, out_error, "nanocell_session_replace_staged_tools") }
 }
 
 unsafe fn install_staged_handler(
@@ -1138,6 +1208,40 @@ pub unsafe extern "C" fn nanocell_session_vfs_read(
     }));
     // SAFETY: Caller guarantees `out_error` is null or writable.
     unsafe { finish_buffer(res, out_error, "nanocell_session_vfs_read") }
+}
+
+/// Reads up to `max_len` bytes starting at `offset` from a VFS path in `session`.
+/// Returns an empty buffer (`ptr == null, len == 0`) if `offset >= file_size` or `max_len == 0`.
+///
+/// # Safety
+/// `session` must be a live handle; `(path_ptr, path_len)` readable; `out_error` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_vfs_read_range(
+    session: *const NanocellSessionHandle,
+    path_ptr: *const u8,
+    path_len: usize,
+    offset: u64,
+    max_len: usize,
+    out_error: *mut NanocellBuffer,
+) -> NanocellBuffer {
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { clear_error(out_error) };
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<NanocellBuffer, String> {
+        if session.is_null() {
+            return Err("session handle is null".to_string());
+        }
+        // SAFETY: Caller provides live session handle.
+        let sess = unsafe { &*session };
+        // SAFETY: Caller passes valid UTF-8 path slice.
+        let path = unsafe { str_from_raw(path_ptr, path_len) }?;
+        let bytes = sess
+            .inner
+            .vfs_read_range(path, offset, max_len)
+            .map_err(|e| e.to_string())?;
+        Ok(NanocellBuffer::from_vec(bytes))
+    }));
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { finish_buffer(res, out_error, "nanocell_session_vfs_read_range") }
 }
 
 /// Returns JSON metadata for a VFS path in `session`.
@@ -1812,6 +1916,93 @@ mod tests {
             );
             drop(ptc_cancel_seen);
             drop(staged_cancel_seen);
+            nanocell_runtime_destroy(rt);
+        }
+    }
+
+    #[test]
+    fn c_abi_replace_tools_and_vfs_read_range() {
+        unsafe {
+            let mut err = NanocellBuffer::empty();
+            let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+            assert!(!rt.is_null());
+            let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+            assert!(!sess.is_null());
+
+            // 1. Replace PTC & staged tool specs atomically (and clear with empty slice)
+            let init = br#"[{"name":"old_tool","description":"old"}]"#;
+            assert_eq!(
+                nanocell_session_register_ptc_tools(sess, init.as_ptr(), init.len(), &mut err),
+                NANOCELL_OK
+            );
+            let next = br#"[{"name":"new_tool","description":"new"}]"#;
+            assert_eq!(
+                nanocell_session_replace_ptc_tools(sess, next.as_ptr(), next.len(), &mut err),
+                NANOCELL_OK
+            );
+            let lang = b"ts";
+            let stubs = nanocell_session_generate_stubs(sess, lang.as_ptr(), lang.len(), &mut err);
+            assert!(err.ptr.is_null());
+            let stubs_str = str_from_raw(stubs.ptr, stubs.len).unwrap().to_string();
+            nanocell_buffer_free(stubs);
+            assert!(!stubs_str.contains("old_tool"));
+            assert!(stubs_str.contains("new_tool"));
+
+            let staged = br#"[{"name":"s_tool","description":"staged"}]"#;
+            assert_eq!(
+                nanocell_session_replace_staged_tools(
+                    sess,
+                    staged.as_ptr(),
+                    staged.len(),
+                    &mut err
+                ),
+                NANOCELL_OK
+            );
+            assert_eq!(
+                nanocell_session_replace_ptc_tools(sess, std::ptr::null(), 0, &mut err),
+                NANOCELL_OK
+            );
+            assert_eq!(
+                nanocell_session_replace_staged_tools(sess, std::ptr::null(), 0, &mut err),
+                NANOCELL_OK
+            );
+            let empty_stubs =
+                nanocell_session_generate_stubs(sess, lang.as_ptr(), lang.len(), &mut err);
+            assert!(err.ptr.is_null());
+            let empty_str = str_from_raw(empty_stubs.ptr, empty_stubs.len)
+                .unwrap()
+                .to_string();
+            nanocell_buffer_free(empty_stubs);
+            assert!(!empty_str.contains("new_tool"));
+            assert!(!empty_str.contains("s_tool"));
+
+            // 2. `vfs_read_range` reads slices without reading full file and returns NULL on EOF
+            let p = b"/work/slice.txt";
+            let payload = b"abcdefghij";
+            assert_eq!(
+                nanocell_session_vfs_write(
+                    sess,
+                    p.as_ptr(),
+                    p.len(),
+                    payload.as_ptr(),
+                    payload.len(),
+                    1,
+                    &mut err
+                ),
+                NANOCELL_OK
+            );
+            let part = nanocell_session_vfs_read_range(sess, p.as_ptr(), p.len(), 2, 4, &mut err);
+            assert!(err.ptr.is_null());
+            assert_eq!(bytes_from_raw(part.ptr, part.len).unwrap(), b"cdef");
+            nanocell_buffer_free(part);
+
+            let eof = nanocell_session_vfs_read_range(sess, p.as_ptr(), p.len(), 50, 10, &mut err);
+            assert!(err.ptr.is_null());
+            assert!(eof.ptr.is_null());
+            assert_eq!(eof.len, 0);
+            nanocell_buffer_free(eof);
+
+            nanocell_session_destroy(sess);
             nanocell_runtime_destroy(rt);
         }
     }

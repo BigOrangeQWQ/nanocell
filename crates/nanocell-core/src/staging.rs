@@ -38,6 +38,8 @@ const DEFAULT_MAX_CONCURRENT: usize = 4;
 const MAX_INPUT_FILES: usize = 512;
 const MAX_INPUT_DIRS: usize = 512;
 const MAX_STAGING_DIR_DEPTH: usize = 32;
+pub const STAGING_DIR_PREFIX: &str = "nanocell-stage-";
+const TEMP_DIR_RETRY_DELAYS_MS: [u64; 3] = [100, 150, 250];
 
 /// Role of a VFS path parameter inside a staged external tool's JSON arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +217,26 @@ impl StagedToolRegistry {
                     },
                 );
             }
+        }
+    }
+
+    /// Atomically replace the entire staged tool table (pass an empty `Vec` to clear).
+    /// Preserves existing concurrency semaphores for tools whose `max_concurrent` did not change.
+    pub fn replace_specs(&self, specs: Vec<StagedToolSpec>) {
+        if let Ok(mut guard) = self.tools.write() {
+            let mut next = BTreeMap::new();
+            for spec in specs {
+                let permits = spec.limits.max_concurrent.max(1);
+                let name = spec.name.clone();
+                let semaphore = match guard.get(&name) {
+                    Some(prev) if prev.spec.limits.max_concurrent.max(1) == permits => {
+                        Arc::clone(&prev.semaphore)
+                    }
+                    _ => Arc::new(Semaphore::new(permits)),
+                };
+                next.insert(name, RegisteredStagedTool { spec, semaphore });
+            }
+            *guard = next;
         }
     }
 
@@ -434,8 +456,74 @@ impl StagedToolRegistry {
     }
 }
 
+/// Remove stale `nanocell-stage-*` subdirectories directly under `root` left behind by
+/// prior abnormal termination. Never follows symlinks and never deletes non-matching entries.
+pub fn clean_stale_staging_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(STAGING_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::remove_dir_all(&path).is_err() {
+            for delay_ms in TEMP_DIR_RETRY_DELAYS_MS {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if !path.exists() || std::fs::remove_dir_all(&path).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Wrapper around [`tempfile::TempDir`] that retries directory removal with short backoff
+/// when immediate deletion fails (e.g. delayed Windows handle release after killing a child).
+struct RetryingTempDir(Option<tempfile::TempDir>);
+
+impl RetryingTempDir {
+    fn new(td: tempfile::TempDir) -> Self {
+        Self(Some(td))
+    }
+
+    fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .map_or_else(|| Path::new(""), tempfile::TempDir::path)
+    }
+}
+
+impl Drop for RetryingTempDir {
+    fn drop(&mut self) {
+        let Some(td) = self.0.take() else {
+            return;
+        };
+        let path = td.path().to_path_buf();
+        if td.close().is_ok() {
+            return;
+        }
+        for delay_ms in TEMP_DIR_RETRY_DELAYS_MS {
+            if !path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            if std::fs::remove_dir_all(&path).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
 struct PreparedStaging {
-    temp_dir: tempfile::TempDir,
+    temp_dir: RetryingTempDir,
     invocation: StagedInvocation,
     output_specs: Vec<(StagedPathRole, String, PathBuf)>,
 }
@@ -447,19 +535,20 @@ fn prepare_staging(
     cwd: &str,
     staging_root: Option<&Path>,
 ) -> Result<PreparedStaging, String> {
-    let temp_dir = match staging_root {
+    let raw_temp_dir = match staging_root {
         Some(root) => {
             std::fs::create_dir_all(root)
                 .map_err(|e| format!("failed to prepare staging root: {e}"))?;
             tempfile::Builder::new()
-                .prefix("nanocell-stage-")
+                .prefix(STAGING_DIR_PREFIX)
                 .tempdir_in(root)
         }
         None => tempfile::Builder::new()
-            .prefix("nanocell-stage-")
+            .prefix(STAGING_DIR_PREFIX)
             .tempdir(),
     }
     .map_err(|e| format!("failed to create staging directory: {e}"))?;
+    let temp_dir = RetryingTempDir::new(raw_temp_dir);
     let staging_path = temp_dir.path().to_path_buf();
 
     let mut staged_args = raw_args;
@@ -1404,5 +1493,24 @@ mod tests {
             .await
             .unwrap();
         assert!(!rejected.ok);
+    }
+
+    #[test]
+    fn clean_stale_staging_dirs_only_removes_prefixed_subdirs() {
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join("nanocell-stage-old123");
+        let keep_dir = root.path().join("user-data");
+        let keep_file = root.path().join("nanocell-stage-file.txt");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("leftover.bin"), b"junk").unwrap();
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::write(keep_dir.join("keep.txt"), b"ok").unwrap();
+        std::fs::write(&keep_file, b"not-a-dir").unwrap();
+
+        clean_stale_staging_dirs(root.path());
+
+        assert!(!stale.exists(), "stale nanocell-stage-* subdir must be removed");
+        assert!(keep_dir.join("keep.txt").exists(), "unrelated dir must be untouched");
+        assert!(keep_file.exists(), "regular file must be untouched");
     }
 }

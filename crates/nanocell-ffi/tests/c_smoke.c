@@ -178,6 +178,24 @@ int main(int argc, char** argv) {
     nanocell_buffer_free(read_back);
     nanocell_buffer_free(err);
 
+    NanocellBuffer range_buf = nanocell_session_vfs_read_range(
+        sess,
+        (const uint8_t*)path,
+        strlen(path),
+        6,
+        8,
+        &err
+    );
+    if (err.ptr != NULL || range_buf.ptr == NULL || range_buf.len != 8 ||
+        memcmp(range_buf.ptr, "nanocell", 8) != 0) {
+        nanocell_buffer_free(range_buf);
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_vfs_read_range", err);
+    }
+    nanocell_buffer_free(range_buf);
+    nanocell_buffer_free(err);
+
     /* VFS stat / mkdir / list_dir / rm smoke */
     NanocellBuffer stat_buf = nanocell_session_vfs_stat(sess, (const uint8_t*)path, strlen(path), &err);
     if (err.ptr != NULL || !buf_contains(stat_buf, "\"type\":\"file\"")) {
@@ -215,12 +233,25 @@ int main(int argc, char** argv) {
     }
     nanocell_buffer_free(err);
 
-    /* Register PTC callback & verify stubs + network policy */
-    const char* specs = "[{\"name\":\"ping_host\",\"description\":\"ping\"}]";
-    if (nanocell_session_register_ptc_tools(sess, (const uint8_t*)specs, strlen(specs), &err) != NANOCELL_OK) {
+    /* Register PTC callback & verify replace + stubs + network policy */
+    const char* temp_specs = "[{\"name\":\"stale_tool\",\"description\":\"temp\"}]";
+    if (nanocell_session_register_ptc_tools(sess, (const uint8_t*)temp_specs, strlen(temp_specs), &err) != NANOCELL_OK) {
         nanocell_session_destroy(sess);
         nanocell_runtime_destroy(rt);
         fail_with_buf("nanocell_session_register_ptc_tools", err);
+    }
+    nanocell_buffer_free(err);
+    const char* specs = "[{\"name\":\"ping_host\",\"description\":\"ping\"}]";
+    if (nanocell_session_replace_ptc_tools(sess, (const uint8_t*)specs, strlen(specs), &err) != NANOCELL_OK) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_replace_ptc_tools", err);
+    }
+    nanocell_buffer_free(err);
+    if (nanocell_session_replace_staged_tools(sess, NULL, 0, &err) != NANOCELL_OK) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_replace_staged_tools", err);
     }
     nanocell_buffer_free(err);
     if (nanocell_session_set_ptc_handler_ex(sess, smoke_ptc_cb_ex, NULL) != NANOCELL_OK) {
