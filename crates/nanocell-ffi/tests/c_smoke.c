@@ -6,12 +6,18 @@
 
 #include "nanocell_ffi.h"
 
-static void fail_with_buf(const char* stage, NanocellBuffer err) {
-    if (err.ptr != NULL && err.len > 0) {
-        fprintf(stderr, "[c_smoke] %s failed: %.*s\n", stage, (int)err.len, (const char*)err.ptr);
+static void print_buf_snippet(FILE* stream, NanocellBuffer buf) {
+    if (buf.ptr != NULL && buf.len > 0) {
+        fprintf(stream, "%.*s", (int)buf.len, (const char*)buf.ptr);
     } else {
-        fprintf(stderr, "[c_smoke] %s failed\n", stage);
+        fprintf(stream, "<empty>");
     }
+}
+
+static void fail_with_buf(const char* stage, NanocellBuffer err) {
+    fprintf(stderr, "[c_smoke] %s failed: ", stage);
+    print_buf_snippet(stderr, err);
+    fprintf(stderr, "\n");
     nanocell_buffer_free(err);
     exit(1);
 }
@@ -62,19 +68,38 @@ static size_t append_literal(char* dst, size_t cap, size_t offset, const char* s
     return offset;
 }
 
+static void smoke_ptc_cb(
+    void* user_data,
+    const uint8_t* meta_json_ptr,
+    size_t meta_json_len,
+    const uint8_t* binary_ptr,
+    size_t binary_len,
+    NanocellReplySink* reply_sink
+) {
+    (void)user_data;
+    (void)meta_json_ptr;
+    (void)meta_json_len;
+    (void)binary_ptr;
+    (void)binary_len;
+    const char* reply = "{\"ok\":true,\"answer\":42}";
+    nanocell_reply_set_json(reply_sink, (const uint8_t*)reply, strlen(reply));
+}
+
 int main(int argc, char** argv) {
     const char* wasm_dir = (argc >= 2 && argv[1][0] != '\0') ? argv[1] : NULL;
     const char* aot_cache_dir = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : NULL;
 
     uint32_t abi = nanocell_ffi_abi_version();
-    if (abi != 1) {
-        fprintf(stderr, "[c_smoke] unexpected ABI version: %u\n", abi);
+    if (abi != NANOCELL_FFI_ABI_VERSION) {
+        fprintf(stderr, "[c_smoke] unexpected ABI version: %u (expected %u)\n", abi, NANOCELL_FFI_ABI_VERSION);
         return 1;
     }
 
     NanocellBuffer caps = nanocell_ffi_capabilities_json();
     if (!buf_contains(caps, "\"abiVersion\":1")) {
-        fprintf(stderr, "[c_smoke] capabilities JSON missing abiVersion: %.*s\n", (int)caps.len, (const char*)caps.ptr);
+        fprintf(stderr, "[c_smoke] capabilities JSON missing abiVersion: ");
+        print_buf_snippet(stderr, caps);
+        fprintf(stderr, "\n");
         nanocell_buffer_free(caps);
         return 1;
     }
@@ -122,9 +147,9 @@ int main(int argc, char** argv) {
             strlen(path),
             (const uint8_t*)content,
             strlen(content),
-            true,
+            1,
             &err
-        ) != 0) {
+        ) != NANOCELL_OK) {
         nanocell_session_destroy(sess);
         nanocell_runtime_destroy(rt);
         fail_with_buf("nanocell_session_vfs_write", err);
@@ -137,7 +162,8 @@ int main(int argc, char** argv) {
         strlen(path),
         &err
     );
-    if (err.ptr != NULL || read_back.len != strlen(content) || memcmp(read_back.ptr, content, read_back.len) != 0) {
+    if (err.ptr != NULL || read_back.ptr == NULL || read_back.len != strlen(content) ||
+        memcmp(read_back.ptr, content, read_back.len) != 0) {
         nanocell_buffer_free(read_back);
         nanocell_session_destroy(sess);
         nanocell_runtime_destroy(rt);
@@ -146,9 +172,79 @@ int main(int argc, char** argv) {
     nanocell_buffer_free(read_back);
     nanocell_buffer_free(err);
 
-    /* L1 TypeScript smoke test */
+    /* VFS stat / mkdir / list_dir / rm smoke */
+    NanocellBuffer stat_buf = nanocell_session_vfs_stat(sess, (const uint8_t*)path, strlen(path), &err);
+    if (err.ptr != NULL || !buf_contains(stat_buf, "\"type\":\"file\"")) {
+        nanocell_buffer_free(stat_buf);
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_vfs_stat", err);
+    }
+    nanocell_buffer_free(stat_buf);
+    nanocell_buffer_free(err);
+
+    const char* tmp_dir = "/work/tmp_dir";
+    if (nanocell_session_vfs_mkdir(sess, (const uint8_t*)tmp_dir, strlen(tmp_dir), 1, &err) != NANOCELL_OK) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_vfs_mkdir", err);
+    }
+    nanocell_buffer_free(err);
+
+    const char* work_dir = "/work";
+    NanocellBuffer list_buf = nanocell_session_vfs_list_dir(sess, (const uint8_t*)work_dir, strlen(work_dir), &err);
+    if (err.ptr != NULL || !buf_contains(list_buf, "tmp_dir")) {
+        nanocell_buffer_free(list_buf);
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_vfs_list_dir", err);
+    }
+    nanocell_buffer_free(list_buf);
+    nanocell_buffer_free(err);
+
+    if (nanocell_session_vfs_rm(sess, (const uint8_t*)tmp_dir, strlen(tmp_dir), 1, 0, &err) != NANOCELL_OK) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_vfs_rm", err);
+    }
+    nanocell_buffer_free(err);
+
+    /* Register PTC callback & verify stubs + network policy */
+    const char* specs = "[{\"name\":\"ping_host\",\"description\":\"ping\"}]";
+    if (nanocell_session_register_ptc_tools(sess, (const uint8_t*)specs, strlen(specs), &err) != NANOCELL_OK) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_register_ptc_tools", err);
+    }
+    nanocell_buffer_free(err);
+    if (nanocell_session_set_ptc_handler(sess, smoke_ptc_cb, NULL) != NANOCELL_OK) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_set_ptc_handler", err);
+    }
+
+    const char* lang = "py";
+    NanocellBuffer stubs = nanocell_session_generate_stubs(sess, (const uint8_t*)lang, strlen(lang), &err);
+    if (err.ptr != NULL || !buf_contains(stubs, "async def ping_host")) {
+        nanocell_buffer_free(stubs);
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_generate_stubs", err);
+    }
+    nanocell_buffer_free(stubs);
+    nanocell_buffer_free(err);
+
+    const char* net_policy = "{\"allowNetwork\":false}";
+    if (nanocell_session_set_network_policy(sess, (const uint8_t*)net_policy, strlen(net_policy), &err) != NANOCELL_OK) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_set_network_policy", err);
+    }
+    nanocell_buffer_free(err);
+
+    /* L1 TypeScript + PTC smoke test */
     const char* ts_req =
-        "{\"code\":\"const txt: string = fs.readFile('/work/input.txt').trim(); return txt.length;\",\"tier\":\"ts\"}";
+        "{\"code\":\"const txt: string = fs.readFile('/work/input.txt').trim(); const r = await ptc.ping_host({}); return txt.length + r.data.answer;\",\"tier\":\"ts\"}";
     NanocellBuffer ts_res = nanocell_session_exec(
         rt,
         sess,
@@ -159,8 +255,10 @@ int main(int argc, char** argv) {
         NULL,
         &err
     );
-    if (err.ptr != NULL || !buf_contains(ts_res, "\"exitCode\":0") || !buf_contains(ts_res, "\"valueJson\":\"18\"")) {
-        fprintf(stderr, "[c_smoke] unexpected TS result: %.*s\n", (int)ts_res.len, (const char*)ts_res.ptr);
+    if (err.ptr != NULL || !buf_contains(ts_res, "\"exitCode\":0") || !buf_contains(ts_res, "\"valueJson\":\"60\"")) {
+        fprintf(stderr, "[c_smoke] unexpected TS result: ");
+        print_buf_snippet(stderr, ts_res);
+        fprintf(stderr, "\n");
         nanocell_buffer_free(ts_res);
         nanocell_session_destroy(sess);
         nanocell_runtime_destroy(rt);
@@ -182,7 +280,9 @@ int main(int argc, char** argv) {
         &err
     );
     if (err.ptr != NULL || !buf_contains(py_res, "\"exitCode\":0") || !buf_contains(py_res, "42")) {
-        fprintf(stderr, "[c_smoke] unexpected Python result: %.*s\n", (int)py_res.len, (const char*)py_res.ptr);
+        fprintf(stderr, "[c_smoke] unexpected Python result: ");
+        print_buf_snippet(stderr, py_res);
+        fprintf(stderr, "\n");
         nanocell_buffer_free(py_res);
         nanocell_session_destroy(sess);
         nanocell_runtime_destroy(rt);
@@ -191,10 +291,10 @@ int main(int argc, char** argv) {
     nanocell_buffer_free(py_res);
     nanocell_buffer_free(err);
 
-    /* L2 Bash + WASI 0.3 toolbox smoke test when wasmDir is provided */
+    /* L2 Bash + WASI 0.3 toolbox smoke test (including POSIX 127 on unknown cmd) */
     if (wasm_dir != NULL) {
         const char* bash_req =
-            "{\"code\":\"cat /work/input.txt | tr 'a-z' 'A-Z'\",\"tier\":\"bash\"}";
+            "{\"code\":\"cat /work/input.txt | tr 'a-z' 'A-Z'; no_such_cmd_xyz 2>/dev/null; echo EXIT:$?\",\"tier\":\"bash\"}";
         NanocellBuffer bash_res = nanocell_session_exec(
             rt,
             sess,
@@ -205,8 +305,12 @@ int main(int argc, char** argv) {
             NULL,
             &err
         );
-        if (err.ptr != NULL || !buf_contains(bash_res, "\"exitCode\":0") || !buf_contains(bash_res, "HELLO NANOCELL FFI")) {
-            fprintf(stderr, "[c_smoke] unexpected Bash result: %.*s\n", (int)bash_res.len, (const char*)bash_res.ptr);
+        if (err.ptr != NULL || !buf_contains(bash_res, "\"exitCode\":0") ||
+            !buf_contains(bash_res, "HELLO NANOCELL FFI") ||
+            !buf_contains(bash_res, "EXIT:127")) {
+            fprintf(stderr, "[c_smoke] unexpected Bash result: ");
+            print_buf_snippet(stderr, bash_res);
+            fprintf(stderr, "\n");
             nanocell_buffer_free(bash_res);
             nanocell_session_destroy(sess);
             nanocell_runtime_destroy(rt);
@@ -216,8 +320,17 @@ int main(int argc, char** argv) {
         nanocell_buffer_free(err);
     }
 
+    NanocellAbortHandle* abort_h = nanocell_abort_create(rt);
+    if (abort_h == NULL) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_abort_create", err);
+    }
+    nanocell_abort_trigger(abort_h);
+    nanocell_abort_destroy(abort_h);
+
     nanocell_session_destroy(sess);
     nanocell_runtime_destroy(rt);
-    printf("[c_smoke] OK (abi=%u, l1=ts+py, l2=%s)\n", abi, wasm_dir != NULL ? "bash+toolbox" : "skipped");
+    printf("[c_smoke] OK (abi=%u, l1=ts+py+ptc, l2=%s)\n", abi, wasm_dir != NULL ? "bash+toolbox" : "skipped");
     return 0;
 }

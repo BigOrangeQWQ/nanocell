@@ -1,7 +1,6 @@
 #ifndef NANOCELL_FFI_H
 #define NANOCELL_FFI_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,6 +8,19 @@
 extern "C" {
 #endif
 
+#define NANOCELL_FFI_ABI_VERSION 1u
+
+#define NANOCELL_OK 0
+#define NANOCELL_ERR (-1)
+#define NANOCELL_ERR_PANIC (-2)
+
+/*
+ * Owned byte buffer allocated by nanocell-ffi.
+ * Empty buffers have `ptr == NULL, len == 0, cap == 0`.
+ * Callers MUST free non-null buffers once via `nanocell_buffer_free`.
+ * `out_error` parameters are cleared at entry; callers must free any previous
+ * non-null error buffer before reusing the same `NanocellBuffer` variable.
+ */
 typedef struct NanocellBuffer {
     uint8_t* ptr;
     size_t len;
@@ -18,37 +30,45 @@ typedef struct NanocellBuffer {
 typedef struct NanocellRuntimeHandle NanocellRuntimeHandle;
 typedef struct NanocellSessionHandle NanocellSessionHandle;
 typedef struct NanocellAbortHandle NanocellAbortHandle;
+typedef struct NanocellReplySink NanocellReplySink;
 
+/*
+ * Host callbacks run synchronously on a worker thread. `reply_sink` and all input
+ * slices are valid ONLY for the duration of the callback invocation.
+ * `user_data` must be thread-safe and remain valid until the handler is cleared or
+ * the session is destroyed (`set_*_handler(NULL)` and `session_destroy` wait for
+ * in-flight callbacks to finish).
+ */
 typedef void (*NanocellPtcCallback)(
     void* user_data,
     const uint8_t* meta_json_ptr,
     size_t meta_json_len,
     const uint8_t* binary_ptr,
     size_t binary_len,
-    void* reply_sink
+    NanocellReplySink* reply_sink
 );
 
 typedef void (*NanocellStagedCallback)(
     void* user_data,
     const uint8_t* invocation_json_ptr,
     size_t invocation_json_len,
-    void* reply_sink
+    NanocellReplySink* reply_sink
 );
 
 uint32_t nanocell_ffi_abi_version(void);
 NanocellBuffer nanocell_ffi_capabilities_json(void);
 void nanocell_buffer_free(NanocellBuffer buf);
 
-void nanocell_reply_set_json(void* reply_sink, const uint8_t* json_ptr, size_t json_len);
-void nanocell_reply_set_text(void* reply_sink, const uint8_t* text_ptr, size_t text_len);
+void nanocell_reply_set_json(NanocellReplySink* reply_sink, const uint8_t* json_ptr, size_t json_len);
+void nanocell_reply_set_text(NanocellReplySink* reply_sink, const uint8_t* text_ptr, size_t text_len);
 void nanocell_reply_set_binary(
-    void* reply_sink,
+    NanocellReplySink* reply_sink,
     const uint8_t* media_type_ptr,
     size_t media_type_len,
     const uint8_t* data_ptr,
     size_t data_len
 );
-void nanocell_reply_set_error(void* reply_sink, const uint8_t* err_ptr, size_t err_len);
+void nanocell_reply_set_error(NanocellReplySink* reply_sink, const uint8_t* err_ptr, size_t err_len);
 
 NanocellRuntimeHandle* nanocell_runtime_create(
     const uint8_t* config_json_ptr,
@@ -126,7 +146,7 @@ int32_t nanocell_session_vfs_write(
     size_t path_len,
     const uint8_t* data_ptr,
     size_t data_len,
-    bool recursive,
+    uint8_t recursive,
     NanocellBuffer* out_error
 );
 
@@ -155,7 +175,7 @@ int32_t nanocell_session_vfs_mkdir(
     const NanocellSessionHandle* session,
     const uint8_t* path_ptr,
     size_t path_len,
-    bool recursive,
+    uint8_t recursive,
     NanocellBuffer* out_error
 );
 
@@ -163,8 +183,8 @@ int32_t nanocell_session_vfs_rm(
     const NanocellSessionHandle* session,
     const uint8_t* path_ptr,
     size_t path_len,
-    bool recursive,
-    bool force,
+    uint8_t recursive,
+    uint8_t force,
     NanocellBuffer* out_error
 );
 
