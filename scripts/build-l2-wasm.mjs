@@ -13,13 +13,9 @@
  *   node scripts/build-l2-wasm.mjs --component brush --brush-dir ../brush
  */
 
-import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
+import { repoRoot, runCommand } from './_lib.mjs';
 
 const WASM_TARGET = 'wasm32-wasip3';
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
@@ -165,17 +161,7 @@ function buildComponent(name, { toolchain, outDir, brushDir }) {
     }
 
     console.log(`[build-l2-wasm] (${name}) cargo ${cargoArgs.join(' ')}`);
-    const res = spawnSync('cargo', cargoArgs, {
-      cwd: repoRoot,
-      env,
-      stdio: 'inherit',
-    });
-    if (res.error) {
-      throw new Error(`Failed to execute cargo: ${res.error.message}`);
-    }
-    if (res.status !== 0) {
-      process.exit(res.status ?? 1);
-    }
+    runCommand('cargo', cargoArgs, { cwd: repoRoot, env });
   } finally {
     if (originalBrushManifest !== null) {
       fs.writeFileSync(manifestAbs, originalBrushManifest, 'utf8');

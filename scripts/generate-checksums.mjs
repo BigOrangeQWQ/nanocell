@@ -7,15 +7,9 @@
  *   node scripts/generate-checksums.mjs --out dist/SHA256SUMS.txt --dir dist/release-assets
  */
 
-import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-
-function sha256File(filePath) {
-  const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
-  return hash.digest('hex');
-}
+import { sha256File } from './_lib.mjs';
 
 const argv = process.argv.slice(2);
 let outPath = null;

@@ -100,6 +100,10 @@ jobs:
       - name: Package L2 WASI 0.3 toolbox
         run: node scripts/package-toolbox.mjs
 
+      - name: Verify L2 toolbox ZIP archive integrity (Linux)
+        if: ${{ runner.os == 'Linux' }}
+        run: unzip -t dist/toolbox/nanocell-l2-toolbox-*.zip
+
       - name: Run standalone C11 FFI smoke test (L1 + L2)
         run: node scripts/test-ffi-smoke.mjs --from-dist
 

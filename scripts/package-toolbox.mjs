@@ -10,14 +10,9 @@
  *   node scripts/package-toolbox.mjs --override-dir dist/l2-overrides --version l2-dev
  */
 
-import { spawnSync } from 'node:child_process';
-import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
+import { createArchive, readGitSha, repoRoot, sha256File } from './_lib.mjs';
 
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 
@@ -37,34 +32,9 @@ const REQUIRED_COMPONENTS = [
   { file: 'git.wasm', source: 'in-repo', commands: ['git'] },
 ];
 
-function sha256File(filePath) {
-  const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
-  return hash.digest('hex');
-}
-
-function runCommand(cmd, args, cwd = repoRoot) {
-  const res = spawnSync(cmd, args, { cwd, stdio: 'inherit' });
-  if (res.error) {
-    throw new Error(`Failed to execute '${cmd}': ${res.error.message}`);
-  }
-  if (res.status !== 0) {
-    process.exit(res.status ?? 1);
-  }
-}
-
-function readGitSha() {
-  const res = spawnSync('git', ['rev-parse', 'HEAD'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-  });
-  return res.status === 0 ? res.stdout.trim() : null;
-}
-
 function assertToolboxListSyncedWithCode() {
   const expectedFiles = new Set(REQUIRED_COMPONENTS.map((c) => c.file));
 
-  // Cross-check TypeScript toolbox list (`DEFAULT_TOOLBOX_WASM_FILES`).
   const toolboxTs = fs.readFileSync(
     path.join(repoRoot, 'packages/runtime-brush/src/toolbox.ts'),
     'utf8'
@@ -79,7 +49,6 @@ function assertToolboxListSyncedWithCode() {
     [...tsBlockMatch[1].matchAll(/'([^']+\.wasm)'/g)].map((m) => m[1])
   );
 
-  // Cross-check Rust registry (`crates/nanocell-engine/src/registry.rs`) + `brush.wasm` (`engine.rs`).
   const registryRs = fs.readFileSync(
     path.join(repoRoot, 'crates/nanocell-engine/src/registry.rs'),
     'utf8'
@@ -138,35 +107,6 @@ function validateWasmBinary(filePath) {
   return stat.size;
 }
 
-function createArchive({ archivePath, parentDir, entryName, format }) {
-  fs.rmSync(archivePath, { force: true });
-  if (format === 'tar.gz') {
-    runCommand('tar', ['-czf', archivePath, '-C', parentDir, entryName]);
-    return;
-  }
-  if (format === 'zip') {
-    const bsdtar = spawnSync('tar', ['-a', '-cf', archivePath, '-C', parentDir, entryName], {
-      cwd: repoRoot,
-      stdio: 'pipe',
-    });
-    if (bsdtar.status === 0 && fs.existsSync(archivePath)) {
-      return;
-    }
-    if (process.platform === 'win32') {
-      const src = path.join(parentDir, entryName);
-      runCommand('pwsh', [
-        '-NoProfile',
-        '-Command',
-        `Compress-Archive -Path '${src.replace(/'/g, "''")}' -DestinationPath '${archivePath.replace(/'/g, "''")}' -Force`,
-      ]);
-      return;
-    }
-    runCommand('zip', ['-r', '-q', archivePath, entryName], parentDir);
-    return;
-  }
-  throw new Error(`Unsupported archive format: ${format}`);
-}
-
 const argv = process.argv.slice(2);
 let verifyOnly = false;
 let versionOverride = null;
@@ -198,6 +138,10 @@ for (let i = 0; i < argv.length; i++) {
 
 assertToolboxListSyncedWithCode();
 
+if (overrideDir && !fs.existsSync(overrideDir)) {
+  throw new Error(`--override-dir does not exist: ${overrideDir}`);
+}
+
 const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
 const rootCargo = fs.readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
 const aotRs = fs.readFileSync(path.join(repoRoot, 'crates/nanocell-engine/src/aot.rs'), 'utf8');
@@ -208,10 +152,14 @@ const engineTagMatch = aotRs.match(/pub const ENGINE_CONFIG_TAG:\s*&str\s*=\s*"(
 
 const resolvedComponents = [];
 let totalBytes = 0;
+let overrideMatches = 0;
 
 for (const spec of REQUIRED_COMPONENTS) {
   const overridePath = overrideDir ? path.join(overrideDir, spec.file) : null;
   const useOverride = Boolean(overridePath && fs.existsSync(overridePath));
+  if (useOverride) {
+    overrideMatches++;
+  }
   const resolvedPath = useOverride ? overridePath : path.join(wasmDir, spec.file);
   const size = validateWasmBinary(resolvedPath);
   totalBytes += size;
@@ -224,6 +172,12 @@ for (const spec of REQUIRED_COMPONENTS) {
     sha256: sha256File(resolvedPath),
     commands: spec.commands,
   });
+}
+
+if (overrideDir && overrideMatches === 0) {
+  throw new Error(
+    `--override-dir '${overrideDir}' did not contain any recognized L2 .wasm component.`
+  );
 }
 
 if (verifyOnly) {

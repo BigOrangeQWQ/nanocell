@@ -1,16 +1,13 @@
 #!/usr/bin/env node
 /**
  * Verify that `crates/nanocell-ffi/include/nanocell_ffi.h` stays in exact
- * 1:1 sync with the exported `extern "C"` symbols and parameter arities in
- * `crates/nanocell-ffi/src/lib.rs`.
+ * 1:1 sync with the exported `extern "C"` symbols, parameter arities, and
+ * ABI version constant in `crates/nanocell-ffi/src/lib.rs`.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
+import { repoRoot } from './_lib.mjs';
 
 const rustPath = path.join(repoRoot, 'crates/nanocell-ffi/src/lib.rs');
 const headerPath = path.join(repoRoot, 'crates/nanocell-ffi/include/nanocell_ffi.h');
@@ -22,6 +19,23 @@ function stripComments(src) {
   return src
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '');
+}
+
+/** Extract balanced parenthesized text starting at `openIdx` (which must be `'('`). */
+function readBalancedParens(src, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        return { inner: src.slice(openIdx + 1, i), endIdx: i };
+      }
+    }
+  }
+  return null;
 }
 
 function countParams(paramListText) {
@@ -56,11 +70,17 @@ function countParams(paramListText) {
 function extractRustExports(src) {
   const clean = stripComments(src);
   const exports = new Map();
+  // Allow arbitrary intervening Rust attributes between `#[unsafe(no_mangle)]` and `pub extern "C" fn`.
   const re =
-    /#\[(?:unsafe\()?no_mangle\)?\]\s*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([a-zA-Z0-9_]+)\s*\(([^)]*)\)/g;
+    /#\[(?:unsafe\()?no_mangle\)?\](?:\s*#\[[^\]]*\])*\s*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([a-zA-Z0-9_]+)\s*\(/g;
   for (const match of clean.matchAll(re)) {
     const name = match[1];
-    const params = countParams(match[2]);
+    const openIdx = match.index + match[0].length - 1;
+    const balanced = readBalancedParens(clean, openIdx);
+    if (!balanced) {
+      throw new Error(`Unbalanced parameter list in Rust FFI export '${name}'`);
+    }
+    const params = countParams(balanced.inner);
     if (exports.has(name)) {
       throw new Error(`Duplicate Rust FFI export detected: ${name}`);
     }
@@ -69,24 +89,55 @@ function extractRustExports(src) {
   return exports;
 }
 
+function stripTypedefs(src) {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    if (src.slice(i).startsWith('typedef') && (i === 0 || !/[a-zA-Z0-9_]/.test(src[i - 1])) && /\s/.test(src[i + 7] ?? '')) {
+      let braceDepth = 0;
+      while (i < src.length) {
+        if (src[i] === '{') braceDepth++;
+        else if (src[i] === '}') braceDepth--;
+        else if (src[i] === ';' && braceDepth === 0) {
+          i++;
+          break;
+        }
+        i++;
+      }
+    } else {
+      out += src[i++];
+    }
+  }
+  return out;
+}
+
 function extractHeaderDeclarations(src) {
-  const clean = stripComments(src)
-    .replace(/^\s*#.*$/gm, '')
+  const noComments = stripComments(src).replace(/^\s*#.*$/gm, '');
+  const noTypedefs = stripTypedefs(noComments)
     .replace(/extern\s+"C"\s*\{/g, '')
-    .replace(/\}/g, '')
-    .replace(/typedef[\s\S]*?;/g, '');
+    .replace(/\}/g, '');
   const decls = new Map();
-  for (const rawStmt of clean.split(';')) {
+  for (const rawStmt of noTypedefs.split(';')) {
     const stmt = rawStmt.trim();
     if (!stmt) {
       continue;
     }
-    const match = stmt.match(/\b(nanocell_[a-zA-Z0-9_]+)\s*\(([^)]*)\)\s*$/);
+    const match = stmt.match(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/);
     if (!match) {
       continue;
     }
-    const name = match[1];
-    const params = countParams(match[2]);
+    // Locate the declared function identifier immediately before the parameter list.
+    const fnMatch = stmt.match(/\b(nanocell_[a-zA-Z0-9_]+)\s*\(/);
+    if (!fnMatch) {
+      continue;
+    }
+    const name = fnMatch[1];
+    const openIdx = fnMatch.index + fnMatch[0].length - 1;
+    const balanced = readBalancedParens(stmt, openIdx);
+    if (!balanced || stmt.slice(balanced.endIdx + 1).trim() !== '') {
+      continue;
+    }
+    const params = countParams(balanced.inner);
     if (decls.has(name)) {
       throw new Error(`Duplicate C header declaration detected: ${name}`);
     }
@@ -107,6 +158,14 @@ if (!headerSrc.includes('#ifdef __cplusplus') || !headerSrc.includes('extern "C"
 const abiVersionMatch = rustSrc.match(/pub const NANOCELL_FFI_ABI_VERSION:\s*u32\s*=\s*(\d+)\s*;/);
 if (!abiVersionMatch) {
   errors.push('Missing NANOCELL_FFI_ABI_VERSION constant in crates/nanocell-ffi/src/lib.rs.');
+}
+const headerAbiMatch = headerSrc.match(/#define\s+NANOCELL_FFI_ABI_VERSION\s+(\d+)u?/);
+if (!headerAbiMatch) {
+  errors.push('Missing #define NANOCELL_FFI_ABI_VERSION in crates/nanocell-ffi/include/nanocell_ffi.h.');
+} else if (abiVersionMatch && headerAbiMatch[1] !== abiVersionMatch[1]) {
+  errors.push(
+    `ABI version mismatch: Rust has ${abiVersionMatch[1]}, nanocell_ffi.h has ${headerAbiMatch[1]}.`
+  );
 }
 
 const rustExports = extractRustExports(rustSrc);

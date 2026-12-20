@@ -12,119 +12,17 @@
  *   node scripts/build-ffi.mjs --target x86_64-unknown-linux-gnu --glibc 2.28 --archive
  */
 
-import { spawnSync } from 'node:child_process';
-import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
-
-const TARGET_MAP = {
-  'aarch64-apple-darwin': {
-    platformTag: 'darwin-arm64',
-    os: 'darwin',
-    arch: 'arm64',
-    libName: 'libnanocell_ffi.dylib',
-    importLibName: null,
-    symbolsName: null,
-    archiveExt: 'tar.gz',
-  },
-  'x86_64-apple-darwin': {
-    platformTag: 'darwin-x64',
-    os: 'darwin',
-    arch: 'x64',
-    libName: 'libnanocell_ffi.dylib',
-    importLibName: null,
-    symbolsName: null,
-    archiveExt: 'tar.gz',
-  },
-  'x86_64-unknown-linux-gnu': {
-    platformTag: 'linux-x64-gnu',
-    os: 'linux',
-    arch: 'x64',
-    libName: 'libnanocell_ffi.so',
-    importLibName: null,
-    symbolsName: null,
-    archiveExt: 'tar.gz',
-  },
-  'aarch64-unknown-linux-gnu': {
-    platformTag: 'linux-arm64-gnu',
-    os: 'linux',
-    arch: 'arm64',
-    libName: 'libnanocell_ffi.so',
-    importLibName: null,
-    symbolsName: null,
-    archiveExt: 'tar.gz',
-  },
-  'x86_64-pc-windows-msvc': {
-    platformTag: 'win32-x64-msvc',
-    os: 'win32',
-    arch: 'x64',
-    libName: 'nanocell_ffi.dll',
-    importLibName: 'nanocell_ffi.dll.lib',
-    symbolsName: 'nanocell_ffi.pdb',
-    archiveExt: 'zip',
-  },
-  'aarch64-pc-windows-msvc': {
-    platformTag: 'win32-arm64-msvc',
-    os: 'win32',
-    arch: 'arm64',
-    libName: 'nanocell_ffi.dll',
-    importLibName: 'nanocell_ffi.dll.lib',
-    symbolsName: 'nanocell_ffi.pdb',
-    archiveExt: 'zip',
-  },
-};
-
-function detectHostTarget() {
-  if (process.platform === 'darwin' && process.arch === 'arm64') {
-    return 'aarch64-apple-darwin';
-  }
-  if (process.platform === 'darwin' && process.arch === 'x64') {
-    return 'x86_64-apple-darwin';
-  }
-  if (process.platform === 'linux' && process.arch === 'x64') {
-    return 'x86_64-unknown-linux-gnu';
-  }
-  if (process.platform === 'linux' && process.arch === 'arm64') {
-    return 'aarch64-unknown-linux-gnu';
-  }
-  if (process.platform === 'win32' && process.arch === 'x64') {
-    return 'x86_64-pc-windows-msvc';
-  }
-  if (process.platform === 'win32' && process.arch === 'arm64') {
-    return 'aarch64-pc-windows-msvc';
-  }
-  throw new Error(
-    `Unsupported host platform ${process.platform}-${process.arch}. Pass --target explicitly.`
-  );
-}
-
-function sha256File(filePath) {
-  const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
-  return hash.digest('hex');
-}
-
-function runCommand(cmd, args, cwd = repoRoot) {
-  const res = spawnSync(cmd, args, { cwd, stdio: 'inherit' });
-  if (res.error) {
-    throw new Error(`Failed to execute '${cmd}': ${res.error.message}`);
-  }
-  if (res.status !== 0) {
-    process.exit(res.status ?? 1);
-  }
-}
-
-function readGitSha() {
-  const res = spawnSync('git', ['rev-parse', 'HEAD'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-  });
-  return res.status === 0 ? res.stdout.trim() : null;
-}
+import {
+  TARGET_MAP,
+  createArchive,
+  detectHostTarget,
+  readGitSha,
+  repoRoot,
+  runCommand,
+  sha256File,
+} from './_lib.mjs';
 
 function readMetadataFromRepo() {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
@@ -188,36 +86,6 @@ function collectFilesRecursive(baseDir, currentDir = baseDir) {
   return results;
 }
 
-function createArchive({ archivePath, parentDir, entryName, format }) {
-  fs.rmSync(archivePath, { force: true });
-  if (format === 'tar.gz') {
-    runCommand('tar', ['-czf', archivePath, '-C', parentDir, entryName]);
-    return;
-  }
-  if (format === 'zip') {
-    // Prefer bsdtar `-a` (bundled on Windows 10/11 and macOS) and fall back to zip / PowerShell.
-    const bsdtar = spawnSync('tar', ['-a', '-cf', archivePath, '-C', parentDir, entryName], {
-      cwd: repoRoot,
-      stdio: 'pipe',
-    });
-    if (bsdtar.status === 0 && fs.existsSync(archivePath)) {
-      return;
-    }
-    if (process.platform === 'win32') {
-      const src = path.join(parentDir, entryName);
-      runCommand('pwsh', [
-        '-NoProfile',
-        '-Command',
-        `Compress-Archive -Path '${src.replace(/'/g, "''")}' -DestinationPath '${archivePath.replace(/'/g, "''")}' -Force`,
-      ]);
-      return;
-    }
-    runCommand('zip', ['-r', '-q', archivePath, entryName], parentDir);
-    return;
-  }
-  throw new Error(`Unsupported archive format: ${format}`);
-}
-
 const argv = process.argv.slice(2);
 let rustTarget = null;
 let explicitTargetFlag = false;
@@ -227,6 +95,7 @@ let shouldArchive = false;
 let versionOverride = null;
 let outDirArg = path.join(repoRoot, 'dist', 'ffi');
 let glibcVersion = null;
+let glibcBaselineLabel = null;
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -239,6 +108,8 @@ for (let i = 0; i < argv.length; i++) {
     outDirArg = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--glibc' && i + 1 < argv.length) {
     glibcVersion = argv[++i];
+  } else if (arg === '--glibc-baseline' && i + 1 < argv.length) {
+    glibcBaselineLabel = argv[++i];
   } else if (arg === '--debug') {
     isDebug = true;
   } else if (arg === '--stage-only') {
@@ -247,7 +118,7 @@ for (let i = 0; i < argv.length; i++) {
     shouldArchive = true;
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/build-ffi.mjs [--target <triple>] [--version <semver>] [--out-dir <dir>] [--glibc <ver>] [--debug] [--stage-only] [--archive]'
+      'Usage: node scripts/build-ffi.mjs [--target <triple>] [--version <semver>] [--out-dir <dir>] [--glibc <ver>] [--glibc-baseline <ver>] [--debug] [--stage-only] [--archive]'
     );
     process.exit(0);
   } else {
@@ -307,9 +178,11 @@ fs.mkdirSync(includeDir, { recursive: true });
 const stagedLib = path.join(libDir, info.libName);
 fs.copyFileSync(builtLib, stagedLib);
 
-// Normalize macOS dylib install_name so downstream loaders can resolve via @rpath.
+// Normalize macOS dylib install_name and immediately re-sign ad-hoc so Apple Silicon
+// does not reject the modified Mach-O signature with SIGKILL (Code Signature Invalid).
 if (info.os === 'darwin' && process.platform === 'darwin') {
   runCommand('install_name_tool', ['-id', `@rpath/${info.libName}`, stagedLib]);
+  runCommand('codesign', ['--force', '--sign', '-', stagedLib]);
 }
 
 if (info.importLibName) {
@@ -344,7 +217,7 @@ const manifest = {
   target: effectiveTarget,
   platformTag: info.platformTag,
   profile,
-  glibcBaseline: glibcVersion ?? null,
+  glibcBaseline: glibcVersion ?? glibcBaselineLabel ?? null,
   wasmtimeVersion: meta.wasmtimeVersion,
   engineConfigTag: meta.engineConfigTag,
   gitSha: readGitSha(),

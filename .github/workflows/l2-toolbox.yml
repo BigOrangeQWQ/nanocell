@@ -49,7 +49,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: l2-toolbox-${{ github.ref }}
@@ -104,10 +104,17 @@ jobs:
           node-version: "24"
 
       - name: Cross-compile ${{ matrix.component }} to wasm32-wasip3
+        env:
+          COMPONENT: ${{ matrix.component }}
+          NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain || 'nightly' }}
         run: |
+          if [[ ! "$NIGHTLY_TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid nightly_toolchain: $NIGHTLY_TOOLCHAIN" >&2
+            exit 1
+          fi
           node scripts/build-l2-wasm.mjs \
-            --component "${{ matrix.component }}" \
-            --toolchain "${{ inputs.nightly_toolchain || 'nightly' }}" \
+            --component "$COMPONENT" \
+            --toolchain "$NIGHTLY_TOOLCHAIN" \
             --out-dir dist/l2-overrides
 
       - name: Upload built component
@@ -149,11 +156,17 @@ jobs:
 
       - name: Cross-compile brush to wasm32-wasip3
         working-directory: nanocell
+        env:
+          NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain || 'nightly' }}
         run: |
+          if [[ ! "$NIGHTLY_TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid nightly_toolchain: $NIGHTLY_TOOLCHAIN" >&2
+            exit 1
+          fi
           node scripts/build-l2-wasm.mjs \
             --component brush \
             --brush-dir ../brush \
-            --toolchain "${{ inputs.nightly_toolchain || 'nightly' }}" \
+            --toolchain "$NIGHTLY_TOOLCHAIN" \
             --out-dir dist/l2-overrides
 
       - name: Upload built brush.wasm
@@ -165,6 +178,8 @@ jobs:
 
   assemble-and-verify:
     name: Assemble & Verify L2 Toolbox
+    permissions:
+      contents: write
     needs: [build-in-repo-components, build-brush]
     if: ${{ !failure() && !cancelled() && needs.build-in-repo-components.result == 'success' && (needs.build-brush.result == 'success' || needs.build-brush.result == 'skipped') }}
     runs-on: ubuntu-latest
@@ -194,24 +209,35 @@ jobs:
 
       - name: Resolve toolbox version
         id: ver
+        env:
+          INPUT_TOOLBOX_VERSION: ${{ inputs.toolbox_version }}
         run: |
-          if [[ -n "${{ inputs.toolbox_version }}" ]]; then
-            VER="${{ inputs.toolbox_version }}"
+          if [[ -n "$INPUT_TOOLBOX_VERSION" ]]; then
+            VER="$INPUT_TOOLBOX_VERSION"
           else
             VER=$(node -p "require('./package.json').version")
           fi
           VER="${VER#v}"
+          if [[ ! "$VER" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "Invalid toolbox version label: $VER" >&2
+            exit 1
+          fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Package assembled L2 toolbox
+        env:
+          TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           node scripts/package-toolbox.mjs \
             --override-dir dist/l2-overrides \
-            --version "${{ steps.ver.outputs.version }}"
+            --version "$TOOLBOX_VERSION"
+          unzip -t dist/toolbox/nanocell-l2-toolbox-*.zip
 
       - name: Build nanocell-ffi and smoke-test assembled toolbox
+        env:
+          TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          node scripts/build-ffi.mjs --version "${{ steps.ver.outputs.version }}" --archive
+          node scripts/build-ffi.mjs --version "$TOOLBOX_VERSION" --archive
           node scripts/test-ffi-smoke.mjs --from-dist
 
       - name: Generate toolbox checksums
@@ -238,10 +264,12 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          TAG="l2-toolbox-v${{ steps.ver.outputs.version }}"
+          TAG="l2-toolbox-v${TOOLBOX_VERSION}"
           gh release create "$TAG" \
-            --title "Nanocell L2 Toolbox v${{ steps.ver.outputs.version }}" \
+            --target "$GITHUB_SHA" \
+            --title "Nanocell L2 Toolbox v${TOOLBOX_VERSION}" \
             --generate-notes \
             dist/toolbox/nanocell-l2-toolbox-*.tar.gz \
             dist/toolbox/nanocell-l2-toolbox-*.zip \

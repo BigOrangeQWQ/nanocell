@@ -9,71 +9,19 @@
  *   node scripts/test-ffi-smoke.mjs --ffi-archive dist/ffi/nanocell-ffi-0.2.2-linux-x64-gnu.tar.gz --toolbox-archive dist/toolbox/nanocell-l2-toolbox-0.2.2.tar.gz
  */
 
-import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  TARGET_MAP,
+  commandExists,
+  detectHostTarget,
+  extractArchive,
+  repoRoot,
+  runCommand,
+} from './_lib.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
 const smokeSrc = path.join(repoRoot, 'crates/nanocell-ffi/tests/c_smoke.c');
-
-function runCommand(cmd, args, opts = {}) {
-  const res = spawnSync(cmd, args, { stdio: 'inherit', ...opts });
-  if (res.error) {
-    throw new Error(`Failed to execute '${cmd}': ${res.error.message}`);
-  }
-  if (res.status !== 0) {
-    process.exit(res.status ?? 1);
-  }
-}
-
-function commandExists(cmd) {
-  const probe = spawnSync(cmd, ['--version'], { stdio: 'pipe' });
-  if (!probe.error) {
-    return true;
-  }
-  // MSVC `cl` exits non-zero on `--version` but spawns without ENOENT when present.
-  return probe.error.code !== 'ENOENT';
-}
-
-function extractArchive(archivePath, destDir) {
-  fs.mkdirSync(destDir, { recursive: true });
-  if (archivePath.endsWith('.tar.gz') || archivePath.endsWith('.tgz')) {
-    runCommand('tar', ['-xzf', archivePath, '-C', destDir]);
-  } else if (archivePath.endsWith('.zip')) {
-    const bsdtar = spawnSync('tar', ['-xf', archivePath, '-C', destDir], { stdio: 'pipe' });
-    if (bsdtar.status !== 0) {
-      if (process.platform === 'win32') {
-        runCommand('pwsh', [
-          '-NoProfile',
-          '-Command',
-          `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
-        ]);
-      } else {
-        runCommand('unzip', ['-q', archivePath, '-d', destDir]);
-      }
-    }
-  } else {
-    throw new Error(`Unsupported archive extension: ${archivePath}`);
-  }
-  const entries = fs.readdirSync(destDir, { withFileTypes: true }).filter((e) => e.isDirectory());
-  if (entries.length !== 1) {
-    throw new Error(`Expected single top-level directory in ${archivePath}, found ${entries.length}`);
-  }
-  return path.join(destDir, entries[0].name);
-}
-
-function detectPlatformTag() {
-  if (process.platform === 'darwin' && process.arch === 'arm64') return 'darwin-arm64';
-  if (process.platform === 'darwin' && process.arch === 'x64') return 'darwin-x64';
-  if (process.platform === 'linux' && process.arch === 'x64') return 'linux-x64-gnu';
-  if (process.platform === 'linux' && process.arch === 'arm64') return 'linux-arm64-gnu';
-  if (process.platform === 'win32' && process.arch === 'x64') return 'win32-x64-msvc';
-  if (process.platform === 'win32' && process.arch === 'arm64') return 'win32-arm64-msvc';
-  throw new Error(`Unsupported host platform: ${process.platform}-${process.arch}`);
-}
 
 const argv = process.argv.slice(2);
 let ffiDir = null;
@@ -125,10 +73,12 @@ function findSingleArchive(dirPath, predicate, label) {
   return matches[0];
 }
 
+const hostInfo = TARGET_MAP[detectHostTarget()];
+
 if (fromDist) {
-  const tag = detectPlatformTag();
+  const tag = hostInfo.platformTag;
   if (!ffiArchive && !ffiDir) {
-    const ext = process.platform === 'win32' ? '.zip' : '.tar.gz';
+    const ext = `.${hostInfo.archiveExt}`;
     ffiArchive = findSingleArchive(
       path.join(repoRoot, 'dist/ffi'),
       (name) => name.startsWith('nanocell-ffi-') && name.endsWith(`-${tag}${ext}`),
@@ -139,7 +89,7 @@ if (fromDist) {
     }
   }
   if (!skipL2 && !toolboxArchive && !wasmDir) {
-    const ext = process.platform === 'win32' ? '.zip' : '.tar.gz';
+    const ext = `.${hostInfo.archiveExt}`;
     toolboxArchive = findSingleArchive(
       path.join(repoRoot, 'dist/toolbox'),
       (name) => name.startsWith('nanocell-l2-toolbox-') && name.endsWith(ext),
@@ -156,8 +106,11 @@ try {
     resolvedFfiDir = extractArchive(ffiArchive, path.join(workDir, 'ffi-extracted'));
   } else if (!resolvedFfiDir) {
     const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-    const tag = detectPlatformTag();
-    resolvedFfiDir = path.join(repoRoot, 'dist/ffi', `nanocell-ffi-${rootPkg.version}-${tag}`);
+    resolvedFfiDir = path.join(
+      repoRoot,
+      'dist/ffi',
+      `nanocell-ffi-${rootPkg.version}-${hostInfo.platformTag}`
+    );
   }
 
   const includeDir = path.join(resolvedFfiDir, 'include');
@@ -244,6 +197,9 @@ try {
   const runArgs = resolvedWasmDir ? [resolvedWasmDir, aotCacheDir] : [];
   console.log(`[test-ffi-smoke] running ${path.basename(exePath)}`);
   runCommand(exePath, runArgs, { cwd: buildDir });
+} catch (err) {
+  console.error(`[test-ffi-smoke] ${err.message}`);
+  process.exitCode = err.exitCode ?? 1;
 } finally {
   fs.rmSync(workDir, { recursive: true, force: true });
 }
