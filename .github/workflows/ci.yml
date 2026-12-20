@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -45,9 +48,13 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-rust-test
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -62,6 +69,9 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter @nanocell/vfs build
+
+      - name: Run cargo clippy
+        run: cargo clippy -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
 
       - name: Run cargo test
         run: cargo test --workspace --release
@@ -84,6 +94,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-ffi-smoke-${{ matrix.os }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -96,6 +108,9 @@ jobs:
 
       - name: Build and package nanocell-ffi SDK
         run: node scripts/build-ffi.mjs --archive
+
+      - name: Run Rust FFI unit tests
+        run: cargo test -p nanocell-ffi --lib --release
 
       - name: Package L2 WASI 0.3 toolbox
         run: node scripts/package-toolbox.mjs
@@ -121,6 +136,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-conformance
 
       - name: Fetch vercel-labs/just-bash fixtures
         run: |
@@ -177,6 +194,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-node-test
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

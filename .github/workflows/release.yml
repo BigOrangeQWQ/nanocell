@@ -18,8 +18,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -256,6 +255,9 @@ jobs:
 
   publish:
     name: Publish npm & GitHub Release
+    permissions:
+      contents: write
+      id-token: write
     needs: [prepare, build-native-linux, build-native-desktop, package-toolbox]
     runs-on: ubuntu-latest
     steps:
