@@ -20,7 +20,7 @@ use nanocell_engine::{HostCommandHandler, HostCommandRequest, HostCommandRespons
 use nanocell_vfs::{FileType, VfsError, VfsErrorCode};
 
 use crate::l1_common::{
-    L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, resolve_vfs_path,
+    CancelToken, L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, resolve_vfs_path,
     without_monty_tracking,
 };
 use crate::ptc::{PtcPayload, PtcToolHandler, PtcToolRequest, PtcToolResponse, is_valid_identifier};
@@ -1439,6 +1439,7 @@ pub async fn exec_monty(
                                         args: args_json,
                                         binary_input,
                                         cwd: opts.cwd.clone(),
+                                        cancel_token: CancelToken::new(),
                                     };
                                     let h_opt = opts.ptc_handler.clone();
                                     tokio_handle.spawn(async move {
@@ -1575,6 +1576,7 @@ pub async fn exec_monty(
                                         args: serde_json::Value::Object(map),
                                         binary_input: None,
                                         cwd: opts.cwd.clone(),
+                                        cancel_token: CancelToken::new(),
                                     };
                                     let h_opt = opts.ptc_handler.clone();
                                     tokio_handle.spawn(async move {

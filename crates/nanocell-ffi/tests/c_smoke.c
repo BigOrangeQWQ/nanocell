@@ -68,12 +68,13 @@ static size_t append_literal(char* dst, size_t cap, size_t offset, const char* s
     return offset;
 }
 
-static void smoke_ptc_cb(
+static void smoke_ptc_cb_ex(
     void* user_data,
     const uint8_t* meta_json_ptr,
     size_t meta_json_len,
     const uint8_t* binary_ptr,
     size_t binary_len,
+    const NanocellCancelToken* cancel_token,
     NanocellReplySink* reply_sink
 ) {
     (void)user_data;
@@ -81,6 +82,11 @@ static void smoke_ptc_cb(
     (void)meta_json_len;
     (void)binary_ptr;
     (void)binary_len;
+    if (cancel_token == NULL || nanocell_cancel_is_requested(cancel_token) != 0) {
+        const char* err = "unexpected cancellation";
+        nanocell_reply_set_error(reply_sink, (const uint8_t*)err, strlen(err));
+        return;
+    }
     const char* reply = "{\"ok\":true,\"answer\":42}";
     nanocell_reply_set_json(reply_sink, (const uint8_t*)reply, strlen(reply));
 }
@@ -217,10 +223,15 @@ int main(int argc, char** argv) {
         fail_with_buf("nanocell_session_register_ptc_tools", err);
     }
     nanocell_buffer_free(err);
-    if (nanocell_session_set_ptc_handler(sess, smoke_ptc_cb, NULL) != NANOCELL_OK) {
+    if (nanocell_session_set_ptc_handler_ex(sess, smoke_ptc_cb_ex, NULL) != NANOCELL_OK) {
         nanocell_session_destroy(sess);
         nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_set_ptc_handler", err);
+        fail_with_buf("nanocell_session_set_ptc_handler_ex", err);
+    }
+    if (nanocell_session_abort_all(sess) != NANOCELL_OK) {
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+        fail_with_buf("nanocell_session_abort_all", err);
     }
 
     const char* lang = "py";

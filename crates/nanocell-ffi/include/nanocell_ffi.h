@@ -30,11 +30,12 @@ typedef struct NanocellBuffer {
 typedef struct NanocellRuntimeHandle NanocellRuntimeHandle;
 typedef struct NanocellSessionHandle NanocellSessionHandle;
 typedef struct NanocellAbortHandle NanocellAbortHandle;
+typedef struct NanocellCancelToken NanocellCancelToken;
 typedef struct NanocellReplySink NanocellReplySink;
 
 /*
- * Host callbacks run synchronously on a worker thread. `reply_sink` and all input
- * slices are valid ONLY for the duration of the callback invocation.
+ * Host callbacks run synchronously on a worker thread. `reply_sink`, `cancel_token`,
+ * and all input slices are valid ONLY for the duration of the callback invocation.
  * `user_data` must be thread-safe and remain valid until the handler is cleared or
  * the session is destroyed (`set_*_handler(NULL)` and `session_destroy` wait for
  * in-flight callbacks to finish).
@@ -48,10 +49,28 @@ typedef void (*NanocellPtcCallback)(
     NanocellReplySink* reply_sink
 );
 
+typedef void (*NanocellPtcCallbackEx)(
+    void* user_data,
+    const uint8_t* meta_json_ptr,
+    size_t meta_json_len,
+    const uint8_t* binary_ptr,
+    size_t binary_len,
+    const NanocellCancelToken* cancel_token,
+    NanocellReplySink* reply_sink
+);
+
 typedef void (*NanocellStagedCallback)(
     void* user_data,
     const uint8_t* invocation_json_ptr,
     size_t invocation_json_len,
+    NanocellReplySink* reply_sink
+);
+
+typedef void (*NanocellStagedCallbackEx)(
+    void* user_data,
+    const uint8_t* invocation_json_ptr,
+    size_t invocation_json_len,
+    const NanocellCancelToken* cancel_token,
     NanocellReplySink* reply_sink
 );
 
@@ -80,6 +99,7 @@ void nanocell_runtime_destroy(NanocellRuntimeHandle* runtime);
 NanocellAbortHandle* nanocell_abort_create(const NanocellRuntimeHandle* runtime);
 void nanocell_abort_trigger(const NanocellAbortHandle* abort);
 void nanocell_abort_destroy(NanocellAbortHandle* abort);
+uint8_t nanocell_cancel_is_requested(const NanocellCancelToken* token);
 
 NanocellSessionHandle* nanocell_session_create(
     const NanocellRuntimeHandle* runtime,
@@ -88,6 +108,7 @@ NanocellSessionHandle* nanocell_session_create(
     NanocellBuffer* out_error
 );
 void nanocell_session_destroy(NanocellSessionHandle* session);
+int32_t nanocell_session_abort_all(const NanocellSessionHandle* session);
 
 int32_t nanocell_session_set_network_policy(
     const NanocellSessionHandle* session,
@@ -109,6 +130,12 @@ int32_t nanocell_session_set_ptc_handler(
     void* user_data
 );
 
+int32_t nanocell_session_set_ptc_handler_ex(
+    const NanocellSessionHandle* session,
+    NanocellPtcCallbackEx callback,
+    void* user_data
+);
+
 int32_t nanocell_session_register_staged_tools(
     const NanocellSessionHandle* session,
     const uint8_t* specs_json_ptr,
@@ -119,6 +146,12 @@ int32_t nanocell_session_register_staged_tools(
 int32_t nanocell_session_set_staged_handler(
     const NanocellSessionHandle* session,
     NanocellStagedCallback callback,
+    void* user_data
+);
+
+int32_t nanocell_session_set_staged_handler_ex(
+    const NanocellSessionHandle* session,
+    NanocellStagedCallbackEx callback,
     void* user_data
 );
 

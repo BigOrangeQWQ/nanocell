@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nanocell_engine::{
@@ -21,13 +21,13 @@ use nanocell_vfs::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::l1_common::{L1AbortHandle, L1VfsOps, SharedVfsL1Adapter, resolve_vfs_path};
+use crate::l1_common::{CancelToken, L1AbortHandle, L1VfsOps, SharedVfsL1Adapter, resolve_vfs_path};
 use crate::monty::{
     DEFAULT_MONTY_MAX_RECURSION_DEPTH, DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions,
     exec_monty,
 };
 use crate::ptc::{
-    PtcRegistry, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
+    DEFAULT_MAX_CONCURRENT_PTC, PtcRegistry, PtcToolHandler, PtcToolRequest, PtcToolSpec,
     build_bash_ptc_bridge, generate_python_stubs, generate_typescript_stubs,
 };
 use crate::quickjs::{
@@ -115,6 +115,9 @@ pub struct SessionConfig {
     pub memory_limit_bytes: Option<usize>,
     /// Default stdout/stderr output capture limit in bytes. Default: 256 KiB.
     pub max_output_bytes: Option<usize>,
+    /// Maximum concurrent in-flight PTC host tool calls per session. Default: 8.
+    #[serde(default)]
+    pub max_concurrent_ptc: Option<usize>,
 }
 
 fn default_work_dir() -> String {
@@ -136,6 +139,7 @@ impl Default for SessionConfig {
             network_policy: NetworkPolicy::default(),
             memory_limit_bytes: None,
             max_output_bytes: None,
+            max_concurrent_ptc: None,
         }
     }
 }
@@ -329,21 +333,34 @@ impl NanocellRuntime {
 
         let vfs: SharedVfs = Arc::new(Mutex::new(boxed));
 
+        let max_concurrent_ptc = config
+            .max_concurrent_ptc
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_PTC)
+            .max(1);
+
         Ok(NanocellSession {
             engine: Arc::clone(&self.engine),
             vfs,
             device_policy,
             work_dir,
             network_policy: RwLock::new(Arc::new(config.network_policy)),
-            ptc_registry: Arc::new(PtcRegistry::new()),
+            ptc_registry: Arc::new(PtcRegistry::with_max_concurrent(max_concurrent_ptc)),
             staged_registry: Arc::new(StagedToolRegistry::new(self.staging_root.clone())),
             cli_handler: RwLock::new(None),
+            active_execs: Arc::new(Mutex::new(BTreeMap::new())),
+            next_exec_id: AtomicU64::new(1),
             default_memory_limit_bytes: config.memory_limit_bytes,
             default_max_output_bytes: config
                 .max_output_bytes
                 .unwrap_or(DEFAULT_QUICKJS_MAX_OUTPUT_BYTES),
         })
     }
+}
+
+#[derive(Clone)]
+struct ActiveExecEntry {
+    abort: CombinedAbortHandle,
+    cancel: CancelToken,
 }
 
 /// An isolated sandbox workspace belonging to a single conversation/agent session.
@@ -356,6 +373,8 @@ pub struct NanocellSession {
     ptc_registry: Arc<PtcRegistry>,
     staged_registry: Arc<StagedToolRegistry>,
     cli_handler: RwLock<Option<HostCommandHandler>>,
+    active_execs: Arc<Mutex<BTreeMap<u64, ActiveExecEntry>>>,
+    next_exec_id: AtomicU64,
     default_memory_limit_bytes: Option<usize>,
     default_max_output_bytes: usize,
 }
@@ -431,15 +450,29 @@ impl NanocellSession {
         }
     }
 
-    fn build_unified_ptc_handler(&self, cancel_flag: Arc<AtomicBool>) -> PtcToolHandler {
+    /// Signal cancellation to all active executions and in-flight host tool callbacks
+    /// in this session. Subsequent executions on the same session start with a fresh state.
+    pub fn abort_all(&self) {
+        let entries: Vec<ActiveExecEntry> = self
+            .active_execs
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for entry in entries {
+            entry.cancel.cancel();
+            entry.abort.abort();
+        }
+    }
+
+    fn build_unified_ptc_handler(&self, exec_cancel: CancelToken) -> PtcToolHandler {
         let vfs = Arc::clone(&self.vfs);
         let staged = Arc::clone(&self.staged_registry);
         let ptc = Arc::clone(&self.ptc_registry);
-        Arc::new(move |req: PtcToolRequest| {
+        Arc::new(move |mut req: PtcToolRequest| {
             let vfs = Arc::clone(&vfs);
             let staged = Arc::clone(&staged);
             let ptc = Arc::clone(&ptc);
-            let cancel = Arc::clone(&cancel_flag);
+            let cancel = exec_cancel.child();
             Box::pin(async move {
                 if staged.has_tool(&req.tool) {
                     return staged
@@ -447,13 +480,8 @@ impl NanocellSession {
                         .await;
                 }
                 if ptc.has_tool(&req.tool) {
-                    if let Some(h) = ptc.handler() {
-                        return h(req).await;
-                    }
-                    return Some(PtcToolResponse::err(format!(
-                        "PTC tool '{}' has no registered host handler",
-                        req.tool
-                    )));
+                    req.cancel_token = cancel;
+                    return ptc.invoke(req).await;
                 }
                 // Return `None` for unregistered names so CLI fallback & Bash POSIX `127` work.
                 None
@@ -488,9 +516,27 @@ impl NanocellSession {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        let exec_cancel = Arc::new(AtomicBool::new(false));
-        let _cancel_on_exit = CancelOnExitGuard(Arc::clone(&exec_cancel));
-        let unified_ptc = self.build_unified_ptc_handler(Arc::clone(&exec_cancel));
+        let effective_abort = abort.unwrap_or_else(|| CombinedAbortHandle {
+            l1: L1AbortHandle::new(),
+            l2: self.engine.create_abort_handle(),
+        });
+        let exec_cancel = CancelToken::new().with_parent_flag(effective_abort.l1.flag());
+        let exec_id = self.next_exec_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.active_execs.lock() {
+            g.insert(
+                exec_id,
+                ActiveExecEntry {
+                    abort: effective_abort.clone(),
+                    cancel: exec_cancel.clone(),
+                },
+            );
+        }
+        let _active_guard = ActiveExecGuard {
+            active_execs: Arc::clone(&self.active_execs),
+            exec_id,
+            cancel: exec_cancel.clone(),
+        };
+        let unified_ptc = self.build_unified_ptc_handler(exec_cancel.clone());
         let legacy_cli = self.cli_handler.read().ok().and_then(|g| g.clone());
 
         match req.tier {
@@ -525,12 +571,12 @@ impl NanocellSession {
                             legacy_cli,
                         )),
                         ptc_handler: Some(unified_ptc),
-                        abort_handle: abort.map(|a| a.l1),
+                        abort_handle: Some(effective_abort.l1.clone()),
                         wrap_async_iife: true,
                     },
                 )
                 .await;
-                exec_cancel.store(true, Ordering::SeqCst);
+                exec_cancel.cancel();
                 let res = match res {
                     Ok(r) => {
                         let should_rb = r.timed_out
@@ -588,11 +634,11 @@ impl NanocellSession {
                             legacy_cli,
                         )),
                         ptc_handler: Some(unified_ptc),
-                        abort_handle: abort.map(|a| a.l1),
+                        abort_handle: Some(effective_abort.l1.clone()),
                     },
                 )
                 .await;
-                exec_cancel.store(true, Ordering::SeqCst);
+                exec_cancel.cancel();
                 let res = match res {
                     Ok(r) => {
                         let should_rb = r.timed_out
@@ -628,7 +674,7 @@ impl NanocellSession {
                     env: req.env,
                     stdin: stdin_bytes,
                     timeout_ms: effective_timeout_ms,
-                    abort_handle: abort.map(|a| a.l2),
+                    abort_handle: Some(effective_abort.l2.clone()),
                     max_output_bytes: max_output,
                     memory_limit_bytes: req.memory_limit_bytes.or(self.default_memory_limit_bytes),
                     atomic: req.atomic,
@@ -643,6 +689,7 @@ impl NanocellSession {
                     .exec_bash(Arc::clone(&self.vfs), &req.code, exec_opts)
                     .await
                     .map_err(|e| format!("L2 bash execution failed: {e}"))?;
+                exec_cancel.cancel();
                 Ok(SessionExecResult {
                     tier: "bash".to_string(),
                     exit_code: res.exit_code,
@@ -733,11 +780,18 @@ impl NanocellSession {
     }
 }
 
-struct CancelOnExitGuard(Arc<AtomicBool>);
+struct ActiveExecGuard {
+    active_execs: Arc<Mutex<BTreeMap<u64, ActiveExecEntry>>>,
+    exec_id: u64,
+    cancel: CancelToken,
+}
 
-impl Drop for CancelOnExitGuard {
+impl Drop for ActiveExecGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+        if let Ok(mut g) = self.active_execs.lock() {
+            g.remove(&self.exec_id);
+        }
     }
 }
 
@@ -790,7 +844,7 @@ impl Drop for AtomicSnapshotGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ptc::PtcPayload;
+    use crate::ptc::{PtcPayload, PtcToolResponse};
     use crate::staging::{StagedInvocation, StagedPathField, StagedPathRole, StagingLimits};
 
     #[test]
@@ -1245,5 +1299,161 @@ await main()
         }
         drop(session);
         drop(rt);
+    }
+
+    #[tokio::test]
+    async fn ptc_concurrency_limit_and_session_abort_all_propagate_cancellation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+        let session = Arc::new(
+            rt.create_session(SessionConfig {
+                max_concurrent_ptc: Some(2),
+                ..SessionConfig::default()
+            })
+            .unwrap(),
+        );
+        session.register_ptc_tools(vec![
+            PtcToolSpec {
+                name: "slow_bounded".to_string(),
+                description: "Bounded concurrency tool".to_string(),
+                parameters_schema: serde_json::json!({ "type": "object" }),
+                returns_binary: false,
+            },
+            PtcToolSpec {
+                name: "wait_cancel".to_string(),
+                description: "Waits for cancel token".to_string(),
+                parameters_schema: serde_json::json!({ "type": "object" }),
+                returns_binary: false,
+            },
+        ]);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let cancel_observed = Arc::new(AtomicBool::new(false));
+        let active_c = Arc::clone(&active);
+        let max_c = Arc::clone(&max_seen);
+        let cancel_c = Arc::clone(&cancel_observed);
+
+        session.set_ptc_handler(Some(Arc::new(move |req: PtcToolRequest| {
+            let active = Arc::clone(&active_c);
+            let max_seen = Arc::clone(&max_c);
+            let cancel_obs = Arc::clone(&cancel_c);
+            Box::pin(async move {
+                if req.tool == "slow_bounded" {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return Some(PtcToolResponse::ok_json(req.args));
+                }
+                tokio::task::spawn_blocking(move || {
+                    for _ in 0..200 {
+                        if req.cancel_token.is_cancelled() {
+                            cancel_obs.store(true, Ordering::SeqCst);
+                            return Some(PtcToolResponse::err("cancelled"));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Some(PtcToolResponse::ok_json(serde_json::json!({ "ok": true })))
+                })
+                .await
+                .unwrap_or(None)
+            })
+        })));
+
+        // 1. 10 concurrent Promise.all calls are capped at max_concurrent_ptc = 2
+        let res = session
+            .exec(
+                SessionExecRequest {
+                    code: r#"
+                        const xs = await Promise.all(
+                            Array.from({ length: 10 }, (_, i) => ptc.slow_bounded({ i }))
+                        );
+                        return xs.length;
+                    "#
+                    .to_string(),
+                    tier: ExecTier::Ts,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(res.value_json.as_deref(), Some("10"));
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= 2,
+            "concurrency exceeded limit: {}",
+            max_seen.load(Ordering::SeqCst)
+        );
+
+        // 2. `session.abort_all()` stops active execution AND flips `req.cancel_token`
+        let sess_abort = Arc::clone(&session);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            sess_abort.abort_all();
+        });
+        let aborted = session
+            .exec(
+                SessionExecRequest {
+                    code: "return await ptc.wait_cancel({});".to_string(),
+                    tier: ExecTier::Ts,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(aborted.aborted, "session.abort_all must abort active exec");
+        for _ in 0..30 {
+            if cancel_observed.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            cancel_observed.load(Ordering::SeqCst),
+            "in-flight PTC callback must observe cancel_token after abort_all()"
+        );
+
+        // 3. Subsequent exec on the same session starts fresh and succeeds
+        let next = session
+            .exec(
+                SessionExecRequest {
+                    code: "return 42;".to_string(),
+                    tier: ExecTier::Ts,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(next.exit_code, 0);
+        assert_eq!(next.value_json.as_deref(), Some("42"));
     }
 }

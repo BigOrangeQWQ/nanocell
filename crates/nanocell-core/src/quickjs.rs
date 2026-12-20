@@ -17,7 +17,7 @@ use rquickjs::{
     TypedArray, Value,
 };
 
-use crate::l1_common::{L1AbortHandle, L1OutputCapture, L1VfsOps, resolve_vfs_path};
+use crate::l1_common::{CancelToken, L1AbortHandle, L1OutputCapture, L1VfsOps, resolve_vfs_path};
 use crate::ptc::{PtcPayload, PtcToolHandler, PtcToolRequest, PtcToolResponse, is_valid_identifier};
 
 pub const DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
@@ -635,6 +635,7 @@ fn run_quickjs_in_ctx<'js>(
             args: args_json,
             binary_input,
             cwd: cwd_c.to_string(),
+            cancel_token: CancelToken::new(),
         };
         let h_opt = handler.clone();
         let jh = handle.spawn(async move {

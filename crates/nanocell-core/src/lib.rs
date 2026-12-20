@@ -9,7 +9,7 @@ pub mod session;
 pub mod staging;
 
 pub use l1_common::{
-    L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, MontyTrackingAllocator,
+    CancelToken, L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, MontyTrackingAllocator,
     SharedVfsL1Adapter, is_monty_allocator_installed, resolve_vfs_path, without_monty_tracking,
 };
 pub use monty::{
@@ -18,9 +18,9 @@ pub use monty::{
 };
 pub use nanocell_engine::{DomainPattern, IpCidr, NetworkDeniedReason, NetworkPolicy};
 pub use ptc::{
-    PtcPayload, PtcRegistry, PtcToolFuture, PtcToolHandler, PtcToolRequest, PtcToolResponse,
-    PtcToolSpec, build_bash_ptc_bridge, generate_python_stubs, generate_typescript_stubs,
-    is_valid_identifier,
+    DEFAULT_MAX_CONCURRENT_PTC, PtcPayload, PtcRegistry, PtcToolFuture, PtcToolHandler,
+    PtcToolRequest, PtcToolResponse, PtcToolSpec, build_bash_ptc_bridge, generate_python_stubs,
+    generate_typescript_stubs, is_valid_identifier,
 };
 pub use quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,

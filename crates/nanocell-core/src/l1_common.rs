@@ -169,6 +169,46 @@ impl L1AbortHandle {
     }
 }
 
+/// Lock-free, cloneable cooperative cancellation token supporting parent-to-child propagation.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    parents: Vec<Arc<AtomicBool>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self.parents.iter().any(|p| p.load(Ordering::Acquire))
+    }
+
+    /// Create a child token that observes this token and all of its ancestors.
+    pub fn child(&self) -> Self {
+        let mut parents = Vec::with_capacity(self.parents.len() + 1);
+        parents.extend(self.parents.iter().cloned());
+        parents.push(Arc::clone(&self.cancelled));
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            parents,
+        }
+    }
+
+    /// Return a cloned token that also observes an external atomic flag.
+    pub fn with_parent_flag(&self, flag: Arc<AtomicBool>) -> Self {
+        let mut next = self.clone();
+        next.parents.push(flag);
+        next
+    }
+}
+
 // ==================== UTF-8 Safe Output Capture ====================
 
 pub struct L1OutputCapture {

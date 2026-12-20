@@ -16,7 +16,6 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -26,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::l1_common::resolve_vfs_path;
+use crate::l1_common::{CancelToken, resolve_vfs_path};
 use crate::ptc::{PtcPayload, PtcToolResponse, PtcToolSpec};
 
 const DEFAULT_MAX_INPUT_FILE_BYTES: u64 = 50 * 1024 * 1024;
@@ -168,6 +167,9 @@ pub struct StagedInvocation {
     /// Mapping of original VFS output path -> staged local target path.
     pub output_mappings: BTreeMap<String, PathBuf>,
     pub timeout_ms: u64,
+    /// Cooperative cancellation token triggered on exec abort, per-tool timeout, or session teardown.
+    #[serde(skip)]
+    pub cancel_token: CancelToken,
 }
 
 pub type StagedToolFuture = Pin<Box<dyn Future<Output = PtcToolResponse> + Send>>;
@@ -249,21 +251,26 @@ impl StagedToolRegistry {
             .await
     }
 
-    /// Execute a registered staged external tool with an optional caller cancellation flag
-    /// checked before committing outputs back into `vfs`.
+    /// Execute a registered staged external tool with an optional cooperative cancellation token
+    /// propagated to the host callback and checked before committing outputs back into `vfs`.
     pub async fn try_execute_with_cancel(
         &self,
         vfs: &SharedVfs,
         tool_name: &str,
         raw_args: Value,
         cwd: &str,
-        cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_token: Option<CancelToken>,
     ) -> Option<PtcToolResponse> {
         let (spec, sem) = {
             let guard = self.tools.read().ok()?;
             let entry = guard.get(tool_name)?;
             (entry.spec.clone(), Arc::clone(&entry.semaphore))
         };
+        if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Some(PtcToolResponse::err(format!(
+                "staged external tool '{tool_name}' cancelled before dispatch"
+            )));
+        }
         let handler = match self.handler.read().ok().and_then(|g| g.clone()) {
             Some(h) => h,
             None => {
@@ -281,9 +288,14 @@ impl StagedToolRegistry {
                 )));
             }
         };
+        if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Some(PtcToolResponse::err(format!(
+                "staged external tool '{tool_name}' cancelled while queued"
+            )));
+        }
 
         Some(
-            self.run_isolated(vfs, spec, handler, raw_args, cwd.to_string(), permit, cancel_flag)
+            self.run_isolated(vfs, spec, handler, raw_args, cwd.to_string(), permit, cancel_token)
                 .await,
         )
     }
@@ -297,8 +309,13 @@ impl StagedToolRegistry {
         raw_args: Value,
         cwd: String,
         permit: OwnedSemaphorePermit,
-        cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_token: Option<CancelToken>,
     ) -> PtcToolResponse {
+        let tool_cancel = cancel_token
+            .as_ref()
+            .map(CancelToken::child)
+            .unwrap_or_default();
+
         // 1 & 2. Export VFS inputs on a blocking worker so Tokio async threads are never stalled.
         let vfs_prep = Arc::clone(vfs);
         let staging_root = self.staging_root.clone();
@@ -317,9 +334,10 @@ impl StagedToolRegistry {
 
         let PreparedStaging {
             temp_dir,
-            invocation,
+            mut invocation,
             output_specs,
         } = prepared;
+        invocation.cancel_token = tool_cancel.clone();
         let temp_dir = Arc::new(temp_dir);
 
         // 3. Keep `temp_dir` and `permit` alive inside the spawned handler task so a timeout
@@ -338,12 +356,15 @@ impl StagedToolRegistry {
             {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(_)) => {
+                    tool_cancel.cancel();
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' handler terminated unexpectedly",
                         spec.name
                     ));
                 }
                 Err(_) => {
+                    // Signal cancellation immediately so the host callback can kill child processes.
+                    tool_cancel.cancel();
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' timed out after {} ms",
                         spec.name, spec.limits.timeout_ms
@@ -354,6 +375,7 @@ impl StagedToolRegistry {
             match done_rx.await {
                 Ok(resp) => resp,
                 Err(_) => {
+                    tool_cancel.cancel();
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' handler terminated unexpectedly",
                         spec.name
@@ -367,7 +389,7 @@ impl StagedToolRegistry {
             return host_resp;
         }
 
-        if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+        if tool_cancel.is_cancelled() {
             let _ = tokio::task::spawn_blocking(move || drop(temp_dir)).await;
             return PtcToolResponse::err(format!(
                 "staged external tool '{}' aborted before committing outputs",
@@ -578,6 +600,7 @@ fn prepare_staging(
         input_mappings,
         output_mappings,
         timeout_ms: spec.limits.timeout_ms,
+        cancel_token: CancelToken::new(),
     };
 
     Ok(PreparedStaging {
@@ -1310,7 +1333,8 @@ mod tests {
         );
 
         // Cancelled execution must NOT commit staged outputs back to VFS
-        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel = CancelToken::new();
+        cancel.cancel();
         let cancelled = registry
             .try_execute_with_cancel(
                 &vfs,
@@ -1323,6 +1347,50 @@ mod tests {
             .unwrap();
         assert!(!cancelled.ok);
         assert!(!vfs.lock().unwrap().exists("/work/cancelled_out/result.txt"));
+
+        // Per-tool timeout must flip `invocation.cancel_token` immediately for the running handler
+        let observed_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let obs_c = Arc::clone(&observed_cancel);
+        let timeout_reg = StagedToolRegistry::new(None);
+        timeout_reg.upsert_specs(vec![StagedToolSpec {
+            name: "slow_staged".to_string(),
+            description: "Slow tool".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            path_fields: Vec::new(),
+            limits: StagingLimits {
+                timeout_ms: 30,
+                ..StagingLimits::default()
+            },
+        }]);
+        timeout_reg.set_handler(Some(Arc::new(move |inv: StagedInvocation| {
+            let obs = Arc::clone(&obs_c);
+            Box::pin(async move {
+                for _ in 0..40 {
+                    if inv.cancel_token.is_cancelled() {
+                        obs.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return PtcToolResponse::err("cancelled");
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                PtcToolResponse::ok_json(serde_json::json!({}))
+            })
+        })));
+        let timed = timeout_reg
+            .try_execute(&vfs, "slow_staged", serde_json::json!({}), "/work")
+            .await
+            .unwrap();
+        assert!(!timed.ok);
+        assert!(timed.error.unwrap_or_default().contains("timed out"));
+        for _ in 0..30 {
+            if observed_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            observed_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "staged tool timeout must propagate cancellation to running handler"
+        );
 
         // Overlong VFS path must be rejected instead of falling back to `/`
         let overlong = format!("/{}", "a".repeat(300));

@@ -8,11 +8,12 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use nanocell_core::{
-    CombinedAbortHandle, MontyTrackingAllocator, NanocellRuntime, NanocellSession, NetworkPolicy,
-    PtcToolRequest, PtcToolResponse, PtcToolSpec, RuntimeConfig, SessionConfig,
+    CancelToken, CombinedAbortHandle, MontyTrackingAllocator, NanocellRuntime, NanocellSession,
+    NetworkPolicy, PtcToolRequest, PtcToolResponse, PtcToolSpec, RuntimeConfig, SessionConfig,
     SessionExecRequest, StagedInvocation, StagedToolSpec,
 };
 
@@ -65,6 +66,7 @@ impl NanocellBuffer {
 struct CallbackGate {
     state: Mutex<(bool, usize)>,
     cv: Condvar,
+    cancelled: Arc<AtomicBool>,
 }
 
 struct CallbackEnterGuard<'a> {
@@ -86,7 +88,12 @@ impl CallbackGate {
         Self {
             state: Mutex::new((true, 0)),
             cv: Condvar::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 
     fn try_enter(&self) -> Option<CallbackEnterGuard<'_>> {
@@ -99,6 +106,7 @@ impl CallbackGate {
     }
 
     fn deactivate_and_wait(&self) {
+        self.cancelled.store(true, Ordering::Release);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.0 = false;
         while guard.1 > 0 {
@@ -121,6 +129,7 @@ pub struct NanocellSessionHandle {
 
 impl Drop for NanocellSessionHandle {
     fn drop(&mut self) {
+        self.inner.abort_all();
         self.inner.set_ptc_handler(None);
         self.inner.set_staged_handler(None);
         if let Ok(mut g) = self.ptc_gate.lock()
@@ -141,6 +150,11 @@ pub struct NanocellAbortHandle {
     inner: CombinedAbortHandle,
 }
 
+/// Opaque cooperative cancellation token passed into `*_ex` host callbacks.
+pub struct NanocellCancelToken {
+    inner: CancelToken,
+}
+
 /// Opaque reply sink populated by host C callbacks via `nanocell_reply_set_*`.
 pub struct NanocellReplySink {
     response: Option<PtcToolResponse>,
@@ -156,6 +170,17 @@ pub type NanocellPtcCallback = extern "C" fn(
     reply_sink: *mut NanocellReplySink,
 );
 
+/// Extended C callback signature for PTC tool invocations with a read-only cancellation token.
+pub type NanocellPtcCallbackEx = extern "C" fn(
+    user_data: *mut c_void,
+    meta_json_ptr: *const u8,
+    meta_json_len: usize,
+    binary_ptr: *const u8,
+    binary_len: usize,
+    cancel_token: *const NanocellCancelToken,
+    reply_sink: *mut NanocellReplySink,
+);
+
 /// C callback signature for staged external heavy tool invocations.
 pub type NanocellStagedCallback = extern "C" fn(
     user_data: *mut c_void,
@@ -163,6 +188,27 @@ pub type NanocellStagedCallback = extern "C" fn(
     invocation_json_len: usize,
     reply_sink: *mut NanocellReplySink,
 );
+
+/// Extended C callback signature for staged external heavy tool invocations with a cancellation token.
+pub type NanocellStagedCallbackEx = extern "C" fn(
+    user_data: *mut c_void,
+    invocation_json_ptr: *const u8,
+    invocation_json_len: usize,
+    cancel_token: *const NanocellCancelToken,
+    reply_sink: *mut NanocellReplySink,
+);
+
+#[derive(Clone, Copy)]
+enum PtcCallbackKind {
+    Legacy(NanocellPtcCallback),
+    Ex(NanocellPtcCallbackEx),
+}
+
+#[derive(Clone, Copy)]
+enum StagedCallbackKind {
+    Legacy(NanocellStagedCallback),
+    Ex(NanocellStagedCallbackEx),
+}
 
 /// Wrapper allowing raw `user_data` pointer to move into blocking worker threads.
 #[derive(Clone, Copy)]
@@ -510,6 +556,24 @@ pub unsafe extern "C" fn nanocell_abort_destroy(abort: *mut NanocellAbortHandle)
     }));
 }
 
+/// Returns `1` if cancellation has been requested on `token`, or `0` otherwise.
+///
+/// # Safety
+/// `token` must be null or a live [`NanocellCancelToken`] pointer borrowed for the duration
+/// of an active `*_ex` host callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_cancel_is_requested(token: *const NanocellCancelToken) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if token.is_null() {
+            return 0u8;
+        }
+        // SAFETY: Caller passes a borrowed live `NanocellCancelToken` valid during the callback.
+        let tok = unsafe { &*token };
+        u8::from(tok.inner.is_cancelled())
+    }))
+    .unwrap_or(1)
+}
+
 // ==================== Session Lifecycle & Registration ====================
 
 /// Creates an isolated [`NanocellSessionHandle`] under `runtime`.
@@ -551,7 +615,8 @@ pub unsafe extern "C" fn nanocell_session_create(
     unsafe { finish_ptr(res, out_error, "nanocell_session_create") }
 }
 
-/// Destroys a [`NanocellSessionHandle`], waiting for any in-flight host callbacks to finish.
+/// Destroys a [`NanocellSessionHandle`], aborting active executions and waiting for any
+/// in-flight host callbacks to finish.
 ///
 /// # Safety
 /// `session` must be null or a unique live handle with no concurrent `nanocell_session_exec`
@@ -566,6 +631,28 @@ pub unsafe extern "C" fn nanocell_session_destroy(session: *mut NanocellSessionH
             }
         }
     }));
+}
+
+/// Signals cancellation on all active executions and in-flight host callbacks in `session`.
+///
+/// # Safety
+/// `session` must be a live [`NanocellSessionHandle`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_abort_all(session: *const NanocellSessionHandle) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if session.is_null() {
+            return Err("session handle is null".to_string());
+        }
+        // SAFETY: Caller provides a live `NanocellSessionHandle`.
+        let sess = unsafe { &*session };
+        sess.inner.abort_all();
+        Ok(())
+    }));
+    match res {
+        Ok(Ok(())) => NANOCELL_OK,
+        Ok(Err(_)) => NANOCELL_ERR,
+        Err(_) => NANOCELL_ERR_PANIC,
+    }
 }
 
 /// Hot-updates the session's [`NetworkPolicy`].
@@ -630,16 +717,9 @@ pub unsafe extern "C" fn nanocell_session_register_ptc_tools(
     unsafe { finish_status(res, out_error, "nanocell_session_register_ptc_tools") }
 }
 
-/// Registers or clears the PTC tool callback on `session`.
-/// Waits for any in-flight invocations of the previous callback to finish before returning.
-///
-/// # Safety
-/// `session` must be a live handle; `user_data` must be thread-safe and remain valid
-/// until cleared via this function or until `session` is destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nanocell_session_set_ptc_handler(
+unsafe fn install_ptc_handler(
     session: *const NanocellSessionHandle,
-    callback: Option<NanocellPtcCallback>,
+    callback: Option<PtcCallbackKind>,
     user_data: *mut c_void,
 ) -> i32 {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
@@ -649,7 +729,7 @@ pub unsafe extern "C" fn nanocell_session_set_ptc_handler(
         // SAFETY: Caller provides a live `NanocellSessionHandle`.
         let sess = unsafe { &*session };
         let (new_gate, handler) = match callback {
-            Some(cb) => {
+            Some(cb_kind) => {
                 let gate = Arc::new(CallbackGate::new());
                 let gate_for_cb = Arc::clone(&gate);
                 let ud = SendPtr(user_data);
@@ -663,6 +743,7 @@ pub unsafe extern "C" fn nanocell_session_set_ptc_handler(
                         })
                         .to_string();
                         let bin = req.binary_input.unwrap_or_default();
+                        let cancel_token = req.cancel_token.with_parent_flag(gate_c.cancel_flag());
                         let out = tokio::task::spawn_blocking(move || {
                             let Some(_guard) = gate_c.try_enter() else {
                                 return Some(PtcToolResponse::err(
@@ -677,14 +758,30 @@ pub unsafe extern "C" fn nanocell_session_set_ptc_handler(
                             } else {
                                 (bin.as_ptr(), bin.len())
                             };
-                            cb(
-                                ud.as_ptr(),
-                                meta_bytes.as_ptr(),
-                                meta_bytes.len(),
-                                bin_ptr,
-                                bin_len,
-                                sink_ptr,
-                            );
+                            match cb_kind {
+                                PtcCallbackKind::Legacy(cb) => cb(
+                                    ud.as_ptr(),
+                                    meta_bytes.as_ptr(),
+                                    meta_bytes.len(),
+                                    bin_ptr,
+                                    bin_len,
+                                    sink_ptr,
+                                ),
+                                PtcCallbackKind::Ex(cb) => {
+                                    let tok = NanocellCancelToken {
+                                        inner: cancel_token,
+                                    };
+                                    cb(
+                                        ud.as_ptr(),
+                                        meta_bytes.as_ptr(),
+                                        meta_bytes.len(),
+                                        bin_ptr,
+                                        bin_len,
+                                        &tok as *const NanocellCancelToken,
+                                        sink_ptr,
+                                    );
+                                }
+                            }
                             sink.response
                         })
                         .await;
@@ -715,6 +812,38 @@ pub unsafe extern "C" fn nanocell_session_set_ptc_handler(
         Ok(Err(_)) => NANOCELL_ERR,
         Err(_) => NANOCELL_ERR_PANIC,
     }
+}
+
+/// Registers or clears the PTC tool callback on `session`.
+/// Waits for any in-flight invocations of the previous callback to finish before returning.
+///
+/// # Safety
+/// `session` must be a live handle; `user_data` must be thread-safe and remain valid
+/// until cleared via this function or until `session` is destroyed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_set_ptc_handler(
+    session: *const NanocellSessionHandle,
+    callback: Option<NanocellPtcCallback>,
+    user_data: *mut c_void,
+) -> i32 {
+    // SAFETY: Preconditions forwarded directly to `install_ptc_handler`.
+    unsafe { install_ptc_handler(session, callback.map(PtcCallbackKind::Legacy), user_data) }
+}
+
+/// Registers or clears the extended PTC tool callback (with [`NanocellCancelToken`]) on `session`.
+/// Waits for any in-flight invocations of the previous callback to finish before returning.
+///
+/// # Safety
+/// `session` must be a live handle; `user_data` must be thread-safe and remain valid
+/// until cleared via this function or until `session` is destroyed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_set_ptc_handler_ex(
+    session: *const NanocellSessionHandle,
+    callback: Option<NanocellPtcCallbackEx>,
+    user_data: *mut c_void,
+) -> i32 {
+    // SAFETY: Preconditions forwarded directly to `install_ptc_handler`.
+    unsafe { install_ptc_handler(session, callback.map(PtcCallbackKind::Ex), user_data) }
 }
 
 /// Registers staged external tool specs (JSON array of `StagedToolSpec`) on `session`.
@@ -748,16 +877,9 @@ pub unsafe extern "C" fn nanocell_session_register_staged_tools(
     unsafe { finish_status(res, out_error, "nanocell_session_register_staged_tools") }
 }
 
-/// Registers or clears the staged external tool callback on `session`.
-/// Waits for any in-flight invocations of the previous callback to finish before returning.
-///
-/// # Safety
-/// `session` must be a live handle; `user_data` must be thread-safe and remain valid
-/// until cleared via this function or until `session` is destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nanocell_session_set_staged_handler(
+unsafe fn install_staged_handler(
     session: *const NanocellSessionHandle,
-    callback: Option<NanocellStagedCallback>,
+    callback: Option<StagedCallbackKind>,
     user_data: *mut c_void,
 ) -> i32 {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
@@ -767,7 +889,7 @@ pub unsafe extern "C" fn nanocell_session_set_staged_handler(
         // SAFETY: Caller provides a live `NanocellSessionHandle`.
         let sess = unsafe { &*session };
         let (new_gate, handler) = match callback {
-            Some(cb) => {
+            Some(cb_kind) => {
                 let gate = Arc::new(CallbackGate::new());
                 let gate_for_cb = Arc::clone(&gate);
                 let ud = SendPtr(user_data);
@@ -782,6 +904,7 @@ pub unsafe extern "C" fn nanocell_session_set_staged_handler(
                                 ));
                             }
                         };
+                        let cancel_token = inv.cancel_token.with_parent_flag(gate_c.cancel_flag());
                         let out = tokio::task::spawn_blocking(move || {
                             let Some(_guard) = gate_c.try_enter() else {
                                 return PtcToolResponse::err(
@@ -791,7 +914,23 @@ pub unsafe extern "C" fn nanocell_session_set_staged_handler(
                             let mut sink = NanocellReplySink { response: None };
                             let sink_ptr = &mut sink as *mut NanocellReplySink;
                             let bytes = inv_json.as_bytes();
-                            cb(ud.as_ptr(), bytes.as_ptr(), bytes.len(), sink_ptr);
+                            match cb_kind {
+                                StagedCallbackKind::Legacy(cb) => {
+                                    cb(ud.as_ptr(), bytes.as_ptr(), bytes.len(), sink_ptr);
+                                }
+                                StagedCallbackKind::Ex(cb) => {
+                                    let tok = NanocellCancelToken {
+                                        inner: cancel_token,
+                                    };
+                                    cb(
+                                        ud.as_ptr(),
+                                        bytes.as_ptr(),
+                                        bytes.len(),
+                                        &tok as *const NanocellCancelToken,
+                                        sink_ptr,
+                                    );
+                                }
+                            }
                             sink.response.unwrap_or_else(|| {
                                 PtcToolResponse::err("staged tool callback returned no reply")
                             })
@@ -824,6 +963,38 @@ pub unsafe extern "C" fn nanocell_session_set_staged_handler(
         Ok(Err(_)) => NANOCELL_ERR,
         Err(_) => NANOCELL_ERR_PANIC,
     }
+}
+
+/// Registers or clears the staged external tool callback on `session`.
+/// Waits for any in-flight invocations of the previous callback to finish before returning.
+///
+/// # Safety
+/// `session` must be a live handle; `user_data` must be thread-safe and remain valid
+/// until cleared via this function or until `session` is destroyed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_set_staged_handler(
+    session: *const NanocellSessionHandle,
+    callback: Option<NanocellStagedCallback>,
+    user_data: *mut c_void,
+) -> i32 {
+    // SAFETY: Preconditions forwarded directly to `install_staged_handler`.
+    unsafe { install_staged_handler(session, callback.map(StagedCallbackKind::Legacy), user_data) }
+}
+
+/// Registers or clears the extended staged external tool callback (with [`NanocellCancelToken`])
+/// on `session`. Waits for any in-flight invocations of the previous callback to finish.
+///
+/// # Safety
+/// `session` must be a live handle; `user_data` must be thread-safe and remain valid
+/// until cleared via this function or until `session` is destroyed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_set_staged_handler_ex(
+    session: *const NanocellSessionHandle,
+    callback: Option<NanocellStagedCallbackEx>,
+    user_data: *mut c_void,
+) -> i32 {
+    // SAFETY: Preconditions forwarded directly to `install_staged_handler`.
+    unsafe { install_staged_handler(session, callback.map(StagedCallbackKind::Ex), user_data) }
 }
 
 /// Generates TypeScript (`"ts"`) or Python (`"py"`) stubs for registered PTC + staged tools.
@@ -1219,6 +1390,52 @@ mod tests {
         }
     }
 
+    extern "C" fn cancel_aware_ptc_cb(
+        ud: *mut c_void,
+        _meta_ptr: *const u8,
+        _meta_len: usize,
+        _bin_ptr: *const u8,
+        _bin_len: usize,
+        cancel_token: *const NanocellCancelToken,
+        reply_sink: *mut NanocellReplySink,
+    ) {
+        // SAFETY: `ud` points to an `AtomicBool` freed only after `nanocell_session_destroy`.
+        let observed = unsafe { &*(ud as *const AtomicBool) };
+        for _ in 0..200 {
+            if unsafe { nanocell_cancel_is_requested(cancel_token) } != 0 {
+                observed.store(true, Ordering::SeqCst);
+                let msg = b"cancelled";
+                unsafe { nanocell_reply_set_error(reply_sink, msg.as_ptr(), msg.len()) };
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let reply = br#"{"done":true}"#;
+        unsafe { nanocell_reply_set_json(reply_sink, reply.as_ptr(), reply.len()) };
+    }
+
+    extern "C" fn cancel_aware_staged_cb(
+        ud: *mut c_void,
+        _inv_ptr: *const u8,
+        _inv_len: usize,
+        cancel_token: *const NanocellCancelToken,
+        reply_sink: *mut NanocellReplySink,
+    ) {
+        // SAFETY: `ud` points to an `AtomicBool` freed only after `nanocell_session_destroy`.
+        let observed = unsafe { &*(ud as *const AtomicBool) };
+        for _ in 0..200 {
+            if unsafe { nanocell_cancel_is_requested(cancel_token) } != 0 {
+                observed.store(true, Ordering::SeqCst);
+                let msg = b"staged-cancelled";
+                unsafe { nanocell_reply_set_error(reply_sink, msg.as_ptr(), msg.len()) };
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let reply = br#"{"done":true}"#;
+        unsafe { nanocell_reply_set_json(reply_sink, reply.as_ptr(), reply.len()) };
+    }
+
     #[test]
     fn c_abi_end_to_end_session_ptc_vfs_and_safety_guards() {
         assert_eq!(nanocell_ffi_abi_version(), NANOCELL_FFI_ABI_VERSION);
@@ -1480,6 +1697,121 @@ mod tests {
             user_ctx.store(false, Ordering::SeqCst);
             drop(user_ctx);
 
+            nanocell_runtime_destroy(rt);
+        }
+    }
+
+    #[test]
+    fn c_abi_cancel_token_propagates_to_ptc_and_staged_callbacks() {
+        unsafe {
+            assert_eq!(nanocell_cancel_is_requested(std::ptr::null()), 0);
+
+            let mut err = NanocellBuffer::empty();
+            let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+            assert!(!rt.is_null());
+            let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+            assert!(!sess.is_null());
+
+            // 1. PTC `*_ex` callback receives cancel signal on `nanocell_session_abort_all`
+            let ptc_cancel_seen = Box::new(AtomicBool::new(false));
+            let ptc_ud =
+                (&*ptc_cancel_seen as *const AtomicBool as *mut AtomicBool).cast::<c_void>();
+            let specs = br#"[{"name":"hang_ptc","description":"waits for cancel"}]"#;
+            assert_eq!(
+                nanocell_session_register_ptc_tools(sess, specs.as_ptr(), specs.len(), &mut err),
+                NANOCELL_OK
+            );
+            assert_eq!(
+                nanocell_session_set_ptc_handler_ex(sess, Some(cancel_aware_ptc_cb), ptc_ud),
+                NANOCELL_OK
+            );
+
+            let sess_addr = sess as usize;
+            let aborter = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                assert_eq!(
+                    nanocell_session_abort_all(sess_addr as *const NanocellSessionHandle),
+                    NANOCELL_OK
+                );
+            });
+            let req = r#"{"code":"return await ptc.hang_ptc({});","tier":"ts","timeoutMs":5000}"#;
+            let out = nanocell_session_exec(
+                rt,
+                sess,
+                req.as_ptr(),
+                req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut err,
+            );
+            let _ = aborter.join();
+            assert!(err.ptr.is_null());
+            let parsed: serde_json::Value =
+                serde_json::from_str(str_from_raw(out.ptr, out.len).unwrap()).unwrap();
+            nanocell_buffer_free(out);
+            assert_eq!(parsed["aborted"], true);
+
+            // 2. Staged `*_ex` callback receives cancel signal on per-tool timeout
+            let staged_cancel_seen = Box::new(AtomicBool::new(false));
+            let staged_ud =
+                (&*staged_cancel_seen as *const AtomicBool as *mut AtomicBool).cast::<c_void>();
+            let staged_specs =
+                br#"[{"name":"hang_staged","description":"waits","limits":{"timeoutMs":30}}]"#;
+            assert_eq!(
+                nanocell_session_register_staged_tools(
+                    sess,
+                    staged_specs.as_ptr(),
+                    staged_specs.len(),
+                    &mut err
+                ),
+                NANOCELL_OK
+            );
+            assert_eq!(
+                nanocell_session_set_staged_handler_ex(
+                    sess,
+                    Some(cancel_aware_staged_cb),
+                    staged_ud
+                ),
+                NANOCELL_OK
+            );
+
+            let staged_req =
+                r#"{"code":"return await ptc.hang_staged({});","tier":"ts","timeoutMs":5000}"#;
+            let staged_out = nanocell_session_exec(
+                rt,
+                sess,
+                staged_req.as_ptr(),
+                staged_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut err,
+            );
+            assert!(err.ptr.is_null());
+            let staged_parsed: serde_json::Value =
+                serde_json::from_str(str_from_raw(staged_out.ptr, staged_out.len).unwrap())
+                    .unwrap();
+            nanocell_buffer_free(staged_out);
+            assert!(
+                staged_parsed["valueJson"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("timed out")
+            );
+
+            // `session_destroy` waits for callbacks, which should have exited quickly via cancel
+            nanocell_session_destroy(sess);
+            assert!(
+                ptc_cancel_seen.load(Ordering::SeqCst),
+                "PTC *_ex callback must observe nanocell_cancel_is_requested == 1"
+            );
+            assert!(
+                staged_cancel_seen.load(Ordering::SeqCst),
+                "Staged *_ex callback must observe nanocell_cancel_is_requested == 1"
+            );
+            drop(ptc_cancel_seen);
+            drop(staged_cancel_seen);
             nanocell_runtime_destroy(rt);
         }
     }

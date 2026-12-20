@@ -11,6 +11,12 @@ use std::sync::{Arc, RwLock};
 use nanocell_engine::{HostCommandHandler, HostCommandRequest, HostCommandResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Semaphore;
+
+use crate::l1_common::CancelToken;
+
+/// Default maximum concurrent in-flight PTC host tool calls per session.
+pub const DEFAULT_MAX_CONCURRENT_PTC: usize = 8;
 
 /// Declarative metadata describing a host tool exposed to PTC sandboxes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +54,7 @@ pub struct PtcToolRequest {
     pub args: Value,
     pub binary_input: Option<Vec<u8>>,
     pub cwd: String,
+    pub cancel_token: CancelToken,
 }
 
 /// Structured response returned from a host PTC tool back into the sandbox.
@@ -99,16 +106,30 @@ impl PtcToolResponse {
 pub type PtcToolFuture = Pin<Box<dyn Future<Output = Option<PtcToolResponse>> + Send>>;
 pub type PtcToolHandler = Arc<dyn Fn(PtcToolRequest) -> PtcToolFuture + Send + Sync>;
 
-/// Registry storing PTC tool specifications and dispatch handlers.
-#[derive(Default)]
+/// Registry storing PTC tool specifications, dispatch handler, and concurrency limiter.
 pub struct PtcRegistry {
     specs: RwLock<Vec<PtcToolSpec>>,
     handler: RwLock<Option<PtcToolHandler>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl Default for PtcRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PtcRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_concurrent(DEFAULT_MAX_CONCURRENT_PTC)
+    }
+
+    pub fn with_max_concurrent(max_concurrent: usize) -> Self {
+        Self {
+            specs: RwLock::new(Vec::new()),
+            handler: RwLock::new(None),
+            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
     }
 
     /// Replace or append tool specifications (deduplicating by tool name).
@@ -146,6 +167,58 @@ impl PtcRegistry {
 
     pub fn handler(&self) -> Option<PtcToolHandler> {
         self.handler.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Invoke a registered PTC tool under the registry's concurrency semaphore.
+    /// Returns `None` if `req.tool` is not registered.
+    pub async fn invoke(&self, req: PtcToolRequest) -> Option<PtcToolResponse> {
+        if !self.has_tool(&req.tool) {
+            return None;
+        }
+        if req.cancel_token.is_cancelled() {
+            return Some(PtcToolResponse::err(format!(
+                "PTC tool '{}' cancelled before dispatch",
+                req.tool
+            )));
+        }
+        let handler = match self.handler() {
+            Some(h) => h,
+            None => {
+                return Some(PtcToolResponse::err(format!(
+                    "PTC tool '{}' has no registered host handler",
+                    req.tool
+                )));
+            }
+        };
+        let permit = match Arc::clone(&self.semaphore).acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                return Some(PtcToolResponse::err(format!(
+                    "PTC tool '{}' concurrency gate closed",
+                    req.tool
+                )));
+            }
+        };
+        if req.cancel_token.is_cancelled() {
+            return Some(PtcToolResponse::err(format!(
+                "PTC tool '{}' cancelled while queued",
+                req.tool
+            )));
+        }
+        // Keep `permit` alive in a non-aborted task until `handler(req)` actually finishes
+        // so caller timeout/abort cannot bypass `max_concurrent_ptc` while blocking work drains.
+        let tool_name = req.tool.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let resp = handler(req).await;
+            let _ = done_tx.send(resp);
+        });
+        done_rx.await.unwrap_or_else(|_| {
+            Some(PtcToolResponse::err(format!(
+                "PTC tool '{tool_name}' handler terminated unexpectedly"
+            )))
+        })
     }
 }
 
@@ -439,6 +512,7 @@ pub fn build_bash_ptc_bridge(
                 args: args_json,
                 binary_input,
                 cwd: req.cwd.clone(),
+                cancel_token: CancelToken::new(),
             };
             if let Some(resp) = ptc(ptc_req).await {
                 if !resp.ok {
