@@ -1688,7 +1688,6 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 name = "nanocell-core"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "getrandom 0.3.4",
  "monty",
  "monty-types",
@@ -1703,10 +1702,8 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -1765,8 +1762,6 @@ name = "nanocell-ffi"
 version = "0.1.0"
 dependencies = [
  "nanocell-core",
- "nanocell-vfs",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -1775,21 +1770,12 @@ dependencies = [
 name = "nanocell-napi"
 version = "0.1.0"
 dependencies = [
- "getrandom 0.3.4",
- "monty",
- "monty-types",
+ "nanocell-core",
  "nanocell-engine",
  "nanocell-vfs",
  "napi",
  "napi-build",
  "napi-derive",
- "oxc_allocator",
- "oxc_codegen",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_transformer",
- "rquickjs",
  "serde",
  "serde_json",
  "tokio",

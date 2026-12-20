@@ -11,18 +11,9 @@ crate-type = ["cdylib"]
 [dependencies]
 nanocell-vfs.workspace = true
 nanocell-engine.workspace = true
+nanocell-core.workspace = true
 napi = { version = "3", features = ["async", "tokio_rt", "napi9", "serde-json"] }
 napi-derive = "3"
-rquickjs = { version = "0.15", features = ["array-buffer"] }
-monty = "1.7.0"
-monty-types = "1.7.0"
-oxc_allocator = "0.162"
-oxc_codegen = "0.162"
-oxc_parser = "0.162"
-oxc_semantic = "0.162"
-oxc_span = "0.162"
-oxc_transformer = "0.162"
-getrandom.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
