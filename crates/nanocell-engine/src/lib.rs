@@ -16,7 +16,10 @@ pub use engine::{
     EngineAuditEvent, EngineAuditSink, EngineOptions, ExecAbortHandle, ExecOptions, ExecResult,
     ExecStats, NanocellEngine, RawExecResult,
 };
-pub use fs_p3::{DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs};
+pub use fs_p3::{
+    DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs,
+    build_device_policy_checker,
+};
 pub use net_policy::{
     DomainPattern, IpCidr, NetworkDeniedReason, NetworkPolicy, is_private_or_reserved_ip,
     send_request_with_policy, unwrap_mapped_ip,

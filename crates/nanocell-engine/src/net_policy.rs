@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -216,6 +216,10 @@ pub struct NetworkPolicy {
     /// Default: `true`.
     #[serde(default = "default_true")]
     pub block_private_networks: bool,
+    /// When `true`, reject any destination not explicitly matched by `allow_domains` or `allow_cidrs`
+    /// (explicit `deny_*` rules still take highest priority). Default: `false`.
+    #[serde(default)]
+    pub default_deny: bool,
     /// Explicitly denied IP/CIDR blocks (highest priority, overrides allow rules).
     #[serde(default)]
     pub deny_cidrs: Vec<IpCidr>,
@@ -242,6 +246,7 @@ impl Default for NetworkPolicy {
         Self {
             allow_network: true,
             block_private_networks: true,
+            default_deny: false,
             deny_cidrs: Vec::new(),
             allow_cidrs: Vec::new(),
             deny_domains: Vec::new(),
@@ -258,6 +263,7 @@ pub enum NetworkDeniedReason {
     DeniedDomain(String),
     DeniedCidr(IpAddr),
     PrivateOrReservedIp(IpAddr),
+    NotAllowlisted(String),
 }
 
 impl fmt::Display for NetworkDeniedReason {
@@ -268,6 +274,9 @@ impl fmt::Display for NetworkDeniedReason {
             Self::DeniedCidr(ip) => write!(f, "IP '{ip}' is denied by network policy"),
             Self::PrivateOrReservedIp(ip) => {
                 write!(f, "private or reserved IP '{ip}' is blocked by network policy")
+            }
+            Self::NotAllowlisted(target) => {
+                write!(f, "destination '{target}' is not in network policy allowlist")
             }
         }
     }
@@ -316,6 +325,9 @@ impl NetworkPolicy {
         if domain_explicitly_allowed || self.allow_cidrs.iter().any(|c| c.contains(normalized)) {
             return Ok(());
         }
+        if self.default_deny {
+            return Err(NetworkDeniedReason::NotAllowlisted(normalized.to_string()));
+        }
         if self.block_private_networks && is_private_or_reserved_ip(normalized) {
             return Err(NetworkDeniedReason::PrivateOrReservedIp(normalized));
         }
@@ -355,9 +367,9 @@ impl NetworkPolicy {
 
 fn denied_to_http_error(reason: NetworkDeniedReason) -> HttpError {
     match reason {
-        NetworkDeniedReason::NetworkDisabled | NetworkDeniedReason::DeniedDomain(_) => {
-            HttpError::HttpRequestDenied
-        }
+        NetworkDeniedReason::NetworkDisabled
+        | NetworkDeniedReason::DeniedDomain(_)
+        | NetworkDeniedReason::NotAllowlisted(_) => HttpError::HttpRequestDenied,
         NetworkDeniedReason::DeniedCidr(_) | NetworkDeniedReason::PrivateOrReservedIp(_) => {
             HttpError::DestinationIpProhibited
         }
@@ -404,10 +416,38 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 || a >= 240
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            // Deprecated IPv4-compatible IPv6 (`::/96`), SIIT IPv4-translated (`::ffff:0:0:0/96`),
+            // and Discard-Only (`100::/64`).
+            let is_v4_compat = segs[..6].iter().all(|&s| s == 0);
+            let is_siit_translated =
+                segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff && segs[5] == 0;
+            let is_discard = seg0 == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            // Local-use NAT64 (`64:ff9b:1::/48`, RFC 8215).
+            let is_nat64_local = seg0 == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            // Well-known NAT64 (`64:ff9b::/96`, RFC 6052): inspect embedded IPv4 in low 32 bits.
+            let is_nat64_private = seg0 == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2..6].iter().all(|&s| s == 0)
+                && is_private_or_reserved_ip(IpAddr::V4(Ipv4Addr::from(
+                    ((segs[6] as u32) << 16) | (segs[7] as u32),
+                )));
+            // 6to4 (`2002::/16`, RFC 3056): inspect embedded IPv4 in segments 1..=2.
+            let is_6to4_private = seg0 == 0x2002
+                && is_private_or_reserved_ip(IpAddr::V4(Ipv4Addr::from(
+                    ((segs[1] as u32) << 16) | (segs[2] as u32),
+                )));
+
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || is_v4_compat
+                || is_siit_translated
+                || is_discard
+                || is_nat64_local
+                || is_nat64_private
+                || is_6to4_private
                 // fc00::/7 (Unique Local Address)
                 || (seg0 & 0xfe00) == 0xfc00
                 // fe80::/10 (Link-Local)
@@ -415,7 +455,7 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 // fec0::/10 (Deprecated Site-Local)
                 || (seg0 & 0xffc0) == 0xfec0
                 // 2001:db8::/32 (Documentation)
-                || (seg0 == 0x2001 && v6.segments()[1] == 0x0db8)
+                || (seg0 == 0x2001 && segs[1] == 0x0db8)
         }
     }
 }
@@ -574,13 +614,41 @@ async fn establish_http_connect_tunnel(
         .map_err(HttpError::Connect)?;
     stream.flush().await.map_err(HttpError::Connect)?;
 
+    const MAX_PROXY_HEADER_LINES: usize = 128;
+    const MAX_PROXY_LINE_BYTES: usize = 8 * 1024;
+
+    async fn read_bounded_line(
+        reader: &mut BufReader<TcpStream>,
+        max_bytes: usize,
+    ) -> Result<String, HttpError> {
+        let mut buf = Vec::new();
+        loop {
+            let available = reader.fill_buf().await.map_err(HttpError::Connect)?;
+            if available.is_empty() {
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if buf.len() + take > max_bytes {
+                    return Err(HttpError::HttpProtocolError);
+                }
+                buf.extend_from_slice(&available[..take]);
+                reader.consume(take);
+                break;
+            }
+            if buf.len() + available.len() > max_bytes {
+                return Err(HttpError::HttpProtocolError);
+            }
+            buf.extend_from_slice(available);
+            let consumed = available.len();
+            reader.consume(consumed);
+        }
+        String::from_utf8(buf).map_err(|_| HttpError::HttpProtocolError)
+    }
+
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(HttpError::Connect)?;
-    if n == 0 {
+    let status_line = read_bounded_line(&mut reader, MAX_PROXY_LINE_BYTES).await?;
+    if status_line.is_empty() {
         return Err(HttpError::ConnectionTerminated);
     }
     let code = status_line
@@ -589,13 +657,14 @@ async fn establish_http_connect_tunnel(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     // Drain remaining response headers until empty line.
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .map_err(HttpError::Connect)?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        header_count += 1;
+        if header_count > MAX_PROXY_HEADER_LINES {
+            return Err(HttpError::HttpProtocolError);
+        }
+        let line = read_bounded_line(&mut reader, MAX_PROXY_LINE_BYTES).await?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
         }
     }
@@ -606,18 +675,22 @@ async fn establish_http_connect_tunnel(
 }
 
 fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, HttpError> {
-    let root_cert_store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-    };
-    // `wasmtime-wasi-http` enables only the `ring` crypto provider in this workspace.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| HttpError::TlsProtocolError)?
-        .with_root_certificates(root_cert_store)
-        .with_no_client_auth();
-    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+    static TLS_CONNECTOR: OnceLock<Result<tokio_rustls::TlsConnector, ()>> = OnceLock::new();
+    let cached = TLS_CONNECTOR.get_or_init(|| {
+        let root_cert_store = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+        };
+        // `wasmtime-wasi-http` enables only the `ring` crypto provider in this workspace.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ())?
+            .with_root_certificates(root_cert_store)
+            .with_no_client_auth();
+        Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+    });
+    cached.clone().map_err(|_| HttpError::TlsProtocolError)
 }
 
 fn tls_server_name_from_host(
@@ -678,30 +751,42 @@ pub async fn send_request_with_policy(
         _ => None,
     };
 
-    // Always validate domain + resolved IP (if resolvable locally) before dialing.
-    let validated_addrs = match &proxy {
-        None => policy.resolve_and_validate(&host, port).await?,
-        Some(_) => {
-            let domain_allowed = policy.check_domain(&host).map_err(denied_to_http_error)?;
-            let clean = strip_brackets(&host);
-            if let Ok(ip) = clean.parse::<IpAddr>() {
-                policy
-                    .check_ip(ip, domain_allowed)
-                    .map_err(denied_to_http_error)?;
-            } else if let Ok(addrs) = tokio::net::lookup_host((clean, port)).await {
-                for addr in addrs {
-                    policy
-                        .check_ip(addr.ip(), domain_allowed)
-                        .map_err(denied_to_http_error)?;
-                }
-            }
-            Vec::new()
-        }
-    };
-
     let using_http_proxy_plaintext = proxy.is_some() && !use_tls;
 
+    // DNS resolution + policy validation + TCP/TLS/HTTP handshake are all bounded by `connect_timeout`.
     let connect_fut = async {
+        let validated_addrs = match &proxy {
+            None => policy.resolve_and_validate(&host, port).await?,
+            Some(_) => {
+                let domain_allowed = policy.check_domain(&host).map_err(denied_to_http_error)?;
+                let clean = strip_brackets(&host);
+                if let Ok(ip) = clean.parse::<IpAddr>() {
+                    policy
+                        .check_ip(ip, domain_allowed)
+                        .map_err(denied_to_http_error)?;
+                } else {
+                    match tokio::net::lookup_host((clean, port)).await {
+                        Ok(addrs) => {
+                            for addr in addrs {
+                                policy
+                                    .check_ip(addr.ip(), domain_allowed)
+                                    .map_err(denied_to_http_error)?;
+                            }
+                        }
+                        Err(_) if policy.default_deny && !domain_allowed => {
+                            return Err(HttpError::HttpRequestDenied);
+                        }
+                        Err(_) => {
+                            // shortcut: when using an upstream proxy, local DNS may not resolve
+                            // external hosts; domain deny/allow rules above still apply, while
+                            // proxy-side DNS resolution/SSRF isolation must be enforced by the proxy.
+                        }
+                    }
+                }
+                Vec::new()
+            }
+        };
+
         let stream: Box<dyn TokioStream> = match &proxy {
             None => {
                 let tcp = connect_any(&validated_addrs).await?;
@@ -896,6 +981,7 @@ mod tests {
         let policy = NetworkPolicy {
             allow_network: true,
             block_private_networks: true,
+            default_deny: false,
             deny_cidrs: vec![IpCidr::parse("198.51.100.0/24").unwrap()],
             allow_cidrs: vec![IpCidr::parse("127.0.0.1/32").unwrap()],
             deny_domains: vec![DomainPattern::parse("*.blocked.example").unwrap()],
@@ -931,5 +1017,40 @@ mod tests {
         );
         // Explicit deny domain always wins
         assert!(policy.check_domain("sub.blocked.example").is_err());
+    }
+
+    #[test]
+    fn default_deny_and_ipv6_transition_ssrf_checks() {
+        let allowlist_only = NetworkPolicy {
+            allow_network: true,
+            block_private_networks: true,
+            default_deny: true,
+            allow_domains: vec![DomainPattern::parse("*.allowed.example").unwrap()],
+            allow_cidrs: vec![IpCidr::parse("203.0.113.10/32").unwrap()],
+            deny_cidrs: vec![IpCidr::parse("203.0.113.10/32").unwrap()],
+            ..NetworkPolicy::default()
+        };
+        assert_eq!(
+            allowlist_only.check_ip("8.8.8.8".parse().unwrap(), false),
+            Err(NetworkDeniedReason::NotAllowlisted("8.8.8.8".to_string()))
+        );
+        let dom_ok = allowlist_only.check_domain("api.allowed.example").unwrap();
+        assert!(dom_ok);
+        assert!(allowlist_only.check_ip("8.8.8.8".parse().unwrap(), dom_ok).is_ok());
+        // Deny CIDR still overrides allow_cidrs in default_deny mode
+        assert!(allowlist_only
+            .check_ip("203.0.113.10".parse().unwrap(), false)
+            .is_err());
+
+        // IPv6 transition & embedded-IPv4 SSRF ranges are blocked
+        assert!(is_private_or_reserved_ip("64:ff9b::169.254.169.254".parse().unwrap()));
+        assert!(is_private_or_reserved_ip("64:ff9b::10.0.0.1".parse().unwrap()));
+        assert!(!is_private_or_reserved_ip("64:ff9b::8.8.8.8".parse().unwrap()));
+        assert!(is_private_or_reserved_ip("64:ff9b:1::1".parse().unwrap()));
+        assert!(is_private_or_reserved_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_reserved_ip("::ffff:0:127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_reserved_ip("100::1".parse().unwrap()));
+        assert!(is_private_or_reserved_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(!is_private_or_reserved_ip("2002:0808:0808::1".parse().unwrap()));
     }
 }

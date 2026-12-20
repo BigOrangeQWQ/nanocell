@@ -195,7 +195,6 @@ pub struct BrushState {
     pub brush_pre: Arc<CommandPre<BrushState>>,
     pub shell_depth: usize,
     pub host_handler: Option<HostCommandHandler>,
-    pub allow_network: bool,
     pub network_policy: Arc<NetworkPolicy>,
     pub memory_limit_bytes: usize,
     pub notifier: ProgressNotifier,
@@ -606,7 +605,6 @@ async fn run_shell_builtin(
         brush_pre: Arc::clone(brush_pre),
         shell_depth: depth + 1,
         host_handler: host_handler.clone(),
-        allow_network: ctx.allow_network,
         network_policy: Arc::clone(&ctx.network_policy),
         memory_limit_bytes: ctx.memory_limit_bytes,
         notifier,
@@ -1624,7 +1622,6 @@ impl process::Host for BrushState {
                 env: req.env.clone(),
                 max_open_handles: self.fs.max_open_handles,
                 memory_limit_bytes: self.memory_limit_bytes,
-                allow_network: self.allow_network,
                 network_policy: Arc::clone(&self.network_policy),
             };
             let req_args = req.args.clone();

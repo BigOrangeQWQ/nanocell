@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use nanocell_vfs::{
-    FileType, MkdirOptions, Vfs, VfsError, VfsErrorCode, VfsStat, VirtualDeviceInstance,
-    VirtualDeviceOpenFlags, VirtualDeviceRegistry, VirtualDeviceType, VirtualDirEntryType,
-    WriteFileOptions, join_path, normalize_path,
+    AuditCallback, FileType, FsAccessLevel, FsAuditEvent, FsPolicyRule, MkdirOptions, Vfs,
+    VfsError, VfsErrorCode, VfsStat, VirtualDeviceInstance, VirtualDeviceOpenFlags,
+    VirtualDeviceRegistry, VirtualDeviceType, VirtualDirEntryType, WriteFileOptions,
+    is_subpath_or_equal, join_path, normalize_path,
 };
 use tokio::sync::oneshot;
 use wasmtime::component::{
@@ -55,6 +56,56 @@ pub type SharedVfs = Arc<Mutex<Box<dyn Vfs>>>;
 /// returning `Err(VfsErrorCode::Eacces | VfsErrorCode::Erofs)` when explicitly blocked.
 pub type DevicePolicyChecker =
     Arc<dyn Fn(&str, bool) -> Result<(), VfsErrorCode> + Send + Sync>;
+
+/// Build a shared [`DevicePolicyChecker`] from explicit `FsPolicyRule`s (longest-prefix match
+/// on `/dev/*`, ignoring `defaultAccess` so virtual devices stay usable unless explicitly blocked).
+pub fn build_device_policy_checker(
+    rules: Vec<FsPolicyRule>,
+    on_audit: Option<AuditCallback>,
+) -> DevicePolicyChecker {
+    Arc::new(move |device_path: &str, write: bool| {
+        let norm = normalize_path(device_path).map_err(|e| e.code)?;
+        let mut matched: Option<(usize, FsAccessLevel)> = None;
+        for rule in &rules {
+            let rp = normalize_path(&rule.prefix).map_err(|e| e.code)?;
+            if is_subpath_or_equal(&norm, &rp).map_err(|e| e.code)?
+                && matched.is_none_or(|(best_len, _)| rp.len() > best_len)
+            {
+                matched = Some((rp.len(), rule.access));
+            }
+        }
+        if let Some((_, access)) = matched {
+            match access {
+                FsAccessLevel::Deny => {
+                    if let Some(cb) = &on_audit {
+                        cb(FsAuditEvent {
+                            ts: nanocell_vfs::types::now_ms(),
+                            kind: "fs.deny".to_string(),
+                            path: norm.clone(),
+                            op: if write { "deviceWrite" } else { "deviceRead" }.to_string(),
+                            reason: "denied by explicit device policy".to_string(),
+                        });
+                    }
+                    return Err(VfsErrorCode::Eacces);
+                }
+                FsAccessLevel::Ro if write => {
+                    if let Some(cb) = &on_audit {
+                        cb(FsAuditEvent {
+                            ts: nanocell_vfs::types::now_ms(),
+                            kind: "fs.deny".to_string(),
+                            path: norm.clone(),
+                            op: "deviceWrite".to_string(),
+                            reason: "read-only device policy".to_string(),
+                        });
+                    }
+                    return Err(VfsErrorCode::Erofs);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+}
 
 /// Per-process stdio + extra `/dev/fd/<n>` pipe endpoints wired into WASI `devfs`.
 #[derive(Clone, Default)]

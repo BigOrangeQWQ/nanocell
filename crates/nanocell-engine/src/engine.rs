@@ -490,7 +490,6 @@ impl NanocellEngine {
             brush_pre: Arc::clone(&brush_pre),
             shell_depth: 0,
             host_handler: opts.host_handler.clone(),
-            allow_network: effective_net_policy.allow_network,
             network_policy: effective_net_policy,
             memory_limit_bytes: mem_limit,
             notifier,

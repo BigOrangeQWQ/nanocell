@@ -10,6 +10,10 @@ members = [
 ]
 exclude = [
     "packages/runtime-brush/rust",
+    "packages/runtime-brush/rust-find",
+    "packages/runtime-brush/rust-jaq",
+    "packages/runtime-brush/rust-tar",
+    "packages/runtime-brush/rust-strings",
     "packages/runtime-brush/rust-git",
     "packages/runtime-monty/rust",
 ]

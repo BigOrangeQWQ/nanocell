@@ -267,7 +267,6 @@ pub struct ChildRunContext {
     pub env: Vec<(String, String)>,
     pub max_open_handles: usize,
     pub memory_limit_bytes: usize,
-    pub allow_network: bool,
     pub network_policy: Arc<NetworkPolicy>,
 }
 
