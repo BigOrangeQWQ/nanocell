@@ -21,8 +21,9 @@ pub use fs_p3::{
     build_device_policy_checker,
 };
 pub use net_policy::{
-    DomainPattern, IpCidr, NetworkDeniedReason, NetworkPolicy, is_private_or_reserved_ip,
-    send_request_with_policy, unwrap_mapped_ip,
+    DomainPattern, IpCidr, NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy,
+    is_private_or_reserved_ip, send_request_with_policy, send_request_with_policy_tracked,
+    unwrap_mapped_ip,
 };
 pub use pipes::{
     BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, align_utf8_boundary,

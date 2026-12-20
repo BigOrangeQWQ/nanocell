@@ -27,8 +27,9 @@ use crate::monty::{
     exec_monty,
 };
 use crate::ptc::{
-    DEFAULT_MAX_CONCURRENT_PTC, PtcRegistry, PtcToolHandler, PtcToolRequest, PtcToolSpec,
-    build_bash_ptc_bridge, generate_python_stubs, generate_typescript_stubs,
+    DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcRegistry, PtcToolHandler,
+    PtcToolRequest, PtcToolSpec, build_bash_ptc_bridge, generate_python_stubs,
+    generate_typescript_stubs,
 };
 use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
@@ -125,6 +126,10 @@ pub struct SessionConfig {
     /// Maximum concurrent in-flight PTC host tool calls per session. Default: 8.
     #[serde(default)]
     pub max_concurrent_ptc: Option<usize>,
+    /// Default maximum binary input size in bytes for PTC tools when a tool spec leaves
+    /// `maxBinaryInputBytes` unset. Default: 16 MiB.
+    #[serde(default)]
+    pub max_ptc_binary_input_bytes: Option<usize>,
 }
 
 fn default_work_dir() -> String {
@@ -147,6 +152,7 @@ impl Default for SessionConfig {
             memory_limit_bytes: None,
             max_output_bytes: None,
             max_concurrent_ptc: None,
+            max_ptc_binary_input_bytes: None,
         }
     }
 }
@@ -186,6 +192,16 @@ pub struct SessionExecResult {
     pub timed_out: bool,
     pub aborted: bool,
     pub duration_ms: f64,
+    /// Total outbound requests blocked by [`NetworkPolicy`] during this execution.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub network_blocked_count: usize,
+    /// Deduplicated summary (capped at 32 entries) of destinations blocked by [`NetworkPolicy`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_blocked_targets: Vec<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Combined cancellation handle able to abort both L1 (QuickJS/Monty) and L2 (Wasmtime epoch).
@@ -350,6 +366,9 @@ impl NanocellRuntime {
             .max_concurrent_ptc
             .unwrap_or(DEFAULT_MAX_CONCURRENT_PTC)
             .max(1);
+        let max_ptc_binary_input_bytes = config
+            .max_ptc_binary_input_bytes
+            .unwrap_or(DEFAULT_MAX_PTC_BINARY_INPUT_BYTES);
 
         Ok(NanocellSession {
             engine: Arc::clone(&self.engine),
@@ -357,7 +376,10 @@ impl NanocellRuntime {
             device_policy,
             work_dir,
             network_policy: RwLock::new(Arc::new(config.network_policy)),
-            ptc_registry: Arc::new(PtcRegistry::with_max_concurrent(max_concurrent_ptc)),
+            ptc_registry: Arc::new(PtcRegistry::with_limits(
+                max_concurrent_ptc,
+                max_ptc_binary_input_bytes,
+            )),
             staged_registry: Arc::new(StagedToolRegistry::new(self.staging_root.clone())),
             cli_handler: RwLock::new(None),
             active_execs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -625,6 +647,8 @@ impl NanocellSession {
                     timed_out: res.timed_out,
                     aborted: res.aborted,
                     duration_ms: res.duration_ms,
+                    network_blocked_count: 0,
+                    network_blocked_targets: Vec::new(),
                 })
             }
             ExecTier::Py => {
@@ -687,6 +711,8 @@ impl NanocellSession {
                     timed_out: res.timed_out,
                     aborted: res.aborted,
                     duration_ms: res.duration_ms,
+                    network_blocked_count: 0,
+                    network_blocked_targets: Vec::new(),
                 })
             }
             ExecTier::Auto | ExecTier::Bash => {
@@ -725,6 +751,8 @@ impl NanocellSession {
                     timed_out: res.timed_out,
                     aborted: res.aborted,
                     duration_ms: res.stats.duration_ms,
+                    network_blocked_count: res.network_blocked_count,
+                    network_blocked_targets: res.network_blocked_targets,
                 })
             }
             ExecTier::L3 => Err(
@@ -890,6 +918,7 @@ mod tests {
             description: "Return PNG magic bytes".to_string(),
             parameters_schema: serde_json::json!({ "type": "object" }),
             returns_binary: true,
+            max_binary_input_bytes: None,
         }]);
         session.set_ptc_handler(Some(Arc::new(|_req| {
             Box::pin(async {
@@ -944,6 +973,7 @@ mod tests {
                 "properties": { "tag": { "type": "string" } }
             }),
             returns_binary: true,
+            max_binary_input_bytes: None,
         }]);
         session.set_ptc_handler(Some(Arc::new(|req| {
             Box::pin(async move {
@@ -1087,6 +1117,7 @@ await main()
             description: "Return greeting".to_string(),
             parameters_schema: serde_json::json!({ "type": "object" }),
             returns_binary: false,
+            max_binary_input_bytes: None,
         }]);
         session.set_ptc_handler(Some(Arc::new(|req: PtcToolRequest| {
             Box::pin(async move {
@@ -1156,6 +1187,18 @@ await main()
             ))
             .unwrap();
         assert_ne!(blocked.exit_code, 0, "default NetworkPolicy must block loopback");
+        assert!(
+            blocked.network_blocked_count >= 1,
+            "blocked count must be recorded: {blocked:?}"
+        );
+        assert!(
+            blocked
+                .network_blocked_targets
+                .iter()
+                .any(|t| t.contains("127.0.0.1")),
+            "blocked targets must include 127.0.0.1: {:?}",
+            blocked.network_blocked_targets
+        );
 
         // 2b. Explicitly allowing 127.0.0.1/32 permits the request
         let mut allow_loopback = NetworkPolicy {
@@ -1187,6 +1230,8 @@ await main()
             .unwrap();
         assert_eq!(allowed.exit_code, 0, "stderr: {}", allowed.stderr);
         assert_eq!(allowed.stdout.trim(), "pong");
+        assert_eq!(allowed.network_blocked_count, 0);
+        assert!(allowed.network_blocked_targets.is_empty());
 
         // 2c. Explicit deny_cidrs overrides allow_cidrs
         let mut deny_loopback = NetworkPolicy {
@@ -1220,6 +1265,7 @@ await main()
             ))
             .unwrap();
         assert_ne!(denied.exit_code, 0, "deny_cidrs must override allow_cidrs");
+        assert!(denied.network_blocked_count >= 1);
 
         // Trigger the second accept cleanly so the listener thread exits.
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
@@ -1353,12 +1399,14 @@ await main()
                 description: "Bounded concurrency tool".to_string(),
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
+                max_binary_input_bytes: None,
             },
             PtcToolSpec {
                 name: "wait_cancel".to_string(),
                 description: "Waits for cancel token".to_string(),
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
+                max_binary_input_bytes: None,
             },
         ]);
 
@@ -1515,12 +1563,14 @@ await main()
                 description: "A".to_string(),
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
+                max_binary_input_bytes: None,
             },
             PtcToolSpec {
                 name: "tool_b".to_string(),
                 description: "B".to_string(),
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
+                max_binary_input_bytes: None,
             },
         ]);
         assert!(session.generate_stubs("ts").contains("tool_a"));
@@ -1531,6 +1581,7 @@ await main()
             description: "C".to_string(),
             parameters_schema: serde_json::json!({ "type": "object" }),
             returns_binary: false,
+            max_binary_input_bytes: None,
         }]);
         let stubs_after = session.generate_stubs("ts");
         assert!(!stubs_after.contains("tool_a"));
@@ -1564,5 +1615,72 @@ await main()
                 .unwrap()
                 .is_empty()
         );
+
+        // 3. Per-tool `max_binary_input_bytes` enforcement before handler dispatch
+        let handler_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_c = Arc::clone(&handler_called);
+        session.replace_ptc_tools(vec![
+            PtcToolSpec {
+                name: "no_bin".to_string(),
+                description: "Rejects binary input".to_string(),
+                parameters_schema: serde_json::json!({ "type": "object" }),
+                returns_binary: false,
+                max_binary_input_bytes: Some(0),
+            },
+            PtcToolSpec {
+                name: "small_bin".to_string(),
+                description: "Allows up to 4 bytes".to_string(),
+                parameters_schema: serde_json::json!({ "type": "object" }),
+                returns_binary: false,
+                max_binary_input_bytes: Some(4),
+            },
+        ]);
+        session.set_ptc_handler(Some(Arc::new(move |req| {
+            let called = Arc::clone(&called_c);
+            Box::pin(async move {
+                called.store(true, Ordering::SeqCst);
+                Some(PtcToolResponse::ok_json(serde_json::json!({
+                    "len": req.binary_input.map_or(0, |b| b.len())
+                })))
+            })
+        })));
+
+        let bin_res = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"
+                        const r0 = await ptc.no_bin({}, new Uint8Array([1, 2]));
+                        const r_big = await ptc.small_bin({}, new Uint8Array([1, 2, 3, 4, 5]));
+                        const r_ok = await ptc.small_bin({}, new Uint8Array([1, 2, 3, 4]));
+                        return { r0_ok: r0.ok, r0_err: r0.error, big_ok: r_big.ok, ok_len: r_ok.data.len };
+                    "#
+                    .to_string(),
+                    tier: ExecTier::Ts,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(bin_res.exit_code, 0, "stderr: {}", bin_res.stderr);
+        let parsed: serde_json::Value =
+            serde_json::from_str(bin_res.value_json.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["r0_ok"], false);
+        assert!(
+            parsed["r0_err"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("does not accept binary input")
+        );
+        assert_eq!(parsed["big_ok"], false);
+        assert_eq!(parsed["ok_len"], 4);
+        assert!(handler_called.load(Ordering::SeqCst));
     }
 }

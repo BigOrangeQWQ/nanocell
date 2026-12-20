@@ -294,8 +294,11 @@ pub extern "C" fn nanocell_ffi_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
     catch_unwind(AssertUnwindSafe(|| {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "abiVersion": NANOCELL_FFI_ABI_VERSION,
+            "crateVersion": env!("CARGO_PKG_VERSION"),
+            "targetTriple": option_env!("NANOCELL_BUILD_TARGET").unwrap_or("unknown"),
+            "buildProfile": option_env!("NANOCELL_BUILD_PROFILE").unwrap_or("unknown"),
             "tiers": ["ts", "js", "py", "bash"],
             "l3Available": false,
             "ptc": true,
@@ -303,6 +306,11 @@ pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
             "stagedExternalTools": true,
             "networkPolicy": true
         });
+        if let Some(sha) = option_env!("NANOCELL_BUILD_GIT_SHA")
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("gitSha".to_string(), serde_json::Value::String(sha.to_string()));
+        }
         NanocellBuffer::from_string(payload.to_string())
     }))
     .unwrap_or_else(|_| NanocellBuffer::empty())
@@ -1543,6 +1551,16 @@ mod tests {
     #[test]
     fn c_abi_end_to_end_session_ptc_vfs_and_safety_guards() {
         assert_eq!(nanocell_ffi_abi_version(), NANOCELL_FFI_ABI_VERSION);
+        let caps_buf = nanocell_ffi_capabilities_json();
+        unsafe {
+            let caps: serde_json::Value =
+                serde_json::from_str(str_from_raw(caps_buf.ptr, caps_buf.len).unwrap()).unwrap();
+            nanocell_buffer_free(caps_buf);
+            assert_eq!(caps["abiVersion"], NANOCELL_FFI_ABI_VERSION);
+            assert_eq!(caps["crateVersion"], env!("CARGO_PKG_VERSION"));
+            assert_ne!(caps["targetTriple"], "unknown");
+            assert_ne!(caps["buildProfile"], "unknown");
+        }
         unsafe {
             let mut err = NanocellBuffer::empty();
             let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);

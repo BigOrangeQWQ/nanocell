@@ -8,7 +8,8 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -22,6 +23,39 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody};
+
+const MAX_TRACKED_BLOCKED_TARGETS: usize = 32;
+
+/// Bounded, deduplicated collector recording destinations blocked by [`NetworkPolicy`]
+/// during a single sandbox execution.
+#[derive(Debug, Default)]
+pub struct NetworkBlockTracker {
+    count: AtomicUsize,
+    targets: Mutex<Vec<String>>,
+}
+
+impl NetworkBlockTracker {
+    pub fn record(&self, target: &str, reason: &NetworkDeniedReason) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let entry = format!("{target} ({reason})");
+        if let Ok(mut guard) = self.targets.lock()
+            && guard.len() < MAX_TRACKED_BLOCKED_TARGETS
+            && !guard.iter().any(|existing| existing == &entry)
+        {
+            guard.push(entry);
+        }
+    }
+
+    pub fn snapshot(&self) -> (usize, Vec<String>) {
+        let count = self.count.load(Ordering::Relaxed);
+        let targets = self
+            .targets
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        (count, targets)
+    }
+}
 
 /// Parsed IPv4 or IPv6 CIDR network block (e.g. `192.0.2.0/24` or `2001:db8::/32`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -341,12 +375,27 @@ impl NetworkPolicy {
         host: &str,
         port: u16,
     ) -> Result<Vec<SocketAddr>, HttpError> {
-        let domain_allowed = self.check_domain(host).map_err(denied_to_http_error)?;
+        self.resolve_and_validate_tracked(host, port, None).await
+    }
+
+    async fn resolve_and_validate_tracked(
+        &self,
+        host: &str,
+        port: u16,
+        tracker: Option<&NetworkBlockTracker>,
+    ) -> Result<Vec<SocketAddr>, HttpError> {
+        let target = format_target_authority(host, port);
+        let record_err = |reason: NetworkDeniedReason| -> HttpError {
+            if let Some(t) = tracker {
+                t.record(&target, &reason);
+            }
+            denied_to_http_error(reason)
+        };
+        let domain_allowed = self.check_domain(host).map_err(&record_err)?;
         let clean = strip_brackets(host);
 
         if let Ok(ip) = clean.parse::<IpAddr>() {
-            self.check_ip(ip, domain_allowed)
-                .map_err(denied_to_http_error)?;
+            self.check_ip(ip, domain_allowed).map_err(&record_err)?;
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
 
@@ -359,9 +408,17 @@ impl NetworkPolicy {
         }
         for addr in &addrs {
             self.check_ip(addr.ip(), domain_allowed)
-                .map_err(denied_to_http_error)?;
+                .map_err(&record_err)?;
         }
         Ok(addrs)
+    }
+}
+
+fn format_target_authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -708,6 +765,23 @@ fn tls_server_name_from_host(
 /// and optional HTTP proxy tunneling.
 pub async fn send_request_with_policy(
     policy: Arc<NetworkPolicy>,
+    req: Request<WasiBody>,
+    options: Option<RequestOptions>,
+) -> Result<
+    (
+        Response<WasiBody>,
+        Box<dyn Future<Output = Result<(), HttpError>> + Send>,
+    ),
+    HttpError,
+> {
+    send_request_with_policy_tracked(policy, None, req, options).await
+}
+
+/// Send an outgoing WASI HTTP request enforcing [`NetworkPolicy`] and recording any policy
+/// denials into `tracker`.
+pub async fn send_request_with_policy_tracked(
+    policy: Arc<NetworkPolicy>,
+    tracker: Option<Arc<NetworkBlockTracker>>,
     mut req: Request<WasiBody>,
     options: Option<RequestOptions>,
 ) -> Result<
@@ -717,10 +791,6 @@ pub async fn send_request_with_policy(
     ),
     HttpError,
 > {
-    if !policy.allow_network {
-        return Err(HttpError::HttpRequestDenied);
-    }
-
     let uri = req.uri().clone();
     let scheme = uri.scheme().cloned().unwrap_or(Scheme::HTTPS);
     if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
@@ -730,11 +800,14 @@ pub async fn send_request_with_policy(
     let authority = uri.authority().ok_or(HttpError::HttpRequestUriInvalid)?;
     let host = authority.host().to_string();
     let port = authority.port_u16().unwrap_or(if use_tls { 443 } else { 80 });
-    let target_authority = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
+    let target_authority = format_target_authority(&host, port);
+
+    if !policy.allow_network {
+        if let Some(t) = tracker.as_deref() {
+            t.record(&target_authority, &NetworkDeniedReason::NetworkDisabled);
+        }
+        return Err(HttpError::HttpRequestDenied);
+    }
 
     let connect_timeout = options
         .and_then(|r| r.connect_timeout)
@@ -754,27 +827,38 @@ pub async fn send_request_with_policy(
     let using_http_proxy_plaintext = proxy.is_some() && !use_tls;
 
     // DNS resolution + policy validation + TCP/TLS/HTTP handshake are all bounded by `connect_timeout`.
+    let tracker_ref = tracker.as_deref();
     let connect_fut = async {
         let validated_addrs = match &proxy {
-            None => policy.resolve_and_validate(&host, port).await?,
+            None => {
+                policy
+                    .resolve_and_validate_tracked(&host, port, tracker_ref)
+                    .await?
+            }
             Some(_) => {
-                let domain_allowed = policy.check_domain(&host).map_err(denied_to_http_error)?;
+                let record_err = |reason: NetworkDeniedReason| -> HttpError {
+                    if let Some(t) = tracker_ref {
+                        t.record(&target_authority, &reason);
+                    }
+                    denied_to_http_error(reason)
+                };
+                let domain_allowed = policy.check_domain(&host).map_err(&record_err)?;
                 let clean = strip_brackets(&host);
                 if let Ok(ip) = clean.parse::<IpAddr>() {
-                    policy
-                        .check_ip(ip, domain_allowed)
-                        .map_err(denied_to_http_error)?;
+                    policy.check_ip(ip, domain_allowed).map_err(&record_err)?;
                 } else {
                     match tokio::net::lookup_host((clean, port)).await {
                         Ok(addrs) => {
                             for addr in addrs {
                                 policy
                                     .check_ip(addr.ip(), domain_allowed)
-                                    .map_err(denied_to_http_error)?;
+                                    .map_err(&record_err)?;
                             }
                         }
                         Err(_) if policy.default_deny && !domain_allowed => {
-                            return Err(HttpError::HttpRequestDenied);
+                            return Err(record_err(NetworkDeniedReason::NotAllowlisted(
+                                host.clone(),
+                            )));
                         }
                         Err(_) => {
                             // shortcut: when using an upstream proxy, local DNS may not resolve

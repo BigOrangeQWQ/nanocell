@@ -21,7 +21,7 @@ use crate::aot::{AotCache, AotLoadStats};
 use crate::fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, NanocellFsState, ProcessDevIo, SharedVfs,
 };
-use crate::net_policy::NetworkPolicy;
+use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{
     BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, ProgressNotifier,
 };
@@ -188,6 +188,8 @@ pub struct RawExecResult {
     pub timed_out: bool,
     pub aborted: bool,
     pub stats: ExecStats,
+    pub network_blocked_count: usize,
+    pub network_blocked_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +204,8 @@ pub struct ExecResult {
     pub timed_out: bool,
     pub aborted: bool,
     pub stats: ExecStats,
+    pub network_blocked_count: usize,
+    pub network_blocked_targets: Vec<String>,
 }
 
 fn shell_single_quote(value: &str) -> String {
@@ -475,6 +479,7 @@ impl NanocellEngine {
             .network_policy
             .clone()
             .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(opts.allow_network)));
+        let network_blocks = Arc::new(NetworkBlockTracker::default());
 
         let (notifier, progress_rx) = ProgressNotifier::new();
         let state = BrushState {
@@ -491,6 +496,7 @@ impl NanocellEngine {
             shell_depth: 0,
             host_handler: opts.host_handler.clone(),
             network_policy: effective_net_policy,
+            network_blocks: Arc::clone(&network_blocks),
             memory_limit_bytes: mem_limit,
             notifier,
             progress_rx,
@@ -592,6 +598,7 @@ impl NanocellEngine {
 
         let (stdout_bytes, stdout_truncated) = stdout_cap.take_bytes();
         let (stderr_bytes, stderr_truncated) = stderr_cap.take_bytes();
+        let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
 
         Ok(RawExecResult {
             exit_code,
@@ -606,6 +613,8 @@ impl NanocellEngine {
                 peak_open_handles: peak,
                 leaked_handles_after_teardown: leaked,
             },
+            network_blocked_count,
+            network_blocked_targets,
         })
     }
 
@@ -631,6 +640,8 @@ impl NanocellEngine {
             timed_out: raw.timed_out,
             aborted: raw.aborted,
             stats: raw.stats,
+            network_blocked_count: raw.network_blocked_count,
+            network_blocked_targets: raw.network_blocked_targets,
         })
     }
 }

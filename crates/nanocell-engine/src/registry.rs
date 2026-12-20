@@ -17,7 +17,9 @@ use crate::fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, HasNanocellFs, NanocellFsState, NanocellFsView,
     ProcessDevIo, SharedVfs, add_to_linker as add_fs_to_linker,
 };
-use crate::net_policy::{NetworkPolicy, send_request_with_policy};
+use crate::net_policy::{
+    NetworkBlockTracker, NetworkPolicy, send_request_with_policy_tracked,
+};
 use crate::pipes::BytePipe;
 
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
@@ -36,12 +38,14 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
 
 pub struct NanocellHttpHooks {
     pub network_policy: Arc<NetworkPolicy>,
+    pub network_blocks: Arc<NetworkBlockTracker>,
 }
 
 impl WasiHttpHooks for NanocellHttpHooks {
     fn is_supported_scheme(&mut self, scheme: &http::uri::Scheme) -> bool {
-        self.network_policy.allow_network
-            && (*scheme == http::uri::Scheme::HTTP || *scheme == http::uri::Scheme::HTTPS)
+        // Accept HTTP/HTTPS here so `send_request_with_policy_tracked` records exact blocked
+        // authorities into `network_blocks` even when `allow_network == false`.
+        *scheme == http::uri::Scheme::HTTP || *scheme == http::uri::Scheme::HTTPS
     }
 
     fn send_request(
@@ -62,7 +66,10 @@ impl WasiHttpHooks for NanocellHttpHooks {
     > {
         let _ = fut;
         let policy = Arc::clone(&self.network_policy);
-        Box::new(async move { send_request_with_policy(policy, request, options).await })
+        let tracker = Arc::clone(&self.network_blocks);
+        Box::new(async move {
+            send_request_with_policy_tracked(policy, Some(tracker), request, options).await
+        })
     }
 }
 
@@ -268,6 +275,7 @@ pub struct ChildRunContext {
     pub max_open_handles: usize,
     pub memory_limit_bytes: usize,
     pub network_policy: Arc<NetworkPolicy>,
+    pub network_blocks: Arc<NetworkBlockTracker>,
 }
 
 pub async fn run_child_component(
@@ -310,6 +318,7 @@ pub async fn run_child_component(
         http: WasiHttpCtx::new(),
         http_hooks: NanocellHttpHooks {
             network_policy: Arc::clone(&ctx.network_policy),
+            network_blocks: Arc::clone(&ctx.network_blocks),
         },
         limits: StoreLimitsBuilder::new()
             .memory_size(ctx.memory_limit_bytes)

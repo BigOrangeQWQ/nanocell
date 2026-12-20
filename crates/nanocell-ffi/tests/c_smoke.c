@@ -102,8 +102,11 @@ int main(int argc, char** argv) {
     }
 
     NanocellBuffer caps = nanocell_ffi_capabilities_json();
-    if (!buf_contains(caps, "\"abiVersion\":1")) {
-        fprintf(stderr, "[c_smoke] capabilities JSON missing abiVersion: ");
+    if (!buf_contains(caps, "\"abiVersion\":1") ||
+        !buf_contains(caps, "\"crateVersion\":") ||
+        !buf_contains(caps, "\"targetTriple\":") ||
+        !buf_contains(caps, "\"buildProfile\":")) {
+        fprintf(stderr, "[c_smoke] capabilities JSON missing metadata: ");
         print_buf_snippet(stderr, caps);
         fprintf(stderr, "\n");
         nanocell_buffer_free(caps);

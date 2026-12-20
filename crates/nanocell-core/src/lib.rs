@@ -18,9 +18,9 @@ pub use monty::{
 };
 pub use nanocell_engine::{DomainPattern, IpCidr, NetworkDeniedReason, NetworkPolicy};
 pub use ptc::{
-    DEFAULT_MAX_CONCURRENT_PTC, PtcPayload, PtcRegistry, PtcToolFuture, PtcToolHandler,
-    PtcToolRequest, PtcToolResponse, PtcToolSpec, build_bash_ptc_bridge, generate_python_stubs,
-    generate_typescript_stubs, is_valid_identifier,
+    DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcPayload, PtcRegistry,
+    PtcToolFuture, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
+    build_bash_ptc_bridge, generate_python_stubs, generate_typescript_stubs, is_valid_identifier,
 };
 pub use quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,

@@ -12,7 +12,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use crate::builtins::{format_sort_disorder, run_native_builtin};
 use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo};
 use crate::grep_adapter::run_grep_adapter;
-use crate::net_policy::NetworkPolicy;
+use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{BytePipe, PipeReadState, ProgressNotifier};
 use crate::registry::{
     BinarySpec, ChildRunContext, EngineRegistry, HostCommandHandler, HostCommandRequest,
@@ -196,6 +196,7 @@ pub struct BrushState {
     pub shell_depth: usize,
     pub host_handler: Option<HostCommandHandler>,
     pub network_policy: Arc<NetworkPolicy>,
+    pub network_blocks: Arc<NetworkBlockTracker>,
     pub memory_limit_bytes: usize,
     pub notifier: ProgressNotifier,
     pub progress_rx: watch::Receiver<u64>,
@@ -606,6 +607,7 @@ async fn run_shell_builtin(
         shell_depth: depth + 1,
         host_handler: host_handler.clone(),
         network_policy: Arc::clone(&ctx.network_policy),
+        network_blocks: Arc::clone(&ctx.network_blocks),
         memory_limit_bytes: ctx.memory_limit_bytes,
         notifier,
         progress_rx,
@@ -1623,6 +1625,7 @@ impl process::Host for BrushState {
                 max_open_handles: self.fs.max_open_handles,
                 memory_limit_bytes: self.memory_limit_bytes,
                 network_policy: Arc::clone(&self.network_policy),
+                network_blocks: Arc::clone(&self.network_blocks),
             };
             let req_args = req.args.clone();
             let has_stdin = req.has_stdin;

@@ -17,6 +17,8 @@ use crate::l1_common::CancelToken;
 
 /// Default maximum concurrent in-flight PTC host tool calls per session.
 pub const DEFAULT_MAX_CONCURRENT_PTC: usize = 8;
+/// Default maximum `binary_input` payload size (16 MiB) when a tool spec does not override it.
+pub const DEFAULT_MAX_PTC_BINARY_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Declarative metadata describing a host tool exposed to PTC sandboxes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +35,10 @@ pub struct PtcToolSpec {
     /// Hint indicating whether the tool commonly returns binary bytes instead of JSON/text.
     #[serde(default)]
     pub returns_binary: bool,
+    /// Optional per-tool cap on `binary_input` bytes. `None` inherits the session default;
+    /// `Some(0)` rejects any non-empty binary input before dispatching to the host callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_binary_input_bytes: Option<usize>,
 }
 
 fn default_object_schema() -> Value {
@@ -111,6 +117,7 @@ pub struct PtcRegistry {
     specs: RwLock<Vec<PtcToolSpec>>,
     handler: RwLock<Option<PtcToolHandler>>,
     semaphore: Arc<Semaphore>,
+    default_max_binary_input_bytes: usize,
 }
 
 impl Default for PtcRegistry {
@@ -121,14 +128,22 @@ impl Default for PtcRegistry {
 
 impl PtcRegistry {
     pub fn new() -> Self {
-        Self::with_max_concurrent(DEFAULT_MAX_CONCURRENT_PTC)
+        Self::with_limits(
+            DEFAULT_MAX_CONCURRENT_PTC,
+            DEFAULT_MAX_PTC_BINARY_INPUT_BYTES,
+        )
     }
 
     pub fn with_max_concurrent(max_concurrent: usize) -> Self {
+        Self::with_limits(max_concurrent, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES)
+    }
+
+    pub fn with_limits(max_concurrent: usize, default_max_binary_input_bytes: usize) -> Self {
         Self {
             specs: RwLock::new(Vec::new()),
             handler: RwLock::new(None),
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            default_max_binary_input_bytes,
         }
     }
 
@@ -184,11 +199,33 @@ impl PtcRegistry {
         self.handler.read().ok().and_then(|g| g.clone())
     }
 
-    /// Invoke a registered PTC tool under the registry's concurrency semaphore.
+    /// Invoke a registered PTC tool under the registry's binary input limit and concurrency gate.
     /// Returns `None` if `req.tool` is not registered.
     pub async fn invoke(&self, req: PtcToolRequest) -> Option<PtcToolResponse> {
-        if !self.has_tool(&req.tool) {
-            return None;
+        let spec = self
+            .specs
+            .read()
+            .ok()
+            .and_then(|g| g.iter().find(|s| s.name == req.tool).cloned())?;
+        if let Some(bin) = req.binary_input.as_ref()
+            && !bin.is_empty()
+        {
+            let max_bytes = spec
+                .max_binary_input_bytes
+                .unwrap_or(self.default_max_binary_input_bytes);
+            if max_bytes == 0 {
+                return Some(PtcToolResponse::err(format!(
+                    "PTC tool '{}' does not accept binary input",
+                    req.tool
+                )));
+            }
+            if bin.len() > max_bytes {
+                return Some(PtcToolResponse::err(format!(
+                    "PTC tool '{}' binary input ({} bytes) exceeds limit ({max_bytes} bytes)",
+                    req.tool,
+                    bin.len()
+                )));
+            }
         }
         if req.cancel_token.is_cancelled() {
             return Some(PtcToolResponse::err(format!(
@@ -616,6 +653,7 @@ mod tests {
                 "required": ["media_id"]
             }),
             returns_binary: true,
+            max_binary_input_bytes: None,
         }];
 
         let ts = generate_typescript_stubs(&specs);

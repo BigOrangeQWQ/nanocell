@@ -151,6 +151,7 @@ impl StagedToolSpec {
             description: self.description.clone(),
             parameters_schema: self.parameters_schema.clone(),
             returns_binary: false,
+            max_binary_input_bytes: None,
         }
     }
 }
