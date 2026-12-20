@@ -230,7 +230,7 @@ describe('Hardened VFS Edge Cases (#1-#5, #7)', () => {
     }
   });
 
-  it('#3 OverlayVfs safely skips host FIFOs without hanging and rejects direct access', () => {
+  it.skipIf(process.platform === 'win32')('#3 OverlayVfs safely skips host FIFOs without hanging and rejects direct access', () => {
     const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-fifo-'));
     try {
       fs.writeFileSync(path.join(hostDir, 'normal.txt'), 'ok');
