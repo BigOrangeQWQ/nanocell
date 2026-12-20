@@ -2,18 +2,33 @@
 /**
  * Verify that `crates/nanocell-ffi/include/nanocell_ffi.h` stays in exact
  * 1:1 sync with the exported `extern "C"` symbols, parameter arities, and
- * ABI version constant in `crates/nanocell-ffi/src/lib.rs`.
+ * ABI version constant across `crates/nanocell-ffi/src/*.rs`.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { repoRoot } from './_lib.mjs';
 
-const rustPath = path.join(repoRoot, 'crates/nanocell-ffi/src/lib.rs');
+const rustSrcDir = path.join(repoRoot, 'crates/nanocell-ffi/src');
+const rustLibPath = path.join(rustSrcDir, 'lib.rs');
 const headerPath = path.join(repoRoot, 'crates/nanocell-ffi/include/nanocell_ffi.h');
 
-const rustSrc = fs.readFileSync(rustPath, 'utf8');
+const rustLibSrc = fs.readFileSync(rustLibPath, 'utf8');
 const headerSrc = fs.readFileSync(headerPath, 'utf8');
+
+function collectRustSourceFiles(dir) {
+  const files = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectRustSourceFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.rs') && entry.name !== 'tests.rs') {
+      files.push(full);
+    }
+  }
+  files.sort();
+  return files;
+}
 
 function stripComments(src) {
   return src
@@ -67,24 +82,55 @@ function countParams(paramListText) {
   return count;
 }
 
-function extractRustExports(src) {
-  const clean = stripComments(src);
+function stripInlineTestModules(src) {
+  let out = '';
+  let i = 0;
+  const re = /#\[cfg\(test\)\]\s*mod\s+[a-zA-Z0-9_]+\s*\{/g;
+  for (const match of src.matchAll(re)) {
+    if (match.index < i) {
+      continue;
+    }
+    out += src.slice(i, match.index);
+    let depth = 0;
+    let j = match.index + match[0].length - 1;
+    while (j < src.length) {
+      if (src[j] === '{') depth++;
+      else if (src[j] === '}') {
+        depth--;
+        if (depth === 0) {
+          j++;
+          break;
+        }
+      }
+      j++;
+    }
+    i = j;
+  }
+  out += src.slice(i);
+  return out;
+}
+
+function extractRustExportsFromDir(dir) {
   const exports = new Map();
   // Allow arbitrary intervening Rust attributes between `#[unsafe(no_mangle)]` and `pub extern "C" fn`.
   const re =
     /#\[(?:unsafe\()?no_mangle\)?\](?:\s*#\[[^\]]*\])*\s*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([a-zA-Z0-9_]+)\s*\(/g;
-  for (const match of clean.matchAll(re)) {
-    const name = match[1];
-    const openIdx = match.index + match[0].length - 1;
-    const balanced = readBalancedParens(clean, openIdx);
-    if (!balanced) {
-      throw new Error(`Unbalanced parameter list in Rust FFI export '${name}'`);
+  for (const filePath of collectRustSourceFiles(dir)) {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const clean = stripInlineTestModules(stripComments(raw));
+    for (const match of clean.matchAll(re)) {
+      const name = match[1];
+      const openIdx = match.index + match[0].length - 1;
+      const balanced = readBalancedParens(clean, openIdx);
+      if (!balanced) {
+        throw new Error(`Unbalanced parameter list in Rust FFI export '${name}' (${filePath})`);
+      }
+      const params = countParams(balanced.inner);
+      if (exports.has(name)) {
+        throw new Error(`Duplicate Rust FFI export detected: ${name}`);
+      }
+      exports.set(name, params);
     }
-    const params = countParams(balanced.inner);
-    if (exports.has(name)) {
-      throw new Error(`Duplicate Rust FFI export detected: ${name}`);
-    }
-    exports.set(name, params);
   }
   return exports;
 }
@@ -155,7 +201,7 @@ if (!headerSrc.includes('#ifdef __cplusplus') || !headerSrc.includes('extern "C"
   errors.push('Header is missing C++ extern "C" guard.');
 }
 
-const abiVersionMatch = rustSrc.match(/pub const NANOCELL_FFI_ABI_VERSION:\s*u32\s*=\s*(\d+)\s*;/);
+const abiVersionMatch = rustLibSrc.match(/pub const NANOCELL_FFI_ABI_VERSION:\s*u32\s*=\s*(\d+)\s*;/);
 if (!abiVersionMatch) {
   errors.push('Missing NANOCELL_FFI_ABI_VERSION constant in crates/nanocell-ffi/src/lib.rs.');
 }
@@ -168,11 +214,11 @@ if (!headerAbiMatch) {
   );
 }
 
-const rustExports = extractRustExports(rustSrc);
+const rustExports = extractRustExportsFromDir(rustSrcDir);
 const headerDecls = extractHeaderDeclarations(headerSrc);
 
 if (rustExports.size === 0) {
-  errors.push('No #[no_mangle] extern "C" exports found in crates/nanocell-ffi/src/lib.rs.');
+  errors.push('No #[no_mangle] extern "C" exports found in crates/nanocell-ffi/src.');
 }
 
 for (const [name, rustArity] of rustExports) {
@@ -187,7 +233,7 @@ for (const [name, rustArity] of rustExports) {
 
 for (const name of headerDecls.keys()) {
   if (!rustExports.has(name)) {
-    errors.push(`Header declares '${name}', which is not exported by crates/nanocell-ffi/src/lib.rs.`);
+    errors.push(`Header declares '${name}', which is not exported by crates/nanocell-ffi/src.`);
   }
 }
 
