@@ -394,6 +394,10 @@ export class NativeVfsAdapter implements InodeVfs {
     wrapVfs(() => this.native.mountVirtualFiles(guestPath, files));
   }
 
+  mountVirtualHostDir(guestPath: string, hostDir: string): void {
+    wrapVfs(() => this.native.mountVirtualHostDir(guestPath, hostDir));
+  }
+
   mountAlias(aliasGuestPath: string, existingGuestPath: string): void {
     wrapVfs(() => this.native.mountAlias(aliasGuestPath, existingGuestPath));
   }

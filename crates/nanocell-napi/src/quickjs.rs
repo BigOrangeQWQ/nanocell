@@ -35,6 +35,7 @@ pub struct JsQuickJsExecOptions {
     pub max_output_bytes: Option<u32>,
     pub allow_network: Option<bool>,
     pub network_policy_json: Option<String>,
+    pub wrap_async_iife: Option<bool>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
     pub on_stdout_chunk: Option<JsChunkTsfn>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
@@ -88,6 +89,7 @@ pub async fn exec_quickjs(
         max_output_bytes: None,
         allow_network: None,
         network_policy_json: None,
+        wrap_async_iife: None,
         on_stdout_chunk: None,
         on_stderr_chunk: None,
         ptc_handler: None,
@@ -152,8 +154,8 @@ pub async fn exec_quickjs(
             abort_handle: abort_handle.map(NativeL1AbortHandle::inner),
             allow_network: opts.allow_network.unwrap_or(true),
             network_policy,
-            // `@nanocell/runtime-quickjs` already wraps user code in an async IIFE before calling N-API.
-            wrap_async_iife: false,
+            network_blocks: None,
+            wrap_async_iife: opts.wrap_async_iife.unwrap_or(true),
         },
     )
     .await

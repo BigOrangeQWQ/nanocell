@@ -152,6 +152,7 @@ pub async fn exec_monty(
             abort_handle: abort_handle.map(NativeL1AbortHandle::inner),
             allow_network: opts.allow_network.unwrap_or(true),
             network_policy,
+            network_blocks: None,
         },
     )
     .await

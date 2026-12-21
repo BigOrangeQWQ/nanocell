@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
+use nanocell_core::{L1BridgeConfig, NetworkPolicy, register_l1_shell_interpreters};
 use nanocell_engine::{
     AotLoadStats, EngineAuditEvent, EngineOptions, ExecAbortHandle, ExecOptions, ExecStats,
     HostCommandHandler, HostCommandRequest, HostCommandResponse, NanocellEngine,
@@ -76,6 +77,7 @@ impl From<AotLoadStats> for JsAotLoadStats {
 pub struct JsRegisterWasmOptions {
     pub argv_prefix: Option<Vec<String>>,
     pub component_name: Option<String>,
+    pub aliases: Option<Vec<String>>,
 }
 
 #[napi(object)]
@@ -174,6 +176,8 @@ pub struct JsExecOptions {
     pub atomic: Option<bool>,
     pub rollback_on_non_zero_exit: Option<bool>,
     pub allow_network: Option<bool>,
+    pub network_policy_json: Option<String>,
+    pub disabled_native_commands: Option<Vec<String>>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
     pub on_stdout_chunk: Option<JsChunkTsfn>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
@@ -327,6 +331,16 @@ impl NativeEngine {
     #[napi(constructor)]
     pub fn new(opts: Option<JsEngineOptions>) -> Result<Self> {
         let o = opts.unwrap_or_default();
+        let disabled_wasm = o.disabled_wasm.unwrap_or_default();
+        let is_disabled = |target: &str| {
+            disabled_wasm.iter().any(|raw| {
+                let norm = raw.trim().to_ascii_lowercase();
+                let stem = norm.strip_suffix(".wasm").unwrap_or(&norm);
+                stem == target
+            })
+        };
+        let enable_python = !is_disabled("monty");
+        let enable_js = !is_disabled("quickjs");
         let engine = NanocellEngine::new(EngineOptions {
             wasm_dir: o.wasm_dir.map(PathBuf::from),
             aot_cache: o.aot_cache.unwrap_or(true),
@@ -337,9 +351,15 @@ impl NativeEngine {
                 .map(|v| v as usize)
                 .unwrap_or(nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES),
             pooling_allocator: o.pooling_allocator.unwrap_or(false),
-            disabled_wasm: o.disabled_wasm.unwrap_or_default(),
+            disabled_wasm,
         })
         .map_err(|e| Error::new(Status::GenericFailure, format!("NanocellEngine::new failed: {e}")))?;
+        register_l1_shell_interpreters(
+            engine.registry(),
+            L1BridgeConfig::default(),
+            enable_python,
+            enable_js,
+        );
         Ok(Self {
             inner: Arc::new(engine),
         })
@@ -362,9 +382,10 @@ impl NativeEngine {
         self.inner.registry().has(&cmd_name)
     }
 
-    /// Synchronously register a `.wasm` file on disk under `cmd_name`.
+    /// Synchronously register a WASI 0.3 (`wasm32-wasip3`) Component file exporting `wasi:cli/run`
+    /// under `cmd_name` (and optional `opts.aliases`), with VFS and `wasi:http/client` support.
     #[napi]
-    pub fn register_wasm_file(
+    pub fn register_wasip3_file(
         &self,
         cmd_name: String,
         wasm_path: String,
@@ -373,18 +394,27 @@ impl NativeEngine {
         let ropts = RegisterWasmOptions {
             argv_prefix: opts.as_ref().and_then(|o| o.argv_prefix.clone()),
             component_name: opts.as_ref().and_then(|o| o.component_name.clone()),
+            aliases: opts
+                .as_ref()
+                .and_then(|o| o.aliases.clone())
+                .unwrap_or_default(),
         };
         let stats = self
             .inner
-            .register_wasm_file(&cmd_name, &PathBuf::from(wasm_path), ropts)
-            .map_err(|e| Error::new(Status::GenericFailure, format!("registerWasmFile failed: {e}")))?;
+            .register_wasip3_file(&cmd_name, &PathBuf::from(wasm_path), ropts)
+            .map_err(|e| {
+                Error::new(
+                    Status::GenericFailure,
+                    format!("registerWasip3File failed: {e}"),
+                )
+            })?;
         Ok(stats.into())
     }
 
-    /// Asynchronously compile & register a `.wasm` component from JS bytes on a Tokio blocking
-    /// thread using a pinned V8 `Buffer` (zero host-side `memcpy`, non-blocking Event Loop).
+    /// Asynchronously compile & register a WASI 0.3 (`wasm32-wasip3`) Component from JS bytes
+    /// exporting `wasi:cli/run` on a Tokio blocking thread using a pinned V8 `Buffer`.
     #[napi]
-    pub async fn register_wasm_bytes(
+    pub async fn register_wasip3_bytes(
         &self,
         cmd_name: String,
         wasm_bytes: Buffer,
@@ -395,14 +425,50 @@ impl NativeEngine {
         let ropts = RegisterWasmOptions {
             argv_prefix: opts.as_ref().and_then(|o| o.argv_prefix.clone()),
             component_name: opts.as_ref().and_then(|o| o.component_name.clone()),
+            aliases: opts
+                .as_ref()
+                .and_then(|o| o.aliases.clone())
+                .unwrap_or_default(),
         };
         let stats = tokio::task::spawn_blocking(move || {
-            engine.register_wasm_bytes(&cmd_name, pinned.as_ref(), ropts)
+            engine.register_wasip3_bytes(&cmd_name, pinned.as_ref(), ropts)
         })
         .await
-        .map_err(|e| Error::new(Status::GenericFailure, format!("registerWasmBytes join error: {e}")))?
-        .map_err(|e| Error::new(Status::GenericFailure, format!("registerWasmBytes failed: {e}")))?;
+        .map_err(|e| {
+            Error::new(
+                Status::GenericFailure,
+                format!("registerWasip3Bytes join error: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            Error::new(
+                Status::GenericFailure,
+                format!("registerWasip3Bytes failed: {e}"),
+            )
+        })?;
         Ok(stats.into())
+    }
+
+    /// Backwards-compatible alias for [`Self::register_wasip3_file`].
+    #[napi]
+    pub fn register_wasm_file(
+        &self,
+        cmd_name: String,
+        wasm_path: String,
+        opts: Option<JsRegisterWasmOptions>,
+    ) -> Result<JsAotLoadStats> {
+        self.register_wasip3_file(cmd_name, wasm_path, opts)
+    }
+
+    /// Backwards-compatible alias for [`Self::register_wasip3_bytes`].
+    #[napi]
+    pub async fn register_wasm_bytes(
+        &self,
+        cmd_name: String,
+        wasm_bytes: Buffer,
+        opts: Option<JsRegisterWasmOptions>,
+    ) -> Result<JsAotLoadStats> {
+        self.register_wasip3_bytes(cmd_name, wasm_bytes, opts).await
     }
 
     /// Execute a bash script on L2 Wasmtime 51 over a Rust-resident `NativeVfs`.
@@ -477,6 +543,22 @@ impl NativeEngine {
             }
             if let Some(net) = o.allow_network {
                 exec_opts.allow_network = net;
+            }
+            if let Some(raw_policy) = o.network_policy_json.as_deref()
+                && !raw_policy.trim().is_empty()
+            {
+                let parsed: NetworkPolicy = serde_json::from_str(raw_policy).map_err(|e| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!("Invalid networkPolicyJson: {e}"),
+                    )
+                })?;
+                exec_opts.network_policy = Some(Arc::new(parsed));
+            }
+            if let Some(disabled_cmds) = o.disabled_native_commands {
+                for cmd in disabled_cmds {
+                    exec_opts.native_commands.insert(cmd, None);
+                }
             }
             let (out_cb, out_b) = make_batched_chunk_callback(o.on_stdout_chunk);
             let (err_cb, err_b) = make_batched_chunk_callback(o.on_stderr_chunk);
