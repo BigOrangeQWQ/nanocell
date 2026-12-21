@@ -24,11 +24,6 @@ impl MockTransport {
         }
     }
 
-    fn with(self, response: HttpResponse) -> Self {
-        self.responses.lock().unwrap().push(Ok(response));
-        self
-    }
-
     fn requests(&self) -> Vec<HttpRequest> {
         self.requests.lock().unwrap().clone()
     }
