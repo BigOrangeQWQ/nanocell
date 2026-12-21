@@ -6,7 +6,6 @@ on:
     paths:
       - 'crates/nanocell-curl/**'
       - 'packages/runtime-brush/rust-*/**'
-      - 'packages/runtime-monty/rust/**'
       - 'packages/runtime-brush/wasm/**'
       - 'scripts/build-l2-wasm.mjs'
       - 'scripts/package-toolbox.mjs'
@@ -15,7 +14,6 @@ on:
     paths:
       - 'crates/nanocell-curl/**'
       - 'packages/runtime-brush/rust-*/**'
-      - 'packages/runtime-monty/rust/**'
       - 'packages/runtime-brush/wasm/**'
       - 'scripts/build-l2-wasm.mjs'
       - 'scripts/package-toolbox.mjs'
@@ -78,8 +76,6 @@ jobs:
             workspace_dir: packages/runtime-brush/rust-git
           - component: curl
             workspace_dir: .
-          - component: monty
-            workspace_dir: packages/runtime-monty/rust
     steps:
       - name: Checkout
         uses: actions/checkout@v4
