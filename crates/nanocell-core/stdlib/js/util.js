@@ -1,7 +1,17 @@
 // Node-compatible util module (/usr/lib/nanocell/js/util.js)
 import { TextEncoder, TextDecoder } from './web.js';
+import { deepStrictEqual } from './assert.js';
 
 export { TextEncoder, TextDecoder };
+
+export function isDeepStrictEqual(a, b) {
+  try {
+    deepStrictEqual(a, b);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function inspect(value) {
   if (typeof value === 'string') return JSON.stringify(value);
@@ -90,6 +100,7 @@ export const types = {
 export default {
   TextEncoder,
   TextDecoder,
+  isDeepStrictEqual,
   inspect,
   format,
   promisify,
