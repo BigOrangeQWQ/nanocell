@@ -1355,4 +1355,49 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
       expect(maskedNode.exitCode).toBe(127);
     }
   );
+
+  it(
+    'bridges session PTC tools into bash python3 and node invocations via unified CoreExecutor',
+    { timeout: 60_000 },
+    async () => {
+      await using cell = createNanocell({
+        l3: false,
+        ptcTools: [
+          {
+            name: 'double_value',
+            description: 'Double a numeric value',
+            parameters: {
+              type: 'object',
+              properties: { n: { type: 'number' } },
+              required: ['n'],
+            },
+            execute: async ({ n }: { n: number }) => ({ doubled: n * 2 }),
+          },
+        ],
+      });
+
+      const pyBash = await cell.exec(
+        `python3 -c 'import ptc; r = await ptc.double_value(n=21); print(r["data"]["doubled"])'`,
+        { tier: 'l2' }
+      );
+      expect(pyBash.exitCode).toBe(0);
+      expect(pyBash.stdout.trim()).toBe('42');
+
+      const jsBash = await cell.exec(
+        `node -e 'const r = await ptc.double_value({ n: 15 }); console.log(r.data.doubled);'`,
+        { tier: 'l2' }
+      );
+      expect(jsBash.exitCode).toBe(0);
+      expect(jsBash.stdout.trim()).toBe('30');
+
+      // Direct execJs / execPy run through the same unified CoreExecutor without separate runtime wrappers
+      const directJs = await cell.execJs(`return (await ptc.double_value({ n: 7 })).data.doubled;`);
+      expect(directJs.exitCode).toBe(0);
+      expect(directJs.value).toBe(14);
+
+      const directPy = await cell.execPy(`(await ptc.double_value(n=9))["data"]["doubled"]`);
+      expect(directPy.exitCode).toBe(0);
+      expect(directPy.value).toBe(18);
+    }
+  );
 });

@@ -1,15 +1,11 @@
-import { executeNativeL1, type NativeVfsAdapter } from '@nanocell/native';
-import { normalizePath, type Vfs } from '@nanocell/vfs';
+import { execNativeQuickJs, type NativeVfsAdapter } from '@nanocell/native';
+import type { Vfs } from '@nanocell/vfs';
 import {
   PtcToolBus,
   WasiHost,
   type AuditSink,
   type WasiHostOptions,
 } from '@nanocell/wasi-host';
-
-const DEFAULT_MEMORY_LIMIT_BYTES = 16 * 1024 * 1024;
-const DEFAULT_MAX_STACK_BYTES = 512 * 1024;
-const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 
 export interface QuickJsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
   /**
@@ -75,9 +71,8 @@ export interface QuickJsExecResult {
 }
 
 /**
- * L1 Sandbox Runtime powered by native QuickJS-NG (`rquickjs`) inside `@nanocell/native`.
- * Shares `@nanocell/vfs`, `PolicyVfs`, `PtcToolBus`, and `AuditSink` with `@nanocell/core`,
- * with native instruction-level CPU preemption, hard memory caps, and minimal Physical Footprint.
+ * Compatibility facade over Rust `nanocell-core` QuickJS-NG execution (`@nanocell/native`).
+ * Shares `@nanocell/vfs`, `PolicyVfs`, `PtcToolBus`, and `AuditSink` with `@nanocell/core`.
  */
 export class QuickJsRuntime {
   readonly host: WasiHost;
@@ -94,55 +89,10 @@ export class QuickJsRuntime {
   }
 
   async exec(code: string, opts: QuickJsExecOptions = {}): Promise<QuickJsExecResult> {
-    const cwd = normalizePath(opts.cwd ?? '/');
-    const language = opts.language ?? 'ts';
-    const filename = opts.filename ?? (language === 'ts' ? 'agent-tool.ts' : 'agent-tool.js');
-    const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-    const memoryLimitBytes = opts.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES;
-    const maxStackSizeBytes = opts.maxStackSizeBytes ?? DEFAULT_MAX_STACK_BYTES;
-
-    return executeNativeL1({
-      component: 'quickjs',
-      auditArg: filename,
-      snapshotLabel: '__quickjs_atomic',
-      host: this.host,
+    return execNativeQuickJs(this.host, code, {
+      ...opts,
       nativeVfs: this.nativeVfs,
       onAudit: this.onAudit,
-      ptcBus: opts.ptcBus,
-      stdin: opts.stdin,
-      timeoutMs: opts.timeoutMs,
-      signal: opts.signal,
-      atomic: opts.atomic,
-      rollbackOnError: opts.rollbackOnError,
-      invoke: (ctx) =>
-        ctx.binding.execQuickjs(
-          code,
-          {
-            language,
-            cwd,
-            filename,
-            env: opts.env,
-            stdin: ctx.stdinText,
-            argv: opts.argv ?? [filename],
-            ptcToolNames: ctx.ptcToolNames,
-            ptcSpecs: ctx.ptcSpecs,
-            ptcUsageJson: ctx.ptcUsageJson,
-            timeoutMs: opts.timeoutMs,
-            memoryLimitBytes,
-            maxStackSizeBytes,
-            maxOutputBytes,
-            allowNetwork: opts.allowNetwork,
-            networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
-            wrapAsyncIife: true,
-            onStdoutChunk: opts.onStdoutChunk ? (chunk) => opts.onStdoutChunk!(chunk) : undefined,
-            onStderrChunk: opts.onStderrChunk ? (chunk) => opts.onStderrChunk!(chunk) : undefined,
-            ptcHandler: ctx.ptcHandler,
-            vfsBridge: ctx.vfsBridge,
-          },
-          ctx.nativeHandle,
-          ctx.abortHandle,
-          ctx.nativePtc
-        ),
     });
   }
 }

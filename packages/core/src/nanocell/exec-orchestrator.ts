@@ -47,6 +47,7 @@ export interface ExecOrchestratorContext {
   readonly auditSink: AuditSink;
   readonly workDir: string;
   readonly homeDir: string;
+  readonly ptcToolsDir: string;
   readonly l3Available: boolean;
   readonly defaultNetwork?: boolean;
   readonly maxOpenHandles?: number;
@@ -115,6 +116,8 @@ export async function execL2Script(
       onStderrChunk: opts.onStderrChunk,
       onAudit: ctx.auditSink,
       commandBus: ctx.commandBus,
+      ptcBus: ctx.ptcBus,
+      ptcToolsDisplayDir: ctx.ptcToolsDir,
       devices: ctx.nativeDevices ?? undefined,
     });
 
@@ -440,6 +443,8 @@ export function createPolicyView(
           onStderrChunk: opts.onStderrChunk,
           onAudit: combinedAudit,
           commandBus: ctx.commandBus,
+          ptcBus: ctx.ptcBus,
+          ptcToolsDisplayDir: ctx.ptcToolsDir,
           devices: ctx.nativeDevices ?? undefined,
         });
         return {
@@ -456,6 +461,7 @@ export function createPolicyView(
           stdoutTruncated: res.stdoutTruncated,
           stderrTruncated: res.stderrTruncated,
           durationMs: res.stats.durationMs,
+          ...(res.escalationHint !== undefined ? { escalationHint: res.escalationHint } : {}),
         };
       }
 
