@@ -9,9 +9,13 @@ import {
   type JsAotLoadStats,
   type JsRegisterWasmOptions,
 } from '@nanocell/native';
-import { BrushRuntime } from '@nanocell/runtime-brush';
-import { MontyRuntime, type MontyExecOptions } from '@nanocell/runtime-monty';
-import { QuickJsRuntime, type QuickJsExecOptions } from '@nanocell/runtime-quickjs';
+import {
+  BrushRuntime,
+  MontyRuntime,
+  QuickJsRuntime,
+  type MontyExecOptions,
+  type QuickJsExecOptions,
+} from '../runtimes/index.js';
 import {
   joinPath,
   normalizePath,
@@ -146,8 +150,8 @@ function parseL3Config(l3Cfg: NanocellL3Config | undefined): ParsedL3State {
  * Unified Nanocell Sandbox Orchestrator bridging:
  * - Authority state: Rust `NativeVfsAdapter` (SQLite / CoW Overlay / MountVfs / virtual layers)
  * - Capability & microkernel layer: `@nanocell/wasi-host` (`PolicyVfs`, `HostCommandBus`, `PtcToolBus`, `AuditLog`)
- * - L1: `@nanocell/runtime-quickjs` (TS/JS QuickJS-NG) + `@nanocell/runtime-monty` (Python 3)
- * - L2: `@nanocell/runtime-brush` (Bash 5 + pure-Rust WASI 0.3 toolbox + direct Rust L2->L1 bridges)
+ * - L1: Rust QuickJS-NG + Oxc (`QuickJsRuntime`) & Monty Python 3 (`MontyRuntime`)
+ * - L2: Wasmtime 51 Brush Bash 5 + `@nanocell/toolbox` WASI 0.3 base tools (`BrushRuntime`) + direct Rust L2->L1 bridges
  * - L3 (optional fallback): `@nanocell/runtime-wasm-os` / `OsSandboxRuntime` / `DockerRuntime`
  */
 export class Nanocell {

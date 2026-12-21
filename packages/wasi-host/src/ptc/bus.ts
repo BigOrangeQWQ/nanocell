@@ -82,7 +82,7 @@ function normalizeSpec(spec: PtcToolSpec): {
 
 /**
  * Structured, binary-safe 2-tier Programmatic Tool Calling (PTC) bus dedicated to L1 code sandboxes
- * (`@nanocell/runtime-quickjs` and `@nanocell/runtime-monty`).
+ * (QuickJS TS/JS and Monty Python 3).
  *
  * Delegates spec storage, namespace resolution, usage tracking, and stub/catalog rendering to
  * Rust's `NativePtcRegistry` (`Arc<nanocell_core::PtcRegistry>`) when `@nanocell/native` is loaded,

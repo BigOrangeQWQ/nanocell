@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### BREAKINGCHANGE:
 
+- **BREAKINGCHANGE: 合并退役独立的 `@nanocell/runtime-quickjs`、`@nanocell/runtime-monty` 与 `@nanocell/runtime-brush` 包，拆出纯资产基础工具包 `@nanocell/toolbox`**：
+  - `QuickJsRuntime`、`MontyRuntime` 与 `BrushRuntime` 已直接合入 `@nanocell/core`（保留完全相同的类与类型导出），`getL2ToolboxMetadata()` 移入 `@nanocell/native` 并由 `@nanocell/core` 统一重导出；直接从旧三个子包导入的调用方请改为从 `@nanocell/core` 导入。
+  - 原 `packages/runtime-brush/wasm/*.wasm` 基础 WASI 0.3 工具资产迁入零依赖纯资产包 `@nanocell/toolbox`（`packages/toolbox/wasm/`，便于后续按场景组合扩展其它 WASI 工具集）；6 个独立 WASI 0.3 Rust guest crate（`brush`、`find`、`git`、`jaq`、`strings`、`tar`）迁至顶层 `wasi/` 目录。
+  - 仅保留可选 L3 peer 依赖包 `@nanocell/runtime-wasm-os`（Node.js 24+ `unkernel`）。
+
 - **BREAKINGCHANGE: L1（QuickJS / Monty）彻底解耦 `HostCommandBus`，移除全局 `tools` 绑定**：
   - `cell.registerTool()` 注册的 Shell/CLI 命令仅在 L2/L3 Bash（`HostCommandBus`）中可见，不再暴露到 L1 QuickJS / Monty 的全局 `tools` 对象。
   - LLM 结构化工具统一迁移至独立的 `PtcToolBus`（`cell.ptc.*`、`cell.definePtcTool()`、`createNanocell({ ptcTools })`），在 L1 中通过 `import ptc` / `import * as ptc from 'ptc'` 或全局 `ptc` 访问（`ptc.<namespace>.<tool>(...)`，预注册/默认命名空间及无歧义工具兼容扁平 `ptc.<tool>(...)` 与 `ptc.call(...)`）。

@@ -3,9 +3,12 @@ import type {
   NativeVfsAdapter,
   NativeWasmEngine,
 } from '@nanocell/native';
-import { BrushRuntime, type BrushExecOptions } from '@nanocell/runtime-brush';
-import type { MontyExecOptions } from '@nanocell/runtime-monty';
-import type { QuickJsExecOptions } from '@nanocell/runtime-quickjs';
+import {
+  BrushRuntime,
+  type BrushExecOptions,
+  type MontyExecOptions,
+  type QuickJsExecOptions,
+} from '../runtimes/index.js';
 import type { Vfs } from '@nanocell/vfs';
 import {
   PolicyVfs,

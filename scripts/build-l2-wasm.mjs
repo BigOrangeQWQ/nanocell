@@ -25,43 +25,42 @@ const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 const COMPONENTS = {
   find: {
     outputName: 'find.wasm',
-    manifestPath: 'packages/runtime-brush/rust-find/Cargo.toml',
+    manifestPath: 'wasi/find/Cargo.toml',
     extraCargoArgs: [],
     rustflags: null,
-    builtPath: 'packages/runtime-brush/rust-find/target/wasm32-wasip3/release/nanocell-find.wasm',
+    builtPath: 'wasi/find/target/wasm32-wasip3/release/nanocell-find.wasm',
     inRepoDefault: true,
   },
   jaq: {
     outputName: 'jaq.wasm',
-    manifestPath: 'packages/runtime-brush/rust-jaq/Cargo.toml',
+    manifestPath: 'wasi/jaq/Cargo.toml',
     extraCargoArgs: [],
     rustflags: null,
-    builtPath: 'packages/runtime-brush/rust-jaq/target/wasm32-wasip3/release/nanocell-jaq.wasm',
+    builtPath: 'wasi/jaq/target/wasm32-wasip3/release/nanocell-jaq.wasm',
     inRepoDefault: true,
   },
   tar: {
     outputName: 'tar.wasm',
-    manifestPath: 'packages/runtime-brush/rust-tar/Cargo.toml',
+    manifestPath: 'wasi/tar/Cargo.toml',
     extraCargoArgs: [],
     rustflags: null,
-    builtPath: 'packages/runtime-brush/rust-tar/target/wasm32-wasip3/release/nanocell-tar.wasm',
+    builtPath: 'wasi/tar/target/wasm32-wasip3/release/nanocell-tar.wasm',
     inRepoDefault: true,
   },
   strings: {
     outputName: 'strings.wasm',
-    manifestPath: 'packages/runtime-brush/rust-strings/Cargo.toml',
+    manifestPath: 'wasi/strings/Cargo.toml',
     extraCargoArgs: [],
     rustflags: null,
-    builtPath:
-      'packages/runtime-brush/rust-strings/target/wasm32-wasip3/release/nanocell-strings.wasm',
+    builtPath: 'wasi/strings/target/wasm32-wasip3/release/nanocell-strings.wasm',
     inRepoDefault: true,
   },
   git: {
     outputName: 'git.wasm',
-    manifestPath: 'packages/runtime-brush/rust-git/Cargo.toml',
+    manifestPath: 'wasi/git/Cargo.toml',
     extraCargoArgs: [],
     rustflags: null,
-    builtPath: 'packages/runtime-brush/rust-git/target/wasm32-wasip3/release/nanocell-git.wasm',
+    builtPath: 'wasi/git/target/wasm32-wasip3/release/nanocell-git.wasm',
     inRepoDefault: true,
   },
   curl: {
@@ -90,11 +89,10 @@ const COMPONENTS = {
   },
   brush: {
     outputName: 'brush.wasm',
-    manifestPath: 'packages/runtime-brush/rust/Cargo.toml',
+    manifestPath: 'wasi/brush/Cargo.toml',
     extraCargoArgs: [],
     rustflags: null,
-    builtPath:
-      'packages/runtime-brush/rust/target/wasm32-wasip3/release/nanocell-brush-probe.wasm',
+    builtPath: 'wasi/brush/target/wasm32-wasip3/release/nanocell-brush-probe.wasm',
     inRepoDefault: false,
   },
 };
@@ -222,7 +220,7 @@ const requested = [];
 let buildAll = false;
 let listOnly = false;
 let toolchain = 'nightly';
-let outDir = path.join(repoRoot, 'packages/runtime-brush/wasm');
+let outDir = path.join(repoRoot, 'packages/toolbox/wasm');
 let brushDir = null;
 let minify = false;
 

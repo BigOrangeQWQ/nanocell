@@ -6,7 +6,7 @@ DSH already ships both hot-reload paths this plugin needs; nothing in this repos
 
 - **Client** — `@deepseek-ai/dsh-client-hmr` stat-polls every active plugin's `exports["./client"]` artifact (here `dist/client.js`, default every 500 ms). A rebuild publishes a `rebuilt` frame to open pages, which swap that plugin bundle without a page refresh. Session and connection state survive; React state owned by the plugin is reset.
 - **Host** — `@deepseek-ai/dsh-hmr` is enabled for every profile. Its default config (`root: []`) only watches profile configuration: any profile recomposition (editing the profile's `cordis.patch.yml`, Plugin Manager operations) replaces plugins whose loaded files changed on disk, including the real target of a `link:` package. Adding the built `dist` directories to `hmr.root` makes DSH watch them directly, so a rebuild reloads the plugin on its own.
-- **WASI components** — `dsh-nanocell` listens for DSH's `hmr/change` event (emitted for watched non-module files) and calls `resetSharedNativeEngine()` when a `*.wasm` file changes. The next command re-reads the rebuilt component from `packages/runtime-brush/wasm`; existing cells and in-flight executions are not disposed.
+- **WASI components** — `dsh-nanocell` listens for DSH's `hmr/change` event (emitted for watched non-module files) and calls `resetSharedNativeEngine()` when a `*.wasm` file changes. The next command re-reads the rebuilt component from `packages/toolbox/wasm`; existing cells and in-flight executions are not disposed.
 
 Both mechanisms only replace modules loaded from real paths outside `node_modules`. Install the plugin in the profile as a link to this checkout so Node resolves it (and its workspace dependencies) to the real workspace paths.
 
@@ -46,10 +46,10 @@ Use this when you want the exact same profile, config and live session. No new p
          base: "/Users/…/nanocell"
          root:
            - "harnesses/dsh/dist"
-           - "packages/runtime-brush/wasm"
+           - "packages/toolbox/wasm"
      ```
 
-     A patch replaces the targeted row's `config` wholesale, so only these fields are restated; the schema defaults (`debounce`, `ignored`) still apply. `root` is resolved against `base`; setting `base` keeps every watched path relative without leading `..` segments, which the default `ignored: ["**/node_modules", "**/.*", …]` would otherwise match. `node harnesses/dsh/scripts/dev.mjs --print-hmr` emits exactly this row, including the `packages/runtime-brush/wasm` watch root. Once the edit recomposes the profile, every rebuild that changes loaded `dist/*.js` reloads `dsh-nanocell` in this DSH process by itself. That is a full Cordis fiber restart: live sandboxes, mounts, `/tmp` VFS and in-flight commands are disposed while the conversation history and config stay (sandboxes are re-created on demand). Do not rebuild while a long tool call is in flight. A `*.wasm` change under the extra root does not reload the plugin; it emits `hmr/change` and only resets the shared native engine, so sandboxes and `/tmp` survive.
+     A patch replaces the targeted row's `config` wholesale, so only these fields are restated; the schema defaults (`debounce`, `ignored`) still apply. `root` is resolved against `base`; setting `base` keeps every watched path relative without leading `..` segments, which the default `ignored: ["**/node_modules", "**/.*", …]` would otherwise match. `node harnesses/dsh/scripts/dev.mjs --print-hmr` emits exactly this row, including the `packages/toolbox/wasm` watch root. Once the edit recomposes the profile, every rebuild that changes loaded `dist/*.js` reloads `dsh-nanocell` in this DSH process by itself. That is a full Cordis fiber restart: live sandboxes, mounts, `/tmp` VFS and in-flight commands are disposed while the conversation history and config stay (sandboxes are re-created on demand). Do not rebuild while a long tool call is in flight. A `*.wasm` change under the extra root does not reload the plugin; it emits `hmr/change` and only resets the shared native engine, so sandboxes and `/tmp` survive.
 
 4. Start the watchers from the repository root:
 
@@ -94,7 +94,7 @@ node harnesses/dsh/scripts/dev-profile.mjs --from web --name web-dev --extra har
 
 ### WASI/WASM component hot reload
 
-The hmr row emitted by the dev scripts also watches `packages/runtime-brush/wasm`. DSH's watcher emits `hmr/change` for a rebuilt `*.wasm` file because it is not a loaded JS module; `dsh-nanocell` listens for that event and calls `resetSharedNativeEngine()`. The next command creates a fresh shared Wasmtime engine and re-reads the component from disk. Existing cells, mounts and `/tmp` stay alive, and commands already in flight finish on the previous engine.
+The hmr row emitted by the dev scripts also watches `packages/toolbox/wasm`. DSH's watcher emits `hmr/change` for a rebuilt `*.wasm` file because it is not a loaded JS module; `dsh-nanocell` listens for that event and calls `resetSharedNativeEngine()`. The next command creates a fresh shared Wasmtime engine and re-reads the component from disk. Existing cells, mounts and `/tmp` stay alive, and commands already in flight finish on the previous engine.
 
 This depends on the `resetSharedNativeEngine` export shipped with the current `@nanocell/core` / `@nanocell/native` build and on the listener in the running plugin. After updating the code to add them, restart DSH once (or let a profile recomposition replace the modules); later wasm rebuilds hot-swap without a restart. An invalid wasm file fails on the next command instead of keeping the previous engine, so fix the build and save it again.
 

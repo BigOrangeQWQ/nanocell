@@ -1357,7 +1357,7 @@ await main()
             .join("..")
             .join("..")
             .join("packages")
-            .join("runtime-brush")
+            .join("toolbox")
             .join("wasm");
         if !wasm_dir.join("brush.wasm").exists() || !wasm_dir.join("curl.wasm").exists() {
             return;
@@ -1595,7 +1595,7 @@ r = await ptc.default.greet_tool(name="shinano")
             .join("..")
             .join("..")
             .join("packages")
-            .join("runtime-brush")
+            .join("toolbox")
             .join("wasm");
         let rt = NanocellRuntime::new(RuntimeConfig {
             wasm_dir: wasm_dir.join("brush.wasm").exists().then_some(wasm_dir.clone()),
@@ -2016,7 +2016,7 @@ r = await ptc.default.greet_tool(name="shinano")
     #[test]
     fn l2_bash_routes_python_and_quickjs_directly_to_l1_with_ptc_policy_and_timeout() {
         let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/runtime-brush/wasm");
+            .join("../../packages/toolbox/wasm");
         if !wasm_dir.join("brush.wasm").exists() {
             return;
         }

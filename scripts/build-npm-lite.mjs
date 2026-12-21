@@ -100,7 +100,7 @@ export class DockerRuntime {
 
 const argv = process.argv.slice(2);
 let versionOverride = null;
-let wasmDir = path.join(repoRoot, 'packages/runtime-brush/wasm');
+let wasmDir = path.join(repoRoot, 'packages/toolbox/wasm');
 let nativeDir = null;
 let outDir = path.join(repoRoot, 'dist/npm-lite');
 let optimizeWasm = false;

@@ -7,9 +7,7 @@ dist/
 *.cwasm
 *.node
 .DS_Store
-packages/runtime-brush/rust/target/
-packages/runtime-brush/rust-*/target/
-packages/runtime-monty/rust/target/
+wasi/*/target/
 /target/
 .cache/
 .pnpm-store/
