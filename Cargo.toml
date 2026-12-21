@@ -16,7 +16,6 @@ exclude = [
     "packages/runtime-brush/rust-tar",
     "packages/runtime-brush/rust-strings",
     "packages/runtime-brush/rust-git",
-    "packages/runtime-monty/rust",
 ]
 
 [workspace.package]
@@ -45,5 +44,12 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [profile.release]
 opt-level = 3
 lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release-min]
+inherits = "release"
+opt-level = "z"
+lto = true
 codegen-units = 1
 strip = "symbols"
