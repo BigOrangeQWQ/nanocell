@@ -112,6 +112,8 @@ export interface NanocellPluginConfig {
    * `brush` (the shell) cannot be disabled. Applies process-wide to the shared native engine.
    */
   wasm?: Record<string, boolean>;
+  /** Allow outbound HTTP/HTTPS requests in L2 shell (`curl`/`wget`/`xh`/`python3`/`node`/`js`/`ts`/`tsx`) and L1 PTC (`fetch`/`axios`). Default: `true`. */
+  allowNetwork?: boolean;
   /** Use native Rust Wasmtime + NativeVfs engine. Default: `true`. */
   useNative?: boolean;
   /** Register `NanocellFileSystem` as `ctx.fs`. Default: `true`. */
@@ -155,6 +157,7 @@ export interface ResolvedNanocellPluginConfig {
   maxOutputBytes: number;
   diffBasisMaxBytes: number;
   wasm: Record<string, boolean>;
+  allowNetwork: boolean;
   useNative: boolean;
   provideFs: boolean;
   provideShell: boolean;
@@ -201,6 +204,7 @@ export const NanocellPluginConfigSchema: z<NanocellPluginConfig> = z.object({
   maxOutputBytes: z.number().default(DEFAULT_MAX_OUTPUT_BYTES),
   diffBasisMaxBytes: z.number().default(DEFAULT_DIFF_BASIS_MAX_BYTES),
   wasm: z.dict(z.boolean()).default({}),
+  allowNetwork: z.boolean().default(true),
   useNative: z.boolean().default(true),
   provideFs: z.boolean().default(true),
   provideShell: z.boolean().default(true),
@@ -252,6 +256,7 @@ export function resolvePluginConfig(
     maxOutputBytes: cfg.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
     diffBasisMaxBytes: cfg.diffBasisMaxBytes ?? DEFAULT_DIFF_BASIS_MAX_BYTES,
     wasm: cfg.wasm ?? {},
+    allowNetwork: cfg.allowNetwork ?? true,
     useNative: cfg.useNative ?? true,
     provideFs: cfg.provideFs ?? true,
     provideShell: cfg.provideShell ?? true,

@@ -21,12 +21,16 @@ import {
   PtcReply,
   PtcToolBus,
   QuickJsRuntime,
+  type PtcToolDefinition,
+  type PtcUsageSnapshot,
 } from '@nanocell/core';
+import type { HarnessCell } from '@nanocell/harness-runtime';
 import type { NanocellService } from './service.js';
 
 export const NANOCELL_PTC_EXECUTION_INSTRUCTIONS =
   'Programs run in Nanocell\'s in-process QuickJS sandbox against the session workspace and file policy. ' +
-  'Call host tools as `await tools.<name>(args)` and select output with `inspect(...values)`; ' +
+  'Call host tools as `await tools.<name>(args)` (or via `import ptc from "ptc"` with `ptc.all()`, `ptc.list(namespace)`, and `await ptc.<namespace>.<name>(args)`; type declarations live under `~/nanocell/tools/`), ' +
+  'make HTTP requests with built-in `fetch` / `axios` (`import axios from "axios"`), and select output with `inspect(...values)`; ' +
   'top-level await is allowed in the function body.';
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -34,8 +38,6 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
 const QUICKJS_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 const QUICKJS_MAX_OUTPUT_BYTES = 1024 * 1024;
-
-let nextBridgeId = 0;
 
 function invalidArgument(message: string): never {
   throw new PtcRuntimeError(`nanocell-ptc-runtime: ${message}`, 'PTC_RUNTIME_INVALID_ARGUMENT');
@@ -167,9 +169,8 @@ function embedJson(value: unknown): string {
  * `inspect`, runs the caller's program in the same async scope, and returns a
  * JSON envelope containing outputs, optional error text, and optional completion.
  */
-function buildProgramSource(spec: PtcRunSpec, bridgeCommand: string): string {
+function buildProgramSource(spec: PtcRunSpec): string {
   const meta = {
-    bridge: bridgeCommand,
     discardCompletion: spec.discardCompletion === true,
     namespaces: spec.bindings.map((namespace) => ({
       global: namespace.global,
@@ -254,7 +255,14 @@ function __ptcInstallBindings() {
       globalThis[descriptor.name] = ErrorClass;
     }
     const target = Object.create(null);
+    const ptcNsObj =
+      __ptcBridge &&
+      typeof __ptcBridge[namespace.global] === "object" &&
+      __ptcBridge[namespace.global] !== null
+        ? __ptcBridge[namespace.global]
+        : null;
     for (const name of namespace.functions) {
+      const toolId = namespace.global + "." + name;
       const call = async (args) => {
         let normalizedArgs;
         const hasArgs = args !== undefined;
@@ -265,9 +273,8 @@ function __ptcInstallBindings() {
             throw new Error("tool arguments must be lossless JSON: " + __ptcErrorText(error));
           }
         }
-        const reply = await __ptcBridge.call(__ptcMeta.bridge, {
-          global: namespace.global,
-          name,
+        const reply = await __ptcBridge.call(toolId, {
+          __dshEnvelope: true,
           hasArgs,
           args: normalizedArgs,
         });
@@ -295,6 +302,23 @@ function __ptcInstallBindings() {
         }
         return result.value;
       };
+      if (
+        ptcNsObj &&
+        name !== "toString" &&
+        name !== "valueOf" &&
+        name !== "__proto__" &&
+        name !== "prototype" &&
+        name !== "constructor"
+      ) {
+        const existing = ptcNsObj[name];
+        if (existing && typeof existing.toString === "function") {
+          Object.defineProperty(call, "toString", {
+            value: existing.toString,
+            configurable: true,
+          });
+        }
+        ptcNsObj[name] = call;
+      }
       Object.defineProperty(target, name, { enumerable: true, value: call });
     }
     globalThis[namespace.global] = target;
@@ -337,6 +361,8 @@ export class NanocellPtcRuntime extends PtcRuntime {
   readonly isolation = 'quickjs';
 
   private readonly active = new Set<AbortController>();
+  private readonly usageByCell = new WeakMap<HarnessCell, PtcUsageSnapshot>();
+  private readonly syncedToolSigByCell = new WeakMap<HarnessCell, string>();
   private disposed = false;
 
   constructor(ctx: Context) {
@@ -437,59 +463,87 @@ export class NanocellPtcRuntime extends PtcRuntime {
 
     const qjs = new QuickJsRuntime(view.vfs);
     const ptcBus = new PtcToolBus();
-    const bridgeName = `nanocell_ptc_${++nextBridgeId}`;
-    const bindingMap = new Map<string, (args: unknown, signal?: AbortSignal) => Promise<PtcJsonValue>>();
+    const prevUsage = this.usageByCell.get(cell);
+    if (prevUsage) {
+      ptcBus.restoreUsage(prevUsage);
+    }
+
+    const toolDefsForVirtualFiles: PtcToolDefinition[] = [];
+    const sigParts: string[] = [];
+
     for (const namespace of spec.bindings) {
-      for (const [name, fn] of Object.entries(namespace.functions)) {
-        bindingMap.set(`${namespace.global}\u0000${name}`, fn);
+      const fnNames = Object.keys(namespace.functions);
+      sigParts.push(`${namespace.global}:${fnNames.join(',')}`);
+      for (const name of fnNames) {
+        const fn = namespace.functions[name]!;
+        ptcBus.register(
+          {
+            name,
+            namespace: namespace.global,
+          },
+          async (request: {
+            args: {
+              __dshEnvelope?: unknown;
+              hasArgs?: unknown;
+              args?: unknown;
+            } & Record<string, unknown>;
+          }) => {
+            if (request.args && request.args.__dshEnvelope === true) {
+              const args = request.args.hasArgs === true ? request.args.args : undefined;
+              try {
+                const value = await fn(args, signal);
+                return PtcReply.json({ ok: true, result: encodeBindingResult(value) });
+              } catch (error) {
+                return PtcReply.json({ ok: false, message: bindingError(error) });
+              }
+            }
+            try {
+              const value = await fn(request.args, signal);
+              if (isPtcInspectableLike(value)) {
+                return PtcReply.json(value.value);
+              }
+              return PtcReply.json(value);
+            } catch (error) {
+              return PtcReply.error(bindingError(error));
+            }
+          }
+        );
+        toolDefsForVirtualFiles.push({
+          name,
+          namespace: namespace.global,
+          execute: async () => PtcReply.error('virtual catalog placeholder'),
+        });
       }
     }
-    ptcBus.register(
-      bridgeName,
-      async (request: {
-        args: {
-          global?: unknown;
-          name?: unknown;
-          hasArgs?: unknown;
-          args?: unknown;
-        };
-      }) => {
-        const global = typeof request.args.global === 'string' ? request.args.global : undefined;
-        const name = typeof request.args.name === 'string' ? request.args.name : undefined;
-        if (global === undefined || name === undefined) {
-          return PtcReply.error('nanocell-ptc-runtime: malformed binding call');
-        }
-        const fn = bindingMap.get(`${global}\u0000${name}`);
-        if (fn === undefined) {
-          return PtcReply.error(`nanocell-ptc-runtime: binding ${global}.${name} is unavailable`);
-        }
-        const args = request.args.hasArgs === true ? request.args.args : undefined;
-        try {
-          const value = await fn(args, signal);
-          return PtcReply.json({ ok: true, result: encodeBindingResult(value) });
-        } catch (error) {
-          return PtcReply.json({ ok: false, message: bindingError(error) });
-        }
-      }
-    );
+
+    const toolSig = sigParts.join(';');
+    if (this.syncedToolSigByCell.get(cell) !== toolSig) {
+      cell.cell.ptc.replace(toolDefsForVirtualFiles);
+      this.syncedToolSigByCell.set(cell, toolSig);
+    }
 
     const sandbox: NonNullable<PtcRunResult['sandbox']> = { mode: policy.mode, denied };
 
     try {
-      const source = buildProgramSource(spec, bridgeName);
+      const source = buildProgramSource(spec);
       let result;
       try {
         result = await qjs.exec(source, {
           language: 'ts',
           cwd: spec.cwd,
+          env: {
+            HOME: cell.agentHome,
+          },
           timeoutMs: spec.timeoutMs === null ? undefined : spec.timeoutMs,
           signal,
+          allowNetwork: svc.config.allowNetwork,
           memoryLimitBytes: QUICKJS_MEMORY_LIMIT_BYTES,
           maxOutputBytes: QUICKJS_MAX_OUTPUT_BYTES,
           filename: 'nanocell-ptc-program.ts',
           ptcBus,
         });
       } catch (error) {
+        this.usageByCell.set(cell, ptcBus.getUsageSnapshot());
         if (error instanceof HostTimeoutError) {
           return {
             output: [],
@@ -507,6 +561,7 @@ export class NanocellPtcRuntime extends PtcRuntime {
         throw error;
       }
 
+      this.usageByCell.set(cell, ptcBus.getUsageSnapshot());
       if (!cell.isDisposed) cell.syncWritableMountsIfAuto();
 
       const output = normalizePtcOutput(

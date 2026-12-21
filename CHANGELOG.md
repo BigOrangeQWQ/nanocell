@@ -27,6 +27,13 @@ All notable changes to this project will be documented in this file.
   - **QuickJS（L1 JS/TS）**：内置 `fetch`、`Headers`、`Request`、`Response`、`URL`、`URLSearchParams`、`AbortController`/`AbortSignal`、`TextEncoder`/`TextDecoder`、`btoa`/`atob` 与 `axios`（支持 `import axios from 'axios'`、`import { AxiosError, isAxiosError } from 'axios'` 及全局 `axios`，含 `axios.create`、请求/响应拦截器、`params`、`auth`、`timeout`、`responseType`、`validateStatus`）。
   - **Monty（L1 Python）**：内置 `requests`（`get`/`post`/`put`/`patch`/`delete`/`head`/`options`/`request`、`Session`、cookie、Basic Auth、multipart、JSON、`raise_for_status`）、`urllib3`（`PoolManager`、`HTTPConnectionPool`、`HTTPSConnectionPool`、`HTTPResponse`、`HTTPHeaderDict`）与标准库 `urllib`（`urllib.request`、`urllib.parse`、`urllib.error`），全部源码拆分为独立 `.py` 文件位于 `crates/nanocell-core/src/py_http/`。
   - `NanocellSession`、`@nanocell/native` N-API、QuickJS/Monty 运行时与 `@nanocell/core` 全面透传 `allowNetwork` / `networkPolicy` 并上报 `networkBlockedCount` / `networkBlockedTargets`。
+  - QuickJS 内置模块导入改写同时支持单行分号分隔脚本（如 `tsx -e "import axios from 'axios'; ..."`）。
+- **L2 Bash JS/TS 快捷执行与全量网络库支持（`monty.wasm` + `js`/`ts`/`tsx`/`node`/`qjs`）**：
+  - **L2 `python3`（`monty.wasm`）**：在 Wasmtime 51 引擎中为 `monty.wasm` 接入受 `NetworkPolicy` 管控的 WASI 0.3 `wasi:http/client`，并内嵌共享 Python HTTP 模块（`requests`、`urllib3`、`urllib`），在 L2 Bash 中直接执行 `python3` 即可使用与 L1 一致的三大 Python 网络库并遵守 `allowNetwork` 策略。
+  - **L2 快捷 JS/TS 执行**：在 `HostCommandBus` 与虚拟 `/usr/bin` 目录新增 `js`、`ts`、`tsx` 快捷命令（与 `node`/`qjs` 共享 QuickJS 执行器），支持剥离脚本首行 `#!` shebang（可直接运行 `#!/usr/bin/env tsx` / `#!/usr/bin/env node`）、兼容常用 Node/TS 标志（`--experimental-strip-types`、`--no-warnings`、`--input-type=...`、`-`）、内置 `fetch`/`axios`，并在 `cell.exec()` 与 `cell.withPolicy().exec()` 中精确透传 `allowNetwork` 与作用域 `PolicyVfs`。
+- **DSH 插件（`@nanocell/dsh-nanocell`）PTC 分层命名空间与网络能力升级**：
+  - `NanocellPtcRuntime` 直接将所有 DSH binding 注册至 `PtcToolBus` 分层命名空间，同步挂载只读虚拟目录 `~/nanocell/tools/<namespace>.d.ts`，并在同会话 Cell 内跨轮持久化 `PtcToolBus` 调用计数（新增 `PtcToolBus.restoreUsage()`）；在完全兼容 DSH `globalThis.<ns>.<fn>` + `errorClass` + `inspect()` + `Image` 协议的同时，支持 `import ptc from 'ptc'`、`ptc.all()`、`ptc.list(ns)`、`ptc.<ns>.<fn>()` 与内置 `fetch` / `axios`。
+  - 插件配置新增 `allowNetwork`（默认 `true`），统一管控 DSH `ctx.shell` 与 `ctx.ptcRuntime` 的出站 HTTP/HTTPS 访问。
 - **Release CI 与版本脚本集成 Changelog**：
   - 新增 `scripts/extract-changelog.mjs` 与 `pnpm verify:changelog`，`.github/workflows/release.yml` 自动校验并提取对应版本（或 `[Unreleased]`）日志作为 GitHub Release 正文；`scripts/set-version.mjs` 支持自动将 `[Unreleased]` 升格为带日期的版本段落。
 - **PTC 分层命名空间、多格式 JSON/MCP 解析与渐进式披露**：

@@ -864,6 +864,16 @@ export class PtcToolBus {
     return this;
   }
 
+  /** Restore a previously captured usage snapshot (e.g. across ephemeral per-run buses). */
+  restoreUsage(snapshot: PtcUsageSnapshot): this {
+    this.usageSeq = snapshot.seq;
+    this.usageEntries.clear();
+    for (const [k, v] of Object.entries(snapshot.entries)) {
+      this.usageEntries.set(k, { ...v });
+    }
+    return this;
+  }
+
   private async acquirePermit(): Promise<void> {
     if (this.inFlight < this.maxConcurrent) {
       this.inFlight += 1;
