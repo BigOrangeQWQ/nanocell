@@ -58,11 +58,12 @@ import {
   type BrushExecOptions,
 } from '@nanocell/runtime-brush';
 import {
+  DEFAULT_L3_BACKEND,
   DEFAULT_L3_MODULE,
   L3UnavailableError,
-  isL3PackageAvailable,
   isL3RuntimeInstance,
-  loadDefaultL3Runtime,
+  loadL3Runtime,
+  resolveL3Backend,
   type L3ExecOptions,
   type L3RuntimeFactory,
   type L3RuntimeLike,
@@ -85,7 +86,7 @@ export type NanocellL3Config =
   | L3RuntimeLike
   | (Pick<
       L3RuntimeOptions,
-      'memoryMiB' | 'distro' | 'network' | 'persist' | 'jit' | 'kernelOptions'
+      'backend' | 'native' | 'memoryMiB' | 'distro' | 'network' | 'persist' | 'jit' | 'kernelOptions'
     > & {
       /** Set `false` to explicitly disable L3 even when `@nanocell/runtime-wasm-os` is installed. */
       enabled?: boolean;
@@ -439,7 +440,14 @@ export class Nanocell {
   private readonly l3Factory?: L3RuntimeFactory;
   private readonly l3RuntimeOpts: Pick<
     L3RuntimeOptions,
-    'memoryMiB' | 'distro' | 'network' | 'persist' | 'jit' | 'kernelOptions'
+    | 'backend'
+    | 'native'
+    | 'memoryMiB'
+    | 'distro'
+    | 'network'
+    | 'persist'
+    | 'jit'
+    | 'kernelOptions'
   >;
   private readonly ownsL3: boolean;
 
@@ -477,6 +485,8 @@ export class Nanocell {
       this.l3ModuleSpecifier = l3Cfg?.moduleSpecifier ?? DEFAULT_L3_MODULE;
       this.l3Factory = l3Cfg?.factory;
       this.l3RuntimeOpts = {
+        backend: l3Cfg?.backend ?? DEFAULT_L3_BACKEND,
+        native: l3Cfg?.native,
         memoryMiB: l3Cfg?.memoryMiB,
         distro: l3Cfg?.distro,
         network: l3Cfg?.network,
@@ -487,7 +497,11 @@ export class Nanocell {
       this.ownsL3 = true;
       this.l3Available =
         !this.l3Disabled &&
-        (Boolean(this.l3Factory) || isL3PackageAvailable(this.l3ModuleSpecifier));
+        (Boolean(this.l3Factory) ||
+          resolveL3Backend(this.l3RuntimeOpts.backend, {
+            moduleSpecifier: this.l3ModuleSpecifier,
+            native: this.l3RuntimeOpts.native,
+          }) !== null);
     }
 
     this.customNativeEngine = opts.nativeEngine;
@@ -1001,7 +1015,7 @@ export class Nanocell {
       this._l3Loading = (async () => {
         const instance = this.l3Factory
           ? await this.l3Factory(this.host, runtimeOpts)
-          : await loadDefaultL3Runtime(this.host, runtimeOpts, this.l3ModuleSpecifier);
+          : await loadL3Runtime(this.host, runtimeOpts, this.l3ModuleSpecifier);
         this._l3 = instance;
         return instance;
       })().finally(() => {

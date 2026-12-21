@@ -1,4 +1,6 @@
 export * from './l3-loader.js';
+export * from './l3/os-sandbox-runtime.js';
+export * from './l3/docker-runtime.js';
 export * from './nanocell.js';
 export * from './router.js';
 export * from './sandbox-store.js';
@@ -61,6 +63,8 @@ export {
   NativeVfsAdapter,
   NativeWasmEngine,
   getSharedNativeEngine,
+  configureSharedNativeEngine,
+  resetSharedNativeEngine,
   isNativeVfsAdapter,
   type HostMountInfo,
   type HostMountMode,

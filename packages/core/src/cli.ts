@@ -8,15 +8,16 @@ import {
   createNanocell,
   deleteSandbox,
   ensureSandboxDir,
-  isL3PackageAvailable,
   listSandboxes,
   loadSandboxState,
   removeAllSandboxMounts,
   removeSandboxMount,
+  resolveL3Backend,
   resolveSandboxName,
   swapSandbox,
   upsertSandboxMount,
   type HostMountMode,
+  type L3Backend,
   type Nanocell,
   type NanocellMountConfig,
   type PersistedMount,
@@ -42,6 +43,7 @@ Exec Options:
   -f, --file <path>                        Read script/code from a host file (auto-infers tier for .ts/.js/.py)
   --tier <auto|l1|py|l2|l3>                Execution tier (default: auto)
   --no-l3                                  Disable optional L3 fallback (also NANOCELL_NO_L3=1)
+  --l3-backend <wasm-os|native|auto>       L3 backend (default: wasm-os; auto prefers native)
   --cwd <path>                             Working directory inside sandbox (default: /work)
   --timeout <ms>                           Execution timeout in milliseconds
   --mem <mb>                               Memory limit in MiB (L1 QuickJS/Monty or L3 guest RAM)
@@ -101,7 +103,7 @@ function ensureJspiIfNeeded(parsed: ParsedCli): void {
   if (parsed.subcommand !== 'exec') return;
   if (parsed.noL3) return;
   if (parsed.tier === 'l1' || parsed.tier === 'py' || parsed.tier === 'l2') return;
-  if (!isL3PackageAvailable()) return;
+  if (resolveL3Backend(parsed.l3Backend ?? 'wasm-os') !== 'wasm-os') return;
   if ('Suspending' in WebAssembly) return;
   if (process.env.NANOCELL_JSPI_REEXEC === '1') return;
 
@@ -138,6 +140,7 @@ interface ParsedCli {
   atomic: boolean;
   json: boolean;
   noL3: boolean;
+  l3Backend?: L3Backend;
   positional: string[];
   payload: string;
 }
@@ -173,6 +176,7 @@ function parseArgs(argv: string[]): ParsedCli {
   let atomic = false;
   let json = false;
   let noL3 = process.env.NANOCELL_NO_L3 === '1';
+  let l3Backend: L3Backend | undefined;
   const positional: string[] = [];
 
   for (let i = 1; i < args.length; i++) {
@@ -228,6 +232,12 @@ function parseArgs(argv: string[]): ParsedCli {
       json = true;
     } else if (a === '--no-l3') {
       noL3 = true;
+    } else if (a === '--l3-backend') {
+      const v = args[++i];
+      if (v !== 'auto' && v !== 'native' && v !== 'wasm-os') {
+        throw new Error(`Invalid --l3-backend: ${v}`);
+      }
+      l3Backend = v;
     } else if (a === '-h' || a === '--help') {
       printHelp();
       process.exit(0);
@@ -259,6 +269,7 @@ function parseArgs(argv: string[]): ParsedCli {
     atomic,
     json,
     noL3,
+    l3Backend,
     positional,
     payload: positional.join(' '),
   };
@@ -266,7 +277,7 @@ function parseArgs(argv: string[]): ParsedCli {
 
 function openPersistedSandbox(
   sandboxName: string,
-  opts: { noL3?: boolean; memMiB?: number } = {}
+  opts: { noL3?: boolean; memMiB?: number; l3Backend?: L3Backend } = {}
 ): { cell: Nanocell; mounts: PersistedMount[] } {
   const paths = ensureSandboxDir(sandboxName);
   const state = loadSandboxState(sandboxName);
@@ -281,7 +292,14 @@ function openPersistedSandbox(
   const cell = createNanocell({
     sqliteFilename: paths.vfsPath,
     mounts: mountConfigs.length > 0 ? mountConfigs : undefined,
-    l3: opts.noL3 ? false : opts.memMiB ? { memoryMiB: opts.memMiB } : undefined,
+    l3: opts.noL3
+      ? false
+      : opts.memMiB !== undefined || opts.l3Backend !== undefined
+        ? {
+            ...(opts.memMiB !== undefined ? { memoryMiB: opts.memMiB } : {}),
+            ...(opts.l3Backend !== undefined ? { backend: opts.l3Backend } : {}),
+          }
+        : undefined,
   });
 
   return { cell, mounts: state.mounts };
@@ -741,6 +759,7 @@ async function handleExecSubcommand(parsed: ParsedCli, sandboxName: string): Pro
   const { cell } = openPersistedSandbox(sandboxName, {
     noL3: parsed.noL3,
     memMiB: parsed.memMiB,
+    l3Backend: parsed.l3Backend,
   });
 
   const ac = new AbortController();
