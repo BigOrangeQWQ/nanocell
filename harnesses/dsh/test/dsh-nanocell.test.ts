@@ -18,11 +18,16 @@ import dshNanocell, {
   NANOCELL_ACCESS_REVOKE,
   NANOCELL_ACCESS_SET_GRANT,
   NanocellFileSystem,
+  NanocellPtcRuntime,
   NanocellService,
   NanocellShellExecutor,
   toPosixHostPath,
 } from '../src/index.js';
+import { applyWasmHmrChange, isWasmHmrChangeUrl } from '../src/wasm-hmr.js';
+import { resolveDshSkillsDir } from '../src/skill-mounts.js';
+import { getSharedNativeEngine } from '@nanocell/core';
 import * as accessClient from '../src/client/index.js';
+import { en, subtitleKeyForMode, zh } from '../src/client/locales.js';
 
 const tempDirs: string[] = [];
 
@@ -37,6 +42,269 @@ afterEach(() => {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe('WASI component hot reload', () => {
+  it('recognizes hmr/change URLs for wasm components only', () => {
+    expect(isWasmHmrChangeUrl(pathToFileURL('/repo/packages/runtime-brush/wasm/git.wasm').href)).toBe(
+      true
+    );
+    expect(isWasmHmrChangeUrl('file:///repo/wasm/CORE.WASM')).toBe(true);
+    expect(isWasmHmrChangeUrl(pathToFileURL('/repo/packages/runtime-brush/wasm/git.js').href)).toBe(
+      false
+    );
+    expect(isWasmHmrChangeUrl('not a url')).toBe(false);
+  });
+
+  it('drops the shared native engine for a wasm change and ignores other files', async () => {
+    const before = getSharedNativeEngine();
+    expect(await applyWasmHmrChange(pathToFileURL('/tmp/rebuilt-git.wasm').href)).toBe(true);
+    expect(getSharedNativeEngine()).not.toBe(before);
+
+    const after = getSharedNativeEngine();
+    expect(await applyWasmHmrChange(pathToFileURL('/tmp/rebuilt-git.js').href)).toBe(false);
+    expect(getSharedNativeEngine()).toBe(after);
+  });
+});
+
+describe('default read-only skill mounts', () => {
+  it('resolves DSH built-in skills through Node module resolution instead of a hard-coded path', () => {
+    const root = makeTempDir('dsh-nc-skills-resolve-');
+    const packageDir = path.join(root, 'node_modules', '@deepseek-ai', 'dsh-agent-preset');
+    const skillsDir = path.join(packageDir, 'skills');
+    fs.mkdirSync(path.join(skillsDir, 'dsh-doc'), { recursive: true });
+    fs.writeFileSync(
+      path.join(packageDir, 'package.json'),
+      JSON.stringify({ name: '@deepseek-ai/dsh-agent-preset', version: '0.0.0' })
+    );
+    fs.writeFileSync(path.join(root, 'package.json'), '{}');
+
+    expect(
+      resolveDshSkillsDir({ env: {}, installAnchor: path.join(root, 'package.json'), anchors: [] })
+    ).toBe(fs.realpathSync(skillsDir));
+
+    const envDir = path.join(root, 'env-skills');
+    fs.mkdirSync(envDir);
+    expect(resolveDshSkillsDir({ env: { DSH_BUNDLED_SKILL_DIR: envDir }, anchors: [] })).toBe(
+      path.resolve(envDir)
+    );
+
+    const configuredDir = path.join(root, 'configured-skills');
+    fs.mkdirSync(configuredDir);
+    expect(
+      resolveDshSkillsDir({
+        configured: configuredDir,
+        env: { DSH_BUNDLED_SKILL_DIR: envDir },
+        installAnchor: path.join(root, 'package.json'),
+      })
+    ).toBe(path.resolve(configuredDir));
+
+    // Windows host paths normalize to the same POSIX prefix used for `/host` mirrors.
+    expect(toPosixHostPath('C:\\Users\\alice\\.agents\\skills')).toBe(
+      '/mnt/c/Users/alice/.agents/skills'
+    );
+  });
+
+  it('mounts ~/.agents and DSH built-in skills read-only without recording host access requests', async () => {
+    const base = makeTempDir('dsh-nc-skill-mounts-');
+    const workspaceDir = path.join(base, 'repo');
+    const dshHomeDir = path.join(base, '.dsh');
+    const agentsHome = path.join(base, 'agents-home');
+    const bundledSkillsDir = path.join(base, 'dsh-skills');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+    fs.mkdirSync(path.join(agentsHome, 'skills', 'commit-message'), { recursive: true });
+    fs.mkdirSync(path.join(bundledSkillsDir, 'dsh-doc', 'references'), { recursive: true });
+    fs.mkdirSync(path.join(dshHomeDir, 'skills', 'user-skill'), { recursive: true });
+    fs.writeFileSync(
+      path.join(agentsHome, 'skills', 'commit-message', 'SKILL.md'),
+      '---\nname: commit-message\ndescription: user skill\n---\nuser-skill-body\n'
+    );
+    fs.writeFileSync(
+      path.join(bundledSkillsDir, 'dsh-doc', 'SKILL.md'),
+      '---\nname: dsh-doc\ndescription: bundled skill\n---\nbundled-skill-body\n'
+    );
+    fs.writeFileSync(
+      path.join(dshHomeDir, 'skills', 'user-skill', 'SKILL.md'),
+      '---\nname: user-skill\ndescription: user dsh skill\n---\nuser-dsh-skill-body\n'
+    );
+    fs.writeFileSync(path.join(dshHomeDir, 'settings.json'), '{}\n');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: dshHomeDir,
+      agentsHome,
+      dshSkillsDir: bundledSkillsDir,
+      mode: 'workspace-write',
+      browseHostRoot: true,
+    });
+    await fiber;
+
+    try {
+      const cell = ctx.nanocell.acquireCell().cell;
+      expect(cell.layout.getByGuestPath('/home/agent/.dsh')?.kind).toBe('dsh-home');
+      expect(cell.layout.getByGuestPath('/home/agent/.dsh/skills')?.kind).toBe('extra-host');
+      expect(cell.layout.getByGuestPath('/home/agent/.dsh/skills')?.mountMode).toBe('ro');
+      expect(cell.layout.getByGuestPath('/home/agent/.dsh/preset-skills')?.kind).toBe('extra-host');
+      expect(cell.layout.getByGuestPath('/home/agent/.dsh/preset-skills')?.mountMode).toBe('ro');
+      expect(cell.layout.getByGuestPath('/home/agent/.agents')?.kind).toBe('extra-host');
+      expect(cell.layout.getByGuestPath('/home/agent/.agents')?.mountMode).toBe('ro');
+
+      // DSH's skill-filesystem provider reads host paths through ctx.fs. These must be
+      // approval-exempt because the roots are statically mounted read-only.
+      const hostUserSkill = await ctx.fs.resolve(
+        path.join(agentsHome, 'skills', 'commit-message', 'SKILL.md')
+      );
+      expect(await ctx.fs.readText(hostUserSkill)).toContain('user-skill-body');
+      const guestUserSkill = await ctx.fs.resolve('~/.agents/skills/commit-message/SKILL.md');
+      expect(guestUserSkill.targetKey).toBe(hostUserSkill.targetKey);
+
+      const hostDshSkill = await ctx.fs.resolve(path.join(bundledSkillsDir, 'dsh-doc', 'SKILL.md'));
+      expect(await ctx.fs.readText(hostDshSkill)).toContain('bundled-skill-body');
+      const guestDshSkill = await ctx.fs.resolve('~/.dsh/preset-skills/dsh-doc/SKILL.md');
+      expect(guestDshSkill.targetKey).toBe(hostDshSkill.targetKey);
+
+      const userDshSkill = await ctx.fs.resolve('~/.dsh/skills/user-skill/SKILL.md');
+      expect(await ctx.fs.readText(userDshSkill)).toContain('user-dsh-skill-body');
+      expect(
+        (await ctx.fs.resolve(path.join(dshHomeDir, 'skills', 'user-skill', 'SKILL.md'))).targetKey
+      ).toBe(userDshSkill.targetKey);
+      // Built-in skills no longer shadow DSH's real user-dsh skill root.
+      await expect(
+        ctx.fs.readText(await ctx.fs.resolve('~/.dsh/skills/dsh-doc/SKILL.md'))
+      ).rejects.toMatchObject({ code: 'FS_NOT_FOUND' });
+
+      expect(ctx.nanocell.accessGrants.snapshot('__default__').pending).toHaveLength(0);
+      const mounts = ctx.nanocell.listAccessibleMounts('__default__');
+      const agentsMount = mounts.find(
+        (m) => m.kind === 'extra-host' && m.guestPath === '/home/agent/.agents'
+      );
+      const dshSkillsMount = mounts.find(
+        (m) => m.kind === 'extra-host' && m.guestPath === '/home/agent/.dsh/preset-skills'
+      );
+      const userDshSkillsMount = mounts.find(
+        (m) => m.kind === 'extra-host' && m.guestPath === '/home/agent/.dsh/skills'
+      );
+      expect(agentsMount?.access).toBe('ro');
+      expect(agentsMount?.displayPath).toBe('~/.agents');
+      expect(dshSkillsMount?.access).toBe('ro');
+      expect(dshSkillsMount?.displayPath).toBe('~/.dsh/preset-skills');
+      expect(dshSkillsMount?.hostDir).toBe(fs.realpathSync(bundledSkillsDir));
+      expect(userDshSkillsMount?.access).toBe('ro');
+      expect(userDshSkillsMount?.displayPath).toBe('~/.dsh/skills');
+      expect(userDshSkillsMount?.hostDir).toBe(fs.realpathSync(path.join(dshHomeDir, 'skills')));
+
+      const shellResult = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command:
+              'cat ~/.agents/skills/commit-message/SKILL.md && cat ~/.dsh/preset-skills/dsh-doc/SKILL.md && cat ~/.dsh/skills/user-skill/SKILL.md',
+          })
+        )
+      ).result();
+      expect(shellResult.exitCode).toBe(0);
+      expect(shellResult.stdout.text).toContain('user-skill-body');
+      expect(shellResult.stdout.text).toContain('bundled-skill-body');
+      expect(shellResult.stdout.text).toContain('user-dsh-skill-body');
+
+      await expect(
+        ctx.fs.writeText(await ctx.fs.resolve('~/.agents/skills/commit-message/new.md'), 'nope')
+      ).rejects.toMatchObject({ code: 'FS_SANDBOX_DENIED' });
+      await expect(
+        ctx.fs.writeText(await ctx.fs.resolve('~/.dsh/preset-skills/dsh-doc/new.md'), 'nope')
+      ).rejects.toMatchObject({ code: 'FS_SANDBOX_DENIED' });
+      await expect(
+        ctx.fs.writeText(await ctx.fs.resolve('~/.dsh/skills/user-skill/new.md'), 'nope')
+      ).rejects.toMatchObject({ code: 'FS_SANDBOX_DENIED' });
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('can disable both default skill mounts', async () => {
+    const base = makeTempDir('dsh-nc-skill-mounts-off-');
+    const workspaceDir = path.join(base, 'repo');
+    const dshHomeDir = path.join(base, '.dsh');
+    const agentsHome = path.join(base, 'agents-home');
+    const bundledSkillsDir = path.join(base, 'dsh-skills');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+    fs.mkdirSync(agentsHome, { recursive: true });
+    fs.mkdirSync(bundledSkillsDir, { recursive: true });
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: dshHomeDir,
+      mountDshHome: false,
+      agentsHome,
+      dshSkillsDir: bundledSkillsDir,
+      mountAgentsHome: false,
+      mountDshSkills: false,
+      mode: 'workspace-write',
+    });
+    await fiber;
+
+    try {
+      const cell = ctx.nanocell.acquireCell().cell;
+      expect(cell.layout.getByKind('extra-host')).toEqual([]);
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('creates the host ~/.dsh/skills root and mounts it read-only by default', async () => {
+    const base = makeTempDir('dsh-nc-dsh-user-skills-');
+    const workspaceDir = path.join(base, 'repo');
+    const dshHomeDir = path.join(base, '.dsh');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: dshHomeDir,
+      mountAgentsHome: false,
+      mountDshSkills: false,
+      mode: 'workspace-write',
+    });
+    await fiber;
+
+    try {
+      const userSkillsDir = path.join(dshHomeDir, 'skills');
+      expect(fs.statSync(userSkillsDir).isDirectory()).toBe(true);
+
+      fs.mkdirSync(path.join(userSkillsDir, 'sandbox-skill'), { recursive: true });
+      fs.writeFileSync(
+        path.join(userSkillsDir, 'sandbox-skill', 'SKILL.md'),
+        '---\nname: sandbox-skill\ndescription: user dsh skill\n---\nsandbox-skill-body\n'
+      );
+
+      const cell = ctx.nanocell.acquireCell().cell;
+      expect(cell.layout.getByGuestPath('/home/agent/.dsh/skills')?.kind).toBe('extra-host');
+      expect(cell.layout.getByGuestPath('/home/agent/.dsh/skills')?.mountMode).toBe('ro');
+      expect(
+        await ctx.fs.readText(await ctx.fs.resolve('~/.dsh/skills/sandbox-skill/SKILL.md'))
+      ).toContain('sandbox-skill-body');
+      await expect(
+        ctx.fs.writeText(await ctx.fs.resolve('~/.dsh/skills/new.md'), 'nope')
+      ).rejects.toMatchObject({ code: 'FS_SANDBOX_DENIED' });
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('explains the active sandbox mode in the Host Access panel subtitle', () => {
+    expect(subtitleKeyForMode('danger-full-access')).toBe('subtitleFullAccess');
+    expect(subtitleKeyForMode('read-only')).toBe('subtitleReadOnly');
+    expect(subtitleKeyForMode('workspace-write')).toBe('subtitleWorkspaceWrite');
+    expect(subtitleKeyForMode(undefined)).toBe('subtitleWorkspaceWrite');
+    expect(zh.subtitleFullAccess).toBe('完全权限：可直接读写宿主机文件，无需授权。');
+    expect(zh.subtitleReadOnly).toContain('只读');
+    expect(en.subtitleFullAccess).toContain('without approval');
+    expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort());
+  });
 });
 
 describe('@nanocell/dsh-nanocell Cordis plugin', () => {
@@ -84,6 +352,159 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
     expect(ctx.get('nanocell')).toBeUndefined();
     expect(ctx.get('fs')).toBeUndefined();
     expect(ctx.get('shell')).toBeUndefined();
+  });
+
+  it('runs PTC programs in the Nanocell QuickJS sandbox with bindings, VFS, and inspect output', async () => {
+    const base = makeTempDir('dsh-nc-ptc-');
+    const workspaceDir = path.join(base, 'repo');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: path.join(base, '.dsh'),
+      mountDshHome: false,
+    });
+    await fiber;
+
+    try {
+      const runtime = ctx.get('ptcRuntime') as NanocellPtcRuntime | undefined;
+      expect(runtime).toBeInstanceOf(NanocellPtcRuntime);
+      expect(runtime?.language).toBe('typescript');
+      expect(runtime?.isolation).toBe('quickjs');
+      expect(runtime?.programFormat).toBe('function-body');
+      expect(runtime?.retainsState).toBe(false);
+      expect(runtime?.sandboxMode).toBe('workspace-write');
+      expect(runtime?.executionInstructions).toContain('inspect');
+
+      const spec = runtime!.resolve({
+        program: `const added = await tools.add({ a: 20, b: 22 });
+await fs.writeFile('ptc-answer.txt', 'written-by-ptc');
+inspect('answer', added.value, fs.readFile('ptc-answer.txt'));
+return { sum: added.value, name: await tools.name() };`,
+        bindings: [
+          {
+            global: 'tools',
+            functions: {
+              add: async (args: unknown) => {
+                const { a, b } = args as { a: number; b: number };
+                return { value: a + b };
+              },
+              name: async () => 'echo',
+            },
+            errorClass: { name: 'ToolCallError', memberNameProperty: 'toolName' },
+          },
+        ],
+        cwd: workspaceDir,
+        timeoutMs: 10_000,
+      });
+      const { cell } = ctx.nanocell.listCells()[0]!;
+      expect(spec.cwd).toBe(cell.workspaceGuestPath);
+
+      const result = await runtime!.run(spec);
+      expect(result.error).toBeUndefined();
+      expect(result.value).toEqual({ sum: 42, name: 'echo' });
+      expect(result.sandbox).toMatchObject({ mode: 'workspace-write', denied: false });
+      expect(result.output).toEqual([{ type: 'text', text: 'answer 42 written-by-ptc\n' }]);
+      expect(fs.readFileSync(path.join(workspaceDir, 'ptc-answer.txt'), 'utf8')).toBe(
+        'written-by-ptc'
+      );
+    } finally {
+      await fiber.dispose();
+    }
+    expect(ctx.get('ptcRuntime')).toBeUndefined();
+  });
+
+  it('turns PTC binding rejections into the namespace error class and honors read-only policy', async () => {
+    const base = makeTempDir('dsh-nc-ptc-policy-');
+    const workspaceDir = path.join(base, 'repo');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: path.join(base, '.dsh'),
+      mountDshHome: false,
+    });
+    await fiber;
+
+    try {
+      const runtime = ctx.get('ptcRuntime') as NanocellPtcRuntime;
+      const failed = await runtime.run(
+        runtime.resolve({
+          program: `try { await tools.explode({}); return 'unexpected'; }
+catch (error) {
+  return { name: error.name, tool: error.toolName, message: error.message, ctor: error instanceof ToolCallError };
+}`,
+          bindings: [
+            {
+              global: 'tools',
+              functions: {
+                explode: async () => {
+                  throw new Error('binding exploded');
+                },
+              },
+              errorClass: { name: 'ToolCallError', memberNameProperty: 'toolName' },
+            },
+          ],
+          cwd: workspaceDir,
+          timeoutMs: 5000,
+        })
+      );
+      expect(failed.error).toBeUndefined();
+      expect(failed.value).toEqual({
+        name: 'ToolCallError',
+        tool: 'explode',
+        message: 'binding exploded',
+        ctor: true,
+      });
+
+      const readOnly = await runtime.run(
+        runtime.resolve({
+          program: `try { fs.writeFile('blocked.txt', 'nope'); return 'wrote'; }
+catch (error) { return 'denied'; }`,
+          bindings: [],
+          cwd: workspaceDir,
+          sandboxPolicy: {
+            mode: 'read-only',
+            workspaceRoot: fs.realpathSync(workspaceDir),
+          },
+          timeoutMs: 5000,
+        })
+      );
+      expect(readOnly.value).toBe('denied');
+      expect(readOnly.sandbox).toMatchObject({ mode: 'read-only', denied: true });
+      expect(fs.existsSync(path.join(workspaceDir, 'blocked.txt'))).toBe(false);
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('returns a timeout result for a PTC program that exceeds its budget', async () => {
+    const base = makeTempDir('dsh-nc-ptc-timeout-');
+    const workspaceDir = path.join(base, 'repo');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: path.join(base, '.dsh'),
+      mountDshHome: false,
+    });
+    await fiber;
+
+    try {
+      const runtime = ctx.get('ptcRuntime') as NanocellPtcRuntime;
+      const result = await runtime.run(
+        runtime.resolve({
+          program: 'while (true) {}',
+          bindings: [],
+          cwd: workspaceDir,
+          timeoutMs: 50,
+        })
+      );
+      expect(result.error?.kind).toBe('timeout');
+    } finally {
+      await fiber.dispose();
+    }
   });
 
   it('keeps ctx.fs and ctx.shell atomically consistent across aliases, /tmp, and ~/.dsh', async () => {
@@ -1086,6 +1507,11 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
       expect(accessClient.MAX_VISIBLE_QUEUE_ITEMS).toBe(5);
       expect(accessClient.AccessIcon({ size: 14 }).props.width).toBe(14);
       expect(accessClient.NANOCELL_DSH_CSS).toContain('--dsw-alias-label-primary');
+      expect(accessClient.NANOCELL_DSH_CSS).toContain('--dsh-composer-card-max-width');
+      expect(accessClient.NANOCELL_DSH_CSS).toContain('--dsh-composer-dock-inset');
+      expect(accessClient.NANOCELL_DSH_CSS).toContain('nanocell-copyable-path');
+      expect(accessClient.NANOCELL_DSH_CSS).toContain('nanocell-copy-ok');
+      expect(accessClient.NANOCELL_DSH_CSS).toContain('nanocell-copy-pop');
 
       const paneSlot = registeredSlots.get('sidebar.right.pane.tab')!;
       const titleSlot = registeredSlots.get('sidebar.right.pane.tab.title')!;
@@ -1391,6 +1817,44 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
     expect(nestedPerm.roots[0]!.children).toHaveLength(1);
     expect(nestedPerm.roots[0]!.children[0]!.segments).toEqual(['deep', 'nested', 'pkg']);
     expect(nestedPerm.roots[0]!.children[0]!.grant?.access).toBe('write');
+
+    // A mount's displayPath flattens its UI alias (like ~/workspace) while hostDir stays
+    // the authoritative host source for access control.
+    const skillsHostDir =
+      '/Users/alice/.local/share/fnm/node-versions/v24.24.0/installation/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-agent-preset/skills';
+    const aliased = accessClient.buildCompactFolderTree([], [
+      {
+        kind: 'workspace',
+        hostDir: '/Users/alice/projects/repo',
+        guestPath: '/home/agent/workspace',
+        access: 'rw',
+        editable: false,
+      },
+      {
+        kind: 'dsh-home',
+        hostDir: '/Users/alice/.dsh',
+        guestPath: '/home/agent/.dsh',
+        access: 'ro',
+        editable: false,
+      },
+      {
+        kind: 'extra-host',
+        hostDir: skillsHostDir,
+        guestPath: '/home/agent/.dsh/preset-skills',
+        displayPath: '~/.dsh/preset-skills',
+        access: 'ro',
+        editable: false,
+      },
+    ]);
+    expect(aliased.roots).toHaveLength(1);
+    const aliasedHome = aliased.roots[0]!;
+    expect(aliasedHome.segments).toEqual(['~']);
+    expect(aliasedHome.children.some((child) => child.segments[0] === '.local')).toBe(false);
+    const aliasedDsh = aliasedHome.children.find((child) => child.segments[0] === '.dsh')!;
+    const aliasedSkills = aliasedDsh.children.find((child) => child.segments[0] === 'preset-skills')!;
+    expect(aliasedSkills.fullPath).toBe('~/.dsh/preset-skills');
+    expect(aliasedSkills.segments).toEqual(['preset-skills']);
+    expect(aliasedSkills.mount?.hostDir).toBe(skillsHostDir);
   });
 
   it('emits a self-contained DSH __ModuleLoader__ web bundle at exports["./client"].default', () => {
@@ -1485,14 +1949,15 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
       expect(sectionText).toContain('/usr/bin');
       expect(sectionText).toContain('ls /usr/bin');
 
-      // Dynamic context includes session workspace and updates live when grants change
+      // Dynamic context includes compact session state without duplicating static CLI guidance
       const beforeGrant = contexts.get('nanocell:workspace')!.text({
         session: { id: 'sess-p', meta: { cwd: workspaceDir } },
       });
       expect(beforeGrant).toContain(fs.realpathSync(workspaceDir));
       expect(beforeGrant).toContain('/home/agent/workspace');
-      expect(beforeGrant).toContain('/usr/bin');
-      expect(beforeGrant).not.toContain('Authorized extra host folders');
+      expect(beforeGrant).not.toContain('/usr/bin');
+      expect(beforeGrant).not.toContain('DSH config');
+      expect(beforeGrant).not.toContain('Extra host grants');
 
       // Virtual /usr/bin CLI catalog is accessible via BOTH ctx.fs and ctx.shell even with browseHostRoot=true
       const usrBinTarget = await ctx.fs.resolve('/usr/bin');
@@ -1525,7 +1990,7 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
       const afterGrant = contexts.get('nanocell:workspace')!.text({
         session: { id: 'sess-p', meta: { cwd: workspaceDir } },
       });
-      expect(afterGrant).toContain('Authorized extra host folders');
+      expect(afterGrant).toContain('Extra host grants');
       expect(afterGrant).toContain(`${fs.realpathSync(extraDir)} (rw)`);
 
       // Shell defaults to workspace even when workdir is omitted, blank, or non-existent
@@ -1848,5 +2313,139 @@ describe('@nanocell/dsh-nanocell Cordis plugin', () => {
       await toolFs.dispose();
       await wd.dispose();
     }
+  });
+
+  it('resolves /home/agent/workspace/* in nested session workspaces with browseHostRoot=true even when an ancestor default cell exists', async () => {
+    const base = makeTempDir('dsh-nc-nested-session-');
+    const defaultRoot = path.join(base, 'home');
+    const repoDir = path.join(defaultRoot, 'projects', 'nanocell');
+    const subDir = path.join(repoDir, 'packages', 'core');
+    const outsideDir = path.join(base, 'outside');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# Nanocell README\n');
+    fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'top-secret\n');
+
+    const repoSession = { id: 'sess-repo' as SessionId, header: { cwd: repoDir } };
+
+    const ctx = new Context();
+    const sessionsDisposer = ctx.provide('sessions' as never, {
+      get: (sid: string) => (sid === 'sess-repo' ? repoSession : undefined),
+      list: () => [repoSession],
+    } as never);
+    const policyDisposer = ctx.provide('sandboxPolicy' as never, {
+      defaultMode: 'workspace-write',
+      workspaceRoot: defaultRoot,
+      resolve: (req?: { session?: { id?: string; header?: { cwd?: string } } }) => ({
+        mode: 'workspace-write' as const,
+        workspaceRoot: req?.session?.header?.cwd ?? defaultRoot,
+        ...(req?.session?.id ? { sessionId: req.session.id as SessionId } : {}),
+      }),
+    } as never);
+
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: defaultRoot,
+      mountDshHome: false,
+      mode: 'workspace-write',
+      browseHostRoot: true,
+      autoPromptOnAccess: false,
+    });
+    await fiber;
+
+    try {
+      // 1. Pre-materialize the ancestor default cell (simulating DSH started in `$HOME`)
+      ctx.nanocell.acquireCell();
+      expect(ctx.nanocell.listCells()).toHaveLength(1);
+
+      // 2. BEFORE any shell call runs in the session, reading `/home/agent/workspace/README.md`
+      //    with the session's `cwd` must route to the nested session cell, NOT the ancestor default cell.
+      const tAbsGuest = await ctx.fs.resolve('/home/agent/workspace/README.md', { cwd: repoDir });
+      const tTilde = await ctx.fs.resolve('~/workspace/README.md', { cwd: repoDir });
+      const tRel = await ctx.fs.resolve('README.md', { cwd: repoDir });
+      const tHost = await ctx.fs.resolve(path.join(repoDir, 'README.md'), { cwd: repoDir });
+      const tFromSubdir = await ctx.fs.resolve('/home/agent/workspace/README.md', { cwd: subDir });
+      const tHostWithGuestCwd = await ctx.fs.resolve(path.join(repoDir, 'README.md'), {
+        cwd: '/home/agent/workspace',
+      });
+
+      expect(tAbsGuest.targetKey).toBe(tRel.targetKey);
+      expect(tTilde.targetKey).toBe(tRel.targetKey);
+      expect(tHost.targetKey).toBe(tRel.targetKey);
+      expect(tFromSubdir.targetKey).toBe(tRel.targetKey);
+      expect(tHostWithGuestCwd.targetKey).toBe(tRel.targetKey);
+      expect(await ctx.fs.readText(tAbsGuest)).toBe('# Nanocell README\n');
+
+      const lstatInfo = await ctx.fs.lstat('/home/agent/workspace/README.md', { cwd: repoDir });
+      expect(lstatInfo?.type).toBe('file');
+
+      // 3. Non-session arbitrary host directory passed as `cwd` must NOT be promoted into an
+      //    approval-exempt workspace when `browseHostRoot` is enabled.
+      const outsideTarget = await ctx.fs.resolve('secret.txt', { cwd: outsideDir });
+      await expect(ctx.fs.readText(outsideTarget)).rejects.toMatchObject({
+        code: 'FS_SANDBOX_DENIED',
+      });
+
+      // 4. Granting read access on `sess-repo` applies to reads resolved via `cwd: repoDir`
+      ctx.nanocell.accessGrants.setGrant('sess-repo', outsideDir, 'read');
+      const outsideFromRepo = await ctx.fs.resolve(path.join(outsideDir, 'secret.txt'), {
+        cwd: repoDir,
+      });
+      expect(await ctx.fs.readText(outsideFromRepo)).toBe('top-secret\n');
+    } finally {
+      await fiber.dispose();
+      await policyDisposer();
+      await sessionsDisposer();
+    }
+  });
+
+  it('prefers longest-prefix workspace cell over an earlier ancestor cell even without ctx.sessions', async () => {
+    const base = makeTempDir('dsh-nc-longest-prefix-');
+    const parentRoot = path.join(base, 'home');
+    const childRepo = path.join(parentRoot, 'work', 'repo');
+    fs.mkdirSync(childRepo, { recursive: true });
+    fs.writeFileSync(path.join(childRepo, 'README.md'), 'child-repo-readme\n');
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: parentRoot,
+      mountDshHome: false,
+      mode: 'workspace-write',
+      browseHostRoot: true,
+    });
+    await fiber;
+
+    try {
+      // Create ancestor cell first, then child workspace cell (e.g. via ctx.shell)
+      ctx.nanocell.acquireCell();
+      const shellRun = await (
+        await ctx.shell.execute(
+          ctx.shell.resolve({
+            command: 'cat /home/agent/workspace/README.md',
+            sandboxPolicy: {
+              mode: 'workspace-write',
+              workspaceRoot: childRepo,
+            },
+          })
+        )
+      ).result();
+      expect(shellRun.exitCode).toBe(0);
+      expect(shellRun.stdout.text).toBe('child-repo-readme\n');
+
+      // ctx.fs must select the child workspace cell rather than the earlier ancestor cell
+      const target = await ctx.fs.resolve('/home/agent/workspace/README.md', { cwd: childRepo });
+      expect(await ctx.fs.readText(target)).toBe('child-repo-readme\n');
+    } finally {
+      await fiber.dispose();
+    }
+  });
+});
+
+describe('wasm toggles', () => {
+  it('lists only components explicitly set to false', async () => {
+    const { disabledWasmFromConfig } = await import('../src/config.js');
+    expect(disabledWasmFromConfig({ git: false, rg: true, brush: false, 'curl.wasm': false })).toEqual([
+      'git',
+      'curl.wasm',
+    ]);
   });
 });

@@ -6,6 +6,7 @@ import {
   type NanocellPluginConfig,
 } from './config.js';
 import { NanocellFileSystem } from './fs-provider.js';
+import { NanocellPtcRuntime } from './ptc-runtime.js';
 import { NanocellService } from './service.js';
 import { NanocellShellExecutor } from './shell-provider.js';
 import { registerNanocellSystemPrompt } from './system-prompt.js';
@@ -54,6 +55,7 @@ export {
 export { BoundedOutputCollector } from './output-buffer.js';
 export { DEFAULT_SESSION_KEY, NanocellService, type TrackedExecution } from './service.js';
 export { NanocellFileSystem } from './fs-provider.js';
+export { NanocellPtcRuntime, NANOCELL_PTC_EXECUTION_INSTRUCTIONS } from './ptc-runtime.js';
 export { NanocellShellExecutor } from './shell-provider.js';
 export {
   AccessGrantStore,
@@ -170,6 +172,10 @@ export const dshNanocell: Plugin.Object<NanocellPluginConfig> = {
   apply(ctx: Context, rawConfig: NanocellPluginConfig = {}) {
     const resolved = resolvePluginConfig(rawConfig);
     ctx.plugin(NanocellService, rawConfig);
+    // The bundle disables the shipped host-Node PTC runtime; provide the
+    // Nanocell-backed QuickJS implementation instead. Presets that inject
+    // `ptcRuntime` (notably the standard preset's workflow-ptc) still mount.
+    ctx.plugin(NanocellPtcRuntime);
     if (resolved.provideFs) {
       mountProviderWhenSlotFree(ctx, 'fs', NanocellFileSystem);
     }
