@@ -6,6 +6,8 @@
 fn main() {
     use std::io;
 
+    nanocell_wasi_init_cwd::init_cwd();
+
     use nanocell_curl::wasi_transport::WasiTransport;
     use nanocell_curl::wget::{help_text, parse_wget_args, run_wget, version_text, Parsed};
 

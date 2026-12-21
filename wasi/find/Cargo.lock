@@ -51,8 +51,13 @@ name = "nanocell-find"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "nanocell-wasi-init-cwd",
  "walkdir",
 ]
+
+[[package]]
+name = "nanocell-wasi-init-cwd"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

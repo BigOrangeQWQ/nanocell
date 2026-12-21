@@ -1838,6 +1838,7 @@ fn cmd_rev_list(repo: &gix::Repository, args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    nanocell_wasi_init_cwd::init_cwd();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut git_dir: Option<PathBuf> = None;
     let mut work_tree: Option<PathBuf> = None;

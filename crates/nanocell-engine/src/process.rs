@@ -12,12 +12,13 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::builtins::{format_sort_disorder, run_native_builtin};
 use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo, SharedVfs};
-use crate::grep_adapter::run_grep_adapter;
+use crate::grep_adapter::{run_grep_adapter, run_rg_wrapper};
 use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{BytePipe, PipeReadState, ProgressNotifier};
 use crate::registry::{
     BinarySpec, ChildRunContext, EngineRegistry, HostCommandHandler, HostCommandRequest,
-    NativeCommandHandler, NativeCommandInvocation, extract_exit_code, run_child_component,
+    NativeCommandHandler, NativeCommandInvocation, ResolvedCommand, extract_exit_code,
+    run_child_component,
 };
 
 pub mod bindings {
@@ -284,13 +285,22 @@ pub(crate) fn parse_shebang_line(line: &str) -> Option<(String, Vec<String>)> {
     ))
 }
 
+fn resolve_physical_cwd(vfs: &SharedVfs, raw_cwd: &str) -> String {
+    let base = if raw_cwd.is_empty() { "/" } else { raw_cwd };
+    let norm = normalize_path(base).unwrap_or_else(|_| "/".to_string());
+    vfs.lock()
+        .ok()
+        .and_then(|mut g| g.realpath(&norm).ok())
+        .unwrap_or(norm)
+}
+
 /// Detect an executable VFS script invoked by path and rewrite it into an invocation of
 /// its `#!` interpreter (e.g. `./run.sh` -> `sh ./run.sh`).
 fn resolve_shebang_program(
     vfs: &SharedVfs,
     req: &SpawnRequest,
 ) -> Option<(String, Vec<String>)> {
-    let cwd = if req.cwd.is_empty() { "/" } else { req.cwd.as_str() };
+    let cwd = resolve_physical_cwd(vfs, &req.cwd);
     let mut candidates: Vec<&str> = Vec::new();
     for raw in [req.argv0.as_str(), req.program.as_str()] {
         if !raw.is_empty() && raw.contains('/') && !candidates.contains(&raw) {
@@ -302,7 +312,7 @@ fn resolve_shebang_program(
         let full = if raw.starts_with('/') {
             normalize_path(raw).unwrap_or_else(|_| raw.to_string())
         } else {
-            join_path(&[cwd, raw]).unwrap_or_else(|_| raw.to_string())
+            join_path(&[&cwd, raw]).unwrap_or_else(|_| raw.to_string())
         };
         // `/usr/bin` holds Nanocell's virtual command shims, not user scripts:
         // every entry there starts with `#!/usr/bin/env nanocell`. Treating those as
@@ -746,6 +756,276 @@ async fn run_shell_builtin(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_sort_wrapper(
+    coreutils_pre: &ResolvedCommand,
+    ctx: &ChildRunContext,
+    args: &[String],
+    stdin_pipe: BytePipe,
+    stdout_pipe: BytePipe,
+    stderr_pipe: BytePipe,
+    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
+) -> i32 {
+    let mut full_args = Vec::with_capacity(2 + args.len());
+    full_args.push("coreutils".to_string());
+    full_args.push("sort".to_string());
+    full_args.extend(args.iter().cloned());
+    let is_check = args.iter().any(|a| {
+        a == "-c"
+            || a == "-C"
+            || a == "--check"
+            || a.starts_with("--check=")
+            || (a.starts_with('-') && !a.starts_with("--") && (a.contains('c') || a.contains('C')))
+    });
+    if !is_check {
+        run_child_component(
+            coreutils_pre,
+            ctx,
+            &full_args,
+            stdin_pipe,
+            stdout_pipe,
+            stderr_pipe,
+            extra_fds,
+        )
+        .await
+    } else {
+        let cap_stderr = BytePipe::new(None);
+        let cap_stderr_drain = cap_stderr.clone();
+        let drain_handle = tokio::spawn(async move { cap_stderr_drain.drain_all_async().await });
+        let code = run_child_component(
+            coreutils_pre,
+            ctx,
+            &full_args,
+            stdin_pipe,
+            stdout_pipe,
+            cap_stderr.clone(),
+            extra_fds,
+        )
+        .await;
+        cap_stderr.close_write();
+        let err_bytes = drain_handle.await.unwrap_or_default();
+        if code != 0 && String::from_utf8_lossy(&err_bytes).contains("sort-error-disorder") {
+            if let Some(msg) = format_sort_disorder(ctx, args) {
+                let _ = stderr_pipe.write_all_async(msg.as_bytes()).await;
+            } else if !err_bytes.is_empty() {
+                let _ = stderr_pipe.write_all_async(&err_bytes).await;
+            }
+        } else if !err_bytes.is_empty() {
+            let _ = stderr_pipe.write_all_async(&err_bytes).await;
+        }
+        code
+    }
+}
+
+/// Unified `BinarySpec` dispatcher shared by direct child `spawn`, `env`, and `xargs`,
+/// guaranteeing identical WASI/native/builtin command semantics across all entry points.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_binary_spec<'a>(
+    spec: BinarySpec,
+    registry: &'a Arc<EngineRegistry>,
+    brush_pre: &'a Arc<CommandPre<BrushState>>,
+    host_handler: &'a Option<HostCommandHandler>,
+    native_commands: &'a Arc<HashMap<String, Option<NativeCommandHandler>>>,
+    shell_depth: usize,
+    ctx: ChildRunContext,
+    cmd_name: &'a str,
+    args: &'a [String],
+    has_stdin: bool,
+    stdin_was_spliced: bool,
+    stdin_pipe: BytePipe,
+    stdout_pipe: BytePipe,
+    stderr_pipe: BytePipe,
+    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
+    err_prefix: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send + 'a>> {
+    Box::pin(async move {
+        match spec {
+            BinarySpec::Direct {
+                pre, argv_prefix, ..
+            } => match pre.resolve().await {
+                Ok(resolved) => {
+                    let mut full_args = Vec::with_capacity(argv_prefix.len() + args.len());
+                    full_args.extend(argv_prefix);
+                    full_args.extend(args.iter().cloned());
+                    run_child_component(
+                        &resolved,
+                        &ctx,
+                        &full_args,
+                        stdin_pipe,
+                        stdout_pipe,
+                        stderr_pipe,
+                        extra_fds,
+                    )
+                    .await
+                }
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{err_prefix}: load component error: {e}\n").as_bytes(),
+                        )
+                        .await;
+                    126
+                }
+            },
+            BinarySpec::GrepAdapter { rg_pre } => match rg_pre.resolve().await {
+                Ok(resolved) => {
+                    run_grep_adapter(
+                        &resolved,
+                        &ctx,
+                        args,
+                        has_stdin,
+                        stdin_was_spliced,
+                        stdin_pipe,
+                        stdout_pipe,
+                        stderr_pipe,
+                        extra_fds,
+                    )
+                    .await
+                }
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{err_prefix}: load component error: {e}\n").as_bytes(),
+                        )
+                        .await;
+                    126
+                }
+            },
+            BinarySpec::RgWrapper { rg_pre } => match rg_pre.resolve().await {
+                Ok(resolved) => {
+                    run_rg_wrapper(
+                        &resolved,
+                        &ctx,
+                        args,
+                        has_stdin,
+                        stdin_was_spliced,
+                        stdin_pipe,
+                        stdout_pipe,
+                        stderr_pipe,
+                        extra_fds,
+                    )
+                    .await
+                }
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{err_prefix}: load component error: {e}\n").as_bytes(),
+                        )
+                        .await;
+                    126
+                }
+            },
+            BinarySpec::SortWrapper { coreutils_pre } => match coreutils_pre.resolve().await {
+                Ok(resolved) => {
+                    run_sort_wrapper(
+                        &resolved,
+                        &ctx,
+                        args,
+                        stdin_pipe,
+                        stdout_pipe,
+                        stderr_pipe,
+                        extra_fds,
+                    )
+                    .await
+                }
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{err_prefix}: load component error: {e}\n").as_bytes(),
+                        )
+                        .await;
+                    126
+                }
+            },
+            BinarySpec::EnvBuiltin => {
+                run_env_builtin(
+                    registry,
+                    brush_pre,
+                    host_handler,
+                    native_commands,
+                    shell_depth,
+                    ctx,
+                    args,
+                    has_stdin,
+                    stdin_was_spliced,
+                    stdin_pipe,
+                    stdout_pipe,
+                    stderr_pipe,
+                    extra_fds,
+                )
+                .await
+            }
+            BinarySpec::XargsBuiltin => {
+                run_xargs_builtin(
+                    registry,
+                    brush_pre,
+                    host_handler,
+                    native_commands,
+                    shell_depth,
+                    &ctx,
+                    args,
+                    stdin_pipe,
+                    stdout_pipe,
+                    stderr_pipe,
+                )
+                .await
+            }
+            BinarySpec::WhichBuiltin => {
+                run_which_builtin(
+                    registry,
+                    native_commands,
+                    &ctx,
+                    args,
+                    &stdout_pipe,
+                    &stderr_pipe,
+                )
+                .await
+            }
+            BinarySpec::ShellBuiltin => {
+                run_shell_builtin(
+                    registry,
+                    brush_pre,
+                    host_handler,
+                    native_commands,
+                    shell_depth,
+                    &ctx,
+                    cmd_name,
+                    args,
+                    stdin_pipe,
+                    stdout_pipe,
+                    stderr_pipe,
+                    extra_fds,
+                )
+                .await
+            }
+            BinarySpec::NativeBuiltin(kind) => {
+                run_native_builtin(
+                    kind,
+                    &ctx,
+                    args,
+                    stdin_pipe,
+                    stdout_pipe,
+                    stderr_pipe,
+                    extra_fds,
+                )
+                .await
+            }
+            BinarySpec::NativeCommand { handler, .. } => {
+                handler(NativeCommandInvocation {
+                    command: cmd_name.to_string(),
+                    args: args.to_vec(),
+                    ctx,
+                    stdin: stdin_pipe,
+                    stdout: stdout_pipe,
+                    stderr: stderr_pipe,
+                    extra_fds,
+                })
+                .await
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_env_builtin(
     registry: &Arc<EngineRegistry>,
     brush_pre: &Arc<CommandPre<BrushState>>,
@@ -755,6 +1035,7 @@ async fn run_env_builtin(
     mut ctx: ChildRunContext,
     args: &[String],
     has_stdin: bool,
+    stdin_was_spliced: bool,
     stdin_pipe: BytePipe,
     stdout_pipe: BytePipe,
     stderr_pipe: BytePipe,
@@ -819,130 +1100,48 @@ async fn run_env_builtin(
     let sub_args = &args[i + 1..];
     ctx.env = env_map.into_iter().collect();
 
-    match resolve_binary_spec(registry, native_commands, sub_cmd) {
-        Some(BinarySpec::Direct {
-            pre, argv_prefix, ..
-        }) => {
-            let resolved = match pre.resolve().await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("nanocell: load component error: {e}\n").as_bytes())
-                        .await;
-                    return 126;
+    if let Some(spec) = resolve_binary_spec(registry, native_commands, sub_cmd) {
+        return dispatch_binary_spec(
+            spec,
+            registry,
+            brush_pre,
+            host_handler,
+            native_commands,
+            shell_depth,
+            ctx,
+            sub_cmd,
+            sub_args,
+            has_stdin,
+            stdin_was_spliced,
+            stdin_pipe,
+            stdout_pipe,
+            stderr_pipe,
+            extra_fds,
+            "nanocell",
+        )
+        .await;
+    }
+
+    if let Some(handler) = host_handler {
+        let stdin_bytes = stdin_pipe.drain_all_async().await;
+        let host_req = HostCommandRequest {
+            command: sub_cmd.to_string(),
+            args: sub_args.to_vec(),
+            env: ctx.env.clone(),
+            cwd: ctx.cwd.clone(),
+            stdin: stdin_bytes,
+        };
+        match handler(host_req).await {
+            Some(resp) => {
+                if !resp.stdout.is_empty() {
+                    let _ = stdout_pipe.write_all_async(&resp.stdout).await;
                 }
-            };
-            let mut full_args = Vec::with_capacity(argv_prefix.len() + sub_args.len());
-            full_args.extend(argv_prefix);
-            full_args.extend(sub_args.iter().cloned());
-            run_child_component(
-                &resolved,
-                &ctx,
-                &full_args,
-                stdin_pipe,
-                stdout_pipe,
-                stderr_pipe,
-                extra_fds,
-            )
-            .await
-        }
-        Some(BinarySpec::GrepAdapter { rg_pre }) => {
-            let resolved = match rg_pre.resolve().await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("nanocell: load component error: {e}\n").as_bytes())
-                        .await;
-                    return 126;
+                if !resp.stderr.is_empty() {
+                    let _ = stderr_pipe.write_all_async(&resp.stderr).await;
                 }
-            };
-            run_grep_adapter(
-                &resolved,
-                &ctx,
-                sub_args,
-                has_stdin,
-                stdin_pipe,
-                stdout_pipe,
-                stderr_pipe,
-                extra_fds,
-            )
-            .await
-        }
-        Some(BinarySpec::NativeBuiltin(kind)) => {
-            run_native_builtin(
-                kind,
-                &ctx,
-                sub_args,
-                stdin_pipe,
-                stdout_pipe,
-                stderr_pipe,
-                extra_fds,
-            )
-            .await
-        }
-        Some(BinarySpec::NativeCommand { handler, .. }) => {
-            handler(NativeCommandInvocation {
-                command: sub_cmd.to_string(),
-                args: sub_args.to_vec(),
-                ctx,
-                stdin: stdin_pipe,
-                stdout: stdout_pipe,
-                stderr: stderr_pipe,
-                extra_fds,
-            })
-            .await
-        }
-        Some(BinarySpec::WhichBuiltin) => {
-            run_which_builtin(registry, native_commands, &ctx, sub_args, &stdout_pipe, &stderr_pipe)
-                .await
-        }
-        Some(BinarySpec::ShellBuiltin) => {
-            run_shell_builtin(
-                registry,
-                brush_pre,
-                host_handler,
-                native_commands,
-                shell_depth,
-                &ctx,
-                sub_cmd,
-                sub_args,
-                stdin_pipe,
-                stdout_pipe,
-                stderr_pipe,
-                extra_fds,
-            )
-            .await
-        }
-        _ => {
-            if let Some(handler) = host_handler {
-                let stdin_bytes = stdin_pipe.drain_all_async().await;
-                let host_req = HostCommandRequest {
-                    command: sub_cmd.to_string(),
-                    args: sub_args.to_vec(),
-                    env: ctx.env.clone(),
-                    cwd: ctx.cwd.clone(),
-                    stdin: stdin_bytes,
-                };
-                match handler(host_req).await {
-                    Some(resp) => {
-                        if !resp.stdout.is_empty() {
-                            let _ = stdout_pipe.write_all_async(&resp.stdout).await;
-                        }
-                        if !resp.stderr.is_empty() {
-                            let _ = stderr_pipe.write_all_async(&resp.stderr).await;
-                        }
-                        resp.exit_code
-                    }
-                    None => {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("env: '{sub_cmd}': No such file or directory\n").as_bytes(),
-                            )
-                            .await;
-                        127
-                    }
-                }
-            } else {
+                resp.exit_code
+            }
+            None => {
                 let _ = stderr_pipe
                     .write_all_async(
                         format!("env: '{sub_cmd}': No such file or directory\n").as_bytes(),
@@ -951,6 +1150,11 @@ async fn run_env_builtin(
                 127
             }
         }
+    } else {
+        let _ = stderr_pipe
+            .write_all_async(format!("env: '{sub_cmd}': No such file or directory\n").as_bytes())
+            .await;
+        127
     }
 }
 
@@ -1071,192 +1275,47 @@ async fn run_xargs_invocation(
     let empty_stdin = BytePipe::from_bytes(&[]);
     let extra_fds = BTreeMap::new();
 
-    match resolve_binary_spec(registry, native_commands, cmd_name) {
-        Some(BinarySpec::Direct {
-            pre, argv_prefix, ..
-        }) => match pre.resolve().await {
-            Ok(resolved) => {
-                let mut full_args = Vec::with_capacity(argv_prefix.len() + sub_args.len());
-                full_args.extend(argv_prefix);
-                full_args.extend(sub_args.iter().cloned());
-                run_child_component(
-                    &resolved,
-                    ctx,
-                    &full_args,
-                    empty_stdin,
-                    stdout_pipe,
-                    stderr_pipe,
-                    extra_fds,
-                )
-                .await
-            }
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("xargs: load component error: {e}\n").as_bytes())
-                    .await;
-                126
-            }
-        },
-        Some(BinarySpec::GrepAdapter { rg_pre }) => match rg_pre.resolve().await {
-            Ok(resolved) => {
-                run_grep_adapter(
-                    &resolved,
-                    ctx,
-                    sub_args,
-                    false,
-                    empty_stdin,
-                    stdout_pipe,
-                    stderr_pipe,
-                    extra_fds,
-                )
-                .await
-            }
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("xargs: load component error: {e}\n").as_bytes())
-                    .await;
-                126
-            }
-        },
-        Some(BinarySpec::RgWrapper { rg_pre }) => match rg_pre.resolve().await {
-            Ok(resolved) => {
-                let mut full_args = Vec::with_capacity(2 + sub_args.len());
-                full_args.push("rg".to_string());
-                full_args.push("--no-config".to_string());
-                full_args.extend(sub_args.iter().cloned());
-                run_child_component(
-                    &resolved,
-                    ctx,
-                    &full_args,
-                    empty_stdin,
-                    stdout_pipe,
-                    stderr_pipe,
-                    extra_fds,
-                )
-                .await
-            }
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("xargs: load component error: {e}\n").as_bytes())
-                    .await;
-                126
-            }
-        },
-        Some(BinarySpec::SortWrapper { coreutils_pre }) => match coreutils_pre.resolve().await {
-            Ok(resolved) => {
-                let mut full_args = Vec::with_capacity(2 + sub_args.len());
-                full_args.push("coreutils".to_string());
-                full_args.push("sort".to_string());
-                full_args.extend(sub_args.iter().cloned());
-                run_child_component(
-                    &resolved,
-                    ctx,
-                    &full_args,
-                    empty_stdin,
-                    stdout_pipe,
-                    stderr_pipe,
-                    extra_fds,
-                )
-                .await
-            }
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("xargs: load component error: {e}\n").as_bytes())
-                    .await;
-                126
-            }
-        },
-        Some(BinarySpec::EnvBuiltin) => {
-            run_env_builtin(
-                registry,
-                brush_pre,
-                host_handler,
-                native_commands,
-                shell_depth,
-                ctx.clone(),
-                sub_args,
-                false,
-                empty_stdin,
-                stdout_pipe,
-                stderr_pipe,
-                extra_fds,
-            )
-            .await
-        }
-        Some(BinarySpec::WhichBuiltin) => {
-            run_which_builtin(registry, native_commands, ctx, sub_args, &stdout_pipe, &stderr_pipe)
-                .await
-        }
-        Some(BinarySpec::ShellBuiltin) => {
-            run_shell_builtin(
-                registry,
-                brush_pre,
-                host_handler,
-                native_commands,
-                shell_depth,
-                ctx,
-                cmd_name,
-                sub_args,
-                empty_stdin,
-                stdout_pipe,
-                stderr_pipe,
-                extra_fds,
-            )
-            .await
-        }
-        Some(BinarySpec::NativeBuiltin(kind)) => {
-            run_native_builtin(
-                kind,
-                ctx,
-                sub_args,
-                empty_stdin,
-                stdout_pipe,
-                stderr_pipe,
-                extra_fds,
-            )
-            .await
-        }
-        Some(BinarySpec::NativeCommand { handler, .. }) => {
-            handler(NativeCommandInvocation {
-                command: cmd_name.to_string(),
-                args: sub_args.to_vec(),
-                ctx: ctx.clone(),
-                stdin: empty_stdin,
-                stdout: stdout_pipe,
-                stderr: stderr_pipe,
-                extra_fds,
-            })
-            .await
-        }
-        _ => {
-            if let Some(handler) = host_handler {
-                let host_req = HostCommandRequest {
-                    command: cmd_name.to_string(),
-                    args: sub_args.to_vec(),
-                    env: ctx.env.clone(),
-                    cwd: ctx.cwd.clone(),
-                    stdin: Vec::new(),
-                };
-                match handler(host_req).await {
-                    Some(resp) => {
-                        if !resp.stdout.is_empty() {
-                            let _ = stdout_pipe.write_all_async(&resp.stdout).await;
-                        }
-                        if !resp.stderr.is_empty() {
-                            let _ = stderr_pipe.write_all_async(&resp.stderr).await;
-                        }
-                        resp.exit_code
-                    }
-                    None => {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("xargs: {cmd_name}: No such file or directory\n").as_bytes(),
-                            )
-                            .await;
-                        127
-                    }
+    if let Some(spec) = resolve_binary_spec(registry, native_commands, cmd_name) {
+        return dispatch_binary_spec(
+            spec,
+            registry,
+            brush_pre,
+            host_handler,
+            native_commands,
+            shell_depth,
+            ctx.clone(),
+            cmd_name,
+            sub_args,
+            false,
+            false,
+            empty_stdin,
+            stdout_pipe,
+            stderr_pipe,
+            extra_fds,
+            "xargs",
+        )
+        .await;
+    }
+
+    if let Some(handler) = host_handler {
+        let host_req = HostCommandRequest {
+            command: cmd_name.to_string(),
+            args: sub_args.to_vec(),
+            env: ctx.env.clone(),
+            cwd: ctx.cwd.clone(),
+            stdin: Vec::new(),
+        };
+        match handler(host_req).await {
+            Some(resp) => {
+                if !resp.stdout.is_empty() {
+                    let _ = stdout_pipe.write_all_async(&resp.stdout).await;
                 }
-            } else {
+                if !resp.stderr.is_empty() {
+                    let _ = stderr_pipe.write_all_async(&resp.stderr).await;
+                }
+                resp.exit_code
+            }
+            None => {
                 let _ = stderr_pipe
                     .write_all_async(
                         format!("xargs: {cmd_name}: No such file or directory\n").as_bytes(),
@@ -1265,6 +1324,11 @@ async fn run_xargs_invocation(
                 127
             }
         }
+    } else {
+        let _ = stderr_pipe
+            .write_all_async(format!("xargs: {cmd_name}: No such file or directory\n").as_bytes())
+            .await;
+        127
     }
 }
 
@@ -1676,6 +1740,7 @@ impl process::Host for BrushState {
 
         let mut close_guards: Vec<ChildPipeClose> = Vec::with_capacity(4 + req.extra_fds.len() + req.extra_fd_pipes.len());
 
+        let stdin_was_spliced = req.stdin_pipe.is_some();
         let (stdin_for_task, stdin_parent) = if let Some(pid) = req.stdin_pipe {
             let Some((pipe, guard)) = HostPipeTable::attach_child_end(&self.host_pipes, pid, false) else {
                 return Ok(Err(format!("EBADF: invalid host stdin pipe {pid}")));
@@ -1754,11 +1819,7 @@ impl process::Host for BrushState {
         let exit_code_task = Arc::clone(&exit_code);
         let notifier = self.notifier.clone();
 
-        let cwd = if req.cwd.is_empty() {
-            "/".to_string()
-        } else {
-            req.cwd.clone()
-        };
+        let cwd = resolve_physical_cwd(&self.fs.vfs, &req.cwd);
 
         let task = if let Some(spec) = binary_spec {
             let child_devices: Arc<VirtualDeviceRegistry> = if extra_fds_child.is_empty() {
@@ -1791,260 +1852,25 @@ impl process::Host for BrushState {
             let cmd_name_for_task = cmd_name.clone();
 
             tokio::spawn(async move {
-                let code = match spec {
-                    BinarySpec::Direct {
-                        pre, argv_prefix, ..
-                    } => {
-                        match pre.resolve().await {
-                            Ok(resolved) => {
-                                let mut full_args = Vec::with_capacity(argv_prefix.len() + req_args.len());
-                                full_args.extend(argv_prefix);
-                                full_args.extend(req_args);
-                                run_child_component(
-                                    &resolved,
-                                    &child_ctx,
-                                    &full_args,
-                                    stdin_for_task.clone(),
-                                    stdout_for_task.clone(),
-                                    stderr_for_task.clone(),
-                                    extra_fds_child,
-                                )
-                                .await
-                            }
-                            Err(e) => {
-                                let _ = stderr_for_task
-                                    .write_all_async(
-                                        format!("nanocell: load component error: {e}\n").as_bytes(),
-                                    )
-                                    .await;
-                                126
-                            }
-                        }
-                    }
-                    BinarySpec::GrepAdapter { rg_pre } => match rg_pre.resolve().await {
-                        Ok(resolved) => {
-                            run_grep_adapter(
-                                &resolved,
-                                &child_ctx,
-                                &req_args,
-                                has_stdin,
-                                stdin_for_task.clone(),
-                                stdout_for_task.clone(),
-                                stderr_for_task.clone(),
-                                extra_fds_child,
-                            )
-                            .await
-                        }
-                        Err(e) => {
-                            let _ = stderr_for_task
-                                .write_all_async(
-                                    format!("nanocell: load component error: {e}\n").as_bytes(),
-                                )
-                                .await;
-                            126
-                        }
-                    },
-                    BinarySpec::RgWrapper { rg_pre } => match rg_pre.resolve().await {
-                        Ok(resolved) => {
-                            let mut full_args = Vec::with_capacity(2 + req_args.len());
-                            full_args.push("rg".to_string());
-                            full_args.push("--no-config".to_string());
-                            full_args.extend(req_args);
-                            let cap_stderr = BytePipe::new(None);
-                            let cap_stderr_drain = cap_stderr.clone();
-                            let drain_handle = tokio::spawn(async move {
-                                cap_stderr_drain.drain_all_async().await
-                            });
-                            let raw_code = run_child_component(
-                                &resolved,
-                                &child_ctx,
-                                &full_args,
-                                stdin_for_task.clone(),
-                                stdout_for_task.clone(),
-                                cap_stderr.clone(),
-                                extra_fds_child,
-                            )
-                            .await;
-                            cap_stderr.close_write();
-                            let err_bytes = drain_handle.await.unwrap_or_default();
-                            if !err_bytes.is_empty() {
-                                let _ = stderr_for_task.write_all_async(&err_bytes).await;
-                            }
-                            if raw_code == 1 && !err_bytes.is_empty() {
-                                2
-                            } else {
-                                raw_code
-                            }
-                        }
-                        Err(e) => {
-                            let _ = stderr_for_task
-                                .write_all_async(
-                                    format!("nanocell: load component error: {e}\n").as_bytes(),
-                                )
-                                .await;
-                            126
-                        }
-                    },
-                    BinarySpec::SortWrapper { coreutils_pre } => {
-                        match coreutils_pre.resolve().await {
-                            Ok(resolved) => {
-                                let mut full_args = Vec::with_capacity(2 + req_args.len());
-                                full_args.push("coreutils".to_string());
-                                full_args.push("sort".to_string());
-                                full_args.extend(req_args.iter().cloned());
-                                let is_check = req_args.iter().any(|a| {
-                                    a == "-c"
-                                        || a == "-C"
-                                        || a == "--check"
-                                        || a.starts_with("--check=")
-                                        || (a.starts_with('-')
-                                            && !a.starts_with("--")
-                                            && (a.contains('c') || a.contains('C')))
-                                });
-                                if !is_check {
-                                    run_child_component(
-                                        &resolved,
-                                        &child_ctx,
-                                        &full_args,
-                                        stdin_for_task.clone(),
-                                        stdout_for_task.clone(),
-                                        stderr_for_task.clone(),
-                                        extra_fds_child,
-                                    )
-                                    .await
-                                } else {
-                                    let cap_stderr = BytePipe::new(None);
-                                    let cap_stderr_drain = cap_stderr.clone();
-                                    let drain_handle = tokio::spawn(async move {
-                                        cap_stderr_drain.drain_all_async().await
-                                    });
-                                    let code = run_child_component(
-                                        &resolved,
-                                        &child_ctx,
-                                        &full_args,
-                                        stdin_for_task.clone(),
-                                        stdout_for_task.clone(),
-                                        cap_stderr.clone(),
-                                        extra_fds_child,
-                                    )
-                                    .await;
-                                    cap_stderr.close_write();
-                                    let err_bytes = drain_handle.await.unwrap_or_default();
-                                    if code != 0
-                                        && String::from_utf8_lossy(&err_bytes)
-                                            .contains("sort-error-disorder")
-                                    {
-                                        if let Some(msg) = format_sort_disorder(&child_ctx, &req_args)
-                                        {
-                                            let _ = stderr_for_task
-                                                .write_all_async(msg.as_bytes())
-                                                .await;
-                                        } else if !err_bytes.is_empty() {
-                                            let _ = stderr_for_task
-                                                .write_all_async(&err_bytes)
-                                                .await;
-                                        }
-                                    } else if !err_bytes.is_empty() {
-                                        let _ = stderr_for_task.write_all_async(&err_bytes).await;
-                                    }
-                                    code
-                                }
-                            }
-                            Err(e) => {
-                                let _ = stderr_for_task
-                                    .write_all_async(
-                                        format!("nanocell: load component error: {e}\n").as_bytes(),
-                                    )
-                                    .await;
-                                126
-                            }
-                        }
-                    }
-                    BinarySpec::EnvBuiltin => {
-                        run_env_builtin(
-                            &registry_for_task,
-                            &brush_pre_for_task,
-                            &host_handler_for_task,
-                            &native_commands_for_task,
-                            shell_depth,
-                            child_ctx,
-                            &req_args,
-                            has_stdin,
-                            stdin_for_task.clone(),
-                            stdout_for_task.clone(),
-                            stderr_for_task.clone(),
-                            extra_fds_child,
-                        )
-                        .await
-                    }
-                    BinarySpec::XargsBuiltin => {
-                        run_xargs_builtin(
-                            &registry_for_task,
-                            &brush_pre_for_task,
-                            &host_handler_for_task,
-                            &native_commands_for_task,
-                            shell_depth,
-                            &child_ctx,
-                            &req_args,
-                            stdin_for_task.clone(),
-                            stdout_for_task.clone(),
-                            stderr_for_task.clone(),
-                        )
-                        .await
-                    }
-                    BinarySpec::WhichBuiltin => {
-                        run_which_builtin(
-                            &registry_for_task,
-                            &native_commands_for_task,
-                            &child_ctx,
-                            &req_args,
-                            &stdout_for_task,
-                            &stderr_for_task,
-                        )
-                        .await
-                    }
-                    BinarySpec::ShellBuiltin => {
-                        run_shell_builtin(
-                            &registry_for_task,
-                            &brush_pre_for_task,
-                            &host_handler_for_task,
-                            &native_commands_for_task,
-                            shell_depth,
-                            &child_ctx,
-                            &cmd_name_for_task,
-                            &req_args,
-                            stdin_for_task.clone(),
-                            stdout_for_task.clone(),
-                            stderr_for_task.clone(),
-                            extra_fds_child,
-                        )
-                        .await
-                    }
-                    BinarySpec::NativeBuiltin(kind) => {
-                        run_native_builtin(
-                            kind,
-                            &child_ctx,
-                            &req_args,
-                            stdin_for_task.clone(),
-                            stdout_for_task.clone(),
-                            stderr_for_task.clone(),
-                            extra_fds_child,
-                        )
-                        .await
-                    }
-                    BinarySpec::NativeCommand { handler, .. } => {
-                        handler(NativeCommandInvocation {
-                            command: cmd_name_for_task,
-                            args: req_args,
-                            ctx: child_ctx,
-                            stdin: stdin_for_task.clone(),
-                            stdout: stdout_for_task.clone(),
-                            stderr: stderr_for_task.clone(),
-                            extra_fds: extra_fds_child,
-                        })
-                        .await
-                    }
-                };
+                let code = dispatch_binary_spec(
+                    spec,
+                    &registry_for_task,
+                    &brush_pre_for_task,
+                    &host_handler_for_task,
+                    &native_commands_for_task,
+                    shell_depth,
+                    child_ctx,
+                    &cmd_name_for_task,
+                    &req_args,
+                    has_stdin,
+                    stdin_was_spliced,
+                    stdin_for_task.clone(),
+                    stdout_for_task.clone(),
+                    stderr_for_task.clone(),
+                    extra_fds_child,
+                    "nanocell",
+                )
+                .await;
 
                 let code = if stdout_was_spliced && code != 0 && stdout_for_task.had_broken_pipe() {
                     141
