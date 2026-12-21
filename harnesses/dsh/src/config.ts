@@ -28,7 +28,7 @@ export interface NanocellPluginConfig {
   mode?: SandboxMode;
   /** Explicit host path for `~/.dsh`. Omitted uses `resolveDshHome()` (`$DSH_HOME` then `~/.dsh`). */
   dshHome?: string;
-  /** Mount host `~/.dsh` at `/home/agent/.dsh` (Layer 1). Default: `true`. */
+  /** Mount host `~/.dsh` at `/home/agent/.dsh` (Layer 1), including its real `~/.dsh/skills` user-skill root (created if missing) as a read-only mount. Default: `true`. */
   mountDshHome?: boolean;
   /** Mount mode for `~/.dsh`. Default: `'ro'`. */
   dshHomeMode?: 'ro' | 'cow';
@@ -36,6 +36,30 @@ export interface NanocellPluginConfig {
   dshHomeDenySubpaths?: string[];
   /** Additional host directories mounted at `/host/<path>` (Layer 3). */
   extraMounts?: NanocellExtraMountConfig[];
+  /**
+   * Mount the shared host agents home (`$DSH_AGENTS_HOME` or `~/.agents`) read-only at
+   * `<agentHome>/.agents`. This is where DSH discovers user skills, so mounting it avoids
+   * per-skill host-access approvals. Default: `true`.
+   */
+  mountAgentsHome?: boolean;
+  /** Explicit host agents home override. Default: `resolveAgentsHome()` (`$DSH_AGENTS_HOME` then `~/.agents`). */
+  agentsHome?: string;
+  /** Mount mode for the shared agents home. Default: `'ro'`. */
+  agentsHomeMode?: 'ro' | 'cow';
+  /** Sandbox mount path for the shared agents home. Default: `<agentHome>/.agents`. */
+  agentsHomeGuestPath?: string;
+  /**
+   * Mount DSH's built-in skills directory (`@deepseek-ai/dsh-agent-preset/skills`) read-only
+   * at `<agentHome>/.dsh/preset-skills` (or `dshSkillsGuestPath`). Kept separate from the
+   * `~/.dsh/skills` user-dsh root so the two never shadow each other. Default: `true`.
+   */
+  mountDshSkills?: boolean;
+  /** Explicit host DSH built-in skills directory. Default: resolved from the running DSH installation. */
+  dshSkillsDir?: string;
+  /** Mount mode for DSH's built-in skills directory. Default: `'ro'`. */
+  dshSkillsMode?: 'ro' | 'cow';
+  /** Sandbox mount path for DSH's built-in skills directory. Default: `<agentHome>/.dsh/preset-skills`. */
+  dshSkillsGuestPath?: string;
   /** Workspace synchronization strategy (`'auto-commit'` or `'staged-cow'`). Default: `'auto-commit'`. */
   workspaceSync?: WorkspaceSyncMode;
   /** Cell isolation granularity (`'workspace'` or `'session'`). */
@@ -81,6 +105,13 @@ export interface NanocellPluginConfig {
   maxOutputBytes?: number;
   /** Maximum byte size for contextual diff basis (`before`/`after`). Default: 10 MiB. */
   diffBasisMaxBytes?: number;
+  /**
+   * Toggle bundled L2 `.wasm` components by name (`rg`, `sed`, `diffutils`, `awk-rs`/`awk`, `jaq`,
+   * `find`, `tar`, `strings`, `monty`, `curl`, `git`, `coreutils`). `false` disables the component
+   * and unregisters its commands (e.g. `rg: false` removes `rg` and `grep`); omitted keys stay enabled.
+   * `brush` (the shell) cannot be disabled. Applies process-wide to the shared native engine.
+   */
+  wasm?: Record<string, boolean>;
   /** Use native Rust Wasmtime + NativeVfs engine. Default: `true`. */
   useNative?: boolean;
   /** Register `NanocellFileSystem` as `ctx.fs`. Default: `true`. */
@@ -97,6 +128,14 @@ export interface ResolvedNanocellPluginConfig {
   dshHomeMode: 'ro' | 'cow';
   dshHomeDenySubpaths: string[];
   extraMounts: NanocellExtraMountConfig[];
+  mountAgentsHome: boolean;
+  agentsHome?: string;
+  agentsHomeMode: 'ro' | 'cow';
+  agentsHomeGuestPath?: string;
+  mountDshSkills: boolean;
+  dshSkillsDir?: string;
+  dshSkillsMode: 'ro' | 'cow';
+  dshSkillsGuestPath?: string;
   workspaceSync: WorkspaceSyncMode;
   isolation?: 'workspace' | 'session';
   agentHome: string;
@@ -115,6 +154,7 @@ export interface ResolvedNanocellPluginConfig {
   maxTimeoutMs: number;
   maxOutputBytes: number;
   diffBasisMaxBytes: number;
+  wasm: Record<string, boolean>;
   useNative: boolean;
   provideFs: boolean;
   provideShell: boolean;
@@ -135,6 +175,14 @@ export const NanocellPluginConfigSchema: z<NanocellPluginConfig> = z.object({
   dshHomeMode: z.union(['ro', 'cow']).default('ro'),
   dshHomeDenySubpaths: z.array(z.string()).default([...DEFAULT_DSH_DENY_SUBPATHS]),
   extraMounts: z.array(ExtraMountSchema).default([]),
+  mountAgentsHome: z.boolean().default(true),
+  agentsHome: z.string(),
+  agentsHomeMode: z.union(['ro', 'cow']).default('ro'),
+  agentsHomeGuestPath: z.string(),
+  mountDshSkills: z.boolean().default(true),
+  dshSkillsDir: z.string(),
+  dshSkillsMode: z.union(['ro', 'cow']).default('ro'),
+  dshSkillsGuestPath: z.string(),
   workspaceSync: z.union(['auto-commit', 'staged-cow']).default('auto-commit'),
   isolation: z.union(['workspace', 'session']),
   agentHome: z.string().default(DEFAULT_AGENT_HOME),
@@ -152,10 +200,18 @@ export const NanocellPluginConfigSchema: z<NanocellPluginConfig> = z.object({
   maxTimeoutMs: z.number().default(DEFAULT_MAX_TIMEOUT_MS),
   maxOutputBytes: z.number().default(DEFAULT_MAX_OUTPUT_BYTES),
   diffBasisMaxBytes: z.number().default(DEFAULT_DIFF_BASIS_MAX_BYTES),
+  wasm: z.dict(z.boolean()).default({}),
   useNative: z.boolean().default(true),
   provideFs: z.boolean().default(true),
   provideShell: z.boolean().default(true),
 }) as unknown as z<NanocellPluginConfig>;
+
+/** Component names whose `wasm` toggle is `false` (normalized, `brush` excluded). */
+export function disabledWasmFromConfig(wasm: Record<string, boolean>): string[] {
+  return Object.entries(wasm)
+    .filter(([name, on]) => on === false && name.replace(/\.wasm$/i, '').toLowerCase() !== 'brush')
+    .map(([name]) => name);
+}
 
 export function resolvePluginConfig(
   raw: NanocellPluginConfig | undefined
@@ -169,6 +225,14 @@ export function resolvePluginConfig(
     dshHomeMode: cfg.dshHomeMode ?? 'ro',
     dshHomeDenySubpaths: cfg.dshHomeDenySubpaths ?? [...DEFAULT_DSH_DENY_SUBPATHS],
     extraMounts: cfg.extraMounts ?? [],
+    mountAgentsHome: cfg.mountAgentsHome ?? true,
+    agentsHome: cfg.agentsHome,
+    agentsHomeMode: cfg.agentsHomeMode ?? 'ro',
+    agentsHomeGuestPath: cfg.agentsHomeGuestPath,
+    mountDshSkills: cfg.mountDshSkills ?? true,
+    dshSkillsDir: cfg.dshSkillsDir,
+    dshSkillsMode: cfg.dshSkillsMode ?? 'ro',
+    dshSkillsGuestPath: cfg.dshSkillsGuestPath,
     workspaceSync: cfg.workspaceSync ?? 'auto-commit',
     isolation: cfg.isolation,
     agentHome: cfg.agentHome ?? DEFAULT_AGENT_HOME,
@@ -187,6 +251,7 @@ export function resolvePluginConfig(
     maxTimeoutMs: cfg.maxTimeoutMs ?? DEFAULT_MAX_TIMEOUT_MS,
     maxOutputBytes: cfg.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
     diffBasisMaxBytes: cfg.diffBasisMaxBytes ?? DEFAULT_DIFF_BASIS_MAX_BYTES,
+    wasm: cfg.wasm ?? {},
     useNative: cfg.useNative ?? true,
     provideFs: cfg.provideFs ?? true,
     provideShell: cfg.provideShell ?? true,
