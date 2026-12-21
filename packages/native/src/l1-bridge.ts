@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import { VfsError, type Vfs } from '@nanocell/vfs';
+import { normalizePath, VfsError, type Vfs } from '@nanocell/vfs';
 import {
   HostAbortedError,
   HostTimeoutError,
@@ -21,6 +21,7 @@ import {
   type JsPtcToolResponse,
   type JsPtcToolSpec,
   type NativeAddonBinding,
+  type NativeEngineHandle,
   type NativeL1AbortHandleBinding,
   type NativePtcRegistryHandle,
   type NativeVfsHandle,
@@ -28,6 +29,11 @@ import {
 import { NativeVfsAdapter } from './native-vfs.js';
 
 const textDecoder = new TextDecoder();
+const DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES = 16 * 1024 * 1024;
+const DEFAULT_QUICKJS_MAX_STACK_BYTES = 512 * 1024;
+const DEFAULT_MONTY_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MONTY_MAX_RECURSION_DEPTH = 500;
+const DEFAULT_L1_MAX_OUTPUT_BYTES = 256 * 1024;
 
 /**
  * Synchronous JS VFS bridge fallback used when L1 QuickJS / Monty runs against a
@@ -423,4 +429,168 @@ export async function executeNativeL1(
       }
     }
   }
+}
+
+export interface NativeQuickJsRunOptions {
+  language?: 'ts' | 'js';
+  env?: Record<string, string>;
+  cwd?: string;
+  stdin?: Uint8Array | string;
+  argv?: string[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  memoryLimitBytes?: number;
+  maxStackSizeBytes?: number;
+  maxOutputBytes?: number;
+  onStdoutChunk?: (chunk: Uint8Array) => void;
+  onStderrChunk?: (chunk: Uint8Array) => void;
+  atomic?: boolean;
+  rollbackOnError?: boolean;
+  filename?: string;
+  allowNetwork?: boolean;
+  networkPolicy?: Record<string, unknown>;
+  ptcBus?: PtcToolBus;
+  nativeVfs?: NativeVfsAdapter;
+  onAudit?: AuditSink;
+  engine?: NativeEngineHandle;
+}
+
+export interface NativeMontyRunOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  inputs?: Record<string, unknown>;
+  stdin?: Uint8Array | string;
+  argv?: string[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  memoryLimitBytes?: number;
+  maxRecursionDepth?: number;
+  maxOutputBytes?: number;
+  onStdoutChunk?: (chunk: Uint8Array) => void;
+  onStderrChunk?: (chunk: Uint8Array) => void;
+  atomic?: boolean;
+  rollbackOnError?: boolean;
+  scriptName?: string;
+  allowNetwork?: boolean;
+  networkPolicy?: Record<string, unknown>;
+  ptcBus?: PtcToolBus;
+  nativeVfs?: NativeVfsAdapter;
+  onAudit?: AuditSink;
+  engine?: NativeEngineHandle;
+}
+
+/**
+ * Execute JS/TS through Rust `nanocell-core` (QuickJS-NG + Oxc), routing through the
+ * unified `NativeEngineHandle` when provided or the standalone N-API binding otherwise.
+ */
+export async function execNativeQuickJs(
+  host: WasiHost,
+  code: string,
+  opts: NativeQuickJsRunOptions = {}
+): Promise<NativeL1ExecResult> {
+  const cwd = normalizePath(opts.cwd ?? '/');
+  const language = opts.language ?? 'ts';
+  const filename = opts.filename ?? (language === 'ts' ? 'agent-tool.ts' : 'agent-tool.js');
+  const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_L1_MAX_OUTPUT_BYTES;
+  const memoryLimitBytes = opts.memoryLimitBytes ?? DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES;
+  const maxStackSizeBytes = opts.maxStackSizeBytes ?? DEFAULT_QUICKJS_MAX_STACK_BYTES;
+
+  return executeNativeL1({
+    component: 'quickjs',
+    auditArg: filename,
+    snapshotLabel: '__quickjs_atomic',
+    host,
+    nativeVfs: opts.nativeVfs,
+    onAudit: opts.onAudit,
+    ptcBus: opts.ptcBus,
+    stdin: opts.stdin,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+    atomic: opts.atomic,
+    rollbackOnError: opts.rollbackOnError,
+    invoke: (ctx) => {
+      const jsOpts = {
+        language,
+        cwd,
+        filename,
+        env: opts.env,
+        stdin: ctx.stdinText,
+        argv: opts.argv ?? [filename],
+        ptcToolNames: ctx.ptcToolNames,
+        ptcSpecs: ctx.ptcSpecs,
+        ptcUsageJson: ctx.ptcUsageJson,
+        timeoutMs: opts.timeoutMs,
+        memoryLimitBytes,
+        maxStackSizeBytes,
+        maxOutputBytes,
+        allowNetwork: opts.allowNetwork,
+        networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
+        wrapAsyncIife: true,
+        onStdoutChunk: opts.onStdoutChunk ? (chunk: Buffer) => opts.onStdoutChunk!(chunk) : undefined,
+        onStderrChunk: opts.onStderrChunk ? (chunk: Buffer) => opts.onStderrChunk!(chunk) : undefined,
+        ptcHandler: ctx.ptcHandler,
+        vfsBridge: ctx.vfsBridge,
+      };
+      return opts.engine
+        ? opts.engine.execJs(code, jsOpts, ctx.nativeHandle, ctx.abortHandle, ctx.nativePtc)
+        : ctx.binding.execQuickjs(code, jsOpts, ctx.nativeHandle, ctx.abortHandle, ctx.nativePtc);
+    },
+  });
+}
+
+/**
+ * Execute Python 3 through Rust `nanocell-core` (Monty), routing through the
+ * unified `NativeEngineHandle` when provided or the standalone N-API binding otherwise.
+ */
+export async function execNativeMonty(
+  host: WasiHost,
+  code: string,
+  opts: NativeMontyRunOptions = {}
+): Promise<NativeL1ExecResult> {
+  const cwd = normalizePath(opts.cwd ?? '/');
+  const scriptName = opts.scriptName ?? 'main.py';
+  const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_L1_MAX_OUTPUT_BYTES;
+  const memoryLimitBytes = opts.memoryLimitBytes ?? DEFAULT_MONTY_MEMORY_LIMIT_BYTES;
+  const maxRecursionDepth = opts.maxRecursionDepth ?? DEFAULT_MONTY_MAX_RECURSION_DEPTH;
+
+  return executeNativeL1({
+    component: 'monty',
+    auditArg: scriptName,
+    snapshotLabel: '__monty_atomic',
+    host,
+    nativeVfs: opts.nativeVfs,
+    onAudit: opts.onAudit,
+    ptcBus: opts.ptcBus,
+    stdin: opts.stdin,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+    atomic: opts.atomic,
+    rollbackOnError: opts.rollbackOnError,
+    invoke: (ctx) => {
+      const pyOpts = {
+        cwd,
+        scriptName,
+        env: opts.env,
+        stdin: ctx.stdinText,
+        argv: opts.argv ?? [scriptName],
+        inputsJson: opts.inputs ? JSON.stringify(opts.inputs) : undefined,
+        ptcToolNames: ctx.ptcToolNames,
+        ptcSpecs: ctx.ptcSpecs,
+        ptcUsageJson: ctx.ptcUsageJson,
+        timeoutMs: opts.timeoutMs,
+        memoryLimitBytes,
+        maxRecursionDepth,
+        maxOutputBytes,
+        allowNetwork: opts.allowNetwork,
+        networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
+        onStdoutChunk: opts.onStdoutChunk ? (chunk: Buffer) => opts.onStdoutChunk!(chunk) : undefined,
+        onStderrChunk: opts.onStderrChunk ? (chunk: Buffer) => opts.onStderrChunk!(chunk) : undefined,
+        ptcHandler: ctx.ptcHandler,
+        vfsBridge: ctx.vfsBridge,
+      };
+      return opts.engine
+        ? opts.engine.execPy(code, pyOpts, ctx.nativeHandle, ctx.abortHandle, ctx.nativePtc)
+        : ctx.binding.execMonty(code, pyOpts, ctx.nativeHandle, ctx.abortHandle, ctx.nativePtc);
+    },
+  });
 }

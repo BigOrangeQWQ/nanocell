@@ -208,12 +208,16 @@ export interface JsExecOptions {
   allowNetwork?: boolean;
   networkPolicyJson?: string;
   disabledNativeCommands?: string[];
+  ptcToolsDisplayDir?: string;
   onStdoutChunk?: (chunk: Buffer) => void;
   onStderrChunk?: (chunk: Buffer) => void;
   onAudit?: (event: JsEngineAuditEvent) => void;
   hostHandler?: (
     req: JsHostCommandRequest
   ) => Promise<JsHostCommandResponse | null | undefined>;
+  ptcHandler?: (
+    req: JsPtcToolRequest
+  ) => Promise<JsPtcToolResponse | null | undefined>;
 }
 
 export interface JsVirtualBinOptions {
@@ -387,8 +391,23 @@ export interface NativeEngineHandle {
     script: string,
     opts?: JsExecOptions,
     devices?: NativeDeviceRegistryHandle,
-    abortHandle?: NativeAbortHandleBinding
+    abortHandle?: NativeAbortHandleBinding,
+    nativePtc?: NativePtcRegistryHandle
   ): Promise<JsExecResult>;
+  execJs(
+    code: string,
+    opts?: JsQuickJsExecOptions,
+    nativeVfs?: NativeVfsHandle,
+    abortHandle?: NativeL1AbortHandleBinding,
+    nativePtc?: NativePtcRegistryHandle
+  ): Promise<JsQuickJsExecResult>;
+  execPy(
+    code: string,
+    opts?: JsMontyExecOptions,
+    nativeVfs?: NativeVfsHandle,
+    abortHandle?: NativeL1AbortHandleBinding,
+    nativePtc?: NativePtcRegistryHandle
+  ): Promise<JsMontyExecResult>;
 }
 
 export interface JsL1VfsRequest {
