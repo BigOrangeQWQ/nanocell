@@ -5,14 +5,16 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use nanocell_core::{
-    L1AbortHandle, L1VfsOps, PtcJsonParseOptions, PtcRenderedCatalog, PtcToolHandler,
-    PtcToolRequest, PtcToolResponse, PtcToolSpec, PtcUsageSnapshot, PtcUsageTracker,
-    SharedVfsL1Adapter, generate_ptc_tool_files as core_generate_ptc_tool_files,
+    L1AbortHandle, L1VfsOps, NetworkPolicy, PtcJsonParseOptions, PtcRenderedCatalog,
+    PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec, PtcUsageSnapshot,
+    PtcUsageTracker, SharedVfsL1Adapter, generate_ptc_tool_files as core_generate_ptc_tool_files,
     generate_python_stubs, generate_typescript_stubs,
     parse_ptc_tools_json as core_parse_ptc_tools_json,
 };
 use nanocell_vfs::{FileType, VfsDirent, VfsError, VfsErrorCode, VfsResult, VfsStat};
 
+use crate::engine::MicroBatcher;
+use crate::ptc::NativePtcRegistry;
 use crate::vfs::NativeVfs;
 
 /// Lightweight atomic abort handle for L1 QuickJS & Monty executions (no Wasmtime Engine needed).
@@ -422,6 +424,72 @@ pub(crate) fn parse_usage_tracker(usage_json: Option<&str>) -> Result<Option<Arc
             Ok(Some(Arc::new(PtcUsageTracker::from_snapshot(snap))))
         }
         _ => Ok(None),
+    }
+}
+
+pub(crate) struct ResolvedPtcExecInputs {
+    pub tool_names: Vec<String>,
+    pub specs: Vec<PtcToolSpec>,
+    pub usage: Option<Arc<PtcUsageTracker>>,
+    pub record_usage_on_dispatch: bool,
+}
+
+pub(crate) fn resolve_ptc_exec_inputs(
+    native_ptc: Option<&NativePtcRegistry>,
+    ptc_tool_names: Option<Vec<String>>,
+    ptc_specs: Option<Vec<JsPtcToolSpec>>,
+    ptc_usage_json: Option<&str>,
+) -> Result<ResolvedPtcExecInputs> {
+    if let Some(reg) = native_ptc {
+        let inner = reg.inner();
+        Ok(ResolvedPtcExecInputs {
+            tool_names: inner.list_dispatch_names(),
+            specs: inner.list_specs(),
+            usage: Some(inner.usage_tracker()),
+            record_usage_on_dispatch: false,
+        })
+    } else {
+        let specs = match ptc_specs {
+            Some(raw) => js_specs_to_core(raw)?,
+            None => Vec::new(),
+        };
+        let usage = parse_usage_tracker(ptc_usage_json)?;
+        Ok(ResolvedPtcExecInputs {
+            tool_names: ptc_tool_names.unwrap_or_default(),
+            specs,
+            usage,
+            record_usage_on_dispatch: true,
+        })
+    }
+}
+
+pub(crate) fn parse_network_policy_json(
+    raw: Option<&str>,
+) -> Result<Option<Arc<NetworkPolicy>>> {
+    match raw {
+        Some(text) if !text.trim().is_empty() => {
+            let parsed = serde_json::from_str::<NetworkPolicy>(text).map_err(|e| {
+                Error::new(
+                    Status::InvalidArg,
+                    format!("Invalid networkPolicyJson: {e}"),
+                )
+            })?;
+            Ok(Some(Arc::new(parsed)))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn flush_chunk_batchers_blocking(
+    batchers: [Option<Arc<std::sync::Mutex<MicroBatcher>>>; 2],
+) {
+    for batcher_opt in batchers {
+        if let Some(b) = batcher_opt
+            && let Ok(mut guard) = b.lock()
+            && let Some((tsfn, data)) = guard.take_flush()
+        {
+            let _ = tsfn.call(Buffer::from(data), ThreadsafeFunctionCallMode::Blocking);
+        }
     }
 }
 

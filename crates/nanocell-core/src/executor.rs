@@ -1,0 +1,220 @@
+//! Unified feature-layer execution facade (`CoreExecutor`).
+//!
+//! Architectural boundary:
+//! - `nanocell-engine` owns WASI 0.3 / Wasmtime 51 capability registration and host interception
+//!   (VFS/DevFS P3 host, WASI HTTP + `NetworkPolicy`, WASI CLI registry, pipes, epoch).
+//! - `nanocell-core` (`CoreExecutor`) owns functional execution across all embedded languages:
+//!   - Bash + WASI toolbox (delegating WASI execution to `NanocellEngine`, with per-exec
+//!     embedded Python/JS interpreter bridge overrides and interpreter escalation detection)
+//!   - JavaScript / TypeScript (QuickJS-NG + Oxc, routing outbound HTTP through `nanocell-engine`)
+//!   - Python 3 (Monty, routing outbound HTTP through `nanocell-engine`)
+
+use std::sync::Arc;
+
+use nanocell_engine::{
+    EngineOptions, ExecOptions, ExecResult, NanocellEngine, RawExecResult, SharedVfs,
+};
+
+use crate::escalation::detect_interpreter_escalation_hint;
+use crate::l1_common::L1VfsOps;
+use crate::monty::{MontyExecOptions, MontyExecResult, exec_monty};
+use crate::quickjs::{QuickJsExecOptions, QuickJsExecResult, exec_quickjs};
+use crate::shell_bridge::{
+    L1BridgeConfig, build_l1_native_command_overrides, register_l1_shell_interpreters,
+};
+
+fn is_component_disabled(disabled_wasm: &[String], target: &str) -> bool {
+    disabled_wasm.iter().any(|raw| {
+        let norm = raw.trim().to_ascii_lowercase();
+        let stem = norm.strip_suffix(".wasm").unwrap_or(&norm);
+        stem == target
+    })
+}
+
+/// Process-shareable unified functional execution facade backed by `nanocell-engine`.
+///
+/// Shared by `NanocellRuntime` / `NanocellSession` (Rust + C-ABI FFI) and `nanocell-napi`
+/// (Node.js N-API v3) so Bash, QuickJS, and Monty share one consistent execution entry point.
+pub struct CoreExecutor {
+    engine: Arc<NanocellEngine>,
+    enable_python: bool,
+    enable_js: bool,
+}
+
+impl CoreExecutor {
+    /// Initialize the underlying Wasmtime/WASI `NanocellEngine` and register the default
+    /// in-process Python (Monty) and JS/TS (QuickJS) shell interpreter bridges.
+    pub fn new(opts: EngineOptions) -> Result<Self, String> {
+        let enable_python = !is_component_disabled(&opts.disabled_wasm, "monty");
+        let enable_js = !is_component_disabled(&opts.disabled_wasm, "quickjs");
+        let engine = NanocellEngine::new(opts)
+            .map_err(|e| format!("failed to initialize NanocellEngine: {e:#}"))?;
+        register_l1_shell_interpreters(
+            engine.registry(),
+            L1BridgeConfig::default(),
+            enable_python,
+            enable_js,
+        );
+        Ok(Self {
+            engine: Arc::new(engine),
+            enable_python,
+            enable_js,
+        })
+    }
+
+    /// Wrap an existing `NanocellEngine` instance.
+    pub fn from_engine(
+        engine: Arc<NanocellEngine>,
+        enable_python: bool,
+        enable_js: bool,
+    ) -> Self {
+        Self {
+            engine,
+            enable_python,
+            enable_js,
+        }
+    }
+
+    /// Access the underlying WASI/Wasmtime capability & interception engine.
+    pub fn engine(&self) -> &Arc<NanocellEngine> {
+        &self.engine
+    }
+
+    /// Whether embedded Python (`python3`/`python`) shell bridging is enabled.
+    pub fn enable_python(&self) -> bool {
+        self.enable_python
+    }
+
+    /// Whether embedded JS/TS (`node`/`qjs`/`js`/`ts`/`tsx`) shell bridging is enabled.
+    pub fn enable_js(&self) -> bool {
+        self.enable_js
+    }
+
+    /// Execute a Bash script through `NanocellEngine`, injecting per-call embedded interpreter
+    /// overrides (PTC registry/handler, memory limits) when `bridge_cfg` is provided and
+    /// enriching `escalation_hint` for embedded Python/JS interpreter errors.
+    ///
+    /// Explicit caller entries already present in `opts.native_commands` (such as `None`
+    /// disables for user-registered host tools or `registerShellInterpreters: false`) always
+    /// take precedence over the default interpreter bridge overrides.
+    pub async fn exec_bash_raw(
+        &self,
+        vfs: SharedVfs,
+        script: &str,
+        mut opts: ExecOptions,
+        bridge_cfg: Option<L1BridgeConfig>,
+    ) -> Result<RawExecResult, String> {
+        if let Some(cfg) = bridge_cfg {
+            let overrides =
+                build_l1_native_command_overrides(cfg, self.enable_python, self.enable_js);
+            for (cmd, handler) in overrides {
+                opts.native_commands.entry(cmd).or_insert(handler);
+            }
+        }
+
+        let mut raw = self
+            .engine
+            .exec_bash_raw(vfs, script, opts)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+
+        if raw.escalation_hint.is_none() && raw.exit_code != 0 && !raw.timed_out && !raw.aborted {
+            let stderr_lossy = String::from_utf8_lossy(&raw.stderr_bytes);
+            raw.escalation_hint =
+                detect_interpreter_escalation_hint(raw.exit_code, &stderr_lossy);
+        }
+
+        Ok(raw)
+    }
+
+    /// Convenience UTF-8 wrapper around [`Self::exec_bash_raw`].
+    pub async fn exec_bash(
+        &self,
+        vfs: SharedVfs,
+        script: &str,
+        opts: ExecOptions,
+        bridge_cfg: Option<L1BridgeConfig>,
+    ) -> Result<ExecResult, String> {
+        let raw = self.exec_bash_raw(vfs, script, opts, bridge_cfg).await?;
+        let stdout = String::from_utf8_lossy(&raw.stdout_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&raw.stderr_bytes).into_owned();
+        Ok(ExecResult {
+            exit_code: raw.exit_code,
+            stdout,
+            stderr,
+            stdout_bytes: raw.stdout_bytes,
+            stderr_bytes: raw.stderr_bytes,
+            stdout_truncated: raw.stdout_truncated,
+            stderr_truncated: raw.stderr_truncated,
+            timed_out: raw.timed_out,
+            aborted: raw.aborted,
+            stats: raw.stats,
+            network_blocked_count: raw.network_blocked_count,
+            network_blocked_targets: raw.network_blocked_targets,
+            escalation_hint: raw.escalation_hint,
+        })
+    }
+
+    /// Execute JavaScript or TypeScript in-process via QuickJS-NG + Oxc, routing outbound
+    /// network requests through `nanocell-engine`'s `NetworkPolicy` + HTTP client.
+    pub async fn exec_js(
+        &self,
+        code: String,
+        vfs: Arc<dyn L1VfsOps>,
+        opts: QuickJsExecOptions,
+    ) -> Result<QuickJsExecResult, String> {
+        exec_quickjs(code, vfs, opts).await
+    }
+
+    /// Execute Python 3 in-process via Monty, routing outbound network requests through
+    /// `nanocell-engine`'s `NetworkPolicy` + HTTP client.
+    pub async fn exec_py(
+        &self,
+        code: String,
+        vfs: Arc<dyn L1VfsOps>,
+        opts: MontyExecOptions,
+    ) -> Result<MontyExecResult, String> {
+        exec_monty(code, vfs, opts).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l1_common::SharedVfsL1Adapter;
+    use nanocell_vfs::MemoryVfs;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn core_executor_runs_js_and_py_with_shared_vfs() {
+        let executor = CoreExecutor::new(EngineOptions {
+            aot_cache: false,
+            ..EngineOptions::default()
+        })
+        .expect("CoreExecutor::new");
+        let shared_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
+        let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&shared_vfs)));
+
+        let js_res = executor
+            .exec_js(
+                "fs.writeFile('/hello.txt', 'from-js'); return 21 * 2;".to_string(),
+                Arc::clone(&l1_vfs),
+                QuickJsExecOptions::default(),
+            )
+            .await
+            .expect("exec_js");
+        assert_eq!(js_res.exit_code, 0);
+        assert_eq!(js_res.value_json.as_deref(), Some("42"));
+
+        let py_res = executor
+            .exec_py(
+                "from pathlib import Path\nPath('/hello.txt').read_text() + '-to-py'".to_string(),
+                l1_vfs,
+                MontyExecOptions::default(),
+            )
+            .await
+            .expect("exec_py");
+        assert_eq!(py_res.exit_code, 0);
+        assert_eq!(py_res.value_json.as_deref(), Some("\"from-js-to-py\""));
+    }
+}
