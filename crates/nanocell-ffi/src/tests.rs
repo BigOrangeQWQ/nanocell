@@ -578,3 +578,82 @@ fn c_abi_replace_tools_and_vfs_read_range() {
         nanocell_runtime_destroy(rt);
     }
 }
+
+#[test]
+fn ffi_registers_wasip3_cli_component_with_aliases_and_rejects_core_module() {
+    let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/runtime-brush/wasm");
+    let strings_path = wasm_dir.join("strings.wasm");
+    if !wasm_dir.join("brush.wasm").exists() || !strings_path.exists() {
+        return;
+    }
+
+    unsafe {
+        let mut err = NanocellBuffer::empty();
+        let cfg = serde_json::json!({ "wasmDir": wasm_dir }).to_string();
+        let rt = nanocell_runtime_create(cfg.as_ptr(), cfg.len(), &mut err);
+        assert!(!rt.is_null(), "err={:?}", str_from_raw(err.ptr, err.len));
+
+        // 1. Core Wasm module must fail cleanly via out_error
+        let bad_cmd = b"bad-core";
+        let core_bytes = b"\x00asm\x01\x00\x00\x00";
+        let rc = nanocell_runtime_register_wasip3_bytes(
+            rt,
+            bad_cmd.as_ptr(),
+            bad_cmd.len(),
+            core_bytes.as_ptr(),
+            core_bytes.len(),
+            std::ptr::null(),
+            0,
+            &mut err,
+        );
+        assert_eq!(rc, NANOCELL_ERR);
+        assert!(!err.ptr.is_null());
+        nanocell_buffer_free(err);
+        err = NanocellBuffer::empty();
+
+        // 2. Register real WASI 0.3 component via file with alias
+        let cmd = b"ffi-strings";
+        let path_str = strings_path.to_string_lossy();
+        let opts = br#"{"aliases":["ffi-str-alias"]}"#;
+        let rc2 = nanocell_runtime_register_wasip3_file(
+            rt,
+            cmd.as_ptr(),
+            cmd.len(),
+            path_str.as_ptr(),
+            path_str.len(),
+            opts.as_ptr(),
+            opts.len(),
+            &mut err,
+        );
+        assert_eq!(rc2, NANOCELL_OK, "err={:?}", str_from_raw(err.ptr, err.len));
+
+        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!sess.is_null());
+
+        let req = serde_json::json!({
+            "code": "printf '\\x00hello-ffi\\x00' | ffi-str-alias",
+            "tier": "bash"
+        })
+        .to_string();
+        let out = nanocell_session_exec(
+            rt,
+            sess,
+            req.as_ptr(),
+            req.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut err,
+        );
+        assert!(err.ptr.is_null());
+        let json: serde_json::Value =
+            serde_json::from_str(str_from_raw(out.ptr, out.len).unwrap()).unwrap();
+        nanocell_buffer_free(out);
+        assert_eq!(json["exitCode"], 0);
+        assert_eq!(json["stdout"], "hello-ffi\n");
+
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+    }
+}
