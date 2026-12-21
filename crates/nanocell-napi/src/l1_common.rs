@@ -620,13 +620,15 @@ pub fn parse_ptc_tools_json(
     Ok(parsed.into_iter().map(core_spec_to_js).collect())
 }
 
-/// Render progressive-disclosure `ptc.all()` output (`"ts"` or `"py"`) given specs and optional usage snapshot JSON.
+/// Render `ptc.all()` output (`"ts"` or `"py"`) given specs and optional usage snapshot JSON.
+/// Pass `full = true` to expand every namespace and every tool without progressive-disclosure truncation.
 #[napi]
 pub fn render_ptc_all(
     specs: Vec<JsPtcToolSpec>,
     language: String,
     usage_json: Option<String>,
     display_tools_dir: Option<String>,
+    full: Option<bool>,
 ) -> Result<String> {
     let core_specs = js_specs_to_core(specs)?;
     let dir = display_tools_dir
@@ -639,10 +641,11 @@ pub fn render_ptc_all(
             .map_err(|e| Error::new(Status::InvalidArg, format!("Invalid usageJson: {e}")))?,
         _ => PtcUsageSnapshot::default(),
     };
+    let expand_all = full.unwrap_or(false);
     if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-        Ok(catalog.render_py_all(&usage))
+        Ok(catalog.render_py_all_with_mode(&usage, expand_all))
     } else {
-        Ok(catalog.render_ts_all(&usage))
+        Ok(catalog.render_ts_all_with_mode(&usage, expand_all))
     }
 }
 

@@ -501,11 +501,15 @@ export class PtcToolBus {
     return this;
   }
 
-  renderAll(language: 'ts' | 'py' = 'ts', displayToolsDir = '~/nanocell/tools'): string {
+  renderAll(
+    language: 'ts' | 'py' = 'ts',
+    displayToolsDir = '~/nanocell/tools',
+    full = false
+  ): string {
     if (!this.nativeRegistry) {
       throw new Error('renderAll() requires `@nanocell/native`');
     }
-    return this.nativeRegistry.renderAll(language, displayToolsDir);
+    return this.nativeRegistry.renderAll(language, displayToolsDir, full);
   }
 
   renderNamespace(
