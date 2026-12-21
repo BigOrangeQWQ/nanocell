@@ -114,6 +114,7 @@ let versionOverride = null;
 let wasmDir = path.join(repoRoot, 'packages/runtime-brush/wasm');
 let overrideDir = null;
 let outDir = path.join(repoRoot, 'dist/toolbox');
+let suffix = '';
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -127,9 +128,11 @@ for (let i = 0; i < argv.length; i++) {
     overrideDir = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--out-dir' && i + 1 < argv.length) {
     outDir = path.resolve(repoRoot, argv[++i]);
+  } else if (arg === '--suffix' && i + 1 < argv.length) {
+    suffix = argv[++i];
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/package-toolbox.mjs [--verify-only] [--version <semver>] [--wasm-dir <dir>] [--override-dir <dir>] [--out-dir <dir>]'
+      'Usage: node scripts/package-toolbox.mjs [--verify-only] [--version <semver>] [--wasm-dir <dir>] [--override-dir <dir>] [--out-dir <dir>] [--suffix <str>]'
     );
     process.exit(0);
   } else {
@@ -189,7 +192,7 @@ if (verifyOnly) {
   process.exit(0);
 }
 
-const bundleName = `nanocell-l2-toolbox-${releaseVersion}`;
+const bundleName = `nanocell-l2-toolbox-${releaseVersion}${suffix}`;
 const bundleDir = path.join(outDir, bundleName);
 const bundleWasmDir = path.join(bundleDir, 'wasm');
 
@@ -226,9 +229,10 @@ const manifest = {
   })),
 };
 
+const manifestName = `toolbox-manifest${suffix}.json`;
 const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
 fs.writeFileSync(path.join(bundleDir, 'toolbox-manifest.json'), manifestJson, 'utf8');
-fs.writeFileSync(path.join(outDir, 'toolbox-manifest.json'), manifestJson, 'utf8');
+fs.writeFileSync(path.join(outDir, manifestName), manifestJson, 'utf8');
 
 const tarGzPath = path.join(outDir, `${bundleName}.tar.gz`);
 const zipPath = path.join(outDir, `${bundleName}.zip`);
@@ -253,4 +257,4 @@ console.log(
 console.log(
   `  - ${path.relative(repoRoot, zipPath)} (${(fs.statSync(zipPath).size / (1024 * 1024)).toFixed(2)} MB)`
 );
-console.log(`  - ${path.relative(repoRoot, path.join(outDir, 'toolbox-manifest.json'))}`);
+console.log(`  - ${path.relative(repoRoot, path.join(outDir, manifestName))}`);
