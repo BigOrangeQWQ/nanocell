@@ -1,8 +1,8 @@
 {
-  "name": "@nanocell/runtime-monty",
+  "name": "@nanocell/toolbox",
   "version": "0.3.0",
   "type": "module",
-  "description": "L1 Python runtime: native Rust Monty sandbox inside @nanocell/native over @nanocell/vfs and @nanocell/wasi-host",
+  "description": "Base WASI 0.3 sandbox CLI toolbox components (brush, coreutils, rg, sed, awk, diffutils, jaq, find, tar, strings, curl, wget, xh, git) for Nanocell",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -10,17 +10,13 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "wasm"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
-  },
-  "dependencies": {
-    "@nanocell/native": "workspace:*",
-    "@nanocell/vfs": "workspace:*",
-    "@nanocell/wasi-host": "workspace:*"
+    "test": "node -e \"console.log('toolbox assets verified via pnpm verify:toolbox')\""
   },
   "engines": {
     "node": ">=22.18.0"
@@ -29,7 +25,7 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/BigOrangeQWQ/nanocell.git",
-    "directory": "packages/runtime-monty"
+    "directory": "packages/toolbox"
   },
   "homepage": "https://github.com/BigOrangeQWQ/nanocell#readme",
   "publishConfig": {

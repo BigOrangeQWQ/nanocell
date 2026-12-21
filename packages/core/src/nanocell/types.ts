@@ -20,9 +20,13 @@ import type {
   PtcUsageSnapshot,
   VirtualDeviceRegistry,
 } from '@nanocell/wasi-host';
-import type { BrushExecOptions } from '@nanocell/runtime-brush';
-import type { MontyExecOptions, MontyExecResult } from '@nanocell/runtime-monty';
-import type { QuickJsExecOptions, QuickJsExecResult } from '@nanocell/runtime-quickjs';
+import type {
+  BrushExecOptions,
+  MontyExecOptions,
+  MontyExecResult,
+  QuickJsExecOptions,
+  QuickJsExecResult,
+} from '../runtimes/index.js';
 import type { L3RuntimeFactory, L3RuntimeLike, L3RuntimeOptions } from '../l3-loader.js';
 import type { ExecutionTier, RequestedTier } from '../router.js';
 

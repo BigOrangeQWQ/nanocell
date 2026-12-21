@@ -10,7 +10,7 @@ import {
 } from '../src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const STRINGS_WASM_PATH = path.resolve(__dirname, '../../runtime-brush/wasm/strings.wasm');
+const STRINGS_WASM_PATH = path.resolve(__dirname, '../../toolbox/wasm/strings.wasm');
 
 describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   it('streams 2 MiB pinned stdin zero-copy (>4KiB path) and small stdin (<=4KiB path), returning zero-copy external Buffer stdoutBytes with lazy stdout', async () => {
