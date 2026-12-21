@@ -50,6 +50,7 @@ export {
   type NanocellPolicyView,
   type NanocellPtc,
   type NanocellPyExecResult,
+  type PtcRenderAllOptions,
   type NanocellSeedFilesOptions,
   type NanocellStdlibOptions,
   type SeedFileValue,

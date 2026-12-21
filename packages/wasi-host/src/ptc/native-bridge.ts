@@ -31,7 +31,7 @@ export interface NativePtcRegistryLike {
   getUsageJson(): string;
   resetUsage(): void;
   restoreUsage(snapshot: PtcUsageSnapshot): void;
-  renderAll(language: 'ts' | 'py', displayToolsDir?: string): string;
+  renderAll(language: 'ts' | 'py', displayToolsDir?: string, full?: boolean): string;
   renderNamespace(namespace: string, language: 'ts' | 'py', displayToolsDir?: string): string;
   generateStubs(language: 'ts' | 'py'): string;
   generateFiles(): Record<string, string>;

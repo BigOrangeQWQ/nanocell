@@ -252,7 +252,7 @@ export interface NativePtcRegistryHandle {
   getUsageSnapshotJson(): string;
   resetUsage(): void;
   restoreUsageJson(rawJson: string): void;
-  renderAll(language: string, displayToolsDir?: string): string;
+  renderAll(language: string, displayToolsDir?: string, full?: boolean): string;
   renderNamespace(namespace: string, language: string, displayToolsDir?: string): string;
   generateStubs(language: string): string;
   generateFiles(): Record<string, string>;
@@ -587,7 +587,8 @@ export interface NativeAddonBinding {
     specs: JsPtcToolSpec[],
     language: 'ts' | 'py' | string,
     usageJson?: string,
-    displayToolsDir?: string
+    displayToolsDir?: string,
+    full?: boolean
   ): string;
   renderPtcNamespace(
     specs: JsPtcToolSpec[],
