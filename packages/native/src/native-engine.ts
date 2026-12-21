@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VfsError } from '@nanocell/vfs';
@@ -213,6 +214,10 @@ export class NativeDeviceRegistryAdapter {
 
 function defaultWasmDir(): string {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const bundledWasm = path.resolve(__dirname, '../wasm');
+  if (fs.existsSync(bundledWasm)) {
+    return bundledWasm;
+  }
   return path.resolve(__dirname, '../../runtime-brush/wasm');
 }
 
