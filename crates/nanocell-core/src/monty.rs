@@ -488,6 +488,157 @@ fn resolve_os_path(cwd: &str, raw: &str) -> Result<String, MontyException> {
     resolve_vfs_path(cwd, raw).map_err(|e| vfs_err_to_monty_exc(&e, raw))
 }
 
+/// Find the byte offset right after leading comments/blank lines, an optional module docstring,
+/// and any `from __future__ import ...` statements so an injected import is always syntactically valid.
+fn find_python_prelude_insert_offset(source: &str) -> usize {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut pos = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut saw_docstring = false;
+
+    loop {
+        // Skip blank lines and `# ...` comments.
+        let line_start = pos;
+        while pos < len && (bytes[pos] == b' ' || bytes[pos] == b'\t' || bytes[pos] == b'\r') {
+            pos += 1;
+        }
+        if pos >= len {
+            return line_start;
+        }
+        if bytes[pos] == b'\n' {
+            pos += 1;
+            continue;
+        }
+        if bytes[pos] == b'#' {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            if pos < len {
+                pos += 1;
+            }
+            continue;
+        }
+
+        // Only consider top-level (column 0) docstrings and `from __future__` statements.
+        if pos != line_start {
+            return line_start;
+        }
+
+        let rest = &source[pos..];
+
+        // Optional leading module docstring (`"""..."""`, `'''...'''`, or single-line string literal).
+        if !saw_docstring {
+            let prefix_len = rest
+                .bytes()
+                .take_while(|b| matches!(b, b'r' | b'R' | b'u' | b'U'))
+                .count();
+            let after_prefix = &rest[prefix_len..];
+            let quote = if after_prefix.starts_with("\"\"\"") {
+                Some("\"\"\"")
+            } else if after_prefix.starts_with("'''") {
+                Some("'''")
+            } else if after_prefix.starts_with('"') {
+                Some("\"")
+            } else if after_prefix.starts_with('\'') {
+                Some("'")
+            } else {
+                None
+            };
+            if let Some(q) = quote {
+                let mut scan = pos + prefix_len + q.len();
+                let mut closed = None;
+                while scan < len {
+                    if bytes[scan] == b'\\' {
+                        scan = (scan + 2).min(len);
+                        continue;
+                    }
+                    if source[scan..].starts_with(q) {
+                        closed = Some(scan + q.len());
+                        break;
+                    }
+                    scan += 1;
+                }
+                if let Some(end_q) = closed {
+                    let mut after = end_q;
+                    while after < len
+                        && (bytes[after] == b' ' || bytes[after] == b'\t' || bytes[after] == b'\r')
+                    {
+                        after += 1;
+                    }
+                    if after < len && bytes[after] == b';' {
+                        // Compound single-line statement (`"doc"; ...`) — do not split.
+                        return line_start;
+                    }
+                    if after < len && bytes[after] == b'#' {
+                        while after < len && bytes[after] != b'\n' {
+                            after += 1;
+                        }
+                    }
+                    if after == len || bytes[after] == b'\n' {
+                        pos = if after < len { after + 1 } else { len };
+                        saw_docstring = true;
+                        continue;
+                    }
+                }
+                return line_start;
+            }
+        }
+
+        // `from __future__ import ...` (including parenthesized multi-line form).
+        if rest.starts_with("from __future__ import") {
+            let mut paren_depth: i32 = 0;
+            let mut scan = pos;
+            while scan < len {
+                match bytes[scan] {
+                    b'(' => paren_depth += 1,
+                    b')' => paren_depth = (paren_depth - 1).max(0),
+                    b'\\' if scan + 1 < len && bytes[scan + 1] == b'\n' => {
+                        scan += 2;
+                        continue;
+                    }
+                    b'\n' if paren_depth == 0 => {
+                        scan += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                scan += 1;
+            }
+            pos = scan;
+            saw_docstring = true;
+            continue;
+        }
+
+        return line_start;
+    }
+}
+
+/// Inject Nanocell's built-in Python polyfills (currently `bytearray`, absent from upstream Monty)
+/// lazily into scripts and imported `.py` modules that reference them.
+fn inject_monty_builtin_polyfills<'a>(
+    source: &'a str,
+    module_name: Option<&str>,
+) -> Cow<'a, str> {
+    if module_name == Some("bytearray")
+        || !source.contains("bytearray")
+        || source.contains("from bytearray import")
+        || source
+            .lines()
+            .any(|l| l.starts_with("class bytearray") || l.starts_with("def bytearray"))
+    {
+        return Cow::Borrowed(source);
+    }
+    let insert_at = find_python_prelude_insert_offset(source);
+    let mut out = String::with_capacity(source.len() + 32);
+    out.push_str(&source[..insert_at]);
+    if insert_at > 0 && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("from bytearray import bytearray\n");
+    out.push_str(&source[insert_at..]);
+    Cow::Owned(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_os_call(
     call: OsFunctionCall,
@@ -882,6 +1033,15 @@ fn handle_os_call(
             MontyObject::none().into()
         }
         OsFunctionCall::Import(args) => {
+            if args.module == "bytearray" {
+                let builtin_path = format!("{PY_STDLIB_DIR}/bytearray.py");
+                if let Some(src) = lookup_builtin_stdlib_file(&builtin_path) {
+                    return ExtFunctionResult::ModuleFile(ModuleFile {
+                        path: builtin_path,
+                        source: src.to_string(),
+                    });
+                }
+            }
             let stdlib_prefix = format!("{PY_STDLIB_DIR}/");
             // 1. First honour Monty's own `args.candidates()` (script dir, sys.path, package `__path__`).
             for candidate in args.candidates() {
@@ -890,6 +1050,8 @@ fn handle_os_call(
                 };
                 match vfs.read_text_file(&full) {
                     Ok(source) => {
+                        let source =
+                            inject_monty_builtin_polyfills(&source, Some(&args.module)).into_owned();
                         return ExtFunctionResult::ModuleFile(ModuleFile { path: full, source });
                     }
                     Err(e) if e.code == VfsErrorCode::Eacces => {
@@ -899,10 +1061,9 @@ fn handle_os_call(
                         if full.starts_with(&stdlib_prefix)
                             && let Some(src) = lookup_builtin_stdlib_file(&full)
                         {
-                            return ExtFunctionResult::ModuleFile(ModuleFile {
-                                path: full,
-                                source: src.to_string(),
-                            });
+                            let source =
+                                inject_monty_builtin_polyfills(src, Some(&args.module)).into_owned();
+                            return ExtFunctionResult::ModuleFile(ModuleFile { path: full, source });
                         }
                     }
                     Err(_) => {}
@@ -951,6 +1112,9 @@ fn handle_os_call(
                     for full in candidates {
                         match vfs.read_text_file(&full) {
                             Ok(source) => {
+                                let source =
+                                    inject_monty_builtin_polyfills(&source, Some(&args.module))
+                                        .into_owned();
                                 return ExtFunctionResult::ModuleFile(ModuleFile {
                                     path: full,
                                     source,
@@ -963,9 +1127,12 @@ fn handle_os_call(
                                 if *allow_static_fallback
                                     && let Some(src) = lookup_builtin_stdlib_file(&full)
                                 {
+                                    let source =
+                                        inject_monty_builtin_polyfills(src, Some(&args.module))
+                                            .into_owned();
                                     return ExtFunctionResult::ModuleFile(ModuleFile {
                                         path: full,
-                                        source: src.to_string(),
+                                        source,
                                     });
                                 }
                             }
@@ -1305,6 +1472,7 @@ pub async fn exec_monty(
             }
             let mut spawned_handles = AbortHandlesGuard(Vec::new());
 
+            let code = inject_monty_builtin_polyfills(&code, None).into_owned();
             let mut runner = match MontyRun::new(
                 code,
                 &opts.script_name,
