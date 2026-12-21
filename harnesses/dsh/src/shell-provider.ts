@@ -36,7 +36,8 @@ function assertPositiveFinite(name: string, value: number): void {
 
 /**
  * DeepSeek Harness `ctx.shell` provider backed by Nanocell's L2 Wasmtime Brush engine
- * (with 90+ pure-Rust RIIR tools, in-WASI `python3`, and L1 `node`/`qjs`).
+ * (with 90+ pure-Rust RIIR tools, in-WASI `python3` with `requests`/`urllib3`/`urllib`,
+ * and L1 `node`/`qjs`/`js`/`ts`/`tsx` with `fetch`/`axios`).
  *
  * Shares the exact same {@link HarnessCell} and 3-layer + `/tmp` mount layout with
  * {@link NanocellFileSystem} (`ctx.fs`), and enforces per-call `SandboxExecutionPolicy`
@@ -242,6 +243,7 @@ export class NanocellShellExecutor extends ShellExecutor {
           env,
           stdin: spec.stdin,
           signal: execSignal,
+          allowNetwork: cfg.allowNetwork,
           maxOutputBytes: Math.max(spec.stdoutMaxBytes, cfg.maxOutputBytes),
           onStdoutChunk: (chunk) => {
             streamedStdout = true;
