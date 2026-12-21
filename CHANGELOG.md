@@ -31,6 +31,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **PTC 宿主侧 `all(full)` 全量展开模式与 `list(namespace)` 统一接口**：
+  - 沙箱内 `ptc.all()` 继续严格保持 `> 50` 工具渐进式披露（不向沙箱内暴露 `full` 参数），宿主侧接口新增可选 `full` 参数支持无截断展开全部 namespace 与全部工具声明。
+  - 宿主外部接口全链路补齐：TS `cell.ptc.all(language?, full?)` / `cell.ptc.all({ language, full })` 与 `cell.ptc.list(namespace, language?)`（0 参 `cell.ptc.list()` 保持返回 `string[]` 兼容）、`PtcToolBus.renderAll(..., full)`、`NativePtcRegistry.renderAll(..., full)`、以及 Rust `NanocellSession::ptc_all(language, full)` / `ptc_list(namespace, language)` 与 `PtcRenderedCatalog::render_{ts,py}_all_full()` / `render_{ts,py}_all_with_mode()`。
 - **L2 Bash 直连 L1 执行（Rust 原生 `BinarySpec::NativeCommand` 桥接，零 N-API 往返 & 零 Wasm 实例化）**：
   - `nanocell-engine` 新增一等 `BinarySpec::NativeCommand` 与 `ExecOptions::native_commands` 每次执行级覆写/屏蔽机制（完整支持 `which`、`env`、`xargs`、shebang 与子 Shell 嵌套，并透传截止时间 `deadline`、流式 `BytePipe`、作用域 `PolicyVfs`、`NetworkPolicy` 与 `NetworkBlockTracker`）。
   - `nanocell-core` 新增 `shell_bridge`（`register_l1_shell_interpreters` / `build_l1_native_command_overrides`），将 L2 Bash 中的 `python3`/`python` 与 `node`/`qjs`/`js`/`ts`/`tsx` 直接在 Rust 进程内转接回 L1 Monty 与 L1 QuickJS 执行，支持实时流式管道、`AbortOnDrop` 硬超时中断与原子 VFS 回滚、网络拦截计数上报及 `NanocellSession` 会话级 PTC 工具调用。
@@ -91,7 +94,7 @@ All notable changes to this project will be documented in this file.
   - 拆分 2,474 行的 `packages/core/src/nanocell.ts` 为 `packages/core/src/nanocell/` 下 8 个职责单一的子模块（`types`、`vfs-storage`、`fs-facade`、`ptc-facade`、`mount-approval`、`virtual-layers`、`exec-orchestrator`、`nanocell`），统一 L1/Py/L2→L3 原子回滚升级逻辑。
   - 在 `@nanocell/native`（`l1-bridge.ts`）抽取 `executeNativeL1`、`toNativePtcSpecs`、`createNativePtcHandler` 与 `resolveNativeVfsHandle`，消除 `QuickJsRuntime`、`MontyRuntime` 与 `@nanocell/core` 之间 ~80% 的 L1 执行与 PTC 序列化重复代码。
   - 抽取 `packages/core/src/l3/subprocess-runner.ts` 消除 `OsSandboxRuntime` 与 `DockerRuntime` 的子进程/超时/取消/镜像原子回滚重复实现；抽取 `packages/core/src/shared-exports.ts` 消除 `index.ts` 与 `lite.ts` 的重导出重复；清理 `scripts/build-npm-lite.mjs` 中不再需要的 `preview3-shim` stub。
-  - 拆分 `packages/core/src/cli.ts` 为 `packages/core/src/cli/{args,helpers,exec,mount,pull,swap}.ts`；拆分 `packages/wasi-host/src/ptc-bus.ts` 为 `packages/wasi-host/src/ptc/{types,parser,bus,index}.ts`。
+  - 拆分 `packages/core/src/cli.ts` 为 `packages/core/src/cli/{args,helpers,exec,mount,pull,swap}.ts`；拆分 `packages/wasi-host/src/ptc-bus.ts` 为 `packages/wasi-host/src/ptc/{types,parser,bus,index}.ts`；拆分 `crates/nanocell-core/src/` 下三个大型单文件模块为目录子模块：`ptc/{mod,parser,usage,registry,render,tests}.rs`、`monty/{mod,convert,polyfill,os_calls,tests}.rs` 与 `quickjs/{mod,helpers,loader,bindings,tests}.rs`。
 
 ### Fixed
 
@@ -99,11 +102,16 @@ All notable changes to this project will be documented in this file.
   - **WASI 0.3 `wasi:cli/environment.get-initial-cwd` 全链路适配**：`crates/nanocell-engine/src/registry.rs` 在 `WasiCtxBuilder` 注入 `initial_cwd(&ctx.cwd)` 并在组件加载时自动检测 `get-initial-cwd` 导入；支持组件通过 `crates/nanocell-engine/src/fs_p3.rs` 统一使用单一 `/` 根 preopen（零前缀碰撞，支持同命令混用 `ls / .`、`cp work/foo.txt /work/out.txt`、`diff work/foo.txt /work/foo.txt`、根文件读取与新建顶层目录）。新增共享零依赖 crate `wasi/init-cwd` 并重编全部 13 个工具箱组件（8 个仓库内组件 + 5 个上游组件，见 `scripts/build-upstream-l2-wasm.mjs`）。
   - **标准 POSIX 环境默认补齐**：在 `nanocell-engine`、`nanocell-core` 与 `@nanocell/core` 默认将 `/tmp` 自动挂载为独立内存 `MemoryVfs`（`MountVfs::mount_tmpfs` / `NativeVfs::mountTmpfs`，配默认 `TMPDIR=/tmp`，不落盘 SQLite、不污染 `diff()`、支持 `atomic` 回滚、`close()`/`unmount('/tmp')` 即清空释放，且保持 `PolicyVfs` `defaultAccess: 'deny'` 隔离）；`crates/nanocell-engine/src/process.rs` 在派生子进程与解析相对 `#!` 时将逻辑 `cwd` 规范化为物理路径（保留逻辑 `$PWD`），并将 `spawn`、`env`、`xargs` 三份重复分发收敛为单一 `dispatch_binary_spec`。
   - `crates/nanocell-engine/src/builtins.rs` 新增 Rust 原生 `pwd`、`readlink`、`realpath` 内建命令（支持 `-f`/`-e`/`-m`/`-s`/`-L`/`-P`/`--relative-to`/`--relative-base`）。
-- 修复 `nanocell-engine` 在 WASI 0.3 下 `rg` 与 `grep -r` 的管道/重定向输入探测问题：
-  - `rg.wasm`（`grep-cli` 在非 Unix/Windows 目标上默认判定 `is_readable_stdin() == false`）在管道、here-string、文件重定向或宿主 `stdin` 场景下不再忽略标准输入转而扫描 `./`（通过 `BytePipe::peek_has_data` 与 `rg_args_need_stdin_fallback` 按需追加 `-`）。
-  - `grep -r` 在无管道且无可读标准输入时正确回退搜索当前目录 `.`，有管道/重定向输入时仍搜索标准输入。
+- 修复并重构 `nanocell-engine` 在 WASI 0.3 下 `rg` 与 `grep` 的实现，彻底消除宿主侧手写参数穷举：
+  - `scripts/build-upstream-l2-wasm.mjs` 在编译 `rg.wasm` 时为 `grep-cli::is_readable_stdin()` 补丁接入 `NANOCELL_STDIN_READABLE=1` 检测，`run_rg_wrapper` 仅需透传该环境变量即可让 `ripgrep` 原生 CLI 解析器在管道、here-string、重定向、宿主 `stdin` 与无输入扫描 `./` 场景下自动决策，移除 `grep_adapter.rs` 中全部 `rg` flag 穷举表。
+  - `grep` 迁为引擎原生 Rust 内建命令（`crates/nanocell-engine/src/builtins_grep.rs`，复用 `lexopt` + `regex` 直读 VFS、零 Wasm 实例化开销），原生支持 POSIX BRE/ERE/`-F`、`-i`/`-v`/`-w`/`-x`/`-o`/`-n`/`-b`/`-c`/`-l`/`-L`/`-q`/`-m`/`-A`/`-B`/`-C`/`-e`/`-f`/`-r`/`-R`/`--include`/`--exclude`/`--exclude-dir` 与精确 `0/1/2` 退出码，替换原 900+ 行 `rg` 参数转译适配器。
+  - 修复 `scripts/build-upstream-l2-wasm.mjs` 复制 `uucore` 后 `build.rs` 找不到 Cargo 缓存中 `uu_*-<ver>/locales/en-US.ftl` 导致 `coreutils.wasm` 78 个命令输出裸 Fluent key（如 `sort-error-disorder`）的问题，并固定 `LANG=C` 重编 `coreutils.wasm`；同步移除引擎侧补丁壳 `BinarySpec::SortWrapper`、`run_sort_wrapper` 与 `format_sort_disorder`。
+  - 统一 `nanocell-engine` 内建命令（`column`/`stat`/`mktemp`/`nl`/`wc`/`gzip`/`gunzip`/`zcat`/`pwd`/`readlink`/`realpath`/`du`/`df`/`tree`/`file`/`xxd`/`zip`/`unzip`/`grep`）使用 `lexopt` 解析参数，消除手写选项解析循环。
+- 修复 L1 QuickJS 升级检测与 `.tsx` 入口解析边界问题：
+  - `crates/nanocell-core/src/escalation.rs` 仅按错误消息行匹配缺失 Node 全局的 `ReferenceError`（避免堆栈文件名含 `process.js`/`module.js` 误触发 L3 升级），扫描全部 `Cannot find module` 出现位置，且不再把 ESM 脚本里的普通 `SyntaxError` 误判为 `quickjs-unsupported`（同步修复 `packages/core/src/nanocell/exec-orchestrator.ts`）。
+  - `crates/nanocell-core/src/js_module.rs` 的 `prepare_entry_source` 补齐 `.tsx` 的 `SourceType::tsx()` 解析支持；顺带清理 `nanocell-xh` / `nanocell-curl` 不可达分支与死代码告警。
 - 修复内联 `#!` shebang 包装脚本（`crates/nanocell-engine/src/engine.rs` `wrap_shebang_script`）中辅助命令（`mkdir`/`mktemp`/`chmod`/`rm`）未重定向 `</dev/null` 导致调用方管道 `stdin` 丢失，以及在 `cwd != "/"` 下执行 `mkdir -p /tmp` 误建到 `$PWD/tmp` 的问题。
-- 补齐 Python（Monty）缺失的内置 `bytearray`（`crates/nanocell-core/stdlib/py/bytearray.py`，按需自动注入用户脚本及导入模块，兼容 `bytes()` 互操作、切片修改、`fromhex`/`hex`/`decode` 等 CPython 接口），同步修复 `urllib.parse.unquote` / `unquote_plus` 抛出 `NameError` 的问题。
+- 补齐 Python（Monty）缺失的内置 `bytearray`（`crates/nanocell-core/stdlib/py/bytearray.py`，基于 `ruff_python_parser` + `ruff_python_ast` 精确分析标识符引用与模块 prelude 位置后按需注入，避免误伤注释/字符串与多字节 UTF-8 docstring，兼容 `bytes()` 互操作、切片修改、`fromhex`/`hex`/`decode` 等 CPython 接口），同步修复 `urllib.parse.unquote` / `unquote_plus` 抛出 `NameError` 的问题。
 - 补齐 QuickJS 内置 `node:util` 缺失的 `isDeepStrictEqual` 导出。
 
 - 修复 WASI 0.3（`crates/nanocell-engine/src/fs_p3.rs`）与 TS `wasi-host` 在 `PolicyVfs` `defaultAccess: 'deny'` 下未将 `HOME` 加入 preopen 回退根目录，导致 L2 子进程访问 `~/nanocell/tools` 返回 `ENOENT` 的问题。
