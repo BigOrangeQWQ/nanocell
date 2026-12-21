@@ -1,13 +1,17 @@
 //! Pure-Rust Nanocell core runtime: L1 (QuickJS/Monty), L2 (Wasmtime Brush/RIIR),
 //! binary-safe PTC, extensible staged external tool bridge, and network policy enforcement.
 
+pub mod js_module;
 pub mod l1_common;
 pub mod monty;
 pub mod ptc;
 pub mod py_http;
+pub mod py_yaml;
 pub mod quickjs;
 pub mod session;
+pub mod shell_bridge;
 pub mod staging;
+pub mod stdlib;
 
 pub use l1_common::{
     CancelToken, L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, MontyTrackingAllocator,
@@ -17,7 +21,9 @@ pub use monty::{
     DEFAULT_MONTY_MAX_OUTPUT_BYTES, DEFAULT_MONTY_MAX_RECURSION_DEPTH,
     DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions, MontyExecResult, exec_monty,
 };
-pub use nanocell_engine::{DomainPattern, IpCidr, NetworkDeniedReason, NetworkPolicy};
+pub use nanocell_engine::{
+    AotLoadStats, DomainPattern, IpCidr, NetworkDeniedReason, NetworkPolicy, RegisterWasmOptions,
+};
 pub use ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_GROUP,
     DEFAULT_PTC_NAMESPACE, PRESET_PTC_NAMESPACE, PTC_ALL_MAX_TOOLS,
@@ -37,7 +43,17 @@ pub use session::{
     CombinedAbortHandle, ExecTier, NanocellRuntime, NanocellSession, RuntimeConfig, SessionConfig,
     SessionExecRequest, SessionExecResult,
 };
+pub use shell_bridge::{
+    L1_PYTHON_COMMANDS, L1_QUICKJS_COMMANDS, L1BridgeConfig, build_l1_native_command_overrides,
+    create_l1_monty_native_command, create_l1_quickjs_native_command,
+    register_l1_shell_interpreters,
+};
 pub use staging::{
     StagedInvocation, StagedPathField, StagedPathRole, StagedToolFuture, StagedToolHandler,
     StagedToolRegistry, StagedToolSpec, StagingLimits,
+};
+pub use stdlib::{
+    JS_EXT_STDLIB_DIR, JS_STDLIB_DIR, PY_EXT_STDLIB_DIR, PY_STDLIB_DIR, STDLIB_MOUNT_POINT,
+    builtin_stdlib_file_map, builtin_stdlib_files, mount_builtin_stdlib,
+    mount_external_stdlib_dir,
 };
