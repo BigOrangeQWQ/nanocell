@@ -1,15 +1,11 @@
-import { executeNativeL1, type NativeVfsAdapter } from '@nanocell/native';
-import { normalizePath, type Vfs } from '@nanocell/vfs';
+import { execNativeMonty, type NativeVfsAdapter } from '@nanocell/native';
+import type { Vfs } from '@nanocell/vfs';
 import {
   PtcToolBus,
   WasiHost,
   type AuditSink,
   type WasiHostOptions,
 } from '@nanocell/wasi-host';
-
-const DEFAULT_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
-const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
-const DEFAULT_MAX_RECURSION_DEPTH = 500;
 
 export interface MontyRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
   /**
@@ -75,13 +71,8 @@ export interface MontyExecResult {
 }
 
 /**
- * L1 Python Sandbox Runtime powered by in-process native Rust `monty` inside `@nanocell/native`.
- *
- * - Zero OS subprocesses, zero IPC, direct `NativeVfs` access, sub-millisecond execution.
- * - Zero direct host filesystem/network/env access: all `Path`/`open()`/`os.getenv`
- *   calls are mediated through `@nanocell/vfs` + `PolicyVfs`.
- * - Bridges `PtcToolBus` via `await ptc.<tool>(**kwargs)`, `ptc.list()`, `await ptc.call(...)`,
- *   `await <tool>(**kwargs)`, `ptc_list()`, and `await ptc_call(...)`.
+ * Compatibility facade over Rust `nanocell-core` Monty Python execution (`@nanocell/native`).
+ * Shares `@nanocell/vfs`, `PolicyVfs`, `PtcToolBus`, and `AuditSink` with `@nanocell/core`.
  */
 export class MontyRuntime {
   readonly host: WasiHost;
@@ -98,53 +89,10 @@ export class MontyRuntime {
   }
 
   async exec(code: string, opts: MontyExecOptions = {}): Promise<MontyExecResult> {
-    const cwd = normalizePath(opts.cwd ?? '/');
-    const scriptName = opts.scriptName ?? 'main.py';
-    const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-    const memoryLimitBytes = opts.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES;
-    const maxRecursionDepth = opts.maxRecursionDepth ?? DEFAULT_MAX_RECURSION_DEPTH;
-
-    return executeNativeL1({
-      component: 'monty',
-      auditArg: scriptName,
-      snapshotLabel: '__monty_atomic',
-      host: this.host,
+    return execNativeMonty(this.host, code, {
+      ...opts,
       nativeVfs: this.nativeVfs,
       onAudit: this.onAudit,
-      ptcBus: opts.ptcBus,
-      stdin: opts.stdin,
-      timeoutMs: opts.timeoutMs,
-      signal: opts.signal,
-      atomic: opts.atomic,
-      rollbackOnError: opts.rollbackOnError,
-      invoke: (ctx) =>
-        ctx.binding.execMonty(
-          code,
-          {
-            cwd,
-            scriptName,
-            env: opts.env,
-            stdin: ctx.stdinText,
-            argv: opts.argv ?? [scriptName],
-            inputsJson: opts.inputs ? JSON.stringify(opts.inputs) : undefined,
-            ptcToolNames: ctx.ptcToolNames,
-            ptcSpecs: ctx.ptcSpecs,
-            ptcUsageJson: ctx.ptcUsageJson,
-            timeoutMs: opts.timeoutMs,
-            memoryLimitBytes,
-            maxRecursionDepth,
-            maxOutputBytes,
-            allowNetwork: opts.allowNetwork,
-            networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
-            onStdoutChunk: opts.onStdoutChunk ? (chunk) => opts.onStdoutChunk!(chunk) : undefined,
-            onStderrChunk: opts.onStderrChunk ? (chunk) => opts.onStderrChunk!(chunk) : undefined,
-            ptcHandler: ctx.ptcHandler,
-            vfsBridge: ctx.vfsBridge,
-          },
-          ctx.nativeHandle,
-          ctx.abortHandle,
-          ctx.nativePtc
-        ),
     });
   }
 

@@ -7,9 +7,11 @@ import {
   HostTimeoutError,
   type AuditSink,
   type HostCommandBus,
+  type PtcToolBus,
   type VirtualDeviceInstance,
   type VirtualDeviceIoContext,
   type VirtualDeviceSpec,
+  type WasiHost,
 } from '@nanocell/wasi-host';
 import {
   loadNativeBinding,
@@ -24,7 +26,16 @@ import {
   type JsRegisterWasmOptions,
   type NativeDeviceRegistryHandle,
   type NativeEngineHandle,
+  type NativePtcRegistryHandle,
 } from './binding.js';
+import {
+  createNativePtcHandler,
+  execNativeMonty,
+  execNativeQuickJs,
+  type NativeL1ExecResult,
+  type NativeMontyRunOptions,
+  type NativeQuickJsRunOptions,
+} from './l1-bridge.js';
 import type { NativeVfsAdapter } from './native-vfs.js';
 
 const textDecoder = new TextDecoder();
@@ -49,6 +60,8 @@ export interface NativeBashExecOptions {
   onStderrChunk?: (chunk: Uint8Array) => void;
   onAudit?: AuditSink;
   commandBus?: HostCommandBus;
+  ptcBus?: PtcToolBus;
+  ptcToolsDisplayDir?: string;
   devices?: NativeDeviceRegistryAdapter;
 }
 
@@ -360,6 +373,14 @@ export class NativeWasmEngine {
       args: ['brush', '-c', script],
     });
 
+    const hasPtcTools = Boolean(opts.ptcBus && opts.ptcBus.list().length > 0);
+    const nativePtc = hasPtcTools
+      ? (opts.ptcBus!.nativeRegistry?.nativeHandle as NativePtcRegistryHandle | undefined)
+      : undefined;
+    const ptcHandler = hasPtcTools
+      ? createNativePtcHandler(opts.ptcBus!, opts.signal)
+      : undefined;
+
     const jsOpts: JsExecOptions = {
       args: opts.args && opts.args.length > 0 ? [...opts.args] : undefined,
       cwd: opts.cwd,
@@ -374,6 +395,7 @@ export class NativeWasmEngine {
       allowNetwork: opts.allowNetwork,
       networkPolicyJson: opts.networkPolicyJson,
       disabledNativeCommands: opts.disabledNativeCommands,
+      ptcToolsDisplayDir: opts.ptcToolsDisplayDir,
       onStdoutChunk: opts.onStdoutChunk
         ? (chunk: Buffer) => opts.onStdoutChunk!(chunk)
         : undefined,
@@ -382,6 +404,7 @@ export class NativeWasmEngine {
         : undefined,
       onAudit,
       hostHandler,
+      ptcHandler,
     };
 
     try {
@@ -390,7 +413,8 @@ export class NativeWasmEngine {
         script,
         jsOpts,
         opts.devices?.native,
-        abortHandle
+        abortHandle,
+        nativePtc
       );
 
       if (raw.timedOut) {
@@ -414,6 +438,24 @@ export class NativeWasmEngine {
         opts.signal.removeEventListener('abort', onAbort);
       }
     }
+  }
+
+  /** Execute JS/TS through the unified Rust `nanocell-core::CoreExecutor` (QuickJS-NG + Oxc). */
+  async execJs(
+    host: WasiHost,
+    code: string,
+    opts: Omit<NativeQuickJsRunOptions, 'engine'> = {}
+  ): Promise<NativeL1ExecResult> {
+    return execNativeQuickJs(host, code, { ...opts, engine: this.native });
+  }
+
+  /** Execute Python 3 through the unified Rust `nanocell-core::CoreExecutor` (Monty). */
+  async execPy(
+    host: WasiHost,
+    code: string,
+    opts: Omit<NativeMontyRunOptions, 'engine'> = {}
+  ): Promise<NativeL1ExecResult> {
+    return execNativeMonty(host, code, { ...opts, engine: this.native });
   }
 }
 
