@@ -71,7 +71,7 @@ export function resolvePackages(pluginDir, extraDirs) {
  * @returns {string | undefined} canonical wasm directory
  */
 export function resolveWasmDir(pluginDir) {
-  const dir = path.resolve(pluginDir, '../../packages/runtime-brush/wasm');
+  const dir = path.resolve(pluginDir, '../../packages/toolbox/wasm');
   return fs.existsSync(dir) ? fs.realpathSync(dir) : undefined;
 }
 
@@ -88,7 +88,7 @@ export function renderHmrRow(packages, { header = true, extraWatchDirs = [] } = 
       '# Append this row to the cordis.patch.yml of the profile you are iterating in.',
       '# With it, every host rebuild restarts dsh-nanocell in that DSH process: live sandboxes',
       '# and in-flight commands are disposed, while profile config and conversation history stay.',
-      '# Extra roots (the runtime-brush wasm directory) do not reload the plugin: DSH emits',
+      '# Extra roots (the @nanocell/toolbox wasm directory) do not reload the plugin: DSH emits',
       '# hmr/change for them and dsh-nanocell resets the shared native engine in place.',
       '# Omit the row for safe client-only hot reload; host rebuilds are then picked up at the',
       '# next profile recomposition (touch the profile patch file) or restart.',

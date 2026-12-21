@@ -6,7 +6,7 @@ for nanocell's **L2 WASI 0.3 toolbox**. It is the moral equivalent of
 tiny surface area, and no attempt to reimplement libcurl.
 
 The crate is self-contained. Wiring it into `crates/nanocell-engine` /
-`@nanocell/runtime-brush` is a separate integration step.
+`@nanocell/toolbox` is a separate integration step.
 
 ```sh
 curl -sS -L -H 'Authorization: Bearer …' -o out.json https://example.com/api
@@ -61,7 +61,7 @@ cargo +nightly build -p nanocell-curl --bin curl-wasi \
 ```
 
 The resulting component can then be copied into a toolbox directory (for
-example `packages/runtime-brush/wasm/curl.wasm`) and registered by the host.
+example `packages/toolbox/wasm/curl.wasm`) and registered by the host.
 
 ## Tests
 

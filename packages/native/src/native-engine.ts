@@ -23,6 +23,7 @@ import {
   type JsExecStats,
   type JsHostCommandRequest,
   type JsHostCommandResponse,
+  type JsL2ToolboxMetadata,
   type JsRegisterWasmOptions,
   type NativeDeviceRegistryHandle,
   type NativeEngineHandle,
@@ -234,7 +235,35 @@ function defaultWasmDir(): string {
   if (fs.existsSync(bundledWasm)) {
     return bundledWasm;
   }
-  return path.resolve(__dirname, '../../runtime-brush/wasm');
+  return path.resolve(__dirname, '../../toolbox/wasm');
+}
+
+export type L2ToolboxMetadata = Readonly<{
+  wasmFiles: readonly string[];
+  coreutilsCommands: readonly string[];
+  nativeBuiltinCommands: readonly string[];
+  wasmToolboxCommands: readonly string[];
+  defaultCommands: readonly string[];
+}>;
+
+let cachedToolboxMetadata: L2ToolboxMetadata | null = null;
+
+/**
+ * Return the authoritative L2 WASI 0.3 toolbox component filenames and command lists
+ * directly from Rust `nanocell-engine` (cached after first lookup, zero static TS duplication).
+ */
+export function getL2ToolboxMetadata(): L2ToolboxMetadata {
+  if (!cachedToolboxMetadata) {
+    const raw: JsL2ToolboxMetadata = loadNativeBinding().getL2ToolboxMetadata();
+    cachedToolboxMetadata = Object.freeze({
+      wasmFiles: Object.freeze([...raw.wasmFiles]),
+      coreutilsCommands: Object.freeze([...raw.coreutilsCommands]),
+      nativeBuiltinCommands: Object.freeze([...raw.nativeBuiltinCommands]),
+      wasmToolboxCommands: Object.freeze([...raw.wasmToolboxCommands]),
+      defaultCommands: Object.freeze([...raw.defaultCommands]),
+    });
+  }
+  return cachedToolboxMetadata;
 }
 
 function toZeroCopyBuffer(data: Uint8Array | string): Buffer | string {

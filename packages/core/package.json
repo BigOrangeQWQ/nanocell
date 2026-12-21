@@ -22,9 +22,7 @@
   },
   "dependencies": {
     "@nanocell/native": "workspace:*",
-    "@nanocell/runtime-brush": "workspace:*",
-    "@nanocell/runtime-monty": "workspace:*",
-    "@nanocell/runtime-quickjs": "workspace:*",
+    "@nanocell/toolbox": "workspace:*",
     "@nanocell/vfs": "workspace:*",
     "@nanocell/wasi-host": "workspace:*"
   },

@@ -202,7 +202,7 @@ export class NanocellService extends Service {
     );
 
     // WASI component hot reload: DSH HMR emits `hmr/change` for watched non-module
-    // files (the dev hmr row includes `packages/runtime-brush/wasm`). Reset the
+    // files (the dev hmr row includes `packages/toolbox/wasm`). Reset the
     // process-wide shared engine so the next command re-reads the rebuilt component,
     // without disposing cells or interrupting executions already in flight.
     this.ctx.on('hmr/change', (url) => {

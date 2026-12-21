@@ -108,7 +108,7 @@ function validateWasmBinary(filePath) {
 const argv = process.argv.slice(2);
 let verifyOnly = false;
 let versionOverride = null;
-let wasmDir = path.join(repoRoot, 'packages/runtime-brush/wasm');
+let wasmDir = path.join(repoRoot, 'packages/toolbox/wasm');
 let overrideDir = null;
 let outDir = path.join(repoRoot, 'dist/toolbox');
 let suffix = '';
