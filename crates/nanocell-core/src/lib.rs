@@ -1,22 +1,28 @@
 //! Pure-Rust Nanocell core runtime: unified feature-layer execution (`CoreExecutor` for
 //! QuickJS TS/JS, Monty Python, and Brush Bash bridging over `nanocell-engine`),
-//! binary-safe PTC, extensible staged external tool bridge, and virtual layers.
+//! binary-safe PTC, extensible staged external tool bridge, mounts, overlays, and virtual layers.
 
+pub mod audit;
+pub mod error;
 pub mod escalation;
 pub mod executor;
 pub mod js_module;
 pub mod l1_common;
 pub mod monty;
+pub mod mount;
 pub mod ptc;
 pub mod py_http;
 pub mod py_yaml;
 pub mod quickjs;
 pub mod session;
+pub mod session_types;
 pub mod shell_bridge;
 pub mod staging;
 pub mod stdlib;
 pub mod virtual_bin;
 
+pub use audit::{SessionAuditEvent, SessionAuditSink, SharedAuditSink};
+pub use error::{CoreError, CoreErrorKind, CoreResult, StructuredError};
 pub use escalation::{
     detect_interpreter_escalation_hint, detect_monty_escalation_hint,
     detect_quickjs_escalation_hint, is_monty_unsupported_error, is_quickjs_unsupported_error,
@@ -31,9 +37,15 @@ pub use monty::{
     DEFAULT_MONTY_MAX_OUTPUT_BYTES, DEFAULT_MONTY_MAX_RECURSION_DEPTH,
     DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions, MontyExecResult, exec_monty,
 };
+pub use mount::{HostMountMode, MountInfo, MountSpec, OverlayCommitOptions, SessionMounts};
 pub use nanocell_engine::{
-    AotLoadStats, DomainPattern, EscalationHint, IpCidr, NetworkDeniedReason, NetworkPolicy,
+    AotLoadStats, DomainPattern, EscalationHint, HostCommandHandler, HostCommandRequest,
+    HostCommandResponse, IpCidr, NetworkDeniedReason, NetworkPolicy, OutputChunkCallback,
     RegisterWasmOptions,
+};
+pub use nanocell_vfs::{
+    CommitResult, DiffEntry, FsAccessLevel, FsPolicyRule, GcResult, SnapshotInfo, VfsChange,
+    VfsDirent, VfsError, VfsErrorCode, VfsQuota, VfsStat,
 };
 pub use ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_GROUP,
@@ -50,18 +62,16 @@ pub use quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
     DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions, QuickJsExecResult, exec_quickjs,
 };
-pub use session::{
-    CombinedAbortHandle, ExecTier, NanocellRuntime, NanocellSession, RuntimeConfig, SessionConfig,
-    SessionExecRequest, SessionExecResult,
+pub use session::{CombinedAbortHandle, NanocellRuntime, NanocellSession};
+pub use session_types::{
+    ExecTier, FsPolicyConfig, RuntimeConfig, SeedEncoding, SeedFileInput, SeedFilesRequest,
+    SessionConfig, SessionDevicesConfig, SessionExecMeta, SessionExecRawResult, SessionExecRequest,
+    SessionExecResult, SessionMontyOptions, SessionQuickJsOptions, VfsBackend, decode_base64,
 };
 pub use shell_bridge::{
     L1_PYTHON_COMMANDS, L1_QUICKJS_COMMANDS, L1BridgeConfig, build_l1_native_command_overrides,
     create_l1_monty_native_command, create_l1_quickjs_native_command,
     register_l1_shell_interpreters,
-};
-pub use virtual_bin::{
-    VirtualBinConfig, build_virtual_bin_catalog, build_virtual_bin_files, l3_distro_commands,
-    mount_virtual_bin,
 };
 pub use staging::{
     StagedInvocation, StagedPathField, StagedPathRole, StagedToolFuture, StagedToolHandler,
@@ -71,4 +81,8 @@ pub use stdlib::{
     JS_EXT_STDLIB_DIR, JS_STDLIB_DIR, PY_EXT_STDLIB_DIR, PY_STDLIB_DIR, STDLIB_MOUNT_POINT,
     builtin_stdlib_file_map, builtin_stdlib_files, mount_builtin_stdlib,
     mount_external_stdlib_dir,
+};
+pub use virtual_bin::{
+    VirtualBinConfig, build_virtual_bin_catalog, build_virtual_bin_files, l3_distro_commands,
+    mount_virtual_bin,
 };
