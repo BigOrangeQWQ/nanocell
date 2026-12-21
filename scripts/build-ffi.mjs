@@ -175,7 +175,8 @@ if (!fs.existsSync(builtLib)) {
   throw new Error(`Built FFI library not found at ${builtLib}`);
 }
 
-const bundleName = `nanocell-ffi-${releaseVersion}-${info.platformTag}`;
+const suffix = isMinify ? '-min' : '';
+const bundleName = `nanocell-ffi-${releaseVersion}-${info.platformTag}${suffix}`;
 const bundleDir = path.join(outDirArg, bundleName);
 const libDir = path.join(bundleDir, 'lib');
 const pkgConfigDir = path.join(libDir, 'pkgconfig');
