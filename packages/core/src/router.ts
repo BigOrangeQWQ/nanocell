@@ -12,62 +12,6 @@ const L3_COMMAND_PATTERNS: readonly RegExp[] = [
   /(?:^|[;&|(\s])uname\b/,
 ];
 
-/**
- * Known L3 Wasm-Linux CLI tools advertised in the virtual `/usr/bin` catalog when L3 is enabled
- * (populated lazily without booting the Linux VM).
- */
-const L3_COMMON_COMMANDS = [
-  'ash',
-  'bunzip2',
-  'bzcat',
-  'bzip2',
-  'chgrp',
-  'chown',
-  'dmesg',
-  'free',
-  'hostname',
-  'id',
-  'ip',
-  'kill',
-  'mount',
-  'patch',
-  'ping',
-  'ps',
-  'top',
-  'umount',
-  'unxz',
-  'uptime',
-  'vi',
-  'watch',
-  'wget',
-  'whoami',
-  'xz',
-  'xzcat',
-] as const;
-
-export const L3_DISTRO_COMMANDS: Readonly<Record<'debian' | 'alpine' | 'busybox', readonly string[]>> = {
-  debian: Array.from(
-    new Set([
-      ...L3_COMMON_COMMANDS,
-      'apt',
-      'apt-cache',
-      'apt-get',
-      'curl',
-      'dash',
-      'dpkg',
-      'git',
-      'gpg',
-      'lsblk',
-      'lscpu',
-      'su',
-    ])
-  ).sort(),
-  alpine: Array.from(
-    new Set([...L3_COMMON_COMMANDS, 'apk', 'busybox', 'curl', 'git', 'ifconfig'])
-  ).sort(),
-  busybox: Array.from(new Set([...L3_COMMON_COMMANDS, 'busybox', 'ifconfig'])).sort(),
-};
-
 export interface SelectShellTierOptions {
   /** Whether optional L3 (`@nanocell/runtime-wasm-os`) is enabled and available. Default: `true`. */
   l3Available?: boolean;
@@ -170,53 +114,4 @@ export function selectShellTier(
     }
   }
   return 'l2';
-}
-
-const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'ksh', 'brush', 'nanocell']);
-
-/**
- * Parse the first-line `#!` interpreter of an inline script (resolving `/usr/bin/env [-S] cmd`).
- * Returns `undefined` when there is no shebang, or for Nanocell's tier directives (`#!l2`, `#!l3`).
- */
-export function parseInlineShebang(script: string): { command: string; args: string[] } | undefined {
-  if (!script.startsWith('#!')) return undefined;
-  const firstLine = script.slice(2, script.indexOf('\n') === -1 ? undefined : script.indexOf('\n'));
-  const tokens = firstLine.trim().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return undefined;
-  const base = (t: string): string => t.slice(t.lastIndexOf('/') + 1);
-  let command = base(tokens[0]!);
-  let rest = tokens.slice(1);
-  if (command === 'env') {
-    const i = rest.findIndex((t) => !t.startsWith('-') && !t.includes('='));
-    if (i === -1) return undefined;
-    command = base(rest[i]!);
-    rest = rest.slice(i + 1);
-  }
-  if (command === 'l2' || command === 'l3') return undefined;
-  return { command, args: rest };
-}
-
-/**
- * If `script` starts with a shebang for a non-shell interpreter (e.g. `#!/usr/bin/env python3`),
- * return a Bash wrapper that writes the script to a temp file and executes it, so the engine's
- * `#!` resolution launches the right interpreter. Returns `undefined` for plain shell scripts.
- */
-export function wrapShebangScript(script: string): string | undefined {
-  const sb = parseInlineShebang(script);
-  if (!sb || SHELL_INTERPRETERS.has(sb.command)) return undefined;
-  let delim = 'NANOCELL_SHEBANG_EOF';
-  while (script.includes(delim)) delim += '_X';
-  const body = script.endsWith('\n') ? script : `${script}\n`;
-  return [
-    'mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null',
-    '__nc_sb=$(mktemp "${TMPDIR:-/tmp}/nanocell-sb-XXXXXX" 2>/dev/null || mktemp "$PWD/.nanocell-sb-XXXXXX") || exit 1',
-    `cat > "$__nc_sb" <<'${delim}'`,
-    `${body}${delim}`,
-    'chmod +x "$__nc_sb"',
-    '"$__nc_sb" "$@"',
-    '__nc_rc=$?',
-    'rm -f "$__nc_sb"',
-    'exit $__nc_rc',
-    '',
-  ].join('\n');
 }

@@ -1,26 +1,23 @@
 import { spawn, spawnSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { normalizePath, type Vfs } from '@nanocell/vfs';
 import {
   HostAbortedError,
-  HostTimeoutError,
   WasiHost,
   type AuditSink,
   type WasiHostOptions,
 } from '@nanocell/wasi-host';
 import type { L3ExecOptions, L3ExecResult, L3RuntimeLike } from '../l3-loader.js';
 import { HostCommandBridge } from './command-bridge.js';
+import { runL3Subprocess } from './subprocess-runner.js';
 import { VfsStageMirror, deriveHostPolicyPaths } from './vfs-sync.js';
 
 const DEFAULT_DOCKER_IMAGE = 'debian:bookworm-slim';
 const DEFAULT_DOCKER_MEMORY = '512m';
 const DEFAULT_DOCKER_CPUS = '2';
 const DEFAULT_DOCKER_PIDS_LIMIT = 256;
-const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 const GUEST_BRIDGE_DIR = '/run/nanocell-bus';
 
 export interface DockerRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
@@ -405,14 +402,8 @@ export class DockerRuntime implements L3RuntimeLike {
       throw new HostAbortedError(opts.signal.reason);
     }
 
-    const startMs = performance.now();
     const cid = await this.boot();
     this.bridge?.syncShims();
-
-    const atomicSnapshot = opts.atomic ? this.host.rawVfs.snapshot('__docker_atomic') : null;
-    if (this.stageMirror) {
-      this.stageMirror.syncOut();
-    }
 
     const commandArgv: readonly string[] =
       typeof commandOrArgv === 'string' ? ['/bin/sh', '-c', commandOrArgv] : commandOrArgv;
@@ -434,163 +425,17 @@ export class DockerRuntime implements L3RuntimeLike {
       commandArgv,
     });
 
-    this.onAudit?.({
-      ts: Date.now(),
-      kind: 'exec.start',
-      component: 'docker',
-      args: [...commandArgv],
+    return runL3Subprocess({
+      componentName: 'docker',
+      auditArgs: commandArgv,
+      snapshotLabel: '__docker_atomic',
+      host: this.host,
+      stageMirror: this.stageMirror,
+      onAudit: this.onAudit,
+      spawnBin: this.dockerBinary,
+      spawnArgs: execArgs,
+      execOpts: opts,
     });
-
-    const maxBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-    let timedOut = false;
-    let aborted = false;
-    let runError: unknown = null;
-    let exitCode = 0;
-
-    try {
-      const result = await new Promise<{
-        exitCode: number;
-        signal: number | null;
-        stdout: string;
-        stderr: string;
-      }>((resolve, reject) => {
-        const child = spawn(this.dockerBinary, execArgs, {
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
-
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const killExec = () => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        };
-        const onAbort = () => {
-          aborted = true;
-          killExec();
-        };
-
-        if (opts.signal) {
-          opts.signal.addEventListener('abort', onAbort, { once: true });
-        }
-        if (opts.timeoutMs !== undefined && opts.timeoutMs > 0) {
-          timer = setTimeout(() => {
-            timedOut = true;
-            killExec();
-          }, opts.timeoutMs);
-        }
-
-        const outChunks: Buffer[] = [];
-        const errChunks: Buffer[] = [];
-        let outLen = 0;
-        let errLen = 0;
-
-        child.stdout.on('data', (chunk: Buffer) => {
-          if (outLen < maxBytes) {
-            const slice =
-              outLen + chunk.byteLength > maxBytes ? chunk.subarray(0, maxBytes - outLen) : chunk;
-            outChunks.push(slice);
-            outLen += slice.byteLength;
-          }
-        });
-        child.stderr.on('data', (chunk: Buffer) => {
-          if (errLen < maxBytes) {
-            const slice =
-              errLen + chunk.byteLength > maxBytes ? chunk.subarray(0, maxBytes - errLen) : chunk;
-            errChunks.push(slice);
-            errLen += slice.byteLength;
-          }
-        });
-
-        child.once('error', (err) => {
-          if (timer !== undefined) clearTimeout(timer);
-          opts.signal?.removeEventListener('abort', onAbort);
-          reject(err);
-        });
-
-        child.once('close', (code, sig) => {
-          if (timer !== undefined) clearTimeout(timer);
-          opts.signal?.removeEventListener('abort', onAbort);
-          const sigNum = sig ? (os.constants.signals[sig] ?? 9) : null;
-          resolve({
-            exitCode: code ?? (sigNum !== null ? 128 + sigNum : 1),
-            signal: sigNum,
-            stdout: Buffer.concat(outChunks).toString('utf8'),
-            stderr: Buffer.concat(errChunks).toString('utf8'),
-          });
-        });
-
-        if (opts.stdin !== undefined) {
-          child.stdin.end(
-            typeof opts.stdin === 'string' ? Buffer.from(opts.stdin, 'utf8') : opts.stdin
-          );
-        } else {
-          child.stdin.end();
-        }
-      });
-
-      if (timedOut) {
-        this.onAudit?.({
-          ts: Date.now(),
-          kind: 'exec.timeout',
-          component: 'docker',
-          timeoutMs: opts.timeoutMs!,
-        });
-        throw new HostTimeoutError(opts.timeoutMs!);
-      }
-      if (aborted || opts.signal?.aborted) {
-        this.onAudit?.({ ts: Date.now(), kind: 'exec.abort', component: 'docker' });
-        throw new HostAbortedError(opts.signal?.reason);
-      }
-
-      exitCode = result.exitCode;
-      const shouldRollback =
-        Boolean(atomicSnapshot) && Boolean(opts.rollbackOnNonZeroExit) && exitCode !== 0;
-
-      if (this.stageMirror && !shouldRollback) {
-        this.stageMirror.syncIn();
-      }
-
-      const durationMs = performance.now() - startMs;
-      this.onAudit?.({
-        ts: Date.now(),
-        kind: 'exec.end',
-        component: 'docker',
-        exitCode,
-        durationMs,
-      });
-
-      return {
-        exitCode,
-        signal: result.signal,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        durationMs,
-      };
-    } catch (err) {
-      runError = err;
-      throw err;
-    } finally {
-      if (atomicSnapshot) {
-        const shouldRollback =
-          runError !== null ||
-          timedOut ||
-          aborted ||
-          (Boolean(opts.rollbackOnNonZeroExit) && exitCode !== 0);
-        if (shouldRollback) {
-          this.host.rawVfs.rollback(atomicSnapshot.id);
-          if (this.stageMirror) {
-            this.stageMirror.syncOut();
-          }
-        }
-        try {
-          this.host.rawVfs.deleteSnapshot(atomicSnapshot.id);
-        } catch {
-          // ignore
-        }
-      }
-    }
   }
 
   async stop(): Promise<void> {
