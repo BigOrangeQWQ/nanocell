@@ -19,7 +19,7 @@ const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 const REQUIRED_COMPONENTS = [
   { file: 'brush.wasm', source: 'external-fork', commands: ['sh', 'bash', 'brush'] },
   { file: 'coreutils.wasm', source: 'upstream-prebuilt', commands: ['coreutils (78 GNU utilities)'] },
-  { file: 'rg.wasm', source: 'upstream-prebuilt', commands: ['rg', 'grep'] },
+  { file: 'rg.wasm', source: 'upstream-prebuilt', commands: ['rg'] },
   { file: 'sed.wasm', source: 'upstream-prebuilt', commands: ['sed'] },
   { file: 'diffutils.wasm', source: 'upstream-prebuilt', commands: ['diff', 'cmp'] },
   { file: 'awk-rs.wasm', source: 'upstream-prebuilt', commands: ['awk'] },
