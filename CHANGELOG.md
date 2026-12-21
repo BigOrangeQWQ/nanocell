@@ -95,6 +95,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 补齐 WASI 0.3 / POSIX 标准执行环境（ENV），从根源解决非根目录 `cwd` 下的目录、相对路径与符号链接问题：
+  - **WASI 0.3 `wasi:cli/environment.get-initial-cwd` 全链路适配**：`crates/nanocell-engine/src/registry.rs` 在 `WasiCtxBuilder` 注入 `initial_cwd(&ctx.cwd)` 并在组件加载时自动检测 `get-initial-cwd` 导入；支持组件通过 `crates/nanocell-engine/src/fs_p3.rs` 统一使用单一 `/` 根 preopen（零前缀碰撞，支持同命令混用 `ls / .`、`cp work/foo.txt /work/out.txt`、`diff work/foo.txt /work/foo.txt`、根文件读取与新建顶层目录）。新增共享零依赖 crate `wasi/init-cwd` 并重编全部 13 个工具箱组件（8 个仓库内组件 + 5 个上游组件，见 `scripts/build-upstream-l2-wasm.mjs`）。
+  - **标准 POSIX 环境默认补齐**：在 `nanocell-engine`、`nanocell-core` 与 `@nanocell/core` 初始化默认 `/tmp` 目录与 `TMPDIR=/tmp` 环境变量；`crates/nanocell-engine/src/process.rs` 在派生子进程与解析相对 `#!` 时将逻辑 `cwd` 规范化为物理路径（保留逻辑 `$PWD`），并将 `spawn`、`env`、`xargs` 三份重复分发收敛为单一 `dispatch_binary_spec`。
+  - `crates/nanocell-engine/src/builtins.rs` 新增 Rust 原生 `pwd`、`readlink`、`realpath` 内建命令（支持 `-f`/`-e`/`-m`/`-s`/`-L`/`-P`/`--relative-to`/`--relative-base`）。
+- 修复 `nanocell-engine` 在 WASI 0.3 下 `rg` 与 `grep -r` 的管道/重定向输入探测问题：
+  - `rg.wasm`（`grep-cli` 在非 Unix/Windows 目标上默认判定 `is_readable_stdin() == false`）在管道、here-string、文件重定向或宿主 `stdin` 场景下不再忽略标准输入转而扫描 `./`（通过 `BytePipe::peek_has_data` 与 `rg_args_need_stdin_fallback` 按需追加 `-`）。
+  - `grep -r` 在无管道且无可读标准输入时正确回退搜索当前目录 `.`，有管道/重定向输入时仍搜索标准输入。
+- 修复内联 `#!` shebang 包装脚本（`crates/nanocell-engine/src/engine.rs` `wrap_shebang_script`）中辅助命令（`mkdir`/`mktemp`/`chmod`/`rm`）未重定向 `</dev/null` 导致调用方管道 `stdin` 丢失，以及在 `cwd != "/"` 下执行 `mkdir -p /tmp` 误建到 `$PWD/tmp` 的问题。
+- 补齐 Python（Monty）缺失的内置 `bytearray`（`crates/nanocell-core/stdlib/py/bytearray.py`，按需自动注入用户脚本及导入模块，兼容 `bytes()` 互操作、切片修改、`fromhex`/`hex`/`decode` 等 CPython 接口），同步修复 `urllib.parse.unquote` / `unquote_plus` 抛出 `NameError` 的问题。
+- 补齐 QuickJS 内置 `node:util` 缺失的 `isDeepStrictEqual` 导出。
+
 - 修复 WASI 0.3（`crates/nanocell-engine/src/fs_p3.rs`）与 TS `wasi-host` 在 `PolicyVfs` `defaultAccess: 'deny'` 下未将 `HOME` 加入 preopen 回退根目录，导致 L2 子进程访问 `~/nanocell/tools` 返回 `ENOENT` 的问题。
 - 修复 `nanocell-curl` 忽略 `--create-dirs` 导致 `wget -P <nonexistent-dir>` 写入失败的问题，并重新编译 `packages/runtime-brush/wasm/wget.wasm`。
 - 修复 `crates/nanocell-xh` 缺少 `serde` 工作区依赖与 `Fail` 缺少 `#[derive(Debug)]` 导致的测试编译错误。
