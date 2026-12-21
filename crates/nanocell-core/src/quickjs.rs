@@ -2528,7 +2528,7 @@ pub async fn exec_quickjs(
                 if let Some(cb) = &opts.on_stderr_chunk {
                     cb(stderr_text.as_bytes());
                 }
-                let escalation_hint = nanocell_engine::detect_quickjs_escalation_hint(
+                let escalation_hint = crate::escalation::detect_quickjs_escalation_hint(
                     &code,
                     1,
                     Some(&err_msg),
@@ -2711,7 +2711,7 @@ pub async fn exec_quickjs(
         let timed_out = timed_out_flag.load(Ordering::Relaxed);
         let aborted = aborted_flag_hit.load(Ordering::Relaxed) || abort_flag.load(Ordering::Relaxed);
         let escalation_hint = if exit_code != 0 && !timed_out && !aborted {
-            nanocell_engine::detect_quickjs_escalation_hint(
+            crate::escalation::detect_quickjs_escalation_hint(
                 &code,
                 exit_code,
                 error_msg.as_deref(),

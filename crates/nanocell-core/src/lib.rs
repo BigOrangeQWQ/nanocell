@@ -1,6 +1,9 @@
-//! Pure-Rust Nanocell core runtime: L1 (QuickJS/Monty), L2 (Wasmtime Brush/RIIR),
-//! binary-safe PTC, extensible staged external tool bridge, and network policy enforcement.
+//! Pure-Rust Nanocell core runtime: unified feature-layer execution (`CoreExecutor` for
+//! QuickJS TS/JS, Monty Python, and Brush Bash bridging over `nanocell-engine`),
+//! binary-safe PTC, extensible staged external tool bridge, and virtual layers.
 
+pub mod escalation;
+pub mod executor;
 pub mod js_module;
 pub mod l1_common;
 pub mod monty;
@@ -13,6 +16,12 @@ pub mod shell_bridge;
 pub mod staging;
 pub mod stdlib;
 pub mod virtual_bin;
+
+pub use escalation::{
+    detect_interpreter_escalation_hint, detect_monty_escalation_hint,
+    detect_quickjs_escalation_hint, is_monty_unsupported_error, is_quickjs_unsupported_error,
+};
+pub use executor::CoreExecutor;
 
 pub use l1_common::{
     CancelToken, L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, MontyTrackingAllocator,

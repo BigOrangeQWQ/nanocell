@@ -2277,7 +2277,7 @@ fn build_monty_result(
         .unwrap_or_default();
     let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
     let escalation_hint = if exit_code != 0 && !timed_out && !aborted {
-        nanocell_engine::detect_monty_escalation_hint(exit_code, error.as_deref(), &stderr)
+        crate::escalation::detect_monty_escalation_hint(exit_code, error.as_deref(), &stderr)
     } else {
         None
     };
