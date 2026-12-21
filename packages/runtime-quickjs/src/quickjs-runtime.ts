@@ -1,28 +1,15 @@
-import { performance } from 'node:perf_hooks';
-import {
-  NativeVfsAdapter,
-  createJsVfsBridge,
-  loadNativeBinding,
-  type JsPtcToolRequest,
-  type JsPtcToolResponse,
-  type JsPtcToolSpec,
-  type NativeVfsHandle,
-} from '@nanocell/native';
+import { executeNativeL1, type NativeVfsAdapter } from '@nanocell/native';
 import { normalizePath, type Vfs } from '@nanocell/vfs';
 import {
-  HostAbortedError,
-  HostTimeoutError,
   PtcToolBus,
   WasiHost,
   type AuditSink,
-  type PtcToolSpec,
   type WasiHostOptions,
 } from '@nanocell/wasi-host';
 
 const DEFAULT_MEMORY_LIMIT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STACK_BYTES = 512 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
-const textDecoder = new TextDecoder();
 
 export interface QuickJsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
   /**
@@ -33,7 +20,7 @@ export interface QuickJsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
 }
 
 export interface QuickJsExecOptions {
-  /** Treat input as TypeScript (strips types via Node.js native `stripTypeScriptTypes`) or JS. Default: `'ts'`. */
+  /** Treat input as TypeScript (strips types via Oxc) or JS. Default: `'ts'`. */
   language?: 'ts' | 'js';
   /** Environment variables exposed as `env` global. */
   env?: Record<string, string>;
@@ -83,20 +70,8 @@ export interface QuickJsExecResult {
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
   durationMs: number;
-}
-
-function toJsPtcSpecs(specs: readonly PtcToolSpec[]): JsPtcToolSpec[] {
-  return specs.map((s) => ({
-    name: s.name,
-    namespace: s.namespace,
-    namespaceDescription: s.namespaceDescription,
-    description: s.description,
-    parametersSchemaJson: s.parameters ? JSON.stringify(s.parameters) : undefined,
-    outputSchemaJson: s.outputSchema ? JSON.stringify(s.outputSchema) : undefined,
-    returnsBinary: s.returnsBinary,
-    maxBinaryInputBytes: s.maxBinaryInputBytes,
-    preset: s.preset,
-  }));
+  /** Optional structured L1 -> L3 escalation hint emitted by Rust QuickJS. */
+  escalationHint?: string;
 }
 
 /**
@@ -118,18 +93,7 @@ export class QuickJsRuntime {
     this.nativeVfs = hostOpts?.nativeVfs;
   }
 
-  private resolveNativeVfsHandle(): NativeVfsHandle | undefined {
-    if (this.nativeVfs) {
-      return this.nativeVfs.native;
-    }
-    if (this.host.vfs instanceof NativeVfsAdapter) {
-      return this.host.vfs.native;
-    }
-    return undefined;
-  }
-
   async exec(code: string, opts: QuickJsExecOptions = {}): Promise<QuickJsExecResult> {
-    const startMs = performance.now();
     const cwd = normalizePath(opts.cwd ?? '/');
     const language = opts.language ?? 'ts';
     const filename = opts.filename ?? (language === 'ts' ? 'agent-tool.ts' : 'agent-tool.js');
@@ -137,169 +101,48 @@ export class QuickJsRuntime {
     const memoryLimitBytes = opts.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES;
     const maxStackSizeBytes = opts.maxStackSizeBytes ?? DEFAULT_MAX_STACK_BYTES;
 
-    if (opts.signal?.aborted) {
-      throw new HostAbortedError(opts.signal.reason);
-    }
-
-    const atomicSnapshot = opts.atomic ? this.host.rawVfs.snapshot('__quickjs_atomic') : null;
-    this.onAudit?.({ ts: Date.now(), kind: 'exec.start', component: 'quickjs', args: [filename] });
-
-    let shouldRollback = false;
-
-    const binding = loadNativeBinding();
-    const abortHandle = opts.signal ? new binding.NativeL1AbortHandle() : undefined;
-    const onAbort = () => {
-      abortHandle?.abort();
-    };
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
-
-    const nativeHandle = this.resolveNativeVfsHandle();
-    const vfsBridge = nativeHandle ? undefined : createJsVfsBridge(this.host.vfs);
-
-    const stdinText =
-      opts.stdin === undefined
-        ? ''
-        : typeof opts.stdin === 'string'
-          ? opts.stdin
-          : textDecoder.decode(opts.stdin);
-
-    const activePtcBus = opts.ptcBus ?? this.host.ptcBus;
-    const ptcHandler = async (req: JsPtcToolRequest): Promise<JsPtcToolResponse | null> => {
-      let args: Record<string, unknown> = {};
-      if (req.argsJson) {
-        try {
-          const parsed = JSON.parse(req.argsJson) as unknown;
-          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-            args = parsed as Record<string, unknown>;
-          }
-        } catch (err) {
-          return {
-            ok: false,
-            error: `Invalid PTC args JSON: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      }
-      const res = await activePtcBus.dispatch({
-        tool: req.tool,
-        namespace: req.namespace,
-        name: req.name,
-        args,
-        binaryInput: req.binaryInput,
-        cwd: req.cwd,
-        signal: opts.signal,
-      });
-      if (!res) return null;
-      if (!res.ok) {
-        return { ok: false, error: res.error };
-      }
-      if (res.kind === 'binary') {
-        return {
-          ok: true,
-          kind: 'binary',
-          binary: Buffer.from(res.binary),
-          mediaType: res.mediaType,
-        };
-      }
-      if (res.kind === 'text') {
-        return {
-          ok: true,
-          kind: 'text',
-          text: res.text,
-        };
-      }
-      return {
-        ok: true,
-        kind: 'json',
-        dataJson: JSON.stringify(res.data ?? null),
-      };
-    };
-
-    try {
-      const raw = await binding.execQuickjs(
-        code,
-        {
-          language,
-          cwd,
-          filename,
-          env: opts.env,
-          stdin: stdinText,
-          argv: opts.argv ?? [filename],
-          ptcToolNames: activePtcBus.list(),
-          ptcSpecs: toJsPtcSpecs(activePtcBus.listSpecs()),
-          ptcUsageJson: activePtcBus.getUsageJson(),
-          timeoutMs: opts.timeoutMs,
-          memoryLimitBytes,
-          maxStackSizeBytes,
-          maxOutputBytes,
-          allowNetwork: opts.allowNetwork,
-          networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
-          wrapAsyncIife: true,
-          onStdoutChunk: opts.onStdoutChunk ? (chunk) => opts.onStdoutChunk!(chunk) : undefined,
-          onStderrChunk: opts.onStderrChunk ? (chunk) => opts.onStderrChunk!(chunk) : undefined,
-          ptcHandler,
-          vfsBridge,
-        },
-        nativeHandle,
-        abortHandle
-      );
-
-      if (raw.aborted || opts.signal?.aborted) {
-        shouldRollback = true;
-        this.onAudit?.({ ts: Date.now(), kind: 'exec.abort', component: 'quickjs' });
-        throw new HostAbortedError(opts.signal?.reason);
-      }
-
-      if (raw.timedOut) {
-        shouldRollback = true;
-        const ms = opts.timeoutMs ?? 0;
-        this.onAudit?.({
-          ts: Date.now(),
-          kind: 'exec.timeout',
-          component: 'quickjs',
-          timeoutMs: ms,
-        });
-        throw new HostTimeoutError(ms);
-      }
-
-      if (raw.exitCode !== 0 && opts.rollbackOnError !== false) {
-        shouldRollback = true;
-      }
-
-      const value = raw.valueJson !== undefined ? JSON.parse(raw.valueJson) : undefined;
-      const durationMs = performance.now() - startMs;
-      this.onAudit?.({
-        ts: Date.now(),
-        kind: 'exec.end',
-        component: 'quickjs',
-        exitCode: raw.exitCode,
-        durationMs,
-      });
-
-      return {
-        exitCode: raw.exitCode,
-        value,
-        error: raw.error,
-        stdout: raw.stdout,
-        stderr: raw.stderr,
-        stdoutTruncated: raw.stdoutTruncated,
-        stderrTruncated: raw.stderrTruncated,
-        durationMs,
-      };
-    } catch (err) {
-      shouldRollback = true;
-      throw err;
-    } finally {
-      opts.signal?.removeEventListener('abort', onAbort);
-      if (atomicSnapshot) {
-        if (shouldRollback) {
-          this.host.rawVfs.rollback(atomicSnapshot.id);
-        }
-        try {
-          this.host.rawVfs.deleteSnapshot(atomicSnapshot.id);
-        } catch {
-          // ignore
-        }
-      }
-    }
+    return executeNativeL1({
+      component: 'quickjs',
+      auditArg: filename,
+      snapshotLabel: '__quickjs_atomic',
+      host: this.host,
+      nativeVfs: this.nativeVfs,
+      onAudit: this.onAudit,
+      ptcBus: opts.ptcBus,
+      stdin: opts.stdin,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+      atomic: opts.atomic,
+      rollbackOnError: opts.rollbackOnError,
+      invoke: (ctx) =>
+        ctx.binding.execQuickjs(
+          code,
+          {
+            language,
+            cwd,
+            filename,
+            env: opts.env,
+            stdin: ctx.stdinText,
+            argv: opts.argv ?? [filename],
+            ptcToolNames: ctx.ptcToolNames,
+            ptcSpecs: ctx.ptcSpecs,
+            ptcUsageJson: ctx.ptcUsageJson,
+            timeoutMs: opts.timeoutMs,
+            memoryLimitBytes,
+            maxStackSizeBytes,
+            maxOutputBytes,
+            allowNetwork: opts.allowNetwork,
+            networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
+            wrapAsyncIife: true,
+            onStdoutChunk: opts.onStdoutChunk ? (chunk) => opts.onStdoutChunk!(chunk) : undefined,
+            onStderrChunk: opts.onStderrChunk ? (chunk) => opts.onStderrChunk!(chunk) : undefined,
+            ptcHandler: ctx.ptcHandler,
+            vfsBridge: ctx.vfsBridge,
+          },
+          ctx.nativeHandle,
+          ctx.abortHandle,
+          ctx.nativePtc
+        ),
+    });
   }
 }

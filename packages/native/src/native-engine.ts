@@ -65,6 +65,7 @@ export interface NativeBashExecResult {
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
   readonly stats: JsExecStats;
+  readonly escalationHint?: string;
 }
 
 /**
@@ -77,7 +78,8 @@ function createLazyExecResult(
   stderrBytes: Buffer,
   stdoutTruncated: boolean,
   stderrTruncated: boolean,
-  stats: JsExecStats
+  stats: JsExecStats,
+  escalationHint?: string
 ): NativeBashExecResult {
   let cachedStdout: string | undefined;
   let cachedStderr: string | undefined;
@@ -89,6 +91,7 @@ function createLazyExecResult(
     stdoutTruncated,
     stderrTruncated,
     stats,
+    ...(escalationHint !== undefined ? { escalationHint } : {}),
   } as NativeBashExecResult;
 
   Object.defineProperty(res, 'stdout', {
@@ -231,19 +234,6 @@ function toZeroCopyBuffer(data: Uint8Array | string): Buffer | string {
  * High-performance Wasmtime 51 L2 engine exposed to Node.js via N-API v3.
  * Share one instance across `Nanocell` sessions to reuse `mmap`'d `.cwasm` AOT code and pooling slots.
  */
-/**
- * Prefix `script` with `set -- '<arg>' ...` on its first line (no newline, so line numbers and a
- * leading `#!` line are preserved) so `$1`, `$@` and `$#` see `args`.
- */
-export function withPositionalArgs(script: string, args?: readonly string[]): string {
-  if (!args || args.length === 0) return script;
-  const quoted = args.map((a) => {
-    if (a.includes('\0')) throw new TypeError('exec args must not contain NUL bytes');
-    return `'${a.replace(/'/g, "'\\''")}'`;
-  });
-  return `set -- ${quoted.join(' ')}; ${script}`;
-}
-
 export class NativeWasmEngine {
   readonly native: NativeEngineHandle;
 
@@ -289,30 +279,11 @@ export class NativeWasmEngine {
     return this.native.registerWasip3Bytes(cmdName, buf, opts);
   }
 
-  /** Backwards-compatible alias for `registerWasip3File`. */
-  registerWasmFile(
-    cmdName: string,
-    wasmPath: string,
-    opts?: JsRegisterWasmOptions
-  ): JsAotLoadStats {
-    return this.registerWasip3File(cmdName, wasmPath, opts);
-  }
-
-  /** Backwards-compatible alias for `registerWasip3Bytes`. */
-  async registerWasmBytes(
-    cmdName: string,
-    wasmBytes: Uint8Array,
-    opts?: JsRegisterWasmOptions
-  ): Promise<JsAotLoadStats> {
-    return this.registerWasip3Bytes(cmdName, wasmBytes, opts);
-  }
-
   async execBash(
     vfs: NativeVfsAdapter,
     script: string,
     opts: NativeBashExecOptions = {}
   ): Promise<NativeBashExecResult> {
-    script = withPositionalArgs(script, opts.args);
     const abortHandle = opts.signal ? this.native.createAbortHandle() : undefined;
     let onAbort: (() => void) | undefined;
     if (opts.signal && abortHandle) {
@@ -390,6 +361,7 @@ export class NativeWasmEngine {
     });
 
     const jsOpts: JsExecOptions = {
+      args: opts.args && opts.args.length > 0 ? [...opts.args] : undefined,
       cwd: opts.cwd,
       env: opts.env,
       stdin: opts.stdin !== undefined ? toZeroCopyBuffer(opts.stdin) : undefined,
@@ -434,7 +406,8 @@ export class NativeWasmEngine {
         raw.stderrBytes,
         raw.stdoutTruncated,
         raw.stderrTruncated,
-        raw.stats
+        raw.stats,
+        raw.escalationHint
       );
     } finally {
       if (opts.signal && onAbort) {
