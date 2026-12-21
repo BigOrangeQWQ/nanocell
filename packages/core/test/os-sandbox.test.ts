@@ -1,10 +1,14 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
   HostTimeoutError,
+  L3UnavailableError,
   createNanocell,
+  isL3PackageAvailable,
+  resolveL3Backend,
 } from '../src/index.js';
 import {
   OsSandboxRuntime,
@@ -13,7 +17,15 @@ import {
   detectOsSandboxDriver,
 } from '../src/l3/os-sandbox-runtime.js';
 
-const hasSeatbelt = detectOsSandboxDriver('seatbelt') === 'seatbelt';
+const seatbeltDetected = detectOsSandboxDriver('seatbelt') === 'seatbelt';
+const hasSeatbelt =
+  seatbeltDetected &&
+  // A test runner may itself already be inside a Seatbelt sandbox (e.g. a DSH
+  // sandboxed tool process); macOS then rejects nested `sandbox_apply`.
+  spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
+    stdio: 'ignore',
+    timeout: 5000,
+  }).status === 0;
 
 describe('L3 OS Sandbox Runtime (bwrap + Seatbelt)', () => {
   it('builds strict Linux bwrap arguments with namespace isolation, --unshare-net, and deny masking', () => {
@@ -174,6 +186,84 @@ describe('L3 OS Sandbox Runtime (bwrap + Seatbelt)', () => {
       } finally {
         fs.rmSync(outsideDir, { recursive: true, force: true });
       }
+    },
+    20_000
+  );
+
+  it('resolves the L3 backend selector and reports an unavailable native driver as backend-unavailable', async () => {
+    const unavailableNative = {
+      driver: 'seatbelt' as const,
+      seatbeltBinary: '/nonexistent/sandbox-exec',
+    };
+    expect(resolveL3Backend('native', { native: unavailableNative })).toBeNull();
+    expect(resolveL3Backend('auto', { native: unavailableNative })).toBe(
+      isL3PackageAvailable() ? 'wasm-os' : null
+    );
+    if (seatbeltDetected) {
+      expect(resolveL3Backend('native', { native: { driver: 'seatbelt' } })).toBe('native');
+      expect(resolveL3Backend('auto', { native: { driver: 'seatbelt' } })).toBe('native');
+    }
+
+    await using cell = createNanocell({
+      l3: { backend: 'native', native: unavailableNative },
+    });
+    expect(cell.l3Available).toBe(false);
+    await expect(cell.getL3()).rejects.toMatchObject({
+      name: 'L3UnavailableError',
+      reason: 'backend-unavailable',
+    });
+    expect((await cell.getL3().catch((error: unknown) => error)) instanceof L3UnavailableError).toBe(
+      true
+    );
+  });
+
+  it.runIf(seatbeltDetected)(
+    'wires l3.backend native to OsSandboxRuntime when the driver exists',
+    async () => {
+      await using nativeCell = createNanocell({
+        l3: {
+          backend: 'native',
+          native: { driver: 'seatbelt' },
+        },
+      });
+      expect(nativeCell.l3Available).toBe(true);
+      expect(await nativeCell.getL3()).toBeInstanceOf(OsSandboxRuntime);
+
+      await using autoCell = createNanocell({
+        l3: {
+          backend: 'auto',
+          native: { driver: 'seatbelt' },
+        },
+      });
+      expect(autoCell.l3Available).toBe(true);
+      expect(await autoCell.getL3()).toBeInstanceOf(OsSandboxRuntime);
+    }
+  );
+
+  it.runIf(hasSeatbelt)(
+    'selects OsSandboxRuntime through l3.backend native and auto',
+    async () => {
+      await using nativeCell = createNanocell({
+        files: { 'hello.txt': 'native-l3\n' },
+        l3: {
+          backend: 'native',
+          native: { driver: 'seatbelt', network: false },
+        },
+      });
+      expect(nativeCell.l3Available).toBe(true);
+      expect(await nativeCell.getL3()).toBeInstanceOf(OsSandboxRuntime);
+      const res = await nativeCell.exec('cat hello.txt', { tier: 'l3' });
+      expect(res.tier).toBe('l3');
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toBe('native-l3\n');
+
+      await using autoCell = createNanocell({
+        l3: {
+          backend: 'auto',
+          native: { driver: 'seatbelt', network: false },
+        },
+      });
+      expect(await autoCell.getL3()).toBeInstanceOf(OsSandboxRuntime);
     },
     20_000
   );
