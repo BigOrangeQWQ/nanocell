@@ -24,7 +24,7 @@ Clone an existing DSH profile into a dev profile that inherits its config:
   - copies cordis.patch.yml, bundles, dependencies and node_modules from --from
   - links @nanocell/dsh-nanocell to this checkout
   - adds the hmr row (skip with --no-hmr for client-only hot reload)
-  - the hmr row also watches packages/runtime-brush/wasm for in-place WASI HMR
+  - the hmr row also watches packages/toolbox/wasm for in-place WASI HMR
   - keeps the same DSH_HOME, so sessions, workspaces/storages, settings and
     credentials remain shared with your existing profile
 

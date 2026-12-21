@@ -47,11 +47,11 @@ afterEach(() => {
 
 describe('WASI component hot reload', () => {
   it('recognizes hmr/change URLs for wasm components only', () => {
-    expect(isWasmHmrChangeUrl(pathToFileURL('/repo/packages/runtime-brush/wasm/git.wasm').href)).toBe(
+    expect(isWasmHmrChangeUrl(pathToFileURL('/repo/packages/toolbox/wasm/git.wasm').href)).toBe(
       true
     );
     expect(isWasmHmrChangeUrl('file:///repo/wasm/CORE.WASM')).toBe(true);
-    expect(isWasmHmrChangeUrl(pathToFileURL('/repo/packages/runtime-brush/wasm/git.js').href)).toBe(
+    expect(isWasmHmrChangeUrl(pathToFileURL('/repo/packages/toolbox/wasm/git.js').href)).toBe(
       false
     );
     expect(isWasmHmrChangeUrl('not a url')).toBe(false);

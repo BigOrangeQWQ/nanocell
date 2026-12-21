@@ -5,16 +5,16 @@ on:
     branches: [main]
     paths:
       - 'crates/nanocell-curl/**'
-      - 'packages/runtime-brush/rust-*/**'
-      - 'packages/runtime-brush/wasm/**'
+      - 'wasi/**'
+      - 'packages/toolbox/wasm/**'
       - 'scripts/build-l2-wasm.mjs'
       - 'scripts/package-toolbox.mjs'
       - '.github/workflows/l2-toolbox.yml'
   pull_request:
     paths:
       - 'crates/nanocell-curl/**'
-      - 'packages/runtime-brush/rust-*/**'
-      - 'packages/runtime-brush/wasm/**'
+      - 'wasi/**'
+      - 'packages/toolbox/wasm/**'
       - 'scripts/build-l2-wasm.mjs'
       - 'scripts/package-toolbox.mjs'
       - '.github/workflows/l2-toolbox.yml'
@@ -65,15 +65,15 @@ jobs:
       matrix:
         include:
           - component: find
-            workspace_dir: packages/runtime-brush/rust-find
+            workspace_dir: wasi/find
           - component: jaq
-            workspace_dir: packages/runtime-brush/rust-jaq
+            workspace_dir: wasi/jaq
           - component: tar
-            workspace_dir: packages/runtime-brush/rust-tar
+            workspace_dir: wasi/tar
           - component: strings
-            workspace_dir: packages/runtime-brush/rust-strings
+            workspace_dir: wasi/strings
           - component: git
-            workspace_dir: packages/runtime-brush/rust-git
+            workspace_dir: wasi/git
           - component: curl
             workspace_dir: .
     steps:

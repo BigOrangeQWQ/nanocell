@@ -12,7 +12,7 @@
  *   4. Re-assembles the Component binary and verifies size reduction.
  *
  * Usage:
- *   node scripts/optimize-l2-wasm.mjs                                   # optimize packages/runtime-brush/wasm in-place
+ *   node scripts/optimize-l2-wasm.mjs                                   # optimize packages/toolbox/wasm in-place
  *   node scripts/optimize-l2-wasm.mjs --out-dir dist/wasm-min           # write optimized copies without touching source
  *   node scripts/optimize-l2-wasm.mjs --file path/to/foo.wasm
  *   node scripts/optimize-l2-wasm.mjs --level Os --no-strip-custom
@@ -211,7 +211,7 @@ export async function optimizeWasmFile(srcPath, destPath, opts = {}) {
 
 async function runCli() {
   const argv = process.argv.slice(2);
-  let dir = path.join(repoRoot, 'packages/runtime-brush/wasm');
+  let dir = path.join(repoRoot, 'packages/toolbox/wasm');
   let outDir = null;
   const files = [];
   let level = 'Oz';

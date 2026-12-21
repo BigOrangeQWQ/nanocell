@@ -50,7 +50,7 @@ fn wasm_dir() -> PathBuf {
         .unwrap()
         .parent()
         .unwrap()
-        .join("packages/runtime-brush/wasm")
+        .join("packages/toolbox/wasm")
 }
 
 #[derive(Default)]

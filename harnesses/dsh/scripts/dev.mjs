@@ -25,7 +25,7 @@ const USAGE = `Usage: node scripts/dev.mjs [options]
 Watch and rebuild dsh-nanocell for DSH hot reload:
   host   tsc --watch    -> dist/*.js
   client esbuild watch  -> dist/client.js
-  wasm   DSH hmr root   -> packages/runtime-brush/wasm/*.wasm (hmr/change resets the shared engine)
+  wasm   DSH hmr root   -> packages/toolbox/wasm/*.wasm (hmr/change resets the shared engine)
 
 Options:
   --extra <dir>   Also watch and rebuild another workspace package (repeatable),

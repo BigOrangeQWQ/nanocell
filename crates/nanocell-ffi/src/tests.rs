@@ -582,7 +582,7 @@ fn c_abi_replace_tools_and_vfs_read_range() {
 #[test]
 fn ffi_registers_wasip3_cli_component_with_aliases_and_rejects_core_module() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/runtime-brush/wasm");
+        .join("../../packages/toolbox/wasm");
     let strings_path = wasm_dir.join("strings.wasm");
     if !wasm_dir.join("brush.wasm").exists() || !strings_path.exists() {
         return;

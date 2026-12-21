@@ -116,15 +116,9 @@ importers:
       '@nanocell/native':
         specifier: workspace:*
         version: link:../native
-      '@nanocell/runtime-brush':
+      '@nanocell/toolbox':
         specifier: workspace:*
-        version: link:../runtime-brush
-      '@nanocell/runtime-monty':
-        specifier: workspace:*
-        version: link:../runtime-monty
-      '@nanocell/runtime-quickjs':
-        specifier: workspace:*
-        version: link:../runtime-quickjs
+        version: link:../toolbox
       '@nanocell/vfs':
         specifier: workspace:*
         version: link:../vfs
@@ -166,42 +160,6 @@ importers:
 
   packages/native/npm/win32-x64-msvc: {}
 
-  packages/runtime-brush:
-    dependencies:
-      '@nanocell/native':
-        specifier: workspace:*
-        version: link:../native
-      '@nanocell/vfs':
-        specifier: workspace:*
-        version: link:../vfs
-      '@nanocell/wasi-host':
-        specifier: workspace:*
-        version: link:../wasi-host
-
-  packages/runtime-monty:
-    dependencies:
-      '@nanocell/native':
-        specifier: workspace:*
-        version: link:../native
-      '@nanocell/vfs':
-        specifier: workspace:*
-        version: link:../vfs
-      '@nanocell/wasi-host':
-        specifier: workspace:*
-        version: link:../wasi-host
-
-  packages/runtime-quickjs:
-    dependencies:
-      '@nanocell/native':
-        specifier: workspace:*
-        version: link:../native
-      '@nanocell/vfs':
-        specifier: workspace:*
-        version: link:../vfs
-      '@nanocell/wasi-host':
-        specifier: workspace:*
-        version: link:../wasi-host
-
   packages/runtime-wasm-os:
     dependencies:
       '@nanocell/vfs':
@@ -213,6 +171,8 @@ importers:
       unkernel:
         specifier: ^0.3.0-261211-8c60aa6
         version: 0.3.0-261211-8c60aa6
+
+  packages/toolbox: {}
 
   packages/vfs: {}
 
