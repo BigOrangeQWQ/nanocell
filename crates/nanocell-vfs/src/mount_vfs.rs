@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
+use crate::memory_vfs::MemoryVfs;
 use crate::path::{
     is_host_namespace_path, is_subpath_or_equal, join_path, normalize_path,
     resolve_symlink_target, split_path,
 };
+use crate::policy_vfs::{FsAccessLevel, PolicyVfs, PolicyVfsOptions};
 use crate::types::{
     DiffEntry, FileType, GcResult, MkdirOptions, RmOptions, SnapshotInfo, Vfs, VfsChange,
     VfsDirent, VfsStat, WriteFileOptions, now_ms,
@@ -57,6 +60,48 @@ impl MountVfs {
     /// transactions, and GC so it never perturbs user/workspace VFS state.
     pub fn mount_virtual(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
         self.mount_inner(mount_point, vfs, true)
+    }
+
+    /// Populate and mount (or atomically replace) a read-only virtual in-memory directory
+    /// (such as `/usr/bin` or `<home>/nanocell/tools`) excluded from snapshots and diffs.
+    pub fn mount_virtual_files<I>(&mut self, mount_point: &str, files: I, mode: u32) -> VfsResult<()>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let norm = normalize_path(mount_point)?;
+        if norm == "/" || norm == "/dev" || norm.starts_with("/dev/") {
+            return Err(VfsError::new(
+                VfsErrorCode::Einval,
+                format!("cannot mount virtual files at reserved path '{norm}'"),
+            ));
+        }
+        let mut mem = MemoryVfs::new();
+        let mut sorted: Vec<(String, String)> = files.into_iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, content) in sorted {
+            let rel = name.trim_start_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            let file_path = format!("/{rel}");
+            mem.write_file(
+                &file_path,
+                content.as_bytes(),
+                WriteFileOptions {
+                    recursive: true,
+                    mode: Some(mode),
+                },
+            )?;
+        }
+        let ro_policy = PolicyVfs::new(
+            mem,
+            PolicyVfsOptions {
+                rules: Vec::new(),
+                default_access: FsAccessLevel::Ro,
+                on_audit: None,
+            },
+        )?;
+        self.mount_virtual(&norm, Box::new(ro_policy))
     }
 
     fn mount_inner(
@@ -809,5 +854,166 @@ impl Vfs for MountVfs {
             });
         }
         Ok(merged.into_values().collect())
+    }
+}
+
+/// Shared `Arc<Mutex<MountVfs>>` adapter implementing [`Vfs`] so an outer [`PolicyVfs`] can
+/// wrap the mount table while virtual directories (such as `<home>/nanocell/tools`) are
+/// dynamically refreshed through the shared `MountVfs` handle.
+#[derive(Clone)]
+pub struct SharedMountVfs(pub Arc<Mutex<MountVfs>>);
+
+impl SharedMountVfs {
+    fn lock_mount(&self) -> VfsResult<std::sync::MutexGuard<'_, MountVfs>> {
+        self.0
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "MountVfs lock poisoned"))
+    }
+}
+
+impl Vfs for SharedMountVfs {
+    fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
+        self.lock_mount()?.read_file(path)
+    }
+    fn read_text_file(&mut self, path: &str) -> VfsResult<String> {
+        self.lock_mount()?.read_text_file(path)
+    }
+    fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
+        self.lock_mount()?.write_file(path, data, opts)
+    }
+    fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
+        self.lock_mount()?.append_file(path, data)
+    }
+    fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
+        self.lock_mount()?.truncate(path, length)
+    }
+    fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+        self.lock_mount()?.read_at(path, offset, length)
+    }
+    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        self.lock_mount()?.read_at_into(path, offset, dst)
+    }
+    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.lock_mount()?.write_at(path, offset, data)
+    }
+    fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
+        self.lock_mount()?.mkdir(path, opts)
+    }
+    fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
+        self.lock_mount()?.readdir(path)
+    }
+    fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
+        self.lock_mount()?.rmdir(path, recursive)
+    }
+    fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
+        self.lock_mount()?.stat(path)
+    }
+    fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
+        self.lock_mount()?.lstat(path)
+    }
+    fn exists(&mut self, path: &str) -> bool {
+        self.0.lock().map(|mut g| g.exists(path)).unwrap_or(false)
+    }
+    fn unlink(&mut self, path: &str) -> VfsResult<()> {
+        self.lock_mount()?.unlink(path)
+    }
+    fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
+        self.lock_mount()?.rm(path, opts)
+    }
+    fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
+        self.lock_mount()?.rename(old_path, new_path)
+    }
+    fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
+        self.lock_mount()?.copy_file(src, dst)
+    }
+    fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
+        self.lock_mount()?.chmod(path, mode)
+    }
+    fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
+        self.lock_mount()?.utimes(path, atime_ms, mtime_ms)
+    }
+    fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
+        self.lock_mount()?.symlink(target, link_path)
+    }
+    fn readlink(&mut self, path: &str) -> VfsResult<String> {
+        self.lock_mount()?.readlink(path)
+    }
+    fn realpath(&mut self, path: &str) -> VfsResult<String> {
+        self.lock_mount()?.realpath(path)
+    }
+    fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
+        self.lock_mount()?.link(existing_path, new_path)
+    }
+    fn begin_tx(&mut self) -> VfsResult<()> {
+        self.lock_mount()?.begin_tx()
+    }
+    fn commit_tx(&mut self) -> VfsResult<()> {
+        self.lock_mount()?.commit_tx()
+    }
+    fn rollback_tx(&mut self) -> VfsResult<()> {
+        self.lock_mount()?.rollback_tx()
+    }
+    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
+        self.lock_mount()?.snapshot(name)
+    }
+    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
+        self.lock_mount()?.list_snapshots()
+    }
+    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.lock_mount()?.rollback(snapshot_id)
+    }
+    fn diff(
+        &mut self,
+        from_snapshot_id: &str,
+        to_snapshot_id: Option<&str>,
+    ) -> VfsResult<Vec<DiffEntry>> {
+        self.lock_mount()?.diff(from_snapshot_id, to_snapshot_id)
+    }
+    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.lock_mount()?.delete_snapshot(snapshot_id)
+    }
+    fn get_rev(&mut self) -> VfsResult<i64> {
+        self.lock_mount()?.get_rev()
+    }
+    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
+        self.lock_mount()?.get_changes_since(rev)
+    }
+    fn gc(&mut self) -> VfsResult<GcResult> {
+        self.lock_mount()?.gc()
+    }
+    fn supports_inode(&self) -> bool {
+        self.0
+            .lock()
+            .map(|g| g.supports_inode())
+            .unwrap_or(false)
+    }
+    fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
+        self.lock_mount()?.open_inode(path, follow_last)
+    }
+    fn close_inode(&mut self, ino: i64) {
+        if let Ok(mut g) = self.0.lock() {
+            g.close_inode(ino);
+        }
+    }
+    fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
+        self.lock_mount()?.stat_inode(ino)
+    }
+    fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+        self.lock_mount()?.read_inode_at(ino, offset, length)
+    }
+    fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        self.lock_mount()?.read_inode_at_into(ino, offset, dst)
+    }
+    fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.lock_mount()?.write_inode_at(ino, offset, data)
+    }
+    fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
+        self.lock_mount()?.append_inode(ino, data)
+    }
+    fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
+        self.lock_mount()?.truncate_inode(ino, length)
+    }
+    fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
+        self.lock_mount()?.readdir_inode(ino)
     }
 }
