@@ -645,10 +645,10 @@ impl EngineRegistry {
             });
         }
 
-        // 10. nanocell-monty (WASI 0.3 Python 3 sandbox -> `python3` & `python`)
+        // 10. nanocell-monty (WASI 0.3 Python 3 sandbox with `wasi:http/client` -> `python3` & `python`)
         let monty_path = wasm_dir.join("monty.wasm");
         if !off("monty.wasm") && monty_path.exists() {
-            let pre = self.make_lazy_child_pre("nanocell-monty", monty_path);
+            let pre = self.make_lazy_http_child_pre("nanocell-monty", monty_path);
             for cmd in ["python3", "python"] {
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
                     pre: Arc::clone(&pre),
