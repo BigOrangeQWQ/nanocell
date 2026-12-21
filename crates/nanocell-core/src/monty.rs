@@ -9,10 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use monty::{MontyRun, RunProgress};
 use monty_types::{
-    CompileOptions, ExcType, ExtFunctionResult, FileMode, ModuleRead, MontyException,
+    CompileOptions, ExcType, ExtFunctionResult, FileMode, ModuleFile, MontyException,
     MontyFileHandle, MontyObject, MontyUuid, NameLookupResult, ObjectRef, OsFunctionCall,
     PrintWriter, PrintWriterCallback, ResourceLimits, ResourceTracker, dir_stat, file_stat,
-    find_module_file,
     scan::{EntryInfo, Listing, ScanReply, ScanSource, collect_scan},
     symlink_stat,
     unstable::{self as monty_unstable, MontyNode},
@@ -31,7 +30,11 @@ use crate::ptc::{
     PtcPayload, PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
     PtcUsageTracker, is_valid_python_identifier, resolve_ptc_spec, sanitize_identifier_alias,
 };
-use crate::py_http::resolve_builtin_py_http_module;
+use crate::py_http::build_native_py_http_bridge_module;
+use crate::py_yaml::{
+    build_native_py_yaml_bridge_module, execute_py_yaml_dump, execute_py_yaml_parse_all,
+};
+use crate::stdlib::{PY_EXT_STDLIB_DIR, PY_STDLIB_DIR, lookup_builtin_stdlib_file};
 
 pub const DEFAULT_MONTY_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MONTY_MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -83,6 +86,9 @@ pub struct MontyExecOptions {
     pub allow_network: bool,
     /// Optional granular network access control policy (CIDR/domain allow & deny + SSRF + proxy).
     pub network_policy: Option<Arc<NetworkPolicy>>,
+    /// Optional shared network block tracker (used by L2→L1 bridges to report blocked requests
+    /// directly into the parent L2 execution's telemetry).
+    pub network_blocks: Option<Arc<NetworkBlockTracker>>,
 }
 
 impl Default for MontyExecOptions {
@@ -109,6 +115,7 @@ impl Default for MontyExecOptions {
             abort_handle: None,
             allow_network: true,
             network_policy: None,
+            network_blocks: None,
         }
     }
 }
@@ -874,20 +881,97 @@ fn handle_os_call(
             MontyObject::none().into()
         }
         OsFunctionCall::Import(args) => {
-            if let Some(found) = find_module_file(&args, |candidate| {
-                let Ok(full) = resolve_vfs_path(cwd, candidate) else {
-                    return ModuleRead::Missing;
+            let stdlib_prefix = format!("{PY_STDLIB_DIR}/");
+            // 1. First honour Monty's own `args.candidates()` (script dir, sys.path, package `__path__`).
+            for candidate in args.candidates() {
+                let Ok(full) = resolve_vfs_path(cwd, &candidate) else {
+                    continue;
                 };
                 match vfs.read_text_file(&full) {
-                    Ok(src) => ModuleRead::Text(src),
-                    Err(e) if e.code == VfsErrorCode::Enoent => ModuleRead::Missing,
-                    Err(e) if e.code == VfsErrorCode::Eacces => {
-                        ModuleRead::Error(vfs_err_to_monty_exc(&e, &full))
+                    Ok(source) => {
+                        return ExtFunctionResult::ModuleFile(ModuleFile { path: full, source });
                     }
-                    Err(_) => ModuleRead::Missing,
+                    Err(e) if e.code == VfsErrorCode::Eacces => {
+                        return ExtFunctionResult::Error(vfs_err_to_monty_exc(&e, &full));
+                    }
+                    Err(e) if e.code == VfsErrorCode::Enoent => {
+                        if full.starts_with(&stdlib_prefix)
+                            && let Some(src) = lookup_builtin_stdlib_file(&full)
+                        {
+                            return ExtFunctionResult::ModuleFile(ModuleFile {
+                                path: full,
+                                source: src.to_string(),
+                            });
+                        }
+                    }
+                    Err(_) => {}
                 }
-            }) {
-                return found;
+            }
+
+            // 2. Fall back to `PYTHONPATH`, external stdlib (`/usr/lib/nanocell/ext/py`),
+            //    and built-in stdlib (`/usr/lib/nanocell/py`).
+            let valid_mod = !args.module.is_empty()
+                && args.module.split('.').all(|seg| {
+                    !seg.is_empty()
+                        && seg != "."
+                        && seg != ".."
+                        && !seg.contains('/')
+                        && !seg.contains('\0')
+                });
+            if valid_mod {
+                let rel_mod = args.module.replace('.', "/");
+                let mut extra_roots: Vec<(String, bool)> = Vec::new();
+                if let Some(py_path) = env.get("PYTHONPATH") {
+                    for entry in py_path.split(':') {
+                        let trimmed = entry.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(resolved) = resolve_vfs_path(cwd, trimmed)
+                            && !extra_roots.iter().any(|(r, _)| r == &resolved)
+                        {
+                            extra_roots.push((resolved, false));
+                        }
+                    }
+                }
+                if !extra_roots.iter().any(|(r, _)| r == PY_EXT_STDLIB_DIR) {
+                    extra_roots.push((PY_EXT_STDLIB_DIR.to_string(), false));
+                }
+                if !extra_roots.iter().any(|(r, _)| r == PY_STDLIB_DIR) {
+                    extra_roots.push((PY_STDLIB_DIR.to_string(), true));
+                }
+
+                for (root, allow_static_fallback) in &extra_roots {
+                    let root_trimmed = root.trim_end_matches('/');
+                    let candidates = [
+                        format!("{root_trimmed}/{rel_mod}/__init__.py"),
+                        format!("{root_trimmed}/{rel_mod}.py"),
+                    ];
+                    for full in candidates {
+                        match vfs.read_text_file(&full) {
+                            Ok(source) => {
+                                return ExtFunctionResult::ModuleFile(ModuleFile {
+                                    path: full,
+                                    source,
+                                });
+                            }
+                            Err(e) if e.code == VfsErrorCode::Eacces => {
+                                return ExtFunctionResult::Error(vfs_err_to_monty_exc(&e, &full));
+                            }
+                            Err(e) if e.code == VfsErrorCode::Enoent => {
+                                if *allow_static_fallback
+                                    && let Some(src) = lookup_builtin_stdlib_file(&full)
+                                {
+                                    return ExtFunctionResult::ModuleFile(ModuleFile {
+                                        path: full,
+                                        source: src.to_string(),
+                                    });
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
             }
             ExtFunctionResult::NotFound(args.module)
         }
@@ -1171,7 +1255,9 @@ pub async fn exec_monty(
             .network_policy
             .clone()
             .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(opts.allow_network)));
-        let network_blocks = Arc::new(NetworkBlockTracker::default());
+        let network_blocks = opts
+            .network_blocks
+            .unwrap_or_else(|| Arc::new(NetworkBlockTracker::default()));
         let max_http_resp_bytes = opts
             .memory_limit_bytes
             .min(DEFAULT_HTTP_MAX_RESPONSE_BYTES);
@@ -1342,19 +1428,17 @@ pub async fn exec_monty(
                             if let Some(ns) = canonical_ns {
                                 build_ptc_namespace_submodule(ns, &effective_specs, &ptc_catalog)
                                     .into()
-                            } else if let OsFunctionCall::Import(ref imp_args) = os_call.function_call
-                            && let Some(py_http_mod) =
-                                resolve_builtin_py_http_module(&imp_args.module)
-                        {
-                            py_http_mod
-                        } else {
+                            } else {
                                 ExtFunctionResult::NotFound(imp_args.module.clone())
                             }
                         } else if let OsFunctionCall::Import(ref imp_args) = os_call.function_call
-                            && let Some(py_http_mod) =
-                                resolve_builtin_py_http_module(&imp_args.module)
+                            && imp_args.module == "_nanocell_http"
                         {
-                            py_http_mod
+                            build_native_py_http_bridge_module()
+                        } else if let OsFunctionCall::Import(ref imp_args) = os_call.function_call
+                            && imp_args.module == "_nanocell_yaml"
+                        {
+                            build_native_py_yaml_bridge_module()
                         } else {
                             let eff_cwd =
                                 if matches!(os_call.function_call, OsFunctionCall::Import(_)) {
@@ -1417,6 +1501,12 @@ pub async fn exec_monty(
                                 "_nanocell_http_request" => NameLookupResult::Value(
                                     MontyObject::function("_nanocell_http_request", None),
                                 ),
+                                "_nanocell_yaml_parse_all" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_yaml_parse_all", None),
+                                ),
+                                "_nanocell_yaml_dump" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_yaml_dump", None),
+                                ),
                                 other if flat_ptc_aliases.contains_key(other) => {
                                     let cat_key = &flat_ptc_aliases[other];
                                     let doc = ptc_catalog.py_tool_doc.get(cat_key).cloned();
@@ -1447,6 +1537,52 @@ pub async fn exec_monty(
                     RunProgress::FunctionCall(fn_call) => {
                         let fn_name = fn_call.function_name.clone();
                         match fn_name.as_str() {
+                            "_nanocell_yaml_parse_all" => {
+                                let res = without_monty_tracking(|| {
+                                    let text = fn_call
+                                        .args
+                                        .arg(0)
+                                        .map(monty_arg_to_string)
+                                        .unwrap_or_default();
+                                    execute_py_yaml_parse_all(&text)
+                                });
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_yaml_dump" => {
+                                let res = without_monty_tracking(|| match fn_call.args.arg(0) {
+                                    Some(val) => execute_py_yaml_dump(val),
+                                    None => MontyObject::string("null\n").into(),
+                                });
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
                             "_nanocell_http_request" => {
                                 let parsed_http = without_monty_tracking(|| {
                                     let meta_str = fn_call
@@ -2598,5 +2734,146 @@ except urllib.error.URLError:
         assert!(!blocked.network_blocked_targets.is_empty());
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn monty_supports_all_p0_stdlib_modules_and_native_yaml() {
+        let (shared, vfs) = make_l1_vfs();
+        {
+            let mut v = shared.lock().unwrap();
+            v.write_file(
+                "/work/.env",
+                b"APP_ENV=\"prod\"\nexport PORT=9090 # comment\n",
+                WriteFileOptions {
+                    recursive: true,
+                    mode: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let res = exec_monty(
+            r#"
+import yaml
+import toml
+import dotenv
+import uuid
+import dateutil.parser
+import difflib
+import textwrap
+import shlex
+import pprint
+import configparser
+import heapq
+import io
+import operator
+import string
+
+# 1. yaml (Rust serde_yaml_ng bridge)
+y_doc = yaml.safe_load("name: nanocell\ncount: 3\ntags:\n  - ai\n  - sandbox\n")
+y_docs = list(yaml.safe_load_all("a: 1\n---\nb: 2\n"))
+y_out = yaml.safe_dump({"ok": True, "n": 2})
+
+# 2. toml
+t_doc = toml.loads('[pkg]\nname = "nanocell"\nports = [80, 443]\n')
+t_out = toml.dumps({"pkg": {"name": "nanocell", "active": True}})
+
+# 3. dotenv (reading from VFS /work/.env)
+env_vals = dotenv.dotenv_values("/work/.env")
+
+# 4. uuid (Rust getrandom urandom-backed uuid4 + deterministic uuid5)
+u4 = uuid.uuid4()
+u5 = uuid.uuid5(uuid.NAMESPACE_DNS, "nanocell.dev")
+
+# 5. dateutil.parser
+dt = dateutil.parser.parse("2026-06-15T10:30:00Z")
+
+# 6. difflib, textwrap, shlex, pprint
+diff_lines = list(difflib.unified_diff(["a\n", "b\n"], ["a\n", "c\n"], fromfile="old", tofile="new"))
+dedented = textwrap.dedent("    hello\n    world\n")
+tokens = shlex.split('cmd --msg "hello world" \'a b\'')
+pretty = pprint.pformat({"k": [1, 2]})
+
+# 7. configparser, heapq, io, operator, string
+cp = configparser.ConfigParser()
+cp.read_string("[srv]\nhost = 127.0.0.1\nport = 8080\n")
+heap = [5, 1, 3, 2]
+heapq.heapify(heap)
+smallest = heapq.heappop(heap)
+buf = io.StringIO()
+buf.write("abc")
+buf.seek(0)
+buf_read = buf.read()
+tmpl = string.Template("hi $name").substitute(name="monty")
+
+{
+    "y_doc": y_doc,
+    "y_docs_len": len(y_docs),
+    "y_out_has_ok": "ok: true" in y_out,
+    "t_pkg": t_doc["pkg"],
+    "t_out_has_name": 'name = "nanocell"' in t_out,
+    "env_vals": env_vals,
+    "u4_ver": u4.version,
+    "u4_len": len(str(u4)),
+    "u5_ver": u5.version,
+    "dt_year": dt.year,
+    "dt_month": dt.month,
+    "diff_has_change": any(line.startswith("+c") for line in diff_lines),
+    "dedented": dedented,
+    "tokens": tokens,
+    "pretty_has_k": "'k'" in pretty,
+    "cp_port": cp.getint("srv", "port"),
+    "smallest": smallest,
+    "buf_read": buf_read,
+    "add_op": operator.add(20, 22),
+    "tmpl": tmpl,
+}
+"#
+            .to_string(),
+            Arc::clone(&vfs),
+            MontyExecOptions {
+                cwd: "/work".to_string(),
+                ..MontyExecOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            res.exit_code, 0,
+            "stderr: {} error: {:?}",
+            res.stderr, res.error
+        );
+        let val: serde_json::Value =
+            serde_json::from_str(res.value_json.as_deref().unwrap()).unwrap();
+        assert_eq!(val["y_doc"]["name"], "nanocell");
+        assert_eq!(val["y_doc"]["count"], 3);
+        assert_eq!(val["y_doc"]["tags"], serde_json::json!(["ai", "sandbox"]));
+        assert_eq!(val["y_docs_len"], 2);
+        assert_eq!(val["y_out_has_ok"], true);
+        assert_eq!(
+            val["t_pkg"],
+            serde_json::json!({"name": "nanocell", "ports": [80, 443]})
+        );
+        assert_eq!(val["t_out_has_name"], true);
+        assert_eq!(val["env_vals"]["APP_ENV"], "prod");
+        assert_eq!(val["env_vals"]["PORT"], "9090");
+        assert_eq!(val["u4_ver"], 4);
+        assert_eq!(val["u4_len"], 36);
+        assert_eq!(val["u5_ver"], 5);
+        assert_eq!(val["dt_year"], 2026);
+        assert_eq!(val["dt_month"], 6);
+        assert_eq!(val["diff_has_change"], true);
+        assert_eq!(val["dedented"], "hello\nworld\n");
+        assert_eq!(
+            val["tokens"],
+            serde_json::json!(["cmd", "--msg", "hello world", "a b"])
+        );
+        assert_eq!(val["pretty_has_k"], true);
+        assert_eq!(val["cp_port"], 8080);
+        assert_eq!(val["smallest"], 1);
+        assert_eq!(val["buf_read"], "abc");
+        assert_eq!(val["add_op"], 42);
+        assert_eq!(val["tmpl"], "hi monty");
     }
 }
