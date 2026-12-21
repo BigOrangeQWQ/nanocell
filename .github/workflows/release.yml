@@ -200,7 +200,8 @@ jobs:
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: node -e "const { execFileSync } = require('node:child_process'); execFileSync('node', ['scripts/build-ffi.mjs', '--target', process.env.TARGET_TRIPLE, '--version', process.env.RELEASE_VERSION, '--archive'], { stdio: 'inherit' });"
+        run: |
+          node -e "const { execFileSync } = require('node:child_process'); execFileSync('node', ['scripts/build-ffi.mjs', '--target', process.env.TARGET_TRIPLE, '--version', process.env.RELEASE_VERSION, '--archive'], { stdio: 'inherit' });"
 
       - name: Run C11 FFI smoke test (L1 + L2)
         run: node scripts/test-ffi-smoke.mjs --from-dist
