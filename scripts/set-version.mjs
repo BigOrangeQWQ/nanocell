@@ -15,8 +15,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 
 const rawArg = process.argv[2];
-if (!rawArg) {
-  console.error('Usage: node scripts/set-version.mjs <semver>');
+const skipChangelog = process.argv.includes('--skip-changelog');
+if (!rawArg || rawArg.startsWith('-')) {
+  console.error('Usage: node scripts/set-version.mjs <semver> [--skip-changelog]');
   process.exit(2);
 }
 
@@ -73,6 +74,28 @@ if (updatedCargo !== cargoSrc) {
   fs.writeFileSync(cargoTomlPath, updatedCargo);
 }
 
+let changelogStatus = 'unchanged';
+const changelogPath = path.join(repoRoot, 'CHANGELOG.md');
+if (!skipChangelog && fs.existsSync(changelogPath)) {
+  const rawChangelog = fs.readFileSync(changelogPath, 'utf8').replace(/\r\n/g, '\n');
+  const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hasVersionSection = new RegExp(`^##\\s+\\[${escapedVersion}\\]`, 'm').test(rawChangelog);
+  if (!hasVersionSection) {
+    const unreleasedRe = /^(##\s+\[Unreleased\][^\n]*\n)([\s\S]*?)(?=^##\s+\[|(?![\s\S]))/m;
+    const match = unreleasedRe.exec(rawChangelog);
+    if (match && match[2].trim().length > 0) {
+      const today = new Date().toISOString().slice(0, 10);
+      const promoted = `${match[1]}\n## [${version}] - ${today}\n\n${match[2].trim()}\n\n`;
+      const updatedChangelog =
+        rawChangelog.slice(0, match.index) +
+        promoted +
+        rawChangelog.slice(match.index + match[0].length);
+      fs.writeFileSync(changelogPath, updatedChangelog.replace(/\n{3,}$/, '\n'), 'utf8');
+      changelogStatus = `promoted [Unreleased] -> [${version}] - ${today}`;
+    }
+  }
+}
+
 console.log(
-  `Updated ${packageJsonPaths.length} package.json files, CLI version, and Cargo.toml workspace version to ${version}`,
+  `Updated ${packageJsonPaths.length} package.json files, CLI version, and Cargo.toml workspace version to ${version} (CHANGELOG.md: ${changelogStatus})`,
 );

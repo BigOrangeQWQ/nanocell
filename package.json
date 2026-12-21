@@ -11,6 +11,7 @@
     "build": "pnpm -r build",
     "build:ffi": "node scripts/build-ffi.mjs --archive",
     "package:toolbox": "node scripts/package-toolbox.mjs",
+    "verify:changelog": "node scripts/extract-changelog.mjs --allow-unreleased --verify-only",
     "verify:ffi": "node scripts/verify-ffi-header.mjs",
     "verify:toolbox": "node scripts/package-toolbox.mjs --verify-only",
     "test": "pnpm -r test",
