@@ -135,6 +135,7 @@ pub struct MontyExecResult {
     pub duration_ms: f64,
     pub network_blocked_count: usize,
     pub network_blocked_targets: Vec<String>,
+    pub escalation_hint: Option<nanocell_engine::EscalationHint>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2275,6 +2276,11 @@ fn build_monty_result(
         .map(L1OutputCapture::into_parts)
         .unwrap_or_default();
     let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
+    let escalation_hint = if exit_code != 0 && !timed_out && !aborted {
+        nanocell_engine::detect_monty_escalation_hint(exit_code, error.as_deref(), &stderr)
+    } else {
+        None
+    };
     MontyExecResult {
         exit_code,
         value_json,
@@ -2288,6 +2294,7 @@ fn build_monty_result(
         duration_ms: start.elapsed().as_secs_f64() * 1000.0,
         network_blocked_count,
         network_blocked_targets,
+        escalation_hint,
     }
 }
 
