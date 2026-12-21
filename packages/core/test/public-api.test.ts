@@ -1095,6 +1095,32 @@ ptc.all()
     expect(pyAllStr).not.toContain('async def op_0_6(');
     expect(pyAllStr).toContain('async def op_5_9(');
     expect(pyAllStr).not.toContain('async def op_4_0(');
+
+    // External host `cell.ptc.all(..., true)` / `cell.ptc.all({ full: true })` and `cell.ptc.list(ns)`
+    const hostFullTs = cell.ptc.all('ts', true);
+    const hostFullPy = cell.ptc.all({ language: 'py', full: true });
+    expect(hostFullTs).not.toContain('call ptc.list(');
+    expect(hostFullPy).not.toContain('call ptc.list(');
+    expect(hostFullTs).toContain('function read_context(');
+    expect(hostFullTs).toContain('function op_0_6(');
+    expect(hostFullTs).toContain('function op_4_0(');
+    expect(hostFullTs).toContain('function op_5_9(');
+    expect(hostFullPy).toContain('async def op_0_6(');
+    expect(hostFullPy).toContain('async def op_4_0(');
+    expect(hostFullPy).toContain('async def op_5_9(');
+    expect(Array.isArray(cell.ptc.list())).toBe(true);
+    expect(cell.ptc.list().length).toBeGreaterThan(50);
+    expect(cell.ptc.list('mcp_4', 'ts')).toContain('function op_4_9(');
+    expect(cell.ptc.list('mcp_4', 'py')).toContain('async def op_4_9(');
+
+    // Sandbox-side `ptc.all()` does NOT expose `full` expansion (stays progressive-disclosure)
+    const jsIgnoreFull = await cell.execJs(`
+      import ptc from 'ptc';
+      return (ptc as any).all(true);
+    `);
+    expect(jsIgnoreFull.exitCode).toBe(0);
+    expect(jsIgnoreFull.value as string).not.toContain('function op_4_0(');
+    expect(jsIgnoreFull.value as string).toContain('call ptc.list(');
   });
 
   it(

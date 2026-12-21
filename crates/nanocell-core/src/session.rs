@@ -29,7 +29,7 @@ use crate::monty::{
 };
 use crate::ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcJsonParseOptions,
-    PtcRegistry, PtcToolHandler, PtcToolRequest, PtcToolSpec, PtcUsageSnapshot,
+    PtcRegistry, PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolSpec, PtcUsageSnapshot,
     generate_ptc_tool_files, generate_python_stubs, generate_typescript_stubs,
     parse_ptc_tools_json, parse_ptc_tools_value,
 };
@@ -651,6 +651,32 @@ impl NanocellSession {
     /// Return a snapshot of current PTC tool call counts and recency weights.
     pub fn ptc_usage_snapshot(&self) -> PtcUsageSnapshot {
         self.ptc_registry.usage_snapshot()
+    }
+
+    /// Render the `ptc.all()` catalog for external/host callers (`"ts"` `.d.ts` or `"py"` `.pyi`).
+    /// When `full` is `true`, expands every namespace and every tool without progressive-disclosure truncation.
+    pub fn ptc_all(&self, language: &str, full: bool) -> String {
+        let specs = self.all_tool_specs();
+        let catalog = PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
+        let usage = self.ptc_registry.usage_snapshot();
+        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+            catalog.render_py_all_with_mode(&usage, full)
+        } else {
+            catalog.render_ts_all_with_mode(&usage, full)
+        }
+    }
+
+    /// Render the `ptc.list(namespace)` catalog for external/host callers (`"ts"` `.d.ts` or `"py"` `.pyi`).
+    /// When `namespace` is `None` or empty, falls back to progressive-disclosure `ptc.all()`.
+    pub fn ptc_list(&self, namespace: Option<&str>, language: &str) -> String {
+        let specs = self.all_tool_specs();
+        let catalog = PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
+        let usage = self.ptc_registry.usage_snapshot();
+        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+            catalog.lookup_py_list(namespace, &usage)
+        } else {
+            catalog.lookup_ts_list(namespace, &usage)
+        }
     }
 
     /// Register or update PTC tool specifications.

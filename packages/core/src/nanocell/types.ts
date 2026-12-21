@@ -219,6 +219,18 @@ export interface NanocellFs extends NanocellFsOps {
   readonly privileged: NanocellFsOps;
 }
 
+export interface PtcRenderAllOptions {
+  /** Target declaration language (`'ts'` `.d.ts` or `'py'` `.pyi`). Default: `'ts'`. */
+  language?: 'ts' | 'py';
+  /**
+   * When `true`, expands ALL namespaces and ALL tools without progressive-disclosure truncation.
+   * Default: `false` (progressive disclosure when total tools `> 50`).
+   */
+  full?: boolean;
+  /** Display tools directory shown in header comments. Default: `'~/nanocell/tools'`. */
+  displayToolsDir?: string;
+}
+
 export interface NanocellPtc {
   /** Read-only virtual VFS directory where `.d.ts` and `.pyi` tool declarations are mounted (`<homeDir>/nanocell/tools`). */
   readonly toolsDir: string;
@@ -253,14 +265,21 @@ export interface NanocellPtc {
   replace(defs: ReadonlyArray<PtcToolDefinition<any, any>>): NanocellPtc;
   /** Remove all registered PTC tools. */
   clear(): NanocellPtc;
-  /** List registered PTC tool dispatch names. */
+  /** List registered PTC tool dispatch names (when called with no arguments). */
   list(): string[];
+  /** Render the concrete `ptc.list(namespace)` declarations & docstrings (`"ts"` `.d.ts` or `"py"` `.pyi`). */
+  list(namespace: string, language?: 'ts' | 'py'): string;
   /** List active 2-tier PTC namespaces (`preset`, `default`, MCP server names, custom namespaces). */
   listNamespaces(): string[];
   /** List registered PTC tool specifications (optionally filtered by `namespace`). */
   listSpecs(namespace?: string): PtcToolSpec[];
-  /** Render the progressive-disclosure `ptc.all()` catalog (`"ts"` `.d.ts` or `"py"` `.pyi`). */
-  all(language?: 'ts' | 'py'): string;
+  /**
+   * Render the `ptc.all()` catalog (`"ts"` `.d.ts` or `"py"` `.pyi`).
+   * Pass `full = true` (or `{ full: true }`) to expand every namespace and every tool without
+   * progressive-disclosure truncation.
+   */
+  all(language?: 'ts' | 'py', full?: boolean): string;
+  all(options: PtcRenderAllOptions): string;
   /** Render the concrete `ptc.list(namespace)` declarations & docstrings (`"ts"` `.d.ts` or `"py"` `.pyi`). */
   listNamespace(namespace: string, language?: 'ts' | 'py'): string;
   /** Inspect current non-preset tool call counts and recency weights. */

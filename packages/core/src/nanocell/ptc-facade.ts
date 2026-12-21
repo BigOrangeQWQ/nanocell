@@ -1,6 +1,11 @@
 import type { HostMountMode } from '@nanocell/native';
 import { PtcReply, type PtcToolBus } from '@nanocell/wasi-host';
-import type { MountRequestOptions, MountRequestOutcome, NanocellPtc } from './types.js';
+import type {
+  MountRequestOptions,
+  MountRequestOutcome,
+  NanocellPtc,
+  PtcRenderAllOptions,
+} from './types.js';
 
 export function createPtcFacade(ptcBus: PtcToolBus, toolsDir: string): NanocellPtc {
   const facade: NanocellPtc = {
@@ -35,10 +40,24 @@ export function createPtcFacade(ptcBus: PtcToolBus, toolsDir: string): NanocellP
       ptcBus.clear();
       return facade;
     },
-    list: () => ptcBus.list(),
+    list: ((namespace?: string, language: 'ts' | 'py' = 'ts') => {
+      if (namespace === undefined) {
+        return ptcBus.list();
+      }
+      return ptcBus.renderNamespace(namespace, language, '~/nanocell/tools');
+    }) as NanocellPtc['list'],
     listNamespaces: () => ptcBus.listNamespaces(),
     listSpecs: (namespace) => ptcBus.listSpecs(namespace),
-    all: (language = 'ts') => ptcBus.renderAll(language, '~/nanocell/tools'),
+    all: ((langOrOpts?: 'ts' | 'py' | PtcRenderAllOptions, full?: boolean) => {
+      if (typeof langOrOpts === 'object' && langOrOpts !== null) {
+        return ptcBus.renderAll(
+          langOrOpts.language ?? 'ts',
+          langOrOpts.displayToolsDir ?? '~/nanocell/tools',
+          Boolean(langOrOpts.full)
+        );
+      }
+      return ptcBus.renderAll(langOrOpts ?? 'ts', '~/nanocell/tools', Boolean(full));
+    }) as NanocellPtc['all'],
     listNamespace: (namespace, language = 'ts') =>
       ptcBus.renderNamespace(namespace, language, '~/nanocell/tools'),
     getUsageSnapshot: () => ptcBus.getUsageSnapshot(),
