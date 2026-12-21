@@ -1266,8 +1266,13 @@ name = "nanocell-git"
 version = "0.1.0"
 dependencies = [
  "gix",
+ "nanocell-wasi-init-cwd",
  "regex",
 ]
+
+[[package]]
+name = "nanocell-wasi-init-cwd"
+version = "0.1.0"
 
 [[package]]
 name = "nonempty"

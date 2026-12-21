@@ -98,7 +98,7 @@ export async function execL2Script(
   script: string,
   opts: BrushExecOptions = {}
 ): Promise<NanocellExecResult> {
-  const mergedEnv = { HOME: ctx.homeDir, ...(opts.env ?? {}) };
+  const mergedEnv = { HOME: ctx.homeDir, TMPDIR: '/tmp', ...(opts.env ?? {}) };
   const effectiveAllowNetwork = opts.allowNetwork ?? ctx.defaultNetwork;
 
   if (ctx.nativeExecVfs) {

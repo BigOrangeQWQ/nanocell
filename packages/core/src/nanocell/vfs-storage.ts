@@ -105,13 +105,17 @@ export class NanocellVfsStorage {
     if (workDir !== '/' && !this.vfs.exists(workDir)) {
       this.vfs.mkdir(workDir, { recursive: true });
     }
-    if (
-      homeDir !== '/' &&
-      !(opts.hostDir && hostDirMode === 'ro' && workDir === '/') &&
-      !this.vfs.exists(homeDir)
-    ) {
+    const isReadOnlyRoot = Boolean(opts.hostDir && hostDirMode === 'ro' && workDir === '/');
+    if (homeDir !== '/' && !isReadOnlyRoot && !this.vfs.exists(homeDir)) {
       try {
         this.vfs.mkdir(homeDir, { recursive: true });
+      } catch {
+        // Ignore if custom caller-supplied VFS is read-only
+      }
+    }
+    if (!isReadOnlyRoot && !this.vfs.exists('/tmp')) {
+      try {
+        this.vfs.mkdir('/tmp', { recursive: true, mode: 0o777 });
       } catch {
         // Ignore if custom caller-supplied VFS is read-only
       }

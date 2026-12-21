@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+nanocell-wasi-init-cwd = { path = "../init-cwd" }
 tar = "0.4"
 
 [profile.release]
