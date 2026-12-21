@@ -36,20 +36,6 @@ const REQUIRED_COMPONENTS = [
 function assertToolboxListSyncedWithCode() {
   const expectedFiles = new Set(REQUIRED_COMPONENTS.map((c) => c.file));
 
-  const toolboxTs = fs.readFileSync(
-    path.join(repoRoot, 'packages/runtime-brush/src/toolbox.ts'),
-    'utf8'
-  );
-  const tsBlockMatch = toolboxTs.match(
-    /DEFAULT_TOOLBOX_WASM_FILES\s*=\s*\[([\s\S]*?)\]\s*as const/
-  );
-  if (!tsBlockMatch) {
-    throw new Error('Could not locate DEFAULT_TOOLBOX_WASM_FILES in packages/runtime-brush/src/toolbox.ts');
-  }
-  const tsFiles = new Set(
-    [...tsBlockMatch[1].matchAll(/'([^']+\.wasm)'/g)].map((m) => m[1])
-  );
-
   const registryRs = fs.readFileSync(
     path.join(repoRoot, 'crates/nanocell-engine/src/registry.rs'),
     'utf8'
@@ -58,6 +44,17 @@ function assertToolboxListSyncedWithCode() {
     path.join(repoRoot, 'crates/nanocell-engine/src/engine.rs'),
     'utf8'
   );
+  const constBlockMatch = registryRs.match(
+    /DEFAULT_TOOLBOX_WASM_FILES:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/
+  );
+  if (!constBlockMatch) {
+    throw new Error(
+      'Could not locate DEFAULT_TOOLBOX_WASM_FILES in crates/nanocell-engine/src/registry.rs'
+    );
+  }
+  const constFiles = new Set(
+    [...constBlockMatch[1].matchAll(/"([^"]+\.wasm)"/g)].map((m) => m[1])
+  );
   const rustFiles = new Set([
     ...[...registryRs.matchAll(/wasm_dir\.join\("([^"]+\.wasm)"\)/g)].map((m) => m[1]),
     ...[...engineRs.matchAll(/wasm_dir\.join\("([^"]+\.wasm)"\)/g)].map((m) => m[1]),
@@ -65,16 +62,16 @@ function assertToolboxListSyncedWithCode() {
 
   const diffs = [];
   for (const f of expectedFiles) {
-    if (!tsFiles.has(f)) {
-      diffs.push(`'${f}' is in package-toolbox.mjs but missing from toolbox.ts`);
+    if (!constFiles.has(f)) {
+      diffs.push(`'${f}' is in package-toolbox.mjs but missing from DEFAULT_TOOLBOX_WASM_FILES`);
     }
     if (!rustFiles.has(f)) {
       diffs.push(`'${f}' is in package-toolbox.mjs but missing from nanocell-engine`);
     }
   }
-  for (const f of tsFiles) {
+  for (const f of constFiles) {
     if (!expectedFiles.has(f)) {
-      diffs.push(`'${f}' is in toolbox.ts but missing from package-toolbox.mjs`);
+      diffs.push(`'${f}' is in DEFAULT_TOOLBOX_WASM_FILES but missing from package-toolbox.mjs`);
     }
   }
   for (const f of rustFiles) {

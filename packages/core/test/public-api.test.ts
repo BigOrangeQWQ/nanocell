@@ -411,17 +411,6 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       expect(bashRes.stdout).toContain('immutable-host');
       expect(bashRes.stdout).toContain('RC=1');
 
-      // Non-native (JS) mode with hostDirMode: 'ro'
-      await using jsRo = createNanocell({
-        hostDir: dir,
-        hostDirMode: 'ro',
-        useNative: false,
-        l3: false,
-      });
-      expect(jsRo.listMounts()).toEqual([{ guestPath: '/work', hostDir: dir, mode: 'ro' }]);
-      expect(jsRo.fs.readTextFile('doc.txt')).toBe('immutable-host\n');
-      expect(() => jsRo.fs.writeFile('doc.txt', 'nope')).toThrow(VfsError);
-
       // Conflicting hostDirMode + hostDirRo throws
       expect(() =>
         createNanocell({ hostDir: dir, hostDirMode: 'cow', hostDirRo: true, l3: false })
@@ -611,7 +600,7 @@ import urllib.parse
 
 describe('inline shebang scripts', () => {
   it('runs non-shell shebangs with their interpreter and keeps shell shebangs', async () => {
-    const cell = createNanocell({ useNative: true });
+    const cell = createNanocell();
     try {
       const py = await cell.exec('#!/usr/bin/env python3\nprint("py-shebang", 1 + 2)\n', { tier: 'l2' });
       expect(py.stdout).toContain('py-shebang 3');
@@ -626,7 +615,7 @@ describe('inline shebang scripts', () => {
 
 describe('exec args and shebang edge cases', () => {
   const run = async (script: string, args?: string[]) => {
-    const cell = createNanocell({ useNative: true });
+    const cell = createNanocell();
     try {
       return await cell.exec(script, { tier: 'l2', args });
     } finally {
@@ -668,12 +657,13 @@ describe('exec args and shebang edge cases', () => {
     expect(r.stdout).toBe(`['x', 'y z', "q'uote"]\n`);
   });
 
-  it('ignores #!l2 / #!l3 style tier directives and unknown env flags in shebang parsing', async () => {
-    const { parseInlineShebang, wrapShebangScript } = await import('../src/router.js');
-    expect(parseInlineShebang('#!l3\nls')).toBeUndefined();
-    expect(parseInlineShebang('#!/usr/bin/env -S python3 -u\nx')).toEqual({ command: 'python3', args: ['-u'] });
-    expect(parseInlineShebang('echo #!/bin/sh')).toBeUndefined();
-    expect(wrapShebangScript('#!/usr/bin/env bash\necho')).toBeUndefined();
+  it('ignores #!l2 tier directives and supports env -S flags on inline shebangs in Rust engine', async () => {
+    const l2Res = await run('#!l2\necho tier-directive-ok');
+    expect(l2Res.stdout).toBe('tier-directive-ok\n');
+    const envFlagsRes = await run('#!/usr/bin/env -S python3 -u\nprint("env-s-ok")');
+    expect(envFlagsRes.stdout).toBe('env-s-ok\n');
+    const bashRes = await run('#!/usr/bin/env bash\necho bash-ok');
+    expect(bashRes.stdout).toBe('bash-ok\n');
   });
 });
 
@@ -696,7 +686,7 @@ describe('L2 wget', () => {
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
     const port = (server.address() as { port: number }).port;
     const base = `http://127.0.0.1:${port}`;
-    const cell = createNanocell({ useNative: true });
+    const cell = createNanocell();
     try {
       const first = await cell.exec(`cd /work && wget -q ${base}/a/file.txt?x=1 && cat file.txt`, { tier: 'l2' });
       expect(first.stdout).toBe('GET:/a/file.txt?x=1\n');
