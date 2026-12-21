@@ -16,7 +16,7 @@ pub use devices::{
 };
 pub use error::{VfsError, VfsErrorCode, VfsResult};
 pub use memory_vfs::MemoryVfs;
-pub use mount_vfs::MountVfs;
+pub use mount_vfs::{MountVfs, SharedMountVfs};
 pub use overlay_vfs::{OverlayVfs, OverlayVfsOptions};
 pub use path::{
     MAX_NAME_BYTES, MAX_PATH_DEPTH, basename, dirname, is_host_namespace_path,
