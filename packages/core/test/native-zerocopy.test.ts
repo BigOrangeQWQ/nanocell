@@ -17,7 +17,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
     await using cell = createNanocell({ l3: false });
 
     // Small stdin (<= 4 KiB copy fast path)
-    const small = await cell.execBash('tr a-z A-Z', {
+    const small = await cell.exec('tr a-z A-Z', {
       stdin: Buffer.from('hello zero-copy\n'),
     });
     expect(small.exitCode).toBe(0);
@@ -27,7 +27,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
     // Large 2 MiB stdin (> 4 KiB pinned V8 Buffer zero-copy path)
     const bigStdin = Buffer.alloc(2 * 1024 * 1024, 0x41); // 2 MiB of 'A'
     const t0 = performance.now();
-    const bigRes = await cell.execBash('wc -c', { stdin: bigStdin });
+    const bigRes = await cell.exec('wc -c', { stdin: bigStdin });
     const ms = performance.now() - t0;
     expect(bigRes.exitCode).toBe(0);
     expect(Buffer.isBuffer(bigRes.stdoutBytes)).toBe(true);
@@ -64,7 +64,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   it('delivers micro-batched streaming chunks via onStdoutChunk without data loss', async () => {
     await using cell = createNanocell({ l3: false });
     const chunks: Uint8Array[] = [];
-    const res = await cell.execBash('seq 1 1000', {
+    const res = await cell.exec('seq 1 1000', {
       onStdoutChunk: (chunk) => {
         expect(Buffer.isBuffer(chunk)).toBe(true);
         chunks.push(chunk);
@@ -88,7 +88,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
 
     const t0 = performance.now();
     await expect(
-      cell.execBash('echo mutated > /work/state.txt; while true; do :; done', {
+      cell.exec('echo mutated > /work/state.txt; while true; do :; done', {
         signal: ac.signal,
         atomic: true,
       })
@@ -111,7 +111,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
       '/work/dyn.bin',
       Buffer.from([0x00, 0x01, ...Buffer.from('napi-dynamic-wasm-ok'), 0x00, 0xff])
     );
-    const res = await cell.execBash('dyn-strings-napi /work/dyn.bin');
+    const res = await cell.exec('dyn-strings-napi /work/dyn.bin');
     expect(res.exitCode).toBe(0);
     expect(res.stdout.trim()).toBe('napi-dynamic-wasm-ok');
   });
@@ -123,13 +123,13 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
     await using nativeCell = createNanocell({ l3: false });
     nativeCell.vfs.writeFile('/work/words.txt', 'banana\napple\ncherry\napple\nbanana\napple\n');
     // Warmup
-    const w0 = await nativeCell.execBash(script);
+    const w0 = await nativeCell.exec(script);
     expect(w0.stdout).toBe('apple:3\nbanana:2\ncherry:1\n');
 
     const nativeTimes: number[] = [];
     for (let i = 0; i < 20; i++) {
       const t0 = performance.now();
-      const r = await nativeCell.execBash(script);
+      const r = await nativeCell.exec(script);
       nativeTimes.push(performance.now() - t0);
       expect(r.exitCode).toBe(0);
       expect(r.stdout).toBe('apple:3\nbanana:2\ncherry:1\n');

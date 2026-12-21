@@ -5,6 +5,7 @@ import { normalizePath, type Vfs } from '@nanocell/vfs';
 import type { AuditSink } from './audit.js';
 import { createManagedMonotonicClock } from './clocks.js';
 import { HostCommandBus } from './command-bus.js';
+import { PtcToolBus } from './ptc-bus.js';
 import {
   createDefaultDeviceRegistry,
   type DefaultDevicesOptions,
@@ -106,8 +107,10 @@ export interface WasiHostOptions {
   vfs: Vfs;
   /** Optional capability rules enforced over `vfs`. */
   policy?: PolicyVfsOptions;
-  /** Optional shared command/tool bus. */
+  /** Optional shared L2/L3 CLI command bus. */
   commandBus?: HostCommandBus;
+  /** Optional shared L1 structured PTC tool bus. */
+  ptcBus?: PtcToolBus;
   /** Optional registry of WASI CLI binaries spawnable as child processes via `nanocell:host/process`. */
   binaries?: WasiBinaryRegistry;
   /** Optional custom virtual device registry (`devfs`). Defaults to standard POSIX `/dev/*` devices. */
@@ -178,7 +181,8 @@ function buildPreopenDirectories(
   vfs: Vfs,
   cwd: string,
   handleTable: HandleTable,
-  devices?: VirtualDeviceRegistry
+  devices?: VirtualDeviceRegistry,
+  env?: Record<string, string>
 ): Array<[ManagedDescriptor, string]> {
   const flags = { read: true, write: true, mutateDirectory: true };
   if (cwd === '/') {
@@ -206,12 +210,18 @@ function buildPreopenDirectories(
   } catch {
     // ignore if root listing is restricted by policy
   }
-  const topSegment = cwd.split('/').filter(Boolean)[0];
-  if (topSegment) {
-    const topAbs = `/${topSegment}`;
-    if (!added.has(topAbs)) {
-      added.add(topAbs);
-      dirs.push([new ManagedDescriptor(vfs, topAbs, handleTable, flags), topAbs]);
+  const fallbackRoots = [cwd, '/usr/bin'];
+  if (env?.HOME) {
+    fallbackRoots.push(env.HOME);
+  }
+  for (const rootPath of fallbackRoots) {
+    const topSegment = rootPath.split('/').filter(Boolean)[0];
+    if (topSegment) {
+      const topAbs = `/${topSegment}`;
+      if (!added.has(topAbs)) {
+        added.add(topAbs);
+        dirs.push([new ManagedDescriptor(vfs, topAbs, handleTable, flags), topAbs]);
+      }
     }
   }
   if (devices) {
@@ -261,6 +271,7 @@ export class WasiHost implements ChildRunDelegate {
   readonly rawVfs: Vfs;
   readonly vfs: Vfs;
   readonly commandBus: HostCommandBus;
+  readonly ptcBus: PtcToolBus;
   readonly binaries: WasiBinaryRegistry;
   readonly devices: VirtualDeviceRegistry;
   readonly policyOptions?: PolicyVfsOptions;
@@ -283,6 +294,7 @@ export class WasiHost implements ChildRunDelegate {
     this.maxOpenHandles = this.defaultMaxOpenHandles;
     this.maxOutputBytes = this.defaultMaxOutputBytes;
     this.commandBus = opts.commandBus ?? new HostCommandBus({ onAudit: opts.onAudit });
+    this.ptcBus = opts.ptcBus ?? new PtcToolBus({ onAudit: opts.onAudit });
     this.binaries = opts.binaries ?? new WasiBinaryRegistry();
     this.devices = opts.devices ?? createDefaultDeviceRegistry(opts.deviceOptions);
 
@@ -370,7 +382,7 @@ export class WasiHost implements ChildRunDelegate {
     let capturedExitCode: number | null = null;
     const getCapturedExitCode = (): number | null => capturedExitCode;
 
-    const preopenDirs = buildPreopenDirectories(this.vfs, cwd, handleTable, this.devices);
+    const preopenDirs = buildPreopenDirectories(this.vfs, cwd, handleTable, this.devices, opts.env);
 
     const atomicSnapshot = opts.atomic ? this.rawVfs.snapshot('__wasi_host_atomic') : null;
     const deadlineAtMs =
@@ -632,7 +644,7 @@ export class WasiHost implements ChildRunDelegate {
     const stdinStream = createHostInputStream(opts.stdinQueue);
     const p2Stderr = new P2OutputStream((bytes) => opts.stderrSink.pushBytes(bytes));
 
-    const preopenDirs = buildPreopenDirectories(this.vfs, cwd, handleTable, activeDevices);
+    const preopenDirs = buildPreopenDirectories(this.vfs, cwd, handleTable, activeDevices, opts.env);
 
     let capturedExitCode: number | null = null;
     const envPairs: [string, string][] = Object.entries({

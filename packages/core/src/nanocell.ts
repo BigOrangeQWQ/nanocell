@@ -6,9 +6,11 @@ import {
   NativeWasmEngine,
   getSharedNativeEngine,
   isNativeVfsAdapter,
+  loadNativeBinding,
   type HostMountInfo,
   type HostMountMode,
   type JsAotLoadStats,
+  type JsPtcToolSpec,
   type JsRegisterWasmOptions,
 } from '@nanocell/native';
 import {
@@ -34,11 +36,19 @@ import {
   HostCommandBus,
   MemoryAuditLog,
   PolicyVfs,
+  PtcReply,
+  PtcToolBus,
   WasiHost,
   type AuditSink,
   type DefaultDevicesOptions,
   type HostCommandHandler,
   type PolicyVfsOptions,
+  type PtcJsonParseOptions,
+  type PtcMcpServerDefinition,
+  type PtcToolDefinition,
+  type PtcToolHandler,
+  type PtcToolSpec,
+  type PtcUsageSnapshot,
   type VirtualDeviceRegistry,
   type VirtualDeviceSpec,
 } from '@nanocell/wasi-host';
@@ -76,6 +86,7 @@ import {
   isMontyUnsupportedError,
   isQuickJsUnsupportedError,
   selectShellTier,
+  wrapShebangScript,
   type ExecutionTier,
   type RequestedTier,
 } from './router.js';
@@ -86,7 +97,14 @@ export type NanocellL3Config =
   | L3RuntimeLike
   | (Pick<
       L3RuntimeOptions,
-      'backend' | 'native' | 'memoryMiB' | 'distro' | 'network' | 'persist' | 'jit' | 'kernelOptions'
+      | 'backend'
+      | 'native'
+      | 'memoryMiB'
+      | 'distro'
+      | 'network'
+      | 'persist'
+      | 'jit'
+      | 'kernelOptions'
     > & {
       /** Set `false` to explicitly disable L3 even when `@nanocell/runtime-wasm-os` is installed. */
       enabled?: boolean;
@@ -266,13 +284,67 @@ export interface NanocellFs extends NanocellFsOps {
  * Shares the parent cell's live mount table, VFS storage, command bus, and devices,
  * while enforcing an independent per-call or per-session `PolicyVfs`.
  */
+export interface NanocellPtc {
+  /** Read-only virtual VFS directory where `.d.ts` and `.pyi` tool declarations are mounted (`<homeDir>/nanocell/tools`). */
+  readonly toolsDir: string;
+  /** Declare or update a structured L1 PTC tool (automatically refreshes `<homeDir>/nanocell/tools`). */
+  register<TArgs = Record<string, unknown>, TResult = unknown>(
+    def: PtcToolDefinition<TArgs, TResult>
+  ): NanocellPtc;
+  register<TArgs = Record<string, unknown>, TResult = unknown>(
+    specOrName: PtcToolSpec | string,
+    handler: PtcToolHandler<TArgs, TResult>
+  ): NanocellPtc;
+  /** Declare one or more initial pre-registered (`preset: true`) PTC tools (excluded from call counting, always expanded in `ptc.all()`). */
+  registerPreset<TArgs = Record<string, unknown>, TResult = unknown>(
+    defs: PtcToolDefinition<TArgs, TResult> | ReadonlyArray<PtcToolDefinition<any, any>>
+  ): NanocellPtc;
+  /** Register an MCP server namespace (`serverName` / `namespace`, `description`, `tools`) or raw MCP JSON. */
+  registerMcp(
+    serverOrJson: PtcMcpServerDefinition | string,
+    handler?: PtcToolHandler<Record<string, unknown>, unknown>
+  ): NanocellPtc;
+  /** Parse and register JSON tool / MCP definitions (OpenAI, Anthropic, MCP, or Nanocell format). */
+  registerJson(
+    jsonOrValue: string | unknown,
+    handler: PtcToolHandler<Record<string, unknown>, unknown>,
+    opts?: PtcJsonParseOptions
+  ): NanocellPtc;
+  /** Unregister a PTC tool by name or `<namespace>.<name>` (automatically refreshes `<homeDir>/nanocell/tools`). */
+  unregister(nameOrQualified: string): boolean;
+  /** Unregister all PTC tools in `namespace`. Returns the number of removed tools. */
+  unregisterNamespace(namespace: string): number;
+  /** Atomically replace all registered PTC tools (automatically refreshes `<homeDir>/nanocell/tools`). */
+  replace(defs: ReadonlyArray<PtcToolDefinition<any, any>>): NanocellPtc;
+  /** Remove all registered PTC tools. */
+  clear(): NanocellPtc;
+  /** List registered PTC tool dispatch names. */
+  list(): string[];
+  /** List active 2-tier PTC namespaces (`preset`, `default`, MCP server names, custom namespaces). */
+  listNamespaces(): string[];
+  /** List registered PTC tool specifications (optionally filtered by `namespace`). */
+  listSpecs(namespace?: string): PtcToolSpec[];
+  /** Render the progressive-disclosure `ptc.all()` catalog (`"ts"` `.d.ts` or `"py"` `.pyi`). */
+  all(language?: 'ts' | 'py'): string;
+  /** Render the concrete `ptc.list(namespace)` declarations & docstrings (`"ts"` `.d.ts` or `"py"` `.pyi`). */
+  listNamespace(namespace: string, language?: 'ts' | 'py'): string;
+  /** Inspect current non-preset tool call counts and recency weights. */
+  getUsageSnapshot(): PtcUsageSnapshot;
+  /** Reset progressive-disclosure call counts and recency weights. */
+  resetUsage(): NanocellPtc;
+  /** Generate combined TypeScript (`index.d.ts`) or Python (`__init__.pyi`) declarations. */
+  generateStubs(language: 'ts' | 'py'): string;
+  /** Generate the full `<homeDir>/nanocell/tools` file map (`index.d.ts`, `__init__.pyi`, `<namespace>.d.ts`, `<namespace>.pyi`). */
+  generateFiles(): Record<string, string>;
+}
+
 export interface NanocellPolicyView {
   /** Policy-enforced VFS handle sharing the parent cell's storage. */
   readonly vfs: Vfs;
   /** Policy-enforced ergonomic filesystem facade. */
   readonly fs: NanocellFsOps;
-  /** Execute a Bash script on L2 under this scoped policy. */
-  execBash(script: string, opts?: BrushExecOptions): Promise<NanocellExecResult>;
+  /** Execute a (single- or multi-line) Bash script on L2 under this scoped policy. */
+  exec(script: string, opts?: BrushExecOptions): Promise<NanocellExecResult>;
 }
 
 export interface NanocellOptions {
@@ -303,15 +375,34 @@ export interface NanocellOptions {
   quota?: VfsQuota;
   /** Shared working directory exposed identically across L1, L2, and L3. Default: `'/work'`. */
   workDir?: string;
+  /**
+   * Shared `$HOME` directory (`~`) across L1 (QuickJS/Monty) and L2 (Brush Bash).
+   * Generated `.d.ts` and `.pyi` declarations for PTC tools are mounted read-only at
+   * `<homeDir>/nanocell/tools`. Default: `'/root'`.
+   */
+  homeDir?: string;
+  /** Initial pre-registered L1 PTC tools (`preset` namespace by default; excluded from call counting and always expanded in `ptc.all()`). */
+  ptcTools?: ReadonlyArray<PtcToolDefinition<any, any>>;
+  /** Optional MCP server definitions to register as PTC namespaces at startup. */
+  mcpServers?: ReadonlyArray<PtcMcpServerDefinition>;
+  /** Max concurrent in-flight L1 PTC tool calls. Default: `8`. */
+  maxConcurrentPtc?: number;
+  /** Default max `binaryInput` size in bytes per L1 PTC tool call. Default: `16 MiB`. */
+  maxPtcBinaryInputBytes?: number;
   /** Capability policy enforced uniformly across L1, L2, and L3. */
   policy?: PolicyVfsOptions;
   /**
-   * Host-side approval callback invoked when sandbox code calls `nanocell-mount` / `host.requestMount`
-   * (or `cell.requestMount`). When omitted, dynamic mount requests fail closed (`'deny'`).
+   * Host-side approval callback invoked when sandbox code calls `nanocell-mount` (L2/L3 CLI),
+   * `ptc.requestMount` (L1 PTC), or `cell.requestMount`. When omitted, dynamic mount requests fail closed (`'deny'`).
    */
   onMountRequest?: MountRequestHandler;
-  /** Register `nanocell-mount` and `host.requestMount` commands on `HostCommandBus` (default `true`). */
+  /** Register `nanocell-mount` CLI command on `HostCommandBus` for L2/L3 shells (default `true`). */
   registerMountCommand?: boolean;
+  /**
+   * Register `requestMount` on L1 `cell.ptc` (defaults to `true` when `onMountRequest` is provided,
+   * otherwise `false` so `ptc.list()` stays empty until tools are declared).
+   */
+  registerMountPtc?: boolean;
   /** Optional custom `VirtualDeviceRegistry` (`devfs`) or default device options (e.g. `{ randomSeed }`). */
   devices?: VirtualDeviceRegistry;
   deviceOptions?: DefaultDevicesOptions;
@@ -322,8 +413,12 @@ export interface NanocellOptions {
   /** Default max stdout/stderr capture bytes before UTF-8 safe truncation. */
   maxOutputBytes?: number;
   /**
-   * Optional L3 (`@nanocell/runtime-wasm-os` / `unkernel`) configuration:
-   * - Omit or pass options object: auto-enabled if `@nanocell/runtime-wasm-os` is installed (lazy-loaded on first L3 use).
+   * Optional L3 configuration. Backends:
+   * - `'wasm-os'` (default): `@nanocell/runtime-wasm-os` / `unkernel` Debian or Alpine Linux.
+   * - `'native'`: host OS sandbox (macOS Seatbelt or Linux bubblewrap) via `OsSandboxRuntime`.
+   * - `'auto'`: prefer the native driver when available, otherwise fall back to `'wasm-os'`.
+   *
+   * - Omit or pass an options object: lazy-loaded on first L3 use when the selected backend is available.
    * - Pass `false` (or `{ enabled: false }`): strict minimal L1+L2 deployment; L3 is never loaded or booted.
    * - Pass an `L3RuntimeLike` instance or `{ factory }`: inject a custom L3 runtime.
    */
@@ -337,6 +432,8 @@ export interface NanocellOptions {
 }
 
 export interface NanocellExecOptions {
+  /** Positional parameters (`$1`, `$2`, `$@`, `$#`) for Bash scripts on L2 (ignored by L1/py/L3). */
+  args?: readonly string[];
   /** Execution tier: `'auto'` (default), `'l1'` (QuickJS TS/JS), `'py'` (Monty Python), `'l2'` (brush + RIIR), `'l3'` (unkernel Linux). */
   tier?: RequestedTier;
   /**
@@ -360,12 +457,12 @@ export interface NanocellExecOptions {
   atomic?: boolean;
   /** Also rollback VFS on non-zero exit when `atomic: true`. */
   rollbackOnNonZeroExit?: boolean;
-  /** Allow outbound HTTP/HTTPS requests from L2 WASI HTTP tools (`curl`). Defaults to `l3.network` or `true`. */
+  /** Allow outbound HTTP/HTTPS requests from L1 (`fetch`/`axios`/`requests`/`urllib3`/`urllib`) and L2 (`curl`/`wget`/`xh`). Defaults to `l3.network` or `true`. */
   allowNetwork?: boolean;
   /** L1 QuickJS-specific options when `tier: 'l1'`. */
-  quickjs?: Pick<QuickJsExecOptions, 'language' | 'memoryLimitBytes' | 'maxStackSizeBytes' | 'filename'>;
+  quickjs?: Pick<QuickJsExecOptions, 'language' | 'memoryLimitBytes' | 'maxStackSizeBytes' | 'filename' | 'networkPolicy'>;
   /** L1 Monty-specific options when `tier: 'py'`. */
-  monty?: Pick<MontyExecOptions, 'memoryLimitBytes' | 'maxRecursionDepth' | 'scriptName' | 'inputs'>;
+  monty?: Pick<MontyExecOptions, 'memoryLimitBytes' | 'maxRecursionDepth' | 'scriptName' | 'inputs' | 'networkPolicy'>;
 }
 
 export interface NanocellExecResult {
@@ -409,10 +506,17 @@ export class Nanocell {
   /** Ergonomic sandbox filesystem facade (`privileged: false` by default; pass `{ privileged: true }` to bypass `PolicyVfs`). */
   readonly fs: NanocellFs;
   readonly host: WasiHost;
+  /** L2/L3 Shell CLI command bus (`nanocell-mount`, `node`/`qjs` shims, custom shell commands). */
   readonly commandBus: HostCommandBus;
+  /** L1 QuickJS & Monty structured binary-safe PTC tool bus. */
+  readonly ptcBus: PtcToolBus;
+  /** Style-1 ergonomic L1 PTC tool registration & `.d.ts`/`.pyi` stub namespace. */
+  readonly ptc: NanocellPtc;
   readonly devices: VirtualDeviceRegistry;
   readonly audit: MemoryAuditLog;
   readonly workDir: string;
+  readonly homeDir: string;
+  readonly ptcToolsDir: string;
   /**
    * True when L3 fallback is enabled AND either an explicit L3 runtime/factory was provided
    * or the optional `@nanocell/runtime-wasm-os` package is installed.
@@ -460,6 +564,8 @@ export class Nanocell {
 
   constructor(opts: NanocellOptions = {}) {
     this.workDir = normalizePath(opts.workDir ?? '/work');
+    this.homeDir = normalizePath(opts.homeDir ?? '/root');
+    this.ptcToolsDir = joinPath(this.homeDir, 'nanocell/tools');
     this.audit = new MemoryAuditLog();
     this.auditSink = (event) => {
       this.audit.sink(event);
@@ -631,13 +737,20 @@ export class Nanocell {
     if (this.workDir !== '/' && !this.vfs.exists(this.workDir)) {
       this.vfs.mkdir(this.workDir, { recursive: true });
     }
+    if (
+      this.homeDir !== '/' &&
+      !(opts.hostDir && hostDirMode === 'ro' && this.workDir === '/') &&
+      !this.vfs.exists(this.homeDir)
+    ) {
+      try {
+        this.vfs.mkdir(this.homeDir, { recursive: true });
+      } catch {
+        // Ignore if custom caller-supplied VFS is read-only
+      }
+    }
 
     const effectivePolicy: PolicyVfsOptions | undefined = opts.policy
-      ? {
-          rules: opts.policy.rules,
-          defaultAccess: opts.policy.defaultAccess ?? 'rw',
-          onAudit: opts.policy.onAudit,
-        }
+      ? this.augmentPolicyWithVirtualDirs(opts.policy)
       : undefined;
 
     this.nativeExecVfs =
@@ -649,10 +762,16 @@ export class Nanocell {
       : null;
 
     this.commandBus = new HostCommandBus({ onAudit: this.auditSink });
+    this.ptcBus = new PtcToolBus({
+      onAudit: this.auditSink,
+      maxConcurrent: opts.maxConcurrentPtc,
+      defaultMaxBinaryInputBytes: opts.maxPtcBinaryInputBytes,
+    });
     this.host = new WasiHost({
       vfs: this.vfs,
       policy: effectivePolicy,
       commandBus: this.commandBus,
+      ptcBus: this.ptcBus,
       devices: opts.devices,
       deviceOptions: opts.deviceOptions,
       onAudit: this.auditSink,
@@ -660,6 +779,67 @@ export class Nanocell {
       maxOutputBytes: opts.maxOutputBytes,
     });
     this.devices = this.host.devices;
+
+    const ptcFacade: NanocellPtc = {
+      toolsDir: this.ptcToolsDir,
+      register: (defOrSpecOrName: any, maybeHandler?: any) => {
+        if (maybeHandler !== undefined) {
+          this.ptcBus.register(defOrSpecOrName, maybeHandler);
+        } else {
+          this.ptcBus.register(defOrSpecOrName);
+        }
+        return ptcFacade;
+      },
+      registerPreset: (defs) => {
+        this.ptcBus.registerPreset(defs);
+        return ptcFacade;
+      },
+      registerMcp: (serverOrJson, handler) => {
+        this.ptcBus.registerMcp(serverOrJson, handler);
+        return ptcFacade;
+      },
+      registerJson: (jsonOrValue, handler, parseOpts) => {
+        this.ptcBus.registerJson(jsonOrValue, handler, parseOpts);
+        return ptcFacade;
+      },
+      unregister: (name) => this.ptcBus.unregister(name),
+      unregisterNamespace: (namespace) => this.ptcBus.unregisterNamespace(namespace),
+      replace: (defs) => {
+        this.ptcBus.replaceAll(defs);
+        return ptcFacade;
+      },
+      clear: () => {
+        this.ptcBus.clear();
+        return ptcFacade;
+      },
+      list: () => this.ptcBus.list(),
+      listNamespaces: () => this.ptcBus.listNamespaces(),
+      listSpecs: (namespace) => this.ptcBus.listSpecs(namespace),
+      all: (language = 'ts') =>
+        loadNativeBinding().renderPtcAll(
+          this.toNativePtcSpecs(),
+          language,
+          this.ptcBus.getUsageJson(),
+          '~/nanocell/tools'
+        ),
+      listNamespace: (namespace, language = 'ts') =>
+        loadNativeBinding().renderPtcNamespace(
+          this.toNativePtcSpecs(),
+          namespace,
+          language,
+          '~/nanocell/tools'
+        ),
+      getUsageSnapshot: () => this.ptcBus.getUsageSnapshot(),
+      resetUsage: () => {
+        this.ptcBus.resetUsage();
+        return ptcFacade;
+      },
+      generateStubs: (language) =>
+        loadNativeBinding().generatePtcStubs(this.toNativePtcSpecs(), language),
+      generateFiles: () =>
+        loadNativeBinding().generatePtcToolFiles(this.toNativePtcSpecs()),
+    };
+    this.ptc = ptcFacade;
 
     const resolveGuestPath = (p: string): string =>
       p.startsWith('/') ? normalizePath(p) : joinPath(this.workDir, p);
@@ -682,6 +862,20 @@ export class Nanocell {
       this.registerMountCommands();
     }
 
+    if (opts.registerMountPtc ?? Boolean(opts.onMountRequest)) {
+      this.registerMountPtcTool();
+    }
+
+    if (opts.ptcTools && opts.ptcTools.length > 0) {
+      this.ptcBus.registerPreset(opts.ptcTools);
+    }
+
+    if (opts.mcpServers && opts.mcpServers.length > 0) {
+      for (const server of opts.mcpServers) {
+        this.ptcBus.registerMcp(server);
+      }
+    }
+
     if (opts.registerShellInterpreters !== false) {
       const qjsHandler = createQuickJsShellHandler(
         () => this.l1,
@@ -702,7 +896,70 @@ export class Nanocell {
       }
     }
 
+    this.ptcBus.onChange(() => {
+      this.syncVirtualPtcTools();
+    });
+
     this.syncVirtualBin();
+    this.syncVirtualPtcTools();
+  }
+
+  private augmentPolicyWithVirtualDirs(
+    policy: PolicyVfsOptions,
+    overrideAudit?: AuditSink
+  ): PolicyVfsOptions {
+    const rules = [...policy.rules];
+    for (const vdir of ['/usr/bin', this.ptcToolsDir]) {
+      const hasExplicit = rules.some((r) => {
+        try {
+          return normalizePath(r.prefix) === vdir;
+        } catch {
+          return false;
+        }
+      });
+      if (!hasExplicit) {
+        rules.push({ prefix: vdir, access: 'ro' });
+      }
+    }
+    return {
+      rules,
+      defaultAccess: policy.defaultAccess ?? 'rw',
+      onAudit: overrideAudit ?? policy.onAudit,
+    };
+  }
+
+  private toNativePtcSpecs(): JsPtcToolSpec[] {
+    return this.ptcBus.listSpecs().map((spec) => ({
+      name: spec.name,
+      namespace: spec.namespace,
+      namespaceDescription: spec.namespaceDescription,
+      description: spec.description,
+      parametersSchemaJson: spec.parameters ? JSON.stringify(spec.parameters) : undefined,
+      outputSchemaJson: spec.outputSchema ? JSON.stringify(spec.outputSchema) : undefined,
+      returnsBinary: spec.returnsBinary,
+      maxBinaryInputBytes: spec.maxBinaryInputBytes,
+      preset: spec.preset,
+    }));
+  }
+
+  /**
+   * Mount (or atomically refresh) the read-only virtual `<homeDir>/nanocell/tools` directory
+   * containing `index.d.ts`, `__init__.pyi`, and per-tool `<tool>.d.ts` / `<tool>.pyi` files.
+   */
+  private syncVirtualPtcTools(): void {
+    const files = loadNativeBinding().generatePtcToolFiles(this.toNativePtcSpecs());
+    if (this.nativeVfs) {
+      this.nativeVfs.mountVirtualFiles(this.ptcToolsDir, files);
+      return;
+    }
+    if (this.jsMountVfs) {
+      const mem = new MemoryVfs();
+      for (const [name, content] of Object.entries(files)) {
+        mem.writeFile(`/${name}`, content, { recursive: true, mode: 0o644 });
+      }
+      const ro = new PolicyVfs(mem, { rules: [], defaultAccess: 'ro' });
+      this.jsMountVfs.mountVirtual(this.ptcToolsDir, ro);
+    }
   }
 
   private buildFsOps(pickVfs: (privileged?: boolean) => Vfs): NanocellFsOps {
@@ -765,11 +1022,10 @@ export class Nanocell {
       this.auditSink(ev);
       policy.onAudit?.(ev);
     };
-    const effectivePolicy: PolicyVfsOptions = {
-      rules: policy.rules,
-      defaultAccess: policy.defaultAccess ?? 'rw',
-      onAudit: combinedAudit,
-    };
+    const effectivePolicy: PolicyVfsOptions = this.augmentPolicyWithVirtualDirs(
+      policy,
+      combinedAudit
+    );
 
     const scopedNativeVfs = this.nativeVfs
       ? this.nativeVfs.withPolicy(effectivePolicy, combinedAudit)
@@ -780,9 +1036,11 @@ export class Nanocell {
     return {
       vfs: scopedVfs,
       fs: scopedFs,
-      execBash: async (script: string, opts: BrushExecOptions = {}): Promise<NanocellExecResult> => {
+      exec: async (inputScript: string, opts: BrushExecOptions = {}): Promise<NanocellExecResult> => {
+        const script = wrapShebangScript(inputScript) ?? inputScript;
         if (scopedNativeVfs) {
           const res = await this.getNativeEngine().execBash(scopedNativeVfs, script, {
+            args: opts.args,
             cwd: opts.cwd ?? this.workDir,
             env: opts.env,
             stdin: opts.stdin,
@@ -843,10 +1101,21 @@ export class Nanocell {
     };
   }
 
-  /** Register a host JS/TS tool callable uniformly from L1 (`tools.call`), L2 (`brush`), and L3 (`unkernel`). */
+  /** Register a Shell CLI command on `HostCommandBus` callable from L2 (`brush`) and L3 (`unkernel` / OS sandbox). */
   registerTool(name: string, handler: HostCommandHandler): this {
     this.commandBus.register(name, handler);
     this.syncVirtualBin();
+    return this;
+  }
+
+  /**
+   * Declare a structured, binary-safe L1 PTC tool callable from QuickJS (`ptc.<name>`) and
+   * Monty (`ptc.<name>` / `<name>`), automatically mounting `<homeDir>/nanocell/tools/<name>.{d.ts,pyi}`.
+   */
+  definePtcTool<TArgs = Record<string, unknown>, TResult = unknown>(
+    def: PtcToolDefinition<TArgs, TResult>
+  ): this {
+    this.ptcBus.register(def);
     return this;
   }
 
@@ -899,9 +1168,16 @@ export class Nanocell {
       tiers.add(tier);
     };
 
-    // L1: HostCommandBus commands (`node`, `qjs`, `nanocell-mount`, custom tools, JS `python`/`python3`)
+    // HostCommandBus commands: L1 interpreter shims (`node`, `qjs`, JS `python`/`python3`) and L2/L3 CLI tools
     for (const cmd of this.commandBus.list()) {
-      add(cmd, 'l1');
+      if (cmd === 'node' || cmd === 'qjs' || cmd === 'python' || cmd === 'python3') {
+        add(cmd, 'l1');
+      } else {
+        add(cmd, 'l2');
+        if (this.l3Available) {
+          add(cmd, 'l3');
+        }
+      }
     }
     // Monty Python (`python` / `python3`) is always available as L1 Python as well as L2 WASI
     add('python', 'l1');
@@ -995,8 +1271,9 @@ export class Nanocell {
   }
 
   /**
-   * Lazily resolve and instantiate the optional L3 Wasm-Linux runtime.
-   * Throws `L3UnavailableError` if L3 is disabled (`l3: false`) or `@nanocell/runtime-wasm-os` is not installed.
+   * Lazily resolve and instantiate the selected L3 backend (Wasm-Linux by default,
+   * native OS sandbox when configured). Throws `L3UnavailableError` if L3 is
+   * disabled (`l3: false`) or the selected backend is unavailable.
    */
   async getL3(): Promise<L3RuntimeLike> {
     if (this.l3Disabled) {
@@ -1034,7 +1311,12 @@ export class Nanocell {
   async execJs(code: string, opts: QuickJsExecOptions = {}): Promise<NanocellJsExecResult> {
     const res = await this.l1.exec(code, {
       cwd: this.workDir,
+      allowNetwork: this.l3RuntimeOpts.network,
       ...opts,
+      env: {
+        HOME: this.homeDir,
+        ...(opts.env ?? {}),
+      },
     });
     return {
       tier: 'l1',
@@ -1046,7 +1328,12 @@ export class Nanocell {
   async execPy(code: string, opts: MontyExecOptions = {}): Promise<NanocellPyExecResult> {
     const res = await this.py.exec(code, {
       cwd: this.workDir,
+      allowNetwork: this.l3RuntimeOpts.network,
       ...opts,
+      env: {
+        HOME: this.homeDir,
+        ...(opts.env ?? {}),
+      },
     });
     return {
       tier: 'py',
@@ -1055,11 +1342,17 @@ export class Nanocell {
   }
 
   /** Run a bash script directly on L2 (Rust Wasmtime 51 zero-copy engine by default, with JS fallback for custom VFS). */
-  async execBash(script: string, opts: BrushExecOptions = {}): Promise<NanocellExecResult> {
+  private async execL2(inputScript: string, opts: BrushExecOptions = {}): Promise<NanocellExecResult> {
+    const script = wrapShebangScript(inputScript) ?? inputScript;
+    const mergedEnv = {
+      HOME: this.homeDir,
+      ...(opts.env ?? {}),
+    };
     if (this.nativeExecVfs) {
       const res = await this.getNativeEngine().execBash(this.nativeExecVfs, script, {
+        args: opts.args,
         cwd: opts.cwd ?? this.workDir,
-        env: opts.env,
+        env: mergedEnv,
         stdin: opts.stdin,
         timeoutMs: opts.timeoutMs,
         signal: opts.signal,
@@ -1097,6 +1390,7 @@ export class Nanocell {
       cwd: this.workDir,
       allowNetwork: this.l3RuntimeOpts.network,
       ...opts,
+      env: mergedEnv,
     });
     return {
       tier: 'l2',
@@ -1132,7 +1426,12 @@ export class Nanocell {
   }
 
   /**
-   * Unified tiered execution entry point:
+   * Unified tiered execution entry point. `scriptOrCode` may be a single command or a full
+   * multi-line script (pipes, heredocs, loops, functions, `&&`/`;` chains) -- with the default
+   * tier it runs as a Bash script on L2. A leading shebang for a non-shell interpreter
+   * (e.g. `#!/usr/bin/env python3`) runs the script with that interpreter. Use `tier: 'l2'` to force Bash with no escalation.
+   *
+   * Tiers:
    * - `tier: 'l1'` -> QuickJS-WASM TS/JS sandbox (auto-escalates unsupported Node/ESM APIs to L3 when available)
    * - `tier: 'py'` -> Monty Python sandbox (auto-escalates `ModuleNotFoundError` / `NotImplementedError` to L3 when available)
    * - `tier: 'l2'` -> Brush + RIIR WASI 0.3 toolbox
@@ -1169,6 +1468,7 @@ export class Nanocell {
           onStderrChunk: opts.onStderrChunk,
           atomic: opts.atomic,
           rollbackOnError: opts.rollbackOnNonZeroExit ?? true,
+          allowNetwork: opts.allowNetwork ?? this.l3RuntimeOpts.network,
           ...(opts.quickjs ?? {}),
         });
 
@@ -1236,6 +1536,7 @@ export class Nanocell {
           onStderrChunk: opts.onStderrChunk,
           atomic: opts.atomic,
           rollbackOnError: opts.rollbackOnNonZeroExit ?? true,
+          allowNetwork: opts.allowNetwork ?? this.l3RuntimeOpts.network,
           ...(opts.monty ?? {}),
         });
 
@@ -1305,7 +1606,8 @@ export class Nanocell {
     const preSnap = allowFallback ? this.vfs.snapshot('__nanocell_l2_escalate') : null;
 
     try {
-      const l2Res = await this.execBash(scriptOrCode, {
+      const l2Res = await this.execL2(scriptOrCode, {
+        args: opts.args,
         cwd: opts.cwd ?? this.workDir,
         env: opts.env,
         stdin: opts.stdin,
@@ -1855,7 +2157,43 @@ export class Nanocell {
     };
 
     this.commandBus.register('nanocell-mount', makeHandler(false));
-    this.commandBus.register('host.requestMount', makeHandler(true));
+  }
+
+  private registerMountPtcTool(): void {
+    this.ptcBus.registerPreset({
+      name: 'requestMount',
+      description: 'Request host approval to dynamically mount a host directory into the sandbox VFS.',
+      parameters: {
+        type: 'object',
+        properties: {
+          hostDir: { type: 'string', description: 'Absolute host directory path to mount' },
+          guestPath: { type: 'string', description: 'Optional target VFS mount path' },
+          mode: { type: 'string', enum: ['ro', 'cow'], description: 'Mount mode (ro or cow)' },
+          ro: { type: 'boolean', description: 'Shorthand for read-only mode' },
+          reason: { type: 'string', description: 'Human-readable justification for approval' },
+        },
+        required: ['hostDir'],
+      },
+      execute: async (args: {
+        hostDir?: string;
+        guestPath?: string;
+        mode?: HostMountMode;
+        ro?: boolean;
+        reason?: string;
+      }) => {
+        if (!args || typeof args.hostDir !== 'string' || !args.hostDir.trim()) {
+          return PtcReply.error('Missing required field "hostDir"');
+        }
+        const outcome = await this.requestMount({
+          hostDir: args.hostDir,
+          guestPath: args.guestPath,
+          mode: args.mode,
+          ro: args.ro,
+          reason: args.reason,
+        });
+        return PtcReply.json(outcome);
+      },
+    });
   }
 
   async close(): Promise<void> {

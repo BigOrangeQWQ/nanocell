@@ -56,25 +56,50 @@ len(high)
     expect(vfs.readTextFile('/work/out/count.txt')).toBe('2');
   });
 
-  it('invokes async HostCommandBus tools via `await call_tool()`', async () => {
+  it('invokes structured & binary-safe PtcToolBus tools via `await ptc.<tool>()`', async () => {
     using vfs = new SqliteVfs();
     const audit = new MemoryAuditLog();
     const host = createWasiHost({ vfs, onAudit: audit.sink });
-    host.commandBus.register('triple', async (req) => {
-      await new Promise((r) => setTimeout(r, 10));
-      return { exitCode: 0, stdout: String(Number(req.args[0] ?? 0) * 3) };
+    host.commandBus.register('cli-only', () => ({ exitCode: 0, stdout: 'cli' }));
+    host.ptcBus.register({
+      name: 'triple',
+      parameters: {
+        type: 'object',
+        properties: { n: { type: 'integer' } },
+        required: ['n'],
+      },
+      execute: async ({ n }: { n: number }) => {
+        await new Promise((r) => setTimeout(r, 10));
+        return { value: n * 3 };
+      },
+    });
+    host.ptcBus.register({
+      name: 'raw_bytes',
+      returnsBinary: true,
+      execute: () => new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
     });
 
     await using py = new MontyRuntime(host, { onAudit: audit.sink });
     const res = await py.exec(`
-a = await call_tool('triple', ['7'])
-b = await call_tool('triple', [a['stdout']])
-{'tools': list_tools(), 'a': a['stdout'], 'b': b['stdout']}
+import ptc
+a = await ptc.default.triple(7)
+b = await triple(n=a['data']['value'])
+raw = await ptc.raw_bytes()
+{'all': ptc.all(), 'ns': ptc.list('default'), 'a': a['data']['value'], 'b': b['data']['value'], 'magic': list(raw['binary'])}
 `);
 
     expect(res.exitCode).toBe(0);
-    expect(res.value).toEqual({ tools: ['triple'], a: '21', b: '63' });
-    expect(audit.byKind('tool.call')).toHaveLength(2);
+    const val = res.value as Record<string, unknown>;
+    expect(val.all).toContain('class default:');
+    expect(val.all).toContain('async def triple(n: int)');
+    expect(val.ns).toContain('path: ~/nanocell/tools/default.pyi');
+    expect(val.ns).toContain('async def raw_bytes() -> PtcResult[bytes]:');
+    expect(val).toMatchObject({
+      a: 21,
+      b: 63,
+      magic: [0x89, 0x50, 0x4e, 0x47],
+    });
+    expect(audit.byKind('ptc.call')).toHaveLength(3);
   });
 
   it('enforces PolicyVfs (deny / ro / symlink jail) and audits denials', async () => {
@@ -180,5 +205,90 @@ for _ in range(20):
     expect(trunc.stdoutTruncated).toBe(true);
     expect(Buffer.byteLength(trunc.stdout)).toBeLessThanOrEqual(30);
     expect(trunc.stdout).not.toContain('\uFFFD');
+  });
+
+  it('provides built-in requests, urllib3, and urllib.request honoring allowNetwork & networkPolicy', async () => {
+    const http = await import('node:http');
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            method: req.method,
+            url: req.url,
+            body,
+            header: req.headers['x-py'] ?? '',
+          })
+        );
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      using vfs = new SqliteVfs();
+      await using py = new MontyRuntime(vfs);
+
+      const okRes = await py.exec(
+        `
+import json
+import urllib.request
+import urllib3
+import requests
+
+r1 = requests.post('${base}/req', params={'k': '1'}, json={'hello': 'py'}, headers={'X-Py': 'requests'})
+r2 = urllib3.request('GET', '${base}/u3', headers={'X-Py': 'urllib3'})
+with urllib.request.urlopen('${base}/std') as r3:
+    d3 = json.loads(r3.read().decode('utf-8'))
+
+{
+    'r1': r1.json(),
+    'r2': r2.json(),
+    'r3': d3,
+}
+`,
+        { allowNetwork: true }
+      );
+      expect(okRes.exitCode).toBe(0);
+      expect(okRes.value).toEqual({
+        r1: { method: 'POST', url: '/req?k=1', body: '{"hello": "py"}', header: 'requests' },
+        r2: { method: 'GET', url: '/u3', body: '', header: 'urllib3' },
+        r3: { method: 'GET', url: '/std', body: '', header: '' },
+      });
+
+      const blocked = await py.exec(
+        `
+import requests
+import urllib3
+import urllib.request
+import urllib.error
+
+b1 = False
+b2 = False
+b3 = False
+try:
+    requests.get('${base}/req')
+except requests.ConnectionError:
+    b1 = True
+try:
+    urllib3.request('GET', '${base}/u3')
+except urllib3.exceptions.MaxRetryError:
+    b2 = True
+try:
+    urllib.request.urlopen('${base}/std')
+except urllib.error.URLError:
+    b3 = True
+{'b1': b1, 'b2': b2, 'b3': b3}
+`,
+        { allowNetwork: false }
+      );
+      expect(blocked.exitCode).toBe(0);
+      expect(blocked.value).toEqual({ b1: true, b2: true, b3: true });
+    } finally {
+      server.close();
+    }
   });
 });

@@ -81,7 +81,7 @@ async function runMemProbe(mode) {
     const cell = createNanocell({ l3: false });
     cell.vfs.writeFile('/work/words.txt', 'banana\napple\ncherry\napple\nbanana\napple\n');
     for (let i = 0; i < 50; i++) {
-      await cell.execBash(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
+      await cell.exec(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
     }
     const mem = captureMem();
     await cell.close();
@@ -95,7 +95,7 @@ async function runMemProbe(mode) {
     await cell.execJs(`const x: number = 21 * 2; fs.writeFile('/work/js.txt', String(x)); return x;`);
     await cell.execPy(`sum(x * x for x in range(10))`);
     for (let i = 0; i < 50; i++) {
-      await cell.execBash(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
+      await cell.exec(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
     }
     const mem = captureMem();
     await cell.close();
@@ -144,9 +144,9 @@ async function runSpeedBenchmarks() {
   // Warmup L1 JS, L1 Py, L2
   await cell.execJs(`const n: number = 6 * 7; return n;`);
   await cell.execPy(`sum(range(10))`);
-  await cell.execBash('echo warmup');
-  await cell.execBash(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
-  await cell.execBash(`jq -r '.items[] | select(.active) | .name' /work/data.json | rg 'item-2'`);
+  await cell.exec('echo warmup');
+  await cell.exec(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
+  await cell.exec(`jq -r '.items[] | select(.active) | .name' /work/data.json | rg 'item-2'`);
 
   // 1. L1 QuickJS (TS)
   const l1JsSamples = [];
@@ -170,7 +170,7 @@ async function runSpeedBenchmarks() {
   const l2EchoSamples = [];
   for (let i = 0; i < 100; i++) {
     const t0 = performance.now();
-    const r = await cell.execBash('echo hello');
+    const r = await cell.exec('echo hello');
     if (r.exitCode !== 0) throw new Error(r.stderr);
     l2EchoSamples.push(performance.now() - t0);
   }
@@ -179,7 +179,7 @@ async function runSpeedBenchmarks() {
   const l2PipeSamples = [];
   for (let i = 0; i < 50; i++) {
     const t0 = performance.now();
-    const r = await cell.execBash(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
+    const r = await cell.exec(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
     if (r.exitCode !== 0) throw new Error(r.stderr);
     l2PipeSamples.push(performance.now() - t0);
   }
@@ -188,7 +188,7 @@ async function runSpeedBenchmarks() {
   const l2JqRgSamples = [];
   for (let i = 0; i < 50; i++) {
     const t0 = performance.now();
-    const r = await cell.execBash(
+    const r = await cell.exec(
       `jq -r '.items[] | select(.active) | .name' /work/data.json | rg 'item-2'`
     );
     if (r.exitCode !== 0) throw new Error(r.stderr);
@@ -197,11 +197,11 @@ async function runSpeedBenchmarks() {
 
   // 6. L2 2 MiB zero-copy stdin -> wc -c
   const payload = Buffer.alloc(2 * 1024 * 1024, 0x61);
-  await cell.execBash('wc -c', { stdin: payload }); // warmup
+  await cell.exec('wc -c', { stdin: payload }); // warmup
   const l2ZeroCopySamples = [];
   for (let i = 0; i < 20; i++) {
     const t0 = performance.now();
-    const r = await cell.execBash('wc -c', { stdin: payload });
+    const r = await cell.exec('wc -c', { stdin: payload });
     if (r.exitCode !== 0) throw new Error(r.stderr);
     l2ZeroCopySamples.push(performance.now() - t0);
   }

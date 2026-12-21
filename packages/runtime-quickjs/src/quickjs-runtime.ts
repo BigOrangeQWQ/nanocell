@@ -3,15 +3,19 @@ import {
   NativeVfsAdapter,
   createJsVfsBridge,
   loadNativeBinding,
-  type JsHostCommandResponse,
+  type JsPtcToolRequest,
+  type JsPtcToolResponse,
+  type JsPtcToolSpec,
   type NativeVfsHandle,
 } from '@nanocell/native';
 import { normalizePath, type Vfs } from '@nanocell/vfs';
 import {
   HostAbortedError,
   HostTimeoutError,
+  PtcToolBus,
   WasiHost,
   type AuditSink,
+  type PtcToolSpec,
   type WasiHostOptions,
 } from '@nanocell/wasi-host';
 
@@ -59,6 +63,12 @@ export interface QuickJsExecOptions {
   rollbackOnError?: boolean;
   /** Optional filename shown in stack traces. Default: `'agent-tool.ts'`. */
   filename?: string;
+  /** Allow outbound HTTP/HTTPS requests (`fetch` / `axios`). Ignored when `networkPolicy` is set. Default: `true`. */
+  allowNetwork?: boolean;
+  /** Optional granular `NetworkPolicy` (CIDR/domain allow & deny, private IP blocking, HTTP proxy). */
+  networkPolicy?: Record<string, unknown>;
+  /** Optional per-execution `PtcToolBus` overriding `this.host.ptcBus` for isolated runs. */
+  ptcBus?: PtcToolBus;
 }
 
 export interface QuickJsExecResult {
@@ -81,11 +91,24 @@ function wrapSourceCode(code: string): string {
   return `(async () => {\n${code}\n})()`;
 }
 
+function toJsPtcSpecs(specs: readonly PtcToolSpec[]): JsPtcToolSpec[] {
+  return specs.map((s) => ({
+    name: s.name,
+    namespace: s.namespace,
+    namespaceDescription: s.namespaceDescription,
+    description: s.description,
+    parametersSchemaJson: s.parameters ? JSON.stringify(s.parameters) : undefined,
+    outputSchemaJson: s.outputSchema ? JSON.stringify(s.outputSchema) : undefined,
+    returnsBinary: s.returnsBinary,
+    maxBinaryInputBytes: s.maxBinaryInputBytes,
+    preset: s.preset,
+  }));
+}
+
 /**
  * L1 Sandbox Runtime powered by native QuickJS-NG (`rquickjs`) inside `@nanocell/native`.
- * Shares the exact same `@nanocell/vfs`, `PolicyVfs`, `HostCommandBus`, and `AuditSink`
- * as L2 (`@nanocell/runtime-brush`) and L3 (`@nanocell/runtime-wasm-os`), with native
- * instruction-level CPU preemption, hard memory caps, and minimal Physical Footprint.
+ * Shares `@nanocell/vfs`, `PolicyVfs`, `PtcToolBus`, and `AuditSink` with `@nanocell/core`,
+ * with native instruction-level CPU preemption, hard memory caps, and minimal Physical Footprint.
  */
 export class QuickJsRuntime {
   readonly host: WasiHost;
@@ -147,35 +170,54 @@ export class QuickJsRuntime {
           ? opts.stdin
           : textDecoder.decode(opts.stdin);
 
-    const hostHandler = async (req: {
-      command: string;
-      args: string[];
-      env: Record<string, string>;
-      cwd: string;
-      stdin: Buffer;
-    }): Promise<JsHostCommandResponse | null> => {
-      const res = await this.host.commandBus.dispatch({
-        command: req.command,
-        args: req.args,
-        env: req.env,
+    const activePtcBus = opts.ptcBus ?? this.host.ptcBus;
+    const ptcHandler = async (req: JsPtcToolRequest): Promise<JsPtcToolResponse | null> => {
+      let args: Record<string, unknown> = {};
+      if (req.argsJson) {
+        try {
+          const parsed = JSON.parse(req.argsJson) as unknown;
+          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+            args = parsed as Record<string, unknown>;
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            error: `Invalid PTC args JSON: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+      const res = await activePtcBus.dispatch({
+        tool: req.tool,
+        namespace: req.namespace,
+        name: req.name,
+        args,
+        binaryInput: req.binaryInput,
         cwd: req.cwd,
-        stdin: req.stdin,
+        signal: opts.signal,
       });
       if (!res) return null;
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      if (res.kind === 'binary') {
+        return {
+          ok: true,
+          kind: 'binary',
+          binary: Buffer.from(res.binary),
+          mediaType: res.mediaType,
+        };
+      }
+      if (res.kind === 'text') {
+        return {
+          ok: true,
+          kind: 'text',
+          text: res.text,
+        };
+      }
       return {
-        exitCode: res.exitCode,
-        stdout:
-          res.stdout === undefined
-            ? undefined
-            : typeof res.stdout === 'string'
-              ? res.stdout
-              : Buffer.from(res.stdout),
-        stderr:
-          res.stderr === undefined
-            ? undefined
-            : typeof res.stderr === 'string'
-              ? res.stderr
-              : Buffer.from(res.stderr),
+        ok: true,
+        kind: 'json',
+        dataJson: JSON.stringify(res.data ?? null),
       };
     };
 
@@ -189,14 +231,18 @@ export class QuickJsRuntime {
           env: opts.env,
           stdin: stdinText,
           argv: opts.argv ?? [filename],
-          toolNames: this.host.commandBus.list(),
+          ptcToolNames: activePtcBus.list(),
+          ptcSpecs: toJsPtcSpecs(activePtcBus.listSpecs()),
+          ptcUsageJson: activePtcBus.getUsageJson(),
           timeoutMs: opts.timeoutMs,
           memoryLimitBytes,
           maxStackSizeBytes,
           maxOutputBytes,
+          allowNetwork: opts.allowNetwork,
+          networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
           onStdoutChunk: opts.onStdoutChunk ? (chunk) => opts.onStdoutChunk!(chunk) : undefined,
           onStderrChunk: opts.onStderrChunk ? (chunk) => opts.onStderrChunk!(chunk) : undefined,
-          hostHandler,
+          ptcHandler,
           vfsBridge,
         },
         nativeHandle,

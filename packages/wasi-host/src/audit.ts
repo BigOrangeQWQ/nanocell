@@ -7,6 +7,7 @@ export type AuditEvent =
   | { ts: number; kind: 'fs.quota'; path: string; limit: string }
   | { ts: number; kind: 'stream.truncated'; stream: 'stdout' | 'stderr'; maxBytes: number }
   | { ts: number; kind: 'tool.call'; command: string; args: string[]; exitCode: number; durationMs: number }
+  | { ts: number; kind: 'ptc.call'; tool: string; ok: boolean; durationMs: number }
   | { ts: number; kind: 'mount.requested'; hostDir: string; guestPath: string; mode: 'ro' | 'cow'; reason?: string }
   | { ts: number; kind: 'mount.granted'; hostDir: string; guestPath: string; mode: 'ro' | 'cow' }
   | { ts: number; kind: 'mount.denied'; hostDir: string; guestPath: string; reason?: string }
