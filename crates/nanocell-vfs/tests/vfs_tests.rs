@@ -705,3 +705,49 @@ fn mount_vfs_diff_excludes_host_namespace_mounts() {
         .collect();
     assert_eq!(paths, vec!["/sandbox.txt", "/work/app.ts"]);
 }
+
+#[test]
+fn mount_vfs_tmpfs_excluded_from_diff_and_virtual_points_but_rolls_back() {
+    let root = SqliteVfs::in_memory().unwrap();
+    let mut mount = MountVfs::new(Box::new(root));
+    mount
+        .mount_tmpfs("/tmp", Box::new(MemoryVfs::new()))
+        .unwrap();
+
+    // Visible in root readdir, NOT listed as a read-only virtual mount point
+    assert!(mount.exists("/tmp"));
+    assert!(
+        mount
+            .readdir("/")
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "tmp" && e.file_type == nanocell_vfs::FileType::Dir)
+    );
+    assert!(!mount.virtual_mount_points().contains(&"/tmp".to_string()));
+
+    let snap = mount.snapshot(Some("before")).unwrap();
+    mount
+        .write_file("/work.txt", b"persist", WriteFileOptions::default())
+        .unwrap();
+    mount
+        .write_file("/tmp/scratch.txt", b"ephemeral", WriteFileOptions::default())
+        .unwrap();
+
+    // `/tmp` writes never pollute `diff()`
+    let diff_paths: Vec<String> = mount
+        .diff(&snap.id, None)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    assert_eq!(diff_paths, vec!["/work.txt"]);
+
+    // Atomic rollback still reclaims `/tmp` mutations
+    mount.rollback(&snap.id).unwrap();
+    assert!(!mount.exists("/tmp/scratch.txt"));
+    assert!(!mount.exists("/work.txt"));
+
+    // Unmounting `/tmp` removes it cleanly (never created on root SQLite)
+    mount.unmount("/tmp").unwrap();
+    assert!(!mount.exists("/tmp"));
+}

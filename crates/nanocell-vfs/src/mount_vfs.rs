@@ -21,6 +21,7 @@ struct MountEntry {
     mount_point: String,
     vfs: Box<dyn Vfs>,
     virtual_mount: bool,
+    exclude_from_diff: bool,
 }
 
 struct CompositeSnapshot {
@@ -44,6 +45,7 @@ impl MountVfs {
                 mount_point: "/".to_string(),
                 vfs: root,
                 virtual_mount: false,
+                exclude_from_diff: false,
             }],
             snapshots: HashMap::new(),
             next_virtual_ino: 1,
@@ -52,14 +54,24 @@ impl MountVfs {
     }
 
     pub fn mount(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
-        self.mount_inner(mount_point, vfs, false)
+        self.mount_inner(mount_point, vfs, false, false)
+    }
+
+    /// Mount an ephemeral writable `tmpfs` (such as default `/tmp` backed by `MemoryVfs`).
+    ///
+    /// Participates in `snapshot`/`rollback` (so atomic executions clean up scratch files on
+    /// error/timeout), is excluded from `diff()` (so temporary files never pollute workspace
+    /// diffs), and is NOT returned by `virtual_mount_points()` (preserving strict `PolicyVfs`
+    /// default-deny isolation).
+    pub fn mount_tmpfs(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
+        self.mount_inner(mount_point, vfs, false, true)
     }
 
     /// Mount an ephemeral virtual filesystem (such as `/usr/bin`) that is visible to
     /// reads/stats/readdir across the VFS but excluded from snapshots, diffs, revisions,
     /// transactions, and GC so it never perturbs user/workspace VFS state.
     pub fn mount_virtual(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
-        self.mount_inner(mount_point, vfs, true)
+        self.mount_inner(mount_point, vfs, true, true)
     }
 
     /// Populate and mount (or atomically replace) a read-only virtual in-memory directory
@@ -123,6 +135,7 @@ impl MountVfs {
         mount_point: &str,
         vfs: Box<dyn Vfs>,
         virtual_mount: bool,
+        exclude_from_diff: bool,
     ) -> VfsResult<()> {
         let norm = normalize_path(mount_point)?;
         self.mounts.retain(|m| m.mount_point != norm);
@@ -130,6 +143,7 @@ impl MountVfs {
             mount_point: norm,
             vfs,
             virtual_mount,
+            exclude_from_diff,
         });
         self.mounts
             .sort_by(|a, b| b.mount_point.len().cmp(&a.mount_point.len()));
@@ -658,9 +672,9 @@ impl Vfs for MountVfs {
         let mut all_diffs = Vec::new();
         for m in &mut self.mounts {
             // Snapshot diffs cover sandbox + workspace mounts only; exclude virtual mounts
-            // (e.g. `/usr/bin`) and `/host` mounts so host trees (e.g. `/host/mnt/c`) and
-            // `/host/...` workspace aliases are never scanned or duplicated in diff output.
-            if m.virtual_mount || is_host_namespace_path(&m.mount_point) {
+            // (e.g. `/usr/bin`), ephemeral tmpfs mounts (`/tmp`), and `/host` mounts so host
+            // trees and scratch temp files are never duplicated in diff output.
+            if m.virtual_mount || m.exclude_from_diff || is_host_namespace_path(&m.mount_point) {
                 continue;
             }
             if let Some(from_cid) = from_children.get(&m.mount_point) {

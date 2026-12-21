@@ -311,6 +311,7 @@ export interface NativeVfsHandle {
     validateWindowsFilenames?: boolean
   ): void;
   mountMemory(guestPath: string, quota?: JsVfsQuota): void;
+  mountTmpfs(guestPath: string, quota?: JsVfsQuota): void;
   mountVirtualFiles(guestPath: string, files: Record<string, string>, mode?: number): void;
   mountBuiltinStdlib(): void;
   syncPtcTools(ptcToolsDir: string, specs: JsPtcToolSpec[]): void;

@@ -50,13 +50,53 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
       cell.fs.privileged.writeFile('/tmp/too-big.bin', new Uint8Array(8192))
     ).toThrow();
 
-    // Unmount /tmp cleanly reclaims ephemeral files and removes the memory quota mount
+    // Unmount /tmp cleanly reclaims it (default /tmp is an ephemeral MemoryVfs mount, never on root SQLite)
     cell.unmount('/tmp');
-    expect(cell.listMounts().some((m) => m.guestPath === '/tmp')).toBe(false);
-    expect(cell.fs.privileged.listDir('/tmp')).toEqual([]);
-    expect(() =>
-      cell.fs.privileged.writeFile('/tmp/unmounted-ok.bin', new Uint8Array(8192))
-    ).not.toThrow();
+    expect(cell.fs.privileged.exists('/tmp')).toBe(false);
+  });
+
+  it('mounts default /tmp as an ephemeral MemoryVfs tmpfs excluded from SQLite persistence and diffs', async () => {
+    const dbDir = makeTempDir('nc-tmpfs-persist-');
+    const dbPath = path.join(dbDir, 'sandbox.db');
+
+    {
+      await using cell = createNanocell({ sqliteFilename: dbPath, l3: false });
+      expect(cell.fs.exists('/tmp')).toBe(true);
+
+      const snap = cell.snapshot('before-tmp');
+      await cell.exec(
+        `echo persist-work > /work/keep.txt && echo scratch-tmp > /tmp/ephemeral.txt`,
+        { tier: 'l2' }
+      );
+      expect(cell.fs.readTextFile('/tmp/ephemeral.txt')).toBe('scratch-tmp\n');
+
+      // `/tmp` scratch files never pollute `cell.diff()`
+      const diffPaths = cell.diff(snap.id).map((d) => d.path);
+      expect(diffPaths).toContain('/work/keep.txt');
+      expect(diffPaths.some((p) => p.startsWith('/tmp'))).toBe(false);
+
+      // Atomic rollback still cleans up `/tmp` writes on failed atomic execution
+      const failedAtomic = await cell.exec(
+        `echo should-rollback > /tmp/atomic-fail.txt && exit 1`,
+        { tier: 'l2', atomic: true, rollbackOnNonZeroExit: true }
+      );
+      expect(failedAtomic.exitCode).toBe(1);
+      expect(cell.fs.exists('/tmp/atomic-fail.txt')).toBe(false);
+
+      // Strict default-deny PolicyVfs does NOT auto-expose `/tmp`
+      const denied = cell.withPolicy({
+        defaultAccess: 'deny',
+        rules: [{ prefix: '/work', access: 'rw' }],
+      });
+      expect(() => denied.fs.readTextFile('/tmp/ephemeral.txt')).toThrow();
+    }
+
+    // Reopening persistent SQLite DB preserves `/work/keep.txt` while `/tmp` is fresh and empty
+    await using reopened = createNanocell({ sqliteFilename: dbPath, l3: false });
+    expect(reopened.fs.readTextFile('/work/keep.txt')).toBe('persist-work\n');
+    expect(reopened.fs.exists('/tmp')).toBe(true);
+    expect(reopened.fs.exists('/tmp/ephemeral.txt')).toBe(false);
+    expect(reopened.fs.listDir('/tmp')).toEqual([]);
   });
 
   it('discardOverlay reverts staged CoW changes without touching host disk', async () => {
