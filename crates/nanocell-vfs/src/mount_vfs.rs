@@ -34,6 +34,7 @@ struct CompositeSnapshot {
 pub struct MountVfs {
     mounts: Vec<MountEntry>,
     snapshots: HashMap<String, CompositeSnapshot>,
+    rev_checkpoints: BTreeMap<i64, HashMap<String, i64>>,
     next_virtual_ino: i64,
     virtual_inodes: HashMap<i64, (String, String, i64)>,
 }
@@ -48,6 +49,7 @@ impl MountVfs {
                 exclude_from_diff: false,
             }],
             snapshots: HashMap::new(),
+            rev_checkpoints: BTreeMap::new(),
             next_virtual_ino: 1,
             virtual_inodes: HashMap::new(),
         }
@@ -712,22 +714,38 @@ impl Vfs for MountVfs {
 
     fn get_rev(&mut self) -> VfsResult<i64> {
         let mut total = 0i64;
+        let mut per_mount = HashMap::new();
         for m in &mut self.mounts {
             if m.virtual_mount {
                 continue;
             }
-            total += m.vfs.get_rev()?;
+            let r = m.vfs.get_rev()?;
+            per_mount.insert(m.mount_point.clone(), r);
+            total += r;
+        }
+        self.rev_checkpoints.insert(total, per_mount);
+        while self.rev_checkpoints.len() > 256 {
+            if let Some(first_key) = self.rev_checkpoints.keys().next().copied() {
+                self.rev_checkpoints.remove(&first_key);
+            } else {
+                break;
+            }
         }
         Ok(total)
     }
 
     fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
+        let checkpoint = self.rev_checkpoints.get(&rev).cloned();
         let mut out = Vec::new();
         for m in &mut self.mounts {
             if m.virtual_mount {
                 continue;
             }
-            for mut ch in m.vfs.get_changes_since(rev)? {
+            let mount_since = match &checkpoint {
+                Some(map) => map.get(&m.mount_point).copied().unwrap_or(0),
+                None => rev,
+            };
+            for mut ch in m.vfs.get_changes_since(mount_since)? {
                 if m.mount_point != "/" {
                     ch.path = join_path(&[&m.mount_point, &ch.path])?;
                 }
