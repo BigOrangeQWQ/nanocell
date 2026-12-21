@@ -6,6 +6,7 @@ pub mod builtins_zip;
 pub mod engine;
 pub mod fs_p3;
 pub mod grep_adapter;
+pub mod http_client;
 pub mod net_policy;
 pub mod pipes;
 pub mod process;
@@ -19,6 +20,10 @@ pub use engine::{
 pub use fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs,
     build_device_policy_checker,
+};
+pub use http_client::{
+    DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_TIMEOUT_MS,
+    HttpClientError, HttpErrorKind, HttpRequest, HttpResponse, execute_http_request,
 };
 pub use net_policy::{
     DomainPattern, IpCidr, NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy,
