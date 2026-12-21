@@ -803,9 +803,9 @@ totals
         expect(pyRes.error).toContain('ModuleNotFoundError');
       }
 
-      // QuickJS hits Node global `process` after mutating /work/checkpoint.txt -> rolled back cleanly.
+      // QuickJS hits unsupported Node built-in `node:os` after mutating /work/checkpoint.txt -> rolled back cleanly.
       const jsRes = await cell.exec(
-        `fs.writeFile('/work/checkpoint.txt', 'dirty'); return process.version;`,
+        `fs.writeFile('/work/checkpoint.txt', 'dirty'); return require('node:os').platform();`,
         { tier: 'l1' }
       );
       expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
@@ -815,7 +815,7 @@ totals
       } else {
         expect(jsRes.tier).toBe('l1');
         expect(jsRes.exitCode).toBe(1);
-        expect(jsRes.error).toContain('process');
+        expect(jsRes.error).toContain('node:os');
       }
     },
     30_000

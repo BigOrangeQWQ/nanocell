@@ -85,6 +85,8 @@ const QUICKJS_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
   /['"]import['"],?\s+and\s+['"]export['"]\s+cannot be used outside of module code/i,
   /\b(?:import|export)\b.*(?:top level|module|outside)/i,
   /\bcould not load module\b/i,
+  /\bCannot find module ['"](?![./])[^'"]+['"]/i,
+  /\berror resolving module\b.*Cannot find module ['"](?![./])[^'"]+['"]/i,
   /ReferenceError:\s*['"]?(?:require|process|Buffer|__dirname|__filename|module|exports|ReadableStream|WebAssembly)['"]?\s+is not defined/i,
 ];
 
