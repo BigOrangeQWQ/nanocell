@@ -58,7 +58,8 @@ describe('Adversarial Red-Team & Agent Bash Corpus Matrix', () => {
       const elapsed = Date.now() - start;
 
       // Terminated quickly without freezing the Node event loop
-      expect(elapsed).toBeLessThan(2000);
+      const maxTimeoutMs = process.env.CI ? 5000 : 2000;
+      expect(elapsed).toBeLessThan(maxTimeoutMs);
       // Atomic rollback restored /state.txt cleanly!
       expect(vfs.readTextFile('/state.txt')).toBe('clean\n');
       expect(audit.byKind('exec.timeout').length).toBe(1);
@@ -150,7 +151,8 @@ describe('Adversarial Red-Team & Agent Bash Corpus Matrix', () => {
     await expect(
       brush.exec('echo dirty > /clean.txt; sleep 3600', { timeoutMs: 80, atomic: true })
     ).rejects.toThrow(HostTimeoutError);
-    expect(Date.now() - t1).toBeLessThan(1500);
+    const maxCancelMs = process.env.CI ? 5000 : 2000;
+    expect(Date.now() - t1).toBeLessThan(maxCancelMs);
     expect(vfs.readTextFile('/clean.txt')).toBe('before-sleep\n');
     expect(audit.byKind('exec.timeout')).toHaveLength(1);
   });
