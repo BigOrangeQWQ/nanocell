@@ -22,10 +22,10 @@ use nanocell_vfs::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::executor::CoreExecutor;
 use crate::l1_common::{CancelToken, L1AbortHandle, L1VfsOps, SharedVfsL1Adapter, resolve_vfs_path};
 use crate::monty::{
     DEFAULT_MONTY_MAX_RECURSION_DEPTH, DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions,
-    exec_monty,
 };
 use crate::ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcJsonParseOptions,
@@ -35,11 +35,9 @@ use crate::ptc::{
 };
 use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
-    DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions, exec_quickjs,
+    DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions,
 };
-use crate::shell_bridge::{
-    L1BridgeConfig, build_l1_native_command_overrides, register_l1_shell_interpreters,
-};
+use crate::shell_bridge::L1BridgeConfig;
 use crate::staging::{
     StagedToolHandler, StagedToolRegistry, StagedToolSpec, clean_stale_staging_dirs,
 };
@@ -264,7 +262,7 @@ impl CombinedAbortHandle {
 
 /// Process-wide pure-Rust Nanocell runtime shared across all active sandbox sessions.
 pub struct NanocellRuntime {
-    engine: Arc<NanocellEngine>,
+    executor: Arc<CoreExecutor>,
     tokio_rt: ManuallyDrop<tokio::runtime::Runtime>,
     staging_root: Option<PathBuf>,
 }
@@ -295,7 +293,7 @@ impl NanocellRuntime {
             .build()
             .map_err(|e| format!("failed to build Tokio runtime: {e}"))?;
 
-        let engine = NanocellEngine::new(EngineOptions {
+        let executor = CoreExecutor::new(EngineOptions {
             wasm_dir: config.wasm_dir,
             aot_cache: config.aot_cache,
             aot_cache_dir: config.aot_cache_dir,
@@ -303,11 +301,7 @@ impl NanocellRuntime {
                 .default_memory_limit_bytes
                 .unwrap_or(nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES),
             ..EngineOptions::default()
-        })
-        .map_err(|e| format!("failed to initialize NanocellEngine: {e:#}"))?;
-
-        // Route L2 `python3`/`python` and `node`/`qjs`/`js`/`ts`/`tsx` directly to in-process L1.
-        register_l1_shell_interpreters(engine.registry(), L1BridgeConfig::default(), true, true);
+        })?;
 
         if config.clean_staging_root_on_start
             && let Some(root) = config.staging_root.as_deref()
@@ -316,14 +310,18 @@ impl NanocellRuntime {
         }
 
         Ok(Self {
-            engine: Arc::new(engine),
+            executor: Arc::new(executor),
             tokio_rt: ManuallyDrop::new(tokio_rt),
             staging_root: config.staging_root,
         })
     }
 
+    pub fn executor(&self) -> &Arc<CoreExecutor> {
+        &self.executor
+    }
+
     pub fn engine(&self) -> &Arc<NanocellEngine> {
-        &self.engine
+        self.executor.engine()
     }
 
     pub fn tokio_handle(&self) -> tokio::runtime::Handle {
@@ -337,7 +335,7 @@ impl NanocellRuntime {
     pub fn create_abort_handle(&self) -> CombinedAbortHandle {
         CombinedAbortHandle {
             l1: L1AbortHandle::new(),
-            l2: self.engine.create_abort_handle(),
+            l2: self.engine().create_abort_handle(),
         }
     }
 
@@ -349,7 +347,7 @@ impl NanocellRuntime {
         wasm_path: &std::path::Path,
         opts: RegisterWasmOptions,
     ) -> Result<AotLoadStats, String> {
-        self.engine
+        self.engine()
             .register_wasip3_file(cmd_name, wasm_path, opts)
             .map_err(|e| format!("register_wasip3_file failed: {e:#}"))
     }
@@ -362,7 +360,7 @@ impl NanocellRuntime {
         wasm_bytes: &[u8],
         opts: RegisterWasmOptions,
     ) -> Result<AotLoadStats, String> {
-        self.engine
+        self.engine()
             .register_wasip3_bytes(cmd_name, wasm_bytes, opts)
             .map_err(|e| format!("register_wasip3_bytes failed: {e:#}"))
     }
@@ -428,7 +426,7 @@ impl NanocellRuntime {
         let _ = mount_virtual_bin(
             &mut mount_vfs,
             &VirtualBinConfig {
-                l2_commands: self.engine.registry().list_commands(),
+                l2_commands: self.engine().registry().list_commands(),
                 host_commands: Vec::new(),
                 user_registered_tools: Vec::new(),
                 register_shell_interpreters: true,
@@ -498,7 +496,7 @@ impl NanocellRuntime {
             .unwrap_or(DEFAULT_MAX_PTC_BINARY_INPUT_BYTES);
 
         let sess = NanocellSession {
-            engine: Arc::clone(&self.engine),
+            executor: Arc::clone(&self.executor),
             vfs,
             mount_root,
             device_policy,
@@ -542,7 +540,7 @@ struct ActiveExecEntry {
 
 /// An isolated sandbox workspace belonging to a single conversation/agent session.
 pub struct NanocellSession {
-    engine: Arc<NanocellEngine>,
+    executor: Arc<CoreExecutor>,
     vfs: SharedVfs,
     mount_root: Arc<Mutex<MountVfs>>,
     device_policy: Option<DevicePolicyChecker>,
@@ -788,7 +786,7 @@ impl NanocellSession {
         let ptc_usage = self.ptc_registry.usage_tracker();
         let effective_abort = abort.unwrap_or_else(|| CombinedAbortHandle {
             l1: L1AbortHandle::new(),
-            l2: self.engine.create_abort_handle(),
+            l2: self.executor.engine().create_abort_handle(),
         });
         let exec_cancel = CancelToken::new().with_parent_flag(effective_abort.l1.flag());
         let exec_id = self.next_exec_id.fetch_add(1, Ordering::Relaxed);
@@ -820,10 +818,12 @@ impl NanocellSession {
                 let mut snap_guard = AtomicSnapshotGuard::enter(&self.vfs, req.atomic)?;
                 let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&self.vfs)));
                 let net_policy = self.network_policy();
-                let res = exec_quickjs(
-                    req.code,
-                    l1_vfs,
-                    QuickJsExecOptions {
+                let res = self
+                    .executor
+                    .exec_js(
+                        req.code,
+                        l1_vfs,
+                        QuickJsExecOptions {
                         language: lang.to_string(),
                         cwd,
                         filename: filename.clone(),
@@ -889,10 +889,12 @@ impl NanocellSession {
                 let mut snap_guard = AtomicSnapshotGuard::enter(&self.vfs, req.atomic)?;
                 let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&self.vfs)));
                 let net_policy = self.network_policy();
-                let res = exec_monty(
-                    req.code,
-                    l1_vfs,
-                    MontyExecOptions {
+                let res = self
+                    .executor
+                    .exec_py(
+                        req.code,
+                        l1_vfs,
+                        MontyExecOptions {
                         cwd,
                         script_name: script_name.clone(),
                         env: exec_env,
@@ -968,7 +970,6 @@ impl NanocellSession {
                         .memory_limit_bytes
                         .or(self.default_memory_limit_bytes),
                 };
-                let native_commands = build_l1_native_command_overrides(l1_bridge_cfg, true, true);
                 let exec_opts = ExecOptions {
                     args: req.args,
                     cwd,
@@ -982,13 +983,12 @@ impl NanocellSession {
                     rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
                     device_policy: self.device_policy.clone(),
                     host_handler: cli_handler,
-                    native_commands,
                     network_policy: Some(net_policy),
                     ..ExecOptions::default()
                 };
                 let res = self
-                    .engine
-                    .exec_bash(Arc::clone(&self.vfs), &req.code, exec_opts)
+                    .executor
+                    .exec_bash(Arc::clone(&self.vfs), &req.code, exec_opts, Some(l1_bridge_cfg))
                     .await
                     .map_err(|e| format!("L2 bash execution failed: {e}"))?;
                 exec_cancel.cancel();

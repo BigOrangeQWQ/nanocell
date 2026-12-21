@@ -19,9 +19,7 @@ pub use engine::{
     ExecStats, NanocellEngine, RawExecResult, parse_inline_shebang, wrap_shebang_script,
 };
 pub use escalation::{
-    EscalationHint, detect_l2_escalation_hint, detect_monty_escalation_hint,
-    detect_quickjs_escalation_hint, is_curl_unsupported_error, is_git_unsupported_error,
-    is_monty_unsupported_error, is_quickjs_unsupported_error,
+    EscalationHint, detect_l2_escalation_hint, is_curl_unsupported_error, is_git_unsupported_error,
 };
 pub use fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs,
