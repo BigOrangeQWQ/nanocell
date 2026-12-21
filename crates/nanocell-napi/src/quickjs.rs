@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
 use napi_derive::napi;
-use nanocell_core::{QuickJsExecOptions, exec_quickjs as core_exec_quickjs};
-use nanocell_engine::HostCommandHandler;
+use nanocell_core::{NetworkPolicy, QuickJsExecOptions, exec_quickjs as core_exec_quickjs};
 
-use crate::engine::{JsChunkTsfn, JsHostCmdTsfn, make_batched_chunk_callback, make_host_handler};
-use crate::l1_common::{JsL1VfsTsfn, NativeL1AbortHandle, build_l1_vfs};
+use crate::engine::{JsChunkTsfn, make_batched_chunk_callback};
+use crate::l1_common::{
+    JsL1VfsTsfn, JsPtcToolSpec, JsPtcTsfn, NativeL1AbortHandle, build_l1_vfs, js_specs_to_core,
+    make_ptc_handler, parse_usage_tracker,
+};
 use crate::vfs::NativeVfs;
 
 const DEFAULT_NAPI_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -22,19 +25,24 @@ pub struct JsQuickJsExecOptions {
     pub env: Option<HashMap<String, String>>,
     pub stdin: Option<String>,
     pub argv: Option<Vec<String>>,
-    pub tool_names: Option<Vec<String>>,
+    pub ptc_tool_names: Option<Vec<String>>,
+    pub ptc_specs: Option<Vec<JsPtcToolSpec>>,
+    pub ptc_usage_json: Option<String>,
+    pub ptc_tools_display_dir: Option<String>,
     pub timeout_ms: Option<u32>,
     pub memory_limit_bytes: Option<u32>,
     pub max_stack_size_bytes: Option<u32>,
     pub max_output_bytes: Option<u32>,
+    pub allow_network: Option<bool>,
+    pub network_policy_json: Option<String>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
     pub on_stdout_chunk: Option<JsChunkTsfn>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
     pub on_stderr_chunk: Option<JsChunkTsfn>,
     #[napi(
-        ts_type = "(req: JsHostCommandRequest) => Promise<JsHostCommandResponse | null | undefined>"
+        ts_type = "(req: JsPtcToolRequest) => Promise<JsPtcToolResponse | null | undefined>"
     )]
-    pub host_handler: Option<JsHostCmdTsfn>,
+    pub ptc_handler: Option<JsPtcTsfn>,
     #[napi(ts_type = "(req: JsL1VfsRequest) => JsL1VfsResponse")]
     pub vfs_bridge: Option<JsL1VfsTsfn>,
 }
@@ -51,6 +59,8 @@ pub struct JsQuickJsExecResult {
     pub timed_out: bool,
     pub aborted: bool,
     pub duration_ms: f64,
+    pub network_blocked_count: u32,
+    pub network_blocked_targets: Vec<String>,
 }
 
 /// Execute JavaScript or TypeScript inside QuickJS-NG by delegating to `nanocell-core`.
@@ -68,14 +78,19 @@ pub async fn exec_quickjs(
         env: None,
         stdin: None,
         argv: None,
-        tool_names: None,
+        ptc_tool_names: None,
+        ptc_specs: None,
+        ptc_usage_json: None,
+        ptc_tools_display_dir: None,
         timeout_ms: None,
         memory_limit_bytes: None,
         max_stack_size_bytes: None,
         max_output_bytes: None,
+        allow_network: None,
+        network_policy_json: None,
         on_stdout_chunk: None,
         on_stderr_chunk: None,
-        host_handler: None,
+        ptc_handler: None,
         vfs_bridge: None,
     });
 
@@ -83,7 +98,19 @@ pub async fn exec_quickjs(
     let filename = opts.filename.unwrap_or_else(|| "agent-tool.js".to_string());
     let (stdout_cb, stdout_batcher) = make_batched_chunk_callback(opts.on_stdout_chunk);
     let (stderr_cb, stderr_batcher) = make_batched_chunk_callback(opts.on_stderr_chunk);
-    let host_handler: Option<HostCommandHandler> = make_host_handler(opts.host_handler);
+    let ptc_handler = make_ptc_handler(opts.ptc_handler);
+    let ptc_specs = match opts.ptc_specs {
+        Some(raw) => js_specs_to_core(raw)?,
+        None => Vec::new(),
+    };
+    let ptc_usage = parse_usage_tracker(opts.ptc_usage_json.as_deref())?;
+    let network_policy = match opts.network_policy_json.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(Arc::new(
+            serde_json::from_str::<NetworkPolicy>(raw)
+                .map_err(|e| Error::new(Status::InvalidArg, format!("Invalid networkPolicyJson: {e}")))?,
+        )),
+        _ => None,
+    };
 
     let res = core_exec_quickjs(
         code,
@@ -99,8 +126,13 @@ pub async fn exec_quickjs(
                 .into_iter()
                 .collect::<BTreeMap<_, _>>(),
             stdin: opts.stdin.unwrap_or_default(),
-            cli_tool_names: opts.tool_names.unwrap_or_default(),
-            ptc_tool_names: Vec::new(),
+            ptc_tool_names: opts.ptc_tool_names.unwrap_or_default(),
+            ptc_specs,
+            ptc_usage,
+            record_usage_on_dispatch: true,
+            ptc_tools_display_dir: opts
+                .ptc_tools_display_dir
+                .unwrap_or_else(|| "~/nanocell/tools".to_string()),
             timeout_ms: opts.timeout_ms.map(u64::from),
             memory_limit_bytes: opts
                 .memory_limit_bytes
@@ -116,9 +148,10 @@ pub async fn exec_quickjs(
                 .unwrap_or(DEFAULT_NAPI_MAX_OUTPUT_BYTES),
             on_stdout_chunk: stdout_cb,
             on_stderr_chunk: stderr_cb,
-            cli_handler: host_handler,
-            ptc_handler: None,
+            ptc_handler,
             abort_handle: abort_handle.map(NativeL1AbortHandle::inner),
+            allow_network: opts.allow_network.unwrap_or(true),
+            network_policy,
             // `@nanocell/runtime-quickjs` already wraps user code in an async IIFE before calling N-API.
             wrap_async_iife: false,
         },
@@ -146,5 +179,7 @@ pub async fn exec_quickjs(
         timed_out: res.timed_out,
         aborted: res.aborted,
         duration_ms: res.duration_ms,
+        network_blocked_count: res.network_blocked_count as u32,
+        network_blocked_targets: res.network_blocked_targets,
     })
 }

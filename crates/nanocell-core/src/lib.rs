@@ -4,6 +4,7 @@
 pub mod l1_common;
 pub mod monty;
 pub mod ptc;
+pub mod py_http;
 pub mod quickjs;
 pub mod session;
 pub mod staging;
@@ -18,9 +19,15 @@ pub use monty::{
 };
 pub use nanocell_engine::{DomainPattern, IpCidr, NetworkDeniedReason, NetworkPolicy};
 pub use ptc::{
-    DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcPayload, PtcRegistry,
-    PtcToolFuture, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
-    build_bash_ptc_bridge, generate_python_stubs, generate_typescript_stubs, is_valid_identifier,
+    DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_GROUP,
+    DEFAULT_PTC_NAMESPACE, PRESET_PTC_NAMESPACE, PTC_ALL_MAX_TOOLS,
+    PTC_ALL_MAX_TOOLS_PER_NAMESPACE, PTC_PROGRESSIVE_THRESHOLD, PTC_RECENCY_DECAY,
+    PtcJsonParseOptions, PtcPayload, PtcRegistry, PtcRenderedCatalog, PtcToolFuture,
+    PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec, PtcToolUsageEntry,
+    PtcUsageSnapshot, PtcUsageTracker, generate_ptc_tool_files, generate_python_stubs,
+    generate_typescript_stubs, is_valid_identifier, is_valid_js_property_name,
+    is_valid_python_identifier, parse_ptc_tools_json, parse_ptc_tools_value, resolve_ptc_spec,
+    sanitize_identifier_alias, select_tools_for_all,
 };
 pub use quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,

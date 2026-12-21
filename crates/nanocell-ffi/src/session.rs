@@ -4,7 +4,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use nanocell_core::{
-    NanocellSession, NetworkPolicy, PtcToolSpec, SessionConfig, SessionExecRequest, StagedToolSpec,
+    NanocellSession, NetworkPolicy, PtcJsonParseOptions, SessionConfig, SessionExecRequest,
+    StagedToolSpec, parse_ptc_tools_json,
 };
 
 use crate::buffer::{
@@ -172,8 +173,8 @@ pub unsafe extern "C" fn nanocell_session_register_ptc_tools(
         let sess = unsafe { &*session };
         // SAFETY: Caller passes valid UTF-8 JSON slice for this call.
         let raw = unsafe { str_from_raw(specs_json_ptr, specs_json_len) }?;
-        let specs = serde_json::from_str::<Vec<PtcToolSpec>>(raw)
-            .map_err(|e| format!("invalid PtcToolSpec[] JSON: {e}"))?;
+        let specs = parse_ptc_tools_json(raw, &PtcJsonParseOptions::default())
+            .map_err(|e| format!("invalid PTC tool definitions JSON: {e}"))?;
         sess.inner.register_ptc_tools(specs);
         Ok(())
     }));
@@ -206,8 +207,8 @@ pub unsafe extern "C" fn nanocell_session_replace_ptc_tools(
         } else {
             // SAFETY: Caller passes valid UTF-8 JSON slice for this call.
             let raw = unsafe { str_from_raw(specs_json_ptr, specs_json_len) }?;
-            serde_json::from_str::<Vec<PtcToolSpec>>(raw)
-                .map_err(|e| format!("invalid PtcToolSpec[] JSON: {e}"))?
+            parse_ptc_tools_json(raw, &PtcJsonParseOptions::default())
+                .map_err(|e| format!("invalid PTC tool definitions JSON: {e}"))?
         };
         sess.inner.replace_ptc_tools(specs);
         Ok(())

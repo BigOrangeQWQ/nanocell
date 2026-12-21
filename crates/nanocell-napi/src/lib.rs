@@ -35,7 +35,11 @@ pub use engine::{
     JsExecStats, JsHostCommandRequest, JsHostCommandResponse, JsRegisterWasmOptions,
     NativeAbortHandle, NativeEngine,
 };
-pub use l1_common::{JsL1VfsRequest, JsL1VfsResponse, NativeL1AbortHandle};
+pub use l1_common::{
+    JsL1VfsRequest, JsL1VfsResponse, JsPtcToolRequest, JsPtcToolResponse, JsPtcToolSpec,
+    NativeL1AbortHandle, generate_ptc_stubs, generate_ptc_tool_files, parse_ptc_tools_json,
+    render_ptc_all, render_ptc_namespace,
+};
 pub use monty::{JsMontyExecOptions, JsMontyExecResult, exec_monty};
 pub use quickjs::{JsQuickJsExecOptions, JsQuickJsExecResult, exec_quickjs};
 pub use vfs::{
