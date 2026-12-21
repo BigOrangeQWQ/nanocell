@@ -31,6 +31,12 @@ export interface AccessibleMountInfo {
   readonly kind: MountLayerKind;
   readonly hostDir?: string;
   readonly guestPath: string;
+  /**
+   * Optional display-only path used by the Host Access panel (for example `~/.dsh/preset-skills`
+   * for an extra mount placed inside the sandbox home). Never used for authorization or
+   * host-path resolution; `hostDir` remains the authoritative host source.
+   */
+  readonly displayPath?: string;
   readonly access: 'rw' | 'ro' | 'list';
   readonly editable: boolean;
 }

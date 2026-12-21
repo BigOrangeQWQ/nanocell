@@ -8,11 +8,13 @@ import type { NanocellService } from './service.js';
 interface AssembleContextLike {
   readonly session?: {
     readonly id?: string;
+    readonly header?: { readonly cwd?: string };
     readonly meta?: { readonly cwd?: string };
   };
   readonly agent?: {
     readonly session?: {
       readonly id?: string;
+      readonly header?: { readonly cwd?: string };
       readonly meta?: { readonly cwd?: string };
     };
   };
@@ -37,24 +39,22 @@ interface SystemPromptServiceLike {
 export const NANOCELL_PROMPT_SECTION_NAME = 'nanocell:sandbox';
 export const NANOCELL_PROMPT_CONTEXT_NAME = 'nanocell:workspace';
 
-/** Build the static Nanocell sandbox & workspace prompt section. */
+/** Build the static Nanocell sandbox guidance section (prompt-cache friendly). */
 export function buildNanocellPromptSection(svc: NanocellService): string {
   const cfg = svc.config;
   const workspaceGuest = joinPath(cfg.agentHome, 'workspace');
   const lines = [
-    '## Nanocell Sandbox Environment',
-    `- You are executing inside a Nanocell sandbox (WASI Bash 5 shell over an isolated virtual filesystem).`,
-    `- Default working directory & workspace: \`${workspaceGuest}\` (\`~/workspace\`). Shell commands and relative file paths start in this workspace by default. Relative paths, \`~/workspace/...\`, \`${workspaceGuest}/...\`, and the host workspace path all refer to the same live workspace files.`,
-    `- Temporary scratch directory: \`${cfg.tmpPath}\` is writable in memory and isolated from the host workspace.`,
-    `- Available CLI tools: all installed sandbox CLIs across execution tiers (L1/L2/L3) are mounted in the read-only virtual directory \`/usr/bin\`. Query available tools via \`ls /usr/bin\`, \`which <cmd>\`, or reading \`/usr/bin/<cmd>\` (which reports the backing tier) before assuming a command exists or is missing.`,
+    '## Nanocell Sandbox',
+    `- Isolated WASI Bash 5 environment. Relative paths, \`~/workspace\`, \`${workspaceGuest}\`, and the host workspace path all refer to the same live workspace.`,
+    '- Check available CLI tools via `ls /usr/bin` or `which <cmd>` (read `/usr/bin/<cmd>` for its tier).',
   ];
 
   if (cfg.browseHostRoot) {
     lines.push(
-      `- Host filesystem discovery: directories outside the workspace can be listed/inspected under \`${cfg.hostPrefix}/...\` (browse-only). Reading or writing outside the workspace requires user approval${
+      `- Outside the workspace, directories under \`${cfg.hostPrefix}\` can be browsed; ${
         cfg.provideAccessTool
-          ? ' — call `nanocell_request_host_access(path, access, reason)` to request `read` or `write` access to a host directory, or trigger an access attempt so it appears in the user\'s Host Access approval queue.'
-          : ' via the user\'s Host Access panel.'
+          ? 'when read/write approval is required, call `nanocell_request_host_access(path, access, reason)`.'
+          : 'read/write access is managed via the Host Access panel when approval is required.'
       }`
     );
   }
@@ -62,7 +62,7 @@ export function buildNanocellPromptSection(svc: NanocellService): string {
   return lines.join('\n');
 }
 
-/** Build the dynamic per-session workspace & active-grants runtime context snapshot. */
+/** Build the compact dynamic per-session workspace & active-grants runtime context. */
 export function buildNanocellRuntimeContext(
   svc: NanocellService,
   assembleCtx?: AssembleContextLike
@@ -71,7 +71,9 @@ export function buildNanocellRuntimeContext(
   const session = assembleCtx?.session ?? assembleCtx?.agent?.session;
   const sessionId = session?.id ? String(session.id) : undefined;
   const policy = svc.resolvePolicyForSession(sessionId);
-  const rawWorkspace = session?.meta?.cwd ?? policy.workspaceRoot;
+  const rawWorkspace =
+    session?.meta?.cwd ??
+    (svc.sandboxPolicyService ? policy.workspaceRoot : session?.header?.cwd ?? policy.workspaceRoot);
   let workspaceHost: string;
   try {
     workspaceHost = fs.realpathSync(rawWorkspace);
@@ -81,36 +83,39 @@ export function buildNanocellRuntimeContext(
   const workspaceGuest = joinPath(cfg.agentHome, 'workspace');
 
   const wsMode = policy.mode === 'read-only' ? 'ro' : 'rw';
-  const dshMode =
-    policy.mode === 'danger-full-access'
-      ? 'rw'
-      : policy.mode === 'read-only'
-        ? 'ro'
-        : cfg.dshHomeMode === 'cow'
-          ? 'rw'
-          : 'ro';
+  const tmpMode = policy.mode === 'read-only' ? 'ro' : 'rw';
 
-  const lines = [
-    `Nanocell sandbox paths (mode: ${policy.mode}):`,
-    `- Workspace (default CWD): ${workspaceGuest} (~/workspace) -> host: ${workspaceHost} (${wsMode})`,
-    `- DSH config: ${joinPath(cfg.agentHome, '.dsh')} (${dshMode})`,
-    `- Temp scratch: ${cfg.tmpPath} (${policy.mode === 'read-only' ? 'ro' : 'rw'}, ephemeral)`,
-    `- Available CLIs: /usr/bin (ro, virtual directory listing all available L1/L2/L3 CLI tools; inspect with \`ls /usr/bin\` or \`which <cmd>\`)`,
-  ];
+  const mounts: string[] = [`Scratch: ${cfg.tmpPath} (${tmpMode}, ephemeral)`];
+
+  if (cfg.mountDshHome) {
+    const dshMode =
+      policy.mode === 'danger-full-access'
+        ? 'rw'
+        : policy.mode === 'read-only'
+          ? 'ro'
+          : cfg.dshHomeMode === 'cow'
+            ? 'rw'
+            : 'ro';
+    mounts.push(`DSH config: ${joinPath(cfg.agentHome, '.dsh')} (${dshMode})`);
+  }
 
   if (cfg.browseHostRoot) {
-    if (policy.mode === 'danger-full-access') {
-      lines.push(`- Host filesystem root: ${cfg.hostPrefix} (rw, full access)`);
-    } else {
-      lines.push(
-        `- Host browse root: ${cfg.hostPrefix} (directory listing only; host reads/writes outside workspace require approval)`
-      );
-    }
+    mounts.push(
+      policy.mode === 'danger-full-access'
+        ? `Host root: ${cfg.hostPrefix} (rw, full access)`
+        : `Host root: ${cfg.hostPrefix} (list-only; approval required for read/write)`
+    );
   }
+
+  const lines = [
+    `Nanocell runtime (mode: ${policy.mode}):`,
+    `- Workspace (CWD): ${workspaceGuest} -> ${workspaceHost} (${wsMode})`,
+    `- ${mounts.join(' | ')}`,
+  ];
 
   const grants = policy.mode === 'danger-full-access' ? [] : svc.accessGrants.listGrants(sessionId);
   if (grants.length > 0) {
-    lines.push('- Authorized extra host folders (this session):');
+    lines.push('- Extra host grants:');
     for (const grant of grants) {
       const mode = grant.access === 'write' ? 'rw' : 'ro';
       const guestAlias = `${cfg.hostPrefix}${toPosixHostPath(grant.grantDir)}`;

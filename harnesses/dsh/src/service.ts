@@ -2,11 +2,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Context, Service } from '@deepseek-ai/cordis';
 import type z from '@deepseek-ai/schemastery';
-import { resolveDshHome } from '@deepseek-ai/dsh-home-paths';
+import { resolveAgentsHome, resolveDshHome } from '@deepseek-ai/dsh-home-paths';
 import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandbox';
 import type SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy';
 import {
   joinPath,
+  normalizePath,
   type AuditSink,
   type HostMountMode,
   type NanocellPolicyView,
@@ -29,9 +30,12 @@ import {
   type MountAccessLevel,
   type RequestHostAccessResult,
 } from '@nanocell/harness-runtime';
+import { configureSharedNativeEngine } from '@nanocell/core';
 import {
   NanocellPluginConfigSchema,
+  disabledWasmFromConfig,
   resolvePluginConfig,
+  type NanocellExtraMountConfig,
   type NanocellPluginConfig,
   type ResolvedNanocellPluginConfig,
 } from './config.js';
@@ -51,6 +55,8 @@ import {
   type AccessSetGrantParams,
   type AccessibleMountInfo,
 } from './protocol.js';
+import { resolveDshSkillsDir } from './skill-mounts.js';
+import { applyWasmHmrChange } from './wasm-hmr.js';
 
 export const DEFAULT_SESSION_KEY = '__default__';
 
@@ -88,8 +94,19 @@ interface ConnectionLike {
   };
 }
 
+interface SessionLike {
+  readonly id?: string;
+  readonly header?: { readonly cwd?: string };
+  readonly meta?: { readonly cwd?: string };
+}
+
 interface SessionsLike {
   get?(sessionId: string): unknown;
+  list?(): Iterable<unknown>;
+}
+
+interface WorkingDirectoryLike {
+  get?(session: unknown): string | undefined;
 }
 
 /**
@@ -118,7 +135,14 @@ export class NanocellService extends Service {
 
   constructor(ctx: Context, rawConfig: NanocellPluginConfig = {}) {
     super(ctx, 'nanocell');
-    this.config = resolvePluginConfig(rawConfig);
+    const baseConfig = resolvePluginConfig(rawConfig);
+    const profileContext = this.ctx.get('profileContext') as
+      | { readonly installAnchor?: string }
+      | undefined;
+    this.config = {
+      ...baseConfig,
+      extraMounts: buildEffectiveExtraMounts(baseConfig, profileContext?.installAnchor),
+    };
 
     const dshHomeDir = this.config.mountDshHome
       ? resolveDshHome(this.config.dshHome)
@@ -141,6 +165,11 @@ export class NanocellService extends Service {
         this.revokeGrantFromActiveCells(sessionId, grantDir);
       },
     });
+
+    const disabledWasm = disabledWasmFromConfig(this.config.wasm);
+    if (this.config.useNative && disabledWasm.length > 0) {
+      configureSharedNativeEngine({ disabledWasm });
+    }
 
     this.manager = new HarnessCellManager({
       dshHomeDir,
@@ -171,6 +200,16 @@ export class NanocellService extends Service {
         }),
       'nanocell:access-events'
     );
+
+    // WASI component hot reload: DSH HMR emits `hmr/change` for watched non-module
+    // files (the dev hmr row includes `packages/runtime-brush/wasm`). Reset the
+    // process-wide shared engine so the next command re-reads the rebuilt component,
+    // without disposing cells or interrupting executions already in flight.
+    this.ctx.on('hmr/change', (url) => {
+      void applyWasmHmrChange(url).catch((error) => {
+        this.ctx.logger.warn('nanocell: failed to reload rebuilt WASM component: %s', error);
+      });
+    });
 
     // Register authenticated owner-only RPC channel whenever BOTH DSH `connection`
     // and `webServer` services are active (`connection.rpc.handle` registers a route
@@ -263,6 +302,71 @@ export class NanocellService extends Service {
   }
 
   /**
+   * Look up the live DSH session whose workspace root is the most specific (longest-prefix)
+   * ancestor of `hostPath`, consulting `ctx.sessions`, `ctx.workingDirectory`, and `ctx.sandboxPolicy`.
+   *
+   * Returns `undefined` when `ctx.sessions` is absent/empty or no live session's workspace
+   * covers `hostPath`.
+   */
+  resolveSessionPolicyForPath(
+    hostPath: string
+  ): { policy: SandboxExecutionPolicy; workspacePosix: string } | undefined {
+    const sessions = this.ctx.get('sessions') as SessionsLike | undefined;
+    if (!sessions || typeof sessions.list !== 'function') {
+      return undefined;
+    }
+
+    const lookupPosix = toPosixHostPath(this.canonicalizeHostPath(hostPath));
+    const policySvc = this.sandboxPolicyService;
+    const workingDirSvc = this.ctx.get('workingDirectory') as WorkingDirectoryLike | undefined;
+
+    let best: { policy: SandboxExecutionPolicy; workspacePosix: string } | undefined;
+
+    for (const raw of sessions.list()) {
+      const session = raw as SessionLike | undefined;
+      if (!session || typeof session !== 'object') continue;
+
+      let policy: SandboxExecutionPolicy | undefined;
+      if (policySvc) {
+        try {
+          policy = policySvc.resolve({ session: session as never });
+        } catch {
+          continue;
+        }
+      }
+
+      const explicitCwd =
+        workingDirSvc?.get?.(session) ?? session.header?.cwd ?? session.meta?.cwd;
+
+      const workspaceRoot = policy?.workspaceRoot ?? explicitCwd;
+      if (!workspaceRoot || !path.isAbsolute(workspaceRoot)) continue;
+
+      const canonicalWs = this.canonicalizeHostPath(workspaceRoot);
+      const wsPosix = toPosixHostPath(canonicalWs);
+      if (!isSubpathOrEqual(lookupPosix, wsPosix)) continue;
+
+      if (!fs.existsSync(canonicalWs)) continue;
+      try {
+        if (!fs.statSync(canonicalWs).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+
+      const effectivePolicy: SandboxExecutionPolicy = policy ?? {
+        mode: this.config.mode,
+        workspaceRoot: canonicalWs,
+        ...(session.id ? { sessionId: session.id as never } : {}),
+      };
+
+      if (!best || wsPosix.length >= best.workspacePosix.length) {
+        best = { policy: effectivePolicy, workspacePosix: wsPosix };
+      }
+    }
+
+    return best;
+  }
+
+  /**
    * Acquire or reuse the {@link HarnessCell} for a resolved execution policy,
    * assigning it a stable opaque `cellId` for `FsTargetKey` routing and ensuring
    * any already-approved session write grants are mounted.
@@ -276,7 +380,9 @@ export class NanocellService extends Service {
       sessionId: resolved.sessionId ? String(resolved.sessionId) : undefined,
       additionalWritableRoots: resolved.additionalWritableRoots,
     });
-    this.sessionIdByCell.set(cell, sessionKey);
+    if (sessionKey !== DEFAULT_SESSION_KEY || !this.sessionIdByCell.has(cell)) {
+      this.sessionIdByCell.set(cell, sessionKey);
+    }
 
     // Ensure any active session write grants are mounted as CoW overlays on this cell
     for (const grant of this.accessGrants.listGrants(sessionKey)) {
@@ -389,6 +495,22 @@ export class NanocellService extends Service {
     });
   }
 
+  /**
+   * Display-only sandbox alias for extras mounted inside the guest filesystem
+   * (e.g. `/home/agent/.dsh/preset-skills` -> `~/.dsh/preset-skills`), analogous to the
+   * `~/workspace` alias. `hostDir` remains the real mount source for access control.
+   */
+  private mountDisplayPath(entry: ManagedMountEntry): string | undefined {
+    if (entry.kind !== 'extra-host') return undefined;
+    const guestPath = entry.canonicalGuestPath;
+    if (isSubpathOrEqual(guestPath, this.config.hostPrefix)) return undefined;
+    if (guestPath === this.config.agentHome) return '~';
+    if (isSubpathOrEqual(guestPath, this.config.agentHome)) {
+      return `~/${guestPath.slice(this.config.agentHome.length + 1)}`;
+    }
+    return guestPath;
+  }
+
   /** List non-grant base accessible mounts for display in the Access Panel. */
   listAccessibleMounts(sessionId?: string): AccessibleMountInfo[] {
     const out: AccessibleMountInfo[] = [];
@@ -432,10 +554,12 @@ export class NanocellService extends Service {
         } else {
           access = this.isConfiguredCowExtraMount(entry.hostDir) ? 'rw' : 'ro';
         }
+        const displayPath = this.mountDisplayPath(entry);
         out.push({
           kind: entry.kind,
           hostDir: entry.hostDir,
           guestPath: entry.canonicalGuestPath,
+          ...(displayPath ? { displayPath } : {}),
           access,
           editable: false,
         });
@@ -941,7 +1065,22 @@ export class NanocellService extends Service {
     try {
       return fs.realpathSync(resolved);
     } catch {
-      return resolved;
+      // Walk up to the deepest existing ancestor so non-existent files under symlinked
+      // roots (e.g. macOS `/var/...` -> `/private/var/...`) still match canonical mounts.
+      let cursor = resolved;
+      const tail: string[] = [];
+      while (true) {
+        const parent = path.dirname(cursor);
+        if (parent === cursor) return resolved;
+        tail.push(path.basename(cursor));
+        cursor = parent;
+        try {
+          const real = fs.realpathSync(cursor);
+          return path.join(real, ...tail.reverse());
+        } catch {
+          // continue walking up
+        }
+      }
     }
   }
 
@@ -971,4 +1110,96 @@ export class NanocellService extends Service {
       throw new Error('NanocellService has been disposed');
     }
   }
+}
+
+function directoryExists(dir: string): boolean {
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function hostPathKey(dir: string): string {
+  let resolved = path.resolve(dir);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    // Missing path: fall back to the lexical spelling.
+  }
+  const posix = toPosixHostPath(resolved);
+  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+}
+
+/**
+ * Merge the configured `extraMounts` with the default read-only skill roots:
+ * the shared agents home (`$DSH_AGENTS_HOME` / `~/.agents`), the real `~/.dsh/skills`
+ * user-dsh root, and DSH's built-in `@deepseek-ai/dsh-agent-preset/skills` directory.
+ * The built-in skills live at `.dsh/preset-skills` so they cannot shadow the user root.
+ * Explicit mounts win on duplicate host directories or guest paths.
+ */
+function buildEffectiveExtraMounts(
+  config: ResolvedNanocellPluginConfig,
+  installAnchor?: string
+): NanocellExtraMountConfig[] {
+  const mounts: NanocellExtraMountConfig[] = [...config.extraMounts];
+
+  const hasHost = (hostDir: string): boolean => {
+    const key = hostPathKey(hostDir);
+    return mounts.some((mount) => hostPathKey(mount.hostDir) === key);
+  };
+  const hasGuest = (guestPath: string): boolean => {
+    const normalized = normalizePath(guestPath);
+    return mounts.some(
+      (mount) => mount.guestPath !== undefined && normalizePath(mount.guestPath) === normalized
+    );
+  };
+  const add = (hostDir: string, mode: 'ro' | 'cow', guestPath: string): void => {
+    if (!directoryExists(hostDir) || hasHost(hostDir) || hasGuest(guestPath)) return;
+    mounts.push({ hostDir, mode, guestPath });
+  };
+
+  if (config.mountAgentsHome) {
+    add(
+      resolveAgentsHome(config.agentsHome),
+      config.agentsHomeMode,
+      config.agentsHomeGuestPath ?? joinPath(config.agentHome, '.agents')
+    );
+  }
+
+  if (config.mountDshHome) {
+    // DSH's user-dsh skill root: create the real host `~/.dsh/skills` when missing so the
+    // default read-only mount always has a place to attach, then mount it at its canonical
+    // guest path separately from the built-in preset-skills mount.
+    const dshHomeDir = resolveDshHome(config.dshHome);
+    if (directoryExists(dshHomeDir)) {
+      const userSkillsDir = path.join(dshHomeDir, 'skills');
+      if (!directoryExists(userSkillsDir)) {
+        try {
+          fs.mkdirSync(userSkillsDir, { recursive: true });
+        } catch {
+          // Leave the default mount disabled when the host directory cannot be created.
+        }
+      }
+      add(userSkillsDir, 'ro', joinPath(config.agentHome, '.dsh', 'skills'));
+    }
+  }
+
+  if (config.mountDshSkills) {
+    const skillsDir = resolveDshSkillsDir({
+      configured: config.dshSkillsDir,
+      installAnchor,
+      env: process.env,
+      anchors: [process.argv[1], import.meta.url],
+    });
+    if (skillsDir) {
+      add(
+        skillsDir,
+        config.dshSkillsMode,
+        config.dshSkillsGuestPath ?? joinPath(config.agentHome, '.dsh', 'preset-skills')
+      );
+    }
+  }
+
+  return mounts;
 }

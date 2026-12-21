@@ -2,7 +2,9 @@
 export const en = {
   title: 'Host Access',
   guide: 'Approve or adjust host folder permissions outside the workspace',
-  subtitle: 'Browsing /host is open; reads and writes outside the workspace require approval.',
+  subtitleReadOnly: 'Read-only mode: workspace, DSH config, fixed mounts, and /tmp are read-only; /host is browse-only.',
+  subtitleWorkspaceWrite: 'Browsing /host is open; reads and writes outside the workspace require approval.',
+  subtitleFullAccess: 'Full access: files on the host can be read and written without approval.',
   refresh: 'Refresh',
   queueTitle: 'Permission Denied Queue',
   queueMore: '+{count} more in queue',
@@ -52,6 +54,8 @@ export const en = {
   collapsePath: 'Collapse intermediate folders',
   expandFolder: 'Expand folder',
   collapseFolder: 'Collapse folder',
+  copyPath: 'Copy path',
+  pathCopied: 'Copied',
   virtualScopes: 'Sandbox Scopes',
   modeReadOnly: 'Read Only',
   modeWorkspaceWrite: 'Workspace Write',
@@ -65,7 +69,9 @@ export type NanocellDictionary = Record<NanocellLocaleKey, string>;
 export const zh: NanocellDictionary = {
   title: '宿主机权限',
   guide: '审批或切换工作区外宿主机目录的会话级权限',
-  subtitle: '默认可浏览 /host 目录结构；读写工作区外文件需授权。',
+  subtitleReadOnly: '仅可查看：工作区、DSH 配置、固定挂载与 /tmp 均为只读；/host 仅可浏览。',
+  subtitleWorkspaceWrite: '默认可浏览 /host 目录结构；读写工作区外文件需授权。',
+  subtitleFullAccess: '完全权限：可直接读写宿主机文件，无需授权。',
   refresh: '刷新',
   queueTitle: '待审批队列',
   queueMore: '队列中还有 {count} 条',
@@ -115,6 +121,8 @@ export const zh: NanocellDictionary = {
   collapsePath: '折叠中间目录',
   expandFolder: '展开目录',
   collapseFolder: '折叠目录',
+  copyPath: '复制路径',
+  pathCopied: '已复制',
   virtualScopes: '沙箱内置范围',
   modeReadOnly: '仅可查看',
   modeWorkspaceWrite: '工作区内修改',
@@ -146,4 +154,13 @@ export function formatMessage(
 export function createFallbackTranslate(lang?: string): NanocellTranslate {
   const dict = lang?.toLowerCase().startsWith('zh') ? zh : en;
   return (key, params) => formatMessage(dict, key, params);
+}
+
+/** Pick the mode-accurate subtitle shown under the Host Access panel title. */
+export function subtitleKeyForMode(
+  mode: 'read-only' | 'workspace-write' | 'danger-full-access' | undefined
+): 'subtitleReadOnly' | 'subtitleWorkspaceWrite' | 'subtitleFullAccess' {
+  if (mode === 'danger-full-access') return 'subtitleFullAccess';
+  if (mode === 'read-only') return 'subtitleReadOnly';
+  return 'subtitleWorkspaceWrite';
 }
