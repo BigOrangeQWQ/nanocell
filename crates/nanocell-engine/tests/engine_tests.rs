@@ -468,53 +468,42 @@ async fn pooling_allocator_bench_and_4mb_zero_copy_stream() {
 }
 
 #[tokio::test]
-async fn monty_wasm_python3_in_l2_pipelines_and_policy() {
+async fn native_command_override_in_l2_pipelines_and_masking() {
     let engine = make_engine();
-    assert!(engine.registry().has("python3"), "monty.wasm must register python3");
-    assert!(engine.registry().has("python"), "monty.wasm must register python");
+    assert!(!engine.registry().has("monty-removed"), "sanity");
 
-    let inner = SqliteVfs::in_memory().unwrap();
-    let policy = PolicyVfs::new(
-        inner,
-        PolicyVfsOptions {
-            rules: vec![
-                FsPolicyRule {
-                    prefix: "/work/secrets".into(),
-                    access: FsAccessLevel::Deny,
-                },
-                FsPolicyRule {
-                    prefix: "/work/ro".into(),
-                    access: FsAccessLevel::Ro,
-                },
-            ],
-            default_access: FsAccessLevel::Rw,
-            on_audit: None,
-        },
-    )
-    .unwrap();
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(policy)));
-    {
-        let mut g = vfs.lock().unwrap();
-        g.mkdir("/work", nanocell_vfs::MkdirOptions { recursive: true, mode: None }).unwrap();
-        g.write_file("/work/nums.json", b"[10, 20, 30]\n", WriteFileOptions::default()).unwrap();
-        g.write_file(
-            "/work/sum.py",
-            b"import json\nfrom pathlib import Path\nnums = json.loads(Path('/work/nums.json').read_text())\nPath('/work/out.txt').write_text(str(sum(nums)))\nprint(f'sum={sum(nums)}')\n",
-            WriteFileOptions::default(),
-        ).unwrap();
-    }
+    let handler: nanocell_engine::NativeCommandHandler = Arc::new(|inv| {
+        Box::pin(async move {
+            let stdin = inv.stdin.drain_all_async().await;
+            let msg = format!(
+                "NATIVE:{}:{}:{}\n",
+                inv.command,
+                inv.args.join(","),
+                String::from_utf8_lossy(&stdin).trim()
+            );
+            let _ = inv.stdout.write_all_async(msg.as_bytes()).await;
+            0
+        })
+    });
+    engine
+        .registry()
+        .register_native_command("custom-l1", "test-native", Arc::clone(&handler));
+    assert!(engine.registry().has("custom-l1"));
 
+    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+    vfs.lock()
+        .unwrap()
+        .mkdir("/work", nanocell_vfs::MkdirOptions { recursive: true, mode: None })
+        .unwrap();
+
+    // 1. Registry NativeCommand works in pipelines, `which`, and `env`
     let r = engine
         .exec_bash(
             Arc::clone(&vfs),
             r#"
-            python3 -V
-            python3 -c "import json; print(json.dumps({'ok': True}))" | jq -r .ok
-            python3 /work/sum.py
-            printf "1,2,3,4" | python3 -c 'print(sum(int(x) for x in stdin_text.split(",")))'
-            printf "print(6*7)\n" | python
-            python3 -c 'from pathlib import Path; Path("/work/secrets/k.txt").read_text()' 2>/dev/null || echo "DENY_OK"
-            python3 -c 'from pathlib import Path; Path("/work/ro/x.txt").write_text("no")' 2>/dev/null || echo "RO_OK"
+            which custom-l1
+            printf "hello" | custom-l1 a b
+            env FOO=1 custom-l1 x
             "#,
             ExecOptions {
                 cwd: "/work".to_string(),
@@ -524,42 +513,26 @@ async fn monty_wasm_python3_in_l2_pipelines_and_policy() {
         .await
         .unwrap();
     assert_eq!(r.exit_code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
-    assert!(r.stdout.contains("Python 3.12.0 (nanocell-monty)"), "stdout={}", r.stdout);
-    assert!(r.stdout.contains("true\n"), "stdout={}", r.stdout);
-    assert!(r.stdout.contains("sum=60\n"), "stdout={}", r.stdout);
-    assert!(r.stdout.contains("10\n"), "stdout={}", r.stdout);
-    assert!(r.stdout.contains("42\n"), "stdout={}", r.stdout);
-    assert!(r.stdout.contains("DENY_OK\n"), "stdout={}", r.stdout);
-    assert!(r.stdout.contains("RO_OK\n"), "stdout={}", r.stdout);
-    assert_eq!(vfs.lock().unwrap().read_text_file("/work/out.txt").unwrap(), "60");
+    assert!(r.stdout.contains("/usr/bin/custom-l1\n"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("NATIVE:custom-l1:a,b:hello\n"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("NATIVE:custom-l1:x:\n"), "stdout={}", r.stdout);
 
-    // Epoch hard timeout + atomic rollback on infinite Python loop
-    let t0 = std::time::Instant::now();
-    let timeout_res = engine
+    // 2. Per-exec `native_commands` masking (`None`) hides the registry command
+    let mut masked = std::collections::HashMap::new();
+    masked.insert("custom-l1".to_string(), None);
+    let masked_res = engine
         .exec_bash(
             Arc::clone(&vfs),
-            r#"python3 -c 'from pathlib import Path; Path("/work/out.txt").write_text("dirty");
-while True:
-    pass'"#,
+            "custom-l1 a",
             ExecOptions {
                 cwd: "/work".to_string(),
-                timeout_ms: Some(80),
-                atomic: true,
+                native_commands: masked,
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert!(timeout_res.timed_out);
-    assert_eq!(timeout_res.exit_code, 124);
-    let max_timeout_ms = if std::env::var_os("CI").is_some() {
-        5000
-    } else {
-        2000
-    };
-    assert!(t0.elapsed().as_millis() < max_timeout_ms);
-    assert_eq!(vfs.lock().unwrap().read_text_file("/work/out.txt").unwrap(), "60");
-    println!("[monty.wasm L2 python3] all checks + epoch timeout rollback passed in {:.2}ms!", t0.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(masked_res.exit_code, 127);
 }
 
 #[tokio::test]
@@ -1551,4 +1524,87 @@ async fn l2_git_wasm_readonly_extended_subcommands() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn register_wasip3_supports_wasi_http_aliases_and_rejects_core_modules() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let engine = make_engine();
+
+    // 1. Core Wasm module (layer 0) must be rejected with a clear WASI 0.3 diagnostic
+    let core_empty = b"\x00asm\x01\x00\x00\x00";
+    let err = engine
+        .register_wasip3_bytes("bad-core", core_empty, RegisterWasmOptions::default())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("WASI 0.3 (wasm32-wasip3) Component"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Dynamically register a WASI 0.3 HTTP component (`curl.wasm`) under custom command + alias
+    let curl_path = wasm_dir().join("curl.wasm");
+    engine
+        .register_wasip3_file(
+            "my-fetch",
+            &curl_path,
+            RegisterWasmOptions {
+                argv_prefix: None,
+                component_name: Some("custom-http-cli".to_string()),
+                aliases: vec!["my-fetch-alias".to_string()],
+            },
+        )
+        .unwrap();
+    assert!(engine.registry().has("my-fetch"));
+    assert!(engine.registry().has("my-fetch-alias"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nwasip3-ok\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+    let ok = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            &format!("my-fetch -s http://{addr}/a && my-fetch-alias -s http://{addr}/b"),
+            ExecOptions {
+                allow_network: true,
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.exit_code, 0, "stderr={}", ok.stderr);
+    assert_eq!(ok.stdout, "wasip3-ok\nwasip3-ok\n");
+
+    // 3. NetworkPolicy blocks the dynamically registered WASI 0.3 HTTP plugin and records telemetry
+    let blocked = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            &format!("my-fetch -s http://{addr}/denied"),
+            ExecOptions {
+                allow_network: false,
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(blocked.exit_code, 0);
+    assert!(blocked.network_blocked_count >= 1);
+
+    server.abort();
 }
