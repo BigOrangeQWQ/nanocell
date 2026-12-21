@@ -81,7 +81,9 @@ if (fromDist) {
     const ext = `.${hostInfo.archiveExt}`;
     ffiArchive = findSingleArchive(
       path.join(repoRoot, 'dist/ffi'),
-      (name) => name.startsWith('nanocell-ffi-') && name.endsWith(`-${tag}${ext}`),
+      (name) =>
+        name.startsWith('nanocell-ffi-') &&
+        (name.endsWith(`-${tag}${ext}`) || name.endsWith(`-${tag}-min${ext}`)),
       `FFI (${tag})`
     );
     if (!ffiArchive) {

@@ -514,30 +514,38 @@ export interface NativeAddonBinding {
 
 let cachedBinding: NativeAddonBinding | null = null;
 
-function resolvePlatformTriple(): { platformTag: string; packageName: string } {
+function resolvePlatformTriple(): {
+  platformTag: string;
+  packageName: string;
+  minPackageName: string;
+} {
   const { platform, arch } = process;
   if (platform === 'darwin' && arch === 'arm64') {
     return {
       platformTag: 'darwin-arm64',
       packageName: '@nanocell/native-darwin-arm64',
+      minPackageName: '@nanocell/native-min-darwin-arm64',
     };
   }
   if (platform === 'linux' && arch === 'x64') {
     return {
       platformTag: 'linux-x64-gnu',
       packageName: '@nanocell/native-linux-x64-gnu',
+      minPackageName: '@nanocell/native-min-linux-x64-gnu',
     };
   }
   if (platform === 'linux' && arch === 'arm64') {
     return {
       platformTag: 'linux-arm64-gnu',
       packageName: '@nanocell/native-linux-arm64-gnu',
+      minPackageName: '@nanocell/native-min-linux-arm64-gnu',
     };
   }
   if (platform === 'win32' && arch === 'x64') {
     return {
       platformTag: 'win32-x64-msvc',
       packageName: '@nanocell/native-win32-x64-msvc',
+      minPackageName: '@nanocell/native-min-win32-x64-msvc',
     };
   }
   throw new Error(
@@ -552,7 +560,13 @@ export function loadNativeBinding(): NativeAddonBinding {
 
   const req = createRequire(import.meta.url);
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const { platformTag, packageName } = resolvePlatformTriple();
+  const { platformTag, packageName, minPackageName } = resolvePlatformTriple();
+
+  const envPath = process.env.NANOCELL_NATIVE_PATH?.trim();
+  if (envPath) {
+    cachedBinding = req(path.resolve(envPath)) as NativeAddonBinding;
+    return cachedBinding;
+  }
 
   const localCandidates = [
     path.resolve(__dirname, `../native/nanocell.${platformTag}.node`),
@@ -565,6 +579,15 @@ export function loadNativeBinding(): NativeAddonBinding {
     if (fs.existsSync(p)) {
       cachedBinding = req(p) as NativeAddonBinding;
       return cachedBinding;
+    }
+  }
+
+  for (const pkg of [packageName, minPackageName]) {
+    try {
+      cachedBinding = req(pkg) as NativeAddonBinding;
+      return cachedBinding;
+    } catch {
+      // Try next optional native package candidate
     }
   }
 

@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ''
+      include_minify:
+        description: 'Also build and package size-optimized release-min artifacts and @nanocell/lite-core'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -227,6 +232,177 @@ jobs:
             dist/ffi/*.zip
           if-no-files-found: error
 
+  build-minify-linux:
+    name: Build Minify Linux (${{ matrix.platform_tag }}, glibc 2.28)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ${{ matrix.container }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
+            target: x86_64-unknown-linux-gnu
+            platform_tag: linux-x64-gnu
+          - os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+            target: aarch64-unknown-linux-gnu
+            platform_tag: linux-arm64-gnu
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-min-${{ matrix.platform_tag }}-manylinux228
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build minified native N-API addon (${{ matrix.target }})
+        run: node packages/native/scripts/build-native.mjs --target ${{ matrix.target }} --minify
+
+      - name: Build and package minified C-ABI FFI SDK (${{ matrix.target }})
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: node scripts/build-ffi.mjs --target "$TARGET_TRIPLE" --version "$RELEASE_VERSION" --glibc-baseline 2.28 --minify --archive
+
+      - name: Verify glibc <= 2.28 symbol baseline (minify)
+        env:
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const tag = process.env.PLATFORM_TAG;
+            const ver = process.env.RELEASE_VERSION;
+            const files = [
+              `packages/native/npm/${tag}/nanocell.${tag}.node`,
+              `dist/ffi/nanocell-ffi-${ver}-${tag}-min/lib/libnanocell_ffi.so`,
+            ];
+            for (const f of files) {
+              const out = execFileSync("objdump", ["-T", f], { encoding: "utf8" });
+              const unique = [...new Set([...out.matchAll(/GLIBC_(\d+\.\d+(?:\.\d+)?)/g)].map((m) => m[1]))];
+              const bad = unique.filter((v) => {
+                const [maj, min, patch = 0] = v.split(".").map(Number);
+                return maj > 2 || (maj === 2 && min > 28) || (maj === 2 && min === 28 && patch > 0);
+              });
+              if (bad.length > 0) {
+                throw new Error(`${f} requires glibc > 2.28: ${bad.sort().join(", ")}`);
+              }
+              console.log(`[glibc-check-min] OK: ${f}`);
+            }
+          '
+
+      - name: Run C11 FFI smoke test (minify)
+        run: node scripts/test-ffi-smoke.mjs --from-dist
+
+      - name: Stage minified N-API filename
+        env:
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
+        run: |
+          mkdir -p dist/native-min
+          cp "packages/native/npm/${PLATFORM_TAG}/nanocell.${PLATFORM_TAG}.node" "dist/native-min/nanocell.${PLATFORM_TAG}.min.node"
+
+      - name: Upload minified native N-API binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-min-${{ matrix.platform_tag }}
+          path: dist/native-min/nanocell.${{ matrix.platform_tag }}.min.node
+          if-no-files-found: error
+
+      - name: Upload minified C-ABI FFI SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffi-min-${{ matrix.platform_tag }}
+          path: dist/ffi/*-min.tar.gz
+          if-no-files-found: error
+
+  build-minify-desktop:
+    name: Build Minify Desktop (${{ matrix.platform_tag }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform_tag: darwin-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform_tag: win32-x64-msvc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-min-${{ matrix.platform_tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup MSVC developer environment
+        if: ${{ runner.os == 'Windows' }}
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build minified native N-API addon (${{ matrix.target }})
+        run: node packages/native/scripts/build-native.mjs --target ${{ matrix.target }} --minify
+
+      - name: Build and package minified C-ABI FFI SDK (${{ matrix.target }})
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node -e "const { execFileSync } = require('node:child_process'); execFileSync('node', ['scripts/build-ffi.mjs', '--target', process.env.TARGET_TRIPLE, '--version', process.env.RELEASE_VERSION, '--minify', '--archive'], { stdio: 'inherit' });"
+
+      - name: Run C11 FFI smoke test (minify)
+        run: node scripts/test-ffi-smoke.mjs --from-dist
+
+      - name: Stage minified N-API filename
+        env:
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
+        run: |
+          node -e "const fs=require('node:fs'); fs.mkdirSync('dist/native-min',{recursive:true}); const t=process.env.PLATFORM_TAG; fs.copyFileSync('packages/native/npm/'+t+'/nanocell.'+t+'.node','dist/native-min/nanocell.'+t+'.min.node');"
+
+      - name: Upload minified native N-API binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-min-${{ matrix.platform_tag }}
+          path: dist/native-min/nanocell.${{ matrix.platform_tag }}.min.node
+          if-no-files-found: error
+
+      - name: Upload minified C-ABI FFI SDK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffi-min-${{ matrix.platform_tag }}
+          path: |
+            dist/ffi/*-min.tar.gz
+            dist/ffi/*-min.zip
+          if-no-files-found: error
+
   package-toolbox:
     name: Package L2 WASI 0.3 Toolbox
     needs: [prepare]
@@ -242,12 +418,26 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Package platform-independent L2 toolbox
+      - name: Install Binaryen (wasm-opt v134) for minified L2 toolbox
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz \
+            | tar -xz -C /tmp
+          echo "/tmp/binaryen-version_134.a/bin" >> "$GITHUB_PATH"
+          /tmp/binaryen-version_134.a/bin/wasm-opt --version
+
+      - name: Package platform-independent L2 toolbox (standard + minified)
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          INCLUDE_MINIFY: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
         run: |
           node scripts/package-toolbox.mjs --version "$RELEASE_VERSION"
-          unzip -t dist/toolbox/nanocell-l2-toolbox-*.zip
+          unzip -t "dist/toolbox/nanocell-l2-toolbox-${RELEASE_VERSION}.zip"
+          if [[ "$INCLUDE_MINIFY" == "true" ]]; then
+            node scripts/optimize-l2-wasm.mjs --out-dir dist/wasm-min
+            node scripts/package-toolbox.mjs --version "$RELEASE_VERSION" --wasm-dir dist/wasm-min --suffix -min
+            unzip -t "dist/toolbox/nanocell-l2-toolbox-${RELEASE_VERSION}-min.zip"
+          fi
 
       - name: Upload L2 toolbox artifacts
         uses: actions/upload-artifact@v4
@@ -256,15 +446,24 @@ jobs:
           path: |
             dist/toolbox/nanocell-l2-toolbox-*.tar.gz
             dist/toolbox/nanocell-l2-toolbox-*.zip
-            dist/toolbox/toolbox-manifest.json
+            dist/toolbox/toolbox-manifest*.json
+          if-no-files-found: error
+
+      - name: Upload minified L2 wasm directory for @nanocell/lite-core
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-min
+          path: dist/wasm-min/*.wasm
           if-no-files-found: error
 
   publish:
     name: Publish npm & GitHub Release
+    if: ${{ always() && needs.prepare.result == 'success' && needs.build-native-linux.result == 'success' && needs.build-native-desktop.result == 'success' && needs.package-toolbox.result == 'success' && (needs.build-minify-linux.result == 'success' || needs.build-minify-linux.result == 'skipped') && (needs.build-minify-desktop.result == 'success' || needs.build-minify-desktop.result == 'skipped') }}
     permissions:
       contents: write
       id-token: write
-    needs: [prepare, build-native-linux, build-native-desktop, package-toolbox]
+    needs: [prepare, build-native-linux, build-native-desktop, build-minify-linux, build-minify-desktop, package-toolbox]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -312,6 +511,21 @@ jobs:
           merge-multiple: true
           path: dist/release-assets
 
+      - name: Download minified N-API binaries (when enabled)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-min-*
+          merge-multiple: true
+          path: dist/native-min
+
+      - name: Download minified L2 wasm directory (when enabled)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-min
+          path: dist/wasm-min
+
       - name: Download L2 toolbox bundle
         uses: actions/download-artifact@v4
         with:
@@ -319,6 +533,8 @@ jobs:
           path: dist/release-assets
 
       - name: Stage N-API binaries & compute SHA256SUMS.txt
+        env:
+          INCLUDE_MINIFY: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
         run: |
           cp \
             packages/native/npm/darwin-arm64/nanocell.darwin-arm64.node \
@@ -326,6 +542,9 @@ jobs:
             packages/native/npm/linux-arm64-gnu/nanocell.linux-arm64-gnu.node \
             packages/native/npm/win32-x64-msvc/nanocell.win32-x64-msvc.node \
             dist/release-assets/
+          if [[ "$INCLUDE_MINIFY" == "true" ]]; then
+            cp dist/native-min/nanocell.*.min.node dist/release-assets/
+          fi
           node scripts/generate-checksums.mjs \
             --out dist/release-assets/SHA256SUMS.txt \
             --dir dist/release-assets
@@ -376,22 +595,57 @@ jobs:
           cp packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node packages/native/native/
           pnpm test
 
+      - name: Assemble & smoke-test @nanocell/lite-core + @nanocell/native-min-*
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node scripts/build-npm-lite.mjs \
+            --version "$RELEASE_VERSION" \
+            --wasm-dir dist/wasm-min \
+            --native-dir dist/native-min \
+            --out-dir dist/npm-lite
+          NANOCELL_NATIVE_PATH=dist/npm-lite/native-min-linux-x64-gnu/nanocell.linux-x64-gnu.node \
+          node --input-type=module -e '
+            const { createNanocell } = await import("./dist/npm-lite/lite-core/dist/index.js");
+            let l3Rejected = false;
+            try { createNanocell({ l3: true }); } catch { l3Rejected = true; }
+            if (!l3Rejected) throw new Error("Expected @nanocell/lite-core to reject l3: true");
+            await using cell = createNanocell();
+            const r = await cell.exec("python3 -c \"import yaml; print(yaml.safe_load(\x27a: 42\x27)[\x27a\x27])\" | jq -r .", { tier: "l2" });
+            if (r.exitCode !== 0 || r.stdout.trim() !== "42") {
+              throw new Error("lite-core L2 smoke failed: " + JSON.stringify(r));
+            }
+            const js = await cell.execJs("import { z } from \"zod\"; console.log(z.number().parse(7));");
+            if (js.exitCode !== 0 || js.stdout.trim() !== "7") {
+              throw new Error("lite-core L1 JS smoke failed: " + JSON.stringify(js));
+            }
+            console.log("[lite-core smoke] OK (L1 JS + L2 python3/yaml/jq + L3 disabled)");
+          '
+
       - name: Publish packages (dry-run)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          INCLUDE_MINIFY: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
         run: |
           TAG_FLAG=""
           if [[ "$RELEASE_VERSION" == *"-"* ]]; then
             TAG_FLAG="--tag next"
           fi
           pnpm -r publish --access public --no-git-checks --dry-run $TAG_FLAG
+          if [[ "$INCLUDE_MINIFY" == "true" ]]; then
+            for dir in dist/npm-lite/native-min-* dist/npm-lite/lite-core; do
+              npm publish "$dir" --access public --dry-run $TAG_FLAG
+            done
+          fi
 
       - name: Publish packages to npm
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          INCLUDE_MINIFY: ${{ github.event_name != 'workflow_dispatch' || inputs.include_minify }}
         run: |
           if [[ -n "$NPM_TOKEN" ]]; then
             echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" >> ~/.npmrc
@@ -404,6 +658,11 @@ jobs:
             TAG_FLAG="--tag next"
           fi
           pnpm -r publish --access public --no-git-checks --provenance $TAG_FLAG
+          if [[ "$INCLUDE_MINIFY" == "true" ]]; then
+            for dir in dist/npm-lite/native-min-* dist/npm-lite/lite-core; do
+              npm publish "$dir" --access public --provenance $TAG_FLAG
+            done
+          fi
 
       - name: Create GitHub Release
         if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
