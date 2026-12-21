@@ -726,51 +726,46 @@ pub fn extract_cjs_named_exports(js_source: &str, filename: &str) -> Vec<String>
         let Expression::AssignmentExpression(assign) = &expr_stmt.expression else {
             continue;
         };
-        match &assign.left {
-            AssignmentTarget::StaticMemberExpression(member) => {
-                let prop = member.property.name.as_str();
-                match &member.object {
-                    // `exports.foo = ...`
-                    Expression::Identifier(id) if id.name.as_str() == "exports" => {
-                        if prop != "default" && is_valid_js_property_name(prop) {
-                            names.insert(prop.to_string());
-                        }
+        if let AssignmentTarget::StaticMemberExpression(member) = &assign.left {
+            let prop = member.property.name.as_str();
+            match &member.object {
+                // `exports.foo = ...`
+                Expression::Identifier(id) if id.name.as_str() == "exports" => {
+                    if prop != "default" && is_valid_js_property_name(prop) {
+                        names.insert(prop.to_string());
                     }
-                    // `module.exports = { a, b }`
-                    Expression::Identifier(id)
-                        if id.name.as_str() == "module" && prop == "exports" =>
-                    {
-                        if let Expression::ObjectExpression(obj) = &assign.right {
-                            for p in &obj.properties {
-                                if let ObjectPropertyKind::ObjectProperty(op) = p {
-                                    let key_name = match &op.key {
-                                        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-                                        PropertyKey::StringLiteral(s) => s.value.as_str(),
-                                        _ => None,
-                                    };
-                                    if let Some(k) = key_name
-                                        && k != "default"
-                                        && is_valid_js_property_name(k)
-                                    {
-                                        names.insert(k.to_string());
-                                    }
+                }
+                // `module.exports = { a, b }`
+                Expression::Identifier(id) if id.name.as_str() == "module" && prop == "exports" => {
+                    if let Expression::ObjectExpression(obj) = &assign.right {
+                        for p in &obj.properties {
+                            if let ObjectPropertyKind::ObjectProperty(op) = p {
+                                let key_name = match &op.key {
+                                    PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+                                    PropertyKey::StringLiteral(s) => s.value.as_str(),
+                                    _ => None,
+                                };
+                                if let Some(k) = key_name
+                                    && k != "default"
+                                    && is_valid_js_property_name(k)
+                                {
+                                    names.insert(k.to_string());
                                 }
                             }
                         }
                     }
-                    // `module.exports.foo = ...`
-                    Expression::StaticMemberExpression(inner)
-                        if matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == "module")
-                            && inner.property.name.as_str() == "exports" =>
-                    {
-                        if prop != "default" && is_valid_js_property_name(prop) {
-                            names.insert(prop.to_string());
-                        }
-                    }
-                    _ => {}
                 }
+                // `module.exports.foo = ...`
+                Expression::StaticMemberExpression(inner)
+                    if matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == "module")
+                        && inner.property.name.as_str() == "exports"
+                        && prop != "default"
+                        && is_valid_js_property_name(prop) =>
+                {
+                    names.insert(prop.to_string());
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
