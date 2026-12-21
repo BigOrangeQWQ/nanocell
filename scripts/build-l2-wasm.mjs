@@ -70,6 +70,22 @@ const COMPONENTS = {
     builtPath: 'target/wasm32-wasip3/release/curl-wasi.wasm',
     inRepoDefault: true,
   },
+  wget: {
+    outputName: 'wget.wasm',
+    manifestPath: 'Cargo.toml',
+    extraCargoArgs: ['-p', 'nanocell-curl', '--bin', 'wget-wasi', '--features', 'wasi'],
+    rustflags: null,
+    builtPath: 'target/wasm32-wasip3/release/wget-wasi.wasm',
+    inRepoDefault: true,
+  },
+  xh: {
+    outputName: 'xh.wasm',
+    manifestPath: 'Cargo.toml',
+    extraCargoArgs: ['-p', 'nanocell-xh', '--bin', 'xh-wasi', '--features', 'wasi'],
+    rustflags: null,
+    builtPath: 'target/wasm32-wasip3/release/xh-wasi.wasm',
+    inRepoDefault: true,
+  },
   monty: {
     outputName: 'monty.wasm',
     manifestPath: 'packages/runtime-monty/rust/Cargo.toml',

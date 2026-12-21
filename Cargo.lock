@@ -1795,6 +1795,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocell-xh"
+version = "0.3.0"
+dependencies = [
+ "flate2",
+ "mime_guess",
+ "nanocell-curl",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "napi"
 version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3176,6 +3187,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

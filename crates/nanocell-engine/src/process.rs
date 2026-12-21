@@ -10,7 +10,7 @@ use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::builtins::{format_sort_disorder, run_native_builtin};
-use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo};
+use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo, SharedVfs};
 use crate::grep_adapter::run_grep_adapter;
 use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{BytePipe, PipeReadState, ProgressNotifier};
@@ -250,6 +250,92 @@ fn resolve_command_name(req: &SpawnRequest) -> &str {
         &req.program
     };
     raw.rsplit('/').next().unwrap_or(raw)
+}
+
+/// Parse the interpreter line of a `#!` script. Returns the interpreter command name
+/// (basename, resolving `/usr/bin/env [opts] <command>`) and any leading interpreter args.
+fn parse_shebang_line(line: &str) -> Option<(String, Vec<String>)> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let (raw_interpreter, rest) = tokens.split_first()?;
+    let base = raw_interpreter.rsplit('/').next().unwrap_or(raw_interpreter);
+
+    if base == "env" {
+        let mut i = 0;
+        while i < rest.len() {
+            let token = rest[i];
+            if token.starts_with('-') || token.contains('=') {
+                i += 1;
+                continue;
+            }
+            let command = token.rsplit('/').next().unwrap_or(token);
+            let args = rest[i + 1..].iter().map(|value| (*value).to_string()).collect();
+            return Some((command.to_string(), args));
+        }
+        return None;
+    }
+
+    Some((
+        base.to_string(),
+        rest.iter().map(|value| (*value).to_string()).collect(),
+    ))
+}
+
+/// Detect an executable VFS script invoked by path and rewrite it into an invocation of
+/// its `#!` interpreter (e.g. `./run.sh` -> `sh ./run.sh`).
+fn resolve_shebang_program(
+    vfs: &SharedVfs,
+    req: &SpawnRequest,
+) -> Option<(String, Vec<String>)> {
+    let cwd = if req.cwd.is_empty() { "/" } else { req.cwd.as_str() };
+    let mut candidates: Vec<&str> = Vec::new();
+    for raw in [req.argv0.as_str(), req.program.as_str()] {
+        if !raw.is_empty() && raw.contains('/') && !candidates.contains(&raw) {
+            candidates.push(raw);
+        }
+    }
+
+    for raw in candidates {
+        let full = if raw.starts_with('/') {
+            normalize_path(raw).unwrap_or_else(|_| raw.to_string())
+        } else {
+            join_path(&[cwd, raw]).unwrap_or_else(|_| raw.to_string())
+        };
+        // `/usr/bin` holds Nanocell's virtual command shims, not user scripts:
+        // every entry there starts with `#!/usr/bin/env nanocell`. Treating those as
+        // shebang scripts would rewrite `cat` into a `nanocell` lookup and break every
+        // PATH-resolved toolbox command. Keep the shim basename as the command name.
+        if full == "/usr/bin" || full.starts_with("/usr/bin/") {
+            continue;
+        }
+        let mut guard = vfs.lock().ok()?;
+        let Ok(stat) = guard.stat(&full) else {
+            continue;
+        };
+        if stat.file_type != FileType::File || stat.mode & 0o111 == 0 {
+            continue;
+        }
+        let Ok(bytes) = guard.read_file(&full) else {
+            continue;
+        };
+        if bytes.len() < 2 || &bytes[..2] != b"#!" {
+            continue;
+        }
+        let line_end = bytes[2..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index + 2)
+            .unwrap_or(bytes.len());
+        let line = String::from_utf8_lossy(&bytes[2..line_end]);
+        let Some((interpreter, interpreter_args)) = parse_shebang_line(line.trim()) else {
+            continue;
+        };
+        let mut args = interpreter_args;
+        args.push(raw.to_string());
+        args.extend(req.args.iter().cloned());
+        return Some((interpreter, args));
+    }
+
+    None
 }
 
 const MAX_SHELL_DEPTH: usize = 16;
@@ -589,6 +675,7 @@ async fn run_shell_builtin(
         dev_io,
         ctx.device_policy.clone(),
         "/".to_string(),
+        ctx.env.clone(),
         ctx.max_open_handles,
     );
 
@@ -1514,9 +1601,16 @@ async fn run_xargs_builtin(
 }
 
 impl process::Host for BrushState {
-    fn spawn(&mut self, req: SpawnRequest) -> wasmtime::Result<Result<Resource<HostChild>, String>> {
-        let cmd_name = resolve_command_name(&req).to_string();
-        let binary_spec = self.registry.get(&cmd_name);
+    fn spawn(&mut self, mut req: SpawnRequest) -> wasmtime::Result<Result<Resource<HostChild>, String>> {
+        let mut cmd_name = resolve_command_name(&req).to_string();
+        let binary_spec;
+        if let Some((interpreter, args)) = resolve_shebang_program(&self.fs.vfs, &req) {
+            cmd_name = interpreter;
+            req.args = args;
+            binary_spec = self.registry.get(&cmd_name);
+        } else {
+            binary_spec = self.registry.get(&cmd_name);
+        }
 
         if binary_spec.is_none() && self.host_handler.is_none() {
             return Ok(Err(format!("ENOENT: command not found: {cmd_name}")));

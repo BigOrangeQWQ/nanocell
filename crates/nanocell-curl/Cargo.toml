@@ -36,6 +36,15 @@ name = "curl-wasi"
 path = "src/bin/curl-wasi.rs"
 required-features = ["wasi"]
 
+[[bin]]
+name = "wget"
+path = "src/bin/wget.rs"
+
+[[bin]]
+name = "wget-wasi"
+path = "src/bin/wget-wasi.rs"
+required-features = ["wasi"]
+
 [dev-dependencies]
 regex = "1"
 tempfile = "3"
