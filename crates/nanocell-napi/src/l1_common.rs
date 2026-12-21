@@ -598,3 +598,12 @@ pub fn render_ptc_namespace(
         Ok(catalog.lookup_ts_list(Some(&namespace), &usage))
     }
 }
+
+/// Return the built-in read-only L1 stdlib files (relative to `/usr/lib/nanocell`) for
+/// mounting into the sandbox VFS (`py/*` for Monty, `js/*` for QuickJS).
+#[napi]
+pub fn get_builtin_stdlib_files() -> HashMap<String, String> {
+    nanocell_core::builtin_stdlib_file_map()
+        .into_iter()
+        .collect()
+}

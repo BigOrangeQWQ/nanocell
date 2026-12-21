@@ -130,13 +130,17 @@ describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
     const qjs = new QuickJsRuntime(host, { onAudit: audit.sink });
 
     const res = await qjs.exec(`
-      const hasProcess = typeof process !== 'undefined';
-      const hasRequire = typeof require !== 'undefined';
-      const hasBuffer = typeof Buffer !== 'undefined';
+      const hasProcess = typeof process === 'object' && process !== null;
+      const hasRequire = typeof require === 'function';
+      const hasBuffer = typeof Buffer === 'function';
       const hasFetch = typeof fetch === 'function';
+      const isolatedProcess = process.pid === 1 && process.env.PATH === undefined;
 
       let denyBlocked = false;
       try { fs.readFile('/secrets/key.txt'); } catch (e) { denyBlocked = true; }
+
+      let requireDenyBlocked = false;
+      try { require('/secrets/key.txt'); } catch (e) { requireDenyBlocked = true; }
 
       let roBlocked = false;
       try { fs.writeFile('/ro/spec.txt', 'hacked'); } catch (e) { roBlocked = true; }
@@ -149,21 +153,33 @@ describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
         symlinkBlocked = true;
       }
 
-      return { hasProcess, hasRequire, hasBuffer, hasFetch, denyBlocked, roBlocked, symlinkBlocked };
+      return {
+        hasProcess,
+        hasRequire,
+        hasBuffer,
+        hasFetch,
+        isolatedProcess,
+        denyBlocked,
+        requireDenyBlocked,
+        roBlocked,
+        symlinkBlocked,
+      };
     `);
 
     expect(res.exitCode).toBe(0);
     expect(res.value).toEqual({
-      hasProcess: false,
-      hasRequire: false,
-      hasBuffer: false,
+      hasProcess: true,
+      hasRequire: true,
+      hasBuffer: true,
       hasFetch: true,
+      isolatedProcess: true,
       denyBlocked: true,
+      requireDenyBlocked: true,
       roBlocked: true,
       symlinkBlocked: true,
     });
     expect(vfs.readTextFile('/ro/spec.txt')).toBe('immutable');
-    expect(audit.byKind('fs.denied').length).toBeGreaterThanOrEqual(2);
+    expect(audit.byKind('fs.denied').length).toBeGreaterThanOrEqual(3);
   });
 
   it('hard-preempts synchronous `while (true) {}` on the main thread via setInterruptHandler + atomic rollback', async () => {
@@ -282,5 +298,88 @@ describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
     } finally {
       server.close();
     }
+  });
+
+  it('supports VFS ESM/CJS module resolution, Node/Web globals (process, Buffer, URL, TextEncoder/Decoder), and timers', async () => {
+    using vfs = new SqliteVfs();
+    vfs.mkdir('/work/lib', { recursive: true });
+    vfs.writeFile(
+      '/work/lib/math.ts',
+      'export function sum(a: number, b: number): number { return a + b; }\n'
+    );
+    vfs.writeFile(
+      '/work/lib/cjs-mod.cjs',
+      'module.exports = { triple: (n) => n * 3 };\n'
+    );
+    vfs.mkdir('/work/node_modules/greet', { recursive: true });
+    vfs.writeFile(
+      '/work/node_modules/greet/package.json',
+      JSON.stringify({ name: 'greet', main: './index.js' })
+    );
+    vfs.writeFile(
+      '/work/node_modules/greet/index.js',
+      'export default function greet(who) { return "hi " + who; }\n'
+    );
+
+    const qjs = new QuickJsRuntime(vfs);
+    const res = await qjs.exec(
+      `
+      import { sum } from './lib/math.ts';
+      import greet from 'greet';
+      import path from 'node:path';
+      import nodeFs from 'node:fs';
+      import { EventEmitter } from 'node:events';
+
+      const { triple } = require('./lib/cjs-mod.cjs');
+      const buf = Buffer.from('nanocell 🚀', 'utf8');
+      const enc = new TextEncoder().encode('abc');
+      const dec = new TextDecoder().decode(enc);
+
+      process.stdout.write('tick:');
+      const order: string[] = [];
+      await new Promise<void>((resolve) => {
+        setTimeout(() => {
+          order.push('t1');
+          resolve();
+        }, 5);
+      });
+
+      const ee = new EventEmitter();
+      ee.on('ok', (v: string) => order.push(v));
+      ee.emit('ok', 'ev');
+
+      nodeFs.writeFileSync('/work/out.txt', Buffer.from('written-via-node-fs'));
+      const readBack = nodeFs.readFileSync('/work/out.txt', 'utf8');
+
+      return {
+        sum: sum(7, 8),
+        triple: triple(6),
+        greeted: greet('world'),
+        joined: path.join('/work', 'lib', '..', 'out.txt'),
+        bufRoundtrip: Buffer.from(buf.toString('base64'), 'base64').toString('utf8'),
+        dec,
+        order,
+        readBack,
+        cwd: process.cwd(),
+        envMode: process.env.MODE,
+      };
+      `,
+      { cwd: '/work', env: { MODE: 'sandbox' } }
+    );
+
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toBe('tick:');
+    expect(res.value).toEqual({
+      sum: 15,
+      triple: 18,
+      greeted: 'hi world',
+      joined: '/work/out.txt',
+      bufRoundtrip: 'nanocell 🚀',
+      dec: 'abc',
+      order: ['t1', 'ev'],
+      readBack: 'written-via-node-fs',
+      cwd: '/work',
+      envMode: 'sandbox',
+    });
   });
 });

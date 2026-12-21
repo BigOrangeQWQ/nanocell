@@ -42,6 +42,8 @@ export interface NativeBashExecOptions {
   atomic?: boolean;
   rollbackOnNonZeroExit?: boolean;
   allowNetwork?: boolean;
+  networkPolicyJson?: string;
+  disabledNativeCommands?: string[];
   onStdoutChunk?: (chunk: Uint8Array) => void;
   onStderrChunk?: (chunk: Uint8Array) => void;
   onAudit?: AuditSink;
@@ -261,15 +263,17 @@ export class NativeWasmEngine {
     return this.native.hasCommand(cmdName);
   }
 
-  registerWasmFile(
+  /** Register a WASI 0.3 (`wasm32-wasip3`) Component file exporting `wasi:cli/run` (with VFS & HTTP). */
+  registerWasip3File(
     cmdName: string,
     wasmPath: string,
     opts?: JsRegisterWasmOptions
   ): JsAotLoadStats {
-    return this.native.registerWasmFile(cmdName, wasmPath, opts);
+    return this.native.registerWasip3File(cmdName, wasmPath, opts);
   }
 
-  async registerWasmBytes(
+  /** Compile & register a WASI 0.3 (`wasm32-wasip3`) Component from bytes exporting `wasi:cli/run`. */
+  async registerWasip3Bytes(
     cmdName: string,
     wasmBytes: Uint8Array,
     opts?: JsRegisterWasmOptions
@@ -277,7 +281,25 @@ export class NativeWasmEngine {
     const buf = Buffer.isBuffer(wasmBytes)
       ? wasmBytes
       : Buffer.from(wasmBytes.buffer, wasmBytes.byteOffset, wasmBytes.byteLength);
-    return this.native.registerWasmBytes(cmdName, buf, opts);
+    return this.native.registerWasip3Bytes(cmdName, buf, opts);
+  }
+
+  /** Backwards-compatible alias for `registerWasip3File`. */
+  registerWasmFile(
+    cmdName: string,
+    wasmPath: string,
+    opts?: JsRegisterWasmOptions
+  ): JsAotLoadStats {
+    return this.registerWasip3File(cmdName, wasmPath, opts);
+  }
+
+  /** Backwards-compatible alias for `registerWasip3Bytes`. */
+  async registerWasmBytes(
+    cmdName: string,
+    wasmBytes: Uint8Array,
+    opts?: JsRegisterWasmOptions
+  ): Promise<JsAotLoadStats> {
+    return this.registerWasip3Bytes(cmdName, wasmBytes, opts);
   }
 
   async execBash(
@@ -373,6 +395,8 @@ export class NativeWasmEngine {
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
       allowNetwork: opts.allowNetwork,
+      networkPolicyJson: opts.networkPolicyJson,
+      disabledNativeCommands: opts.disabledNativeCommands,
       onStdoutChunk: opts.onStdoutChunk
         ? (chunk: Buffer) => opts.onStdoutChunk!(chunk)
         : undefined,
