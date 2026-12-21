@@ -14,7 +14,6 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "build:wasm": "RUSTFLAGS='-C link-arg=-zstack-size=4194304' cargo +nightly build --manifest-path rust/Cargo.toml --target wasm32-wasip3 --release && cp rust/target/wasm32-wasip3/release/nanocell-monty-wasm.wasm ../runtime-brush/wasm/monty.wasm",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

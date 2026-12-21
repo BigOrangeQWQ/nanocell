@@ -11,7 +11,6 @@ This repository bundles precompiled WebAssembly (WASI 0.3) components under `pac
 | Artifact (`packages/runtime-brush/wasm/`) | Upstream Project | License | Notes |
 | --- | --- | --- | --- |
 | `brush.wasm` | [reubeno/brush](https://github.com/reubeno/brush) (`brush-core`, `brush-builtins`) | MIT | Built from a modified fork of `brush-core` with WASI 0.3 host-pipe splicing and Bash 5 fixes. Copyright (c) 2024 Reuben Olinsky. |
-| `monty.wasm` | [pydantic/monty](https://github.com/pydantic/monty) (`monty`, `monty-types`) | MIT AND Python-2.0.1 | Embedded Python 3 sandbox compiled to `wasm32-wasip3`. Copyright (c) Pydantic Services Inc. 2026 to present. |
 | `coreutils.wasm` | [uutils/coreutils](https://github.com/uutils/coreutils) | MIT | 78-in-1 Rust GNU coreutils multicall binary. Copyright (c) uutils developers. |
 | `rg.wasm` | [BurntSushi/ripgrep](https://github.com/BurntSushi/ripgrep) | Unlicense OR MIT | Fast regex search tool (also backing the GNU `grep` adapter). Copyright (c) Andrew Gallant. |
 | `sed.wasm` | [uutils/sed](https://github.com/uutils/sed) | MIT | Rust stream editor. Copyright (c) uutils developers. |

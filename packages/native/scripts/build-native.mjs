@@ -6,6 +6,7 @@
  *
  * Usage:
  *   node scripts/build-native.mjs                          # host target, release
+ *   node scripts/build-native.mjs --minify                 # host target, size-optimized (release-min)
  *   node scripts/build-native.mjs --debug                  # host target, debug
  *   node scripts/build-native.mjs --target aarch64-apple-darwin
  *   node scripts/build-native.mjs --target x86_64-unknown-linux-gnu
@@ -64,6 +65,7 @@ const argv = process.argv.slice(2);
 let rustTarget = null;
 let explicitTargetFlag = false;
 let isDebug = false;
+let isMinify = false;
 let stageOnly = false;
 
 for (let i = 0; i < argv.length; i++) {
@@ -73,11 +75,17 @@ for (let i = 0; i < argv.length; i++) {
     explicitTargetFlag = true;
   } else if (arg === '--debug') {
     isDebug = true;
+  } else if (arg === '--minify') {
+    isMinify = true;
   } else if (arg === '--stage-only') {
     stageOnly = true;
   } else {
     throw new Error(`Unknown argument: ${arg}`);
   }
+}
+
+if (isDebug && isMinify) {
+  throw new Error('Cannot combine --debug and --minify');
 }
 
 const hostTarget = detectHostTarget();
@@ -89,12 +97,16 @@ if (!info) {
   );
 }
 
-const profile = isDebug ? 'debug' : 'release';
+const profile = isDebug ? 'debug' : isMinify ? 'release-min' : 'release';
 const useTargetSubdir = explicitTargetFlag && effectiveTarget !== hostTarget;
 
 if (!stageOnly) {
   const cargoArgs = ['build', '-p', 'nanocell-napi'];
-  if (!isDebug) cargoArgs.push('--release');
+  if (isMinify) {
+    cargoArgs.push('--profile', 'release-min');
+  } else if (!isDebug) {
+    cargoArgs.push('--release');
+  }
   if (useTargetSubdir) {
     cargoArgs.push('--target', effectiveTarget);
   }
