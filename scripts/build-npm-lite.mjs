@@ -70,24 +70,6 @@ const NATIVE_PLATFORMS = [
   },
 ];
 
-const PREVIEW3_SHIM_STUB = `
-export class FSError extends Error {
-  constructor(code) {
-    super(String(code));
-    this.name = 'FSError';
-    this.payload = code;
-  }
-}
-export function future() {
-  throw new Error('JS preview3-shim WasiHost is disabled in @nanocell/lite-core; use the native engine.');
-}
-export class StreamReader {
-  constructor() {
-    throw new Error('JS preview3-shim WasiHost is disabled in @nanocell/lite-core; use the native engine.');
-  }
-}
-`;
-
 const L3_DISABLED_STUB = `
 export const DEFAULT_L3_MODULE = '@nanocell/runtime-wasm-os';
 export const DEFAULT_L3_BACKEND = 'wasm-os';
@@ -200,17 +182,6 @@ await esbuild.build({
           contents: L3_DISABLED_STUB,
           loader: 'js',
         }));
-        build.onResolve(
-          { filter: /^@bytecodealliance\/preview3-shim(?:\/.*)?$/ },
-          (args) => ({
-            path: args.path,
-            namespace: 'nanocell-preview3-stub',
-          })
-        );
-        build.onLoad({ filter: /.*/, namespace: 'nanocell-preview3-stub' }, () => ({
-          contents: PREVIEW3_SHIM_STUB,
-          loader: 'js',
-        }));
       },
     },
   ],
@@ -292,8 +263,6 @@ export declare class Nanocell {
   registerTool(name: string, handler: (req: any) => any): this;
   registerWasip3File(cmdName: string, wasmPath: string, opts?: { argvPrefix?: string[]; componentName?: string; aliases?: string[] }): any;
   registerWasip3Bytes(cmdName: string, wasmBytes: Uint8Array, opts?: { argvPrefix?: string[]; componentName?: string; aliases?: string[] }): Promise<any>;
-  registerWasmFile(cmdName: string, wasmPath: string, opts?: { argvPrefix?: string[]; componentName?: string; aliases?: string[] }): any;
-  registerWasmBytes(cmdName: string, wasmBytes: Uint8Array, opts?: { argvPrefix?: string[]; componentName?: string; aliases?: string[] }): Promise<any>;
   listCommands(): string[];
   snapshot(name?: string): any;
   rollback(snapshotId: string): void;

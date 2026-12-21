@@ -16,6 +16,10 @@ All notable changes to this project will be documented in this file.
 - **BREAKINGCHANGE: PTC 虚拟类型存根目录结构与 `ptc.list()` / `ptc.all()` 行为调整**：
   - `<homeDir>/nanocell/tools`（默认 `/root/nanocell/tools`，可通过 `homeDir` 配置）下不再为每个工具生成单独的 `<tool>.pyi` / `<tool>.d.ts`，改为按 namespace 聚合生成：`index.d.ts`、`__init__.pyi`、`<namespace>.d.ts`、`<namespace>.pyi`。
   - `ptc.list(namespace)` 改为按命名空间返回该 namespace 的完整 `.pyi` / `.d.ts` 定义；跨命名空间总览请使用 `ptc.all()`（总工具数 `<= 50` 时展开全部 namespace，超过 50 时自动启用渐进式披露策略）。
+- **BREAKINGCHANGE: 退役遗留纯 JS WASI 0.3 / JCO 宿主与 `Nanocell` `useNative: false` 双路径，移除历史兼容别名**：
+  - `@nanocell/wasi-host` 退役遗留纯 JS WASI 0.3 / JCO 宿主（移除 `HandleTable`、`ManagedDescriptor`、`HostProcessTable`、`WasiBinaryRegistry`、`WasmModuleLoader`、`WasiHost.runCliComponent`、`streams`、`clocks`、`createPipeDeviceSpec`、`worker-runner`、`registerDefaultDevices`、`createDefaultDeviceRegistry`、`WasiFsError` / `WasiErrorTag` / `VFS_TO_WASI_ERROR` / `HostExitSignal`，同步移除 `@bytecodealliance/preview3-shim` 依赖），`WasiHost` 收敛为轻量能力上下文容器，`VirtualDeviceRegistry` 仅承载自定义 `/dev/...` 设备（标准 `/dev/*` 统一由 Rust `NativeDeviceRegistry` 提供）；`BrushRuntime.execIsolated` 改用独立的 `BrushIsolatedExecOptions`。
+  - `@nanocell/core` 移除 `createNanocell({ useNative: false })` 双路径、`shell-shims`（`createQuickJsShellHandler` / `createMontyShellHandler`）、`parseInlineShebang` / `wrapShebangScript`（已下沉到 `nanocell-engine`）、`cell.definePtcTool()`（请用 `cell.ptc.register()`），以及 `registerWasmFile()` / `registerWasmBytes()` 别名（含 `NativeWasmEngine`，请用 `registerWasip3File()` / `registerWasip3Bytes()`）；`@nanocell/native` 移除字符串拼接版 `withPositionalArgs`（改由 Rust 原生 `args` 透传）。
+  - `@nanocell/runtime-brush` 移除无操作兼容垫片 `registerDefaultToolbox` / `registerHostBinaries` 与静态重复命令数组（`UUTILS_COREUTILS_COMMANDS` / `L2_NATIVE_BUILTIN_COMMANDS` / `L2_WASM_TOOLBOX_COMMANDS` / `L2_DEFAULT_TOOLBOX_COMMANDS` / `DEFAULT_TOOLBOX_WASM_FILES`），统一改用从 Rust 动态读取的 `getL2ToolboxMetadata()`。
 - **BREAKINGCHANGE: Rust crate 内部 API 签名变更（仅影响直接依赖 Rust crate 的宿主）**：
   - `nanocell_core::PtcToolSpec` 新增 `namespace`、`namespace_description`、`preset`、`output_schema`、`source` 字段；`PtcToolRequest` 新增 `namespace` 与 `name` 字段（FFI 回调 `meta_json` 同步附加 `namespace`、`name`，C-ABI v1 保持二进制兼容）。
   - `nanocell_engine::NanocellFsState::new` 新增 `env: Vec<(String, String)>` 参数（用于将 `HOME` 纳入 WASI 0.3 preopen 回退根目录）。
@@ -69,6 +73,19 @@ All notable changes to this project will be documented in this file.
   - 新增 `l3: { backend: 'native' | 'auto' | 'wasm-os' }`（CLI 支持 `--l3-backend`），提供 macOS Seatbelt / Linux bubblewrap 原生 L3 运行时 `OsSandboxRuntime`。
 - **DSH 插件与 Harness 增强**：
   - 默认只读挂载 `~/.agents`、`~/.dsh/skills` 与 `~/.dsh/preset-skills`；新增基于 Nanocell QuickJS 的 `NanocellPtcRuntime`、WASM 热重载与 DSH 访问控制面板改进。
+
+### Changed
+
+- **TS SDK 全面模块化重构、Rust 虚拟层下沉与跨包去重**：
+  - **虚拟目录层、`/usr/bin` 目录与策略自动放行全面下沉 Rust**：`nanocell-vfs` 新增 `MountVfs::virtual_mount_points()`，`nanocell-core` 新增 `virtual_bin` 模块（`NanocellSession` 开箱自动挂载 `/usr/bin`），`nanocell-napi` `NativeVfs` 新增 `mountBuiltinStdlib()`、`syncPtcTools()`、`syncPtcRegistry()`、`syncVirtualBinFromEngine()`（直接复用 `MountVfs::mount_virtual_files` 与正确文件权限，消除启动时 Rust→JS→Rust 数百 KB 标准库/存根双重拷贝），且 `NativeVfs::with_policy` 自动为所有已挂载虚拟只读目录注入默认 `ro` 规则，`Nanocell` 的 `cell.fs` 与 L1/L2/L3 共享同一 Rust `PolicyVfs` 实例。
+  - **Rust `NativePtcRegistry` 与结构化 `escalationHint` 下沉**：`nanocell-napi` 新增 `NativePtcRegistry`（薄包装 `Arc<nanocell_core::PtcRegistry>`），`PtcToolBus` 将 spec 存储、命名空间解析、用量衰减追踪与存根渲染委托给 Rust，L1 `execQuickjs`/`execMonty` 与 `syncPtcRegistry` 直接共享 Rust 句柄（消除每次 L1 执行跨 N-API 的 spec/usage JSON 序列化）；`nanocell-engine` / `nanocell-core` 新增结构化 `EscalationHint`（`command-not-found` / `interpreter-unsupported` / `tool-unsupported` / `quickjs-unsupported` / `monty-unsupported`）及 `SessionExecRequest.args`，TS `exec-orchestrator` 优先依据结构化信号升级 L3。
+  - **L2 位置参数、内联 `#!` Shebang 与工具箱元信息下沉 Rust**：`nanocell-engine` 新增 `ExecOptions::args`（在引擎内原生校验并注入位置参数，消除 TS 侧 `withPositionalArgs` 拼接）、`parse_inline_shebang` / `wrap_shebang_script`（在 `exec_bash_raw` 内自动处理非 Shell 内联 `#!` 脚本）与 `DEFAULT_TOOLBOX_WASM_FILES` / `L2_NATIVE_BUILTIN_COMMANDS` / `L2_WASM_TOOLBOX_COMMANDS` / `default_toolbox_commands()`（经 `nanocell-napi` `getL2ToolboxMetadata()` 暴露给 TS，消除 `packages/runtime-brush/src/toolbox.ts` 160+ 行静态清单重复）。
+  - **标准 `/dev/*` 设备与 WASI errno 映射统一归口 Rust**：TS `VirtualDeviceRegistry` 仅保留自定义设备注册，移除 TS 侧 11 个重复标准设备实现、SplitMix64 副本与 `BrushRuntime` 中的 `STANDARD_DEVICE_PATHS` 过滤表。
+  - **PTC JSON/MCP 解析复用 Rust 核心**：`@nanocell/wasi-host` 的 `parsePtcToolsInput` 改为委托给 `nanocell-napi` 暴露的 Rust `parsePtcToolsJson`，消除 TS 侧 270+ 行重复解析器。
+  - 拆分 2,474 行的 `packages/core/src/nanocell.ts` 为 `packages/core/src/nanocell/` 下 8 个职责单一的子模块（`types`、`vfs-storage`、`fs-facade`、`ptc-facade`、`mount-approval`、`virtual-layers`、`exec-orchestrator`、`nanocell`），统一 L1/Py/L2→L3 原子回滚升级逻辑。
+  - 在 `@nanocell/native`（`l1-bridge.ts`）抽取 `executeNativeL1`、`toNativePtcSpecs`、`createNativePtcHandler` 与 `resolveNativeVfsHandle`，消除 `QuickJsRuntime`、`MontyRuntime` 与 `@nanocell/core` 之间 ~80% 的 L1 执行与 PTC 序列化重复代码。
+  - 抽取 `packages/core/src/l3/subprocess-runner.ts` 消除 `OsSandboxRuntime` 与 `DockerRuntime` 的子进程/超时/取消/镜像原子回滚重复实现；抽取 `packages/core/src/shared-exports.ts` 消除 `index.ts` 与 `lite.ts` 的重导出重复；清理 `scripts/build-npm-lite.mjs` 中不再需要的 `preview3-shim` stub。
+  - 拆分 `packages/core/src/cli.ts` 为 `packages/core/src/cli/{args,helpers,exec,mount,pull,swap}.ts`；拆分 `packages/wasi-host/src/ptc-bus.ts` 为 `packages/wasi-host/src/ptc/{types,parser,bus,index}.ts`。
 
 ### Fixed
 

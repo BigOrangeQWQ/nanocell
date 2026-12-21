@@ -27,7 +27,7 @@ describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)',
       await using cell = createNanocell();
 
       // Structured L1 PTC tool for QuickJS/Monty + Shell CLI tool on HostCommandBus for L2/L3!
-      cell.definePtcTool({
+      cell.ptc.register({
         name: 'sign_tag',
         description: 'Sign a tier tag structurally',
         parameters: {

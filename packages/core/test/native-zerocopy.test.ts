@@ -104,7 +104,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   it('dynamically compiles & registers third-party .wasm bytes asynchronously (zero-copy pinned Buffer)', async () => {
     await using cell = createNanocell({ l3: false });
     const wasmBytes = fs.readFileSync(STRINGS_WASM_PATH);
-    const stats = await cell.registerWasmBytes('dyn-strings-napi', wasmBytes);
+    const stats = await cell.registerWasip3Bytes('dyn-strings-napi', wasmBytes);
     expect(stats.name).toBe('dyn-strings-napi');
     expect(stats.cwasmBytes).toBeGreaterThan(0);
 
