@@ -120,6 +120,8 @@ impl ExecAbortHandle {
 
 #[derive(Clone)]
 pub struct ExecOptions {
+    /// Positional parameters (`$1`, `$2`, `$@`, `$#`) forwarded to `brush -c`.
+    pub args: Vec<String>,
     pub cwd: String,
     pub env: BTreeMap<String, String>,
     pub stdin: Vec<u8>,
@@ -152,6 +154,7 @@ pub struct ExecOptions {
 impl Default for ExecOptions {
     fn default() -> Self {
         Self {
+            args: Vec::new(),
             cwd: "/".to_string(),
             env: BTreeMap::new(),
             stdin: Vec::new(),
@@ -197,6 +200,7 @@ pub struct RawExecResult {
     pub stats: ExecStats,
     pub network_blocked_count: usize,
     pub network_blocked_targets: Vec<String>,
+    pub escalation_hint: Option<crate::escalation::EscalationHint>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +217,7 @@ pub struct ExecResult {
     pub stats: ExecStats,
     pub network_blocked_count: usize,
     pub network_blocked_targets: Vec<String>,
+    pub escalation_hint: Option<crate::escalation::EscalationHint>,
 }
 
 fn shell_single_quote(value: &str) -> String {
@@ -435,15 +440,33 @@ impl NanocellEngine {
         script: &str,
         opts: ExecOptions,
     ) -> Result<RawExecResult> {
+        for arg in &opts.args {
+            if arg.contains('\0') {
+                return Err(wasmtime::format_err!(
+                    "exec args must not contain NUL bytes"
+                ));
+            }
+        }
+
         let brush_pre = self.get_or_load_brush()?;
 
         let t0 = Instant::now();
         let cwd = normalize_path(&opts.cwd).unwrap_or_else(|_| "/".to_string());
-        let effective_script = if cwd == "/" {
-            script.to_string()
-        } else {
-            format!("cd {} || exit $?\n{script}", shell_single_quote(&cwd))
-        };
+        let wrapped = wrap_shebang_script(script);
+        let body = wrapped.as_deref().unwrap_or(script);
+        let mut effective_script = String::new();
+        if cwd != "/" {
+            effective_script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(&cwd)));
+        }
+        if !opts.args.is_empty() {
+            effective_script.push_str("set --");
+            for arg in &opts.args {
+                effective_script.push(' ');
+                effective_script.push_str(&shell_single_quote(arg));
+            }
+            effective_script.push('\n');
+        }
+        effective_script.push_str(body);
 
         // Optional atomic snapshot before execution
         let snap_id = if opts.atomic {
@@ -647,6 +670,12 @@ impl NanocellEngine {
         let (stdout_bytes, stdout_truncated) = stdout_cap.take_bytes();
         let (stderr_bytes, stderr_truncated) = stderr_cap.take_bytes();
         let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
+        let escalation_hint = if exit_code != 0 && !timed_out && !aborted {
+            let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
+            crate::escalation::detect_l2_escalation_hint(exit_code, &stderr_lossy)
+        } else {
+            None
+        };
 
         Ok(RawExecResult {
             exit_code,
@@ -663,6 +692,7 @@ impl NanocellEngine {
             },
             network_blocked_count,
             network_blocked_targets,
+            escalation_hint,
         })
     }
 
@@ -690,6 +720,76 @@ impl NanocellEngine {
             stats: raw.stats,
             network_blocked_count: raw.network_blocked_count,
             network_blocked_targets: raw.network_blocked_targets,
+            escalation_hint: raw.escalation_hint,
         })
+    }
+}
+
+const SHELL_INTERPRETERS: &[&str] = &[
+    "sh", "bash", "dash", "ash", "zsh", "ksh", "brush", "nanocell",
+];
+
+/// Parse the first-line `#!` interpreter of an inline script (resolving `/usr/bin/env [-S] cmd`).
+/// Returns `None` when there is no shebang, or for Nanocell's tier directives (`#!l2`, `#!l3`).
+pub fn parse_inline_shebang(script: &str) -> Option<(String, Vec<String>)> {
+    let rest = script.strip_prefix("#!")?;
+    let first_line = match rest.find('\n') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    let (command, args) = crate::process::parse_shebang_line(first_line.trim())?;
+    if command == "l2" || command == "l3" {
+        return None;
+    }
+    Some((command, args))
+}
+
+/// If `script` starts with a shebang for a non-shell interpreter (e.g. `#!/usr/bin/env python3`),
+/// return a Bash wrapper that writes the script to a temp file and executes it with `"$@"`, so the
+/// engine's `#!` resolution launches the right interpreter and forwards positional args.
+pub fn wrap_shebang_script(script: &str) -> Option<String> {
+    let (command, _) = parse_inline_shebang(script)?;
+    if SHELL_INTERPRETERS.contains(&command.as_str()) {
+        return None;
+    }
+    let mut delim = String::from("NANOCELL_SHEBANG_EOF");
+    while script.contains(&delim) {
+        delim.push_str("_X");
+    }
+    let body = if script.ends_with('\n') {
+        script.to_string()
+    } else {
+        format!("{script}\n")
+    };
+    Some(format!(
+        "mkdir -p \"${{TMPDIR:-/tmp}}\" 2>/dev/null\n\
+         __nc_sb=$(mktemp \"${{TMPDIR:-/tmp}}/nanocell-sb-XXXXXX\" 2>/dev/null || mktemp \"$PWD/.nanocell-sb-XXXXXX\") || exit 1\n\
+         cat > \"$__nc_sb\" <<'{delim}'\n\
+         {body}{delim}\n\
+         chmod +x \"$__nc_sb\"\n\
+         \"$__nc_sb\" \"$@\"\n\
+         __nc_rc=$?\n\
+         rm -f \"$__nc_sb\"\n\
+         exit $__nc_rc\n"
+    ))
+}
+
+#[cfg(test)]
+mod shebang_tests {
+    use super::*;
+
+    #[test]
+    fn parses_inline_shebang_and_ignores_tier_directives_and_shells() {
+        assert_eq!(parse_inline_shebang("#!l3\nls"), None);
+        assert_eq!(parse_inline_shebang("#!l2\nls"), None);
+        assert_eq!(parse_inline_shebang("echo #!/bin/sh"), None);
+        assert_eq!(
+            parse_inline_shebang("#!/usr/bin/env -S python3 -u\nx"),
+            Some(("python3".to_string(), vec!["-u".to_string()]))
+        );
+        assert_eq!(wrap_shebang_script("#!/usr/bin/env bash\necho"), None);
+        let wrapped = wrap_shebang_script("#!/usr/bin/env python3\nprint('NANOCELL_SHEBANG_EOF')")
+            .expect("should wrap python3 shebang");
+        assert!(wrapped.contains("NANOCELL_SHEBANG_EOF_X"));
     }
 }

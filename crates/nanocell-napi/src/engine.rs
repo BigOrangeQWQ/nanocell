@@ -8,9 +8,10 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use nanocell_core::{L1BridgeConfig, NetworkPolicy, register_l1_shell_interpreters};
 use nanocell_engine::{
-    AotLoadStats, EngineAuditEvent, EngineOptions, ExecAbortHandle, ExecOptions, ExecStats,
-    HostCommandHandler, HostCommandRequest, HostCommandResponse, NanocellEngine,
-    OutputChunkCallback, RegisterWasmOptions,
+    AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, EngineAuditEvent, EngineOptions, ExecAbortHandle,
+    ExecOptions, ExecStats, HostCommandHandler, HostCommandRequest, HostCommandResponse,
+    L2_NATIVE_BUILTIN_COMMANDS, L2_WASM_TOOLBOX_COMMANDS, NanocellEngine, OutputChunkCallback,
+    RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS, default_toolbox_commands,
 };
 
 use crate::devices::NativeDeviceRegistry;
@@ -136,6 +137,7 @@ pub struct JsExecResult {
     pub timed_out: bool,
     pub aborted: bool,
     pub stats: JsExecStats,
+    pub escalation_hint: Option<String>,
 }
 
 #[napi(object)]
@@ -164,8 +166,44 @@ pub(crate) type JsHostCmdTsfn = ThreadsafeFunction<
     false,
 >;
 
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsL2ToolboxMetadata {
+    pub wasm_files: Vec<String>,
+    pub coreutils_commands: Vec<String>,
+    pub native_builtin_commands: Vec<String>,
+    pub wasm_toolbox_commands: Vec<String>,
+    pub default_commands: Vec<String>,
+}
+
+/// Return the authoritative L2 WASI 0.3 toolbox component filenames and command catalogs
+/// directly from Rust `nanocell-engine`.
+#[napi]
+pub fn get_l2_toolbox_metadata() -> JsL2ToolboxMetadata {
+    JsL2ToolboxMetadata {
+        wasm_files: DEFAULT_TOOLBOX_WASM_FILES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        coreutils_commands: UUTILS_COREUTILS_COMMANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        native_builtin_commands: L2_NATIVE_BUILTIN_COMMANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        wasm_toolbox_commands: L2_WASM_TOOLBOX_COMMANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        default_commands: default_toolbox_commands(),
+    }
+}
+
 #[napi(object, object_to_js = false)]
 pub struct JsExecOptions {
+    pub args: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub env: Option<HashMap<String, String>>,
     pub stdin: Option<Either<Buffer, String>>,
@@ -372,6 +410,10 @@ impl NativeEngine {
         }
     }
 
+    pub(crate) fn inner(&self) -> &Arc<NanocellEngine> {
+        &self.inner
+    }
+
     #[napi]
     pub fn list_commands(&self) -> Vec<String> {
         self.inner.registry().list_commands()
@@ -503,6 +545,17 @@ impl NativeEngine {
         let mut pending_audit = None;
 
         if let Some(o) = opts {
+            if let Some(args) = o.args {
+                for a in &args {
+                    if a.contains('\0') {
+                        return Err(Error::new(
+                            Status::InvalidArg,
+                            "exec args must not contain NUL bytes",
+                        ));
+                    }
+                }
+                exec_opts.args = args;
+            }
             if let Some(cwd) = o.cwd {
                 exec_opts.cwd = cwd;
             }
@@ -616,6 +669,7 @@ impl NativeEngine {
             timed_out: raw.timed_out,
             aborted: raw.aborted,
             stats: raw.stats.into(),
+            escalation_hint: raw.escalation_hint.map(|h| h.as_str().to_string()),
         })
     }
 }

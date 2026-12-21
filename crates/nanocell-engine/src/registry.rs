@@ -25,6 +25,24 @@ use crate::pipes::BytePipe;
 
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
+/// Default WASI 0.3 `.wasm` component filenames bundled in the L2 toolbox.
+pub const DEFAULT_TOOLBOX_WASM_FILES: &[&str] = &[
+    "brush.wasm",
+    "coreutils.wasm",
+    "rg.wasm",
+    "sed.wasm",
+    "diffutils.wasm",
+    "awk-rs.wasm",
+    "jaq.wasm",
+    "find.wasm",
+    "tar.wasm",
+    "strings.wasm",
+    "curl.wasm",
+    "git.wasm",
+    "wget.wasm",
+    "xh.wasm",
+];
+
 /// All 78 GNU coreutils bundled in `uutils/coreutils` (`feat_wasm`).
 pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
     "arch", "base32", "base64", "basename", "basenc", "cat", "cksum", "b2sum", "md5sum", "sha1sum",
@@ -36,6 +54,31 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
     "tail", "tee", "test", "touch", "tr", "true", "truncate", "tsort", "tty", "uname", "unexpand",
     "uniq", "unlink", "vdir", "wc", "yes",
 ];
+
+/// Engine-native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity).
+pub const L2_NATIVE_BUILTIN_COMMANDS: &[&str] = &[
+    "bash", "brush", "chmod", "column", "df", "du", "env", "file", "gunzip", "gzip", "mktemp",
+    "nl", "rev", "sh", "stat", "tree", "unzip", "wc", "which", "xargs", "xxd", "zcat", "zip",
+];
+
+/// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
+pub const L2_WASM_TOOLBOX_COMMANDS: &[&str] = &[
+    "awk", "cmp", "curl", "diff", "find", "git", "grep", "jaq", "jq", "rg", "sed", "strings",
+    "tar", "wget", "xh", "http", "https",
+];
+
+/// Sorted deduplicated union of all default L2 toolbox commands.
+pub fn default_toolbox_commands() -> Vec<String> {
+    let mut all: Vec<String> = UUTILS_COREUTILS_COMMANDS
+        .iter()
+        .chain(L2_NATIVE_BUILTIN_COMMANDS.iter())
+        .chain(L2_WASM_TOOLBOX_COMMANDS.iter())
+        .map(|s| (*s).to_string())
+        .collect();
+    all.sort();
+    all.dedup();
+    all
+}
 
 pub struct NanocellHttpHooks {
     pub network_policy: Arc<NetworkPolicy>,

@@ -12,6 +12,7 @@ pub mod session;
 pub mod shell_bridge;
 pub mod staging;
 pub mod stdlib;
+pub mod virtual_bin;
 
 pub use l1_common::{
     CancelToken, L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, MontyTrackingAllocator,
@@ -22,7 +23,8 @@ pub use monty::{
     DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions, MontyExecResult, exec_monty,
 };
 pub use nanocell_engine::{
-    AotLoadStats, DomainPattern, IpCidr, NetworkDeniedReason, NetworkPolicy, RegisterWasmOptions,
+    AotLoadStats, DomainPattern, EscalationHint, IpCidr, NetworkDeniedReason, NetworkPolicy,
+    RegisterWasmOptions,
 };
 pub use ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_GROUP,
@@ -47,6 +49,10 @@ pub use shell_bridge::{
     L1_PYTHON_COMMANDS, L1_QUICKJS_COMMANDS, L1BridgeConfig, build_l1_native_command_overrides,
     create_l1_monty_native_command, create_l1_quickjs_native_command,
     register_l1_shell_interpreters,
+};
+pub use virtual_bin::{
+    VirtualBinConfig, build_virtual_bin_catalog, build_virtual_bin_files, l3_distro_commands,
+    mount_virtual_bin,
 };
 pub use staging::{
     StagedInvocation, StagedPathField, StagedPathRole, StagedToolFuture, StagedToolHandler,
