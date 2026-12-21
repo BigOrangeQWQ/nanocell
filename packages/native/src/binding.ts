@@ -169,6 +169,7 @@ export interface JsExecResult {
   timedOut: boolean;
   aborted: boolean;
   stats: JsExecStats;
+  escalationHint?: string;
 }
 
 export interface JsHostCommandRequest {
@@ -185,7 +186,16 @@ export interface JsHostCommandResponse {
   stderr?: Buffer | string;
 }
 
+export interface JsL2ToolboxMetadata {
+  wasmFiles: string[];
+  coreutilsCommands: string[];
+  nativeBuiltinCommands: string[];
+  wasmToolboxCommands: string[];
+  defaultCommands: string[];
+}
+
 export interface JsExecOptions {
+  args?: string[];
   cwd?: string;
   env?: Record<string, string>;
   stdin?: Buffer | string;
@@ -204,6 +214,44 @@ export interface JsExecOptions {
   hostHandler?: (
     req: JsHostCommandRequest
   ) => Promise<JsHostCommandResponse | null | undefined>;
+}
+
+export interface JsVirtualBinOptions {
+  hostCommands?: string[];
+  userRegisteredTools?: string[];
+  registerShellInterpreters?: boolean;
+  l3Available?: boolean;
+  l3Distro?: string;
+}
+
+export interface JsResolvedPtcSpec {
+  catalogKey: string;
+  dispatchName: string;
+  effectiveNamespace: string;
+  name: string;
+  preset: boolean;
+  maxBinaryInputBytes?: number;
+}
+
+export interface NativePtcRegistryHandle {
+  upsertSpecs(specs: JsPtcToolSpec[]): void;
+  replaceSpecs(specs: JsPtcToolSpec[]): void;
+  removeTool(nameOrQualified: string): string | null;
+  removeNamespace(namespace: string): string[];
+  clear(): boolean;
+  hasTool(nameOrQualified: string): boolean;
+  resolveSpec(nameOrQualified: string): JsResolvedPtcSpec | null;
+  listDispatchNames(): string[];
+  listNamespaces(): string[];
+  listSpecs(namespace?: string): JsPtcToolSpec[];
+  recordCall(nameOrCatalogKey: string): void;
+  getUsageSnapshotJson(): string;
+  resetUsage(): void;
+  restoreUsageJson(rawJson: string): void;
+  renderAll(language: string, displayToolsDir?: string): string;
+  renderNamespace(namespace: string, language: string, displayToolsDir?: string): string;
+  generateStubs(language: string): string;
+  generateFiles(): Record<string, string>;
 }
 
 export interface NativeVfsHandle {
@@ -259,7 +307,15 @@ export interface NativeVfsHandle {
     validateWindowsFilenames?: boolean
   ): void;
   mountMemory(guestPath: string, quota?: JsVfsQuota): void;
-  mountVirtualFiles(guestPath: string, files: Record<string, string>): void;
+  mountVirtualFiles(guestPath: string, files: Record<string, string>, mode?: number): void;
+  mountBuiltinStdlib(): void;
+  syncPtcTools(ptcToolsDir: string, specs: JsPtcToolSpec[]): void;
+  syncPtcRegistry(ptcToolsDir: string, registry: NativePtcRegistryHandle): void;
+  syncVirtualBin(catalog: Record<string, string[]>): void;
+  syncVirtualBinFromEngine(
+    engine?: NativeEngineHandle,
+    opts?: JsVirtualBinOptions
+  ): string[];
   mountVirtualHostDir(guestPath: string, hostDir: string): void;
   mountAlias(aliasGuestPath: string, existingGuestPath: string): void;
   unmount(guestPath: string): void;
@@ -429,6 +485,7 @@ export interface JsQuickJsExecResult {
   durationMs: number;
   networkBlockedCount?: number;
   networkBlockedTargets?: string[];
+  escalationHint?: string;
 }
 
 export interface JsMontyExecOptions {
@@ -470,6 +527,7 @@ export interface JsMontyExecResult {
   durationMs: number;
   networkBlockedCount?: number;
   networkBlockedTargets?: string[];
+  escalationHint?: string;
 }
 
 export interface NativeAddonBinding {
@@ -477,17 +535,24 @@ export interface NativeAddonBinding {
   NativeDeviceRegistry: new (randomSeed?: number) => NativeDeviceRegistryHandle;
   NativeEngine: new (opts?: JsEngineOptions) => NativeEngineHandle;
   NativeL1AbortHandle: new () => NativeL1AbortHandleBinding;
+  NativePtcRegistry: new (
+    maxConcurrent?: number,
+    defaultMaxBinaryInputBytes?: number
+  ) => NativePtcRegistryHandle;
+  getL2ToolboxMetadata(): JsL2ToolboxMetadata;
   execQuickjs(
     code: string,
     opts?: JsQuickJsExecOptions,
     nativeVfs?: NativeVfsHandle,
-    abortHandle?: NativeL1AbortHandleBinding
+    abortHandle?: NativeL1AbortHandleBinding,
+    nativePtc?: NativePtcRegistryHandle
   ): Promise<JsQuickJsExecResult>;
   execMonty(
     code: string,
     opts?: JsMontyExecOptions,
     nativeVfs?: NativeVfsHandle,
-    abortHandle?: NativeL1AbortHandleBinding
+    abortHandle?: NativeL1AbortHandleBinding,
+    nativePtc?: NativePtcRegistryHandle
   ): Promise<JsMontyExecResult>;
   generatePtcStubs(specs: JsPtcToolSpec[], language: 'ts' | 'py' | string): string;
   generatePtcToolFiles(specs: JsPtcToolSpec[]): Record<string, string>;
