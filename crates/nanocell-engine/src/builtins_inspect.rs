@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
+use lexopt::prelude::*;
 use nanocell_vfs::{FileType, join_path, normalize_path};
 
+use crate::builtins::{lexopt_next_str, lexopt_val_str};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
@@ -378,49 +380,36 @@ pub async fn run_file(
     let mut mime_enc_only = false;
     let mut dereference = false;
     let mut files: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--brief" => brief = true,
-                "--mime" => mime = true,
-                "--mime-type" => mime_type_only = true,
-                "--mime-encoding" => mime_enc_only = true,
-                "--dereference" => dereference = true,
-                "--no-dereference" => dereference = false,
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("file: unrecognized option '{a}'\n").as_bytes())
-                        .await;
-                    return 1;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('b') | Long("brief"))) => brief = true,
+            Ok(Some(Short('i' | 'I') | Long("mime"))) => mime = true,
+            Ok(Some(Long("mime-type"))) => mime_type_only = true,
+            Ok(Some(Long("mime-encoding"))) => mime_enc_only = true,
+            Ok(Some(Short('L') | Long("dereference"))) => dereference = true,
+            Ok(Some(Short('h') | Long("no-dereference"))) => dereference = false,
+            Ok(Some(Short('s' | 'N' | 'p'))) => {}
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    files.push(s);
                 }
             }
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'b' => brief = true,
-                    'i' | 'I' => mime = true,
-                    'L' => dereference = true,
-                    'h' => dereference = false,
-                    's' | 'N' | 'p' => {}
-                    other => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("file: invalid option -- '{other}'\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("file: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
             }
-            continue;
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("file: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        files.push(a.clone());
     }
 
     if files.is_empty() {
@@ -626,81 +615,76 @@ pub async fn run_xxd(
     let mut seek: i64 = 0;
     let mut display_offset: u64 = 0;
     let mut positional: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut end_opts = false;
 
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
+    // Normalize xxd's single-dash long aliases (`-ps`, `-postscript`, `-plain`) before `--`.
+    let mut normalized: Vec<&str> = Vec::with_capacity(args.len());
+    let mut past_dd = false;
+    for a in args {
+        if !past_dd && a == "--" {
+            past_dd = true;
+            normalized.push(a.as_str());
+        } else if !past_dd && matches!(a.as_str(), "-ps" | "-postscript" | "-plain") {
+            normalized.push("--plain");
+        } else {
+            normalized.push(a.as_str());
         }
-        if !end_opts && (a == "-ps" || a == "-postscript" || a == "-plain") {
-            plain = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            let chars: Vec<char> = a[1..].chars().collect();
-            let mut j = 0;
-            while j < chars.len() {
-                match chars[j] {
-                    'r' => reverse = true,
-                    'p' => plain = true,
-                    'u' => uppercase = true,
-                    'i' => c_include = true,
-                    'b' => bits_mode = true,
-                    'a' => {}
-                    'c' | 'g' | 'l' | 's' | 'o' => {
-                        let flag = chars[j];
-                        let rest: String = chars[j + 1..].iter().collect();
-                        let val_str = if !rest.is_empty() {
-                            rest
-                        } else if i + 1 < args.len() {
-                            i += 1;
-                            args[i].clone()
-                        } else {
-                            let _ = stderr_pipe
-                                .write_all_async(
-                                    format!("xxd: option requires an argument -- '{flag}'\n")
-                                        .as_bytes(),
-                                )
-                                .await;
-                            return 1;
-                        };
-                        match parse_xxd_num(&val_str) {
-                            Ok(n) => match flag {
-                                'c' => cols = Some(n.max(1) as usize),
-                                'g' => group = Some(n.max(0) as usize),
-                                'l' => max_len = Some(n.max(0) as usize),
-                                's' => seek = n,
-                                'o' => display_offset = n.max(0) as u64,
-                                _ => {}
-                            },
-                            Err(msg) => {
-                                let _ = stderr_pipe
-                                    .write_all_async(format!("{msg}\n").as_bytes())
-                                    .await;
-                                return 1;
-                            }
-                        }
-                        break;
-                    }
-                    other => {
+    }
+
+    let mut parser = lexopt::Parser::from_args(normalized);
+    loop {
+        match parser.next() {
+            Ok(Some(Short('r'))) => reverse = true,
+            Ok(Some(Short('p') | Long("plain"))) => plain = true,
+            Ok(Some(Short('u'))) => uppercase = true,
+            Ok(Some(Short('i'))) => c_include = true,
+            Ok(Some(Short('b'))) => bits_mode = true,
+            Ok(Some(Short('a'))) => {}
+            Ok(Some(Short(flag @ ('c' | 'g' | 'l' | 's' | 'o')))) => {
+                let val_str = match lexopt_next_str(&mut parser) {
+                    Ok(v) => v,
+                    Err(e) => {
                         let _ = stderr_pipe
-                            .write_all_async(format!("xxd: invalid option -- '{other}'\n").as_bytes())
+                            .write_all_async(format!("xxd: {e}\n").as_bytes())
+                            .await;
+                        return 1;
+                    }
+                };
+                match parse_xxd_num(&val_str) {
+                    Ok(n) => match flag {
+                        'c' => cols = Some(n.max(1) as usize),
+                        'g' => group = Some(n.max(0) as usize),
+                        'l' => max_len = Some(n.max(0) as usize),
+                        's' => seek = n,
+                        'o' => display_offset = n.max(0) as u64,
+                        _ => {}
+                    },
+                    Err(msg) => {
+                        let _ = stderr_pipe
+                            .write_all_async(format!("{msg}\n").as_bytes())
                             .await;
                         return 1;
                     }
                 }
-                j += 1;
             }
-            i += 1;
-            continue;
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    positional.push(s);
+                }
+            }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("xxd: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("xxd: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        positional.push(a.clone());
-        i += 1;
     }
 
     // Read input bytes

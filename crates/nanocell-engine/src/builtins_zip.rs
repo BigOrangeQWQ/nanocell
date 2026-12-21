@@ -1,9 +1,11 @@
 use std::io::{Cursor, Read, Write};
 
+use lexopt::prelude::*;
 use nanocell_vfs::{FileType, MkdirOptions, WriteFileOptions, dirname, join_path, normalize_path};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::builtins::{lexopt_next_str, lexopt_val_str};
 use crate::builtins_fs::glob_match;
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
@@ -139,46 +141,44 @@ pub async fn run_zip(
     let mut level: Option<i64> = None;
     let mut excludes: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut end_opts = false;
 
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a == "-x" {
-            i += 1;
-            while i < args.len() && !args[i].starts_with('-') {
-                excludes.push(args[i].clone());
-                i += 1;
-            }
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'r' => recursive = true,
-                    'q' => quiet = true,
-                    'j' => junk_paths = true,
-                    'd' => delete_mode = true,
-                    'u' | 'f' | 'y' | 'X' => {}
-                    '0'..='9' => level = Some((ch as u8 - b'0') as i64),
-                    other => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("zip error: Invalid option (-{other})\n").as_bytes())
-                            .await;
-                        return 16;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('r'))) => recursive = true,
+            Ok(Some(Short('q'))) => quiet = true,
+            Ok(Some(Short('j'))) => junk_paths = true,
+            Ok(Some(Short('d'))) => delete_mode = true,
+            Ok(Some(Short('u' | 'f' | 'y' | 'X'))) => {}
+            Ok(Some(Short(ch @ '0'..='9'))) => level = Some((ch as u8 - b'0') as i64),
+            Ok(Some(Short('x'))) => {
+                if let Ok(vals) = parser.values() {
+                    for v in vals {
+                        if let Ok(s) = lexopt_val_str(v) {
+                            excludes.push(s);
+                        }
                     }
                 }
             }
-            i += 1;
-            continue;
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    positional.push(s);
+                }
+            }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("zip error: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 16;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("zip error: {e}\n").as_bytes())
+                    .await;
+                return 16;
+            }
         }
-        positional.push(a.clone());
-        i += 1;
     }
 
     if positional.len() < 2 {
@@ -421,73 +421,62 @@ pub async fn run_unzip(
     let mut dest_dir: Option<String> = None;
     let mut excludes: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut end_opts = false;
 
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a == "-d" {
-            if i + 1 >= args.len() {
-                let _ = stderr_pipe
-                    .write_all_async(b"unzip: -d requires a directory argument\n")
-                    .await;
-                return 10;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('l' | 'v'))) => list_only = true,
+            Ok(Some(Short('t'))) => test_only = true,
+            Ok(Some(Short('p'))) => to_stdout = true,
+            Ok(Some(Short('c'))) => to_stdout_named = true,
+            Ok(Some(Short('o'))) => {
+                overwrite = true;
+                never_overwrite = false;
             }
-            i += 1;
-            dest_dir = Some(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with("-d") && a.len() > 2 {
-            dest_dir = Some(a[2..].to_string());
-            i += 1;
-            continue;
-        }
-        if !end_opts && a == "-x" {
-            i += 1;
-            while i < args.len() && !args[i].starts_with('-') {
-                excludes.push(args[i].clone());
-                i += 1;
+            Ok(Some(Short('n'))) => {
+                never_overwrite = true;
+                overwrite = false;
             }
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'l' => list_only = true,
-                    't' => test_only = true,
-                    'p' => to_stdout = true,
-                    'c' => to_stdout_named = true,
-                    'o' => {
-                        overwrite = true;
-                        never_overwrite = false;
-                    }
-                    'n' => {
-                        never_overwrite = true;
-                        overwrite = false;
-                    }
-                    'q' => quiet = true,
-                    'j' => junk_paths = true,
-                    'v' => list_only = true,
-                    'a' | 'C' | 'L' | 'u' | 'f' => {}
-                    other => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("unzip: invalid option -- '{other}'\n").as_bytes())
-                            .await;
-                        return 10;
+            Ok(Some(Short('q'))) => quiet = true,
+            Ok(Some(Short('j'))) => junk_paths = true,
+            Ok(Some(Short('a' | 'C' | 'L' | 'u' | 'f'))) => {}
+            Ok(Some(Short('d'))) => match lexopt_next_str(&mut parser) {
+                Ok(dir) => dest_dir = Some(dir),
+                Err(_) => {
+                    let _ = stderr_pipe
+                        .write_all_async(b"unzip: -d requires a directory argument\n")
+                        .await;
+                    return 10;
+                }
+            },
+            Ok(Some(Short('x'))) => {
+                if let Ok(vals) = parser.values() {
+                    for v in vals {
+                        if let Ok(s) = lexopt_val_str(v) {
+                            excludes.push(s);
+                        }
                     }
                 }
             }
-            i += 1;
-            continue;
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    positional.push(s);
+                }
+            }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("unzip: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 10;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("unzip: {e}\n").as_bytes())
+                    .await;
+                return 10;
+            }
         }
-        positional.push(a.clone());
-        i += 1;
     }
 
     if positional.is_empty() {
