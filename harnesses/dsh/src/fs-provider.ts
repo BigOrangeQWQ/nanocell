@@ -36,7 +36,22 @@ function canonicalizeHostPosix(rawPath: string): string {
   try {
     return toPosixHostPath(fs.realpathSync(resolved));
   } catch {
-    return toPosixHostPath(resolved);
+    // Walk up to the deepest existing ancestor so non-existent paths under symlinked
+    // host roots (e.g. macOS `/var/...` -> `/private/var/...`) still match canonical mounts.
+    let cursor = resolved;
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return toPosixHostPath(resolved);
+      tail.push(path.basename(cursor));
+      cursor = parent;
+      try {
+        const real = fs.realpathSync(cursor);
+        return toPosixHostPath(path.join(real, ...tail.reverse()));
+      } catch {
+        // continue walking up
+      }
+    }
   }
 }
 
@@ -266,7 +281,7 @@ export class NanocellFileSystem extends FileSystem {
     signal?: AbortSignal
   ): Promise<FsPathInfo | undefined> {
     throwIfAborted(signal, 'lstat');
-    const { cell } = this.selectCellForCwd(opts?.cwd);
+    const { cell } = this.selectCellForCwd(opts?.cwd, rawPath);
     const guestPath = cell.paths.toGuestPath(rawPath, opts?.cwd, { followLast: false });
     const view = this.readView(cell);
     try {
@@ -467,7 +482,7 @@ export class NanocellFileSystem extends FileSystem {
     return this.withLock(String(target.targetKey), async () => {
       throwIfAborted(signal, 'write');
       const { cell, guestPath } = this.resolveTargetCell(target);
-      const policy = this.ctx.nanocell.resolveExecutionPolicy(sandboxPolicy);
+      const policy = sandboxPolicy ?? this.ctx.nanocell.resolvePolicyForCell(cell);
       const view = await this.ensureMutationView(
         cell,
         policy,
@@ -518,7 +533,7 @@ export class NanocellFileSystem extends FileSystem {
     return this.withLock(String(target.targetKey), async () => {
       throwIfAborted(signal, 'write');
       const { cell, guestPath } = this.resolveTargetCell(target);
-      const policy = this.ctx.nanocell.resolveExecutionPolicy(sandboxPolicy);
+      const policy = sandboxPolicy ?? this.ctx.nanocell.resolvePolicyForCell(cell);
       const view = await this.ensureMutationView(
         cell,
         policy,
@@ -557,7 +572,7 @@ export class NanocellFileSystem extends FileSystem {
     return this.withLock(String(target.targetKey), async () => {
       throwIfAborted(signal, 'edit');
       const { cell, guestPath } = this.resolveTargetCell(target);
-      const policy = this.ctx.nanocell.resolveExecutionPolicy(sandboxPolicy);
+      const policy = sandboxPolicy ?? this.ctx.nanocell.resolvePolicyForCell(cell);
       const view = await this.ensureMutationView(
         cell,
         policy,
@@ -641,7 +656,7 @@ export class NanocellFileSystem extends FileSystem {
     return this.withLock(String(target.targetKey), async () => {
       throwIfAborted(signal, 'patch');
       const { cell, guestPath } = this.resolveTargetCell(target);
-      const policy = this.ctx.nanocell.resolveExecutionPolicy(sandboxPolicy);
+      const policy = sandboxPolicy ?? this.ctx.nanocell.resolvePolicyForCell(cell);
       const view = await this.ensureMutationView(
         cell,
         policy,
@@ -702,7 +717,7 @@ export class NanocellFileSystem extends FileSystem {
     return this.withLock(String(target.targetKey), async () => {
       throwIfAborted(signal, 'delete');
       const { cell, guestPath } = this.resolveTargetCell(target);
-      const policy = this.ctx.nanocell.resolveExecutionPolicy(sandboxPolicy);
+      const policy = sandboxPolicy ?? this.ctx.nanocell.resolvePolicyForCell(cell);
       const view = await this.ensureMutationView(
         cell,
         policy,
@@ -759,7 +774,7 @@ export class NanocellFileSystem extends FileSystem {
       throwIfAborted(signal, 'move');
       const srcResolved = this.resolveTargetCell(source);
       const dstResolved = this.resolveTargetCell(destination);
-      const policy = this.ctx.nanocell.resolveExecutionPolicy(sandboxPolicy);
+      const policy = sandboxPolicy ?? this.ctx.nanocell.resolvePolicyForCell(dstResolved.cell);
 
       const srcView = await this.ensureMutationView(
         srcResolved.cell,
@@ -886,31 +901,28 @@ export class NanocellFileSystem extends FileSystem {
   // ==================== Internal Helpers ====================
 
   private selectCellForCwd(cwd?: string, rawPath?: string): { id: string; cell: HarnessCell } {
-    const lookupHost =
-      cwd && path.isAbsolute(cwd)
-        ? cwd
-        : rawPath && path.isAbsolute(rawPath)
-          ? rawPath
-          : undefined;
-    if (lookupHost) {
-      const lookupPosix = canonicalizeHostPosix(lookupHost);
-      // 1. Reuse an existing active cell if the path falls under one of its explicit non-host-root mounts
-      for (const entry of this.ctx.nanocell.listCells()) {
-        for (const m of entry.cell.layout.list()) {
-          if (m.kind === 'host-root' || !m.hostDir) continue;
-          if (isSubpathOrEqual(lookupPosix, toPosixHostPath(m.hostDir))) {
-            return entry;
-          }
-        }
+    const lookupCandidates: string[] = [];
+    if (cwd && path.isAbsolute(cwd)) {
+      lookupCandidates.push(cwd);
+    }
+    if (rawPath && path.isAbsolute(rawPath) && rawPath !== cwd) {
+      lookupCandidates.push(rawPath);
+    }
+
+    for (const lookupHost of lookupCandidates) {
+      const matched = this.findBestCellForHostPath(lookupHost);
+      if (matched) {
+        return matched;
       }
     }
+
     if (cwd && path.isAbsolute(cwd)) {
-      // 2. When browseHostRoot is enabled, keep arbitrary host paths on the default cell under
-      //    the browse-only `/host` root instead of promoting them into an approval-exempt workspace.
+      // When browseHostRoot is enabled, keep arbitrary non-session host paths on the default cell
+      // under the browse-only `/host` root instead of promoting them into an approval-exempt workspace.
       if (this.ctx.nanocell.config.browseHostRoot) {
         return this.ctx.nanocell.acquireCell();
       }
-      // 3. Otherwise, if `cwd` is an existing host directory (e.g., another session's workspace), acquire its cell
+      // Otherwise, if `cwd` is an existing host directory (e.g., another session's workspace), acquire its cell
       if (fs.existsSync(cwd) && fs.statSync(cwd).isDirectory()) {
         const basePolicy = this.ctx.nanocell.resolveExecutionPolicy();
         return this.ctx.nanocell.acquireCell({
@@ -920,6 +932,51 @@ export class NanocellFileSystem extends FileSystem {
       }
     }
     return this.ctx.nanocell.acquireCell();
+  }
+
+  /**
+   * Pick the cell whose non-`host-root` mount (or registered live DSH session workspace)
+   * is the most specific (longest-prefix) match for `lookupHost`.
+   *
+   * This prevents an earlier ancestor cell (such as a default cell mounted at `$HOME`)
+   * from shadowing a nested session workspace (such as `$HOME/projects/repo`), and ensures
+   * a live session's workspace cell is materialized on first `ctx.fs` call even when
+   * `browseHostRoot` is enabled.
+   */
+  private findBestCellForHostPath(
+    lookupHost: string
+  ): { id: string; cell: HarnessCell } | undefined {
+    const lookupPosix = canonicalizeHostPosix(lookupHost);
+
+    let bestActive:
+      | { entry: { id: string; cell: HarnessCell }; prefixLen: number; isWorkspace: boolean }
+      | undefined;
+
+    for (const entry of this.ctx.nanocell.listCells()) {
+      for (const m of entry.cell.layout.list()) {
+        if (m.kind === 'host-root' || !m.hostDir) continue;
+        const mountPosix = toPosixHostPath(m.hostDir);
+        if (!isSubpathOrEqual(lookupPosix, mountPosix)) continue;
+        const prefixLen = mountPosix.length;
+        const isWorkspace = m.kind === 'workspace';
+        if (
+          !bestActive ||
+          prefixLen > bestActive.prefixLen ||
+          (prefixLen === bestActive.prefixLen && isWorkspace && !bestActive.isWorkspace)
+        ) {
+          bestActive = { entry, prefixLen, isWorkspace };
+        }
+      }
+    }
+
+    const bestSession = this.ctx.nanocell.resolveSessionPolicyForPath(lookupHost);
+    if (bestSession) {
+      if (!bestActive || bestSession.workspacePosix.length >= bestActive.prefixLen) {
+        return this.ctx.nanocell.acquireCell(bestSession.policy);
+      }
+    }
+
+    return bestActive?.entry;
   }
 
   private resolveTargetCell(target: FsTarget): {
@@ -939,7 +996,7 @@ export class NanocellFileSystem extends FileSystem {
   }
 
   private readView(cell: HarnessCell) {
-    const policy = this.ctx.nanocell.resolveExecutionPolicy();
+    const policy = this.ctx.nanocell.resolvePolicyForCell(cell);
     return this.ctx.nanocell.viewForPolicy(cell, policy);
   }
 

@@ -7,6 +7,13 @@
 - id: bash-sandbox
   disabled: true
 
+# PTC's shipped Node runtime runs `run_code` programs on the host Node process
+# (only nested tools use Nanocell), bypassing Nanocell's VFS/policy. Keep it
+# disabled; `dsh-nanocell` provides the Nanocell-backed QuickJS ptcRuntime that
+# the standard preset (workflow-ptc) and the now-enabled preset-ptc inject.
+- id: ptc-runtime
+  disabled: true
+
 - insert:
     - id: dsh-nanocell
       name: '@nanocell/dsh-nanocell'

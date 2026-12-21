@@ -158,9 +158,14 @@ export class PathMapper {
       return byAlias.target;
     }
 
-    // 2b. Reserved sandbox virtual directories (`/usr/bin`, `/dev`) always stay inside
-    // the sandbox VFS and must never be redirected into `/host/...` when host-root browsing is active.
-    if (isSubpathOrEqual(posix, '/usr/bin') || isSubpathOrEqual(posix, '/dev')) {
+    // 2b. Reserved sandbox virtual directories (`/usr/bin`, `/dev`, `<agentHome>/nanocell/tools`)
+    // always stay inside the sandbox VFS and must never be redirected into `/host/...` when host-root browsing is active.
+    const virtualPtcToolsDir = joinPath(this.layout.agentHome, 'nanocell/tools');
+    if (
+      isSubpathOrEqual(posix, '/usr/bin') ||
+      isSubpathOrEqual(posix, '/dev') ||
+      isSubpathOrEqual(posix, virtualPtcToolsDir)
+    ) {
       return posix;
     }
 

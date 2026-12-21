@@ -116,6 +116,7 @@ export class HarnessCell {
     // L3 is intentionally disabled here (minimal L1+L2 footprint, no SharedL3Pool yet).
     this.cell = createNanocell({
       workDir: this.workspaceGuestPath,
+      homeDir: this.agentHome,
       l3: false,
       useNative: opts.useNative,
       maxOutputBytes: opts.maxOutputBytes,

@@ -21,6 +21,7 @@ import {
 } from './folder-tree.js';
 import {
   createFallbackTranslate,
+  subtitleKeyForMode,
   type NanocellTranslate,
 } from './locales.js';
 import {
@@ -376,6 +377,28 @@ export const NANOCELL_DSH_CSS = `
   font-size: 12.5px;
   line-height: 1.35;
 }
+.nanocell-copyable-path {
+  border-radius: 4px;
+}
+.nanocell-copyable-path:focus-visible {
+  outline: 2px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
+  outline-offset: 1px;
+}
+.nanocell-copy-ok {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.85));
+  pointer-events: none;
+  animation: nanocell-copy-pop 900ms ease both;
+}
+@keyframes nanocell-copy-pop {
+  0% { opacity: 0; transform: scale(0.55) translateY(2px); }
+  28% { opacity: 1; transform: scale(1.08) translateY(0); }
+  70% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(0.9); }
+}
 .nanocell-tree-seg {
   color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.85));
   font-weight: 400;
@@ -645,6 +668,18 @@ export const NANOCELL_DSH_CSS = `
 
 /* Composer dock bar (conversation.input.dock) with inline quick approval */
 .nanocell-dock {
+  box-sizing: border-box;
+  flex: none;
+  width: calc(
+    100% -
+    2 * var(--dsh-composer-side-clearance, 8px) -
+    4 * var(--dsh-composer-dock-inset, 8px)
+  );
+  max-width: calc(
+    var(--dsh-composer-card-max-width, 760px) -
+    4 * var(--dsh-composer-dock-inset, 8px)
+  );
+  margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -657,12 +692,13 @@ export const NANOCELL_DSH_CSS = `
   color: var(--dsw-alias-label-primary, inherit);
   font-size: var(--dsh-content-font-size, 12px);
 }
+.nanocell-dock * { box-sizing: border-box; }
 .nanocell-dock-left {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 160px;
 }
 .nanocell-dock-icon {
   flex: none;
@@ -881,6 +917,27 @@ function CloseIcon(): ReactElement {
       'aria-hidden': 'true',
     },
     createElement('path', { d: 'M4.5 4.5l7 7M11.5 4.5l-7 7' })
+  );
+}
+
+function CopyIcon(): ReactElement {
+  return createElement(
+    'svg',
+    {
+      width: 13,
+      height: 13,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.25,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    createElement('rect', { x: 5.5, y: 5.5, width: 8, height: 8, rx: 1.5 }),
+    createElement('path', {
+      d: 'M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5h-5A1.25 1.25 0 0 0 3 3.75v5A1.25 1.25 0 0 0 4.25 10H5.5',
+    })
   );
 }
 
@@ -1228,6 +1285,16 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
   // Per-node tree collapse state (default expanded) & per-chain middle-segment expand state
   const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedChains, setExpandedChains] = useState<ReadonlySet<string>>(() => new Set());
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [copyNonce, setCopyNonce] = useState(0);
+  const copyResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyResetRef.current !== null) clearTimeout(copyResetRef.current);
+    },
+    []
+  );
 
   const folderTree = useMemo(
     () => buildCompactFolderTree(grants, mounts),
@@ -1257,6 +1324,63 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
       return next;
     });
   };
+
+  const copyPath = (path: string): void => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(path).then(
+      () => {
+        setCopiedPath(path);
+        setCopyNonce((value) => value + 1);
+        if (copyResetRef.current !== null) clearTimeout(copyResetRef.current);
+        copyResetRef.current = setTimeout(() => {
+          copyResetRef.current = null;
+          setCopiedPath(null);
+        }, 1000);
+      },
+      () => {
+        // Clipboard access can be denied by the host page; leave the UI unchanged.
+      }
+    );
+  };
+
+  const copyPathProps = (fullPath: string) => {
+    return {
+      className: 'nanocell-tree-segments nanocell-copyable-path',
+      title: `${t('copyPath')} · ${fullPath}`,
+      role: 'button' as const,
+      tabIndex: 0,
+      'aria-label': `${t('copyPath')}: ${fullPath}`,
+      onClick: (ev: { stopPropagation(): void }) => {
+        ev.stopPropagation();
+        copyPath(fullPath);
+      },
+      onKeyDown: (ev: {
+        key: string;
+        preventDefault(): void;
+        stopPropagation(): void;
+      }) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          copyPath(fullPath);
+        }
+      },
+    };
+  };
+
+  const renderCopyOk = (fullPath: string) =>
+    copiedPath === fullPath
+      ? createElement(
+          'span',
+          {
+            key: `copy-ok-${copyNonce}`,
+            className: 'nanocell-copy-ok',
+            role: 'status',
+            'aria-label': t('pathCopied'),
+          },
+          createElement(CopyIcon)
+        )
+      : null;
 
   // Bind DSH's native right-sidebar tab refresh command & shortcut
   const refreshRef = useRef(onRefresh);
@@ -1558,10 +1682,15 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
       }
     }
 
+    const copyable = Boolean(node.grant || node.mount);
+    const pathProps = copyable
+      ? copyPathProps(node.fullPath)
+      : { className: 'nanocell-tree-segments', title: node.fullPath };
     return createElement(
       'span',
-      { className: 'nanocell-tree-segments', title: node.fullPath },
+      pathProps,
       ...parts,
+      copyable ? renderCopyOk(node.fullPath) : null,
       node.mount
         ? createElement('span', { key: 'mtag', className: 'nanocell-folder-tag' }, mountKindLabel(node.mount.kind))
         : null
@@ -1657,8 +1786,9 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
         createElement('span', { className: 'nanocell-folder-icon' }, createElement(FolderIcon)),
         createElement(
           'span',
-          { className: 'nanocell-tree-segments', title: rawDisplay },
+          copyPathProps(rawDisplay),
           createElement('span', { className: 'nanocell-tree-seg', 'data-leaf': 'true' }, rawDisplay),
+          renderCopyOk(rawDisplay),
           createElement('span', { className: 'nanocell-folder-tag' }, mountKindLabel(mount.kind))
         )
       ),
@@ -1715,7 +1845,7 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
                 )
               : null
           ),
-          createElement('small', null, t('subtitle'))
+          createElement('small', null, t(subtitleKeyForMode(state.mode)))
         ),
         createElement(
           'button',

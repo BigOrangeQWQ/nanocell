@@ -4,7 +4,7 @@ import type { AccessibleMountInfo } from '../protocol.js';
 export interface CompactFolderNode {
   /** Stable key for React rendering & expand/collapse state (normalized full path). */
   readonly id: string;
-  /** Original canonical full path for tooltips and RPC actions. */
+  /** Full path used for tooltips/copy; honors a mount's display-only `displayPath` alias. */
   readonly fullPath: string;
   /** Compressed path segments (e.g. `['zz', 'a', 'b', 'target']` or `['~', 'projects', 'xx']`). */
   readonly segments: readonly string[];
@@ -259,7 +259,9 @@ export function buildCompactFolderTree(
   };
 
   for (const mount of hostMounts) {
-    insertPath(mount.hostDir!, (leaf) => {
+    // Prefer the sandbox display alias (e.g. `~/.dsh/preset-skills`) when the server supplies one;
+    // hostDir stays the authoritative mount source and is never replaced.
+    insertPath(mount.displayPath ?? mount.hostDir!, (leaf) => {
       // Keep the most specific/important mount if duplicate hostDirs appear
       if (!leaf.mount || mount.kind === 'workspace') {
         leaf.mount = mount;
