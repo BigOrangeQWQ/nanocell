@@ -20,6 +20,10 @@ import {
   loadNativeBinding,
   type JsDiffEntry,
   type JsMountInfo,
+  type JsPtcToolSpec,
+  type JsVirtualBinOptions,
+  type NativeEngineHandle,
+  type NativePtcRegistryHandle,
   type NativeVfsHandle,
 } from './binding.js';
 
@@ -390,8 +394,31 @@ export class NativeVfsAdapter implements InodeVfs {
     wrapVfs(() => this.native.mountMemory(guestPath, quota));
   }
 
-  mountVirtualFiles(guestPath: string, files: Record<string, string>): void {
-    wrapVfs(() => this.native.mountVirtualFiles(guestPath, files));
+  mountVirtualFiles(guestPath: string, files: Record<string, string>, mode?: number): void {
+    wrapVfs(() => this.native.mountVirtualFiles(guestPath, files, mode));
+  }
+
+  mountBuiltinStdlib(): void {
+    wrapVfs(() => this.native.mountBuiltinStdlib());
+  }
+
+  syncPtcTools(ptcToolsDir: string, specs: JsPtcToolSpec[]): void {
+    wrapVfs(() => this.native.syncPtcTools(ptcToolsDir, specs));
+  }
+
+  syncPtcRegistry(ptcToolsDir: string, registry: NativePtcRegistryHandle): void {
+    wrapVfs(() => this.native.syncPtcRegistry(ptcToolsDir, registry));
+  }
+
+  syncVirtualBin(catalog: Record<string, string[]>): void {
+    wrapVfs(() => this.native.syncVirtualBin(catalog));
+  }
+
+  syncVirtualBinFromEngine(
+    engine?: NativeEngineHandle,
+    opts?: JsVirtualBinOptions
+  ): string[] {
+    return wrapVfs(() => this.native.syncVirtualBinFromEngine(engine, opts));
   }
 
   mountVirtualHostDir(guestPath: string, hostDir: string): void {
