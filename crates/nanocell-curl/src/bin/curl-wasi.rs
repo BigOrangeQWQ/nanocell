@@ -6,6 +6,7 @@
 
 #[cfg(all(target_os = "wasi", feature = "wasi"))]
 fn main() {
+    nanocell_wasi_init_cwd::init_cwd();
     std::process::exit(run());
 }
 

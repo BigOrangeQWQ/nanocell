@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use nanocell_vfs::VirtualDeviceRegistry;
-use wasmtime::component::{Linker, ResourceTable};
+use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Engine, Result, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxView, WasiView};
@@ -58,7 +58,8 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
 /// Engine-native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity).
 pub const L2_NATIVE_BUILTIN_COMMANDS: &[&str] = &[
     "bash", "brush", "chmod", "column", "df", "du", "env", "file", "gunzip", "gzip", "mktemp",
-    "nl", "rev", "sh", "stat", "tree", "unzip", "wc", "which", "xargs", "xxd", "zcat", "zip",
+    "nl", "pwd", "readlink", "realpath", "rev", "sh", "stat", "tree", "unzip", "wc", "which",
+    "xargs", "xxd", "zcat", "zip",
 ];
 
 /// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
@@ -179,6 +180,34 @@ pub fn extract_exit_code(res: wasmtime::Result<wasmtime::Result<Result<(), ()>>>
     }
 }
 
+/// Inspect a WASI 0.3 component's WIT imports to detect whether it imports
+/// `wasi:cli/environment.get-initial-cwd` (or preview2 `initial-cwd`).
+///
+/// Components that import `get-initial-cwd` initialize their own POSIX `cwd` via `chdir`
+/// at startup and therefore receive a single clean `/` root preopen with zero prefix collisions.
+fn component_uses_initial_cwd(engine: &Engine, comp: &Component) -> bool {
+    use wasmtime::component::types::ComponentItem;
+    for (name, item) in comp.component_type().imports(engine) {
+        if name.starts_with("wasi:cli/environment")
+            && let ComponentItem::ComponentInstance(inst) = item.ty
+        {
+            for (export_name, _) in inst.exports(engine) {
+                if export_name == "get-initial-cwd" || export_name == "initial-cwd" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pre-instantiated WASI 0.3 child command plus its detected WASI CLI capabilities.
+#[derive(Clone)]
+pub struct ResolvedCommand {
+    pub pre: Arc<CommandPre<ChildState>>,
+    pub uses_initial_cwd: bool,
+}
+
 /// Lazily deserializes and pre-instantiates a WASI 0.3 component on first use.
 ///
 /// Hot path is a single lock-free `OnceLock::get()`. Concurrent first-time callers
@@ -189,7 +218,7 @@ pub struct LazyCommandPre {
     engine: Engine,
     cache: AotCache,
     linker: Arc<Linker<ChildState>>,
-    loaded: OnceLock<Arc<CommandPre<ChildState>>>,
+    loaded: OnceLock<ResolvedCommand>,
     init_lock: Mutex<()>,
 }
 
@@ -199,10 +228,10 @@ impl LazyCommandPre {
         engine: Engine,
         cache: AotCache,
         linker: Arc<Linker<ChildState>>,
-        pre: Arc<CommandPre<ChildState>>,
+        resolved: ResolvedCommand,
     ) -> Self {
         let loaded = OnceLock::new();
-        let _ = loaded.set(pre);
+        let _ = loaded.set(resolved);
         Self {
             name: name.into(),
             wasm_path: None,
@@ -236,27 +265,32 @@ impl LazyCommandPre {
         self.loaded.get().is_some()
     }
 
-    pub fn get_or_load(&self) -> Result<Arc<CommandPre<ChildState>>> {
-        if let Some(pre) = self.loaded.get() {
-            return Ok(Arc::clone(pre));
+    pub fn get_or_load(&self) -> Result<ResolvedCommand> {
+        if let Some(resolved) = self.loaded.get() {
+            return Ok(resolved.clone());
         }
         let _guard = self.init_lock.lock().unwrap();
-        if let Some(pre) = self.loaded.get() {
-            return Ok(Arc::clone(pre));
+        if let Some(resolved) = self.loaded.get() {
+            return Ok(resolved.clone());
         }
         let path = self
             .wasm_path
             .as_deref()
             .ok_or_else(|| wasmtime::format_err!("component '{}' has no wasm path", self.name))?;
         let (comp, _stats) = self.cache.load_from_file(&self.engine, &self.name, path)?;
+        let uses_initial_cwd = component_uses_initial_cwd(&self.engine, &comp);
         let pre = Arc::new(CommandPre::new(self.linker.instantiate_pre(&comp)?)?);
-        let _ = self.loaded.set(Arc::clone(&pre));
-        Ok(pre)
+        let resolved = ResolvedCommand {
+            pre,
+            uses_initial_cwd,
+        };
+        let _ = self.loaded.set(resolved.clone());
+        Ok(resolved)
     }
 
-    pub async fn resolve(self: &Arc<Self>) -> Result<Arc<CommandPre<ChildState>>> {
-        if let Some(pre) = self.loaded.get() {
-            return Ok(Arc::clone(pre));
+    pub async fn resolve(self: &Arc<Self>) -> Result<ResolvedCommand> {
+        if let Some(resolved) = self.loaded.get() {
+            return Ok(resolved.clone());
         }
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || this.get_or_load())
@@ -344,7 +378,7 @@ pub struct ChildRunContext {
 }
 
 pub async fn run_child_component(
-    pre: &CommandPre<ChildState>,
+    resolved: &ResolvedCommand,
     ctx: &ChildRunContext,
     args: &[String],
     stdin_pipe: BytePipe,
@@ -356,6 +390,7 @@ pub async fn run_child_component(
     builder
         .args(args)
         .envs(&ctx.env)
+        .initial_cwd(&ctx.cwd)
         .stdin(stdin_pipe.clone())
         .stdout(stdout_pipe.clone())
         .stderr(stderr_pipe.clone());
@@ -380,7 +415,8 @@ pub async fn run_child_component(
             ctx.cwd.clone(),
             ctx.env.clone(),
             ctx.max_open_handles,
-        ),
+        )
+        .with_single_root_preopen(resolved.uses_initial_cwd),
         http: WasiHttpCtx::new(),
         http_hooks: NanocellHttpHooks {
             network_policy: Arc::clone(&ctx.network_policy),
@@ -397,7 +433,7 @@ pub async fn run_child_component(
     store.limiter(|s| &mut s.limits);
     store.epoch_deadline_async_yield_and_update(1);
 
-    match pre.instantiate_async(&mut store).await {
+    match resolved.pre.instantiate_async(&mut store).await {
         Ok(cmd) => {
             let res = store
                 .run_concurrent(async move |s| cmd.wasi_cli_run().call_run(s).await)
@@ -452,7 +488,7 @@ impl EngineRegistry {
         &self.cache
     }
 
-    pub fn load_child_pre(&self, name: &str, wasm_path: &Path) -> Result<(Arc<CommandPre<ChildState>>, AotLoadStats)> {
+    pub fn load_child_pre(&self, name: &str, wasm_path: &Path) -> Result<(ResolvedCommand, AotLoadStats)> {
         let header = std::fs::read(wasm_path)
             .map(|b| b.get(..8).unwrap_or(&[]).to_vec())
             .unwrap_or_default();
@@ -462,15 +498,22 @@ impl EngineRegistry {
             ));
         }
         let (comp, stats) = self.cache.load_from_file(&self.engine, name, wasm_path)?;
+        let uses_initial_cwd = component_uses_initial_cwd(&self.engine, &comp);
         let pre = Arc::new(CommandPre::new(self.http_child_linker.instantiate_pre(&comp)?)?);
-        Ok((pre, stats))
+        Ok((
+            ResolvedCommand {
+                pre,
+                uses_initial_cwd,
+            },
+            stats,
+        ))
     }
 
     pub fn load_child_pre_bytes(
         &self,
         name: &str,
         wasm_bytes: &[u8],
-    ) -> Result<(Arc<CommandPre<ChildState>>, AotLoadStats)> {
+    ) -> Result<(ResolvedCommand, AotLoadStats)> {
         if wasm_bytes.len() >= 8
             && &wasm_bytes[..4] == b"\0asm"
             && wasm_bytes[6] == 0
@@ -481,8 +524,15 @@ impl EngineRegistry {
             ));
         }
         let (comp, stats) = self.cache.load_from_bytes(&self.engine, name, wasm_bytes)?;
+        let uses_initial_cwd = component_uses_initial_cwd(&self.engine, &comp);
         let pre = Arc::new(CommandPre::new(self.http_child_linker.instantiate_pre(&comp)?)?);
-        Ok((pre, stats))
+        Ok((
+            ResolvedCommand {
+                pre,
+                uses_initial_cwd,
+            },
+            stats,
+        ))
     }
 
     fn make_lazy_child_pre(&self, name: &str, wasm_path: PathBuf) -> Arc<LazyCommandPre> {
@@ -505,13 +555,13 @@ impl EngineRegistry {
         ))
     }
 
-    fn wrap_loaded_pre(&self, name: &str, pre: Arc<CommandPre<ChildState>>) -> Arc<LazyCommandPre> {
+    fn wrap_loaded_pre(&self, name: &str, resolved: ResolvedCommand) -> Arc<LazyCommandPre> {
         Arc::new(LazyCommandPre::from_loaded(
             name,
             self.engine.clone(),
             self.cache.clone(),
             Arc::clone(&self.http_child_linker),
-            pre,
+            resolved,
         ))
     }
 
@@ -677,6 +727,9 @@ impl EngineRegistry {
             ("xxd", NativeBuiltinKind::Xxd),
             ("zip", NativeBuiltinKind::Zip),
             ("unzip", NativeBuiltinKind::Unzip),
+            ("pwd", NativeBuiltinKind::Pwd),
+            ("readlink", NativeBuiltinKind::Readlink),
+            ("realpath", NativeBuiltinKind::Realpath),
         ] {
             g.entry(name.to_string())
                 .or_insert(BinarySpec::NativeBuiltin(kind));

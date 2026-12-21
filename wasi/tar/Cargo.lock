@@ -86,8 +86,13 @@ name = "nanocell-tar"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "nanocell-wasi-init-cwd",
  "tar",
 ]
+
+[[package]]
+name = "nanocell-wasi-init-cwd"
+version = "0.1.0"
 
 [[package]]
 name = "rustix"

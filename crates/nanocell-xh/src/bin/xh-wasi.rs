@@ -6,6 +6,8 @@
 fn main() {
     use std::io::{self, IsTerminal};
 
+    nanocell_wasi_init_cwd::init_cwd();
+
     use nanocell_curl::wasi_transport::WasiTransport;
     use nanocell_xh::{run, Env};
 

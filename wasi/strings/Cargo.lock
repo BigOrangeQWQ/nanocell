@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "nanocell-strings"
 version = "0.1.0"
+dependencies = [
+ "nanocell-wasi-init-cwd",
+]
+
+[[package]]
+name = "nanocell-wasi-init-cwd"
+version = "0.1.0"

@@ -6,6 +6,7 @@ use std::process;
 use walkdir::{DirEntry, WalkDir};
 
 fn main() {
+    nanocell_wasi_init_cwd::init_cwd();
     match run() {
         Ok(0) => {}
         Ok(code) => process::exit(code),
