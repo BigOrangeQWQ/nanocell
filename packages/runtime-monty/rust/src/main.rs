@@ -1,3 +1,5 @@
+mod py_http;
+
 use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -501,6 +503,9 @@ fn handle_os_call(call: OsFunctionCall, cwd: &str) -> ExtFunctionResult {
             MontyObject::none().into()
         }
         OsFunctionCall::Import(args) => {
+            if let Some(py_http_mod) = py_http::resolve_builtin_py_http_module(&args.module) {
+                return py_http_mod;
+            }
             if let Some(found) = find_module_file(&args, |candidate| {
                 let full = resolve_vpath(cwd, candidate);
                 match fs::read_to_string(&full) {
@@ -721,8 +726,28 @@ fn main() -> ExitCode {
                 };
             }
             RunProgress::FunctionCall(fn_call) => {
-                let exc = ExtFunctionResult::not_found_exception(&fn_call.function_name);
-                progress = match fn_call.resume(exc, PrintWriter::Callback(&mut writer)) {
+                let res: ExtFunctionResult = if fn_call.function_name == "_nanocell_http_request" {
+                    let meta_str = fn_call
+                        .args
+                        .arg(0)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let body = fn_call
+                        .args
+                        .arg(1)
+                        .and_then(|v| match monty_types::unstable::node(v) {
+                            monty_types::unstable::MontyNode::Bytes(b) => Some(b.to_vec()),
+                            _ => v.as_str().map(|s| s.as_bytes().to_vec()),
+                        })
+                        .unwrap_or_default();
+                    ExtFunctionResult::Return(py_http::execute_py_http_request(&meta_str, body))
+                } else {
+                    ExtFunctionResult::Error(ExtFunctionResult::not_found_exception(
+                        &fn_call.function_name,
+                    ))
+                };
+                progress = match fn_call.resume(res, PrintWriter::Callback(&mut writer)) {
                     Ok(p) => p,
                     Err(exc) => {
                         writer.flush_all();
