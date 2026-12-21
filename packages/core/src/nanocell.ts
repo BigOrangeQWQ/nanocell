@@ -347,6 +347,15 @@ export interface NanocellPolicyView {
   exec(script: string, opts?: BrushExecOptions): Promise<NanocellExecResult>;
 }
 
+export interface NanocellStdlibOptions {
+  /** Optional host directory mounted read-only at `/usr/lib/nanocell/ext/js` for QuickJS extensions/overrides. */
+  jsDir?: string;
+  /** Optional host directory mounted read-only at `/usr/lib/nanocell/ext/py` for Monty extensions/overrides. */
+  pyDir?: string;
+  /** Additional host directories mounted read-only as virtual stdlib directories (`guestPath -> hostDir`). */
+  extraDirs?: Record<string, string>;
+}
+
 export interface NanocellOptions {
   /** Provide a custom VFS instance (caller retains ownership unless `ownVfs: true`). */
   vfs?: Vfs;
@@ -429,6 +438,11 @@ export interface NanocellOptions {
   useNative?: boolean;
   /** Optional custom shared `NativeWasmEngine` instance. */
   nativeEngine?: NativeWasmEngine;
+  /**
+   * Optional external stdlib host directories mounted read-only as virtual layers
+   * alongside the built-in `/usr/lib/nanocell/{js,py}` stdlib (Option B extension).
+   */
+  stdlib?: NanocellStdlibOptions;
 }
 
 export interface NanocellExecOptions {
@@ -909,7 +923,11 @@ export class Nanocell {
     }
 
     this.registerShellInterpreters = opts.registerShellInterpreters !== false;
-    if (this.registerShellInterpreters) {
+    if (this.registerShellInterpreters && !this.nativeExecVfs) {
+      // When native Wasmtime L2 is active, `python3`/`python` and `node`/`qjs`/`js`/`ts`/`tsx`
+      // route directly to in-process Rust L1 (`exec_monty` / `exec_quickjs`) with zero N-API
+      // crossing and zero Wasm instantiation. Only register JS HostCommandBus shims when running
+      // on the non-native custom-VFS fallback.
       const qjsHandler = createQuickJsShellHandler(
         () => this.l1,
         () => this.host.vfs,
@@ -918,18 +936,13 @@ export class Nanocell {
       for (const cmd of QUICKJS_SHELL_COMMANDS) {
         this.commandBus.register(cmd, qjsHandler);
       }
-      // When native Wasmtime L2 is active, `python3` / `python` run directly inside L2 `monty.wasm`
-      // (WASI 0.3) with zero N-API crossing and zero subprocess workers. Only register the legacy JS
-      // Monty handler on HostCommandBus when falling back to non-native VFS mode.
-      if (!this.nativeExecVfs) {
-        const montyHandler = createMontyShellHandler(
-          () => this.py,
-          () => this.host.vfs,
-          () => this.l3RuntimeOpts.network
-        );
-        this.commandBus.register('python3', montyHandler);
-        this.commandBus.register('python', montyHandler);
-      }
+      const montyHandler = createMontyShellHandler(
+        () => this.py,
+        () => this.host.vfs,
+        () => this.l3RuntimeOpts.network
+      );
+      this.commandBus.register('python3', montyHandler);
+      this.commandBus.register('python', montyHandler);
     }
 
     this.ptcBus.onChange(() => {
@@ -938,6 +951,7 @@ export class Nanocell {
 
     this.syncVirtualBin();
     this.syncVirtualPtcTools();
+    this.syncVirtualStdlib(opts.stdlib);
   }
 
   private augmentPolicyWithVirtualDirs(
@@ -945,7 +959,7 @@ export class Nanocell {
     overrideAudit?: AuditSink
   ): PolicyVfsOptions {
     const rules = [...policy.rules];
-    for (const vdir of ['/usr/bin', this.ptcToolsDir]) {
+    for (const vdir of ['/usr/bin', '/usr/lib/nanocell', this.ptcToolsDir]) {
       const hasExplicit = rules.some((r) => {
         try {
           return normalizePath(r.prefix) === vdir;
@@ -976,6 +990,63 @@ export class Nanocell {
       maxBinaryInputBytes: spec.maxBinaryInputBytes,
       preset: spec.preset,
     }));
+  }
+
+  /**
+   * Mount the built-in read-only virtual `/usr/lib/nanocell` stdlib (`py/*` for Monty, `js/*`
+   * for QuickJS) plus any configured external stdlib host directories (Option B).
+   */
+  private syncVirtualStdlib(stdlib?: NanocellStdlibOptions): void {
+    const files = loadNativeBinding().getBuiltinStdlibFiles();
+    if (this.nativeVfs) {
+      this.nativeVfs.mountVirtualFiles('/usr/lib/nanocell', files);
+    } else if (this.jsMountVfs) {
+      const mem = new MemoryVfs();
+      for (const [name, content] of Object.entries(files)) {
+        mem.writeFile(`/${name}`, content, { recursive: true, mode: 0o644 });
+      }
+      const ro = new PolicyVfs(mem, { rules: [], defaultAccess: 'ro' });
+      this.jsMountVfs.mountVirtual('/usr/lib/nanocell', ro);
+    }
+
+    if (stdlib?.jsDir) {
+      this.mountStdlib('js', stdlib.jsDir);
+    }
+    if (stdlib?.pyDir) {
+      this.mountStdlib('py', stdlib.pyDir);
+    }
+    if (stdlib?.extraDirs) {
+      for (const [guestPath, hostDir] of Object.entries(stdlib.extraDirs)) {
+        this.mountStdlib(guestPath, hostDir);
+      }
+    }
+  }
+
+  /**
+   * Dynamically mount an external read-only host directory as a virtual stdlib layer
+   * (excluded from snapshots, diffs, and SQLite persistence).
+   *
+   * - `target = 'js'` mounts at `/usr/lib/nanocell/ext/js` (searched before built-in JS stdlib)
+   * - `target = 'py'` mounts at `/usr/lib/nanocell/ext/py` (searched before built-in Python stdlib)
+   * - Any absolute VFS path mounts directly at that path.
+   */
+  mountStdlib(target: 'js' | 'py' | string, hostDir: string): void {
+    const guestPath =
+      target === 'js'
+        ? '/usr/lib/nanocell/ext/js'
+        : target === 'py'
+          ? '/usr/lib/nanocell/ext/py'
+          : normalizePath(target);
+    const absHost = path.resolve(hostDir);
+    if (this.nativeVfs) {
+      this.nativeVfs.mountVirtualHostDir(guestPath, absHost);
+      return;
+    }
+    if (this.jsMountVfs) {
+      const overlay = new OverlayVfs({ lowerDir: absHost });
+      const ro = new PolicyVfs(overlay, { rules: [], defaultAccess: 'ro' });
+      this.jsMountVfs.mountVirtual(guestPath, ro);
+    }
   }
 
   /**
@@ -1059,7 +1130,7 @@ export class Nanocell {
     const needsNetworkOverride =
       opts.allowNetwork !== undefined && opts.allowNetwork !== this.l3RuntimeOpts.network;
     const needsVfsOverride = opts.scopedVfs !== undefined;
-    if (!this.registerShellInterpreters || (!needsNetworkOverride && !needsVfsOverride)) {
+    if (!this.registerShellInterpreters || this.nativeExecVfs || (!needsNetworkOverride && !needsVfsOverride)) {
       return this.commandBus;
     }
 
@@ -1113,6 +1184,18 @@ export class Nanocell {
     return bus;
   }
 
+  private getDisabledNativeCommands(): string[] | undefined {
+    const disabled = new Set<string>(this.userRegisteredTools);
+    if (!this.registerShellInterpreters) {
+      disabled.add('python3');
+      disabled.add('python');
+      for (const cmd of QUICKJS_SHELL_COMMANDS) {
+        disabled.add(cmd);
+      }
+    }
+    return disabled.size > 0 ? Array.from(disabled) : undefined;
+  }
+
   /**
    * Create a zero-copy policy-scoped view over this sandbox sharing its live mount table,
    * VFS storage, devices, and command bus under an independent `PolicyVfs`.
@@ -1158,6 +1241,7 @@ export class Nanocell {
             atomic: opts.atomic,
             rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
             allowNetwork: effectiveAllowNetwork,
+            disabledNativeCommands: this.getDisabledNativeCommands(),
             onStdoutChunk: opts.onStdoutChunk,
             onStderrChunk: opts.onStderrChunk,
             onAudit: combinedAudit,
@@ -1235,26 +1319,50 @@ export class Nanocell {
     return this;
   }
 
-  /** Dynamically register any third-party WASI 0.3 `.wasm` file into the L2 Wasmtime 51 engine. */
+  /**
+   * Dynamically register any WASI 0.3 (`wasm32-wasip3`) CLI Component file exporting `wasi:cli/run`
+   * into the L2 Wasmtime 51 engine (with VFS, `PolicyVfs`, and `NetworkPolicy`-enforced `wasi:http/client`).
+   */
+  registerWasip3File(
+    cmdName: string,
+    wasmPath: string,
+    opts?: JsRegisterWasmOptions
+  ): JsAotLoadStats {
+    const stats = this.getNativeEngine().registerWasip3File(cmdName, wasmPath, opts);
+    this.syncVirtualBin();
+    return stats;
+  }
+
+  /**
+   * Dynamically compile & register any WASI 0.3 (`wasm32-wasip3`) CLI Component from bytes exporting
+   * `wasi:cli/run` (zero-copy pinned Buffer, with VFS and `NetworkPolicy`-enforced `wasi:http/client`).
+   */
+  async registerWasip3Bytes(
+    cmdName: string,
+    wasmBytes: Uint8Array,
+    opts?: JsRegisterWasmOptions
+  ): Promise<JsAotLoadStats> {
+    const stats = await this.getNativeEngine().registerWasip3Bytes(cmdName, wasmBytes, opts);
+    this.syncVirtualBin();
+    return stats;
+  }
+
+  /** Backwards-compatible alias for `registerWasip3File`. */
   registerWasmFile(
     cmdName: string,
     wasmPath: string,
     opts?: JsRegisterWasmOptions
   ): JsAotLoadStats {
-    const stats = this.getNativeEngine().registerWasmFile(cmdName, wasmPath, opts);
-    this.syncVirtualBin();
-    return stats;
+    return this.registerWasip3File(cmdName, wasmPath, opts);
   }
 
-  /** Dynamically compile & register any third-party WASI 0.3 `.wasm` bytes (zero-copy pinned Buffer). */
+  /** Backwards-compatible alias for `registerWasip3Bytes`. */
   async registerWasmBytes(
     cmdName: string,
     wasmBytes: Uint8Array,
     opts?: JsRegisterWasmOptions
   ): Promise<JsAotLoadStats> {
-    const stats = await this.getNativeEngine().registerWasmBytes(cmdName, wasmBytes, opts);
-    this.syncVirtualBin();
-    return stats;
+    return this.registerWasip3Bytes(cmdName, wasmBytes, opts);
   }
 
   /**
@@ -1296,16 +1404,28 @@ export class Nanocell {
         }
       }
     }
-    // Monty Python (`python` / `python3`) is always available as L1 Python as well as L2 WASI
-    add('python', 'l1');
-    add('python3', 'l1');
+    // L1 interpreters (`node`/`qjs`/`js`/`ts`/`tsx` and `python`/`python3`) are always available
+    // when shell interpreters are enabled (routed directly to in-process Rust L1 from L2 Bash).
+    if (this.registerShellInterpreters) {
+      for (const cmd of QUICKJS_SHELL_COMMANDS) {
+        add(cmd, 'l1');
+      }
+      add('python', 'l1');
+      add('python3', 'l1');
+    }
 
     // L2: Native Wasmtime 51 RIIR + coreutils + builtins + shell aliases + custom Wasm components
     const l2Commands =
       this.nativeVfs || this.customNativeEngine
         ? this.getNativeEngine().listCommands()
         : L2_DEFAULT_TOOLBOX_COMMANDS;
+    const maskedShellInterpreters = this.registerShellInterpreters
+      ? null
+      : new Set<string>(['python', 'python3', ...QUICKJS_SHELL_COMMANDS]);
     for (const cmd of l2Commands) {
+      if (maskedShellInterpreters?.has(cmd) && !this.userRegisteredTools.has(cmd)) {
+        continue;
+      }
       add(cmd, 'l2');
     }
 
@@ -1480,6 +1600,7 @@ export class Nanocell {
         atomic: opts.atomic,
         rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
         allowNetwork: effectiveAllowNetwork,
+        disabledNativeCommands: this.getDisabledNativeCommands(),
         onStdoutChunk: opts.onStdoutChunk,
         onStderrChunk: opts.onStderrChunk,
         onAudit: this.auditSink,

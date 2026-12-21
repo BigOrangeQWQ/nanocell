@@ -1527,6 +1527,15 @@ impl NativeVfs {
         Ok(())
     }
 
+    /// Mount an external host directory as a read-only virtual overlay (e.g. `/usr/lib/nanocell/ext/js`
+    /// or `/usr/lib/nanocell/ext/py`), excluded from workspace snapshots, diffs, and SQLite persistence.
+    #[napi]
+    pub fn mount_virtual_host_dir(&self, guest_path: String, host_dir: String) -> Result<()> {
+        let mut mount = self.mount_root.lock().unwrap();
+        nanocell_core::mount_external_stdlib_dir(&mut mount, &guest_path, std::path::Path::new(&host_dir))
+            .map_err(vfs_err_to_napi)
+    }
+
     /// Mount an alias path pointing to the exact same underlying overlay instance as an existing
     /// host mount (zero duplication). Useful when host `/` is mounted at `/host` and `/host/<cwd>`
     /// must share the exact same live CoW upper as `/home/agent/workspace`.

@@ -37,8 +37,8 @@ pub use engine::{
 };
 pub use l1_common::{
     JsL1VfsRequest, JsL1VfsResponse, JsPtcToolRequest, JsPtcToolResponse, JsPtcToolSpec,
-    NativeL1AbortHandle, generate_ptc_stubs, generate_ptc_tool_files, parse_ptc_tools_json,
-    render_ptc_all, render_ptc_namespace,
+    NativeL1AbortHandle, generate_ptc_stubs, generate_ptc_tool_files, get_builtin_stdlib_files,
+    parse_ptc_tools_json, render_ptc_all, render_ptc_namespace,
 };
 pub use monty::{JsMontyExecOptions, JsMontyExecResult, exec_monty};
 pub use quickjs::{JsQuickJsExecOptions, JsQuickJsExecResult, exec_quickjs};

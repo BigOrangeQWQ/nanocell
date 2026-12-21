@@ -140,6 +140,8 @@ export interface JsAotLoadStats {
 export interface JsRegisterWasmOptions {
   argvPrefix?: string[];
   componentName?: string;
+  /** Additional command aliases backed by the same WASI 0.3 component. */
+  aliases?: string[];
 }
 
 export interface JsEngineAuditEvent {
@@ -194,6 +196,8 @@ export interface JsExecOptions {
   atomic?: boolean;
   rollbackOnNonZeroExit?: boolean;
   allowNetwork?: boolean;
+  networkPolicyJson?: string;
+  disabledNativeCommands?: string[];
   onStdoutChunk?: (chunk: Buffer) => void;
   onStderrChunk?: (chunk: Buffer) => void;
   onAudit?: (event: JsEngineAuditEvent) => void;
@@ -256,6 +260,7 @@ export interface NativeVfsHandle {
   ): void;
   mountMemory(guestPath: string, quota?: JsVfsQuota): void;
   mountVirtualFiles(guestPath: string, files: Record<string, string>): void;
+  mountVirtualHostDir(guestPath: string, hostDir: string): void;
   mountAlias(aliasGuestPath: string, existingGuestPath: string): void;
   unmount(guestPath: string): void;
   listMounts(): JsMountInfo[];
@@ -301,6 +306,16 @@ export interface NativeEngineHandle {
   createAbortHandle(): NativeAbortHandleBinding;
   listCommands(): string[];
   hasCommand(cmdName: string): boolean;
+  registerWasip3File(
+    cmdName: string,
+    wasmPath: string,
+    opts?: JsRegisterWasmOptions
+  ): JsAotLoadStats;
+  registerWasip3Bytes(
+    cmdName: string,
+    wasmBytes: Buffer,
+    opts?: JsRegisterWasmOptions
+  ): Promise<JsAotLoadStats>;
   registerWasmFile(
     cmdName: string,
     wasmPath: string,
@@ -392,6 +407,7 @@ export interface JsQuickJsExecOptions {
   maxOutputBytes?: number;
   allowNetwork?: boolean;
   networkPolicyJson?: string;
+  wrapAsyncIife?: boolean;
   onStdoutChunk?: (chunk: Buffer) => void;
   onStderrChunk?: (chunk: Buffer) => void;
   ptcHandler?: (
@@ -432,6 +448,7 @@ export interface JsMontyExecOptions {
   maxOutputBytes?: number;
   allowNetwork?: boolean;
   networkPolicyJson?: string;
+  wrapAsyncIife?: boolean;
   onStdoutChunk?: (chunk: Buffer) => void;
   onStderrChunk?: (chunk: Buffer) => void;
   ptcHandler?: (
@@ -474,6 +491,7 @@ export interface NativeAddonBinding {
   ): Promise<JsMontyExecResult>;
   generatePtcStubs(specs: JsPtcToolSpec[], language: 'ts' | 'py' | string): string;
   generatePtcToolFiles(specs: JsPtcToolSpec[]): Record<string, string>;
+  getBuiltinStdlibFiles(): Record<string, string>;
   parsePtcToolsJson(
     rawJson: string,
     defaultNamespace?: string,
