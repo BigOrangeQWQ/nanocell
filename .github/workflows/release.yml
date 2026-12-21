@@ -66,6 +66,11 @@ jobs:
           echo "Resolved release version: $VER"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
+      - name: Verify CHANGELOG.md release notes
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: node scripts/extract-changelog.mjs --version "$RELEASE_VERSION" --allow-unreleased --verify-only
+
   build-native-linux:
     name: Build Linux (${{ matrix.platform_tag }}, glibc 2.28)
     needs: [prepare]
@@ -347,6 +352,23 @@ jobs:
           pnpm build
           pnpm typecheck
           cp README.md packages/core/README.md
+          cp CHANGELOG.md packages/core/CHANGELOG.md
+
+      - name: Extract release notes from CHANGELOG.md
+        id: changelog
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node scripts/extract-changelog.mjs \
+            --version "$RELEASE_VERSION" \
+            --allow-unreleased \
+            --out dist/release-notes.md \
+            --github-output "$GITHUB_OUTPUT"
+          {
+            echo "## Release Notes Preview (v${RELEASE_VERSION})"
+            echo ""
+            cat dist/release-notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify Linux x64 smoke test
         run: |
@@ -396,5 +418,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" \
             $PRERELEASE_FLAG \
+            --notes-file dist/release-notes.md \
             --generate-notes \
             dist/release-assets/*
