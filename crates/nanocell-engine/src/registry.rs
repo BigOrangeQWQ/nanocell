@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
 
 use nanocell_vfs::VirtualDeviceRegistry;
 use wasmtime::component::{Linker, ResourceTable};
@@ -243,7 +244,26 @@ pub enum BinarySpec {
     WhichBuiltin,
     ShellBuiltin,
     NativeBuiltin(NativeBuiltinKind),
+    NativeCommand {
+        handler: NativeCommandHandler,
+        name: String,
+    },
 }
+
+/// Invocation context for an in-process Rust async native command (`BinarySpec::NativeCommand`).
+pub struct NativeCommandInvocation {
+    pub command: String,
+    pub args: Vec<String>,
+    pub ctx: ChildRunContext,
+    pub stdin: BytePipe,
+    pub stdout: BytePipe,
+    pub stderr: BytePipe,
+    pub extra_fds: BTreeMap<u32, (BytePipe, bool)>,
+}
+
+pub type NativeCommandFuture = Pin<Box<dyn Future<Output = i32> + Send>>;
+pub type NativeCommandHandler =
+    Arc<dyn Fn(NativeCommandInvocation) -> NativeCommandFuture + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct HostCommandRequest {
@@ -273,7 +293,9 @@ pub struct ChildRunContext {
     pub cwd: String,
     pub env: Vec<(String, String)>,
     pub max_open_handles: usize,
+    pub max_output_bytes: usize,
     pub memory_limit_bytes: usize,
+    pub deadline: Option<Instant>,
     pub network_policy: Arc<NetworkPolicy>,
     pub network_blocks: Arc<NetworkBlockTracker>,
 }
@@ -350,6 +372,8 @@ pub async fn run_child_component(
 pub struct RegisterWasmOptions {
     pub argv_prefix: Option<Vec<String>>,
     pub component_name: Option<String>,
+    /// Additional command aliases that dispatch to the same WASI 0.3 component.
+    pub aliases: Vec<String>,
 }
 
 /// Dynamic registry of WASI 0.3 CLI components (both built-in RIIR toolbox and user-supplied `.wasm`).
@@ -386,8 +410,16 @@ impl EngineRegistry {
     }
 
     pub fn load_child_pre(&self, name: &str, wasm_path: &Path) -> Result<(Arc<CommandPre<ChildState>>, AotLoadStats)> {
+        let header = std::fs::read(wasm_path)
+            .map(|b| b.get(..8).unwrap_or(&[]).to_vec())
+            .unwrap_or_default();
+        if header.len() == 8 && &header[..4] == b"\0asm" && header[6] == 0 && header[7] == 0 {
+            return Err(wasmtime::format_err!(
+                "component '{name}' is a core WebAssembly module (layer 0); expected a WASI 0.3 (wasm32-wasip3) Component exporting wasi:cli/run"
+            ));
+        }
         let (comp, stats) = self.cache.load_from_file(&self.engine, name, wasm_path)?;
-        let pre = Arc::new(CommandPre::new(self.child_linker.instantiate_pre(&comp)?)?);
+        let pre = Arc::new(CommandPre::new(self.http_child_linker.instantiate_pre(&comp)?)?);
         Ok((pre, stats))
     }
 
@@ -396,8 +428,17 @@ impl EngineRegistry {
         name: &str,
         wasm_bytes: &[u8],
     ) -> Result<(Arc<CommandPre<ChildState>>, AotLoadStats)> {
+        if wasm_bytes.len() >= 8
+            && &wasm_bytes[..4] == b"\0asm"
+            && wasm_bytes[6] == 0
+            && wasm_bytes[7] == 0
+        {
+            return Err(wasmtime::format_err!(
+                "component '{name}' is a core WebAssembly module (layer 0); expected a WASI 0.3 (wasm32-wasip3) Component exporting wasi:cli/run"
+            ));
+        }
         let (comp, stats) = self.cache.load_from_bytes(&self.engine, name, wasm_bytes)?;
-        let pre = Arc::new(CommandPre::new(self.child_linker.instantiate_pre(&comp)?)?);
+        let pre = Arc::new(CommandPre::new(self.http_child_linker.instantiate_pre(&comp)?)?);
         Ok((pre, stats))
     }
 
@@ -426,13 +467,37 @@ impl EngineRegistry {
             name,
             self.engine.clone(),
             self.cache.clone(),
-            Arc::clone(&self.child_linker),
+            Arc::clone(&self.http_child_linker),
             pre,
         ))
     }
 
-    /// Dynamically register any third-party WASI 0.3 `.wasm` file at runtime under `cmd_name`.
-    pub fn register_wasm_file(
+    /// Register an in-process Rust async native command under `cmd_name`, overriding any
+    /// previously registered Wasm component (e.g. routing `python3`/`node` directly to L1).
+    pub fn register_native_command(
+        &self,
+        cmd_name: &str,
+        name: impl Into<String>,
+        handler: NativeCommandHandler,
+    ) {
+        self.entries.write().unwrap().insert(
+            cmd_name.to_string(),
+            BinarySpec::NativeCommand {
+                handler,
+                name: name.into(),
+            },
+        );
+    }
+
+    /// Remove a command from the registry. Returns `true` if an entry existed.
+    pub fn unregister(&self, cmd_name: &str) -> bool {
+        self.entries.write().unwrap().remove(cmd_name).is_some()
+    }
+
+    /// Dynamically register any third-party WASI 0.3 (`wasm32-wasip3`) Component file exporting
+    /// `wasi:cli/run` under `cmd_name` (and optional `opts.aliases`), with full Nanocell VFS,
+    /// `PolicyVfs`, and `NetworkPolicy`-enforced `wasi:http/client` support.
+    pub fn register_wasip3_file(
         &self,
         cmd_name: &str,
         wasm_path: &Path,
@@ -443,22 +508,37 @@ impl EngineRegistry {
             .unwrap_or_else(|| cmd_name.to_string());
         let (pre, stats) = self.load_child_pre(&comp_name, wasm_path)?;
         let lazy = self.wrap_loaded_pre(&comp_name, pre);
-        let prefix = opts
-            .argv_prefix
-            .unwrap_or_else(|| vec![cmd_name.to_string()]);
-        self.entries.write().unwrap().insert(
+        let custom_prefix = opts.argv_prefix;
+        let mut g = self.entries.write().unwrap();
+        g.insert(
             cmd_name.to_string(),
             BinarySpec::Direct {
-                pre: lazy,
-                argv_prefix: prefix,
-                component_name: comp_name,
+                pre: Arc::clone(&lazy),
+                argv_prefix: custom_prefix
+                    .clone()
+                    .unwrap_or_else(|| vec![cmd_name.to_string()]),
+                component_name: comp_name.clone(),
             },
         );
+        for alias in opts.aliases {
+            if !alias.is_empty() && alias != cmd_name {
+                g.insert(
+                    alias.clone(),
+                    BinarySpec::Direct {
+                        pre: Arc::clone(&lazy),
+                        argv_prefix: custom_prefix.clone().unwrap_or_else(|| vec![alias]),
+                        component_name: comp_name.clone(),
+                    },
+                );
+            }
+        }
         Ok(stats)
     }
 
-    /// Dynamically register any third-party WASI 0.3 `.wasm` bytes at runtime under `cmd_name`.
-    pub fn register_wasm_bytes(
+    /// Dynamically register any third-party WASI 0.3 (`wasm32-wasip3`) Component bytes exporting
+    /// `wasi:cli/run` under `cmd_name` (and optional `opts.aliases`), with full Nanocell VFS,
+    /// `PolicyVfs`, and `NetworkPolicy`-enforced `wasi:http/client` support.
+    pub fn register_wasip3_bytes(
         &self,
         cmd_name: &str,
         wasm_bytes: &[u8],
@@ -469,18 +549,51 @@ impl EngineRegistry {
             .unwrap_or_else(|| cmd_name.to_string());
         let (pre, stats) = self.load_child_pre_bytes(&comp_name, wasm_bytes)?;
         let lazy = self.wrap_loaded_pre(&comp_name, pre);
-        let prefix = opts
-            .argv_prefix
-            .unwrap_or_else(|| vec![cmd_name.to_string()]);
-        self.entries.write().unwrap().insert(
+        let custom_prefix = opts.argv_prefix;
+        let mut g = self.entries.write().unwrap();
+        g.insert(
             cmd_name.to_string(),
             BinarySpec::Direct {
-                pre: lazy,
-                argv_prefix: prefix,
-                component_name: comp_name,
+                pre: Arc::clone(&lazy),
+                argv_prefix: custom_prefix
+                    .clone()
+                    .unwrap_or_else(|| vec![cmd_name.to_string()]),
+                component_name: comp_name.clone(),
             },
         );
+        for alias in opts.aliases {
+            if !alias.is_empty() && alias != cmd_name {
+                g.insert(
+                    alias.clone(),
+                    BinarySpec::Direct {
+                        pre: Arc::clone(&lazy),
+                        argv_prefix: custom_prefix.clone().unwrap_or_else(|| vec![alias]),
+                        component_name: comp_name.clone(),
+                    },
+                );
+            }
+        }
         Ok(stats)
+    }
+
+    /// Backwards-compatible alias for [`Self::register_wasip3_file`].
+    pub fn register_wasm_file(
+        &self,
+        cmd_name: &str,
+        wasm_path: &Path,
+        opts: RegisterWasmOptions,
+    ) -> Result<AotLoadStats> {
+        self.register_wasip3_file(cmd_name, wasm_path, opts)
+    }
+
+    /// Backwards-compatible alias for [`Self::register_wasip3_bytes`].
+    pub fn register_wasm_bytes(
+        &self,
+        cmd_name: &str,
+        wasm_bytes: &[u8],
+        opts: RegisterWasmOptions,
+    ) -> Result<AotLoadStats> {
+        self.register_wasip3_bytes(cmd_name, wasm_bytes, opts)
     }
 
     /// Lazily register all 10 pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg` + GNU `grep`,
@@ -645,20 +758,7 @@ impl EngineRegistry {
             });
         }
 
-        // 10. nanocell-monty (WASI 0.3 Python 3 sandbox with `wasi:http/client` -> `python3` & `python`)
-        let monty_path = wasm_dir.join("monty.wasm");
-        if !off("monty.wasm") && monty_path.exists() {
-            let pre = self.make_lazy_http_child_pre("nanocell-monty", monty_path);
-            for cmd in ["python3", "python"] {
-                g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
-                    pre: Arc::clone(&pre),
-                    argv_prefix: vec![cmd.to_string()],
-                    component_name: "nanocell-monty".to_string(),
-                });
-            }
-        }
-
-        // 11. nanocell-curl (WASI 0.3 `wasi:http/client` HTTP/HTTPS client -> `curl`)
+        // 10. nanocell-curl (WASI 0.3 `wasi:http/client` HTTP/HTTPS client -> `curl`)
         let curl_path = wasm_dir.join("curl.wasm");
         if !off("curl.wasm") && curl_path.exists() {
             let pre = self.make_lazy_http_child_pre("nanocell-curl", curl_path);

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -27,8 +27,8 @@ use crate::pipes::{
 };
 use crate::process::{BrushState, HostPipeTable, add_to_linker as add_process_to_linker};
 use crate::registry::{
-    DEFAULT_MEMORY_LIMIT_BYTES, EngineRegistry, HostCommandHandler, RegisterWasmOptions,
-    extract_exit_code, link_base_wasi,
+    DEFAULT_MEMORY_LIMIT_BYTES, EngineRegistry, HostCommandHandler, NativeCommandHandler,
+    RegisterWasmOptions, extract_exit_code, link_base_wasi,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +51,7 @@ pub struct EngineOptions {
     pub wasm_dir: Option<PathBuf>,
     /// Enable on-disk AOT `.cwasm` cache. Default: `true`.
     pub aot_cache: bool,
-    /// Custom AOT cache directory (defaults to `$NANOCELL_CACHE_DIR` or `~/.cache/nanocell/aot`).
+    /// Custom AOT cache directory (defaults to `$NANOCELL_CACHE_DIR`, `/tmp/nanocell-<uid>/aot-cache` on Unix, or `%TEMP%\nanocell\aot-cache` on Windows).
     pub aot_cache_dir: Option<PathBuf>,
     /// Epoch ticker interval in milliseconds for hard timeouts. Default: 10ms.
     pub epoch_tick_ms: u64,
@@ -139,6 +139,9 @@ pub struct ExecOptions {
     pub devices: Option<Arc<VirtualDeviceRegistry>>,
     pub device_policy: Option<DevicePolicyChecker>,
     pub host_handler: Option<HostCommandHandler>,
+    /// Optional per-execution native command overrides (`Some(handler)` overrides `EngineRegistry`;
+    /// `None` masks the registry entry so dispatch falls through to `host_handler` or `ENOENT`).
+    pub native_commands: HashMap<String, Option<NativeCommandHandler>>,
     /// Allow L2 HTTP components (`curl.wasm`) to send outgoing `wasi:http` requests. Default: `true`.
     pub allow_network: bool,
     /// Optional granular network access control policy (CIDR/domain allow & deny + proxy).
@@ -166,6 +169,7 @@ impl Default for ExecOptions {
             devices: None,
             device_policy: None,
             host_handler: None,
+            native_commands: HashMap::new(),
             allow_network: true,
             network_policy: None,
         }
@@ -381,23 +385,47 @@ impl NanocellEngine {
         ExecAbortHandle::new(self.engine.clone())
     }
 
-    pub fn register_wasm_file(
+    /// Register any WASI 0.3 (`wasm32-wasip3`) Component file exporting `wasi:cli/run`
+    /// (with full VFS, `PolicyVfs`, and `NetworkPolicy`-enforced `wasi:http/client`).
+    pub fn register_wasip3_file(
         &self,
         cmd_name: &str,
         wasm_path: &Path,
         opts: RegisterWasmOptions,
     ) -> Result<AotLoadStats> {
-        self.registry.register_wasm_file(cmd_name, wasm_path, opts)
+        self.registry.register_wasip3_file(cmd_name, wasm_path, opts)
     }
 
-    pub fn register_wasm_bytes(
+    /// Register any WASI 0.3 (`wasm32-wasip3`) Component bytes exporting `wasi:cli/run`
+    /// (with full VFS, `PolicyVfs`, and `NetworkPolicy`-enforced `wasi:http/client`).
+    pub fn register_wasip3_bytes(
         &self,
         cmd_name: &str,
         wasm_bytes: &[u8],
         opts: RegisterWasmOptions,
     ) -> Result<AotLoadStats> {
         self.registry
-            .register_wasm_bytes(cmd_name, wasm_bytes, opts)
+            .register_wasip3_bytes(cmd_name, wasm_bytes, opts)
+    }
+
+    /// Backwards-compatible alias for [`Self::register_wasip3_file`].
+    pub fn register_wasm_file(
+        &self,
+        cmd_name: &str,
+        wasm_path: &Path,
+        opts: RegisterWasmOptions,
+    ) -> Result<AotLoadStats> {
+        self.register_wasip3_file(cmd_name, wasm_path, opts)
+    }
+
+    /// Backwards-compatible alias for [`Self::register_wasip3_bytes`].
+    pub fn register_wasm_bytes(
+        &self,
+        cmd_name: &str,
+        wasm_bytes: &[u8],
+        opts: RegisterWasmOptions,
+    ) -> Result<AotLoadStats> {
+        self.register_wasip3_bytes(cmd_name, wasm_bytes, opts)
     }
 
     /// Execute a bash script inside `brush.wasm` returning raw byte buffers (zero duplicate String allocation).
@@ -493,6 +521,10 @@ impl NanocellEngine {
             .clone()
             .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(opts.allow_network)));
         let network_blocks = Arc::new(NetworkBlockTracker::default());
+        let deadline = opts
+            .timeout_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
 
         let (notifier, progress_rx) = ProgressNotifier::new();
         let state = BrushState {
@@ -508,9 +540,12 @@ impl NanocellEngine {
             brush_pre: Arc::clone(&brush_pre),
             shell_depth: 0,
             host_handler: opts.host_handler.clone(),
+            native_commands: Arc::new(opts.native_commands),
             network_policy: effective_net_policy,
             network_blocks: Arc::clone(&network_blocks),
+            max_output_bytes: opts.max_output_bytes,
             memory_limit_bytes: mem_limit,
+            deadline,
             notifier,
             progress_rx,
             child_abort_handles: Vec::new(),
