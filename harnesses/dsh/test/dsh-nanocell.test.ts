@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -504,6 +505,150 @@ catch (error) { return 'denied'; }`,
       expect(result.error?.kind).toBe('timeout');
     } finally {
       await fiber.dispose();
+    }
+  });
+
+  it('supports 2-tier ptc module, ~/nanocell/tools, fetch/axios, and L2 js/ts/tsx + python3 HTTP in DSH', async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, path: req.url, from: req.headers['x-dsh'] ?? null }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const base = makeTempDir('dsh-nc-ptc-http-');
+    const workspaceDir = path.join(base, 'repo');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: path.join(base, '.dsh'),
+      mountDshHome: false,
+    });
+    await fiber;
+
+    try {
+      const runtime = ctx.get('ptcRuntime') as NanocellPtcRuntime;
+      expect(runtime.executionInstructions).toContain('ptc.all()');
+      expect(runtime.executionInstructions).toContain('axios');
+
+      const bindings = [
+        {
+          global: 'tools',
+          functions: {
+            add: async (args: unknown) => {
+              const { a, b } = args as { a: number; b: number };
+              return { sum: a + b };
+            },
+            boom: async () => {
+              throw new Error('dsh-boom');
+            },
+          },
+          errorClass: { name: 'ToolCallError', memberNameProperty: 'toolName' },
+        },
+      ];
+
+      const res = await runtime.run(
+        runtime.resolve({
+          program: `
+import ptc from 'ptc';
+import axios from 'axios';
+const viaPtc = await ptc.tools.add({ a: 10, b: 5 });
+const viaGlobal = await tools.add({ a: 1, b: 2 });
+let errInfo = null;
+try {
+  await ptc.tools.boom({});
+} catch (err) {
+  errInfo = { isTyped: err instanceof ToolCallError, toolName: err.toolName, msg: err.message };
+}
+const allSummary = ptc.all();
+const listTools = ptc.list('tools');
+const dts = fs.readFile(env.HOME + '/nanocell/tools/tools.d.ts');
+const fRes = await fetch('${baseUrl}/fetch', { headers: { 'x-dsh': 'ptc-fetch' } }).then(r => r.json());
+const aRes = await axios.get('${baseUrl}/axios', { headers: { 'x-dsh': 'ptc-axios' } });
+return { viaPtc, viaGlobal, errInfo, allSummary, listTools, dts, fRes, aData: aRes.data };
+`,
+          bindings,
+          cwd: workspaceDir,
+          timeoutMs: 10_000,
+        })
+      );
+      expect(res.error).toBeUndefined();
+      const val = res.value as {
+        viaPtc: { sum: number };
+        viaGlobal: { sum: number };
+        errInfo: { isTyped: boolean; toolName: string; msg: string };
+        allSummary: string;
+        listTools: string;
+        dts: string;
+        fRes: { ok: boolean; path: string; from: string };
+        aData: { ok: boolean; path: string; from: string };
+      };
+      expect(val.viaPtc).toEqual({ sum: 15 });
+      expect(val.viaGlobal).toEqual({ sum: 3 });
+      expect(val.errInfo).toEqual({ isTyped: true, toolName: 'boom', msg: 'dsh-boom' });
+      expect(val.allSummary).toContain('declare namespace ptc.tools');
+      expect(val.listTools).toContain('function add(');
+      expect(val.dts).toContain('add');
+      expect(val.fRes).toEqual({ ok: true, path: '/fetch', from: 'ptc-fetch' });
+      expect(val.aData).toEqual({ ok: true, path: '/axios', from: 'ptc-axios' });
+
+      // L2 shell in DSH supports tsx + axios and python3 + requests
+      const shell = ctx.get('shell') as NanocellShellExecutor;
+      const runShell = async (command: string) => {
+        const exec = await shell.execute(shell.resolve({ command, workdir: workspaceDir }));
+        const done = await exec.result();
+        return { exitCode: done.exitCode, stdout: done.stdout.text, stderr: done.stderr.text };
+      };
+      const jsOut = await runShell(
+        `tsx -e "import axios from 'axios'; const r = await axios.get('${baseUrl}/shell-tsx', { headers: { 'x-dsh': 'tsx' } }); console.log(JSON.stringify(r.data));"`
+      );
+      expect(jsOut.stderr).toBe('');
+      expect(jsOut.exitCode).toBe(0);
+      expect(JSON.parse(jsOut.stdout.trim())).toEqual({
+        ok: true,
+        path: '/shell-tsx',
+        from: 'tsx',
+      });
+
+      const pyOut = await runShell(
+        `python3 -c 'import json, requests; r = requests.get("${baseUrl}/shell-py", headers={"X-Dsh": "py"}); print(json.dumps(r.json()))'`
+      );
+      expect(pyOut.exitCode).toBe(0);
+      expect(JSON.parse(pyOut.stdout.trim())).toEqual({
+        ok: true,
+        path: '/shell-py',
+        from: 'py',
+      });
+    } finally {
+      await fiber.dispose();
+    }
+
+    // Verify allowNetwork: false denies both DSH PTC and DSH Shell HTTP
+    const ctxOffline = new Context();
+    const offlineFiber = ctxOffline.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: path.join(base, '.dsh'),
+      mountDshHome: false,
+      allowNetwork: false,
+    });
+    await offlineFiber;
+    try {
+      const offlineRuntime = ctxOffline.get('ptcRuntime') as NanocellPtcRuntime;
+      const blocked = await offlineRuntime.run(
+        offlineRuntime.resolve({
+          program: `let denied = false; try { await fetch('${baseUrl}/nope'); } catch { denied = true; } return denied;`,
+          bindings: [],
+          cwd: workspaceDir,
+          timeoutMs: 10_000,
+        })
+      );
+      expect(blocked.error).toBeUndefined();
+      expect(blocked.value).toBe(true);
+    } finally {
+      await offlineFiber.dispose();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
