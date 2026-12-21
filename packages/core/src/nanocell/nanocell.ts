@@ -426,7 +426,7 @@ export class Nanocell {
       cwd: this.workDir,
       allowNetwork: this.l3State.runtimeOpts.network,
       ...opts,
-      env: { HOME: this.homeDir, ...(opts.env ?? {}) },
+      env: { HOME: this.homeDir, TMPDIR: '/tmp', ...(opts.env ?? {}) },
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
     };
@@ -443,7 +443,7 @@ export class Nanocell {
       cwd: this.workDir,
       allowNetwork: this.l3State.runtimeOpts.network,
       ...opts,
-      env: { HOME: this.homeDir, ...(opts.env ?? {}) },
+      env: { HOME: this.homeDir, TMPDIR: '/tmp', ...(opts.env ?? {}) },
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
     };

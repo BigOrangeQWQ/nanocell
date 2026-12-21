@@ -1,6 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use nanocell_vfs::{FileType, MkdirOptions, VfsStat, WriteFileOptions, dirname, join_path, normalize_path};
+use nanocell_vfs::{
+    FileType, MkdirOptions, VfsError, VfsErrorCode, VfsStat, WriteFileOptions, dirname, join_path,
+    normalize_path,
+};
 
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
@@ -24,6 +27,9 @@ pub enum NativeBuiltinKind {
     Xxd,
     Zip,
     Unzip,
+    Pwd,
+    Readlink,
+    Realpath,
 }
 
 fn resolve_path(cwd: &str, p: &str) -> String {
@@ -146,6 +152,9 @@ pub async fn run_native_builtin(
         NativeBuiltinKind::Unzip => {
             crate::builtins_zip::run_unzip(ctx, args, &stdout_pipe, &stderr_pipe).await
         }
+        NativeBuiltinKind::Pwd => run_pwd(ctx, args, &stdout_pipe, &stderr_pipe).await,
+        NativeBuiltinKind::Readlink => run_readlink(ctx, args, &stdout_pipe, &stderr_pipe).await,
+        NativeBuiltinKind::Realpath => run_realpath(ctx, args, &stdout_pipe, &stderr_pipe).await,
     }
 }
 
@@ -1600,5 +1609,470 @@ async fn run_gzip_family(
         }
     }
 
+    exit_code
+}
+
+// ==================== pwd / readlink / realpath ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanonicalizeMode {
+    /// Every path component must exist (`-e` / `--canonicalize-existing`).
+    Existing,
+    /// All components except the last must exist (`-f` / `-E` / `--canonicalize`).
+    Canonicalize,
+    /// No components need exist (`-m` / `--canonicalize-missing`).
+    Missing,
+    /// Lexically normalize without expanding symlinks (`-s` / `--no-symlinks`).
+    NoSymlinks,
+}
+
+fn canonicalize_vfs_path(
+    ctx: &ChildRunContext,
+    raw_path: &str,
+    mode: CanonicalizeMode,
+) -> Result<String, VfsError> {
+    if raw_path.is_empty() {
+        return Err(VfsError::new(VfsErrorCode::Enoent, "No such file or directory"));
+    }
+    if mode == CanonicalizeMode::NoSymlinks {
+        let abs = resolve_path(&ctx.cwd, raw_path);
+        return Ok(abs);
+    }
+
+    let start_abs = if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else if ctx.cwd == "/" {
+        format!("/{raw_path}")
+    } else {
+        format!("{}/{raw_path}", ctx.cwd.trim_end_matches('/'))
+    };
+
+    let mut pending: VecDeque<String> = start_abs
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let mut resolved: Vec<String> = Vec::new();
+    let mut hops: usize = 0;
+    let mut missing_tail = false;
+
+    let mut vfs = ctx.vfs.lock().unwrap();
+    while let Some(seg) = pending.pop_front() {
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            resolved.pop();
+            continue;
+        }
+        if missing_tail {
+            resolved.push(seg);
+            continue;
+        }
+        let mut candidate = String::from("/");
+        for part in &resolved {
+            candidate.push_str(part);
+            candidate.push('/');
+        }
+        candidate.push_str(&seg);
+
+        match vfs.lstat(&candidate) {
+            Ok(st) if st.file_type == FileType::Symlink => {
+                hops += 1;
+                if hops > 40 {
+                    return Err(VfsError::new(
+                        VfsErrorCode::Eloop,
+                        "Too many levels of symbolic links",
+                    ));
+                }
+                let target = vfs.readlink(&candidate)?;
+                if target.starts_with('/') {
+                    resolved.clear();
+                }
+                let target_segs: Vec<String> = target
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                for tseg in target_segs.into_iter().rev() {
+                    pending.push_front(tseg);
+                }
+            }
+            Ok(st) => {
+                if !pending.is_empty() && st.file_type != FileType::Dir {
+                    if mode == CanonicalizeMode::Missing {
+                        resolved.push(seg);
+                        missing_tail = true;
+                        continue;
+                    }
+                    return Err(VfsError::new(VfsErrorCode::Enotdir, "Not a directory"));
+                }
+                resolved.push(seg);
+            }
+            Err(e) if e.is_code(VfsErrorCode::Enoent) => match mode {
+                CanonicalizeMode::Existing => return Err(e),
+                CanonicalizeMode::Canonicalize => {
+                    if !pending.is_empty() {
+                        return Err(e);
+                    }
+                    resolved.push(seg);
+                }
+                CanonicalizeMode::Missing => {
+                    resolved.push(seg);
+                    missing_tail = true;
+                }
+                CanonicalizeMode::NoSymlinks => unreachable!(),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+
+    if resolved.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", resolved.join("/")))
+    }
+}
+
+fn relative_path_between(target: &str, base: &str) -> String {
+    let t_parts: Vec<&str> = target.split('/').filter(|s| !s.is_empty()).collect();
+    let b_parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0;
+    while common < t_parts.len() && common < b_parts.len() && t_parts[common] == b_parts[common] {
+        common += 1;
+    }
+    let mut out = Vec::new();
+    for _ in common..b_parts.len() {
+        out.push("..");
+    }
+    for &p in &t_parts[common..] {
+        out.push(p);
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+async fn run_pwd(
+    ctx: &ChildRunContext,
+    args: &[String],
+    stdout_pipe: &BytePipe,
+    stderr_pipe: &BytePipe,
+) -> i32 {
+    let mut physical = false;
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "-P" || a == "--physical" {
+            physical = true;
+        } else if a == "-L" || a == "--logical" {
+            physical = false;
+        } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'P' => physical = true,
+                    'L' => physical = false,
+                    _ => {
+                        let _ = stderr_pipe
+                            .write_all_async(format!("pwd: invalid option -- '{ch}'\n").as_bytes())
+                            .await;
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let phys_cwd = normalize_path(&ctx.cwd).unwrap_or_else(|_| "/".to_string());
+    let chosen = if physical {
+        phys_cwd
+    } else {
+        ctx.env
+            .iter()
+            .find_map(|(k, v)| (k == "PWD").then_some(v.clone()))
+            .filter(|pwd| {
+                pwd.starts_with('/')
+                    && !pwd.split('/').any(|seg| seg == "." || seg == "..")
+                    && ctx
+                        .vfs
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.realpath(pwd).ok())
+                        .is_some_and(|rp| rp == phys_cwd)
+            })
+            .unwrap_or(phys_cwd)
+    };
+
+    let _ = stdout_pipe
+        .write_all_async(format!("{chosen}\n").as_bytes())
+        .await;
+    0
+}
+
+async fn run_readlink(
+    ctx: &ChildRunContext,
+    args: &[String],
+    stdout_pipe: &BytePipe,
+    stderr_pipe: &BytePipe,
+) -> i32 {
+    let mut mode: Option<CanonicalizeMode> = None;
+    let mut no_newline = false;
+    let mut zero = false;
+    let mut verbose = false;
+    let mut files: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            match a.as_str() {
+                "--canonicalize" => mode = Some(CanonicalizeMode::Canonicalize),
+                "--canonicalize-existing" => mode = Some(CanonicalizeMode::Existing),
+                "--canonicalize-missing" => mode = Some(CanonicalizeMode::Missing),
+                "--no-newline" => no_newline = true,
+                "--zero" => zero = true,
+                "--quiet" | "--silent" => verbose = false,
+                "--verbose" => verbose = true,
+                _ => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("readlink: unrecognized option '{a}'\n").as_bytes(),
+                        )
+                        .await;
+                    return 1;
+                }
+            }
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'f' => mode = Some(CanonicalizeMode::Canonicalize),
+                    'e' => mode = Some(CanonicalizeMode::Existing),
+                    'm' => mode = Some(CanonicalizeMode::Missing),
+                    'n' => no_newline = true,
+                    'z' => zero = true,
+                    'q' | 's' => verbose = false,
+                    'v' => verbose = true,
+                    _ => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("readlink: invalid option -- '{ch}'\n").as_bytes(),
+                            )
+                            .await;
+                        return 1;
+                    }
+                }
+            }
+            continue;
+        }
+        files.push(a.clone());
+    }
+
+    if files.is_empty() {
+        let _ = stderr_pipe
+            .write_all_async(b"readlink: missing operand\n")
+            .await;
+        return 1;
+    }
+
+    let suppress_delim = no_newline && files.len() == 1;
+    let delim: &[u8] = if suppress_delim {
+        b""
+    } else if zero {
+        b"\0"
+    } else {
+        b"\n"
+    };
+
+    let mut exit_code = 0;
+    for f in &files {
+        let res = match mode {
+            Some(m) => canonicalize_vfs_path(ctx, f, m),
+            None => {
+                let full = resolve_path(&ctx.cwd, f);
+                ctx.vfs.lock().unwrap().readlink(&full)
+            }
+        };
+        match res {
+            Ok(out) => {
+                let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+                if !delim.is_empty() {
+                    let _ = stdout_pipe.write_all_async(delim).await;
+                }
+            }
+            Err(e) => {
+                exit_code = 1;
+                if verbose {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("readlink: {f}: {}\n", e.message).as_bytes())
+                        .await;
+                }
+            }
+        }
+    }
+    exit_code
+}
+
+async fn run_realpath(
+    ctx: &ChildRunContext,
+    args: &[String],
+    stdout_pipe: &BytePipe,
+    stderr_pipe: &BytePipe,
+) -> i32 {
+    let mut mode = CanonicalizeMode::Canonicalize;
+    let mut quiet = false;
+    let mut zero = false;
+    let mut relative_to: Option<String> = None;
+    let mut relative_base: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut end_opts = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if !end_opts && a == "--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with("--") {
+            if let Some(val) = a.strip_prefix("--relative-to=") {
+                relative_to = Some(val.to_string());
+                i += 1;
+                continue;
+            }
+            if let Some(val) = a.strip_prefix("--relative-base=") {
+                relative_base = Some(val.to_string());
+                i += 1;
+                continue;
+            }
+            match a.as_str() {
+                "--canonicalize-existing" => mode = CanonicalizeMode::Existing,
+                "--canonicalize-missing" => mode = CanonicalizeMode::Missing,
+                "--logical" | "--physical" => {}
+                "--strip" | "--no-symlinks" => mode = CanonicalizeMode::NoSymlinks,
+                "--quiet" => quiet = true,
+                "--zero" => zero = true,
+                "--relative-to" if i + 1 < args.len() => {
+                    i += 1;
+                    relative_to = Some(args[i].clone());
+                }
+                "--relative-base" if i + 1 < args.len() => {
+                    i += 1;
+                    relative_base = Some(args[i].clone());
+                }
+                _ => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("realpath: unrecognized option '{a}'\n").as_bytes(),
+                        )
+                        .await;
+                    return 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            for ch in a[1..].chars() {
+                match ch {
+                    'e' => mode = CanonicalizeMode::Existing,
+                    'E' => mode = CanonicalizeMode::Canonicalize,
+                    'm' => mode = CanonicalizeMode::Missing,
+                    's' => mode = CanonicalizeMode::NoSymlinks,
+                    'L' | 'P' => {}
+                    'q' => quiet = true,
+                    'z' => zero = true,
+                    _ => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("realpath: invalid option -- '{ch}'\n").as_bytes(),
+                            )
+                            .await;
+                        return 1;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        files.push(a.clone());
+        i += 1;
+    }
+
+    if files.is_empty() {
+        let _ = stderr_pipe
+            .write_all_async(b"realpath: missing operand\n")
+            .await;
+        return 1;
+    }
+
+    let resolved_rel_to = match &relative_to {
+        Some(dir) => match canonicalize_vfs_path(ctx, dir, mode) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                if !quiet {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("realpath: {dir}: {}\n", e.message).as_bytes())
+                        .await;
+                }
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let resolved_rel_base = match &relative_base {
+        Some(dir) => match canonicalize_vfs_path(ctx, dir, mode) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                if !quiet {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("realpath: {dir}: {}\n", e.message).as_bytes())
+                        .await;
+                }
+                return 1;
+            }
+        },
+        None => None,
+    };
+
+    let delim: &[u8] = if zero { b"\0" } else { b"\n" };
+    let mut exit_code = 0;
+
+    for f in &files {
+        match canonicalize_vfs_path(ctx, f, mode) {
+            Ok(canon) => {
+                let mut out = canon.clone();
+                if let Some(ref base) = resolved_rel_base {
+                    let inside = canon == *base
+                        || base == "/"
+                        || canon.starts_with(&format!("{base}/"));
+                    if inside {
+                        let anchor = resolved_rel_to.as_deref().unwrap_or(base.as_str());
+                        out = relative_path_between(&canon, anchor);
+                    }
+                } else if let Some(ref to) = resolved_rel_to {
+                    out = relative_path_between(&canon, to);
+                }
+                let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+                let _ = stdout_pipe.write_all_async(delim).await;
+            }
+            Err(e) => {
+                exit_code = 1;
+                if !quiet {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("realpath: {f}: {}\n", e.message).as_bytes())
+                        .await;
+                }
+            }
+        }
+    }
     exit_code
 }

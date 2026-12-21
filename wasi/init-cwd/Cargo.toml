@@ -1,0 +1,9 @@
+[package]
+name = "nanocell-wasi-init-cwd"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "WASI 0.3 startup CWD initializer via wasi:cli/environment.get-initial-cwd"
+
+[lib]
+path = "src/lib.rs"

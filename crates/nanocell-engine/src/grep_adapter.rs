@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 
-use wasmtime_wasi::p3::bindings::CommandPre;
-
 use crate::pipes::BytePipe;
-use crate::registry::{ChildRunContext, ChildState, run_child_component};
+use crate::registry::{ChildRunContext, ResolvedCommand, run_child_component};
 
 struct ParsedGrepArgs {
     match_flags: Vec<String>,
     pattern_flags: Vec<String>,
     glob_flags: Vec<String>,
     operands: Vec<String>,
+    is_recursive: bool,
     explicit_line_number: bool,
     is_count: bool,
     is_files_with_matches: bool,
@@ -24,7 +23,7 @@ fn is_value_short_flag(ch: char) -> bool {
     matches!(ch, 'e' | 'f' | 'm' | 'A' | 'B' | 'C')
 }
 
-fn parse_grep_args(args: &[String], has_stdin: bool) -> ParsedGrepArgs {
+fn parse_grep_args(args: &[String]) -> ParsedGrepArgs {
     let mut match_flags = Vec::new();
     let mut pattern_flags = Vec::new();
     let mut glob_flags = Vec::new();
@@ -248,7 +247,7 @@ fn parse_grep_args(args: &[String], has_stdin: bool) -> ParsedGrepArgs {
         i += 1;
     }
 
-    let mut operands = if has_explicit_pattern_flag {
+    let operands = if has_explicit_pattern_flag {
         positionals
     } else if !positionals.is_empty() {
         pattern_flags.push("-e".to_string());
@@ -258,19 +257,12 @@ fn parse_grep_args(args: &[String], has_stdin: bool) -> ParsedGrepArgs {
         Vec::new()
     };
 
-    if operands.is_empty() {
-        if is_recursive && !has_stdin {
-            operands.push(".".to_string());
-        } else if !patterns_from_stdin {
-            operands.push("-".to_string());
-        }
-    }
-
     ParsedGrepArgs {
         match_flags,
         pattern_flags,
         glob_flags,
         operands,
+        is_recursive,
         explicit_line_number,
         is_count,
         is_files_with_matches,
@@ -371,7 +363,7 @@ struct RgCallResult {
 }
 
 async fn invoke_rg(
-    rg_pre: &CommandPre<ChildState>,
+    rg_pre: &ResolvedCommand,
     ctx: &ChildRunContext,
     rg_args: &[String],
     stdin_pipe: BytePipe,
@@ -411,17 +403,32 @@ async fn invoke_rg(
 
 /// GNU-compatible `grep` powered 100% by Rust `ripgrep` (`rg.wasm`).
 /// Direct port of `packages/runtime-brush/src/grep-adapter.ts`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_grep_adapter(
-    rg_pre: &CommandPre<ChildState>,
+    rg_pre: &ResolvedCommand,
     ctx: &ChildRunContext,
     args: &[String],
     has_stdin: bool,
+    stdin_was_spliced: bool,
     stdin_pipe: BytePipe,
     stdout_pipe: BytePipe,
     stderr_pipe: BytePipe,
     extra_fds: BTreeMap<u32, (BytePipe, bool)>,
 ) -> i32 {
-    let parsed = parse_grep_args(args, has_stdin);
+    let mut parsed = parse_grep_args(args);
+    if parsed.operands.is_empty() && !parsed.patterns_from_stdin {
+        if parsed.is_recursive {
+            let stdin_readable =
+                stdin_was_spliced || (has_stdin && stdin_pipe.peek_has_data().await);
+            if stdin_readable {
+                parsed.operands.push("-".to_string());
+            } else {
+                parsed.operands.push(".".to_string());
+            }
+        } else {
+            parsed.operands.push("-".to_string());
+        }
+    }
 
     let base_prefix: Vec<String> = [
         "rg",
@@ -671,5 +678,246 @@ pub async fn run_grep_adapter(
         0
     } else {
         1
+    }
+}
+
+fn is_rg_value_short_flag(ch: char) -> bool {
+    matches!(
+        ch,
+        'A' | 'B' | 'C' | 'd' | 'e' | 'E' | 'f' | 'g' | 'j' | 'm' | 'M' | 'r' | 't' | 'T'
+    )
+}
+
+fn is_rg_value_long_flag(name: &str) -> bool {
+    matches!(
+        name,
+        "--after-context"
+            | "--before-context"
+            | "--color"
+            | "--colors"
+            | "--context"
+            | "--context-separator"
+            | "--dfa-size-limit"
+            | "--encoding"
+            | "--engine"
+            | "--field-context-separator"
+            | "--field-match-separator"
+            | "--file"
+            | "--generate"
+            | "--glob"
+            | "--hostname-bin"
+            | "--hyperlink-format"
+            | "--iglob"
+            | "--ignore-file"
+            | "--max-columns"
+            | "--max-count"
+            | "--max-depth"
+            | "--max-filesize"
+            | "--path-separator"
+            | "--pre"
+            | "--pre-glob"
+            | "--regexp"
+            | "--regex-size-limit"
+            | "--replace"
+            | "--sort"
+            | "--sortr"
+            | "--threads"
+            | "--type"
+            | "--type-add"
+            | "--type-clear"
+            | "--type-not"
+    )
+}
+
+/// Determine whether a raw `rg` invocation has a search pattern and zero explicit path
+/// operands, meaning upstream ripgrep would normally inspect `is_readable_stdin()`.
+///
+/// Under `wasm32-wasip3`, `grep-cli::is_readable_stdin()` unconditionally returns `false`
+/// on non-{Unix,Windows} targets, causing `cmd | rg pattern` to ignore piped stdin and
+/// search `./` instead. When this returns `true` and stdin is readable, the wrapper
+/// explicitly appends `"-"` so ripgrep searches stdin just like on native Unix.
+pub fn rg_args_need_stdin_fallback(args: &[String]) -> bool {
+    let mut end_of_flags = false;
+    let mut has_explicit_pattern = false;
+    let mut stdin_consumed_by_file = false;
+    let mut positional_count: usize = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if !end_of_flags && arg == "--" {
+            end_of_flags = true;
+            i += 1;
+            continue;
+        }
+        if !end_of_flags && arg.starts_with("--") {
+            let (flag_name, inline_val) = match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (arg.as_str(), None),
+            };
+            if matches!(
+                flag_name,
+                "--help" | "--version" | "--pcre2-version" | "--type-list" | "--files" | "--generate"
+            ) {
+                return false;
+            }
+            if flag_name == "--regexp" {
+                has_explicit_pattern = true;
+                if inline_val.is_none() {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if flag_name == "--file" {
+                has_explicit_pattern = true;
+                let val = if let Some(v) = inline_val {
+                    Some(v)
+                } else {
+                    i += 1;
+                    args.get(i).map(String::as_str)
+                };
+                if val == Some("-") {
+                    stdin_consumed_by_file = true;
+                }
+                i += 1;
+                continue;
+            }
+            if is_rg_value_long_flag(flag_name) && inline_val.is_none() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut j = 0;
+            while j < chars.len() {
+                let ch = chars[j];
+                if ch == 'h' || ch == 'V' {
+                    return false;
+                }
+                if is_rg_value_short_flag(ch) {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    if ch == 'e' || ch == 'f' {
+                        has_explicit_pattern = true;
+                    }
+                    let val = if !rest.is_empty() {
+                        Some(rest)
+                    } else {
+                        i += 1;
+                        args.get(i).cloned()
+                    };
+                    if ch == 'f' && val.as_deref() == Some("-") {
+                        stdin_consumed_by_file = true;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        positional_count += 1;
+        i += 1;
+    }
+
+    if stdin_consumed_by_file {
+        return false;
+    }
+    if has_explicit_pattern {
+        positional_count == 0
+    } else {
+        positional_count == 1
+    }
+}
+
+/// Run `rg.wasm` with WASI-aware stdin fallback and ripgrep error-exit normalization.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_rg_wrapper(
+    rg_pre: &ResolvedCommand,
+    ctx: &ChildRunContext,
+    args: &[String],
+    has_stdin: bool,
+    stdin_was_spliced: bool,
+    stdin_pipe: BytePipe,
+    stdout_pipe: BytePipe,
+    stderr_pipe: BytePipe,
+    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
+) -> i32 {
+    let mut full_args = Vec::with_capacity(3 + args.len());
+    full_args.push("rg".to_string());
+    full_args.push("--no-config".to_string());
+    full_args.extend(args.iter().cloned());
+
+    if rg_args_need_stdin_fallback(args) {
+        let stdin_readable = stdin_was_spliced || (has_stdin && stdin_pipe.peek_has_data().await);
+        if stdin_readable {
+            full_args.push("-".to_string());
+        }
+    }
+
+    let cap_stderr = BytePipe::new(None);
+    let cap_stderr_drain = cap_stderr.clone();
+    let drain_handle = tokio::spawn(async move { cap_stderr_drain.drain_all_async().await });
+    let raw_code = run_child_component(
+        rg_pre,
+        ctx,
+        &full_args,
+        stdin_pipe,
+        stdout_pipe,
+        cap_stderr.clone(),
+        extra_fds,
+    )
+    .await;
+    cap_stderr.close_write();
+    let err_bytes = drain_handle.await.unwrap_or_default();
+    if !err_bytes.is_empty() {
+        let _ = stderr_pipe.write_all_async(&err_bytes).await;
+    }
+    if raw_code == 1 && !err_bytes.is_empty() {
+        2
+    } else {
+        raw_code
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rg_args_need_stdin_fallback;
+
+    fn sv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn rg_stdin_fallback_detects_zero_path_searches() {
+        assert!(rg_args_need_stdin_fallback(&sv(&["^keep:"])));
+        assert!(rg_args_need_stdin_fallback(&sv(&["-i", "-n", "-C", "2", "foo"])));
+        assert!(rg_args_need_stdin_fallback(&sv(&["-e", "foo"])));
+        assert!(rg_args_need_stdin_fallback(&sv(&["-ie", "foo"])));
+        assert!(rg_args_need_stdin_fallback(&sv(&["-efoo"])));
+        assert!(rg_args_need_stdin_fallback(&sv(&["--regexp=foo"])));
+        assert!(rg_args_need_stdin_fallback(&sv(&["--", "-foo"])));
+        assert!(rg_args_need_stdin_fallback(&sv(&["-t", "py", "--glob", "*.py", "def"])));
+    }
+
+    #[test]
+    fn rg_stdin_fallback_skips_explicit_paths_and_non_search_modes() {
+        assert!(!rg_args_need_stdin_fallback(&sv(&[])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["foo", "src/"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["foo", "-"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["-e", "foo", "bar.txt"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["--", "-foo", "bar.txt"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["-f", "-"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["--file=-"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["--file", "-"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["--files"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["--type-list"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["-V"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["--version"])));
+        assert!(!rg_args_need_stdin_fallback(&sv(&["--help"])));
     }
 }

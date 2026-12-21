@@ -488,12 +488,15 @@ impl NanocellEngine {
         let stdout_cap = BoundedCapture::new(opts.max_output_bytes, opts.on_stdout_chunk.clone());
         let stderr_cap = BoundedCapture::new(opts.max_output_bytes, opts.on_stderr_chunk.clone());
 
-        let mut env_pairs: Vec<(String, String)> = Vec::with_capacity(opts.env.len() + 3);
+        let mut env_pairs: Vec<(String, String)> = Vec::with_capacity(opts.env.len() + 4);
         if !opts.env.contains_key("PWD") {
             env_pairs.push(("PWD".to_string(), cwd.clone()));
         }
         if !opts.env.contains_key("HOME") {
             env_pairs.push(("HOME".to_string(), "/root".to_string()));
+        }
+        if !opts.env.contains_key("TMPDIR") {
+            env_pairs.push(("TMPDIR".to_string(), "/tmp".to_string()));
         }
         if !opts.env.contains_key("PATH") {
             env_pairs.push(("PATH".to_string(), "/bin:/usr/bin".to_string()));
@@ -506,6 +509,7 @@ impl NanocellEngine {
         builder
             .args(&["brush", "-c", &effective_script])
             .envs(&env_pairs)
+            .initial_cwd("/")
             .stdin(stdin_pipe.clone())
             .stdout(stdout_cap.clone())
             .stderr(stderr_cap.clone());
@@ -532,7 +536,8 @@ impl NanocellEngine {
             "/".to_string(),
             env_pairs.clone(),
             opts.max_open_handles,
-        );
+        )
+        .with_single_root_preopen(true);
         let open_counter = Arc::clone(&fs_state.open_counter);
         let peak_counter = Arc::clone(&fs_state.peak_open_handles);
         let mem_limit = opts
@@ -762,14 +767,14 @@ pub fn wrap_shebang_script(script: &str) -> Option<String> {
         format!("{script}\n")
     };
     Some(format!(
-        "mkdir -p \"${{TMPDIR:-/tmp}}\" 2>/dev/null\n\
-         __nc_sb=$(mktemp \"${{TMPDIR:-/tmp}}/nanocell-sb-XXXXXX\" 2>/dev/null || mktemp \"$PWD/.nanocell-sb-XXXXXX\") || exit 1\n\
+        "(cd / && mkdir -p \"${{TMPDIR:-/tmp}}\") </dev/null 2>/dev/null\n\
+         __nc_sb=$(mktemp \"${{TMPDIR:-/tmp}}/nanocell-sb-XXXXXX\" </dev/null 2>/dev/null || mktemp \"$PWD/.nanocell-sb-XXXXXX\" </dev/null) || exit 1\n\
          cat > \"$__nc_sb\" <<'{delim}'\n\
          {body}{delim}\n\
-         chmod +x \"$__nc_sb\"\n\
+         chmod +x \"$__nc_sb\" </dev/null\n\
          \"$__nc_sb\" \"$@\"\n\
          __nc_rc=$?\n\
-         rm -f \"$__nc_sb\"\n\
+         rm -f \"$__nc_sb\" </dev/null\n\
          exit $__nc_rc\n"
     ))
 }

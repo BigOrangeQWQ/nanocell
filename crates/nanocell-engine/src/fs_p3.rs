@@ -182,6 +182,10 @@ pub struct NanocellFsState {
     pub device_policy: Option<DevicePolicyChecker>,
     pub cwd: String,
     pub env: Vec<(String, String)>,
+    /// When `true`, the guest component honors `wasi:cli/environment.get-initial-cwd` and
+    /// calls `chdir(initial_cwd)` at startup, so `get_directories()` exposes only `/`
+    /// with zero preopen prefix collisions.
+    pub single_root_preopen: bool,
     pub max_open_handles: usize,
     pub open_counter: Arc<AtomicUsize>,
     pub peak_open_handles: Arc<AtomicUsize>,
@@ -204,10 +208,16 @@ impl NanocellFsState {
             device_policy,
             cwd,
             env,
+            single_root_preopen: false,
             max_open_handles,
             open_counter: Arc::new(AtomicUsize::new(0)),
             peak_open_handles: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn with_single_root_preopen(mut self, enabled: bool) -> Self {
+        self.single_root_preopen = enabled;
+        self
     }
 
     fn alloc_descriptor(
@@ -808,7 +818,7 @@ impl preopens::Host for NanocellFsView<'_> {
         let cwd = normalize_path(&self.state.cwd).unwrap_or_else(|_| "/".to_string());
 
         let mut out = Vec::new();
-        if cwd == "/" {
+        if self.state.single_root_preopen || cwd == "/" {
             let ino = self.state.vfs.lock().unwrap().open_inode("/", true).ok();
             let desc = self
                 .state
@@ -818,8 +828,9 @@ impl preopens::Host for NanocellFsView<'_> {
             return Ok(out);
         }
 
-        // Exact strategy from `packages/wasi-host/src/host.ts` (`buildPreopenDirectories`):
-        // Expose `.` -> cwd, plus top-level directories under `/`, plus top-level devfs roots (`/dev`).
+        // Legacy fallback for WASI components that do not import `wasi:cli/environment.get-initial-cwd`:
+        // expose `.` -> cwd, plus top-level VFS entries (dirs, files, symlinks), fallback roots
+        // (`cwd`, `/usr/bin`, `$HOME`, `$TMPDIR`), and devfs roots (`/dev`).
         let cwd_ino = self.state.vfs.lock().unwrap().open_inode(&cwd, true).ok();
         let cwd_desc = self
             .state
@@ -828,16 +839,15 @@ impl preopens::Host for NanocellFsView<'_> {
         out.push((self.table.push(cwd_desc)?, ".".to_string()));
 
         let mut added = BTreeSet::new();
-        let top_dirs: Vec<String> = {
+        let top_entries: Vec<String> = {
             let mut g = self.state.vfs.lock().unwrap();
             g.readdir("/")
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|e| e.file_type == FileType::Dir)
                 .map(|e| format!("/{}", e.name))
                 .collect()
         };
-        for abs in top_dirs {
+        for abs in top_entries {
             if added.insert(abs.clone()) {
                 let ino = self.state.vfs.lock().unwrap().open_inode(&abs, true).ok();
                 if let Ok(desc) = self.state.alloc_descriptor(
@@ -855,9 +865,17 @@ impl preopens::Host for NanocellFsView<'_> {
             .env
             .iter()
             .find_map(|(k, v)| (k == "HOME").then_some(v.clone()));
-        let mut fallback_roots: Vec<&str> = vec![cwd.as_str(), "/usr/bin"];
+        let tmpdir_env = self
+            .state
+            .env
+            .iter()
+            .find_map(|(k, v)| (k == "TMPDIR").then_some(v.clone()));
+        let mut fallback_roots: Vec<&str> = vec![cwd.as_str(), "/usr/bin", "/tmp"];
         if let Some(ref h) = home_env {
             fallback_roots.push(h.as_str());
+        }
+        if let Some(ref t) = tmpdir_env {
+            fallback_roots.push(t.as_str());
         }
         for root_path in fallback_roots {
             if let Some(top_seg) = root_path.trim_start_matches('/').split('/').next()

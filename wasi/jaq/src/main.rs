@@ -13,6 +13,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::process;
 
 fn main() {
+    nanocell_wasi_init_cwd::init_cwd();
     match run() {
         Ok(0) => {}
         Ok(code) => process::exit(code),

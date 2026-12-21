@@ -315,6 +315,27 @@ impl BytePipe {
         true
     }
 
+    /// Wait asynchronously until the pipe either has at least 1 unread byte (returning `true`
+    /// without consuming data) or its write end is closed with no unread data remaining (`false`).
+    pub async fn peek_has_data(&self) -> bool {
+        std::future::poll_fn(|cx| {
+            let mut g = self.inner.lock().unwrap();
+            let has_shared = g
+                .shared_read
+                .as_ref()
+                .is_some_and(|(shared, off)| *off < shared.as_ref().as_ref().len());
+            if !g.buf.is_empty() || has_shared {
+                return Poll::Ready(true);
+            }
+            if g.closed_write {
+                return Poll::Ready(false);
+            }
+            g.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
     /// Drain all bytes from the pipe until write-end closes.
     pub async fn drain_all_async(&self) -> Vec<u8> {
         let mut out = Vec::new();

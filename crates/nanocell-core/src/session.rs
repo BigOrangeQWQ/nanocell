@@ -403,6 +403,16 @@ impl NanocellRuntime {
                 },
             );
         }
+        // Standard POSIX temporary directory (`/tmp`, matching default `TMPDIR=/tmp`).
+        if !sqlite.exists("/tmp") {
+            let _ = sqlite.mkdir(
+                "/tmp",
+                MkdirOptions {
+                    recursive: true,
+                    mode: Some(0o777),
+                },
+            );
+        }
 
         let home_dir = resolve_vfs_path("/", &config.home_dir)
             .map_err(|e| format!("invalid homeDir '{}': {e}", config.home_dir))?;
@@ -810,6 +820,9 @@ impl NanocellSession {
         exec_env
             .entry("HOME".to_string())
             .or_insert_with(|| self.home_dir.clone());
+        exec_env
+            .entry("TMPDIR".to_string())
+            .or_insert_with(|| "/tmp".to_string());
 
         match req.tier {
             ExecTier::Ts | ExecTier::Js => {
