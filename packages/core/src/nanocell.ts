@@ -500,6 +500,36 @@ export interface NanocellPyExecResult extends MontyExecResult {
    * - L2: `@nanocell/runtime-brush` (Bash + 84+ pure-Rust RIIR WASI 0.3 tools)
    * - L3 (optional fallback): `@nanocell/runtime-wasm-os` (lazy `unkernel` Wasm-Linux, Debian userland by default)
    */
+const QUICKJS_SHELL_COMMANDS = ['node', 'qjs', 'js', 'ts', 'tsx'] as const;
+
+class ScopedCommandBus extends HostCommandBus {
+  private readonly parent: HostCommandBus;
+
+  constructor(parent: HostCommandBus, opts?: { onAudit?: AuditSink }) {
+    super(opts);
+    this.parent = parent;
+  }
+
+  override has(name: string): boolean {
+    return super.has(name) || this.parent.has(name);
+  }
+
+  override hasHandlerFor(name: string): boolean {
+    return super.hasHandlerFor(name) || this.parent.hasHandlerFor(name);
+  }
+
+  override list(): string[] {
+    return Array.from(new Set([...this.parent.list(), ...super.list()])).sort();
+  }
+
+  override async dispatch(req: Parameters<HostCommandBus['dispatch']>[0]) {
+    if (super.has(req.command)) {
+      return super.dispatch(req);
+    }
+    return this.parent.dispatch(req);
+  }
+}
+
 export class Nanocell {
   /** Raw host-privileged VFS backing this sandbox (bypasses `PolicyVfs`). Prefer `cell.fs` for normal operations. */
   readonly vfs: Vfs;
@@ -538,6 +568,8 @@ export class Nanocell {
   private readonly maxOpenHandles?: number;
   private readonly maxOutputBytes?: number;
   private readonly ownsVfs: boolean;
+  private readonly registerShellInterpreters: boolean;
+  private readonly userRegisteredTools = new Set<string>();
   private readonly auditSink: AuditSink;
   private readonly l3Disabled: boolean;
   private readonly l3ModuleSpecifier: string;
@@ -876,20 +908,24 @@ export class Nanocell {
       }
     }
 
-    if (opts.registerShellInterpreters !== false) {
+    this.registerShellInterpreters = opts.registerShellInterpreters !== false;
+    if (this.registerShellInterpreters) {
       const qjsHandler = createQuickJsShellHandler(
         () => this.l1,
-        () => this.host.vfs
+        () => this.host.vfs,
+        () => this.l3RuntimeOpts.network
       );
-      this.commandBus.register('node', qjsHandler);
-      this.commandBus.register('qjs', qjsHandler);
+      for (const cmd of QUICKJS_SHELL_COMMANDS) {
+        this.commandBus.register(cmd, qjsHandler);
+      }
       // When native Wasmtime L2 is active, `python3` / `python` run directly inside L2 `monty.wasm`
       // (WASI 0.3) with zero N-API crossing and zero subprocess workers. Only register the legacy JS
       // Monty handler on HostCommandBus when falling back to non-native VFS mode.
       if (!this.nativeExecVfs) {
         const montyHandler = createMontyShellHandler(
           () => this.py,
-          () => this.host.vfs
+          () => this.host.vfs,
+          () => this.l3RuntimeOpts.network
         );
         this.commandBus.register('python3', montyHandler);
         this.commandBus.register('python', montyHandler);
@@ -1013,6 +1049,70 @@ export class Nanocell {
     };
   }
 
+  private createExecCommandBus(opts: {
+    allowNetwork?: boolean;
+    scopedVfs?: Vfs;
+    scopedNativeVfs?: NativeVfsAdapter | null;
+    onAudit?: AuditSink;
+  }): HostCommandBus {
+    const effectiveAllowNetwork = opts.allowNetwork ?? this.l3RuntimeOpts.network;
+    const needsNetworkOverride =
+      opts.allowNetwork !== undefined && opts.allowNetwork !== this.l3RuntimeOpts.network;
+    const needsVfsOverride = opts.scopedVfs !== undefined;
+    if (!this.registerShellInterpreters || (!needsNetworkOverride && !needsVfsOverride)) {
+      return this.commandBus;
+    }
+
+    const bus = new ScopedCommandBus(this.commandBus, {
+      onAudit: opts.onAudit ?? this.auditSink,
+    });
+
+    let scopedQjs: QuickJsRuntime | null = null;
+    const getQjs = (): QuickJsRuntime => {
+      if (!opts.scopedVfs) return this.l1;
+      if (!scopedQjs) {
+        scopedQjs = new QuickJsRuntime(opts.scopedVfs, {
+          onAudit: opts.onAudit ?? this.auditSink,
+          nativeVfs: opts.scopedNativeVfs ?? undefined,
+          ptcBus: this.ptcBus,
+        });
+      }
+      return scopedQjs;
+    };
+    const getVfs = (): Vfs => opts.scopedVfs ?? this.host.vfs;
+    const getAllowNet = (): boolean | undefined => effectiveAllowNetwork;
+
+    const qjsHandler = createQuickJsShellHandler(getQjs, getVfs, getAllowNet);
+    for (const cmd of QUICKJS_SHELL_COMMANDS) {
+      if (!this.userRegisteredTools.has(cmd)) {
+        bus.register(cmd, qjsHandler);
+      }
+    }
+
+    if (!this.nativeExecVfs) {
+      let scopedPy: MontyRuntime | null = null;
+      const getPy = (): MontyRuntime => {
+        if (!opts.scopedVfs) return this.py;
+        if (!scopedPy) {
+          scopedPy = new MontyRuntime(opts.scopedVfs, {
+            onAudit: opts.onAudit ?? this.auditSink,
+            nativeVfs: opts.scopedNativeVfs ?? undefined,
+            ptcBus: this.ptcBus,
+          });
+        }
+        return scopedPy;
+      };
+      const montyHandler = createMontyShellHandler(getPy, getVfs, getAllowNet);
+      for (const cmd of ['python3', 'python'] as const) {
+        if (!this.userRegisteredTools.has(cmd)) {
+          bus.register(cmd, montyHandler);
+        }
+      }
+    }
+
+    return bus;
+  }
+
   /**
    * Create a zero-copy policy-scoped view over this sandbox sharing its live mount table,
    * VFS storage, devices, and command bus under an independent `PolicyVfs`.
@@ -1038,6 +1138,13 @@ export class Nanocell {
       fs: scopedFs,
       exec: async (inputScript: string, opts: BrushExecOptions = {}): Promise<NanocellExecResult> => {
         const script = wrapShebangScript(inputScript) ?? inputScript;
+        const effectiveAllowNetwork = opts.allowNetwork ?? this.l3RuntimeOpts.network;
+        const execBus = this.createExecCommandBus({
+          allowNetwork: effectiveAllowNetwork,
+          scopedVfs,
+          scopedNativeVfs,
+          onAudit: combinedAudit,
+        });
         if (scopedNativeVfs) {
           const res = await this.getNativeEngine().execBash(scopedNativeVfs, script, {
             args: opts.args,
@@ -1050,11 +1157,11 @@ export class Nanocell {
             maxOpenHandles: opts.maxOpenHandles ?? this.maxOpenHandles,
             atomic: opts.atomic,
             rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
-            allowNetwork: opts.allowNetwork ?? this.l3RuntimeOpts.network,
+            allowNetwork: effectiveAllowNetwork,
             onStdoutChunk: opts.onStdoutChunk,
             onStderrChunk: opts.onStderrChunk,
             onAudit: combinedAudit,
-            commandBus: this.commandBus,
+            commandBus: execBus,
             devices: this.nativeDevices ?? undefined,
           });
           return {
@@ -1077,7 +1184,7 @@ export class Nanocell {
         const scopedHost = new WasiHost({
           vfs: this.vfs,
           policy: effectivePolicy,
-          commandBus: this.commandBus,
+          commandBus: execBus,
           devices: this.devices,
           onAudit: combinedAudit,
           maxOpenHandles: this.maxOpenHandles,
@@ -1086,6 +1193,7 @@ export class Nanocell {
         const brush = new BrushRuntime(scopedHost);
         const res = await brush.exec(script, {
           cwd: this.workDir,
+          allowNetwork: effectiveAllowNetwork,
           ...opts,
         });
         return {
@@ -1103,6 +1211,7 @@ export class Nanocell {
 
   /** Register a Shell CLI command on `HostCommandBus` callable from L2 (`brush`) and L3 (`unkernel` / OS sandbox). */
   registerTool(name: string, handler: HostCommandHandler): this {
+    this.userRegisteredTools.add(name);
     this.commandBus.register(name, handler);
     this.syncVirtualBin();
     return this;
@@ -1168,9 +1277,17 @@ export class Nanocell {
       tiers.add(tier);
     };
 
-    // HostCommandBus commands: L1 interpreter shims (`node`, `qjs`, JS `python`/`python3`) and L2/L3 CLI tools
+    // HostCommandBus commands: L1 interpreter shims (`node`, `qjs`, `js`, `ts`, `tsx`, JS `python`/`python3`) and L2/L3 CLI tools
     for (const cmd of this.commandBus.list()) {
-      if (cmd === 'node' || cmd === 'qjs' || cmd === 'python' || cmd === 'python3') {
+      if (
+        cmd === 'node' ||
+        cmd === 'qjs' ||
+        cmd === 'js' ||
+        cmd === 'ts' ||
+        cmd === 'tsx' ||
+        cmd === 'python' ||
+        cmd === 'python3'
+      ) {
         add(cmd, 'l1');
       } else {
         add(cmd, 'l2');
@@ -1348,6 +1465,8 @@ export class Nanocell {
       HOME: this.homeDir,
       ...(opts.env ?? {}),
     };
+    const effectiveAllowNetwork = opts.allowNetwork ?? this.l3RuntimeOpts.network;
+    const execBus = this.createExecCommandBus({ allowNetwork: effectiveAllowNetwork });
     if (this.nativeExecVfs) {
       const res = await this.getNativeEngine().execBash(this.nativeExecVfs, script, {
         args: opts.args,
@@ -1360,11 +1479,11 @@ export class Nanocell {
         maxOpenHandles: opts.maxOpenHandles ?? this.maxOpenHandles,
         atomic: opts.atomic,
         rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
-        allowNetwork: opts.allowNetwork ?? this.l3RuntimeOpts.network,
+        allowNetwork: effectiveAllowNetwork,
         onStdoutChunk: opts.onStdoutChunk,
         onStderrChunk: opts.onStderrChunk,
         onAudit: this.auditSink,
-        commandBus: this.commandBus,
+        commandBus: execBus,
         devices: this.nativeDevices ?? undefined,
       });
 
@@ -1386,9 +1505,23 @@ export class Nanocell {
       return out;
     }
 
-    const res = await this.l2.exec(script, {
+    const runtime =
+      execBus === this.commandBus
+        ? this.l2
+        : new BrushRuntime(
+            new WasiHost({
+              vfs: this.host.vfs,
+              commandBus: execBus,
+              ptcBus: this.ptcBus,
+              devices: this.devices,
+              onAudit: this.auditSink,
+              maxOpenHandles: this.maxOpenHandles,
+              maxOutputBytes: this.maxOutputBytes,
+            })
+          );
+    const res = await runtime.exec(script, {
       cwd: this.workDir,
-      allowNetwork: this.l3RuntimeOpts.network,
+      allowNetwork: effectiveAllowNetwork,
       ...opts,
       env: mergedEnv,
     });
