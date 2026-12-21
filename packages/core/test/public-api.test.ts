@@ -546,11 +546,66 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(pyOrig.escalatedFrom).toBeUndefined();
     expect(pyOrig.error).toContain('ModuleNotFoundError');
 
-    const jsOrig = await minimalCell.exec('return process.version;', { tier: 'l1' });
+    const jsOrig = await minimalCell.exec("import os from 'node:os'; console.log(os.platform());", {
+      tier: 'l1',
+    });
     expect(jsOrig.tier).toBe('l1');
     expect(jsOrig.exitCode).toBe(1);
     expect(jsOrig.escalatedFrom).toBeUndefined();
-    expect(jsOrig.error).toContain('process');
+    expect(jsOrig.error).toContain('node:os');
+  });
+
+  it('mounts built-in VFS stdlib (/usr/lib/nanocell) read-only without diff pollution and supports external stdlib extensions (Option B)', async () => {
+    const extRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-ext-stdlib-'));
+    const extJsDir = path.join(extRoot, 'js');
+    const extPyDir = path.join(extRoot, 'py');
+    fs.mkdirSync(extJsDir, { recursive: true });
+    fs.mkdirSync(extPyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(extJsDir, 'my_ext_kit.js'),
+      'export function badge(name) { return `[ext:${name}]`; }\n'
+    );
+    fs.writeFileSync(
+      path.join(extPyDir, 'my_py_kit.py'),
+      'def py_badge(name):\n    return f"[py-ext:{name}]"\n'
+    );
+
+    try {
+      await using cell = createNanocell({
+        l3: false,
+        stdlib: { jsDir: extJsDir, pyDir: extPyDir },
+      });
+
+      const snap = cell.snapshot('base');
+
+      // 1. Built-in Option A stdlib files are readable directly in VFS & read-only
+      expect(cell.fs.exists('/usr/lib/nanocell/js/path.js')).toBe(true);
+      expect(cell.fs.exists('/usr/lib/nanocell/py/requests/__init__.py')).toBe(true);
+      expect(() => cell.fs.writeFile('/usr/lib/nanocell/js/path.js', 'hack')).toThrow();
+
+      // 2. QuickJS loads both built-in VFS stdlib and Option B external JS module
+      const jsRes = await cell.execJs(`
+        import { badge } from 'my_ext_kit';
+        import nodePath from 'node:path';
+        return { badged: badge('qjs'), joined: nodePath.join('/a', 'b') };
+      `);
+      expect(jsRes.exitCode).toBe(0);
+      expect(jsRes.value).toEqual({ badged: '[ext:qjs]', joined: '/a/b' });
+
+      // 3. Monty loads both built-in VFS stdlib (`urllib.parse`) and Option B external Python module
+      const pyRes = await cell.execPy(`
+import my_py_kit
+import urllib.parse
+{"badged": my_py_kit.py_badge("monty"), "q": urllib.parse.quote("a b")}
+`);
+      expect(pyRes.exitCode).toBe(0);
+      expect(pyRes.value).toEqual({ badged: '[py-ext:monty]', q: 'a%20b' });
+
+      // 4. Virtual stdlib mounts never pollute workspace snapshots/diffs
+      expect(cell.diff(snap.id)).toEqual([]);
+    } finally {
+      fs.rmSync(extRoot, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1154,7 +1209,7 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
   );
 
   it(
-    'supports L2 python3 (monty.wasm) requests, urllib3, and urllib.request with allowNetwork enforcement',
+    'supports L2 python3 (L1 Monty bridge) requests, urllib3, and urllib.request with allowNetwork enforcement',
     { timeout: 30_000 },
     async () => {
       const server = http.createServer((req, res) => {
@@ -1222,6 +1277,92 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
+    }
+  );
+
+  it(
+    'guarantees L1/L2 parity for P0 Python & JS stdlib modules via direct Rust L2->L1 bridge and respects policy & overrides',
+    { timeout: 30_000 },
+    async () => {
+      await using cell = createNanocell({ l3: false });
+      cell.fs.writeFile('/work/config.yaml', 'service:\n  name: nanocell\n  ports:\n    - 80\n    - 443\n');
+      cell.fs.writeFile('/work/.env', 'API_TOKEN="tok-42"\n');
+
+      // 1. L1 Python vs L2 bash `python3`: identical P0 module results (yaml, toml, dotenv, uuid, dateutil)
+      const pyCheck = [
+        'import json, yaml, toml, dotenv, uuid, dateutil.parser, shlex',
+        'from pathlib import Path',
+        'y = yaml.safe_load(Path("/work/config.yaml").read_text())',
+        't = toml.loads("k = 7\\n")',
+        'env = dotenv.dotenv_values("/work/.env")',
+        'dt = dateutil.parser.parse("2026-06-15T10:30:00Z")',
+        'out = {"svc": y["service"]["name"], "ports": y["service"]["ports"], "k": t["k"], "tok": env["API_TOKEN"], "year": dt.year, "u4": uuid.uuid4().version, "toks": shlex.split("a \'b c\'")}',
+        'print(json.dumps(out))',
+      ].join('\n');
+
+      cell.fs.writeFile('/work/check_p0.py', pyCheck);
+      const l1Py = await cell.execPy(pyCheck);
+      const l2Py = await cell.exec('python3 /work/check_p0.py', { tier: 'l2' });
+      expect(l1Py.exitCode).toBe(0);
+      expect(l2Py.exitCode).toBe(0);
+      expect(JSON.parse(l2Py.stdout.trim())).toEqual(JSON.parse(l1Py.stdout.trim()));
+
+      // 2. L1 TS vs L2 bash `ts`: identical P0 vendored library results (zod, dayjs, yaml, toml, csv-parse/sync, dotenv, uuid, nanoid)
+      const jsCheck = [
+        'import { z } from "zod";',
+        'import dayjs from "dayjs";',
+        'import yaml from "yaml";',
+        'import * as toml from "toml";',
+        'import { parse as csvParse } from "csv-parse/sync";',
+        'import dotenv from "dotenv";',
+        'import { v4 as uuidv4, version as uuidVersion } from "uuid";',
+        'import { nanoid } from "nanoid";',
+        'import fs from "node:fs";',
+        'const y = yaml.parse(fs.readFileSync("/work/config.yaml", "utf8"));',
+        'const parsed = z.object({ name: z.string(), ports: z.array(z.number()) }).parse(y.service);',
+        'const t = toml.parse("k = 7\\n");',
+        'const rows = csvParse("a,b\\n1,2\\n", { columns: true, cast: true });',
+        'dotenv.config({ path: "/work/.env" });',
+        'console.log(JSON.stringify({ name: parsed.name, ports: parsed.ports, k: t.k, rows, tok: process.env.API_TOKEN, day: dayjs("2026-06-15T00:00:00Z").add(2, "day").format("YYYY-MM-DD"), u4: uuidVersion(uuidv4()), nidLen: nanoid(10).length }));',
+      ].join('\n');
+
+      cell.fs.writeFile('/work/check_p0.ts', jsCheck);
+      const l1Js = await cell.execJs(jsCheck);
+      const l2Js = await cell.exec('ts /work/check_p0.ts', { tier: 'l2' });
+      expect(l1Js.exitCode).toBe(0);
+      expect(l2Js.exitCode).toBe(0);
+      expect(JSON.parse(l2Js.stdout.trim())).toEqual(JSON.parse(l1Js.stdout.trim()));
+
+      // 3. `withPolicy` scoped view is enforced identically for L2 `python3` and `node`
+      cell.fs.writeFile('/work/secret/key.txt', 'classified', { recursive: true });
+      const scoped = cell.withPolicy({
+        rules: [{ prefix: '/work/secret', access: 'deny' }],
+        defaultAccess: 'rw',
+      });
+      const pyDenied = await scoped.exec(
+        `python3 -c 'from pathlib import Path; Path("/work/secret/key.txt").read_text()'`
+      );
+      const jsDenied = await scoped.exec(
+        `node -e 'import fs from "node:fs"; fs.readFileSync("/work/secret/key.txt", "utf8");'`
+      );
+      expect(pyDenied.exitCode).not.toBe(0);
+      expect(jsDenied.exitCode).not.toBe(0);
+
+      // 4. User `registerTool` overrides native L1 bridge cleanly
+      cell.registerTool('python3', async (req) => ({
+        exitCode: 0,
+        stdout: `CUSTOM_PY:${req.args.join(',')}\n`,
+      }));
+      const customPy = await cell.exec('python3 -c "print(1)"', { tier: 'l2' });
+      expect(customPy.exitCode).toBe(0);
+      expect(customPy.stdout.trim()).toBe('CUSTOM_PY:-c,print(1)');
+
+      // 5. `registerShellInterpreters: false` masks native L1 interpreters in L2
+      await using noInterp = createNanocell({ l3: false, registerShellInterpreters: false });
+      const maskedPy = await noInterp.exec('python3 -V', { tier: 'l2' });
+      const maskedNode = await noInterp.exec('node -v', { tier: 'l2' });
+      expect(maskedPy.exitCode).toBe(127);
+      expect(maskedNode.exitCode).toBe(127);
     }
   );
 });

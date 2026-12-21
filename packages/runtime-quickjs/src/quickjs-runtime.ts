@@ -85,12 +85,6 @@ export interface QuickJsExecResult {
   durationMs: number;
 }
 
-function wrapSourceCode(code: string): string {
-  // Wrap in an async IIFE before Oxc TS type stripping so top-level `return` and `await`
-  // are valid TypeScript/JavaScript syntax.
-  return `(async () => {\n${code}\n})()`;
-}
-
 function toJsPtcSpecs(specs: readonly PtcToolSpec[]): JsPtcToolSpec[] {
   return specs.map((s) => ({
     name: s.name,
@@ -151,7 +145,6 @@ export class QuickJsRuntime {
     this.onAudit?.({ ts: Date.now(), kind: 'exec.start', component: 'quickjs', args: [filename] });
 
     let shouldRollback = false;
-    const wrapped = wrapSourceCode(code);
 
     const binding = loadNativeBinding();
     const abortHandle = opts.signal ? new binding.NativeL1AbortHandle() : undefined;
@@ -223,7 +216,7 @@ export class QuickJsRuntime {
 
     try {
       const raw = await binding.execQuickjs(
-        wrapped,
+        code,
         {
           language,
           cwd,
@@ -240,6 +233,7 @@ export class QuickJsRuntime {
           maxOutputBytes,
           allowNetwork: opts.allowNetwork,
           networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
+          wrapAsyncIife: true,
           onStdoutChunk: opts.onStdoutChunk ? (chunk) => opts.onStdoutChunk!(chunk) : undefined,
           onStderrChunk: opts.onStderrChunk ? (chunk) => opts.onStderrChunk!(chunk) : undefined,
           ptcHandler,

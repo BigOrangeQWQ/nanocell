@@ -164,12 +164,47 @@ function embedJson(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
+function splitLeadingImports(program: string): { imports: string; body: string } {
+  const lines = program.split('\n');
+  const importLines: string[] = [];
+  const bodyLines: string[] = [];
+  let inImport = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (inImport) {
+      importLines.push(line);
+      bodyLines.push('');
+      if (/\bfrom\s+['"][^'"]+['"]\s*;?\s*$/.test(trimmed) || trimmed.endsWith(';')) {
+        inImport = false;
+      }
+      continue;
+    }
+    if (/^import(?:\s+|\{)/.test(trimmed) && !/^import\s*\(/.test(trimmed)) {
+      importLines.push(line);
+      bodyLines.push('');
+      const complete =
+        /^import\s+['"][^'"]+['"]\s*;?\s*$/.test(trimmed) ||
+        /\bfrom\s+['"][^'"]+['"]\s*;?\s*$/.test(trimmed);
+      if (!complete) {
+        inImport = true;
+      }
+      continue;
+    }
+    bodyLines.push(line);
+  }
+  return {
+    imports: importLines.length > 0 ? `${importLines.join('\n')}\n` : '',
+    body: bodyLines.join('\n'),
+  };
+}
+
 /**
  * Build a TypeScript function-body that installs the binding namespaces and
  * `inspect`, runs the caller's program in the same async scope, and returns a
  * JSON envelope containing outputs, optional error text, and optional completion.
  */
 function buildProgramSource(spec: PtcRunSpec): string {
+  const { imports: hoistedImports, body: programBody } = splitLeadingImports(spec.program);
   const meta = {
     discardCompletion: spec.discardCompletion === true,
     namespaces: spec.bindings.map((namespace) => ({
@@ -178,7 +213,7 @@ function buildProgramSource(spec: PtcRunSpec): string {
       errorClass: namespace.errorClass ?? null,
     })),
   };
-  const prelude = `
+  const prelude = `${hoistedImports}
 const __ptcMeta = ${embedJson(meta)};
 const __ptcBridge = globalThis.ptc;
 const __ptcOut = [];
@@ -330,7 +365,7 @@ let __ptcCompletion;
 let __ptcFailure;
 try {
   __ptcCompletion = await (async () => {
-${spec.program}
+${programBody}
   })();
 } catch (error) {
   __ptcFailure = __ptcErrorText(error);
