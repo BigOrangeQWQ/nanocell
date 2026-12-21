@@ -118,7 +118,6 @@ export class HarnessCell {
       workDir: this.workspaceGuestPath,
       homeDir: this.agentHome,
       l3: false,
-      useNative: opts.useNative,
       maxOutputBytes: opts.maxOutputBytes,
     });
 
