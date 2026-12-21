@@ -16,9 +16,9 @@ use nanocell_engine::{
     build_device_policy_checker,
 };
 use nanocell_vfs::{
-    FsAccessLevel, FsPolicyRule, MkdirOptions, MountVfs, PolicyVfs, PolicyVfsOptions, RmOptions,
-    SharedMountVfs, SqliteVfs, SqliteVfsOptions, Vfs, VfsDirent, VfsError, VfsErrorCode, VfsQuota,
-    VfsResult, VfsStat, WriteFileOptions, normalize_path,
+    FsAccessLevel, FsPolicyRule, MemoryVfs, MkdirOptions, MountVfs, PolicyVfs, PolicyVfsOptions,
+    RmOptions, SharedMountVfs, SqliteVfs, SqliteVfsOptions, Vfs, VfsDirent, VfsError, VfsErrorCode,
+    VfsQuota, VfsResult, VfsStat, WriteFileOptions, normalize_path,
 };
 use serde::{Deserialize, Serialize};
 
@@ -403,16 +403,6 @@ impl NanocellRuntime {
                 },
             );
         }
-        // Standard POSIX temporary directory (`/tmp`, matching default `TMPDIR=/tmp`).
-        if !sqlite.exists("/tmp") {
-            let _ = sqlite.mkdir(
-                "/tmp",
-                MkdirOptions {
-                    recursive: true,
-                    mode: Some(0o777),
-                },
-            );
-        }
 
         let home_dir = resolve_vfs_path("/", &config.home_dir)
             .map_err(|e| format!("invalid homeDir '{}': {e}", config.home_dir))?;
@@ -431,6 +421,11 @@ impl NanocellRuntime {
             .map_err(|e| format!("invalid ptc tools dir under '{home_dir}': {e}"))?;
 
         let mut mount_vfs = MountVfs::new(Box::new(sqlite));
+        // Default ephemeral in-memory `/tmp` tmpfs (excluded from SQLite persistence and diffs,
+        // automatically reclaimed on session close, matching default `TMPDIR=/tmp`).
+        if work_dir != "/tmp" && home_dir != "/tmp" {
+            let _ = mount_vfs.mount_tmpfs("/tmp", Box::new(MemoryVfs::new()));
+        }
         mount_builtin_stdlib(&mut mount_vfs)
             .map_err(|e| format!("failed to mount built-in VFS stdlib: {e}"))?;
         let _ = mount_virtual_bin(

@@ -97,7 +97,7 @@ All notable changes to this project will be documented in this file.
 
 - 补齐 WASI 0.3 / POSIX 标准执行环境（ENV），从根源解决非根目录 `cwd` 下的目录、相对路径与符号链接问题：
   - **WASI 0.3 `wasi:cli/environment.get-initial-cwd` 全链路适配**：`crates/nanocell-engine/src/registry.rs` 在 `WasiCtxBuilder` 注入 `initial_cwd(&ctx.cwd)` 并在组件加载时自动检测 `get-initial-cwd` 导入；支持组件通过 `crates/nanocell-engine/src/fs_p3.rs` 统一使用单一 `/` 根 preopen（零前缀碰撞，支持同命令混用 `ls / .`、`cp work/foo.txt /work/out.txt`、`diff work/foo.txt /work/foo.txt`、根文件读取与新建顶层目录）。新增共享零依赖 crate `wasi/init-cwd` 并重编全部 13 个工具箱组件（8 个仓库内组件 + 5 个上游组件，见 `scripts/build-upstream-l2-wasm.mjs`）。
-  - **标准 POSIX 环境默认补齐**：在 `nanocell-engine`、`nanocell-core` 与 `@nanocell/core` 初始化默认 `/tmp` 目录与 `TMPDIR=/tmp` 环境变量；`crates/nanocell-engine/src/process.rs` 在派生子进程与解析相对 `#!` 时将逻辑 `cwd` 规范化为物理路径（保留逻辑 `$PWD`），并将 `spawn`、`env`、`xargs` 三份重复分发收敛为单一 `dispatch_binary_spec`。
+  - **标准 POSIX 环境默认补齐**：在 `nanocell-engine`、`nanocell-core` 与 `@nanocell/core` 默认将 `/tmp` 自动挂载为独立内存 `MemoryVfs`（`MountVfs::mount_tmpfs` / `NativeVfs::mountTmpfs`，配默认 `TMPDIR=/tmp`，不落盘 SQLite、不污染 `diff()`、支持 `atomic` 回滚、`close()`/`unmount('/tmp')` 即清空释放，且保持 `PolicyVfs` `defaultAccess: 'deny'` 隔离）；`crates/nanocell-engine/src/process.rs` 在派生子进程与解析相对 `#!` 时将逻辑 `cwd` 规范化为物理路径（保留逻辑 `$PWD`），并将 `spawn`、`env`、`xargs` 三份重复分发收敛为单一 `dispatch_binary_spec`。
   - `crates/nanocell-engine/src/builtins.rs` 新增 Rust 原生 `pwd`、`readlink`、`realpath` 内建命令（支持 `-f`/`-e`/`-m`/`-s`/`-L`/`-P`/`--relative-to`/`--relative-base`）。
 - 修复 `nanocell-engine` 在 WASI 0.3 下 `rg` 与 `grep -r` 的管道/重定向输入探测问题：
   - `rg.wasm`（`grep-cli` 在非 Unix/Windows 目标上默认判定 `is_readable_stdin() == false`）在管道、here-string、文件重定向或宿主 `stdin` 场景下不再忽略标准输入转而扫描 `./`（通过 `BytePipe::peek_has_data` 与 `rg_args_need_stdin_fallback` 按需追加 `-`）。

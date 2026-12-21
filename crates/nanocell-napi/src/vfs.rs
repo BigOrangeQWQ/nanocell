@@ -1504,6 +1504,42 @@ impl NativeVfs {
         Ok(())
     }
 
+    /// Mount an ephemeral in-memory `tmpfs` (default `/tmp`) backed by `MemoryVfs` (or
+    /// quota-enforced in-memory `SqliteVfs`). Excluded from `diff()` and SQLite persistence,
+    /// participates in `snapshot`/`rollback`, and reclaimed automatically on close/unmount.
+    #[napi]
+    pub fn mount_tmpfs(&self, guest_path: String, quota: Option<JsVfsQuota>) -> Result<()> {
+        let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
+        if norm_guest == "/" || norm_guest == "/dev" || norm_guest.starts_with("/dev/") {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("cannot mount tmpfs at reserved path '{norm_guest}'"),
+            ));
+        }
+
+        let has_quota = quota.as_ref().is_some_and(|q| {
+            q.max_file_size.is_some() || q.max_total_size.is_some() || q.max_nodes.is_some()
+        });
+        let mounted_vfs: Box<dyn Vfs> = if has_quota {
+            let vfs = SqliteVfs::new(SqliteVfsOptions {
+                filename: None,
+                quota: quota.map(Into::into).unwrap_or_default(),
+                ..Default::default()
+            })
+            .map_err(vfs_err_to_napi)?;
+            Box::new(vfs)
+        } else {
+            Box::new(MemoryVfs::new())
+        };
+
+        self.mount_root
+            .lock()
+            .unwrap()
+            .mount_tmpfs(&norm_guest, mounted_vfs)
+            .map_err(vfs_err_to_napi)?;
+        Ok(())
+    }
+
     /// Mount (or atomically replace) a read-only in-memory virtual directory (e.g. `/usr/bin`)
     /// populated with text files. Excluded from snapshots, diffs, revisions, and GC so it never
     /// perturbs workspace or sandbox state.
