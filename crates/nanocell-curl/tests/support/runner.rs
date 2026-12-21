@@ -594,8 +594,6 @@ fn long_option_support(name: &str) -> bool {
             | "no-clobber"
             | "netrc"
             | "netrc-optional"
-            | "netrc-file"
-            | "config"
             | "no-progress-meter"
             | "basic"
             | "no-basic"
@@ -1244,6 +1242,7 @@ fn protocol_dump(requests: &[Request]) -> Vec<u8> {
     out
 }
 
+#[allow(dead_code)]
 fn apply_protocol_strips(doc: &Doc, mut data: Vec<u8>) -> Vec<u8> {
     if std::env::var_os("CURL_SUITE_DEBUG").is_some() { eprintln!("actual before strip: {:?}", String::from_utf8_lossy(&data)); }
     if let Some(part) = doc.get("verify", "strip") {

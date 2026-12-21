@@ -275,8 +275,7 @@ export async function execTiered(
           res.escalationHint === 'quickjs-unsupported' ||
           (res.escalationHint === undefined &&
             res.exitCode !== 0 &&
-            (isQuickJsUnsupportedError(res.error ?? res.stderr) ||
-              (usesEsm && /SyntaxError/i.test(res.error ?? res.stderr))));
+            isQuickJsUnsupportedError(res.error ?? res.stderr));
         if (shouldEscalate) {
           return {
             commandOrArgv: usesEsm
