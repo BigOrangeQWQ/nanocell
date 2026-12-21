@@ -22,17 +22,27 @@ const supportsL3 =
 
 describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)', () => {
   it.runIf(supportsL3)(
-    'collaborates seamlessly across L1 -> L2 -> L3 on identical /work/* paths and shared HostCommandBus',
+    'collaborates seamlessly across L1 (PTC) -> L2 -> L3 (HostCommandBus) on identical /work/* paths',
     async () => {
       await using cell = createNanocell();
 
-      // Register ONE host tool usable identically across L1, L2, and L3!
+      // Structured L1 PTC tool for QuickJS/Monty + Shell CLI tool on HostCommandBus for L2/L3!
+      cell.definePtcTool({
+        name: 'sign_tag',
+        description: 'Sign a tier tag structurally',
+        parameters: {
+          type: 'object',
+          properties: { tag: { type: 'string' } },
+          required: ['tag'],
+        },
+        execute: ({ tag }: { tag: string }) => ({ sig: `SIG[${tag}]` }),
+      });
       cell.registerTool('sign-tag', (req) => ({
         exitCode: 0,
         stdout: `SIG[${req.args.join('-')}]\n`,
       }));
 
-      // 1. L1 (QuickJS TS): generate structured data + invoke HostCommandBus
+      // 1. L1 (QuickJS TS): generate structured data + invoke PTC
       const l1 = await cell.exec(
         `
         interface Record { item: string; score: number }
@@ -42,8 +52,8 @@ describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)',
           { item: 'alpha', score: 88 },
           { item: 'beta', score: 70 },
         ];
-        const sig = await tools.call('sign-tag', ['L1']);
-        fs.writeFile('/work/raw.json', JSON.stringify({ sig: sig.stdout.trim(), rows }));
+        const sig = await ptc.sign_tag({ tag: 'L1' });
+        fs.writeFile('/work/raw.json', JSON.stringify({ sig: (sig.data as { sig: string }).sig, rows }));
         return rows.length;
         `,
         { tier: 'l1' }
@@ -87,7 +97,8 @@ describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)',
       expect(cell.fs.exists('bundle.tar.gz')).toBe(true);
       expect(cell.fs.stat('bundle.tar.gz').size).toBeGreaterThan(20);
       expect(cell.fs.readTextFile('extracted/top.txt')).toBe('2:alpha\n1:beta\nSIG[L2]\n');
-      expect(cell.audit.byKind('tool.call')).toHaveLength(3);
+      expect(cell.audit.byKind('ptc.call')).toHaveLength(1);
+      expect(cell.audit.byKind('tool.call')).toHaveLength(2);
     },
     30_000
   );
@@ -262,7 +273,7 @@ print(f'py_sum={sum(nums)}')
         cfg.env = 'prod';
         fs.writeFile('/work/config.json', JSON.stringify(cfg) + '\\n');
       `);
-      const l2 = await cell.execBash(`
+      const l2 = await cell.exec(`
         rm /work/obsolete.txt
         echo "generated" > /work/out.txt
         jq -r .env /work/config.json
@@ -514,7 +525,7 @@ totals
         expect(js.exitCode).toBe(0);
         expect(js.value).toBe(29);
 
-        const sh = await tx.execBash(`
+        const sh = await tx.exec(`
           gzip -k /work/report.json
           zcat /work/report.json.gz | jq -r '"v=" + (.v|tostring) + ",sum=" + (.sum|tostring)'
         `);
@@ -529,7 +540,7 @@ totals
       await expect(
         cell.atomic(async (tx) => {
           tx.fs.writeFile('report.json', '{"corrupted":true}\n');
-          await tx.execBash('rm /work/report.json.gz');
+          await tx.exec('rm /work/report.json.gz');
           throw new Error('simulated-agent-failure');
         })
       ).rejects.toThrow('simulated-agent-failure');
@@ -598,7 +609,7 @@ totals
     expect(cell.fs.readTextFile('/usr/bin/curl')).toContain('# tier: l2');
     expect(cell.fs.readTextFile('/usr/bin/git')).toContain('# tier: l2');
     expect(cell.fs.readTextFile('/usr/bin/python3')).toContain('# tier: l1, l2');
-    expect(cell.fs.readTextFile('/usr/bin/my-custom-cli')).toContain('# tier: l1');
+    expect(cell.fs.readTextFile('/usr/bin/my-custom-cli')).toContain('# tier: l2');
 
     // /usr/bin is strictly read-only and does not pollute snapshot diffs
     expect(() => cell.fs.writeFile('/usr/bin/evil', 'nope')).toThrow();
@@ -672,6 +683,10 @@ totals
     expect(selectShellTier('curl -s https://example.com', 'auto', { l3Available: true })).toBe('l2');
     expect(selectShellTier('git status -s && git log --oneline', 'auto', { l3Available: true })).toBe('l2');
     expect(selectShellTier('git diff HEAD~1', 'auto', { l3Available: true })).toBe('l2');
+    expect(selectShellTier('git grep -n foo && git show-ref --heads && git for-each-ref', 'auto', { l3Available: true })).toBe('l2');
+    expect(selectShellTier('git symbolic-ref --short HEAD && git describe --tags --always', 'auto', { l3Available: true })).toBe('l2');
+    expect(selectShellTier('git shortlog -sn && git diff-tree --name-only -r HEAD && git merge-base main feat', 'auto', { l3Available: true })).toBe('l2');
+    expect(selectShellTier('git merge feat', 'auto', { l3Available: true })).toBe('l3');
     expect(selectShellTier('git commit -m "hi"', 'auto', { l3Available: true })).toBe('l3');
     expect(selectShellTier('git push origin main', 'auto', { l3Available: true })).toBe('l3');
 

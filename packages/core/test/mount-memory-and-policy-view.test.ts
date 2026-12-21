@@ -34,7 +34,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
       quota: { maxTotalSize: 4096, maxNodes: 32 },
     });
 
-    const res = await cell.execBash(
+    const res = await cell.exec(
       'f=$(mktemp /tmp/scratch.XXXXXX) && echo "temp-data" > "$f" && cat "$f"',
       { env: { TMPDIR: '/tmp' } }
     );
@@ -110,12 +110,12 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
 
     // roView blocks both fs writes and L2 bash writes with audit events
     expect(() => roView.fs.writeFile('/work/data.txt', 'v3\n')).toThrow();
-    const bashRo = await roView.execBash('echo v3 > /work/data.txt');
+    const bashRo = await roView.exec('echo v3 > /work/data.txt');
     expect(bashRo.exitCode).not.toBe(0);
     expect(roAudit.some((e) => e.kind === 'fs.denied')).toBe(true);
 
     // Deny rule blocks reading secret.txt from L2 bash even in rwView
-    const bashSecret = await rwView.execBash('cat /work/secret.txt');
+    const bashSecret = await rwView.exec('cat /work/secret.txt');
     expect(bashSecret.exitCode).not.toBe(0);
     expect(rwAudit.some((e) => e.kind === 'fs.denied')).toBe(true);
   });
@@ -144,11 +144,11 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
       onAudit: (ev) => listAudit.push(ev),
     });
 
-    const lsRes = await listView.execBash('ls /work/sub');
+    const lsRes = await listView.exec('ls /work/sub');
     expect(lsRes.exitCode).toBe(0);
     expect(lsRes.stdout).toContain('info.txt');
 
-    const catRes = await listView.execBash('cat /work/sub/info.txt');
+    const catRes = await listView.exec('cat /work/sub/info.txt');
     expect(catRes.exitCode).not.toBe(0);
     expect(listAudit.some((e) => e.kind === 'fs.denied' && e.reason === 'list-only rule')).toBe(true);
   });
@@ -192,10 +192,10 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     expect(() => cell.fs.writeFile('/work/bad:name.txt', 'nope')).toThrow();
     expect(() => cell.fs.writeFile('/work/CON.txt', 'nope')).toThrow();
 
-    const bashBad = await cell.execBash('echo nope > "/work/bad?.txt"');
+    const bashBad = await cell.exec('echo nope > "/work/bad?.txt"');
     expect(bashBad.exitCode).not.toBe(0);
 
-    const bashSpace = await cell.execBash('echo ok > "/work/dir with space.txt" && cat "/work/dir with space.txt"');
+    const bashSpace = await cell.exec('echo ok > "/work/dir with space.txt" && cat "/work/dir with space.txt"');
     expect(bashSpace.exitCode).toBe(0);
     expect(bashSpace.stdout.trim()).toBe('ok');
   });

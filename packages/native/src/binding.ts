@@ -344,6 +344,37 @@ export interface NativeL1AbortHandleBinding {
   isAborted(): boolean;
 }
 
+export interface JsPtcToolSpec {
+  name: string;
+  namespace?: string;
+  namespaceDescription?: string;
+  description?: string;
+  parametersSchemaJson?: string;
+  outputSchemaJson?: string;
+  returnsBinary?: boolean;
+  maxBinaryInputBytes?: number;
+  preset?: boolean;
+}
+
+export interface JsPtcToolRequest {
+  tool: string;
+  namespace: string;
+  name: string;
+  argsJson: string;
+  binaryInput?: Buffer;
+  cwd: string;
+}
+
+export interface JsPtcToolResponse {
+  ok: boolean;
+  kind?: 'json' | 'text' | 'binary';
+  dataJson?: string;
+  text?: string;
+  binary?: Buffer;
+  mediaType?: string;
+  error?: string;
+}
+
 export interface JsQuickJsExecOptions {
   language?: 'ts' | 'js';
   cwd?: string;
@@ -351,16 +382,21 @@ export interface JsQuickJsExecOptions {
   env?: Record<string, string>;
   stdin?: string;
   argv?: string[];
-  toolNames?: string[];
+  ptcToolNames?: string[];
+  ptcSpecs?: JsPtcToolSpec[];
+  ptcUsageJson?: string;
+  ptcToolsDisplayDir?: string;
   timeoutMs?: number;
   memoryLimitBytes?: number;
   maxStackSizeBytes?: number;
   maxOutputBytes?: number;
+  allowNetwork?: boolean;
+  networkPolicyJson?: string;
   onStdoutChunk?: (chunk: Buffer) => void;
   onStderrChunk?: (chunk: Buffer) => void;
-  hostHandler?: (
-    req: JsHostCommandRequest
-  ) => Promise<JsHostCommandResponse | null | undefined>;
+  ptcHandler?: (
+    req: JsPtcToolRequest
+  ) => Promise<JsPtcToolResponse | null | undefined>;
   vfsBridge?: (req: JsL1VfsRequest) => JsL1VfsResponse;
 }
 
@@ -375,6 +411,8 @@ export interface JsQuickJsExecResult {
   timedOut: boolean;
   aborted: boolean;
   durationMs: number;
+  networkBlockedCount?: number;
+  networkBlockedTargets?: string[];
 }
 
 export interface JsMontyExecOptions {
@@ -384,16 +422,21 @@ export interface JsMontyExecOptions {
   stdin?: string;
   argv?: string[];
   inputsJson?: string;
-  toolNames?: string[];
+  ptcToolNames?: string[];
+  ptcSpecs?: JsPtcToolSpec[];
+  ptcUsageJson?: string;
+  ptcToolsDisplayDir?: string;
   timeoutMs?: number;
   memoryLimitBytes?: number;
   maxRecursionDepth?: number;
   maxOutputBytes?: number;
+  allowNetwork?: boolean;
+  networkPolicyJson?: string;
   onStdoutChunk?: (chunk: Buffer) => void;
   onStderrChunk?: (chunk: Buffer) => void;
-  hostHandler?: (
-    req: JsHostCommandRequest
-  ) => Promise<JsHostCommandResponse | null | undefined>;
+  ptcHandler?: (
+    req: JsPtcToolRequest
+  ) => Promise<JsPtcToolResponse | null | undefined>;
   vfsBridge?: (req: JsL1VfsRequest) => JsL1VfsResponse;
 }
 
@@ -408,6 +451,8 @@ export interface JsMontyExecResult {
   timedOut: boolean;
   aborted: boolean;
   durationMs: number;
+  networkBlockedCount?: number;
+  networkBlockedTargets?: string[];
 }
 
 export interface NativeAddonBinding {
@@ -427,6 +472,26 @@ export interface NativeAddonBinding {
     nativeVfs?: NativeVfsHandle,
     abortHandle?: NativeL1AbortHandleBinding
   ): Promise<JsMontyExecResult>;
+  generatePtcStubs(specs: JsPtcToolSpec[], language: 'ts' | 'py' | string): string;
+  generatePtcToolFiles(specs: JsPtcToolSpec[]): Record<string, string>;
+  parsePtcToolsJson(
+    rawJson: string,
+    defaultNamespace?: string,
+    defaultNamespaceDescription?: string,
+    preset?: boolean
+  ): JsPtcToolSpec[];
+  renderPtcAll(
+    specs: JsPtcToolSpec[],
+    language: 'ts' | 'py' | string,
+    usageJson?: string,
+    displayToolsDir?: string
+  ): string;
+  renderPtcNamespace(
+    specs: JsPtcToolSpec[],
+    namespace: string,
+    language: 'ts' | 'py' | string,
+    displayToolsDir?: string
+  ): string;
 }
 
 let cachedBinding: NativeAddonBinding | null = null;

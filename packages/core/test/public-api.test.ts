@@ -7,6 +7,7 @@ import {
   createNanocell,
   isMontyUnsupportedError,
   isQuickJsUnsupportedError,
+  resetSharedNativeEngine,
   type L3RuntimeLike,
   type MountRequest,
 } from '../src/index.js';
@@ -22,7 +23,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect('runJs' in cell).toBe(false);
     expect('runPy' in cell).toBe(false);
     expect(typeof cell.exec).toBe('function');
-    expect(typeof cell.execBash).toBe('function');
+    expect((cell as unknown as Record<string, unknown>).execBash).toBeUndefined();
     expect(typeof cell.execJs).toBe('function');
     expect(typeof cell.execPy).toBe('function');
     expect(typeof cell.execLinux).toBe('function');
@@ -47,10 +48,24 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(pyErr.exitCode).toBe(1);
     expect(pyErr.error).toBeTruthy();
 
-    const sh = await cell.execBash('echo hello-exec');
+    const sh = await cell.exec('echo hello-exec');
     expect(sh.tier).toBe('l2');
     expect(sh.exitCode).toBe(0);
     expect(sh.stdout).toBe('hello-exec\n');
+  });
+
+  it('recreates the shared native engine without invalidating existing cells', async () => {
+    await using cell = createNanocell({ l3: false });
+
+    const before = await cell.exec('echo before-reset');
+    expect(before.exitCode).toBe(0);
+    expect(before.stdout).toBe('before-reset\n');
+
+    resetSharedNativeEngine();
+
+    const after = await cell.exec('echo after-reset');
+    expect(after.exitCode).toBe(0);
+    expect(after.stdout).toBe('after-reset\n');
   });
 
   it('supports cell.fs.* with relative/absolute paths and privileged option toggling PolicyVfs', async () => {
@@ -240,32 +255,32 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
         cell.requestMount({ hostDir: dirRo, guestPath: '/mnt/bad', mode: 'ro', ro: false })
       ).rejects.toThrow(/Conflicting mount options/);
 
-      // JSON host.requestMount tool also supports `ro` and rejects conflicts
+      // Structured L1 `ptc.requestMount` tool also supports `ro` and rejects conflicts
       cell.unmount('/mnt/req-cow');
       const l1Tool = await cell.execJs(`
-        const ok = await tools.call("host.requestMount", [JSON.stringify({
+        const ok = await ptc.requestMount({
           hostDir: ${JSON.stringify(dirCow)},
           guestPath: "/mnt/tool-cow",
           ro: false
-        })]);
-        const conflict = await tools.call("host.requestMount", [JSON.stringify({
+        });
+        const conflict = await ptc.requestMount({
           hostDir: ${JSON.stringify(dirRo)},
           guestPath: "/mnt/tool-bad",
           mode: "cow",
           ro: true
-        })]);
+        });
         return {
-          okExit: ok.exitCode,
-          okPayload: JSON.parse(ok.stdout),
-          conflictExit: conflict.exitCode,
-          conflictErr: conflict.stderr
+          okFlag: ok.ok,
+          okPayload: ok.data,
+          conflictOk: conflict.ok,
+          conflictErr: conflict.error ?? ""
         };
       `);
       expect(l1Tool.exitCode).toBe(0);
       expect(l1Tool.value).toMatchObject({
-        okExit: 0,
+        okFlag: true,
         okPayload: { granted: true, mode: 'cow', guestPath: '/mnt/tool-cow' },
-        conflictExit: 2,
+        conflictOk: false,
       });
       expect((l1Tool.value as { conflictErr: string }).conflictErr).toContain(
         'Conflicting mount options'
@@ -300,7 +315,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(cell.fs.readTextFile('ro/config.json')).toBe('{"v":1}\n');
     expect(cell.fs.stat('bin/hello.sh').mode & 0o777).toBe(0o755);
 
-    const runScript = await cell.execBash('test -x /work/bin/hello.sh && source /work/bin/hello.sh');
+    const runScript = await cell.exec('test -x /work/bin/hello.sh && source /work/bin/hello.sh');
     expect(runScript.exitCode).toBe(0);
     expect(runScript.stdout.trim()).toBe('seeded-exec-ok');
 
@@ -340,7 +355,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     // Successful atomic workflow commits all changes and cleans up temporary snapshot
     const out = await cell.atomic(async (c) => {
       await c.execJs(`fs.writeFile('/work/state.txt', 'v1\\n');`);
-      await c.execBash(`echo extra > /work/extra.txt`);
+      await c.exec(`echo extra > /work/extra.txt`);
       return c.fs.readTextFile('state.txt').trim();
     });
     expect(out).toBe('v1');
@@ -352,7 +367,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     await expect(
       cell.atomic(async (c) => {
         c.fs.writeFile('state.txt', 'dirty\n');
-        await c.execBash('echo temp > /work/temp.txt && rm /work/extra.txt');
+        await c.exec('echo temp > /work/temp.txt && rm /work/extra.txt');
         throw new Error('abort-tx');
       })
     ).rejects.toThrow('abort-tx');
@@ -389,7 +404,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       ]);
       expect(nativeRo.fs.readTextFile('doc.txt')).toBe('immutable-host\n');
       expect(() => nativeRo.fs.writeFile('doc.txt', 'nope')).toThrow(VfsError);
-      const bashRes = await nativeRo.execBash(
+      const bashRes = await nativeRo.exec(
         'cat /work/doc.txt; echo nope > /work/doc.txt 2>/dev/null; echo "RC=$?"'
       );
       expect(bashRes.stdout).toContain('immutable-host');
@@ -535,5 +550,504 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(jsOrig.exitCode).toBe(1);
     expect(jsOrig.escalatedFrom).toBeUndefined();
     expect(jsOrig.error).toContain('process');
+  });
+});
+
+describe('inline shebang scripts', () => {
+  it('runs non-shell shebangs with their interpreter and keeps shell shebangs', async () => {
+    const cell = createNanocell({ useNative: true });
+    try {
+      const py = await cell.exec('#!/usr/bin/env python3\nprint("py-shebang", 1 + 2)\n', { tier: 'l2' });
+      expect(py.stdout).toContain('py-shebang 3');
+      const sh = await cell.exec('#!/bin/bash\necho sh-shebang', { tier: 'l2' });
+      expect(sh.stdout).toContain('sh-shebang');
+      expect((await cell.exec('#!/usr/bin/env python3\nraise ValueError("boom")\n', { tier: 'l2' })).exitCode).not.toBe(0);
+    } finally {
+      await cell.dispose?.();
+    }
+  });
+});
+
+describe('exec args and shebang edge cases', () => {
+  const run = async (script: string, args?: string[]) => {
+    const cell = createNanocell({ useNative: true });
+    try {
+      return await cell.exec(script, { tier: 'l2', args });
+    } finally {
+      await cell.dispose?.();
+    }
+  };
+
+  it('passes positional args to $1, $#, "$@"', async () => {
+    const r = await run('echo "$1-$2-$#"; for a in "$@"; do echo "[$a]"; done', ['a', 'b c']);
+    expect(r.stdout).toBe('a-b c-2\n[a]\n[b c]\n');
+  });
+
+  it('keeps quotes, empty strings, globs, dashes and newlines in args literal', async () => {
+    const args = ["it's", '', '*', '-n', '$HOME `x` $(y)', 'line1\nline2'];
+    const r = await run('echo "$#"; printf "<%s>\\n" "$@"', args);
+    expect(r.stdout).toBe(`6\n${args.map((a) => `<${a}>\n`).join('')}`);
+  });
+
+  it('handles many args and no args', async () => {
+    const many = Array.from({ length: 500 }, (_, i) => `v${i}`);
+    expect((await run('echo $#; echo "${@: -1}"', many)).stdout).toBe('500\nv499\n');
+    expect((await run('echo "n=$#"')).stdout).toBe('n=0\n');
+    expect((await run('echo "n=$#"', [])).stdout).toBe('n=0\n');
+  });
+
+  it('rejects NUL bytes in args and keeps a leading #! shell line working with args', async () => {
+    await expect(run('echo hi', ['a\0b'])).rejects.toThrow(/NUL/);
+    expect((await run('#!/bin/bash\necho "got:$1"', ['x'])).stdout).toBe('got:x\n');
+  });
+
+  it('survives a script that contains the shebang heredoc delimiter and lacks a trailing newline', async () => {
+    const r = await run('#!/usr/bin/env python3\n# NANOCELL_SHEBANG_EOF\nprint("still-ok")');
+    expect(r.stdout).toContain('still-ok');
+  });
+
+  it('forwards exec args to Monty through a python shebang (via the `argv` global)', async () => {
+    const r = await run('#!/usr/bin/env python3\nprint(argv[1:])\n', ['x', 'y z', "q'uote"]);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toBe(`['x', 'y z', "q'uote"]\n`);
+  });
+
+  it('ignores #!l2 / #!l3 style tier directives and unknown env flags in shebang parsing', async () => {
+    const { parseInlineShebang, wrapShebangScript } = await import('../src/router.js');
+    expect(parseInlineShebang('#!l3\nls')).toBeUndefined();
+    expect(parseInlineShebang('#!/usr/bin/env -S python3 -u\nx')).toEqual({ command: 'python3', args: ['-u'] });
+    expect(parseInlineShebang('echo #!/bin/sh')).toBeUndefined();
+    expect(wrapShebangScript('#!/usr/bin/env bash\necho')).toBeUndefined();
+  });
+});
+
+describe('L2 wget', () => {
+  it('downloads, avoids clobbering, prints to stdout, and maps HTTP errors to exit 8', async () => {
+    const http = await import('node:http');
+    const server = http.createServer((req, res) => {
+      if (req.url?.startsWith('/missing')) {
+        res.writeHead(404).end('nope');
+        return;
+      }
+      if (req.method === 'POST') {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => res.writeHead(200).end(`POST:${body}:${req.headers['x-t'] ?? ''}`));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain' }).end(`GET:${req.url}\n`);
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    const cell = createNanocell({ useNative: true });
+    try {
+      const first = await cell.exec(`cd /work && wget -q ${base}/a/file.txt?x=1 && cat file.txt`, { tier: 'l2' });
+      expect(first.stdout).toBe('GET:/a/file.txt?x=1\n');
+      const again = await cell.exec(`cd /work && wget -q ${base}/a/file.txt && cat file.txt.1`, { tier: 'l2' });
+      expect(again.stdout).toBe('GET:/a/file.txt\n');
+      const nc = await cell.exec(`cd /work && wget -nc ${base}/a/file.txt`, { tier: 'l2' });
+      expect(nc.stderr).toContain('already there');
+      expect((await cell.exec(`wget -qO- ${base}/root`, { tier: 'l2' })).stdout).toBe('GET:/root\n');
+      const post = await cell.exec(`wget -qO- --header='X-T: 1' --post-data='a=b' ${base}/p`, { tier: 'l2' });
+      expect(post.stdout).toBe('POST:a=b:1');
+      const missing = await cell.exec(`cd /work && wget ${base}/missing; echo "rc=$?"; ls missing 2>&1`, { tier: 'l2' });
+      expect(missing.stdout).toContain('rc=8');
+      expect(missing.stderr).toContain('404: Not Found');
+      const dir = await cell.exec(`wget -q -P /work/dl ${base}/x/y.bin && cat /work/dl/y.bin`, { tier: 'l2' });
+      expect(dir.stdout).toBe('GET:/x/y.bin\n');
+    } finally {
+      await cell.dispose?.();
+      server.close();
+    }
+  });
+});
+
+describe('L1 PTC decoupling and ~/nanocell/tools virtual stub mount', () => {
+  it('isolates HostCommandBus to L2/L3 CLI, mounts .d.ts + .pyi under <homeDir>/nanocell/tools, and runs across QuickJS & Monty', async () => {
+    await using cell = createNanocell({
+      l3: false,
+      homeDir: '/home/agent',
+      policy: {
+        defaultAccess: 'deny',
+        rules: [{ prefix: '/work', access: 'rw' }],
+      },
+      ptcTools: [
+        {
+          name: 'search_docs',
+          description: 'Search indexed knowledge base documents',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: 'Search query keywords' },
+              limit: { type: 'integer', description: 'Maximum hits to return' },
+            },
+            required: ['query'],
+          },
+          execute: async ({ query, limit }: { query: string; limit?: number }) => ({
+            hits: [`hit:${query}`],
+            limit: limit ?? 5,
+          }),
+        },
+        {
+          name: 'render_badge',
+          description: 'Render a binary PNG badge',
+          returnsBinary: true,
+          parameters: {
+            type: 'object',
+            properties: { label: { type: 'string' } },
+            required: ['label'],
+          },
+          execute: ({ label }: { label: string }) =>
+            new Uint8Array([0x89, 0x50, 0x4e, 0x47, label.length]),
+        },
+      ],
+    });
+
+    // CLI-only tool on HostCommandBus must NOT appear in L1, while PTC tools must NOT execute in L2 Bash
+    cell.registerTool('only-shell-cli', (req) => ({
+      exitCode: 0,
+      stdout: `CLI:${req.args.join(',')}\n`,
+    }));
+
+    expect(cell.homeDir).toBe('/home/agent');
+    expect(cell.ptcToolsDir).toBe('/home/agent/nanocell/tools');
+
+    const snap = cell.snapshot('before-ptc');
+
+    // 1. Virtual ~/nanocell/tools contains index.d.ts, __init__.pyi, and per-namespace preset.{d.ts,pyi} (no single-tool .pyi clutter)
+    const entries = cell.fs.listDir('/home/agent/nanocell/tools').map((e) => e.name).sort();
+    expect(entries).toEqual([
+      '__init__.pyi',
+      'index.d.ts',
+      'preset.d.ts',
+      'preset.pyi',
+    ]);
+    expect(cell.fs.readTextFile('/home/agent/nanocell/tools/preset.d.ts')).toContain(
+      '@param args.query Search query keywords'
+    );
+    expect(cell.fs.readTextFile('/home/agent/nanocell/tools/preset.pyi')).toContain(
+      ':param query: Search query keywords'
+    );
+    expect(() =>
+      cell.fs.writeFile('/home/agent/nanocell/tools/tamper.d.ts', 'nope')
+    ).toThrow(VfsError);
+
+    // 2. L2 Bash sees ~/nanocell/tools via `~`, runs `only-shell-cli`, and gets exit 127 on `search_docs`
+    const bash = await cell.exec(
+      `only-shell-cli ok; search_docs 2>/dev/null; echo "PTC_IN_BASH:$?"; ls ~/nanocell/tools | sort`,
+      { tier: 'l2' }
+    );
+    expect(bash.exitCode).toBe(0);
+    expect(bash.stdout).toContain('CLI:ok\n');
+    expect(bash.stdout).toContain('PTC_IN_BASH:127\n');
+    expect(bash.stdout).toContain('preset.d.ts\npreset.pyi\n');
+
+    // 3. L1 QuickJS calls `ptc.preset.search_docs` & flat `ptc.render_badge`, uses `ptc.all()` + `ptc.list('preset')`, and has no `tools`
+    const js = await cell.execJs(`
+      import * as ptcMod from 'ptc';
+      const docs = await ptcMod.preset.search_docs({ query: 'nanocell', limit: 2 });
+      const badge = await ptc.render_badge({ label: 'v3' });
+      const dts = fs.readFile(env.HOME + '/nanocell/tools/preset.d.ts');
+      return {
+        allCatalog: ptcMod.all(),
+        presetList: ptcMod.list('preset'),
+        noCliTools: typeof (globalThis as any).tools === 'undefined',
+        docs: docs.data,
+        badgeBytes: Array.from(badge.binary!),
+        hasPresetDts: dts.includes('function search_docs'),
+      };
+    `);
+    expect(js.exitCode).toBe(0);
+    const jsVal = js.value as Record<string, unknown>;
+    expect(jsVal.allCatalog).toContain('declare namespace ptc.preset');
+    expect(jsVal.presetList).toContain('path: ~/nanocell/tools/preset.d.ts');
+    expect(jsVal.presetList).toContain('function render_badge(');
+    expect(jsVal).toMatchObject({
+      noCliTools: true,
+      docs: { hits: ['hit:nanocell'], limit: 2 },
+      badgeBytes: [0x89, 0x50, 0x4e, 0x47, 2],
+      hasPresetDts: true,
+    });
+
+    // 4. L1 Monty calls `import ptc`, `await ptc.preset.search_docs(...)` & `await ptc.render_badge(...)` and reads `~/nanocell/tools/preset.pyi`
+    const py = await cell.execPy(`
+import os
+import ptc
+docs = await ptc.preset.search_docs("monty", 3)
+badge = await ptc.render_badge(label="py")
+pyi = open(os.getenv("HOME") + "/nanocell/tools/preset.pyi").read()
+{
+  "all": ptc.all(),
+  "list": ptc.list("preset"),
+  "docs": docs["data"],
+  "magic": list(badge["binary"]),
+  "has_pyi": "async def search_docs" in pyi,
+}
+`);
+    expect(py.exitCode).toBe(0);
+    const pyVal = py.value as Record<string, unknown>;
+    expect(pyVal.all).toContain('class preset:');
+    expect(pyVal.list).toContain('path: ~/nanocell/tools/preset.pyi');
+    expect(pyVal).toMatchObject({
+      docs: { hits: ['hit:monty'], limit: 3 },
+      magic: [0x89, 0x50, 0x4e, 0x47, 2],
+      has_pyi: true,
+    });
+
+    // 5. Pre-registered tools do NOT increment usage counts; dynamic unregister refreshes ~/nanocell/tools without polluting VFS diffs
+    expect(cell.ptc.getUsageSnapshot().seq).toBe(0);
+    cell.ptc.unregister('render_badge');
+    expect(cell.fs.readTextFile('/home/agent/nanocell/tools/preset.pyi')).not.toContain(
+      'render_badge'
+    );
+    expect(cell.fs.readTextFile('/home/agent/nanocell/tools/preset.pyi')).toContain(
+      'search_docs'
+    );
+    expect(cell.diff(snap.id)).toEqual([]);
+  });
+
+  it('supports MCP servers, JSON tool definitions, and progressive-disclosure ptc.all() across <=50 and >50 tools', async () => {
+    await using cell = createNanocell({
+      l3: false,
+      ptcTools: [
+        {
+          name: 'read_context',
+          description: 'Read initial conversation context',
+          parameters: {
+            type: 'object',
+            properties: { key: { type: 'string' } },
+            required: ['key'],
+          },
+          execute: ({ key }: { key: string }) => ({ key, source: 'preset' }),
+        },
+        {
+          name: 'ping_host',
+          description: 'Health check pre-registered tool',
+          execute: () => ({ alive: true }),
+        },
+      ],
+      mcpServers: [
+        {
+          serverName: 'github',
+          description: 'GitHub MCP server for issues and pull requests',
+          tools: [
+            {
+              name: 'create_issue',
+              description: 'Create a GitHub issue',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string', description: 'Issue title' },
+                  labels: { type: 'array', items: { type: 'integer' } },
+                },
+                required: ['title', 'labels'],
+              },
+              outputSchema: {
+                type: 'object',
+                additionalProperties: { type: 'string' },
+              },
+            },
+          ],
+          execute: (req) => ({
+            server: req.namespace,
+            tool: req.name,
+            args: req.args,
+          }),
+        },
+      ],
+    });
+
+    // Dynamic JSON registrations: OpenAI function format (uncategorized -> `default`) + Anthropic format (explicit namespace) + hyphenated MCP server JSON
+    cell.ptc.registerJson(
+      JSON.stringify([
+        {
+          type: 'function',
+          function: {
+            name: 'calc_hash',
+            description: 'Compute digest for text',
+            parameters: {
+              type: 'object',
+              properties: { text: { type: 'string' } },
+              required: ['text'],
+            },
+          },
+        },
+        {
+          name: 'query_kb',
+          namespace: 'knowledge',
+          namespaceDescription: 'Internal knowledge base tools',
+          description: 'Query vector KB',
+          input_schema: {
+            type: 'object',
+            properties: { q: { type: 'string' } },
+            required: ['q'],
+          },
+        },
+        {
+          serverName: 'brave-search',
+          description: 'Brave web search MCP server',
+          tools: [
+            {
+              name: 'web_search',
+              description: 'Search the web via Brave',
+              inputSchema: {
+                type: 'object',
+                properties: { query: { type: 'string' } },
+                required: ['query'],
+              },
+            },
+          ],
+        },
+      ]),
+      (req) => ({ ns: req.namespace, name: req.name, args: req.args })
+    );
+
+    expect(cell.ptc.listNamespaces()).toEqual([
+      'preset',
+      'github',
+      'default',
+      'knowledge',
+      'brave-search',
+    ]);
+    expect(cell.fs.listDir('/root/nanocell/tools').map((e) => e.name).sort()).toEqual([
+      '__init__.pyi',
+      'brave-search.d.ts',
+      'brave-search.pyi',
+      'default.d.ts',
+      'default.pyi',
+      'github.d.ts',
+      'github.pyi',
+      'index.d.ts',
+      'knowledge.d.ts',
+      'knowledge.pyi',
+      'preset.d.ts',
+      'preset.pyi',
+    ]);
+
+    // Phase 1: Total tools <= 50 (6 tools total) -> `ptc.all()` expands EVERY namespace in full!
+    const under50Py = await cell.execPy(`
+import ptc
+gh = await ptc.github.create_issue("fix ptc", [1, 2])
+br = await ptc.brave_search.web_search("anthropic 50 tools")
+df = await ptc.calc_hash("abc")
+{
+  "all": ptc.all(),
+  "gh_list": ptc.list("github"),
+  "gh": gh["data"],
+  "br": br["data"],
+  "df": df["data"],
+}
+`);
+    expect(under50Py.exitCode).toBe(0);
+    const u50 = under50Py.value as Record<string, any>;
+    expect(u50.all).toContain('async def read_context(key: str)');
+    expect(u50.all).toContain(
+      'async def create_issue(title: str, labels: list[int]) -> PtcResult[dict[str, str]]:'
+    );
+    expect(u50.all).toContain('async def calc_hash(text: str)');
+    expect(u50.all).toContain('async def query_kb(q: str)');
+    expect(u50.all).toContain('async def web_search(query: str)');
+    expect(u50.gh).toEqual({
+      server: 'github',
+      tool: 'create_issue',
+      args: { title: 'fix ptc', labels: [1, 2] },
+    });
+    expect(u50.br).toEqual({
+      ns: 'brave-search',
+      name: 'web_search',
+      args: { query: 'anthropic 50 tools' },
+    });
+
+    // Phase 2: Register 60 additional MCP tools across 6 servers (total = 66 > 50) & reset usage to test cold -> historical + recent progressive disclosure
+    for (let s = 0; s < 6; s++) {
+      cell.ptc.registerMcp(
+        {
+          serverName: `mcp_${s}`,
+          description: `Dynamic MCP cluster ${s}`,
+          tools: Array.from({ length: 10 }, (_, t) => ({
+            name: `op_${s}_${t}`,
+            description: `Operation ${t} on cluster ${s}`,
+            inputSchema: {
+              type: 'object',
+              properties: { v: { type: 'integer' } },
+              required: ['v'],
+            },
+          })),
+        },
+        (req) => ({ okTool: req.tool, v: req.args.v })
+      );
+    }
+    cell.ptc.resetUsage();
+
+    // Cold >50: preset tools are expanded; all dynamic/MCP namespaces show 0 tools (docstring + path only)
+    const coldPyAll = cell.ptc.all('py');
+    expect(coldPyAll).toContain('async def read_context(key: str)');
+    expect(coldPyAll).toContain('async def ping_host()');
+    expect(coldPyAll).toContain('class mcp_0:');
+    expect(coldPyAll).toContain('path: ~/nanocell/tools/mcp_0.pyi');
+    expect(coldPyAll).not.toContain('async def op_0_0');
+    expect(coldPyAll).not.toContain('async def create_issue');
+
+    // Call 7 tools in `mcp_0` heavily (historical heavy), age them with calls across `mcp_1..mcp_3`, then call `mcp_5.op_5_9` right now (recent hot)
+    const warmJs = await cell.execJs(`
+      import ptc from 'ptc';
+      // Preset calls must NOT consume dynamic frequency tracking
+      for (let i = 0; i < 10; i++) await ptc.preset.ping_host();
+
+      const counts = [25, 20, 16, 12, 8, 1, 1];
+      for (let t = 0; t < counts.length; t++) {
+        for (let c = 0; c < counts[t]; c++) {
+          await (ptc as any).mcp_0['op_0_' + t]({ v: c });
+        }
+      }
+      for (let step = 0; step < 12; step++) {
+        await (ptc as any).mcp_1.op_1_0({ v: step });
+        await (ptc as any).mcp_2.op_2_0({ v: step });
+        await (ptc as any).mcp_3.op_3_0({ v: step });
+      }
+      // Recent hot burst on mcp_5.op_5_9
+      for (let r = 0; r < 3; r++) {
+        await (ptc as any).mcp_5.op_5_9({ v: r });
+      }
+      return {
+        intraExecAll: ptc.all(),
+        mcp4List: ptc.list('mcp_4'),
+      };
+    `);
+    expect(warmJs.exitCode).toBe(0);
+    const wj = warmJs.value as { intraExecAll: string; mcp4List: string };
+    // Intra-exec TS `ptc.all()` reflects the calls immediately:
+    // - Preset tools present
+    expect(wj.intraExecAll).toContain('function read_context(');
+    expect(wj.intraExecAll).toContain('function ping_host(');
+    // - mcp_0 capped at MAX = 5 tools (top 5 historical: op_0_0..op_0_4 shown, op_0_5 & op_0_6 hidden)
+    expect(wj.intraExecAll).toContain('function op_0_0(');
+    expect(wj.intraExecAll).toContain('function op_0_4(');
+    expect(wj.intraExecAll).not.toContain('function op_0_5(');
+    expect(wj.intraExecAll).not.toContain('function op_0_6(');
+    // - mcp_5's recent hot tool op_5_9 is surfaced!
+    expect(wj.intraExecAll).toContain('function op_5_9(');
+    // - Uncalled mcp_4 shows MIN = 0 tools in `all()`, while `ptc.list('mcp_4')` shows all 10 tools!
+    expect(wj.intraExecAll).toContain('declare namespace ptc.mcp_4');
+    expect(wj.intraExecAll).not.toContain('function op_4_0(');
+    expect(wj.mcp4List).toContain('function op_4_0(');
+    expect(wj.mcp4List).toContain('function op_4_9(');
+
+    // Subsequent Python execution observes the exact same cross-session usage history via `ptc.all()`
+    const warmPy = await cell.execPy(`
+import ptc
+ptc.all()
+`);
+    expect(warmPy.exitCode).toBe(0);
+    const pyAllStr = warmPy.value as string;
+    const expandedDefs = (pyAllStr.match(/async def /g) ?? []).length;
+    expect(expandedDefs).toBeLessThanOrEqual(50);
+    expect(pyAllStr).toContain('async def read_context(');
+    expect(pyAllStr).toContain('async def op_0_0(');
+    expect(pyAllStr).toContain('async def op_0_4(');
+    expect(pyAllStr).not.toContain('async def op_0_6(');
+    expect(pyAllStr).toContain('async def op_5_9(');
+    expect(pyAllStr).not.toContain('async def op_4_0(');
   });
 });

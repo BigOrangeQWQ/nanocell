@@ -30,7 +30,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
         ]);
 
         // L2 sees both mounts immediately; RO blocks writes; CoW isolates edits
-        const res = await cell.execBash(`
+        const res = await cell.exec(`
           cat /mnt/ref/ref.txt
           echo nope > /mnt/ref/ref.txt 2>/dev/null; echo "RO_WRITE=$?"
           cat /mnt/edit/item.txt
@@ -64,7 +64,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
         expect(cell.listMounts()).toEqual([
           { guestPath: '/mnt/edit', hostDir: dirCow, mode: 'cow' },
         ]);
-        const afterUnmount = await cell.execBash('cat /mnt/ref/ref.txt 2>/dev/null; echo "RC=$?"');
+        const afterUnmount = await cell.exec('cat /mnt/ref/ref.txt 2>/dev/null; echo "RC=$?"');
         expect(afterUnmount.stdout).toContain('RC=1');
         expect(cell.audit.byKind('mount.unmounted').map((e) => e.guestPath)).toContain('/mnt/ref');
       } finally {
@@ -86,7 +86,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
       // 1. No onMountRequest handler -> fail closed
       const closedCell = createNanocell({ l3: false });
       try {
-        const denyBash = await closedCell.execBash(`nanocell-mount "${dirA}" /mnt/a --ro`);
+        const denyBash = await closedCell.exec(`nanocell-mount "${dirA}" /mnt/a --ro`);
         expect(denyBash.exitCode).toBe(1);
         expect(denyBash.stderr).toContain('mount denied');
         expect(closedCell.audit.byKind('mount.denied').length).toBe(1);
@@ -108,7 +108,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
       });
       try {
         // Request from L2 Bash and immediately read + verify write denied
-        const l2Res = await approvedCell.execBash(`
+        const l2Res = await approvedCell.exec(`
           nanocell-mount "${dirA}" /mnt/a --cow --reason "inspect docs"
           cat /mnt/a/a.txt
           echo x > /mnt/a/a.txt 2>/dev/null; echo "WR=$?"
@@ -121,18 +121,18 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
         expect(l2Res.stdout).toContain('/mnt/a\tro\t');
         expect(seenRequests[0]?.reason).toBe('inspect docs');
 
-        // Request denied dirB via L1 tools.call('host.requestMount')
+        // Request denied dirB via L1 `ptc.requestMount(...)`
         const l1Deny = await approvedCell.execJs(`
-          const res = await tools.call("host.requestMount", [JSON.stringify({
+          const res = await ptc.requestMount({
             hostDir: ${JSON.stringify(dirB)},
             guestPath: "/mnt/b",
             mode: "ro"
-          })]);
-          return { exitCode: res.exitCode, payload: JSON.parse(res.stdout) };
+          });
+          return { ok: res.ok, payload: res.data };
         `);
         expect(l1Deny.exitCode).toBe(0);
         expect(l1Deny.value).toMatchObject({
-          exitCode: 1,
+          ok: true,
           payload: { granted: false, mode: 'deny', reason: 'not allowlisted' },
         });
       } finally {

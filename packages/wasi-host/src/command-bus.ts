@@ -19,8 +19,10 @@ export type HostCommandHandler = (
 ) => Promise<HostCommandResponse> | HostCommandResponse;
 
 /**
- * Shared external command & tool dispatch bus used across L1 (QuickJS),
- * L2 (brush ProcessLauncher), and L3 (unkernel escalation).
+ * Shared external CLI command dispatch bus dedicated to Shell tiers:
+ * L2 (Brush ProcessLauncher) and L3 (Wasm-Linux / OS sandbox shims).
+ *
+ * Structured L1 code-tier tool calls use `PtcToolBus` instead.
  */
 export class HostCommandBus {
   private readonly handlers = new Map<string, HostCommandHandler>();

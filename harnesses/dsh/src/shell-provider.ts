@@ -237,7 +237,7 @@ export class NanocellShellExecutor extends ShellExecutor {
         let streamedStdout = false;
         let streamedStderr = false;
 
-        const res = await view.execBash(spec.command, {
+        const res = await view.exec(spec.command, {
           cwd: guestCwd,
           env,
           stdin: spec.stdin,

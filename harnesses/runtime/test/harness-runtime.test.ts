@@ -66,7 +66,7 @@ describe('@nanocell/harness-runtime', () => {
     });
 
     // Workspace accessible via ~/workspace, <hostWorkspace>, and /host/<hostWorkspace>
-    const wsCheck = await view.execBash(
+    const wsCheck = await view.exec(
       [
         'cat ~/workspace/app.ts',
         `cat "${posixWs}/app.ts"`,
@@ -80,7 +80,7 @@ describe('@nanocell/harness-runtime', () => {
     );
 
     // Writing through symlink alias `<hostWorkspace>` and `/host/<hostWorkspace>` works under mirrored PolicyVfs!
-    const aliasWrite = await view.execBash(
+    const aliasWrite = await view.exec(
       `echo "via-host-symlink" > "${posixWs}/from-alias.txt" && echo "via-host-prefix" > "/host${posixWs}/from-host-prefix.txt"`,
       { env: hc.defaultEnv() }
     );
@@ -104,7 +104,7 @@ describe('@nanocell/harness-runtime', () => {
     expect(() => view.fs.writeFile(`${posixExtra}/guide.md`, 'nope')).toThrow();
 
     // /tmp ephemeral scratch works in L2 and never leaks to workspace diff
-    const tmpRes = await view.execBash(
+    const tmpRes = await view.exec(
       'f=$(mktemp /tmp/agent.XXXXXX) && echo junk > "$f" && cat "$f"',
       { env: hc.defaultEnv() }
     );
@@ -227,12 +227,12 @@ describe('@nanocell/harness-runtime', () => {
     });
 
     // Browsing external host directory via `/host/<ext>` works without approval
-    const lsExt = await view.execBash(`ls "/host${posixExt}"`, { env: hc.defaultEnv() });
+    const lsExt = await view.exec(`ls "/host${posixExt}"`, { env: hc.defaultEnv() });
     expect(lsExt.exitCode).toBe(0);
     expect(lsExt.stdout).toContain('ext.txt');
 
     // Reading external host file fails under `'list'` policy
-    const catExt = await view.execBash(`cat "/host${posixExt}/ext.txt"`, { env: hc.defaultEnv() });
+    const catExt = await view.exec(`cat "/host${posixExt}/ext.txt"`, { env: hc.defaultEnv() });
     expect(catExt.exitCode).not.toBe(0);
 
     // Workspace shares live CoW upper across `~/workspace`, `<hostWs>`, AND `/host/<hostWs>`

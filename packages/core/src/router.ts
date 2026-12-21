@@ -6,8 +6,8 @@ export type RequestedTier = 'auto' | 'py' | ExecutionTier;
  * and should route straight to L3 (`unkernel` Wasm-Linux) when `tier: 'auto'`.
  */
 const L3_COMMAND_PATTERNS: readonly RegExp[] = [
-  /(?:^|[;&|(\s])(?:bzip2|xz|patch|ps|free|dmesg|mount|umount|ip|ifconfig|ping|wget|vi|ash|apk|apt|apt-get|make|gcc|cc)(?:$|\s)/,
-  /(?:^|[;&|(\s])git\s+(?:(?:-C|-c|--git-dir|--work-tree)\s+\S+\s+|(?:--git-dir|--work-tree|--no-pager|--bare)\S*\s+)*(?:add|am|apply|archive|bisect|checkout|cherry-pick|clean|clone|commit|daemon|fetch|gc|init|merge|mv|notes|pull|push|rebase|reflog|remote\s+(?:add|remove|rm|rename|set-url|prune|update)|reset|restore|revert|rm|sparse-checkout|stash|submodule|switch|worktree)\b/,
+  /(?:^|[;&|(\s])(?:bzip2|xz|patch|ps|free|dmesg|mount|umount|ip|ifconfig|ping|vi|ash|apk|apt|apt-get|make|gcc|cc)(?:$|\s)/,
+  /(?:^|[;&|(\s])git\s+(?:(?:-C|-c|--git-dir|--work-tree)\s+\S+\s+|(?:--git-dir|--work-tree|--no-pager|--bare)\S*\s+)*(?:add|am|apply|archive|bisect|checkout|cherry-pick|clean|clone|commit|daemon|fetch|gc|init|merge|mv|notes|pull|push|rebase|reflog|remote\s+(?:add|remove|rm|rename|set-url|prune|update)|reset|restore|revert|rm|sparse-checkout|stash|submodule|switch|worktree)(?=$|[\s;&|)])/,
   /\/proc\/|\/sys\/|\/dev\/(?!null\b|zero\b|full\b|urandom\b|random\b|tty\b|stdin\b|stdout\b|stderr\b|fd\/)/,
   /(?:^|[;&|(\s])uname\b/,
 ];
@@ -85,7 +85,7 @@ const QUICKJS_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
   /['"]import['"],?\s+and\s+['"]export['"]\s+cannot be used outside of module code/i,
   /\b(?:import|export)\b.*(?:top level|module|outside)/i,
   /\bcould not load module\b/i,
-  /ReferenceError:\s*['"]?(?:require|process|Buffer|fetch|__dirname|__filename|module|exports|URL|ReadableStream|WebAssembly)['"]?\s+is not defined/i,
+  /ReferenceError:\s*['"]?(?:require|process|Buffer|__dirname|__filename|module|exports|ReadableStream|WebAssembly)['"]?\s+is not defined/i,
 ];
 
 const CURL_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
@@ -168,4 +168,53 @@ export function selectShellTier(
     }
   }
   return 'l2';
+}
+
+const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'ksh', 'brush', 'nanocell']);
+
+/**
+ * Parse the first-line `#!` interpreter of an inline script (resolving `/usr/bin/env [-S] cmd`).
+ * Returns `undefined` when there is no shebang, or for Nanocell's tier directives (`#!l2`, `#!l3`).
+ */
+export function parseInlineShebang(script: string): { command: string; args: string[] } | undefined {
+  if (!script.startsWith('#!')) return undefined;
+  const firstLine = script.slice(2, script.indexOf('\n') === -1 ? undefined : script.indexOf('\n'));
+  const tokens = firstLine.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return undefined;
+  const base = (t: string): string => t.slice(t.lastIndexOf('/') + 1);
+  let command = base(tokens[0]!);
+  let rest = tokens.slice(1);
+  if (command === 'env') {
+    const i = rest.findIndex((t) => !t.startsWith('-') && !t.includes('='));
+    if (i === -1) return undefined;
+    command = base(rest[i]!);
+    rest = rest.slice(i + 1);
+  }
+  if (command === 'l2' || command === 'l3') return undefined;
+  return { command, args: rest };
+}
+
+/**
+ * If `script` starts with a shebang for a non-shell interpreter (e.g. `#!/usr/bin/env python3`),
+ * return a Bash wrapper that writes the script to a temp file and executes it, so the engine's
+ * `#!` resolution launches the right interpreter. Returns `undefined` for plain shell scripts.
+ */
+export function wrapShebangScript(script: string): string | undefined {
+  const sb = parseInlineShebang(script);
+  if (!sb || SHELL_INTERPRETERS.has(sb.command)) return undefined;
+  let delim = 'NANOCELL_SHEBANG_EOF';
+  while (script.includes(delim)) delim += '_X';
+  const body = script.endsWith('\n') ? script : `${script}\n`;
+  return [
+    'mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null',
+    '__nc_sb=$(mktemp "${TMPDIR:-/tmp}/nanocell-sb-XXXXXX" 2>/dev/null || mktemp "$PWD/.nanocell-sb-XXXXXX") || exit 1',
+    `cat > "$__nc_sb" <<'${delim}'`,
+    `${body}${delim}`,
+    'chmod +x "$__nc_sb"',
+    '"$__nc_sb" "$@"',
+    '__nc_rc=$?',
+    'rm -f "$__nc_sb"',
+    'exit $__nc_rc',
+    '',
+  ].join('\n');
 }

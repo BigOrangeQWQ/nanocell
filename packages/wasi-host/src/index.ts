@@ -1,6 +1,7 @@
 export * from './audit.js';
 export * from './clocks.js';
 export * from './command-bus.js';
+export * from './ptc-bus.js';
 export * from './devices.js';
 export * from './errors.js';
 export * from './handle-table.js';

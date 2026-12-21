@@ -51,26 +51,61 @@ describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
     expect(vfs.readTextFile('/work/out/summary.json')).toBe('{"sum":10}');
   });
 
-  it('invokes async HostCommandBus tools via `await tools.call()`', async () => {
+  it('invokes structured & binary-safe PtcToolBus tools via `await ptc.<tool>()` without CLI `tools`', async () => {
     using vfs = new SqliteVfs();
     const audit = new MemoryAuditLog();
     const host = createWasiHost({ vfs, onAudit: audit.sink });
-    host.commandBus.register('double', async (req) => {
-      await new Promise((r) => setTimeout(r, 10));
-      const n = Number(req.args[0] ?? 0);
-      return { exitCode: 0, stdout: String(n * 2) };
+    host.commandBus.register('cli-only', () => ({ exitCode: 0, stdout: 'cli' }));
+    host.ptcBus.register({
+      name: 'double',
+      parameters: {
+        type: 'object',
+        properties: { n: { type: 'number' } },
+        required: ['n'],
+      },
+      execute: async ({ n }: { n: number }) => {
+        await new Promise((r) => setTimeout(r, 10));
+        return { result: n * 2 };
+      },
+    });
+    host.ptcBus.register({
+      name: 'xor_bytes',
+      returnsBinary: true,
+      execute: (_args, req) => {
+        const src = req.binaryInput ?? new Uint8Array();
+        return Uint8Array.from(src, (b) => b ^ 0xff);
+      },
     });
 
     const qjs = new QuickJsRuntime(host, { onAudit: audit.sink });
     const res = await qjs.exec(`
-      const a = await tools.call('double', ['21']);
-      const b = await tools.call('double', [a.stdout]);
-      return { available: tools.list(), first: a.stdout, second: b.stdout };
+      import { all, list } from 'ptc';
+      const a = await ptc.default.double({ n: 21 });
+      const b = await ptc.double({ n: (a.data as { result: number }).result });
+      const bin = await ptc.xor_bytes({}, new Uint8Array([0x00, 0x80, 0xff]));
+      return {
+        allText: all(),
+        defaultList: list('default'),
+        legacyToolsUndefined: typeof (globalThis as any).tools === 'undefined',
+        first: (a.data as { result: number }).result,
+        second: (b.data as { result: number }).result,
+        xored: Array.from(bin.binary!),
+      };
     `);
 
     expect(res.exitCode).toBe(0);
-    expect(res.value).toEqual({ available: ['double'], first: '42', second: '84' });
-    expect(audit.byKind('tool.call')).toHaveLength(2);
+    const val = res.value as Record<string, unknown>;
+    expect(val.allText).toContain('declare namespace ptc.default');
+    expect(val.allText).toContain('function double(args: { n: number }');
+    expect(val.defaultList).toContain('path: ~/nanocell/tools/default.d.ts');
+    expect(val.defaultList).toContain('function xor_bytes(');
+    expect(val).toMatchObject({
+      legacyToolsUndefined: true,
+      first: 42,
+      second: 84,
+      xored: [0xff, 0x7f, 0x00],
+    });
+    expect(audit.byKind('ptc.call')).toHaveLength(3);
   });
 
   it('isolates host Node globals and enforces PolicyVfs (deny / ro / symlink jail)', async () => {
@@ -97,7 +132,8 @@ describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
     const res = await qjs.exec(`
       const hasProcess = typeof process !== 'undefined';
       const hasRequire = typeof require !== 'undefined';
-      const hasFetch = typeof fetch !== 'undefined';
+      const hasBuffer = typeof Buffer !== 'undefined';
+      const hasFetch = typeof fetch === 'function';
 
       let denyBlocked = false;
       try { fs.readFile('/secrets/key.txt'); } catch (e) { denyBlocked = true; }
@@ -113,14 +149,15 @@ describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
         symlinkBlocked = true;
       }
 
-      return { hasProcess, hasRequire, hasFetch, denyBlocked, roBlocked, symlinkBlocked };
+      return { hasProcess, hasRequire, hasBuffer, hasFetch, denyBlocked, roBlocked, symlinkBlocked };
     `);
 
     expect(res.exitCode).toBe(0);
     expect(res.value).toEqual({
       hasProcess: false,
       hasRequire: false,
-      hasFetch: false,
+      hasBuffer: false,
+      hasFetch: true,
       denyBlocked: true,
       roBlocked: true,
       symlinkBlocked: true,
@@ -179,5 +216,70 @@ describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
     expect(trunc.stdoutTruncated).toBe(true);
     expect(Buffer.byteLength(trunc.stdout)).toBeLessThanOrEqual(30);
     expect(trunc.stdout).not.toContain('\uFFFD');
+  });
+
+  it('provides built-in fetch, URL, Headers, and axios honoring allowNetwork & networkPolicy', async () => {
+    const http = await import('node:http');
+    const server = http.createServer((req, res) => {
+      if (req.url?.startsWith('/echo')) {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              method: req.method,
+              url: req.url,
+              body,
+              header: req.headers['x-test'] ?? '',
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404).end('missing');
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      using vfs = new SqliteVfs();
+      const qjs = new QuickJsRuntime(vfs);
+
+      const okRes = await qjs.exec(
+        `
+        import axios from 'axios';
+        const u = new URL('/echo', '${base}');
+        u.searchParams.set('from', 'fetch');
+        const f = await fetch(u, { headers: { 'X-Test': 'f1' } });
+        const fData = await f.json();
+        const a = await axios.post('${base}/echo', { msg: 'hi' }, { params: { from: 'axios' }, headers: { 'X-Test': 'a1' } });
+        return { fData, aStatus: a.status, aData: a.data };
+        `,
+        { allowNetwork: true }
+      );
+      expect(okRes.exitCode).toBe(0);
+      expect(okRes.value).toEqual({
+        fData: { method: 'GET', url: '/echo?from=fetch', body: '', header: 'f1' },
+        aStatus: 200,
+        aData: { method: 'POST', url: '/echo?from=axios', body: '{"msg":"hi"}', header: 'a1' },
+      });
+
+      const blocked = await qjs.exec(
+        `
+        let fetchDenied = false;
+        let axiosDenied = false;
+        try { await fetch('${base}/echo'); } catch { fetchDenied = true; }
+        try { await axios.get('${base}/echo'); } catch (e) { axiosDenied = axios.isAxiosError(e); }
+        return { fetchDenied, axiosDenied };
+        `,
+        { allowNetwork: false }
+      );
+      expect(blocked.exitCode).toBe(0);
+      expect(blocked.value).toEqual({ fetchDenied: true, axiosDenied: true });
+    } finally {
+      server.close();
+    }
   });
 });
