@@ -394,9 +394,14 @@ fn declare_esm_module_cached<'js>(
     is_builtin_stdlib: bool,
 ) -> rquickjs::Result<Module<'js, Declared>> {
     if is_builtin_stdlib {
-        if let Ok(guard) = stdlib_bytecode_cache().read()
-            && let Some(&bc) = guard.get(abs_path)
-        {
+        // Release the read lock BEFORE calling `Module::load`: QuickJS may invoke
+        // `VfsModuleLoader::load` synchronously for static imports during deserialization,
+        // which would self-deadlock if a nested uncached import tried to acquire `write()`.
+        let cached = stdlib_bytecode_cache()
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(abs_path).copied());
+        if let Some(bc) = cached {
             // SAFETY: `bc` was emitted by `Module::write(WriteOptions::default())` inside this
             // exact QuickJS-NG binary and lives for `'static` as required by `JS_READ_OBJ_ROM_DATA`.
             return unsafe { Module::load(ctx.clone(), bc) };
@@ -2982,7 +2987,10 @@ return {
         let val: serde_json::Value =
             serde_json::from_str(res.value_json.as_deref().unwrap()).unwrap();
         assert_eq!(val["esmAdd"], 5);
-        assert_eq!(val["pi"], 3.14);
+        #[allow(clippy::approx_constant)]
+        {
+            assert_eq!(val["pi"], 3.14);
+        }
         assert_eq!(val["cjsMul"], 20);
         assert_eq!(val["legacyTag"], "cjs");
         assert_eq!(val["cjsRequireAdd"], 30);
