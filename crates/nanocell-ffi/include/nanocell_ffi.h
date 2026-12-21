@@ -96,6 +96,28 @@ NanocellRuntimeHandle* nanocell_runtime_create(
 );
 void nanocell_runtime_destroy(NanocellRuntimeHandle* runtime);
 
+int32_t nanocell_runtime_register_wasip3_file(
+    const NanocellRuntimeHandle* runtime,
+    const uint8_t* cmd_name_ptr,
+    size_t cmd_name_len,
+    const uint8_t* wasm_path_ptr,
+    size_t wasm_path_len,
+    const uint8_t* opts_json_ptr,
+    size_t opts_json_len,
+    NanocellBuffer* out_error
+);
+
+int32_t nanocell_runtime_register_wasip3_bytes(
+    const NanocellRuntimeHandle* runtime,
+    const uint8_t* cmd_name_ptr,
+    size_t cmd_name_len,
+    const uint8_t* wasm_bytes_ptr,
+    size_t wasm_bytes_len,
+    const uint8_t* opts_json_ptr,
+    size_t opts_json_len,
+    NanocellBuffer* out_error
+);
+
 NanocellAbortHandle* nanocell_abort_create(const NanocellRuntimeHandle* runtime);
 void nanocell_abort_trigger(const NanocellAbortHandle* abort);
 void nanocell_abort_destroy(NanocellAbortHandle* abort);
