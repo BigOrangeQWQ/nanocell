@@ -1,0 +1,583 @@
+//! Direct Rust-layer L2 -> L1 interpreter bridge (`python3`/`python` -> L1 Monty,
+//! `node`/`qjs`/`js`/`ts`/`tsx` -> L1 QuickJS-NG).
+//!
+//! Eliminates Wasm instantiation overhead and N-API roundtrips while guaranteeing
+//! 100% behavioral parity between L1 and L2 (shared virtual `/usr/lib/nanocell` stdlib,
+//! Rust `serde_yaml_ng`, `NetworkPolicy` + `NetworkBlockTracker`, `PolicyVfs`, live
+//! `BytePipe` streaming, PTC tools, and instant cancellation on timeout/abort).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
+
+use nanocell_engine::{
+    BytePipe, EngineRegistry, NativeCommandHandler, NativeCommandInvocation, OutputChunkCallback,
+};
+use tokio::sync::mpsc;
+
+use crate::l1_common::{L1AbortHandle, L1VfsOps, SharedVfsL1Adapter, resolve_vfs_path};
+use crate::monty::{
+    DEFAULT_MONTY_MAX_RECURSION_DEPTH, DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions,
+    exec_monty,
+};
+use crate::ptc::{PtcToolHandler, PtcToolSpec, PtcUsageTracker};
+use crate::quickjs::{
+    DEFAULT_QUICKJS_MAX_STACK_BYTES, DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions,
+    exec_quickjs,
+};
+
+/// L2 shell commands routed directly to L1 Monty Python 3.
+pub const L1_PYTHON_COMMANDS: &[&str] = &["python3", "python"];
+
+/// L2 shell commands routed directly to L1 QuickJS-NG (+ Oxc TypeScript stripping).
+pub const L1_QUICKJS_COMMANDS: &[&str] = &["node", "qjs", "js", "ts", "tsx"];
+
+/// Configuration shared by L2 -> L1 native command handlers.
+#[derive(Clone)]
+pub struct L1BridgeConfig {
+    pub ptc_tool_names: Vec<String>,
+    pub ptc_specs: Vec<PtcToolSpec>,
+    pub ptc_usage: Option<Arc<PtcUsageTracker>>,
+    pub record_usage_on_dispatch: bool,
+    pub ptc_tools_display_dir: String,
+    pub ptc_handler: Option<PtcToolHandler>,
+    pub monty_memory_limit_bytes: Option<usize>,
+    pub quickjs_memory_limit_bytes: Option<usize>,
+}
+
+impl Default for L1BridgeConfig {
+    fn default() -> Self {
+        Self {
+            ptc_tool_names: Vec::new(),
+            ptc_specs: Vec::new(),
+            ptc_usage: None,
+            record_usage_on_dispatch: true,
+            ptc_tools_display_dir: "~/nanocell/tools".to_string(),
+            ptc_handler: None,
+            monty_memory_limit_bytes: None,
+            quickjs_memory_limit_bytes: None,
+        }
+    }
+}
+
+/// Immediately interrupts the in-process L1 VM if the parent L2 child task is aborted or dropped
+/// (e.g. on L2 bash timeout, `AbortSignal`, or shell teardown).
+struct AbortOnDrop {
+    l1_abort: L1AbortHandle,
+    pump_handles: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.l1_abort.abort();
+        for h in &self.pump_handles {
+            h.abort();
+        }
+    }
+}
+
+fn strip_leading_shebang(source: &str) -> &str {
+    if !source.starts_with("#!") {
+        return source;
+    }
+    match source.find('\n') {
+        Some(nl) => &source[nl..],
+        None => "",
+    }
+}
+
+fn remaining_timeout_ms(deadline: Option<Instant>) -> Result<Option<u64>, i32> {
+    let Some(dl) = deadline else {
+        return Ok(None);
+    };
+    let now = Instant::now();
+    if now >= dl {
+        return Err(124);
+    }
+    // Let the parent L2 `tokio::time::timeout` expire first (triggering `timed_out = true`,
+    // atomic VFS rollback, and `AbortOnDrop` -> `l1_abort.abort()`). Keep a +5s cushion as
+    // a secondary orphan guardrail so the child never races ahead of the parent timer.
+    let rem_ms = dl.saturating_duration_since(now).as_millis() as u64;
+    Ok(Some(rem_ms.saturating_add(5_000)))
+}
+
+fn spawn_pipe_streamer(pipe: BytePipe) -> (OutputChunkCallback, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let cb: OutputChunkCallback = Arc::new(move |chunk: &[u8]| {
+        if !chunk.is_empty() {
+            let _ = tx.send(chunk.to_vec());
+        }
+    });
+    let pump = tokio::spawn(async move {
+        while let Some(chunk) = rx.recv().await {
+            if !pipe.write_all_async(&chunk).await {
+                break;
+            }
+        }
+    });
+    (cb, pump)
+}
+
+/// Create a `NativeCommandHandler` executing `python3` / `python` directly on L1 Monty.
+pub fn create_l1_monty_native_command(cfg: L1BridgeConfig) -> NativeCommandHandler {
+    let cfg = Arc::new(cfg);
+    Arc::new(move |inv: NativeCommandInvocation| {
+        let cfg = Arc::clone(&cfg);
+        Box::pin(async move { run_l1_monty_command(inv, &cfg).await })
+    })
+}
+
+/// Create a `NativeCommandHandler` executing `node` / `qjs` / `js` / `ts` / `tsx` directly on L1 QuickJS.
+pub fn create_l1_quickjs_native_command(cfg: L1BridgeConfig) -> NativeCommandHandler {
+    let cfg = Arc::new(cfg);
+    Arc::new(move |inv: NativeCommandInvocation| {
+        let cfg = Arc::clone(&cfg);
+        Box::pin(async move { run_l1_quickjs_command(inv, &cfg).await })
+    })
+}
+
+/// Register L1 Monty (`python3`, `python`) and L1 QuickJS (`node`, `qjs`, `js`, `ts`, `tsx`)
+/// as in-process native commands on `registry`, replacing any `.wasm` fallback entries.
+pub fn register_l1_shell_interpreters(
+    registry: &EngineRegistry,
+    cfg: L1BridgeConfig,
+    enable_python: bool,
+    enable_js: bool,
+) {
+    if enable_python {
+        let py_handler = create_l1_monty_native_command(cfg.clone());
+        for &cmd in L1_PYTHON_COMMANDS {
+            registry.register_native_command(cmd, "nanocell-l1-monty", Arc::clone(&py_handler));
+        }
+    }
+    if enable_js {
+        let js_handler = create_l1_quickjs_native_command(cfg);
+        for &cmd in L1_QUICKJS_COMMANDS {
+            registry.register_native_command(cmd, "nanocell-l1-quickjs", Arc::clone(&js_handler));
+        }
+    }
+}
+
+/// Build per-execution `ExecOptions::native_commands` overrides for L1 Python & JS interpreters.
+pub fn build_l1_native_command_overrides(
+    cfg: L1BridgeConfig,
+    enable_python: bool,
+    enable_js: bool,
+) -> HashMap<String, Option<NativeCommandHandler>> {
+    let mut map = HashMap::new();
+    if enable_python {
+        let py_handler = create_l1_monty_native_command(cfg.clone());
+        for &cmd in L1_PYTHON_COMMANDS {
+            map.insert(cmd.to_string(), Some(Arc::clone(&py_handler)));
+        }
+    }
+    if enable_js {
+        let js_handler = create_l1_quickjs_native_command(cfg);
+        for &cmd in L1_QUICKJS_COMMANDS {
+            map.insert(cmd.to_string(), Some(Arc::clone(&js_handler)));
+        }
+    }
+    map
+}
+
+async fn run_l1_monty_command(inv: NativeCommandInvocation, cfg: &L1BridgeConfig) -> i32 {
+    let args = &inv.args;
+    let prog = &inv.command;
+    let cwd = if inv.ctx.cwd.is_empty() {
+        "/".to_string()
+    } else {
+        inv.ctx.cwd.clone()
+    };
+
+    let mut inline_code: Option<String> = None;
+    let mut script_path: Option<String> = None;
+    let mut script_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-V" || a == "--version" {
+            let _ = inv
+                .stdout
+                .write_all_async(b"Python 3.12.0 (nanocell-monty)\n")
+                .await;
+            return 0;
+        }
+        if a == "-c" {
+            inline_code = Some(args.get(i + 1).cloned().unwrap_or_default());
+            if i + 2 <= args.len() {
+                script_args = args[i + 2..].to_vec();
+            }
+            break;
+        }
+        if matches!(
+            a.as_str(),
+            "-u" | "-B" | "-s" | "-E" | "-I" | "-O" | "-OO"
+        ) {
+            i += 1;
+            continue;
+        }
+        if a == "-" {
+            script_args = args[i + 1..].to_vec();
+            break;
+        }
+        if a == "--" {
+            if let Some(sp) = args.get(i + 1) {
+                script_path = Some(sp.clone());
+                script_args = args[i + 2..].to_vec();
+            }
+            break;
+        }
+        if a.starts_with('-') {
+            let _ = inv
+                .stderr
+                .write_all_async(format!("{prog}: unsupported option '{a}'\n").as_bytes())
+                .await;
+            return 2;
+        }
+        script_path = Some(a.clone());
+        script_args = args[i + 1..].to_vec();
+        break;
+    }
+
+    let stdin_bytes = inv.stdin.drain_all_async().await;
+    let stdin_text = String::from_utf8_lossy(&stdin_bytes).into_owned();
+
+    let (source, script_name, argv, guest_stdin) = if let Some(code) = inline_code {
+        let mut av = Vec::with_capacity(1 + script_args.len());
+        av.push("-c".to_string());
+        av.extend(script_args);
+        (code, "<string>".to_string(), av, stdin_text)
+    } else if let Some(sp) = script_path {
+        let full = match resolve_vfs_path(&cwd, &sp) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = inv
+                    .stderr
+                    .write_all_async(
+                        format!("{prog}: can't open file '{sp}': {}\n", e.message).as_bytes(),
+                    )
+                    .await;
+                return 1;
+            }
+        };
+        let read_res = inv.ctx.vfs.lock().unwrap().read_text_file(&full);
+        match read_res {
+            Ok(code) => {
+                let mut av = Vec::with_capacity(1 + script_args.len());
+                av.push(sp.clone());
+                av.extend(script_args);
+                (code, sp, av, stdin_text)
+            }
+            Err(e) => {
+                let _ = inv
+                    .stderr
+                    .write_all_async(
+                        format!("{prog}: can't open file '{sp}': {}\n", e.message).as_bytes(),
+                    )
+                    .await;
+                return 1;
+            }
+        }
+    } else if !stdin_text.is_empty() {
+        let mut av = Vec::with_capacity(1 + script_args.len());
+        av.push("-".to_string());
+        av.extend(script_args);
+        (stdin_text, "<stdin>".to_string(), av, String::new())
+    } else {
+        return 0;
+    };
+
+    let timeout_ms = match remaining_timeout_ms(inv.ctx.deadline) {
+        Ok(ms) => ms,
+        Err(code) => return code,
+    };
+
+    let (stdout_cb, stdout_pump) = spawn_pipe_streamer(inv.stdout.clone());
+    let (stderr_cb, stderr_pump) = spawn_pipe_streamer(inv.stderr.clone());
+    let l1_abort = L1AbortHandle::new();
+    let mut guard = AbortOnDrop {
+        l1_abort: l1_abort.clone(),
+        pump_handles: vec![stdout_pump.abort_handle(), stderr_pump.abort_handle()],
+    };
+
+    let env_map: BTreeMap<String, String> = inv.ctx.env.into_iter().collect();
+    let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&inv.ctx.vfs)));
+    let mem_limit = cfg
+        .monty_memory_limit_bytes
+        .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES);
+
+    let res = exec_monty(
+        source,
+        l1_vfs,
+        MontyExecOptions {
+            cwd,
+            script_name,
+            env: env_map,
+            stdin: guest_stdin,
+            argv,
+            inputs_json: None,
+            ptc_tool_names: cfg.ptc_tool_names.clone(),
+            ptc_specs: cfg.ptc_specs.clone(),
+            ptc_usage: cfg.ptc_usage.clone(),
+            record_usage_on_dispatch: cfg.record_usage_on_dispatch,
+            ptc_tools_display_dir: cfg.ptc_tools_display_dir.clone(),
+            timeout_ms,
+            memory_limit_bytes: mem_limit,
+            max_recursion_depth: DEFAULT_MONTY_MAX_RECURSION_DEPTH,
+            // Stream directly to BytePipes without double-buffering inside L1OutputCapture.
+            max_output_bytes: 0,
+            on_stdout_chunk: Some(stdout_cb),
+            on_stderr_chunk: Some(stderr_cb),
+            ptc_handler: cfg.ptc_handler.clone(),
+            abort_handle: Some(l1_abort),
+            allow_network: inv.ctx.network_policy.allow_network,
+            network_policy: Some(Arc::clone(&inv.ctx.network_policy)),
+            network_blocks: Some(Arc::clone(&inv.ctx.network_blocks)),
+        },
+    )
+    .await;
+
+    // Wait for all streamed chunks to flush into the pipes before returning exit code.
+    guard.pump_handles.clear();
+    let _ = stdout_pump.await;
+    let _ = stderr_pump.await;
+
+    match res {
+        Ok(r) => {
+            if r.timed_out {
+                124
+            } else if r.aborted {
+                130
+            } else {
+                r.exit_code
+            }
+        }
+        Err(msg) => {
+            let _ = inv
+                .stderr
+                .write_all_async(format!("{prog}: {msg}\n").as_bytes())
+                .await;
+            1
+        }
+    }
+}
+
+async fn run_l1_quickjs_command(inv: NativeCommandInvocation, cfg: &L1BridgeConfig) -> i32 {
+    let args = &inv.args;
+    let prog = &inv.command;
+    let cwd = if inv.ctx.cwd.is_empty() {
+        "/".to_string()
+    } else {
+        inv.ctx.cwd.clone()
+    };
+
+    let mut eval_code: Option<String> = None;
+    let mut print_expr = false;
+    let mut script_path: Option<String> = None;
+    let mut script_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-v" || a == "--version" {
+            let _ = inv
+                .stdout
+                .write_all_async(b"v24.0.0-nanocell-quickjs\n")
+                .await;
+            return 0;
+        }
+        if a == "-e" || a == "--eval" {
+            eval_code = Some(args.get(i + 1).cloned().unwrap_or_default());
+            if i + 2 <= args.len() {
+                script_args = args[i + 2..].to_vec();
+            }
+            break;
+        }
+        if a == "-p" || a == "--print" {
+            eval_code = Some(args.get(i + 1).cloned().unwrap_or_default());
+            print_expr = true;
+            if i + 2 <= args.len() {
+                script_args = args[i + 2..].to_vec();
+            }
+            break;
+        }
+        if matches!(
+            a.as_str(),
+            "--experimental-strip-types"
+                | "--no-warnings"
+                | "--enable-source-maps"
+                | "--input-type=module"
+                | "--input-type=commonjs"
+        ) {
+            i += 1;
+            continue;
+        }
+        if a == "--input-type" {
+            i += 2;
+            continue;
+        }
+        if a == "-" {
+            script_args = args[i + 1..].to_vec();
+            break;
+        }
+        if a == "--" {
+            if let Some(sp) = args.get(i + 1) {
+                script_path = Some(sp.clone());
+                script_args = args[i + 2..].to_vec();
+            }
+            break;
+        }
+        if a.starts_with('-') {
+            let _ = inv
+                .stderr
+                .write_all_async(format!("{prog}: unsupported option '{a}'\n").as_bytes())
+                .await;
+            return 2;
+        }
+        script_path = Some(a.clone());
+        script_args = args[i + 1..].to_vec();
+        break;
+    }
+
+    let stdin_bytes = inv.stdin.drain_all_async().await;
+    let stdin_text = String::from_utf8_lossy(&stdin_bytes).into_owned();
+
+    let (source, filename, argv, guest_stdin) = if let Some(code) = eval_code {
+        let src = if print_expr {
+            format!("console.log({code});")
+        } else {
+            code
+        };
+        let mut av = Vec::with_capacity(1 + script_args.len());
+        av.push(prog.clone());
+        av.extend(script_args);
+        (src, "eval.ts".to_string(), av, stdin_text)
+    } else if let Some(sp) = script_path {
+        let full = match resolve_vfs_path(&cwd, &sp) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = inv
+                    .stderr
+                    .write_all_async(
+                        format!("{prog}: cannot read '{sp}': {}\n", e.message).as_bytes(),
+                    )
+                    .await;
+                return 1;
+            }
+        };
+        let read_res = inv.ctx.vfs.lock().unwrap().read_text_file(&full);
+        match read_res {
+            Ok(raw) => {
+                let src = strip_leading_shebang(&raw).to_string();
+                let mut av = Vec::with_capacity(2 + script_args.len());
+                av.push(prog.clone());
+                av.push(sp.clone());
+                av.extend(script_args);
+                (src, sp, av, stdin_text)
+            }
+            Err(e) => {
+                let _ = inv
+                    .stderr
+                    .write_all_async(
+                        format!("{prog}: cannot read '{sp}': {}\n", e.message).as_bytes(),
+                    )
+                    .await;
+                return 1;
+            }
+        }
+    } else if !stdin_text.is_empty() {
+        let src = strip_leading_shebang(&stdin_text).to_string();
+        let mut av = Vec::with_capacity(1 + script_args.len());
+        av.push(prog.clone());
+        av.extend(script_args);
+        (src, "<stdin>.ts".to_string(), av, String::new())
+    } else {
+        return 0;
+    };
+
+    let timeout_ms = match remaining_timeout_ms(inv.ctx.deadline) {
+        Ok(ms) => ms,
+        Err(code) => return code,
+    };
+
+    let force_ts = prog == "ts" || prog == "tsx";
+    let is_js_file =
+        filename.ends_with(".js") || filename.ends_with(".mjs") || filename.ends_with(".cjs");
+    let language = if force_ts {
+        "ts"
+    } else if is_js_file {
+        "js"
+    } else {
+        "ts"
+    };
+
+    let (stdout_cb, stdout_pump) = spawn_pipe_streamer(inv.stdout.clone());
+    let (stderr_cb, stderr_pump) = spawn_pipe_streamer(inv.stderr.clone());
+    let l1_abort = L1AbortHandle::new();
+    let mut guard = AbortOnDrop {
+        l1_abort: l1_abort.clone(),
+        pump_handles: vec![stdout_pump.abort_handle(), stderr_pump.abort_handle()],
+    };
+
+    let env_map: BTreeMap<String, String> = inv.ctx.env.into_iter().collect();
+    let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&inv.ctx.vfs)));
+    let mem_limit = cfg
+        .quickjs_memory_limit_bytes
+        .unwrap_or(DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES);
+
+    let res = exec_quickjs(
+        source,
+        l1_vfs,
+        QuickJsExecOptions {
+            language: language.to_string(),
+            cwd,
+            filename,
+            env: env_map,
+            stdin: guest_stdin,
+            argv,
+            ptc_tool_names: cfg.ptc_tool_names.clone(),
+            ptc_specs: cfg.ptc_specs.clone(),
+            ptc_usage: cfg.ptc_usage.clone(),
+            record_usage_on_dispatch: cfg.record_usage_on_dispatch,
+            ptc_tools_display_dir: cfg.ptc_tools_display_dir.clone(),
+            timeout_ms,
+            memory_limit_bytes: mem_limit,
+            max_stack_size_bytes: DEFAULT_QUICKJS_MAX_STACK_BYTES,
+            // Stream directly to BytePipes without double-buffering inside L1OutputCapture.
+            max_output_bytes: 0,
+            on_stdout_chunk: Some(stdout_cb),
+            on_stderr_chunk: Some(stderr_cb),
+            ptc_handler: cfg.ptc_handler.clone(),
+            abort_handle: Some(l1_abort),
+            allow_network: inv.ctx.network_policy.allow_network,
+            network_policy: Some(Arc::clone(&inv.ctx.network_policy)),
+            network_blocks: Some(Arc::clone(&inv.ctx.network_blocks)),
+            wrap_async_iife: true,
+        },
+    )
+    .await;
+
+    guard.pump_handles.clear();
+    let _ = stdout_pump.await;
+    let _ = stderr_pump.await;
+
+    match res {
+        Ok(r) => {
+            if r.timed_out {
+                124
+            } else if r.aborted {
+                130
+            } else {
+                r.exit_code
+            }
+        }
+        Err(msg) => {
+            let _ = inv
+                .stderr
+                .write_all_async(format!("{prog}: {msg}\n").as_bytes())
+                .await;
+            1
+        }
+    }
+}
