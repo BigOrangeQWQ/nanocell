@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use nanocell_core::{L1BridgeConfig, NetworkPolicy, register_l1_shell_interpreters};
+use nanocell_core::{CoreExecutor, L1BridgeConfig};
 use nanocell_engine::{
     AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, EngineAuditEvent, EngineOptions, ExecAbortHandle,
     ExecOptions, ExecStats, HostCommandHandler, HostCommandRequest, HostCommandResponse,
@@ -15,6 +15,13 @@ use nanocell_engine::{
 };
 
 use crate::devices::NativeDeviceRegistry;
+use crate::l1_common::{
+    JsPtcTsfn, NativeL1AbortHandle, make_ptc_handler, parse_network_policy_json,
+    resolve_ptc_exec_inputs,
+};
+use crate::monty::{JsMontyExecOptions, JsMontyExecResult, run_monty_exec};
+use crate::ptc::NativePtcRegistry;
+use crate::quickjs::{JsQuickJsExecOptions, JsQuickJsExecResult, run_quickjs_exec};
 use crate::vfs::NativeVfs;
 
 /// Threshold above which async JS->Rust binary inputs (`stdin` / `registerWasmBytes`) stay pinned
@@ -216,6 +223,7 @@ pub struct JsExecOptions {
     pub allow_network: Option<bool>,
     pub network_policy_json: Option<String>,
     pub disabled_native_commands: Option<Vec<String>>,
+    pub ptc_tools_display_dir: Option<String>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
     pub on_stdout_chunk: Option<JsChunkTsfn>,
     #[napi(ts_type = "(chunk: Buffer) => void")]
@@ -226,6 +234,10 @@ pub struct JsExecOptions {
         ts_type = "(req: JsHostCommandRequest) => Promise<JsHostCommandResponse | null | undefined>"
     )]
     pub host_handler: Option<JsHostCmdTsfn>,
+    #[napi(
+        ts_type = "(req: JsPtcToolRequest) => Promise<JsPtcToolResponse | null | undefined>"
+    )]
+    pub ptc_handler: Option<JsPtcTsfn>,
 }
 
 /// Zero-polling cancellation handle linked to a JS `AbortSignal`.
@@ -358,10 +370,11 @@ pub(crate) fn make_host_handler(tsfn: Option<JsHostCmdTsfn>) -> Option<HostComma
     })
 }
 
-/// Native Wasmtime 51 dynamic `.wasm` component assembler engine exposed to Node.js via N-API v3.
+/// Unified native execution handle backed by `nanocell-core::CoreExecutor` over
+/// `nanocell-engine` (Wasmtime 51 WASI 0.3 + QuickJS-NG/Oxc + Monty Python 3).
 #[napi]
 pub struct NativeEngine {
-    inner: Arc<NanocellEngine>,
+    inner: Arc<CoreExecutor>,
 }
 
 #[napi]
@@ -369,17 +382,7 @@ impl NativeEngine {
     #[napi(constructor)]
     pub fn new(opts: Option<JsEngineOptions>) -> Result<Self> {
         let o = opts.unwrap_or_default();
-        let disabled_wasm = o.disabled_wasm.unwrap_or_default();
-        let is_disabled = |target: &str| {
-            disabled_wasm.iter().any(|raw| {
-                let norm = raw.trim().to_ascii_lowercase();
-                let stem = norm.strip_suffix(".wasm").unwrap_or(&norm);
-                stem == target
-            })
-        };
-        let enable_python = !is_disabled("monty");
-        let enable_js = !is_disabled("quickjs");
-        let engine = NanocellEngine::new(EngineOptions {
+        let executor = CoreExecutor::new(EngineOptions {
             wasm_dir: o.wasm_dir.map(PathBuf::from),
             aot_cache: o.aot_cache.unwrap_or(true),
             aot_cache_dir: o.aot_cache_dir.map(PathBuf::from),
@@ -389,39 +392,33 @@ impl NativeEngine {
                 .map(|v| v as usize)
                 .unwrap_or(nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES),
             pooling_allocator: o.pooling_allocator.unwrap_or(false),
-            disabled_wasm,
+            disabled_wasm: o.disabled_wasm.unwrap_or_default(),
         })
-        .map_err(|e| Error::new(Status::GenericFailure, format!("NanocellEngine::new failed: {e}")))?;
-        register_l1_shell_interpreters(
-            engine.registry(),
-            L1BridgeConfig::default(),
-            enable_python,
-            enable_js,
-        );
+        .map_err(|e| Error::new(Status::GenericFailure, format!("NativeEngine::new failed: {e}")))?;
         Ok(Self {
-            inner: Arc::new(engine),
+            inner: Arc::new(executor),
         })
     }
 
     #[napi]
     pub fn create_abort_handle(&self) -> NativeAbortHandle {
         NativeAbortHandle {
-            inner: self.inner.create_abort_handle(),
+            inner: self.inner.engine().create_abort_handle(),
         }
     }
 
     pub(crate) fn inner(&self) -> &Arc<NanocellEngine> {
-        &self.inner
+        self.inner.engine()
     }
 
     #[napi]
     pub fn list_commands(&self) -> Vec<String> {
-        self.inner.registry().list_commands()
+        self.inner.engine().registry().list_commands()
     }
 
     #[napi]
     pub fn has_command(&self, cmd_name: String) -> bool {
-        self.inner.registry().has(&cmd_name)
+        self.inner.engine().registry().has(&cmd_name)
     }
 
     /// Synchronously register a WASI 0.3 (`wasm32-wasip3`) Component file exporting `wasi:cli/run`
@@ -443,6 +440,7 @@ impl NativeEngine {
         };
         let stats = self
             .inner
+            .engine()
             .register_wasip3_file(&cmd_name, &PathBuf::from(wasm_path), ropts)
             .map_err(|e| {
                 Error::new(
@@ -462,7 +460,7 @@ impl NativeEngine {
         wasm_bytes: Buffer,
         opts: Option<JsRegisterWasmOptions>,
     ) -> Result<JsAotLoadStats> {
-        let engine = Arc::clone(&self.inner);
+        let engine = Arc::clone(self.inner.engine());
         let pinned = PinnedJsBuffer(wasm_bytes);
         let ropts = RegisterWasmOptions {
             argv_prefix: opts.as_ref().and_then(|o| o.argv_prefix.clone()),
@@ -513,11 +511,12 @@ impl NativeEngine {
         self.register_wasip3_bytes(cmd_name, wasm_bytes, opts).await
     }
 
-    /// Execute a bash script on L2 Wasmtime 51 over a Rust-resident `NativeVfs`.
-    /// - Zero N-API calls during the entire shell & VFS execution
+    /// Execute a bash script through `nanocell-core::CoreExecutor` over a Rust-resident `NativeVfs`.
+    /// - Zero N-API calls during shell & VFS execution
     /// - 4 KiB threshold pinned zero-copy `stdin`
     /// - Zero-copy external `Buffer` `stdoutBytes` / `stderrBytes`
-    /// - Micro-batched streaming callbacks & async bidirectional `HostCommandHandler`
+    /// - Micro-batched streaming callbacks, async `HostCommandHandler`, and per-exec PTC bridge
+    ///   for embedded `python3`/`node`/`ts` invocations inside bash
     #[napi]
     pub async fn exec_bash(
         &self,
@@ -526,12 +525,13 @@ impl NativeEngine {
         opts: Option<JsExecOptions>,
         devices: Option<&NativeDeviceRegistry>,
         abort_handle: Option<&NativeAbortHandle>,
+        native_ptc: Option<&NativePtcRegistry>,
     ) -> Result<JsExecResult> {
         let shared_vfs = vfs.shared();
         let dev_policy = vfs.device_policy();
         let dev_reg = devices.map(|d| d.snapshot_arc());
         let abort_inner = abort_handle.map(|h| h.inner.clone());
-        let engine = Arc::clone(&self.inner);
+        let executor = Arc::clone(&self.inner);
 
         let mut exec_opts = ExecOptions {
             devices: dev_reg,
@@ -543,6 +543,8 @@ impl NativeEngine {
         let mut stdout_batcher = None;
         let mut stderr_batcher = None;
         let mut pending_audit = None;
+        let mut ptc_handler_opt = None;
+        let mut ptc_tools_display_dir = None;
 
         if let Some(o) = opts {
             if let Some(args) = o.args {
@@ -597,17 +599,7 @@ impl NativeEngine {
             if let Some(net) = o.allow_network {
                 exec_opts.allow_network = net;
             }
-            if let Some(raw_policy) = o.network_policy_json.as_deref()
-                && !raw_policy.trim().is_empty()
-            {
-                let parsed: NetworkPolicy = serde_json::from_str(raw_policy).map_err(|e| {
-                    Error::new(
-                        Status::InvalidArg,
-                        format!("Invalid networkPolicyJson: {e}"),
-                    )
-                })?;
-                exec_opts.network_policy = Some(Arc::new(parsed));
-            }
+            exec_opts.network_policy = parse_network_policy_json(o.network_policy_json.as_deref())?;
             if let Some(disabled_cmds) = o.disabled_native_commands {
                 for cmd in disabled_cmds {
                     exec_opts.native_commands.insert(cmd, None);
@@ -629,11 +621,30 @@ impl NativeEngine {
                 }));
             }
             exec_opts.host_handler = make_host_handler(o.host_handler);
+            ptc_handler_opt = make_ptc_handler(o.ptc_handler);
+            ptc_tools_display_dir = o.ptc_tools_display_dir;
             pending_audit = audit_tsfn_opt.map(|tsfn| (tsfn, audit_events));
         }
 
-        let raw = engine
-            .exec_bash_raw(shared_vfs, &script, exec_opts)
+        let bridge_cfg = if native_ptc.is_some() || ptc_handler_opt.is_some() {
+            let ptc = resolve_ptc_exec_inputs(native_ptc, None, None, None)?;
+            Some(L1BridgeConfig {
+                ptc_tool_names: ptc.tool_names,
+                ptc_specs: ptc.specs,
+                ptc_usage: ptc.usage,
+                record_usage_on_dispatch: ptc.record_usage_on_dispatch,
+                ptc_tools_display_dir: ptc_tools_display_dir
+                    .unwrap_or_else(|| "~/nanocell/tools".to_string()),
+                ptc_handler: ptc_handler_opt,
+                monty_memory_limit_bytes: None,
+                quickjs_memory_limit_bytes: None,
+            })
+        } else {
+            None
+        };
+
+        let raw = executor
+            .exec_bash_raw(shared_vfs, &script, exec_opts, bridge_cfg)
             .await
             .map_err(|e| Error::new(Status::GenericFailure, format!("execBash failed: {e}")))?;
 
@@ -671,5 +682,47 @@ impl NativeEngine {
             stats: raw.stats.into(),
             escalation_hint: raw.escalation_hint.map(|h| h.as_str().to_string()),
         })
+    }
+
+    /// Execute JavaScript or TypeScript through the unified `nanocell-core::CoreExecutor`.
+    #[napi]
+    pub async fn exec_js(
+        &self,
+        code: String,
+        opts: Option<JsQuickJsExecOptions>,
+        native_vfs: Option<&NativeVfs>,
+        abort_handle: Option<&NativeL1AbortHandle>,
+        native_ptc: Option<&NativePtcRegistry>,
+    ) -> Result<JsQuickJsExecResult> {
+        run_quickjs_exec(
+            Some(&self.inner),
+            code,
+            opts,
+            native_vfs,
+            abort_handle,
+            native_ptc,
+        )
+        .await
+    }
+
+    /// Execute Python 3 through the unified `nanocell-core::CoreExecutor`.
+    #[napi]
+    pub async fn exec_py(
+        &self,
+        code: String,
+        opts: Option<JsMontyExecOptions>,
+        native_vfs: Option<&NativeVfs>,
+        abort_handle: Option<&NativeL1AbortHandle>,
+        native_ptc: Option<&NativePtcRegistry>,
+    ) -> Result<JsMontyExecResult> {
+        run_monty_exec(
+            Some(&self.inner),
+            code,
+            opts,
+            native_vfs,
+            abort_handle,
+            native_ptc,
+        )
+        .await
     }
 }
