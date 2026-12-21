@@ -22,6 +22,8 @@ export const DEFAULT_TOOLBOX_WASM_FILES = [
   'monty.wasm',
   'curl.wasm',
   'git.wasm',
+  'wget.wasm',
+  'xh.wasm',
 ] as const;
 
 /** All 78 GNU coreutils bundled in `uutils/coreutils` (`feat_wasm`). */
@@ -150,6 +152,10 @@ export const L2_WASM_TOOLBOX_COMMANDS = [
   'sed',
   'strings',
   'tar',
+  'wget',
+  'xh',
+  'http',
+  'https',
 ] as const;
 
 /** Complete sorted list of default L2 CLI commands available in the Nanocell toolbox. */

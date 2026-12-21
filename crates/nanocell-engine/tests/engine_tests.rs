@@ -882,6 +882,118 @@ async fn l2_new_builtins_du_df_chmod_tree_file_xxd_zip_unzip_which_and_shell_ali
 }
 
 #[tokio::test]
+async fn l2_executes_shebang_scripts_directly() {
+    let engine = make_engine();
+    let vfs = make_vfs();
+    {
+        let mut g = vfs.lock().unwrap();
+        g.mkdir(
+            "/work",
+            nanocell_vfs::MkdirOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+        g.write_file(
+            "/work/sh-script.sh",
+            b"#!/bin/sh\necho \"SH:$1:$2\"\n",
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o755),
+            },
+        )
+        .unwrap();
+        g.write_file(
+            "/work/bash-script.sh",
+            b"#!/usr/bin/env bash\nprintf 'BASH:%s:%s\\n' \"$1\" \"$2\"\n",
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o755),
+            },
+        )
+        .unwrap();
+        g.write_file(
+            "/work/err-script.sh",
+            b"#!/bin/sh -e\necho \"E:$1\"\n",
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o755),
+            },
+        )
+        .unwrap();
+    }
+
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            set -e
+            ./sh-script.sh alpha beta
+            ./bash-script.sh gamma delta
+            ./err-script.sh err
+            cd /work && ./sh-script.sh rel one
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr={}\nstdout={}", res.stderr, res.stdout);
+    assert!(res.stdout.contains("SH:alpha:beta\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("BASH:gamma:delta\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("E:err\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("SH:rel:one\n"), "stdout={}", res.stdout);
+}
+
+#[tokio::test]
+async fn l2_toolbox_command_beats_usr_bin_shim_shebang() {
+    let engine = make_engine();
+    let vfs = make_vfs();
+    {
+        let mut g = vfs.lock().unwrap();
+        g.write_file(
+            "/work/hello.txt",
+            b"hello from toolbox\n",
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+        // Nanocell's virtual /usr/bin entries are discovery shims, not real scripts.
+        // Their `#!/usr/bin/env nanocell` line must not shadow the toolbox command.
+        g.write_file(
+            "/usr/bin/cat",
+            b"#!/usr/bin/env nanocell\n# command: cat\n# tier: l2\n",
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o755),
+            },
+        )
+        .unwrap();
+    }
+
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            "cat /work/hello.txt",
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr={}\nstdout={}", res.stderr, res.stdout);
+    assert_eq!(res.stdout, "hello from toolbox\n");
+}
+
+#[tokio::test]
 async fn l2_curl_wasm_http_and_network_policy_and_fallback_diagnostics() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1124,6 +1236,307 @@ async fn l2_git_wasm_gitoxide_readonly_and_l3_fallback_sentinel() {
         write_res.stderr.contains("nanocell-git: unsupported in L2 read-only mode (requires L3):"),
         "stderr={}",
         write_res.stderr
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn l2_git_wasm_gitoxide_reads_sha256_repositories() {
+    let engine = make_engine();
+    assert!(engine.registry().has("git"), "git.wasm must register git");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanocell-git-l2-sha256-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let run_host_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&tmp_dir)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("host git must be installed for fixture setup");
+        assert!(
+            out.status.success(),
+            "host git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    run_host_git(&["init", "--object-format=sha256", "-b", "main"]);
+    let format = run_host_git(&["rev-parse", "--show-object-format"]);
+    assert_eq!(
+        String::from_utf8_lossy(&format.stdout).trim(),
+        "sha256",
+        "fixture must use a sha256 object format"
+    );
+
+    std::fs::write(tmp_dir.join("README.md"), "sha256 line1\nsha256 line2\n").unwrap();
+    std::fs::write(tmp_dir.join("app.txt"), "hello sha256\n").unwrap();
+    run_host_git(&["add", "README.md", "app.txt"]);
+    run_host_git(&["commit", "-m", "sha256 initial commit"]);
+    std::fs::write(tmp_dir.join("README.md"), "sha256 line1\nsha256 line2-edited\n").unwrap();
+    std::fs::write(tmp_dir.join("untracked.txt"), "new\n").unwrap();
+
+    let overlay = nanocell_vfs::OverlayVfs::new(nanocell_vfs::OverlayVfsOptions::new(&tmp_dir))
+        .unwrap();
+    let mut mount_vfs = nanocell_vfs::MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
+    mount_vfs.mount("/work", Box::new(overlay)).unwrap();
+    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mount_vfs)));
+
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            set -e
+            echo "===VERSION==="
+            git --version
+            echo "===REVPARSE==="
+            git rev-parse --is-inside-work-tree
+            git rev-parse --abbrev-ref HEAD
+            echo "===HEAD==="
+            git rev-parse HEAD
+            echo "===STATUS==="
+            git status -s
+            echo "===LOG==="
+            git log --oneline -n 1
+            echo "===DIFF==="
+            git diff
+            echo "===LSFILES==="
+            git ls-files
+            echo "===CATFILE==="
+            git cat-file -t HEAD
+            git cat-file -p HEAD:app.txt
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.exit_code, 0, "stderr={}\nstdout={}", res.stderr, res.stdout);
+    assert!(res.stdout.contains("nanocell-gitoxide"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===REVPARSE===\ntrue\nmain\n"), "stdout={}", res.stdout);
+    let head = res
+        .stdout
+        .split("===HEAD===\n")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .expect("rev-parse HEAD must print an object id");
+    assert_eq!(head.len(), 64, "sha256 object id must be 64 hex chars: {head:?}");
+    assert!(head.chars().all(|c| c.is_ascii_hexdigit()), "head={head:?}");
+    assert!(res.stdout.contains("?? untracked.txt"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("sha256 initial commit"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("-sha256 line2\n+sha256 line2-edited\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("README.md\napp.txt\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===CATFILE===\ncommit\nhello sha256\n"), "stdout={}", res.stdout);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn l2_git_wasm_readonly_extended_subcommands() {
+    let engine = make_engine();
+    assert!(engine.registry().has("git"), "git.wasm must register git");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanocell-git-l2-ext-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("src")).unwrap();
+
+    let run_host_git_as = |args: &[&str], name: &str, email: &str, ts: &str| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&tmp_dir)
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email)
+            .env("GIT_AUTHOR_DATE", ts)
+            .env("GIT_COMMITTER_DATE", ts)
+            .output()
+            .expect("host git must be installed for fixture setup");
+        assert!(
+            out.status.success(),
+            "host git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Commit 1 (base) by Alice, annotated tag v1.0
+    run_host_git_as(&["init", "-b", "main"], "Alice", "alice@example.com", "1700000000 +0000");
+    std::fs::write(tmp_dir.join("README.md"), "alpha\nbeta\ngamma\n").unwrap();
+    std::fs::write(tmp_dir.join("src/lib.rs"), "pub fn greet() -> &'static str { \"hello\" }\n").unwrap();
+    run_host_git_as(&["add", "."], "Alice", "alice@example.com", "1700000000 +0000");
+    run_host_git_as(&["commit", "-m", "initial base"], "Alice", "alice@example.com", "1700000000 +0000");
+    run_host_git_as(&["tag", "-a", "v1.0", "-m", "release 1.0"], "Alice", "alice@example.com", "1700000005 +0000");
+
+    // Branch feat from base: Commit 2 by Bob
+    run_host_git_as(&["checkout", "-b", "feat"], "Bob", "bob@example.com", "1700000100 +0000");
+    std::fs::write(tmp_dir.join("src/feat.rs"), "pub fn feature() -> usize { 42 }\n").unwrap();
+    run_host_git_as(&["add", "src/feat.rs"], "Bob", "bob@example.com", "1700000100 +0000");
+    run_host_git_as(&["commit", "-m", "add feature"], "Bob", "bob@example.com", "1700000100 +0000");
+
+    // Back to main: Commit 3 by Alice, Commit 4 by Bob, lightweight tag v1.10
+    run_host_git_as(&["checkout", "main"], "Alice", "alice@example.com", "1700000200 +0000");
+    std::fs::write(tmp_dir.join("src/lib.rs"), "pub fn greet() -> &'static str { \"hello world\" }\npub fn goodbye() {}\n").unwrap();
+    run_host_git_as(&["add", "src/lib.rs"], "Alice", "alice@example.com", "1700000200 +0000");
+    run_host_git_as(&["commit", "-m", "expand greet"], "Alice", "alice@example.com", "1700000200 +0000");
+    run_host_git_as(&["tag", "v1.2"], "Alice", "alice@example.com", "1700000205 +0000");
+
+    std::fs::write(tmp_dir.join("README.md"), "alpha\nbeta-updated\ngamma\nneedle_word here\n").unwrap();
+    run_host_git_as(&["add", "README.md"], "Bob", "bob@example.com", "1700000300 +0000");
+    run_host_git_as(&["commit", "-m", "update readme"], "Bob", "bob@example.com", "1700000300 +0000");
+    run_host_git_as(&["tag", "v1.10"], "Bob", "bob@example.com", "1700000305 +0000");
+
+    let base_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "v1.0^{commit}"])
+            .current_dir(&tmp_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let overlay = nanocell_vfs::OverlayVfs::new(nanocell_vfs::OverlayVfsOptions::new(&tmp_dir))
+        .unwrap();
+    let mut mount_vfs = nanocell_vfs::MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
+    mount_vfs.mount("/work", Box::new(overlay)).unwrap();
+    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mount_vfs)));
+
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+            set -e
+            echo "===GREP_WT==="
+            git grep -n "needle_word"
+            echo "===GREP_CI_REV==="
+            git grep -in "HELLO" v1.0 -- src/
+            echo "===GREP_FILES==="
+            git grep -l "pub fn"
+            echo "===GREP_COUNT==="
+            git grep -c "pub fn"
+            echo "===GREP_MISS==="
+            git grep "definitely_missing_xyz" && echo "UNEXPECTED" || echo "MISS_OK:$?"
+            echo "===SHOW_REF==="
+            git show-ref --heads --tags -d
+            echo "===SHOW_REF_VERIFY==="
+            git show-ref --verify -s refs/heads/main
+            git show-ref --exists refs/tags/v1.0 && echo "EXISTS_OK"
+            echo "===FOR_EACH_REF==="
+            git for-each-ref --sort=-v:refname --format="%(refname:short)|%(objecttype)|%(subject)" refs/tags
+            echo "===FOR_EACH_HEADS==="
+            git for-each-ref --format="%(HEAD)%(refname:short)" refs/heads
+            echo "===SYMB_REF==="
+            git symbolic-ref HEAD
+            git symbolic-ref --short HEAD
+            echo "===DESCRIBE_ANN==="
+            git describe
+            echo "===DESCRIBE_TAGS==="
+            git describe --tags --exact-match
+            echo "===DESCRIBE_LONG==="
+            git describe --tags --long
+            echo "===DESCRIBE_ABBREV0==="
+            git describe --abbrev=0
+            echo "===DESCRIBE_MATCH==="
+            git describe --tags --match "v1.2"
+            echo "===SHORTLOG_SN==="
+            git shortlog -sn HEAD
+            echo "===SHORTLOG_SNE==="
+            git shortlog -sne v1.0..HEAD
+            echo "===DIFF_TREE_HEAD==="
+            git diff-tree --no-commit-id --name-status -r HEAD
+            echo "===DIFF_TREE_ROOT==="
+            git diff-tree --root --no-commit-id --name-only -r v1.0
+            echo "===DIFF_TREE_2==="
+            git diff-tree --name-only -r v1.0 HEAD
+            echo "===MERGE_BASE==="
+            git merge-base main feat
+            echo "===IS_ANCESTOR==="
+            git merge-base --is-ancestor v1.0 main && echo "ANC_TRUE"
+            git merge-base --is-ancestor feat main && echo "UNEXPECTED" || echo "ANC_FALSE:$?"
+            "#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.exit_code, 0, "stderr={}\nstdout={}", res.stderr, res.stdout);
+    assert!(res.stdout.contains("README.md:4:needle_word here"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("v1.0:src/lib.rs:1:pub fn greet()"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===GREP_FILES===\nsrc/lib.rs\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===GREP_COUNT===\nsrc/lib.rs:2\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===GREP_MISS===\nMISS_OK:1\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("refs/heads/main"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("refs/tags/v1.0^{}"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("EXISTS_OK"), "stdout={}", res.stdout);
+    // Natural version sort descending: v1.10 before v1.2 before v1.0
+    let fer_section = res.stdout.split("===FOR_EACH_REF===\n").nth(1).unwrap().split("===FOR_EACH_HEADS===").next().unwrap();
+    let fer_lines: Vec<&str> = fer_section.lines().collect();
+    assert_eq!(fer_lines.len(), 3, "fer_section={fer_section}");
+    assert!(fer_lines[0].starts_with("v1.10|commit|update readme"), "line0={}", fer_lines[0]);
+    assert!(fer_lines[1].starts_with("v1.2|commit|expand greet"), "line1={}", fer_lines[1]);
+    assert!(fer_lines[2].starts_with("v1.0|tag|release 1.0"), "line2={}", fer_lines[2]);
+    assert!(res.stdout.contains("*main"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains(" feat"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===SYMB_REF===\nrefs/heads/main\nmain\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===DESCRIBE_ANN===\nv1.0-2-g"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===DESCRIBE_TAGS===\nv1.10\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===DESCRIBE_LONG===\nv1.10-0-g"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===DESCRIBE_ABBREV0===\nv1.0\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===DESCRIBE_MATCH===\nv1.2-1-g"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("     2\tAlice\n     1\tBob\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("Alice <alice@example.com>"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("Bob <bob@example.com>"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===DIFF_TREE_HEAD===\nM\tREADME.md\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===DIFF_TREE_ROOT===\nREADME.md\nsrc/lib.rs\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===DIFF_TREE_2===\nREADME.md\nsrc/lib.rs\n"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains(&format!("===MERGE_BASE===\n{base_sha}\n")), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("===IS_ANCESTOR===\nANC_TRUE\nANC_FALSE:1\n"), "stdout={}", res.stdout);
+
+    // symbolic-ref write must escalate cleanly to L3 sentinel
+    let sym_write = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            "git symbolic-ref HEAD refs/heads/feat",
+            ExecOptions {
+                cwd: "/work".to_string(),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(sym_write.exit_code, 0);
+    assert!(
+        sym_write
+            .stderr
+            .contains("nanocell-git: unsupported in L2 read-only mode (requires L3):"),
+        "stderr={}",
+        sym_write.stderr
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

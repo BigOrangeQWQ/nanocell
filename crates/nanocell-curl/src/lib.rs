@@ -25,6 +25,7 @@ pub mod error;
 pub mod options;
 pub mod transport;
 pub mod url;
+pub mod wget;
 pub mod util;
 pub mod writeout;
 

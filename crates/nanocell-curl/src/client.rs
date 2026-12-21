@@ -438,6 +438,9 @@ impl<T: Transport> Client<T> {
                     if self.config.no_clobber && path.exists() {
                         path = no_clobber_path(&path);
                     }
+                    if self.config.create_dirs {
+                        ensure_parent_dirs(&path)?;
+                    }
                     write_file(&path, &payload)?;
                     filename_effective = path.display().to_string();
                 }
@@ -445,6 +448,9 @@ impl<T: Transport> Client<T> {
                     let mut path = PathBuf::from(url.remote_name());
                     if let Some(dir) = &self.config.output_dir {
                         path = dir.join(path);
+                    }
+                    if self.config.create_dirs {
+                        ensure_parent_dirs(&path)?;
                     }
                     write_file(&path, &payload)?;
                     filename_effective = path.display().to_string();
@@ -1123,6 +1129,16 @@ fn expand_path(path: &Path, index: usize) -> PathBuf {
     } else {
         path.to_path_buf()
     }
+}
+
+fn ensure_parent_dirs(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| CurlError::Write(format!("{}: {e}", path.display())))?;
+        }
+    }
+    Ok(())
 }
 
 fn write_file(path: &Path, contents: &[u8]) -> Result<()> {

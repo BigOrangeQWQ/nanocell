@@ -8,11 +8,57 @@ use gix::diff::blob::Algorithm;
 use gix::object::Kind;
 use gix::sec::Permission;
 
+// GNU commands exit quietly when their output pipe closes (for example `git log | head`).
+// The standard print!/println! macros panic on EPIPE, so this binary swallows the write
+// error instead of printing a Rust panic and leaving the shell pipeline with a 101 exit.
+macro_rules! println {
+    () => {{
+        use std::io::Write as _;
+        let _ = std::writeln!(std::io::stdout());
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = std::writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = std::write!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+macro_rules! eprintln {
+    () => {{
+        use std::io::Write as _;
+        let _ = std::writeln!(std::io::stderr());
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = std::writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// Flush output and terminate with `code`.
+///
+/// On WASI 0.3 returning an `ExitCode` from `main` only distinguishes success from
+/// failure, collapsing git's 128/129 statuses to 1. `std::process::exit` preserves the
+/// numeric code (the same approach `curl-wasi` uses).
+pub(crate) fn exit_with_code(code: i32) -> ExitCode {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code)
+}
+
+mod readonly_ext;
+
 const L3_FALLBACK_PREFIX: &str = "nanocell-git: unsupported in L2 read-only mode (requires L3):";
 
-fn fallback_l3(detail: &str) -> ExitCode {
+pub(crate) fn fallback_l3(detail: &str) -> ExitCode {
     eprintln!("{L3_FALLBACK_PREFIX} {detail}");
-    ExitCode::from(1)
+    exit_with_code(1)
 }
 
 fn open_repo(git_dir: Option<&Path>, work_tree: Option<&Path>) -> Result<gix::Repository, String> {
@@ -45,12 +91,12 @@ fn open_repo(git_dir: Option<&Path>, work_tree: Option<&Path>) -> Result<gix::Re
     Ok(repo)
 }
 
-fn short_hex(id: &gix::oid, len: usize) -> String {
+pub(crate) fn short_hex(id: &gix::oid, len: usize) -> String {
     let full = id.to_hex().to_string();
     full[..len.min(full.len())].to_string()
 }
 
-fn format_timestamp(time: gix::date::Time) -> String {
+pub(crate) fn format_timestamp(time: gix::date::Time) -> String {
     let secs = time.seconds;
     let offset = time.offset;
     let sign = if offset >= 0 { '+' } else { '-' };
@@ -68,7 +114,7 @@ fn format_timestamp(time: gix::date::Time) -> String {
 }
 
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
@@ -82,7 +128,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-fn collect_tree_blobs(
+pub(crate) fn collect_tree_blobs(
     repo: &gix::Repository,
     tree_id: gix::ObjectId,
     prefix: &str,
@@ -120,7 +166,7 @@ fn head_tree_blobs(repo: &gix::Repository) -> Result<BTreeMap<String, (gix::Obje
     Ok(map)
 }
 
-fn index_blobs(repo: &gix::Repository) -> Result<BTreeMap<String, (gix::ObjectId, u32)>, String> {
+pub(crate) fn index_blobs(repo: &gix::Repository) -> Result<BTreeMap<String, (gix::ObjectId, u32)>, String> {
     let mut map = BTreeMap::new();
     let index = repo
         .index_or_empty()
@@ -132,12 +178,12 @@ fn index_blobs(repo: &gix::Repository) -> Result<BTreeMap<String, (gix::ObjectId
     Ok(map)
 }
 
-fn is_binary(data: &[u8]) -> bool {
+pub(crate) fn is_binary(data: &[u8]) -> bool {
     let check = &data[..data.len().min(8000)];
     check.contains(&0)
 }
 
-fn unified_diff_bytes(
+pub(crate) fn unified_diff_bytes(
     path: &str,
     old_bytes: Option<&[u8]>,
     new_bytes: Option<&[u8]>,
@@ -283,7 +329,7 @@ fn append_diff_line(out: &mut String, prefix: char, line: &[u8]) {
     }
 }
 
-fn count_diff_lines(old: &[u8], new: &[u8]) -> (usize, usize) {
+pub(crate) fn count_diff_lines(old: &[u8], new: &[u8]) -> (usize, usize) {
     if is_binary(old) || is_binary(new) {
         return (0, 0);
     }
@@ -298,7 +344,7 @@ fn count_diff_lines(old: &[u8], new: &[u8]) -> (usize, usize) {
     (added, removed)
 }
 
-fn matches_pathspecs(path: &str, specs: &[String]) -> bool {
+pub(crate) fn matches_pathspecs(path: &str, specs: &[String]) -> bool {
     if specs.is_empty() {
         return true;
     }
@@ -326,7 +372,7 @@ fn cmd_rev_parse(repo: &gix::Repository, args: &[String]) -> ExitCode {
                     printed_any = true;
                 } else {
                     eprintln!("fatal: this operation must be run in a work tree");
-                    return ExitCode::from(128);
+                    return exit_with_code(128);
                 }
             }
             "--git-dir" => {
@@ -379,7 +425,7 @@ fn cmd_rev_parse(repo: &gix::Repository, args: &[String]) -> ExitCode {
                     if !quiet {
                         eprintln!("fatal: {e}");
                     }
-                    return ExitCode::from(128);
+                    return exit_with_code(128);
                 }
             }
         }
@@ -397,7 +443,7 @@ fn cmd_rev_parse(repo: &gix::Repository, args: &[String]) -> ExitCode {
                 if !quiet {
                     eprintln!("fatal: ambiguous argument '{r}': {e}");
                 }
-                return ExitCode::from(128);
+                return exit_with_code(128);
             }
         }
     }
@@ -409,10 +455,17 @@ fn cmd_rev_parse(repo: &gix::Repository, args: &[String]) -> ExitCode {
 }
 
 fn cmd_status(repo: &gix::Repository, args: &[String]) -> ExitCode {
+    #[derive(Clone, Copy)]
+    enum UntrackedMode {
+        No,
+        Normal,
+        All,
+    }
+
     let mut short = false;
     let mut porcelain = false;
     let mut show_branch = false;
-    let mut show_untracked = true;
+    let mut untracked_mode = UntrackedMode::Normal;
     let mut pathspecs: Vec<String> = Vec::new();
     let mut end_opts = false;
 
@@ -429,11 +482,30 @@ fn cmd_status(repo: &gix::Repository, args: &[String]) -> ExitCode {
                     short = true;
                 }
                 "-b" | "--branch" => show_branch = true,
-                "-uno" | "--untracked-files=no" => show_untracked = false,
-                "-u" | "-uall" | "-unormal" | "--untracked-files" | "--untracked-files=all"
-                | "--untracked-files=normal" => show_untracked = true,
+                "-uno" | "--untracked-files=no" => untracked_mode = UntrackedMode::No,
+                "-uall" | "--untracked-files=all" => untracked_mode = UntrackedMode::All,
+                "-u" | "-unormal" | "--untracked-files" | "--untracked-files=normal" => {
+                    untracked_mode = UntrackedMode::Normal;
+                }
                 "--ignored" => return fallback_l3("status --ignored"),
-                other => return fallback_l3(&format!("status option '{other}'")),
+                other => {
+                    // git status -sb, -bs and similar clusters of the two boolean flags.
+                    if other.starts_with('-')
+                        && !other.starts_with("--")
+                        && other.len() > 2
+                        && other[1..].chars().all(|ch| ch == 's' || ch == 'b')
+                    {
+                        for ch in other[1..].chars() {
+                            if ch == 's' {
+                                short = true;
+                            } else if ch == 'b' {
+                                show_branch = true;
+                            }
+                        }
+                    } else {
+                        return fallback_l3(&format!("status option '{other}'"));
+                    }
+                }
             }
             continue;
         }
@@ -450,14 +522,14 @@ fn cmd_status(repo: &gix::Repository, args: &[String]) -> ExitCode {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(128);
+            return exit_with_code(128);
         }
     };
     let idx_map = match index_blobs(repo) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(128);
+            return exit_with_code(128);
         }
     };
 
@@ -511,10 +583,15 @@ fn cmd_status(repo: &gix::Repository, args: &[String]) -> ExitCode {
         }
 
         // Discover untracked files via gix dirwalk / status or simple walk respecting .gitignore
-        if show_untracked {
+        if !matches!(untracked_mode, UntrackedMode::No) {
+            let untracked_files = match untracked_mode {
+                UntrackedMode::All => gix::status::UntrackedFiles::Files,
+                UntrackedMode::Normal => gix::status::UntrackedFiles::Collapsed,
+                UntrackedMode::No => unreachable!(),
+            };
             if let Ok(status_platform) = repo.status(gix::progress::Discard) {
                 if let Ok(iter) = status_platform
-                    .untracked_files(gix::status::UntrackedFiles::Files)
+                    .untracked_files(untracked_files)
                     .into_index_worktree_iter(Vec::new())
                 {
                     for item in iter.flatten() {
@@ -525,13 +602,24 @@ fn cmd_status(repo: &gix::Repository, args: &[String]) -> ExitCode {
                             if matches!(
                                 entry.status,
                                 gix::dir::entry::Status::Untracked
-                            ) && matches!(
-                                entry.disk_kind,
-                                Some(gix::dir::entry::Kind::File | gix::dir::entry::Kind::Symlink)
                             ) {
                                 let rel = entry.rela_path.to_str_lossy().into_owned();
-                                if matches_pathspecs(&rel, &pathspecs) && !idx_map.contains_key(&rel) {
-                                    untracked.push(rel);
+                                if !matches_pathspecs(&rel, &pathspecs)
+                                    || idx_map.contains_key(&rel)
+                                {
+                                    continue;
+                                }
+                                match entry.disk_kind {
+                                    Some(
+                                        gix::dir::entry::Kind::File
+                                        | gix::dir::entry::Kind::Symlink,
+                                    ) => untracked.push(rel),
+                                    Some(gix::dir::entry::Kind::Directory)
+                                        if matches!(untracked_files, gix::status::UntrackedFiles::Collapsed) =>
+                                    {
+                                        untracked.push(format!("{rel}/"));
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -790,7 +878,7 @@ fn cmd_log(repo: &gix::Repository, args: &[String]) -> ExitCode {
             let to_s = if to.is_empty() { "HEAD" } else { to };
             let Ok(tid) = repo.rev_parse_single(to_s) else {
                 eprintln!("fatal: bad revision '{spec}'");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             };
             let hid = if from.is_empty() {
                 None
@@ -801,7 +889,7 @@ fn cmd_log(repo: &gix::Repository, args: &[String]) -> ExitCode {
         } else {
             let Ok(id) = repo.rev_parse_single(spec.as_str()) else {
                 eprintln!("fatal: bad revision '{spec}'");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             };
             (id.detach(), None)
         }
@@ -810,7 +898,7 @@ fn cmd_log(repo: &gix::Repository, args: &[String]) -> ExitCode {
             Ok(id) => (id.detach(), None),
             Err(e) => {
                 eprintln!("fatal: {e}");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             }
         }
     };
@@ -821,7 +909,7 @@ fn cmd_log(repo: &gix::Repository, args: &[String]) -> ExitCode {
     }
     let Ok(iter) = walk.all() else {
         eprintln!("fatal: rev-walk failed");
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
 
     let mut commits: Vec<gix::ObjectId> = Vec::new();
@@ -949,11 +1037,11 @@ fn cmd_show(repo: &gix::Repository, args: &[String]) -> ExitCode {
     let spec = target.as_deref().unwrap_or("HEAD");
     let Ok(id) = repo.rev_parse_single(spec) else {
         eprintln!("fatal: invalid object name '{spec}'");
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
     let Ok(obj) = repo.find_object(id.detach()) else {
         eprintln!("fatal: object not found '{spec}'");
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
 
     match obj.kind {
@@ -1130,7 +1218,7 @@ fn cmd_diff(repo: &gix::Repository, args: &[String]) -> ExitCode {
             (Ok(a), Ok(b)) => (a, b),
             (Err(e), _) | (_, Err(e)) => {
                 eprintln!("{e}");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             }
         }
     } else if cached {
@@ -1140,7 +1228,7 @@ fn cmd_diff(repo: &gix::Repository, args: &[String]) -> ExitCode {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             }
         };
         (old, new)
@@ -1149,7 +1237,7 @@ fn cmd_diff(repo: &gix::Repository, args: &[String]) -> ExitCode {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             }
         };
         let new = load_worktree_map(&old);
@@ -1159,7 +1247,7 @@ fn cmd_diff(repo: &gix::Repository, args: &[String]) -> ExitCode {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             }
         };
         let new = load_worktree_map(&old);
@@ -1245,7 +1333,7 @@ fn cmd_branch(repo: &gix::Repository, args: &[String]) -> ExitCode {
     }
 
     let Ok(refs) = repo.references() else {
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
 
     let mut entries: Vec<(bool, String, Option<gix::ObjectId>)> = Vec::new();
@@ -1312,7 +1400,7 @@ fn cmd_tag(repo: &gix::Repository, args: &[String]) -> ExitCode {
         return fallback_l3("tag mutation");
     }
     let Ok(refs) = repo.references() else {
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
     let mut names = Vec::new();
     if let Ok(tags) = refs.tags() {
@@ -1350,7 +1438,7 @@ fn cmd_ls_files(repo: &gix::Repository, args: &[String]) -> ExitCode {
     }
 
     let Ok(index) = repo.index_or_empty() else {
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
     let term = if zero { '\0' } else { '\n' };
     for entry in index.entries() {
@@ -1384,24 +1472,24 @@ fn cmd_ls_tree(repo: &gix::Repository, args: &[String]) -> ExitCode {
 
     let Some(rev_str) = rev else {
         eprintln!("usage: git ls-tree [-r] [--name-only] <tree-ish>");
-        return ExitCode::from(129);
+        return exit_with_code(129);
     };
     let Ok(id) = repo.rev_parse_single(rev_str.as_str()) else {
         eprintln!("fatal: Not a valid object name {rev_str}");
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
     let Ok(obj) = repo.find_object(id.detach()) else {
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
     let tree_id = match obj.kind {
         Kind::Commit => match obj.into_commit().tree_id() {
             Ok(tid) => tid.detach(),
-            Err(_) => return ExitCode::from(128),
+            Err(_) => return exit_with_code(128),
         },
         Kind::Tree => id.detach(),
         _ => {
             eprintln!("fatal: not a tree object");
-            return ExitCode::from(128);
+            return exit_with_code(128);
         }
     };
 
@@ -1409,7 +1497,7 @@ fn cmd_ls_tree(repo: &gix::Repository, args: &[String]) -> ExitCode {
         let mut blobs = BTreeMap::new();
         if let Err(e) = collect_tree_blobs(repo, tree_id, "", &mut blobs) {
             eprintln!("{e}");
-            return ExitCode::from(128);
+            return exit_with_code(128);
         }
         for (p, (oid, mode)) in blobs {
             if !matches_pathspecs(&p, &pathspecs) {
@@ -1441,19 +1529,19 @@ fn cmd_ls_tree(repo: &gix::Repository, args: &[String]) -> ExitCode {
 fn cmd_cat_file(repo: &gix::Repository, args: &[String]) -> ExitCode {
     if args.len() < 2 {
         eprintln!("usage: git cat-file (-t | -s | -p | -e) <object>");
-        return ExitCode::from(129);
+        return exit_with_code(129);
     }
     let mode = args[0].as_str();
     let spec = args[1].as_str();
     let Ok(id) = repo.rev_parse_single(spec) else {
         if mode == "-e" {
-            return ExitCode::from(1);
+            return exit_with_code(1);
         }
         eprintln!("fatal: Not a valid object name {spec}");
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
     let Ok(obj) = repo.find_object(id.detach()) else {
-        return ExitCode::from(1);
+        return exit_with_code(1);
     };
     match mode {
         "-e" => ExitCode::SUCCESS,
@@ -1530,14 +1618,14 @@ fn cmd_blame(repo: &gix::Repository, args: &[String]) -> ExitCode {
 
     let Some(rel_path) = file_path else {
         eprintln!("usage: git blame [-L start,end] [<rev>] <file>");
-        return ExitCode::from(129);
+        return exit_with_code(129);
     };
     let start_id = if let Some(ref r) = rev {
         match repo.rev_parse_single(r.as_str()) {
             Ok(id) => id.detach(),
             Err(e) => {
                 eprintln!("fatal: {e}");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             }
         }
     } else {
@@ -1545,7 +1633,7 @@ fn cmd_blame(repo: &gix::Repository, args: &[String]) -> ExitCode {
             Ok(id) => id.detach(),
             Err(e) => {
                 eprintln!("fatal: {e}");
-                return ExitCode::from(128);
+                return exit_with_code(128);
             }
         }
     };
@@ -1556,7 +1644,7 @@ fn cmd_blame(repo: &gix::Repository, args: &[String]) -> ExitCode {
         gix::repository::blame_file::Options::default(),
     ) else {
         eprintln!("fatal: cannot blame '{rel_path}'");
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
 
     for (entry, entry_lines) in outcome.entries_with_lines() {
@@ -1608,7 +1696,7 @@ fn cmd_remote(repo: &gix::Repository, args: &[String]) -> ExitCode {
             }
         }
         eprintln!("error: No such remote '{target}'");
-        return ExitCode::from(2);
+        return exit_with_code(2);
     }
 
     let mut sorted: Vec<String> = names.into_iter().map(|n| n.to_string()).collect();
@@ -1678,7 +1766,7 @@ fn cmd_config(repo: &gix::Repository, args: &[String]) -> ExitCode {
             println!("{}", val.to_str_lossy());
             return ExitCode::SUCCESS;
         }
-        return ExitCode::from(1);
+        return exit_with_code(1);
     }
 
     fallback_l3("config")
@@ -1710,7 +1798,7 @@ fn cmd_rev_list(repo: &gix::Repository, args: &[String]) -> ExitCode {
     let spec = rev.as_deref().unwrap_or("HEAD");
     let (start_id, hide_id) = if let Some((l, r)) = spec.split_once("..") {
         let Ok(tid) = repo.rev_parse_single(if r.is_empty() { "HEAD" } else { r }) else {
-            return ExitCode::from(128);
+            return exit_with_code(128);
         };
         let hid = if l.is_empty() {
             None
@@ -1720,7 +1808,7 @@ fn cmd_rev_list(repo: &gix::Repository, args: &[String]) -> ExitCode {
         (tid.detach(), hid)
     } else {
         let Ok(id) = repo.rev_parse_single(spec) else {
-            return ExitCode::from(128);
+            return exit_with_code(128);
         };
         (id.detach(), None)
     };
@@ -1730,7 +1818,7 @@ fn cmd_rev_list(repo: &gix::Repository, args: &[String]) -> ExitCode {
         walk = walk.with_hidden([hid]);
     }
     let Ok(iter) = walk.all() else {
-        return ExitCode::from(128);
+        return exit_with_code(128);
     };
     let mut ids: Vec<gix::ObjectId> = iter.flatten().map(|info| info.id).collect();
     if reverse {
@@ -1765,7 +1853,7 @@ fn main() -> ExitCode {
             "--help" | "-h" => {
                 println!(
                     "usage: git [-C <path>] <command> [<args>]\n\
-                     Read-only L2 commands (gitoxide): status, diff, log, show, rev-parse, branch, tag, ls-files, ls-tree, cat-file, blame, remote, config, rev-list\n\
+                     Read-only L2 commands (gitoxide): status, diff, diff-tree, log, shortlog, show, grep, rev-parse, rev-list, merge-base, describe, branch, tag, show-ref, for-each-ref, symbolic-ref, ls-files, ls-tree, cat-file, blame, remote, config\n\
                      Write/network commands escalate automatically to L3 when available."
                 );
                 return ExitCode::SUCCESS;
@@ -1776,7 +1864,7 @@ fn main() -> ExitCode {
             "-C" if i + 1 < raw_args.len() => {
                 if let Err(e) = std::env::set_current_dir(&raw_args[i + 1]) {
                     eprintln!("fatal: cannot change to '{}': {e}", raw_args[i + 1]);
-                    return ExitCode::from(128);
+                    return exit_with_code(128);
                 }
                 i += 2;
             }
@@ -1805,7 +1893,7 @@ fn main() -> ExitCode {
 
     if i >= raw_args.len() {
         eprintln!("usage: git [--version] [--help] [-C <path>] <command> [<args>]");
-        return ExitCode::from(1);
+        return exit_with_code(1);
     }
 
     let sub = raw_args[i].as_str();
@@ -1825,7 +1913,7 @@ fn main() -> ExitCode {
         Ok(r) => r,
         Err(msg) => {
             eprintln!("{msg}");
-            return ExitCode::from(128);
+            return exit_with_code(128);
         }
     };
 
@@ -1844,6 +1932,14 @@ fn main() -> ExitCode {
         "remote" => cmd_remote(&repo, sub_args),
         "config" => cmd_config(&repo, sub_args),
         "rev-list" => cmd_rev_list(&repo, sub_args),
+        "grep" => readonly_ext::cmd_grep(&repo, sub_args),
+        "show-ref" => readonly_ext::cmd_show_ref(&repo, sub_args),
+        "for-each-ref" => readonly_ext::cmd_for_each_ref(&repo, sub_args),
+        "symbolic-ref" => readonly_ext::cmd_symbolic_ref(&repo, sub_args),
+        "describe" => readonly_ext::cmd_describe(&repo, sub_args),
+        "shortlog" => readonly_ext::cmd_shortlog(&repo, sub_args),
+        "diff-tree" => readonly_ext::cmd_diff_tree(&repo, sub_args),
+        "merge-base" => readonly_ext::cmd_merge_base(&repo, sub_args),
         other => fallback_l3(&format!("subcommand '{other}'")),
     }
 }

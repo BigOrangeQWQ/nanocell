@@ -116,6 +116,7 @@ pub struct Config {
     pub path_as_is: bool,
     pub no_basic: bool,
     pub no_clobber: bool,
+    pub create_dirs: bool,
     pub netrc: bool,
     pub netrc_optional: bool,
     pub netrc_file: Option<PathBuf>,
@@ -188,6 +189,7 @@ impl Default for Config {
             path_as_is: false,
             no_basic: false,
             no_clobber: false,
+            create_dirs: false,
             netrc: false,
             netrc_optional: false,
             netrc_file: None,
@@ -624,7 +626,8 @@ fn parse_long(
         "path-as-is" => cfg.path_as_is = true,
         "globoff" => cfg.globoff = true,
         "no-buffer" | "no-styled-output" | "xattr" | "remove-on-error" | "no-keepalive"
-        | "tcp-nodelay" | "create-dirs" => {}
+        | "tcp-nodelay" => {}
+        "create-dirs" => cfg.create_dirs = true,
         "no-clobber" => cfg.no_clobber = true,
         "expect100-timeout" | "proto-default" => {
             let _ = take_value(parser)?;

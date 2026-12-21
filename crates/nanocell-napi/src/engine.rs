@@ -48,6 +48,7 @@ pub struct JsEngineOptions {
     pub epoch_tick_ms: Option<u32>,
     pub default_memory_limit_bytes: Option<u32>,
     pub pooling_allocator: Option<bool>,
+    pub disabled_wasm: Option<Vec<String>>,
 }
 
 #[napi(object)]
@@ -336,6 +337,7 @@ impl NativeEngine {
                 .map(|v| v as usize)
                 .unwrap_or(nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES),
             pooling_allocator: o.pooling_allocator.unwrap_or(false),
+            disabled_wasm: o.disabled_wasm.unwrap_or_default(),
         })
         .map_err(|e| Error::new(Status::GenericFailure, format!("NanocellEngine::new failed: {e}")))?;
         Ok(Self {

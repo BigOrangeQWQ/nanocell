@@ -124,8 +124,19 @@ fs.mkdirSync(npmPlatformDir, { recursive: true });
 
 const localDest = path.join(localNativeDir, nodeFilename);
 const npmDest = path.join(npmPlatformDir, nodeFilename);
-fs.copyFileSync(builtArtifact, localDest);
-fs.copyFileSync(builtArtifact, npmDest);
+
+// Replace the staged addon atomically. On macOS, a long-lived process may still
+// have the previous `.node` mapped and cache its code signature by vnode;
+// truncating that file in place makes later dlopen calls die with
+// `SIGKILL (Code Signature Invalid)`. A temp file + rename installs a new vnode.
+function stageArtifact(source, destination) {
+  const pending = `${destination}.${process.pid}.tmp`;
+  fs.copyFileSync(source, pending);
+  fs.renameSync(pending, destination);
+}
+
+stageArtifact(builtArtifact, localDest);
+stageArtifact(builtArtifact, npmDest);
 
 const sizeMb = (fs.statSync(localDest).size / (1024 * 1024)).toFixed(2);
 console.log(`[nanocell-native] staged ${nodeFilename} (${sizeMb} MB):`);

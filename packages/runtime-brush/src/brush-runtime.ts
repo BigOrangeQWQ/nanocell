@@ -29,6 +29,8 @@ const STANDARD_DEVICE_PATHS = new Set([
 ]);
 
 export interface BrushExecOptions {
+  /** Positional parameters (`$1`, `$2`, `$@`, `$#`) for the script. */
+  args?: readonly string[];
   /** Environment variables exposed to the shell. */
   env?: Record<string, string>;
   /** Initial working directory inside the VFS. Default: `'/'`. */
@@ -228,6 +230,7 @@ export class BrushRuntime {
         ? this.host.rawVfs.withPolicy(this.host.policyOptions, this.host.auditSink)
         : this.host.rawVfs;
       const res = await engine.execBash(execVfs, script, {
+        args: opts.args,
         cwd,
         env: opts.env,
         stdin: opts.stdin,

@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-gix = { version = "0.91.0", default-features = false, features = ["sha1", "basic", "status", "dirwalk", "blame", "excludes", "attributes"] }
+gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "basic", "status", "dirwalk", "blame", "excludes", "attributes"] }
+regex = { version = "1", default-features = false, features = ["std", "perf-literal", "unicode-case", "unicode-perl"] }
 
 [profile.release]
 opt-level = "s"

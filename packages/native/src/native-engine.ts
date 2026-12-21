@@ -29,6 +29,8 @@ import type { NativeVfsAdapter } from './native-vfs.js';
 const textDecoder = new TextDecoder();
 
 export interface NativeBashExecOptions {
+  /** Positional parameters (`$1`, `$2`, `$@`, `$#`) for the script. */
+  args?: readonly string[];
   cwd?: string;
   env?: Record<string, string>;
   stdin?: Uint8Array | string;
@@ -222,6 +224,19 @@ function toZeroCopyBuffer(data: Uint8Array | string): Buffer | string {
  * High-performance Wasmtime 51 L2 engine exposed to Node.js via N-API v3.
  * Share one instance across `Nanocell` sessions to reuse `mmap`'d `.cwasm` AOT code and pooling slots.
  */
+/**
+ * Prefix `script` with `set -- '<arg>' ...` on its first line (no newline, so line numbers and a
+ * leading `#!` line are preserved) so `$1`, `$@` and `$#` see `args`.
+ */
+export function withPositionalArgs(script: string, args?: readonly string[]): string {
+  if (!args || args.length === 0) return script;
+  const quoted = args.map((a) => {
+    if (a.includes('\0')) throw new TypeError('exec args must not contain NUL bytes');
+    return `'${a.replace(/'/g, "'\\''")}'`;
+  });
+  return `set -- ${quoted.join(' ')}; ${script}`;
+}
+
 export class NativeWasmEngine {
   readonly native: NativeEngineHandle;
 
@@ -234,6 +249,7 @@ export class NativeWasmEngine {
       epochTickMs: opts.epochTickMs ?? 10,
       defaultMemoryLimitBytes: opts.defaultMemoryLimitBytes,
       poolingAllocator: opts.poolingAllocator ?? true,
+      disabledWasm: opts.disabledWasm,
     });
   }
 
@@ -269,6 +285,7 @@ export class NativeWasmEngine {
     script: string,
     opts: NativeBashExecOptions = {}
   ): Promise<NativeBashExecResult> {
+    script = withPositionalArgs(script, opts.args);
     const abortHandle = opts.signal ? this.native.createAbortHandle() : undefined;
     let onAbort: (() => void) | undefined;
     if (opts.signal && abortHandle) {
@@ -399,11 +416,35 @@ export class NativeWasmEngine {
 }
 
 let sharedDefaultEngine: NativeWasmEngine | null = null;
+let sharedEngineOpts: JsEngineOptions | undefined;
 
 /** Process-wide shared Wasmtime 51 engine (shares mmap'd `.cwasm` AOT code + pooling slots). */
 export function getSharedNativeEngine(opts?: JsEngineOptions): NativeWasmEngine {
   if (!sharedDefaultEngine) {
-    sharedDefaultEngine = new NativeWasmEngine(opts);
+    sharedDefaultEngine = new NativeWasmEngine(opts ?? sharedEngineOpts);
   }
   return sharedDefaultEngine;
+}
+
+/**
+ * Set the options (e.g. `disabledWasm`) used for the process-wide shared engine and drop the
+ * current instance so the next {@link getSharedNativeEngine} call applies them. The options
+ * persist across {@link resetSharedNativeEngine}. No-op when `opts` equals the current ones.
+ */
+export function configureSharedNativeEngine(opts: JsEngineOptions): void {
+  if (JSON.stringify(opts) === JSON.stringify(sharedEngineOpts)) return;
+  sharedEngineOpts = opts;
+  sharedDefaultEngine = null;
+}
+
+/**
+ * Drop the process-wide shared engine so the next {@link getSharedNativeEngine} call
+ * re-reads the WASI toolbox components from disk.
+ *
+ * Intended for development hot-reload loops (e.g. a rebuilt `*.wasm` component arriving
+ * through DSH HMR). Existing `Nanocell` cells resolve the shared engine on each execution
+ * and remain usable; executions already in flight keep the old engine until they finish.
+ */
+export function resetSharedNativeEngine(): void {
+  sharedDefaultEngine = null;
 }

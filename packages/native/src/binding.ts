@@ -126,6 +126,8 @@ export interface JsEngineOptions {
   epochTickMs?: number;
   defaultMemoryLimitBytes?: number;
   poolingAllocator?: boolean;
+  /** Toolbox `.wasm` components to skip, e.g. `["git", "curl"]`. `brush` is always loaded. */
+  disabledWasm?: string[];
 }
 
 export interface JsAotLoadStats {

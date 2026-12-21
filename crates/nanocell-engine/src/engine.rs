@@ -60,6 +60,8 @@ pub struct EngineOptions {
     /// Enable Wasmtime's `PoolingAllocationConfig` for sub-millisecond instance reuse.
     /// Default: `false` (on-demand CoW mmap allocator keeps virtual address footprint tiny).
     pub pooling_allocator: bool,
+    /// Toolbox `.wasm` components to skip (e.g. `["git", "curl.wasm"]`). `brush.wasm` is always loaded.
+    pub disabled_wasm: Vec<String>,
 }
 
 impl Default for EngineOptions {
@@ -71,6 +73,7 @@ impl Default for EngineOptions {
             epoch_tick_ms: 10,
             default_memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             pooling_allocator: false,
+            disabled_wasm: Vec::new(),
         }
     }
 }
@@ -314,7 +317,7 @@ impl NanocellEngine {
         };
 
         if let Some(wasm_dir) = &opts.wasm_dir {
-            instance.load_from_wasm_dir(wasm_dir)?;
+            instance.load_from_wasm_dir_filtered(wasm_dir, &opts.disabled_wasm)?;
         }
 
         Ok(instance)
@@ -323,12 +326,21 @@ impl NanocellEngine {
     /// Register `brush.wasm` and all available default WASI 0.3 toolbox components from `wasm_dir`.
     /// Components are loaded lazily on first use so unused tools consume zero RSS.
     pub fn load_from_wasm_dir(&self, wasm_dir: &Path) -> Result<Vec<AotLoadStats>> {
+        self.load_from_wasm_dir_filtered(wasm_dir, &[])
+    }
+
+    /// Same as [`Self::load_from_wasm_dir`] but skips toolbox components named in `disabled`.
+    pub fn load_from_wasm_dir_filtered(
+        &self,
+        wasm_dir: &Path,
+        disabled: &[String],
+    ) -> Result<Vec<AotLoadStats>> {
         let brush_path = wasm_dir.join("brush.wasm");
         if brush_path.exists() {
             *self.brush_wasm_path.write().unwrap() = Some(brush_path);
             *self.brush_pre.write().unwrap() = None;
         }
-        self.registry.register_default_toolbox(wasm_dir)
+        self.registry.register_default_toolbox_filtered(wasm_dir, disabled)
     }
 
     pub fn load_brush_file(&self, brush_wasm_path: &Path) -> Result<AotLoadStats> {
@@ -467,6 +479,7 @@ impl NanocellEngine {
             dev_io,
             opts.device_policy.clone(),
             "/".to_string(),
+            env_pairs.clone(),
             opts.max_open_handles,
         );
         let open_counter = Arc::clone(&fs_state.open_counter);

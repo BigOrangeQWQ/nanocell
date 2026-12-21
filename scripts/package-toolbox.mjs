@@ -30,6 +30,8 @@ const REQUIRED_COMPONENTS = [
   { file: 'monty.wasm', source: 'in-repo', commands: ['python3', 'python'] },
   { file: 'curl.wasm', source: 'in-repo', commands: ['curl'] },
   { file: 'git.wasm', source: 'in-repo', commands: ['git'] },
+  { file: 'wget.wasm', source: 'in-repo', commands: ['wget'] },
+  { file: 'xh.wasm', source: 'in-repo', commands: ['xh', 'http', 'https'] },
 ];
 
 function assertToolboxListSyncedWithCode() {

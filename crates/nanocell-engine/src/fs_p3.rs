@@ -181,6 +181,7 @@ pub struct NanocellFsState {
     pub dev_io: ProcessDevIo,
     pub device_policy: Option<DevicePolicyChecker>,
     pub cwd: String,
+    pub env: Vec<(String, String)>,
     pub max_open_handles: usize,
     pub open_counter: Arc<AtomicUsize>,
     pub peak_open_handles: Arc<AtomicUsize>,
@@ -193,6 +194,7 @@ impl NanocellFsState {
         dev_io: ProcessDevIo,
         device_policy: Option<DevicePolicyChecker>,
         cwd: String,
+        env: Vec<(String, String)>,
         max_open_handles: usize,
     ) -> Self {
         Self {
@@ -201,6 +203,7 @@ impl NanocellFsState {
             dev_io,
             device_policy,
             cwd,
+            env,
             max_open_handles,
             open_counter: Arc::new(AtomicUsize::new(0)),
             peak_open_handles: Arc::new(AtomicUsize::new(0)),
@@ -847,8 +850,19 @@ impl preopens::Host for NanocellFsView<'_> {
             }
         }
 
-        if let Some(top_seg) = cwd.trim_start_matches('/').split('/').next() {
-            if !top_seg.is_empty() {
+        let home_env = self
+            .state
+            .env
+            .iter()
+            .find_map(|(k, v)| (k == "HOME").then_some(v.clone()));
+        let mut fallback_roots: Vec<&str> = vec![cwd.as_str(), "/usr/bin"];
+        if let Some(ref h) = home_env {
+            fallback_roots.push(h.as_str());
+        }
+        for root_path in fallback_roots {
+            if let Some(top_seg) = root_path.trim_start_matches('/').split('/').next()
+                && !top_seg.is_empty()
+            {
                 let top_abs = format!("/{top_seg}");
                 if added.insert(top_abs.clone()) {
                     let ino = self

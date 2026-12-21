@@ -313,6 +313,7 @@ pub async fn run_child_component(
             dev_io,
             ctx.device_policy.clone(),
             ctx.cwd.clone(),
+            ctx.env.clone(),
             ctx.max_open_handles,
         ),
         http: WasiHttpCtx::new(),
@@ -486,6 +487,18 @@ impl EngineRegistry {
     /// `sed`, `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `monty`) from `wasm_dir`.
     /// Components are only mapped and linked on first command invocation.
     pub fn register_default_toolbox(&self, wasm_dir: &Path) -> Result<Vec<AotLoadStats>> {
+        self.register_default_toolbox_filtered(wasm_dir, &[])
+    }
+
+    /// Like [`Self::register_default_toolbox`] but skips every `.wasm` component whose name
+    /// (`"rg"`, `"rg.wasm"`; `awk`/`awk-rs` are aliases) appears in `disabled`. Commands
+    /// backed only by a skipped component are not registered at all.
+    pub fn register_default_toolbox_filtered(
+        &self,
+        wasm_dir: &Path,
+        disabled: &[String],
+    ) -> Result<Vec<AotLoadStats>> {
+        let off = |file: &str| is_wasm_disabled(disabled, file);
         let all_stats = Vec::new();
         let mut g = self.entries.write().unwrap();
 
@@ -522,7 +535,7 @@ impl EngineRegistry {
 
         // 1. uutils/coreutils (78-in-1 multicall)
         let cu_path = wasm_dir.join("coreutils.wasm");
-        if cu_path.exists() {
+        if !off("coreutils.wasm") && cu_path.exists() {
             let pre = self.make_lazy_child_pre("uutils-coreutils", cu_path);
             for &cmd in UUTILS_COREUTILS_COMMANDS {
                 if cmd == "sort" {
@@ -542,7 +555,7 @@ impl EngineRegistry {
 
         // 2. ripgrep (`rg` + GNU-compatible `grep` adapter)
         let rg_path = wasm_dir.join("rg.wasm");
-        if rg_path.exists() {
+        if !off("rg.wasm") && rg_path.exists() {
             let pre = self.make_lazy_child_pre("ripgrep", rg_path);
             g.entry("rg".to_string()).or_insert_with(|| BinarySpec::RgWrapper {
                 rg_pre: Arc::clone(&pre),
@@ -553,7 +566,7 @@ impl EngineRegistry {
 
         // 3. uutils/sed
         let sed_path = wasm_dir.join("sed.wasm");
-        if sed_path.exists() {
+        if !off("sed.wasm") && sed_path.exists() {
             let pre = self.make_lazy_child_pre("uutils-sed", sed_path);
             g.entry("sed".to_string()).or_insert(BinarySpec::Direct {
                 pre,
@@ -564,7 +577,7 @@ impl EngineRegistry {
 
         // 4. uutils/diffutils (`diff` + `cmp`)
         let diff_path = wasm_dir.join("diffutils.wasm");
-        if diff_path.exists() {
+        if !off("diffutils.wasm") && diff_path.exists() {
             let pre = self.make_lazy_child_pre("uutils-diffutils", diff_path);
             for cmd in ["diff", "cmp"] {
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
@@ -577,7 +590,7 @@ impl EngineRegistry {
 
         // 5. awk-rs
         let awk_path = wasm_dir.join("awk-rs.wasm");
-        if awk_path.exists() {
+        if !off("awk-rs.wasm") && awk_path.exists() {
             let pre = self.make_lazy_child_pre("awk-rs", awk_path);
             g.entry("awk".to_string()).or_insert(BinarySpec::Direct {
                 pre,
@@ -588,7 +601,7 @@ impl EngineRegistry {
 
         // 6. jaq (`jq` + `jaq`)
         let jaq_path = wasm_dir.join("jaq.wasm");
-        if jaq_path.exists() {
+        if !off("jaq.wasm") && jaq_path.exists() {
             let pre = self.make_lazy_child_pre("jaq", jaq_path);
             for cmd in ["jq", "jaq"] {
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
@@ -601,7 +614,7 @@ impl EngineRegistry {
 
         // 7. nanocell-find
         let find_path = wasm_dir.join("find.wasm");
-        if find_path.exists() {
+        if !off("find.wasm") && find_path.exists() {
             let pre = self.make_lazy_child_pre("nanocell-find", find_path);
             g.entry("find".to_string()).or_insert(BinarySpec::Direct {
                 pre,
@@ -612,7 +625,7 @@ impl EngineRegistry {
 
         // 8. nanocell-tar
         let tar_path = wasm_dir.join("tar.wasm");
-        if tar_path.exists() {
+        if !off("tar.wasm") && tar_path.exists() {
             let pre = self.make_lazy_child_pre("nanocell-tar", tar_path);
             g.entry("tar".to_string()).or_insert(BinarySpec::Direct {
                 pre,
@@ -623,7 +636,7 @@ impl EngineRegistry {
 
         // 9. nanocell-strings
         let strings_path = wasm_dir.join("strings.wasm");
-        if strings_path.exists() {
+        if !off("strings.wasm") && strings_path.exists() {
             let pre = self.make_lazy_child_pre("nanocell-strings", strings_path);
             g.entry("strings".to_string()).or_insert(BinarySpec::Direct {
                 pre,
@@ -634,7 +647,7 @@ impl EngineRegistry {
 
         // 10. nanocell-monty (WASI 0.3 Python 3 sandbox -> `python3` & `python`)
         let monty_path = wasm_dir.join("monty.wasm");
-        if monty_path.exists() {
+        if !off("monty.wasm") && monty_path.exists() {
             let pre = self.make_lazy_child_pre("nanocell-monty", monty_path);
             for cmd in ["python3", "python"] {
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
@@ -647,7 +660,7 @@ impl EngineRegistry {
 
         // 11. nanocell-curl (WASI 0.3 `wasi:http/client` HTTP/HTTPS client -> `curl`)
         let curl_path = wasm_dir.join("curl.wasm");
-        if curl_path.exists() {
+        if !off("curl.wasm") && curl_path.exists() {
             let pre = self.make_lazy_http_child_pre("nanocell-curl", curl_path);
             g.entry("curl".to_string()).or_insert(BinarySpec::Direct {
                 pre,
@@ -656,10 +669,34 @@ impl EngineRegistry {
             });
         }
 
+        // 13. nanocell-wget (WASI 0.3 `wasi:http/client` wget-compatible downloader -> `wget`)
+        let wget_path = wasm_dir.join("wget.wasm");
+        if !off("wget.wasm") && wget_path.exists() {
+            let pre = self.make_lazy_http_child_pre("nanocell-wget", wget_path);
+            g.entry("wget".to_string()).or_insert(BinarySpec::Direct {
+                pre,
+                argv_prefix: vec!["wget".to_string()],
+                component_name: "nanocell-wget".to_string(),
+            });
+        }
+
+        // 14. nanocell-xh (WASI 0.3 `wasi:http/client` HTTPie-style client -> `xh`, `http`, `https`)
+        let xh_path = wasm_dir.join("xh.wasm");
+        if !off("xh.wasm") && xh_path.exists() {
+            let pre = self.make_lazy_http_child_pre("nanocell-xh", xh_path);
+            for cmd in ["xh", "http", "https"] {
+                g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
+                    pre: Arc::clone(&pre),
+                    argv_prefix: vec![cmd.to_string()],
+                    component_name: "nanocell-xh".to_string(),
+                });
+            }
+        }
+
         // 12. nanocell-git (WASI 0.3 gitoxide read-only `git` CLI -> `git`)
         let git_path = wasm_dir.join("git.wasm");
-        if git_path.exists() {
-            let pre = self.make_lazy_child_pre("nanocell-git", git_path);
+        if !off("git.wasm") && git_path.exists() {
+            let pre = self.make_lazy_http_child_pre("nanocell-git", git_path);
             g.entry("git".to_string()).or_insert(BinarySpec::Direct {
                 pre,
                 argv_prefix: vec!["git".to_string()],
@@ -683,6 +720,17 @@ impl EngineRegistry {
         names.sort();
         names
     }
+}
+
+/// Whether `file` (e.g. `"rg.wasm"`) is listed in `disabled` (with/without `.wasm`, case-insensitive).
+fn is_wasm_disabled(disabled: &[String], file: &str) -> bool {
+    let stem = file.trim_end_matches(".wasm");
+    let alias = if stem == "awk-rs" { Some("awk") } else { None };
+    disabled.iter().any(|d| {
+        let d = d.trim().to_ascii_lowercase();
+        let d = d.trim_end_matches(".wasm");
+        d == stem || Some(d) == alias
+    })
 }
 
 pub fn default_max_open_handles() -> usize {
