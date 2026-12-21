@@ -19,7 +19,6 @@ export const DEFAULT_TOOLBOX_WASM_FILES = [
   'find.wasm',
   'tar.wasm',
   'strings.wasm',
-  'monty.wasm',
   'curl.wasm',
   'git.wasm',
   'wget.wasm',
@@ -146,8 +145,6 @@ export const L2_WASM_TOOLBOX_COMMANDS = [
   'grep',
   'jaq',
   'jq',
-  'python',
-  'python3',
   'rg',
   'sed',
   'strings',
@@ -169,7 +166,7 @@ export const L2_DEFAULT_TOOLBOX_COMMANDS: readonly string[] = Array.from(
 
 /**
  * Legacy compatibility no-op: the pure-Rust RIIR WASI 0.3 toolbox (`coreutils`, `rg` + GNU `grep`,
- * `sed`, `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `monty` `python3`/`python`) is
+ * `sed`, `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`) is
  * now loaded natively by `@nanocell/native` (`NativeWasmEngine`) directly from `wasm/*.wasm`
  * without `jco` transpilation.
  */

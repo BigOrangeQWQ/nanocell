@@ -7,7 +7,7 @@ Guidance for AI coding agents and contributors working in the `nanocell` reposit
 Nanocell is a local-first, containerless sandbox for AI agents built on a tiered execution model over a single transactional SQLite POSIX virtual filesystem:
 
 - **L1 (In-Process)**: TypeScript/JavaScript via QuickJS (`@nanocell/runtime-quickjs`) and Python 3 via Pydantic Monty (`@nanocell/runtime-monty`), with memory limits, CPU preemption, and automatic fallback to L3 when unsupported imports/features are used.
-- **L2 (Native WASI 0.3)**: Forked Brush Bash 5 shell + pure-Rust WASI 0.3 CLI components (`coreutils`, `rg`, `sed`, `awk`, `diffutils`, `jaq`, `find`, `tar`, `strings`, `monty`, `curl`, `git`, plus engine-native builtins) executed on Wasmtime 51 via N-API v3 (`crates/nanocell-engine`, `crates/nanocell-napi`, `@nanocell/native`, `@nanocell/runtime-brush`) or the standalone C-ABI FFI library (`crates/nanocell-core`, `crates/nanocell-ffi`).
+- **L2 (Native WASI 0.3)**: Forked Brush Bash 5 shell + pure-Rust WASI 0.3 CLI components (`coreutils`, `rg`, `sed`, `awk`, `diffutils`, `jaq`, `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`, plus engine-native builtins and direct Rust L2→L1 bridges for `python3`/`python` & `node`/`qjs`/`js`/`ts`/`tsx`) executed on Wasmtime 51 via N-API v3 (`crates/nanocell-engine`, `crates/nanocell-napi`, `@nanocell/native`, `@nanocell/runtime-brush`) or the standalone C-ABI FFI library (`crates/nanocell-core`, `crates/nanocell-ffi`).
 - **L3 (Optional Wasm-Linux / Native OS Fallback)**: Lazy on-demand Linux fallback powered by `unkernel` (`@nanocell/runtime-wasm-os`, optional peer dependency, Node.js 24+ with JSPI). Defaults to a cached Debian slim userland (real `curl`/`apt`) with host networking on and a persistent data disk under `~/.cache/nanocell/l3/`; a preinstalled `git` shim apt-installs git on first use. Pass `l3: { distro: 'alpine' | 'busybox' }` (or `NANOCELL_L3_DISTRO`) for the ~4 MiB Alpine image or unkernel's bundled base shell, `l3: { network: false }` to keep the guest offline, and `l3: { persist: false }` for an ephemeral root overlay. `l3: { backend: 'native' }` selects `OsSandboxRuntime` instead (macOS Seatbelt, Linux bwrap), `backend: 'auto'` prefers it when available, and the default stays `'wasm-os'`; see `packages/core/src/l3-loader.ts`.
 - **VFS & Policy Layer**: Transactional SQLite VFS with CAS deduplication, snapshots/rollback, CoW/RO host directory overlays, virtual `/dev/*` devices, and uniform `PolicyVfs` (`rw` / `ro` / `deny`) shared across Rust (`crates/nanocell-vfs`) and TypeScript (`@nanocell/vfs`, `@nanocell/wasi-host`).
 
@@ -38,7 +38,7 @@ pnpm typecheck                 # Typecheck all workspace packages
 
 # Cross-language C-ABI FFI SDK & L2 toolbox bundles
 pnpm verify:ffi                # Verify crates/nanocell-ffi exports match include/nanocell_ffi.h
-pnpm verify:toolbox            # Verify all 13 L2 .wasm components match TS and Rust registries
+pnpm verify:toolbox            # Verify all 14 L2 .wasm components match TS and Rust registries
 pnpm build:ffi                 # Build and archive nanocell-ffi SDK bundle into dist/ffi/
 pnpm package:toolbox           # Package platform-independent L2 .wasm toolbox into dist/toolbox/
 pnpm test:ffi:smoke            # Compile and run crates/nanocell-ffi/tests/c_smoke.c against dist/ bundles

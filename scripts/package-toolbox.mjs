@@ -27,7 +27,6 @@ const REQUIRED_COMPONENTS = [
   { file: 'find.wasm', source: 'in-repo', commands: ['find'] },
   { file: 'tar.wasm', source: 'in-repo', commands: ['tar'] },
   { file: 'strings.wasm', source: 'in-repo', commands: ['strings'] },
-  { file: 'monty.wasm', source: 'in-repo', commands: ['python3', 'python'] },
   { file: 'curl.wasm', source: 'in-repo', commands: ['curl'] },
   { file: 'git.wasm', source: 'in-repo', commands: ['git'] },
   { file: 'wget.wasm', source: 'in-repo', commands: ['wget'] },

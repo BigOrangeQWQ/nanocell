@@ -5,6 +5,7 @@
  *
  * Usage:
  *   node scripts/build-ffi.mjs                                  # host target, release
+ *   node scripts/build-ffi.mjs --minify --archive               # host target, size-optimized (release-min)
  *   node scripts/build-ffi.mjs --debug                          # host target, debug
  *   node scripts/build-ffi.mjs --target x86_64-unknown-linux-gnu --archive
  *   node scripts/build-ffi.mjs --target x86_64-pc-windows-msvc --stage-only --archive
@@ -90,6 +91,7 @@ const argv = process.argv.slice(2);
 let rustTarget = null;
 let explicitTargetFlag = false;
 let isDebug = false;
+let isMinify = false;
 let stageOnly = false;
 let shouldArchive = false;
 let versionOverride = null;
@@ -112,18 +114,24 @@ for (let i = 0; i < argv.length; i++) {
     glibcBaselineLabel = argv[++i];
   } else if (arg === '--debug') {
     isDebug = true;
+  } else if (arg === '--minify') {
+    isMinify = true;
   } else if (arg === '--stage-only') {
     stageOnly = true;
   } else if (arg === '--archive') {
     shouldArchive = true;
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/build-ffi.mjs [--target <triple>] [--version <semver>] [--out-dir <dir>] [--glibc <ver>] [--glibc-baseline <ver>] [--debug] [--stage-only] [--archive]'
+      'Usage: node scripts/build-ffi.mjs [--target <triple>] [--version <semver>] [--out-dir <dir>] [--glibc <ver>] [--glibc-baseline <ver>] [--debug] [--minify] [--stage-only] [--archive]'
     );
     process.exit(0);
   } else {
     throw new Error(`Unknown argument: ${arg}`);
   }
+}
+
+if (isDebug && isMinify) {
+  throw new Error('Cannot combine --debug and --minify');
 }
 
 const hostTarget = detectHostTarget();
@@ -137,14 +145,16 @@ if (!info) {
 
 const meta = readMetadataFromRepo();
 const releaseVersion = versionOverride ?? meta.packageVersion;
-const profile = isDebug ? 'debug' : 'release';
+const profile = isDebug ? 'debug' : isMinify ? 'release-min' : 'release';
 const useZigbuild = Boolean(glibcVersion);
 const useTargetSubdir = useZigbuild || (explicitTargetFlag && effectiveTarget !== hostTarget);
 
 if (!stageOnly) {
   const cargoSubcmd = useZigbuild ? 'zigbuild' : 'build';
   const cargoArgs = [cargoSubcmd, '-p', 'nanocell-ffi'];
-  if (!isDebug) {
+  if (isMinify) {
+    cargoArgs.push('--profile', 'release-min');
+  } else if (!isDebug) {
     cargoArgs.push('--release');
   }
   if (useZigbuild) {
