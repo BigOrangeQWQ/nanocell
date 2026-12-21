@@ -4,6 +4,7 @@ pub mod builtins_fs;
 pub mod builtins_inspect;
 pub mod builtins_zip;
 pub mod engine;
+pub mod escalation;
 pub mod fs_p3;
 pub mod grep_adapter;
 pub mod http_client;
@@ -15,7 +16,12 @@ pub mod registry;
 pub use aot::{AotCache, AotLoadStats};
 pub use engine::{
     EngineAuditEvent, EngineAuditSink, EngineOptions, ExecAbortHandle, ExecOptions, ExecResult,
-    ExecStats, NanocellEngine, RawExecResult,
+    ExecStats, NanocellEngine, RawExecResult, parse_inline_shebang, wrap_shebang_script,
+};
+pub use escalation::{
+    EscalationHint, detect_l2_escalation_hint, detect_monty_escalation_hint,
+    detect_quickjs_escalation_hint, is_curl_unsupported_error, is_git_unsupported_error,
+    is_monty_unsupported_error, is_quickjs_unsupported_error,
 };
 pub use fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs,
@@ -34,7 +40,9 @@ pub use pipes::{
     BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, align_utf8_boundary,
 };
 pub use registry::{
-    BinarySpec, DEFAULT_MEMORY_LIMIT_BYTES, EngineRegistry, HostCommandFuture, HostCommandHandler,
-    HostCommandRequest, HostCommandResponse, NativeCommandFuture, NativeCommandHandler,
-    NativeCommandInvocation, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
+    BinarySpec, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_TOOLBOX_WASM_FILES, EngineRegistry,
+    HostCommandFuture, HostCommandHandler, HostCommandRequest, HostCommandResponse,
+    L2_NATIVE_BUILTIN_COMMANDS, L2_WASM_TOOLBOX_COMMANDS, NativeCommandFuture,
+    NativeCommandHandler, NativeCommandInvocation, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
+    default_toolbox_commands,
 };

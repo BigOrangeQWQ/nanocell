@@ -11,6 +11,7 @@ use crate::l1_common::{
     JsL1VfsTsfn, JsPtcToolSpec, JsPtcTsfn, NativeL1AbortHandle, build_l1_vfs, js_specs_to_core,
     make_ptc_handler, parse_usage_tracker,
 };
+use crate::ptc::NativePtcRegistry;
 use crate::vfs::NativeVfs;
 
 const DEFAULT_NAPI_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -62,6 +63,7 @@ pub struct JsQuickJsExecResult {
     pub duration_ms: f64,
     pub network_blocked_count: u32,
     pub network_blocked_targets: Vec<String>,
+    pub escalation_hint: Option<String>,
 }
 
 /// Execute JavaScript or TypeScript inside QuickJS-NG by delegating to `nanocell-core`.
@@ -71,6 +73,7 @@ pub async fn exec_quickjs(
     opts: Option<JsQuickJsExecOptions>,
     native_vfs: Option<&NativeVfs>,
     abort_handle: Option<&NativeL1AbortHandle>,
+    native_ptc: Option<&NativePtcRegistry>,
 ) -> Result<JsQuickJsExecResult> {
     let opts = opts.unwrap_or(JsQuickJsExecOptions {
         language: None,
@@ -101,11 +104,23 @@ pub async fn exec_quickjs(
     let (stdout_cb, stdout_batcher) = make_batched_chunk_callback(opts.on_stdout_chunk);
     let (stderr_cb, stderr_batcher) = make_batched_chunk_callback(opts.on_stderr_chunk);
     let ptc_handler = make_ptc_handler(opts.ptc_handler);
-    let ptc_specs = match opts.ptc_specs {
-        Some(raw) => js_specs_to_core(raw)?,
-        None => Vec::new(),
-    };
-    let ptc_usage = parse_usage_tracker(opts.ptc_usage_json.as_deref())?;
+    let (ptc_tool_names, ptc_specs, ptc_usage, record_usage_on_dispatch) =
+        if let Some(reg) = native_ptc {
+            let inner = reg.inner();
+            (
+                inner.list_dispatch_names(),
+                inner.list_specs(),
+                Some(inner.usage_tracker()),
+                false,
+            )
+        } else {
+            let specs = match opts.ptc_specs {
+                Some(raw) => js_specs_to_core(raw)?,
+                None => Vec::new(),
+            };
+            let usage = parse_usage_tracker(opts.ptc_usage_json.as_deref())?;
+            (opts.ptc_tool_names.unwrap_or_default(), specs, usage, true)
+        };
     let network_policy = match opts.network_policy_json.as_deref() {
         Some(raw) if !raw.trim().is_empty() => Some(Arc::new(
             serde_json::from_str::<NetworkPolicy>(raw)
@@ -128,10 +143,10 @@ pub async fn exec_quickjs(
                 .into_iter()
                 .collect::<BTreeMap<_, _>>(),
             stdin: opts.stdin.unwrap_or_default(),
-            ptc_tool_names: opts.ptc_tool_names.unwrap_or_default(),
+            ptc_tool_names,
             ptc_specs,
             ptc_usage,
-            record_usage_on_dispatch: true,
+            record_usage_on_dispatch,
             ptc_tools_display_dir: opts
                 .ptc_tools_display_dir
                 .unwrap_or_else(|| "~/nanocell/tools".to_string()),
@@ -183,5 +198,6 @@ pub async fn exec_quickjs(
         duration_ms: res.duration_ms,
         network_blocked_count: res.network_blocked_count as u32,
         network_blocked_targets: res.network_blocked_targets,
+        escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
     })
 }

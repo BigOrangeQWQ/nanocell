@@ -44,9 +44,9 @@ use crate::staging::{
     StagedToolHandler, StagedToolRegistry, StagedToolSpec, clean_stale_staging_dirs,
 };
 use crate::stdlib::{
-    JS_EXT_STDLIB_DIR, PY_EXT_STDLIB_DIR, STDLIB_MOUNT_POINT, mount_builtin_stdlib,
-    mount_external_stdlib_dir,
+    JS_EXT_STDLIB_DIR, PY_EXT_STDLIB_DIR, mount_builtin_stdlib, mount_external_stdlib_dir,
 };
+use crate::virtual_bin::{VirtualBinConfig, mount_virtual_bin};
 
 /// Execution tier / language requested for a sandbox run.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,10 +192,12 @@ impl Default for SessionConfig {
 }
 
 /// Request payload for [`NanocellSession::exec`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionExecRequest {
     pub code: String,
+    #[serde(default)]
+    pub args: Vec<String>,
     #[serde(default)]
     pub tier: ExecTier,
     pub cwd: Option<String>,
@@ -232,6 +234,10 @@ pub struct SessionExecResult {
     /// Deduplicated summary (capped at 32 entries) of destinations blocked by [`NetworkPolicy`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_blocked_targets: Vec<String>,
+    /// Optional structured L1/L2 -> L3 escalation hint when execution failed due to an
+    /// unsupported command, flag, protocol, or language feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_hint: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -419,6 +425,17 @@ impl NanocellRuntime {
         let mut mount_vfs = MountVfs::new(Box::new(sqlite));
         mount_builtin_stdlib(&mut mount_vfs)
             .map_err(|e| format!("failed to mount built-in VFS stdlib: {e}"))?;
+        let _ = mount_virtual_bin(
+            &mut mount_vfs,
+            &VirtualBinConfig {
+                l2_commands: self.engine.registry().list_commands(),
+                host_commands: Vec::new(),
+                user_registered_tools: Vec::new(),
+                register_shell_interpreters: true,
+                l3_available: false,
+                l3_distro: None,
+            },
+        );
         if let Some(js_dir) = config.extra_js_stdlib_dir.as_deref() {
             mount_external_stdlib_dir(&mut mount_vfs, JS_EXT_STDLIB_DIR, js_dir)
                 .map_err(|e| format!("failed to mount extra JS stdlib dir: {e}"))?;
@@ -426,6 +443,10 @@ impl NanocellRuntime {
         if let Some(py_dir) = config.extra_py_stdlib_dir.as_deref() {
             mount_external_stdlib_dir(&mut mount_vfs, PY_EXT_STDLIB_DIR, py_dir)
                 .map_err(|e| format!("failed to mount extra Python stdlib dir: {e}"))?;
+        }
+        let mut auto_ro_vdirs = mount_vfs.virtual_mount_points();
+        if !auto_ro_vdirs.iter().any(|p| p == &ptc_tools_dir) {
+            auto_ro_vdirs.push(ptc_tools_dir.clone());
         }
         let mount_root = Arc::new(Mutex::new(mount_vfs));
 
@@ -439,15 +460,15 @@ impl NanocellRuntime {
             || config.default_access != FsAccessLevel::Rw
         {
             let mut effective_rules = config.policy_rules.clone();
-            for ro_vdir in [ptc_tools_dir.as_str(), STDLIB_MOUNT_POINT] {
+            for ro_vdir in &auto_ro_vdirs {
                 let has_explicit = effective_rules.iter().any(|r| {
                     normalize_path(&r.prefix)
                         .ok()
-                        .is_some_and(|p| p == ro_vdir)
+                        .is_some_and(|p| p == *ro_vdir)
                 });
                 if !has_explicit {
                     effective_rules.push(FsPolicyRule {
-                        prefix: ro_vdir.to_string(),
+                        prefix: ro_vdir.clone(),
                         access: FsAccessLevel::Ro,
                     });
                 }
@@ -860,6 +881,7 @@ impl NanocellSession {
                     duration_ms: res.duration_ms,
                     network_blocked_count: res.network_blocked_count,
                     network_blocked_targets: res.network_blocked_targets,
+                    escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
                 })
             }
             ExecTier::Py => {
@@ -927,6 +949,7 @@ impl NanocellSession {
                     duration_ms: res.duration_ms,
                     network_blocked_count: res.network_blocked_count,
                     network_blocked_targets: res.network_blocked_targets,
+                    escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
                 })
             }
             ExecTier::Auto | ExecTier::Bash => {
@@ -947,6 +970,7 @@ impl NanocellSession {
                 };
                 let native_commands = build_l1_native_command_overrides(l1_bridge_cfg, true, true);
                 let exec_opts = ExecOptions {
+                    args: req.args,
                     cwd,
                     env: exec_env,
                     stdin: stdin_bytes,
@@ -982,6 +1006,7 @@ impl NanocellSession {
                     duration_ms: res.stats.duration_ms,
                     network_blocked_count: res.network_blocked_count,
                     network_blocked_targets: res.network_blocked_targets,
+                    escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
                 })
             }
             ExecTier::L3 => Err(
@@ -1162,6 +1187,7 @@ mod tests {
         let res = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"
                         const r = await ptc.get_png_header({});
                         if (!r.ok) throw new Error(r.error);
@@ -1218,6 +1244,7 @@ mod tests {
         let res = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"
 import asyncio
 
@@ -1294,6 +1321,7 @@ await main()
         let res = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"
                         const r = await ptc.render_svg({ svgPath: '/work/a.svg', outPath: '/work/out.gif' });
                         if (!r.ok) throw new Error(r.error);
@@ -1369,6 +1397,7 @@ await main()
         let bash_ptc = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"greet_tool '{"name":"shinano"}' 2>/dev/null; echo "EXIT:$?"; ls ~/nanocell/tools | sort"#
                         .to_string(),
                     tier: ExecTier::Bash,
@@ -1406,6 +1435,7 @@ await main()
         let py_ptc = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"
 import os
 import ptc
@@ -1454,6 +1484,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let blocked = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: format!("curl -sS {url}"),
                     tier: ExecTier::Bash,
                     cwd: None,
@@ -1496,6 +1527,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let allowed = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: format!("curl -sS {url}"),
                     tier: ExecTier::Bash,
                     cwd: None,
@@ -1532,6 +1564,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let denied = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: format!("curl -sS {url}"),
                     tier: ExecTier::Bash,
                     cwd: None,
@@ -1591,6 +1624,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let rb = session
             .exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: "fs.writeFile('/work/keep.txt', 'dirty'); throw new Error('boom');"
                         .to_string(),
                     tier: ExecTier::Ts,
@@ -1631,6 +1665,7 @@ r = await ptc.default.greet_tool(name="shinano")
             let bash_res = session
                 .exec(
                     SessionExecRequest {
+                        args: Vec::new(),
                         code: "my_cli; no_such_cmd_xyz 2>/dev/null; echo NOTFOUND:$?; head -c 4 /dev/urandom 2>/dev/null; echo DEV:$?"
                             .to_string(),
                         tier: ExecTier::Bash,
@@ -1733,6 +1768,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let res = session
             .exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"
                         const xs = await Promise.all(
                             Array.from({ length: 10 }, (_, i) => ptc.slow_bounded({ i }))
@@ -1772,6 +1808,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let aborted = session
             .exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: "return await ptc.wait_cancel({});".to_string(),
                     tier: ExecTier::Ts,
                     cwd: None,
@@ -1804,6 +1841,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let next = session
             .exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: "return 42;".to_string(),
                     tier: ExecTier::Ts,
                     cwd: None,
@@ -1938,6 +1976,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let bin_res = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"
                         const r0 = await ptc.no_bin({}, new Uint8Array([1, 2]));
                         const r_big = await ptc.small_bin({}, new Uint8Array([1, 2, 3, 4, 5]));
@@ -2030,6 +2069,7 @@ r = await ptc.default.greet_tool(name="shinano")
         let res = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"
 set -e
 which python3
@@ -2084,6 +2124,7 @@ node -e 'import fs from "node:fs"; fs.writeFileSync("/work/ro/x.txt", "no");' 2>
         let net_res = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"
 python3 -c 'import requests
 try:
@@ -2121,6 +2162,7 @@ node -e 'try { await fetch("http://127.0.0.1:9/js"); } catch { console.log("JS_N
         let py_to = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"python3 -c 'from pathlib import Path; Path("/work/guard.txt").write_text("dirty")
 while True:
     pass'"#
@@ -2150,6 +2192,7 @@ while True:
         let js_to = rt
             .block_on(session.exec(
                 SessionExecRequest {
+                    args: Vec::new(),
                     code: r#"node -e 'import fs from "node:fs"; fs.writeFileSync("/work/guard.txt", "dirty"); while (true) {}'"#
                         .to_string(),
                     tier: ExecTier::Bash,

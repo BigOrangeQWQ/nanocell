@@ -4,6 +4,7 @@ pub mod devices;
 pub mod engine;
 pub mod l1_common;
 pub mod monty;
+pub mod ptc;
 pub mod quickjs;
 pub mod vfs;
 
@@ -32,8 +33,8 @@ fn init_tokio_runtime() {
 pub use devices::{JsDeviceCallRequest, JsDeviceCallResponse, NativeDeviceRegistry};
 pub use engine::{
     JsAotLoadStats, JsEngineAuditEvent, JsEngineOptions, JsExecOptions, JsExecResult,
-    JsExecStats, JsHostCommandRequest, JsHostCommandResponse, JsRegisterWasmOptions,
-    NativeAbortHandle, NativeEngine,
+    JsExecStats, JsHostCommandRequest, JsHostCommandResponse, JsL2ToolboxMetadata,
+    JsRegisterWasmOptions, NativeAbortHandle, NativeEngine, get_l2_toolbox_metadata,
 };
 pub use l1_common::{
     JsL1VfsRequest, JsL1VfsResponse, JsPtcToolRequest, JsPtcToolResponse, JsPtcToolSpec,
@@ -41,9 +42,10 @@ pub use l1_common::{
     parse_ptc_tools_json, render_ptc_all, render_ptc_namespace,
 };
 pub use monty::{JsMontyExecOptions, JsMontyExecResult, exec_monty};
+pub use ptc::{JsResolvedPtcSpec, NativePtcRegistry};
 pub use quickjs::{JsQuickJsExecOptions, JsQuickJsExecResult, exec_quickjs};
 pub use vfs::{
     JsCommitResult, JsDiffEntry, JsFsPolicyRule, JsGcResult, JsMkdirOptions, JsPolicyAuditEvent,
     JsRmOptions, JsSnapshotInfo, JsVfsChange, JsVfsDirent, JsVfsQuota, JsVfsStat,
-    JsWriteFileOptions, NativeVfs,
+    JsVirtualBinOptions, JsWriteFileOptions, NativeVfs,
 };
