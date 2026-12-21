@@ -1608,3 +1608,179 @@ async fn register_wasip3_supports_wasi_http_aliases_and_rejects_core_modules() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn native_grep_builtin_and_patched_rg_stdin_parity() {
+    let engine = make_engine();
+    let vfs = make_vfs();
+    {
+        let mut g = vfs.lock().unwrap();
+        g.write_file(
+            "/work/src/main.rs",
+            b"fn alpha() {}\nfn beta() {}\nfn alpha_two() {}\n",
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+        g.write_file(
+            "/work/src/util.txt",
+            b"alpha literal (x+y)\nBETA upper\n",
+            WriteFileOptions::default(),
+        )
+        .unwrap();
+        g.write_file(
+            "/work/ignored/skip.rs",
+            b"fn alpha() {}\n",
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let r = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+set -e
+# 1. Native GNU grep: BRE (`\|`, literal `+`/`()`), ERE (`-E`), fixed (`-F`), `-w`, `-o`, `-i`, `-n`, `-v`, `-m`
+echo "BRE=$(printf 'foo\nbar\nbaz\n' | grep 'foo\|baz' | tr '\n' ',')"
+echo "BRE_LIT=$(grep '(x+y)' /work/src/util.txt)"
+echo "ERE=$(grep -E 'alpha|BETA' /work/src/util.txt | wc -l | tr -d ' ')"
+echo "WORD=$(grep -w -o alpha /work/src/main.rs)"
+echo "FIXED=$(printf 'a.b\naxb\n' | grep -F 'a.b')"
+echo "MAX=$(grep -m 1 alpha /work/src/main.rs)"
+# 2. Recursive filtering: `--include`, `--exclude`, `--exclude-dir`
+echo "REC=$(grep -r --include='*.rs' --exclude-dir=ignored -l alpha /work)"
+# 3. `-f -` reading patterns from stdin + process substitution `<(...)`
+echo "FSTDIN=$(printf 'beta\n' | grep -f - /work/src/main.rs)"
+echo "PROCSUB=$(grep -i beta <(printf 'one\nBETA\ntwo\n'))"
+# 4. `-q` exits 0 immediately even if a later file is missing; missing file alone exits 2
+grep -q alpha /work/src/main.rs /work/nonexistent && echo "Q_OK=0"
+set +e
+grep alpha /work/nonexistent 2>/dev/null
+echo "MISS_RC=$?"
+set -e
+# 5. Patched rg.wasm native stdin detection (pipe, empty pipe, no stdin -> ./, `-f -`)
+echo "RG_PIPE=$(printf 'rg_hit\nrg_miss\n' | rg rg_hit)"
+set +e
+true | rg alpha
+echo "RG_EMPTY_RC=$?"
+set -e
+echo "RG_CWD=$(rg -l 'fn beta' | tr '\n' ',')"
+echo "RG_FSTDIN=$(printf 'alpha_two\n' | rg -f - -l)"
+"#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(r.exit_code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("BRE=foo,baz,"), "stdout={}", r.stdout);
+    assert!(
+        r.stdout.contains("BRE_LIT=alpha literal (x+y)"),
+        "stdout={}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("ERE=2"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("WORD=alpha"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("FIXED=a.b"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("MAX=fn alpha() {}"), "stdout={}", r.stdout);
+    assert!(
+        r.stdout.contains("REC=/work/src/main.rs"),
+        "stdout={}",
+        r.stdout
+    );
+    assert!(!r.stdout.contains("skip.rs"), "stdout={}", r.stdout);
+    assert!(
+        r.stdout.contains("FSTDIN=fn beta() {}"),
+        "stdout={}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("PROCSUB=BETA"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("Q_OK=0"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("MISS_RC=2"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("RG_PIPE=rg_hit"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("RG_EMPTY_RC=1"), "stdout={}", r.stdout);
+    assert!(
+        r.stdout.contains("RG_CWD=src/main.rs,"),
+        "stdout={}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("RG_FSTDIN=src/main.rs"),
+        "stdout={}",
+        r.stdout
+    );
+
+    // 6. Rebuilt coreutils.wasm embeds real en-US locales (native `sort -c` on file & stdin, real `--help`)
+    {
+        let mut g = vfs.lock().unwrap();
+        g.write_file("/work/unsorted.txt", b"b\na\n", WriteFileOptions::default())
+            .unwrap();
+    }
+    let sort_file = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            "sort -c /work/unsorted.txt",
+            ExecOptions {
+                cwd: "/work".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sort_file.exit_code, 1);
+    assert!(
+        sort_file.stderr.contains("disorder: a"),
+        "expected native disorder diagnostic, got stderr={}",
+        sort_file.stderr
+    );
+    assert!(
+        !sort_file.stderr.contains("sort-error-disorder"),
+        "got untranslated Fluent key: {}",
+        sort_file.stderr
+    );
+
+    let sort_stdin = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            "printf '2\n1\n' | sort -c",
+            ExecOptions {
+                cwd: "/work".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sort_stdin.exit_code, 1);
+    assert!(
+        sort_stdin.stderr.contains("disorder: 1"),
+        "expected native stdin disorder diagnostic, got stderr={}",
+        sort_stdin.stderr
+    );
+
+    let ls_help = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            "ls --help",
+            ExecOptions {
+                cwd: "/work".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ls_help.exit_code, 0, "stderr={}", ls_help.stderr);
+    assert!(
+        !ls_help.stdout.contains("ls-help-all"),
+        "ls --help still contains raw Fluent key: {}",
+        ls_help.stdout
+    );
+}

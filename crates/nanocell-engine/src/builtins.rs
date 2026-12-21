@@ -1,9 +1,23 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use lexopt::prelude::*;
 use nanocell_vfs::{
     FileType, MkdirOptions, VfsError, VfsErrorCode, VfsStat, WriteFileOptions, dirname, join_path,
     normalize_path,
 };
+
+pub(crate) fn lexopt_next_str(parser: &mut lexopt::Parser) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|_| "invalid UTF-8 argument".to_string())
+}
+
+pub(crate) fn lexopt_val_str(val: std::ffi::OsString) -> Result<String, String> {
+    val.into_string()
+        .map_err(|_| "invalid UTF-8 argument".to_string())
+}
 
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
@@ -172,85 +186,28 @@ async fn run_column(
     let mut sep_chars: Option<String> = None;
     let mut out_sep = "  ".to_string();
     let mut files = Vec::new();
-    let mut end_opts = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    while let Ok(Some(arg)) = parser.next() {
+        match arg {
+            Short('t') | Long("table") => table_mode = true,
+            Short('s') | Long("separator") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    sep_chars = Some(v);
+                }
+            }
+            Short('o') | Long("output-separator") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    out_sep = v;
+                }
+            }
+            Value(val) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    files.push(s);
+                }
+            }
+            _ => {}
         }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            if a == "-t" || a == "--table" {
-                table_mode = true;
-                i += 1;
-                continue;
-            }
-            if a == "-s" || a == "--separator" {
-                if i + 1 < args.len() {
-                    i += 1;
-                    sep_chars = Some(args[i].clone());
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(rest) = a.strip_prefix("-s") {
-                sep_chars = Some(rest.to_string());
-                i += 1;
-                continue;
-            }
-            if a == "-o" || a == "--output-separator" {
-                if i + 1 < args.len() {
-                    i += 1;
-                    out_sep = args[i].clone();
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(rest) = a.strip_prefix("-o") {
-                out_sep = rest.to_string();
-                i += 1;
-                continue;
-            }
-            // Combined short flags like `-ts,`
-            if !a.starts_with("--") {
-                let chars: Vec<char> = a[1..].chars().collect();
-                let mut j = 0;
-                while j < chars.len() {
-                    match chars[j] {
-                        't' => table_mode = true,
-                        's' => {
-                            let rest: String = chars[j + 1..].iter().collect();
-                            if !rest.is_empty() {
-                                sep_chars = Some(rest);
-                            } else if i + 1 < args.len() {
-                                i += 1;
-                                sep_chars = Some(args[i].clone());
-                            }
-                            break;
-                        }
-                        'o' => {
-                            let rest: String = chars[j + 1..].iter().collect();
-                            if !rest.is_empty() {
-                                out_sep = rest;
-                            } else if i + 1 < args.len() {
-                                i += 1;
-                                out_sep = args[i].clone();
-                            }
-                            break;
-                        }
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                i += 1;
-                continue;
-            }
-        }
-        files.push(a.clone());
-        i += 1;
     }
 
     let (inputs, had_err) =
@@ -436,39 +393,29 @@ async fn run_stat(
     let mut trailing_newline = true;
     let mut files = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "-L" || a == "--dereference" {
-            dereference = true;
-        } else if a == "-c" || a == "--format" {
-            if i + 1 < args.len() {
-                i += 1;
-                format = Some(args[i].clone());
-                trailing_newline = true;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    while let Ok(Some(arg)) = parser.next() {
+        match arg {
+            Short('L') | Long("dereference") => dereference = true,
+            Short('c') | Long("format") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    format = Some(v);
+                    trailing_newline = true;
+                }
             }
-        } else if let Some(rest) = a.strip_prefix("--format=") {
-            format = Some(rest.to_string());
-            trailing_newline = true;
-        } else if let Some(rest) = a.strip_prefix("-c") {
-            format = Some(rest.to_string());
-            trailing_newline = true;
-        } else if a == "--printf" {
-            if i + 1 < args.len() {
-                i += 1;
-                format = Some(args[i].clone());
-                trailing_newline = false;
+            Long("printf") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    format = Some(v);
+                    trailing_newline = false;
+                }
             }
-        } else if let Some(rest) = a.strip_prefix("--printf=") {
-            format = Some(rest.to_string());
-            trailing_newline = false;
-        } else if a == "--" {
-            files.extend(args[i + 1..].iter().cloned());
-            break;
-        } else if !a.starts_with('-') {
-            files.push(a.clone());
+            Value(val) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    files.push(s);
+                }
+            }
+            _ => {}
         }
-        i += 1;
     }
 
     if files.is_empty() {
@@ -565,79 +512,45 @@ async fn run_mktemp(
     let mut suffix_opt: Option<String> = None;
     let mut template_arg: Option<String> = None;
 
-    let mut i = 0;
-    let mut end_opts = false;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            if a == "--directory" {
-                make_dir = true;
-            } else if a == "--dry-run" {
-                dry_run = true;
-            } else if a == "--quiet" {
-                quiet = true;
-            } else if a == "--tmpdir" {
-                tmpdir_opt = Some(None);
-            } else if let Some(val) = a.strip_prefix("--tmpdir=") {
-                tmpdir_opt = Some(if val.is_empty() {
-                    None
-                } else {
-                    Some(val.to_string())
-                });
-            } else if let Some(val) = a.strip_prefix("--suffix=") {
-                suffix_opt = Some(val.to_string());
-            } else if a == "--suffix" && i + 1 < args.len() {
-                i += 1;
-                suffix_opt = Some(args[i].clone());
-            }
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            let chars: Vec<char> = a[1..].chars().collect();
-            let mut j = 0;
-            while j < chars.len() {
-                match chars[j] {
-                    'd' => make_dir = true,
-                    'u' => dry_run = true,
-                    'q' => quiet = true,
-                    't' => {
-                        if tmpdir_opt.is_none() {
-                            tmpdir_opt = Some(None);
-                        }
-                    }
-                    'p' => {
-                        let rest: String = chars[j + 1..].iter().collect();
-                        let val = if !rest.is_empty() {
-                            rest
-                        } else if i + 1 < args.len() {
-                            i += 1;
-                            args[i].clone()
-                        } else {
-                            String::new()
-                        };
-                        tmpdir_opt = Some(if val.is_empty() { None } else { Some(val) });
-                        break;
-                    }
-                    _ => {}
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    while let Ok(Some(arg)) = parser.next() {
+        match arg {
+            Short('d') | Long("directory") => make_dir = true,
+            Short('u') | Long("dry-run") => dry_run = true,
+            Short('q') | Long("quiet") => quiet = true,
+            Short('t') => {
+                if tmpdir_opt.is_none() {
+                    tmpdir_opt = Some(None);
                 }
-                j += 1;
             }
-            i += 1;
-            continue;
+            Short('p') => {
+                let val = lexopt_next_str(&mut parser).unwrap_or_default();
+                tmpdir_opt = Some(if val.is_empty() { None } else { Some(val) });
+            }
+            Long("tmpdir") => {
+                let val = parser
+                    .optional_value()
+                    .and_then(|v| lexopt_val_str(v).ok())
+                    .filter(|s| !s.is_empty());
+                tmpdir_opt = Some(val);
+            }
+            Long("suffix") => {
+                if let Ok(val) = lexopt_next_str(&mut parser) {
+                    suffix_opt = Some(val);
+                }
+            }
+            Value(val) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    if template_arg.is_none() {
+                        template_arg = Some(s);
+                    } else {
+                        let _ = stderr_pipe.write_all_async(b"mktemp: too many templates\n").await;
+                        return 1;
+                    }
+                }
+            }
+            _ => {}
         }
-        if template_arg.is_none() {
-            template_arg = Some(a.clone());
-        } else {
-            let _ = stderr_pipe.write_all_async(b"mktemp: too many templates\n").await;
-            return 1;
-        }
-        i += 1;
     }
 
     let env_tmpdir = ctx
@@ -847,40 +760,46 @@ async fn run_nl(
     let mut format = "rn".to_string(); // rn, ln, rz
     let mut files = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "-b" && i + 1 < args.len() {
-            i += 1;
-            body_style = args[i].chars().next().unwrap_or('t');
-        } else if let Some(rest) = a.strip_prefix("-b") {
-            body_style = rest.chars().next().unwrap_or('t');
-        } else if a == "-w" && i + 1 < args.len() {
-            i += 1;
-            width = args[i].parse().unwrap_or(6);
-        } else if let Some(rest) = a.strip_prefix("-w") {
-            width = rest.parse().unwrap_or(6);
-        } else if a == "-s" && i + 1 < args.len() {
-            i += 1;
-            sep = args[i].clone();
-        } else if let Some(rest) = a.strip_prefix("-s") {
-            sep = rest.to_string();
-        } else if a == "-v" && i + 1 < args.len() {
-            i += 1;
-            start_num = args[i].parse().unwrap_or(1);
-        } else if a == "-i" && i + 1 < args.len() {
-            i += 1;
-            incr = args[i].parse().unwrap_or(1);
-        } else if a == "-n" && i + 1 < args.len() {
-            i += 1;
-            format = args[i].clone();
-        } else if a == "--" {
-            files.extend(args[i + 1..].iter().cloned());
-            break;
-        } else if !a.starts_with('-') || a == "-" {
-            files.push(a.clone());
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    while let Ok(Some(arg)) = parser.next() {
+        match arg {
+            Short('b') | Long("body-numbering") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    body_style = v.chars().next().unwrap_or('t');
+                }
+            }
+            Short('w') | Long("number-width") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    width = v.parse().unwrap_or(6);
+                }
+            }
+            Short('s') | Long("number-separator") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    sep = v;
+                }
+            }
+            Short('v') | Long("starting-line-number") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    start_num = v.parse().unwrap_or(1);
+                }
+            }
+            Short('i') | Long("line-increment") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    incr = v.parse().unwrap_or(1);
+                }
+            }
+            Short('n') | Long("number-format") => {
+                if let Ok(v) = lexopt_next_str(&mut parser) {
+                    format = v;
+                }
+            }
+            Value(val) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    files.push(s);
+                }
+            }
+            _ => {}
         }
-        i += 1;
     }
 
     let (inputs, had_err) =
@@ -995,56 +914,42 @@ async fn run_wc(
     let mut total_mode = "auto".to_string();
     let mut files = Vec::new();
 
-    let mut i = 0;
-    let mut end_opts = false;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--lines" => show_lines = true,
-                "--words" => show_words = true,
-                "--chars" => show_chars = true,
-                "--bytes" => show_bytes = true,
-                "--max-line-length" => show_max_len = true,
-                _ if a.starts_with("--total=") => {
-                    total_mode = a["--total=".len()..].to_string();
-                }
-                _ => {
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('l') | Long("lines"))) => show_lines = true,
+            Ok(Some(Short('w') | Long("words"))) => show_words = true,
+            Ok(Some(Short('m') | Long("chars"))) => show_chars = true,
+            Ok(Some(Short('c') | Long("bytes"))) => show_bytes = true,
+            Ok(Some(Short('L') | Long("max-line-length"))) => show_max_len = true,
+            Ok(Some(Long("total"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => total_mode = v,
+                Err(e) => {
                     let _ = stderr_pipe
-                        .write_all_async(format!("wc: unrecognized option '{a}'\n").as_bytes())
+                        .write_all_async(format!("wc: {e}\n").as_bytes())
                         .await;
                     return 1;
                 }
-            }
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'l' => show_lines = true,
-                    'w' => show_words = true,
-                    'm' => show_chars = true,
-                    'c' => show_bytes = true,
-                    'L' => show_max_len = true,
-                    _ => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("wc: invalid option -- '{ch}'\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
+            },
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    files.push(s);
                 }
             }
-            i += 1;
-            continue;
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("wc: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("wc: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        files.push(a.clone());
-        i += 1;
     }
 
     if !show_lines && !show_words && !show_chars && !show_bytes && !show_max_len {
@@ -1203,100 +1108,6 @@ async fn run_wc(
     if had_err { 1 } else { 0 }
 }
 
-/// Format GNU `sort -c` disorder diagnostic when `uutils/sort` emits untranslated `sort-error-disorder`.
-pub fn format_sort_disorder(ctx: &ChildRunContext, args: &[String]) -> Option<String> {
-    let mut reverse = false;
-    let mut numeric = false;
-    let mut fold_case = false;
-    let mut ignore_leading_blanks = false;
-    let mut unique = false;
-    let mut file_arg: Option<String> = None;
-
-    let mut i = 0;
-    let mut end_opts = false;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--reverse" => reverse = true,
-                "--numeric-sort" => numeric = true,
-                "--ignore-case" => fold_case = true,
-                "--ignore-leading-blanks" => ignore_leading_blanks = true,
-                "--unique" => unique = true,
-                _ => {}
-            }
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'r' => reverse = true,
-                    'n' => numeric = true,
-                    'f' => fold_case = true,
-                    'b' => ignore_leading_blanks = true,
-                    'u' => unique = true,
-                    't' | 'k' | 'o' => {
-                        if i + 1 < args.len() && a.len() == 2 {
-                            i += 1;
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if file_arg.is_none() {
-            file_arg = Some(a.clone());
-        }
-        i += 1;
-    }
-
-    let f = file_arg?;
-    if f == "-" {
-        return None;
-    }
-    let full = resolve_path(&ctx.cwd, &f);
-    let bytes = ctx.vfs.lock().unwrap().read_file(&full).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.split_terminator('\n').collect();
-
-    let cmp_lines = |a: &str, b: &str| -> std::cmp::Ordering {
-        let a = if ignore_leading_blanks { a.trim_start() } else { a };
-        let b = if ignore_leading_blanks { b.trim_start() } else { b };
-        let ord = if numeric {
-            let pa = a.trim_start().parse::<f64>().unwrap_or(0.0);
-            let pb = b.trim_start().parse::<f64>().unwrap_or(0.0);
-            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
-        } else if fold_case {
-            a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
-        } else {
-            a.cmp(b)
-        };
-        if reverse { ord.reverse() } else { ord }
-    };
-
-    for idx in 1..lines.len() {
-        let ord = cmp_lines(lines[idx - 1], lines[idx]);
-        let bad = if unique {
-            ord != std::cmp::Ordering::Less
-        } else {
-            ord == std::cmp::Ordering::Greater
-        };
-        if bad {
-            return Some(format!("sort: {f}:{}: disorder: {}\n", idx + 1, lines[idx]));
-        }
-    }
-    None
-}
-
 // ==================== `gzip` / `gunzip` / `zcat` ====================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1371,61 +1182,44 @@ async fn run_gzip_family(
     let mut test_only = false;
     let mut level: u32 = 6;
     let mut files: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--decompress" | "--uncompress" => decompress = true,
-                "--stdout" | "--to-stdout" => to_stdout = true,
-                "--keep" => keep = true,
-                "--force" => force = true,
-                "--quiet" => quiet = true,
-                "--test" => {
-                    test_only = true;
-                    decompress = true;
-                }
-                "--fast" => level = 1,
-                "--best" => level = 9,
-                "--no-name" | "--name" | "--verbose" => {}
-                other => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("{cmd_name}: unrecognized option '{other}'\n").as_bytes())
-                        .await;
-                    return 1;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('d') | Long("decompress") | Long("uncompress"))) => decompress = true,
+            Ok(Some(Short('c') | Long("stdout") | Long("to-stdout"))) => to_stdout = true,
+            Ok(Some(Short('k') | Long("keep"))) => keep = true,
+            Ok(Some(Short('f') | Long("force"))) => force = true,
+            Ok(Some(Short('q') | Long("quiet"))) => quiet = true,
+            Ok(Some(Short('t') | Long("test"))) => {
+                test_only = true;
+                decompress = true;
+            }
+            Ok(Some(Long("fast"))) => level = 1,
+            Ok(Some(Long("best"))) => level = 9,
+            Ok(Some(Short(ch @ '1'..='9'))) => level = ch.to_digit(10).unwrap_or(6),
+            Ok(Some(
+                Short('n' | 'N' | 'v') | Long("no-name") | Long("name") | Long("verbose"),
+            )) => {}
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    files.push(s);
                 }
             }
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'd' => decompress = true,
-                    'c' => to_stdout = true,
-                    'k' => keep = true,
-                    'f' => force = true,
-                    'q' => quiet = true,
-                    't' => {
-                        test_only = true;
-                        decompress = true;
-                    }
-                    '1'..='9' => level = ch.to_digit(10).unwrap_or(6),
-                    'n' | 'N' | 'v' => {}
-                    other => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("{cmd_name}: invalid option -- '{other}'\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("{cmd_name}: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
             }
-            continue;
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("{cmd_name}: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        files.push(a.clone());
     }
 
     if files.is_empty() {
@@ -1762,26 +1556,24 @@ async fn run_pwd(
     stderr_pipe: &BytePipe,
 ) -> i32 {
     let mut physical = false;
-    for a in args {
-        if a == "--" {
-            break;
-        }
-        if a == "-P" || a == "--physical" {
-            physical = true;
-        } else if a == "-L" || a == "--logical" {
-            physical = false;
-        } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'P' => physical = true,
-                    'L' => physical = false,
-                    _ => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("pwd: invalid option -- '{ch}'\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                }
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('P') | Long("physical"))) => physical = true,
+            Ok(Some(Short('L') | Long("logical"))) => physical = false,
+            Ok(Some(Value(_))) => {}
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("pwd: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("pwd: {e}\n").as_bytes())
+                    .await;
+                return 1;
             }
         }
     }
@@ -1823,56 +1615,42 @@ async fn run_readlink(
     let mut zero = false;
     let mut verbose = false;
     let mut files: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--canonicalize" => mode = Some(CanonicalizeMode::Canonicalize),
-                "--canonicalize-existing" => mode = Some(CanonicalizeMode::Existing),
-                "--canonicalize-missing" => mode = Some(CanonicalizeMode::Missing),
-                "--no-newline" => no_newline = true,
-                "--zero" => zero = true,
-                "--quiet" | "--silent" => verbose = false,
-                "--verbose" => verbose = true,
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(
-                            format!("readlink: unrecognized option '{a}'\n").as_bytes(),
-                        )
-                        .await;
-                    return 1;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('f') | Long("canonicalize"))) => {
+                mode = Some(CanonicalizeMode::Canonicalize);
+            }
+            Ok(Some(Short('e') | Long("canonicalize-existing"))) => {
+                mode = Some(CanonicalizeMode::Existing);
+            }
+            Ok(Some(Short('m') | Long("canonicalize-missing"))) => {
+                mode = Some(CanonicalizeMode::Missing);
+            }
+            Ok(Some(Short('n') | Long("no-newline"))) => no_newline = true,
+            Ok(Some(Short('z') | Long("zero"))) => zero = true,
+            Ok(Some(Short('q' | 's') | Long("quiet") | Long("silent"))) => verbose = false,
+            Ok(Some(Short('v') | Long("verbose"))) => verbose = true,
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    files.push(s);
                 }
             }
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'f' => mode = Some(CanonicalizeMode::Canonicalize),
-                    'e' => mode = Some(CanonicalizeMode::Existing),
-                    'm' => mode = Some(CanonicalizeMode::Missing),
-                    'n' => no_newline = true,
-                    'z' => zero = true,
-                    'q' | 's' => verbose = false,
-                    'v' => verbose = true,
-                    _ => {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("readlink: invalid option -- '{ch}'\n").as_bytes(),
-                            )
-                            .await;
-                        return 1;
-                    }
-                }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("readlink: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
             }
-            continue;
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("readlink: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        files.push(a.clone());
     }
 
     if files.is_empty() {
@@ -1932,79 +1710,56 @@ async fn run_realpath(
     let mut relative_to: Option<String> = None;
     let mut relative_base: Option<String> = None;
     let mut files: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            if let Some(val) = a.strip_prefix("--relative-to=") {
-                relative_to = Some(val.to_string());
-                i += 1;
-                continue;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('e') | Long("canonicalize-existing"))) => mode = CanonicalizeMode::Existing,
+            Ok(Some(Short('E'))) => mode = CanonicalizeMode::Canonicalize,
+            Ok(Some(Short('m') | Long("canonicalize-missing"))) => mode = CanonicalizeMode::Missing,
+            Ok(Some(Short('s') | Long("strip") | Long("no-symlinks"))) => {
+                mode = CanonicalizeMode::NoSymlinks;
             }
-            if let Some(val) = a.strip_prefix("--relative-base=") {
-                relative_base = Some(val.to_string());
-                i += 1;
-                continue;
-            }
-            match a.as_str() {
-                "--canonicalize-existing" => mode = CanonicalizeMode::Existing,
-                "--canonicalize-missing" => mode = CanonicalizeMode::Missing,
-                "--logical" | "--physical" => {}
-                "--strip" | "--no-symlinks" => mode = CanonicalizeMode::NoSymlinks,
-                "--quiet" => quiet = true,
-                "--zero" => zero = true,
-                "--relative-to" if i + 1 < args.len() => {
-                    i += 1;
-                    relative_to = Some(args[i].clone());
-                }
-                "--relative-base" if i + 1 < args.len() => {
-                    i += 1;
-                    relative_base = Some(args[i].clone());
-                }
-                _ => {
+            Ok(Some(Short('L' | 'P') | Long("logical") | Long("physical"))) => {}
+            Ok(Some(Short('q') | Long("quiet"))) => quiet = true,
+            Ok(Some(Short('z') | Long("zero"))) => zero = true,
+            Ok(Some(Long("relative-to"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => relative_to = Some(v),
+                Err(e) => {
                     let _ = stderr_pipe
-                        .write_all_async(
-                            format!("realpath: unrecognized option '{a}'\n").as_bytes(),
-                        )
+                        .write_all_async(format!("realpath: {e}\n").as_bytes())
                         .await;
                     return 1;
                 }
-            }
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'e' => mode = CanonicalizeMode::Existing,
-                    'E' => mode = CanonicalizeMode::Canonicalize,
-                    'm' => mode = CanonicalizeMode::Missing,
-                    's' => mode = CanonicalizeMode::NoSymlinks,
-                    'L' | 'P' => {}
-                    'q' => quiet = true,
-                    'z' => zero = true,
-                    _ => {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("realpath: invalid option -- '{ch}'\n").as_bytes(),
-                            )
-                            .await;
-                        return 1;
-                    }
+            },
+            Ok(Some(Long("relative-base"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => relative_base = Some(v),
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("realpath: {e}\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            },
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    files.push(s);
                 }
             }
-            i += 1;
-            continue;
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("realpath: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("realpath: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        files.push(a.clone());
-        i += 1;
     }
 
     if files.is_empty() {
