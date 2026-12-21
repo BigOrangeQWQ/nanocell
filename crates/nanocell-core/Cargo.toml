@@ -11,6 +11,9 @@ nanocell-engine.workspace = true
 rquickjs = { version = "0.15", features = ["array-buffer", "loader"] }
 monty = "1.7.0"
 monty-types = "1.7.0"
+ruff_python_ast = "0.0.21"
+ruff_python_parser = "0.0.21"
+ruff_text_size = "0.0.21"
 oxc_allocator = "0.162"
 oxc_ast = "0.162"
 oxc_codegen = "0.162"
