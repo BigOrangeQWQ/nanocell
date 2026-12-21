@@ -1,7 +1,7 @@
 import { joinPath, normalizePath, type Vfs } from '@nanocell/vfs';
 import {
   WasiHost,
-  type IsolatedRunOptions,
+  type PolicyVfsOptions,
   type WasiHostOptions,
   type WasiRunResult,
 } from '@nanocell/wasi-host';
@@ -12,21 +12,6 @@ import {
   isNativeVfsAdapter,
   type NativeBashExecResult,
 } from '@nanocell/native';
-
-const STANDARD_DEVICE_PATHS = new Set([
-  '/dev/null',
-  '/dev/zero',
-  '/dev/full',
-  '/dev/urandom',
-  '/dev/random',
-  '/dev/tty',
-  '/dev/stdin',
-  '/dev/stdout',
-  '/dev/stderr',
-  '/dev/fd/0',
-  '/dev/fd/1',
-  '/dev/fd/2',
-]);
 
 export interface BrushExecOptions {
   /** Positional parameters (`$1`, `$2`, `$@`, `$#`) for the script. */
@@ -59,14 +44,26 @@ export interface BrushExecOptions {
 
 export type BrushExecResult = WasiRunResult;
 
+export interface BrushIsolatedExecOptions {
+  /** SQLite `.db` path (WAL mode) or `':memory:'`. */
+  sqliteFilename: string;
+  policy?: Omit<PolicyVfsOptions, 'onAudit'>;
+  env?: Record<string, string>;
+  cwd?: string;
+  stdin?: Uint8Array | string;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  maxOpenHandles?: number;
+  atomic?: boolean;
+  rollbackOnNonZeroExit?: boolean;
+}
+
 function buildNativeDevices(host: WasiHost): NativeDeviceRegistryAdapter {
   const nativeDevs = new NativeDeviceRegistryAdapter({
     randomSeed: host.deviceOptions?.randomSeed,
   });
   for (const [devPath, spec] of host.devices.entries()) {
-    if (!STANDARD_DEVICE_PATHS.has(devPath)) {
-      nativeDevs.register(devPath, spec);
-    }
+    nativeDevs.register(devPath, spec);
   }
   return nativeDevs;
 }
@@ -207,8 +204,9 @@ function toBrushResult(res: NativeBashExecResult): BrushExecResult {
 
 /**
  * L2 Shell Runtime powered by Wasmtime 51 (`@nanocell/native`) running our forked Rust
- * `brush-core` + 10 pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg`/`grep`, `sed`,
- * `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `monty` `python3`/`python`).
+ * `brush-core` + 14 pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg`/`grep`, `sed`,
+ * `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`) plus
+ * direct in-process Rust L2->L1 bridges for `python3`/`python` and `node`/`qjs`/`js`/`ts`/`tsx`.
  */
 export class BrushRuntime {
   readonly host: WasiHost;
@@ -290,7 +288,7 @@ export class BrushRuntime {
    */
   static async execIsolated(
     script: string,
-    opts: Omit<IsolatedRunOptions, 'componentModulePath' | 'wasmDir' | 'args'>
+    opts: BrushIsolatedExecOptions
   ): Promise<BrushExecResult> {
     const engine = getSharedNativeEngine();
     const cwd = normalizePath(opts.cwd ?? '/');
