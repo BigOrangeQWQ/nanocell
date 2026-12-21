@@ -1,13 +1,15 @@
-//! C-ABI dynamic library bindings for `nanocell-core`.
+//! C-ABI v2 dynamic library bindings for `nanocell-core`.
 //!
-//! Designed for zero-Node.js embedding via C# P/Invoke (`LibraryImport`), C, Go, or Python.
-//! Every exported `extern "C"` function catches panics via `catch_unwind` so Rust panics
-//! never unwind across the FFI boundary.
+//! Designed for zero-Node.js embedding via C# P/Invoke (`LibraryImport`), C/C++, Go cgo,
+//! or Python ctypes/cffi. Every exported `extern "C"` function catches panics via
+//! `catch_unwind` so Rust panics never unwind across the FFI boundary.
 
 mod buffer;
 mod callback;
+mod mount;
 mod runtime;
 mod session;
+mod snapshot;
 mod vfs;
 
 #[cfg(test)]
@@ -17,13 +19,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use nanocell_core::MontyTrackingAllocator;
 
-pub use buffer::{NanocellBuffer, nanocell_buffer_free};
+pub use buffer::{
+    NanocellBuffer, NanocellExecOutput, nanocell_buffer_free, nanocell_exec_output_free,
+};
 pub use callback::{
-    NanocellPtcCallback, NanocellPtcCallbackEx, NanocellReplySink, NanocellStagedCallback,
-    NanocellStagedCallbackEx, nanocell_reply_set_binary, nanocell_reply_set_error,
-    nanocell_reply_set_json, nanocell_reply_set_text, nanocell_session_set_ptc_handler,
-    nanocell_session_set_ptc_handler_ex, nanocell_session_set_staged_handler,
-    nanocell_session_set_staged_handler_ex,
+    NanocellAuditCallback, NanocellCliCallback, NanocellCliReplySink, NanocellOutputCallback,
+    NanocellPtcCallback, NanocellReplySink, NanocellStagedCallback, nanocell_cli_reply_set,
+    nanocell_reply_set_binary, nanocell_reply_set_error, nanocell_reply_set_json,
+    nanocell_reply_set_text, nanocell_session_cli_set_handler, nanocell_session_ptc_set_handler,
+    nanocell_session_set_audit_handler, nanocell_session_staged_set_handler,
+};
+pub use mount::{
+    nanocell_session_list_mounts, nanocell_session_mount, nanocell_session_overlay_commit,
+    nanocell_session_overlay_discard, nanocell_session_overlay_diff, nanocell_session_unmount,
 };
 pub use runtime::{
     NanocellAbortHandle, NanocellCancelToken, NanocellRuntimeHandle, nanocell_abort_create,
@@ -33,30 +41,63 @@ pub use runtime::{
 };
 pub use session::{
     NanocellSessionHandle, nanocell_session_abort_all, nanocell_session_create,
-    nanocell_session_destroy, nanocell_session_exec, nanocell_session_generate_stubs,
-    nanocell_session_register_ptc_tools, nanocell_session_register_staged_tools,
-    nanocell_session_replace_ptc_tools, nanocell_session_replace_staged_tools,
-    nanocell_session_set_network_policy,
+    nanocell_session_destroy, nanocell_session_exec, nanocell_session_list_commands,
+    nanocell_session_ptc_inspect, nanocell_session_ptc_remove_tools,
+    nanocell_session_ptc_set_tools, nanocell_session_set_fs_policy,
+    nanocell_session_set_network_policy, nanocell_session_staged_set_tools,
+};
+pub use snapshot::{
+    nanocell_session_snapshot_create, nanocell_session_snapshot_delete,
+    nanocell_session_snapshot_diff, nanocell_session_snapshot_list,
+    nanocell_session_snapshot_rollback, nanocell_session_vfs_changes_since,
+    nanocell_session_vfs_gc, nanocell_session_vfs_rev, nanocell_session_vfs_tx,
 };
 pub use vfs::{
-    nanocell_session_vfs_list_dir, nanocell_session_vfs_mkdir, nanocell_session_vfs_read,
-    nanocell_session_vfs_read_range, nanocell_session_vfs_rm, nanocell_session_vfs_stat,
-    nanocell_session_vfs_write,
+    nanocell_session_vfs_chmod, nanocell_session_vfs_copy, nanocell_session_vfs_exists,
+    nanocell_session_vfs_link, nanocell_session_vfs_list_dir, nanocell_session_vfs_mkdir,
+    nanocell_session_vfs_read, nanocell_session_vfs_read_range, nanocell_session_vfs_readlink,
+    nanocell_session_vfs_realpath, nanocell_session_vfs_remove, nanocell_session_vfs_rename,
+    nanocell_session_vfs_seed, nanocell_session_vfs_stat, nanocell_session_vfs_truncate,
+    nanocell_session_vfs_utimes, nanocell_session_vfs_write, nanocell_session_vfs_write_range,
 };
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: MontyTrackingAllocator = MontyTrackingAllocator;
 
-pub const NANOCELL_FFI_ABI_VERSION: u32 = 1;
+pub const NANOCELL_FFI_ABI_VERSION: u32 = 2;
+
 pub const NANOCELL_OK: i32 = 0;
 pub const NANOCELL_ERR: i32 = -1;
 pub const NANOCELL_ERR_PANIC: i32 = -2;
+pub const NANOCELL_ERR_INVALID_ARG: i32 = -3;
+pub const NANOCELL_ERR_VFS: i32 = -4;
+pub const NANOCELL_ERR_POLICY: i32 = -5;
+pub const NANOCELL_ERR_NOT_SUPPORTED: i32 = -6;
 
+pub const NANOCELL_VFS_FLAG_NONE: u32 = 0;
+pub const NANOCELL_VFS_FLAG_PRIVILEGED: u32 = 1 << 0;
+pub const NANOCELL_VFS_FLAG_RECURSIVE: u32 = 1 << 1;
+pub const NANOCELL_VFS_FLAG_APPEND: u32 = 1 << 2;
+pub const NANOCELL_VFS_FLAG_FORCE: u32 = 1 << 3;
+pub const NANOCELL_VFS_FLAG_NOFOLLOW: u32 = 1 << 4;
+pub const NANOCELL_VFS_FLAG_DIR_ONLY: u32 = 1 << 5;
+pub const NANOCELL_VFS_FLAG_FILE_ONLY: u32 = 1 << 6;
+pub const NANOCELL_VFS_FLAG_SYMLINK: u32 = 1 << 7;
+
+pub const NANOCELL_TX_BEGIN: u32 = 1;
+pub const NANOCELL_TX_COMMIT: u32 = 2;
+pub const NANOCELL_TX_ROLLBACK: u32 = 3;
+
+pub const NANOCELL_STREAM_STDOUT: u8 = 1;
+pub const NANOCELL_STREAM_STDERR: u8 = 2;
+
+/// Returns the C-ABI contract version implemented by this shared library (`2`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nanocell_ffi_abi_version() -> u32 {
     NANOCELL_FFI_ABI_VERSION
 }
 
+/// Returns a UTF-8 JSON object describing supported ABI v2 capabilities and build metadata.
 #[unsafe(no_mangle)]
 pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
     catch_unwind(AssertUnwindSafe(|| {
@@ -72,7 +113,15 @@ pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
             "stagedExternalTools": true,
             "networkPolicy": true,
             "wasip3Plugins": true,
-            "wasip3Http": true
+            "wasip3Http": true,
+            "hostMounts": true,
+            "overlayCow": true,
+            "snapshots": true,
+            "streamingOutput": true,
+            "shellCommands": true,
+            "shellInterpreters": true,
+            "audit": true,
+            "customDevices": false
         });
         if let Some(sha) = option_env!("NANOCELL_BUILD_GIT_SHA")
             && let Some(obj) = payload.as_object_mut()
