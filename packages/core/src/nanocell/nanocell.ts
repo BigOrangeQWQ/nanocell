@@ -2,6 +2,8 @@ import {
   NativeDeviceRegistryAdapter,
   NativeVfsAdapter,
   NativeWasmEngine,
+  execNativeMonty,
+  execNativeQuickJs,
   getSharedNativeEngine,
   type HostMountInfo,
   type JsAotLoadStats,
@@ -322,6 +324,7 @@ export class Nanocell {
       auditSink: this.auditSink,
       workDir: this.workDir,
       homeDir: this.homeDir,
+      ptcToolsDir: this.ptcToolsDir,
       l3Available: this.l3Available,
       defaultNetwork: this.l3State.runtimeOpts.network,
       maxOpenHandles: this.maxOpenHandles,
@@ -413,25 +416,37 @@ export class Nanocell {
 
   // --- Execution APIs ---
 
-  /** Execute TypeScript/JavaScript code directly on L1 (`@nanocell/runtime-quickjs`). */
+  /** Execute TypeScript/JavaScript code directly via unified Rust `nanocell-core` (QuickJS-NG + Oxc). */
   async execJs(code: string, opts: QuickJsExecOptions = {}): Promise<NanocellJsExecResult> {
-    const res = await this.l1.exec(code, {
+    const runOpts = {
       cwd: this.workDir,
       allowNetwork: this.l3State.runtimeOpts.network,
       ...opts,
       env: { HOME: this.homeDir, ...(opts.env ?? {}) },
-    });
+      nativeVfs: this.nativeExecVfs ?? undefined,
+      onAudit: this.auditSink,
+    };
+    const res =
+      this.nativeExecVfs || this.customNativeEngine
+        ? await this.getNativeEngine().execJs(this.host, code, runOpts)
+        : await execNativeQuickJs(this.host, code, runOpts);
     return { tier: 'l1', ...res };
   }
 
-  /** Execute Python code directly on L1 (`@nanocell/runtime-monty`). */
+  /** Execute Python code directly via unified Rust `nanocell-core` (Monty). */
   async execPy(code: string, opts: MontyExecOptions = {}): Promise<NanocellPyExecResult> {
-    const res = await this.py.exec(code, {
+    const runOpts = {
       cwd: this.workDir,
       allowNetwork: this.l3State.runtimeOpts.network,
       ...opts,
       env: { HOME: this.homeDir, ...(opts.env ?? {}) },
-    });
+      nativeVfs: this.nativeExecVfs ?? undefined,
+      onAudit: this.auditSink,
+    };
+    const res =
+      this.nativeExecVfs || this.customNativeEngine
+        ? await this.getNativeEngine().execPy(this.host, code, runOpts)
+        : await execNativeMonty(this.host, code, runOpts);
     return { tier: 'py', ...res };
   }
 
