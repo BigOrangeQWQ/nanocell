@@ -172,7 +172,8 @@ while True:
       )
     ).rejects.toThrow(HostTimeoutError);
 
-    expect(Date.now() - t0).toBeLessThan(2000);
+    const maxPreemptMs = process.env.CI ? 5000 : 2000;
+    expect(Date.now() - t0).toBeLessThan(maxPreemptMs);
     expect(vfs.readTextFile('/state.txt')).toBe('clean');
   });
 

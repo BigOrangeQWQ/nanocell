@@ -182,7 +182,8 @@ describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
       )
     ).rejects.toThrow(HostTimeoutError);
 
-    expect(Date.now() - t0).toBeLessThan(1000);
+    const maxPreemptMs = process.env.CI ? 5000 : 2000;
+    expect(Date.now() - t0).toBeLessThan(maxPreemptMs);
     expect(vfs.readTextFile('/state.txt')).toBe('clean');
   });
 

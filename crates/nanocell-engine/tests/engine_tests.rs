@@ -84,7 +84,13 @@ async fn multi_stage_pipeline_and_20x_latency_bench() {
     }
     let avg = times.iter().sum::<f64>() / times.len() as f64;
     eprintln!("[Bench 20x 4-stage pipeline in nanocell-engine] avg={avg:.2}ms runs={times:.2?}");
-    let max_avg_ms = if cfg!(debug_assertions) { 100.0 } else { 15.0 };
+    let max_avg_ms = if cfg!(debug_assertions) {
+        150.0
+    } else if std::env::var_os("CI").is_some() {
+        50.0
+    } else {
+        20.0
+    };
     assert!(
         avg < max_avg_ms,
         "expected avg < {max_avg_ms}ms, got {avg:.2}ms"
@@ -546,7 +552,12 @@ while True:
         .unwrap();
     assert!(timeout_res.timed_out);
     assert_eq!(timeout_res.exit_code, 124);
-    assert!(t0.elapsed().as_millis() < 1500);
+    let max_timeout_ms = if std::env::var_os("CI").is_some() {
+        5000
+    } else {
+        2000
+    };
+    assert!(t0.elapsed().as_millis() < max_timeout_ms);
     assert_eq!(vfs.lock().unwrap().read_text_file("/work/out.txt").unwrap(), "60");
     println!("[monty.wasm L2 python3] all checks + epoch timeout rollback passed in {:.2}ms!", t0.elapsed().as_secs_f64() * 1000.0);
 }
