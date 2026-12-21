@@ -35,5 +35,6 @@ pub use pipes::{
 };
 pub use registry::{
     BinarySpec, DEFAULT_MEMORY_LIMIT_BYTES, EngineRegistry, HostCommandFuture, HostCommandHandler,
-    HostCommandRequest, HostCommandResponse, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
+    HostCommandRequest, HostCommandResponse, NativeCommandFuture, NativeCommandHandler,
+    NativeCommandInvocation, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
 };

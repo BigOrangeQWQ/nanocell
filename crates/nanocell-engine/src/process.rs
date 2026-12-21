@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use nanocell_vfs::{FileType, VirtualDeviceRegistry, join_path, normalize_path};
 use tokio::sync::watch;
@@ -16,7 +17,7 @@ use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{BytePipe, PipeReadState, ProgressNotifier};
 use crate::registry::{
     BinarySpec, ChildRunContext, EngineRegistry, HostCommandHandler, HostCommandRequest,
-    extract_exit_code, run_child_component,
+    NativeCommandHandler, NativeCommandInvocation, extract_exit_code, run_child_component,
 };
 
 pub mod bindings {
@@ -195,9 +196,12 @@ pub struct BrushState {
     pub brush_pre: Arc<CommandPre<BrushState>>,
     pub shell_depth: usize,
     pub host_handler: Option<HostCommandHandler>,
+    pub native_commands: Arc<HashMap<String, Option<NativeCommandHandler>>>,
     pub network_policy: Arc<NetworkPolicy>,
     pub network_blocks: Arc<NetworkBlockTracker>,
+    pub max_output_bytes: usize,
     pub memory_limit_bytes: usize,
+    pub deadline: Option<Instant>,
     pub notifier: ProgressNotifier,
     pub progress_rx: watch::Receiver<u64>,
     pub child_abort_handles: Vec<AbortHandle>,
@@ -344,8 +348,23 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn resolve_binary_spec(
+    registry: &EngineRegistry,
+    native_commands: &HashMap<String, Option<NativeCommandHandler>>,
+    cmd_name: &str,
+) -> Option<BinarySpec> {
+    if let Some(override_spec) = native_commands.get(cmd_name) {
+        return override_spec.as_ref().map(|handler| BinarySpec::NativeCommand {
+            handler: Arc::clone(handler),
+            name: cmd_name.to_string(),
+        });
+    }
+    registry.get(cmd_name)
+}
+
 async fn run_which_builtin(
     registry: &EngineRegistry,
+    native_commands: &HashMap<String, Option<NativeCommandHandler>>,
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
@@ -459,7 +478,7 @@ async fn run_which_builtin(
                     }
                 }
             }
-            if matches.is_empty() && registry.has(cmd) {
+            if matches.is_empty() && resolve_binary_spec(registry, native_commands, cmd).is_some() {
                 matches.push(format!("/usr/bin/{cmd}"));
             }
         }
@@ -485,6 +504,7 @@ async fn run_shell_builtin(
     registry: &Arc<EngineRegistry>,
     brush_pre: &Arc<CommandPre<BrushState>>,
     host_handler: &Option<HostCommandHandler>,
+    native_commands: &Arc<HashMap<String, Option<NativeCommandHandler>>>,
     depth: usize,
     ctx: &ChildRunContext,
     cmd_name: &str,
@@ -693,9 +713,12 @@ async fn run_shell_builtin(
         brush_pre: Arc::clone(brush_pre),
         shell_depth: depth + 1,
         host_handler: host_handler.clone(),
+        native_commands: Arc::clone(native_commands),
         network_policy: Arc::clone(&ctx.network_policy),
         network_blocks: Arc::clone(&ctx.network_blocks),
+        max_output_bytes: ctx.max_output_bytes,
         memory_limit_bytes: ctx.memory_limit_bytes,
+        deadline: ctx.deadline,
         notifier,
         progress_rx,
         child_abort_handles: Vec::new(),
@@ -727,6 +750,7 @@ async fn run_env_builtin(
     registry: &Arc<EngineRegistry>,
     brush_pre: &Arc<CommandPre<BrushState>>,
     host_handler: &Option<HostCommandHandler>,
+    native_commands: &Arc<HashMap<String, Option<NativeCommandHandler>>>,
     shell_depth: usize,
     mut ctx: ChildRunContext,
     args: &[String],
@@ -795,7 +819,7 @@ async fn run_env_builtin(
     let sub_args = &args[i + 1..];
     ctx.env = env_map.into_iter().collect();
 
-    match registry.get(sub_cmd) {
+    match resolve_binary_spec(registry, native_commands, sub_cmd) {
         Some(BinarySpec::Direct {
             pre, argv_prefix, ..
         }) => {
@@ -856,14 +880,28 @@ async fn run_env_builtin(
             )
             .await
         }
+        Some(BinarySpec::NativeCommand { handler, .. }) => {
+            handler(NativeCommandInvocation {
+                command: sub_cmd.to_string(),
+                args: sub_args.to_vec(),
+                ctx,
+                stdin: stdin_pipe,
+                stdout: stdout_pipe,
+                stderr: stderr_pipe,
+                extra_fds,
+            })
+            .await
+        }
         Some(BinarySpec::WhichBuiltin) => {
-            run_which_builtin(registry, &ctx, sub_args, &stdout_pipe, &stderr_pipe).await
+            run_which_builtin(registry, native_commands, &ctx, sub_args, &stdout_pipe, &stderr_pipe)
+                .await
         }
         Some(BinarySpec::ShellBuiltin) => {
             run_shell_builtin(
                 registry,
                 brush_pre,
                 host_handler,
+                native_commands,
                 shell_depth,
                 &ctx,
                 sub_cmd,
@@ -1022,6 +1060,7 @@ async fn run_xargs_invocation(
     registry: &Arc<EngineRegistry>,
     brush_pre: &Arc<CommandPre<BrushState>>,
     host_handler: &Option<HostCommandHandler>,
+    native_commands: &Arc<HashMap<String, Option<NativeCommandHandler>>>,
     shell_depth: usize,
     ctx: &ChildRunContext,
     cmd_name: &str,
@@ -1032,7 +1071,7 @@ async fn run_xargs_invocation(
     let empty_stdin = BytePipe::from_bytes(&[]);
     let extra_fds = BTreeMap::new();
 
-    match registry.get(cmd_name) {
+    match resolve_binary_spec(registry, native_commands, cmd_name) {
         Some(BinarySpec::Direct {
             pre, argv_prefix, ..
         }) => match pre.resolve().await {
@@ -1132,6 +1171,7 @@ async fn run_xargs_invocation(
                 registry,
                 brush_pre,
                 host_handler,
+                native_commands,
                 shell_depth,
                 ctx.clone(),
                 sub_args,
@@ -1144,13 +1184,15 @@ async fn run_xargs_invocation(
             .await
         }
         Some(BinarySpec::WhichBuiltin) => {
-            run_which_builtin(registry, ctx, sub_args, &stdout_pipe, &stderr_pipe).await
+            run_which_builtin(registry, native_commands, ctx, sub_args, &stdout_pipe, &stderr_pipe)
+                .await
         }
         Some(BinarySpec::ShellBuiltin) => {
             run_shell_builtin(
                 registry,
                 brush_pre,
                 host_handler,
+                native_commands,
                 shell_depth,
                 ctx,
                 cmd_name,
@@ -1172,6 +1214,18 @@ async fn run_xargs_invocation(
                 stderr_pipe,
                 extra_fds,
             )
+            .await
+        }
+        Some(BinarySpec::NativeCommand { handler, .. }) => {
+            handler(NativeCommandInvocation {
+                command: cmd_name.to_string(),
+                args: sub_args.to_vec(),
+                ctx: ctx.clone(),
+                stdin: empty_stdin,
+                stdout: stdout_pipe,
+                stderr: stderr_pipe,
+                extra_fds,
+            })
             .await
         }
         _ => {
@@ -1219,6 +1273,7 @@ async fn run_xargs_builtin(
     registry: &Arc<EngineRegistry>,
     brush_pre: &Arc<CommandPre<BrushState>>,
     host_handler: &Option<HostCommandHandler>,
+    native_commands: &Arc<HashMap<String, Option<NativeCommandHandler>>>,
     shell_depth: usize,
     ctx: &ChildRunContext,
     args: &[String],
@@ -1510,6 +1565,7 @@ async fn run_xargs_builtin(
                 registry,
                 brush_pre,
                 host_handler,
+                native_commands,
                 shell_depth,
                 ctx,
                 &cmd_name,
@@ -1539,6 +1595,7 @@ async fn run_xargs_builtin(
         let reg = Arc::clone(registry);
         let bp = Arc::clone(brush_pre);
         let hh = host_handler.clone();
+        let nc = Arc::clone(native_commands);
         let c = ctx.clone();
         let cmd = cmd_name.clone();
         let out_pipe = stdout_pipe.clone();
@@ -1563,6 +1620,7 @@ async fn run_xargs_builtin(
                 &reg,
                 &bp,
                 &hh,
+                &nc,
                 shell_depth,
                 &c,
                 &cmd,
@@ -1607,9 +1665,9 @@ impl process::Host for BrushState {
         if let Some((interpreter, args)) = resolve_shebang_program(&self.fs.vfs, &req) {
             cmd_name = interpreter;
             req.args = args;
-            binary_spec = self.registry.get(&cmd_name);
+            binary_spec = resolve_binary_spec(&self.registry, &self.native_commands, &cmd_name);
         } else {
-            binary_spec = self.registry.get(&cmd_name);
+            binary_spec = resolve_binary_spec(&self.registry, &self.native_commands, &cmd_name);
         }
 
         if binary_spec.is_none() && self.host_handler.is_none() {
@@ -1717,7 +1775,9 @@ impl process::Host for BrushState {
                 cwd,
                 env: req.env.clone(),
                 max_open_handles: self.fs.max_open_handles,
+                max_output_bytes: self.max_output_bytes,
                 memory_limit_bytes: self.memory_limit_bytes,
+                deadline: self.deadline,
                 network_policy: Arc::clone(&self.network_policy),
                 network_blocks: Arc::clone(&self.network_blocks),
             };
@@ -1727,6 +1787,7 @@ impl process::Host for BrushState {
             let brush_pre_for_task = Arc::clone(&self.brush_pre);
             let shell_depth = self.shell_depth;
             let host_handler_for_task = self.host_handler.clone();
+            let native_commands_for_task = Arc::clone(&self.native_commands);
             let cmd_name_for_task = cmd_name.clone();
 
             tokio::spawn(async move {
@@ -1904,6 +1965,7 @@ impl process::Host for BrushState {
                             &registry_for_task,
                             &brush_pre_for_task,
                             &host_handler_for_task,
+                            &native_commands_for_task,
                             shell_depth,
                             child_ctx,
                             &req_args,
@@ -1920,6 +1982,7 @@ impl process::Host for BrushState {
                             &registry_for_task,
                             &brush_pre_for_task,
                             &host_handler_for_task,
+                            &native_commands_for_task,
                             shell_depth,
                             &child_ctx,
                             &req_args,
@@ -1932,6 +1995,7 @@ impl process::Host for BrushState {
                     BinarySpec::WhichBuiltin => {
                         run_which_builtin(
                             &registry_for_task,
+                            &native_commands_for_task,
                             &child_ctx,
                             &req_args,
                             &stdout_for_task,
@@ -1944,6 +2008,7 @@ impl process::Host for BrushState {
                             &registry_for_task,
                             &brush_pre_for_task,
                             &host_handler_for_task,
+                            &native_commands_for_task,
                             shell_depth,
                             &child_ctx,
                             &cmd_name_for_task,
@@ -1965,6 +2030,18 @@ impl process::Host for BrushState {
                             stderr_for_task.clone(),
                             extra_fds_child,
                         )
+                        .await
+                    }
+                    BinarySpec::NativeCommand { handler, .. } => {
+                        handler(NativeCommandInvocation {
+                            command: cmd_name_for_task,
+                            args: req_args,
+                            ctx: child_ctx,
+                            stdin: stdin_for_task.clone(),
+                            stdout: stdout_for_task.clone(),
+                            stderr: stderr_for_task.clone(),
+                            extra_fds: extra_fds_child,
+                        })
                         .await
                     }
                 };
