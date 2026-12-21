@@ -125,10 +125,12 @@ impl Default for StagingLimits {
 }
 
 /// Declarative registration contract for a heavy external host tool.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StagedToolSpec {
     pub name: String,
+    #[serde(default = "default_staged_namespace", alias = "tag")]
+    pub namespace: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default = "default_schema")]
@@ -143,15 +145,23 @@ fn default_schema() -> Value {
     serde_json::json!({ "type": "object", "properties": {} })
 }
 
+fn default_staged_namespace() -> Option<String> {
+    None
+}
+
 impl StagedToolSpec {
     /// Convert this staged external tool into a [`PtcToolSpec`] for unified stub generation.
     pub fn to_ptc_spec(&self) -> PtcToolSpec {
         PtcToolSpec {
             name: self.name.clone(),
+            namespace: self.namespace.clone(),
+            namespace_description: None,
             description: self.description.clone(),
             parameters_schema: self.parameters_schema.clone(),
+            output_schema: None,
             returns_binary: false,
             max_binary_input_bytes: None,
+            preset: false,
         }
     }
 }
@@ -1246,6 +1256,7 @@ mod tests {
         let registry = StagedToolRegistry::new(None);
         registry.upsert_specs(vec![StagedToolSpec {
             name: "upper_file".to_string(),
+            namespace: None,
             description: "Uppercase file via external tool".to_string(),
             parameters_schema: serde_json::json!({ "type": "object" }),
             path_fields: vec![
@@ -1315,6 +1326,7 @@ mod tests {
         let registry = StagedToolRegistry::new(None);
         registry.upsert_specs(vec![StagedToolSpec {
             name: "probe".to_string(),
+            namespace: None,
             description: "probe".to_string(),
             parameters_schema: serde_json::json!({ "type": "object" }),
             path_fields: vec![StagedPathField {
@@ -1369,6 +1381,7 @@ mod tests {
         let registry = StagedToolRegistry::new(None);
         registry.upsert_specs(vec![StagedToolSpec {
             name: "dir_tool".to_string(),
+            namespace: None,
             description: "Process input dir into output dir".to_string(),
             parameters_schema: serde_json::json!({ "type": "object" }),
             path_fields: vec![
@@ -1444,6 +1457,7 @@ mod tests {
         let timeout_reg = StagedToolRegistry::new(None);
         timeout_reg.upsert_specs(vec![StagedToolSpec {
             name: "slow_staged".to_string(),
+            namespace: None,
             description: "Slow tool".to_string(),
             parameters_schema: serde_json::json!({ "type": "object" }),
             path_fields: Vec::new(),

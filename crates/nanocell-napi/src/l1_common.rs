@@ -1,9 +1,16 @@
+use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use nanocell_core::{L1AbortHandle, L1VfsOps, SharedVfsL1Adapter};
+use nanocell_core::{
+    L1AbortHandle, L1VfsOps, PtcJsonParseOptions, PtcRenderedCatalog, PtcToolHandler,
+    PtcToolRequest, PtcToolResponse, PtcToolSpec, PtcUsageSnapshot, PtcUsageTracker,
+    SharedVfsL1Adapter, generate_ptc_tool_files as core_generate_ptc_tool_files,
+    generate_python_stubs, generate_typescript_stubs,
+    parse_ptc_tools_json as core_parse_ptc_tools_json,
+};
 use nanocell_vfs::{FileType, VfsDirent, VfsError, VfsErrorCode, VfsResult, VfsStat};
 
 use crate::vfs::NativeVfs;
@@ -318,5 +325,276 @@ pub(crate) fn build_l1_vfs(
             Status::InvalidArg,
             format!("{fn_name} requires either a NativeVfs handle or a vfsBridge callback"),
         ))
+    }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct JsPtcToolSpec {
+    pub name: String,
+    pub namespace: Option<String>,
+    pub namespace_description: Option<String>,
+    pub description: Option<String>,
+    pub parameters_schema_json: Option<String>,
+    pub output_schema_json: Option<String>,
+    pub returns_binary: Option<bool>,
+    pub max_binary_input_bytes: Option<u32>,
+    pub preset: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsPtcToolRequest {
+    pub tool: String,
+    pub namespace: String,
+    pub name: String,
+    pub args_json: String,
+    pub binary_input: Option<Buffer>,
+    pub cwd: String,
+}
+
+#[napi(object)]
+pub struct JsPtcToolResponse {
+    pub ok: bool,
+    pub kind: Option<String>,
+    pub data_json: Option<String>,
+    pub text: Option<String>,
+    pub binary: Option<Buffer>,
+    pub media_type: Option<String>,
+    pub error: Option<String>,
+}
+
+pub(crate) type JsPtcTsfn = ThreadsafeFunction<
+    JsPtcToolRequest,
+    Promise<Option<JsPtcToolResponse>>,
+    JsPtcToolRequest,
+    Status,
+    false,
+>;
+
+pub(crate) fn js_specs_to_core(specs: Vec<JsPtcToolSpec>) -> Result<Vec<PtcToolSpec>> {
+    let mut out = Vec::with_capacity(specs.len());
+    for s in specs {
+        let parameters_schema = match s.parameters_schema_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|e| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!("Invalid parametersSchemaJson for PTC tool '{}': {e}", s.name),
+                    )
+                })?,
+            _ => serde_json::json!({ "type": "object", "properties": {} }),
+        };
+        let output_schema = match s.output_schema_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!("Invalid outputSchemaJson for PTC tool '{}': {e}", s.name),
+                    )
+                })?)
+            }
+            _ => None,
+        };
+        out.push(PtcToolSpec {
+            name: s.name,
+            namespace: s.namespace,
+            namespace_description: s.namespace_description,
+            description: s.description.unwrap_or_default(),
+            parameters_schema,
+            output_schema,
+            returns_binary: s.returns_binary.unwrap_or(false),
+            max_binary_input_bytes: s.max_binary_input_bytes.map(|n| n as usize),
+            preset: s.preset.unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_usage_tracker(usage_json: Option<&str>) -> Result<Option<Arc<PtcUsageTracker>>> {
+    match usage_json {
+        Some(raw) if !raw.trim().is_empty() => {
+            let snap: PtcUsageSnapshot = serde_json::from_str(raw).map_err(|e| {
+                Error::new(
+                    Status::InvalidArg,
+                    format!("Invalid ptcUsageJson snapshot: {e}"),
+                )
+            })?;
+            Ok(Some(Arc::new(PtcUsageTracker::from_snapshot(snap))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn make_ptc_handler(tsfn: Option<JsPtcTsfn>) -> Option<PtcToolHandler> {
+    tsfn.map(|f| {
+        let f = Arc::new(f);
+        let handler: PtcToolHandler = Arc::new(move |req: PtcToolRequest| {
+            let f = Arc::clone(&f);
+            Box::pin(async move {
+                let args_json =
+                    serde_json::to_string(&req.args).unwrap_or_else(|_| "{}".to_string());
+                let js_req = JsPtcToolRequest {
+                    tool: req.tool.clone(),
+                    namespace: req.namespace.clone(),
+                    name: req.name.clone(),
+                    args_json,
+                    binary_input: req.binary_input.map(Buffer::from),
+                    cwd: req.cwd,
+                };
+                let promise = match f.call_async(js_req).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Some(PtcToolResponse::err(format!(
+                            "PTC host callback dispatch failed: {e}"
+                        )));
+                    }
+                };
+                let resp_opt = match promise.await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Some(PtcToolResponse::err(e.reason));
+                    }
+                };
+                resp_opt.map(|resp| {
+                    if !resp.ok {
+                        return PtcToolResponse::err(
+                            resp.error
+                                .or(resp.text)
+                                .unwrap_or_else(|| "PTC tool error".to_string()),
+                        );
+                    }
+                    let kind = resp.kind.as_deref().unwrap_or("");
+                    if kind == "binary" || (kind.is_empty() && resp.binary.is_some()) {
+                        let data = resp
+                            .binary
+                            .map(|b| b.as_ref().to_vec())
+                            .unwrap_or_default();
+                        let media_type = resp
+                            .media_type
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "application/octet-stream".to_string());
+                        return PtcToolResponse::ok_binary(media_type, data);
+                    }
+                    if kind == "text" || (kind.is_empty() && resp.data_json.is_none() && resp.text.is_some()) {
+                        return PtcToolResponse::ok_text(resp.text.unwrap_or_default());
+                    }
+                    let raw = resp.data_json.as_deref().unwrap_or("null");
+                    match serde_json::from_str::<serde_json::Value>(raw) {
+                        Ok(v) => PtcToolResponse::ok_json(v),
+                        Err(e) => PtcToolResponse::err(format!(
+                            "PTC host tool returned invalid JSON: {e}"
+                        )),
+                    }
+                })
+            })
+        });
+        handler
+    })
+}
+
+/// Generate TypeScript (`"ts"`) or Python (`"py"`) ambient stubs from PTC tool declarations.
+#[napi]
+pub fn generate_ptc_stubs(specs: Vec<JsPtcToolSpec>, language: String) -> Result<String> {
+    let core_specs = js_specs_to_core(specs)?;
+    if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+        Ok(generate_python_stubs(&core_specs))
+    } else {
+        Ok(generate_typescript_stubs(&core_specs))
+    }
+}
+
+/// Generate the virtual `<homeDir>/nanocell/tools` file map (`index.d.ts`, `__init__.pyi`,
+/// and per-namespace `<namespace>.d.ts` + `<namespace>.pyi` declarations).
+#[napi]
+pub fn generate_ptc_tool_files(specs: Vec<JsPtcToolSpec>) -> Result<HashMap<String, String>> {
+    let core_specs = js_specs_to_core(specs)?;
+    Ok(core_generate_ptc_tool_files(&core_specs)
+        .into_iter()
+        .collect())
+}
+
+/// Parse multi-format JSON tool & MCP definitions (OpenAI, Anthropic, MCP server/tool, Nanocell)
+/// into normalized `JsPtcToolSpec` descriptors.
+#[napi]
+pub fn parse_ptc_tools_json(
+    raw_json: String,
+    default_namespace: Option<String>,
+    default_namespace_description: Option<String>,
+    preset: Option<bool>,
+) -> Result<Vec<JsPtcToolSpec>> {
+    let parsed = core_parse_ptc_tools_json(
+        &raw_json,
+        &PtcJsonParseOptions {
+            default_namespace,
+            default_namespace_description,
+            preset: preset.unwrap_or(false),
+        },
+    )
+    .map_err(|e| Error::new(Status::InvalidArg, e))?;
+    Ok(parsed
+        .into_iter()
+        .map(|s| JsPtcToolSpec {
+            name: s.name,
+            namespace: s.namespace,
+            namespace_description: s.namespace_description,
+            description: if s.description.is_empty() {
+                None
+            } else {
+                Some(s.description)
+            },
+            parameters_schema_json: Some(s.parameters_schema.to_string()),
+            output_schema_json: s.output_schema.map(|v| v.to_string()),
+            returns_binary: Some(s.returns_binary),
+            max_binary_input_bytes: s.max_binary_input_bytes.and_then(|v| u32::try_from(v).ok()),
+            preset: Some(s.preset),
+        })
+        .collect())
+}
+
+/// Render progressive-disclosure `ptc.all()` output (`"ts"` or `"py"`) given specs and optional usage snapshot JSON.
+#[napi]
+pub fn render_ptc_all(
+    specs: Vec<JsPtcToolSpec>,
+    language: String,
+    usage_json: Option<String>,
+    display_tools_dir: Option<String>,
+) -> Result<String> {
+    let core_specs = js_specs_to_core(specs)?;
+    let dir = display_tools_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("~/nanocell/tools");
+    let catalog = PtcRenderedCatalog::build(&core_specs, dir);
+    let usage = match usage_json.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<PtcUsageSnapshot>(raw)
+            .map_err(|e| Error::new(Status::InvalidArg, format!("Invalid usageJson: {e}")))?,
+        _ => PtcUsageSnapshot::default(),
+    };
+    if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+        Ok(catalog.render_py_all(&usage))
+    } else {
+        Ok(catalog.render_ts_all(&usage))
+    }
+}
+
+/// Render `ptc.list(namespace)` output (`"ts"` or `"py"`) for a single namespace.
+#[napi]
+pub fn render_ptc_namespace(
+    specs: Vec<JsPtcToolSpec>,
+    namespace: String,
+    language: String,
+    display_tools_dir: Option<String>,
+) -> Result<String> {
+    let core_specs = js_specs_to_core(specs)?;
+    let dir = display_tools_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("~/nanocell/tools");
+    let catalog = PtcRenderedCatalog::build(&core_specs, dir);
+    let usage = PtcUsageSnapshot::default();
+    if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+        Ok(catalog.lookup_py_list(Some(&namespace), &usage))
+    } else {
+        Ok(catalog.lookup_ts_list(Some(&namespace), &usage))
     }
 }

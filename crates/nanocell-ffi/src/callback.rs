@@ -287,6 +287,8 @@ unsafe fn install_ptc_handler(
                     Box::pin(async move {
                         let meta_json = serde_json::json!({
                             "tool": req.tool,
+                            "namespace": req.namespace,
+                            "name": req.name,
                             "args": req.args,
                             "cwd": req.cwd,
                         })

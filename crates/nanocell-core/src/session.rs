@@ -15,9 +15,9 @@ use nanocell_engine::{
     NanocellEngine, NetworkPolicy, SharedVfs, build_device_policy_checker,
 };
 use nanocell_vfs::{
-    FsAccessLevel, FsPolicyRule, MkdirOptions, PolicyVfs, PolicyVfsOptions, RmOptions, SqliteVfs,
-    SqliteVfsOptions, Vfs, VfsDirent, VfsError, VfsErrorCode, VfsQuota, VfsResult, VfsStat,
-    WriteFileOptions,
+    FsAccessLevel, FsPolicyRule, MkdirOptions, MountVfs, PolicyVfs, PolicyVfsOptions, RmOptions,
+    SharedMountVfs, SqliteVfs, SqliteVfsOptions, Vfs, VfsDirent, VfsError, VfsErrorCode, VfsQuota,
+    VfsResult, VfsStat, WriteFileOptions, normalize_path,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,9 +27,10 @@ use crate::monty::{
     exec_monty,
 };
 use crate::ptc::{
-    DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcRegistry, PtcToolHandler,
-    PtcToolRequest, PtcToolSpec, build_bash_ptc_bridge, generate_python_stubs,
-    generate_typescript_stubs,
+    DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcJsonParseOptions,
+    PtcRegistry, PtcToolHandler, PtcToolRequest, PtcToolSpec, PtcUsageSnapshot,
+    generate_ptc_tool_files, generate_python_stubs, generate_typescript_stubs,
+    parse_ptc_tools_json, parse_ptc_tools_value,
 };
 use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
@@ -108,6 +109,10 @@ pub struct SessionConfig {
     /// Working directory inside the VFS. Default: `"/work"`.
     #[serde(default = "default_work_dir")]
     pub work_dir: String,
+    /// Home directory (`$HOME` / `~`) inside the VFS; PTC `.d.ts`/`.pyi` stubs are virtually
+    /// mounted read-only at `<homeDir>/nanocell/tools`. Default: `"/root"`.
+    #[serde(default = "default_home_dir")]
+    pub home_dir: String,
     /// Optional VFS storage quota (max total bytes, max files, max single file size).
     pub quota: Option<VfsQuota>,
     /// Optional path access policy rules (`rw`, `ro`, `deny`).
@@ -130,10 +135,19 @@ pub struct SessionConfig {
     /// `maxBinaryInputBytes` unset. Default: 16 MiB.
     #[serde(default)]
     pub max_ptc_binary_input_bytes: Option<usize>,
+    /// Optional initial pre-registered PTC tools (`preset: true`, excluded from call counting
+    /// and always expanded first in `ptc.all()`). Accepts any JSON tool/MCP format supported by
+    /// [`parse_ptc_tools_value`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_ptc_tools: Option<serde_json::Value>,
 }
 
 fn default_work_dir() -> String {
     "/work".to_string()
+}
+
+fn default_home_dir() -> String {
+    "/root".to_string()
 }
 
 fn default_rw() -> FsAccessLevel {
@@ -145,6 +159,7 @@ impl Default for SessionConfig {
         Self {
             sqlite_filename: None,
             work_dir: default_work_dir(),
+            home_dir: default_home_dir(),
             quota: None,
             policy_rules: Vec::new(),
             default_access: FsAccessLevel::Rw,
@@ -153,6 +168,7 @@ impl Default for SessionConfig {
             max_output_bytes: None,
             max_concurrent_ptc: None,
             max_ptc_binary_input_bytes: None,
+            preset_ptc_tools: None,
         }
     }
 }
@@ -337,6 +353,24 @@ impl NanocellRuntime {
             );
         }
 
+        let home_dir = resolve_vfs_path("/", &config.home_dir)
+            .map_err(|e| format!("invalid homeDir '{}': {e}", config.home_dir))?;
+        if home_dir != "/" && !sqlite.exists(&home_dir) {
+            sqlite
+                .mkdir(
+                    &home_dir,
+                    MkdirOptions {
+                        recursive: true,
+                        mode: None,
+                    },
+                )
+                .map_err(|e| format!("failed to create homeDir '{home_dir}': {e}"))?;
+        }
+        let ptc_tools_dir = resolve_vfs_path(&home_dir, "nanocell/tools")
+            .map_err(|e| format!("invalid ptc tools dir under '{home_dir}': {e}"))?;
+
+        let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(sqlite))));
+
         let device_policy = if !config.policy_rules.is_empty() {
             Some(build_device_policy_checker(config.policy_rules.clone(), None))
         } else {
@@ -346,10 +380,22 @@ impl NanocellRuntime {
         let boxed: Box<dyn Vfs> = if !config.policy_rules.is_empty()
             || config.default_access != FsAccessLevel::Rw
         {
+            let mut effective_rules = config.policy_rules.clone();
+            let has_explicit_tools_rule = effective_rules.iter().any(|r| {
+                normalize_path(&r.prefix)
+                    .ok()
+                    .is_some_and(|p| p == ptc_tools_dir)
+            });
+            if !has_explicit_tools_rule {
+                effective_rules.push(FsPolicyRule {
+                    prefix: ptc_tools_dir.clone(),
+                    access: FsAccessLevel::Ro,
+                });
+            }
             let policy = PolicyVfs::new(
-                sqlite,
+                SharedMountVfs(Arc::clone(&mount_root)),
                 PolicyVfsOptions {
-                    rules: config.policy_rules.clone(),
+                    rules: effective_rules,
                     default_access: config.default_access,
                     on_audit: None,
                 },
@@ -357,7 +403,7 @@ impl NanocellRuntime {
             .map_err(|e| format!("failed to initialize PolicyVfs: {e}"))?;
             Box::new(policy)
         } else {
-            Box::new(sqlite)
+            Box::new(SharedMountVfs(Arc::clone(&mount_root)))
         };
 
         let vfs: SharedVfs = Arc::new(Mutex::new(boxed));
@@ -370,11 +416,14 @@ impl NanocellRuntime {
             .max_ptc_binary_input_bytes
             .unwrap_or(DEFAULT_MAX_PTC_BINARY_INPUT_BYTES);
 
-        Ok(NanocellSession {
+        let sess = NanocellSession {
             engine: Arc::clone(&self.engine),
             vfs,
+            mount_root,
             device_policy,
             work_dir,
+            home_dir,
+            ptc_tools_dir,
             network_policy: RwLock::new(Arc::new(config.network_policy)),
             ptc_registry: Arc::new(PtcRegistry::with_limits(
                 max_concurrent_ptc,
@@ -388,7 +437,19 @@ impl NanocellRuntime {
             default_max_output_bytes: config
                 .max_output_bytes
                 .unwrap_or(DEFAULT_QUICKJS_MAX_OUTPUT_BYTES),
-        })
+        };
+        if let Some(preset_val) = config.preset_ptc_tools.as_ref() {
+            let preset_specs = parse_ptc_tools_value(
+                preset_val,
+                &PtcJsonParseOptions {
+                    preset: true,
+                    ..PtcJsonParseOptions::default()
+                },
+            )?;
+            sess.ptc_registry.upsert_specs(preset_specs);
+        }
+        sess.sync_ptc_virtual_dir();
+        Ok(sess)
     }
 }
 
@@ -402,8 +463,11 @@ struct ActiveExecEntry {
 pub struct NanocellSession {
     engine: Arc<NanocellEngine>,
     vfs: SharedVfs,
+    mount_root: Arc<Mutex<MountVfs>>,
     device_policy: Option<DevicePolicyChecker>,
     work_dir: String,
+    home_dir: String,
+    ptc_tools_dir: String,
     network_policy: RwLock<Arc<NetworkPolicy>>,
     ptc_registry: Arc<PtcRegistry>,
     staged_registry: Arc<StagedToolRegistry>,
@@ -419,8 +483,23 @@ impl NanocellSession {
         &self.work_dir
     }
 
+    pub fn home_dir(&self) -> &str {
+        &self.home_dir
+    }
+
+    pub fn ptc_tools_dir(&self) -> &str {
+        &self.ptc_tools_dir
+    }
+
     pub fn shared_vfs(&self) -> SharedVfs {
         Arc::clone(&self.vfs)
+    }
+
+    fn sync_ptc_virtual_dir(&self) {
+        let files = generate_ptc_tool_files(&self.all_tool_specs());
+        if let Ok(mut mount) = self.mount_root.lock() {
+            let _ = mount.mount_virtual_files(&self.ptc_tools_dir, files, 0o644);
+        }
     }
 
     /// Hot-update the outbound network policy for subsequent executions in this session.
@@ -437,14 +516,54 @@ impl NanocellSession {
             .unwrap_or_else(|_| Arc::new(NetworkPolicy::default()))
     }
 
+    /// Register or update initial pre-registered (`preset: true`) PTC tool specifications.
+    pub fn register_preset_ptc_tools(&self, mut specs: Vec<PtcToolSpec>) {
+        for s in &mut specs {
+            s.preset = true;
+        }
+        self.ptc_registry.upsert_specs(specs);
+        self.sync_ptc_virtual_dir();
+    }
+
+    /// Parse and register/update PTC tools or MCP server bundles from JSON.
+    pub fn register_ptc_tools_json(
+        &self,
+        raw_json: &str,
+        opts: &PtcJsonParseOptions,
+    ) -> Result<usize, String> {
+        let specs = parse_ptc_tools_json(raw_json, opts)?;
+        let count = specs.len();
+        self.register_ptc_tools(specs);
+        Ok(count)
+    }
+
+    /// Parse and atomically replace all PTC tools from JSON.
+    pub fn replace_ptc_tools_json(
+        &self,
+        raw_json: &str,
+        opts: &PtcJsonParseOptions,
+    ) -> Result<usize, String> {
+        let specs = parse_ptc_tools_json(raw_json, opts)?;
+        let count = specs.len();
+        self.replace_ptc_tools(specs);
+        Ok(count)
+    }
+
+    /// Return a snapshot of current PTC tool call counts and recency weights.
+    pub fn ptc_usage_snapshot(&self) -> PtcUsageSnapshot {
+        self.ptc_registry.usage_snapshot()
+    }
+
     /// Register or update PTC tool specifications.
     pub fn register_ptc_tools(&self, specs: Vec<PtcToolSpec>) {
         self.ptc_registry.upsert_specs(specs);
+        self.sync_ptc_virtual_dir();
     }
 
     /// Atomically replace all registered PTC tool specifications (empty `Vec` clears all).
     pub fn replace_ptc_tools(&self, specs: Vec<PtcToolSpec>) {
         self.ptc_registry.replace_specs(specs);
+        self.sync_ptc_virtual_dir();
     }
 
     /// Set the callback invoked when sandbox code calls a registered PTC tool.
@@ -455,11 +574,13 @@ impl NanocellSession {
     /// Register or update staged external heavy tools.
     pub fn register_staged_tools(&self, specs: Vec<StagedToolSpec>) {
         self.staged_registry.upsert_specs(specs);
+        self.sync_ptc_virtual_dir();
     }
 
     /// Atomically replace all registered staged external tools (empty `Vec` clears all).
     pub fn replace_staged_tools(&self, specs: Vec<StagedToolSpec>) {
         self.staged_registry.replace_specs(specs);
+        self.sync_ptc_virtual_dir();
     }
 
     /// Set the callback invoked by the staged external tool bridge after VFS export.
@@ -478,7 +599,8 @@ impl NanocellSession {
     pub fn all_tool_specs(&self) -> Vec<PtcToolSpec> {
         let mut specs = self.ptc_registry.list_specs();
         for staged in self.staged_registry.list_ptc_specs() {
-            if !specs.iter().any(|s| s.name == staged.name) {
+            let key = staged.catalog_key();
+            if !specs.iter().any(|s| s.catalog_key() == key) {
                 specs.push(staged);
             }
         }
@@ -519,9 +641,18 @@ impl NanocellSession {
             let ptc = Arc::clone(&ptc);
             let cancel = exec_cancel.child();
             Box::pin(async move {
-                if staged.has_tool(&req.tool) {
+                let staged_key = if staged.has_tool(&req.tool) {
+                    Some(req.tool.clone())
+                } else if staged.has_tool(&req.name) {
+                    Some(req.name.clone())
+                } else {
+                    None
+                };
+                if let Some(st_name) = staged_key {
+                    ptc.usage_tracker()
+                        .record_call(&format!("{}.{}", req.namespace, req.name));
                     return staged
-                        .try_execute_with_cancel(&vfs, &req.tool, req.args, &req.cwd, Some(cancel))
+                        .try_execute_with_cancel(&vfs, &st_name, req.args, &req.cwd, Some(cancel))
                         .await;
                 }
                 if ptc.has_tool(&req.tool) {
@@ -556,11 +687,9 @@ impl NanocellSession {
             Some(ms) => Some(ms),
             None => Some(60_000),
         };
-        let ptc_names: Vec<String> = self
-            .all_tool_specs()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        let all_specs = self.all_tool_specs();
+        let ptc_names: Vec<String> = all_specs.iter().map(|s| s.name.clone()).collect();
+        let ptc_usage = self.ptc_registry.usage_tracker();
         let effective_abort = abort.unwrap_or_else(|| CombinedAbortHandle {
             l1: L1AbortHandle::new(),
             l2: self.engine.create_abort_handle(),
@@ -582,7 +711,11 @@ impl NanocellSession {
             cancel: exec_cancel.clone(),
         };
         let unified_ptc = self.build_unified_ptc_handler(exec_cancel.clone());
-        let legacy_cli = self.cli_handler.read().ok().and_then(|g| g.clone());
+        let cli_handler = self.cli_handler.read().ok().and_then(|g| g.clone());
+        let mut exec_env = req.env;
+        exec_env
+            .entry("HOME".to_string())
+            .or_insert_with(|| self.home_dir.clone());
 
         match req.tier {
             ExecTier::Ts | ExecTier::Js => {
@@ -590,6 +723,7 @@ impl NanocellSession {
                 let filename = req.filename.unwrap_or_else(|| format!("main.{lang}"));
                 let mut snap_guard = AtomicSnapshotGuard::enter(&self.vfs, req.atomic)?;
                 let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&self.vfs)));
+                let net_policy = self.network_policy();
                 let res = exec_quickjs(
                     req.code,
                     l1_vfs,
@@ -597,11 +731,14 @@ impl NanocellSession {
                         language: lang.to_string(),
                         cwd,
                         filename: filename.clone(),
-                        env: req.env,
+                        env: exec_env,
                         stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
                         argv: vec![filename],
-                        cli_tool_names: ptc_names.clone(),
                         ptc_tool_names: ptc_names,
+                        ptc_specs: all_specs,
+                        ptc_usage: Some(ptc_usage),
+                        record_usage_on_dispatch: false,
+                        ptc_tools_display_dir: "~/nanocell/tools".to_string(),
                         timeout_ms: effective_timeout_ms,
                         memory_limit_bytes: req
                             .memory_limit_bytes
@@ -611,12 +748,10 @@ impl NanocellSession {
                         max_output_bytes: max_output,
                         on_stdout_chunk: None,
                         on_stderr_chunk: None,
-                        cli_handler: Some(build_bash_ptc_bridge(
-                            Arc::clone(&unified_ptc),
-                            legacy_cli,
-                        )),
                         ptc_handler: Some(unified_ptc),
                         abort_handle: Some(effective_abort.l1.clone()),
+                        allow_network: net_policy.allow_network,
+                        network_policy: Some(net_policy),
                         wrap_async_iife: true,
                     },
                 )
@@ -647,26 +782,30 @@ impl NanocellSession {
                     timed_out: res.timed_out,
                     aborted: res.aborted,
                     duration_ms: res.duration_ms,
-                    network_blocked_count: 0,
-                    network_blocked_targets: Vec::new(),
+                    network_blocked_count: res.network_blocked_count,
+                    network_blocked_targets: res.network_blocked_targets,
                 })
             }
             ExecTier::Py => {
                 let script_name = req.filename.unwrap_or_else(|| "main.py".to_string());
                 let mut snap_guard = AtomicSnapshotGuard::enter(&self.vfs, req.atomic)?;
                 let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&self.vfs)));
+                let net_policy = self.network_policy();
                 let res = exec_monty(
                     req.code,
                     l1_vfs,
                     MontyExecOptions {
                         cwd,
                         script_name: script_name.clone(),
-                        env: req.env,
+                        env: exec_env,
                         stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
                         argv: vec![script_name],
                         inputs_json: None,
-                        cli_tool_names: ptc_names.clone(),
                         ptc_tool_names: ptc_names,
+                        ptc_specs: all_specs,
+                        ptc_usage: Some(ptc_usage),
+                        record_usage_on_dispatch: false,
+                        ptc_tools_display_dir: "~/nanocell/tools".to_string(),
                         timeout_ms: effective_timeout_ms,
                         memory_limit_bytes: req
                             .memory_limit_bytes
@@ -676,12 +815,10 @@ impl NanocellSession {
                         max_output_bytes: max_output,
                         on_stdout_chunk: None,
                         on_stderr_chunk: None,
-                        cli_handler: Some(build_bash_ptc_bridge(
-                            Arc::clone(&unified_ptc),
-                            legacy_cli,
-                        )),
                         ptc_handler: Some(unified_ptc),
                         abort_handle: Some(effective_abort.l1.clone()),
+                        allow_network: net_policy.allow_network,
+                        network_policy: Some(net_policy),
                     },
                 )
                 .await;
@@ -711,16 +848,15 @@ impl NanocellSession {
                     timed_out: res.timed_out,
                     aborted: res.aborted,
                     duration_ms: res.duration_ms,
-                    network_blocked_count: 0,
-                    network_blocked_targets: Vec::new(),
+                    network_blocked_count: res.network_blocked_count,
+                    network_blocked_targets: res.network_blocked_targets,
                 })
             }
             ExecTier::Auto | ExecTier::Bash => {
                 let net_policy = self.network_policy();
-                let bridge = build_bash_ptc_bridge(unified_ptc, legacy_cli);
                 let exec_opts = ExecOptions {
                     cwd,
-                    env: req.env,
+                    env: exec_env,
                     stdin: stdin_bytes,
                     timeout_ms: effective_timeout_ms,
                     abort_handle: Some(effective_abort.l2.clone()),
@@ -729,7 +865,7 @@ impl NanocellSession {
                     atomic: req.atomic,
                     rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
                     device_policy: self.device_policy.clone(),
-                    host_handler: Some(bridge),
+                    host_handler: cli_handler,
                     network_policy: Some(net_policy),
                     ..ExecOptions::default()
                 };
@@ -919,6 +1055,7 @@ mod tests {
             parameters_schema: serde_json::json!({ "type": "object" }),
             returns_binary: true,
             max_binary_input_bytes: None,
+            ..PtcToolSpec::default()
         }]);
         session.set_ptc_handler(Some(Arc::new(|_req| {
             Box::pin(async {
@@ -974,6 +1111,7 @@ mod tests {
             }),
             returns_binary: true,
             max_binary_input_bytes: None,
+            ..PtcToolSpec::default()
         }]);
         session.set_ptc_handler(Some(Arc::new(|req| {
             Box::pin(async move {
@@ -1027,6 +1165,7 @@ await main()
 
         session.register_staged_tools(vec![StagedToolSpec {
             name: "render_svg".to_string(),
+            namespace: None,
             description: "Render SVG to GIF".to_string(),
             parameters_schema: serde_json::json!({ "type": "object" }),
             path_fields: vec![
@@ -1092,7 +1231,7 @@ await main()
     }
 
     #[test]
-    fn l2_bash_executes_ptc_and_enforces_network_policy() {
+    fn l2_bash_isolates_ptc_to_l1_mounts_virtual_stubs_and_enforces_network_policy() {
         let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -1111,13 +1250,19 @@ await main()
         .unwrap();
         let session = rt.create_session(SessionConfig::default()).unwrap();
 
-        // 1. Bash PTC dispatch
+        // 1. PTC tools are strictly L1: not executable as L2 Bash commands (exit 127),
+        // while their `.d.ts` and `.pyi` declarations are mounted read-only at `~/nanocell/tools`.
         session.register_ptc_tools(vec![PtcToolSpec {
             name: "greet_tool".to_string(),
             description: "Return greeting".to_string(),
-            parameters_schema: serde_json::json!({ "type": "object" }),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }),
             returns_binary: false,
             max_binary_input_bytes: None,
+            ..PtcToolSpec::default()
         }]);
         session.set_ptc_handler(Some(Arc::new(|req: PtcToolRequest| {
             Box::pin(async move {
@@ -1131,7 +1276,7 @@ await main()
         let bash_ptc = rt
             .block_on(session.exec(
                 SessionExecRequest {
-                    code: r#"greet_tool '{"name":"shinano"}' > /work/greet.json && cat /work/greet.json"#
+                    code: r#"greet_tool '{"name":"shinano"}' 2>/dev/null; echo "EXIT:$?"; ls ~/nanocell/tools | sort"#
                         .to_string(),
                     tier: ExecTier::Bash,
                     cwd: None,
@@ -1148,7 +1293,52 @@ await main()
             ))
             .unwrap();
         assert_eq!(bash_ptc.exit_code, 0, "stderr: {}", bash_ptc.stderr);
-        assert!(bash_ptc.stdout.contains("hi shinano"), "stdout: {}", bash_ptc.stdout);
+        assert!(
+            bash_ptc.stdout.contains("EXIT:127"),
+            "PTC tool must not leak into L2 Bash CLI: {}",
+            bash_ptc.stdout
+        );
+        assert!(
+            bash_ptc.stdout.contains("__init__.pyi\ndefault.d.ts\ndefault.pyi\nindex.d.ts"),
+            "virtual ~/nanocell/tools files must be visible: {}",
+            bash_ptc.stdout
+        );
+        assert!(
+            session
+                .vfs_write_file("/root/nanocell/tools/evil.txt", b"x", false)
+                .is_err(),
+            "~/nanocell/tools must be strictly read-only"
+        );
+
+        let py_ptc = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"
+import os
+import ptc
+r = await ptc.default.greet_tool(name="shinano")
+{"msg": r["data"]["msg"], "all": ptc.all(), "list": ptc.list("default"), "has_stub": os.path.exists(os.getenv("HOME") + "/nanocell/tools/default.pyi")}
+"#
+                    .to_string(),
+                    tier: ExecTier::Py,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(py_ptc.exit_code, 0, "stderr: {}", py_ptc.stderr);
+        let py_json: serde_json::Value =
+            serde_json::from_str(py_ptc.value_json.as_deref().unwrap()).unwrap();
+        assert_eq!(py_json["msg"], "hi shinano");
+        assert_eq!(py_json["has_stub"], true);
 
         // 2. Local loopback HTTP server to verify NetworkPolicy enforcement on L2 curl.wasm
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1400,6 +1590,7 @@ await main()
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
                 max_binary_input_bytes: None,
+                ..PtcToolSpec::default()
             },
             PtcToolSpec {
                 name: "wait_cancel".to_string(),
@@ -1407,6 +1598,7 @@ await main()
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
                 max_binary_input_bytes: None,
+                ..PtcToolSpec::default()
             },
         ]);
 
@@ -1564,6 +1756,7 @@ await main()
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
                 max_binary_input_bytes: None,
+                ..PtcToolSpec::default()
             },
             PtcToolSpec {
                 name: "tool_b".to_string(),
@@ -1571,6 +1764,7 @@ await main()
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
                 max_binary_input_bytes: None,
+                ..PtcToolSpec::default()
             },
         ]);
         assert!(session.generate_stubs("ts").contains("tool_a"));
@@ -1582,6 +1776,7 @@ await main()
             parameters_schema: serde_json::json!({ "type": "object" }),
             returns_binary: false,
             max_binary_input_bytes: None,
+            ..PtcToolSpec::default()
         }]);
         let stubs_after = session.generate_stubs("ts");
         assert!(!stubs_after.contains("tool_a"));
@@ -1626,6 +1821,7 @@ await main()
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
                 max_binary_input_bytes: Some(0),
+                ..PtcToolSpec::default()
             },
             PtcToolSpec {
                 name: "small_bin".to_string(),
@@ -1633,6 +1829,7 @@ await main()
                 parameters_schema: serde_json::json!({ "type": "object" }),
                 returns_binary: false,
                 max_binary_input_bytes: Some(4),
+                ..PtcToolSpec::default()
             },
         ]);
         session.set_ptc_handler(Some(Arc::new(move |req| {
