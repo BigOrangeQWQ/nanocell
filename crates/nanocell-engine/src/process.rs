@@ -258,7 +258,7 @@ fn resolve_command_name(req: &SpawnRequest) -> &str {
 
 /// Parse the interpreter line of a `#!` script. Returns the interpreter command name
 /// (basename, resolving `/usr/bin/env [opts] <command>`) and any leading interpreter args.
-fn parse_shebang_line(line: &str) -> Option<(String, Vec<String>)> {
+pub(crate) fn parse_shebang_line(line: &str) -> Option<(String, Vec<String>)> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let (raw_interpreter, rest) = tokens.split_first()?;
     let base = raw_interpreter.rsplit('/').next().unwrap_or(raw_interpreter);

@@ -13,6 +13,20 @@ use nanocell_vfs::{
     VfsQuota, VfsResult, VfsStat, WriteFileOptions,
 };
 
+use crate::engine::NativeEngine;
+use crate::l1_common::{JsPtcToolSpec, js_specs_to_core};
+use crate::ptc::NativePtcRegistry;
+
+#[napi(object)]
+#[derive(Clone, Default)]
+pub struct JsVirtualBinOptions {
+    pub host_commands: Option<Vec<String>>,
+    pub user_registered_tools: Option<Vec<String>>,
+    pub register_shell_interpreters: Option<bool>,
+    pub l3_available: Option<bool>,
+    pub l3_distro: Option<String>,
+}
+
 /// Encode a `VfsError` into a N-API error whose message preserves `code`, `syscall`, and `path`
 /// so the TS wrapper can reconstruct a typed `VfsError` instance with zero fidelity loss.
 pub fn vfs_err_to_napi(err: VfsError) -> Error {
@@ -864,6 +878,24 @@ impl NativeVfs {
             None => FsAccessLevel::Rw,
         };
 
+        // Automatically allow read-only access to all registered virtual layers
+        // (e.g. `/usr/bin`, `/usr/lib/nanocell`, `<homeDir>/nanocell/tools`) unless the caller
+        // explicitly configured a rule for that exact prefix.
+        let virtual_dirs = base.mount_root.lock().unwrap().virtual_mount_points();
+        for vdir in virtual_dirs {
+            let has_explicit = parsed_rules.iter().any(|r| {
+                nanocell_vfs::normalize_path(&r.prefix)
+                    .ok()
+                    .is_some_and(|p| p == vdir)
+            });
+            if !has_explicit {
+                parsed_rules.push(FsPolicyRule {
+                    prefix: vdir,
+                    access: FsAccessLevel::Ro,
+                });
+            }
+        }
+
         let audit_cb = on_audit.map(|tsfn| {
             let cb: nanocell_vfs::AuditCallback = Arc::new(move |ev: FsAuditEvent| {
                 let _ = tsfn.call(ev.into(), ThreadsafeFunctionCallMode::NonBlocking);
@@ -1473,58 +1505,107 @@ impl NativeVfs {
     }
 
     /// Mount (or atomically replace) a read-only in-memory virtual directory (e.g. `/usr/bin`)
-    /// populated with executable (`0o755`) text stub files. Excluded from snapshots, diffs,
-    /// revisions, and GC so it never perturbs workspace or sandbox state.
+    /// populated with text files. Excluded from snapshots, diffs, revisions, and GC so it never
+    /// perturbs workspace or sandbox state.
     #[napi]
     pub fn mount_virtual_files(
         &self,
         guest_path: String,
         files: HashMap<String, String>,
+        mode: Option<u32>,
     ) -> Result<()> {
-        let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
-        if norm_guest == "/" || norm_guest == "/dev" || norm_guest.starts_with("/dev/") {
-            return Err(Error::new(
-                Status::InvalidArg,
-                format!("cannot mount virtual files at reserved path '{norm_guest}'"),
-            ));
-        }
-
-        let mut mem = MemoryVfs::new();
-        let mut sorted: Vec<(String, String)> = files.into_iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, content) in sorted {
-            let rel = name.trim_start_matches('/');
-            if rel.is_empty() {
-                continue;
-            }
-            let file_path = format!("/{rel}");
-            mem.write_file(
-                &file_path,
-                content.as_bytes(),
-                WriteFileOptions {
-                    recursive: true,
-                    mode: Some(0o755),
-                },
-            )
-            .map_err(vfs_err_to_napi)?;
-        }
-
-        let ro_policy = PolicyVfs::new(
-            mem,
-            PolicyVfsOptions {
-                rules: Vec::new(),
-                default_access: FsAccessLevel::Ro,
-                on_audit: None,
-            },
-        )
-        .map_err(vfs_err_to_napi)?;
-
         self.mount_root
             .lock()
             .unwrap()
-            .mount_virtual(&norm_guest, Box::new(ro_policy))
-            .map_err(vfs_err_to_napi)?;
-        Ok(())
+            .mount_virtual_files(&guest_path, files, mode.unwrap_or(0o755))
+            .map_err(vfs_err_to_napi)
+    }
+
+    /// Mount the built-in read-only virtual `/usr/lib/nanocell` stdlib directly inside Rust
+    /// (zero JS string marshaling across N-API).
+    #[napi]
+    pub fn mount_builtin_stdlib(&self) -> Result<()> {
+        let mut mount = self.mount_root.lock().unwrap();
+        nanocell_core::mount_builtin_stdlib(&mut mount).map_err(vfs_err_to_napi)
+    }
+
+    /// Generate and mount (or atomically refresh) the read-only virtual `<homeDir>/nanocell/tools`
+    /// directory (`index.d.ts`, `__init__.pyi`, `<namespace>.d.ts`, `<namespace>.pyi`) directly
+    /// inside Rust without copying file contents back and forth across N-API.
+    #[napi]
+    pub fn sync_ptc_tools(
+        &self,
+        ptc_tools_dir: String,
+        specs: Vec<JsPtcToolSpec>,
+    ) -> Result<()> {
+        let core_specs = js_specs_to_core(specs)?;
+        let files = nanocell_core::generate_ptc_tool_files(&core_specs);
+        self.mount_root
+            .lock()
+            .unwrap()
+            .mount_virtual_files(&ptc_tools_dir, files, 0o644)
+            .map_err(vfs_err_to_napi)
+    }
+
+    /// Generate and mount (or atomically refresh) the read-only virtual `<homeDir>/nanocell/tools`
+    /// directory directly from a `NativePtcRegistry` inside Rust (zero N-API spec marshaling).
+    #[napi]
+    pub fn sync_ptc_registry(
+        &self,
+        ptc_tools_dir: String,
+        registry: &NativePtcRegistry,
+    ) -> Result<()> {
+        let specs = registry.inner().list_specs();
+        let files = nanocell_core::generate_ptc_tool_files(&specs);
+        self.mount_root
+            .lock()
+            .unwrap()
+            .mount_virtual_files(&ptc_tools_dir, files, 0o644)
+            .map_err(vfs_err_to_napi)
+    }
+
+    /// Build and mount (or atomically refresh) the read-only virtual `/usr/bin` CLI catalog
+    /// directly in Rust using `engine.registry().list_commands()`, returning the sorted command list.
+    #[napi]
+    pub fn sync_virtual_bin_from_engine(
+        &self,
+        engine: Option<&NativeEngine>,
+        opts: Option<JsVirtualBinOptions>,
+    ) -> Result<Vec<String>> {
+        let o = opts.unwrap_or_default();
+        let l2_commands = match engine {
+            Some(eng) => eng.inner().registry().list_commands(),
+            None => nanocell_engine::default_toolbox_commands(),
+        };
+        let cfg = nanocell_core::VirtualBinConfig {
+            l2_commands,
+            host_commands: o.host_commands.unwrap_or_default(),
+            user_registered_tools: o.user_registered_tools.unwrap_or_default(),
+            register_shell_interpreters: o.register_shell_interpreters.unwrap_or(true),
+            l3_available: o.l3_available.unwrap_or(false),
+            l3_distro: o.l3_distro,
+        };
+        let mut mount = self.mount_root.lock().unwrap();
+        nanocell_core::mount_virtual_bin(&mut mount, &cfg).map_err(vfs_err_to_napi)
+    }
+
+    /// Mount (or atomically refresh) the read-only virtual `/usr/bin` CLI catalog directly in Rust.
+    #[napi]
+    pub fn sync_virtual_bin(&self, catalog: HashMap<String, Vec<String>>) -> Result<()> {
+        let files = catalog.into_iter().map(|(name, mut tiers)| {
+            tiers.sort();
+            tiers.dedup();
+            let content = format!(
+                "#!/usr/bin/env nanocell\n# command: {name}\n# tier: {}\n",
+                tiers.join(", ")
+            );
+            (name, content)
+        });
+        self.mount_root
+            .lock()
+            .unwrap()
+            .mount_virtual_files("/usr/bin", files, 0o755)
+            .map_err(vfs_err_to_napi)
     }
 
     /// Mount an external host directory as a read-only virtual overlay (e.g. `/usr/lib/nanocell/ext/js`

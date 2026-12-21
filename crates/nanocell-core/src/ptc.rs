@@ -1002,6 +1002,113 @@ impl PtcRegistry {
             .unwrap_or(false)
     }
 
+    pub fn resolve_spec(&self, name: &str) -> Option<PtcToolSpec> {
+        self.specs
+            .read()
+            .ok()
+            .and_then(|g| resolve_ptc_spec(&g, name).cloned())
+    }
+
+    /// Remove a single PTC tool by name or qualified identifier, returning its `catalog_key`.
+    pub fn remove_tool(&self, name_or_qualified: &str) -> Option<String> {
+        let mut guard = self.specs.write().ok()?;
+        let key = resolve_ptc_spec(&guard, name_or_qualified)?.catalog_key();
+        let before = guard.len();
+        guard.retain(|s| s.catalog_key() != key);
+        if guard.len() < before {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    /// Remove all registered PTC tools belonging to `namespace` (or its sanitized alias).
+    /// Returns the removed tools' `catalog_key`s.
+    pub fn remove_namespace(&self, namespace: &str) -> Vec<String> {
+        let target = namespace.trim();
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut guard) = self.specs.write() else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        guard.retain(|s| {
+            let eff = s.effective_namespace();
+            let matches = eff == target || sanitize_identifier_alias(eff) == target;
+            if matches {
+                removed.push(s.catalog_key());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// Clear all registered PTC tool specifications. Returns `true` if any were removed.
+    pub fn clear_specs(&self) -> bool {
+        let Ok(mut guard) = self.specs.write() else {
+            return false;
+        };
+        if guard.is_empty() {
+            return false;
+        }
+        guard.clear();
+        true
+    }
+
+    /// List registered tool dispatch identifiers (`"<namespace>.<name>"` or flat `"<name>"`).
+    pub fn list_dispatch_names(&self) -> Vec<String> {
+        self.specs
+            .read()
+            .map(|g| g.iter().map(PtcToolSpec::dispatch_name).collect())
+            .unwrap_or_default()
+    }
+
+    /// List active effective 2-tier namespaces in registration order.
+    pub fn list_namespaces(&self) -> Vec<String> {
+        let Ok(guard) = self.specs.read() else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for s in guard.iter() {
+            let eff = s.effective_namespace();
+            if seen.insert(eff.to_string()) {
+                out.push(eff.to_string());
+            }
+        }
+        out
+    }
+
+    /// List tool specifications, optionally filtered by `namespace` (or its sanitized alias).
+    pub fn list_specs_in_namespace(&self, namespace: Option<&str>) -> Vec<PtcToolSpec> {
+        let filter = namespace.map(str::trim).filter(|s| !s.is_empty());
+        let Ok(guard) = self.specs.read() else {
+            return Vec::new();
+        };
+        match filter {
+            None => guard.clone(),
+            Some(ns) => guard
+                .iter()
+                .filter(|s| {
+                    let eff = s.effective_namespace();
+                    eff == ns || sanitize_identifier_alias(eff) == ns
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn reset_usage(&self) {
+        self.usage.clear();
+    }
+
+    pub fn restore_usage(&self, snapshot: PtcUsageSnapshot) {
+        self.usage.replace_snapshot(snapshot);
+    }
+
     pub fn list_specs(&self) -> Vec<PtcToolSpec> {
         self.specs
             .read()

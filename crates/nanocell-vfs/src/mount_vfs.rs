@@ -104,6 +104,20 @@ impl MountVfs {
         self.mount_virtual(&norm, Box::new(ro_policy))
     }
 
+    /// Return the normalized mount points of all currently registered read-only virtual layers
+    /// (e.g. `/usr/bin`, `/usr/lib/nanocell`, `<homeDir>/nanocell/tools`).
+    pub fn virtual_mount_points(&self) -> Vec<String> {
+        let mut points: Vec<String> = self
+            .mounts
+            .iter()
+            .filter(|m| m.virtual_mount)
+            .map(|m| m.mount_point.clone())
+            .collect();
+        points.sort();
+        points.dedup();
+        points
+    }
+
     fn mount_inner(
         &mut self,
         mount_point: &str,

@@ -513,6 +513,24 @@ pub fn generate_ptc_tool_files(specs: Vec<JsPtcToolSpec>) -> Result<HashMap<Stri
         .collect())
 }
 
+pub(crate) fn core_spec_to_js(s: PtcToolSpec) -> JsPtcToolSpec {
+    JsPtcToolSpec {
+        name: s.name,
+        namespace: s.namespace,
+        namespace_description: s.namespace_description,
+        description: if s.description.is_empty() {
+            None
+        } else {
+            Some(s.description)
+        },
+        parameters_schema_json: Some(s.parameters_schema.to_string()),
+        output_schema_json: s.output_schema.map(|v| v.to_string()),
+        returns_binary: Some(s.returns_binary),
+        max_binary_input_bytes: s.max_binary_input_bytes.and_then(|v| u32::try_from(v).ok()),
+        preset: Some(s.preset),
+    }
+}
+
 /// Parse multi-format JSON tool & MCP definitions (OpenAI, Anthropic, MCP server/tool, Nanocell)
 /// into normalized `JsPtcToolSpec` descriptors.
 #[napi]
@@ -531,24 +549,7 @@ pub fn parse_ptc_tools_json(
         },
     )
     .map_err(|e| Error::new(Status::InvalidArg, e))?;
-    Ok(parsed
-        .into_iter()
-        .map(|s| JsPtcToolSpec {
-            name: s.name,
-            namespace: s.namespace,
-            namespace_description: s.namespace_description,
-            description: if s.description.is_empty() {
-                None
-            } else {
-                Some(s.description)
-            },
-            parameters_schema_json: Some(s.parameters_schema.to_string()),
-            output_schema_json: s.output_schema.map(|v| v.to_string()),
-            returns_binary: Some(s.returns_binary),
-            max_binary_input_bytes: s.max_binary_input_bytes.and_then(|v| u32::try_from(v).ok()),
-            preset: Some(s.preset),
-        })
-        .collect())
+    Ok(parsed.into_iter().map(core_spec_to_js).collect())
 }
 
 /// Render progressive-disclosure `ptc.all()` output (`"ts"` or `"py"`) given specs and optional usage snapshot JSON.

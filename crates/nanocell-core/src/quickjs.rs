@@ -127,6 +127,7 @@ pub struct QuickJsExecResult {
     pub duration_ms: f64,
     pub network_blocked_count: usize,
     pub network_blocked_targets: Vec<String>,
+    pub escalation_hint: Option<nanocell_engine::EscalationHint>,
 }
 
 fn format_console_arg<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> String {
@@ -2527,6 +2528,12 @@ pub async fn exec_quickjs(
                 if let Some(cb) = &opts.on_stderr_chunk {
                     cb(stderr_text.as_bytes());
                 }
+                let escalation_hint = nanocell_engine::detect_quickjs_escalation_hint(
+                    &code,
+                    1,
+                    Some(&err_msg),
+                    &stderr_text,
+                );
                 return Ok(QuickJsExecResult {
                     exit_code: 1,
                     value_json: None,
@@ -2540,6 +2547,7 @@ pub async fn exec_quickjs(
                     duration_ms: start.elapsed().as_secs_f64() * 1000.0,
                     network_blocked_count: 0,
                     network_blocked_targets: Vec::new(),
+                    escalation_hint,
                 });
             }
         };
@@ -2700,6 +2708,18 @@ pub async fn exec_quickjs(
             .unwrap_or_default();
 
         let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
+        let timed_out = timed_out_flag.load(Ordering::Relaxed);
+        let aborted = aborted_flag_hit.load(Ordering::Relaxed) || abort_flag.load(Ordering::Relaxed);
+        let escalation_hint = if exit_code != 0 && !timed_out && !aborted {
+            nanocell_engine::detect_quickjs_escalation_hint(
+                &code,
+                exit_code,
+                error_msg.as_deref(),
+                &stderr,
+            )
+        } else {
+            None
+        };
         Ok(QuickJsExecResult {
             exit_code,
             value_json,
@@ -2708,11 +2728,12 @@ pub async fn exec_quickjs(
             stderr,
             stdout_truncated,
             stderr_truncated,
-            timed_out: timed_out_flag.load(Ordering::Relaxed),
-            aborted: aborted_flag_hit.load(Ordering::Relaxed) || abort_flag.load(Ordering::Relaxed),
+            timed_out,
+            aborted,
             duration_ms: start.elapsed().as_secs_f64() * 1000.0,
             network_blocked_count,
             network_blocked_targets,
+            escalation_hint,
         })
     })
     .await
