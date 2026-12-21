@@ -18,8 +18,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@nanocell/vfs": "workspace:*",
-    "@bytecodealliance/preview3-shim": "^0.15.0"
+    "@nanocell/vfs": "workspace:*"
   },
   "engines": {
     "node": ">=22.18.0"
