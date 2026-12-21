@@ -50,9 +50,13 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
       cell.fs.privileged.writeFile('/tmp/too-big.bin', new Uint8Array(8192))
     ).toThrow();
 
-    // Unmount /tmp cleanly reclaims it
+    // Unmount /tmp cleanly reclaims ephemeral files and removes the memory quota mount
     cell.unmount('/tmp');
-    expect(cell.fs.privileged.exists('/tmp')).toBe(false);
+    expect(cell.listMounts().some((m) => m.guestPath === '/tmp')).toBe(false);
+    expect(cell.fs.privileged.listDir('/tmp')).toEqual([]);
+    expect(() =>
+      cell.fs.privileged.writeFile('/tmp/unmounted-ok.bin', new Uint8Array(8192))
+    ).not.toThrow();
   });
 
   it('discardOverlay reverts staged CoW changes without touching host disk', async () => {
