@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nanocell_engine::{
-    DevicePolicyChecker, EngineOptions, ExecAbortHandle, ExecOptions, HostCommandHandler,
-    NanocellEngine, NetworkPolicy, SharedVfs, build_device_policy_checker,
+    AotLoadStats, DevicePolicyChecker, EngineOptions, ExecAbortHandle, ExecOptions,
+    HostCommandHandler, NanocellEngine, NetworkPolicy, RegisterWasmOptions, SharedVfs,
+    build_device_policy_checker,
 };
 use nanocell_vfs::{
     FsAccessLevel, FsPolicyRule, MkdirOptions, MountVfs, PolicyVfs, PolicyVfsOptions, RmOptions,
@@ -36,8 +37,15 @@ use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
     DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions, exec_quickjs,
 };
+use crate::shell_bridge::{
+    L1BridgeConfig, build_l1_native_command_overrides, register_l1_shell_interpreters,
+};
 use crate::staging::{
     StagedToolHandler, StagedToolRegistry, StagedToolSpec, clean_stale_staging_dirs,
+};
+use crate::stdlib::{
+    JS_EXT_STDLIB_DIR, PY_EXT_STDLIB_DIR, STDLIB_MOUNT_POINT, mount_builtin_stdlib,
+    mount_external_stdlib_dir,
 };
 
 /// Execution tier / language requested for a sandbox run.
@@ -140,6 +148,14 @@ pub struct SessionConfig {
     /// [`parse_ptc_tools_value`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_ptc_tools: Option<serde_json::Value>,
+    /// Optional host directory mounted read-only at `/usr/lib/nanocell/ext/js` for L1 QuickJS
+    /// module extensions/overrides (Option B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_js_stdlib_dir: Option<PathBuf>,
+    /// Optional host directory mounted read-only at `/usr/lib/nanocell/ext/py` for L1 Monty
+    /// module extensions/overrides (Option B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_py_stdlib_dir: Option<PathBuf>,
 }
 
 fn default_work_dir() -> String {
@@ -169,6 +185,8 @@ impl Default for SessionConfig {
             max_concurrent_ptc: None,
             max_ptc_binary_input_bytes: None,
             preset_ptc_tools: None,
+            extra_js_stdlib_dir: None,
+            extra_py_stdlib_dir: None,
         }
     }
 }
@@ -282,6 +300,9 @@ impl NanocellRuntime {
         })
         .map_err(|e| format!("failed to initialize NanocellEngine: {e:#}"))?;
 
+        // Route L2 `python3`/`python` and `node`/`qjs`/`js`/`ts`/`tsx` directly to in-process L1.
+        register_l1_shell_interpreters(engine.registry(), L1BridgeConfig::default(), true, true);
+
         if config.clean_staging_root_on_start
             && let Some(root) = config.staging_root.as_deref()
         {
@@ -312,6 +333,32 @@ impl NanocellRuntime {
             l1: L1AbortHandle::new(),
             l2: self.engine.create_abort_handle(),
         }
+    }
+
+    /// Dynamically register a WASI 0.3 (`wasm32-wasip3`) CLI component file exporting
+    /// `wasi:cli/run` across all sessions created from this runtime.
+    pub fn register_wasip3_file(
+        &self,
+        cmd_name: &str,
+        wasm_path: &std::path::Path,
+        opts: RegisterWasmOptions,
+    ) -> Result<AotLoadStats, String> {
+        self.engine
+            .register_wasip3_file(cmd_name, wasm_path, opts)
+            .map_err(|e| format!("register_wasip3_file failed: {e:#}"))
+    }
+
+    /// Dynamically register a WASI 0.3 (`wasm32-wasip3`) CLI component from raw bytes exporting
+    /// `wasi:cli/run` across all sessions created from this runtime.
+    pub fn register_wasip3_bytes(
+        &self,
+        cmd_name: &str,
+        wasm_bytes: &[u8],
+        opts: RegisterWasmOptions,
+    ) -> Result<AotLoadStats, String> {
+        self.engine
+            .register_wasip3_bytes(cmd_name, wasm_bytes, opts)
+            .map_err(|e| format!("register_wasip3_bytes failed: {e:#}"))
     }
 
     /// Create an isolated sandbox session with its own VFS, policy, and tool registries.
@@ -369,7 +416,18 @@ impl NanocellRuntime {
         let ptc_tools_dir = resolve_vfs_path(&home_dir, "nanocell/tools")
             .map_err(|e| format!("invalid ptc tools dir under '{home_dir}': {e}"))?;
 
-        let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(sqlite))));
+        let mut mount_vfs = MountVfs::new(Box::new(sqlite));
+        mount_builtin_stdlib(&mut mount_vfs)
+            .map_err(|e| format!("failed to mount built-in VFS stdlib: {e}"))?;
+        if let Some(js_dir) = config.extra_js_stdlib_dir.as_deref() {
+            mount_external_stdlib_dir(&mut mount_vfs, JS_EXT_STDLIB_DIR, js_dir)
+                .map_err(|e| format!("failed to mount extra JS stdlib dir: {e}"))?;
+        }
+        if let Some(py_dir) = config.extra_py_stdlib_dir.as_deref() {
+            mount_external_stdlib_dir(&mut mount_vfs, PY_EXT_STDLIB_DIR, py_dir)
+                .map_err(|e| format!("failed to mount extra Python stdlib dir: {e}"))?;
+        }
+        let mount_root = Arc::new(Mutex::new(mount_vfs));
 
         let device_policy = if !config.policy_rules.is_empty() {
             Some(build_device_policy_checker(config.policy_rules.clone(), None))
@@ -381,16 +439,18 @@ impl NanocellRuntime {
             || config.default_access != FsAccessLevel::Rw
         {
             let mut effective_rules = config.policy_rules.clone();
-            let has_explicit_tools_rule = effective_rules.iter().any(|r| {
-                normalize_path(&r.prefix)
-                    .ok()
-                    .is_some_and(|p| p == ptc_tools_dir)
-            });
-            if !has_explicit_tools_rule {
-                effective_rules.push(FsPolicyRule {
-                    prefix: ptc_tools_dir.clone(),
-                    access: FsAccessLevel::Ro,
+            for ro_vdir in [ptc_tools_dir.as_str(), STDLIB_MOUNT_POINT] {
+                let has_explicit = effective_rules.iter().any(|r| {
+                    normalize_path(&r.prefix)
+                        .ok()
+                        .is_some_and(|p| p == ro_vdir)
                 });
+                if !has_explicit {
+                    effective_rules.push(FsPolicyRule {
+                        prefix: ro_vdir.to_string(),
+                        access: FsAccessLevel::Ro,
+                    });
+                }
             }
             let policy = PolicyVfs::new(
                 SharedMountVfs(Arc::clone(&mount_root)),
@@ -500,6 +560,21 @@ impl NanocellSession {
         if let Ok(mut mount) = self.mount_root.lock() {
             let _ = mount.mount_virtual_files(&self.ptc_tools_dir, files, 0o644);
         }
+    }
+
+    /// Dynamically mount an external read-only host directory as a virtual stdlib layer
+    /// (e.g. `/usr/lib/nanocell/ext/js`, `/usr/lib/nanocell/ext/py`, or custom library path).
+    pub fn mount_external_stdlib(
+        &self,
+        mount_point: &str,
+        host_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        let mut mount = self
+            .mount_root
+            .lock()
+            .map_err(|_| "mount table mutex poisoned".to_string())?;
+        mount_external_stdlib_dir(&mut mount, mount_point, host_dir)
+            .map_err(|e| format!("failed to mount external stdlib at '{mount_point}': {e}"))
     }
 
     /// Hot-update the outbound network policy for subsequent executions in this session.
@@ -752,6 +827,7 @@ impl NanocellSession {
                         abort_handle: Some(effective_abort.l1.clone()),
                         allow_network: net_policy.allow_network,
                         network_policy: Some(net_policy),
+                        network_blocks: None,
                         wrap_async_iife: true,
                     },
                 )
@@ -819,6 +895,7 @@ impl NanocellSession {
                         abort_handle: Some(effective_abort.l1.clone()),
                         allow_network: net_policy.allow_network,
                         network_policy: Some(net_policy),
+                        network_blocks: None,
                     },
                 )
                 .await;
@@ -854,6 +931,21 @@ impl NanocellSession {
             }
             ExecTier::Auto | ExecTier::Bash => {
                 let net_policy = self.network_policy();
+                let l1_bridge_cfg = L1BridgeConfig {
+                    ptc_tool_names: ptc_names,
+                    ptc_specs: all_specs,
+                    ptc_usage: Some(ptc_usage),
+                    record_usage_on_dispatch: false,
+                    ptc_tools_display_dir: "~/nanocell/tools".to_string(),
+                    ptc_handler: Some(unified_ptc),
+                    monty_memory_limit_bytes: req
+                        .memory_limit_bytes
+                        .or(self.default_memory_limit_bytes),
+                    quickjs_memory_limit_bytes: req
+                        .memory_limit_bytes
+                        .or(self.default_memory_limit_bytes),
+                };
+                let native_commands = build_l1_native_command_overrides(l1_bridge_cfg, true, true);
                 let exec_opts = ExecOptions {
                     cwd,
                     env: exec_env,
@@ -866,6 +958,7 @@ impl NanocellSession {
                     rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
                     device_policy: self.device_policy.clone(),
                     host_handler: cli_handler,
+                    native_commands,
                     network_policy: Some(net_policy),
                     ..ExecOptions::default()
                 };
@@ -1879,5 +1972,206 @@ r = await ptc.default.greet_tool(name="shinano")
         assert_eq!(parsed["big_ok"], false);
         assert_eq!(parsed["ok_len"], 4);
         assert!(handler_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn l2_bash_routes_python_and_quickjs_directly_to_l1_with_ptc_policy_and_timeout() {
+        let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/runtime-brush/wasm");
+        if !wasm_dir.join("brush.wasm").exists() {
+            return;
+        }
+        let rt = NanocellRuntime::new(RuntimeConfig {
+            wasm_dir: Some(wasm_dir),
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+
+        let session = rt
+            .create_session(SessionConfig {
+                policy_rules: vec![
+                    FsPolicyRule {
+                        prefix: "/work/secrets".to_string(),
+                        access: FsAccessLevel::Deny,
+                    },
+                    FsPolicyRule {
+                        prefix: "/work/ro".to_string(),
+                        access: FsAccessLevel::Ro,
+                    },
+                ],
+                network_policy: NetworkPolicy::default(),
+                ..SessionConfig::default()
+            })
+            .unwrap();
+
+        session
+            .vfs_write_file("/work/data.yaml", b"items:\n  - 10\n  - 20\n  - 12\n", true)
+            .unwrap();
+
+        session.register_ptc_tools(vec![PtcToolSpec {
+            name: "double_num".to_string(),
+            description: "Double a number".to_string(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "n": { "type": "number" } },
+                "required": ["n"]
+            }),
+            ..PtcToolSpec::default()
+        }]);
+        session.set_ptc_handler(Some(Arc::new(|req| {
+            Box::pin(async move {
+                let n = req.args["n"].as_i64().unwrap_or(0);
+                Some(PtcToolResponse::ok_json(serde_json::json!({ "doubled": n * 2 })))
+            })
+        })));
+
+        // 1. L2 bash `python3` & `ts`/`node` use L1 P0 stdlib (`yaml`, `zod`, `dayjs`),
+        //    pipelines, PolicyVfs enforcement, and live session PTC tools!
+        let res = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"
+set -e
+which python3
+which node
+which ts
+python3 -c '
+import yaml, json, ptc
+from pathlib import Path
+doc = yaml.safe_load(Path("/work/data.yaml").read_text())
+total = sum(doc["items"])
+res = await ptc.double_num(n=total)
+print(json.dumps({"py_total": total, "py_ptc": res["data"]["doubled"]}))
+' | ts -e '
+import { z } from "zod";
+import dayjs from "dayjs";
+const parsed = z.object({ py_total: z.number(), py_ptc: z.number() }).parse(JSON.parse(stdin.trim()));
+const doubledAgain = await ptc.double_num({ n: parsed.py_ptc });
+const day = dayjs("2026-06-15T00:00:00Z").add(1, "day").format("YYYY-MM-DD");
+console.log(JSON.stringify({ ...parsed, js_ptc: doubledAgain.data.doubled, day }));
+'
+python3 -c 'from pathlib import Path; Path("/work/secrets/x.txt").read_text()' 2>/dev/null || echo "PY_DENY_OK"
+node -e 'import fs from "node:fs"; fs.writeFileSync("/work/ro/x.txt", "no");' 2>/dev/null || echo "JS_RO_OK"
+"#
+                    .to_string(),
+                    tier: ExecTier::Bash,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(15_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(res.exit_code, 0, "stdout={} stderr={}", res.stdout, res.stderr);
+        assert!(res.stdout.contains("/usr/bin/python3"), "stdout={}", res.stdout);
+        assert!(res.stdout.contains("/usr/bin/node"), "stdout={}", res.stdout);
+        assert!(res.stdout.contains("/usr/bin/ts"), "stdout={}", res.stdout);
+        assert!(
+            res.stdout.contains(r#"{"py_total":42,"py_ptc":84,"js_ptc":168,"day":"2026-06-16"}"#),
+            "stdout={}",
+            res.stdout
+        );
+        assert!(res.stdout.contains("PY_DENY_OK"), "stdout={}", res.stdout);
+        assert!(res.stdout.contains("JS_RO_OK"), "stdout={}", res.stdout);
+
+        // 2. NetworkPolicy blocks propagate from both L2 `python3` and L2 `node` into L2 result!
+        let net_res = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"
+python3 -c 'import requests
+try:
+    requests.get("http://127.0.0.1:9/py")
+except Exception:
+    print("PY_NET_BLOCKED")'
+node -e 'try { await fetch("http://127.0.0.1:9/js"); } catch { console.log("JS_NET_BLOCKED"); }'
+"#
+                    .to_string(),
+                    tier: ExecTier::Bash,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(10_000),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(net_res.exit_code, 0, "stderr={}", net_res.stderr);
+        assert!(net_res.stdout.contains("PY_NET_BLOCKED"));
+        assert!(net_res.stdout.contains("JS_NET_BLOCKED"));
+        assert!(
+            net_res.network_blocked_count >= 2,
+            "expected >= 2 network blocks propagated from L1 bridges, got {}",
+            net_res.network_blocked_count
+        );
+
+        // 3. Hard L2 timeout interrupts infinite Python & JS loops and rolls back atomic VFS writes
+        session.vfs_write_file("/work/guard.txt", b"clean", true).unwrap();
+        let py_to = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"python3 -c 'from pathlib import Path; Path("/work/guard.txt").write_text("dirty")
+while True:
+    pass'"#
+                        .to_string(),
+                    tier: ExecTier::Bash,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(150),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: true,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert!(py_to.timed_out);
+        assert_eq!(py_to.exit_code, 124);
+        assert_eq!(
+            session.vfs_read_file("/work/guard.txt").unwrap(),
+            b"clean",
+            "atomic rollback must restore file after L2 python3 timeout"
+        );
+
+        let js_to = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: r#"node -e 'import fs from "node:fs"; fs.writeFileSync("/work/guard.txt", "dirty"); while (true) {}'"#
+                        .to_string(),
+                    tier: ExecTier::Bash,
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(150),
+                    memory_limit_bytes: None,
+                    max_output_bytes: None,
+                    atomic: true,
+                    rollback_on_non_zero_exit: false,
+                    filename: None,
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert!(js_to.timed_out);
+        assert_eq!(js_to.exit_code, 124);
+        assert_eq!(
+            session.vfs_read_file("/work/guard.txt").unwrap(),
+            b"clean",
+            "atomic rollback must restore file after L2 node timeout"
+        );
     }
 }

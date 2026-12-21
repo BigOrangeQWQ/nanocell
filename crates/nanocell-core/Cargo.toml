@@ -8,10 +8,11 @@ description = "Pure-Rust Nanocell sandbox orchestrator with L1 (QuickJS/Monty), 
 [dependencies]
 nanocell-vfs.workspace = true
 nanocell-engine.workspace = true
-rquickjs = { version = "0.15", features = ["array-buffer"] }
+rquickjs = { version = "0.15", features = ["array-buffer", "loader"] }
 monty = "1.7.0"
 monty-types = "1.7.0"
 oxc_allocator = "0.162"
+oxc_ast = "0.162"
 oxc_codegen = "0.162"
 oxc_parser = "0.162"
 oxc_semantic = "0.162"
@@ -20,5 +21,6 @@ oxc_transformer = "0.162"
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng = "0.10"
 tempfile = "3"
 tokio.workspace = true
