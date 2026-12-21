@@ -10,6 +10,9 @@
   "scripts": {
     "build": "pnpm -r build",
     "build:ffi": "node scripts/build-ffi.mjs --archive",
+    "build:ffi:minify": "node scripts/build-ffi.mjs --minify --archive",
+    "build:l2:minify": "node scripts/build-l2-wasm.mjs --all --minify",
+    "optimize:wasm": "node scripts/optimize-l2-wasm.mjs",
     "package:toolbox": "node scripts/package-toolbox.mjs",
     "verify:changelog": "node scripts/extract-changelog.mjs --allow-unreleased --verify-only",
     "verify:ffi": "node scripts/verify-ffi-header.mjs",
