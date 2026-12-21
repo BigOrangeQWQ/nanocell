@@ -432,6 +432,36 @@ fn rewrite_single_builtin_import_line(line: &str) -> Option<String> {
     Some(format!("const {clause} = {global_ref};"))
 }
 
+fn rewrite_builtin_import_line(line: &str) -> Option<String> {
+    if let Some(replaced) = rewrite_single_builtin_import_line(line) {
+        return Some(replaced);
+    }
+    let mut rest = line;
+    let mut out = String::new();
+    let mut changed = false;
+    while let Some(semi_idx) = rest.find(';') {
+        let stmt = &rest[..semi_idx];
+        if let Some(replaced) = rewrite_single_builtin_import_line(stmt) {
+            out.push_str(&replaced);
+            out.push(' ');
+            rest = rest[semi_idx + 1..].trim_start();
+            changed = true;
+        } else {
+            break;
+        }
+    }
+    if changed {
+        if let Some(replaced_tail) = rewrite_single_builtin_import_line(rest) {
+            out.push_str(&replaced_tail);
+        } else {
+            out.push_str(rest);
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
 fn rewrite_builtin_imports(source: &str) -> String {
     if !source.contains("import") || (!source.contains("ptc") && !source.contains("axios")) {
         return source.to_string();
@@ -441,7 +471,7 @@ fn rewrite_builtin_imports(source: &str) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        if let Some(replaced) = rewrite_single_builtin_import_line(line) {
+        if let Some(replaced) = rewrite_builtin_import_line(line) {
             out.push_str(&replaced);
         } else {
             out.push_str(line);

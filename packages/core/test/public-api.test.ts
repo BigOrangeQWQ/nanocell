@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -1050,4 +1051,177 @@ ptc.all()
     expect(pyAllStr).toContain('async def op_5_9(');
     expect(pyAllStr).not.toContain('async def op_4_0(');
   });
+
+  it(
+    'supports L2 js/ts/tsx shortcuts, shebangs, fetch/axios, and allowNetwork enforcement',
+    { timeout: 30_000 },
+    async () => {
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c as Buffer));
+        req.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              method: req.method,
+              url: req.url,
+              header: req.headers['x-from'] ?? null,
+              body,
+            })
+          );
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address() as { port: number };
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      try {
+        await using cell = createNanocell({
+          l3: false,
+          files: {
+            'ro/locked.txt': 'immutable\n',
+            'scripts/hello.ts': {
+              content:
+                '#!/usr/bin/env tsx\nconst msg: string = `hello:${argv.slice(2).join(",")}`;\nconsole.log(msg);\n',
+              mode: 0o755,
+            },
+          },
+        });
+
+        // Virtual /usr/bin advertises js, ts, tsx shortcuts alongside node & qjs
+        const cmds = cell.listCommands();
+        expect(cmds).toContain('js');
+        expect(cmds).toContain('ts');
+        expect(cmds).toContain('tsx');
+
+        // Quick inline js/ts/tsx evaluation & executable shebang script
+        const quick = await cell.exec(
+          `js -p '20 + 22' && ts -e 'const x: number = 7; console.log(x * 3);' && ./scripts/hello.ts a b`,
+          { tier: 'l2' }
+        );
+        expect(quick.exitCode).toBe(0);
+        expect(quick.stdout.trim().split('\n')).toEqual(['42', '21', 'hello:a,b']);
+
+        // Inline shebang script with #!/usr/bin/env tsx
+        const inlineSb = await cell.exec(
+          `#!/usr/bin/env tsx\nconst items: number[] = [1, 2, 3];\nconsole.log(items.reduce((a, b) => a + b, 0));\n`,
+          { tier: 'l2' }
+        );
+        expect(inlineSb.exitCode).toBe(0);
+        expect(inlineSb.stdout.trim()).toBe('6');
+
+        // Built-in fetch & axios inside L2 js/tsx
+        const httpOk = await cell.exec(
+          `tsx -e "import axios from 'axios';
+const f = await fetch('${baseUrl}/f', { headers: { 'x-from': 'l2-fetch' } }).then(r => r.json());
+const a = await axios.post('${baseUrl}/a', { ok: true }, { headers: { 'x-from': 'l2-axios' } });
+console.log(JSON.stringify({ f: f.header, a: a.data.header, body: JSON.parse(a.data.body) }));"`,
+          { tier: 'l2', allowNetwork: true }
+        );
+        expect(httpOk.exitCode).toBe(0);
+        expect(JSON.parse(httpOk.stdout.trim())).toEqual({
+          f: 'l2-fetch',
+          a: 'l2-axios',
+          body: { ok: true },
+        });
+
+        // Per-call allowNetwork: false blocks fetch & axios inside L2 js/tsx
+        const httpDenied = await cell.exec(
+          `js -e "let fErr = false, aErr = false;
+try { await fetch('${baseUrl}/f'); } catch { fErr = true; }
+try { await axios.get('${baseUrl}/a'); } catch { aErr = true; }
+console.log(JSON.stringify({ fErr, aErr }));"`,
+          { tier: 'l2', allowNetwork: false }
+        );
+        expect(httpDenied.exitCode).toBe(0);
+        expect(JSON.parse(httpDenied.stdout.trim())).toEqual({ fErr: true, aErr: true });
+
+        // Scoped PolicyVfs enforced inside L2 js/ts/tsx via withPolicy()
+        const roView = cell.withPolicy({
+          rules: [{ prefix: '/work/ro', access: 'ro' }],
+        });
+        const roRes = await roView.exec(
+          `js -e "try { fs.writeFile('/work/ro/locked.txt', 'bad'); console.log('WROTE'); } catch { console.log('DENIED'); }"`
+        );
+        expect(roRes.exitCode).toBe(0);
+        expect(roRes.stdout.trim()).toBe('DENIED');
+        expect(cell.fs.readTextFile('ro/locked.txt')).toBe('immutable\n');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  );
+
+  it(
+    'supports L2 python3 (monty.wasm) requests, urllib3, and urllib.request with allowNetwork enforcement',
+    { timeout: 30_000 },
+    async () => {
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c as Buffer));
+        req.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              method: req.method,
+              url: req.url,
+              agent: req.headers['x-py'] ?? null,
+              body,
+            })
+          );
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address() as { port: number };
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      try {
+        await using cell = createNanocell({ l3: false });
+
+        const pyScript = [
+          'import json',
+          'import requests',
+          'import urllib3',
+          'import urllib.request',
+          `r1 = requests.post("${baseUrl}/req", json={"n": 7}, headers={"X-Py": "requests"})`,
+          'http = urllib3.PoolManager()',
+          `r2 = http.request("GET", "${baseUrl}/u3", headers={"X-Py": "urllib3"})`,
+          `with urllib.request.urlopen("${baseUrl}/stdlib") as r3:`,
+          '    d3 = json.loads(r3.read().decode("utf-8"))',
+          'print(json.dumps({"r1": r1.json(), "r2": r2.json(), "r3": d3}))',
+        ].join('\n');
+        cell.fs.writeFile('http_check.py', pyScript);
+
+        const okRes = await cell.exec('python3 /work/http_check.py', {
+          tier: 'l2',
+          allowNetwork: true,
+        });
+        expect(okRes.stderr).toBe('');
+        expect(okRes.exitCode).toBe(0);
+        const parsed = JSON.parse(okRes.stdout.trim()) as {
+          r1: { method: string; agent: string; body: string };
+          r2: { method: string; agent: string };
+          r3: { method: string; url: string };
+        };
+        expect(parsed.r1.method).toBe('POST');
+        expect(parsed.r1.agent).toBe('requests');
+        expect(JSON.parse(parsed.r1.body)).toEqual({ n: 7 });
+        expect(parsed.r2.method).toBe('GET');
+        expect(parsed.r2.agent).toBe('urllib3');
+        expect(parsed.r3.method).toBe('GET');
+        expect(parsed.r3.url).toBe('/stdlib');
+
+        const blockedRes = await cell.exec(
+          `python3 -c 'import requests\ntry:\n    requests.get("${baseUrl}/blocked")\n    print("ALLOWED")\nexcept Exception:\n    print("DENIED")'`,
+          { tier: 'l2', allowNetwork: false }
+        );
+        expect(blockedRes.exitCode).toBe(0);
+        expect(blockedRes.stdout.trim()).toBe('DENIED');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  );
 });

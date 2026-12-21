@@ -10,18 +10,25 @@ function resolvePath(cwd: string, p: string): string {
   return joinPath(cwd, p);
 }
 
+function stripLeadingShebang(source: string): string {
+  if (!source.startsWith('#!')) return source;
+  const nl = source.indexOf('\n');
+  return nl === -1 ? '' : source.slice(nl);
+}
+
 /**
- * Create a shell command handler (`node` / `qjs`) backed by L1 QuickJS-WASM (`QuickJsRuntime`).
+ * Create a shell command handler (`node` / `qjs` / `js` / `ts` / `tsx`) backed by L1 QuickJS (`QuickJsRuntime`).
  * Supports:
- * - `node -e "<code>"` / `--eval "<code>"`
- * - `node -p "<expr>"` / `--print "<expr>"`
- * - `node <script.js|script.ts> [args...]`
- * - `echo "console.log(1)" | node` (stdin script)
- * - `node -v` / `--version`
+ * - `node|js|ts|tsx -e "<code>"` / `--eval "<code>"`
+ * - `node|js|ts|tsx -p "<expr>"` / `--print "<expr>"`
+ * - `node|js|ts|tsx <script.js|script.ts> [args...]` (including `#!/usr/bin/env ...` shebangs)
+ * - `echo "console.log(1)" | node|js|ts|tsx` (stdin script)
+ * - `node|js|ts|tsx -v` / `--version`
  */
 export function createQuickJsShellHandler(
   getQuickJs: () => QuickJsRuntime,
-  getVfs: () => Vfs
+  getVfs: () => Vfs,
+  getAllowNetwork?: () => boolean | undefined
 ): HostCommandHandler {
   return async (req) => {
     const args = req.args;
@@ -49,6 +56,23 @@ export function createQuickJsShellHandler(
         scriptArgs = args.slice(i + 1);
         break;
       }
+      if (
+        a === '--experimental-strip-types' ||
+        a === '--no-warnings' ||
+        a === '--enable-source-maps' ||
+        a === '--input-type=module' ||
+        a === '--input-type=commonjs'
+      ) {
+        continue;
+      }
+      if (a === '--input-type') {
+        i++;
+        continue;
+      }
+      if (a === '-') {
+        scriptArgs = args.slice(i + 1);
+        break;
+      }
       if (a === '--') {
         scriptPath = args[i + 1] ?? null;
         scriptArgs = args.slice(i + 2);
@@ -72,7 +96,7 @@ export function createQuickJsShellHandler(
     } else if (scriptPath !== null) {
       const fullPath = resolvePath(cwd, scriptPath);
       try {
-        source = getVfs().readTextFile(fullPath);
+        source = stripLeadingShebang(getVfs().readTextFile(fullPath));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { exitCode: 1, stderr: `${req.command}: cannot read '${scriptPath}': ${msg}\n` };
@@ -80,20 +104,25 @@ export function createQuickJsShellHandler(
       filename = scriptPath;
       argv = [req.command, scriptPath, ...scriptArgs];
     } else if (stdinText.length > 0) {
-      source = stdinText;
+      source = stripLeadingShebang(stdinText);
       filename = '<stdin>.ts';
-      argv = [req.command];
+      argv = [req.command, ...scriptArgs];
     } else {
       return { exitCode: 0, stdout: '' };
     }
 
+    const forceTs = req.command === 'ts' || req.command === 'tsx';
+    const isJsFile =
+      filename.endsWith('.js') || filename.endsWith('.mjs') || filename.endsWith('.cjs');
+    const allowNetwork = getAllowNetwork?.();
     const res = await getQuickJs().exec(source, {
-      language: filename.endsWith('.js') || filename.endsWith('.mjs') ? 'js' : 'ts',
+      language: forceTs ? 'ts' : isJsFile ? 'js' : 'ts',
       cwd,
       env: req.env,
       stdin: evalCode !== null || scriptPath !== null ? stdinText : '',
       argv,
       filename,
+      ...(allowNetwork !== undefined ? { allowNetwork } : {}),
     });
     return {
       exitCode: res.exitCode,
@@ -113,7 +142,8 @@ export function createQuickJsShellHandler(
  */
 export function createMontyShellHandler(
   getMonty: () => MontyRuntime,
-  getVfs: () => Vfs
+  getVfs: () => Vfs,
+  getAllowNetwork?: () => boolean | undefined
 ): HostCommandHandler {
   return async (req) => {
     const args = req.args;
@@ -181,12 +211,14 @@ export function createMontyShellHandler(
       return { exitCode: 0, stdout: '' };
     }
 
+    const allowNetwork = getAllowNetwork?.();
     const res = await getMonty().exec(source, {
       cwd,
       env: req.env,
       stdin: inlineCode !== null || scriptPath !== null ? stdinText : '',
       argv,
       scriptName,
+      ...(allowNetwork !== undefined ? { allowNetwork } : {}),
     });
     return {
       exitCode: res.exitCode,
