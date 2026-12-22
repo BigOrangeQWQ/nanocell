@@ -30,15 +30,15 @@ use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 use wasmtime::component::types::{ComponentItem, Type};
 use wasmtime::component::{
-    Component, Destination, InstancePre, Linker, ResourceTable, Source, StreamAny, StreamConsumer,
-    StreamProducer, StreamReader, StreamResult, Val, VecBuffer,
+    Component, InstancePre, Linker, ResourceTable, Source, StreamAny, StreamConsumer, StreamReader,
+    StreamResult, Val,
 };
 use wasmtime::{Engine, Result, Store, StoreContextMut, StoreLimitsBuilder};
 use wasmtime_wasi::WasiCtx;
 use wasmtime_wasi_http::WasiHttpCtx;
 
 use crate::aot::{AotCache, AotLoadStats};
-use crate::engine::ExecAbortHandle;
+use crate::engine::{ExecAbortHandle, TimedOutcome, run_with_timeout_and_abort};
 use crate::fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, NanocellFsState, ProcessDevIo, SharedVfs,
 };
@@ -182,6 +182,28 @@ pub struct WitPtcInvokeOutput {
     pub aborted: bool,
     pub network_blocked_count: usize,
     pub network_blocked_targets: Vec<String>,
+}
+
+impl WitPtcInvokeOutput {
+    fn err(
+        error: impl Into<String>,
+        duration_ms: f64,
+        timed_out: bool,
+        aborted: bool,
+        network_blocked_count: usize,
+        network_blocked_targets: Vec<String>,
+    ) -> Self {
+        Self {
+            ok: false,
+            value: None,
+            error: Some(error.into()),
+            duration_ms,
+            timed_out,
+            aborted,
+            network_blocked_count,
+            network_blocked_targets,
+        }
+    }
 }
 
 /// Result of dynamically invoking a WIT PTC function via the zero-JSON raw [`Val`] fast path.
@@ -490,6 +512,72 @@ impl WitPtcComponent {
         (store, network_blocks)
     }
 
+    fn require_entry(&self, interface_or_ns: &str, func_name: &str) -> Result<ReflectedFuncEntry> {
+        self.lookup_entry(interface_or_ns, func_name)
+            .cloned()
+            .ok_or_else(|| {
+                wasmtime::format_err!(
+                    "WIT function '{interface_or_ns}.{func_name}' not found in component '{}'",
+                    self.component_name
+                )
+            })
+    }
+
+    async fn resolve_export_func(
+        &self,
+        store: &mut Store<ChildState>,
+        entry: &ReflectedFuncEntry,
+    ) -> Result<wasmtime::component::Func> {
+        let instance = self.pre.instantiate_async(&mut *store).await?;
+        let iface_idx = instance
+            .get_export_index(&mut *store, None, &entry.spec.interface_name)
+            .ok_or_else(|| {
+                wasmtime::format_err!("export interface '{}' missing", entry.spec.interface_name)
+            })?;
+        let func_idx = instance
+            .get_export_index(&mut *store, Some(&iface_idx), &entry.spec.wit_name)
+            .ok_or_else(|| {
+                wasmtime::format_err!(
+                    "export function '{}.{}' missing",
+                    entry.spec.interface_name,
+                    entry.spec.wit_name
+                )
+            })?;
+        instance
+            .get_func(&mut *store, func_idx)
+            .ok_or_else(|| wasmtime::format_err!("failed to resolve component func handle"))
+    }
+
+    async fn run_entry<R, F, Fut>(
+        &self,
+        vfs: SharedVfs,
+        default_devices: Arc<VirtualDeviceRegistry>,
+        default_memory_limit_bytes: usize,
+        interface_or_ns: &str,
+        func_name: &str,
+        opts: &WitPtcInvokeOptions,
+        call: F,
+    ) -> Result<(TimedOutcome<R>, f64, usize, Vec<String>)>
+    where
+        F: FnOnce(Store<ChildState>, wasmtime::component::Func, ReflectedFuncEntry) -> Fut,
+        Fut: std::future::Future<Output = Result<R>>,
+    {
+        let entry = self.require_entry(interface_or_ns, func_name)?;
+        let started = Instant::now();
+        let (mut store, network_blocks) =
+            self.build_store(vfs, default_devices, default_memory_limit_bytes, opts);
+        let timeout_dur = opts.timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
+        let exec_fut = async move {
+            let func = self.resolve_export_func(&mut store, &entry).await?;
+            call(store, func, entry).await
+        };
+        let outcome =
+            run_with_timeout_and_abort(exec_fut, timeout_dur, opts.abort_handle.as_ref()).await;
+        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
+        Ok((outcome, duration_ms, network_blocked_count, network_blocked_targets))
+    }
+
     /// Invoke a reflected WIT function using JSON arguments + optional binary input.
     ///
     /// Automatically converts JSON/binary inputs to Wasmtime [`Val`] (using zero-boxing
@@ -504,114 +592,65 @@ impl WitPtcComponent {
         interface_or_ns: &str,
         func_name: &str,
         args: &Value,
-        opts: WitPtcInvokeOptions,
+        mut opts: WitPtcInvokeOptions,
     ) -> Result<WitPtcInvokeOutput> {
-        let entry = self
-            .lookup_entry(interface_or_ns, func_name)
-            .ok_or_else(|| {
-                wasmtime::format_err!(
-                    "WIT function '{interface_or_ns}.{func_name}' not found in component '{}'",
-                    self.component_name
-                )
-            })?
-            .clone();
-
-        let started = Instant::now();
-        let (mut store, network_blocks) =
-            self.build_store(vfs, default_devices, default_memory_limit_bytes, &opts);
-
-        let abort_handle = opts.abort_handle.clone();
-        let timeout_dur = opts.timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
         let max_stream_bytes = opts.max_stream_bytes;
-        let binary_input = opts.binary_input;
+        let binary_input = opts.binary_input.take();
+        let timeout_ms = opts.timeout_ms.unwrap_or(0);
 
-        let exec_fut = async {
-            let instance = self.pre.instantiate_async(&mut store).await?;
-            let iface_idx = instance
-                .get_export_index(&mut store, None, &entry.spec.interface_name)
-                .ok_or_else(|| {
-                    wasmtime::format_err!("export interface '{}' missing", entry.spec.interface_name)
-                })?;
-            let func_idx = instance
-                .get_export_index(&mut store, Some(&iface_idx), &entry.spec.wit_name)
-                .ok_or_else(|| {
-                    wasmtime::format_err!(
-                        "export function '{}.{}' missing",
-                        entry.spec.interface_name,
-                        entry.spec.wit_name
-                    )
-                })?;
-            let func = instance
-                .get_func(&mut store, func_idx)
-                .ok_or_else(|| wasmtime::format_err!("failed to resolve component func handle"))?;
-
-            let mut unused_binary = binary_input;
-            let mut params = Vec::with_capacity(entry.param_types.len());
-            for (wit_name, snake_name, ty) in &entry.param_types {
-                let raw_arg = lookup_json_arg(args, wit_name, snake_name);
-                let val = json_to_wit_val(&mut store, raw_arg, ty, &mut unused_binary)
-                    .map_err(|e| wasmtime::format_err!("parameter '{snake_name}': {e}"))?;
-                params.push(val);
-            }
-
-            let mut results = vec![Val::Bool(false); entry.result_types.len()];
-            let result_types = entry.result_types.clone();
-
-            let outcome: Result<(bool, Option<WitPtcValue>, Option<String>)> = store
-                .run_concurrent(async move |accessor| -> Result<(bool, Option<WitPtcValue>, Option<String>)> {
-                    func.call_concurrent(accessor, &params, &mut results).await?;
-                    if results.is_empty() {
-                        return Ok((true, Some(WitPtcValue::Json(Value::Null)), None));
+        let (outcome, duration_ms, network_blocked_count, network_blocked_targets) = self
+            .run_entry(
+                vfs,
+                default_devices,
+                default_memory_limit_bytes,
+                interface_or_ns,
+                func_name,
+                &opts,
+                |mut store, func, entry| async move {
+                    let mut unused_binary = binary_input;
+                    let mut params = Vec::with_capacity(entry.param_types.len());
+                    for (wit_name, snake_name, ty) in &entry.param_types {
+                        let raw_arg = lookup_json_arg(args, wit_name, snake_name);
+                        let val = json_to_wit_val(&mut store, raw_arg, ty, &mut unused_binary)
+                            .map_err(|e| wasmtime::format_err!("parameter '{snake_name}': {e}"))?;
+                        params.push(val);
                     }
-                    let primary_val = results.into_iter().next().unwrap();
-                    let primary_ty = &result_types[0];
-                    convert_wit_result(accessor, primary_val, primary_ty, max_stream_bytes).await
-                })
-                .await?;
 
-            outcome
-        };
+                    let mut results = vec![Val::Bool(false); entry.result_types.len()];
+                    let result_types = entry.result_types;
 
-        let (timed_out, aborted, outcome) = run_with_timeout_and_abort(
-            exec_fut,
-            timeout_dur,
-            abort_handle.as_ref(),
-        )
-        .await;
+                    store
+                        .run_concurrent(async move |accessor| -> Result<(bool, Option<WitPtcValue>, Option<String>)> {
+                            func.call_concurrent(accessor, &params, &mut results).await?;
+                            if results.is_empty() {
+                                return Ok((true, Some(WitPtcValue::Json(Value::Null)), None));
+                            }
+                            let primary_val = results.into_iter().next().unwrap();
+                            convert_wit_result(accessor, primary_val, &result_types[0], max_stream_bytes).await
+                        })
+                        .await?
+                },
+            )
+            .await?;
 
-        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
-
-        if aborted {
-            return Ok(WitPtcInvokeOutput {
-                ok: false,
-                value: None,
-                error: Some("WIT PTC invocation aborted".to_string()),
+        Ok(match outcome {
+            TimedOutcome::Aborted => WitPtcInvokeOutput::err(
+                "WIT PTC invocation aborted",
                 duration_ms,
-                timed_out: false,
-                aborted: true,
+                false,
+                true,
                 network_blocked_count,
                 network_blocked_targets,
-            });
-        }
-        if timed_out {
-            return Ok(WitPtcInvokeOutput {
-                ok: false,
-                value: None,
-                error: Some(format!(
-                    "WIT PTC invocation timed out after {}ms",
-                    opts.timeout_ms.unwrap_or(0)
-                )),
+            ),
+            TimedOutcome::TimedOut => WitPtcInvokeOutput::err(
+                format!("WIT PTC invocation timed out after {timeout_ms}ms"),
                 duration_ms,
-                timed_out: true,
-                aborted: false,
+                true,
+                false,
                 network_blocked_count,
                 network_blocked_targets,
-            });
-        }
-
-        match outcome {
-            Ok((ok, value, error)) => Ok(WitPtcInvokeOutput {
+            ),
+            TimedOutcome::Completed(Ok((ok, value, error))) => WitPtcInvokeOutput {
                 ok,
                 value,
                 error,
@@ -620,18 +659,16 @@ impl WitPtcComponent {
                 aborted: false,
                 network_blocked_count,
                 network_blocked_targets,
-            }),
-            Err(e) => Ok(WitPtcInvokeOutput {
-                ok: false,
-                value: None,
-                error: Some(e.to_string()),
+            },
+            TimedOutcome::Completed(Err(e)) => WitPtcInvokeOutput::err(
+                e.to_string(),
                 duration_ms,
-                timed_out: false,
-                aborted: false,
+                false,
+                false,
                 network_blocked_count,
                 network_blocked_targets,
-            }),
-        }
+            ),
+        })
     }
 
     /// Zero-JSON raw [`Val`]-in / [`Val`]-out invocation fast path for direct L1 QuickJS/Monty
@@ -646,181 +683,40 @@ impl WitPtcComponent {
         params: Vec<Val>,
         opts: WitPtcInvokeOptions,
     ) -> Result<WitPtcRawValOutput> {
-        let entry = self
-            .lookup_entry(interface_or_ns, func_name)
-            .ok_or_else(|| {
-                wasmtime::format_err!(
-                    "WIT function '{interface_or_ns}.{func_name}' not found in component '{}'",
-                    self.component_name
-                )
-            })?
-            .clone();
+        let (outcome, duration_ms, network_blocked_count, network_blocked_targets) = self
+            .run_entry(
+                vfs,
+                default_devices,
+                default_memory_limit_bytes,
+                interface_or_ns,
+                func_name,
+                &opts,
+                |mut store, func, entry| async move {
+                    let mut results = vec![Val::Bool(false); entry.result_types.len()];
+                    func.call_async(&mut store, &params, &mut results).await?;
+                    Ok(results)
+                },
+            )
+            .await?;
 
-        let started = Instant::now();
-        let (mut store, network_blocks) =
-            self.build_store(vfs, default_devices, default_memory_limit_bytes, &opts);
-
-        let abort_handle = opts.abort_handle.clone();
-        let timeout_dur = opts.timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
-
-        let exec_fut = async {
-            let instance = self.pre.instantiate_async(&mut store).await?;
-            let iface_idx = instance
-                .get_export_index(&mut store, None, &entry.spec.interface_name)
-                .ok_or_else(|| {
-                    wasmtime::format_err!("export interface '{}' missing", entry.spec.interface_name)
-                })?;
-            let func_idx = instance
-                .get_export_index(&mut store, Some(&iface_idx), &entry.spec.wit_name)
-                .ok_or_else(|| {
-                    wasmtime::format_err!(
-                        "export function '{}.{}' missing",
-                        entry.spec.interface_name,
-                        entry.spec.wit_name
-                    )
-                })?;
-            let func = instance
-                .get_func(&mut store, func_idx)
-                .ok_or_else(|| wasmtime::format_err!("failed to resolve component func handle"))?;
-
-            let mut results = vec![Val::Bool(false); entry.result_types.len()];
-            func.call_async(&mut store, &params, &mut results).await?;
-            Ok::<Vec<Val>, wasmtime::Error>(results)
+        let (results, timed_out, aborted) = match outcome {
+            TimedOutcome::Completed(res) => (res?, false, false),
+            TimedOutcome::TimedOut => (Vec::new(), true, false),
+            TimedOutcome::Aborted => (Vec::new(), false, true),
         };
 
-        let (timed_out, aborted, outcome) = run_with_timeout_and_abort(
-            exec_fut,
-            timeout_dur,
-            abort_handle.as_ref(),
-        )
-        .await;
-
-        let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
-
-        if aborted || timed_out {
-            return Ok(WitPtcRawValOutput {
-                results: Vec::new(),
-                duration_ms,
-                timed_out,
-                aborted,
-                network_blocked_count,
-                network_blocked_targets,
-            });
-        }
-
-        let results = outcome?;
         Ok(WitPtcRawValOutput {
             results,
             duration_ms,
-            timed_out: false,
-            aborted: false,
+            timed_out,
+            aborted,
             network_blocked_count,
             network_blocked_targets,
         })
     }
 }
 
-async fn run_with_timeout_and_abort<T, F>(
-    fut: F,
-    timeout: Option<Duration>,
-    abort: Option<&ExecAbortHandle>,
-) -> (bool, bool, Result<T>)
-where
-    F: std::future::Future<Output = Result<T>>,
-{
-    if let Some(ah) = abort
-        && ah.is_aborted()
-    {
-        return (false, true, Err(wasmtime::format_err!("aborted")));
-    }
-
-    match (timeout, abort) {
-        (Some(dur), Some(ah)) => {
-            tokio::select! {
-                res = fut => (false, false, res),
-                _ = tokio::time::sleep(dur) => (true, false, Err(wasmtime::format_err!("timed out"))),
-                _ = ah.cancelled_public() => (false, true, Err(wasmtime::format_err!("aborted"))),
-            }
-        }
-        (Some(dur), None) => {
-            tokio::select! {
-                res = fut => (false, false, res),
-                _ = tokio::time::sleep(dur) => (true, false, Err(wasmtime::format_err!("timed out"))),
-            }
-        }
-        (None, Some(ah)) => {
-            tokio::select! {
-                res = fut => (false, false, res),
-                _ = ah.cancelled_public() => (false, true, Err(wasmtime::format_err!("aborted"))),
-            }
-        }
-        (None, None) => (false, false, fut.await),
-    }
-}
-
-// --- Zero-boxing WASI 0.3 Stream Producers & Consumers ---
-
-struct BytesStreamProducer {
-    data: Vec<u8>,
-    offset: usize,
-}
-
-impl<D> StreamProducer<D> for BytesStreamProducer {
-    type Item = u8;
-    type Buffer = VecBuffer<u8>;
-
-    fn poll_produce<'a>(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        store: StoreContextMut<'a, D>,
-        dst: Destination<'a, Self::Item, Self::Buffer>,
-        _finish: bool,
-    ) -> Poll<Result<StreamResult>> {
-        if self.offset >= self.data.len() {
-            return Poll::Ready(Ok(StreamResult::Dropped));
-        }
-        let mut direct = dst.as_direct(store, self.data.len() - self.offset);
-        let remaining = &self.data[self.offset..];
-        let out_slice = direct.remaining()?;
-        let n = remaining.len().min(out_slice.len());
-        if n > 0 {
-            out_slice[..n].copy_from_slice(&remaining[..n]);
-            direct.mark_written(n);
-            self.offset += n;
-        }
-        if self.offset >= self.data.len() {
-            Poll::Ready(Ok(StreamResult::Dropped))
-        } else {
-            Poll::Ready(Ok(StreamResult::Completed))
-        }
-    }
-}
-
-struct StringsStreamProducer {
-    items: std::vec::IntoIter<String>,
-}
-
-impl<D> StreamProducer<D> for StringsStreamProducer {
-    type Item = String;
-    type Buffer = Option<String>;
-
-    fn poll_produce<'a>(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        _store: StoreContextMut<'a, D>,
-        mut dst: Destination<'a, Self::Item, Self::Buffer>,
-        _finish: bool,
-    ) -> Poll<Result<StreamResult>> {
-        match self.items.next() {
-            Some(s) => {
-                dst.set_buffer(Some(s));
-                Poll::Ready(Ok(StreamResult::Completed))
-            }
-            None => Poll::Ready(Ok(StreamResult::Dropped)),
-        }
-    }
-}
+// --- Zero-boxing WASI 0.3 Stream Consumers ---
 
 struct BytesCollectConsumer {
     buf: Arc<Mutex<Vec<u8>>>,
@@ -1143,14 +1039,8 @@ fn json_to_wit_val(
         return match st.ty() {
             Some(Type::U8) => {
                 let bytes = extract_binary_from_json_or_slot(raw, binary_slot)?;
-                let reader = StreamReader::new(
-                    &mut *store,
-                    BytesStreamProducer {
-                        data: bytes,
-                        offset: 0,
-                    },
-                )
-                .map_err(|e| format!("create stream<u8>: {e}"))?;
+                let reader = StreamReader::new(&mut *store, bytes)
+                    .map_err(|e| format!("create stream<u8>: {e}"))?;
                 let any = StreamAny::try_from_stream_reader(&mut *store, reader)
                     .map_err(|e| format!("wrap stream<u8>: {e}"))?;
                 Ok(Val::Stream(any))
@@ -1167,13 +1057,8 @@ fn json_to_wit_val(
                             .ok_or_else(|| "expected string item in stream<string>".to_string())
                     })
                     .collect::<Result<_, _>>()?;
-                let reader = StreamReader::new(
-                    &mut *store,
-                    StringsStreamProducer {
-                        items: items.into_iter(),
-                    },
-                )
-                .map_err(|e| format!("create stream<string>: {e}"))?;
+                let reader = StreamReader::new(&mut *store, items)
+                    .map_err(|e| format!("create stream<string>: {e}"))?;
                 let any = StreamAny::try_from_stream_reader(&mut *store, reader)
                     .map_err(|e| format!("wrap stream<string>: {e}"))?;
                 Ok(Val::Stream(any))

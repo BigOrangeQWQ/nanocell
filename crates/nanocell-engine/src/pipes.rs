@@ -485,20 +485,10 @@ impl BoundedCapture {
         }
     }
 
-    pub fn snapshot_bytes(&self) -> (Vec<u8>, bool) {
-        let g = self.inner.lock().unwrap();
-        (g.buf.clone(), g.truncated)
-    }
-
     /// Take ownership of the captured bytes without cloning (zero-copy handoff to N-API external buffer).
     pub fn take_bytes(&self) -> (Vec<u8>, bool) {
         let mut g = self.inner.lock().unwrap();
         (std::mem::take(&mut g.buf), g.truncated)
-    }
-
-    pub fn snapshot_string(&self) -> (String, bool) {
-        let (bytes, truncated) = self.snapshot_bytes();
-        (String::from_utf8_lossy(&bytes).into_owned(), truncated)
     }
 }
 

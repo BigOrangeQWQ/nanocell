@@ -2,19 +2,13 @@ use std::fmt::Write as _;
 
 use diffy::patch_set::{FileOperation, ParseOptions, PatchSet};
 use lexopt::prelude::*;
-use nanocell_vfs::{MkdirOptions, WriteFileOptions, dirname, join_path, normalize_path};
+use nanocell_vfs::{MkdirOptions, WriteFileOptions, dirname};
 
-use crate::builtins::{lexopt_next_str, lexopt_val_str};
+use crate::builtins::{
+    BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, resolve_path, vfs_read_bytes,
+};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
-
-fn resolve_path(cwd: &str, p: &str) -> String {
-    if p.starts_with('/') {
-        normalize_path(p).unwrap_or_else(|_| p.to_string())
-    } else {
-        join_path(&[cwd, p]).unwrap_or_else(|_| p.to_string())
-    }
-}
 
 fn strip_path_prefix(path: &str, strip: Option<usize>) -> String {
     let clean = path.trim_start_matches("./");
@@ -36,13 +30,13 @@ fn strip_path_prefix(path: &str, strip: Option<usize>) -> String {
     }
 }
 
-pub async fn run_patch(
+pub(crate) async fn run_patch(
     ctx: &ChildRunContext,
     args: &[String],
     stdin_pipe: &BytePipe,
     stdout_pipe: &BytePipe,
     stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut strip: Option<usize> = None;
     let mut input_file: Option<String> = None;
     let mut output_file: Option<String> = None;
@@ -51,109 +45,62 @@ pub async fn run_patch(
     let mut dry_run = false;
     let mut silent = false;
     let mut positional: Vec<String> = Vec::new();
+    let mut show_help = false;
 
-    let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('h') | Long("help"))) => {
-                let help = "Usage: patch [OPTION]... [ORIGFILE [PATCHFILE]]\n\n\
-                    Apply unified diff patches to VFS files.\n\
-                    \x20 -p NUM, --strip=NUM    strip NUM leading path components\n\
-                    \x20 -i FILE, --input=FILE  read patch from FILE instead of stdin\n\
-                    \x20 -d DIR, --directory=D  change directory to DIR first\n\
-                    \x20 -R, --reverse          apply patch in reverse\n\
-                    \x20 -o FILE, --output=FILE write patched output to FILE\n\
-                    \x20 --dry-run              do not modify any files\n\
-                    \x20 -s, --silent           work silently unless an error occurs\n";
-                let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
-                return 0;
-            }
-            Ok(Some(Short('R') | Long("reverse"))) => reverse = true,
-            Ok(Some(
-                Short('N')
-                | Long("forward")
-                | Short('u')
-                | Long("unified")
-                | Short('f')
-                | Long("force")
-                | Short('t')
-                | Long("batch"),
-            )) => {}
-            Ok(Some(Long("dry-run"))) => dry_run = true,
-            Ok(Some(Short('s') | Long("silent") | Long("quiet"))) => silent = true,
-            Ok(Some(Short('p') | Long("strip"))) => {
-                let Ok(val_str) = lexopt_next_str(&mut parser) else {
-                    let _ = stderr_pipe
-                        .write_all_async(b"patch: -p requires a non-negative integer\n")
-                        .await;
-                    return 2;
-                };
-                let Ok(v) = val_str.parse::<usize>() else {
-                    let _ = stderr_pipe
-                        .write_all_async(b"patch: -p requires a non-negative integer\n")
-                        .await;
-                    return 2;
-                };
-                strip = Some(v);
-            }
-            Ok(Some(Short('i') | Long("input"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => input_file = Some(v),
-                Err(_) => {
-                    let _ = stderr_pipe
-                        .write_all_async(b"patch: -i requires a filename\n")
-                        .await;
-                    return 2;
+    let parse_res: Result<(), BuiltinErr> = (|| {
+        let mut parser = lexopt::Parser::from_args(args.iter());
+        while let Some(arg) = parser.next()? {
+            match arg {
+                Short('h') | Long("help") => {
+                    show_help = true;
+                    return Ok(());
                 }
-            },
-            Ok(Some(Short('o') | Long("output"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => output_file = Some(v),
-                Err(_) => {
-                    let _ = stderr_pipe
-                        .write_all_async(b"patch: -o requires a filename\n")
-                        .await;
-                    return 2;
+                Short('R') | Long("reverse") => reverse = true,
+                Short('N' | 'u' | 'f' | 't')
+                | Long("forward" | "unified" | "force" | "batch") => {}
+                Long("dry-run") => dry_run = true,
+                Short('s') | Long("silent" | "quiet") => silent = true,
+                Short('p') | Long("strip") => {
+                    let v = lexopt_str(&mut parser)
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .ok_or("-p requires a non-negative integer")?;
+                    strip = Some(v);
                 }
-            },
-            Ok(Some(Short('d') | Long("directory"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => work_dir = Some(v),
-                Err(_) => {
-                    let _ = stderr_pipe
-                        .write_all_async(b"patch: -d requires a directory\n")
-                        .await;
-                    return 2;
+                Short('i') | Long("input") => {
+                    input_file = Some(lexopt_str(&mut parser).map_err(|_| "-i requires a filename")?);
                 }
-            },
-            Ok(Some(Short('F') | Long("fuzz"))) => {
-                if let Err(e) = lexopt_next_str(&mut parser) {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("patch: {e}\n").as_bytes())
-                        .await;
-                    return 2;
+                Short('o') | Long("output") => {
+                    output_file =
+                        Some(lexopt_str(&mut parser).map_err(|_| "-o requires a filename")?);
                 }
-            }
-            Ok(Some(Value(val))) => match lexopt_val_str(val) {
-                Ok(s) => positional.push(s),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("patch: {e}\n").as_bytes())
-                        .await;
-                    return 2;
+                Short('d') | Long("directory") => {
+                    work_dir =
+                        Some(lexopt_str(&mut parser).map_err(|_| "-d requires a directory")?);
                 }
-            },
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("patch: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 2;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("patch: {e}\n").as_bytes())
-                    .await;
-                return 2;
+                Short('F') | Long("fuzz") => {
+                    let _ = lexopt_str(&mut parser)?;
+                }
+                Value(val) => positional.push(lexopt_os(val)?),
+                other => return Err(other.unexpected().into()),
             }
         }
+        Ok(())
+    })();
+    parse_res.map_err(|e| e.with_code(2))?;
+
+    if show_help {
+        let help = "Usage: patch [OPTION]... [ORIGFILE [PATCHFILE]]\n\n\
+            Apply unified diff patches to VFS files.\n\
+            \x20 -p NUM, --strip=NUM    strip NUM leading path components\n\
+            \x20 -i FILE, --input=FILE  read patch from FILE instead of stdin\n\
+            \x20 -d DIR, --directory=D  change directory to DIR first\n\
+            \x20 -R, --reverse          apply patch in reverse\n\
+            \x20 -o FILE, --output=FILE write patched output to FILE\n\
+            \x20 --dry-run              do not modify any files\n\
+            \x20 -s, --silent           work silently unless an error occurs\n";
+        let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
+        return Ok(0);
     }
 
     let base_cwd = match work_dir {
@@ -171,17 +118,8 @@ pub async fn run_patch(
             String::from_utf8_lossy(&stdin_pipe.drain_all_async().await).into_owned()
         }
         Some(pf) => {
-            let full = resolve_path(&ctx.cwd, pf);
-            let read_res = ctx.vfs.lock().unwrap().read_file(&full);
-            match read_res {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("patch: {pf}: {}\n", e.message).as_bytes())
-                        .await;
-                    return 2;
-                }
-            }
+            let b = vfs_read_bytes(ctx, pf).map_err(|e| e.with_code(2))?;
+            String::from_utf8_lossy(&b).into_owned()
         }
     };
 
@@ -190,17 +128,9 @@ pub async fn run_patch(
     } else {
         ParseOptions::unidiff()
     };
-    let file_patches = match PatchSet::parse(&patch_text, parse_opts)
+    let file_patches = PatchSet::parse(&patch_text, parse_opts)
         .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("patch: {e}\n").as_bytes())
-                .await;
-            return 2;
-        }
-    };
+        .map_err(|e| BuiltinErr::code(2, e.to_string()))?;
 
     let mut out_log = String::new();
     let mut err_log = String::new();
@@ -284,7 +214,6 @@ pub async fn run_patch(
         if !silent {
             let _ = writeln!(out_log, "patching file {target_rel}");
         }
-
         if dry_run {
             continue;
         }
@@ -297,7 +226,11 @@ pub async fn run_patch(
         if is_delete && patched.is_empty() && output_file.is_none() {
             if let Err(e) = ctx.vfs.lock().unwrap().unlink(&write_target) {
                 failed = true;
-                let _ = writeln!(err_log, "patch: failed to remove {target_rel}: {}", e.message);
+                let _ = writeln!(
+                    err_log,
+                    "patch: failed to remove {target_rel}: {}",
+                    e.message
+                );
             }
         } else {
             let parent = dirname(&write_target).unwrap_or_else(|_| "/".to_string());
@@ -330,5 +263,5 @@ pub async fn run_patch(
     if !err_log.is_empty() {
         let _ = stderr_pipe.write_all_async(err_log.as_bytes()).await;
     }
-    if failed { 1 } else { 0 }
+    Ok(if failed { 1 } else { 0 })
 }

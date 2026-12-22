@@ -25,7 +25,9 @@ use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{
     BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, ProgressNotifier,
 };
-use crate::process::{BrushState, HostPipeTable, add_to_linker as add_process_to_linker};
+use crate::process::{
+    BrushState, HostPipeTable, add_to_linker as add_process_to_linker, shell_single_quote,
+};
 use crate::registry::{
     DEFAULT_MEMORY_LIMIT_BYTES, EngineRegistry, HostCommandHandler, NativeCommandHandler,
     RegisterWasmOptions, extract_exit_code, link_base_wasi,
@@ -106,10 +108,6 @@ impl ExecAbortHandle {
         self.aborted.load(Ordering::SeqCst)
     }
 
-    pub(crate) async fn cancelled_public(&self) {
-        self.cancelled().await;
-    }
-
     async fn cancelled(&self) {
         if self.is_aborted() {
             return;
@@ -119,6 +117,45 @@ impl ExecAbortHandle {
             return;
         }
         notified.await;
+    }
+}
+
+pub(crate) enum TimedOutcome<T> {
+    Completed(Result<T>),
+    TimedOut,
+    Aborted,
+}
+
+pub(crate) async fn run_with_timeout_and_abort<T, F>(
+    fut: F,
+    timeout: Option<Duration>,
+    abort: Option<&ExecAbortHandle>,
+) -> TimedOutcome<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    if abort.is_some_and(ExecAbortHandle::is_aborted) {
+        return TimedOutcome::Aborted;
+    }
+    match (timeout, abort) {
+        (Some(dur), Some(ah)) => tokio::select! {
+            biased;
+            _ = ah.cancelled() => TimedOutcome::Aborted,
+            res = tokio::time::timeout(dur, fut) => match res {
+                Ok(r) => TimedOutcome::Completed(r),
+                Err(_) => TimedOutcome::TimedOut,
+            },
+        },
+        (Some(dur), None) => match tokio::time::timeout(dur, fut).await {
+            Ok(r) => TimedOutcome::Completed(r),
+            Err(_) => TimedOutcome::TimedOut,
+        },
+        (None, Some(ah)) => tokio::select! {
+            biased;
+            _ = ah.cancelled() => TimedOutcome::Aborted,
+            res = fut => TimedOutcome::Completed(res),
+        },
+        (None, None) => TimedOutcome::Completed(fut.await),
     }
 }
 
@@ -222,10 +259,6 @@ pub struct ExecResult {
     pub network_blocked_count: usize,
     pub network_blocked_targets: Vec<String>,
     pub escalation_hint: Option<crate::escalation::EscalationHint>,
-}
-
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn build_wasmtime_engine(pooling: bool) -> Result<Engine> {
@@ -600,38 +633,17 @@ impl NanocellEngine {
                     Ok::<i32, wasmtime::Error>(extract_exit_code(res))
                 };
 
-                let abort_ref = opts.abort_handle.as_ref();
-                match (opts.timeout_ms, abort_ref) {
-                    (Some(ms), Some(ah)) => {
-                        tokio::select! {
-                            biased;
-                            _ = ah.cancelled() => (130, false, true, None),
-                            res = tokio::time::timeout(Duration::from_millis(ms), run_fut) => match res {
-                                Ok(Ok(code)) => (code, false, false, None),
-                                Ok(Err(e)) => (1, false, false, Some(e)),
-                                Err(_) => (124, true, false, None),
-                            }
-                        }
-                    }
-                    (Some(ms), None) => match tokio::time::timeout(Duration::from_millis(ms), run_fut).await {
-                        Ok(Ok(code)) => (code, false, false, None),
-                        Ok(Err(e)) => (1, false, false, Some(e)),
-                        Err(_) => (124, true, false, None),
-                    },
-                    (None, Some(ah)) => {
-                        tokio::select! {
-                            biased;
-                            _ = ah.cancelled() => (130, false, true, None),
-                            res = run_fut => match res {
-                                Ok(code) => (code, false, false, None),
-                                Err(e) => (1, false, false, Some(e)),
-                            }
-                        }
-                    }
-                    (None, None) => match run_fut.await {
-                        Ok(code) => (code, false, false, None),
-                        Err(e) => (1, false, false, Some(e)),
-                    },
+                match run_with_timeout_and_abort(
+                    run_fut,
+                    opts.timeout_ms.map(Duration::from_millis),
+                    opts.abort_handle.as_ref(),
+                )
+                .await
+                {
+                    TimedOutcome::Completed(Ok(code)) => (code, false, false, None),
+                    TimedOutcome::Completed(Err(e)) => (1, false, false, Some(e)),
+                    TimedOutcome::TimedOut => (124, true, false, None),
+                    TimedOutcome::Aborted => (130, false, true, None),
                 }
             }
             // Store drops right here: releases all WASI descriptors & aborts all child tasks!
