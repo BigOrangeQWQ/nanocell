@@ -9,10 +9,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nanocell_vfs::{
-    CommitResult, DiffEntry, FsAccessLevel, GcResult, MemoryVfs, MkdirOptions, MountVfs,
-    OverlayVfs, OverlayVfsOptions, PolicyVfs, PolicyVfsOptions, RmOptions, SnapshotInfo, SqliteVfs,
-    SqliteVfsOptions, Vfs, VfsChange, VfsDirent, VfsError, VfsErrorCode, VfsQuota, VfsResult,
-    VfsStat, WriteFileOptions, normalize_path,
+    CommitResult, DiffEntry, FsAccessLevel, MemoryVfs, MountVfs, OverlayVfs, OverlayVfsOptions,
+    PolicyVfs, PolicyVfsOptions, SharedVfsHandle, SqliteVfs, SqliteVfsOptions, Vfs, VfsError,
+    VfsErrorCode, VfsQuota, VfsResult, normalize_path,
 };
 use serde::{Deserialize, Serialize};
 
@@ -112,159 +111,21 @@ struct OverlayMountRecord {
     overlay: Arc<Mutex<OverlayVfs>>,
 }
 
-/// Panic-free shared wrapper around [`OverlayVfs`] so a mount table and [`SessionMounts`]
-/// can share the exact same live overlay instance.
-struct SharedOverlayVfs(Arc<Mutex<OverlayVfs>>);
-
-impl SharedOverlayVfs {
-    fn lock(&self) -> VfsResult<std::sync::MutexGuard<'_, OverlayVfs>> {
-        self.0
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "overlay mutex poisoned"))
-    }
-}
-
-impl Vfs for SharedOverlayVfs {
-    fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
-        self.lock()?.read_file(path)
-    }
-    fn read_text_file(&mut self, path: &str) -> VfsResult<String> {
-        self.lock()?.read_text_file(path)
-    }
-    fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
-        self.lock()?.write_file(path, data, opts)
-    }
-    fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        self.lock()?.append_file(path, data)
-    }
-    fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
-        self.lock()?.truncate(path, length)
-    }
-    fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        self.lock()?.read_at(path, offset, length)
-    }
-    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        self.lock()?.read_at_into(path, offset, dst)
-    }
-    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.lock()?.write_at(path, offset, data)
-    }
-    fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
-        self.lock()?.mkdir(path, opts)
-    }
-    fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        self.lock()?.readdir(path)
-    }
-    fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
-        self.lock()?.rmdir(path, recursive)
-    }
-    fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        self.lock()?.stat(path)
-    }
-    fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        self.lock()?.lstat(path)
-    }
-    fn exists(&mut self, path: &str) -> bool {
-        self.lock().map(|mut g| g.exists(path)).unwrap_or(false)
-    }
-    fn unlink(&mut self, path: &str) -> VfsResult<()> {
-        self.lock()?.unlink(path)
-    }
-    fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
-        self.lock()?.rm(path, opts)
-    }
-    fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
-        self.lock()?.rename(old_path, new_path)
-    }
-    fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        self.lock()?.copy_file(src, dst)
-    }
-    fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
-        self.lock()?.chmod(path, mode)
-    }
-    fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
-        self.lock()?.utimes(path, atime_ms, mtime_ms)
-    }
-    fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
-        self.lock()?.symlink(target, link_path)
-    }
-    fn readlink(&mut self, path: &str) -> VfsResult<String> {
-        self.lock()?.readlink(path)
-    }
-    fn realpath(&mut self, path: &str) -> VfsResult<String> {
-        self.lock()?.realpath(path)
-    }
-    fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
-        self.lock()?.link(existing_path, new_path)
-    }
-    fn begin_tx(&mut self) -> VfsResult<()> {
-        self.lock()?.begin_tx()
-    }
-    fn commit_tx(&mut self) -> VfsResult<()> {
-        self.lock()?.commit_tx()
-    }
-    fn rollback_tx(&mut self) -> VfsResult<()> {
-        self.lock()?.rollback_tx()
-    }
-    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
-        self.lock()?.snapshot(name)
-    }
-    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
-        self.lock()?.list_snapshots()
-    }
-    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        self.lock()?.rollback(snapshot_id)
-    }
-    fn diff(
-        &mut self,
-        from_snapshot_id: &str,
-        to_snapshot_id: Option<&str>,
-    ) -> VfsResult<Vec<DiffEntry>> {
-        self.lock()?.diff(from_snapshot_id, to_snapshot_id)
-    }
-    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        self.lock()?.delete_snapshot(snapshot_id)
-    }
-    fn get_rev(&mut self) -> VfsResult<i64> {
-        self.lock()?.get_rev()
-    }
-    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
-        self.lock()?.get_changes_since(rev)
-    }
-    fn gc(&mut self) -> VfsResult<GcResult> {
-        self.lock()?.gc()
-    }
-    fn supports_inode(&self) -> bool {
-        self.lock().map(|g| g.supports_inode()).unwrap_or(false)
-    }
-    fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        self.lock()?.open_inode(path, follow_last)
-    }
-    fn close_inode(&mut self, ino: i64) {
-        if let Ok(mut g) = self.lock() {
-            g.close_inode(ino);
-        }
-    }
-    fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
-        self.lock()?.stat_inode(ino)
-    }
-    fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        self.lock()?.read_inode_at(ino, offset, length)
-    }
-    fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        self.lock()?.read_inode_at_into(ino, offset, dst)
-    }
-    fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.lock()?.write_inode_at(ino, offset, data)
-    }
-    fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
-        self.lock()?.append_inode(ino, data)
-    }
-    fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
-        self.lock()?.truncate_inode(ino, length)
-    }
-    fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
-        self.lock()?.readdir_inode(ino)
+/// Create an in-memory VFS backend, switching to in-memory [`SqliteVfs`] whenever a storage
+/// quota is configured because [`MemoryVfs`] does not enforce quotas.
+pub(crate) fn create_memory_backed_vfs(quota: Option<VfsQuota>) -> VfsResult<Box<dyn Vfs>> {
+    let has_quota = quota.is_some_and(|q| {
+        q.max_file_size.is_some() || q.max_total_size.is_some() || q.max_nodes.is_some()
+    });
+    if has_quota {
+        let sqlite = SqliteVfs::new(SqliteVfsOptions {
+            filename: None,
+            quota: quota.unwrap_or_default(),
+            ..SqliteVfsOptions::default()
+        })?;
+        Ok(Box::new(sqlite))
+    } else {
+        Ok(Box::new(MemoryVfs::new()))
     }
 }
 
@@ -289,10 +150,10 @@ fn wrap_overlay_for_mode(
     mode: HostMountMode,
 ) -> CoreResult<Box<dyn Vfs>> {
     match mode {
-        HostMountMode::Cow => Ok(Box::new(SharedOverlayVfs(overlay))),
+        HostMountMode::Cow => Ok(Box::new(SharedVfsHandle(overlay))),
         HostMountMode::Ro => {
             let ro = PolicyVfs::new(
-                SharedOverlayVfs(overlay),
+                SharedVfsHandle(overlay),
                 PolicyVfsOptions {
                     rules: Vec::new(),
                     default_access: FsAccessLevel::Ro,
@@ -316,6 +177,25 @@ impl SessionMounts {
         Self::default()
     }
 
+    fn ensure_no_dependent_aliases(&self, target_guest_path: &str, action: &str) -> CoreResult<()> {
+        let table = self
+            .mounts
+            .lock()
+            .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
+        let dependents: Vec<String> = table
+            .values()
+            .filter(|m| m.target_guest_path.as_deref() == Some(target_guest_path))
+            .map(|m| m.guest_path.clone())
+            .collect();
+        if !dependents.is_empty() {
+            return Err(CoreError::invalid_arg(format!(
+                "cannot {action} '{target_guest_path}' while alias mount(s) [{}] still reference it; unmount aliases first",
+                dependents.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     /// Mount a branch onto `mount_root` and record its metadata.
     pub fn mount(
         &self,
@@ -333,6 +213,7 @@ impl SessionMounts {
                 validate_windows_filenames,
             } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
+                self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
                 let upper_path = upper_db_filename
                     .as_deref()
                     .map(str::trim)
@@ -383,21 +264,8 @@ impl SessionMounts {
             }
             MountSpec::Memory { guest_path, quota } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
-                let has_quota = quota.is_some_and(|q| {
-                    q.max_file_size.is_some()
-                        || q.max_total_size.is_some()
-                        || q.max_nodes.is_some()
-                });
-                let mounted: Box<dyn Vfs> = if has_quota {
-                    let sqlite = SqliteVfs::new(SqliteVfsOptions {
-                        filename: None,
-                        quota: quota.unwrap_or_default(),
-                        ..SqliteVfsOptions::default()
-                    })?;
-                    Box::new(sqlite)
-                } else {
-                    Box::new(MemoryVfs::new())
-                };
+                self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
+                let mounted = create_memory_backed_vfs(quota.or(default_quota))?;
                 {
                     let mut root = mount_root
                         .lock()
@@ -425,6 +293,12 @@ impl SessionMounts {
             } => {
                 let norm_alias = validate_mount_target(&guest_path)?;
                 let norm_target = normalize_path(&target_guest_path)?;
+                if norm_alias == norm_target {
+                    return Err(CoreError::invalid_arg(format!(
+                        "alias guestPath '{norm_alias}' cannot equal targetGuestPath"
+                    )));
+                }
+                self.ensure_no_dependent_aliases(&norm_alias, "replace mount")?;
                 let rec = {
                     let ovs = self
                         .overlays
@@ -445,7 +319,7 @@ impl SessionMounts {
                     let mut root = mount_root
                         .lock()
                         .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
-                    root.mount(&norm_alias, mounted)?;
+                    root.mount_alias(&norm_alias, mounted)?;
                 }
                 if let Ok(mut ovs) = self.overlays.lock() {
                     ovs.remove(&norm_alias);
@@ -468,6 +342,7 @@ impl SessionMounts {
                 mode,
             } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
+                self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
                 let file_mode = mode.filter(|&m| m != 0).unwrap_or(0o644);
                 {
                     let mut root = mount_root
@@ -495,6 +370,7 @@ impl SessionMounts {
                 host_dir,
             } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
+                self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
                 let canonical = std::fs::canonicalize(&host_dir)
                     .unwrap_or_else(|_| host_dir.clone())
                     .to_string_lossy()
@@ -523,7 +399,7 @@ impl SessionMounts {
         }
     }
 
-    /// Unmount a previously mounted guest path. Rejects `"/"`.
+    /// Unmount a previously mounted guest path. Rejects `"/"` and targets still referenced by aliases.
     pub fn unmount(
         &self,
         mount_root: &Arc<Mutex<MountVfs>>,
@@ -537,6 +413,7 @@ impl SessionMounts {
         if norm == "/" {
             return Err(CoreError::invalid_arg("cannot unmount root \"/\""));
         }
+        self.ensure_no_dependent_aliases(&norm, "unmount")?;
         {
             let mut root = mount_root
                 .lock()

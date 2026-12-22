@@ -225,15 +225,9 @@ pub struct SessionConfig {
     /// Optional initial files seeded into the VFS on startup using privileged access.
     #[serde(default)]
     pub files: BTreeMap<String, SeedFileInput>,
-    /// Structured filesystem capability policy (takes precedence over flat `policyRules`/`defaultAccess`).
+    /// Optional structured filesystem capability policy (`defaultAccess` + `rules`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_policy: Option<FsPolicyConfig>,
-    /// Optional flat path access policy rules (`rw`, `ro`, `list`, `deny`).
-    #[serde(default)]
-    pub policy_rules: Vec<FsPolicyRule>,
-    /// Default VFS access level when `fsPolicy` is unset and no rule matches. Default: `Rw`.
-    #[serde(default = "default_rw")]
-    pub default_access: FsAccessLevel,
     /// Outbound network access control policy.
     #[serde(default)]
     pub network_policy: NetworkPolicy,
@@ -274,16 +268,9 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
-    /// Resolve the effective filesystem capability policy from `fs_policy` or flat fields.
+    /// Resolve the effective filesystem capability policy (defaults to unrestricted `rw`).
     pub fn effective_fs_policy(&self) -> FsPolicyConfig {
-        if let Some(policy) = &self.fs_policy {
-            policy.clone()
-        } else {
-            FsPolicyConfig {
-                rules: self.policy_rules.clone(),
-                default_access: self.default_access,
-            }
-        }
+        self.fs_policy.clone().unwrap_or_default()
     }
 }
 
@@ -298,8 +285,6 @@ impl Default for SessionConfig {
             mounts: Vec::new(),
             files: BTreeMap::new(),
             fs_policy: None,
-            policy_rules: Vec::new(),
-            default_access: FsAccessLevel::Rw,
             network_policy: NetworkPolicy::default(),
             devices: SessionDevicesConfig::default(),
             register_shell_interpreters: true,

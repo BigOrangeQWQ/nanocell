@@ -18,11 +18,11 @@ use nanocell_engine::{
     OutputChunkCallback, RegisterWasmOptions, SharedVfs, build_device_policy_checker,
 };
 use nanocell_vfs::{
-    CommitResult, DefaultDevicesOptions, DiffEntry, FsAccessLevel, FsPolicyRule, GcResult,
-    MemoryVfs, MkdirOptions, MountVfs, PolicyVfs, PolicyVfsOptions, RmOptions, SharedMountVfs,
-    SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange, VfsDirent, VfsError, VfsErrorCode,
-    VfsQuota, VfsResult, VfsStat, VirtualDeviceRegistry, WriteFileOptions,
-    create_default_device_registry, dirname, normalize_path, types::now_ms,
+    CommitResult, CompiledFsPolicy, DefaultDevicesOptions, DiffEntry, FsAccessLevel, FsPolicyRule,
+    GcResult, MkdirOptions, MountVfs, PolicyVfs, RmOptions, SharedFsPolicy, SharedVfsHandle,
+    SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange, VfsDirent, VfsErrorCode, VfsQuota,
+    VfsResult, VfsStat, VirtualDeviceRegistry, WriteFileOptions, create_default_device_registry,
+    normalize_path, types::now_ms,
 };
 
 use crate::audit::{SessionAuditEvent, SessionAuditSink, SharedAuditSink};
@@ -211,7 +211,7 @@ impl NanocellRuntime {
                 })?;
                 Box::new(sqlite)
             }
-            VfsBackend::Memory => Box::new(MemoryVfs::new()),
+            VfsBackend::Memory => crate::mount::create_memory_backed_vfs(config.quota)?,
         };
 
         let work_dir = resolve_vfs_path("/", &config.work_dir)
@@ -225,7 +225,8 @@ impl NanocellRuntime {
         // Default ephemeral in-memory `/tmp` tmpfs (excluded from SQLite persistence and diffs,
         // automatically reclaimed on session close, matching default `TMPDIR=/tmp`).
         if work_dir != "/tmp" && home_dir != "/tmp" {
-            let _ = mount_vfs.mount_tmpfs("/tmp", Box::new(MemoryVfs::new()));
+            let tmpfs = crate::mount::create_memory_backed_vfs(config.quota)?;
+            let _ = mount_vfs.mount_tmpfs("/tmp", tmpfs);
         }
         mount_builtin_stdlib(&mut mount_vfs)?;
         if let Some(js_dir) = config.extra_js_stdlib_dir.as_deref() {
@@ -292,18 +293,17 @@ impl NanocellRuntime {
             .max_ptc_binary_input_bytes
             .unwrap_or(DEFAULT_MAX_PTC_BINARY_INPUT_BYTES);
 
-        let initial_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SharedMountVfs(Arc::clone(
-            &mount_root,
-        )))));
+        let live_policy: SharedFsPolicy =
+            Arc::new(RwLock::new(Arc::new(CompiledFsPolicy::unrestricted())));
 
         let sess = NanocellSession {
             executor: Arc::clone(&self.executor),
-            vfs: RwLock::new(initial_vfs),
             mount_root,
             mounts,
             default_quota: config.quota,
             fs_policy: RwLock::new(initial_policy.clone()),
-            device_policy: RwLock::new(None),
+            live_policy,
+            device_policy: Arc::new(RwLock::new(None)),
             devices,
             audit_sink,
             work_dir,
@@ -369,12 +369,12 @@ struct ActiveExecEntry {
 /// An isolated sandbox workspace belonging to a single conversation/agent session.
 pub struct NanocellSession {
     executor: Arc<CoreExecutor>,
-    vfs: RwLock<SharedVfs>,
     mount_root: Arc<Mutex<MountVfs>>,
     mounts: SessionMounts,
     default_quota: Option<VfsQuota>,
     fs_policy: RwLock<FsPolicyConfig>,
-    device_policy: RwLock<Option<DevicePolicyChecker>>,
+    live_policy: SharedFsPolicy,
+    device_policy: Arc<RwLock<Option<DevicePolicyChecker>>>,
     devices: Arc<RwLock<VirtualDeviceRegistry>>,
     audit_sink: SharedAuditSink,
     work_dir: String,
@@ -407,22 +407,27 @@ impl NanocellSession {
     }
 
     pub fn shared_vfs(&self) -> SharedVfs {
-        self.current_vfs()
+        self.build_live_vfs()
     }
 
-    fn current_vfs(&self) -> SharedVfs {
-        self.vfs
-            .read()
-            .map(|g| Arc::clone(&g))
-            .unwrap_or_else(|_| {
-                Arc::new(Mutex::new(Box::new(SharedMountVfs(Arc::clone(
-                    &self.mount_root,
-                )))))
-            })
+    fn build_live_vfs(&self) -> SharedVfs {
+        let pvfs = PolicyVfs::with_shared_policy(
+            SharedVfsHandle(Arc::clone(&self.mount_root)),
+            Arc::clone(&self.live_policy),
+            Some(self.audit_sink.vfs_callback()),
+        );
+        Arc::new(Mutex::new(Box::new(pvfs)))
     }
 
-    fn current_device_policy(&self) -> Option<DevicePolicyChecker> {
-        self.device_policy.read().ok().and_then(|g| g.clone())
+    fn build_live_device_policy(&self) -> DevicePolicyChecker {
+        let slot = Arc::clone(&self.device_policy);
+        Arc::new(move |device_path: &str, write: bool| {
+            let checker = slot.read().ok().and_then(|g| g.clone());
+            match checker {
+                Some(c) => c(device_path, write),
+                None => Ok(()),
+            }
+        })
     }
 
     fn current_devices(&self) -> Arc<VirtualDeviceRegistry> {
@@ -434,11 +439,12 @@ impl NanocellSession {
         Arc::new(reg)
     }
 
-    /// Build a zero-copy policy-wrapped VFS and device policy checker sharing `self.mount_root`.
-    fn build_scoped_vfs(
+    /// Compile effective capability policy (including automatic read-only rules for active
+    /// virtual mounts) and matching `/dev/*` policy checker.
+    fn compile_effective_policy(
         &self,
         policy: &FsPolicyConfig,
-    ) -> CoreResult<(SharedVfs, Option<DevicePolicyChecker>)> {
+    ) -> CoreResult<(CompiledFsPolicy, Option<DevicePolicyChecker>)> {
         let mut auto_ro_vdirs = self
             .mount_root
             .lock()
@@ -459,9 +465,7 @@ impl NanocellSession {
             None
         };
 
-        let boxed: Box<dyn Vfs> = if !policy.rules.is_empty()
-            || policy.default_access != FsAccessLevel::Rw
-        {
+        let compiled = if !policy.rules.is_empty() || policy.default_access != FsAccessLevel::Rw {
             let mut effective_rules = policy.rules.clone();
             for ro_vdir in &auto_ro_vdirs {
                 let has_explicit = effective_rules.iter().any(|r| {
@@ -476,27 +480,34 @@ impl NanocellSession {
                     });
                 }
             }
-            let pvfs = PolicyVfs::new(
-                SharedMountVfs(Arc::clone(&self.mount_root)),
-                PolicyVfsOptions {
-                    rules: effective_rules,
-                    default_access: policy.default_access,
-                    on_audit: Some(self.audit_sink.vfs_callback()),
-                },
-            )?;
-            Box::new(pvfs)
+            CompiledFsPolicy::new(effective_rules, policy.default_access)?
         } else {
-            Box::new(SharedMountVfs(Arc::clone(&self.mount_root)))
+            CompiledFsPolicy::unrestricted()
         };
 
-        Ok((Arc::new(Mutex::new(boxed)), dev_checker))
+        Ok((compiled, dev_checker))
+    }
+
+    /// Build a zero-copy isolated policy-wrapped VFS and device policy checker sharing `self.mount_root`.
+    fn build_scoped_vfs(
+        &self,
+        policy: &FsPolicyConfig,
+    ) -> CoreResult<(SharedVfs, Option<DevicePolicyChecker>)> {
+        let (compiled, dev_checker) = self.compile_effective_policy(policy)?;
+        let shared = Arc::new(RwLock::new(Arc::new(compiled)));
+        let pvfs = PolicyVfs::with_shared_policy(
+            SharedVfsHandle(Arc::clone(&self.mount_root)),
+            shared,
+            Some(self.audit_sink.vfs_callback()),
+        );
+        Ok((Arc::new(Mutex::new(Box::new(pvfs))), dev_checker))
     }
 
     /// Hot-update the session's default filesystem capability policy and `/dev/*` policy checker.
     pub fn set_fs_policy(&self, policy: FsPolicyConfig) -> CoreResult<()> {
-        let (new_vfs, new_dev_policy) = self.build_scoped_vfs(&policy)?;
-        if let Ok(mut guard) = self.vfs.write() {
-            *guard = new_vfs;
+        let (compiled, new_dev_policy) = self.compile_effective_policy(&policy)?;
+        if let Ok(mut guard) = self.live_policy.write() {
+            *guard = Arc::new(compiled);
         }
         if let Ok(mut guard) = self.device_policy.write() {
             *guard = new_dev_policy;
@@ -587,16 +598,12 @@ impl NanocellSession {
 
     /// Dynamically attach a host, memory, alias, or virtual mount into this session.
     pub fn mount(&self, spec: MountSpec) -> CoreResult<MountInfo> {
-        let is_virtual = matches!(
-            spec,
-            MountSpec::VirtualFiles { .. } | MountSpec::VirtualHostDir { .. }
-        );
         let info = self
             .mounts
             .mount(&self.mount_root, spec, self.default_quota)?;
-        if is_virtual {
-            self.refresh_fs_policy_for_virtual_mounts();
-        }
+        // Refresh auto read-only virtual mount rules whenever mounts change (covers both
+        // adding a virtual mount and replacing an existing virtual mount with a writable mount).
+        self.refresh_fs_policy_for_virtual_mounts();
         self.audit_sink.emit(SessionAuditEvent::MountMounted {
             ts: now_ms(),
             mount_kind: info.kind.clone(),
@@ -610,6 +617,7 @@ impl NanocellSession {
     /// Dynamically unmount a previously mounted non-root guest path.
     pub fn unmount(&self, guest_path: &str) -> CoreResult<()> {
         let norm = self.mounts.unmount(&self.mount_root, guest_path)?;
+        self.refresh_fs_policy_for_virtual_mounts();
         self.audit_sink.emit(SessionAuditEvent::MountUnmounted {
             ts: now_ms(),
             guest_path: norm,
@@ -1052,7 +1060,7 @@ impl NanocellSession {
 
         let (exec_vfs, exec_device_policy) = match req.fs_policy_override.as_ref() {
             Some(override_policy) => self.build_scoped_vfs(override_policy)?,
-            None => (self.current_vfs(), self.current_device_policy()),
+            None => (self.build_live_vfs(), Some(self.build_live_device_policy())),
         };
 
         let net_policy = match req.network_policy_override {
@@ -1111,6 +1119,9 @@ impl NanocellSession {
             ExecTier::Ts | ExecTier::Js => {
                 let lang = if req.tier == ExecTier::Ts { "ts" } else { "js" };
                 let filename = req.filename.unwrap_or_else(|| format!("main.{lang}"));
+                let mut argv = Vec::with_capacity(1 + req.args.len());
+                argv.push(filename.clone());
+                argv.extend(req.args);
                 let mut snap_guard = AtomicSnapshotGuard::enter(&exec_vfs, req.atomic)?;
                 let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&exec_vfs)));
                 let qjs_opts = req.quickjs.unwrap_or_default();
@@ -1122,10 +1133,10 @@ impl NanocellSession {
                         QuickJsExecOptions {
                             language: lang.to_string(),
                             cwd,
-                            filename: filename.clone(),
+                            filename,
                             env: exec_env,
                             stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
-                            argv: vec![filename],
+                            argv,
                             ptc_tool_names: ptc_names,
                             ptc_specs: all_specs,
                             ptc_usage: Some(ptc_usage),
@@ -1209,6 +1220,9 @@ impl NanocellSession {
             }
             ExecTier::Py => {
                 let script_name = req.filename.unwrap_or_else(|| "main.py".to_string());
+                let mut argv = Vec::with_capacity(1 + req.args.len());
+                argv.push(script_name.clone());
+                argv.extend(req.args);
                 let mut snap_guard = AtomicSnapshotGuard::enter(&exec_vfs, req.atomic)?;
                 let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&exec_vfs)));
                 let monty_opts = req.monty.unwrap_or_default();
@@ -1219,10 +1233,10 @@ impl NanocellSession {
                         l1_vfs,
                         MontyExecOptions {
                             cwd,
-                            script_name: script_name.clone(),
+                            script_name,
                             env: exec_env,
                             stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
-                            argv: vec![script_name],
+                            argv,
                             inputs_json: monty_opts.inputs_json,
                             ptc_tool_names: ptc_names,
                             ptc_specs: all_specs,
@@ -1549,6 +1563,15 @@ impl NanocellSession {
 
     // ==================== VFS Facade (Policy-Enforced & Privileged) ====================
 
+    fn with_policy_vfs_raw<T>(&self, f: impl FnOnce(&mut dyn Vfs) -> VfsResult<T>) -> VfsResult<T> {
+        let mut pvfs = PolicyVfs::with_shared_policy(
+            SharedVfsHandle(Arc::clone(&self.mount_root)),
+            Arc::clone(&self.live_policy),
+            Some(self.audit_sink.vfs_callback()),
+        );
+        f(&mut pvfs)
+    }
+
     fn with_vfs<T>(
         &self,
         privileged: bool,
@@ -1561,11 +1584,7 @@ impl NanocellSession {
                 .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
             Ok(f(&mut *guard)?)
         } else {
-            let vfs = self.current_vfs();
-            let mut guard = vfs
-                .lock()
-                .map_err(|_| CoreError::runtime("VFS lock poisoned"))?;
-            Ok(f(guard.as_mut())?)
+            Ok(self.with_policy_vfs_raw(f)?)
         }
     }
 
@@ -1597,31 +1616,8 @@ impl NanocellSession {
         let full = resolve_vfs_path(&self.work_dir, path)?;
         let effective_mode = mode.filter(|&m| m != 0);
         self.with_vfs(privileged, |vfs| {
-            if append {
-                if vfs.exists(&full) {
-                    vfs.append_file(&full, data)
-                } else {
-                    if recursive {
-                        let parent = dirname(&full)?;
-                        if parent != "/" && !vfs.exists(&parent) {
-                            vfs.mkdir(
-                                &parent,
-                                MkdirOptions {
-                                    recursive: true,
-                                    mode: None,
-                                },
-                            )?;
-                        }
-                    }
-                    vfs.write_file(
-                        &full,
-                        data,
-                        WriteFileOptions {
-                            recursive,
-                            mode: effective_mode,
-                        },
-                    )
-                }
+            if append && vfs.exists(&full) {
+                vfs.append_file(&full, data)
             } else {
                 vfs.write_file(
                     &full,
@@ -1793,10 +1789,11 @@ impl NanocellSession {
         self.with_vfs(privileged, |vfs| vfs.realpath(&full))
     }
 
-    /// Bulk-write seed files into the sandbox filesystem (creating parent directories automatically).
+    /// Bulk-write seed files atomically into the sandbox filesystem (creating parent directories
+    /// automatically). Relative `baseDir` values resolve against `self.work_dir`.
     pub fn vfs_seed(&self, req: SeedFilesRequest) -> CoreResult<()> {
         let base_dir = match req.base_dir.as_deref() {
-            Some(b) => resolve_vfs_path("/", b)
+            Some(b) => resolve_vfs_path(&self.work_dir, b)
                 .map_err(|e| CoreError::invalid_arg(format!("invalid baseDir '{b}': {e}")))?,
             None => self.work_dir.clone(),
         };
@@ -1807,98 +1804,63 @@ impl NanocellSession {
             decoded.push((target, bytes, mode));
         }
         self.with_vfs(req.privileged, |vfs| {
+            vfs.begin_tx()?;
             for (target, bytes, mode) in &decoded {
-                vfs.write_file(
+                if let Err(err) = vfs.write_file(
                     target,
                     bytes,
                     WriteFileOptions {
                         recursive: true,
                         mode: *mode,
                     },
-                )?;
+                ) {
+                    let _ = vfs.rollback_tx();
+                    return Err(err);
+                }
             }
-            Ok(())
+            vfs.commit_tx()
         })
     }
 
-    // Backwards-compatible convenience VFS methods (policy-enforced).
+    // Policy-enforced convenience VFS helpers for direct Rust callers.
 
     pub fn vfs_write_file(&self, path: &str, data: &[u8], recursive: bool) -> VfsResult<()> {
         let full = resolve_vfs_path(&self.work_dir, path)?;
-        let vfs = self.current_vfs();
-        let mut g = vfs
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
-        g.write_file(
-            &full,
-            data,
-            WriteFileOptions {
-                recursive,
-                mode: None,
-            },
-        )
+        self.with_policy_vfs_raw(|vfs| {
+            vfs.write_file(&full, data, WriteFileOptions { recursive, mode: None })
+        })
     }
 
     pub fn vfs_read_file(&self, path: &str) -> VfsResult<Vec<u8>> {
         let full = resolve_vfs_path(&self.work_dir, path)?;
-        let vfs = self.current_vfs();
-        let mut g = vfs
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
-        g.read_file(&full)
+        self.with_policy_vfs_raw(|vfs| vfs.read_file(&full))
     }
 
     /// Read at most `max_len` bytes starting at `offset` from a VFS file without loading the
     /// entire file into memory. Returns an empty `Vec` when `offset >= file_size` or `max_len == 0`.
     pub fn vfs_read_range(&self, path: &str, offset: u64, max_len: usize) -> VfsResult<Vec<u8>> {
         let full = resolve_vfs_path(&self.work_dir, path)?;
-        let vfs = self.current_vfs();
-        let mut g = vfs
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
-        g.read_at(&full, offset, max_len)
+        self.with_policy_vfs_raw(|vfs| vfs.read_at(&full, offset, max_len))
     }
 
     pub fn vfs_stat(&self, path: &str) -> VfsResult<VfsStat> {
         let full = resolve_vfs_path(&self.work_dir, path)?;
-        let vfs = self.current_vfs();
-        let mut g = vfs
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
-        g.stat(&full)
+        self.with_policy_vfs_raw(|vfs| vfs.stat(&full))
     }
 
     pub fn vfs_list_dir(&self, path: &str) -> VfsResult<Vec<VfsDirent>> {
         let full = resolve_vfs_path(&self.work_dir, path)?;
-        let vfs = self.current_vfs();
-        let mut g = vfs
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
-        g.readdir(&full)
+        self.with_policy_vfs_raw(|vfs| vfs.readdir(&full))
     }
 
     pub fn vfs_mkdir(&self, path: &str, recursive: bool) -> VfsResult<()> {
         let full = resolve_vfs_path(&self.work_dir, path)?;
-        let vfs = self.current_vfs();
-        let mut g = vfs
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
-        g.mkdir(
-            &full,
-            MkdirOptions {
-                recursive,
-                mode: None,
-            },
-        )
+        self.with_policy_vfs_raw(|vfs| vfs.mkdir(&full, MkdirOptions { recursive, mode: None }))
     }
 
     pub fn vfs_rm(&self, path: &str, recursive: bool, force: bool) -> VfsResult<()> {
         let full = resolve_vfs_path(&self.work_dir, path)?;
-        let vfs = self.current_vfs();
-        let mut g = vfs
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
-        g.rm(&full, RmOptions { recursive, force })
+        self.with_policy_vfs_raw(|vfs| vfs.rm(&full, RmOptions { recursive, force }))
     }
 }
 

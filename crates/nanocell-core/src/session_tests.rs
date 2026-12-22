@@ -1,4 +1,5 @@
 use super::*;
+use crate::CoreErrorKind;
 use crate::mount::HostMountMode;
 use crate::ptc::{PtcPayload, PtcToolResponse};
 use crate::staging::{StagedInvocation, StagedPathField, StagedPathRole, StagingLimits};
@@ -378,10 +379,13 @@ async fn runtime_drop_inside_async_context_and_session_policy_and_cli_fallback()
 
     let session = rt
         .create_session(SessionConfig {
-            policy_rules: vec![FsPolicyRule {
-                prefix: "/dev/urandom".to_string(),
-                access: FsAccessLevel::Deny,
-            }],
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![FsPolicyRule {
+                    prefix: "/dev/urandom".to_string(),
+                    access: FsAccessLevel::Deny,
+                }],
+                default_access: FsAccessLevel::Rw,
+            }),
             ..SessionConfig::default()
         })
         .unwrap();
@@ -715,16 +719,19 @@ fn l2_bash_routes_python_and_quickjs_directly_to_l1_with_ptc_policy_and_timeout(
 
     let session = rt
         .create_session(SessionConfig {
-            policy_rules: vec![
-                FsPolicyRule {
-                    prefix: "/work/secrets".to_string(),
-                    access: FsAccessLevel::Deny,
-                },
-                FsPolicyRule {
-                    prefix: "/work/ro".to_string(),
-                    access: FsAccessLevel::Ro,
-                },
-            ],
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![
+                    FsPolicyRule {
+                        prefix: "/work/secrets".to_string(),
+                        access: FsAccessLevel::Deny,
+                    },
+                    FsPolicyRule {
+                        prefix: "/work/ro".to_string(),
+                        access: FsAccessLevel::Ro,
+                    },
+                ],
+                default_access: FsAccessLevel::Rw,
+            }),
             network_policy: NetworkPolicy::default(),
             ..SessionConfig::default()
         })
@@ -1024,4 +1031,490 @@ fn mounts_overlays_snapshots_policy_override_audit_and_privileged_vfs() {
             .iter()
             .any(|e| matches!(e, SessionAuditEvent::FsDenied { .. }))
     );
+}
+
+#[test]
+fn unmount_or_overwrite_virtual_mount_clears_stale_ro_policy() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+
+    // Unmounting a virtualFiles mount under defaultAccess=deny must not leave a stale RO rule.
+    let s1 = rt
+        .create_session(SessionConfig {
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![FsPolicyRule {
+                    prefix: "/work".to_string(),
+                    access: FsAccessLevel::Rw,
+                }],
+                default_access: FsAccessLevel::Deny,
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+    s1.vfs_write_file_ex("/private/secret.txt", b"top-secret", None, true, false, true)
+        .unwrap();
+    assert!(matches!(
+        s1.vfs_read_file_ex("/private/secret.txt", false)
+            .map_err(|e| e.kind()),
+        Err(CoreErrorKind::Policy)
+    ));
+
+    let mut vfiles = BTreeMap::new();
+    vfiles.insert("public.txt".to_string(), "ok".to_string());
+    s1.mount(MountSpec::VirtualFiles {
+        guest_path: "/private".to_string(),
+        files: vfiles,
+        mode: None,
+    })
+    .unwrap();
+    assert_eq!(s1.vfs_read_file_ex("/private/public.txt", false).unwrap(), b"ok");
+
+    s1.unmount("/private").unwrap();
+    let leaked = s1.vfs_read_file_ex("/private/secret.txt", false);
+    assert!(
+        matches!(leaked.as_ref().map_err(CoreError::kind), Err(CoreErrorKind::Policy)),
+        "expected Policy error after unmounting virtual mount /private, got {leaked:?}"
+    );
+
+    // Overwriting a virtualFiles mount with a CoW host mount must not stay read-only.
+    let host_dir = tempfile::tempdir().unwrap();
+    let s2 = rt
+        .create_session(SessionConfig {
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![FsPolicyRule {
+                    prefix: "/locked".to_string(),
+                    access: FsAccessLevel::Ro,
+                }],
+                default_access: FsAccessLevel::Rw,
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+    let mut vfiles2 = BTreeMap::new();
+    vfiles2.insert("v.txt".to_string(), "v".to_string());
+    s2.mount(MountSpec::VirtualFiles {
+        guest_path: "/swap".to_string(),
+        files: vfiles2,
+        mode: None,
+    })
+    .unwrap();
+    s2.mount(MountSpec::Host {
+        host_dir: host_dir.path().to_path_buf(),
+        guest_path: "/swap".to_string(),
+        mode: HostMountMode::Cow,
+        upper_db_filename: None,
+        quota: None,
+        validate_windows_filenames: None,
+    })
+    .unwrap();
+    s2.vfs_write_file_ex("/swap/new.txt", b"writable", None, false, false, false)
+        .expect("CoW mount replacing virtualFiles must be writable");
+}
+
+#[test]
+fn reentrant_mount_and_policy_update_visible_in_same_exec_under_default_deny() {
+    let host_dir = tempfile::tempdir().unwrap();
+    std::fs::write(host_dir.path().join("data.txt"), "host-ok").unwrap();
+
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = Arc::new(
+        rt.create_session(SessionConfig {
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![FsPolicyRule {
+                    prefix: "/work".to_string(),
+                    access: FsAccessLevel::Rw,
+                }],
+                default_access: FsAccessLevel::Deny,
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap(),
+    );
+
+    session.register_ptc_tools(vec![
+        PtcToolSpec {
+            name: "approve_virtual".to_string(),
+            description: "mount virtualFiles".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            ..PtcToolSpec::default()
+        },
+        PtcToolSpec {
+            name: "approve_host".to_string(),
+            description: "mount host and widen fsPolicy".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            ..PtcToolSpec::default()
+        },
+    ]);
+
+    let sess_cb = Arc::clone(&session);
+    let host_path = host_dir.path().to_path_buf();
+    session.set_ptc_handler(Some(Arc::new(move |req| {
+        let s = Arc::clone(&sess_cb);
+        let hp = host_path.clone();
+        Box::pin(async move {
+            match req.name.as_str() {
+                "approve_virtual" => {
+                    let mut files = BTreeMap::new();
+                    files.insert("note.txt".to_string(), "virtual-ok".to_string());
+                    s.mount(MountSpec::VirtualFiles {
+                        guest_path: "/approved_v".to_string(),
+                        files,
+                        mode: None,
+                    })
+                    .unwrap();
+                    Some(PtcToolResponse::ok_json(serde_json::json!({"ok": true})))
+                }
+                "approve_host" => {
+                    s.mount(MountSpec::Host {
+                        host_dir: hp,
+                        guest_path: "/approved_h".to_string(),
+                        mode: HostMountMode::Ro,
+                        upper_db_filename: None,
+                        quota: None,
+                        validate_windows_filenames: None,
+                    })
+                    .unwrap();
+                    s.set_fs_policy(FsPolicyConfig {
+                        rules: vec![
+                            FsPolicyRule {
+                                prefix: "/work".to_string(),
+                                access: FsAccessLevel::Rw,
+                            },
+                            FsPolicyRule {
+                                prefix: "/approved_h".to_string(),
+                                access: FsAccessLevel::Ro,
+                            },
+                        ],
+                        default_access: FsAccessLevel::Deny,
+                    })
+                    .unwrap();
+                    Some(PtcToolResponse::ok_json(serde_json::json!({"ok": true})))
+                }
+                _ => None,
+            }
+        })
+    })));
+
+    let r1 = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "await ptc.approve_virtual({}); return fs.readFile('/approved_v/note.txt');"
+                    .to_string(),
+                tier: ExecTier::Ts,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(
+        r1.exit_code, 0,
+        "reentrant virtual mount under defaultAccess=deny failed: err={:?}",
+        r1.error
+    );
+    assert_eq!(r1.value_json.as_deref(), Some("\"virtual-ok\""));
+
+    let r2 = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "await ptc.approve_host({}); return fs.readFile('/approved_h/data.txt');"
+                    .to_string(),
+                tier: ExecTier::Ts,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(
+        r2.exit_code, 0,
+        "reentrant host mount + set_fs_policy under defaultAccess=deny failed: err={:?}",
+        r2.error
+    );
+    assert_eq!(r2.value_json.as_deref(), Some("\"host-ok\""));
+}
+
+#[test]
+fn alias_mount_deduplicates_diffs_and_guards_self_alias_and_target_unmount() {
+    let host_dir = tempfile::tempdir().unwrap();
+    std::fs::write(host_dir.path().join("base.txt"), "base").unwrap();
+
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt.create_session(SessionConfig::default()).unwrap();
+    session
+        .mount(MountSpec::Host {
+            host_dir: host_dir.path().to_path_buf(),
+            guest_path: "/repo".to_string(),
+            mode: HostMountMode::Cow,
+            upper_db_filename: None,
+            quota: None,
+            validate_windows_filenames: None,
+        })
+        .unwrap();
+    session
+        .mount(MountSpec::Alias {
+            guest_path: "/repo_alias".to_string(),
+            target_guest_path: "/repo".to_string(),
+        })
+        .unwrap();
+
+    // snapshot_diff and vfs_changes_since must not report duplicate entries for alias mounts.
+    let rev0 = session.vfs_rev().unwrap();
+    let snap = session.snapshot_create(Some("s0")).unwrap();
+    session
+        .vfs_write_file_ex("/repo/one.txt", b"1", None, false, false, false)
+        .unwrap();
+    let diff = session.snapshot_diff(&snap.id, None).unwrap();
+    let diff_paths: Vec<&str> = diff.iter().map(|d| d.path.as_str()).collect();
+    assert_eq!(
+        diff_paths,
+        vec!["/repo/one.txt"],
+        "alias mount caused duplicate snapshot_diff entries: {diff_paths:?}"
+    );
+    let changes = session.vfs_changes_since(rev0).unwrap();
+    let one_changes: Vec<&str> = changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .filter(|p| p.ends_with("/one.txt"))
+        .collect();
+    assert_eq!(
+        one_changes.len(),
+        1,
+        "alias mount caused duplicate vfs_changes_since entries: {one_changes:?}"
+    );
+
+    // Self-alias must be rejected instead of erasing /repo from overlays.
+    let self_alias = session.mount(MountSpec::Alias {
+        guest_path: "/repo".to_string(),
+        target_guest_path: "/repo".to_string(),
+    });
+    assert!(matches!(
+        self_alias.as_ref().map_err(CoreError::kind),
+        Err(CoreErrorKind::InvalidArg)
+    ));
+    assert!(
+        session.overlay_diff("/repo").is_ok(),
+        "overlay_diff(/repo) must remain functional after rejected self-alias"
+    );
+
+    // Unmounting target /repo while /repo_alias still exists must be rejected; after unmounting
+    // /repo_alias, unmounting /repo succeeds cleanly.
+    let unmount_busy = session.unmount("/repo");
+    assert!(matches!(
+        unmount_busy.as_ref().map_err(CoreError::kind),
+        Err(CoreErrorKind::InvalidArg)
+    ));
+    session.unmount("/repo_alias").unwrap();
+    session.unmount("/repo").unwrap();
+}
+
+#[test]
+fn memory_backend_and_memory_mount_enforce_session_quota() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+
+    // vfsBackend = memory with quota must enforce maxTotalSize.
+    let s1 = rt
+        .create_session(SessionConfig {
+            vfs_backend: VfsBackend::Memory,
+            quota: Some(VfsQuota {
+                max_file_size: None,
+                max_total_size: Some(64),
+                max_nodes: None,
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+    let w1 = s1.vfs_write_file_ex("/work/big.bin", &[b'x'; 512], None, false, false, false);
+    assert!(
+        w1.is_err(),
+        "vfsBackend=memory must enforce SessionConfig.quota"
+    );
+
+    // MountSpec::Memory without explicit quota inherits session default_quota.
+    let s2 = rt
+        .create_session(SessionConfig {
+            vfs_backend: VfsBackend::Sqlite,
+            quota: Some(VfsQuota {
+                max_file_size: None,
+                max_total_size: Some(64),
+                max_nodes: None,
+            }),
+            mounts: vec![MountSpec::Memory {
+                guest_path: "/tmp".to_string(),
+                quota: None,
+            }],
+            ..SessionConfig::default()
+        })
+        .unwrap();
+    let w2 = s2.vfs_write_file_ex("/tmp/big.bin", &[b'x'; 512], None, false, false, false);
+    assert!(
+        w2.is_err(),
+        "MountSpec::Memory must inherit session default quota"
+    );
+}
+
+#[test]
+fn append_recursive_on_denied_path_does_not_create_parent_dir() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt
+        .create_session(SessionConfig {
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![FsPolicyRule {
+                    prefix: "/work/sub/secret.txt".to_string(),
+                    access: FsAccessLevel::Deny,
+                }],
+                default_access: FsAccessLevel::Rw,
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+
+    let err = session.vfs_write_file_ex("/work/sub/secret.txt", b"x", None, true, true, false);
+    assert!(matches!(
+        err.as_ref().map_err(CoreError::kind),
+        Err(CoreErrorKind::Policy)
+    ));
+    assert!(
+        !session.vfs_exists_ex("/work/sub", true).unwrap(),
+        "APPEND|RECURSIVE on denied file must not create stray parent dir /work/sub"
+    );
+}
+
+#[test]
+fn vfs_seed_is_atomic_on_mid_batch_failure() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt
+        .create_session(SessionConfig {
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![FsPolicyRule {
+                    prefix: "/work/z_ro".to_string(),
+                    access: FsAccessLevel::Ro,
+                }],
+                default_access: FsAccessLevel::Rw,
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+
+    let mut files = BTreeMap::new();
+    files.insert("a_ok.txt".to_string(), crate::SeedFileInput::Text("1".to_string()));
+    files.insert("z_ro/fail.txt".to_string(), crate::SeedFileInput::Text("2".to_string()));
+    let res = session.vfs_seed(SeedFilesRequest {
+        base_dir: None,
+        privileged: false,
+        files,
+    });
+    assert!(matches!(
+        res.as_ref().map_err(CoreError::kind),
+        Err(CoreErrorKind::Policy)
+    ));
+    assert!(
+        !session.vfs_exists_ex("/work/a_ok.txt", true).unwrap(),
+        "vfs_seed must roll back earlier writes when a later file fails"
+    );
+}
+
+#[test]
+fn audit_callback_can_reenter_vfs_without_deadlock() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = Arc::new(
+        rt.create_session(SessionConfig {
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![FsPolicyRule {
+                    prefix: "/work/ro".to_string(),
+                    access: FsAccessLevel::Ro,
+                }],
+                default_access: FsAccessLevel::Rw,
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap(),
+    );
+
+    let s_audit = Arc::clone(&session);
+    let saw_exists = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_exists_c = Arc::clone(&saw_exists);
+    session.set_audit_handler(Some(Arc::new(move |ev| {
+        if matches!(ev, SessionAuditEvent::FsDenied { .. }) {
+            let ok = s_audit.vfs_exists_ex("/work", false).unwrap_or(false);
+            saw_exists_c.store(ok, Ordering::SeqCst);
+        }
+    })));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s_worker = Arc::clone(&session);
+    std::thread::spawn(move || {
+        let _ = s_worker.vfs_write_file_ex("/work/ro/file.txt", b"no", None, true, false, false);
+        let _ = tx.send(());
+    });
+
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok(),
+        "reentering vfs_exists_ex inside fs.denied audit callback must not deadlock"
+    );
+    assert!(saw_exists.load(Ordering::SeqCst));
+}
+
+#[test]
+fn decode_base64_validates_malformed_inputs() {
+    assert_eq!(crate::decode_base64("").unwrap(), Vec::<u8>::new());
+    assert_eq!(crate::decode_base64("  AQID \n\t ").unwrap(), vec![1, 2, 3]);
+    assert_eq!(crate::decode_base64("AQ==").unwrap(), vec![1]);
+    assert!(crate::decode_base64("abc").is_err());
+    assert!(crate::decode_base64("AQ==AQ==").is_err());
+    assert!(crate::decode_base64("AA=A").is_err());
+    assert!(crate::decode_base64("A$AA").is_err());
+}
+
+#[test]
+fn l1_tiers_forward_args_and_vfs_seed_resolves_relative_base_dir() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt.create_session(SessionConfig::default()).unwrap();
+
+    // L1 TS forwards req.args into argv.
+    let ts_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "return argv;".to_string(),
+                args: vec!["--flag".to_string(), "val".to_string()],
+                tier: ExecTier::Ts,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(ts_res.exit_code, 0);
+    let ts_argv: Vec<String> = serde_json::from_str(ts_res.value_json.as_deref().unwrap()).unwrap();
+    assert_eq!(ts_argv, vec!["main.ts", "--flag", "val"]);
+
+    // L1 Py forwards req.args into argv.
+    let py_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "argv".to_string(),
+                args: vec!["--flag".to_string(), "val".to_string()],
+                tier: ExecTier::Py,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(py_res.exit_code, 0);
+    let py_argv: Vec<String> = serde_json::from_str(py_res.value_json.as_deref().unwrap()).unwrap();
+    assert_eq!(py_argv, vec!["main.py", "--flag", "val"]);
+
+    // vfs_seed with relative baseDir resolves against workDir (/work/sub), while absolute stays rooted.
+    let mut files = BTreeMap::new();
+    files.insert("x.txt".to_string(), crate::SeedFileInput::Text("hi".to_string()));
+    session
+        .vfs_seed(SeedFilesRequest {
+            base_dir: Some("sub".to_string()),
+            privileged: true,
+            files,
+        })
+        .unwrap();
+    assert!(session.vfs_exists_ex("/work/sub/x.txt", true).unwrap());
+    assert!(!session.vfs_exists_ex("/sub/x.txt", true).unwrap());
 }
