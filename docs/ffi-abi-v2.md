@@ -545,5 +545,5 @@ Hosts porting patterns from `@nanocell/core` should note these deliberate C-ABI 
 | Agent mount approval | Built-in `onMountRequest`, `nanocell-mount`, `ptc.requestMount` | Composed by host via `session_mount` + PTC / Shell Command callbacks | Decouples mechanism from host approval UX and avoids exposing raw host paths to guests |
 | Custom `/dev/*` devices | `cell.registerDevice(path, spec)` callback bridge | Standard POSIX `/dev/*` + `devices.randomSeed` + `/dev/*` policy rules (`customDevices: false`) | Avoids stateful cross-FFI device descriptor tables in v2 while preserving additive extension points |
 | Low-level Inode handles | Exposed on `@nanocell/native` (`openInode`, etc.) | Excluded | Only needed by internal WASI/9p drivers; path-based range I/O covers host needs |
-| Named sandbox directory store | `sandbox-store.ts` (`~/.nanocell/sandboxes`) | Left to host / upper-layer SDK | Application-level directory layout policy rather than sandbox kernel primitive |
+| Named sandbox directory store | `sandbox-store.ts` (`~/.local/share/nanocell/sandboxes`) | Left to host / upper-layer SDK | Application-level directory layout policy rather than sandbox kernel primitive |
 | Staged External Tools | Not currently exposed on TS SDK | Built-in (`nanocell_session_staged_*`) | First-class Rust staging bridge for heavy external host binaries |

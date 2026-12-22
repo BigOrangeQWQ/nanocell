@@ -102,7 +102,7 @@ const rows = await cell.exec('xlsx read /work/sales.xlsx --format jsonl | jq -c 
 
 ## Quickstart (CLI)
 
-The CLI operates on a persistent sandbox (stored in `~/.nanocell/sandboxes/<name>/`) with just **5 commands**: `exec`, `mount`, `unmount`, `pull`, and `swap`.
+The CLI operates on a persistent sandbox (following the XDG Base Directory Specification: sandboxes in `~/.local/share/nanocell/sandboxes/<name>/`, active state in `~/.local/state/nanocell/active-sandbox`, config in `~/.config/nanocell/config.toml`, caches in `~/.cache/nanocell/`) with just **5 commands**: `exec`, `mount`, `unmount`, `pull`, and `swap`.
 
 ```bash
 # Execute Bash + Rust WASI CLI, in-process TypeScript/JS or Python, or optional OS fallback
