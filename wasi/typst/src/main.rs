@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use lexopt::prelude::*;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -313,49 +314,51 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
             let mut root: Option<String> = None;
             let mut font_dirs: Vec<String> = Vec::new();
             let mut format: Option<String> = None;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "-h" | "--help" => {
+            let mut parser = lexopt::Parser::from_args(args[1..].iter());
+            while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+                match arg {
+                    Short('h') | Long("help") => {
                         print_help();
                         return Ok(0);
                     }
-                    "--root" => {
-                        i += 1;
-                        root = Some(
-                            args.get(i)
-                                .ok_or_else(|| "--root requires a directory".to_string())?
-                                .clone(),
-                        );
+                    Long("root") => {
+                        let v = parser
+                            .value()
+                            .map_err(|_| "--root requires a directory".to_string())?
+                            .into_string()
+                            .map_err(|_| "--root must be valid UTF-8".to_string())?;
+                        root = Some(v);
                     }
-                    "--font-path" => {
-                        i += 1;
-                        font_dirs.push(
-                            args.get(i)
-                                .ok_or_else(|| "--font-path requires a directory".to_string())?
-                                .clone(),
-                        );
+                    Long("font-path") => {
+                        let v = parser
+                            .value()
+                            .map_err(|_| "--font-path requires a directory".to_string())?
+                            .into_string()
+                            .map_err(|_| "--font-path must be valid UTF-8".to_string())?;
+                        font_dirs.push(v);
                     }
-                    "-f" | "--format" => {
-                        i += 1;
-                        format = Some(
-                            args.get(i)
-                                .ok_or_else(|| "--format requires pdf or svg".to_string())?
-                                .to_ascii_lowercase(),
-                        );
+                    Short('f') | Long("format") => {
+                        let v = parser
+                            .value()
+                            .map_err(|_| "--format requires pdf or svg".to_string())?
+                            .into_string()
+                            .map_err(|_| "--format must be valid UTF-8".to_string())?;
+                        format = Some(v.to_ascii_lowercase());
                     }
-                    s if !s.starts_with('-') || s == "-" => {
+                    Value(val) => {
+                        let s = val
+                            .into_string()
+                            .map_err(|_| "argument must be valid UTF-8".to_string())?;
                         if input.is_none() {
-                            input = Some(s.to_string());
+                            input = Some(s);
                         } else if output.is_none() {
-                            output = Some(s.to_string());
+                            output = Some(s);
                         } else {
                             return Err(format!("unexpected argument '{s}'"));
                         }
                     }
-                    other => return Err(format!("unknown option '{other}'")),
+                    other => return Err(format!("{}", other.unexpected())),
                 }
-                i += 1;
             }
 
             let in_path = input.ok_or_else(|| "typst compile: missing input file".to_string())?;
@@ -435,17 +438,23 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
         }
         "fonts" => {
             let mut font_dirs: Vec<String> = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                if args[i] == "--font-path" {
-                    i += 1;
-                    font_dirs.push(
-                        args.get(i)
-                            .ok_or_else(|| "--font-path requires a directory".to_string())?
-                            .clone(),
-                    );
+            let mut parser = lexopt::Parser::from_args(args[1..].iter());
+            while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+                match arg {
+                    Short('h') | Long("help") => {
+                        print_help();
+                        return Ok(0);
+                    }
+                    Long("font-path") => {
+                        let v = parser
+                            .value()
+                            .map_err(|_| "--font-path requires a directory".to_string())?
+                            .into_string()
+                            .map_err(|_| "--font-path must be valid UTF-8".to_string())?;
+                        font_dirs.push(v);
+                    }
+                    other => return Err(format!("{}", other.unexpected())),
                 }
-                i += 1;
             }
             let world = NanocellTypstWorld::new(PathBuf::from("."), String::new(), &font_dirs);
             let mut families: Vec<String> = world

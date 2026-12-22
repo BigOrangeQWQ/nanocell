@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
+use lexopt::prelude::*;
 use tar::Archive;
 
 use crate::common::{
@@ -30,6 +31,14 @@ struct TarOptions {
     items: Vec<(Option<PathBuf>, String)>,
 }
 
+fn next_str(parser: &mut lexopt::Parser) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|e| e.to_string())?
+        .string()
+        .map_err(|e| e.to_string())
+}
+
 fn parse_args(args: &[String]) -> Result<TarOptions, String> {
     let mut mode: Option<Mode> = None;
     let mut file: Option<String> = None;
@@ -43,188 +52,67 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
     let mut excludes: Vec<String> = Vec::new();
     let mut items: Vec<(Option<PathBuf>, String)> = Vec::new();
 
-    let mut i = 0;
-    let mut end_of_flags = false;
-
     // Legacy bundled first argument without leading `-` (e.g. `tar czf archive.tar.gz dir`)
-    if let Some(first) = args.first() {
+    let mut normalized: Vec<String> = args.to_vec();
+    if let Some(first) = normalized.first_mut() {
         if !first.starts_with('-')
             && first.chars().all(|c| "cxtzjJafvpOk".contains(c))
             && first.chars().any(|c| "cxt".contains(c))
         {
-            let mut chars = first.chars().peekable();
-            i = 1;
-            while let Some(ch) = chars.next() {
-                match ch {
-                    'c' => mode = Some(Mode::Create),
-                    'x' => mode = Some(Mode::Extract),
-                    't' => mode = Some(Mode::List),
-                    'z' => compression = Some(StreamKind::Gzip),
-                    'j' => compression = Some(StreamKind::Bzip2),
-                    'J' => compression = Some(StreamKind::Xz),
-                    'a' => auto_compress = true,
-                    'v' => verbose = true,
-                    'O' => to_stdout = true,
-                    'p' | 'k' => {}
-                    'f' => {
-                        let rest: String = chars.collect();
-                        if !rest.is_empty() {
-                            file = Some(rest);
-                        } else if i < args.len() {
-                            file = Some(args[i].clone());
-                            i += 1;
-                        } else {
-                            return Err("option requires an argument -- 'f'".to_string());
-                        }
-                        break;
-                    }
-                    other => return Err(format!("unsupported option: {other}")),
-                }
-            }
+            first.insert(0, '-');
         }
     }
 
-    while i < args.len() {
-        let arg = &args[i];
-        if !end_of_flags && arg == "--" {
-            end_of_flags = true;
-            i += 1;
-            continue;
-        }
-        if !end_of_flags && arg.starts_with("--") {
-            if arg == "--create" {
-                mode = Some(Mode::Create);
-            } else if arg == "--extract" || arg == "--get" {
-                mode = Some(Mode::Extract);
-            } else if arg == "--list" {
-                mode = Some(Mode::List);
-            } else if arg == "--gzip" || arg == "--gunzip" || arg == "--ungzip" {
+    let mut parser = lexopt::Parser::from_args(normalized);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('c') | Long("create") => mode = Some(Mode::Create),
+            Short('x') | Long("extract") | Long("get") => mode = Some(Mode::Extract),
+            Short('t') | Long("list") => mode = Some(Mode::List),
+            Short('z') | Long("gzip") | Long("gunzip") | Long("ungzip") => {
                 compression = Some(StreamKind::Gzip);
-            } else if arg == "--bzip2" {
-                compression = Some(StreamKind::Bzip2);
-            } else if arg == "--xz" {
-                compression = Some(StreamKind::Xz);
-            } else if arg == "--zstd" {
-                compression = Some(StreamKind::Zstd);
-            } else if arg == "--auto-compress" {
-                auto_compress = true;
-            } else if arg == "--verbose" {
-                verbose = true;
-            } else if arg == "--to-stdout" {
-                to_stdout = true;
-            } else if arg == "--preserve-permissions" || arg == "--same-permissions" {
-                // accepted
-            } else if let Some(v) = arg.strip_prefix("--exclude=") {
-                excludes.push(v.to_string());
-            } else if arg == "--exclude" {
-                i += 1;
-                excludes.push(
-                    args.get(i)
-                        .ok_or_else(|| "option '--exclude' requires an argument".to_string())?
-                        .clone(),
-                );
-            } else if let Some(v) = arg.strip_prefix("--file=") {
-                file = Some(v.to_string());
-            } else if arg == "--file" {
-                i += 1;
-                file = Some(
-                    args.get(i)
-                        .ok_or_else(|| "option '--file' requires an argument".to_string())?
-                        .clone(),
-                );
-            } else if let Some(v) = arg.strip_prefix("--directory=") {
-                let d = PathBuf::from(v);
+            }
+            Short('j') | Long("bzip2") => compression = Some(StreamKind::Bzip2),
+            Short('J') | Long("xz") => compression = Some(StreamKind::Xz),
+            Long("zstd") => compression = Some(StreamKind::Zstd),
+            Short('a') | Long("auto-compress") => auto_compress = true,
+            Short('v') | Long("verbose") => verbose = true,
+            Short('O') | Long("to-stdout") => to_stdout = true,
+            Short('p') | Short('k') | Long("preserve-permissions") | Long("same-permissions") => {}
+            Long("exclude") => {
+                excludes.push(next_str(&mut parser)?);
+            }
+            Short('f') | Long("file") => {
+                file = Some(next_str(&mut parser)?);
+            }
+            Short('C') | Long("directory") => {
+                let d = PathBuf::from(next_str(&mut parser)?);
                 if initial_dir.is_none() {
                     initial_dir = Some(d.clone());
                 }
                 current_dir = Some(d);
-            } else if arg == "--directory" {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "option '--directory' requires an argument".to_string())?;
-                let d = PathBuf::from(v);
-                if initial_dir.is_none() {
-                    initial_dir = Some(d.clone());
-                }
-                current_dir = Some(d);
-            } else if let Some(v) = arg.strip_prefix("--strip-components=") {
+            }
+            Long("strip-components") => {
+                let v = next_str(&mut parser)?;
                 strip_components = v
                     .parse()
                     .map_err(|_| format!("invalid --strip-components value: {v}"))?;
-            } else if arg == "--strip-components" {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "option '--strip-components' requires an argument".to_string())?;
-                strip_components = v
-                    .parse()
-                    .map_err(|_| format!("invalid --strip-components value: {v}"))?;
-            } else if arg == "--help" {
+            }
+            Long("help") => {
                 let _ = writeln!(
                     io::stdout(),
                     "Usage: tar [-c|-x|-t] [-z|-j|-J|--zstd|-a] [-f ARCHIVE] [-C DIR] [-v] [-O] [--strip-components N] [FILE...]"
                 );
                 std::process::exit(0);
-            } else {
-                return Err(format!("unrecognized option '{arg}'"));
             }
-            i += 1;
-            continue;
-        }
-        if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
-            let mut chars = arg[1..].chars().peekable();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    'c' => mode = Some(Mode::Create),
-                    'x' => mode = Some(Mode::Extract),
-                    't' => mode = Some(Mode::List),
-                    'z' => compression = Some(StreamKind::Gzip),
-                    'j' => compression = Some(StreamKind::Bzip2),
-                    'J' => compression = Some(StreamKind::Xz),
-                    'a' => auto_compress = true,
-                    'v' => verbose = true,
-                    'O' => to_stdout = true,
-                    'p' | 'k' => {}
-                    'f' => {
-                        let rest: String = chars.collect();
-                        if !rest.is_empty() {
-                            file = Some(rest);
-                        } else {
-                            i += 1;
-                            file = Some(
-                                args.get(i)
-                                    .ok_or_else(|| "option requires an argument -- 'f'".to_string())?
-                                    .clone(),
-                            );
-                        }
-                        break;
-                    }
-                    'C' => {
-                        let rest: String = chars.collect();
-                        let dir_str = if !rest.is_empty() {
-                            rest
-                        } else {
-                            i += 1;
-                            args.get(i)
-                                .ok_or_else(|| "option requires an argument -- 'C'".to_string())?
-                                .clone()
-                        };
-                        let d = PathBuf::from(dir_str);
-                        if initial_dir.is_none() {
-                            initial_dir = Some(d.clone());
-                        }
-                        current_dir = Some(d);
-                        break;
-                    }
-                    other => return Err(format!("invalid option -- '{other}'")),
-                }
+            Value(val) => {
+                items.push((
+                    current_dir.clone(),
+                    val.string().map_err(|e| e.to_string())?,
+                ));
             }
-            i += 1;
-            continue;
+            other => return Err(other.unexpected().to_string()),
         }
-        items.push((current_dir.clone(), arg.clone()));
-        i += 1;
     }
 
     let mode = mode.ok_or_else(|| "must specify one of -c, -x, or -t".to_string())?;

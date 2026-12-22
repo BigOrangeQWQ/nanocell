@@ -2,7 +2,17 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+use lexopt::prelude::*;
+
 use crate::common::{ExtractOptions, extract_archive, list_archive};
+
+fn next_str(parser: &mut lexopt::Parser, missing_msg: &str) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|_| missing_msg.to_string())?
+        .string()
+        .map_err(|e| e.to_string())
+}
 
 pub fn run_unar(args: &[String]) -> Result<i32, String> {
     let mut dest_dir = PathBuf::from(".");
@@ -12,47 +22,75 @@ pub fn run_unar(args: &[String]) -> Result<i32, String> {
     let mut quiet = false;
     let mut positional: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
+    let mut seen_dd = false;
+    let mut expect_val = false;
+    for a in args {
+        if expect_val {
+            normalized.push(a.clone());
+            expect_val = false;
+            continue;
+        }
+        if seen_dd {
+            normalized.push(a.clone());
+            continue;
+        }
+        match a.as_str() {
+            "--" => {
+                seen_dd = true;
+                normalized.push(a.clone());
+            }
+            "-output-directory" => {
+                normalized.push("--output-directory".to_string());
+                expect_val = true;
+            }
+            "-encoding" => {
+                normalized.push("--encoding".to_string());
+                expect_val = true;
+            }
+            "-password" => {
+                normalized.push("--password".to_string());
+                expect_val = true;
+            }
+            "-force-overwrite" => normalized.push("--force-overwrite".to_string()),
+            "-force-skip" => normalized.push("--force-skip".to_string()),
+            "-quiet" => normalized.push("--quiet".to_string()),
+            "-no-directory" => normalized.push("--no-directory".to_string()),
+            "-force-directory" => normalized.push("--force-directory".to_string()),
+            "-o" | "-e" | "-p" | "--output-directory" | "--encoding" | "--password" => {
+                normalized.push(a.clone());
+                expect_val = true;
+            }
+            _ => normalized.push(a.clone()),
+        }
+    }
+
+    let mut parser = lexopt::Parser::from_args(normalized);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('h') | Long("help") => {
                 let _ = writeln!(
                     io::stdout(),
                     "Usage: unar [-o <dir>] [-e <encoding>] [-p <password>] [-f|-s] [-q] <archive> [filters...]"
                 );
                 return Ok(0);
             }
-            "-o" | "-output-directory" => {
-                i += 1;
-                dest_dir = PathBuf::from(
-                    args.get(i)
-                        .ok_or_else(|| "-o requires a directory".to_string())?,
-                );
+            Short('o') | Long("output-directory") => {
+                dest_dir = PathBuf::from(next_str(&mut parser, "-o requires a directory")?);
             }
-            "-e" | "-encoding" => {
-                i += 1;
-                encoding = Some(
-                    args.get(i)
-                        .ok_or_else(|| "-e requires an encoding".to_string())?
-                        .clone(),
-                );
+            Short('e') | Long("encoding") => {
+                encoding = Some(next_str(&mut parser, "-e requires an encoding")?);
             }
-            "-p" | "-password" => {
-                i += 1;
-                password = Some(
-                    args.get(i)
-                        .ok_or_else(|| "-p requires a password".to_string())?
-                        .clone(),
-                );
+            Short('p') | Long("password") => {
+                password = Some(next_str(&mut parser, "-p requires a password")?);
             }
-            "-f" | "-force-overwrite" => overwrite = true,
-            "-s" | "-force-skip" => overwrite = false,
-            "-q" | "-quiet" => quiet = true,
-            "-D" | "-no-directory" | "-d" | "-force-directory" => {}
-            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
-            val => positional.push(val.to_string()),
+            Short('f') | Long("force-overwrite") => overwrite = true,
+            Short('s') | Long("force-skip") => overwrite = false,
+            Short('q') | Long("quiet") => quiet = true,
+            Short('D') | Long("no-directory") | Short('d') | Long("force-directory") => {}
+            Value(val) => positional.push(val.string().map_err(|e| e.to_string())?),
+            other => return Err(other.unexpected().to_string()),
         }
-        i += 1;
     }
 
     if positional.is_empty() {
@@ -84,38 +122,63 @@ pub fn run_lsar(args: &[String]) -> Result<i32, String> {
     let mut json = false;
     let mut archive_path: Option<String> = None;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
+    let mut seen_dd = false;
+    let mut expect_val = false;
+    for a in args {
+        if expect_val {
+            normalized.push(a.clone());
+            expect_val = false;
+            continue;
+        }
+        if seen_dd {
+            normalized.push(a.clone());
+            continue;
+        }
+        match a.as_str() {
+            "--" => {
+                seen_dd = true;
+                normalized.push(a.clone());
+            }
+            "-encoding" => {
+                normalized.push("--encoding".to_string());
+                expect_val = true;
+            }
+            "-password" => {
+                normalized.push("--password".to_string());
+                expect_val = true;
+            }
+            "-long" => normalized.push("--long".to_string()),
+            "-json" => normalized.push("--json".to_string()),
+            "-e" | "-p" | "--encoding" | "--password" => {
+                normalized.push(a.clone());
+                expect_val = true;
+            }
+            _ => normalized.push(a.clone()),
+        }
+    }
+
+    let mut parser = lexopt::Parser::from_args(normalized);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('h') | Long("help") => {
                 let _ = writeln!(
                     io::stdout(),
                     "Usage: lsar [-l] [-j|--json] [-e <encoding>] [-p <password>] <archive>"
                 );
                 return Ok(0);
             }
-            "-e" | "-encoding" => {
-                i += 1;
-                encoding = Some(
-                    args.get(i)
-                        .ok_or_else(|| "-e requires an encoding".to_string())?
-                        .clone(),
-                );
+            Short('e') | Long("encoding") => {
+                encoding = Some(next_str(&mut parser, "-e requires an encoding")?);
             }
-            "-p" | "-password" => {
-                i += 1;
-                password = Some(
-                    args.get(i)
-                        .ok_or_else(|| "-p requires a password".to_string())?
-                        .clone(),
-                );
+            Short('p') | Long("password") => {
+                password = Some(next_str(&mut parser, "-p requires a password")?);
             }
-            "-l" | "-long" => long = true,
-            "-j" | "-json" | "--json" => json = true,
-            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
-            val => archive_path = Some(val.to_string()),
+            Short('l') | Long("long") => long = true,
+            Short('j') | Long("json") => json = true,
+            Value(val) => archive_path = Some(val.string().map_err(|e| e.to_string())?),
+            other => return Err(other.unexpected().to_string()),
         }
-        i += 1;
     }
 
     let path = archive_path.ok_or_else(|| "missing archive filename".to_string())?;

@@ -11,7 +11,7 @@ all = ["typst"]
 id = "typst"
 wasm = "wasm/typst.wasm"
 component_name = "nanocell-typst"
-sha256 = "b29f1e39e85a9e2231fd7b66188fa6d5285f4d4f88cf984d00659815105d7351"
+sha256 = "c8d29f5bcbc721f8944f434198dc109d1d10b8ccf5be16bb3eabd5b313c500bb"
 commands = ["typst"]
 aliases = []
 ptc = { enabled = true, namespace = "nanocell:typst/typst@0.1.0" }
