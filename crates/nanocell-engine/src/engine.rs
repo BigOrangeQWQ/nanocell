@@ -106,6 +106,10 @@ impl ExecAbortHandle {
         self.aborted.load(Ordering::SeqCst)
     }
 
+    pub(crate) async fn cancelled_public(&self) {
+        self.cancelled().await;
+    }
+
     async fn cancelled(&self) {
         if self.is_aborted() {
             return;
@@ -699,6 +703,75 @@ impl NanocellEngine {
             network_blocked_targets,
             escalation_hint,
         })
+    }
+
+    /// Load, link, and reflect a WASI 0.3 `.wasm` component file exposing custom WIT
+    /// interfaces for L1 PTC (including dual-export CLI+WIT components).
+    pub fn load_wit_ptc_file(
+        &self,
+        wasm_path: &Path,
+        opts: crate::wit_ptc::WitPtcLoadOptions,
+    ) -> Result<(Arc<crate::wit_ptc::WitPtcComponent>, AotLoadStats)> {
+        let (comp, stats) =
+            crate::wit_ptc::WitPtcComponent::load_file(&self.engine, &self.cache, wasm_path, opts)?;
+        Ok((Arc::new(comp), stats))
+    }
+
+    /// Load, link, and reflect an in-memory WASI 0.3 `.wasm` component exposing custom WIT
+    /// interfaces for L1 PTC.
+    pub fn load_wit_ptc_bytes(
+        &self,
+        wasm_bytes: &[u8],
+        opts: crate::wit_ptc::WitPtcLoadOptions,
+    ) -> Result<(Arc<crate::wit_ptc::WitPtcComponent>, AotLoadStats)> {
+        let (comp, stats) =
+            crate::wit_ptc::WitPtcComponent::load_bytes(&self.engine, &self.cache, wasm_bytes, opts)?;
+        Ok((Arc::new(comp), stats))
+    }
+
+    /// Dynamically invoke an exported WIT function on `comp` using JSON/binary arguments
+    /// over `vfs` with full `PolicyVfs`, `NetworkPolicy`, memory limits, and epoch timeout.
+    pub async fn invoke_wit_ptc(
+        &self,
+        comp: &crate::wit_ptc::WitPtcComponent,
+        vfs: SharedVfs,
+        interface_or_ns: &str,
+        func_name: &str,
+        args: &serde_json::Value,
+        opts: crate::wit_ptc::WitPtcInvokeOptions,
+    ) -> Result<crate::wit_ptc::WitPtcInvokeOutput> {
+        comp.invoke(
+            vfs,
+            Arc::clone(&self.default_devices),
+            self.default_memory_limit_bytes,
+            interface_or_ns,
+            func_name,
+            args,
+            opts,
+        )
+        .await
+    }
+
+    /// Zero-JSON raw [`wasmtime::component::Val`] invocation fast path for direct L1 integration.
+    pub async fn invoke_wit_ptc_vals(
+        &self,
+        comp: &crate::wit_ptc::WitPtcComponent,
+        vfs: SharedVfs,
+        interface_or_ns: &str,
+        func_name: &str,
+        params: Vec<wasmtime::component::Val>,
+        opts: crate::wit_ptc::WitPtcInvokeOptions,
+    ) -> Result<crate::wit_ptc::WitPtcRawValOutput> {
+        comp.invoke_raw_vals(
+            vfs,
+            Arc::clone(&self.default_devices),
+            self.default_memory_limit_bytes,
+            interface_or_ns,
+            func_name,
+            params,
+            opts,
+        )
+        .await
     }
 
     /// Execute a bash script inside `brush.wasm` over `vfs` with full RIIR toolbox,

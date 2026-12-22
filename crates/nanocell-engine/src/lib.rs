@@ -13,6 +13,7 @@ pub mod net_policy;
 pub mod pipes;
 pub mod process;
 pub mod registry;
+pub mod wit_ptc;
 
 pub use aot::{AotCache, AotLoadStats};
 pub use engine::{
@@ -44,4 +45,10 @@ pub use registry::{
     L2_NATIVE_BUILTIN_COMMANDS, L2_WASM_TOOLBOX_COMMANDS, NativeCommandFuture,
     NativeCommandHandler, NativeCommandInvocation, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
     default_toolbox_commands,
+};
+pub use wit_ptc::{
+    DEFAULT_MAX_STREAM_BYTES, DEFAULT_MAX_STREAM_ITEMS, WIT_SOURCE_CUSTOM_SECTION,
+    WitPtcComponent, WitPtcFuncSpec, WitPtcInvokeOptions, WitPtcInvokeOutput, WitPtcLoadOptions,
+    WitPtcParamSpec, WitPtcRawValOutput, WitPtcValue, extract_custom_section,
+    wit_type_to_json_schema, wit_val_to_json,
 };
