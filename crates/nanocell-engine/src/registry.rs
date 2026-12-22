@@ -185,7 +185,7 @@ pub fn extract_exit_code(res: wasmtime::Result<wasmtime::Result<Result<(), ()>>>
 ///
 /// Components that import `get-initial-cwd` initialize their own POSIX `cwd` via `chdir`
 /// at startup and therefore receive a single clean `/` root preopen with zero prefix collisions.
-fn component_uses_initial_cwd(engine: &Engine, comp: &Component) -> bool {
+pub(crate) fn component_uses_initial_cwd(engine: &Engine, comp: &Component) -> bool {
     use wasmtime::component::types::ComponentItem;
     for (name, item) in comp.component_type().imports(engine) {
         if name.starts_with("wasi:cli/environment")
