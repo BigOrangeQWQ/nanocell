@@ -9,6 +9,7 @@
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
+use lexopt::prelude::*;
 use nanocell_curl::error::CurlError;
 use nanocell_curl::options::HttpVersion;
 use nanocell_curl::transport::{HttpRequest, HttpResponse, Transport};
@@ -100,104 +101,87 @@ const UNSUPPORTED: &[&str] = &[
     "no-check-status", "stream", "debug", "traceback", "headers-file",
 ];
 
-fn take<'a>(
-    name: &str,
-    inline: Option<String>,
-    it: &mut std::slice::Iter<'a, String>,
-) -> Res<String> {
-    match inline {
-        Some(v) => Ok(v),
-        None => it
-            .next()
-            .cloned()
-            .ok_or_else(|| Fail::new(format!("option '{name}' requires a value"))),
-    }
+fn next_opt_str(parser: &mut lexopt::Parser, flag: &str) -> Res<String> {
+    parser
+        .value()
+        .map_err(|_| Fail::new(format!("option '{flag}' requires a value")))?
+        .into_string()
+        .map_err(|_| Fail::new(format!("option '{flag}' value must be valid UTF-8")))
 }
 
 fn parse_args(args: &[String]) -> Res<Opts> {
     let mut o = Opts::default();
     let mut positional: Vec<String> = Vec::new();
-    let mut rest_positional = false;
-    // Expand combined short boolean flags (`-vf` => `-v -f`).
-    let mut expanded: Vec<String> = Vec::new();
-    for a in args {
-        if !rest_positional
-            && a.len() > 2
-            && a.starts_with('-')
-            && !a.starts_with("--")
-            && a[1..].chars().all(|c| "jfbhvFdSIqx".contains(c))
-        {
-            expanded.extend(a[1..].chars().map(|c| format!("-{c}")));
-        } else {
-            if a == "--" {
-                rest_positional = true;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    while let Some(arg) = parser.next().map_err(|e| Fail::new(e.to_string()))? {
+        match arg {
+            Short('f') | Long("form") => o.form = true,
+            Short('j') | Long("json") => o.json = true,
+            Long("multipart") => o.multipart = true,
+            Short('b') | Long("body") => o.body_only = true,
+            Short('h') | Long("headers") => o.headers_only = true,
+            Short('v') | Long("verbose") => o.verbose = true,
+            Short('q') | Long("quiet") => o.quiet = true,
+            Short('F') | Long("follow") => o.follow = true,
+            Short('I') | Long("ignore-stdin") => o.ignore_stdin = true,
+            Long("check-status") => o.check_status = true,
+            Short('d') | Long("download") => o.download = true,
+            Long("offline") => o.offline = true,
+            Short('S') | Long("stream") => {}
+            Short('p') | Long("print") => o.print = Some(next_opt_str(&mut parser, "--print")?),
+            Short('a') | Long("auth") => o.auth = Some(next_opt_str(&mut parser, "--auth")?),
+            Short('A') | Long("auth-type") => {
+                o.auth_type = Some(next_opt_str(&mut parser, "--auth-type")?)
             }
-            expanded.push(a.clone());
-        }
-    }
-    let mut it = expanded.iter();
-    let mut only_pos = false;
-    while let Some(arg) = it.next() {
-        if only_pos || !arg.starts_with('-') || arg == "-" {
-            positional.push(arg.clone());
-            continue;
-        }
-        if arg == "--" {
-            only_pos = true;
-            continue;
-        }
-        let (name, inline) = match arg.split_once('=') {
-            Some((n, v)) if n.starts_with("--") => (n.to_string(), Some(v.to_string())),
-            _ => (arg.clone(), None),
-        };
-        match name.as_str() {
-            "--form" | "-f" => o.form = true,
-            "--json" | "-j" => o.json = true,
-            "--multipart" => o.multipart = true,
-            "--body" | "-b" => o.body_only = true,
-            "--headers" | "-h" => o.headers_only = true,
-            "--verbose" | "-v" => o.verbose = true,
-            "--quiet" | "-q" => o.quiet = true,
-            "--follow" | "-F" => o.follow = true,
-            "--ignore-stdin" | "-I" => o.ignore_stdin = true,
-            "--check-status" => o.check_status = true,
-            "--download" | "-d" => o.download = true,
-            "--offline" => o.offline = true,
-            "--stream" | "-S" => {}
-            "--print" | "-p" => o.print = Some(take(&name, inline, &mut it)?),
-            "--auth" | "-a" => o.auth = Some(take(&name, inline, &mut it)?),
-            "--auth-type" | "-A" => o.auth_type = Some(take(&name, inline, &mut it)?),
-            "--bearer" => o.bearer = Some(take(&name, inline, &mut it)?),
-            "--output" | "-o" => o.output = Some(take(&name, inline, &mut it)?),
-            "--raw" => o.raw = Some(take(&name, inline, &mut it)?),
-            "--pretty" => o.pretty = Some(take(&name, inline, &mut it)?),
-            "--default-scheme" => o.default_scheme = Some(take(&name, inline, &mut it)?),
-            "--max-redirects" => {
-                let v = take(&name, inline, &mut it)?;
-                o.max_redirects = Some(v.parse().map_err(|_| Fail::new(format!("invalid --max-redirects '{v}'")))?);
+            Long("bearer") => o.bearer = Some(next_opt_str(&mut parser, "--bearer")?),
+            Short('o') | Long("output") => o.output = Some(next_opt_str(&mut parser, "--output")?),
+            Long("raw") => o.raw = Some(next_opt_str(&mut parser, "--raw")?),
+            Long("pretty") => o.pretty = Some(next_opt_str(&mut parser, "--pretty")?),
+            Long("default-scheme") => {
+                o.default_scheme = Some(next_opt_str(&mut parser, "--default-scheme")?)
             }
-            "--timeout" => {
-                let v = take(&name, inline, &mut it)?;
-                let secs: f64 = v.parse().ok().filter(|s: &f64| s.is_finite() && *s >= 0.0)
+            Long("max-redirects") => {
+                let v = next_opt_str(&mut parser, "--max-redirects")?;
+                o.max_redirects = Some(
+                    v.parse()
+                        .map_err(|_| Fail::new(format!("invalid --max-redirects '{v}'")))?,
+                );
+            }
+            Long("timeout") => {
+                let v = next_opt_str(&mut parser, "--timeout")?;
+                let secs: f64 = v
+                    .parse()
+                    .ok()
+                    .filter(|s: &f64| s.is_finite() && *s >= 0.0)
                     .ok_or_else(|| Fail::new(format!("invalid --timeout '{v}'")))?;
                 o.timeout = Some(Duration::from_secs_f64(secs));
             }
-            "--verify" => {
-                let v = take(&name, inline, &mut it)?;
+            Long("verify") => {
+                let v = next_opt_str(&mut parser, "--verify")?;
                 if matches!(v.to_ascii_lowercase().as_str(), "no" | "false") {
-                    return Err(Fail::new("--verify=no is not supported (TLS verification cannot be disabled)"));
+                    return Err(Fail::new(
+                        "--verify=no is not supported (TLS verification cannot be disabled)",
+                    ));
                 }
             }
-            "--help" => return Err(Fail { code: 0, msg: String::new() }),
-            "--version" => {
-                return Err(Fail { code: -1, msg: String::new() });
+            Long("help") => return Err(Fail { code: 0, msg: String::new() }),
+            Long("version") => return Err(Fail { code: -1, msg: String::new() }),
+            Long(other) if UNSUPPORTED.contains(&other) => {
+                return Err(Fail::new(format!(
+                    "option '--{other}' is not supported by nanocell xh"
+                )));
             }
-            other => {
-                let bare = other.trim_start_matches('-');
-                if other.starts_with("--") && UNSUPPORTED.contains(&bare) {
-                    return Err(Fail::new(format!("option '{other}' is not supported by nanocell xh")));
-                }
-                return Err(Fail::new(format!("unknown option '{other}' (see --help)")));
+            Long(other) => {
+                return Err(Fail::new(format!("unknown option '--{other}' (see --help)")));
+            }
+            Short(ch) => {
+                return Err(Fail::new(format!("unknown option '-{ch}' (see --help)")));
+            }
+            Value(val) => {
+                let s = val
+                    .into_string()
+                    .map_err(|_| Fail::new("argument must be valid UTF-8"))?;
+                positional.push(s);
             }
         }
     }
