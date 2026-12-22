@@ -6,6 +6,7 @@
 //! certificates, `--verify=no`, nested JSON keys (`a[b]=c` is a literal key),
 //! colored output, `--continue`, chunked uploads, HTTP/2 selection.
 
+use std::borrow::Cow;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use nanocell_curl::options::HttpVersion;
 use nanocell_curl::transport::{HttpRequest, HttpResponse, Transport};
 use nanocell_curl::url::Url;
 use nanocell_curl::util::{
-    base64_encode, decode_gzip_deflate, encode_multipart, follow_redirect, guess_mime,
+    basic_auth_header, decode_gzip_deflate, encode_multipart, follow_redirect, guess_mime,
     parse_seconds, percent_encode, remote_name_or, unique_path, HeaderMap, MultipartPart,
 };
 use serde_json::{Map, Value};
@@ -113,96 +114,89 @@ fn next_opt_str(parser: &mut lexopt::Parser, flag: &str) -> Res<String> {
         .map_err(|_| Fail::new(format!("option '{flag}' value must be valid UTF-8")))
 }
 
+macro_rules! match_xh_args {
+    (
+        $arg:expr, $parser:expr, $o:expr;
+        bool: [ $( $bp:pat => $bf:ident ),* $(,)? ];
+        str:  [ $( $sp:pat => $sf:ident : $flag:literal ),* $(,)? ];
+        rest: { $( $rest:tt )* }
+    ) => {
+        match $arg {
+            $( $bp => $o.$bf = true, )*
+            $( $sp => $o.$sf = Some(next_opt_str(&mut $parser, $flag)?), )*
+            $( $rest )*
+        }
+    };
+}
+
 fn parse_args(args: &[String]) -> Res<Opts> {
     let mut o = Opts::default();
     let mut positional: Vec<String> = Vec::new();
     let mut parser = lexopt::Parser::from_args(args.iter());
     while let Some(arg) = parser.next().map_err(|e| Fail::new(e.to_string()))? {
-        match arg {
-            Short('f') | Long("form") => o.form = true,
-            Short('j') | Long("json") => o.json = true,
-            Long("multipart") => o.multipart = true,
-            Short('b') | Long("body") => o.body_only = true,
-            Short('h') | Long("headers") => o.headers_only = true,
-            Short('v') | Long("verbose") => o.verbose = true,
-            Short('q') | Long("quiet") => o.quiet = true,
-            Short('F') | Long("follow") => o.follow = true,
-            Short('I') | Long("ignore-stdin") => o.ignore_stdin = true,
-            Long("check-status") => o.check_status = true,
-            Short('d') | Long("download") => o.download = true,
-            Long("offline") => o.offline = true,
-            Short('S') | Long("stream") => {}
-            Short('p') | Long("print") => o.print = Some(next_opt_str(&mut parser, "--print")?),
-            Short('a') | Long("auth") => o.auth = Some(next_opt_str(&mut parser, "--auth")?),
-            Short('A') | Long("auth-type") => {
-                o.auth_type = Some(next_opt_str(&mut parser, "--auth-type")?)
-            }
-            Long("bearer") => o.bearer = Some(next_opt_str(&mut parser, "--bearer")?),
-            Short('o') | Long("output") => o.output = Some(next_opt_str(&mut parser, "--output")?),
-            Long("raw") => o.raw = Some(next_opt_str(&mut parser, "--raw")?),
-            Long("pretty") => o.pretty = Some(next_opt_str(&mut parser, "--pretty")?),
-            Long("default-scheme") => {
-                o.default_scheme = Some(next_opt_str(&mut parser, "--default-scheme")?)
-            }
-            Long("max-redirects") => {
-                let v = next_opt_str(&mut parser, "--max-redirects")?;
-                o.max_redirects = Some(
-                    v.parse()
-                        .map_err(|_| Fail::new(format!("invalid --max-redirects '{v}'")))?,
-                );
-            }
-            Long("timeout") => {
-                let v = next_opt_str(&mut parser, "--timeout")?;
-                o.timeout = Some(
-                    parse_seconds(&v)
-                        .ok_or_else(|| Fail::new(format!("invalid --timeout '{v}'")))?,
-                );
-            }
-            Long("verify") => {
-                let v = next_opt_str(&mut parser, "--verify")?;
-                if matches!(v.to_ascii_lowercase().as_str(), "no" | "false") {
-                    return Err(Fail::new(
-                        "--verify=no is not supported (TLS verification cannot be disabled)",
-                    ));
+        match_xh_args! {
+            arg, parser, o;
+            bool: [
+                Short('f') | Long("form") => form,
+                Short('j') | Long("json") => json,
+                Long("multipart") => multipart,
+                Short('b') | Long("body") => body_only,
+                Short('h') | Long("headers") => headers_only,
+                Short('v') | Long("verbose") => verbose,
+                Short('q') | Long("quiet") => quiet,
+                Short('F') | Long("follow") => follow,
+                Short('I') | Long("ignore-stdin") => ignore_stdin,
+                Long("check-status") => check_status,
+                Short('d') | Long("download") => download,
+                Long("offline") => offline,
+            ];
+            str: [
+                Short('p') | Long("print") => print : "--print",
+                Short('a') | Long("auth") => auth : "--auth",
+                Short('A') | Long("auth-type") => auth_type : "--auth-type",
+                Long("bearer") => bearer : "--bearer",
+                Short('o') | Long("output") => output : "--output",
+                Long("raw") => raw : "--raw",
+                Long("pretty") => pretty : "--pretty",
+                Long("default-scheme") => default_scheme : "--default-scheme",
+            ];
+            rest: {
+                Short('S') | Long("stream") => {}
+                Long("max-redirects") => {
+                    let v = next_opt_str(&mut parser, "--max-redirects")?;
+                    o.max_redirects = Some(v.parse().map_err(|_| Fail::new(format!("invalid --max-redirects '{v}'")))?);
                 }
-            }
-            Long("help") => return Err(Fail { code: 0, msg: String::new() }),
-            Long("version") => return Err(Fail { code: -1, msg: String::new() }),
-            Long(other) if UNSUPPORTED.contains(&other) => {
-                return Err(Fail::new(format!(
-                    "option '--{other}' is not supported by nanocell xh"
-                )));
-            }
-            Long(other) => {
-                return Err(Fail::new(format!("unknown option '--{other}' (see --help)")));
-            }
-            Short(ch) => {
-                return Err(Fail::new(format!("unknown option '-{ch}' (see --help)")));
-            }
-            Value(val) => {
-                let s = val
-                    .into_string()
-                    .map_err(|_| Fail::new("argument must be valid UTF-8"))?;
-                positional.push(s);
+                Long("timeout") => {
+                    let v = next_opt_str(&mut parser, "--timeout")?;
+                    o.timeout = Some(parse_seconds(&v).ok_or_else(|| Fail::new(format!("invalid --timeout '{v}'")))?);
+                }
+                Long("verify") => {
+                    let v = next_opt_str(&mut parser, "--verify")?;
+                    if matches!(v.to_ascii_lowercase().as_str(), "no" | "false") {
+                        return Err(Fail::new("--verify=no is not supported (TLS verification cannot be disabled)"));
+                    }
+                }
+                Long("help") => return Err(Fail { code: 0, msg: String::new() }),
+                Long("version") => return Err(Fail { code: -1, msg: String::new() }),
+                Long(other) if UNSUPPORTED.contains(&other) => {
+                    return Err(Fail::new(format!("option '--{other}' is not supported by nanocell xh")));
+                }
+                Long(other) => return Err(Fail::new(format!("unknown option '--{other}' (see --help)"))),
+                Short(ch) => return Err(Fail::new(format!("unknown option '-{ch}' (see --help)"))),
+                Value(val) => positional.push(val.into_string().map_err(|_| Fail::new("argument must be valid UTF-8"))?),
             }
         }
     }
     let mut pos = positional.into_iter();
     let first = pos.next().ok_or_else(|| Fail::new("missing URL (usage: xh [METHOD] URL [ITEM...])"))?;
-    let rest: Vec<String> = pos.collect();
-    let is_method = !first.is_empty() && first.chars().all(|c| c.is_ascii_alphabetic());
-    let rest = if is_method && !rest.is_empty() {
+    let mut rest: Vec<String> = pos.collect();
+    if !first.is_empty() && first.chars().all(|c| c.is_ascii_alphabetic()) && !rest.is_empty() {
         o.method = Some(first.to_ascii_uppercase());
-        let mut r = rest.into_iter();
-        o.url = r.next().unwrap();
-        r.collect()
+        o.url = rest.remove(0);
     } else {
         o.url = first;
-        rest
-    };
-    for r in rest {
-        o.items.push(parse_item(&r)?);
     }
+    o.items = rest.iter().map(|r| parse_item(r)).collect::<Res<_>>()?;
     Ok(o)
 }
 
@@ -315,53 +309,46 @@ fn build_body(o: &Opts, env: &mut Env, has_data: bool) -> Res<(Option<Body>, boo
         return Ok((None, form));
     }
     if form {
-        let mut parts: Vec<(String, Result<String, (String, Vec<u8>)>)> = Vec::new();
-        for item in &o.items {
-            match item {
-                Item::Data(k, v) => parts.push((k.clone(), Ok(v.clone()))),
-                Item::DataFile(k, p) => parts.push((k.clone(), Ok(read_text(p)?))),
-                Item::File(k, p) => {
-                    let name = p.rsplit('/').next().unwrap_or(p).to_string();
-                    parts.push((k.clone(), Err((name, read_file(p)?))));
-                }
-                Item::Raw(..) | Item::RawFile(..) => {
-                    return Err(Fail::new("raw JSON fields (:=) are not allowed in --form mode"))
-                }
-                _ => {}
-            }
+        if o.items.iter().any(|i| matches!(i, Item::Raw(..) | Item::RawFile(..))) {
+            return Err(Fail::new("raw JSON fields (:=) are not allowed in --form mode"));
         }
         if multipart {
-            let owned: Vec<(String, Option<String>, Option<String>, Vec<u8>)> = parts
-                .into_iter()
-                .map(|(k, v)| match v {
-                    Ok(text) => (k, None, None, text.into_bytes()),
-                    Err((fname, data)) => {
-                        let mime = guess_mime(&fname);
-                        (k, Some(fname), Some(mime), data)
+            let mut mp = Vec::new();
+            for item in &o.items {
+                match item {
+                    Item::Data(k, v) => mp.push(MultipartPart::new(k.as_str(), None, None, v.as_bytes())),
+                    Item::DataFile(k, p) => mp.push(MultipartPart::new(k.as_str(), None, None, read_text(p)?.into_bytes())),
+                    Item::File(k, p) => {
+                        let fname = p.rsplit('/').next().unwrap_or(p);
+                        mp.push(MultipartPart::new(
+                            k.as_str(),
+                            Some(Cow::Borrowed(fname)),
+                            Some(Cow::Owned(guess_mime(fname))),
+                            read_file(p)?,
+                        ));
                     }
-                })
-                .collect();
-            let mp: Vec<MultipartPart<'_>> = owned
-                .iter()
-                .map(|(name, filename, ct, data)| MultipartPart {
-                    name,
-                    filename: filename.as_deref(),
-                    content_type: ct.as_deref(),
-                    data,
-                })
-                .collect();
+                    _ => {}
+                }
+            }
             let (bytes, boundary) = encode_multipart(&mp);
             return Ok((
-                Some(Body {
-                    bytes,
-                    content_type: Some(format!("multipart/form-data; boundary={boundary}")),
-                }),
+                Some(Body { bytes, content_type: Some(format!("multipart/form-data; boundary={boundary}")) }),
                 true,
             ));
         }
-        let encoded: Vec<String> = parts.into_iter().map(|(k, v)| {
-            format!("{}={}", percent_encode(k.as_bytes(), true), percent_encode(v.unwrap_or_default().as_bytes(), true))
-        }).collect();
+        let mut encoded = Vec::new();
+        for item in &o.items {
+            let (k, v) = match item {
+                Item::Data(k, v) => (k, Cow::Borrowed(v.as_str())),
+                Item::DataFile(k, p) => (k, Cow::Owned(read_text(p)?)),
+                _ => continue,
+            };
+            encoded.push(format!(
+                "{}={}",
+                percent_encode(k.as_bytes(), true),
+                percent_encode(v.as_bytes(), true)
+            ));
+        }
         return Ok((
             Some(Body {
                 bytes: encoded.join("&").into_bytes(),
@@ -423,40 +410,47 @@ fn decode_body(resp: &HttpResponse) -> Vec<u8> {
         .unwrap_or_else(|| resp.body.clone())
 }
 
-fn request_head(req: &HttpRequest) -> Vec<u8> {
-    let mut out = Vec::new();
-    let _ = req.write_head(&mut out, "", "\n", false);
-    if out.ends_with(b"\n") {
-        out.pop();
-    }
-    out
-}
-
-fn response_head(resp: &HttpResponse) -> Vec<u8> {
-    let mut out = Vec::new();
-    let _ = resp.write_head(&mut out, "", "\n");
-    if out.ends_with(b"\n") {
-        out.pop();
-    }
-    out
-}
-
-fn finish(mut v: Vec<u8>) -> Vec<u8> {
-    if !v.ends_with(b"\n") {
-        v.push(b'\n');
-    }
-    v
-}
-
-fn render_part(head: Option<Vec<u8>>, body: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    let mut out = head.unwrap_or_default();
-    if let Some(b) = body.filter(|b| !b.is_empty()) {
-        if !out.is_empty() {
-            out.extend_from_slice(b"\n\n");
+fn render_body<'a>(b: &'a [u8], ct: Option<&str>, pretty: bool) -> Cow<'a, [u8]> {
+    if pretty && is_json(ct) {
+        if let Some(mut p) = pretty_json(b) {
+            p.push(b'\n');
+            return Cow::Owned(p);
         }
-        out.extend_from_slice(&b);
     }
-    (!out.is_empty()).then_some(out)
+    Cow::Borrowed(b)
+}
+
+fn push_section(
+    buf: &mut Vec<u8>,
+    only_body: bool,
+    write_head: Option<&dyn Fn(&mut Vec<u8>)>,
+    body: Option<&[u8]>,
+) {
+    let body = body.filter(|b| !b.is_empty());
+    if write_head.is_none() && body.is_none() {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push(b'\n');
+    }
+    if let Some(f) = write_head {
+        f(buf);
+    }
+    if let Some(b) = body {
+        if write_head.is_some() {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(b);
+    }
+    if !only_body && !buf.ends_with(b"\n") {
+        buf.push(b'\n');
+    }
+}
+
+fn flush_buf(buf: &[u8], sink: &mut dyn Write) -> Res<()> {
+    sink.write_all(buf)
+        .and_then(|_| sink.flush())
+        .map_err(|e| Fail::new(format!("write failed: {e}")))
 }
 
 fn download_name(url: &Url, resp: &HttpResponse) -> String {
@@ -577,12 +571,11 @@ fn run_inner(
             if !a.contains(':') {
                 return Err(Fail::new("--auth requires 'user:password' (interactive prompt is not available)"));
             }
-            headers.set("Authorization", format!("Basic {}", base64_encode(a.as_bytes())));
+            headers.set("Authorization", basic_auth_header(a));
         }
         ("basic", None, _) => {
             if let Some(u) = url.user() {
-                let cred = format!("{u}:{}", url.password().unwrap_or_default());
-                headers.set("Authorization", format!("Basic {}", base64_encode(cred.as_bytes())));
+                headers.set("Authorization", basic_auth_header(&format!("{u}:{}", url.password().unwrap_or_default())));
             }
         }
         ("bearer", None, None) => {}
@@ -604,54 +597,37 @@ fn run_inner(
 
     // Output selection
     let print = match (&o.print, o.verbose, o.headers_only, o.body_only) {
-        (Some(p), ..) => p.clone(),
-        (None, true, ..) => "HBhb".into(),
-        (None, _, true, _) => "h".into(),
-        (None, _, _, true) => "b".into(),
-        _ if o.offline => "HB".into(),
-        _ if o.download => "h".into(),
-        _ if env.stdout_tty => "hb".into(),
-        _ => "b".into(),
+        (Some(p), ..) => p.as_str(),
+        (None, true, ..) => "HBhb",
+        (None, _, true, _) => "h",
+        (None, _, _, true) => "b",
+        _ if o.offline => "HB",
+        _ if o.download => "h",
+        _ if env.stdout_tty => "hb",
+        _ => "b",
     };
     if let Some(bad) = print.chars().find(|c| !"HBhbm".contains(*c)) {
         return Err(Fail::new(format!("invalid --print flag '{bad}' (use H, B, h, b, m)")));
     }
     let pretty = match o.pretty.as_deref() {
-        None | Some("all") | Some("format") | Some("colors") => true,
+        None | Some("all" | "format" | "colors") => true,
         Some("none") => false,
         Some(p) => return Err(Fail::new(format!("invalid --pretty '{p}' (all, format, none)"))),
     };
-    let render_body = |b: &[u8], ct: Option<&str>| -> Vec<u8> {
-        if pretty && is_json(ct) {
-            if let Some(mut p) = pretty_json(b) {
-                p.push(b'\n');
-                return p;
-            }
-        }
-        b.to_vec()
-    };
-
-    let mut parts: Vec<Vec<u8>> = Vec::new();
-    if print.contains('H') || print.contains('B') {
-        let head = print.contains('H').then(|| request_head(&req));
-        let b = print.contains('B').then(|| render_body(&req.body, req.headers.get("content-type")));
-        parts.extend(render_part(head, b));
-    }
-    let emit = |parts: &[Vec<u8>], sink: &mut dyn Write| -> Res<()> {
-        let only_body = print == "b";
-        let mut buf = Vec::new();
-        for (i, p) in parts.iter().enumerate() {
-            if i > 0 {
-                buf.push(b'\n');
-            }
-            buf.extend(if only_body { p.clone() } else { finish(p.clone()) });
-        }
-        sink.write_all(&buf).and_then(|_| sink.flush()).map_err(|e| Fail::new(format!("write failed: {e}")))
-    };
+    let only_body = print == "b";
+    let mut output_buf = Vec::new();
+    let req_body = print.contains('B').then(|| render_body(&req.body, req.headers.get("content-type"), pretty));
+    let write_req_head = |buf: &mut Vec<u8>| { let _ = req.write_head(buf, "", "\n", false); };
+    push_section(
+        &mut output_buf,
+        only_body,
+        print.contains('H').then_some(&write_req_head as &dyn Fn(&mut Vec<u8>)),
+        req_body.as_deref(),
+    );
 
     if o.offline {
         if !o.quiet {
-            emit(&parts, out)?;
+            flush_buf(&output_buf, out)?;
         }
         return Ok(0);
     }
@@ -685,37 +661,41 @@ fn run_inner(
     };
 
     let body = decode_body(&resp);
-    let ct = resp.headers.get("content-type").map(str::to_string);
-    let mut resp_parts = Vec::new();
-    let head = print.contains('h').then(|| response_head(&resp));
-    let shown_body = (print.contains('b') && !o.download).then(|| render_body(&body, ct.as_deref()));
-    resp_parts.extend(render_part(head, shown_body));
+    let shown_body = (print.contains('b') && !o.download)
+        .then(|| render_body(&body, resp.headers.get("content-type"), pretty));
+    let write_resp_head = |buf: &mut Vec<u8>| { let _ = resp.write_head(buf, "", "\n"); };
+    push_section(
+        &mut output_buf,
+        only_body,
+        print.contains('h').then_some(&write_resp_head as &dyn Fn(&mut Vec<u8>)),
+        shown_body.as_deref(),
+    );
     if print.contains('m') {
-        resp_parts.push(format!("Elapsed time: {:.9}s", start.elapsed().as_secs_f64()).into_bytes());
+        if !output_buf.is_empty() {
+            output_buf.push(b'\n');
+        }
+        let _ = writeln!(output_buf, "Elapsed time: {:.9}s", start.elapsed().as_secs_f64());
     }
-    parts.extend(resp_parts);
 
     if !o.quiet {
         if o.download {
-            emit(&parts, err)?;
+            flush_buf(&output_buf, err)?;
             let base = o.output.clone().unwrap_or_else(|| download_name(&req.url, &resp));
             let path = unique_path(Path::new(&base), '-');
             std::fs::write(&path, &body)
                 .map_err(|e| Fail::new(format!("cannot write '{}': {e}", path.display())))?;
-            writeln!(
+            let _ = writeln!(
                 err,
                 "Downloading to \"{}\"\nDone. {} bytes in {:.5}s",
                 path.display(),
                 body.len(),
                 start.elapsed().as_secs_f64()
-            )
-            .ok();
+            );
         } else if let Some(path) = &o.output {
-            let mut buf = Vec::new();
-            emit(&parts, &mut buf)?;
-            std::fs::write(path, buf).map_err(|e| Fail::new(format!("cannot write '{path}': {e}")))?;
+            std::fs::write(path, &output_buf)
+                .map_err(|e| Fail::new(format!("cannot write '{path}': {e}")))?;
         } else {
-            emit(&parts, out)?;
+            flush_buf(&output_buf, out)?;
         }
     }
 

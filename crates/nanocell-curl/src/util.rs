@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,6 +90,17 @@ impl HeaderMap {
 pub fn base64_encode(input: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(input)
+}
+
+/// Formats an HTTP Basic `Authorization` header value (`Basic <base64>`),
+/// appending `:` when `credentials` does not already contain one.
+pub fn basic_auth_header(credentials: &str) -> String {
+    let encoded = if credentials.contains(':') {
+        base64_encode(credentials.as_bytes())
+    } else {
+        base64_encode(format!("{credentials}:").as_bytes())
+    };
+    format!("Basic {encoded}")
 }
 
 /// Percent-encodes everything except RFC 3986 unreserved characters.
@@ -189,12 +201,23 @@ pub fn guess_mime(path: impl AsRef<Path>) -> String {
         .to_string()
 }
 
-/// A single part in a `multipart/form-data` payload.
+/// A single part in a `multipart/form-data` payload (owned or borrowed).
 pub struct MultipartPart<'a> {
-    pub name: &'a str,
-    pub filename: Option<&'a str>,
-    pub content_type: Option<&'a str>,
-    pub data: &'a [u8],
+    pub name: Cow<'a, str>,
+    pub filename: Option<Cow<'a, str>>,
+    pub content_type: Option<Cow<'a, str>>,
+    pub data: Cow<'a, [u8]>,
+}
+
+impl<'a> MultipartPart<'a> {
+    pub fn new(
+        name: impl Into<Cow<'a, str>>,
+        filename: Option<Cow<'a, str>>,
+        content_type: Option<Cow<'a, str>>,
+        data: impl Into<Cow<'a, [u8]>>,
+    ) -> Self {
+        Self { name: name.into(), filename, content_type, data: data.into() }
+    }
 }
 
 /// Encodes `parts` as a `multipart/form-data` body, returning `(body, boundary)`.
@@ -216,15 +239,15 @@ pub fn encode_multipart(parts: &[MultipartPart<'_>]) -> (Vec<u8>, String) {
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"",
             part.name
         );
-        if let Some(filename) = part.filename {
+        if let Some(filename) = &part.filename {
             let _ = write!(body, "; filename=\"{filename}\"");
         }
         body.extend_from_slice(b"\r\n");
-        if let Some(ct) = part.content_type {
+        if let Some(ct) = &part.content_type {
             let _ = write!(body, "Content-Type: {ct}\r\n");
         }
         body.extend_from_slice(b"\r\n");
-        body.extend_from_slice(part.data);
+        body.extend_from_slice(&part.data);
         body.extend_from_slice(b"\r\n");
     }
     let _ = write!(body, "--{boundary}--\r\n");

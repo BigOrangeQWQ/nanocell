@@ -41,7 +41,7 @@ pub enum HttpVersion {
     Http11,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FormPart {
     pub name: String,
     pub text: Option<String>,
@@ -61,7 +61,13 @@ pub struct DataPart {
     pub binary: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+impl DataPart {
+    pub fn new(value: String, at_file: bool, urlencode: bool, binary: bool) -> Self {
+        Self { value, at_file, urlencode, binary }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
     pub urls: Vec<String>,
     pub method: Option<String>,
@@ -161,6 +167,23 @@ const UNSUPPORTED_LONG: &[&str] = &[
     "resolve", "connect-to", "ipfs-gateway", "xattr-save",
 ];
 
+macro_rules! match_curl_args {
+    (
+        $arg:expr, $parser:expr, $cfg:expr;
+        bool: [ $( $bp:pat => $bf:ident = $bv:expr ),* $(,)? ];
+        str:  [ $( $sp:pat => $sf:ident ),* $(,)? ];
+        path: [ $( $pp:pat => $pf:ident ),* $(,)? ];
+        rest: { $( $rest:tt )* }
+    ) => {
+        match $arg {
+            $( $bp => $cfg.$bf = $bv, )*
+            $( $sp => $cfg.$sf = Some(take_value(&mut $parser)?), )*
+            $( $pp => $cfg.$pf = Some(PathBuf::from(take_value(&mut $parser)?)), )*
+            $( $rest )*
+        }
+    };
+}
+
 pub fn parse_args<I, S>(args: I) -> Result<Config>
 where
     I: IntoIterator<Item = S>,
@@ -168,261 +191,162 @@ where
 {
     use lexopt::prelude::*;
 
-    let args: Vec<String> = args.into_iter().map(Into::into).collect();
-    let args = expand_config_args(args, 0)?;
+    let args = expand_config_args(args.into_iter().map(Into::into).collect(), 0)?;
     let mut parser = lexopt::Parser::from_args(args);
     let mut cfg = Config::default();
 
     while let Some(arg) = parser.next().map_err(usage)? {
-        match arg {
-            Long(name) if UNSUPPORTED_LONG.contains(&name) => {
-                return Err(CurlError::UnsupportedFeature(format!(
-                    "option --{name} is not supported by nanocell-curl"
-                )));
-            }
-            Long("url") => {
-                let value = take_value(&mut parser)?;
-                if let Some(path) = value.strip_prefix('@') {
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|err| CurlError::Read(format!("{path}: {err}")))?;
-                    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                        push_url(&mut cfg, line);
+        match_curl_args! {
+            arg, parser, cfg;
+            bool: [
+                Short('G') | Long("get") => get = true,
+                Short('O') | Long("remote-name") => remote_name = true,
+                Long("remote-name-all") => remote_name_all = true,
+                Long("no-remote-name") => remote_name = false,
+                Short('i') | Long("include") => include = true,
+                Long("no-include") => include = false,
+                Long("show-headers") => show_headers = true,
+                Short('L') | Long("location") => location = true,
+                Long("post301") => post301 = true,
+                Long("post302") => post302 = true,
+                Long("post303") => post303 = true,
+                Long("fail-early") => fail_early = true,
+                Short('s') | Long("silent") => silent = true,
+                Short('S') | Long("show-error") => show_error = true,
+                Short('v') | Long("verbose") => verbose = true,
+                Short('n') | Long("netrc") => netrc = true,
+                Long("http0.9") => allow_http09 = true,
+                Long("compressed") => compressed = true,
+                Short('k') | Long("insecure") => insecure = true,
+                Long("path-as-is") => path_as_is = true,
+                Short('g') | Long("globoff") => globoff = true,
+                Long("create-dirs") => create_dirs = true,
+                Long("no-clobber") => no_clobber = true,
+                Long("basic") => no_basic = false,
+                Long("no-basic") => no_basic = true,
+                Long("help") => help = true,
+                Long("version") => version = true,
+            ];
+            str: [
+                Short('X') | Long("request") => method,
+                Short('u') | Long("user") => user,
+                Short('A') | Long("user-agent") => user_agent,
+                Short('e') | Long("referer") => referer,
+                Short('w') | Long("write-out") => write_out,
+                Short('r') | Long("range") => range,
+                Short('z') | Long("time-cond") => time_cond,
+                Short('C') | Long("continue-at") => continue_at,
+            ];
+            path: [
+                Short('c') | Long("cookie-jar") => cookie_jar,
+                Long("output-dir") => output_dir,
+                Short('D') | Long("dump-header") => dump_headers,
+                Long("trace" | "trace-ascii") => trace,
+                Long("stderr") => stderr_file,
+            ];
+            rest: {
+                Long(name) if UNSUPPORTED_LONG.contains(&name) => {
+                    return Err(CurlError::UnsupportedFeature(format!(
+                        "option --{name} is not supported by nanocell-curl"
+                    )));
+                }
+                Long("url") => {
+                    let value = take_value(&mut parser)?;
+                    if let Some(path) = value.strip_prefix('@') {
+                        for line in read_text_file(path)?.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                            push_url(&mut cfg, line);
+                        }
+                    } else {
+                        push_url(&mut cfg, &value);
                     }
-                } else {
-                    push_url(&mut cfg, &value);
                 }
-            }
-            Short('X') | Long("request") => cfg.method = Some(take_value(&mut parser)?),
-            Short('H') | Long("header") => {
-                let value = take_value(&mut parser)?;
-                parse_header(&mut cfg, &value)?;
-            }
-            Short('d') | Long("data" | "data-ascii") => cfg.data.push(DataPart {
-                value: take_value(&mut parser)?,
-                at_file: true,
-                urlencode: false,
-                binary: false,
-            }),
-            Long("data-raw") => cfg.data.push(DataPart {
-                value: take_value(&mut parser)?,
-                at_file: false,
-                urlencode: false,
-                binary: false,
-            }),
-            Long("data-binary") => cfg.data.push(DataPart {
-                value: take_value(&mut parser)?,
-                at_file: true,
-                urlencode: false,
-                binary: true,
-            }),
-            Long("data-urlencode") => cfg.data.push(DataPart {
-                value: take_value(&mut parser)?,
-                at_file: true,
-                urlencode: true,
-                binary: true,
-            }),
-            Long("json") => {
-                cfg.data.push(DataPart {
-                    value: take_value(&mut parser)?,
-                    at_file: true,
-                    urlencode: false,
-                    binary: true,
-                });
-                cfg.json = true;
-            }
-            Short('F') | Long("form") => push_form(&mut cfg, &take_value(&mut parser)?, false)?,
-            Long("form-string") => push_form(&mut cfg, &take_value(&mut parser)?, true)?,
-            Short('G') | Long("get") => cfg.get = true,
-            Short('u') | Long("user") => cfg.user = Some(take_value(&mut parser)?),
-            Short('A') | Long("user-agent") => cfg.user_agent = Some(take_value(&mut parser)?),
-            Short('e') | Long("referer") => cfg.referer = Some(take_value(&mut parser)?),
-            Short('b') | Long("cookie") => {
-                let value = take_value(&mut parser)?;
-                if value.contains('=') {
-                    push_cookie(&mut cfg, &value);
-                } else {
-                    cfg.cookie_files.push(PathBuf::from(value));
+                Short('H') | Long("header") => parse_header(&mut cfg, &take_value(&mut parser)?)?,
+                Short('d') | Long("data" | "data-ascii") => {
+                    cfg.data.push(DataPart::new(take_value(&mut parser)?, true, false, false));
                 }
-            }
-            Short('c') | Long("cookie-jar") => {
-                cfg.cookie_jar = Some(PathBuf::from(take_value(&mut parser)?));
-            }
-            Short('o') | Long("output") => {
-                let value = take_value(&mut parser)?;
-                cfg.outputs.push(if value == "-" {
-                    OutputTarget::Stdout
-                } else {
-                    OutputTarget::File(PathBuf::from(value))
-                });
-            }
-            Long("out-null") => cfg.outputs.push(OutputTarget::Null),
-            Long("output-dir") => cfg.output_dir = Some(PathBuf::from(take_value(&mut parser)?)),
-            Short('O') | Long("remote-name") => cfg.remote_name = true,
-            Long("remote-name-all") => cfg.remote_name_all = true,
-            Long("no-remote-name") => cfg.remote_name = false,
-            Short('I') | Long("head") => {
-                cfg.head = true;
-                cfg.show_headers = true;
-            }
-            Short('i') | Long("include") => cfg.include = true,
-            Long("no-include") => cfg.include = false,
-            Long("show-headers") => cfg.show_headers = true,
-            Short('L') | Long("location") => cfg.location = true,
-            Long("location-trusted") => {
-                cfg.location = true;
-                cfg.location_trusted = true;
-            }
-            Long("max-redirs") => {
-                let value = take_value(&mut parser)?;
-                cfg.max_redirs = Some(
-                    value
-                        .parse()
-                        .map_err(|_| CurlError::Usage(format!("invalid --max-redirs value: {value}")))?,
-                );
-            }
-            Long("post301") => cfg.post301 = true,
-            Long("post302") => cfg.post302 = true,
-            Long("post303") => cfg.post303 = true,
-            Short('f') | Long("fail") => {
-                if cfg.fail == FailMode::FailWithBody {
-                    cfg.warnings
-                        .push("Warning: --fail deselects --fail-with-body here".to_string());
+                Long("data-raw") => {
+                    cfg.data.push(DataPart::new(take_value(&mut parser)?, false, false, false));
                 }
-                cfg.fail = FailMode::Fail;
-            }
-            Long("fail-with-body") => {
-                if cfg.fail == FailMode::Fail {
-                    cfg.warnings
-                        .push("Warning: --fail-with-body deselects --fail here".to_string());
+                Long("data-binary") => {
+                    cfg.data.push(DataPart::new(take_value(&mut parser)?, true, false, true));
                 }
-                cfg.fail = FailMode::FailWithBody;
-            }
-            Long("fail-early") => cfg.fail_early = true,
-            Short('w') | Long("write-out") => cfg.write_out = Some(take_value(&mut parser)?),
-            Short('s') | Long("silent") => cfg.silent = true,
-            Short('S') | Long("show-error") => cfg.show_error = true,
-            Short('v') | Long("verbose") => cfg.verbose = true,
-            Short('D') | Long("dump-header") => {
-                cfg.dump_headers = Some(PathBuf::from(take_value(&mut parser)?));
-            }
-            Long("connect-timeout") => {
-                let value = take_value(&mut parser)?;
-                cfg.connect_timeout = Some(parse_seconds(&value).ok_or_else(|| {
-                    CurlError::Usage(format!("invalid --connect-timeout value: {value}"))
-                })?);
-            }
-            Short('m') | Long("max-time") => {
-                let value = take_value(&mut parser)?;
-                cfg.max_time = Some(parse_seconds(&value).ok_or_else(|| {
-                    CurlError::Usage(format!("invalid --max-time value: {value}"))
-                })?);
-            }
-            Long("max-filesize") => {
-                let value = take_value(&mut parser)?;
-                cfg.max_filesize = Some(
-                    value
-                        .parse()
-                        .map_err(|_| CurlError::Usage(format!("invalid --max-filesize: {value}")))?,
-                );
-            }
-            Short('r') | Long("range") => cfg.range = Some(take_value(&mut parser)?),
-            Short('z') | Long("time-cond") => cfg.time_cond = Some(take_value(&mut parser)?),
-            Short('C') | Long("continue-at") => cfg.continue_at = Some(take_value(&mut parser)?),
-            Short('T') | Long("upload-file") => {
-                let raw = take_value(&mut parser)?;
-                let paths = if !cfg.globoff && (raw.contains('{') || raw.contains('[')) {
-                    crate::client::expand_urls(&[raw])
-                } else {
-                    vec![raw]
-                };
-                if paths.len() > 1 {
-                    cfg.upload_glob = true;
+                Long("data-urlencode") => {
+                    cfg.data.push(DataPart::new(take_value(&mut parser)?, true, true, true));
                 }
-                cfg.upload_files.extend(paths.into_iter().map(PathBuf::from));
-            }
-            Short('n') | Long("netrc") => cfg.netrc = true,
-            Long("netrc-optional") => {
-                cfg.netrc = true;
-                cfg.netrc_optional = true;
-            }
-            Long("netrc-file") => {
-                cfg.netrc = true;
-                cfg.netrc_file = Some(PathBuf::from(take_value(&mut parser)?));
-            }
-            Short('0') | Long("http1.0") => cfg.http_version = HttpVersion::Http10,
-            Long("http1.1" | "http2" | "http2-prior-knowledge") => {
-                cfg.http_version = HttpVersion::Http11;
-            }
-            Long("http0.9") => cfg.allow_http09 = true,
-            Long("compressed") => cfg.compressed = true,
-            Short('k') | Long("insecure") => cfg.insecure = true,
-            Long("trace" | "trace-ascii") => {
-                cfg.trace = Some(PathBuf::from(take_value(&mut parser)?));
-            }
-            Long("stderr") => cfg.stderr_file = Some(PathBuf::from(take_value(&mut parser)?)),
-            Long("url-query") => {
-                let value = take_value(&mut parser)?;
-                if let Some(raw) = value.strip_prefix('+') {
-                    cfg.url_query_raw.push(raw.to_string());
-                } else if let Some(path) = value.strip_prefix('@') {
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|err| CurlError::Read(format!("{path}: {err}")))?;
-                    cfg.url_query.push((String::new(), text));
-                } else if let Some((name, path)) = value.split_once('@') {
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|err| CurlError::Read(format!("{path}: {err}")))?;
-                    cfg.url_query.push((name.to_string(), text));
-                } else {
-                    let (name, value) = value
-                        .split_once('=')
-                        .map(|(n, v)| (n.to_string(), v.to_string()))
-                        .unwrap_or((String::new(), value));
-                    cfg.url_query.push((name, value));
+                Long("json") => {
+                    cfg.data.push(DataPart::new(take_value(&mut parser)?, true, false, true));
+                    cfg.json = true;
                 }
-            }
-            Long("path-as-is") => cfg.path_as_is = true,
-            Short('g') | Long("globoff") => cfg.globoff = true,
-            Long("create-dirs") => cfg.create_dirs = true,
-            Long("no-clobber") => cfg.no_clobber = true,
-            Long("basic") => cfg.no_basic = false,
-            Long("no-basic") => cfg.no_basic = true,
-            Long("help") => cfg.help = true,
-            Long("version") => cfg.version = true,
-            Long("expect100-timeout" | "proto-default") => {
-                let _ = take_value(&mut parser)?;
-            }
-            Short('q' | 'N' | '#' | '4' | '6' | 'j')
-            | Long(
-                "disable" | "no-buffer" | "no-styled-output" | "xattr" | "remove-on-error"
-                | "no-keepalive" | "tcp-nodelay" | "no-progress-meter" | "progress-bar"
-                | "ipv4" | "ipv6" | "junk-session-cookies" | "trace-time",
-            ) => {}
-            Long("next") => {
-                return Err(CurlError::UnsupportedFeature(
-                    "--next (multiple request groups) is not supported".to_string(),
-                ));
-            }
-            Short('x') => {
-                return Err(CurlError::UnsupportedFeature(
-                    "option -x/--proxy is not supported by nanocell-curl".to_string(),
-                ));
-            }
-            Short(ch @ ('E' | 'Q' | 't' | 'Y' | 'y' | 'U' | 'Z' | 'J' | 'R' | 'B' | 'a' | 'P')) => {
-                return Err(CurlError::UnsupportedFeature(format!(
-                    "option -{ch} is not supported by nanocell-curl"
-                )));
-            }
-            Long(name) => {
-                return Err(CurlError::Usage(format!("option --{name}: is unknown")));
-            }
-            Short(ch) => {
-                return Err(CurlError::Usage(format!("option -{ch}: is unknown")));
-            }
-            Value(value) => {
-                let value = value
-                    .into_string()
-                    .map_err(|_| CurlError::Usage("non-Unicode argument".to_string()))?;
-                push_url(&mut cfg, &value);
+                Short('F') | Long("form") => push_form(&mut cfg, &take_value(&mut parser)?, false)?,
+                Long("form-string") => push_form(&mut cfg, &take_value(&mut parser)?, true)?,
+                Short('b') | Long("cookie") => {
+                    let v = take_value(&mut parser)?;
+                    if v.contains('=') { push_cookie(&mut cfg, &v); } else { cfg.cookie_files.push(PathBuf::from(v)); }
+                }
+                Short('o') | Long("output") => {
+                    let v = take_value(&mut parser)?;
+                    cfg.outputs.push(if v == "-" { OutputTarget::Stdout } else { OutputTarget::File(PathBuf::from(v)) });
+                }
+                Long("out-null") => cfg.outputs.push(OutputTarget::Null),
+                Short('I') | Long("head") => { cfg.head = true; cfg.show_headers = true; }
+                Long("location-trusted") => { cfg.location = true; cfg.location_trusted = true; }
+                Long("max-redirs") => {
+                    cfg.max_redirs = Some(parse_opt(&mut parser, |s| s.parse().ok(), "invalid --max-redirs value:")?);
+                }
+                Long("connect-timeout") => {
+                    cfg.connect_timeout = Some(parse_opt(&mut parser, parse_seconds, "invalid --connect-timeout value:")?);
+                }
+                Short('m') | Long("max-time") => {
+                    cfg.max_time = Some(parse_opt(&mut parser, parse_seconds, "invalid --max-time value:")?);
+                }
+                Long("max-filesize") => {
+                    cfg.max_filesize = Some(parse_opt(&mut parser, |s| s.parse().ok(), "invalid --max-filesize:")?);
+                }
+                Short('f') | Long("fail") => {
+                    if cfg.fail == FailMode::FailWithBody {
+                        cfg.warnings.push("Warning: --fail deselects --fail-with-body here".into());
+                    }
+                    cfg.fail = FailMode::Fail;
+                }
+                Long("fail-with-body") => {
+                    if cfg.fail == FailMode::Fail {
+                        cfg.warnings.push("Warning: --fail-with-body deselects --fail here".into());
+                    }
+                    cfg.fail = FailMode::FailWithBody;
+                }
+                Short('T') | Long("upload-file") => {
+                    let raw = take_value(&mut parser)?;
+                    let paths = if !cfg.globoff && (raw.contains('{') || raw.contains('[')) {
+                        crate::client::expand_urls(&[raw])
+                    } else {
+                        vec![raw]
+                    };
+                    if paths.len() > 1 { cfg.upload_glob = true; }
+                    cfg.upload_files.extend(paths.into_iter().map(PathBuf::from));
+                }
+                Long("netrc-optional") => { cfg.netrc = true; cfg.netrc_optional = true; }
+                Long("netrc-file") => { cfg.netrc = true; cfg.netrc_file = Some(PathBuf::from(take_value(&mut parser)?)); }
+                Short('0') | Long("http1.0") => cfg.http_version = HttpVersion::Http10,
+                Long("http1.1" | "http2" | "http2-prior-knowledge") => cfg.http_version = HttpVersion::Http11,
+                Long("url-query") => parse_url_query(&mut cfg, take_value(&mut parser)?)?,
+                Long("expect100-timeout" | "proto-default") => { let _ = take_value(&mut parser)?; }
+                Short('q' | 'N' | '#' | '4' | '6' | 'j')
+                | Long(
+                    "disable" | "no-buffer" | "no-styled-output" | "xattr" | "remove-on-error"
+                    | "no-keepalive" | "tcp-nodelay" | "no-progress-meter" | "progress-bar"
+                    | "ipv4" | "ipv6" | "junk-session-cookies" | "trace-time",
+                ) => {}
+                Long("next") => return Err(CurlError::UnsupportedFeature("--next (multiple request groups) is not supported".into())),
+                Short('x') => return Err(CurlError::UnsupportedFeature("option -x/--proxy is not supported by nanocell-curl".into())),
+                Short(ch @ ('E' | 'Q' | 't' | 'Y' | 'y' | 'U' | 'Z' | 'J' | 'R' | 'B' | 'a' | 'P')) => {
+                    return Err(CurlError::UnsupportedFeature(format!("option -{ch} is not supported by nanocell-curl")));
+                }
+                Long(name) => return Err(CurlError::Usage(format!("option --{name}: is unknown"))),
+                Short(ch) => return Err(CurlError::Usage(format!("option -{ch}: is unknown"))),
+                Value(value) => {
+                    let v = value.into_string().map_err(|_| CurlError::Usage("non-Unicode argument".into()))?;
+                    push_url(&mut cfg, &v);
+                }
             }
         }
     }
@@ -452,79 +376,99 @@ fn take_value(parser: &mut lexopt::Parser) -> Result<String> {
         .map_err(|_| CurlError::Usage("non-Unicode argument".to_string()))
 }
 
+fn parse_opt<T>(
+    parser: &mut lexopt::Parser,
+    parse: impl FnOnce(&str) -> Option<T>,
+    err_prefix: &str,
+) -> Result<T> {
+    let value = take_value(parser)?;
+    parse(&value).ok_or_else(|| CurlError::Usage(format!("{err_prefix} {value}")))
+}
+
+fn read_text_file(path: impl AsRef<Path>) -> Result<String> {
+    let path = path.as_ref();
+    std::fs::read_to_string(path)
+        .map_err(|err| CurlError::Read(format!("{}: {err}", path.display())))
+}
+
+fn parse_url_query(cfg: &mut Config, value: String) -> Result<()> {
+    if let Some(raw) = value.strip_prefix('+') {
+        cfg.url_query_raw.push(raw.to_string());
+    } else if let Some(path) = value.strip_prefix('@') {
+        cfg.url_query.push((String::new(), read_text_file(path)?));
+    } else if let Some((name, path)) = value.split_once('@') {
+        cfg.url_query.push((name.to_string(), read_text_file(path)?));
+    } else {
+        let pair = value
+            .split_once('=')
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .unwrap_or((String::new(), value));
+        cfg.url_query.push(pair);
+    }
+    Ok(())
+}
+
 fn expand_config_args(args: Vec<String>, depth: usize) -> Result<Vec<String>> {
     if depth > 8 {
-        return Err(CurlError::Usage("config file nesting too deep".to_string()));
+        return Err(CurlError::Usage("config file nesting too deep".into()));
     }
     let mut out = Vec::new();
-    let disable = args.iter().any(|arg| {
-        arg == "-q"
-            || arg == "--disable"
-            || (arg.starts_with('-')
-                && !arg.starts_with("--")
-                && arg.chars().skip(1).any(|ch| ch == 'q'))
+    let disable = args.iter().any(|a| {
+        a == "-q"
+            || a == "--disable"
+            || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('q'))
     });
     if !disable {
         if let Some(path) = default_config_file() {
-            let tokens = config_file_tokens(&path)?;
-            out.extend(expand_config_args(tokens, depth + 1)?);
+            out.extend(expand_config_args(config_file_tokens(&path)?, depth + 1)?);
         }
     }
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
         let config_path = if arg == "-K" || arg == "--config" {
-            index += 1;
-            args.get(index).cloned()
+            iter.next()
         } else if let Some(rest) = arg.strip_prefix("--config=") {
             Some(rest.to_string())
-        } else if let Some(rest) = arg.strip_prefix("-K") {
-            (!rest.is_empty()).then(|| rest.to_string())
+        } else if let Some(rest) = arg.strip_prefix("-K").filter(|r| !r.is_empty()) {
+            Some(rest.to_string())
         } else {
             None
         };
-        if let Some(path) = config_path {
-            if path == "-" {
+        match config_path {
+            Some(path) if path == "-" => {
                 return Err(CurlError::UnsupportedFeature(
-                    "config file from stdin is not supported".to_string(),
+                    "config file from stdin is not supported".into(),
                 ));
             }
-            let tokens = config_file_tokens(Path::new(&path))?;
-            out.extend(expand_config_args(tokens, depth + 1)?);
-        } else {
-            out.push(arg.clone());
+            Some(path) => {
+                out.extend(expand_config_args(config_file_tokens(Path::new(&path))?, depth + 1)?);
+            }
+            None => out.push(arg),
         }
-        index += 1;
     }
     Ok(out)
 }
 
 fn default_config_file() -> Option<PathBuf> {
-    [
-        ("CURL_HOME", ".curlrc"),
-        ("XDG_CONFIG_HOME", "curlrc"),
-        ("HOME", ".curlrc"),
-    ]
-    .into_iter()
-    .find_map(|(var, file)| {
-        let path = PathBuf::from(std::env::var_os(var)?).join(file);
-        path.is_file().then_some(path)
-    })
+    [("CURL_HOME", ".curlrc"), ("XDG_CONFIG_HOME", "curlrc"), ("HOME", ".curlrc")]
+        .into_iter()
+        .find_map(|(var, file)| {
+            let path = PathBuf::from(std::env::var_os(var)?).join(file);
+            path.is_file().then_some(path)
+        })
 }
 
 fn config_file_tokens(path: &Path) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|err| CurlError::Read(format!("{}: {err}", path.display())))?;
+    let text = read_text_file(path)?;
     let mut tokens = Vec::new();
     let mut joined = String::new();
     for line in text.lines() {
         let line = line.trim_end();
         let continued = line.ends_with('\\');
-        let piece = line.trim_end_matches('\\');
         if !joined.is_empty() {
             joined.push(' ');
         }
-        joined.push_str(piece);
+        joined.push_str(line.trim_end_matches('\\'));
         if continued {
             continue;
         }
@@ -533,15 +477,14 @@ fn config_file_tokens(path: &Path) -> Result<Vec<String>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            if !key.is_empty() && !key.contains(char::is_whitespace) {
-                tokens.push(normalize_config_option(key));
-                let value = value.trim();
-                let values = shlex::split(value).unwrap_or_else(|| vec![value.to_string()]);
-                tokens.extend(values);
-                continue;
-            }
+        if let Some((key, value)) = line
+            .split_once('=')
+            .filter(|(k, _)| !k.trim().is_empty() && !k.trim().contains(char::is_whitespace))
+        {
+            tokens.push(normalize_config_option(key.trim()));
+            let value = value.trim();
+            tokens.extend(shlex::split(value).unwrap_or_else(|| vec![value.to_string()]));
+            continue;
         }
         let mut parts = shlex::split(line).unwrap_or_else(|| vec![line.to_string()]);
         if let Some(first) = parts.first_mut() {
@@ -569,50 +512,36 @@ fn push_form(cfg: &mut Config, value: &str, form_string: bool) -> Result<()> {
         .ok_or_else(|| CurlError::Usage(format!("invalid form field: {value:?}")))?;
     let name = name.trim();
     if name.is_empty() {
-        return Err(CurlError::Usage("empty form field name".to_string()));
+        return Err(CurlError::Usage("empty form field name".into()));
     }
-    let mut raw = raw.to_string();
-    let mut content_type = None;
-    let mut filename = None;
-    if !form_string {
+    let mut part = FormPart { name: name.to_string(), ..Default::default() };
+    let val = if form_string {
+        raw
+    } else {
         let mut pieces = raw.split(';');
-        let first = pieces.next().unwrap_or("").to_string();
-        for piece in pieces {
-            let piece = piece.trim();
-            if let Some(value) = piece.strip_prefix("type=") {
-                content_type = Some(value.to_string());
-            } else if let Some(value) = piece.strip_prefix("filename=") {
-                filename = Some(value.to_string());
-            } else if let Some(value) = piece.strip_prefix("charset=") {
-                content_type = Some(format!(
-                    "{};charset={value}",
-                    content_type.unwrap_or_default()
-                ));
+        let first = pieces.next().unwrap_or("");
+        for piece in pieces.map(str::trim) {
+            if let Some(v) = piece.strip_prefix("type=") {
+                part.content_type = Some(v.to_string());
+            } else if let Some(v) = piece.strip_prefix("filename=") {
+                part.filename = Some(v.to_string());
+            } else if let Some(v) = piece.strip_prefix("charset=") {
+                part.content_type = Some(format!("{};charset={v}", part.content_type.unwrap_or_default()));
             }
         }
-        raw = first;
-    }
-    let mut part = FormPart {
-        name: name.to_string(),
-        content_type,
-        filename,
-        ..Default::default()
+        first
     };
-    if !form_string && raw.starts_with('@') {
-        let path = &raw[1..];
+    if !form_string && let Some(path) = val.strip_prefix('@') {
         if path == "-" {
             return Err(CurlError::UnsupportedFeature(
-                "multipart upload from stdin is not supported".to_string(),
+                "multipart upload from stdin is not supported".into(),
             ));
         }
         part.file = Some(PathBuf::from(path));
-    } else if !form_string && raw.starts_with('<') {
-        let path = &raw[1..];
-        let text = std::fs::read_to_string(path)
-            .map_err(|err| CurlError::Read(format!("{path}: {err}")))?;
-        part.text = Some(text);
+    } else if !form_string && let Some(path) = val.strip_prefix('<') {
+        part.text = Some(read_text_file(path)?);
     } else {
-        part.text = Some(raw.strip_prefix(' ').unwrap_or(&raw).to_string());
+        part.text = Some(val.strip_prefix(' ').unwrap_or(val).to_string());
     }
     cfg.forms.push(part);
     Ok(())
@@ -637,14 +566,10 @@ fn push_url(cfg: &mut Config, value: &str) {
 
 pub(crate) fn parse_header(cfg: &mut Config, value: &str) -> Result<()> {
     if let Some(path) = value.strip_prefix('@') {
-        let text = std::fs::read_to_string(path)
-            .map_err(|err| CurlError::Read(format!("{path}: {err}")))?;
-        for line in text.lines() {
-            let line = line.trim_end_matches('\r');
-            if line.trim().is_empty() || !line.contains(':') {
-                continue;
+        for line in read_text_file(path)?.lines().map(|l| l.trim_end_matches('\r')) {
+            if !line.trim().is_empty() && line.contains(':') {
+                parse_header_value(cfg, line, true)?;
             }
-            parse_header_value(cfg, line, true)?;
         }
         return Ok(());
     }
@@ -652,47 +577,36 @@ pub(crate) fn parse_header(cfg: &mut Config, value: &str) -> Result<()> {
 }
 
 fn parse_header_value(cfg: &mut Config, value: &str, preserve_name: bool) -> Result<()> {
-    if let Some((name, raw)) = value.split_once(';') {
-        if !name.contains(':') {
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(CurlError::Usage("empty header name".to_string()));
-            }
-            // `Name;` means an empty header value. Anything after the
-            // semicolon is curl's "ignored" syntax and is not sent.
-            if raw.is_empty() {
-                cfg.headers
-                    .push(HeaderAction::Set(name.to_string(), String::new()));
-            }
-            return Ok(());
+    if let Some((name, raw)) = value.split_once(';').filter(|(n, _)| !n.contains(':')) {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CurlError::Usage("empty header name".into()));
         }
+        // `Name;` sends an empty header value; `Name;anything` is ignored.
+        if raw.is_empty() {
+            cfg.headers.push(HeaderAction::Set(name.to_string(), String::new()));
+        }
+        return Ok(());
     }
 
-    let Some((name, raw_value)) = value.split_once(':') else {
-        return Err(CurlError::Usage(format!(
-            "invalid header: expected 'Name: value', got {value:?}"
-        )));
-    };
+    let (name, raw_value) = value.split_once(':').ok_or_else(|| {
+        CurlError::Usage(format!("invalid header: expected 'Name: value', got {value:?}"))
+    })?;
     let name = if preserve_name { name } else { name.trim() };
     if name.trim().is_empty() {
-        return Err(CurlError::Usage("empty header name".to_string()));
+        return Err(CurlError::Usage("empty header name".into()));
     }
-    let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
-    if value.is_empty() || value.trim().is_empty() {
+    let val = raw_value.strip_prefix(' ').unwrap_or(raw_value);
+    if val.trim().is_empty() {
         if name.eq_ignore_ascii_case("host") {
             cfg.suppress_host = true;
         }
         cfg.headers.push(HeaderAction::Remove(name.to_string()));
-    } else if name.eq_ignore_ascii_case("host")
-        && cfg.headers.iter().any(|action| matches!(
-            action,
-            HeaderAction::Set(existing, _) if existing.eq_ignore_ascii_case("host")
-        ))
+    } else if !(name.eq_ignore_ascii_case("host")
+        && cfg.headers.iter().any(|a| matches!(a, HeaderAction::Set(k, _) if k.eq_ignore_ascii_case("host"))))
     {
         // curl keeps the first explicit Host header.
-    } else {
-        cfg.headers
-            .push(HeaderAction::Set(name.to_string(), value.to_string()));
+        cfg.headers.push(HeaderAction::Set(name.to_string(), val.to_string()));
     }
     Ok(())
 }
