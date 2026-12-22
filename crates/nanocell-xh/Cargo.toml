@@ -3,7 +3,7 @@ name = "nanocell-xh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "HTTPie-style CLI (xh / http / https) for nanocell L2, reusing the nanocell-curl transport"
+description = "HTTPie-style CLI (xh / http / https) for the nanocell WASI 0.3 toolbox, reusing the nanocell-curl transport"
 
 [dependencies]
 nanocell-curl = { path = "../nanocell-curl" }

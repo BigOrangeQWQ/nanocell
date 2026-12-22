@@ -1,7 +1,7 @@
 //! Native Rust YAML 1.2 bridge (`_nanocell_yaml`) for Monty backed by `serde_yaml_ng`.
 //!
-//! Shared across L1 Python and L2 Bash `python3`/`python` (via the Rust L2->L1 bridge) so
-//! both tiers produce identical YAML parsing/serialization results.
+//! Shared across direct Monty Python and Bash `python3`/`python` (via the in-process bridge) so
+//! both entry points produce identical YAML parsing/serialization results.
 
 use monty_types::{
     ExcType, ExtFunctionResult, MontyException, MontyObject, MontyUuid, ObjectRef,

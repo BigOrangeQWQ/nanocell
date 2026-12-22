@@ -5,30 +5,30 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nanocell_vfs::{MountVfs, VfsResult};
 
-use crate::shell_bridge::{L1_PYTHON_COMMANDS, L1_QUICKJS_COMMANDS};
+use crate::shell_bridge::{PYTHON_BRIDGE_COMMANDS, QUICKJS_BRIDGE_COMMANDS};
 
-const L3_COMMON_COMMANDS: &[&str] = &[
+const OS_COMMON_COMMANDS: &[&str] = &[
     "ash", "bunzip2", "bzcat", "bzip2", "chgrp", "chown", "dmesg", "free", "hostname", "id", "ip",
     "kill", "mount", "patch", "ping", "ps", "top", "umount", "unxz", "uptime", "vi", "watch",
     "wget", "whoami", "xz", "xzcat",
 ];
 
-const L3_DEBIAN_EXTRA: &[&str] = &[
+const OS_DEBIAN_EXTRA: &[&str] = &[
     "apt", "apt-cache", "apt-get", "curl", "dash", "dpkg", "git", "gpg", "lsblk", "lscpu", "su",
 ];
 
-const L3_ALPINE_EXTRA: &[&str] = &["apk", "busybox", "curl", "git", "ifconfig"];
+const OS_ALPINE_EXTRA: &[&str] = &["apk", "busybox", "curl", "git", "ifconfig"];
 
-const L3_BUSYBOX_EXTRA: &[&str] = &["busybox", "ifconfig"];
+const OS_BUSYBOX_EXTRA: &[&str] = &["busybox", "ifconfig"];
 
-/// Return the known L3 Linux distro CLI commands advertised lazily in `/usr/bin`.
-pub fn l3_distro_commands(distro: &str) -> Vec<&'static str> {
+/// Return the known OS Sandbox Linux distro CLI commands advertised lazily in `/usr/bin`.
+pub fn os_distro_commands(distro: &str) -> Vec<&'static str> {
     let extra: &[&str] = match distro {
-        "alpine" => L3_ALPINE_EXTRA,
-        "busybox" => L3_BUSYBOX_EXTRA,
-        _ => L3_DEBIAN_EXTRA,
+        "alpine" => OS_ALPINE_EXTRA,
+        "busybox" => OS_BUSYBOX_EXTRA,
+        _ => OS_DEBIAN_EXTRA,
     };
-    let mut cmds: Vec<&'static str> = L3_COMMON_COMMANDS
+    let mut cmds: Vec<&'static str> = OS_COMMON_COMMANDS
         .iter()
         .chain(extra.iter())
         .copied()
@@ -38,86 +38,85 @@ pub fn l3_distro_commands(distro: &str) -> Vec<&'static str> {
     cmds
 }
 
-fn is_l1_interpreter(cmd: &str) -> bool {
-    L1_QUICKJS_COMMANDS.contains(&cmd) || L1_PYTHON_COMMANDS.contains(&cmd)
+fn is_embedded_interpreter(cmd: &str) -> bool {
+    QUICKJS_BRIDGE_COMMANDS.contains(&cmd) || PYTHON_BRIDGE_COMMANDS.contains(&cmd)
 }
 
 #[derive(Debug, Clone)]
 pub struct VirtualBinConfig {
-    /// Commands registered on the L2 `EngineRegistry` (coreutils, builtins, RIIR + dynamic Wasm).
-    pub l2_commands: Vec<String>,
+    /// Commands registered on the Core Sandbox `EngineRegistry` (coreutils, builtins, WASI toolbox).
+    pub engine_commands: Vec<String>,
     /// Host-registered CLI commands (`HostCommandBus` / external CLI handler).
     pub host_commands: Vec<String>,
     /// User-registered CLI tools that override interpreter masking when `register_shell_interpreters == false`.
     pub user_registered_tools: Vec<String>,
-    /// Whether L1 interpreters (`node`/`qjs`/`js`/`ts`/`tsx`/`python`/`python3`) are active in L2 Bash.
+    /// Whether embedded interpreters (`node`/`qjs`/`js`/`ts`/`tsx`/`python`/`python3`) are active in Bash.
     pub register_shell_interpreters: bool,
-    /// Whether optional L3 Linux fallback is enabled.
-    pub l3_available: bool,
-    /// L3 distro key (`"debian"`, `"alpine"`, `"busybox"`). Defaults to `"debian"`.
-    pub l3_distro: Option<String>,
+    /// Whether the optional OS Sandbox layer is enabled.
+    pub os_available: bool,
+    /// OS Sandbox distro key (`"debian"`, `"alpine"`, `"busybox"`). Defaults to `"debian"`.
+    pub os_distro: Option<String>,
 }
 
 impl Default for VirtualBinConfig {
     fn default() -> Self {
         Self {
-            l2_commands: Vec::new(),
+            engine_commands: Vec::new(),
             host_commands: Vec::new(),
             user_registered_tools: Vec::new(),
             register_shell_interpreters: true,
-            l3_available: false,
-            l3_distro: None,
+            os_available: false,
+            os_distro: None,
         }
     }
 }
 
-/// Build the sorted map of `command -> sorted tiers` for `/usr/bin` discovery.
+/// Build the sorted map of `command -> sorted runtimes` (`"core"`, `"os"`) for `/usr/bin` discovery.
 pub fn build_virtual_bin_catalog(cfg: &VirtualBinConfig) -> BTreeMap<String, Vec<&'static str>> {
     let mut map: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
-    let mut add = |name: &str, tier: &'static str| {
+    let mut add = |name: &str, runtime: &'static str| {
         if name.is_empty() || name.contains('/') || name.starts_with("host.") {
             return;
         }
-        map.entry(name.to_string()).or_default().insert(tier);
+        map.entry(name.to_string()).or_default().insert(runtime);
     };
 
     for cmd in &cfg.host_commands {
-        if is_l1_interpreter(cmd) {
-            add(cmd, "l1");
-        } else {
-            add(cmd, "l2");
-            if cfg.l3_available {
-                add(cmd, "l3");
-            }
+        add(cmd, "core");
+        if !is_embedded_interpreter(cmd) && cfg.os_available {
+            add(cmd, "os");
         }
     }
 
     if cfg.register_shell_interpreters {
-        for cmd in L1_QUICKJS_COMMANDS.iter().chain(L1_PYTHON_COMMANDS.iter()) {
-            add(cmd, "l1");
+        for cmd in QUICKJS_BRIDGE_COMMANDS
+            .iter()
+            .chain(PYTHON_BRIDGE_COMMANDS.iter())
+        {
+            add(cmd, "core");
         }
     }
 
     let user_tools: BTreeSet<&str> = cfg.user_registered_tools.iter().map(String::as_str).collect();
-    for cmd in &cfg.l2_commands {
+    for cmd in &cfg.engine_commands {
         if !cfg.register_shell_interpreters
-            && is_l1_interpreter(cmd)
+            && is_embedded_interpreter(cmd)
             && !user_tools.contains(cmd.as_str())
         {
             continue;
         }
-        add(cmd, "l2");
+        add(cmd, "core");
     }
 
-    if cfg.l3_available {
+    if cfg.os_available {
         let distro = cfg
-            .l3_distro
+            .os_distro
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("debian");
-        for cmd in l3_distro_commands(distro) {
-            add(cmd, "l3");
+        for cmd in os_distro_commands(distro) {
+            add(cmd, "os");
         }
     }
 
@@ -130,10 +129,10 @@ pub fn build_virtual_bin_catalog(cfg: &VirtualBinConfig) -> BTreeMap<String, Vec
 pub fn build_virtual_bin_files(cfg: &VirtualBinConfig) -> BTreeMap<String, String> {
     build_virtual_bin_catalog(cfg)
         .into_iter()
-        .map(|(name, tiers)| {
+        .map(|(name, runtimes)| {
             let content = format!(
-                "#!/usr/bin/env nanocell\n# command: {name}\n# tier: {}\n",
-                tiers.join(", ")
+                "#!/usr/bin/env nanocell\n# command: {name}\n# runtime: {}\n",
+                runtimes.join(", ")
             );
             (name, content)
         })
@@ -154,9 +153,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_catalog_with_l1_l2_l3_and_respects_interpreter_masking() {
+    fn builds_catalog_with_core_and_os_and_respects_interpreter_masking() {
         let cfg = VirtualBinConfig {
-            l2_commands: vec![
+            engine_commands: vec![
                 "cat".into(),
                 "python3".into(),
                 "node".into(),
@@ -165,14 +164,16 @@ mod tests {
             host_commands: vec!["nanocell-mount".into()],
             user_registered_tools: vec!["node".into()],
             register_shell_interpreters: false,
-            l3_available: true,
-            l3_distro: Some("alpine".into()),
+            os_available: true,
+            os_distro: Some("alpine".into()),
         };
         let catalog = build_virtual_bin_catalog(&cfg);
         assert!(catalog.contains_key("cat"));
         assert!(catalog.contains_key("apk"));
         assert!(!catalog.contains_key("python3"));
         assert!(catalog.contains_key("node"));
-        assert_eq!(catalog.get("nanocell-mount").unwrap(), &vec!["l2", "l3"]);
+        assert_eq!(catalog.get("cat").unwrap(), &vec!["core"]);
+        assert_eq!(catalog.get("apk").unwrap(), &vec!["os"]);
+        assert_eq!(catalog.get("nanocell-mount").unwrap(), &vec!["core", "os"]);
     }
 }

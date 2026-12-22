@@ -14,7 +14,7 @@ use nanocell_vfs::{
 };
 
 use crate::engine::NativeEngine;
-use crate::l1_common::{JsPtcToolSpec, js_specs_to_core};
+use crate::in_process::{JsPtcToolSpec, js_specs_to_core};
 use crate::ptc::NativePtcRegistry;
 
 #[napi(object)]
@@ -23,8 +23,8 @@ pub struct JsVirtualBinOptions {
     pub host_commands: Option<Vec<String>>,
     pub user_registered_tools: Option<Vec<String>>,
     pub register_shell_interpreters: Option<bool>,
-    pub l3_available: Option<bool>,
-    pub l3_distro: Option<String>,
+    pub os_available: Option<bool>,
+    pub os_distro: Option<String>,
 }
 
 /// Encode a `VfsError` into a N-API error whose message preserves `code`, `syscall`, and `path`
@@ -725,7 +725,7 @@ struct OverlayMountRecord {
     overlay: Arc<Mutex<OverlayVfs>>,
 }
 
-/// Rust-resident VFS handle shared zero-copy between L2 Wasmtime (`SharedVfs`) and Node.js/TS (L1/L3).
+/// Rust-resident VFS handle shared zero-copy between the Core Sandbox (`SharedVfs`) and Node.js/TS.
 #[napi]
 pub struct NativeVfs {
     pub(crate) inner: SharedVfs,
@@ -1377,7 +1377,7 @@ impl NativeVfs {
     // ==================== Dynamic Host Mounts & Overlay CoW Operations ====================
 
     /// Dynamically mount a host directory at `guest_path` with `mode` (`"cow"` or `"ro"`).
-    /// Immediately visible across L1, L2 Wasmtime, and L3 without restarting the sandbox.
+    /// Immediately visible across Core Sandbox and OS Sandbox runtimes without restarting.
     #[napi]
     pub fn mount_host_dir(
         &self,
@@ -1470,7 +1470,7 @@ impl NativeVfs {
 
     /// Dynamically mount an in-memory ephemeral VFS (e.g. for `/tmp`) at `guest_path`.
     /// When `quota` is provided, uses an in-memory `SqliteVfs` that enforces the quota;
-    /// otherwise uses a pure-Rust `MemoryVfs`. Immediately visible across L1, L2, and L3.
+    /// otherwise uses a pure-Rust `MemoryVfs`. Immediately visible across all runtimes.
     #[napi]
     pub fn mount_memory(&self, guest_path: String, quota: Option<JsVfsQuota>) -> Result<()> {
         let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
@@ -1609,17 +1609,17 @@ impl NativeVfs {
         opts: Option<JsVirtualBinOptions>,
     ) -> Result<Vec<String>> {
         let o = opts.unwrap_or_default();
-        let l2_commands = match engine {
+        let engine_commands = match engine {
             Some(eng) => eng.inner().registry().list_commands(),
             None => nanocell_engine::default_toolbox_commands(),
         };
         let cfg = nanocell_core::VirtualBinConfig {
-            l2_commands,
+            engine_commands,
             host_commands: o.host_commands.unwrap_or_default(),
             user_registered_tools: o.user_registered_tools.unwrap_or_default(),
             register_shell_interpreters: o.register_shell_interpreters.unwrap_or(true),
-            l3_available: o.l3_available.unwrap_or(false),
-            l3_distro: o.l3_distro,
+            os_available: o.os_available.unwrap_or(false),
+            os_distro: o.os_distro,
         };
         let mut mount = self.mount_root.lock().unwrap();
         nanocell_core::mount_virtual_bin(&mut mount, &cfg).map_err(vfs_err_to_napi)
@@ -1628,12 +1628,12 @@ impl NativeVfs {
     /// Mount (or atomically refresh) the read-only virtual `/usr/bin` CLI catalog directly in Rust.
     #[napi]
     pub fn sync_virtual_bin(&self, catalog: HashMap<String, Vec<String>>) -> Result<()> {
-        let files = catalog.into_iter().map(|(name, mut tiers)| {
-            tiers.sort();
-            tiers.dedup();
+        let files = catalog.into_iter().map(|(name, mut runtimes)| {
+            runtimes.sort();
+            runtimes.dedup();
             let content = format!(
-                "#!/usr/bin/env nanocell\n# command: {name}\n# tier: {}\n",
-                tiers.join(", ")
+                "#!/usr/bin/env nanocell\n# command: {name}\n# runtime: {}\n",
+                runtimes.join(", ")
             );
             (name, content)
         });

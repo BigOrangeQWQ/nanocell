@@ -1,5 +1,5 @@
-//! Shared pure-Rust L1 runtime primitives: Monty memory tracking allocator,
-//! abort handle, UTF-8 safe output capture, and VFS abstraction trait.
+//! Shared pure-Rust in-process runtime primitives: Monty memory tracking allocator,
+//! script abort handle, UTF-8 safe output capture, and VFS abstraction trait.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -143,15 +143,15 @@ impl Drop for MontyAllocGuard {
     }
 }
 
-// ==================== Lightweight L1 Abort Handle ====================
+// ==================== Lightweight Script Abort Handle ====================
 
-/// Lightweight atomic abort handle for L1 QuickJS & Monty executions.
+/// Lightweight atomic abort handle for in-process QuickJS & Monty script executions.
 #[derive(Clone, Default)]
-pub struct L1AbortHandle {
+pub struct ScriptAbortHandle {
     aborted: Arc<AtomicBool>,
 }
 
-impl L1AbortHandle {
+impl ScriptAbortHandle {
     pub fn new() -> Self {
         Self::default()
     }
@@ -211,14 +211,14 @@ impl CancelToken {
 
 // ==================== UTF-8 Safe Output Capture ====================
 
-pub struct L1OutputCapture {
+pub struct ScriptOutputCapture {
     max_bytes: usize,
     buf: Vec<u8>,
     truncated: bool,
     on_chunk: Option<OutputChunkCallback>,
 }
 
-impl L1OutputCapture {
+impl ScriptOutputCapture {
     pub fn new(max_bytes: usize, on_chunk: Option<OutputChunkCallback>) -> Self {
         Self {
             max_bytes,
@@ -260,10 +260,10 @@ impl L1OutputCapture {
     }
 }
 
-// ==================== Pure-Rust L1 VFS Abstraction ====================
+// ==================== Pure-Rust In-Process VFS Abstraction ====================
 
-/// Backend-agnostic synchronous VFS operations consumed by L1 QuickJS & Monty sandboxes.
-pub trait L1VfsOps: Send + Sync {
+/// Backend-agnostic synchronous VFS operations consumed by in-process QuickJS & Monty runtimes.
+pub trait InProcessVfsOps: Send + Sync {
     fn read_file(&self, path: &str) -> VfsResult<Vec<u8>>;
     fn read_text_file(&self, path: &str) -> VfsResult<String>;
     fn write_file(&self, path: &str, data: &[u8]) -> VfsResult<()>;
@@ -312,9 +312,9 @@ fn lock_err() -> VfsError {
 
 /// Direct in-process wrapper around [`SharedVfs`].
 #[derive(Clone)]
-pub struct SharedVfsL1Adapter(pub SharedVfs);
+pub struct SharedVfsInProcessAdapter(pub SharedVfs);
 
-impl L1VfsOps for SharedVfsL1Adapter {
+impl InProcessVfsOps for SharedVfsInProcessAdapter {
     fn read_file(&self, path: &str) -> VfsResult<Vec<u8>> {
         self.0.lock().map_err(|_| lock_err())?.read_file(path)
     }

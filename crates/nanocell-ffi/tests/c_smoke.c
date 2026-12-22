@@ -221,13 +221,15 @@ int main(int argc, char** argv) {
     const char* aot_cache_dir = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : NULL;
 
     uint32_t abi = nanocell_ffi_abi_version();
-    if (abi != NANOCELL_FFI_ABI_VERSION || abi != 2u) {
+    if (abi != NANOCELL_FFI_ABI_VERSION || abi != 3u) {
         fprintf(stderr, "[c_smoke] unexpected ABI version: %u (expected %u)\n", abi, NANOCELL_FFI_ABI_VERSION);
         return 1;
     }
 
     NanocellBuffer caps = nanocell_ffi_capabilities_json();
-    if (!buf_contains(caps, "\"abiVersion\":2") ||
+    if (!buf_contains(caps, "\"abiVersion\":3") ||
+        !buf_contains(caps, "\"runtimes\":[\"ts\",\"js\",\"py\",\"bash\"]") ||
+        buf_contains(caps, "\"l3Available\"") ||
         !buf_contains(caps, "\"hostMounts\":true") ||
         !buf_contains(caps, "\"overlayCow\":true") ||
         !buf_contains(caps, "\"snapshots\":true") ||
@@ -238,7 +240,7 @@ int main(int argc, char** argv) {
         !buf_contains(caps, "\"customDevices\":false") ||
         !buf_contains(caps, "\"toolbox\":{") ||
         !buf_contains(caps, "\"brush.wasm\"")) {
-        fprintf(stderr, "[c_smoke] capabilities JSON missing v2 fields: ");
+        fprintf(stderr, "[c_smoke] capabilities JSON missing v3 fields: ");
         print_buf_snippet(stderr, caps);
         fprintf(stderr, "\n");
         nanocell_buffer_free(caps);
@@ -526,7 +528,7 @@ int main(int argc, char** argv) {
     nanocell_buffer_free(gc_buf);
     nanocell_buffer_free(err);
 
-    /* 3. PTC tools + reentrant mount inside PTC callback + streaming L1 TS/Py exec */
+    /* 3. PTC tools + reentrant mount inside PTC callback + streaming TS/Py exec */
     const char* ptc_set =
         "{\"mode\":\"replace\",\"tools\":[{\"name\":\"ping_host\",\"description\":\"ping\"},{\"name\":\"mount_virtual\",\"description\":\"mount\"}]}";
     if (nanocell_session_ptc_set_tools(sess, (const uint8_t*)ptc_set, strlen(ptc_set), &err) != NANOCELL_OK) {
@@ -580,7 +582,7 @@ int main(int argc, char** argv) {
     SmokeStreamState stream_st = { 0, 0 };
     NanocellExecOutput ts_out = { { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
     const char* ts_req =
-        "{\"code\":\"const r = await ptc.ping_host({}); await ptc.mount_virtual({}); console.log(fs.readFile('/approved/note.txt')); return r.data.answer;\",\"tier\":\"ts\"}";
+        "{\"code\":\"const r = await ptc.ping_host({}); await ptc.mount_virtual({}); console.log(fs.readFile('/approved/note.txt')); return r.data.answer;\",\"runtime\":\"ts\"}";
     if (nanocell_session_exec(
             rt,
             sess,
@@ -612,10 +614,10 @@ int main(int argc, char** argv) {
     nanocell_exec_output_free(ts_out);
     nanocell_buffer_free(err);
 
-    /* L1 Python with captureOutput: false + live stream callback */
+    /* Python with captureOutput: false + live stream callback */
     SmokeStreamState py_stream = { 0, 0 };
     NanocellExecOutput py_out = { { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
-    const char* py_req = "{\"code\":\"print(6 * 7)\",\"tier\":\"py\",\"captureOutput\":false}";
+    const char* py_req = "{\"code\":\"print(6 * 7)\",\"runtime\":\"py\",\"captureOutput\":false}";
     if (nanocell_session_exec(
             rt,
             sess,
@@ -641,7 +643,7 @@ int main(int argc, char** argv) {
     nanocell_exec_output_free(py_out);
     nanocell_buffer_free(err);
 
-    /* 4. L2 Bash + Shell Command + binary stdout + native L1 interpreters */
+    /* 4. Bash + Shell Command + binary stdout + embedded interpreters */
     if (wasm_dir != NULL) {
         const char* cli_cmds = "[\"host-echo\"]";
         if (nanocell_session_cli_set_handler(
@@ -666,7 +668,7 @@ int main(int argc, char** argv) {
 
         NanocellExecOutput bash_out = { { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
         const char* bash_req =
-            "{\"code\":\"host-echo; printf 'A\\\\0B'; echo ''; no_such_cmd_xyz 2>/dev/null; echo EXIT:$?\",\"tier\":\"bash\"}";
+            "{\"code\":\"host-echo; printf 'A\\\\0B'; echo ''; no_such_cmd_xyz 2>/dev/null; echo EXIT:$?\",\"runtime\":\"bash\"}";
         if (nanocell_session_exec(
                 rt,
                 sess,
@@ -716,7 +718,7 @@ int main(int argc, char** argv) {
 
     nanocell_session_destroy(sess);
     nanocell_runtime_destroy(rt);
-    printf("[c_smoke] OK (abi=%u, audit_events=%zu, l2=%s)\n",
+    printf("[c_smoke] OK (abi=%u, audit_events=%zu, toolbox=%s)\n",
            abi,
            audit.total_events,
            wasm_dir != NULL ? "bash+toolbox+cli" : "skipped");

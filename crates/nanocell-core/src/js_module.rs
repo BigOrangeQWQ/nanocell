@@ -1,11 +1,11 @@
-//! VFS-backed JS/TS module resolution, TypeScript stripping, and ESM/CJS analysis for L1 QuickJS.
+//! VFS-backed JS/TS module resolution, TypeScript stripping, and ESM/CJS analysis for QuickJS.
 
 use std::collections::BTreeMap;
 
 use nanocell_vfs::{FileType, VfsError, VfsErrorCode, dirname, join_path, normalize_path};
 use oxc_ast::ast::{AssignmentTarget, Expression, ObjectPropertyKind, PropertyKey, Statement};
 
-use crate::l1_common::{L1VfsOps, resolve_vfs_path};
+use crate::in_process::{InProcessVfsOps, resolve_vfs_path};
 use crate::ptc::is_valid_js_property_name;
 use crate::stdlib::{
     JS_EXT_STDLIB_DIR, JS_STDLIB_DIR, is_builtin_stdlib_dir, lookup_builtin_stdlib_file,
@@ -101,7 +101,7 @@ enum VfsReadProbe {
 }
 
 fn probe_read_file(
-    vfs: &dyn L1VfsOps,
+    vfs: &dyn InProcessVfsOps,
     abs_path: &str,
     allow_static_fallback: bool,
 ) -> VfsReadProbe {
@@ -121,7 +121,7 @@ fn probe_read_file(
 }
 
 fn probe_is_dir(
-    vfs: &dyn L1VfsOps,
+    vfs: &dyn InProcessVfsOps,
     abs_path: &str,
     allow_static_fallback: bool,
 ) -> Result<bool, VfsError> {
@@ -217,7 +217,7 @@ fn resolve_package_json_entry(
 }
 
 fn resolve_file_or_dir(
-    vfs: &dyn L1VfsOps,
+    vfs: &dyn InProcessVfsOps,
     abs_base: &str,
     is_esm: bool,
     allow_static_fallback: bool,
@@ -322,7 +322,7 @@ fn parent_dir_for_base(base: &str, cwd: &str) -> String {
 }
 
 fn lookup_builtin_alias_file(
-    vfs: &dyn L1VfsOps,
+    vfs: &dyn InProcessVfsOps,
     filename: &str,
 ) -> Result<Option<(String, String)>, VfsError> {
     // 1. Check Option B external override (`/usr/lib/nanocell/ext/js/<filename>`)
@@ -344,7 +344,7 @@ fn lookup_builtin_alias_file(
 
 /// Resolve a JS/TS module specifier against the sandbox VFS and `/usr/lib/nanocell/{ext/js,js}`.
 pub fn resolve_js_module(
-    vfs: &dyn L1VfsOps,
+    vfs: &dyn InProcessVfsOps,
     cwd: &str,
     base: &str,
     specifier: &str,
@@ -372,7 +372,7 @@ pub fn resolve_js_module(
         }
     }
 
-    // 3. Unsupported `node:*` built-in -> fail fast so L1 -> L3 escalation triggers cleanly
+    // 3. Unsupported `node:*` built-in -> fail fast so OS Sandbox escalation triggers cleanly
     if spec.starts_with("node:") {
         return Err(ModuleResolveError::NotFound(spec.to_string()));
     }
@@ -701,7 +701,7 @@ pub fn prepare_entry_source(
 }
 
 /// Read the source of a previously resolved absolute VFS module path.
-pub fn read_resolved_module_source(vfs: &dyn L1VfsOps, abs_path: &str) -> Result<String, ModuleResolveError> {
+pub fn read_resolved_module_source(vfs: &dyn InProcessVfsOps, abs_path: &str) -> Result<String, ModuleResolveError> {
     let allow_static = abs_path.starts_with(&format!("{JS_STDLIB_DIR}/"));
     match probe_read_file(vfs, abs_path, allow_static) {
         VfsReadProbe::Found(src) => Ok(src),

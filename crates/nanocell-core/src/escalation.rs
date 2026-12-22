@@ -39,7 +39,7 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 /// Returns `true` when a Monty (Python) error indicates a missing module or unimplemented
-/// Python feature that can escalate to full CPython on L3.
+/// Python feature that can escalate to full CPython in the OS Sandbox.
 pub fn is_monty_unsupported_error(text: &str) -> bool {
     if text.is_empty() {
         return false;
@@ -52,7 +52,7 @@ pub fn is_monty_unsupported_error(text: &str) -> bool {
 }
 
 /// Returns `true` when a QuickJS (JS/TS) error indicates ESM module syntax or a Node.js
-/// runtime global/module not provided by QuickJS that can escalate to full Node.js on L3.
+/// runtime global/module not provided by QuickJS that can escalate to full Node.js in the OS Sandbox.
 pub fn is_quickjs_unsupported_error(text: &str) -> bool {
     if text.is_empty() {
         return false;
@@ -88,7 +88,7 @@ pub fn is_quickjs_unsupported_error(text: &str) -> bool {
         "WebAssembly",
     ];
     // Match `ReferenceError: '<global>' is not defined` (or unquoted) on the error line only,
-    // so stack frames like `at /work/process.js:1:1` never trigger false L3 escalation.
+    // so stack frames like `at /work/process.js:1:1` never trigger false OS Sandbox escalation.
     for line in text.lines() {
         if let Some(ref_idx) = line.find("ReferenceError:") {
             let msg = line[ref_idx + "ReferenceError:".len()..].trim();
@@ -104,7 +104,7 @@ pub fn is_quickjs_unsupported_error(text: &str) -> bool {
 }
 
 /// Detect whether a Bash execution invoked an embedded interpreter (`python3`/`node`/`ts`)
-/// that hit an unsupported feature warranting automatic L3 escalation.
+/// that hit an unsupported feature warranting automatic OS Sandbox escalation.
 pub fn detect_interpreter_escalation_hint(exit_code: i32, stderr: &str) -> Option<EscalationHint> {
     if exit_code == 0 {
         return None;
@@ -115,7 +115,7 @@ pub fn detect_interpreter_escalation_hint(exit_code: i32, stderr: &str) -> Optio
     None
 }
 
-/// Detect whether a QuickJS execution failure warrants automatic L3 Node.js escalation.
+/// Detect whether a QuickJS execution failure warrants automatic OS Sandbox Node.js escalation.
 pub fn detect_quickjs_escalation_hint(
     _code: &str,
     exit_code: i32,
@@ -132,7 +132,7 @@ pub fn detect_quickjs_escalation_hint(
     None
 }
 
-/// Detect whether a Monty execution failure warrants automatic L3 CPython escalation.
+/// Detect whether a Monty execution failure warrants automatic OS Sandbox CPython escalation.
 pub fn detect_monty_escalation_hint(
     exit_code: i32,
     error: Option<&str>,

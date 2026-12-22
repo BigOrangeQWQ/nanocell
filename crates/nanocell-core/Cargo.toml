@@ -3,7 +3,7 @@ name = "nanocell-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust Nanocell sandbox orchestrator with L1 (QuickJS/Monty), L2 (Wasmtime Brush/RIIR), binary-safe PTC, staged external tool isolation, and network policy enforcement"
+description = "Pure-Rust Nanocell Core Sandbox orchestrator (QuickJS/Monty in-process runtimes, Wasmtime WASI 0.3 Brush/toolbox, binary-safe PTC, staged external tools, and network policy)"
 
 [dependencies]
 nanocell-vfs.workspace = true

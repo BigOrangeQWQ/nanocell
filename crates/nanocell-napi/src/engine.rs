@@ -6,17 +6,17 @@ use std::time::{Duration, Instant};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use nanocell_core::{CoreExecutor, L1BridgeConfig};
+use nanocell_core::{CoreExecutor, ShellBridgeConfig};
 use nanocell_engine::{
     AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, EngineAuditEvent, EngineOptions, ExecAbortHandle,
     ExecOptions, ExecStats, HostCommandHandler, HostCommandRequest, HostCommandResponse,
-    L2_NATIVE_BUILTIN_COMMANDS, L2_WASM_TOOLBOX_COMMANDS, NanocellEngine, OutputChunkCallback,
-    RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS, default_toolbox_commands,
+    NATIVE_BUILTIN_COMMANDS, NanocellEngine, OutputChunkCallback, RegisterWasmOptions,
+    UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS, default_toolbox_commands,
 };
 
 use crate::devices::NativeDeviceRegistry;
-use crate::l1_common::{
-    JsPtcTsfn, NativeL1AbortHandle, make_ptc_handler, parse_network_policy_json,
+use crate::in_process::{
+    JsPtcTsfn, NativeScriptAbortHandle, make_ptc_handler, parse_network_policy_json,
     resolve_ptc_exec_inputs,
 };
 use crate::monty::{JsMontyExecOptions, JsMontyExecResult, run_monty_exec};
@@ -175,7 +175,7 @@ pub(crate) type JsHostCmdTsfn = ThreadsafeFunction<
 
 #[napi(object)]
 #[derive(Clone)]
-pub struct JsL2ToolboxMetadata {
+pub struct JsToolboxMetadata {
     pub wasm_files: Vec<String>,
     pub coreutils_commands: Vec<String>,
     pub native_builtin_commands: Vec<String>,
@@ -183,11 +183,11 @@ pub struct JsL2ToolboxMetadata {
     pub default_commands: Vec<String>,
 }
 
-/// Return the authoritative L2 WASI 0.3 toolbox component filenames and command catalogs
+/// Return the authoritative WASI 0.3 toolbox component filenames and command catalogs
 /// directly from Rust `nanocell-engine`.
 #[napi]
-pub fn get_l2_toolbox_metadata() -> JsL2ToolboxMetadata {
-    JsL2ToolboxMetadata {
+pub fn get_toolbox_metadata() -> JsToolboxMetadata {
+    JsToolboxMetadata {
         wasm_files: DEFAULT_TOOLBOX_WASM_FILES
             .iter()
             .map(|s| (*s).to_string())
@@ -196,11 +196,11 @@ pub fn get_l2_toolbox_metadata() -> JsL2ToolboxMetadata {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        native_builtin_commands: L2_NATIVE_BUILTIN_COMMANDS
+        native_builtin_commands: NATIVE_BUILTIN_COMMANDS
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        wasm_toolbox_commands: L2_WASM_TOOLBOX_COMMANDS
+        wasm_toolbox_commands: WASM_TOOLBOX_COMMANDS
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
@@ -628,7 +628,7 @@ impl NativeEngine {
 
         let bridge_cfg = if native_ptc.is_some() || ptc_handler_opt.is_some() {
             let ptc = resolve_ptc_exec_inputs(native_ptc, None, None, None)?;
-            Some(L1BridgeConfig {
+            Some(ShellBridgeConfig {
                 ptc_tool_names: ptc.tool_names,
                 ptc_specs: ptc.specs,
                 ptc_usage: ptc.usage,
@@ -691,7 +691,7 @@ impl NativeEngine {
         code: String,
         opts: Option<JsQuickJsExecOptions>,
         native_vfs: Option<&NativeVfs>,
-        abort_handle: Option<&NativeL1AbortHandle>,
+        abort_handle: Option<&NativeScriptAbortHandle>,
         native_ptc: Option<&NativePtcRegistry>,
     ) -> Result<JsQuickJsExecResult> {
         run_quickjs_exec(
@@ -712,7 +712,7 @@ impl NativeEngine {
         code: String,
         opts: Option<JsMontyExecOptions>,
         native_vfs: Option<&NativeVfs>,
-        abort_handle: Option<&NativeL1AbortHandle>,
+        abort_handle: Option<&NativeScriptAbortHandle>,
         native_ptc: Option<&NativePtcRegistry>,
     ) -> Result<JsMontyExecResult> {
         run_monty_exec(

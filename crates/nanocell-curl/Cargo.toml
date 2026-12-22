@@ -3,7 +3,7 @@ name = "nanocell-curl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lightweight curl-compatible HTTP client for nanocell L2, built on WASI 0.3 wasi:http"
+description = "Lightweight curl-compatible HTTP client for the nanocell WASI 0.3 toolbox, built on wasi:http"
 
 [dependencies]
 base64 = "0.22"

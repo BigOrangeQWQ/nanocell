@@ -6,7 +6,7 @@ use crate::registry::{ChildRunContext, ResolvedCommand, run_child_component};
 /// Run `rg.wasm` with WASI-aware stdin detection (`NANOCELL_STDIN_READABLE`) and ripgrep
 /// error-exit normalization.
 ///
-/// Upstream `ripgrep`'s `grep-cli::is_readable_stdin()` is patched in `build-upstream-l2-wasm.mjs`
+/// Upstream `ripgrep`'s `grep-cli::is_readable_stdin()` is patched in `build-upstream-toolbox-wasm.mjs`
 /// to inspect `NANOCELL_STDIN_READABLE=1` on `wasm32-wasip3`, so ripgrep's own CLI parser decides
 /// whether to search stdin or `./` without duplicating any ripgrep flag tables on the host.
 #[allow(clippy::too_many_arguments)]

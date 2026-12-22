@@ -10,7 +10,7 @@ use monty_types::{
 };
 use nanocell_vfs::{FileType, VfsError, VfsErrorCode};
 
-use crate::l1_common::{L1VfsOps, resolve_vfs_path};
+use crate::in_process::{InProcessVfsOps, resolve_vfs_path};
 use crate::stdlib::{PY_EXT_STDLIB_DIR, PY_STDLIB_DIR, lookup_builtin_stdlib_file};
 
 use super::MAX_URANDOM_BYTES;
@@ -25,7 +25,7 @@ fn resolve_os_path(cwd: &str, raw: &str) -> Result<String, MontyException> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_os_call(
     call: OsFunctionCall,
-    vfs: &dyn L1VfsOps,
+    vfs: &dyn InProcessVfsOps,
     cwd: &str,
     env: &BTreeMap<String, String>,
     deadline: Option<Instant>,

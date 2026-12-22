@@ -1,10 +1,11 @@
-//! Direct Rust-layer L2 -> L1 interpreter bridge (`python3`/`python` -> L1 Monty,
-//! `node`/`qjs`/`js`/`ts`/`tsx` -> L1 QuickJS-NG).
+//! Direct Rust-layer shell-to-in-process interpreter bridge (`python3`/`python` -> Monty,
+//! `node`/`qjs`/`js`/`ts`/`tsx` -> QuickJS-NG).
 //!
 //! Eliminates Wasm instantiation overhead and N-API roundtrips while guaranteeing
-//! 100% behavioral parity between L1 and L2 (shared virtual `/usr/lib/nanocell` stdlib,
-//! Rust `serde_yaml_ng`, `NetworkPolicy` + `NetworkBlockTracker`, `PolicyVfs`, live
-//! `BytePipe` streaming, PTC tools, and instant cancellation on timeout/abort).
+//! 100% behavioral parity between direct script execution and shell invocations (shared
+//! virtual `/usr/lib/nanocell` stdlib, Rust `serde_yaml_ng`, `NetworkPolicy` +
+//! `NetworkBlockTracker`, `PolicyVfs`, live `BytePipe` streaming, PTC tools, and instant
+//! cancellation on timeout/abort).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -15,7 +16,9 @@ use nanocell_engine::{
 };
 use tokio::sync::mpsc;
 
-use crate::l1_common::{L1AbortHandle, L1VfsOps, SharedVfsL1Adapter, resolve_vfs_path};
+use crate::in_process::{
+    InProcessVfsOps, ScriptAbortHandle, SharedVfsInProcessAdapter, resolve_vfs_path,
+};
 use crate::monty::{
     DEFAULT_MONTY_MAX_RECURSION_DEPTH, DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions,
     exec_monty,
@@ -26,15 +29,15 @@ use crate::quickjs::{
     exec_quickjs,
 };
 
-/// L2 shell commands routed directly to L1 Monty Python 3.
-pub const L1_PYTHON_COMMANDS: &[&str] = &["python3", "python"];
+/// Shell commands routed directly to in-process Monty Python 3.
+pub const PYTHON_BRIDGE_COMMANDS: &[&str] = &["python3", "python"];
 
-/// L2 shell commands routed directly to L1 QuickJS-NG (+ Oxc TypeScript stripping).
-pub const L1_QUICKJS_COMMANDS: &[&str] = &["node", "qjs", "js", "ts", "tsx"];
+/// Shell commands routed directly to in-process QuickJS-NG (+ Oxc TypeScript stripping).
+pub const QUICKJS_BRIDGE_COMMANDS: &[&str] = &["node", "qjs", "js", "ts", "tsx"];
 
-/// Configuration shared by L2 -> L1 native command handlers.
+/// Configuration shared by embedded shell interpreter bridge handlers.
 #[derive(Clone)]
-pub struct L1BridgeConfig {
+pub struct ShellBridgeConfig {
     pub ptc_tool_names: Vec<String>,
     pub ptc_specs: Vec<PtcToolSpec>,
     pub ptc_usage: Option<Arc<PtcUsageTracker>>,
@@ -45,7 +48,7 @@ pub struct L1BridgeConfig {
     pub quickjs_memory_limit_bytes: Option<usize>,
 }
 
-impl Default for L1BridgeConfig {
+impl Default for ShellBridgeConfig {
     fn default() -> Self {
         Self {
             ptc_tool_names: Vec::new(),
@@ -60,16 +63,16 @@ impl Default for L1BridgeConfig {
     }
 }
 
-/// Immediately interrupts the in-process L1 VM if the parent L2 child task is aborted or dropped
-/// (e.g. on L2 bash timeout, `AbortSignal`, or shell teardown).
+/// Immediately interrupts the in-process VM if the parent shell child task is aborted or dropped
+/// (e.g. on bash timeout, `AbortSignal`, or shell teardown).
 struct AbortOnDrop {
-    l1_abort: L1AbortHandle,
+    script_abort: ScriptAbortHandle,
     pump_handles: Vec<tokio::task::AbortHandle>,
 }
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.l1_abort.abort();
+        self.script_abort.abort();
         for h in &self.pump_handles {
             h.abort();
         }
@@ -94,8 +97,8 @@ fn remaining_timeout_ms(deadline: Option<Instant>) -> Result<Option<u64>, i32> {
     if now >= dl {
         return Err(124);
     }
-    // Let the parent L2 `tokio::time::timeout` expire first (triggering `timed_out = true`,
-    // atomic VFS rollback, and `AbortOnDrop` -> `l1_abort.abort()`). Keep a +5s cushion as
+    // Let the parent bash `tokio::time::timeout` expire first (triggering `timed_out = true`,
+    // atomic VFS rollback, and `AbortOnDrop` -> `script_abort.abort()`). Keep a +5s cushion as
     // a secondary orphan guardrail so the child never races ahead of the parent timer.
     let rem_ms = dl.saturating_duration_since(now).as_millis() as u64;
     Ok(Some(rem_ms.saturating_add(5_000)))
@@ -118,69 +121,69 @@ fn spawn_pipe_streamer(pipe: BytePipe) -> (OutputChunkCallback, tokio::task::Joi
     (cb, pump)
 }
 
-/// Create a `NativeCommandHandler` executing `python3` / `python` directly on L1 Monty.
-pub fn create_l1_monty_native_command(cfg: L1BridgeConfig) -> NativeCommandHandler {
+/// Create a `NativeCommandHandler` executing `python3` / `python` directly on in-process Monty.
+pub fn create_monty_native_command(cfg: ShellBridgeConfig) -> NativeCommandHandler {
     let cfg = Arc::new(cfg);
     Arc::new(move |inv: NativeCommandInvocation| {
         let cfg = Arc::clone(&cfg);
-        Box::pin(async move { run_l1_monty_command(inv, &cfg).await })
+        Box::pin(async move { run_monty_command(inv, &cfg).await })
     })
 }
 
-/// Create a `NativeCommandHandler` executing `node` / `qjs` / `js` / `ts` / `tsx` directly on L1 QuickJS.
-pub fn create_l1_quickjs_native_command(cfg: L1BridgeConfig) -> NativeCommandHandler {
+/// Create a `NativeCommandHandler` executing `node` / `qjs` / `js` / `ts` / `tsx` directly on QuickJS.
+pub fn create_quickjs_native_command(cfg: ShellBridgeConfig) -> NativeCommandHandler {
     let cfg = Arc::new(cfg);
     Arc::new(move |inv: NativeCommandInvocation| {
         let cfg = Arc::clone(&cfg);
-        Box::pin(async move { run_l1_quickjs_command(inv, &cfg).await })
+        Box::pin(async move { run_quickjs_command(inv, &cfg).await })
     })
 }
 
-/// Register L1 Monty (`python3`, `python`) and L1 QuickJS (`node`, `qjs`, `js`, `ts`, `tsx`)
+/// Register Monty (`python3`, `python`) and QuickJS (`node`, `qjs`, `js`, `ts`, `tsx`)
 /// as in-process native commands on `registry`, replacing any `.wasm` fallback entries.
-pub fn register_l1_shell_interpreters(
+pub fn register_shell_interpreters(
     registry: &EngineRegistry,
-    cfg: L1BridgeConfig,
+    cfg: ShellBridgeConfig,
     enable_python: bool,
     enable_js: bool,
 ) {
     if enable_python {
-        let py_handler = create_l1_monty_native_command(cfg.clone());
-        for &cmd in L1_PYTHON_COMMANDS {
-            registry.register_native_command(cmd, "nanocell-l1-monty", Arc::clone(&py_handler));
+        let py_handler = create_monty_native_command(cfg.clone());
+        for &cmd in PYTHON_BRIDGE_COMMANDS {
+            registry.register_native_command(cmd, "nanocell-monty", Arc::clone(&py_handler));
         }
     }
     if enable_js {
-        let js_handler = create_l1_quickjs_native_command(cfg);
-        for &cmd in L1_QUICKJS_COMMANDS {
-            registry.register_native_command(cmd, "nanocell-l1-quickjs", Arc::clone(&js_handler));
+        let js_handler = create_quickjs_native_command(cfg);
+        for &cmd in QUICKJS_BRIDGE_COMMANDS {
+            registry.register_native_command(cmd, "nanocell-quickjs", Arc::clone(&js_handler));
         }
     }
 }
 
-/// Build per-execution `ExecOptions::native_commands` overrides for L1 Python & JS interpreters.
-pub fn build_l1_native_command_overrides(
-    cfg: L1BridgeConfig,
+/// Build per-execution `ExecOptions::native_commands` overrides for embedded Python & JS interpreters.
+pub fn build_shell_interpreter_overrides(
+    cfg: ShellBridgeConfig,
     enable_python: bool,
     enable_js: bool,
 ) -> HashMap<String, Option<NativeCommandHandler>> {
     let mut map = HashMap::new();
     if enable_python {
-        let py_handler = create_l1_monty_native_command(cfg.clone());
-        for &cmd in L1_PYTHON_COMMANDS {
+        let py_handler = create_monty_native_command(cfg.clone());
+        for &cmd in PYTHON_BRIDGE_COMMANDS {
             map.insert(cmd.to_string(), Some(Arc::clone(&py_handler)));
         }
     }
     if enable_js {
-        let js_handler = create_l1_quickjs_native_command(cfg);
-        for &cmd in L1_QUICKJS_COMMANDS {
+        let js_handler = create_quickjs_native_command(cfg);
+        for &cmd in QUICKJS_BRIDGE_COMMANDS {
             map.insert(cmd.to_string(), Some(Arc::clone(&js_handler)));
         }
     }
     map
 }
 
-async fn run_l1_monty_command(inv: NativeCommandInvocation, cfg: &L1BridgeConfig) -> i32 {
+async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig) -> i32 {
     let args = &inv.args;
     let prog = &inv.command;
     let cwd = if inv.ctx.cwd.is_empty() {
@@ -295,21 +298,22 @@ async fn run_l1_monty_command(inv: NativeCommandInvocation, cfg: &L1BridgeConfig
 
     let (stdout_cb, stdout_pump) = spawn_pipe_streamer(inv.stdout.clone());
     let (stderr_cb, stderr_pump) = spawn_pipe_streamer(inv.stderr.clone());
-    let l1_abort = L1AbortHandle::new();
+    let script_abort = ScriptAbortHandle::new();
     let mut guard = AbortOnDrop {
-        l1_abort: l1_abort.clone(),
+        script_abort: script_abort.clone(),
         pump_handles: vec![stdout_pump.abort_handle(), stderr_pump.abort_handle()],
     };
 
     let env_map: BTreeMap<String, String> = inv.ctx.env.into_iter().collect();
-    let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&inv.ctx.vfs)));
+    let script_vfs: Arc<dyn InProcessVfsOps> =
+        Arc::new(SharedVfsInProcessAdapter(Arc::clone(&inv.ctx.vfs)));
     let mem_limit = cfg
         .monty_memory_limit_bytes
         .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES);
 
     let res = exec_monty(
         source,
-        l1_vfs,
+        script_vfs,
         MontyExecOptions {
             cwd,
             script_name,
@@ -325,12 +329,12 @@ async fn run_l1_monty_command(inv: NativeCommandInvocation, cfg: &L1BridgeConfig
             timeout_ms,
             memory_limit_bytes: mem_limit,
             max_recursion_depth: DEFAULT_MONTY_MAX_RECURSION_DEPTH,
-            // Stream directly to BytePipes without double-buffering inside L1OutputCapture.
+            // Stream directly to BytePipes without double-buffering inside ScriptOutputCapture.
             max_output_bytes: 0,
             on_stdout_chunk: Some(stdout_cb),
             on_stderr_chunk: Some(stderr_cb),
             ptc_handler: cfg.ptc_handler.clone(),
-            abort_handle: Some(l1_abort),
+            abort_handle: Some(script_abort),
             allow_network: inv.ctx.network_policy.allow_network,
             network_policy: Some(Arc::clone(&inv.ctx.network_policy)),
             network_blocks: Some(Arc::clone(&inv.ctx.network_blocks)),
@@ -363,7 +367,7 @@ async fn run_l1_monty_command(inv: NativeCommandInvocation, cfg: &L1BridgeConfig
     }
 }
 
-async fn run_l1_quickjs_command(inv: NativeCommandInvocation, cfg: &L1BridgeConfig) -> i32 {
+async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig) -> i32 {
     let args = &inv.args;
     let prog = &inv.command;
     let cwd = if inv.ctx.cwd.is_empty() {
@@ -514,21 +518,22 @@ async fn run_l1_quickjs_command(inv: NativeCommandInvocation, cfg: &L1BridgeConf
 
     let (stdout_cb, stdout_pump) = spawn_pipe_streamer(inv.stdout.clone());
     let (stderr_cb, stderr_pump) = spawn_pipe_streamer(inv.stderr.clone());
-    let l1_abort = L1AbortHandle::new();
+    let script_abort = ScriptAbortHandle::new();
     let mut guard = AbortOnDrop {
-        l1_abort: l1_abort.clone(),
+        script_abort: script_abort.clone(),
         pump_handles: vec![stdout_pump.abort_handle(), stderr_pump.abort_handle()],
     };
 
     let env_map: BTreeMap<String, String> = inv.ctx.env.into_iter().collect();
-    let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&inv.ctx.vfs)));
+    let script_vfs: Arc<dyn InProcessVfsOps> =
+        Arc::new(SharedVfsInProcessAdapter(Arc::clone(&inv.ctx.vfs)));
     let mem_limit = cfg
         .quickjs_memory_limit_bytes
         .unwrap_or(DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES);
 
     let res = exec_quickjs(
         source,
-        l1_vfs,
+        script_vfs,
         QuickJsExecOptions {
             language: language.to_string(),
             cwd,
@@ -544,12 +549,12 @@ async fn run_l1_quickjs_command(inv: NativeCommandInvocation, cfg: &L1BridgeConf
             timeout_ms,
             memory_limit_bytes: mem_limit,
             max_stack_size_bytes: DEFAULT_QUICKJS_MAX_STACK_BYTES,
-            // Stream directly to BytePipes without double-buffering inside L1OutputCapture.
+            // Stream directly to BytePipes without double-buffering inside ScriptOutputCapture.
             max_output_bytes: 0,
             on_stdout_chunk: Some(stdout_cb),
             on_stderr_chunk: Some(stderr_cb),
             ptc_handler: cfg.ptc_handler.clone(),
-            abort_handle: Some(l1_abort),
+            abort_handle: Some(script_abort),
             allow_network: inv.ctx.network_policy.allow_network,
             network_policy: Some(Arc::clone(&inv.ctx.network_policy)),
             network_blocks: Some(Arc::clone(&inv.ctx.network_blocks)),

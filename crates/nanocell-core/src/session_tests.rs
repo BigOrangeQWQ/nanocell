@@ -36,7 +36,7 @@ fn quickjs_ptc_preserves_binary_payload_without_utf8_corruption() {
                     return [bytes[0], bytes[1], bytes.length];
                 "#
                 .to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 timeout_ms: Some(10_000),
                 ..SessionExecRequest::default()
             },
@@ -89,7 +89,7 @@ async def main():
 await main()
 "#
                 .to_string(),
-                tier: ExecTier::Py,
+                runtime: ExecRuntime::Py,
                 timeout_ms: Some(10_000),
                 ..SessionExecRequest::default()
             },
@@ -155,7 +155,7 @@ fn quickjs_invokes_staged_external_tool_transparently() {
                     return { size: r.data.size, header: String.fromCharCode(...gif.slice(0, 6)) };
                 "#
                 .to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 timeout_ms: Some(10_000),
                 ..SessionExecRequest::default()
             },
@@ -172,7 +172,7 @@ fn quickjs_invokes_staged_external_tool_transparently() {
 }
 
 #[test]
-fn l2_bash_isolates_ptc_to_l1_mounts_virtual_stubs_and_enforces_network_policy() {
+fn bash_isolates_ptc_mounts_virtual_stubs_and_enforces_network_policy() {
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -217,7 +217,7 @@ fn l2_bash_isolates_ptc_to_l1_mounts_virtual_stubs_and_enforces_network_policy()
             SessionExecRequest {
                 code: r#"greet_tool '{"name":"shinano"}' 2>/dev/null; echo "EXIT:$?"; ls ~/nanocell/tools | sort"#
                     .to_string(),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 timeout_ms: Some(30_000),
                 ..SessionExecRequest::default()
             },
@@ -228,7 +228,7 @@ fn l2_bash_isolates_ptc_to_l1_mounts_virtual_stubs_and_enforces_network_policy()
     assert_eq!(bash_ptc.exit_code, 0, "stderr: {}", bash_ptc.stderr);
     assert!(
         bash_ptc.stdout.contains("EXIT:127"),
-        "PTC tool must not leak into L2 Bash CLI: {}",
+        "PTC tool must not leak into Bash CLI: {}",
         bash_ptc.stdout
     );
     assert!(
@@ -255,7 +255,7 @@ r = await ptc.default.greet_tool(name="shinano")
 {"msg": r["data"]["msg"], "all": ptc.all(), "list": ptc.list("default"), "has_stub": os.path.exists(os.getenv("HOME") + "/nanocell/tools/default.pyi")}
 "#
                 .to_string(),
-                tier: ExecTier::Py,
+                runtime: ExecRuntime::Py,
                 timeout_ms: Some(10_000),
                 ..SessionExecRequest::default()
             },
@@ -289,7 +289,7 @@ r = await ptc.default.greet_tool(name="shinano")
         .block_on(session.exec(
             SessionExecRequest {
                 code: format!("curl -sS {url}"),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 timeout_ms: Some(15_000),
                 ..SessionExecRequest::default()
             },
@@ -319,7 +319,7 @@ r = await ptc.default.greet_tool(name="shinano")
         .block_on(session.exec(
             SessionExecRequest {
                 code: format!("curl -sS {url}"),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 timeout_ms: Some(15_000),
                 ..SessionExecRequest::default()
             },
@@ -347,7 +347,7 @@ r = await ptc.default.greet_tool(name="shinano")
         .block_on(session.exec(
             SessionExecRequest {
                 code: format!("curl -sS {url}"),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 timeout_ms: Some(15_000),
                 ..SessionExecRequest::default()
             },
@@ -400,7 +400,7 @@ async fn runtime_drop_inside_async_context_and_session_policy_and_cli_fallback()
             SessionExecRequest {
                 code: "fs.writeFile('/work/keep.txt', 'dirty'); throw new Error('boom');"
                     .to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 timeout_ms: Some(10_000),
                 atomic: true,
                 rollback_on_non_zero_exit: true,
@@ -434,7 +434,7 @@ async fn runtime_drop_inside_async_context_and_session_policy_and_cli_fallback()
                 SessionExecRequest {
                     code: "my_cli; no_such_cmd_xyz 2>/dev/null; echo NOTFOUND:$?; head -c 4 /dev/urandom 2>/dev/null; echo DEV:$?"
                         .to_string(),
-                    tier: ExecTier::Bash,
+                    runtime: ExecRuntime::Bash,
                     timeout_ms: Some(30_000),
                     ..SessionExecRequest::default()
                 },
@@ -522,7 +522,7 @@ async fn ptc_concurrency_limit_and_session_abort_all_propagate_cancellation() {
                     return xs.length;
                 "#
                 .to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 timeout_ms: Some(10_000),
                 ..SessionExecRequest::default()
             },
@@ -544,7 +544,7 @@ async fn ptc_concurrency_limit_and_session_abort_all_propagate_cancellation() {
         .exec(
             SessionExecRequest {
                 code: "return await ptc.wait_cancel({});".to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 timeout_ms: Some(10_000),
                 ..SessionExecRequest::default()
             },
@@ -566,7 +566,7 @@ async fn ptc_concurrency_limit_and_session_abort_all_propagate_cancellation() {
         .exec(
             SessionExecRequest {
                 code: "return 42;".to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 timeout_ms: Some(5_000),
                 ..SessionExecRequest::default()
             },
@@ -681,7 +681,7 @@ fn replace_tools_and_vfs_read_range_and_startup_staging_clean() {
                     return { r0_ok: r0.ok, r0_err: r0.error, big_ok: r_big.ok, ok_len: r_ok.data.len };
                 "#
                 .to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 timeout_ms: Some(10_000),
                 ..SessionExecRequest::default()
             },
@@ -705,7 +705,7 @@ fn replace_tools_and_vfs_read_range_and_startup_staging_clean() {
 }
 
 #[test]
-fn l2_bash_routes_python_and_quickjs_directly_to_l1_with_ptc_policy_and_timeout() {
+fn bash_routes_python_and_quickjs_in_process_with_ptc_policy_and_timeout() {
     let wasm_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/toolbox/wasm");
     if !wasm_dir.join("brush.wasm").exists() {
@@ -787,7 +787,7 @@ python3 -c 'from pathlib import Path; Path("/work/secrets/x.txt").read_text()' 2
 node -e 'import fs from "node:fs"; fs.writeFileSync("/work/ro/x.txt", "no");' 2>/dev/null || echo "JS_RO_OK"
 "#
                 .to_string(),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 timeout_ms: Some(15_000),
                 ..SessionExecRequest::default()
             },
@@ -818,7 +818,7 @@ except Exception:
 node -e 'try { await fetch("http://127.0.0.1:9/js"); } catch { console.log("JS_NET_BLOCKED"); }'
 "#
                 .to_string(),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 timeout_ms: Some(10_000),
                 ..SessionExecRequest::default()
             },
@@ -841,7 +841,7 @@ node -e 'try { await fetch("http://127.0.0.1:9/js"); } catch { console.log("JS_N
 while True:
     pass'"#
                     .to_string(),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 timeout_ms: Some(150),
                 atomic: true,
                 ..SessionExecRequest::default()
@@ -859,7 +859,7 @@ while True:
             SessionExecRequest {
                 code: r#"node -e 'import fs from "node:fs"; fs.writeFileSync("/work/guard.txt", "dirty"); while (true) {}'"#
                     .to_string(),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 timeout_ms: Some(150),
                 atomic: true,
                 ..SessionExecRequest::default()
@@ -1006,7 +1006,7 @@ fn mounts_overlays_snapshots_policy_override_audit_and_privileged_vfs() {
         .block_on(session.exec_raw(
             SessionExecRequest {
                 code: "fs.writeFile('/work/denied_by_override.txt', 'x');".to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 fs_policy_override: Some(FsPolicyConfig {
                     rules: Vec::new(),
                     default_access: FsAccessLevel::Ro,
@@ -1200,7 +1200,7 @@ fn reentrant_mount_and_policy_update_visible_in_same_exec_under_default_deny() {
             SessionExecRequest {
                 code: "await ptc.approve_virtual({}); return fs.readFile('/approved_v/note.txt');"
                     .to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 ..SessionExecRequest::default()
             },
             Vec::new(),
@@ -1219,7 +1219,7 @@ fn reentrant_mount_and_policy_update_visible_in_same_exec_under_default_deny() {
             SessionExecRequest {
                 code: "await ptc.approve_host({}); return fs.readFile('/approved_h/data.txt');"
                     .to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 ..SessionExecRequest::default()
             },
             Vec::new(),
@@ -1469,17 +1469,17 @@ fn decode_base64_validates_malformed_inputs() {
 }
 
 #[test]
-fn l1_tiers_forward_args_and_vfs_seed_resolves_relative_base_dir() {
+fn script_runtimes_forward_args_and_vfs_seed_resolves_relative_base_dir() {
     let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
     let session = rt.create_session(SessionConfig::default()).unwrap();
 
-    // L1 TS forwards req.args into argv.
+    // TS forwards req.args into argv.
     let ts_res = rt
         .block_on(session.exec(
             SessionExecRequest {
                 code: "return argv;".to_string(),
                 args: vec!["--flag".to_string(), "val".to_string()],
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 ..SessionExecRequest::default()
             },
             Vec::new(),
@@ -1490,13 +1490,13 @@ fn l1_tiers_forward_args_and_vfs_seed_resolves_relative_base_dir() {
     let ts_argv: Vec<String> = serde_json::from_str(ts_res.value_json.as_deref().unwrap()).unwrap();
     assert_eq!(ts_argv, vec!["main.ts", "--flag", "val"]);
 
-    // L1 Py forwards req.args into argv.
+    // Py forwards req.args into argv.
     let py_res = rt
         .block_on(session.exec(
             SessionExecRequest {
                 code: "argv".to_string(),
                 args: vec!["--flag".to_string(), "val".to_string()],
-                tier: ExecTier::Py,
+                runtime: ExecRuntime::Py,
                 ..SessionExecRequest::default()
             },
             Vec::new(),
@@ -1541,7 +1541,7 @@ fn restore_ptc_usage_and_memory_tmpfs_exclude_from_diff() {
         .block_on(s1.exec(
             SessionExecRequest {
                 code: "return await ptc.kb.search_docs({});".to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 ..SessionExecRequest::default()
             },
             Vec::new(),

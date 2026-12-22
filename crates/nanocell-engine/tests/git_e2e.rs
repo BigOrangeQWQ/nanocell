@@ -1,4 +1,4 @@
-//! End-to-end tests for the read-only L2 `git` WASI component.
+//! End-to-end tests for the read-only WASI `git` component.
 //!
 //! Every case runs the real `git.wasm` through the Wasmtime engine, Brush and an
 //! OverlayVfs, then compares the result with host `git` where the read-only subset is

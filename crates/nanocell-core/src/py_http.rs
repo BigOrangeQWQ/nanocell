@@ -1,4 +1,4 @@
-//! Built-in Python HTTP native bridge module (`_nanocell_http`) for L1 Monty.
+//! Built-in Python HTTP native bridge module (`_nanocell_http`) for Monty.
 //!
 //! The pure-Python `urllib`, `urllib3`, and `requests` packages now live as regular VFS modules
 //! under `/usr/lib/nanocell/py/` (`crates/nanocell-core/stdlib/py/`), resolved through the unified

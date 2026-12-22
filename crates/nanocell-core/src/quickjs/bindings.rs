@@ -8,7 +8,7 @@ use nanocell_vfs::{FileType, VfsError};
 use rquickjs::function::{Opt, Rest, This};
 use rquickjs::{Ctx, Error as QjsError, Function, Object, Value};
 
-use crate::l1_common::{L1OutputCapture, L1VfsOps, resolve_vfs_path};
+use crate::in_process::{InProcessVfsOps, ScriptOutputCapture, resolve_vfs_path};
 
 use super::{MAX_ACTIVE_TIMERS, PROCESS_EXIT_SENTINEL};
 use super::helpers::{
@@ -254,13 +254,13 @@ pub(super) fn bind_timers<'js>(
 pub(super) fn bind_process<'js>(
     ctx: &Ctx<'js>,
     globals: &Object<'js>,
-    vfs: &Arc<dyn L1VfsOps>,
+    vfs: &Arc<dyn InProcessVfsOps>,
     cwd: &Arc<Mutex<String>>,
     env_val: Value<'js>,
     argv: &[String],
     stdin_text: &str,
-    stdout_cap: &Arc<Mutex<L1OutputCapture>>,
-    stderr_cap: &Arc<Mutex<L1OutputCapture>>,
+    stdout_cap: &Arc<Mutex<ScriptOutputCapture>>,
+    stderr_cap: &Arc<Mutex<ScriptOutputCapture>>,
     max_bytes_arg: usize,
     process_exit_code: &Rc<RefCell<Option<i32>>>,
     start_instant: Instant,
@@ -448,7 +448,7 @@ pub(super) fn bind_process<'js>(
 pub(super) fn bind_fs_methods<'js>(
     ctx: &Ctx<'js>,
     fs_obj: &Object<'js>,
-    vfs: &Arc<dyn L1VfsOps>,
+    vfs: &Arc<dyn InProcessVfsOps>,
     cwd: &Arc<Mutex<String>>,
     max_bytes_arg: usize,
 ) {

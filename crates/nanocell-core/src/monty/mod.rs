@@ -1,4 +1,4 @@
-//! Pure-Rust L1 Monty Python 3 runtime with native binary-safe async PTC.
+//! Pure-Rust Monty Python 3 runtime with native binary-safe async PTC.
 
 mod convert;
 mod os_calls;
@@ -22,9 +22,9 @@ use nanocell_engine::{
     NetworkBlockTracker, NetworkPolicy, OutputChunkCallback, execute_http_request,
 };
 
-use crate::l1_common::{
-    CancelToken, L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, resolve_vfs_path,
-    without_monty_tracking,
+use crate::in_process::{
+    CancelToken, InProcessVfsOps, MontyAllocGuard, ScriptAbortHandle, ScriptOutputCapture,
+    resolve_vfs_path, without_monty_tracking,
 };
 use crate::ptc::{
     PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
@@ -62,7 +62,7 @@ pub(super) fn ptc_namespace_uuid(ns: &str) -> MontyUuid {
     MontyUuid::from_u128((0x4e414e4f_43454c4c_u128 << 64) | u128::from(hash))
 }
 
-/// Configuration for a pure-Rust L1 Monty Python execution.
+/// Configuration for a pure-Rust Monty Python execution.
 pub struct MontyExecOptions {
     pub cwd: String,
     pub script_name: String,
@@ -87,14 +87,14 @@ pub struct MontyExecOptions {
     pub on_stdout_chunk: Option<OutputChunkCallback>,
     pub on_stderr_chunk: Option<OutputChunkCallback>,
     pub ptc_handler: Option<PtcToolHandler>,
-    pub abort_handle: Option<L1AbortHandle>,
+    pub abort_handle: Option<ScriptAbortHandle>,
     /// Allow outbound HTTP/HTTPS requests (`requests` / `urllib3` / `urllib.request`).
     /// Ignored when `network_policy` is `Some`.
     pub allow_network: bool,
     /// Optional granular network access control policy (CIDR/domain allow & deny + SSRF + proxy).
     pub network_policy: Option<Arc<NetworkPolicy>>,
-    /// Optional shared network block tracker (used by L2→L1 bridges to report blocked requests
-    /// directly into the parent L2 execution's telemetry).
+    /// Optional shared network block tracker (used by embedded shell bridges to report blocked
+    /// requests directly into the parent shell execution's telemetry).
     pub network_blocks: Option<Arc<NetworkBlockTracker>>,
 }
 
@@ -127,7 +127,7 @@ impl Default for MontyExecOptions {
     }
 }
 
-/// Output of a pure-Rust L1 Monty Python execution.
+/// Output of a pure-Rust Monty Python execution.
 #[derive(Debug, Clone)]
 pub struct MontyExecResult {
     pub exit_code: i32,
@@ -170,7 +170,7 @@ enum MontyHostReply {
 /// Execute Python 3 code in-process inside Monty on a Tokio blocking worker.
 pub async fn exec_monty(
     code: String,
-    vfs: Arc<dyn L1VfsOps>,
+    vfs: Arc<dyn InProcessVfsOps>,
     opts: MontyExecOptions,
 ) -> Result<MontyExecResult, String> {
     let start = Instant::now();
@@ -203,7 +203,7 @@ pub async fn exec_monty(
     let abort_flag = opts
         .abort_handle
         .as_ref()
-        .map(L1AbortHandle::flag)
+        .map(ScriptAbortHandle::flag)
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let tokio_handle = tokio::runtime::Handle::current();
 
@@ -212,11 +212,11 @@ pub async fn exec_monty(
             .timeout_ms
             .filter(|&ms| ms > 0)
             .map(|ms| Instant::now() + Duration::from_millis(ms));
-        let stdout_cap = Arc::new(Mutex::new(L1OutputCapture::new(
+        let stdout_cap = Arc::new(Mutex::new(ScriptOutputCapture::new(
             opts.max_output_bytes,
             opts.on_stdout_chunk,
         )));
-        let stderr_cap = Arc::new(Mutex::new(L1OutputCapture::new(
+        let stderr_cap = Arc::new(Mutex::new(ScriptOutputCapture::new(
             opts.max_output_bytes,
             opts.on_stderr_chunk,
         )));
@@ -355,7 +355,7 @@ pub async fn exec_monty(
             let mut pending_calls: usize = 0;
 
             let classify_exc = |exc: MontyException,
-                                stderr_cap: &Arc<Mutex<L1OutputCapture>>,
+                                stderr_cap: &Arc<Mutex<ScriptOutputCapture>>,
                                 abort_flag: &AtomicBool,
                                 aborted_hit: &AtomicBool,
                                 timed_out_hit: &AtomicBool,
@@ -1266,20 +1266,20 @@ fn build_monty_result(
         bool,
         bool,
     ),
-    stdout_cap: Arc<Mutex<L1OutputCapture>>,
-    stderr_cap: Arc<Mutex<L1OutputCapture>>,
+    stdout_cap: Arc<Mutex<ScriptOutputCapture>>,
+    stderr_cap: Arc<Mutex<ScriptOutputCapture>>,
     network_blocks: &NetworkBlockTracker,
     start: Instant,
 ) -> MontyExecResult {
     let (stdout, stdout_truncated) = Arc::try_unwrap(stdout_cap)
         .ok()
         .and_then(|m| m.into_inner().ok())
-        .map(L1OutputCapture::into_parts)
+        .map(ScriptOutputCapture::into_parts)
         .unwrap_or_default();
     let (stderr, stderr_truncated) = Arc::try_unwrap(stderr_cap)
         .ok()
         .and_then(|m| m.into_inner().ok())
-        .map(L1OutputCapture::into_parts)
+        .map(ScriptOutputCapture::into_parts)
         .unwrap_or_default();
     let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
     let escalation_hint = if exit_code != 0 && !timed_out && !aborted {

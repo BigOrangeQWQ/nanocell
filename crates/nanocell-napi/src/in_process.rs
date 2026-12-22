@@ -5,11 +5,11 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use nanocell_core::{
-    L1AbortHandle, L1VfsOps, NetworkPolicy, PtcJsonParseOptions, PtcRenderedCatalog,
-    PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec, PtcUsageSnapshot,
-    PtcUsageTracker, SharedVfsL1Adapter, generate_ptc_tool_files as core_generate_ptc_tool_files,
-    generate_python_stubs, generate_typescript_stubs,
-    parse_ptc_tools_json as core_parse_ptc_tools_json,
+    InProcessVfsOps, NetworkPolicy, PtcJsonParseOptions, PtcRenderedCatalog, PtcToolHandler,
+    PtcToolRequest, PtcToolResponse, PtcToolSpec, PtcUsageSnapshot, PtcUsageTracker,
+    ScriptAbortHandle, SharedVfsInProcessAdapter,
+    generate_ptc_tool_files as core_generate_ptc_tool_files, generate_python_stubs,
+    generate_typescript_stubs, parse_ptc_tools_json as core_parse_ptc_tools_json,
 };
 use nanocell_vfs::{FileType, VfsDirent, VfsError, VfsErrorCode, VfsResult, VfsStat};
 
@@ -17,19 +17,19 @@ use crate::engine::MicroBatcher;
 use crate::ptc::NativePtcRegistry;
 use crate::vfs::NativeVfs;
 
-/// Lightweight atomic abort handle for L1 QuickJS & Monty executions (no Wasmtime Engine needed).
+/// Lightweight atomic abort handle for in-process QuickJS & Monty script executions.
 #[napi]
-pub struct NativeL1AbortHandle {
-    inner: L1AbortHandle,
+pub struct NativeScriptAbortHandle {
+    inner: ScriptAbortHandle,
 }
 
 #[napi]
-impl NativeL1AbortHandle {
+impl NativeScriptAbortHandle {
     #[napi(constructor)]
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
-            inner: L1AbortHandle::new(),
+            inner: ScriptAbortHandle::new(),
         }
     }
 
@@ -43,13 +43,13 @@ impl NativeL1AbortHandle {
         self.inner.is_aborted()
     }
 
-    pub(crate) fn inner(&self) -> L1AbortHandle {
+    pub(crate) fn inner(&self) -> ScriptAbortHandle {
         self.inner.clone()
     }
 }
 
 #[napi(object)]
-pub struct JsL1VfsRequest {
+pub struct JsInProcessVfsRequest {
     /// Operation name: `"readFile"`, `"readTextFile"`, `"writeFile"`, `"appendFile"`,
     /// `"writeAt"`, `"exists"`, `"stat"`, `"lstat"`, `"readdir"`, `"mkdir"`, `"rm"`,
     /// `"unlink"`, `"rmdir"`, `"rename"`, `"symlink"`, `"readlink"`.
@@ -63,7 +63,7 @@ pub struct JsL1VfsRequest {
 }
 
 #[napi(object)]
-pub struct JsL1VfsResponse {
+pub struct JsInProcessVfsResponse {
     pub ok: Option<bool>,
     pub text: Option<String>,
     pub data: Option<Buffer>,
@@ -72,8 +72,14 @@ pub struct JsL1VfsResponse {
     pub error_message: Option<String>,
 }
 
-pub(crate) type JsL1VfsTsfn =
-    ThreadsafeFunction<JsL1VfsRequest, JsL1VfsResponse, JsL1VfsRequest, Status, false, true>;
+pub(crate) type JsInProcessVfsTsfn = ThreadsafeFunction<
+    JsInProcessVfsRequest,
+    JsInProcessVfsResponse,
+    JsInProcessVfsRequest,
+    Status,
+    false,
+    true,
+>;
 
 fn parse_vfs_code(code: &str) -> VfsErrorCode {
     match code {
@@ -160,16 +166,16 @@ impl From<BridgeDirent> for VfsDirent {
     }
 }
 
-/// Bridges synchronous JS VFS callbacks (`JsL1VfsTsfn`) into `nanocell_core::L1VfsOps`.
-struct JsBridgeL1Vfs(Arc<JsL1VfsTsfn>);
+/// Bridges synchronous JS VFS callbacks (`JsInProcessVfsTsfn`) into `nanocell_core::InProcessVfsOps`.
+struct JsBridgeInProcessVfs(Arc<JsInProcessVfsTsfn>);
 
-impl JsBridgeL1Vfs {
-    fn call_js(&self, req: JsL1VfsRequest) -> VfsResult<JsL1VfsResponse> {
-        let (tx, rx) = mpsc::sync_channel::<Result<JsL1VfsResponse>>(1);
+impl JsBridgeInProcessVfs {
+    fn call_js(&self, req: JsInProcessVfsRequest) -> VfsResult<JsInProcessVfsResponse> {
+        let (tx, rx) = mpsc::sync_channel::<Result<JsInProcessVfsResponse>>(1);
         let status = self.0.call_with_return_value(
             req,
             ThreadsafeFunctionCallMode::Blocking,
-            move |res: Result<JsL1VfsResponse>, _env| {
+            move |res: Result<JsInProcessVfsResponse>, _env| {
                 let _ = tx.send(res);
                 Ok(())
             },
@@ -193,8 +199,8 @@ impl JsBridgeL1Vfs {
         Ok(resp)
     }
 
-    fn simple_req(op: &str, path: &str) -> JsL1VfsRequest {
-        JsL1VfsRequest {
+    fn simple_req(op: &str, path: &str) -> JsInProcessVfsRequest {
+        JsInProcessVfsRequest {
             op: op.into(),
             path: path.into(),
             path2: None,
@@ -206,7 +212,7 @@ impl JsBridgeL1Vfs {
     }
 }
 
-impl L1VfsOps for JsBridgeL1Vfs {
+impl InProcessVfsOps for JsBridgeInProcessVfs {
     fn read_file(&self, path: &str) -> VfsResult<Vec<u8>> {
         let r = self.call_js(Self::simple_req("readFile", path))?;
         Ok(r.data.map(|b| b.as_ref().to_vec()).unwrap_or_default())
@@ -313,15 +319,15 @@ impl L1VfsOps for JsBridgeL1Vfs {
     }
 }
 
-pub(crate) fn build_l1_vfs(
+pub(crate) fn build_in_process_vfs(
     native_vfs: Option<&NativeVfs>,
-    vfs_bridge: Option<JsL1VfsTsfn>,
+    vfs_bridge: Option<JsInProcessVfsTsfn>,
     fn_name: &str,
-) -> Result<Arc<dyn L1VfsOps>> {
+) -> Result<Arc<dyn InProcessVfsOps>> {
     if let Some(nv) = native_vfs {
-        Ok(Arc::new(SharedVfsL1Adapter(nv.shared())))
+        Ok(Arc::new(SharedVfsInProcessAdapter(nv.shared())))
     } else if let Some(bridge) = vfs_bridge {
-        Ok(Arc::new(JsBridgeL1Vfs(Arc::new(bridge))))
+        Ok(Arc::new(JsBridgeInProcessVfs(Arc::new(bridge))))
     } else {
         Err(Error::new(
             Status::InvalidArg,
@@ -543,7 +549,9 @@ pub(crate) fn make_ptc_handler(tsfn: Option<JsPtcTsfn>) -> Option<PtcToolHandler
                             .unwrap_or_else(|| "application/octet-stream".to_string());
                         return PtcToolResponse::ok_binary(media_type, data);
                     }
-                    if kind == "text" || (kind.is_empty() && resp.data_json.is_none() && resp.text.is_some()) {
+                    if kind == "text"
+                        || (kind.is_empty() && resp.data_json.is_none() && resp.text.is_some())
+                    {
                         return PtcToolResponse::ok_text(resp.text.unwrap_or_default());
                     }
                     let raw = resp.data_json.as_deref().unwrap_or("null");
@@ -671,7 +679,7 @@ pub fn render_ptc_namespace(
     }
 }
 
-/// Return the built-in read-only L1 stdlib files (relative to `/usr/lib/nanocell`) for
+/// Return the built-in read-only stdlib files (relative to `/usr/lib/nanocell`) for
 /// mounting into the sandbox VFS (`py/*` for Monty, `js/*` for QuickJS).
 #[napi]
 pub fn get_builtin_stdlib_files() -> HashMap<String, String> {

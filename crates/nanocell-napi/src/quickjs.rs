@@ -5,8 +5,8 @@ use napi_derive::napi;
 use nanocell_core::{CoreExecutor, QuickJsExecOptions, exec_quickjs as core_exec_quickjs};
 
 use crate::engine::{JsChunkTsfn, make_batched_chunk_callback};
-use crate::l1_common::{
-    JsL1VfsTsfn, JsPtcToolSpec, JsPtcTsfn, NativeL1AbortHandle, build_l1_vfs,
+use crate::in_process::{
+    JsInProcessVfsTsfn, JsPtcToolSpec, JsPtcTsfn, NativeScriptAbortHandle, build_in_process_vfs,
     flush_chunk_batchers_blocking, make_ptc_handler, parse_network_policy_json,
     resolve_ptc_exec_inputs,
 };
@@ -45,8 +45,8 @@ pub struct JsQuickJsExecOptions {
         ts_type = "(req: JsPtcToolRequest) => Promise<JsPtcToolResponse | null | undefined>"
     )]
     pub ptc_handler: Option<JsPtcTsfn>,
-    #[napi(ts_type = "(req: JsL1VfsRequest) => JsL1VfsResponse")]
-    pub vfs_bridge: Option<JsL1VfsTsfn>,
+    #[napi(ts_type = "(req: JsInProcessVfsRequest) => JsInProcessVfsResponse")]
+    pub vfs_bridge: Option<JsInProcessVfsTsfn>,
 }
 
 #[napi(object)]
@@ -71,12 +71,12 @@ pub(crate) async fn run_quickjs_exec(
     code: String,
     opts: Option<JsQuickJsExecOptions>,
     native_vfs: Option<&NativeVfs>,
-    abort_handle: Option<&NativeL1AbortHandle>,
+    abort_handle: Option<&NativeScriptAbortHandle>,
     native_ptc: Option<&NativePtcRegistry>,
 ) -> Result<JsQuickJsExecResult> {
     let opts = opts.unwrap_or_default();
 
-    let vfs = build_l1_vfs(native_vfs, opts.vfs_bridge, "execQuickJs")?;
+    let vfs = build_in_process_vfs(native_vfs, opts.vfs_bridge, "execQuickJs")?;
     let filename = opts.filename.unwrap_or_else(|| "agent-tool.js".to_string());
     let (stdout_cb, stdout_batcher) = make_batched_chunk_callback(opts.on_stdout_chunk);
     let (stderr_cb, stderr_batcher) = make_batched_chunk_callback(opts.on_stderr_chunk);
@@ -123,7 +123,7 @@ pub(crate) async fn run_quickjs_exec(
         on_stdout_chunk: stdout_cb,
         on_stderr_chunk: stderr_cb,
         ptc_handler,
-        abort_handle: abort_handle.map(NativeL1AbortHandle::inner),
+        abort_handle: abort_handle.map(NativeScriptAbortHandle::inner),
         allow_network: opts.allow_network.unwrap_or(true),
         network_policy,
         network_blocks: None,
@@ -161,7 +161,7 @@ pub async fn exec_quickjs(
     code: String,
     opts: Option<JsQuickJsExecOptions>,
     native_vfs: Option<&NativeVfs>,
-    abort_handle: Option<&NativeL1AbortHandle>,
+    abort_handle: Option<&NativeScriptAbortHandle>,
     native_ptc: Option<&NativePtcRegistry>,
 ) -> Result<JsQuickJsExecResult> {
     run_quickjs_exec(None, code, opts, native_vfs, abort_handle, native_ptc).await

@@ -9,7 +9,7 @@ use nanocell_core::{
     generate_typescript_stubs,
 };
 
-use crate::l1_common::{JsPtcToolSpec, core_spec_to_js, js_specs_to_core};
+use crate::in_process::{JsPtcToolSpec, core_spec_to_js, js_specs_to_core};
 
 #[napi(object)]
 #[derive(Clone)]

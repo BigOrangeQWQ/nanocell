@@ -468,7 +468,7 @@ async fn pooling_allocator_bench_and_4mb_zero_copy_stream() {
 }
 
 #[tokio::test]
-async fn native_command_override_in_l2_pipelines_and_masking() {
+async fn native_command_override_in_pipelines_and_masking() {
     let engine = make_engine();
     assert!(!engine.registry().has("monty-removed"), "sanity");
 
@@ -487,8 +487,8 @@ async fn native_command_override_in_l2_pipelines_and_masking() {
     });
     engine
         .registry()
-        .register_native_command("custom-l1", "test-native", Arc::clone(&handler));
-    assert!(engine.registry().has("custom-l1"));
+        .register_native_command("custom-native", "test-native", Arc::clone(&handler));
+    assert!(engine.registry().has("custom-native"));
 
     let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
     vfs.lock()
@@ -501,9 +501,9 @@ async fn native_command_override_in_l2_pipelines_and_masking() {
         .exec_bash(
             Arc::clone(&vfs),
             r#"
-            which custom-l1
-            printf "hello" | custom-l1 a b
-            env FOO=1 custom-l1 x
+            which custom-native
+            printf "hello" | custom-native a b
+            env FOO=1 custom-native x
             "#,
             ExecOptions {
                 cwd: "/work".to_string(),
@@ -513,17 +513,17 @@ async fn native_command_override_in_l2_pipelines_and_masking() {
         .await
         .unwrap();
     assert_eq!(r.exit_code, 0, "stdout={} stderr={}", r.stdout, r.stderr);
-    assert!(r.stdout.contains("/usr/bin/custom-l1\n"), "stdout={}", r.stdout);
-    assert!(r.stdout.contains("NATIVE:custom-l1:a,b:hello\n"), "stdout={}", r.stdout);
-    assert!(r.stdout.contains("NATIVE:custom-l1:x:\n"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("/usr/bin/custom-native\n"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("NATIVE:custom-native:a,b:hello\n"), "stdout={}", r.stdout);
+    assert!(r.stdout.contains("NATIVE:custom-native:x:\n"), "stdout={}", r.stdout);
 
     // 2. Per-exec `native_commands` masking (`None`) hides the registry command
     let mut masked = std::collections::HashMap::new();
-    masked.insert("custom-l1".to_string(), None);
+    masked.insert("custom-native".to_string(), None);
     let masked_res = engine
         .exec_bash(
             Arc::clone(&vfs),
-            "custom-l1 a",
+            "custom-native a",
             ExecOptions {
                 cwd: "/work".to_string(),
                 native_commands: masked,
@@ -716,7 +716,7 @@ async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
 }
 
 #[tokio::test]
-async fn l2_new_builtins_du_df_chmod_tree_file_xxd_zip_unzip_which_and_shell_aliases() {
+async fn new_builtins_du_df_chmod_tree_file_xxd_zip_unzip_which_and_shell_aliases() {
     let engine = make_engine();
     let vfs = make_vfs();
     {
@@ -866,7 +866,7 @@ async fn l2_new_builtins_du_df_chmod_tree_file_xxd_zip_unzip_which_and_shell_ali
 }
 
 #[tokio::test]
-async fn l2_executes_shebang_scripts_directly() {
+async fn executes_shebang_scripts_directly() {
     let engine = make_engine();
     let vfs = make_vfs();
     {
@@ -934,7 +934,7 @@ async fn l2_executes_shebang_scripts_directly() {
 }
 
 #[tokio::test]
-async fn l2_toolbox_command_beats_usr_bin_shim_shebang() {
+async fn toolbox_command_beats_usr_bin_shim_shebang() {
     let engine = make_engine();
     let vfs = make_vfs();
     {
@@ -952,7 +952,7 @@ async fn l2_toolbox_command_beats_usr_bin_shim_shebang() {
         // Their `#!/usr/bin/env nanocell` line must not shadow the toolbox command.
         g.write_file(
             "/usr/bin/cat",
-            b"#!/usr/bin/env nanocell\n# command: cat\n# tier: l2\n",
+            b"#!/usr/bin/env nanocell\n# command: cat\n# runtime: core\n",
             WriteFileOptions {
                 recursive: true,
                 mode: Some(0o755),
@@ -978,7 +978,7 @@ async fn l2_toolbox_command_beats_usr_bin_shim_shebang() {
 }
 
 #[tokio::test]
-async fn l2_curl_wasm_http_and_network_policy_and_fallback_diagnostics() {
+async fn curl_wasm_http_and_network_policy_and_fallback_diagnostics() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1060,7 +1060,7 @@ async fn l2_curl_wasm_http_and_network_policy_and_fallback_diagnostics() {
         .unwrap();
     assert_ne!(offline_res.exit_code, 0, "offline curl must fail");
 
-    // 3. Unsupported option / protocol produces diagnostic recognized by L2->L3 escalation
+    // 3. Unsupported option / protocol produces diagnostic recognized by OS Sandbox escalation
     let unsup_flag = engine
         .exec_bash(
             Arc::clone(&vfs),
@@ -1103,13 +1103,13 @@ async fn l2_curl_wasm_http_and_network_policy_and_fallback_diagnostics() {
 }
 
 #[tokio::test]
-async fn l2_git_wasm_gitoxide_readonly_and_l3_fallback_sentinel() {
+async fn git_wasm_gitoxide_readonly_and_os_fallback_sentinel() {
     let engine = make_engine();
     assert!(engine.registry().has("git"), "git.wasm must register git");
 
     // Prepare a real temporary git repo on disk using host git
     let tmp_dir = std::env::temp_dir().join(format!(
-        "nanocell-git-l2-test-{}",
+        "nanocell-git-core-test-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1202,7 +1202,7 @@ async fn l2_git_wasm_gitoxide_readonly_and_l3_fallback_sentinel() {
     assert!(res.stdout.contains("Tester"), "stdout={}", res.stdout);
     assert!(res.stdout.contains("===COUNT===\n2\n"), "stdout={}", res.stdout);
 
-    // Write/network subcommands emit the L3 fallback sentinel
+    // Write/network subcommands emit the OS Sandbox fallback sentinel
     let write_res = engine
         .exec_bash(
             Arc::clone(&vfs),
@@ -1217,7 +1217,9 @@ async fn l2_git_wasm_gitoxide_readonly_and_l3_fallback_sentinel() {
         .unwrap();
     assert_ne!(write_res.exit_code, 0);
     assert!(
-        write_res.stderr.contains("nanocell-git: unsupported in L2 read-only mode (requires L3):"),
+        write_res
+            .stderr
+            .contains("nanocell-git: unsupported in read-only mode (requires OS Sandbox):"),
         "stderr={}",
         write_res.stderr
     );
@@ -1226,12 +1228,12 @@ async fn l2_git_wasm_gitoxide_readonly_and_l3_fallback_sentinel() {
 }
 
 #[tokio::test]
-async fn l2_git_wasm_gitoxide_reads_sha256_repositories() {
+async fn git_wasm_gitoxide_reads_sha256_repositories() {
     let engine = make_engine();
     assert!(engine.registry().has("git"), "git.wasm must register git");
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "nanocell-git-l2-sha256-test-{}",
+        "nanocell-git-sha256-test-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1331,12 +1333,12 @@ async fn l2_git_wasm_gitoxide_reads_sha256_repositories() {
 }
 
 #[tokio::test]
-async fn l2_git_wasm_readonly_extended_subcommands() {
+async fn git_wasm_readonly_extended_subcommands() {
     let engine = make_engine();
     assert!(engine.registry().has("git"), "git.wasm must register git");
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "nanocell-git-l2-ext-test-{}",
+        "nanocell-git-ext-test-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1501,7 +1503,7 @@ async fn l2_git_wasm_readonly_extended_subcommands() {
     assert!(res.stdout.contains(&format!("===MERGE_BASE===\n{base_sha}\n")), "stdout={}", res.stdout);
     assert!(res.stdout.contains("===IS_ANCESTOR===\nANC_TRUE\nANC_FALSE:1\n"), "stdout={}", res.stdout);
 
-    // symbolic-ref write must escalate cleanly to L3 sentinel
+    // symbolic-ref write must escalate cleanly to OS Sandbox sentinel
     let sym_write = engine
         .exec_bash(
             Arc::clone(&vfs),
@@ -1518,7 +1520,7 @@ async fn l2_git_wasm_readonly_extended_subcommands() {
     assert!(
         sym_write
             .stderr
-            .contains("nanocell-git: unsupported in L2 read-only mode (requires L3):"),
+            .contains("nanocell-git: unsupported in read-only mode (requires OS Sandbox):"),
         "stderr={}",
         sym_write.stderr
     );

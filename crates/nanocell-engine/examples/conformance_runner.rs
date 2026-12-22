@@ -260,7 +260,7 @@ async fn run_just_bash(
     fixtures_dir: &Path,
     dump_fails: bool,
 ) -> SuiteResult {
-    println!("================ just-bash Fixtures (Wasmtime 51 L2 only) ================");
+    println!("================ just-bash Fixtures (Wasmtime 51 Core Sandbox) ================");
     let mut files: Vec<PathBuf> = fs::read_dir(fixtures_dir)
         .unwrap_or_else(|e| panic!("failed to read just-bash fixtures dir '{}': {e}", fixtures_dir.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -454,7 +454,7 @@ async fn run_oils_spec(
     dump_fails: bool,
     harness_env: bool,
 ) -> SuiteResult {
-    println!("================ oils/spec Bash 5 (Wasmtime 51 L2) ================");
+    println!("================ oils/spec Bash 5 (Wasmtime 51 Core Sandbox) ================");
     // The oils harness exports a handful of variables to each case: a writable scratch
     // directory and the shell under test. Cases that don't need anything else can run.
     let harness_env_vars: BTreeMap<String, String> = if harness_env {
@@ -697,7 +697,7 @@ fn format_markdown_summary(
     cfg: &RunnerConfig,
 ) -> String {
     let mut md = String::new();
-    md.push_str("## Shell Conformance Coverage (L2 Wasmtime 51)\n\n");
+    md.push_str("## Shell Conformance Coverage (Core Sandbox Wasmtime 51)\n\n");
     md.push_str("| Suite | Passed / Total | Pass Rate | Gate | 100% Files | Timeouts | Elapsed |\n");
     md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     if let Some(r) = jb {

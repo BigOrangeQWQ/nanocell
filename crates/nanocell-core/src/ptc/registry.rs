@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
-use crate::l1_common::CancelToken;
+use crate::in_process::CancelToken;
 
 use super::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_NAMESPACE,

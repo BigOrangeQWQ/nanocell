@@ -1,4 +1,4 @@
-//! Unified read-only virtual stdlib layer (`/usr/lib/nanocell`) shared by L1 Monty & QuickJS.
+//! Unified read-only virtual stdlib layer (`/usr/lib/nanocell`) shared by Monty & QuickJS.
 //!
 //! - **Option A (default)**: Every file under `crates/nanocell-core/stdlib/{py,js}/...` is
 //!   discovered automatically by `build.rs` and mounted read-only as a virtual directory at
@@ -46,7 +46,7 @@ pub fn builtin_stdlib_file_map() -> BTreeMap<String, String> {
 
 /// Look up a built-in stdlib file by its absolute VFS path (e.g. `/usr/lib/nanocell/js/path.js`).
 ///
-/// Used as a zero-allocation fallback when L1 runtimes execute against a standalone VFS that
+/// Used as a zero-allocation fallback when in-process runtimes execute against a standalone VFS that
 /// did not explicitly mount `/usr/lib/nanocell`. Callers should always check the live VFS first
 /// so external mounts / overrides take precedence.
 pub fn lookup_builtin_stdlib_file(abs_vfs_path: &str) -> Option<&'static str> {
@@ -76,7 +76,7 @@ pub fn is_builtin_stdlib_dir(abs_vfs_path: &str) -> bool {
 /// Mount the built-in read-only virtual stdlib tree at `/usr/lib/nanocell`.
 ///
 /// Mounted via `MountVfs::mount_virtual_files` so it is read-only (`0o644`), visible across
-/// L1/L2, and excluded from snapshots, diffs, revisions, and SQLite persistence.
+/// Core Sandbox runtimes, and excluded from snapshots, diffs, revisions, and SQLite persistence.
 pub fn mount_builtin_stdlib(mount: &mut MountVfs) -> VfsResult<()> {
     mount.mount_virtual_files(STDLIB_MOUNT_POINT, builtin_stdlib_files(), 0o644)
 }

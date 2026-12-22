@@ -239,7 +239,7 @@ impl<'de> Deserialize<'de> for DomainPattern {
     }
 }
 
-/// Outbound network access control configuration shared across L2 WASI HTTP and future L3 NAT.
+/// Outbound network access control configuration shared across WASI HTTP and in-process runtimes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkPolicy {

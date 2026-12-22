@@ -8,8 +8,8 @@ use nanocell_core::{
 };
 
 use crate::engine::{JsChunkTsfn, make_batched_chunk_callback};
-use crate::l1_common::{
-    JsL1VfsTsfn, JsPtcToolSpec, JsPtcTsfn, NativeL1AbortHandle, build_l1_vfs,
+use crate::in_process::{
+    JsInProcessVfsTsfn, JsPtcToolSpec, JsPtcTsfn, NativeScriptAbortHandle, build_in_process_vfs,
     flush_chunk_batchers_blocking, make_ptc_handler, parse_network_policy_json,
     resolve_ptc_exec_inputs,
 };
@@ -43,8 +43,8 @@ pub struct JsMontyExecOptions {
         ts_type = "(req: JsPtcToolRequest) => Promise<JsPtcToolResponse | null | undefined>"
     )]
     pub ptc_handler: Option<JsPtcTsfn>,
-    #[napi(ts_type = "(req: JsL1VfsRequest) => JsL1VfsResponse")]
-    pub vfs_bridge: Option<JsL1VfsTsfn>,
+    #[napi(ts_type = "(req: JsInProcessVfsRequest) => JsInProcessVfsResponse")]
+    pub vfs_bridge: Option<JsInProcessVfsTsfn>,
 }
 
 #[napi(object)]
@@ -69,12 +69,12 @@ pub(crate) async fn run_monty_exec(
     code: String,
     opts: Option<JsMontyExecOptions>,
     native_vfs: Option<&NativeVfs>,
-    abort_handle: Option<&NativeL1AbortHandle>,
+    abort_handle: Option<&NativeScriptAbortHandle>,
     native_ptc: Option<&NativePtcRegistry>,
 ) -> Result<JsMontyExecResult> {
     let opts = opts.unwrap_or_default();
 
-    let vfs = build_l1_vfs(native_vfs, opts.vfs_bridge, "execMonty")?;
+    let vfs = build_in_process_vfs(native_vfs, opts.vfs_bridge, "execMonty")?;
     let script_name = opts.script_name.unwrap_or_else(|| "main.py".to_string());
     let (stdout_cb, stdout_batcher) = make_batched_chunk_callback(opts.on_stdout_chunk);
     let (stderr_cb, stderr_batcher) = make_batched_chunk_callback(opts.on_stderr_chunk);
@@ -121,7 +121,7 @@ pub(crate) async fn run_monty_exec(
         on_stdout_chunk: stdout_cb,
         on_stderr_chunk: stderr_cb,
         ptc_handler,
-        abort_handle: abort_handle.map(NativeL1AbortHandle::inner),
+        abort_handle: abort_handle.map(NativeScriptAbortHandle::inner),
         allow_network: opts.allow_network.unwrap_or(true),
         network_policy,
         network_blocks: None,
@@ -164,7 +164,7 @@ pub async fn exec_monty(
     code: String,
     opts: Option<JsMontyExecOptions>,
     native_vfs: Option<&NativeVfs>,
-    abort_handle: Option<&NativeL1AbortHandle>,
+    abort_handle: Option<&NativeScriptAbortHandle>,
     native_ptc: Option<&NativePtcRegistry>,
 ) -> Result<JsMontyExecResult> {
     run_monty_exec(None, code, opts, native_vfs, abort_handle, native_ptc).await

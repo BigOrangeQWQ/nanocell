@@ -6,12 +6,12 @@ use ruff_python_parser::parse_module;
 use super::convert::VfsScanSource;
 use super::polyfill::inject_monty_builtin_polyfills;
 use super::*;
-use crate::l1_common::SharedVfsL1Adapter;
+use crate::in_process::SharedVfsInProcessAdapter;
 use nanocell_vfs::{MkdirOptions, SqliteVfs, Vfs, WriteFileOptions};
 
 type TestVfs = Arc<Mutex<Box<dyn Vfs>>>;
 
-fn make_l1_vfs() -> (TestVfs, Arc<dyn L1VfsOps>) {
+fn make_script_vfs() -> (TestVfs, Arc<dyn InProcessVfsOps>) {
     let mut sqlite = SqliteVfs::in_memory().unwrap();
     sqlite
         .mkdir(
@@ -29,16 +29,16 @@ fn make_l1_vfs() -> (TestVfs, Arc<dyn L1VfsOps>) {
         .symlink("/work/missing_target", "/work/dangling_link")
         .unwrap();
     let shared: Arc<Mutex<Box<dyn Vfs>>> = Arc::new(Mutex::new(Box::new(sqlite)));
-    let ops: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&shared)));
+    let ops: Arc<dyn InProcessVfsOps> = Arc::new(SharedVfsInProcessAdapter(Arc::clone(&shared)));
     (shared, ops)
 }
 
 #[tokio::test]
 async fn monty_abort_interrupts_cpu_loop_and_preserves_user_timeout_error() {
-    let (_, vfs) = make_l1_vfs();
+    let (_, vfs) = make_script_vfs();
 
     // 1. `abort_handle.abort()` stops pure CPU loop cleanly
-    let abort = L1AbortHandle::new();
+    let abort = ScriptAbortHandle::new();
     let abort_trigger = abort.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -81,7 +81,7 @@ async fn monty_abort_interrupts_cpu_loop_and_preserves_user_timeout_error() {
 
 #[tokio::test]
 async fn monty_bounds_dag_json_and_validates_ptc_args_and_fs_edges() {
-    let (_, vfs) = make_l1_vfs();
+    let (_, vfs) = make_script_vfs();
 
     // 1. Exponential DAG return value hits JSON node budget cleanly instead of OOM
     let dag = exec_monty(
@@ -304,7 +304,7 @@ async fn spawn_test_http_server() -> (String, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 async fn monty_supports_urllib_urllib3_requests_and_enforces_network_policy() {
-    let (_, vfs) = make_l1_vfs();
+    let (_, vfs) = make_script_vfs();
     let (base_url, server_handle) = spawn_test_http_server().await;
 
     let code = format!(
@@ -450,7 +450,7 @@ except urllib.error.URLError:
 
 #[tokio::test]
 async fn monty_supports_all_p0_stdlib_modules_and_native_yaml() {
-    let (shared, vfs) = make_l1_vfs();
+    let (shared, vfs) = make_script_vfs();
     {
         let mut v = shared.lock().unwrap();
         v.write_file(
@@ -699,7 +699,7 @@ fn polyfill_injection_ast_prelude_edge_cases() {
 
 #[tokio::test]
 async fn monty_exec_bytearray_with_unicode_docstring_and_future_import() {
-    let (_, vfs) = make_l1_vfs();
+    let (_, vfs) = make_script_vfs();
 
     let res = exec_monty(
         r#""""中文模块文档 — 支持 bytearray"""

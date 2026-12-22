@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::l1_common::{CancelToken, resolve_vfs_path};
+use crate::in_process::{CancelToken, resolve_vfs_path};
 use crate::ptc::{PtcPayload, PtcToolResponse, PtcToolSpec};
 
 const DEFAULT_MAX_INPUT_FILE_BYTES: u64 = 50 * 1024 * 1024;

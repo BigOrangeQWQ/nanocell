@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use nanocell_vfs::{FileType, VfsError, VfsStat};
 use rquickjs::{ArrayBuffer, Ctx, Error as QjsError, Function, Object, Type, TypedArray, Value};
 
-use crate::l1_common::L1OutputCapture;
+use crate::in_process::ScriptOutputCapture;
 
 pub(super) fn format_console_arg<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> String {
     match val.type_of() {
@@ -215,7 +215,7 @@ pub(super) fn make_uint8_array<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> rquickjs:
     Ok(ta.into_value())
 }
 
-pub(super) fn push_capture(cap: &Arc<Mutex<L1OutputCapture>>, bytes: &[u8]) {
+pub(super) fn push_capture(cap: &Arc<Mutex<ScriptOutputCapture>>, bytes: &[u8]) {
     if let Ok(mut guard) = cap.lock() {
         guard.push(bytes);
     }

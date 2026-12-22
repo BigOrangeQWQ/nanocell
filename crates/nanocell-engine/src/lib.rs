@@ -20,7 +20,8 @@ pub use engine::{
     ExecStats, NanocellEngine, RawExecResult, parse_inline_shebang, wrap_shebang_script,
 };
 pub use escalation::{
-    EscalationHint, detect_l2_escalation_hint, is_curl_unsupported_error, is_git_unsupported_error,
+    EscalationHint, detect_shell_escalation_hint, is_curl_unsupported_error,
+    is_git_unsupported_error,
 };
 pub use fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs,
@@ -41,7 +42,7 @@ pub use pipes::{
 pub use registry::{
     BinarySpec, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_TOOLBOX_WASM_FILES, EngineRegistry,
     HostCommandFuture, HostCommandHandler, HostCommandRequest, HostCommandResponse,
-    L2_NATIVE_BUILTIN_COMMANDS, L2_WASM_TOOLBOX_COMMANDS, NativeCommandFuture,
-    NativeCommandHandler, NativeCommandInvocation, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
+    NATIVE_BUILTIN_COMMANDS, NativeCommandFuture, NativeCommandHandler, NativeCommandInvocation,
+    RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS,
     default_toolbox_commands,
 };

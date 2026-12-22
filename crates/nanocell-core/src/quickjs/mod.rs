@@ -1,4 +1,4 @@
-//! Pure-Rust L1 QuickJS-NG (+ Oxc TypeScript stripping) runtime with VFS module loading,
+//! Pure-Rust QuickJS-NG (+ Oxc TypeScript stripping) runtime with VFS module loading,
 //! Node/Web globals (`require`, ESM `import`, `process`, `Buffer`, `URL`, `TextEncoder`/`TextDecoder`,
 //! timers, `fetch`, `axios`), and native binary-safe PTC.
 
@@ -26,7 +26,7 @@ use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Function, Module, Object, Promise, Runtime, Value};
 
 use crate::js_module::{PreparedEntry, prepare_entry_source, read_resolved_module_source};
-use crate::l1_common::{L1AbortHandle, L1OutputCapture, L1VfsOps, resolve_vfs_path};
+use crate::in_process::{InProcessVfsOps, ScriptAbortHandle, ScriptOutputCapture, resolve_vfs_path};
 use crate::ptc::{
     PtcPayload, PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
     PtcUsageTracker, is_valid_js_property_name, resolve_ptc_spec, sanitize_identifier_alias,
@@ -51,7 +51,7 @@ const MAX_INFLIGHT_TOOL_CALLS: usize = 64;
 pub(super) const MAX_ACTIVE_TIMERS: usize = 1024;
 pub(super) const PROCESS_EXIT_SENTINEL: &str = "__NANOCELL_PROCESS_EXIT__";
 
-/// Configuration for a pure-Rust L1 QuickJS / TypeScript execution.
+/// Configuration for a pure-Rust QuickJS / TypeScript execution.
 pub struct QuickJsExecOptions {
     /// `"ts"` (strips types via Oxc) or `"js"`. Default: `"ts"`.
     pub language: String,
@@ -77,13 +77,13 @@ pub struct QuickJsExecOptions {
     pub on_stdout_chunk: Option<OutputChunkCallback>,
     pub on_stderr_chunk: Option<OutputChunkCallback>,
     pub ptc_handler: Option<PtcToolHandler>,
-    pub abort_handle: Option<L1AbortHandle>,
+    pub abort_handle: Option<ScriptAbortHandle>,
     /// Allow outbound HTTP/HTTPS requests (`fetch` / `axios`). Ignored when `network_policy` is `Some`.
     pub allow_network: bool,
     /// Optional granular network access control policy (CIDR/domain allow & deny + SSRF + proxy).
     pub network_policy: Option<Arc<NetworkPolicy>>,
-    /// Optional shared network block tracker (used by L2→L1 bridges to report blocked requests
-    /// directly into the parent L2 execution's telemetry).
+    /// Optional shared network block tracker (used by embedded shell bridges to report blocked
+    /// requests directly into the parent shell execution's telemetry).
     pub network_blocks: Option<Arc<NetworkBlockTracker>>,
     /// Wrap user code in an async IIFE `(async () => { ... })()` so top-level `await` & `return` work.
     pub wrap_async_iife: bool,
@@ -119,7 +119,7 @@ impl Default for QuickJsExecOptions {
     }
 }
 
-/// Output of a pure-Rust L1 QuickJS execution.
+/// Output of a pure-Rust QuickJS execution.
 #[derive(Debug, Clone)]
 pub struct QuickJsExecResult {
     pub exit_code: i32,
@@ -175,13 +175,13 @@ struct QuickJsRunParams {
     ptc_catalog: Arc<PtcRenderedCatalog>,
     ptc_usage: Arc<PtcUsageTracker>,
     record_usage_on_dispatch: bool,
-    vfs: Arc<dyn L1VfsOps>,
+    vfs: Arc<dyn InProcessVfsOps>,
     ptc_handler: Option<PtcToolHandler>,
     network_policy: Arc<NetworkPolicy>,
     network_blocks: Arc<NetworkBlockTracker>,
     tokio_handle: tokio::runtime::Handle,
-    stdout_cap: Arc<Mutex<L1OutputCapture>>,
-    stderr_cap: Arc<Mutex<L1OutputCapture>>,
+    stdout_cap: Arc<Mutex<ScriptOutputCapture>>,
+    stderr_cap: Arc<Mutex<ScriptOutputCapture>>,
     memory_limit_bytes: usize,
     abort_flag: Arc<AtomicBool>,
     aborted_flag_hit: Arc<AtomicBool>,
@@ -1193,14 +1193,14 @@ fn run_quickjs_in_ctx<'js>(
 /// Execute JavaScript or TypeScript code inside QuickJS-NG on a Tokio blocking worker.
 pub async fn exec_quickjs(
     code: String,
-    vfs: Arc<dyn L1VfsOps>,
+    vfs: Arc<dyn InProcessVfsOps>,
     opts: QuickJsExecOptions,
 ) -> Result<QuickJsExecResult, String> {
     let start = Instant::now();
     let abort_flag = opts
         .abort_handle
         .as_ref()
-        .map(L1AbortHandle::flag)
+        .map(ScriptAbortHandle::flag)
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let tokio_handle = tokio::runtime::Handle::current();
 
@@ -1323,11 +1323,11 @@ pub async fn exec_quickjs(
         );
 
         let ctx = Context::full(&rt).map_err(|e| format!("QuickJS ctx failed: {e}"))?;
-        let stdout_cap = Arc::new(Mutex::new(L1OutputCapture::new(
+        let stdout_cap = Arc::new(Mutex::new(ScriptOutputCapture::new(
             opts.max_output_bytes,
             opts.on_stdout_chunk,
         )));
-        let stderr_cap = Arc::new(Mutex::new(L1OutputCapture::new(
+        let stderr_cap = Arc::new(Mutex::new(ScriptOutputCapture::new(
             opts.max_output_bytes,
             opts.on_stderr_chunk,
         )));
@@ -1383,12 +1383,12 @@ pub async fn exec_quickjs(
         let (stdout, stdout_truncated) = Arc::try_unwrap(stdout_cap)
             .ok()
             .and_then(|m| m.into_inner().ok())
-            .map(L1OutputCapture::into_parts)
+            .map(ScriptOutputCapture::into_parts)
             .unwrap_or_default();
         let (stderr, stderr_truncated) = Arc::try_unwrap(stderr_cap)
             .ok()
             .and_then(|m| m.into_inner().ok())
-            .map(L1OutputCapture::into_parts)
+            .map(ScriptOutputCapture::into_parts)
             .unwrap_or_default();
 
         let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();

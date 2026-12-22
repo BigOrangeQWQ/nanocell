@@ -11,7 +11,7 @@ use monty_types::{
 };
 use nanocell_vfs::{FileType, VfsError, VfsErrorCode};
 
-use crate::l1_common::{L1OutputCapture, L1VfsOps};
+use crate::in_process::{InProcessVfsOps, ScriptOutputCapture};
 use crate::ptc::{
     PtcPayload, PtcRenderedCatalog, PtcToolResponse, PtcToolSpec, is_valid_python_identifier,
     sanitize_identifier_alias,
@@ -22,15 +22,15 @@ use super::{
     ptc_namespace_uuid,
 };
 
-pub(super) fn push_capture(cap: &Arc<Mutex<L1OutputCapture>>, bytes: &[u8]) {
+pub(super) fn push_capture(cap: &Arc<Mutex<ScriptOutputCapture>>, bytes: &[u8]) {
     if let Ok(mut guard) = cap.lock() {
         guard.push(bytes);
     }
 }
 
 pub(super) struct CapturePrintWriter {
-    pub(super) stdout: Arc<Mutex<L1OutputCapture>>,
-    pub(super) stderr: Arc<Mutex<L1OutputCapture>>,
+    pub(super) stdout: Arc<Mutex<ScriptOutputCapture>>,
+    pub(super) stderr: Arc<Mutex<ScriptOutputCapture>>,
     pub(super) abort_flag: Arc<AtomicBool>,
     pub(super) aborted_hit: Arc<AtomicBool>,
     pub(super) timed_out_hit: Arc<AtomicBool>,
@@ -109,7 +109,7 @@ pub(super) fn vfs_err_to_monty_exc(err: &VfsError, path: &str) -> MontyException
 }
 
 pub(super) struct VfsScanSource<'a> {
-    pub(super) vfs: &'a dyn L1VfsOps,
+    pub(super) vfs: &'a dyn InProcessVfsOps,
     pub(super) root: String,
     pub(super) visits: usize,
     pub(super) budget_bytes: usize,

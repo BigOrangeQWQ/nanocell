@@ -20,27 +20,27 @@ pub enum SessionAuditEvent {
     #[serde(rename = "exec.start", rename_all = "camelCase")]
     ExecStart {
         ts: i64,
-        tier: String,
+        runtime: String,
         cwd: String,
     },
     #[serde(rename = "exec.end", rename_all = "camelCase")]
     ExecEnd {
         ts: i64,
-        tier: String,
+        runtime: String,
         exit_code: i32,
         duration_ms: f64,
     },
     #[serde(rename = "exec.timeout", rename_all = "camelCase")]
     ExecTimeout {
         ts: i64,
-        tier: String,
+        runtime: String,
         timeout_ms: u64,
         duration_ms: f64,
     },
     #[serde(rename = "exec.abort", rename_all = "camelCase")]
     ExecAbort {
         ts: i64,
-        tier: String,
+        runtime: String,
         duration_ms: f64,
     },
     #[serde(rename = "tool.call", rename_all = "camelCase")]
@@ -73,7 +73,7 @@ pub enum SessionAuditEvent {
     #[serde(rename = "network.blocked", rename_all = "camelCase")]
     NetworkBlocked {
         ts: i64,
-        tier: String,
+        runtime: String,
         count: usize,
         targets: Vec<String>,
     },
@@ -121,26 +121,30 @@ impl SharedAuditSink {
     }
 
     /// Build an `EngineAuditSink` forwarding low-level engine execution events.
-    pub fn engine_callback(&self, tier: String, timeout_ms: Option<u64>) -> nanocell_engine::EngineAuditSink {
+    pub fn engine_callback(
+        &self,
+        runtime: String,
+        timeout_ms: Option<u64>,
+    ) -> nanocell_engine::EngineAuditSink {
         let shared = self.clone();
         Arc::new(move |ev: EngineAuditEvent| {
             if ev.timed_out {
                 shared.emit(SessionAuditEvent::ExecTimeout {
                     ts: ev.ts,
-                    tier: tier.clone(),
+                    runtime: runtime.clone(),
                     timeout_ms: timeout_ms.unwrap_or(0),
                     duration_ms: ev.duration_ms,
                 });
             } else if ev.kind == "exec.abort" {
                 shared.emit(SessionAuditEvent::ExecAbort {
                     ts: ev.ts,
-                    tier: tier.clone(),
+                    runtime: runtime.clone(),
                     duration_ms: ev.duration_ms,
                 });
             } else {
                 shared.emit(SessionAuditEvent::ExecEnd {
                     ts: ev.ts,
-                    tier: tier.clone(),
+                    runtime: runtime.clone(),
                     exit_code: ev.exit_code.unwrap_or(0),
                     duration_ms: ev.duration_ms,
                 });
