@@ -87,7 +87,7 @@ async fn read_input_sources(
                 }
             }
         }
-        let read_res = ctx.vfs.lock().unwrap().read_file(&full);
+        let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&full));
         match read_res {
             Ok(bytes) => outputs.push(bytes),
             Err(e) => {
@@ -427,14 +427,13 @@ async fn run_stat(
     let mut out = String::new();
     for f in &files {
         let full = resolve_path(&ctx.cwd, f);
-        let st_res = {
-            let mut g = ctx.vfs.lock().unwrap();
+        let st_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
             if dereference {
                 g.stat(&full)
             } else {
                 g.lstat(&full)
             }
-        };
+        });
         match st_res {
             Ok(st) => {
                 if let Some(fmt) = &format {
@@ -646,7 +645,7 @@ async fn run_mktemp(
 
         let full_vfs_path = resolve_path(&ctx.cwd, &display_path);
         if dry_run {
-            let exists = ctx.vfs.lock().unwrap().exists(&full_vfs_path);
+            let exists = crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists(&full_vfs_path));
             if !exists {
                 let _ = stdout_pipe
                     .write_all_async(format!("{display_path}\n").as_bytes())
@@ -663,36 +662,38 @@ async fn run_mktemp(
             Err(String),
         }
 
-        let outcome = {
-            let mut g = ctx.vfs.lock().unwrap();
-            if g.exists(&full_vfs_path) {
-                CreateOutcome::Exists
-            } else {
-                let parent = dirname(&full_vfs_path).unwrap_or_else(|_| "/".to_string());
-                if parent != "/" && !g.exists(&parent) {
-                    CreateOutcome::MissingParent
+        let outcome = match crate::lock_vfs(&ctx.vfs) {
+            Err(e) => CreateOutcome::Err(e.message),
+            Ok(mut g) => {
+                if g.exists(&full_vfs_path) {
+                    CreateOutcome::Exists
                 } else {
-                    let res = if make_dir {
-                        g.mkdir(
-                            &full_vfs_path,
-                            MkdirOptions {
-                                recursive: false,
-                                mode: Some(0o700),
-                            },
-                        )
+                    let parent = dirname(&full_vfs_path).unwrap_or_else(|_| "/".to_string());
+                    if parent != "/" && !g.exists(&parent) {
+                        CreateOutcome::MissingParent
                     } else {
-                        g.write_file(
-                            &full_vfs_path,
-                            b"",
-                            WriteFileOptions {
-                                recursive: false,
-                                mode: Some(0o600),
-                            },
-                        )
-                    };
-                    match res {
-                        Ok(()) => CreateOutcome::Created,
-                        Err(e) => CreateOutcome::Err(e.message),
+                        let res = if make_dir {
+                            g.mkdir(
+                                &full_vfs_path,
+                                MkdirOptions {
+                                    recursive: false,
+                                    mode: Some(0o700),
+                                },
+                            )
+                        } else {
+                            g.write_file(
+                                &full_vfs_path,
+                                b"",
+                                WriteFileOptions {
+                                    recursive: false,
+                                    mode: Some(0o600),
+                                },
+                            )
+                        };
+                        match res {
+                            Ok(()) => CreateOutcome::Created,
+                            Err(e) => CreateOutcome::Err(e.message),
+                        }
                     }
                 }
             }
@@ -1011,7 +1012,7 @@ async fn run_wc(
                     }
                 }
             }
-            let read_res = ctx.vfs.lock().unwrap().read_file(&full);
+            let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&full));
             match read_res {
                 Ok(data) => {
                     let c = count_wc(&data);
@@ -1295,17 +1296,21 @@ async fn run_gzip_family(
                     Err("No such file or directory".to_string())
                 }
             } else {
-                let mut vfs = ctx.vfs.lock().unwrap();
-                if decompress && !vfs.exists(&full) && !full.ends_with(".gz") {
-                    let with_gz = format!("{full}.gz");
-                    if vfs.exists(&with_gz) {
-                        full = with_gz;
+                match crate::lock_vfs(&ctx.vfs) {
+                    Err(e) => Err(e.message),
+                    Ok(mut vfs) => {
+                        if decompress && !vfs.exists(&full) && !full.ends_with(".gz") {
+                            let with_gz = format!("{full}.gz");
+                            if vfs.exists(&with_gz) {
+                                full = with_gz;
+                            }
+                        }
+                        let mode = vfs.stat(&full).ok().map(|s| s.mode);
+                        vfs.read_file(&full)
+                            .map(|b| (b, mode))
+                            .map_err(|e| e.message)
                     }
                 }
-                let mode = vfs.stat(&full).ok().map(|s| s.mode);
-                vfs.read_file(&full)
-                    .map(|b| (b, mode))
-                    .map_err(|e| e.message)
             };
 
         let (input, src_mode) = match input_res {
@@ -1369,26 +1374,28 @@ async fn run_gzip_family(
             format!("{full}.gz")
         };
 
-        let write_res: Result<(), String> = {
-            let mut vfs = ctx.vfs.lock().unwrap();
-            if !force && vfs.exists(&dst_path) {
-                Err(format!("{dst_path}: already exists"))
-            } else {
-                match vfs.write_file(
-                    &dst_path,
-                    &out,
-                    WriteFileOptions {
-                        mode: src_mode,
-                        recursive: false,
-                    },
-                ) {
-                    Ok(()) => {
-                        if !keep {
-                            let _ = vfs.unlink(&full);
+        let write_res: Result<(), String> = match crate::lock_vfs(&ctx.vfs) {
+            Err(e) => Err(e.message),
+            Ok(mut vfs) => {
+                if !force && vfs.exists(&dst_path) {
+                    Err(format!("{dst_path}: already exists"))
+                } else {
+                    match vfs.write_file(
+                        &dst_path,
+                        &out,
+                        WriteFileOptions {
+                            mode: src_mode,
+                            recursive: false,
+                        },
+                    ) {
+                        Ok(()) => {
+                            if !keep {
+                                let _ = vfs.unlink(&full);
+                            }
+                            Ok(())
                         }
-                        Ok(())
+                        Err(e) => Err(e.message),
                     }
-                    Err(e) => Err(e.message),
                 }
             }
         };
@@ -1450,7 +1457,7 @@ fn canonicalize_vfs_path(
     let mut hops: usize = 0;
     let mut missing_tail = false;
 
-    let mut vfs = ctx.vfs.lock().unwrap();
+    let mut vfs = crate::lock_vfs(&ctx.vfs)?;
     while let Some(seg) = pending.pop_front() {
         if seg == "." {
             continue;
@@ -1675,7 +1682,7 @@ async fn run_readlink(
             Some(m) => canonicalize_vfs_path(ctx, f, m),
             None => {
                 let full = resolve_path(&ctx.cwd, f);
-                ctx.vfs.lock().unwrap().readlink(&full)
+                crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readlink(&full))
             }
         };
         match res {

@@ -64,7 +64,7 @@ fn collect_zip_inputs(
     out: &mut Vec<(String, String, FileType, u32)>,
     err: &mut String,
 ) -> bool {
-    let st = match ctx.vfs.lock().unwrap().stat(vfs_path) {
+    let st = match crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(vfs_path)) {
         Ok(s) => s,
         Err(e) => {
             err.push_str(&format!("zip warning: {display_path}: {}\n", e.message));
@@ -89,7 +89,7 @@ fn collect_zip_inputs(
             ));
         }
         if recursive {
-            let entries = ctx.vfs.lock().unwrap().readdir(vfs_path);
+            let entries = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readdir(vfs_path));
             match entries {
                 Ok(mut list) => {
                     list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -190,11 +190,8 @@ pub async fn run_zip(
 
     let raw_archive = &positional[0];
     let archive_name = if raw_archive.ends_with(".zip")
-        || ctx
-            .vfs
-            .lock()
-            .unwrap()
-            .exists(&resolve_path(&ctx.cwd, raw_archive))
+        || crate::lock_vfs(&ctx.vfs)
+            .is_ok_and(|mut g| g.exists(&resolve_path(&ctx.cwd, raw_archive)))
     {
         raw_archive.clone()
     } else {
@@ -207,7 +204,7 @@ pub async fn run_zip(
     let mut err = String::new();
 
     if delete_mode {
-        let read_res = ctx.vfs.lock().unwrap().read_file(&archive_vfs);
+        let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&archive_vfs));
         let existing_bytes = match read_res {
             Ok(b) => b,
             Err(e) => {
@@ -272,14 +269,16 @@ pub async fn run_zip(
                 .await;
             return 12;
         }
-        let write_res = ctx.vfs.lock().unwrap().write_file(
-            &archive_vfs,
-            buf.get_ref(),
-            WriteFileOptions {
-                recursive: true,
-                mode: None,
-            },
-        );
+        let write_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+            g.write_file(
+                &archive_vfs,
+                buf.get_ref(),
+                WriteFileOptions {
+                    recursive: true,
+                    mode: None,
+                },
+            )
+        });
         if let Err(e) = write_res {
             let _ = stderr_pipe
                 .write_all_async(format!("zip error: {archive_name}: {}\n", e.message).as_bytes())
@@ -345,7 +344,7 @@ pub async fn run_zip(
                     out.push_str(&format!("  adding: {name} (stored 0%)\n"));
                 }
             } else {
-                let data = match ctx.vfs.lock().unwrap().read_file(vfs_path) {
+                let data = match crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(vfs_path)) {
                     Ok(d) => d,
                     Err(e) => {
                         err.push_str(&format!("zip warning: {disp_path}: {}\n", e.message));
@@ -378,14 +377,16 @@ pub async fn run_zip(
         }
     }
 
-    let write_res = ctx.vfs.lock().unwrap().write_file(
-        &archive_vfs,
-        buf.get_ref(),
-        WriteFileOptions {
-            recursive: true,
-            mode: None,
-        },
-    );
+    let write_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+        g.write_file(
+            &archive_vfs,
+            buf.get_ref(),
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+    });
     if let Err(e) = write_res {
         let _ = stderr_pipe
             .write_all_async(format!("zip error: {archive_name}: {}\n", e.message).as_bytes())
@@ -488,11 +489,11 @@ pub async fn run_unzip(
 
     let raw_archive = &positional[0];
     let candidate_a = resolve_path(&ctx.cwd, raw_archive);
-    let archive_vfs = if ctx.vfs.lock().unwrap().exists(&candidate_a) {
+    let archive_vfs = if crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists(&candidate_a)) {
         candidate_a
     } else if !raw_archive.ends_with(".zip") {
         let with_ext = resolve_path(&ctx.cwd, &format!("{raw_archive}.zip"));
-        if ctx.vfs.lock().unwrap().exists(&with_ext) {
+        if crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists(&with_ext)) {
             with_ext
         } else {
             candidate_a
@@ -501,7 +502,7 @@ pub async fn run_unzip(
         candidate_a
     };
 
-    let read_res = ctx.vfs.lock().unwrap().read_file(&archive_vfs);
+    let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&archive_vfs));
     let archive_bytes = match read_res {
         Ok(b) => b,
         Err(e) => {
@@ -660,13 +661,15 @@ pub async fn run_unzip(
     let base_dir = match dest_dir {
         Some(ref d) => {
             let full = resolve_path(&ctx.cwd, d);
-            let mkdir_res = ctx.vfs.lock().unwrap().mkdir(
-                &full,
-                MkdirOptions {
-                    recursive: true,
-                    mode: None,
-                },
-            );
+            let mkdir_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+                g.mkdir(
+                    &full,
+                    MkdirOptions {
+                        recursive: true,
+                        mode: None,
+                    },
+                )
+            });
             if let Err(e) = mkdir_res {
                 let _ = stderr_pipe
                     .write_all_async(format!("unzip: cannot create directory '{d}': {}\n", e.message).as_bytes())
@@ -720,13 +723,15 @@ pub async fn run_unzip(
         });
 
         if entry.is_dir() {
-            if let Err(e) = ctx.vfs.lock().unwrap().mkdir(
-                &target_vfs,
-                MkdirOptions {
-                    recursive: true,
-                    mode: entry.unix_mode().map(|m| m & 0o7777),
-                },
-            ) {
+            if let Err(e) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+                g.mkdir(
+                    &target_vfs,
+                    MkdirOptions {
+                        recursive: true,
+                        mode: entry.unix_mode().map(|m| m & 0o7777),
+                    },
+                )
+            }) {
                 had_err = true;
                 err.push_str(&format!("unzip: {rel_path}: {}\n", e.message));
             } else if !quiet {
@@ -735,7 +740,9 @@ pub async fn run_unzip(
             continue;
         }
 
-        if never_overwrite && ctx.vfs.lock().unwrap().exists(&target_vfs) {
+        if never_overwrite
+            && crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists(&target_vfs))
+        {
             continue;
         }
         let _ = overwrite;
@@ -749,27 +756,31 @@ pub async fn run_unzip(
 
         let parent = dirname(&target_vfs).unwrap_or_else(|_| "/".to_string());
         if parent != "/" {
-            let _ = ctx.vfs.lock().unwrap().mkdir(
-                &parent,
-                MkdirOptions {
-                    recursive: true,
-                    mode: None,
-                },
-            );
+            let _ = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+                g.mkdir(
+                    &parent,
+                    MkdirOptions {
+                        recursive: true,
+                        mode: None,
+                    },
+                )
+            });
         }
 
         let mode = entry
             .unix_mode()
             .map(|m| m & 0o7777)
             .filter(|&m| m != 0);
-        if let Err(e) = ctx.vfs.lock().unwrap().write_file(
-            &target_vfs,
-            &data,
-            WriteFileOptions {
-                recursive: true,
-                mode,
-            },
-        ) {
+        if let Err(e) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+            g.write_file(
+                &target_vfs,
+                &data,
+                WriteFileOptions {
+                    recursive: true,
+                    mode,
+                },
+            )
+        }) {
             had_err = true;
             err.push_str(&format!("unzip: {rel_path}: {}\n", e.message));
             continue;

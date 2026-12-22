@@ -347,8 +347,8 @@ impl NanocellEngine {
     ) -> Result<Vec<AotLoadStats>> {
         let brush_path = wasm_dir.join("brush.wasm");
         if brush_path.exists() {
-            *self.brush_wasm_path.write().unwrap() = Some(brush_path);
-            *self.brush_pre.write().unwrap() = None;
+            *crate::write_or_recover(&self.brush_wasm_path) = Some(brush_path);
+            *crate::write_or_recover(&self.brush_pre) = None;
         }
         self.registry.register_default_toolbox_filtered(wasm_dir, disabled)
     }
@@ -358,28 +358,25 @@ impl NanocellEngine {
             self.cache
                 .load_from_file(&self.engine, "brush", brush_wasm_path)?;
         let pre = Arc::new(CommandPre::new(self.brush_linker.instantiate_pre(&comp)?)?);
-        *self.brush_wasm_path.write().unwrap() = Some(brush_wasm_path.to_path_buf());
-        *self.brush_pre.write().unwrap() = Some(pre);
+        *crate::write_or_recover(&self.brush_wasm_path) = Some(brush_wasm_path.to_path_buf());
+        *crate::write_or_recover(&self.brush_pre) = Some(pre);
         Ok(stats)
     }
 
     fn get_or_load_brush(&self) -> Result<Arc<CommandPre<BrushState>>> {
-        if let Some(pre) = self.brush_pre.read().unwrap().clone() {
+        if let Some(pre) = crate::read_or_recover(&self.brush_pre).clone() {
             return Ok(pre);
         }
-        let _guard = self.brush_init_lock.lock().unwrap();
-        if let Some(pre) = self.brush_pre.read().unwrap().clone() {
+        let _guard = crate::lock_or_recover(&self.brush_init_lock);
+        if let Some(pre) = crate::read_or_recover(&self.brush_pre).clone() {
             return Ok(pre);
         }
-        let path = self
-            .brush_wasm_path
-            .read()
-            .unwrap()
+        let path = crate::read_or_recover(&self.brush_wasm_path)
             .clone()
             .ok_or_else(|| wasmtime::format_err!("brush.wasm not loaded in NanocellEngine"))?;
         let (comp, _stats) = self.cache.load_from_file(&self.engine, "brush", &path)?;
         let pre = Arc::new(CommandPre::new(self.brush_linker.instantiate_pre(&comp)?)?);
-        *self.brush_pre.write().unwrap() = Some(Arc::clone(&pre));
+        *crate::write_or_recover(&self.brush_pre) = Some(Arc::clone(&pre));
         Ok(pre)
     }
 
@@ -471,7 +468,8 @@ impl NanocellEngine {
 
         // Optional atomic snapshot before execution
         let snap_id = if opts.atomic {
-            let mut g = vfs.lock().unwrap();
+            let mut g = crate::lock_vfs(&vfs)
+                .map_err(|e| wasmtime::format_err!("atomic snapshot failed: {e}"))?;
             Some(
                 g.snapshot(Some("__nanocell_atomic_exec"))
                     .map_err(|e| wasmtime::format_err!("atomic snapshot failed: {e}"))?
@@ -640,11 +638,12 @@ impl NanocellEngine {
                 || aborted
                 || run_err.is_some()
                 || (opts.rollback_on_non_zero_exit && exit_code != 0);
-            let mut g = vfs.lock().unwrap();
-            if should_rollback {
-                let _ = g.rollback(&sid);
+            if let Ok(mut g) = crate::lock_vfs(&vfs) {
+                if should_rollback {
+                    let _ = g.rollback(&sid);
+                }
+                let _ = g.delete_snapshot(&sid);
             }
-            let _ = g.delete_snapshot(&sid);
         }
 
         let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;

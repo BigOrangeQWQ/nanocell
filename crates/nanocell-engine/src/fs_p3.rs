@@ -415,13 +415,10 @@ impl<D> StreamProducer<D> for VfsReadProducer {
         let mut direct = dst.as_direct(store, STREAM_CHUNK_SIZE);
         let target_slice = direct.remaining()?;
         let read_len = target_slice.len().min(STREAM_CHUNK_SIZE);
-        let res = {
-            let mut g = self.vfs.lock().unwrap();
-            match self.ino {
-                Some(ino) => g.read_inode_at_into(ino, self.offset, &mut target_slice[..read_len]),
-                None => g.read_at_into(&self.path, self.offset, &mut target_slice[..read_len]),
-            }
-        };
+        let res = crate::lock_vfs(&self.vfs).and_then(|mut g| match self.ino {
+            Some(ino) => g.read_inode_at_into(ino, self.offset, &mut target_slice[..read_len]),
+            None => g.read_at_into(&self.path, self.offset, &mut target_slice[..read_len]),
+        });
         match res {
             Ok(0) => {
                 self.done = true;
@@ -479,27 +476,24 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
         }
         let n = bytes.len();
         let me = self.get_mut();
-        let res = {
-            let mut g = me.vfs.lock().unwrap();
-            match (me.ino, me.offset) {
-                (Some(ino), Some(off)) => {
-                    let r = g.write_inode_at(ino, off, bytes);
-                    if r.is_ok() {
-                        me.offset = Some(off + n as u64);
-                    }
-                    r.map(|_| ())
+        let res = crate::lock_vfs(&me.vfs).and_then(|mut g| match (me.ino, me.offset) {
+            (Some(ino), Some(off)) => {
+                let r = g.write_inode_at(ino, off, bytes);
+                if r.is_ok() {
+                    me.offset = Some(off + n as u64);
                 }
-                (Some(ino), None) => g.append_inode(ino, bytes).map(|_| ()),
-                (None, Some(off)) => {
-                    let r = g.write_at(&me.path, off, bytes);
-                    if r.is_ok() {
-                        me.offset = Some(off + n as u64);
-                    }
-                    r.map(|_| ())
-                }
-                (None, None) => g.append_file(&me.path, bytes),
+                r.map(|_| ())
             }
-        };
+            (Some(ino), None) => g.append_inode(ino, bytes).map(|_| ()),
+            (None, Some(off)) => {
+                let r = g.write_at(&me.path, off, bytes);
+                if r.is_ok() {
+                    me.offset = Some(off + n as u64);
+                }
+                r.map(|_| ())
+            }
+            (None, None) => g.append_file(&me.path, bytes),
+        });
         match res {
             Ok(()) => {
                 src.mark_read(n);
@@ -548,8 +542,10 @@ impl<D> StreamProducer<D> for DeviceReadProducer {
         let res = self
             .instance
             .lock()
-            .unwrap()
-            .read_chunk(self.offset, target_slice.len().min(STREAM_CHUNK_SIZE));
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "device instance lock poisoned"))
+            .and_then(|mut inst| {
+                inst.read_chunk(self.offset, target_slice.len().min(STREAM_CHUNK_SIZE))
+            });
         match res {
             Ok(bytes) if bytes.is_empty() => {
                 if let Some(tx) = self.result.take() {
@@ -604,7 +600,12 @@ impl<D> StreamConsumer<D> for DeviceWriteConsumer {
         }
         let n = bytes.len();
         let me = self.get_mut();
-        match me.instance.lock().unwrap().write_chunk(bytes) {
+        let res = me
+            .instance
+            .lock()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "device instance lock poisoned"))
+            .and_then(|mut inst| inst.write_chunk(bytes));
+        match res {
             Ok(()) => {
                 src.mark_read(n);
                 Poll::Ready(Ok(StreamResult::Completed))
@@ -819,7 +820,9 @@ impl preopens::Host for NanocellFsView<'_> {
 
         let mut out = Vec::new();
         if self.state.single_root_preopen || cwd == "/" {
-            let ino = self.state.vfs.lock().unwrap().open_inode("/", true).ok();
+            let ino = crate::lock_vfs(&self.state.vfs)
+                .ok()
+                .and_then(|mut g| g.open_inode("/", true).ok());
             let desc = self
                 .state
                 .alloc_descriptor("/".to_string(), dir_flags, DescriptorBacking::Vfs { ino })
@@ -831,7 +834,9 @@ impl preopens::Host for NanocellFsView<'_> {
         // Legacy fallback for WASI components that do not import `wasi:cli/environment.get-initial-cwd`:
         // expose `.` -> cwd, plus top-level VFS entries (dirs, files, symlinks), fallback roots
         // (`cwd`, `/usr/bin`, `$HOME`, `$TMPDIR`), and devfs roots (`/dev`).
-        let cwd_ino = self.state.vfs.lock().unwrap().open_inode(&cwd, true).ok();
+        let cwd_ino = crate::lock_vfs(&self.state.vfs)
+            .ok()
+            .and_then(|mut g| g.open_inode(&cwd, true).ok());
         let cwd_desc = self
             .state
             .alloc_descriptor(cwd.clone(), dir_flags, DescriptorBacking::Vfs { ino: cwd_ino })
@@ -839,17 +844,17 @@ impl preopens::Host for NanocellFsView<'_> {
         out.push((self.table.push(cwd_desc)?, ".".to_string()));
 
         let mut added = BTreeSet::new();
-        let top_entries: Vec<String> = {
-            let mut g = self.state.vfs.lock().unwrap();
-            g.readdir("/")
-                .unwrap_or_default()
-                .into_iter()
-                .map(|e| format!("/{}", e.name))
-                .collect()
-        };
+        let top_entries: Vec<String> = crate::lock_vfs(&self.state.vfs)
+            .and_then(|mut g| g.readdir("/"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| format!("/{}", e.name))
+            .collect();
         for abs in top_entries {
             if added.insert(abs.clone()) {
-                let ino = self.state.vfs.lock().unwrap().open_inode(&abs, true).ok();
+                let ino = crate::lock_vfs(&self.state.vfs)
+                    .ok()
+                    .and_then(|mut g| g.open_inode(&abs, true).ok());
                 if let Ok(desc) = self.state.alloc_descriptor(
                     abs.clone(),
                     dir_flags,
@@ -883,13 +888,9 @@ impl preopens::Host for NanocellFsView<'_> {
             {
                 let top_abs = format!("/{top_seg}");
                 if added.insert(top_abs.clone()) {
-                    let ino = self
-                        .state
-                        .vfs
-                        .lock()
-                        .unwrap()
-                        .open_inode(&top_abs, true)
-                        .ok();
+                    let ino = crate::lock_vfs(&self.state.vfs)
+                        .ok()
+                        .and_then(|mut g| g.open_inode(&top_abs, true).ok());
                     if let Ok(desc) = self.state.alloc_descriptor(
                         top_abs.clone(),
                         dir_flags,
@@ -1125,11 +1126,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             let mut vfs_ok = false;
             match &desc.backing {
                 DescriptorBacking::Vfs { ino } => {
-                    let mut g = view.state.vfs.lock().unwrap();
-                    let list_res = match *ino {
+                    let list_res = crate::lock_vfs(&view.state.vfs).and_then(|mut g| match *ino {
                         Some(i) => g.readdir_inode(i),
                         None => g.readdir(&dir_path),
-                    };
+                    });
                     match list_res {
                         Ok(list) => {
                             vfs_ok = true;
@@ -1138,7 +1138,6 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                             }
                         }
                         Err(e) if !view.state.devices.is_directory(&dir_path) => {
-                            drop(g);
                             return return_dir_err(&mut store, vfs_err_to_wasi(e));
                         }
                         Err(_) => {}
@@ -1242,15 +1241,13 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 DescriptorBacking::Device { dev_type, .. } => Ok(dev_type_to_wasi(*dev_type)),
                 DescriptorBacking::Pipe { dev_type, .. } => Ok(dev_type_to_wasi(*dev_type)),
                 DescriptorBacking::StdioCapture { .. } => Ok(DescriptorType::RegularFile),
-                DescriptorBacking::Vfs { ino } => {
-                    let mut g = view.state.vfs.lock().unwrap();
-                    let st = match *ino {
+                DescriptorBacking::Vfs { ino } => crate::lock_vfs(&view.state.vfs)
+                    .and_then(|mut g| match *ino {
                         Some(i) => g.stat_inode(i),
                         None => g.stat(&desc.path),
-                    };
-                    st.map(|s| file_type_to_wasi(s.file_type))
-                        .map_err(vfs_err_to_wasi)
-                }
+                    })
+                    .map(|s| file_type_to_wasi(s.file_type))
+                    .map_err(vfs_err_to_wasi),
             };
             Ok(res)
         })
@@ -1266,11 +1263,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             let desc = view.table.get(&fd)?;
             match &desc.backing {
                 DescriptorBacking::Vfs { ino } => {
-                    let mut g = view.state.vfs.lock().unwrap();
-                    let r = match *ino {
+                    let r = crate::lock_vfs(&view.state.vfs).and_then(|mut g| match *ino {
                         Some(i) => g.truncate_inode(i, size),
                         None => g.truncate(&desc.path, size),
-                    };
+                    });
                     Ok(r.map_err(vfs_err_to_wasi))
                 }
                 DescriptorBacking::VirtualDir => Ok(Err(ErrorCode::IsDirectory)),
@@ -1292,7 +1288,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             let desc = view.table.get(&fd)?;
             match &desc.backing {
                 DescriptorBacking::Vfs { .. } => {
-                    let mut g = view.state.vfs.lock().unwrap();
+                    let mut g = match crate::lock_vfs(&view.state.vfs) {
+                        Ok(g) => g,
+                        Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+                    };
                     let st = match g.stat(&desc.path) {
                         Ok(st) => st,
                         Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
@@ -1326,9 +1325,9 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 Ok(t) => t,
                 Err(ec) => return Ok(Err(ec)),
             };
-            let mut g = view.state.vfs.lock().unwrap();
-            Ok(g.mkdir(&target, MkdirOptions::default())
-                .map_err(vfs_err_to_wasi))
+            let r = crate::lock_vfs(&view.state.vfs)
+                .and_then(|mut g| g.mkdir(&target, MkdirOptions::default()));
+            Ok(r.map_err(vfs_err_to_wasi))
         })
     }
 
@@ -1372,14 +1371,13 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     data_modification_timestamp: Some(ms_to_instant(0)),
                     status_change_timestamp: Some(ms_to_instant(0)),
                 }),
-                DescriptorBacking::Vfs { ino } => {
-                    let mut g = view.state.vfs.lock().unwrap();
-                    let st = match *ino {
+                DescriptorBacking::Vfs { ino } => crate::lock_vfs(&view.state.vfs)
+                    .and_then(|mut g| match *ino {
                         Some(i) => g.stat_inode(i),
                         None => g.stat(&desc.path),
-                    };
-                    st.map(|st| vfs_stat_to_wasi(&st)).map_err(vfs_err_to_wasi)
-                }
+                    })
+                    .map(|st| vfs_stat_to_wasi(&st))
+                    .map_err(vfs_err_to_wasi),
             };
             Ok(res)
         })
@@ -1443,12 +1441,13 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 }));
             }
 
-            let mut g = view.state.vfs.lock().unwrap();
-            let st = if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
-                g.stat(&target)
-            } else {
-                g.lstat(&target)
-            };
+            let st = crate::lock_vfs(&view.state.vfs).and_then(|mut g| {
+                if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
+                    g.stat(&target)
+                } else {
+                    g.lstat(&target)
+                }
+            });
             Ok(st.map(|s| vfs_stat_to_wasi(&s)).map_err(vfs_err_to_wasi))
         })
     }
@@ -1474,7 +1473,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             {
                 return Ok(Ok(()));
             }
-            let mut g = view.state.vfs.lock().unwrap();
+            let mut g = match crate::lock_vfs(&view.state.vfs) {
+                Ok(g) => g,
+                Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+            };
             let st = if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
                 g.stat(&target)
             } else {
@@ -1511,8 +1513,8 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 Ok(t) => t,
                 Err(ec) => return Ok(Err(ec)),
             };
-            let mut g = view.state.vfs.lock().unwrap();
-            Ok(g.link(&old_t, &new_t).map_err(vfs_err_to_wasi))
+            let r = crate::lock_vfs(&view.state.vfs).and_then(|mut g| g.link(&old_t, &new_t));
+            Ok(r.map_err(vfs_err_to_wasi))
         })
     }
 
@@ -1597,7 +1599,8 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 if let Err(ec) = view.state.check_device_policy(&target, false) {
                     return Ok(Err(ec));
                 }
-                let has_vfs_dir = view.state.vfs.lock().unwrap().exists(&target);
+                let has_vfs_dir =
+                    crate::lock_vfs(&view.state.vfs).is_ok_and(|mut g| g.exists(&target));
                 if !has_vfs_dir {
                     let desc = match view.state.alloc_descriptor(
                         target,
@@ -1614,7 +1617,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             // 4. Real VFS entry
             let follow = path_flags.contains(PathFlags::SYMLINK_FOLLOW);
             let ino = {
-                let mut g = view.state.vfs.lock().unwrap();
+                let mut g = match crate::lock_vfs(&view.state.vfs) {
+                    Ok(g) => g,
+                    Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+                };
                 let existing = if follow {
                     g.stat(&target)
                 } else {
@@ -1691,8 +1697,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             ) {
                 Ok(d) => d,
                 Err(ec) => {
-                    if let Some(i) = ino {
-                        view.state.vfs.lock().unwrap().close_inode(i);
+                    if let Some(i) = ino
+                        && let Ok(mut g) = crate::lock_vfs(&view.state.vfs)
+                    {
+                        g.close_inode(i);
                     }
                     return Ok(Err(ec));
                 }
@@ -1713,8 +1721,8 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 Ok(t) => t,
                 Err(ec) => return Ok(Err(ec)),
             };
-            let mut g = view.state.vfs.lock().unwrap();
-            Ok(g.readlink(&target).map_err(vfs_err_to_wasi))
+            let r = crate::lock_vfs(&view.state.vfs).and_then(|mut g| g.readlink(&target));
+            Ok(r.map_err(vfs_err_to_wasi))
         })
     }
 
@@ -1730,8 +1738,8 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 Ok(t) => t,
                 Err(ec) => return Ok(Err(ec)),
             };
-            let mut g = view.state.vfs.lock().unwrap();
-            Ok(g.rmdir(&target, false).map_err(vfs_err_to_wasi))
+            let r = crate::lock_vfs(&view.state.vfs).and_then(|mut g| g.rmdir(&target, false));
+            Ok(r.map_err(vfs_err_to_wasi))
         })
     }
 
@@ -1754,8 +1762,8 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 Ok(t) => t,
                 Err(ec) => return Ok(Err(ec)),
             };
-            let mut g = view.state.vfs.lock().unwrap();
-            Ok(g.rename(&old_t, &new_t).map_err(vfs_err_to_wasi))
+            let r = crate::lock_vfs(&view.state.vfs).and_then(|mut g| g.rename(&old_t, &new_t));
+            Ok(r.map_err(vfs_err_to_wasi))
         })
     }
 
@@ -1772,8 +1780,9 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 Ok(t) => t,
                 Err(ec) => return Ok(Err(ec)),
             };
-            let mut g = view.state.vfs.lock().unwrap();
-            Ok(g.symlink(&old_path, &link_t).map_err(vfs_err_to_wasi))
+            let r =
+                crate::lock_vfs(&view.state.vfs).and_then(|mut g| g.symlink(&old_path, &link_t));
+            Ok(r.map_err(vfs_err_to_wasi))
         })
     }
 
@@ -1789,8 +1798,8 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 Ok(t) => t,
                 Err(ec) => return Ok(Err(ec)),
             };
-            let mut g = view.state.vfs.lock().unwrap();
-            Ok(g.unlink(&target).map_err(vfs_err_to_wasi))
+            let r = crate::lock_vfs(&view.state.vfs).and_then(|mut g| g.unlink(&target));
+            Ok(r.map_err(vfs_err_to_wasi))
         })
     }
 
@@ -1825,8 +1834,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     upper: 1,
                 })),
                 DescriptorBacking::Vfs { ino: None } => {
-                    let mut g = view.state.vfs.lock().unwrap();
-                    match g.stat(&desc.path) {
+                    match crate::lock_vfs(&view.state.vfs).and_then(|mut g| g.stat(&desc.path)) {
                         Ok(st) => Ok(Ok(MetadataHashValue {
                             lower: st.ino as u64,
                             upper: 1,
@@ -1864,12 +1872,13 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     upper: 2,
                 }));
             }
-            let mut g = view.state.vfs.lock().unwrap();
-            let st = if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
-                g.stat(&target)
-            } else {
-                g.lstat(&target)
-            };
+            let st = crate::lock_vfs(&view.state.vfs).and_then(|mut g| {
+                if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
+                    g.stat(&target)
+                } else {
+                    g.lstat(&target)
+                }
+            });
             match st {
                 Ok(st) => Ok(Ok(MetadataHashValue {
                     lower: st.ino as u64,
@@ -1918,7 +1927,11 @@ fn write_stream_impl<U>(
             DescriptorBacking::VirtualDir => WriteKind::Err(ErrorCode::IsDirectory),
             DescriptorBacking::Device { instance, .. } => {
                 // Run `on_write_start` immediately BEFORE pulling any bytes (critical for `/dev/full`)
-                if let Err(e) = instance.lock().unwrap().on_write_start() {
+                let start_res = instance
+                    .lock()
+                    .map_err(|_| VfsError::new(VfsErrorCode::Eio, "device instance lock poisoned"))
+                    .and_then(|mut inst| inst.on_write_start());
+                if let Err(e) = start_res {
                     WriteKind::Err(vfs_err_to_wasi(e))
                 } else {
                     WriteKind::Device(Arc::clone(instance))

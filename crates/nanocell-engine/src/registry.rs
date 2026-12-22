@@ -269,7 +269,7 @@ impl LazyCommandPre {
         if let Some(resolved) = self.loaded.get() {
             return Ok(resolved.clone());
         }
-        let _guard = self.init_lock.lock().unwrap();
+        let _guard = crate::lock_or_recover(&self.init_lock);
         if let Some(resolved) = self.loaded.get() {
             return Ok(resolved.clone());
         }
@@ -568,7 +568,7 @@ impl EngineRegistry {
         name: impl Into<String>,
         handler: NativeCommandHandler,
     ) {
-        self.entries.write().unwrap().insert(
+        crate::write_or_recover(&self.entries).insert(
             cmd_name.to_string(),
             BinarySpec::NativeCommand {
                 handler,
@@ -579,7 +579,9 @@ impl EngineRegistry {
 
     /// Remove a command from the registry. Returns `true` if an entry existed.
     pub fn unregister(&self, cmd_name: &str) -> bool {
-        self.entries.write().unwrap().remove(cmd_name).is_some()
+        crate::write_or_recover(&self.entries)
+            .remove(cmd_name)
+            .is_some()
     }
 
     /// Dynamically register any third-party WASI 0.3 (`wasm32-wasip3`) Component file exporting
@@ -597,7 +599,7 @@ impl EngineRegistry {
         let (pre, stats) = self.load_child_pre(&comp_name, wasm_path)?;
         let lazy = self.wrap_loaded_pre(&comp_name, pre);
         let custom_prefix = opts.argv_prefix;
-        let mut g = self.entries.write().unwrap();
+        let mut g = crate::write_or_recover(&self.entries);
         g.insert(
             cmd_name.to_string(),
             BinarySpec::Direct {
@@ -638,7 +640,7 @@ impl EngineRegistry {
         let (pre, stats) = self.load_child_pre_bytes(&comp_name, wasm_bytes)?;
         let lazy = self.wrap_loaded_pre(&comp_name, pre);
         let custom_prefix = opts.argv_prefix;
-        let mut g = self.entries.write().unwrap();
+        let mut g = crate::write_or_recover(&self.entries);
         g.insert(
             cmd_name.to_string(),
             BinarySpec::Direct {
@@ -700,7 +702,7 @@ impl EngineRegistry {
         disabled: &[String],
     ) -> Result<Vec<AotLoadStats>> {
         let off = |file: &str| is_wasm_disabled(disabled, file);
-        let mut g = self.entries.write().unwrap();
+        let mut g = crate::write_or_recover(&self.entries);
 
         // 0. Fast native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity)
         for (name, kind) in [
@@ -890,15 +892,18 @@ impl EngineRegistry {
     }
 
     pub fn get(&self, cmd_name: &str) -> Option<BinarySpec> {
-        self.entries.read().unwrap().get(cmd_name).cloned()
+        crate::read_or_recover(&self.entries).get(cmd_name).cloned()
     }
 
     pub fn has(&self, cmd_name: &str) -> bool {
-        self.entries.read().unwrap().contains_key(cmd_name)
+        crate::read_or_recover(&self.entries).contains_key(cmd_name)
     }
 
     pub fn list_commands(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.entries.read().unwrap().keys().cloned().collect();
+        let mut names: Vec<String> = crate::read_or_recover(&self.entries)
+            .keys()
+            .cloned()
+            .collect();
         names.sort();
         names
     }

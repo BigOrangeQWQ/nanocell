@@ -447,14 +447,13 @@ pub async fn run_file(
             detect_bytes(&bytes)
         } else {
             let full = resolve_path(&ctx.cwd, f);
-            let st_res = {
-                let mut vfs = ctx.vfs.lock().unwrap();
+            let st_res = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| {
                 if dereference {
                     vfs.stat(&full)
                 } else {
                     vfs.lstat(&full)
                 }
-            };
+            });
             match st_res {
                 Err(e) => {
                     had_err = true;
@@ -473,11 +472,8 @@ pub async fn run_file(
                         mime_encoding: "binary",
                     },
                     FileType::Symlink => {
-                        let target = ctx
-                            .vfs
-                            .lock()
-                            .unwrap()
-                            .readlink(&full)
+                        let target = crate::lock_vfs(&ctx.vfs)
+                            .and_then(|mut g| g.readlink(&full))
                             .unwrap_or_else(|_| "?".to_string());
                         FileDetection {
                             description: format!("symbolic link to {target}"),
@@ -485,7 +481,9 @@ pub async fn run_file(
                             mime_encoding: "binary",
                         }
                     }
-                    FileType::File => match ctx.vfs.lock().unwrap().read_file(&full) {
+                    FileType::File => match crate::lock_vfs(&ctx.vfs)
+                        .and_then(|mut g| g.read_file(&full))
+                    {
                         Ok(bytes) => detect_bytes(&bytes),
                         Err(e) => {
                             had_err = true;
@@ -710,7 +708,7 @@ pub async fn run_xxd(
                 return 1;
             }
         } else {
-            let read_res = ctx.vfs.lock().unwrap().read_file(&full);
+            let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&full));
             match read_res {
                 Ok(b) => b,
                 Err(e) => {
@@ -839,11 +837,9 @@ pub async fn run_xxd(
 
     if let Some(out_file) = positional.get(1) {
         let full_out = resolve_path(&ctx.cwd, out_file);
-        let write_res = ctx
-            .vfs
-            .lock()
-            .unwrap()
-            .write_file(&full_out, &output_bytes, nanocell_vfs::WriteFileOptions::default());
+        let write_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+            g.write_file(&full_out, &output_bytes, nanocell_vfs::WriteFileOptions::default())
+        });
         if let Err(e) = write_res {
             let _ = stderr_pipe
                 .write_all_async(format!("xxd: {out_file}: {}\n", e.message).as_bytes())

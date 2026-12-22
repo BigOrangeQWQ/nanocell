@@ -94,7 +94,7 @@ impl BytePipe {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let pipe = Self::with_capacity(bytes.len().max(PIPE_HIGH_WATER), None);
         if !bytes.is_empty() {
-            let mut g = pipe.inner.lock().unwrap();
+            let mut g = crate::lock_or_recover(&pipe.inner);
             g.buf.extend(bytes);
         }
         pipe.close_write();
@@ -108,11 +108,11 @@ impl BytePipe {
     }
 
     pub fn had_broken_pipe(&self) -> bool {
-        self.inner.lock().unwrap().broken_pipe
+        crate::lock_or_recover(&self.inner).broken_pipe
     }
 
     pub fn try_write_chunk(&self, data: &[u8]) -> Result<bool, String> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         if g.closed_read {
             g.broken_pipe = true;
             return Err("EPIPE: broken pipe".to_string());
@@ -134,7 +134,7 @@ impl BytePipe {
     /// fail with `WouldBlock`, while external Wasm children still obey 64 KiB async backpressure).
     pub fn try_write_guest_pipe(&self, data: &[u8]) -> Result<(), String> {
         const MAX_GUEST_PIPE_BYTES: usize = 16 * 1024 * 1024;
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         if g.closed_read {
             g.broken_pipe = true;
             return Err("EPIPE: broken pipe".to_string());
@@ -152,7 +152,7 @@ impl BytePipe {
     }
 
     pub fn close_write(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         if !g.closed_write {
             g.closed_write = true;
             if let Some(w) = g.read_waker.take() {
@@ -164,7 +164,7 @@ impl BytePipe {
     }
 
     pub fn close_read(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         g.shared_read = None;
         if !g.closed_read {
             g.closed_read = true;
@@ -177,7 +177,7 @@ impl BytePipe {
     }
 
     pub fn abort(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         g.shared_read = None;
         g.closed_write = true;
         g.closed_read = true;
@@ -192,7 +192,7 @@ impl BytePipe {
     }
 
     pub fn try_read_chunk(&self, max_bytes: usize) -> PipeReadState {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         if let Some((shared, off)) = g.shared_read.as_mut() {
             let slice = shared.as_ref().as_ref();
             if *off < slice.len() {
@@ -234,7 +234,7 @@ impl BytePipe {
 
     /// Poll a chunk asynchronously (for `StreamProducer` on `/dev/fd/<n>` or `/dev/stdin`).
     pub fn poll_read_slice(&self, cx: &mut Context<'_>, dst: &mut [u8]) -> Poll<io::Result<usize>> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         if let Some((shared, off)) = g.shared_read.as_mut() {
             let slice = shared.as_ref().as_ref();
             if *off < slice.len() {
@@ -278,7 +278,7 @@ impl BytePipe {
 
     /// Poll writing bytes asynchronously (for `StreamConsumer` on `/dev/fd/<n>` or `/dev/stdout`).
     pub fn poll_write_slice(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         if g.closed_read {
             g.broken_pipe = true;
             return Poll::Ready(Err(io::Error::new(
@@ -319,7 +319,7 @@ impl BytePipe {
     /// without consuming data) or its write end is closed with no unread data remaining (`false`).
     pub async fn peek_has_data(&self) -> bool {
         std::future::poll_fn(|cx| {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = crate::lock_or_recover(&self.inner);
             let has_shared = g
                 .shared_read
                 .as_ref()
@@ -465,7 +465,7 @@ impl BoundedCapture {
             return;
         }
         let cb = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = crate::lock_or_recover(&self.inner);
             if g.buf.len() < g.max_bytes {
                 let remaining = g.max_bytes - g.buf.len();
                 if data.len() <= remaining {
@@ -486,13 +486,13 @@ impl BoundedCapture {
     }
 
     pub fn snapshot_bytes(&self) -> (Vec<u8>, bool) {
-        let g = self.inner.lock().unwrap();
+        let g = crate::lock_or_recover(&self.inner);
         (g.buf.clone(), g.truncated)
     }
 
     /// Take ownership of the captured bytes without cloning (zero-copy handoff to N-API external buffer).
     pub fn take_bytes(&self) -> (Vec<u8>, bool) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock_or_recover(&self.inner);
         (std::mem::take(&mut g.buf), g.truncated)
     }
 

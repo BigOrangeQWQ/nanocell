@@ -46,3 +46,31 @@ pub use registry::{
     RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS,
     default_toolbox_commands,
 };
+
+/// Lock a [`SharedVfs`], surfacing mutex poisoning as `VfsErrorCode::Eio` instead of panicking.
+pub(crate) fn lock_vfs(
+    vfs: &SharedVfs,
+) -> nanocell_vfs::VfsResult<std::sync::MutexGuard<'_, Box<dyn nanocell_vfs::Vfs>>> {
+    vfs.lock().map_err(|_| {
+        nanocell_vfs::VfsError::new(nanocell_vfs::VfsErrorCode::Eio, "VFS lock poisoned")
+    })
+}
+
+/// Acquire an internal coordination mutex, recovering its guard if a previous holder panicked.
+pub(crate) fn lock_or_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquire a read guard on an internal `RwLock`, recovering cleanly if poisoned.
+pub(crate) fn read_or_recover<T>(
+    rw: &std::sync::RwLock<T>,
+) -> std::sync::RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquire a write guard on an internal `RwLock`, recovering cleanly if poisoned.
+pub(crate) fn write_or_recover<T>(
+    rw: &std::sync::RwLock<T>,
+) -> std::sync::RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|e| e.into_inner())
+}
