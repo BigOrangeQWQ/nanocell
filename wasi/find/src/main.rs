@@ -131,6 +131,11 @@ impl<'a> Parser<'a> {
         tok
     }
 
+    fn require_arg(&mut self, flag: &str) -> Result<&'a str, String> {
+        self.next()
+            .ok_or_else(|| format!("missing argument to `{flag}'"))
+    }
+
     fn parse_comma(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_or()?;
         while self.peek() == Some(",") {
@@ -156,12 +161,10 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 None | Some(")" | "-o" | "-or" | ",") => break,
-                Some("-a" | "-and") => {
-                    self.next();
-                    let right = self.parse_not()?;
-                    left = Expr::And(Box::new(left), Box::new(right));
-                }
-                Some(_) => {
+                Some(tok) => {
+                    if matches!(tok, "-a" | "-and") {
+                        self.next();
+                    }
                     let right = self.parse_not()?;
                     left = Expr::And(Box::new(left), Box::new(right));
                 }
@@ -191,24 +194,16 @@ impl<'a> Parser<'a> {
                 }
                 Ok(expr)
             }
-            "-maxdepth" => {
-                let val = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-maxdepth'".to_string())?;
+            "-maxdepth" | "-mindepth" => {
+                let val = self.require_arg(tok)?;
                 let n: usize = val
                     .parse()
-                    .map_err(|_| format!("invalid argument `{val}' to `-maxdepth'"))?;
-                self.max_depth = Some(n);
-                Ok(Expr::True)
-            }
-            "-mindepth" => {
-                let val = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-mindepth'".to_string())?;
-                let n: usize = val
-                    .parse()
-                    .map_err(|_| format!("invalid argument `{val}' to `-mindepth'"))?;
-                self.min_depth = Some(n);
+                    .map_err(|_| format!("invalid argument `{val}' to `{tok}'"))?;
+                if tok == "-maxdepth" {
+                    self.max_depth = Some(n);
+                } else {
+                    self.min_depth = Some(n);
+                }
                 Ok(Expr::True)
             }
             "-depth" => {
@@ -219,35 +214,17 @@ impl<'a> Parser<'a> {
                 self.follow_links = true;
                 Ok(Expr::True)
             }
-            "-name" => {
-                let pat = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-name'".to_string())?;
-                Ok(Expr::Name(build_glob(pat, false, false)?))
-            }
-            "-iname" => {
-                let pat = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-iname'".to_string())?;
-                Ok(Expr::Name(build_glob(pat, true, false)?))
-            }
-            "-path" | "-wholename" => {
-                let pat = self
-                    .next()
-                    .ok_or_else(|| format!("missing argument to `{tok}'"))?;
-                Ok(Expr::Path(build_glob(pat, false, false)?))
-            }
-            "-ipath" | "-iwholename" => {
-                let pat = self
-                    .next()
-                    .ok_or_else(|| format!("missing argument to `{tok}'"))?;
-                Ok(Expr::Path(build_glob(pat, true, false)?))
+            "-name" | "-iname" | "-path" | "-wholename" | "-ipath" | "-iwholename" => {
+                let pat = self.require_arg(tok)?;
+                let glob = build_glob(pat, tok.starts_with("-i"), false)?;
+                Ok(if matches!(tok, "-name" | "-iname") {
+                    Expr::Name(glob)
+                } else {
+                    Expr::Path(glob)
+                })
             }
             "-type" => {
-                let val = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-type'".to_string())?;
-                let t = match val {
+                let t = match self.require_arg(tok)? {
                     "f" => FileTypeFilter::File,
                     "d" => FileTypeFilter::Dir,
                     "l" => FileTypeFilter::Symlink,
@@ -256,12 +233,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Type(t))
             }
             "-empty" => Ok(Expr::Empty),
-            "-size" => {
-                let val = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-size'".to_string())?;
-                Ok(Expr::Size(parse_size(val)?))
-            }
+            "-size" => Ok(Expr::Size(parse_size(self.require_arg(tok)?)?)),
             "-true" => Ok(Expr::True),
             "-false" => Ok(Expr::False),
             "-print" => Ok(Expr::Print),

@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use lexopt::prelude::*;
 
-use crate::common::{ExtractOptions, cat_member, create_archive, extract_archive, list_archive};
+use crate::common::{
+    ExtractOptions, cat_member, create_archive, extract_archive, list_archive, next_str,
+    write_listing_json,
+};
 
 fn print_help() {
     let _ = writeln!(
@@ -39,14 +42,6 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     }
 }
 
-fn next_str(parser: &mut lexopt::Parser, missing_msg: &str) -> Result<String, String> {
-    parser
-        .value()
-        .map_err(|_| missing_msg.to_string())?
-        .string()
-        .map_err(|e| e.to_string())
-}
-
 fn run_decompress(args: &[String]) -> Result<i32, String> {
     let mut dest_dir = PathBuf::from(".");
     let mut password: Option<String> = None;
@@ -65,22 +60,22 @@ fn run_decompress(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             Short('d') | Long("dir") | Short('o') | Short('C') => {
-                dest_dir = PathBuf::from(next_str(&mut parser, "--dir requires a directory")?);
+                dest_dir = PathBuf::from(next_str(&mut parser, Some("--dir requires a directory"))?);
             }
             Short('p') | Long("password") => {
-                password = Some(next_str(&mut parser, "--password requires a value")?);
+                password = Some(next_str(&mut parser, Some("--password requires a value"))?);
             }
             Short('e') | Long("encoding") => {
-                encoding = Some(next_str(&mut parser, "--encoding requires a value")?);
+                encoding = Some(next_str(&mut parser, Some("--encoding requires a value"))?);
             }
             Long("strip") | Long("strip-components") => {
-                let v = next_str(&mut parser, "--strip requires a number")?;
+                let v = next_str(&mut parser, Some("--strip requires a number"))?;
                 strip_components = v
                     .parse()
                     .map_err(|_| format!("invalid --strip value: '{v}'"))?;
             }
             Long("only") => {
-                filters.push(next_str(&mut parser, "--only requires a glob pattern")?);
+                filters.push(next_str(&mut parser, Some("--only requires a glob pattern"))?);
             }
             Short('y') | Long("yes") => overwrite = true,
             Short('n') | Long("no") => overwrite = false,
@@ -105,6 +100,7 @@ fn run_decompress(args: &[String]) -> Result<i32, String> {
             flatten: false,
             overwrite,
             verbose,
+            to_stdout: false,
             filters: filters.clone(),
         };
         extract_archive(&bytes, Some(arch), &opts)?;
@@ -127,17 +123,17 @@ fn run_compress(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             Short('p') | Long("password") => {
-                password = Some(next_str(&mut parser, "--password requires a value")?);
+                password = Some(next_str(&mut parser, Some("--password requires a value"))?);
             }
             Short('l') | Long("level") => {
-                let v = next_str(&mut parser, "--level requires a number")?;
+                let v = next_str(&mut parser, Some("--level requires a number"))?;
                 level = Some(
                     v.parse()
                         .map_err(|_| format!("invalid --level value: '{v}'"))?,
                 );
             }
             Short('x') | Long("exclude") => {
-                excludes.push(next_str(&mut parser, "--exclude requires a pattern")?);
+                excludes.push(next_str(&mut parser, Some("--exclude requires a pattern"))?);
             }
             Short('y') | Long("yes") | Short('q') | Long("quiet") => {}
             Short('v') | Long("verbose") => verbose = true,
@@ -177,10 +173,10 @@ fn run_list(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             Short('p') | Long("password") => {
-                password = Some(next_str(&mut parser, "--password requires a value")?);
+                password = Some(next_str(&mut parser, Some("--password requires a value"))?);
             }
             Short('e') | Long("encoding") => {
-                encoding = Some(next_str(&mut parser, "--encoding requires a value")?);
+                encoding = Some(next_str(&mut parser, Some("--encoding requires a value"))?);
             }
             Long("json") | Short('j') => json = true,
             Short('t') | Long("tree") => {}
@@ -194,13 +190,7 @@ fn run_list(args: &[String]) -> Result<i32, String> {
     let (fmt, entries) = list_archive(&bytes, Some(&path), password.as_deref(), encoding.as_deref())?;
     let mut stdout = io::stdout().lock();
     if json {
-        let obj = serde_json::json!({
-            "archive": path,
-            "format": fmt.as_str(),
-            "entries": entries,
-        });
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&obj).unwrap())
-            .map_err(|e| e.to_string())?;
+        write_listing_json(&mut stdout, Some(&path), fmt, &entries)?;
     } else {
         for ent in &entries {
             writeln!(stdout, "{}", ent.name).map_err(|e| e.to_string())?;
@@ -219,10 +209,10 @@ fn run_cat(args: &[String]) -> Result<i32, String> {
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
             Short('p') | Long("password") => {
-                password = Some(next_str(&mut parser, "--password requires a value")?);
+                password = Some(next_str(&mut parser, Some("--password requires a value"))?);
             }
             Short('e') | Long("encoding") => {
-                encoding = Some(next_str(&mut parser, "--encoding requires a value")?);
+                encoding = Some(next_str(&mut parser, Some("--encoding requires a value"))?);
             }
             Value(val) => positional.push(val.string().map_err(|e| e.to_string())?),
             other => return Err(other.unexpected().to_string()),

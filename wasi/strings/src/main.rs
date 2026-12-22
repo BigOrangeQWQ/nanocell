@@ -298,6 +298,46 @@ fn write_prefix<W: Write>(
     Ok(())
 }
 
+struct ScannerState<'a> {
+    filename: &'a str,
+    opts: &'a Options,
+    pending: Vec<u8>,
+    start_offset: u64,
+    in_string: bool,
+}
+
+impl<'a> ScannerState<'a> {
+    #[inline(always)]
+    fn feed<W: Write>(&mut self, code: u32, offset: u64, out: &mut W) -> io::Result<bool> {
+        if is_graphic(code, self.opts.encoding, self.opts.include_all_whitespace) {
+            let b = code as u8;
+            if self.in_string {
+                return out.write_all(&[b]).map(|()| true).or_else(handle_write_err);
+            }
+            if self.pending.is_empty() {
+                self.start_offset = offset;
+            }
+            self.pending.push(b);
+            if self.pending.len() >= self.opts.min_len {
+                let res = write_prefix(out, self.filename, self.start_offset, self.opts)
+                    .and_then(|()| out.write_all(&self.pending));
+                self.pending.clear();
+                self.in_string = true;
+                return res.map(|()| true).or_else(handle_write_err);
+            }
+        } else if self.in_string {
+            self.in_string = false;
+            return out
+                .write_all(&self.opts.separator)
+                .map(|()| true)
+                .or_else(handle_write_err);
+        } else {
+            self.pending.clear();
+        }
+        Ok(true)
+    }
+}
+
 /// Stream printable strings from `reader` into `out`.
 /// Returns `Ok(true)` if finished normally, `Ok(false)` if downstream closed (`BrokenPipe`).
 fn scan_stream<R: Read, W: Write>(
@@ -308,9 +348,13 @@ fn scan_stream<R: Read, W: Write>(
 ) -> io::Result<bool> {
     let char_bytes = opts.encoding.char_bytes() as u64;
     let mut address: u64 = 0;
-    let mut pending: Vec<u8> = Vec::with_capacity(opts.min_len.min(4096));
-    let mut start_offset: u64 = 0;
-    let mut in_string = false;
+    let mut state = ScannerState {
+        filename,
+        opts,
+        pending: Vec::with_capacity(opts.min_len.min(4096)),
+        start_offset: 0,
+        in_string: false,
+    };
 
     // Fast path for single-byte encodings (`-e s` / `-e S`): read chunks directly
     // instead of calling `read()` 1 byte at a time.
@@ -326,77 +370,25 @@ fn scan_stream<R: Read, W: Write>(
             for &b in &chunk[..n] {
                 let cur_offset = address;
                 address += 1;
-                if is_graphic(b as u32, opts.encoding, opts.include_all_whitespace) {
-                    if in_string {
-                        if let Err(e) = out.write_all(&[b]) {
-                            return handle_write_err(e);
-                        }
-                    } else {
-                        if pending.is_empty() {
-                            start_offset = cur_offset;
-                        }
-                        pending.push(b);
-                        if pending.len() >= opts.min_len {
-                            if let Err(e) = write_prefix(out, filename, start_offset, opts)
-                                .and_then(|()| out.write_all(&pending))
-                            {
-                                return handle_write_err(e);
-                            }
-                            pending.clear();
-                            in_string = true;
-                        }
-                    }
-                } else if in_string {
-                    if let Err(e) = out.write_all(&opts.separator) {
-                        return handle_write_err(e);
-                    }
-                    in_string = false;
-                } else if !pending.is_empty() {
-                    pending.clear();
+                if !state.feed(b as u32, cur_offset, out)? {
+                    return Ok(false);
                 }
             }
         }
     } else {
         while let Some(code) = read_encoded_char(reader, opts.encoding, &mut address)? {
-            let cur_offset = address - char_bytes;
-            if is_graphic(code, opts.encoding, opts.include_all_whitespace) {
-                let b = code as u8;
-                if in_string {
-                    if let Err(e) = out.write_all(&[b]) {
-                        return handle_write_err(e);
-                    }
-                } else {
-                    if pending.is_empty() {
-                        start_offset = cur_offset;
-                    }
-                    pending.push(b);
-                    if pending.len() >= opts.min_len {
-                        if let Err(e) = write_prefix(out, filename, start_offset, opts)
-                            .and_then(|()| out.write_all(&pending))
-                        {
-                            return handle_write_err(e);
-                        }
-                        pending.clear();
-                        in_string = true;
-                    }
-                }
-            } else if in_string {
-                if let Err(e) = out.write_all(&opts.separator) {
-                    return handle_write_err(e);
-                }
-                in_string = false;
-            } else if !pending.is_empty() {
-                pending.clear();
+            if !state.feed(code, address - char_bytes, out)? {
+                return Ok(false);
             }
         }
     }
 
-    if in_string {
-        if let Err(e) = out.write_all(&opts.separator) {
-            return handle_write_err(e);
-        }
+    if state.in_string {
+        return out
+            .write_all(&opts.separator)
+            .map(|()| true)
+            .or_else(handle_write_err);
     }
-
     Ok(true)
 }
 
@@ -446,50 +438,45 @@ fn run() -> Result<i32, String> {
     let mut out = BufWriter::with_capacity(65536, stdout.lock());
     let mut had_err = false;
 
-    if opts.files.is_empty() {
-        let stdin = io::stdin();
-        let mut reader = BufReader::with_capacity(65536, stdin.lock());
-        match scan_stream(&mut reader, &mut out, "{standard input}", &opts) {
-            Ok(true) => {}
-            Ok(false) => return Ok(0),
-            Err(e) => {
-                let _ = writeln!(io::stderr(), "strings: {{standard input}}: {e}");
-                had_err = true;
-            }
-        }
+    let sources: Vec<Option<&str>> = if opts.files.is_empty() {
+        vec![None]
     } else {
-        for path in &opts.files {
-            match fs::metadata(path) {
+        opts.files.iter().map(|p| Some(p.as_str())).collect()
+    };
+
+    for src in sources {
+        let res = match src {
+            None => {
+                let stdin = io::stdin();
+                let mut reader = BufReader::with_capacity(65536, stdin.lock());
+                scan_stream(&mut reader, &mut out, "{standard input}", &opts)
+            }
+            Some(path) => match fs::metadata(path) {
                 Ok(meta) if meta.is_dir() => {
                     let _ = writeln!(io::stderr(), "strings: Warning: '{path}' is a directory");
                     had_err = true;
                     continue;
                 }
-                Err(e) => {
-                    let _ = writeln!(io::stderr(), "strings: '{path}': {e}");
-                    had_err = true;
-                    continue;
+                Err(e) => Err(e),
+                Ok(_) => File::open(path).and_then(|f| {
+                    let mut reader = BufReader::with_capacity(65536, f);
+                    scan_stream(&mut reader, &mut out, path, &opts)
+                }),
+            },
+        };
+        match res {
+            Ok(true) => {}
+            Ok(false) => return Ok(0),
+            Err(e) => {
+                match src {
+                    None => {
+                        let _ = writeln!(io::stderr(), "strings: {{standard input}}: {e}");
+                    }
+                    Some(p) => {
+                        let _ = writeln!(io::stderr(), "strings: '{p}': {e}");
+                    }
                 }
-                Ok(_) => {}
-            }
-
-            let file = match File::open(path) {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = writeln!(io::stderr(), "strings: '{path}': {e}");
-                    had_err = true;
-                    continue;
-                }
-            };
-
-            let mut reader = BufReader::with_capacity(65536, file);
-            match scan_stream(&mut reader, &mut out, path, &opts) {
-                Ok(true) => {}
-                Ok(false) => return Ok(0),
-                Err(e) => {
-                    let _ = writeln!(io::stderr(), "strings: '{path}': {e}");
-                    had_err = true;
-                }
+                had_err = true;
             }
         }
     }
