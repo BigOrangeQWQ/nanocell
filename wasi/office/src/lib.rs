@@ -4,7 +4,7 @@ pub mod util;
 #[cfg(feature = "docconv")]
 pub mod docconv;
 
-#[cfg(any(feature = "docx", feature = "pptx"))]
+#[cfg(any(feature = "excel", feature = "docx", feature = "pptx"))]
 pub mod ooxml_common;
 
 #[cfg(feature = "excel")]

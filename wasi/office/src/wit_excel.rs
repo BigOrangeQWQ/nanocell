@@ -1,37 +1,27 @@
-#[cfg(target_os = "wasi")]
-#[unsafe(link_section = "nanocell:wit-source")]
-#[used]
-static EMBEDDED_EXCEL_WIT_SOURCE: [u8; include_bytes!("../wit/excel.wit").len()] =
-    *include_bytes!("../wit/excel.wit");
+crate::define_wit_component!(
+    EMBEDDED_EXCEL_WIT_SOURCE,
+    ExcelWitComponent,
+    "excel-exports",
+    "wit/excel.wit"
+);
 
 #[cfg(target_os = "wasi")]
-pub mod bindings {
-    wit_bindgen::generate!({
-        world: "excel-exports",
-        path: "wit/excel.wit",
-        pub_export_macro: true,
-    });
-}
+use bindings::exports::nanocell::office::excel as wit;
 
 #[cfg(target_os = "wasi")]
-pub struct ExcelWitComponent;
-
-#[cfg(target_os = "wasi")]
-impl bindings::exports::nanocell::office::excel::Guest for ExcelWitComponent {
-    async fn info(
-        path: String,
-    ) -> Result<bindings::exports::nanocell::office::excel::WorkbookInfo, String> {
+impl wit::Guest for ExcelWitComponent {
+    async fn info(path: String) -> Result<wit::WorkbookInfo, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let bytes = crate::util::read_input_bytes(&path)?;
         let fmt = crate::detect::detect_format(&bytes, Some(&path));
         let info = crate::excel::inspect_workbook(&bytes, fmt.as_str())?;
-        Ok(bindings::exports::nanocell::office::excel::WorkbookInfo {
+        Ok(wit::WorkbookInfo {
             format: info.format,
             sheet_count: info.sheet_count as u32,
             sheets: info
                 .sheets
                 .into_iter()
-                .map(|s| bindings::exports::nanocell::office::excel::SheetInfo {
+                .map(|s| wit::SheetInfo {
                     name: s.name,
                     rows: s.rows as u32,
                     cols: s.cols as u32,
@@ -46,7 +36,7 @@ impl bindings::exports::nanocell::office::excel::Guest for ExcelWitComponent {
         sheet: Option<String>,
         range: Option<String>,
         limit: Option<u32>,
-    ) -> Result<bindings::exports::nanocell::office::excel::SheetRows, String> {
+    ) -> Result<wit::SheetRows, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let bytes = crate::util::read_input_bytes(&path)?;
         let (sname, rows) = crate::excel::extract_sheet_rows(
@@ -56,27 +46,10 @@ impl bindings::exports::nanocell::office::excel::Guest for ExcelWitComponent {
             limit.map(|n| n as usize),
         )?;
         let str_rows = rows
-            .into_iter()
-            .map(|r| {
-                r.into_iter()
-                    .map(|cell| match cell {
-                        calamine::Data::Empty => String::new(),
-                        calamine::Data::String(s) => s,
-                        calamine::Data::Int(i) => i.to_string(),
-                        calamine::Data::Float(f) => {
-                            if f.fract() == 0.0 && f.abs() < 1e15 {
-                                format!("{}", f as i64)
-                            } else {
-                                f.to_string()
-                            }
-                        }
-                        calamine::Data::Bool(b) => if b { "true" } else { "false" }.to_string(),
-                        other => format!("{other}"),
-                    })
-                    .collect()
-            })
+            .iter()
+            .map(|r| r.iter().map(crate::excel::data_to_string).collect())
             .collect();
-        Ok(bindings::exports::nanocell::office::excel::SheetRows {
+        Ok(wit::SheetRows {
             sheet: sname,
             rows: str_rows,
         })
@@ -113,10 +86,7 @@ impl bindings::exports::nanocell::office::excel::Guest for ExcelWitComponent {
         sheet: Option<String>,
     ) -> Result<u32, String> {
         nanocell_wasi_init_cwd::init_cwd();
-        let mut raw_inputs = Vec::with_capacity(inputs.len());
-        for p in &inputs {
-            raw_inputs.push(crate::util::read_input_bytes(p)?);
-        }
+        let raw_inputs = crate::util::read_all_inputs(&inputs)?;
         let (merged, count) = crate::excel::merge_workbooks(
             &raw_inputs,
             mode.as_deref().unwrap_or("sheets"),

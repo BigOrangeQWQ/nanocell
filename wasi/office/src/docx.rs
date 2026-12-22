@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 
 use lexopt::prelude::*;
 use quick_xml::events::Event;
@@ -7,12 +7,13 @@ use quick_xml::Reader as XmlReader;
 use serde::{Deserialize, Serialize};
 
 use crate::ooxml_common::{
-    OoxmlMetadata as DocxMetadata, parse_core_properties, replace_placeholders_in_xml_paragraphs,
+    OoxmlMetadata as DocxMetadata, list_zip_media, load_core_metadata, read_zip_entry,
+    replace_placeholders_in_xml_paragraphs, transform_zip, write_zip_entries,
 };
 use crate::util::{
-    extract_zip_media, format_md_table, lexopt_next_str, lexopt_val_str, load_template_vars,
-    read_input_bytes, write_bytes_output, write_text_output, xml_attr_str, xml_escape,
-    xml_general_ref_str,
+    extract_zip_media, format_md_table, lexopt_next_str, lexopt_val_str, parse_file_and_json,
+    parse_file_and_out, parse_template_args, read_input_bytes, write_bytes_output,
+    write_json_output, write_text_output, xml_attr_str, xml_escape, xml_general_ref_str,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,35 +144,11 @@ pub fn parse_docx(bytes: &[u8], include_revisions: bool) -> Result<DocxDocument,
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| format!("failed to open docx archive: {e}"))?;
 
-    let mut media_files = Vec::new();
-    for i in 0..archive.len() {
-        if let Ok(f) = archive.by_index_raw(i)
-            && let Ok(name) = f.name()
-            && name.starts_with("word/media/")
-            && !f.is_dir()
-        {
-            media_files.push(name.trim_start_matches("word/media/").to_string());
-        }
-    }
-    media_files.sort();
-
-    let metadata = match archive.by_name("docProps/core.xml") {
-        Ok(mut f) => {
-            let mut xml = Vec::new();
-            let _ = f.read_to_end(&mut xml);
-            parse_core_properties(&xml)
-        }
-        Err(_) => DocxMetadata::default(),
-    };
-
-    let comments = match archive.by_name("word/comments.xml") {
-        Ok(mut f) => {
-            let mut xml = Vec::new();
-            let _ = f.read_to_end(&mut xml);
-            parse_comments_xml(&xml)
-        }
-        Err(_) => Vec::new(),
-    };
+    let media_files = list_zip_media(&mut archive, "word/media/");
+    let metadata = load_core_metadata(&mut archive);
+    let comments = read_zip_entry(&mut archive, "word/comments.xml")
+        .map(|xml| parse_comments_xml(&xml))
+        .unwrap_or_default();
 
     let mut doc_xml = Vec::new();
     archive
@@ -211,6 +188,34 @@ fn parse_document_xml(xml: &[u8], include_revisions: bool) -> Result<Vec<DocxBlo
 
     loop {
         match rdr.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e))
+                if in_p && matches!(e.local_name().as_ref(), "pStyle" | "outlineLvl" | "numPr") =>
+            {
+                match e.local_name().as_ref() {
+                    "numPr" => p_is_list = true,
+                    "pStyle" => {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == "val"
+                                && let Some(v) = xml_attr_str(&a)
+                            {
+                                p_heading = p_heading.or_else(|| heading_level_from_style(&v));
+                            }
+                        }
+                    }
+                    "outlineLvl" => {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == "val"
+                                && let Some(v) = xml_attr_str(&a)
+                                && let Ok(lvl) = v.parse::<u8>()
+                                && lvl < 6
+                            {
+                                p_heading = p_heading.or(Some(lvl + 1));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 "tbl" => {
                     tbl_depth += 1;
@@ -218,84 +223,26 @@ fn parse_document_xml(xml: &[u8], include_revisions: bool) -> Result<Vec<DocxBlo
                         cur_table.clear();
                     }
                 }
-                "tr" if tbl_depth == 1 => {
-                    cur_row.clear();
-                }
-                "tc" if tbl_depth == 1 => {
-                    cur_cell_paras.clear();
-                }
+                "tr" if tbl_depth == 1 => cur_row.clear(),
+                "tc" if tbl_depth == 1 => cur_cell_paras.clear(),
                 "p" => {
                     in_p = true;
                     p_text.clear();
                     p_heading = None;
                     p_is_list = false;
                 }
-                "numPr" if in_p => {
-                    p_is_list = true;
-                }
-                "pStyle" if in_p => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == "val"
-                            && let Some(v) = xml_attr_str(&a)
-                        {
-                            p_heading = p_heading.or_else(|| heading_level_from_style(&v));
-                        }
-                    }
-                }
-                "outlineLvl" if in_p => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == "val"
-                            && let Some(v) = xml_attr_str(&a)
-                            && let Ok(lvl) = v.parse::<u8>()
-                            && lvl < 6
-                        {
-                            p_heading = p_heading.or(Some(lvl + 1));
-                        }
-                    }
-                }
-                "del" if in_p => {
-                    in_del = true;
-                }
-                "t" if in_p => {
-                    in_t = true;
-                }
-                "delText" if in_p => {
-                    in_del_text = true;
-                }
+                "del" if in_p => in_del = true,
+                "t" if in_p => in_t = true,
+                "delText" if in_p => in_del_text = true,
                 _ => {}
             },
-            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "pStyle" if in_p => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == "val"
-                            && let Some(v) = xml_attr_str(&a)
-                        {
-                            p_heading = p_heading.or_else(|| heading_level_from_style(&v));
-                        }
-                    }
+            Ok(Event::Empty(e)) if in_p && (!in_del || include_revisions) => {
+                match e.local_name().as_ref() {
+                    "tab" => p_text.push('\t'),
+                    "br" | "cr" => p_text.push('\n'),
+                    _ => {}
                 }
-                "outlineLvl" if in_p => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == "val"
-                            && let Some(v) = xml_attr_str(&a)
-                            && let Ok(lvl) = v.parse::<u8>()
-                            && lvl < 6
-                        {
-                            p_heading = p_heading.or(Some(lvl + 1));
-                        }
-                    }
-                }
-                "numPr" if in_p => {
-                    p_is_list = true;
-                }
-                "tab" if in_p && (!in_del || include_revisions) => {
-                    p_text.push('\t');
-                }
-                "br" | "cr" if in_p && (!in_del || include_revisions) => {
-                    p_text.push('\n');
-                }
-                _ => {}
-            },
+            }
             Ok(Event::Text(t)) if in_p => {
                 if in_t && !in_del {
                     p_text.push_str(&t.xml10_content());
@@ -458,36 +405,18 @@ pub fn apply_docx_template(
     docx_bytes: &[u8],
     vars: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(docx_bytes))
-        .map_err(|e| format!("failed to open docx template: {e}"))?;
-    let mut out_cursor = Cursor::new(Vec::new());
-    {
-        let mut zw = zip::ZipWriter::new(&mut out_cursor);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for i in 0..archive.len() {
-            let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
-            if f.is_dir() {
-                continue;
-            }
-            let name = f.name().map(|c| c.into_owned()).unwrap_or_default();
-            let mut data = Vec::new();
-            f.read_to_end(&mut data).map_err(|e| e.to_string())?;
-            let is_target_xml = name == "word/document.xml"
-                || (name.starts_with("word/header") && name.ends_with(".xml"))
-                || (name.starts_with("word/footer") && name.ends_with(".xml"));
-            if is_target_xml && let Ok(text) = String::from_utf8(data.clone()) {
-                let replaced = replace_placeholders_in_xml_paragraphs(
-                    &text, "<w:p", "</w:p>", "<w:t", "</w:t>", vars,
-                );
-                data = replaced.into_bytes();
-            }
-            zw.start_file(name, options).map_err(|e| e.to_string())?;
-            zw.write_all(&data).map_err(|e| e.to_string())?;
+    transform_zip(docx_bytes, |name, data| {
+        let is_target = name == "word/document.xml"
+            || (name.starts_with("word/header") && name.ends_with(".xml"))
+            || (name.starts_with("word/footer") && name.ends_with(".xml"));
+        if is_target && let Ok(text) = std::str::from_utf8(&data) {
+            return Ok(
+                replace_placeholders_in_xml_paragraphs(text, "<w:p", "</w:p>", "<w:t", "</w:t>", vars)
+                    .into_bytes(),
+            );
         }
-        zw.finish().map_err(|e| e.to_string())?;
-    }
-    Ok(out_cursor.into_inner())
+        Ok(data)
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -725,38 +654,26 @@ pub fn create_docx_from_input(
   <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/></w:style>
 </w:styles>"#;
 
-    let mut out_cursor = Cursor::new(Vec::new());
-    {
-        let mut zw = zip::ZipWriter::new(&mut out_cursor);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for (name, content) in [
-            ("[Content_Types].xml", content_types.as_bytes()),
-            ("_rels/.rels", root_rels.as_bytes()),
-            ("docProps/core.xml", core_xml.as_bytes()),
-            ("word/document.xml", document_xml.as_bytes()),
-            ("word/styles.xml", styles_xml.as_bytes()),
-            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
-        ] {
-            zw.start_file(name, options).map_err(|e| e.to_string())?;
-            zw.write_all(content).map_err(|e| e.to_string())?;
-        }
-        zw.finish().map_err(|e| e.to_string())?;
-    }
-    Ok(out_cursor.into_inner())
+    write_zip_entries([
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("docProps/core.xml", core_xml.as_bytes()),
+        ("word/document.xml", document_xml.as_bytes()),
+        ("word/styles.xml", styles_xml.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+    ])
 }
 
-pub fn print_help() {
-    let _ = write_text_output(
-        None,
-        "Usage: docx <subcommand> [options]\n\n\
+const HELP_TEXT: &str = "Usage: docx <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 info     <file> [--json]\n\
          \x20 read     <file> [--format md|text|json] [--comments] [--revisions] [--extract-images <dir>] [-o <out>]\n\
          \x20 create   <out.docx> --from <in.md|in.json|-> [--title \"...\"]\n\
          \x20 template <in.docx> -o <out.docx> [--vars vars.json] [--var key=val]\n\n\
-         Classic aliases: docx2txt <file> [-o <out>], doc2txt <file> [-o <out>]\n",
-    );
+         Classic aliases: docx2txt <file> [-o <out>], doc2txt <file> [-o <out>]\n";
+
+pub fn print_help() {
+    let _ = write_text_output(None, HELP_TEXT);
 }
 
 pub fn run_docx(args: &[String]) -> Result<i32, String> {
@@ -774,48 +691,25 @@ pub fn run_docx(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_docx2txt(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("docx2txt: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: docx2txt <file> [-o <out.txt>]\n")?;
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("docx2txt: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "docx2txt: missing input file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    let doc = parse_docx(&bytes, false)?;
+    let Some((path, out)) =
+        parse_file_and_out(args, "docx2txt", "Usage: docx2txt <file> [-o <out.txt>]\n", false)?
+    else {
+        return Ok(0);
+    };
+    let doc = parse_docx(&read_input_bytes(&path)?, false)?;
     write_text_output(out.as_deref(), &render_docx_text(&doc, false))?;
     Ok(0)
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut json = false;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("docx info: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: docx info <file> [--json]\n")?;
-                return Ok(0);
-            }
-            Long("json") => json = true,
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("docx info: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "docx info: missing input file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    let info = inspect_docx(&bytes)?;
+    let Some((path, json)) =
+        parse_file_and_json(args, "docx info", "Usage: docx info <file> [--json]\n")?
+    else {
+        return Ok(0);
+    };
+    let info = inspect_docx(&read_input_bytes(&path)?)?;
     if json {
-        let s = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
-        write_text_output(None, &format!("{s}\n"))?;
+        write_json_output(None, &info)?;
     } else {
         let mut out = format!(
             "Format: docx\nParagraphs: {}\nTables: {}\nComments: {}\nMedia: {}\n",
@@ -912,38 +806,10 @@ fn run_create(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_template(args: &[String]) -> Result<i32, String> {
-    let mut in_path: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut vars_file: Option<String> = None;
-    let mut inline_vars: Vec<(String, String)> = Vec::new();
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| format!("docx template: {e}"))?
-    {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Long("vars") => vars_file = Some(lexopt_next_str(&mut parser)?),
-            Long("var") => {
-                let raw = lexopt_next_str(&mut parser)?;
-                let (k, v) = raw
-                    .split_once('=')
-                    .ok_or_else(|| format!("--var expects key=value, got '{raw}'"))?;
-                inline_vars.push((k.to_string(), v.to_string()));
-            }
-            Value(val) => in_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("docx template: {}", other.unexpected())),
-        }
-    }
-    let src = in_path.ok_or_else(|| "docx template: missing input .docx path".to_string())?;
-    let dest = out_path.ok_or_else(|| "docx template: missing -o <out.docx>".to_string())?;
-    let vars = load_template_vars(vars_file.as_deref(), &inline_vars)?;
-    let bytes = read_input_bytes(&src)?;
-    let rendered = apply_docx_template(&bytes, &vars)?;
-    write_bytes_output(Some(&dest), &rendered)?;
+    let Some(t) = parse_template_args(args, "docx template", HELP_TEXT, false)? else {
+        return Ok(0);
+    };
+    let rendered = apply_docx_template(&read_input_bytes(&t.input)?, &t.vars)?;
+    write_bytes_output(Some(&t.output), &rendered)?;
     Ok(0)
 }

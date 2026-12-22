@@ -1,30 +1,20 @@
-#[cfg(target_os = "wasi")]
-#[unsafe(link_section = "nanocell:wit-source")]
-#[used]
-static EMBEDDED_IMAGE_WIT_SOURCE: [u8; include_bytes!("../wit/image.wit").len()] =
-    *include_bytes!("../wit/image.wit");
+crate::define_wit_component!(
+    EMBEDDED_IMAGE_WIT_SOURCE,
+    ImageWitComponent,
+    "image-exports",
+    "wit/image.wit"
+);
 
 #[cfg(target_os = "wasi")]
-pub mod bindings {
-    wit_bindgen::generate!({
-        world: "image-exports",
-        path: "wit/image.wit",
-        pub_export_macro: true,
-    });
-}
+use bindings::exports::nanocell::office::image as wit;
 
 #[cfg(target_os = "wasi")]
-pub struct ImageWitComponent;
-
-#[cfg(target_os = "wasi")]
-impl bindings::exports::nanocell::office::image::Guest for ImageWitComponent {
-    async fn info(
-        path: String,
-    ) -> Result<bindings::exports::nanocell::office::image::ImageInfo, String> {
+impl wit::Guest for ImageWitComponent {
+    async fn info(path: String) -> Result<wit::ImageInfo, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let bytes = crate::util::read_input_bytes(&path)?;
         let info = crate::img::inspect_image(&bytes)?;
-        Ok(bindings::exports::nanocell::office::image::ImageInfo {
+        Ok(wit::ImageInfo {
             format: info.format,
             width: info.width,
             height: info.height,
@@ -65,30 +55,24 @@ impl bindings::exports::nanocell::office::image::Guest for ImageWitComponent {
 
     async fn images_to_pdf(inputs: Vec<String>, output: String) -> Result<u32, String> {
         nanocell_wasi_init_cwd::init_cwd();
-        let mut raw = Vec::with_capacity(inputs.len());
-        for p in &inputs {
-            raw.push(crate::util::read_input_bytes(p)?);
-        }
+        let raw = crate::util::read_all_inputs(&inputs)?;
         let pdf = crate::img::images_to_pdf_bytes(&raw)?;
         crate::util::write_bytes_output(Some(&output), &pdf)?;
         Ok(inputs.len() as u32)
     }
 
-    async fn generate_qr(
-        text: String,
-        output: String,
-        size: Option<u32>,
-    ) -> Result<u64, String> {
+    async fn generate_qr(text: String, output: String, size: Option<u32>) -> Result<u64, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let dim = size.unwrap_or(256);
-        if output.to_ascii_lowercase().ends_with(".png") {
+        let len = if output.to_ascii_lowercase().ends_with(".png") {
             let png = crate::img::generate_qr_png(&text, dim)?;
             crate::util::write_bytes_output(Some(&output), &png)?;
-            Ok(png.len() as u64)
+            png.len()
         } else {
             let svg = crate::img::generate_qr_svg(&text, dim)?;
             crate::util::write_text_output(Some(&output), &svg)?;
-            Ok(svg.len() as u64)
-        }
+            svg.len()
+        };
+        Ok(len as u64)
     }
 }

@@ -3,7 +3,8 @@ use serde::Serialize;
 
 use crate::detect::{OfficeFormat, detect_format};
 use crate::util::{
-    extract_zip_media, lexopt_next_str, lexopt_val_str, read_input_bytes, write_text_output,
+    extract_zip_media, lexopt_next_str, lexopt_val_str, parse_file_and_json, read_input_bytes,
+    write_json_output, write_text_output,
 };
 
 #[derive(Debug, Serialize)]
@@ -13,6 +14,31 @@ struct Office2MdJson {
     markdown: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     extracted_images: Vec<String>,
+}
+
+pub fn convert_to_markdown(
+    fmt: OfficeFormat,
+    bytes: &[u8],
+    pages_or_slides: Option<&str>,
+    sheet: Option<&str>,
+    path_hint: &str,
+) -> Result<String, String> {
+    match fmt {
+        OfficeFormat::Pdf => crate::pdf::to_markdown(bytes, pages_or_slides),
+        OfficeFormat::Docx => crate::docx::to_markdown(bytes),
+        OfficeFormat::Pptx => crate::pptx::to_markdown(bytes, pages_or_slides),
+        OfficeFormat::Xlsx | OfficeFormat::Xls | OfficeFormat::Ods => {
+            crate::excel::to_markdown(bytes, sheet)
+        }
+        OfficeFormat::Doc => crate::legacy::doc_to_markdown(bytes),
+        OfficeFormat::Ppt => crate::legacy::ppt_to_markdown(bytes, pages_or_slides),
+        OfficeFormat::Html => crate::docconv::html_to_markdown(bytes),
+        OfficeFormat::Rtf => crate::docconv::rtf_to_markdown(bytes),
+        OfficeFormat::Odt => crate::docconv::odt_to_markdown(bytes),
+        OfficeFormat::Unknown => Err(format!(
+            "unsupported or unrecognized document format for '{path_hint}'"
+        )),
+    }
 }
 
 pub fn print_office_help() {
@@ -44,62 +70,40 @@ pub fn run_office(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_office_info(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut json = false;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| format!("office info: {e}"))?
-    {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: office info <file> [--json]\n")?;
-                return Ok(0);
-            }
-            Long("json") => json = true,
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("office info: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "office info: missing input file".to_string())?;
+    let Some((path, json)) =
+        parse_file_and_json(args, "office info", "Usage: office info <file> [--json]\n")?
+    else {
+        return Ok(0);
+    };
     let bytes = read_input_bytes(&path)?;
     let fmt = detect_format(&bytes, Some(&path));
 
-    let forward_args: Vec<String> = if json {
-        vec![path.clone(), "--json".to_string()]
-    } else {
-        vec![path.clone()]
+    let forward_args = |sub: &str| {
+        let mut a = vec![sub.to_string(), path.clone()];
+        if json {
+            a.push("--json".to_string());
+        }
+        a
     };
 
     match fmt {
-        OfficeFormat::Pdf => crate::pdf::run_pdfinfo(&forward_args),
-        OfficeFormat::Docx => {
-            let mut a = vec!["info".to_string()];
-            a.extend(forward_args);
-            crate::docx::run_docx(&a)
+        OfficeFormat::Pdf => {
+            let a = if json { vec![path, "--json".to_string()] } else { vec![path] };
+            crate::pdf::run_pdfinfo(&a)
         }
-        OfficeFormat::Pptx => {
-            let mut a = vec!["info".to_string()];
-            a.extend(forward_args);
-            crate::pptx::run_pptx(&a)
-        }
+        OfficeFormat::Docx => crate::docx::run_docx(&forward_args("info")),
+        OfficeFormat::Pptx => crate::pptx::run_pptx(&forward_args("info")),
         OfficeFormat::Xlsx | OfficeFormat::Xls | OfficeFormat::Ods => {
-            let mut a = vec!["info".to_string()];
-            a.extend(forward_args);
-            crate::excel::run_xlsx(&a)
+            crate::excel::run_xlsx(&forward_args("info"))
         }
         OfficeFormat::Doc => {
             let info = crate::legacy::inspect_legacy_doc(&bytes)?;
             if json {
-                let s = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
-                write_text_output(None, &format!("{s}\n"))?;
+                write_json_output(None, &info)?;
             } else {
                 write_text_output(
                     None,
-                    &format!(
-                        "Format: doc\nParagraphs: {}\nCharacters: {}\n",
-                        info.paragraphs, info.chars
-                    ),
+                    &format!("Format: doc\nParagraphs: {}\nCharacters: {}\n", info.paragraphs, info.chars),
                 )?;
             }
             Ok(0)
@@ -107,34 +111,32 @@ pub fn run_office_info(args: &[String]) -> Result<i32, String> {
         OfficeFormat::Ppt => {
             let info = crate::legacy::parse_legacy_ppt(&bytes, None)?;
             if json {
-                let s = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
-                write_text_output(None, &format!("{s}\n"))?;
+                write_json_output(None, &info)?;
             } else {
-                write_text_output(
-                    None,
-                    &format!("Format: ppt\nSlides: {}\n", info.slide_count),
-                )?;
+                write_text_output(None, &format!("Format: ppt\nSlides: {}\n", info.slide_count))?;
             }
             Ok(0)
         }
         OfficeFormat::Html | OfficeFormat::Rtf | OfficeFormat::Odt => {
-            let md = match fmt {
-                OfficeFormat::Html => crate::docconv::html_to_markdown(&bytes)?,
-                OfficeFormat::Rtf => crate::docconv::rtf_to_markdown(&bytes)?,
-                OfficeFormat::Odt => crate::docconv::odt_to_markdown(&bytes)?,
-                _ => unreachable!(),
-            };
+            let md = convert_to_markdown(fmt, &bytes, None, None, &path)?;
             if json {
-                let obj = serde_json::json!({
-                    "format": fmt.as_str(),
-                    "bytes": bytes.len(),
-                    "chars": md.chars().count(),
-                });
-                write_text_output(None, &format!("{}\n", serde_json::to_string_pretty(&obj).unwrap()))?;
+                write_json_output(
+                    None,
+                    &serde_json::json!({
+                        "format": fmt.as_str(),
+                        "bytes": bytes.len(),
+                        "chars": md.chars().count(),
+                    }),
+                )?;
             } else {
                 write_text_output(
                     None,
-                    &format!("Format: {}\nBytes: {}\nCharacters: {}\n", fmt.as_str(), bytes.len(), md.chars().count()),
+                    &format!(
+                        "Format: {}\nBytes: {}\nCharacters: {}\n",
+                        fmt.as_str(),
+                        bytes.len(),
+                        md.chars().count()
+                    ),
                 )?;
             }
             Ok(0)
@@ -155,10 +157,7 @@ pub fn run_office2md(args: &[String]) -> Result<i32, String> {
     let mut out: Option<String> = None;
     let mut parser = lexopt::Parser::from_args(args);
 
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| format!("office2md: {e}"))?
-    {
+    while let Some(arg) = parser.next().map_err(|e| format!("office2md: {e}"))? {
         match arg {
             Short('h') | Long("help") => {
                 write_text_output(
@@ -183,61 +182,38 @@ pub fn run_office2md(args: &[String]) -> Result<i32, String> {
     let fmt = detect_format(&bytes, Some(&path));
 
     let mut extracted_images = Vec::new();
-    let slide_sel = slides.as_deref().or(pages.as_deref());
-
-    let markdown = match fmt {
-        OfficeFormat::Pdf => {
-            if let Some(dir) = extract_images.as_deref() {
-                // Delegate image extraction through pdf subcommand
-                let mut img_args = vec![
-                    "images".to_string(),
-                    path.clone(),
-                    "-o".to_string(),
-                    dir.to_string(),
-                ];
+    if let Some(dir) = extract_images.as_deref() {
+        match fmt {
+            OfficeFormat::Pdf => {
+                let mut img_args = vec!["images".to_string(), path.clone(), "-o".to_string(), dir.to_string()];
                 if let Some(p) = &pages {
                     img_args.push("--pages".to_string());
                     img_args.push(p.clone());
                 }
                 let _ = crate::pdf::run_pdf(&img_args);
             }
-            crate::pdf::to_markdown(&bytes, pages.as_deref())?
+            OfficeFormat::Docx => extracted_images = extract_zip_media(&bytes, "word/media/", dir)?,
+            OfficeFormat::Pptx => extracted_images = extract_zip_media(&bytes, "ppt/media/", dir)?,
+            _ => {}
         }
-        OfficeFormat::Docx => {
-            if let Some(dir) = extract_images.as_deref() {
-                extracted_images = extract_zip_media(&bytes, "word/media/", dir)?;
-            }
-            crate::docx::to_markdown(&bytes)?
-        }
-        OfficeFormat::Pptx => {
-            if let Some(dir) = extract_images.as_deref() {
-                extracted_images = extract_zip_media(&bytes, "ppt/media/", dir)?;
-            }
-            crate::pptx::to_markdown(&bytes, slide_sel)?
-        }
-        OfficeFormat::Xlsx | OfficeFormat::Xls | OfficeFormat::Ods => {
-            crate::excel::to_markdown(&bytes, sheet.as_deref())?
-        }
-        OfficeFormat::Doc => crate::legacy::doc_to_markdown(&bytes)?,
-        OfficeFormat::Ppt => crate::legacy::ppt_to_markdown(&bytes, slide_sel)?,
-        OfficeFormat::Html => crate::docconv::html_to_markdown(&bytes)?,
-        OfficeFormat::Rtf => crate::docconv::rtf_to_markdown(&bytes)?,
-        OfficeFormat::Odt => crate::docconv::odt_to_markdown(&bytes)?,
-        OfficeFormat::Unknown => {
-            return Err(format!(
-                "office2md: unsupported or unrecognized document format for '{path}'"
-            ));
-        }
+    }
+
+    let range_sel = if fmt == OfficeFormat::Pdf {
+        pages.as_deref()
+    } else {
+        slides.as_deref().or(pages.as_deref())
     };
+    let markdown = convert_to_markdown(fmt, &bytes, range_sel, sheet.as_deref(), &path)?;
 
     if json {
-        let payload = Office2MdJson {
-            format: fmt.as_str().to_string(),
-            markdown,
-            extracted_images,
-        };
-        let s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        write_text_output(out.as_deref(), &format!("{s}\n"))?;
+        write_json_output(
+            out.as_deref(),
+            &Office2MdJson {
+                format: fmt.as_str().to_string(),
+                markdown,
+                extracted_images,
+            },
+        )?;
     } else {
         write_text_output(out.as_deref(), &markdown)?;
     }

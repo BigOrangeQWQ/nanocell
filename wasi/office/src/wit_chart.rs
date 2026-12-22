@@ -1,27 +1,19 @@
-#[cfg(target_os = "wasi")]
-#[unsafe(link_section = "nanocell:wit-source")]
-#[used]
-static EMBEDDED_CHART_WIT_SOURCE: [u8; include_bytes!("../wit/chart.wit").len()] =
-    *include_bytes!("../wit/chart.wit");
+crate::define_wit_component!(
+    EMBEDDED_CHART_WIT_SOURCE,
+    ChartWitComponent,
+    "chart-exports",
+    "wit/chart.wit"
+);
 
 #[cfg(target_os = "wasi")]
-pub mod bindings {
-    wit_bindgen::generate!({
-        world: "chart-exports",
-        path: "wit/chart.wit",
-        pub_export_macro: true,
-    });
-}
+use bindings::exports::nanocell::office::chart as wit;
 
 #[cfg(target_os = "wasi")]
-pub struct ChartWitComponent;
-
-#[cfg(target_os = "wasi")]
-impl bindings::exports::nanocell::office::chart::Guest for ChartWitComponent {
+impl wit::Guest for ChartWitComponent {
     async fn render_svg(
         kind: String,
         labels: Vec<String>,
-        series: Vec<bindings::exports::nanocell::office::chart::DataSeries>,
+        series: Vec<wit::DataSeries>,
         title: Option<String>,
         width: Option<u32>,
         height: Option<u32>,

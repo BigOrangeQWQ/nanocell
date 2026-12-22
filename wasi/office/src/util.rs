@@ -1,6 +1,73 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
+use std::process;
+use std::str::FromStr;
+
+use lexopt::prelude::*;
+
+/// Standard multicall binary entry point for all WASI/CLI binaries in `wasi/office/src/bin/`.
+pub fn run_multicall_main(
+    default_name: &str,
+    dispatch: impl FnOnce(&str, &[String]) -> Result<i32, String>,
+) {
+    nanocell_wasi_init_cwd::init_cwd();
+    let argv: Vec<String> = std::env::args().collect();
+    let invoked = argv
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or(default_name);
+    let args = if argv.len() > 1 { &argv[1..] } else { &[] };
+
+    match dispatch(invoked, args) {
+        Ok(0) => {}
+        Ok(code) => process::exit(code),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            process::exit(1);
+        }
+    }
+}
+
+/// Define a WASI 0.3 WIT component module's embedded WIT source section, `bindings` module,
+/// and unit component struct.
+#[macro_export]
+macro_rules! define_wit_component {
+    ($static_name:ident, $component:ident, $world:literal, $wit_path:literal) => {
+        #[cfg(target_os = "wasi")]
+        #[unsafe(link_section = "nanocell:wit-source")]
+        #[used]
+        static $static_name: [u8; include_bytes!(concat!("../", $wit_path)).len()] =
+            *include_bytes!(concat!("../", $wit_path));
+
+        #[cfg(target_os = "wasi")]
+        pub mod bindings {
+            wit_bindgen::generate!({
+                world: $world,
+                path: $wit_path,
+                pub_export_macro: true,
+            });
+        }
+
+        #[cfg(target_os = "wasi")]
+        pub struct $component;
+    };
+}
+
+/// Spawn a local async task that writes `items` into a fresh `wit_stream` and returns its reader.
+#[macro_export]
+macro_rules! spawn_wit_stream {
+    ($bindings:ident, $items:expr) => {{
+        let (mut tx, rx) = $bindings::wit_stream::new();
+        let items = $items;
+        wit_bindgen::spawn_local(async move {
+            let _ = tx.write_all(items).await;
+        });
+        rx
+    }};
+}
 
 /// Read raw bytes from `path` (or stdin if `path == "-"`).
 pub fn read_raw_bytes(path: &str) -> Result<Vec<u8>, String> {
@@ -20,6 +87,11 @@ pub fn read_raw_bytes(path: &str) -> Result<Vec<u8>, String> {
 pub fn read_input_bytes(path: &str) -> Result<Vec<u8>, String> {
     let raw = read_raw_bytes(path)?;
     maybe_decompress(raw)
+}
+
+/// Read and transparently decompress a list of input file paths.
+pub fn read_all_inputs(paths: &[String]) -> Result<Vec<Vec<u8>>, String> {
+    paths.iter().map(|p| read_input_bytes(p)).collect()
 }
 
 /// Transparently decompress standalone zstd / bzip2 / gzip frames while leaving
@@ -59,6 +131,31 @@ pub fn maybe_decompress(data: Vec<u8>) -> Result<Vec<u8>, String> {
 /// Write UTF-8 text to a file path or stdout (when `out_path` is `None` or `Some("-")`).
 pub fn write_text_output(out_path: Option<&str>, text: &str) -> Result<(), String> {
     write_bytes_output(out_path, text.as_bytes())
+}
+
+/// Serialize `value` as pretty JSON followed by a trailing newline and write to `out_path` or stdout.
+pub fn write_json_output<T: serde::Serialize>(
+    out_path: Option<&str>,
+    value: &T,
+) -> Result<(), String> {
+    let s = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    write_text_output(out_path, &format!("{s}\n"))
+}
+
+/// Decode UTF-16LE bytes (ignoring a trailing odd byte if any) via `encoding_rs`.
+pub fn decode_utf16le(bytes: &[u8]) -> String {
+    encoding_rs::UTF_16LE
+        .decode_without_bom_handling(&bytes[..bytes.len() & !1])
+        .0
+        .into_owned()
+}
+
+/// Decode UTF-16BE bytes (ignoring a trailing odd byte if any) via `encoding_rs`.
+pub fn decode_utf16be(bytes: &[u8]) -> String {
+    encoding_rs::UTF_16BE
+        .decode_without_bom_handling(&bytes[..bytes.len() & !1])
+        .0
+        .into_owned()
 }
 
 /// Write binary bytes to a file path or stdout (when `out_path` is `None` or `Some("-")`).
@@ -301,10 +398,195 @@ pub fn lexopt_next_str(parser: &mut lexopt::Parser) -> Result<String, String> {
         .map_err(|_| "invalid UTF-8 argument".to_string())
 }
 
+/// Read and parse the required value of the current `lexopt` option into `T`.
+pub fn lexopt_next_parse<T: FromStr>(parser: &mut lexopt::Parser, err_msg: &str) -> Result<T, String> {
+    lexopt_next_str(parser)?
+        .parse::<T>()
+        .map_err(|_| err_msg.to_string())
+}
+
 /// Convert a `lexopt` positional `OsString` value into a UTF-8 `String`.
 pub fn lexopt_val_str(val: std::ffi::OsString) -> Result<String, String> {
     val.into_string()
         .map_err(|_| "invalid UTF-8 argument".to_string())
+}
+
+/// Parse `<file> [--json]` (with `-h`/`--help` returning `Ok(None)`).
+pub fn parse_file_and_json(
+    args: &[String],
+    cmd: &str,
+    help: &str,
+) -> Result<Option<(String, bool)>, String> {
+    let mut file: Option<String> = None;
+    let mut json = false;
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("{cmd}: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
+                write_text_output(None, help)?;
+                return Ok(None);
+            }
+            Long("json") => json = true,
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("{cmd}: {}", other.unexpected())),
+        }
+    }
+    let path = file.ok_or_else(|| format!("{cmd}: missing input file"))?;
+    Ok(Some((path, json)))
+}
+
+/// Parse `<file> [-o|--output <out>]` (with `-h`/`--help` returning `Ok(None)`).
+pub fn parse_file_and_out(
+    args: &[String],
+    cmd: &str,
+    help: &str,
+    require_out: bool,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let mut file: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("{cmd}: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
+                write_text_output(None, help)?;
+                return Ok(None);
+            }
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("{cmd}: {}", other.unexpected())),
+        }
+    }
+    let path = file.ok_or_else(|| format!("{cmd}: missing input file"))?;
+    if require_out && out.is_none() {
+        return Err(format!("{cmd}: missing -o <output>"));
+    }
+    Ok(Some((path, out)))
+}
+
+/// Parsed arguments for `docx template` and `pptx template`.
+pub struct TemplateArgs {
+    pub input: String,
+    pub output: String,
+    pub vars: BTreeMap<String, String>,
+    pub keep_slides: Option<String>,
+}
+
+/// Parse `<in> -o <out> [--vars vars.json] [--var key=val]... [--keep-slides ...]`.
+pub fn parse_template_args(
+    args: &[String],
+    cmd: &str,
+    help: &str,
+    allow_keep_slides: bool,
+) -> Result<Option<TemplateArgs>, String> {
+    let mut in_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut vars_file: Option<String> = None;
+    let mut inline_vars: Vec<(String, String)> = Vec::new();
+    let mut keep_slides: Option<String> = None;
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("{cmd}: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
+                write_text_output(None, help)?;
+                return Ok(None);
+            }
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("vars") => vars_file = Some(lexopt_next_str(&mut parser)?),
+            Long("var") => {
+                let raw = lexopt_next_str(&mut parser)?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("--var expects key=value, got '{raw}'"))?;
+                inline_vars.push((k.to_string(), v.to_string()));
+            }
+            Long("keep-slides") if allow_keep_slides => {
+                keep_slides = Some(lexopt_next_str(&mut parser)?);
+            }
+            Value(val) => in_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("{cmd}: {}", other.unexpected())),
+        }
+    }
+    let input = in_path.ok_or_else(|| format!("{cmd}: missing input path"))?;
+    let output = out_path.ok_or_else(|| format!("{cmd}: missing -o <output>"))?;
+    let vars = load_template_vars(vars_file.as_deref(), &inline_vars)?;
+    Ok(Some(TemplateArgs {
+        input,
+        output,
+        vars,
+        keep_slides,
+    }))
+}
+
+/// Parsed arguments for `pdf merge`, `xlsx merge`, and `img2pdf`.
+pub struct MergeArgs {
+    pub inputs: Vec<String>,
+    pub output: String,
+    pub mode: String,
+    pub sheet: Option<String>,
+}
+
+/// Parse `<in1> <in2> ... -o <out>` (plus optional `--mode` and `-s/--sheet` when `excel_opts` is true).
+pub fn parse_merge_args(
+    args: &[String],
+    cmd: &str,
+    help: &str,
+    excel_opts: bool,
+) -> Result<Option<MergeArgs>, String> {
+    let mut inputs: Vec<String> = Vec::new();
+    let mut out_path: Option<String> = None;
+    let mut mode = "sheets".to_string();
+    let mut sheet: Option<String> = None;
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("{cmd}: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
+                write_text_output(None, help)?;
+                return Ok(None);
+            }
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("mode") if excel_opts => mode = lexopt_next_str(&mut parser)?.to_ascii_lowercase(),
+            Short('s') | Long("sheet") if excel_opts => sheet = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => inputs.push(lexopt_val_str(val)?),
+            other => return Err(format!("{cmd}: {}", other.unexpected())),
+        }
+    }
+    if inputs.is_empty() {
+        return Err(format!("{cmd}: missing input files"));
+    }
+    let output = out_path.ok_or_else(|| format!("{cmd}: missing -o <output>"))?;
+    Ok(Some(MergeArgs {
+        inputs,
+        output,
+        mode,
+        sheet,
+    }))
+}
+
+/// Compress raw 8-bit image pixels with FlateDecode and add a PDF Image XObject to `doc`.
+#[cfg(any(feature = "pdf", feature = "img"))]
+pub fn add_flate_image_xobject(
+    doc: &mut lopdf::Document,
+    width: u32,
+    height: u32,
+    color_space: &[u8],
+    raw_pixels: &[u8],
+    smask_id: Option<lopdf::ObjectId>,
+) -> Result<lopdf::ObjectId, String> {
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(raw_pixels).map_err(|e| e.to_string())?;
+    let compressed = enc.finish().map_err(|e| e.to_string())?;
+    let mut dict = lopdf::Dictionary::new();
+    dict.set("Type", lopdf::Object::Name(b"XObject".to_vec()));
+    dict.set("Subtype", lopdf::Object::Name(b"Image".to_vec()));
+    dict.set("Width", lopdf::Object::Integer(width as i64));
+    dict.set("Height", lopdf::Object::Integer(height as i64));
+    dict.set("ColorSpace", lopdf::Object::Name(color_space.to_vec()));
+    dict.set("BitsPerComponent", lopdf::Object::Integer(8));
+    dict.set("Filter", lopdf::Object::Name(b"FlateDecode".to_vec()));
+    if let Some(sid) = smask_id {
+        dict.set("SMask", lopdf::Object::Reference(sid));
+    }
+    Ok(doc.add_object(lopdf::Object::Stream(lopdf::Stream::new(dict, compressed))))
 }
 
 /// Decode a `quick_xml` attribute value to a UTF-8 `String` with XML entities unescaped.

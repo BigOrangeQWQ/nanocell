@@ -7,7 +7,8 @@ use serde::Serialize;
 
 use crate::docconv::html_to_markdown;
 use crate::util::{
-    lexopt_next_str, lexopt_val_str, read_input_bytes, write_bytes_output, write_text_output,
+    decode_utf16le, lexopt_next_str, lexopt_val_str, parse_file_and_json, parse_file_and_out,
+    read_input_bytes, write_bytes_output, write_json_output, write_text_output,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,14 +139,8 @@ fn decode_charset(bytes: &[u8]) -> String {
     }
 }
 
-fn decode_utf16le(bytes: &[u8]) -> String {
-    let mut u16s = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-    }
-    String::from_utf16_lossy(&u16s)
-        .trim_end_matches('\0')
-        .to_string()
+fn decode_utf16le_trimmed(bytes: &[u8]) -> String {
+    decode_utf16le(bytes).trim_end_matches('\0').to_string()
 }
 
 fn read_cfb_prop_str(comp: &mut cfb::CompoundFile<Cursor<&[u8]>>, prop_hex: &str) -> Option<String> {
@@ -153,7 +148,7 @@ fn read_cfb_prop_str(comp: &mut cfb::CompoundFile<Cursor<&[u8]>>, prop_hex: &str
     if let Ok(mut s) = comp.open_stream(&unicode_name) {
         let mut buf = Vec::new();
         if s.read_to_end(&mut buf).is_ok() {
-            return Some(decode_utf16le(&buf));
+            return Some(decode_utf16le_trimmed(&buf));
         }
     }
     let ansi_name = format!("__substg1.0_{prop_hex}001E");
@@ -208,7 +203,7 @@ fn parse_msg(bytes: &[u8]) -> Result<ParsedEmail, String> {
                     if let Ok(mut s) = comp.open_stream(&p) {
                         let mut b = Vec::new();
                         if s.read_to_end(&mut b).is_ok() {
-                            return Some(decode_utf16le(&b));
+                            return Some(decode_utf16le_trimmed(&b));
                         }
                     }
                 }
@@ -340,16 +335,47 @@ pub fn create_eml_bytes(
     out.into_bytes()
 }
 
-pub fn print_help() {
-    let _ = write_text_output(
-        None,
-        "Usage: email <subcommand> [options]\n\n\
+const HELP_TEXT: &str = "Usage: email <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 info        <file.eml|file.msg> [--json]\n\
          \x20 read        <file.eml|file.msg> [--format md|text|json] [-o <out>]\n\
          \x20 attachments <file.eml|file.msg> -o <out_dir>\n\
-         \x20 create      <out.eml> --from <addr> --to <addr> [--cc <addr>] --subject <text> [--body <text> | --body-file <file>] [--attach <file>...]\n",
-    );
+         \x20 create      <out.eml> --from <addr> --to <addr> [--cc <addr>] --subject <text> [--body <text> | --body-file <file>] [--attach <file>...]\n";
+
+pub fn print_help() {
+    let _ = write_text_output(None, HELP_TEXT);
+}
+
+pub(crate) fn extract_attachments_to_dir(
+    parsed: &ParsedEmail,
+    out_dir: &str,
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("mkdir '{out_dir}': {e}"))?;
+    let mut written = Vec::with_capacity(parsed.attachments.len());
+    for att in &parsed.attachments {
+        let safe_name = std::path::Path::new(&att.filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment.bin");
+        let dest = format!("{}/{safe_name}", out_dir.trim_end_matches('/'));
+        write_bytes_output(Some(&dest), &att.data)?;
+        written.push(dest);
+    }
+    Ok(written)
+}
+
+pub(crate) fn load_attachment_files(paths: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut loaded = Vec::with_capacity(paths.len());
+    for ap in paths {
+        let raw = read_input_bytes(ap)?;
+        let fname = std::path::Path::new(ap)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        loaded.push((fname, raw));
+    }
+    Ok(loaded)
 }
 
 pub fn run_email(args: &[String]) -> Result<i32, String> {
@@ -369,29 +395,13 @@ pub fn run_email(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut json = false;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| format!("email info: {e}"))?
-    {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Long("json") => json = true,
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("email info: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "email info: missing input file".to_string())?;
+    let Some((path, json)) = parse_file_and_json(args, "email info", HELP_TEXT)? else {
+        return Ok(0);
+    };
     let bytes = read_input_bytes(&path)?;
     let parsed = parse_email_bytes(&bytes)?;
     if json {
-        let s = serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?;
-        write_text_output(None, &format!("{s}\n"))?;
+        write_json_output(None, &parsed)?;
     } else {
         write_text_output(
             None,
@@ -413,10 +423,7 @@ fn run_read(args: &[String]) -> Result<i32, String> {
     let mut fmt = "md".to_string();
     let mut out: Option<String> = None;
     let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| format!("email read: {e}"))?
-    {
+    while let Some(arg) = parser.next().map_err(|e| format!("email read: {e}"))? {
         match arg {
             Short('h') | Long("help") => {
                 print_help();
@@ -445,39 +452,15 @@ fn run_read(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_attachments(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut out_dir: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| format!("email attachments: {e}"))?
-    {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out_dir = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("email attachments: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "email attachments: missing input file".to_string())?;
-    let dir = out_dir.ok_or_else(|| "email attachments: missing -o <out_dir>".to_string())?;
+    let Some((path, out_dir)) = parse_file_and_out(args, "email attachments", HELP_TEXT, true)?
+    else {
+        return Ok(0);
+    };
+    let dir = out_dir.unwrap();
     let bytes = read_input_bytes(&path)?;
     let parsed = parse_email_bytes(&bytes)?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir '{dir}': {e}"))?;
-    let mut listing = String::new();
-    for att in &parsed.attachments {
-        let safe_name = std::path::Path::new(&att.filename)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("attachment.bin");
-        let dest = format!("{}/{safe_name}", dir.trim_end_matches('/'));
-        write_bytes_output(Some(&dest), &att.data)?;
-        listing.push_str(&dest);
-        listing.push('\n');
-    }
+    let written = extract_attachments_to_dir(&parsed, &dir)?;
+    let listing = written.iter().map(|p| format!("{p}\n")).collect::<String>();
     write_text_output(None, &listing)?;
     Ok(0)
 }
@@ -492,10 +475,7 @@ fn run_create(args: &[String]) -> Result<i32, String> {
     let mut body_file: Option<String> = None;
     let mut attach_paths: Vec<String> = Vec::new();
     let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| format!("email create: {e}"))?
-    {
+    while let Some(arg) = parser.next().map_err(|e| format!("email create: {e}"))? {
         match arg {
             Short('h') | Long("help") => {
                 print_help();
@@ -518,16 +498,7 @@ fn run_create(args: &[String]) -> Result<i32, String> {
         let raw = read_input_bytes(&bf)?;
         body = String::from_utf8_lossy(&raw).into_owned();
     }
-    let mut attachments = Vec::new();
-    for ap in &attach_paths {
-        let raw = read_input_bytes(ap)?;
-        let fname = std::path::Path::new(ap)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("attachment.bin")
-            .to_string();
-        attachments.push((fname, raw));
-    }
+    let attachments = load_attachment_files(&attach_paths)?;
     let eml = create_eml_bytes(&from, &to, cc.as_deref(), &subject, &body, &attachments);
     write_bytes_output(Some(&dest), &eml)?;
     Ok(0)
