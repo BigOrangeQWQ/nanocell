@@ -110,6 +110,28 @@ pub fn run_office_info(args: &[String]) -> Result<i32, String> {
             }
             Ok(0)
         }
+        OfficeFormat::Html | OfficeFormat::Rtf | OfficeFormat::Odt => {
+            let md = match fmt {
+                OfficeFormat::Html => crate::docconv::html_to_markdown(&bytes)?,
+                OfficeFormat::Rtf => crate::docconv::rtf_to_markdown(&bytes)?,
+                OfficeFormat::Odt => crate::docconv::odt_to_markdown(&bytes)?,
+                _ => unreachable!(),
+            };
+            if json {
+                let obj = serde_json::json!({
+                    "format": fmt.as_str(),
+                    "bytes": bytes.len(),
+                    "chars": md.chars().count(),
+                });
+                write_text_output(None, &format!("{}\n", serde_json::to_string_pretty(&obj).unwrap()))?;
+            } else {
+                write_text_output(
+                    None,
+                    &format!("Format: {}\nBytes: {}\nCharacters: {}\n", fmt.as_str(), bytes.len(), md.chars().count()),
+                )?;
+            }
+            Ok(0)
+        }
         OfficeFormat::Unknown => Err(format!(
             "office info: unsupported or unrecognized document format for '{path}'"
         )),
@@ -191,6 +213,9 @@ pub fn run_office2md(args: &[String]) -> Result<i32, String> {
         }
         OfficeFormat::Doc => crate::legacy::doc_to_markdown(&bytes)?,
         OfficeFormat::Ppt => crate::legacy::ppt_to_markdown(&bytes, slide_sel)?,
+        OfficeFormat::Html => crate::docconv::html_to_markdown(&bytes)?,
+        OfficeFormat::Rtf => crate::docconv::rtf_to_markdown(&bytes)?,
+        OfficeFormat::Odt => crate::docconv::odt_to_markdown(&bytes)?,
         OfficeFormat::Unknown => {
             return Err(format!(
                 "office2md: unsupported or unrecognized document format for '{path}'"

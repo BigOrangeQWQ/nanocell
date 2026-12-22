@@ -41,7 +41,7 @@ fn quickjs_ts_invokes_wit_pdf_tools_streams_and_reads_generated_dts() {
     let (specs, _stats) = session
         .register_wasip3_ptc_file(&pdf_wasm_path(), WitPtcRegisterOptions::default())
         .expect("register pdf.wasm WIT PTC tools");
-    assert_eq!(specs.len(), 7);
+    assert_eq!(specs.len(), 9);
 
     // Verify virtual ~/nanocell/tools/pdf.d.ts and ptc.list("pdf") are auto-populated
     let ts_catalog = session.ptc_list(Some("pdf"), "ts");
@@ -252,6 +252,6 @@ fn wit_ptc_enforces_session_policy_vfs_and_unregister() {
 
     // Unregistering component cleans up specs and virtual ~/nanocell/tools/pdf.d.ts
     let removed = session.unregister_wasip3_ptc_component("pdf");
-    assert_eq!(removed, 7);
+    assert_eq!(removed, 9);
     assert!(session.all_tool_specs().is_empty());
 }

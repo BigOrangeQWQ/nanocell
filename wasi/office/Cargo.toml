@@ -5,15 +5,20 @@ name = "nanocell-office"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Pure-Rust WASI 0.3 Office & PDF toolbox components (pdf.wasm, excel.wasm, docx.wasm, pptx.wasm, office.wasm) for Nanocell"
+description = "Pure-Rust WASI 0.3 Office, PDF, Email, Calendar, Chart & Image toolbox components for Nanocell"
 
 [features]
 default = ["all"]
-all = ["excel", "docx", "pptx", "pdf"]
+all = ["excel", "docx", "pptx", "pdf", "docconv"]
+docconv = ["dep:zip", "dep:quick-xml"]
 excel = ["dep:calamine", "dep:rust_xlsxwriter", "dep:zip", "dep:quick-xml", "dep:csv", "dep:cfb"]
 docx = ["dep:zip", "dep:quick-xml", "dep:cfb"]
 pptx = ["dep:zip", "dep:quick-xml", "dep:cfb"]
-pdf = ["dep:lopdf", "dep:wit-bindgen"]
+pdf = ["dep:lopdf", "dep:png"]
+email = ["dep:cfb", "dep:base64", "docconv"]
+ical = ["dep:csv"]
+chart = ["dep:csv"]
+img = ["dep:image", "dep:qrcode", "dep:lopdf"]
 
 [[bin]]
 name = "office"
@@ -40,6 +45,26 @@ name = "pdf"
 path = "src/bin/pdf.rs"
 required-features = ["pdf"]
 
+[[bin]]
+name = "email"
+path = "src/bin/email.rs"
+required-features = ["email"]
+
+[[bin]]
+name = "ical"
+path = "src/bin/ical.rs"
+required-features = ["ical"]
+
+[[bin]]
+name = "chart"
+path = "src/bin/chart.rs"
+required-features = ["chart"]
+
+[[bin]]
+name = "image"
+path = "src/bin/image.rs"
+required-features = ["img"]
+
 [dependencies]
 nanocell-wasi-init-cwd = { path = "../init-cwd" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -48,6 +73,7 @@ bzip2 = "0.6"
 encoding_rs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wit-bindgen = { version = "0.64", default-features = false, features = ["macros", "realloc", "std", "async", "async-spawn"] }
 
 # Feature-gated format dependencies
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "bzip2"], optional = true }
@@ -56,8 +82,11 @@ calamine = { version = "0.40", default-features = false, features = ["dates"], o
 rust_xlsxwriter = { version = "0.107", default-features = false, optional = true }
 cfb = { version = "0.17", optional = true }
 lopdf = { version = "0.48", default-features = false, optional = true }
-wit-bindgen = { version = "0.64", default-features = false, features = ["macros", "realloc", "std", "async", "async-spawn"], optional = true }
+png = { version = "0.18", optional = true }
 csv = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"], optional = true }
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"], optional = true }
 
 [profile.release]
 opt-level = "z"

@@ -104,4 +104,57 @@ impl bindings::exports::nanocell::office::pdf::Guest for PdfWitComponent {
         });
         Ok(rx)
     }
+
+    async fn watermark(
+        path: String,
+        output: String,
+        text: String,
+        pages: Option<String>,
+        opacity: Option<f32>,
+        angle: Option<f32>,
+        font_size: Option<f32>,
+        color: Option<String>,
+    ) -> Result<u64, String> {
+        nanocell_wasi_init_cwd::init_cwd();
+        let bytes = crate::util::read_input_bytes(&path)?;
+        let out = crate::pdf::watermark_pdf(
+            &bytes,
+            &text,
+            pages.as_deref(),
+            opacity.unwrap_or(0.25),
+            angle.unwrap_or(45.0),
+            font_size.unwrap_or(48.0),
+            color.as_deref().unwrap_or("#888888"),
+        )?;
+        crate::util::write_bytes_output(Some(&output), &out)?;
+        Ok(out.len() as u64)
+    }
+
+    async fn stamp(
+        path: String,
+        image_path: String,
+        output: String,
+        pages: Option<String>,
+        x: f32,
+        y: f32,
+        width: Option<f32>,
+        height: Option<f32>,
+        opacity: Option<f32>,
+    ) -> Result<u64, String> {
+        nanocell_wasi_init_cwd::init_cwd();
+        let pdf_bytes = crate::util::read_input_bytes(&path)?;
+        let img_bytes = crate::util::read_input_bytes(&image_path)?;
+        let out = crate::pdf::stamp_pdf(
+            &pdf_bytes,
+            &img_bytes,
+            pages.as_deref(),
+            x,
+            y,
+            width,
+            height,
+            opacity.unwrap_or(0.95),
+        )?;
+        crate::util::write_bytes_output(Some(&output), &out)?;
+        Ok(out.len() as u64)
+    }
 }

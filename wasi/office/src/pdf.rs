@@ -949,8 +949,10 @@ pub fn print_help() {
          \x20 delete <in.pdf> -o <out.pdf> --pages 2,4\n\
          \x20 meta   <in.pdf> [--json | --set key=val ... -o <out.pdf>]\n\
          \x20 form   <in.pdf> [--list [--json] | --fill <fields.json> -o <out.pdf>]\n\
-         \x20 images <in.pdf> -o <out_dir> [--pages 1-5]\n\
-         \x20 create <out.pdf> --from <in.md|in.txt|-> [--title \"...\"]\n\n\
+         \x20 images    <in.pdf> -o <out_dir> [--pages 1-5]\n\
+         \x20 watermark <in.pdf> -o <out.pdf> --text \"...\" [--pages 1-5] [--opacity 0.25] [--angle 45] [--size 48] [--color \"#888888\"]\n\
+         \x20 stamp     <in.pdf> -o <out.pdf> --image <img.png|jpg> [--pages 1] [--x 400] [--y 80] [--width 120] [--height 120] [--opacity 0.9]\n\
+         \x20 create    <out.pdf> --from <in.md|in.txt|-> [--title \"...\"]\n\n\
          Classic aliases: pdftotext [-f N] [-l N] <in.pdf> [out.txt|-], pdfinfo <in.pdf>, pdfmerge, pdfsplit\n",
     );
 }
@@ -970,6 +972,8 @@ pub fn run_pdf(args: &[String]) -> Result<i32, String> {
         "meta" => run_meta(&args[1..]),
         "form" => run_form(&args[1..]),
         "images" => run_images(&args[1..]),
+        "watermark" => run_watermark(&args[1..]),
+        "stamp" => run_stamp(&args[1..]),
         "create" => run_create(&args[1..]),
         other => Err(format!("pdf: unknown subcommand '{other}' (try 'pdf --help')")),
     }
@@ -1552,6 +1556,493 @@ fn run_create(args: &[String]) -> Result<i32, String> {
         .map_err(|e| format!("pdf create: input must be UTF-8: {e}"))?;
     let pdf_bytes = create_pdf_from_text(&text, title.as_deref())?;
     write_bytes_output(Some(&dest), &pdf_bytes)?;
+    Ok(0)
+}
+
+fn parse_hex_color(hex: &str) -> (f32, f32, f32) {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(128) as f32 / 255.0;
+        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(128) as f32 / 255.0;
+        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(128) as f32 / 255.0;
+        return (r, g, b);
+    }
+    (0.5, 0.5, 0.5)
+}
+
+fn page_media_box(doc: &Document, page_id: ObjectId) -> (f32, f32) {
+    let mut cur = Some(page_id);
+    while let Some(id) = cur {
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(arr) = dict.get(b"MediaBox").and_then(Object::as_array)
+            && arr.len() == 4
+        {
+            let num = |o: &Object| -> f32 {
+                match o {
+                    Object::Integer(i) => *i as f32,
+                    Object::Real(r) => *r as f32,
+                    _ => 0.0,
+                }
+            };
+            let w = (num(&arr[2]) - num(&arr[0])).abs();
+            let h = (num(&arr[3]) - num(&arr[1])).abs();
+            if w > 0.0 && h > 0.0 {
+                return (w, h);
+            }
+        }
+        cur = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    (595.0, 842.0)
+}
+
+fn ensure_page_resources_dict(doc: &mut Document, page_id: ObjectId) -> Result<ObjectId, String> {
+    let existing = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|d| d.get(b"Resources").ok())
+        .cloned();
+    match existing {
+        Some(Object::Reference(rid)) => Ok(rid),
+        Some(Object::Dictionary(dict)) => {
+            let rid = doc.add_object(Object::Dictionary(dict));
+            if let Ok(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+                pd.set("Resources", Object::Reference(rid));
+            }
+            Ok(rid)
+        }
+        _ => {
+            let rid = doc.add_object(Object::Dictionary(Dictionary::new()));
+            if let Ok(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+                pd.set("Resources", Object::Reference(rid));
+            }
+            Ok(rid)
+        }
+    }
+}
+
+fn insert_resource_subentry(
+    doc: &mut Document,
+    res_id: ObjectId,
+    category: &[u8],
+    key: &str,
+    val: Object,
+) {
+    let sub_ref = doc
+        .get_dictionary(res_id)
+        .ok()
+        .and_then(|d| d.get(category).ok())
+        .cloned();
+    match sub_ref {
+        Some(Object::Reference(sid)) => {
+            if let Ok(sd) = doc.get_object_mut(sid).and_then(Object::as_dict_mut) {
+                sd.set(key, val);
+            }
+        }
+        Some(Object::Dictionary(mut sd)) => {
+            sd.set(key, val);
+            if let Ok(rd) = doc.get_object_mut(res_id).and_then(Object::as_dict_mut) {
+                rd.set(category, Object::Dictionary(sd));
+            }
+        }
+        _ => {
+            let mut sd = Dictionary::new();
+            sd.set(key, val);
+            if let Ok(rd) = doc.get_object_mut(res_id).and_then(Object::as_dict_mut) {
+                rd.set(category, Object::Dictionary(sd));
+            }
+        }
+    }
+}
+
+fn append_page_overlay_stream(
+    doc: &mut Document,
+    page_id: ObjectId,
+    overlay_ops: &[u8],
+) -> Result<(), String> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(overlay_ops).map_err(|e| e.to_string())?;
+    let compressed = enc.finish().map_err(|e| e.to_string())?;
+    let mut sdict = Dictionary::new();
+    sdict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+    let overlay_id = doc.add_object(Object::Stream(Stream::new(sdict, compressed)));
+
+    let existing = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|d| d.get(b"Contents").ok())
+        .cloned();
+    let new_contents = match existing {
+        Some(Object::Array(mut arr)) => {
+            arr.push(Object::Reference(overlay_id));
+            Object::Array(arr)
+        }
+        Some(Object::Reference(cid)) => {
+            Object::Array(vec![Object::Reference(cid), Object::Reference(overlay_id)])
+        }
+        _ => Object::Reference(overlay_id),
+    };
+    if let Ok(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+        pd.set("Contents", new_contents);
+    }
+    Ok(())
+}
+
+/// Overlay a semi-transparent rotated text watermark onto selected pages of a PDF.
+pub fn watermark_pdf(
+    bytes: &[u8],
+    text: &str,
+    pages_spec: Option<&str>,
+    opacity: f32,
+    angle_deg: f32,
+    font_size: f32,
+    color_hex: &str,
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_pdf(bytes)?;
+    let pages_map = doc.get_pages();
+    let total = pages_map.len();
+    let selected: Vec<u32> = match pages_spec {
+        Some(spec) => parse_range_spec(spec, total)?
+            .into_iter()
+            .map(|p| p as u32)
+            .collect(),
+        None => pages_map.keys().copied().collect(),
+    };
+
+    let mut font_dict = Dictionary::new();
+    font_dict.set("Type", Object::Name(b"Font".to_vec()));
+    font_dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+    font_dict.set("BaseFont", Object::Name(b"Helvetica-Bold".to_vec()));
+    font_dict.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+    let font_id = doc.add_object(Object::Dictionary(font_dict));
+
+    let alpha = opacity.clamp(0.02, 1.0);
+    let mut gs_dict = Dictionary::new();
+    gs_dict.set("Type", Object::Name(b"ExtGState".to_vec()));
+    gs_dict.set("ca", Object::Real(alpha as f64));
+    gs_dict.set("CA", Object::Real(alpha as f64));
+    let gs_id = doc.add_object(Object::Dictionary(gs_dict));
+
+    let (r, g, b) = parse_hex_color(color_hex);
+    let rad = angle_deg.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    let escaped: String = text
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '?' })
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+
+    for pnum in selected {
+        let Some(&page_id) = pages_map.get(&pnum) else {
+            continue;
+        };
+        let (pw, ph) = page_media_box(&doc, page_id);
+        let res_id = ensure_page_resources_dict(&mut doc, page_id)?;
+        insert_resource_subentry(&mut doc, res_id, b"Font", "NcWmF1", Object::Reference(font_id));
+        insert_resource_subentry(&mut doc, res_id, b"ExtGState", "NcWmGS", Object::Reference(gs_id));
+
+        let approx_w = (escaped.len() as f32) * font_size * 0.55;
+        let cx = pw * 0.5 - (approx_w * 0.5) * cos;
+        let cy = ph * 0.5 - (approx_w * 0.5) * sin;
+        let ops = format!(
+            "q /NcWmGS gs {r:.3} {g:.3} {b:.3} rg BT /NcWmF1 {font_size:.1} Tf {cos:.4} {sin:.4} {nsin:.4} {cos:.4} {cx:.2} {cy:.2} Tm ({escaped}) Tj ET Q\n",
+            nsin = -sin
+        );
+        append_page_overlay_stream(&mut doc, page_id, ops.as_bytes())?;
+    }
+
+    save_pdf_bytes(&mut doc)
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32, u8)> {
+    let mut i = 2usize;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+            let comps = bytes[i + 9];
+            return Some((w, h, comps));
+        }
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        if i + 4 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        i += 2 + seg_len;
+    }
+    None
+}
+
+fn embed_image_xobject(doc: &mut Document, img_bytes: &[u8]) -> Result<(ObjectId, u32, u32), String> {
+    // 1. JPEG (`FF D8`) -> direct DCTDecode XObject
+    if img_bytes.len() >= 4 && img_bytes[0] == 0xFF && img_bytes[1] == 0xD8 {
+        let (w, h, comps) = parse_jpeg_dimensions(img_bytes)
+            .ok_or_else(|| "pdf stamp: invalid JPEG image header".to_string())?;
+        let cs = if comps == 1 {
+            b"DeviceGray".to_vec()
+        } else if comps == 4 {
+            b"DeviceCMYK".to_vec()
+        } else {
+            b"DeviceRGB".to_vec()
+        };
+        let mut dict = Dictionary::new();
+        dict.set("Type", Object::Name(b"XObject".to_vec()));
+        dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        dict.set("Width", Object::Integer(w as i64));
+        dict.set("Height", Object::Integer(h as i64));
+        dict.set("ColorSpace", Object::Name(cs));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+        let id = doc.add_object(Object::Stream(Stream::new(dict, img_bytes.to_vec())));
+        return Ok((id, w, h));
+    }
+
+    // 2. PNG (`89 50 4E 47`) -> decode RGB + optional alpha SMask for transparent seals/signatures
+    if img_bytes.len() >= 8 && &img_bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(img_bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| format!("pdf stamp: failed to decode PNG: {e}"))?;
+        let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
+        let info = reader
+            .next_frame(&mut buf)
+            .map_err(|e| format!("pdf stamp: failed to read PNG frame: {e}"))?;
+        let raw = &buf[..info.buffer_size()];
+        let w = info.width;
+        let h = info.height;
+
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        let mut alpha: Option<Vec<u8>> = None;
+
+        match info.color_type {
+            png::ColorType::Rgb => rgb.extend_from_slice(raw),
+            png::ColorType::Rgba => {
+                let mut a = Vec::with_capacity((w * h) as usize);
+                for px in raw.chunks_exact(4) {
+                    rgb.extend_from_slice(&px[..3]);
+                    a.push(px[3]);
+                }
+                alpha = Some(a);
+            }
+            png::ColorType::Grayscale => {
+                for &g in raw {
+                    rgb.extend_from_slice(&[g, g, g]);
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let mut a = Vec::with_capacity((w * h) as usize);
+                for px in raw.chunks_exact(2) {
+                    rgb.extend_from_slice(&[px[0], px[0], px[0]]);
+                    a.push(px[1]);
+                }
+                alpha = Some(a);
+            }
+            other => {
+                return Err(format!("pdf stamp: unsupported PNG color type {other:?}"));
+            }
+        }
+
+        let smask_id = if let Some(a_bytes) = alpha {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&a_bytes).map_err(|e| e.to_string())?;
+            let compressed_a = enc.finish().map_err(|e| e.to_string())?;
+            let mut mdict = Dictionary::new();
+            mdict.set("Type", Object::Name(b"XObject".to_vec()));
+            mdict.set("Subtype", Object::Name(b"Image".to_vec()));
+            mdict.set("Width", Object::Integer(w as i64));
+            mdict.set("Height", Object::Integer(h as i64));
+            mdict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+            mdict.set("BitsPerComponent", Object::Integer(8));
+            mdict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+            Some(doc.add_object(Object::Stream(Stream::new(mdict, compressed_a))))
+        } else {
+            None
+        };
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&rgb).map_err(|e| e.to_string())?;
+        let compressed_rgb = enc.finish().map_err(|e| e.to_string())?;
+        let mut dict = Dictionary::new();
+        dict.set("Type", Object::Name(b"XObject".to_vec()));
+        dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        dict.set("Width", Object::Integer(w as i64));
+        dict.set("Height", Object::Integer(h as i64));
+        dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        if let Some(sid) = smask_id {
+            dict.set("SMask", Object::Reference(sid));
+        }
+        let id = doc.add_object(Object::Stream(Stream::new(dict, compressed_rgb)));
+        return Ok((id, w, h));
+    }
+
+    Err("pdf stamp: image must be PNG or JPEG".to_string())
+}
+
+/// Overlay a PNG (preserving alpha transparency) or JPEG stamp/signature onto PDF page(s).
+pub fn stamp_pdf(
+    pdf_bytes: &[u8],
+    img_bytes: &[u8],
+    pages_spec: Option<&str>,
+    x: f32,
+    y: f32,
+    width: Option<f32>,
+    height: Option<f32>,
+    opacity: f32,
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_pdf(pdf_bytes)?;
+    let (img_id, iw, ih) = embed_image_xobject(&mut doc, img_bytes)?;
+    let aspect = (ih as f32) / (iw.max(1) as f32);
+    let (draw_w, draw_h) = match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w * aspect),
+        (None, Some(h)) => (h / aspect.max(0.001), h),
+        (None, None) => (120.0, 120.0 * aspect),
+    };
+
+    let alpha = opacity.clamp(0.02, 1.0);
+    let mut gs_dict = Dictionary::new();
+    gs_dict.set("Type", Object::Name(b"ExtGState".to_vec()));
+    gs_dict.set("ca", Object::Real(alpha as f64));
+    gs_dict.set("CA", Object::Real(alpha as f64));
+    let gs_id = doc.add_object(Object::Dictionary(gs_dict));
+
+    let pages_map = doc.get_pages();
+    let total = pages_map.len();
+    let selected: Vec<u32> = match pages_spec {
+        Some(spec) => parse_range_spec(spec, total)?
+            .into_iter()
+            .map(|p| p as u32)
+            .collect(),
+        None => pages_map.keys().next().copied().into_iter().collect(),
+    };
+
+    for pnum in selected {
+        let Some(&page_id) = pages_map.get(&pnum) else {
+            continue;
+        };
+        let res_id = ensure_page_resources_dict(&mut doc, page_id)?;
+        insert_resource_subentry(&mut doc, res_id, b"XObject", "NcStamp1", Object::Reference(img_id));
+        insert_resource_subentry(&mut doc, res_id, b"ExtGState", "NcStGS", Object::Reference(gs_id));
+
+        let ops = format!(
+            "q /NcStGS gs {draw_w:.2} 0 0 {draw_h:.2} {x:.2} {y:.2} cm /NcStamp1 Do Q\n"
+        );
+        append_page_overlay_stream(&mut doc, page_id, ops.as_bytes())?;
+    }
+
+    save_pdf_bytes(&mut doc)
+}
+
+fn run_watermark(args: &[String]) -> Result<i32, String> {
+    let mut in_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut pages: Option<String> = None;
+    let mut opacity: f32 = 0.25;
+    let mut angle: f32 = 45.0;
+    let mut size: f32 = 48.0;
+    let mut color = "#888888".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                write_text_output(
+                    None,
+                    "Usage: pdf watermark <in.pdf> -o <out.pdf> --text \"...\" [--pages 1-5] [--opacity 0.25] [--angle 45] [--size 48] [--color \"#888888\"]\n",
+                )?;
+                return Ok(0);
+            }
+            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
+            "--text" | "-t" => text = Some(next_arg(args, &mut i)?.to_string()),
+            "--pages" => pages = Some(next_arg(args, &mut i)?.to_string()),
+            "--opacity" => {
+                opacity = next_arg(args, &mut i)?
+                    .parse()
+                    .map_err(|_| "invalid --opacity")?;
+            }
+            "--angle" => {
+                angle = next_arg(args, &mut i)?
+                    .parse()
+                    .map_err(|_| "invalid --angle")?;
+            }
+            "--size" => {
+                size = next_arg(args, &mut i)?
+                    .parse()
+                    .map_err(|_| "invalid --size")?;
+            }
+            "--color" => color = next_arg(args, &mut i)?.to_string(),
+            a if !a.starts_with('-') => in_path = Some(a.to_string()),
+            other => return Err(format!("pdf watermark: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let src = in_path.ok_or_else(|| "pdf watermark: missing input PDF".to_string())?;
+    let dest = out_path.ok_or_else(|| "pdf watermark: missing -o <out.pdf>".to_string())?;
+    let wm_text = text.ok_or_else(|| "pdf watermark: missing --text \"...\"".to_string())?;
+    let bytes = read_input_bytes(&src)?;
+    let out = watermark_pdf(&bytes, &wm_text, pages.as_deref(), opacity, angle, size, &color)?;
+    write_bytes_output(Some(&dest), &out)?;
+    Ok(0)
+}
+
+fn run_stamp(args: &[String]) -> Result<i32, String> {
+    let mut in_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut img_path: Option<String> = None;
+    let mut pages: Option<String> = None;
+    let mut x: f32 = 400.0;
+    let mut y: f32 = 80.0;
+    let mut width: Option<f32> = None;
+    let mut height: Option<f32> = None;
+    let mut opacity: f32 = 0.95;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                write_text_output(
+                    None,
+                    "Usage: pdf stamp <in.pdf> -o <out.pdf> --image <img.png|jpg> [--pages 1] [--x 400] [--y 80] [--width 120] [--height 120] [--opacity 0.95]\n",
+                )?;
+                return Ok(0);
+            }
+            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
+            "--image" | "--stamp" => img_path = Some(next_arg(args, &mut i)?.to_string()),
+            "--pages" | "--page" => pages = Some(next_arg(args, &mut i)?.to_string()),
+            "--x" => x = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --x")?,
+            "--y" => y = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --y")?,
+            "--width" => width = Some(next_arg(args, &mut i)?.parse().map_err(|_| "invalid --width")?),
+            "--height" => height = Some(next_arg(args, &mut i)?.parse().map_err(|_| "invalid --height")?),
+            "--opacity" => opacity = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --opacity")?,
+            a if !a.starts_with('-') => in_path = Some(a.to_string()),
+            other => return Err(format!("pdf stamp: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let src = in_path.ok_or_else(|| "pdf stamp: missing input PDF".to_string())?;
+    let dest = out_path.ok_or_else(|| "pdf stamp: missing -o <out.pdf>".to_string())?;
+    let img = img_path.ok_or_else(|| "pdf stamp: missing --image <png|jpg>".to_string())?;
+    let pdf_bytes = read_input_bytes(&src)?;
+    let img_bytes = read_input_bytes(&img)?;
+    let out = stamp_pdf(&pdf_bytes, &img_bytes, pages.as_deref(), x, y, width, height, opacity)?;
+    write_bytes_output(Some(&dest), &out)?;
     Ok(0)
 }
 

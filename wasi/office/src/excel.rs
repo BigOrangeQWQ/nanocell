@@ -1081,7 +1081,9 @@ pub fn print_help() {
          \x20 info  <file> [--json]\n\
          \x20 read  <file> [--sheet <name|idx>] [--range A1:F50] [--format csv|tsv|md|json|jsonl] [--no-header] [--limit N] [-o <out>]\n\
          \x20 write <out.xlsx> --from <in.csv|in.json|-> [--sheet Name] [--header-bold] [--autofit]\n\
-         \x20 edit  <in.xlsx> -o <out.xlsx> [--set [Sheet!]Cell=Val] [--formula [Sheet!]Cell==EXPR] [--add-sheet Name] [--del-sheet Name]\n\n\
+         \x20 edit  <in.xlsx> -o <out.xlsx> [--set [Sheet!]Cell=Val] [--formula [Sheet!]Cell==EXPR] [--add-sheet Name] [--del-sheet Name]\n\
+         \x20 merge <a.xlsx> <b.xlsx> ... -o <out.xlsx> [--mode sheets|rows] [--sheet Name]\n\
+         \x20 split <in.xlsx> -o <out_dir> [--by sheets | --by-col <name|idx>] [--sheet Name]\n\n\
          Classic aliases: xlsx2csv <file> [-s <sheet>] [-o <out>], xls2csv <file> [-s <sheet>] [-o <out>]\n",
     );
 }
@@ -1096,6 +1098,8 @@ pub fn run_xlsx(args: &[String]) -> Result<i32, String> {
         "read" => run_read(&args[1..]),
         "write" => run_write(&args[1..]),
         "edit" => run_edit(&args[1..]),
+        "merge" => run_merge(&args[1..]),
+        "split" => run_split(&args[1..]),
         other => Err(format!("xlsx: unknown subcommand '{other}' (try 'xlsx --help')")),
     }
 }
@@ -1284,5 +1288,310 @@ fn run_edit(args: &[String]) -> Result<i32, String> {
     let bytes = read_input_bytes(&src)?;
     let patched = edit_xlsx_bytes(&bytes, &sets, &add_sheets, &del_sheets)?;
     write_bytes_output(Some(&dest), &patched)?;
+    Ok(0)
+}
+
+fn write_data_rows_to_sheet(
+    ws: &mut rust_xlsxwriter::Worksheet,
+    rows: &[Vec<Data>],
+    header_bold: bool,
+) -> Result<(), String> {
+    let bold = Format::new().set_bold();
+    for (r_idx, row) in rows.iter().enumerate() {
+        for (c_idx, cell) in row.iter().enumerate() {
+            let r = r_idx as u32;
+            let c = c_idx as u16;
+            let use_bold = header_bold && r_idx == 0;
+            match cell {
+                Data::Empty => {}
+                Data::Int(i) => {
+                    if use_bold {
+                        ws.write_number_with_format(r, c, *i as f64, &bold)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        ws.write_number(r, c, *i as f64).map_err(|e| e.to_string())?;
+                    }
+                }
+                Data::Float(f) => {
+                    if use_bold {
+                        ws.write_number_with_format(r, c, *f, &bold)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        ws.write_number(r, c, *f).map_err(|e| e.to_string())?;
+                    }
+                }
+                Data::Bool(b) => {
+                    if use_bold {
+                        ws.write_boolean_with_format(r, c, *b, &bold)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        ws.write_boolean(r, c, *b).map_err(|e| e.to_string())?;
+                    }
+                }
+                _ => {
+                    let s = data_to_string(cell);
+                    if use_bold {
+                        ws.write_string_with_format(r, c, &s, &bold)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        ws.write_string(r, c, &s).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_sheet_name(raw: &str, used: &mut Vec<String>) -> String {
+    let mut base: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':') { '_' } else { c })
+        .take(28)
+        .collect();
+    if base.is_empty() {
+        base = "Sheet".to_string();
+    }
+    let mut cand = base.clone();
+    let mut idx = 2usize;
+    while used.iter().any(|u| u.eq_ignore_ascii_case(&cand)) {
+        let suffix = format!("_{idx}");
+        let max_base = 31usize.saturating_sub(suffix.len());
+        cand = format!("{}{}", base.chars().take(max_base).collect::<String>(), suffix);
+        idx += 1;
+    }
+    used.push(cand.clone());
+    cand
+}
+
+fn sanitize_filename_part(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "untitled".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Merge multiple spreadsheets either by combining sheets (`mode = "sheets"`) or stacking rows (`mode = "rows"`).
+pub fn merge_workbooks(
+    inputs: &[Vec<u8>],
+    mode: &str,
+    sheet_selector: Option<&str>,
+) -> Result<(Vec<u8>, usize), String> {
+    if inputs.is_empty() {
+        return Err("xlsx merge: at least one input workbook is required".to_string());
+    }
+    let mut out_wb = Workbook::new();
+
+    if mode.eq_ignore_ascii_case("rows") {
+        let mut combined: Vec<Vec<Data>> = Vec::new();
+        for (idx, bytes) in inputs.iter().enumerate() {
+            let (_sname, rows) = extract_sheet_rows(bytes, sheet_selector, None, None)?;
+            if rows.is_empty() {
+                continue;
+            }
+            if idx == 0 || combined.is_empty() {
+                combined.extend(rows);
+            } else {
+                // Skip header row if it matches the first file's header
+                let first_hdr: Vec<String> = combined[0].iter().map(data_to_string).collect();
+                let cur_hdr: Vec<String> = rows[0].iter().map(data_to_string).collect();
+                let start = if first_hdr == cur_hdr { 1 } else { 0 };
+                combined.extend(rows.into_iter().skip(start));
+            }
+        }
+        let ws = out_wb.add_worksheet();
+        let name = sheet_selector.unwrap_or("Merged");
+        ws.set_name(name).map_err(|e| e.to_string())?;
+        write_data_rows_to_sheet(ws, &combined, true)?;
+        let out_bytes = out_wb.save_to_buffer().map_err(|e| e.to_string())?;
+        return Ok((out_bytes, combined.len()));
+    }
+
+    let mut used_names = Vec::new();
+    let mut sheet_count = 0usize;
+    for bytes in inputs {
+        let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes.as_slice()))
+            .map_err(|e| format!("failed to open spreadsheet: {e}"))?;
+        let names = wb.sheet_names().to_vec();
+        for name in names {
+            let Ok(range) = wb.worksheet_range(&name) else {
+                continue;
+            };
+            let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
+            let unique_name = sanitize_sheet_name(&name, &mut used_names);
+            let ws = out_wb.add_worksheet();
+            ws.set_name(&unique_name).map_err(|e| e.to_string())?;
+            write_data_rows_to_sheet(ws, &rows, false)?;
+            sheet_count += 1;
+        }
+    }
+    let out_bytes = out_wb.save_to_buffer().map_err(|e| e.to_string())?;
+    Ok((out_bytes, sheet_count))
+}
+
+/// Split a spreadsheet into multiple `.xlsx` files inside `out_dir`, either one file per sheet
+/// (`by_col = None`) or grouped by a column name / 0-based index (`by_col = Some(...)`).
+pub fn split_workbook(
+    bytes: &[u8],
+    out_dir: &str,
+    by_col: Option<&str>,
+    sheet_selector: Option<&str>,
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("failed to create '{out_dir}': {e}"))?;
+    let mut created = Vec::new();
+
+    if let Some(col_spec) = by_col {
+        let (_sname, rows) = extract_sheet_rows(bytes, sheet_selector, None, None)?;
+        if rows.len() < 2 {
+            return Err("xlsx split --by-col: worksheet must contain a header and at least one data row".to_string());
+        }
+        let header = &rows[0];
+        let col_idx = if let Ok(i) = col_spec.parse::<usize>() {
+            if i < header.len() {
+                i
+            } else {
+                return Err(format!("column index {i} out of range (0..{})", header.len()));
+            }
+        } else {
+            header
+                .iter()
+                .position(|c| data_to_string(c).eq_ignore_ascii_case(col_spec))
+                .ok_or_else(|| format!("column '{col_spec}' not found in header"))?
+        };
+
+        let mut groups: BTreeMap<String, Vec<Vec<Data>>> = BTreeMap::new();
+        for row in &rows[1..] {
+            let key = row
+                .get(col_idx)
+                .map(data_to_string)
+                .unwrap_or_default();
+            groups.entry(key).or_default().push(row.clone());
+        }
+
+        for (key, group_rows) in groups {
+            let mut wb = Workbook::new();
+            let ws = wb.add_worksheet();
+            let mut full_rows = Vec::with_capacity(group_rows.len() + 1);
+            full_rows.push(header.clone());
+            full_rows.extend(group_rows);
+            write_data_rows_to_sheet(ws, &full_rows, true)?;
+            let out_bytes = wb.save_to_buffer().map_err(|e| e.to_string())?;
+            let fname = format!("{}.xlsx", sanitize_filename_part(&key));
+            let dest = format!("{}/{fname}", out_dir.trim_end_matches('/'));
+            write_bytes_output(Some(&dest), &out_bytes)?;
+            created.push(dest);
+        }
+        return Ok(created);
+    }
+
+    let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes))
+        .map_err(|e| format!("failed to open spreadsheet: {e}"))?;
+    let names = wb.sheet_names().to_vec();
+    for name in names {
+        let Ok(range) = wb.worksheet_range(&name) else {
+            continue;
+        };
+        let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
+        let mut out_wb = Workbook::new();
+        let ws = out_wb.add_worksheet();
+        let _ = ws.set_name(&name);
+        write_data_rows_to_sheet(ws, &rows, false)?;
+        let out_bytes = out_wb.save_to_buffer().map_err(|e| e.to_string())?;
+        let fname = format!("{}.xlsx", sanitize_filename_part(&name));
+        let dest = format!("{}/{fname}", out_dir.trim_end_matches('/'));
+        write_bytes_output(Some(&dest), &out_bytes)?;
+        created.push(dest);
+    }
+    Ok(created)
+}
+
+fn run_merge(args: &[String]) -> Result<i32, String> {
+    let mut inputs: Vec<String> = Vec::new();
+    let mut out_path: Option<String> = None;
+    let mut mode = "sheets".to_string();
+    let mut sheet: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                write_text_output(
+                    None,
+                    "Usage: xlsx merge <a.xlsx> <b.xlsx> ... -o <out.xlsx> [--mode sheets|rows] [--sheet Name]\n",
+                )?;
+                return Ok(0);
+            }
+            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
+            "--mode" => mode = next_arg(args, &mut i)?.to_ascii_lowercase(),
+            "-s" | "--sheet" => sheet = Some(next_arg(args, &mut i)?.to_string()),
+            a if !a.starts_with('-') => inputs.push(a.to_string()),
+            other => return Err(format!("xlsx merge: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    if inputs.is_empty() {
+        return Err("xlsx merge: missing input files".to_string());
+    }
+    let dest = out_path.ok_or_else(|| "xlsx merge: missing -o <out.xlsx>".to_string())?;
+    let mut raw_inputs = Vec::with_capacity(inputs.len());
+    for p in &inputs {
+        raw_inputs.push(read_input_bytes(p)?);
+    }
+    let (merged, _count) = merge_workbooks(&raw_inputs, &mode, sheet.as_deref())?;
+    write_bytes_output(Some(&dest), &merged)?;
+    Ok(0)
+}
+
+fn run_split(args: &[String]) -> Result<i32, String> {
+    let mut in_path: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut by_col: Option<String> = None;
+    let mut sheet: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                write_text_output(
+                    None,
+                    "Usage: xlsx split <in.xlsx> -o <out_dir> [--by sheets | --by-col <name|idx>] [--sheet Name]\n",
+                )?;
+                return Ok(0);
+            }
+            "-o" | "--output" => out_dir = Some(next_arg(args, &mut i)?.to_string()),
+            "--by" => {
+                let v = next_arg(args, &mut i)?;
+                if !v.eq_ignore_ascii_case("sheets") {
+                    by_col = Some(v.to_string());
+                }
+            }
+            "--by-col" => by_col = Some(next_arg(args, &mut i)?.to_string()),
+            "-s" | "--sheet" => sheet = Some(next_arg(args, &mut i)?.to_string()),
+            a if !a.starts_with('-') => in_path = Some(a.to_string()),
+            other => return Err(format!("xlsx split: unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let src = in_path.ok_or_else(|| "xlsx split: missing input .xlsx path".to_string())?;
+    let dir = out_dir.ok_or_else(|| "xlsx split: missing -o <out_dir>".to_string())?;
+    let bytes = read_input_bytes(&src)?;
+    let files = split_workbook(&bytes, &dir, by_col.as_deref(), sheet.as_deref())?;
+    let mut out = String::new();
+    for f in &files {
+        out.push_str(f);
+        out.push('\n');
+    }
+    write_text_output(None, &out)?;
     Ok(0)
 }

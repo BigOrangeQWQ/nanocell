@@ -2,6 +2,12 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process;
 
+#[cfg(target_os = "wasi")]
+use nanocell_office::wit_office::OfficeWitComponent;
+
+#[cfg(target_os = "wasi")]
+nanocell_office::wit_office::bindings::export!(OfficeWitComponent with_types_in nanocell_office::wit_office::bindings);
+
 fn main() {
     nanocell_wasi_init_cwd::init_cwd();
     let argv: Vec<String> = std::env::args().collect();

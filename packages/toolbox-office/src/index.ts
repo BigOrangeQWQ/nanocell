@@ -4,11 +4,23 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-/** Directory containing the independent Office & PDF WASI 0.3 `.wasm` components loaded by Wasmtime 51. */
+/** Directory containing the independent Office, PDF, Email, Calendar, Chart & Image WASI 0.3 `.wasm` components. */
 export const WASM_DIR = path.resolve(__dirname, '../wasm');
 
 /** Logical component / command groups provided by `@nanocell/toolbox-office`. */
-export type OfficeCommandGroup = 'excel' | 'docx' | 'pptx' | 'pdf' | 'office';
+export type OfficeCommandGroup =
+  | 'excel'
+  | 'docx'
+  | 'pptx'
+  | 'pdf'
+  | 'office'
+  | 'email'
+  | 'ical'
+  | 'chart'
+  | 'image';
+
+/** Role-oriented preset bundles for one-line selective registration. */
+export type OfficeToolboxPreset = 'docs' | 'data' | 'comms' | 'media' | 'all';
 
 export interface OfficeComponentSpec {
   readonly id: OfficeCommandGroup;
@@ -16,6 +28,8 @@ export interface OfficeComponentSpec {
   readonly componentName: string;
   readonly commands: readonly string[];
   readonly aliases: readonly string[];
+  /** WIT PTC namespace exported by this dual-export `.wasm` component (e.g. `nanocell:office/pdf@0.1.0`). */
+  readonly witInterface: string;
 }
 
 export interface OfficeToolboxManifest {
@@ -24,9 +38,29 @@ export interface OfficeToolboxManifest {
   readonly components: Readonly<Record<OfficeCommandGroup, OfficeComponentSpec>>;
 }
 
+export const OFFICE_TOOLBOX_PRESETS: Readonly<
+  Record<OfficeToolboxPreset, readonly OfficeCommandGroup[]>
+> = Object.freeze({
+  docs: Object.freeze(['docx', 'pptx', 'pdf', 'office'] as const),
+  data: Object.freeze(['excel', 'chart', 'pdf', 'office'] as const),
+  comms: Object.freeze(['email', 'ical', 'pdf', 'office'] as const),
+  media: Object.freeze(['chart', 'image', 'pdf'] as const),
+  all: Object.freeze([
+    'excel',
+    'docx',
+    'pptx',
+    'pdf',
+    'office',
+    'email',
+    'ical',
+    'chart',
+    'image',
+  ] as const),
+});
+
 /**
- * Declarative manifest describing each independent WASI 0.3 `.wasm` component and its
- * commands / classic CLI aliases. Structured to map cleanly onto a future `ToolPack` protocol.
+ * Declarative manifest describing each independent dual-export (L2 CLI + L1 WIT PTC)
+ * WASI 0.3 `.wasm` component and its commands / classic CLI aliases.
  */
 export const OFFICE_TOOLBOX_MANIFEST: OfficeToolboxManifest = Object.freeze({
   id: 'office',
@@ -38,6 +72,7 @@ export const OFFICE_TOOLBOX_MANIFEST: OfficeToolboxManifest = Object.freeze({
       componentName: 'nanocell-office-excel',
       commands: Object.freeze(['xlsx']),
       aliases: Object.freeze(['xlsx2csv', 'xls2csv']),
+      witInterface: 'nanocell:office/excel@0.1.0',
     }),
     docx: Object.freeze({
       id: 'docx',
@@ -45,6 +80,7 @@ export const OFFICE_TOOLBOX_MANIFEST: OfficeToolboxManifest = Object.freeze({
       componentName: 'nanocell-office-docx',
       commands: Object.freeze(['docx']),
       aliases: Object.freeze(['docx2txt', 'doc2txt']),
+      witInterface: 'nanocell:office/docx@0.1.0',
     }),
     pptx: Object.freeze({
       id: 'pptx',
@@ -52,6 +88,7 @@ export const OFFICE_TOOLBOX_MANIFEST: OfficeToolboxManifest = Object.freeze({
       componentName: 'nanocell-office-pptx',
       commands: Object.freeze(['pptx']),
       aliases: Object.freeze(['pptx2txt', 'ppt2txt']),
+      witInterface: 'nanocell:office/pptx@0.1.0',
     }),
     pdf: Object.freeze({
       id: 'pdf',
@@ -59,6 +96,7 @@ export const OFFICE_TOOLBOX_MANIFEST: OfficeToolboxManifest = Object.freeze({
       componentName: 'nanocell-office-pdf',
       commands: Object.freeze(['pdf']),
       aliases: Object.freeze(['pdftotext', 'pdfinfo', 'pdfmerge', 'pdfsplit']),
+      witInterface: 'nanocell:office/pdf@0.1.0',
     }),
     office: Object.freeze({
       id: 'office',
@@ -66,17 +104,44 @@ export const OFFICE_TOOLBOX_MANIFEST: OfficeToolboxManifest = Object.freeze({
       componentName: 'nanocell-office',
       commands: Object.freeze(['office', 'office2md']),
       aliases: Object.freeze([]),
+      witInterface: 'nanocell:office/office@0.1.0',
+    }),
+    email: Object.freeze({
+      id: 'email',
+      wasmFile: 'email.wasm',
+      componentName: 'nanocell-office-email',
+      commands: Object.freeze(['email']),
+      aliases: Object.freeze(['eml2md', 'msg2md']),
+      witInterface: 'nanocell:office/email@0.1.0',
+    }),
+    ical: Object.freeze({
+      id: 'ical',
+      wasmFile: 'ical.wasm',
+      componentName: 'nanocell-office-ical',
+      commands: Object.freeze(['ical', 'vcf']),
+      aliases: Object.freeze(['vcard']),
+      witInterface: 'nanocell:office/ical@0.1.0',
+    }),
+    chart: Object.freeze({
+      id: 'chart',
+      wasmFile: 'chart.wasm',
+      componentName: 'nanocell-office-chart',
+      commands: Object.freeze(['chart']),
+      aliases: Object.freeze([]),
+      witInterface: 'nanocell:office/chart@0.1.0',
+    }),
+    image: Object.freeze({
+      id: 'image',
+      wasmFile: 'image.wasm',
+      componentName: 'nanocell-office-image',
+      commands: Object.freeze(['img']),
+      aliases: Object.freeze(['img2pdf', 'qr', 'qrcode']),
+      witInterface: 'nanocell:office/image@0.1.0',
     }),
   }),
 });
 
-export const ALL_OFFICE_COMMAND_GROUPS: readonly OfficeCommandGroup[] = Object.freeze([
-  'excel',
-  'docx',
-  'pptx',
-  'pdf',
-  'office',
-]);
+export const ALL_OFFICE_COMMAND_GROUPS: readonly OfficeCommandGroup[] = OFFICE_TOOLBOX_PRESETS.all;
 
 /** Minimal options subset accepted by `Nanocell.registerWasip3File` and `NativeWasmEngine.registerWasip3File`. */
 export interface RegisterWasip3OptionsLike {
@@ -98,16 +163,18 @@ export interface OfficeToolboxTarget {
 }
 
 export interface OfficeCommandFilterOptions {
-  /** Only include the specified `.wasm` components (defaults to all components). */
+  /** Select a role-oriented preset (`docs`, `data`, `comms`, `media`, `all`). */
+  preset?: OfficeToolboxPreset;
+  /** Only include the specified `.wasm` components (overrides `preset`). */
   include?: readonly OfficeCommandGroup[];
   /** Exclude the specified `.wasm` components. */
   exclude?: readonly OfficeCommandGroup[];
-  /** Whether to include classic CLI aliases (`pdftotext`, `pdfinfo`, `xlsx2csv`, `docx2txt`, etc.). Default: `true`. */
+  /** Whether to include classic CLI aliases (`pdftotext`, `xlsx2csv`, `img2pdf`, `qr`, etc.). Default: `true`. */
   aliases?: boolean;
 }
 
 export interface RegisterOfficeToolboxOptions extends OfficeCommandFilterOptions {
-  /** Override the directory containing `excel.wasm`, `docx.wasm`, `pptx.wasm`, `pdf.wasm`, `office.wasm`. */
+  /** Override the directory containing the office `.wasm` components. */
   wasmDir?: string;
 }
 
@@ -116,6 +183,7 @@ export interface RegisteredOfficeComponent {
   readonly primaryCommand: string;
   readonly commands: readonly string[];
   readonly wasmPath: string;
+  readonly witInterface: string;
   readonly stats: unknown;
 }
 
@@ -133,12 +201,18 @@ export function resolveOfficeWasmPath(filename: string, wasmDir = WASM_DIR): str
 
 /** Compute the ordered list of selected {@link OfficeComponentSpec} entries. */
 export function selectOfficeComponents(
-  opts: Pick<OfficeCommandFilterOptions, 'include' | 'exclude'> = {}
+  opts: Pick<OfficeCommandFilterOptions, 'preset' | 'include' | 'exclude'> = {}
 ): OfficeComponentSpec[] {
-  const activeGroups: OfficeCommandGroup[] =
+  const baseGroups: readonly OfficeCommandGroup[] =
     opts.include && opts.include.length > 0
-      ? [...new Set(opts.include)]
-      : [...ALL_OFFICE_COMMAND_GROUPS];
+      ? opts.include
+      : opts.preset
+        ? OFFICE_TOOLBOX_PRESETS[opts.preset]
+        : ALL_OFFICE_COMMAND_GROUPS;
+  if (!baseGroups) {
+    throw new Error(`Unknown office toolbox preset: '${String(opts.preset)}'`);
+  }
+  const activeGroups: OfficeCommandGroup[] = [...new Set(baseGroups)];
   const excluded = new Set(opts.exclude ?? []);
 
   const specs: OfficeComponentSpec[] = [];
@@ -180,12 +254,8 @@ export function listOfficeCommands(opts: OfficeCommandFilterOptions = {}): strin
 }
 
 /**
- * Register the selected independent Office & PDF WASI 0.3 `.wasm` components onto a
- * `Nanocell` or `NativeWasmEngine` instance.
- *
- * Each selected group (`excel`, `docx`, `pptx`, `pdf`, `office`) registers its own
- * standalone `.wasm` file (`excel.wasm`, `docx.wasm`, `pptx.wasm`, `pdf.wasm`, `office.wasm`)
- * with its commands and optional classic aliases.
+ * Register the selected independent Office, PDF, Email, Calendar, Chart & Image
+ * WASI 0.3 `.wasm` components onto a `Nanocell` or `NativeWasmEngine` instance.
  */
 export function registerOfficeToolbox(
   target: OfficeToolboxTarget,
@@ -221,6 +291,7 @@ export function registerOfficeToolbox(
       primaryCommand: primaryCommand!,
       commands: cmds,
       wasmPath,
+      witInterface: spec.witInterface,
       stats,
     });
     allCommands.push(...cmds);
@@ -231,5 +302,24 @@ export function registerOfficeToolbox(
   return {
     components: registeredComponents,
     commands: allCommands,
+  };
+}
+
+/**
+ * Functional plugin factory for composing `@nanocell/toolbox-office` into a `Nanocell` sandbox:
+ *
+ * ```ts
+ * import { createNanocell } from '@nanocell/core';
+ * import { office } from '@nanocell/toolbox-office';
+ *
+ * const cell = createNanocell({ use: [office({ preset: 'data' })] });
+ * // or: const cell = createNanocell().use(office({ preset: 'docs' }));
+ * ```
+ */
+export function office(
+  opts: RegisterOfficeToolboxOptions = {}
+): (target: OfficeToolboxTarget) => void {
+  return (target) => {
+    registerOfficeToolbox(target, opts);
   };
 }

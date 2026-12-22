@@ -302,7 +302,7 @@ pub fn next_arg<'a>(args: &'a [String], i: &mut usize) -> Result<&'a str, String
 }
 
 /// Decode a `quick_xml` attribute value to a UTF-8 `String` with XML entities unescaped.
-#[cfg(any(feature = "excel", feature = "docx", feature = "pptx"))]
+#[cfg(any(feature = "excel", feature = "docx", feature = "pptx", feature = "docconv"))]
 pub fn xml_attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> Option<String> {
     let raw: &str = attr.value.as_ref();
     Some(
@@ -313,7 +313,7 @@ pub fn xml_attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> Opti
 }
 
 /// Resolve an XML `Event::GeneralRef` (`&amp;`, `&lt;`, `&#123;`, `&#x1F600;`) to its string.
-#[cfg(any(feature = "excel", feature = "docx", feature = "pptx"))]
+#[cfg(any(feature = "excel", feature = "docx", feature = "pptx", feature = "docconv"))]
 pub fn xml_general_ref_str(r: &quick_xml::events::BytesRef<'_>) -> Option<String> {
     if let Ok(Some(ch)) = r.resolve_char_ref() {
         return Some(ch.to_string());
@@ -331,7 +331,7 @@ pub fn xml_general_ref_str(r: &quick_xml::events::BytesRef<'_>) -> Option<String
 
 /// Extract embedded media files from a ZIP archive matching `prefix` into `out_dir`.
 /// Returns sorted list of written filenames relative to `out_dir`.
-#[cfg(any(feature = "excel", feature = "docx", feature = "pptx"))]
+#[cfg(any(feature = "excel", feature = "docx", feature = "pptx", feature = "docconv"))]
 pub fn extract_zip_media(
     zip_bytes: &[u8],
     prefix: &str,
