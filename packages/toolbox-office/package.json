@@ -9,9 +9,13 @@
       "import": "./dist/index.js"
     }
   },
+  "nanocell": {
+    "toolbox": "./nanocell-toolbox.toml"
+  },
   "files": [
     "dist",
-    "wasm"
+    "wasm",
+    "nanocell-toolbox.toml"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

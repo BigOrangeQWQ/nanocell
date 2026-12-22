@@ -16,6 +16,8 @@ export type {
   NanocellL3Config,
   NanocellMountConfig,
   NanocellOptions,
+  NanocellPlugin,
+  NanocellPluginInput,
   NanocellPolicyView,
   NanocellPtc,
   NanocellPyExecResult,

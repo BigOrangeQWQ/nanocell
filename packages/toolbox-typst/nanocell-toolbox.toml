@@ -1,0 +1,18 @@
+schema_version = 1
+id = "typst"
+name = "@nanocell/toolbox-typst"
+version = "0.3.0"
+abi = "wasip3"
+
+[presets]
+all = ["typst"]
+
+[[components]]
+id = "typst"
+wasm = "wasm/typst.wasm"
+component_name = "nanocell-typst"
+sha256 = "b29f1e39e85a9e2231fd7b66188fa6d5285f4d4f88cf984d00659815105d7351"
+commands = ["typst"]
+aliases = []
+ptc = { enabled = true, namespace = "nanocell:typst/typst@0.1.0" }
+capabilities = { network = false }
