@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,32 +62,101 @@ struct InodeMeta {
     writable: bool,
 }
 
+/// Pre-normalized, longest-prefix-sorted filesystem capability policy snapshot.
+#[derive(Debug, Clone)]
+pub struct CompiledFsPolicy {
+    rules: Vec<FsPolicyRule>,
+    default_access: FsAccessLevel,
+}
+
+impl CompiledFsPolicy {
+    pub fn new(rules: Vec<FsPolicyRule>, default_access: FsAccessLevel) -> VfsResult<Self> {
+        let mut normalized: Vec<FsPolicyRule> = Vec::with_capacity(rules.len());
+        for r in rules {
+            normalized.push(FsPolicyRule {
+                prefix: normalize_path(&r.prefix)?,
+                access: r.access,
+            });
+        }
+        normalized.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
+        Ok(Self {
+            rules: normalized,
+            default_access,
+        })
+    }
+
+    pub fn unrestricted() -> Self {
+        Self {
+            rules: Vec::new(),
+            default_access: FsAccessLevel::Rw,
+        }
+    }
+
+    pub fn is_unrestricted(&self) -> bool {
+        self.rules.is_empty() && self.default_access == FsAccessLevel::Rw
+    }
+
+    pub fn resolve_access(&self, norm_path: &str) -> VfsResult<FsAccessLevel> {
+        for rule in &self.rules {
+            if is_subpath_or_equal(norm_path, &rule.prefix)? {
+                return Ok(rule.access);
+            }
+        }
+        Ok(self.default_access)
+    }
+
+    pub fn resolve_explicit_access(&self, norm_path: &str) -> VfsResult<Option<FsAccessLevel>> {
+        for rule in &self.rules {
+            if is_subpath_or_equal(norm_path, &rule.prefix)? {
+                return Ok(Some(rule.access));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Shared live capability policy cell observed immediately by all [`PolicyVfs`] views bound to it.
+pub type SharedFsPolicy = Arc<RwLock<Arc<CompiledFsPolicy>>>;
+
 /// Hardened capability-enforcing VFS wrapper implementing longest-prefix `rw` / `ro` / `deny` rules.
 pub struct PolicyVfs<V: Vfs = Box<dyn Vfs>> {
     inner: V,
-    rules: Vec<FsPolicyRule>,
-    default_access: FsAccessLevel,
+    policy: SharedFsPolicy,
     on_audit: Option<AuditCallback>,
     inode_access: HashMap<i64, InodeMeta>,
 }
 
 impl<V: Vfs> PolicyVfs<V> {
     pub fn new(inner: V, opts: PolicyVfsOptions) -> VfsResult<Self> {
-        let mut rules: Vec<FsPolicyRule> = Vec::with_capacity(opts.rules.len());
-        for r in opts.rules {
-            rules.push(FsPolicyRule {
-                prefix: normalize_path(&r.prefix)?,
-                access: r.access,
-            });
-        }
-        rules.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
+        let compiled = CompiledFsPolicy::new(opts.rules, opts.default_access)?;
         Ok(Self {
             inner,
-            rules,
-            default_access: opts.default_access,
+            policy: Arc::new(RwLock::new(Arc::new(compiled))),
             on_audit: opts.on_audit,
             inode_access: HashMap::new(),
         })
+    }
+
+    /// Construct a [`PolicyVfs`] backed by a shared live [`SharedFsPolicy`] so policy
+    /// hot-updates and virtual mount changes take effect immediately for in-flight executions.
+    pub fn with_shared_policy(
+        inner: V,
+        policy: SharedFsPolicy,
+        on_audit: Option<AuditCallback>,
+    ) -> Self {
+        Self {
+            inner,
+            policy,
+            on_audit,
+            inode_access: HashMap::new(),
+        }
+    }
+
+    fn current_policy(&self) -> Arc<CompiledFsPolicy> {
+        self.policy
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
     }
 
     pub fn inner(&self) -> &V {
@@ -100,24 +169,14 @@ impl<V: Vfs> PolicyVfs<V> {
 
     pub fn resolve_access(&self, input_path: &str) -> VfsResult<FsAccessLevel> {
         let norm = normalize_path(input_path)?;
-        for rule in &self.rules {
-            if is_subpath_or_equal(&norm, &rule.prefix)? {
-                return Ok(rule.access);
-            }
-        }
-        Ok(self.default_access)
+        self.current_policy().resolve_access(&norm)
     }
 
     /// Returns the access level ONLY if an explicit rule matches `input_path`
     /// (ignoring `default_access`), used for virtual devices under `/dev/*`.
     pub fn resolve_explicit_access(&self, input_path: &str) -> VfsResult<Option<FsAccessLevel>> {
         let norm = normalize_path(input_path)?;
-        for rule in &self.rules {
-            if is_subpath_or_equal(&norm, &rule.prefix)? {
-                return Ok(Some(rule.access));
-            }
-        }
-        Ok(None)
+        self.current_policy().resolve_explicit_access(&norm)
     }
 
     fn emit_denied(&self, path: &str, op: &str, reason: &str) {
@@ -265,6 +324,9 @@ impl<V: Vfs> PolicyVfs<V> {
 
     fn assert_meta(&mut self, path: &str, op: &str, follow_last: bool) -> VfsResult<String> {
         let lexical = normalize_path(path)?;
+        if self.current_policy().is_unrestricted() {
+            return Ok(lexical);
+        }
         self.check_path_meta(&lexical, op)?;
         let effective = self.resolve_effective_path(&lexical, follow_last, 0)?;
         if effective != lexical {
@@ -275,6 +337,9 @@ impl<V: Vfs> PolicyVfs<V> {
 
     fn assert_read(&mut self, path: &str, op: &str, follow_last: bool) -> VfsResult<String> {
         let lexical = normalize_path(path)?;
+        if self.current_policy().is_unrestricted() {
+            return Ok(lexical);
+        }
         self.check_path_read(&lexical, op)?;
         let effective = self.resolve_effective_path(&lexical, follow_last, 0)?;
         if effective != lexical {
@@ -285,6 +350,9 @@ impl<V: Vfs> PolicyVfs<V> {
 
     fn assert_write(&mut self, path: &str, op: &str, follow_last: bool) -> VfsResult<String> {
         let lexical = normalize_path(path)?;
+        if self.current_policy().is_unrestricted() {
+            return Ok(lexical);
+        }
         self.check_path_write(&lexical, op)?;
         let effective = self.resolve_effective_path(&lexical, follow_last, 0)?;
         if effective != lexical {
@@ -336,6 +404,9 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
+        if self.current_policy().is_unrestricted() {
+            return self.inner.readdir(path);
+        }
         let effective = self.assert_meta(path, "readdir", true)?;
         let entries = self.inner.readdir(path)?;
         let mut out = Vec::with_capacity(entries.len());
@@ -364,6 +435,9 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn exists(&mut self, path: &str) -> bool {
+        if self.current_policy().is_unrestricted() {
+            return self.inner.exists(path);
+        }
         let Ok(lexical) = normalize_path(path) else {
             return false;
         };
@@ -422,6 +496,9 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn realpath(&mut self, path: &str) -> VfsResult<String> {
+        if self.current_policy().is_unrestricted() {
+            return self.inner.realpath(path);
+        }
         self.assert_meta(path, "realpath", true)?;
         let resolved = self.inner.realpath(path)?;
         self.check_path_meta(&resolved, "realpath")?;
