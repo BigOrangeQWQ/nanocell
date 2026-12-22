@@ -8,25 +8,21 @@ use nanocell_vfs::{
     DefaultDevicesOptions, VirtualDeviceRegistry, create_default_device_registry, normalize_path,
 };
 use serde::{Deserialize, Serialize};
-use wasmtime::component::{Linker, ResourceTable};
+use wasmtime::component::Linker;
 use wasmtime::error::Context;
 use wasmtime::{
-    Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig, Result, Store,
-    StoreLimitsBuilder,
+    Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig, Result,
 };
 use wasmtime_wasi::WasiCtx;
 use wasmtime_wasi::p3::bindings::CommandPre;
 
 use crate::aot::{AotCache, AotLoadStats};
-use crate::fs_p3::{
-    DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, NanocellFsState, ProcessDevIo, SharedVfs,
-};
+use crate::fs_p3::{DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs};
 use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
-use crate::pipes::{
-    BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, ProgressNotifier,
-};
+use crate::pipes::{BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback};
 use crate::process::{
-    BrushState, HostPipeTable, add_to_linker as add_process_to_linker, shell_single_quote,
+    BrushState, BrushStoreParams, add_to_linker as add_process_to_linker, build_brush_store,
+    build_effective_bash_script,
 };
 use crate::registry::{
     DEFAULT_MEMORY_LIMIT_BYTES, EngineRegistry, HostCommandHandler, NativeCommandHandler,
@@ -491,19 +487,7 @@ impl NanocellEngine {
         let cwd = normalize_path(&opts.cwd).unwrap_or_else(|_| "/".to_string());
         let wrapped = wrap_shebang_script(script);
         let body = wrapped.as_deref().unwrap_or(script);
-        let mut effective_script = String::new();
-        if cwd != "/" {
-            effective_script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(&cwd)));
-        }
-        if !opts.args.is_empty() {
-            effective_script.push_str("set --");
-            for arg in &opts.args {
-                effective_script.push(' ');
-                effective_script.push_str(&shell_single_quote(arg));
-            }
-            effective_script.push('\n');
-        }
-        effective_script.push_str(body);
+        let effective_script = build_effective_bash_script(&cwd, &[], &opts.args, body);
 
         // Optional atomic snapshot before execution
         let snap_id = if opts.atomic {
@@ -565,18 +549,6 @@ impl NanocellEngine {
             extra_fds: BTreeMap::new(),
         };
 
-        let fs_state = NanocellFsState::new(
-            Arc::clone(&vfs),
-            devices,
-            dev_io,
-            opts.device_policy.clone(),
-            "/".to_string(),
-            env_pairs.clone(),
-            opts.max_open_handles,
-        )
-        .with_single_root_preopen(true);
-        let open_counter = Arc::clone(&fs_state.open_counter);
-        let peak_counter = Arc::clone(&fs_state.peak_open_handles);
         let mem_limit = opts
             .memory_limit_bytes
             .unwrap_or(self.default_memory_limit_bytes);
@@ -591,40 +563,34 @@ impl NanocellEngine {
             .filter(|&ms| ms > 0)
             .map(|ms| Instant::now() + Duration::from_millis(ms));
 
-        let (notifier, progress_rx) = ProgressNotifier::new();
-        let state = BrushState {
-            wasi: builder.build(),
-            table: ResourceTable::new(),
-            fs: fs_state,
-            limits: StoreLimitsBuilder::new()
-                .memory_size(mem_limit)
-                .instances(64)
-                .tables(64)
-                .build(),
-            registry: Arc::clone(&self.registry),
-            brush_pre: Arc::clone(&brush_pre),
-            shell_depth: 0,
-            host_handler: opts.host_handler.clone(),
-            native_commands: Arc::new(opts.native_commands),
-            network_policy: effective_net_policy,
-            network_blocks: Arc::clone(&network_blocks),
-            max_output_bytes: opts.max_output_bytes,
-            memory_limit_bytes: mem_limit,
-            deadline,
-            notifier,
-            progress_rx,
-            child_abort_handles: Vec::new(),
-            host_pipes: Arc::new(std::sync::Mutex::new(HostPipeTable::default())),
-        };
+        let (mut store, open_counter, peak_counter) = build_brush_store(
+            &self.engine,
+            BrushStoreParams {
+                wasi: builder.build(),
+                vfs: Arc::clone(&vfs),
+                devices,
+                dev_io,
+                device_policy: opts.device_policy.clone(),
+                env: env_pairs,
+                max_open_handles: opts.max_open_handles,
+                registry: Arc::clone(&self.registry),
+                brush_pre: Arc::clone(&brush_pre),
+                shell_depth: 0,
+                host_handler: opts.host_handler.clone(),
+                native_commands: Arc::new(opts.native_commands),
+                network_policy: effective_net_policy,
+                network_blocks: Arc::clone(&network_blocks),
+                max_output_bytes: opts.max_output_bytes,
+                memory_limit_bytes: mem_limit,
+                deadline,
+            },
+        );
 
         let (exit_code, timed_out, aborted, run_err) = {
             if opts.abort_handle.as_ref().is_some_and(|h| h.is_aborted()) {
+                drop(store);
                 (130, false, true, None)
             } else {
-                let mut store = Store::new(&self.engine, state);
-                store.limiter(|s| &mut s.limits);
-                store.epoch_deadline_async_yield_and_update(1);
-
                 let run_fut = async {
                     let cmd = brush_pre.instantiate_async(&mut store).await?;
                     let res = store
@@ -633,7 +599,7 @@ impl NanocellEngine {
                     Ok::<i32, wasmtime::Error>(extract_exit_code(res))
                 };
 
-                match run_with_timeout_and_abort(
+                let out = match run_with_timeout_and_abort(
                     run_fut,
                     opts.timeout_ms.map(Duration::from_millis),
                     opts.abort_handle.as_ref(),
@@ -644,9 +610,11 @@ impl NanocellEngine {
                     TimedOutcome::Completed(Err(e)) => (1, false, false, Some(e)),
                     TimedOutcome::TimedOut => (124, true, false, None),
                     TimedOutcome::Aborted => (130, false, true, None),
-                }
+                };
+                drop(store);
+                out
             }
-            // Store drops right here: releases all WASI descriptors & aborts all child tasks!
+            // Store has been dropped: all WASI descriptors released & all child tasks aborted!
         };
 
         // Handle atomic rollback / snapshot cleanup

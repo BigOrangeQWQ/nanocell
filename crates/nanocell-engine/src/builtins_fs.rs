@@ -2,11 +2,48 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use lexopt::prelude::*;
-use nanocell_vfs::{FileType, VfsDirent, VfsStat};
+use nanocell_vfs::{FileType, VfsDirent, VfsError, VfsStat};
 
-use crate::builtins::{BuiltinErr, BuiltinResult, lexopt_str, lexopt_val_str, resolve_path};
+use crate::builtins::{
+    ArgAction, BuiltinErr, BuiltinResult, lexopt_str, lexopt_val_str, normalize_cli_args,
+    resolve_path,
+};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
+
+/// Join a child entry name onto a VFS or display path without producing duplicate slashes.
+pub(crate) fn join_child_path(base: &str, child: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.is_empty() {
+        format!("/{child}")
+    } else {
+        format!("{trimmed}/{child}")
+    }
+}
+
+/// Stat or lstat a VFS path based on `follow_symlinks`.
+pub(crate) fn stat_vfs_path(
+    ctx: &ChildRunContext,
+    vfs_path: &str,
+    follow_symlinks: bool,
+) -> Result<VfsStat, VfsError> {
+    let mut vfs = ctx.vfs.lock().unwrap();
+    if follow_symlinks {
+        vfs.stat(vfs_path)
+    } else {
+        vfs.lstat(vfs_path)
+    }
+}
+
+/// Read a VFS directory and sort its entries lexicographically by name.
+pub(crate) fn read_sorted_dir(
+    ctx: &ChildRunContext,
+    vfs_path: &str,
+) -> Result<Vec<VfsDirent>, VfsError> {
+    let mut entries = ctx.vfs.lock().unwrap().readdir(vfs_path)?;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
 
 fn format_human_size(bytes: u64, si: bool) -> String {
     let base: f64 = if si { 1000.0 } else { 1024.0 };
@@ -200,15 +237,7 @@ fn du_walk(
     out: &mut String,
     err: &mut String,
 ) -> Option<u64> {
-    let st = {
-        let mut vfs = ctx.vfs.lock().unwrap();
-        if opts.dereference {
-            vfs.stat(vfs_path)
-        } else {
-            vfs.lstat(vfs_path)
-        }
-    };
-    let st = match st {
+    let st = match stat_vfs_path(ctx, vfs_path, opts.dereference) {
         Ok(s) => s,
         Err(e) => {
             err.push_str(&format!("du: cannot access '{display_path}': {}\n", e.message));
@@ -232,11 +261,7 @@ fn du_walk(
         return Some(sz);
     }
 
-    let entries = {
-        let mut vfs = ctx.vfs.lock().unwrap();
-        vfs.readdir(vfs_path)
-    };
-    let mut entries = match entries {
+    let entries = match read_sorted_dir(ctx, vfs_path) {
         Ok(list) => list,
         Err(e) => {
             err.push_str(&format!(
@@ -246,7 +271,6 @@ fn du_walk(
             return None;
         }
     };
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut total: u64 = if opts.apparent_size || opts.bytes {
         4096
@@ -254,18 +278,8 @@ fn du_walk(
         0
     };
     for ent in entries {
-        let child_vfs = if vfs_path == "/" {
-            format!("/{}", ent.name)
-        } else {
-            format!("{vfs_path}/{}", ent.name)
-        };
-        let child_disp = if display_path == "/" {
-            format!("/{}", ent.name)
-        } else if display_path.ends_with('/') {
-            format!("{display_path}{}", ent.name)
-        } else {
-            format!("{display_path}/{}", ent.name)
-        };
+        let child_vfs = join_child_path(vfs_path, &ent.name);
+        let child_disp = join_child_path(display_path, &ent.name);
         if let Some(sub) = du_walk(
             ctx,
             &child_vfs,
@@ -408,11 +422,9 @@ fn sum_vfs_tree(ctx: &ChildRunContext, root: &str, max_nodes: usize) -> (u64, u6
         if inodes as usize >= max_nodes {
             break;
         }
-        let st = {
-            let mut vfs = ctx.vfs.lock().unwrap();
-            vfs.lstat(&cur)
+        let Ok(st) = stat_vfs_path(ctx, &cur, false) else {
+            continue;
         };
-        let Ok(st) = st else { continue };
         if st.ino != 0 && !seen.insert(st.ino) {
             continue;
         }
@@ -422,18 +434,9 @@ fn sum_vfs_tree(ctx: &ChildRunContext, root: &str, max_nodes: usize) -> (u64, u6
             if cur == "/host" && root == "/" {
                 continue;
             }
-            let list = {
-                let mut vfs = ctx.vfs.lock().unwrap();
-                vfs.readdir(&cur)
-            };
-            if let Ok(entries) = list {
+            if let Ok(entries) = ctx.vfs.lock().unwrap().readdir(&cur) {
                 for ent in entries {
-                    let child = if cur == "/" {
-                        format!("/{}", ent.name)
-                    } else {
-                        format!("{cur}/{}", ent.name)
-                    };
-                    stack.push(child);
+                    stack.push(join_child_path(&cur, &ent.name));
                 }
             }
         } else {
@@ -848,24 +851,14 @@ fn chmod_apply_path(
     }
     let mut ok = true;
     if recursive && st.file_type == FileType::Dir {
-        let entries = ctx.vfs.lock().unwrap().readdir(vfs_path);
-        match entries {
-            Ok(mut list) => {
-                list.sort_by(|a, b| a.name.cmp(&b.name));
+        match read_sorted_dir(ctx, vfs_path) {
+            Ok(list) => {
                 for ent in list {
                     if ent.file_type == FileType::Symlink {
                         continue;
                     }
-                    let child_vfs = if vfs_path == "/" {
-                        format!("/{}", ent.name)
-                    } else {
-                        format!("{vfs_path}/{}", ent.name)
-                    };
-                    let child_disp = if display_path == "/" {
-                        format!("/{}", ent.name)
-                    } else {
-                        format!("{display_path}/{}", ent.name)
-                    };
+                    let child_vfs = join_child_path(vfs_path, &ent.name);
+                    let child_disp = join_child_path(display_path, &ent.name);
                     if !chmod_apply_path(
                         ctx,
                         &child_vfs,
@@ -911,39 +904,35 @@ pub(crate) async fn run_chmod(
 
     // Normalize negative symbolic modes (e.g. `-x`, `-w`, `-rwx`) before `--` so `lexopt`
     // parses them as the mode operand rather than rejecting them as unknown short flags.
-    let mut normalized: Vec<&str> = Vec::with_capacity(args.len() + 1);
-    let mut past_dd = false;
     let mut has_ref = false;
     let mut seen_mode = false;
-    for a in args {
-        if !past_dd && a == "--" {
-            past_dd = true;
-            normalized.push(a.as_str());
-        } else if !past_dd && a.starts_with("--") {
-            if a == "--reference" || a.starts_with("--reference=") {
-                has_ref = true;
-            }
-            normalized.push(a.as_str());
-        } else if !past_dd && a.starts_with('-') && a.len() > 1 {
+    let normalized = normalize_cli_args(args, |a| {
+        if a == "--reference" {
+            has_ref = true;
+            ArgAction::TakeValue
+        } else if a.starts_with("--reference=") {
+            has_ref = true;
+            ArgAction::Pass
+        } else if a.starts_with("--") {
+            ArgAction::Pass
+        } else if a.starts_with('-') && a.len() > 1 {
             if a[1..].chars().all(|c| matches!(c, 'R' | 'v' | 'c' | 'f')) {
-                normalized.push(a.as_str());
+                ArgAction::Pass
             } else if !has_ref && !seen_mode {
                 seen_mode = true;
-                past_dd = true;
-                normalized.push("--");
-                normalized.push(a.as_str());
+                ArgAction::EndOptionsAndPass
             } else {
-                normalized.push(a.as_str());
+                ArgAction::Pass
             }
         } else {
             if !has_ref && !seen_mode {
                 seen_mode = true;
             }
-            normalized.push(a.as_str());
+            ArgAction::Pass
         }
-    }
+    });
 
-    let mut parser = lexopt::Parser::from_args(normalized);
+    let mut parser = lexopt::Parser::from_args(normalized.iter());
     while let Some(arg) = parser.next()? {
         match arg {
             Short('R') | Long("recursive") => recursive = true,
@@ -1141,18 +1130,8 @@ fn tree_walk_text(
     let total = entries.len();
     for (idx, ent) in entries.into_iter().enumerate() {
         let is_last = idx + 1 == total;
-        let child_vfs = if vfs_path == "/" {
-            format!("/{}", ent.name)
-        } else {
-            format!("{vfs_path}/{}", ent.name)
-        };
-        let child_disp = if disp_prefix == "/" {
-            format!("/{}", ent.name)
-        } else if disp_prefix.ends_with('/') {
-            format!("{disp_prefix}{}", ent.name)
-        } else {
-            format!("{disp_prefix}/{}", ent.name)
-        };
+        let child_vfs = join_child_path(vfs_path, &ent.name);
+        let child_disp = join_child_path(disp_prefix, &ent.name);
 
         let shown_name = if opts.full_path {
             child_disp.as_str()
@@ -1207,11 +1186,7 @@ fn tree_walk_json(
         && let Some(entries) = read_filtered_tree_entries(ctx, vfs_path, opts, false)
     {
         for ent in entries {
-            let child_vfs = if vfs_path == "/" {
-                format!("/{}", ent.name)
-            } else {
-                format!("{vfs_path}/{}", ent.name)
-            };
+            let child_vfs = join_child_path(vfs_path, &ent.name);
             if ent.file_type == FileType::Dir {
                 *dir_count += 1;
                 children.push(tree_walk_json(

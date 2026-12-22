@@ -20,8 +20,9 @@ use http::{Request, Response};
 use http_body::Body;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use wasmtime_wasi_http::io::TokioIo;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody};
 
 const MAX_TRACKED_BLOCKED_TARGETS: usize = 32;
@@ -138,19 +139,6 @@ impl fmt::Display for IpCidr {
     }
 }
 
-impl Serialize for IpCidr {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-impl<'de> Deserialize<'de> for IpCidr {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::parse(&s).map_err(serde::de::Error::custom)
-    }
-}
-
 /// Domain matcher supporting exact hosts (`example.com`) and wildcard suffixes (`*.example.com` or `.example.com`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DomainPattern {
@@ -212,18 +200,26 @@ impl fmt::Display for DomainPattern {
     }
 }
 
-impl Serialize for DomainPattern {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.raw)
-    }
+macro_rules! impl_str_serde {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl Serialize for $ty {
+                fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                    s.serialize_str(&self.to_string())
+                }
+            }
+
+            impl<'de> Deserialize<'de> for $ty {
+                fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                    let raw = String::deserialize(d)?;
+                    Self::parse(&raw).map_err(serde::de::Error::custom)
+                }
+            }
+        )+
+    };
 }
 
-impl<'de> Deserialize<'de> for DomainPattern {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::parse(&s).map_err(serde::de::Error::custom)
-    }
-}
+impl_str_serde!(IpCidr, DomainPattern);
 
 /// Outbound network access control configuration shared across L2 WASI HTTP and future L3 NAT.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -528,66 +524,6 @@ trait TokioStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {
 }
 impl<T> TokioStream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
 
-/// Minimal adapter bridging `tokio::io::{AsyncRead, AsyncWrite}` to `hyper::rt::{Read, Write}`.
-struct HyperTokioIo<T> {
-    inner: T,
-}
-
-impl<T> HyperTokioIo<T> {
-    fn new(inner: T) -> Self {
-        Self { inner }
-    }
-}
-
-impl<T: AsyncRead + Unpin> hyper::rt::Read for HyperTokioIo<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        // SAFETY: `buf.as_mut()` exposes the uninitialized tail of hyper's read buffer;
-        // `tokio::io::ReadBuf::uninit` only writes into that slice and advances `filled`
-        // strictly by the number of initialized bytes written by `poll_read`.
-        let n = unsafe {
-            let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
-            match Pin::new(&mut self.inner).poll_read(cx, &mut tbuf) {
-                Poll::Ready(Ok(())) => tbuf.filled().len(),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        };
-        // SAFETY: `n` bytes were initialized by `AsyncRead::poll_read`.
-        unsafe {
-            buf.advance(n);
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<T: AsyncWrite + Unpin> hyper::rt::Write for HyperTokioIo<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 struct ParsedProxy {
     host: String,
     port: u16,
@@ -659,26 +595,13 @@ async fn establish_http_connect_tunnel(
         max_bytes: usize,
     ) -> Result<String, HttpError> {
         let mut buf = Vec::new();
-        loop {
-            let available = reader.fill_buf().await.map_err(HttpError::Connect)?;
-            if available.is_empty() {
-                break;
-            }
-            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                let take = pos + 1;
-                if buf.len() + take > max_bytes {
-                    return Err(HttpError::HttpProtocolError);
-                }
-                buf.extend_from_slice(&available[..take]);
-                reader.consume(take);
-                break;
-            }
-            if buf.len() + available.len() > max_bytes {
-                return Err(HttpError::HttpProtocolError);
-            }
-            buf.extend_from_slice(available);
-            let consumed = available.len();
-            reader.consume(consumed);
+        (&mut *reader)
+            .take((max_bytes + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .await
+            .map_err(HttpError::Connect)?;
+        if buf.len() > max_bytes {
+            return Err(HttpError::HttpProtocolError);
         }
         String::from_utf8(buf).map_err(|_| HttpError::HttpProtocolError)
     }
@@ -833,7 +756,7 @@ pub async fn send_request_with_policy_tracked(
         };
 
         hyper::client::conn::http1::Builder::new()
-            .handshake(HyperTokioIo::new(stream))
+            .handshake(TokioIo::new(stream))
             .await
             .map_err(HttpError::from)
     };

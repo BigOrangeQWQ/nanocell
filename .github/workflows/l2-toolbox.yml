@@ -70,6 +70,8 @@ jobs:
             workspace_dir: wasi/jaq
           - component: archive
             workspace_dir: wasi/archive
+          - component: bc
+            workspace_dir: wasi/bc
           - component: strings
             workspace_dir: wasi/strings
           - component: git

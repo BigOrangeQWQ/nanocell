@@ -10,12 +10,13 @@ members = [
     "crates/nanocell-xh",
 ]
 exclude = [
+    "wasi/archive",
+    "wasi/bc",
     "wasi/brush",
     "wasi/find",
-    "wasi/jaq",
-    "wasi/archive",
-    "wasi/strings",
     "wasi/git",
+    "wasi/jaq",
+    "wasi/strings",
 ]
 
 [workspace.package]
@@ -39,11 +40,9 @@ wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p2"
 wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = ["p3", "default-send-request"] }
 libc = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
 encoding_rs = "0.8"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 diffy = "0.5"
-bigdecimal = "0.4"
 csv = "1"
 
 [profile.release]

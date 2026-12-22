@@ -7,7 +7,9 @@ use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime};
 use lexopt::prelude::*;
 use serde::Serialize;
 
-use crate::builtins::{BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, resolve_path};
+use crate::builtins::{
+    ArgAction, BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, normalize_cli_args, resolve_path,
+};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
@@ -170,45 +172,40 @@ fn parse_weekday_name(s: &str) -> Option<Weekday> {
     }
 }
 
-fn is_business_day(d: Date) -> bool {
-    !matches!(d.weekday(), Weekday::Saturday | Weekday::Sunday)
-}
-
-fn add_business_days(mut date: Date, delta: i64) -> Result<Date, String> {
+fn add_business_days(date: Date, delta: i64) -> Result<Date, String> {
     if delta == 0 {
         return Ok(date);
     }
-    let step: i64 = if delta > 0 { 1 } else { -1 };
-    let mut remaining = delta.abs();
-    while remaining > 0 {
-        date = date
-            .checked_add(step.days())
-            .map_err(|e| format!("date overflow: {e}"))?;
-        if is_business_day(date) {
-            remaining -= 1;
-        }
-    }
-    Ok(date)
+    let wd = date.weekday().to_monday_zero_offset() as i64;
+    // Moving forward from Sat/Sun starts from Fri (4); moving backward starts from next Mon (5).
+    let eff_wd = if delta > 0 { wd.min(4) } else { wd.min(5) };
+    let tot = eff_wd
+        .checked_add(delta)
+        .ok_or_else(|| "date overflow".to_string())?;
+    let cal_delta = tot
+        .div_euclid(5)
+        .checked_mul(7)
+        .and_then(|w| w.checked_add(tot.rem_euclid(5)))
+        .and_then(|d| d.checked_sub(wd))
+        .ok_or_else(|| "date overflow".to_string())?;
+    date.checked_add(cal_delta.days())
+        .map_err(|e| format!("date overflow: {e}"))
 }
 
 fn count_business_days(from: Date, to: Date) -> i64 {
     if from == to {
         return 0;
     }
-    let sign = if to > from { 1i64 } else { -1i64 };
-    let (mut cur, end) = if to > from { (from, to) } else { (to, from) };
-    let mut count = 0i64;
-    while cur < end {
-        if let Ok(next) = cur.checked_add(1.day()) {
-            cur = next;
-        } else {
-            break;
-        }
-        if is_business_day(cur) {
-            count += 1;
-        }
-    }
-    count * sign
+    let (sign, a, b) = if to > from {
+        (1i64, from, to)
+    } else {
+        (-1i64, to, from)
+    };
+    let a_wd = a.weekday().to_monday_zero_offset() as i64;
+    let offset_b = a_wd + (b - a).get_days() as i64;
+    let biz_b = (offset_b / 7) * 5 + (offset_b % 7 + 1).min(5);
+    let biz_a = (a_wd + 1).min(5);
+    (biz_b - biz_a) * sign
 }
 
 fn apply_duration_token(zdt: ZonedDateTime, token: &str) -> Result<ZonedDateTime, String> {
@@ -472,43 +469,6 @@ pub fn parse_date_input(input: &str, tz: &TimeZone) -> Result<ZonedDateTime, Str
     Err(format!("invalid date '{input}'"))
 }
 
-fn format_zdt_strftime(zdt: &ZonedDateTime, fmt: &str) -> Result<String, String> {
-    // Pre-expand GNU-specific `%3N` / `%6N` / `%N` nanosecond specifiers cleanly before delegating
-    // the rest to jiff's `strftime`.
-    let nanos = zdt.subsec_nanosecond();
-    let mut expanded = String::with_capacity(fmt.len() + 16);
-    let bytes = fmt.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'%' {
-                expanded.push_str("%%");
-                i += 2;
-                continue;
-            }
-            if bytes[i + 1] == b'N' {
-                let _ = write!(expanded, "{nanos:09}");
-                i += 2;
-                continue;
-            }
-            if i + 2 < bytes.len() && bytes[i + 2] == b'N' && bytes[i + 1].is_ascii_digit() {
-                let width = (bytes[i + 1] - b'0') as usize;
-                let full = format!("{nanos:09}");
-                let take = width.clamp(1, 9);
-                expanded.push_str(&full[..take]);
-                i += 3;
-                continue;
-            }
-        }
-        let ch = fmt[i..].chars().next().unwrap();
-        expanded.push(ch);
-        i += ch.len_utf8();
-    }
-
-    let formatted = zdt.strftime(&expanded).to_string();
-    Ok(formatted)
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DateJsonSnapshot {
@@ -648,7 +608,7 @@ pub(crate) async fn run_date(
     let output = if json_mode {
         serde_json::to_string_pretty(&build_date_json(&zdt)).unwrap_or_default()
     } else if let Some(ref fmt) = format_str {
-        format_zdt_strftime(&zdt, fmt)?
+        jiff::fmt::strtime::format(fmt, &zdt).map_err(|e| BuiltinErr::msg(e.to_string()))?
     } else if let Some(ref spec) = iso_spec {
         match spec.as_str() {
             "" | "date" => zdt.strftime("%Y-%m-%d").to_string(),
@@ -1032,31 +992,18 @@ pub(crate) async fn run_dadd(
 
     // Preserve negative duration operands (e.g. `-1m`, `-5d`, `-2b`) as positional values
     // before `--`, while delegating all flag parsing to `lexopt`.
-    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
-    let mut past_dd = false;
-    let mut expect_val = false;
-    for a in args {
-        if expect_val {
-            expect_val = false;
-            normalized.push(a.clone());
-            continue;
-        }
-        if !past_dd && a == "--" {
-            past_dd = true;
-            normalized.push(a.clone());
-        } else if !past_dd && matches!(a.as_str(), "-f" | "--format" | "--tz") {
-            expect_val = true;
-            normalized.push(a.clone());
-        } else if !past_dd
-            && a.as_bytes().len() >= 2
+    let normalized = normalize_cli_args(args, |a| {
+        if matches!(a, "-f" | "--format" | "--tz") {
+            ArgAction::TakeValue
+        } else if a.as_bytes().len() >= 2
             && a.as_bytes()[0] == b'-'
             && a.as_bytes()[1].is_ascii_digit()
         {
-            normalized.push(format!("\0{a}"));
+            ArgAction::Replace(format!("\0{a}"), false)
         } else {
-            normalized.push(a.clone());
+            ArgAction::Pass
         }
-    }
+    });
 
     let mut parser = lexopt::Parser::from_args(normalized.iter());
     while let Some(arg) = parser.next()? {
@@ -1122,7 +1069,7 @@ pub(crate) async fn run_dadd(
     let out = if json_mode {
         serde_json::to_string_pretty(&build_date_json(&zdt)).unwrap_or_default()
     } else if let Some(ref fmt) = format_str {
-        format_zdt_strftime(&zdt, fmt)?
+        jiff::fmt::strtime::format(fmt, &zdt).map_err(|e| BuiltinErr::msg(e.to_string()))?
     } else if has_time_component {
         zdt.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
     } else {
@@ -1226,4 +1173,76 @@ pub(crate) async fn run_ddiff(
         .write_all_async(format!("{out}\n").as_bytes())
         .await;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_add_biz(mut d: Date, delta: i64) -> Date {
+        let step = if delta > 0 { 1i64 } else { -1 };
+        let mut rem = delta.abs();
+        while rem > 0 {
+            d = d.checked_add(step.days()).unwrap();
+            if !matches!(d.weekday(), Weekday::Saturday | Weekday::Sunday) {
+                rem -= 1;
+            }
+        }
+        d
+    }
+
+    fn brute_count_biz(from: Date, to: Date) -> i64 {
+        if from == to {
+            return 0;
+        }
+        let (sign, mut cur, end) = if to > from { (1, from, to) } else { (-1, to, from) };
+        let mut count = 0;
+        while cur < end {
+            cur = cur.checked_add(1.day()).unwrap();
+            if !matches!(cur.weekday(), Weekday::Saturday | Weekday::Sunday) {
+                count += 1;
+            }
+        }
+        count * sign
+    }
+
+    #[test]
+    fn business_day_o1_matches_bruteforce_all_weekdays() {
+        // 2026-01-05 is a Monday; iterate Mon..Sun
+        for start_off in 0..7i64 {
+            let start = Date::constant(2026, 1, 5).checked_add(start_off.days()).unwrap();
+            for delta in -20..=20i64 {
+                assert_eq!(
+                    add_business_days(start, delta).unwrap(),
+                    brute_add_biz(start, delta),
+                    "add_business_days({start}, {delta})"
+                );
+                let other = start.checked_add(delta.days()).unwrap();
+                assert_eq!(
+                    count_business_days(start, other),
+                    brute_count_biz(start, other),
+                    "count_business_days({start}, {other})"
+                );
+            }
+        }
+        // Large offset runs in O(1) without CPU DoS
+        let far = add_business_days(Date::constant(2026, 1, 5), 100_000).unwrap();
+        assert_eq!(count_business_days(Date::constant(2026, 1, 5), far), 100_000);
+        assert!(add_business_days(Date::constant(2026, 1, 5), i64::MAX).is_err());
+    }
+
+    #[test]
+    fn jiff_native_strftime_nanoseconds() {
+        let zdt = DateTime::constant(2026, 12, 22, 16, 30, 5, 123_456_789)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap();
+        assert_eq!(
+            jiff::fmt::strtime::format("%Y-%m-%d %H:%M:%S.%3N", &zdt).unwrap(),
+            "2026-12-22 16:30:05.123"
+        );
+        assert_eq!(
+            jiff::fmt::strtime::format("%6N/%N/%%N", &zdt).unwrap(),
+            "123456/123456789/%N"
+        );
+    }
 }

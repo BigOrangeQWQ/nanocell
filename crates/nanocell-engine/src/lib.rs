@@ -1,6 +1,5 @@
 pub mod aot;
 pub mod builtins;
-pub mod builtins_bc;
 pub mod builtins_fs;
 pub mod builtins_grep;
 pub mod builtins_inspect;
@@ -8,7 +7,6 @@ pub mod builtins_patch;
 pub mod builtins_sqlite;
 pub mod builtins_text_util;
 pub mod builtins_time;
-pub mod builtins_zip;
 pub mod engine;
 pub mod escalation;
 pub mod fs_p3;

@@ -4,8 +4,8 @@ use lexopt::prelude::*;
 use nanocell_vfs::FileType;
 
 use crate::builtins::{
-    BuiltinErr, BuiltinResult, lexopt_str, lexopt_val_str, resolve_path, try_read_pipe_source,
-    vfs_read_bytes, vfs_write_bytes,
+    ArgAction, BuiltinErr, BuiltinResult, lexopt_str, lexopt_val_str, normalize_cli_args,
+    resolve_path, try_read_pipe_source, vfs_read_bytes, vfs_write_bytes,
 };
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
@@ -452,20 +452,15 @@ pub(crate) async fn run_xxd(
     let mut positional: Vec<String> = Vec::new();
 
     // Normalize xxd's single-dash long aliases (`-ps`, `-postscript`, `-plain`) before `--`.
-    let mut normalized: Vec<&str> = Vec::with_capacity(args.len());
-    let mut past_dd = false;
-    for a in args {
-        if !past_dd && a == "--" {
-            past_dd = true;
-            normalized.push(a.as_str());
-        } else if !past_dd && matches!(a.as_str(), "-ps" | "-postscript" | "-plain") {
-            normalized.push("--plain");
+    let normalized = normalize_cli_args(args, |a| {
+        if matches!(a, "-ps" | "-postscript" | "-plain") {
+            ArgAction::Replace("--plain".to_string(), false)
         } else {
-            normalized.push(a.as_str());
+            ArgAction::Pass
         }
-    }
+    });
 
-    let mut parser = lexopt::Parser::from_args(normalized);
+    let mut parser = lexopt::Parser::from_args(normalized.iter());
     while let Some(arg) = parser.next()? {
         match arg {
             Short('r') => reverse = true,

@@ -47,6 +47,14 @@ const COMPONENTS = {
     builtPath: 'wasi/archive/target/wasm32-wasip3/release/nanocell-archive.wasm',
     inRepoDefault: true,
   },
+  bc: {
+    outputName: 'bc.wasm',
+    manifestPath: 'wasi/bc/Cargo.toml',
+    extraCargoArgs: [],
+    rustflags: null,
+    builtPath: 'wasi/bc/target/wasm32-wasip3/release/nanocell-bc.wasm',
+    inRepoDefault: true,
+  },
   strings: {
     outputName: 'strings.wasm',
     manifestPath: 'wasi/strings/Cargo.toml',
