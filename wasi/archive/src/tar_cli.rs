@@ -1,14 +1,13 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, Cursor, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use lexopt::prelude::*;
-use tar::Archive;
 
 use crate::common::{
     ArchiveFormat, ExtractOptions, StreamKind, collect_input_paths, compress_stream,
     create_tar_bytes, decompress_stream, detect_archive_format, detect_format_by_extension,
-    detect_stream_magic, extract_archive, list_archive, sanitize_member_path,
+    detect_stream_magic, extract_archive, extract_tar, list_archive, list_tar, next_str,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,14 +28,6 @@ struct TarOptions {
     base_dir: Option<PathBuf>,
     excludes: Vec<String>,
     items: Vec<(Option<PathBuf>, String)>,
-}
-
-fn next_str(parser: &mut lexopt::Parser) -> Result<String, String> {
-    parser
-        .value()
-        .map_err(|e| e.to_string())?
-        .string()
-        .map_err(|e| e.to_string())
 }
 
 fn parse_args(args: &[String]) -> Result<TarOptions, String> {
@@ -80,20 +71,20 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
             Short('O') | Long("to-stdout") => to_stdout = true,
             Short('p') | Short('k') | Long("preserve-permissions") | Long("same-permissions") => {}
             Long("exclude") => {
-                excludes.push(next_str(&mut parser)?);
+                excludes.push(next_str(&mut parser, None)?);
             }
             Short('f') | Long("file") => {
-                file = Some(next_str(&mut parser)?);
+                file = Some(next_str(&mut parser, None)?);
             }
             Short('C') | Long("directory") => {
-                let d = PathBuf::from(next_str(&mut parser)?);
+                let d = PathBuf::from(next_str(&mut parser, None)?);
                 if initial_dir.is_none() {
                     initial_dir = Some(d.clone());
                 }
                 current_dir = Some(d);
             }
             Long("strip-components") => {
-                let v = next_str(&mut parser)?;
+                let v = next_str(&mut parser, None)?;
                 strip_components = v
                     .parse()
                     .map_err(|_| format!("invalid --strip-components value: {v}"))?;
@@ -131,21 +122,17 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
 }
 
 fn infer_create_stream_kind(opts: &TarOptions) -> StreamKind {
-    if let Some(c) = opts.compression {
-        return c;
-    }
-    if opts.auto_compress {
-        if let Some(path) = opts.file.as_deref() {
-            match detect_format_by_extension(path) {
-                Some(ArchiveFormat::TarGz | ArchiveFormat::Gzip) => return StreamKind::Gzip,
-                Some(ArchiveFormat::TarBz2 | ArchiveFormat::Bzip2) => return StreamKind::Bzip2,
-                Some(ArchiveFormat::TarXz | ArchiveFormat::Xz) => return StreamKind::Xz,
-                Some(ArchiveFormat::TarZst | ArchiveFormat::Zstd) => return StreamKind::Zstd,
-                _ => {}
-            }
-        }
-    }
-    StreamKind::None
+    opts.compression.unwrap_or_else(|| {
+        opts.auto_compress
+            .then(|| {
+                opts.file
+                    .as_deref()
+                    .and_then(detect_format_by_extension)
+                    .map(ArchiveFormat::stream_kind)
+            })
+            .flatten()
+            .unwrap_or(StreamKind::None)
+    })
 }
 
 fn do_create(opts: &TarOptions) -> Result<i32, String> {
@@ -198,31 +185,18 @@ fn do_list(opts: &TarOptions) -> Result<i32, String> {
     let raw = read_raw_input(opts)?;
     let fmt = detect_archive_format(&raw, opts.file.as_deref());
     // bsdtar-style support: allow `tar -tf foo.zip` / `foo.7z` in addition to tar.*
-    if matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
-        let (_, entries) = list_archive(&raw, opts.file.as_deref(), None, None)?;
-        let mut stdout = io::stdout().lock();
-        for ent in entries {
-            writeln!(stdout, "{}", ent.name).map_err(|e| e.to_string())?;
-        }
-        stdout.flush().map_err(|e| e.to_string())?;
-        return Ok(0);
-    }
-
-    let kind = opts
-        .compression
-        .unwrap_or_else(|| detect_stream_magic(&raw));
-    let tar_bytes = decompress_stream(&raw, kind)?;
-    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    let entries = if matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
+        list_archive(&raw, opts.file.as_deref(), None, None)?.1
+    } else {
+        let kind = opts
+            .compression
+            .unwrap_or_else(|| detect_stream_magic(&raw));
+        let tar_bytes = decompress_stream(&raw, kind)?;
+        list_tar(&tar_bytes, None)?
+    };
     let mut stdout = io::stdout().lock();
-
-    for entry_res in archive.entries().map_err(|e| e.to_string())? {
-        let entry = entry_res.map_err(|e| e.to_string())?;
-        let path = entry.path().map_err(|e| e.to_string())?;
-        let mut display = path.to_string_lossy().into_owned();
-        if entry.header().entry_type().is_dir() && !display.ends_with('/') {
-            display.push('/');
-        }
-        writeln!(stdout, "{display}").map_err(|e| e.to_string())?;
+    for ent in entries {
+        writeln!(stdout, "{}", ent.name).map_err(|e| e.to_string())?;
     }
     stdout.flush().map_err(|e| e.to_string())?;
     Ok(0)
@@ -231,91 +205,27 @@ fn do_list(opts: &TarOptions) -> Result<i32, String> {
 fn do_extract(opts: &TarOptions) -> Result<i32, String> {
     let raw = read_raw_input(opts)?;
     let fmt = detect_archive_format(&raw, opts.file.as_deref());
+    let ex_opts = ExtractOptions {
+        dest_dir: opts.base_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
+        password: None,
+        encoding: None,
+        strip_components: opts.strip_components,
+        flatten: false,
+        overwrite: true,
+        verbose: opts.verbose,
+        to_stdout: opts.to_stdout,
+        filters: opts.items.iter().map(|(_, p)| p.clone()).collect(),
+    };
     // bsdtar-style fallback: allow `tar -xf foo.zip` or `tar -xf foo.7z`
     if !opts.to_stdout && matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
-        let ex_opts = ExtractOptions {
-            dest_dir: opts.base_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
-            password: None,
-            encoding: None,
-            strip_components: opts.strip_components,
-            flatten: false,
-            overwrite: true,
-            verbose: opts.verbose,
-            filters: opts.items.iter().map(|(_, p)| p.clone()).collect(),
-        };
         extract_archive(&raw, opts.file.as_deref(), &ex_opts)?;
-        return Ok(0);
+    } else {
+        let kind = opts
+            .compression
+            .unwrap_or_else(|| detect_stream_magic(&raw));
+        let tar_bytes = decompress_stream(&raw, kind)?;
+        extract_tar(&tar_bytes, &ex_opts)?;
     }
-
-    let kind = opts
-        .compression
-        .unwrap_or_else(|| detect_stream_magic(&raw));
-    let tar_bytes = decompress_stream(&raw, kind)?;
-    let mut archive = Archive::new(Cursor::new(tar_bytes));
-    let dest_root = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    let mut stdout = io::stdout().lock();
-
-    for entry_res in archive.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry_res.map_err(|e| e.to_string())?;
-        let raw_path = entry.path().map_err(|e| e.to_string())?.into_owned();
-        let raw_str = raw_path.to_string_lossy().into_owned();
-        let Some(rel_path) = sanitize_member_path(&raw_str, opts.strip_components) else {
-            continue;
-        };
-
-        if !opts.items.is_empty() {
-            let rel_str = rel_path.to_string_lossy();
-            let matched = opts
-                .items
-                .iter()
-                .any(|(_, pat)| rel_str == *pat || raw_str == *pat);
-            if !matched {
-                continue;
-            }
-        }
-
-        let etype = entry.header().entry_type();
-        if opts.to_stdout {
-            if etype.is_file() {
-                io::copy(&mut entry, &mut stdout).map_err(|e| e.to_string())?;
-            }
-            continue;
-        }
-
-        if opts.verbose {
-            let _ = writeln!(io::stderr(), "{}", rel_path.display());
-        }
-
-        let target = dest_root.join(&rel_path);
-        if etype.is_dir() {
-            fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-        } else if etype.is_file() {
-            if let Some(parent) = target.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("{}: {e}", parent.display()))?;
-                }
-            }
-            let mut out =
-                File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-            io::copy(&mut entry, &mut out).map_err(|e| format!("{}: {e}", target.display()))?;
-        } else if etype.is_symlink() {
-            if let Ok(Some(link_name)) = entry.link_name() {
-                if let Some(parent) = target.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                }
-                let _ = fs::remove_file(&target);
-                #[cfg(unix)]
-                let _ = std::os::unix::fs::symlink(link_name, &target);
-                #[cfg(target_os = "wasi")]
-                let _ = std::os::wasi::fs::symlink_path(link_name, &target);
-            }
-        }
-    }
-
-    stdout.flush().map_err(|e| e.to_string())?;
     Ok(0)
 }
 

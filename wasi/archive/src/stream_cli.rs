@@ -4,7 +4,7 @@ use std::path::Path;
 
 use lexopt::prelude::*;
 
-use crate::common::{StreamKind, compress_stream, decompress_stream};
+use crate::common::{ArgNorm, StreamKind, compress_stream, decompress_stream, next_str, normalize_args};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StreamTool {
@@ -70,42 +70,25 @@ pub fn run_stream(
     let mut level: Option<u32> = None;
     let mut files: Vec<String> = Vec::new();
 
-    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
-    let mut seen_dd = false;
-    let mut expect_val = false;
-    for a in args {
-        if expect_val {
-            normalized.push(a.clone());
-            expect_val = false;
-            continue;
-        }
-        if seen_dd {
-            normalized.push(a.clone());
-            continue;
-        }
-        if a == "--" {
-            seen_dd = true;
-            normalized.push(a.clone());
-        } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+    let normalized = normalize_args(args, |a| {
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
             // Numeric compression level like -1 .. -19
             if a[1..].bytes().all(|b| b.is_ascii_digit()) {
-                normalized.push(format!("--level={}", &a[1..]));
-                continue;
+                return ArgNorm::Replace(format!("--level={}", &a[1..]));
             }
             let mut chars = a[1..].chars();
             while let Some(ch) = chars.next() {
                 if ch == 'o' {
-                    if chars.next().is_none() {
-                        expect_val = true;
-                    }
-                    break;
+                    return if chars.next().is_none() {
+                        ArgNorm::PassNext
+                    } else {
+                        ArgNorm::Pass
+                    };
                 }
             }
-            normalized.push(a.clone());
-        } else {
-            normalized.push(a.clone());
         }
-    }
+        ArgNorm::Pass
+    });
 
     let mut parser = lexopt::Parser::from_args(normalized);
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
@@ -124,24 +107,14 @@ pub fn run_stream(
             }
             Short(ch @ '0'..='9') => level = Some((ch as u8 - b'0') as u32),
             Long("level") => {
-                let v = parser
-                    .value()
-                    .map_err(|e| e.to_string())?
-                    .string()
-                    .map_err(|e| e.to_string())?;
+                let v = next_str(&mut parser, None)?;
                 level = Some(
                     v.parse::<u32>()
                         .map_err(|_| format!("invalid compression level: '{v}'"))?,
                 );
             }
             Short('o') => {
-                output_path = Some(
-                    parser
-                        .value()
-                        .map_err(|_| "option '-o' requires an argument".to_string())?
-                        .string()
-                        .map_err(|e| e.to_string())?,
-                );
+                output_path = Some(next_str(&mut parser, Some("option '-o' requires an argument"))?);
             }
             Short('h') | Long("help") => {
                 let _ = writeln!(

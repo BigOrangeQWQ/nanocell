@@ -2,6 +2,8 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use lexopt::ValueExt;
+
 use bzip2::Compression as BzCompression;
 use bzip2::read::BzDecoder;
 use bzip2::write::BzEncoder;
@@ -42,6 +44,18 @@ pub enum StreamKind {
     Zstd,
 }
 
+impl StreamKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "raw",
+            Self::Gzip => "gzip",
+            Self::Bzip2 => "bzip2",
+            Self::Xz => "xz",
+            Self::Zstd => "zstd",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ArchiveFormat {
@@ -74,6 +88,92 @@ impl ArchiveFormat {
             Self::Zstd => "zst",
         }
     }
+
+    pub fn stream_kind(self) -> StreamKind {
+        match self {
+            Self::TarGz | Self::Gzip => StreamKind::Gzip,
+            Self::TarBz2 | Self::Bzip2 => StreamKind::Bzip2,
+            Self::TarXz | Self::Xz => StreamKind::Xz,
+            Self::TarZst | Self::Zstd => StreamKind::Zstd,
+            Self::Zip | Self::SevenZ | Self::Tar => StreamKind::None,
+        }
+    }
+
+    pub fn is_tar(self) -> bool {
+        matches!(
+            self,
+            Self::Tar | Self::TarGz | Self::TarBz2 | Self::TarXz | Self::TarZst
+        )
+    }
+}
+
+// ==================== Shared CLI Helpers ====================
+
+pub fn next_str(parser: &mut lexopt::Parser, missing_msg: Option<&str>) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|e| missing_msg.map(str::to_string).unwrap_or_else(|| e.to_string()))?
+        .string()
+        .map_err(|e| e.to_string())
+}
+
+pub enum ArgNorm {
+    Pass,
+    PassNext,
+    Replace(String),
+    ReplaceNext(String),
+}
+
+pub fn normalize_args(args: &[String], mut f: impl FnMut(&str) -> ArgNorm) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut seen_dd = false;
+    let mut expect_val = false;
+    for a in args {
+        if expect_val {
+            out.push(a.clone());
+            expect_val = false;
+        } else if seen_dd {
+            out.push(a.clone());
+        } else if a == "--" {
+            seen_dd = true;
+            out.push(a.clone());
+        } else {
+            match f(a) {
+                ArgNorm::Pass => out.push(a.clone()),
+                ArgNorm::PassNext => {
+                    out.push(a.clone());
+                    expect_val = true;
+                }
+                ArgNorm::Replace(s) => out.push(s),
+                ArgNorm::ReplaceNext(s) => {
+                    out.push(s);
+                    expect_val = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn write_listing_json(
+    stdout: &mut impl Write,
+    archive: Option<&str>,
+    fmt: ArchiveFormat,
+    entries: &[ListedEntry],
+) -> Result<(), String> {
+    let obj = match archive {
+        Some(path) => serde_json::json!({
+            "archive": path,
+            "format": fmt.as_str(),
+            "entries": entries,
+        }),
+        None => serde_json::json!({
+            "format": fmt.as_str(),
+            "entries": entries,
+        }),
+    };
+    writeln!(stdout, "{}", serde_json::to_string_pretty(&obj).unwrap())
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,15 +296,7 @@ pub fn detect_archive_format(bytes: &[u8], path_hint: Option<&str>) -> Result<Ar
         let looks_like_tar = is_tar_header(&head)
             || path_hint
                 .and_then(detect_format_by_extension)
-                .is_some_and(|f| {
-                    matches!(
-                        f,
-                        ArchiveFormat::TarGz
-                            | ArchiveFormat::TarBz2
-                            | ArchiveFormat::TarXz
-                            | ArchiveFormat::TarZst
-                    )
-                });
+                .is_some_and(ArchiveFormat::is_tar);
         return Ok(match (stream, looks_like_tar) {
             (StreamKind::Gzip, true) => ArchiveFormat::TarGz,
             (StreamKind::Bzip2, true) => ArchiveFormat::TarBz2,
@@ -240,60 +332,40 @@ pub fn read_bounded<R: Read + ?Sized>(reader: &mut R, limit: u64) -> Result<Vec<
     Ok(out)
 }
 
+pub fn open_stream_decoder<'a>(
+    bytes: &'a [u8],
+    kind: StreamKind,
+) -> Result<Box<dyn Read + 'a>, String> {
+    Ok(match kind {
+        StreamKind::None => Box::new(Cursor::new(bytes)),
+        StreamKind::Gzip => Box::new(GzDecoder::new(Cursor::new(bytes))),
+        StreamKind::Bzip2 => Box::new(BzDecoder::new(Cursor::new(bytes))),
+        StreamKind::Xz => Box::new(XzReader::new(Cursor::new(bytes), true)),
+        StreamKind::Zstd => Box::new(
+            ZstdDecoder::new(Cursor::new(bytes))
+                .map_err(|e| format!("zstd decompression failed: {e}"))?,
+        ),
+    })
+}
+
 pub fn decompress_stream_prefix(
     bytes: &[u8],
     kind: StreamKind,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    let dec = open_stream_decoder(bytes, kind)?;
     let mut buf = Vec::with_capacity(max_bytes);
-    match kind {
-        StreamKind::None => {
-            let take = bytes.len().min(max_bytes);
-            buf.extend_from_slice(&bytes[..take]);
-        }
-        StreamKind::Gzip => {
-            let dec = GzDecoder::new(Cursor::new(bytes));
-            let _ = dec.take(max_bytes as u64).read_to_end(&mut buf);
-        }
-        StreamKind::Bzip2 => {
-            let dec = BzDecoder::new(Cursor::new(bytes));
-            let _ = dec.take(max_bytes as u64).read_to_end(&mut buf);
-        }
-        StreamKind::Xz => {
-            let dec = XzReader::new(Cursor::new(bytes), true);
-            let _ = dec.take(max_bytes as u64).read_to_end(&mut buf);
-        }
-        StreamKind::Zstd => {
-            let dec = ZstdDecoder::new(Cursor::new(bytes))
-                .map_err(|e| format!("zstd decode init failed: {e}"))?;
-            let _ = dec.take(max_bytes as u64).read_to_end(&mut buf);
-        }
-    }
+    let _ = dec.take(max_bytes as u64).read_to_end(&mut buf);
     Ok(buf)
 }
 
 pub fn decompress_stream(bytes: &[u8], kind: StreamKind) -> Result<Vec<u8>, String> {
-    let limit = max_extract_bytes();
-    match kind {
-        StreamKind::None => Ok(bytes.to_vec()),
-        StreamKind::Gzip => {
-            let mut dec = GzDecoder::new(Cursor::new(bytes));
-            read_bounded(&mut dec, limit).map_err(|e| format!("gzip decompression failed: {e}"))
-        }
-        StreamKind::Bzip2 => {
-            let mut dec = BzDecoder::new(Cursor::new(bytes));
-            read_bounded(&mut dec, limit).map_err(|e| format!("bzip2 decompression failed: {e}"))
-        }
-        StreamKind::Xz => {
-            let mut dec = XzReader::new(Cursor::new(bytes), true);
-            read_bounded(&mut dec, limit).map_err(|e| format!("xz decompression failed: {e}"))
-        }
-        StreamKind::Zstd => {
-            let mut dec = ZstdDecoder::new(Cursor::new(bytes))
-                .map_err(|e| format!("zstd decompression failed: {e}"))?;
-            read_bounded(&mut dec, limit).map_err(|e| format!("zstd decompression failed: {e}"))
-        }
+    if kind == StreamKind::None {
+        return Ok(bytes.to_vec());
     }
+    let mut dec = open_stream_decoder(bytes, kind)?;
+    read_bounded(&mut *dec, max_extract_bytes())
+        .map_err(|e| format!("{} decompression failed: {e}", kind.label()))
 }
 
 pub fn compress_stream(bytes: &[u8], kind: StreamKind, level: Option<u32>) -> Result<Vec<u8>, String> {
@@ -472,6 +544,7 @@ pub struct ExtractOptions {
     pub flatten: bool,
     pub overwrite: bool,
     pub verbose: bool,
+    pub to_stdout: bool,
     pub filters: Vec<String>,
 }
 
@@ -588,11 +661,7 @@ pub fn list_archive(
     let entries = match fmt {
         ArchiveFormat::Zip => list_zip(bytes, encoding)?,
         ArchiveFormat::SevenZ => list_7z(bytes, password)?,
-        ArchiveFormat::Tar => list_tar(bytes, encoding)?,
-        ArchiveFormat::TarGz => list_tar(&decompress_stream(bytes, StreamKind::Gzip)?, encoding)?,
-        ArchiveFormat::TarBz2 => list_tar(&decompress_stream(bytes, StreamKind::Bzip2)?, encoding)?,
-        ArchiveFormat::TarXz => list_tar(&decompress_stream(bytes, StreamKind::Xz)?, encoding)?,
-        ArchiveFormat::TarZst => list_tar(&decompress_stream(bytes, StreamKind::Zstd)?, encoding)?,
+        f if f.is_tar() => list_tar(&decompress_stream(bytes, f.stream_kind())?, encoding)?,
         ArchiveFormat::Gzip | ArchiveFormat::Bzip2 | ArchiveFormat::Xz | ArchiveFormat::Zstd => {
             let single_name = derive_single_stream_output_name(path_hint.unwrap_or("data"));
             vec![ListedEntry {
@@ -604,6 +673,7 @@ pub fn list_archive(
                 encoding: Some("UTF-8".to_string()),
             }]
         }
+        _ => unreachable!(),
     };
     Ok((fmt, entries))
 }
@@ -651,7 +721,7 @@ fn list_7z(bytes: &[u8], password: Option<&str>) -> Result<Vec<ListedEntry>, Str
     Ok(out)
 }
 
-fn list_tar(tar_bytes: &[u8], encoding: Option<&str>) -> Result<Vec<ListedEntry>, String> {
+pub fn list_tar(tar_bytes: &[u8], encoding: Option<&str>) -> Result<Vec<ListedEntry>, String> {
     let mut archive = TarArchive::new(Cursor::new(tar_bytes));
     let mut out = Vec::new();
     for entry_res in archive.entries().map_err(|e| format!("invalid tar: {e}"))? {
@@ -702,15 +772,8 @@ pub fn extract_archive(
     match fmt {
         ArchiveFormat::Zip => extract_zip(bytes, opts),
         ArchiveFormat::SevenZ => extract_7z(bytes, opts),
-        ArchiveFormat::Tar => extract_tar(bytes, opts),
-        ArchiveFormat::TarGz => extract_tar(&decompress_stream(bytes, StreamKind::Gzip)?, opts),
-        ArchiveFormat::TarBz2 => extract_tar(&decompress_stream(bytes, StreamKind::Bzip2)?, opts),
-        ArchiveFormat::TarXz => extract_tar(&decompress_stream(bytes, StreamKind::Xz)?, opts),
-        ArchiveFormat::TarZst => extract_tar(&decompress_stream(bytes, StreamKind::Zstd)?, opts),
-        ArchiveFormat::Gzip => extract_single_stream(bytes, StreamKind::Gzip, path_hint, opts),
-        ArchiveFormat::Bzip2 => extract_single_stream(bytes, StreamKind::Bzip2, path_hint, opts),
-        ArchiveFormat::Xz => extract_single_stream(bytes, StreamKind::Xz, path_hint, opts),
-        ArchiveFormat::Zstd => extract_single_stream(bytes, StreamKind::Zstd, path_hint, opts),
+        f if f.is_tar() => extract_tar(&decompress_stream(bytes, f.stream_kind())?, opts),
+        f => extract_single_stream(bytes, f.stream_kind(), path_hint, opts),
     }
 }
 
@@ -860,11 +923,12 @@ fn extract_7z(bytes: &[u8], opts: &ExtractOptions) -> Result<usize, String> {
     Ok(count)
 }
 
-fn extract_tar(tar_bytes: &[u8], opts: &ExtractOptions) -> Result<usize, String> {
+pub fn extract_tar(tar_bytes: &[u8], opts: &ExtractOptions) -> Result<usize, String> {
     let mut archive = TarArchive::new(Cursor::new(tar_bytes));
     let limit = max_extract_bytes();
     let mut total_written: u64 = 0;
     let mut count = 0usize;
+    let mut stdout = opts.to_stdout.then(|| io::stdout().lock());
 
     for entry_res in archive.entries().map_err(|e| format!("invalid tar: {e}"))? {
         let mut entry = entry_res.map_err(|e| format!("tar entry: {e}"))?;
@@ -880,8 +944,22 @@ fn extract_tar(tar_bytes: &[u8], opts: &ExtractOptions) -> Result<usize, String>
         }
 
         let etype = entry.header().entry_type();
+        if let Some(ref mut out) = stdout {
+            if etype.is_file() {
+                let remaining = limit.saturating_sub(total_written);
+                let data = read_bounded(&mut entry, remaining)?;
+                total_written = total_written.saturating_add(data.len() as u64);
+                out.write_all(&data).map_err(|e| e.to_string())?;
+                count += 1;
+            }
+            continue;
+        }
+
         if etype.is_dir() {
             if !opts.flatten {
+                if opts.verbose {
+                    let _ = writeln!(io::stderr(), "{}", rel.display());
+                }
                 let target = opts.dest_dir.join(&rel);
                 fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
             }
@@ -900,6 +978,9 @@ fn extract_tar(tar_bytes: &[u8], opts: &ExtractOptions) -> Result<usize, String>
             count += 1;
         } else if etype.is_symlink() && !opts.flatten {
             if let Ok(Some(link_name)) = entry.link_name() {
+                if opts.verbose {
+                    let _ = writeln!(io::stderr(), "{}", rel.display());
+                }
                 let target = opts.dest_dir.join(&rel);
                 if let Some(parent) = target.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -915,6 +996,9 @@ fn extract_tar(tar_bytes: &[u8], opts: &ExtractOptions) -> Result<usize, String>
         }
     }
 
+    if let Some(ref mut out) = stdout {
+        out.flush().map_err(|e| e.to_string())?;
+    }
     Ok(count)
 }
 
@@ -983,19 +1067,8 @@ pub fn cat_member(
             }
             found.ok_or_else(|| format!("member not found in 7z: '{member}'"))
         }
-        ArchiveFormat::Tar
-        | ArchiveFormat::TarGz
-        | ArchiveFormat::TarBz2
-        | ArchiveFormat::TarXz
-        | ArchiveFormat::TarZst => {
-            let tar_bytes = match fmt {
-                ArchiveFormat::Tar => bytes.to_vec(),
-                ArchiveFormat::TarGz => decompress_stream(bytes, StreamKind::Gzip)?,
-                ArchiveFormat::TarBz2 => decompress_stream(bytes, StreamKind::Bzip2)?,
-                ArchiveFormat::TarXz => decompress_stream(bytes, StreamKind::Xz)?,
-                ArchiveFormat::TarZst => decompress_stream(bytes, StreamKind::Zstd)?,
-                _ => unreachable!(),
-            };
+        f if f.is_tar() => {
+            let tar_bytes = decompress_stream(bytes, f.stream_kind())?;
             let mut archive = TarArchive::new(Cursor::new(tar_bytes));
             for entry_res in archive.entries().map_err(|e| e.to_string())? {
                 let mut entry = entry_res.map_err(|e| e.to_string())?;
@@ -1008,10 +1081,7 @@ pub fn cat_member(
             }
             Err(format!("member not found in tar: '{member}'"))
         }
-        ArchiveFormat::Gzip => decompress_stream(bytes, StreamKind::Gzip),
-        ArchiveFormat::Bzip2 => decompress_stream(bytes, StreamKind::Bzip2),
-        ArchiveFormat::Xz => decompress_stream(bytes, StreamKind::Xz),
-        ArchiveFormat::Zstd => decompress_stream(bytes, StreamKind::Zstd),
+        f => decompress_stream(bytes, f.stream_kind()),
     }
 }
 
@@ -1033,39 +1103,22 @@ pub fn create_archive(
     let final_bytes = match fmt {
         ArchiveFormat::Zip => create_zip_bytes(&collected, password, level, verbose)?,
         ArchiveFormat::SevenZ => create_7z_bytes(&collected, password, verbose)?,
-        ArchiveFormat::Tar => create_tar_bytes(&collected, verbose)?,
-        ArchiveFormat::TarGz => {
-            compress_stream(&create_tar_bytes(&collected, verbose)?, StreamKind::Gzip, level)?
+        f if f.is_tar() => {
+            compress_stream(&create_tar_bytes(&collected, verbose)?, f.stream_kind(), level)?
         }
-        ArchiveFormat::TarBz2 => {
-            compress_stream(&create_tar_bytes(&collected, verbose)?, StreamKind::Bzip2, level)?
-        }
-        ArchiveFormat::TarXz => {
-            compress_stream(&create_tar_bytes(&collected, verbose)?, StreamKind::Xz, level)?
-        }
-        ArchiveFormat::TarZst => {
-            compress_stream(&create_tar_bytes(&collected, verbose)?, StreamKind::Zstd, level)?
-        }
-        ArchiveFormat::Gzip | ArchiveFormat::Bzip2 | ArchiveFormat::Xz | ArchiveFormat::Zstd => {
+        f => {
             let files: Vec<_> = collected.iter().filter(|(_, _, is_dir)| !*is_dir).collect();
             if files.len() != 1 {
                 return Err(format!(
                     "{} only compresses a single file (got {}); use .tar.{} for multiple files",
-                    fmt.as_str(),
+                    f.as_str(),
                     files.len(),
-                    fmt.as_str()
+                    f.as_str()
                 ));
             }
             let raw = fs::read(&files[0].0)
                 .map_err(|e| format!("{}: {e}", files[0].0.display()))?;
-            let sk = match fmt {
-                ArchiveFormat::Gzip => StreamKind::Gzip,
-                ArchiveFormat::Bzip2 => StreamKind::Bzip2,
-                ArchiveFormat::Xz => StreamKind::Xz,
-                ArchiveFormat::Zstd => StreamKind::Zstd,
-                _ => unreachable!(),
-            };
-            compress_stream(&raw, sk, level)?
+            compress_stream(&raw, f.stream_kind(), level)?
         }
     };
 

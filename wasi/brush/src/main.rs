@@ -136,15 +136,33 @@ impl Drop for LiveChildGuard {
     }
 }
 
-struct ExtraReadFd {
-    fd: u32,
+struct ReadPump {
+    fd: Option<u32>,
     file: Option<OpenFile>,
     pending: Option<Vec<u8>>,
     closed: bool,
 }
 
-struct ExtraWriteFd {
-    fd: u32,
+impl ReadPump {
+    fn new(fd: Option<u32>, file: Option<OpenFile>) -> Self {
+        Self {
+            fd,
+            closed: file.is_none(),
+            file,
+            pending: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DrainKind {
+    Stdout,
+    Stderr,
+    Extra(u32),
+}
+
+struct WriteDrain {
+    kind: DrainKind,
     file: Option<OpenFile>,
     eof: bool,
 }
@@ -234,35 +252,30 @@ impl ProcessLauncher for NanocellProcessLauncher {
         // Extract only non-spliced OpenFile handles and drop `open_files` SYNCHRONOUSLY
         // before spawning the async driver task so spliced guest pipe ends close immediately
         // (host `HostPipeTable` already holds the child's refcount from `process::spawn`).
-        let stdin_file: Option<OpenFile> = if spliced_stdin {
-            None
-        } else {
-            open_files.try_stdin().cloned()
-        };
-        let stdout_file: Option<OpenFile> = if spliced_stdout {
-            None
-        } else {
-            open_files.try_stdout().cloned()
-        };
-        let stderr_file: Option<OpenFile> = if spliced_stderr {
-            None
-        } else {
-            open_files.try_stderr().cloned()
-        };
-
-        let mut extra_reads: Vec<ExtraReadFd> = Vec::new();
-        let mut extra_writes: Vec<ExtraWriteFd> = Vec::new();
+        let mut read_pumps: Vec<ReadPump> = Vec::new();
+        if !spliced_stdin {
+            if let Some(f) = open_files.try_stdin().cloned() {
+                read_pumps.push(ReadPump::new(None, Some(f)));
+            }
+        }
+        let mut write_drains: Vec<WriteDrain> = vec![
+            WriteDrain {
+                kind: DrainKind::Stdout,
+                file: (!spliced_stdout).then(|| open_files.try_stdout().cloned()).flatten(),
+                eof: spliced_stdout,
+            },
+            WriteDrain {
+                kind: DrainKind::Stderr,
+                file: (!spliced_stderr).then(|| open_files.try_stderr().cloned()).flatten(),
+                eof: spliced_stderr,
+            },
+        ];
         for (fd, mode) in extra_fds_meta {
             if let Some(f) = open_files.try_fd(fd as brush_core::ShellFd).cloned() {
                 match mode {
-                    FdMode::Read => extra_reads.push(ExtraReadFd {
-                        fd,
-                        file: Some(f),
-                        pending: None,
-                        closed: false,
-                    }),
-                    FdMode::Write => extra_writes.push(ExtraWriteFd {
-                        fd,
+                    FdMode::Read => read_pumps.push(ReadPump::new(Some(fd), Some(f))),
+                    FdMode::Write => write_drains.push(WriteDrain {
+                        kind: DrainKind::Extra(fd),
                         file: Some(f),
                         eof: false,
                     }),
@@ -273,19 +286,7 @@ impl ProcessLauncher for NanocellProcessLauncher {
 
         // Spawn eagerly on the tokio runtime so multi-stage pipelines and process
         // substitutions make concurrent progress.
-        let handle = tokio::spawn(async move {
-            drive_child(
-                child,
-                stdin_file,
-                stdout_file,
-                stderr_file,
-                extra_reads,
-                extra_writes,
-                spliced_stdout,
-                spliced_stderr,
-            )
-            .await
-        });
+        let handle = tokio::spawn(async move { drive_child(child, read_pumps, write_drains).await });
 
         Ok(ChildProcess::from_future(async move {
             handle
@@ -295,247 +296,152 @@ impl ProcessLauncher for NanocellProcessLauncher {
     }
 }
 
+fn pump_read(
+    child: &Child,
+    pump: &mut ReadPump,
+    read_buf: &mut [u8],
+    made_progress: &mut bool,
+    had_local_wouldblock: &mut bool,
+) {
+    let write_child = |data: &[u8]| match pump.fd {
+        None => child.write_stdin(data),
+        Some(fd) => child.write_fd(fd, data),
+    };
+    let close_child = || match pump.fd {
+        None => child.close_stdin(),
+        Some(fd) => child.close_fd(fd),
+    };
+    while !pump.closed {
+        if let Some(chunk) = pump.pending.take() {
+            match write_child(&chunk) {
+                Ok(true) => *made_progress = true,
+                Ok(false) => {
+                    pump.pending = Some(chunk);
+                    break;
+                }
+                Err(_) => {
+                    pump.closed = true;
+                    pump.file = None;
+                    *made_progress = true;
+                    break;
+                }
+            }
+        } else if let Some(ref mut f) = pump.file {
+            match f.read(read_buf) {
+                Ok(n) if n > 0 => {
+                    let slice = &read_buf[..n];
+                    match write_child(slice) {
+                        Ok(true) => *made_progress = true,
+                        Ok(false) => {
+                            pump.pending = Some(slice.to_vec());
+                            break;
+                        }
+                        Err(_) => {
+                            pump.closed = true;
+                            pump.file = None;
+                            *made_progress = true;
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    *had_local_wouldblock = true;
+                    break;
+                }
+                Ok(_) | Err(_) => {
+                    close_child();
+                    pump.closed = true;
+                    pump.file = None;
+                    *made_progress = true;
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Drain child output stream; returns `true` if stdout hit `BrokenPipe`.
+fn drain_write(child: &Child, drain: &mut WriteDrain, made_progress: &mut bool) -> bool {
+    if drain.eof {
+        return false;
+    }
+    loop {
+        let res = match drain.kind {
+            DrainKind::Stdout => child.try_read_stdout(IO_CHUNK_BYTES as u32),
+            DrainKind::Stderr => child.try_read_stderr(IO_CHUNK_BYTES as u32),
+            DrainKind::Extra(fd) => child.try_read_fd(fd, IO_CHUNK_BYTES as u32),
+        };
+        match res {
+            ReadResult::Data(bytes) => {
+                *made_progress = true;
+                if let Some(ref mut f) = drain.file {
+                    if let Err(e) = f.write_all(&bytes) {
+                        match drain.kind {
+                            DrainKind::Stdout if e.kind() == ErrorKind::BrokenPipe => return true,
+                            DrainKind::Extra(_) => {
+                                drain.eof = true;
+                                drain.file = None;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ReadResult::Eof => {
+                drain.eof = true;
+                if matches!(drain.kind, DrainKind::Extra(_)) {
+                    if let Some(mut f) = drain.file.take() {
+                        let _ = f.flush();
+                    }
+                }
+                *made_progress = true;
+                break;
+            }
+            ReadResult::Pending => break,
+        }
+    }
+    false
+}
+
 async fn drive_child(
     child: Child,
-    mut stdin_file: Option<OpenFile>,
-    mut stdout_file: Option<OpenFile>,
-    mut stderr_file: Option<OpenFile>,
-    mut extra_reads: Vec<ExtraReadFd>,
-    mut extra_writes: Vec<ExtraWriteFd>,
-    spliced_stdout: bool,
-    spliced_stderr: bool,
+    mut read_pumps: Vec<ReadPump>,
+    mut write_drains: Vec<WriteDrain>,
 ) -> ExecutionResult {
     let live_guard = LiveChildGuard::enter();
     let task_id = live_guard.id;
 
-    let mut stdin_closed = stdin_file.is_none();
-    let mut pending_stdin: Option<Vec<u8>> = None;
-    let mut stdout_eof = spliced_stdout;
-    let mut stderr_eof = spliced_stderr;
     let mut exit_code: Option<i32> = None;
-    let mut broken_pipe = false;
     let mut read_buf = vec![0u8; IO_CHUNK_BYTES];
     let mut local_yields: u32 = 0;
 
-    loop {
+    let status = loop {
         // Capture host seq before polling so if this starts an all-idle sweep we cannot miss events.
         let iter_seq = process::get_progress_seq();
         let mut made_progress = false;
         let mut had_local_wouldblock = false;
 
-        // 1. Pump stdin -> child (drain until WouldBlock, EOF, or host backpressure)
-        while !stdin_closed {
-            if let Some(chunk) = pending_stdin.take() {
-                match child.write_stdin(&chunk) {
-                    Ok(true) => {
-                        made_progress = true;
-                    }
-                    Ok(false) => {
-                        pending_stdin = Some(chunk);
-                        break;
-                    }
-                    Err(_) => {
-                        stdin_closed = true;
-                        stdin_file = None;
-                        made_progress = true;
-                        break;
-                    }
-                }
-            } else if let Some(ref mut sin) = stdin_file {
-                match sin.read(&mut read_buf) {
-                    Ok(0) => {
-                        child.close_stdin();
-                        stdin_closed = true;
-                        stdin_file = None;
-                        made_progress = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        let slice = &read_buf[..n];
-                        match child.write_stdin(slice) {
-                            Ok(true) => {
-                                made_progress = true;
-                            }
-                            Ok(false) => {
-                                pending_stdin = Some(slice.to_vec());
-                                break;
-                            }
-                            Err(_) => {
-                                stdin_closed = true;
-                                stdin_file = None;
-                                made_progress = true;
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        had_local_wouldblock = true;
-                        break;
-                    }
-                    Err(_) => {
-                        child.close_stdin();
-                        stdin_closed = true;
-                        stdin_file = None;
-                        made_progress = true;
-                        break;
-                    }
-                }
-            } else {
+        // 1. Pump stdin and readable extra FDs (`/dev/fd/<n>` for `<(...)`) -> child
+        for pump in &mut read_pumps {
+            pump_read(&child, pump, &mut read_buf, &mut made_progress, &mut had_local_wouldblock);
+        }
+
+        // 2. Drain child stdout, stderr, and writable extra FDs (`/dev/fd/<n>` for `>(...)`)
+        let mut broken_pipe = false;
+        for drain in &mut write_drains {
+            if drain_write(&child, drain, &mut made_progress) {
+                broken_pipe = true;
                 break;
             }
         }
-
-        // 1b. Pump readable extra FDs (`/dev/fd/<n>` for `<(...)`) -> child virtual pipes
-        for entry in &mut extra_reads {
-            while !entry.closed {
-                if let Some(chunk) = entry.pending.take() {
-                    match child.write_fd(entry.fd, &chunk) {
-                        Ok(true) => {
-                            made_progress = true;
-                        }
-                        Ok(false) => {
-                            entry.pending = Some(chunk);
-                            break;
-                        }
-                        Err(_) => {
-                            entry.closed = true;
-                            entry.file = None;
-                            made_progress = true;
-                            break;
-                        }
-                    }
-                } else if let Some(ref mut f) = entry.file {
-                    match f.read(&mut read_buf) {
-                        Ok(0) => {
-                            child.close_fd(entry.fd);
-                            entry.closed = true;
-                            entry.file = None;
-                            made_progress = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            let slice = &read_buf[..n];
-                            match child.write_fd(entry.fd, slice) {
-                                Ok(true) => {
-                                    made_progress = true;
-                                }
-                                Ok(false) => {
-                                    entry.pending = Some(slice.to_vec());
-                                    break;
-                                }
-                                Err(_) => {
-                                    entry.closed = true;
-                                    entry.file = None;
-                                    made_progress = true;
-                                    break;
-                                }
-                            }
-                        }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            had_local_wouldblock = true;
-                            break;
-                        }
-                        Err(_) => {
-                            child.close_fd(entry.fd);
-                            entry.closed = true;
-                            entry.file = None;
-                            made_progress = true;
-                            break;
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // 2. Drain child stdout -> brush stdout / downstream pipe
-        if !stdout_eof {
-            loop {
-                match child.try_read_stdout(IO_CHUNK_BYTES as u32) {
-                    ReadResult::Data(bytes) => {
-                        made_progress = true;
-                        if let Some(ref mut sout) = stdout_file {
-                            if let Err(e) = sout.write_all(&bytes) {
-                                if e.kind() == ErrorKind::BrokenPipe {
-                                    broken_pipe = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    ReadResult::Eof => {
-                        stdout_eof = true;
-                        made_progress = true;
-                        break;
-                    }
-                    ReadResult::Pending => break,
-                }
-            }
-        }
-
         if broken_pipe {
-            drop(child);
-            drop(stdout_file);
-            drop(stderr_file);
-            drop(stdin_file);
-            drop(extra_reads);
-            drop(extra_writes);
-            mark_progress();
-            return ExecutionResult::new(141);
+            break 141u8;
         }
 
-        // 3. Drain child stderr -> brush stderr
-        if !stderr_eof {
-            loop {
-                match child.try_read_stderr(IO_CHUNK_BYTES as u32) {
-                    ReadResult::Data(bytes) => {
-                        made_progress = true;
-                        if let Some(ref mut serr) = stderr_file {
-                            let _ = serr.write_all(&bytes);
-                        }
-                    }
-                    ReadResult::Eof => {
-                        stderr_eof = true;
-                        made_progress = true;
-                        break;
-                    }
-                    ReadResult::Pending => break,
-                }
-            }
-        }
-
-        // 3b. Drain writable extra FDs (`/dev/fd/<n>` for `>(...)`) -> brush pipe writers
-        for entry in &mut extra_writes {
-            if entry.eof {
-                continue;
-            }
-            loop {
-                match child.try_read_fd(entry.fd, IO_CHUNK_BYTES as u32) {
-                    ReadResult::Data(bytes) => {
-                        made_progress = true;
-                        if let Some(ref mut f) = entry.file {
-                            if f.write_all(&bytes).is_err() {
-                                entry.eof = true;
-                                entry.file = None;
-                                break;
-                            }
-                        }
-                    }
-                    ReadResult::Eof => {
-                        entry.eof = true;
-                        if let Some(mut f) = entry.file.take() {
-                            let _ = f.flush();
-                        }
-                        made_progress = true;
-                        break;
-                    }
-                    ReadResult::Pending => break,
-                }
-            }
-        }
-
-        // 4. Check exit code
+        // 3. Check exit code
         if exit_code.is_none() {
             if let Some(code) = child.try_wait() {
                 exit_code = Some(code);
@@ -543,23 +449,14 @@ async fn drive_child(
             }
         }
 
-        let extra_writes_done = extra_writes.iter().all(|e| e.eof);
         if let Some(code) = exit_code {
-            if stdout_eof && stderr_eof && extra_writes_done {
-                if let Some(ref mut sout) = stdout_file {
-                    let _ = sout.flush();
+            if write_drains.iter().all(|d| d.eof) {
+                for d in &mut write_drains {
+                    if let Some(ref mut f) = d.file {
+                        let _ = f.flush();
+                    }
                 }
-                if let Some(ref mut serr) = stderr_file {
-                    let _ = serr.flush();
-                }
-                drop(child);
-                drop(stdout_file);
-                drop(stderr_file);
-                drop(stdin_file);
-                drop(extra_reads);
-                drop(extra_writes);
-                mark_progress();
-                return ExecutionResult::new((code & 0xff) as u8);
+                break (code & 0xff) as u8;
             }
         }
 
@@ -607,7 +504,13 @@ async fn drive_child(
             let _ = wit_bindgen::block_on(process::wait_progress(sweep_seq));
         }
         tokio::task::yield_now().await;
-    }
+    };
+
+    drop(child);
+    drop(write_drains);
+    drop(read_pumps);
+    mark_progress();
+    ExecutionResult::new(status)
 }
 
 /// Concurrent cooperative task spawner for `brush.wasm`: unlike bare-wasm

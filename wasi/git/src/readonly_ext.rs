@@ -6,16 +6,18 @@ use gix::bstr::{BStr, ByteSlice};
 use gix::commit::describe::SelectRef;
 use gix::object::Kind;
 use gix::refs::TargetRef;
+use lexopt::prelude::*;
 use regex::RegexBuilder;
 
 use crate::{
-    civil_from_days, collect_tree_blobs, count_diff_lines, exit_with_code, fallback_l3,
-    format_timestamp, index_blobs, is_binary, matches_pathspecs, short_hex, unified_diff_bytes,
+    DiffOutputMode, check_color_never, collect_tree_blobs, diff_blob_maps, emit_diff_entry,
+    exit_with_code, fallback_arg, fallback_l3, index_blobs, is_binary, matches_pathspecs,
+    opt_maybe_val_str, opt_val_str, parse_rev_range, short_hex, split_and_normalize_args,
 };
 
 // ==================== Shared Helpers ====================
 
-fn resolve_commit_id(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId, String> {
+pub(crate) fn resolve_commit_id(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId, String> {
     let id = repo
         .rev_parse_single(spec)
         .map_err(|_| format!("fatal: Not a valid object name {spec}"))?;
@@ -28,7 +30,7 @@ fn resolve_commit_id(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId
     Ok(commit.id)
 }
 
-fn resolve_tree_id(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId, String> {
+pub(crate) fn resolve_tree_id(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId, String> {
     let id = repo
         .rev_parse_single(spec)
         .map_err(|_| format!("fatal: Not a valid object name {spec}"))?;
@@ -41,181 +43,44 @@ fn resolve_tree_id(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId, 
     Ok(tree.id)
 }
 
+fn resolve_opt_commit(
+    repo: &gix::Repository,
+    spec: &Option<String>,
+) -> Result<Option<gix::ObjectId>, String> {
+    spec.as_deref()
+        .map(|rev| resolve_commit_id(repo, rev))
+        .transpose()
+}
+
 /// Follow symbolic references (without peeling annotated tags) to the direct target OID.
-fn ref_direct_oid(repo: &gix::Repository, r: &gix::Reference<'_>) -> Option<gix::ObjectId> {
-    match r.target() {
-        TargetRef::Object(oid) => Some(oid.to_owned()),
-        TargetRef::Symbolic(sym) => {
-            let mut cur_name = sym.as_bstr().to_str_lossy().into_owned();
-            for _ in 0..16 {
-                let next = repo.try_find_reference(cur_name.as_str()).ok()??;
-                match next.target() {
-                    TargetRef::Object(oid) => return Some(oid.to_owned()),
-                    TargetRef::Symbolic(s) => {
-                        cur_name = s.as_bstr().to_str_lossy().into_owned();
-                    }
-                }
-            }
-            None
-        }
-    }
+fn ref_direct_oid(r: &mut gix::Reference<'_>) -> Option<gix::ObjectId> {
+    r.follow_to_object().ok().map(|id| id.detach())
 }
 
-/// If `oid` is an annotated tag object, peel tag layers to its target OID.
+/// If `oid` is an annotated tag object, peel tag layers to its target OID and kind.
 fn peel_tag_oid(repo: &gix::Repository, oid: gix::ObjectId) -> Option<(gix::ObjectId, Kind)> {
-    let mut cur = oid;
-    let mut peeled_any = false;
-    for _ in 0..16 {
-        let obj = repo.find_object(cur).ok()?;
-        if obj.kind == Kind::Tag {
-            let tag = obj.try_into_tag().ok()?;
-            cur = tag.target_id().ok()?.detach();
-            peeled_any = true;
-        } else {
-            return if peeled_any {
-                Some((cur, obj.kind))
-            } else {
-                None
-            };
-        }
+    let obj = repo.find_object(oid).ok()?;
+    if obj.kind != Kind::Tag {
+        return None;
     }
-    None
-}
-
-fn format_iso_strict(time: gix::date::Time) -> String {
-    let secs = time.seconds;
-    let offset = time.offset;
-    let sign = if offset >= 0 { '+' } else { '-' };
-    let abs_off = offset.unsigned_abs();
-    let off_h = abs_off / 3600;
-    let off_m = (abs_off % 3600) / 60;
-    let local = secs + i64::from(offset);
-    let days = local.div_euclid(86_400);
-    let rem = local.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}{sign}{off_h:02}:{off_m:02}")
-}
-
-fn format_date_short(time: gix::date::Time) -> String {
-    let local = time.seconds + i64::from(time.offset);
-    let days = local.div_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02}")
+    let peeled = obj.peel_tags_to_end().ok()?;
+    Some((peeled.id, peeled.kind))
 }
 
 fn format_date_mode(time: gix::date::Time, mode: Option<&str>) -> Option<String> {
+    use gix::date::time::format as df;
     match mode {
-        None | Some("default") | Some("iso") | Some("iso8601") => Some(format_timestamp(time)),
-        Some("iso-strict") | Some("iso8601-strict") => Some(format_iso_strict(time)),
-        Some("short") => Some(format_date_short(time)),
-        Some("unix") => Some(time.seconds.to_string()),
-        Some("raw") => {
-            let sign = if time.offset >= 0 { '+' } else { '-' };
-            let abs = time.offset.unsigned_abs();
-            Some(format!("{} {sign}{:02}{:02}", time.seconds, abs / 3600, (abs % 3600) / 60))
-        }
+        None | Some("default" | "iso" | "iso8601") => Some(time.format_or_unix(df::ISO8601)),
+        Some("iso-strict" | "iso8601-strict") => Some(time.format_or_unix(df::ISO8601_STRICT)),
+        Some("short") => Some(time.format_or_unix(df::SHORT)),
+        Some("unix") => Some(time.format_or_unix(df::UNIX)),
+        Some("raw") => Some(time.format_or_unix(df::RAW)),
         Some(_) => None,
     }
 }
 
-/// Simple fnmatch-style glob matcher (`*`, `?`, `[abc]`, `[!abc]`, `[a-z]`).
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    glob_match_slice(&p, &t)
-}
-
-fn glob_match_slice(p: &[char], t: &[char]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() {
-            match p[pi] {
-                '*' => {
-                    star_pi = Some(pi);
-                    pi += 1;
-                    star_ti = ti;
-                    continue;
-                }
-                '?' => {
-                    pi += 1;
-                    ti += 1;
-                    continue;
-                }
-                '\\' if pi + 1 < p.len() => {
-                    if p[pi + 1] == t[ti] {
-                        pi += 2;
-                        ti += 1;
-                        continue;
-                    }
-                }
-                '[' => {
-                    if let Some((matched, next_pi)) = match_char_class(&p[pi + 1..], t[ti]) {
-                        if matched {
-                            pi = pi + 1 + next_pi;
-                            ti += 1;
-                            continue;
-                        }
-                    } else if t[ti] == '[' {
-                        pi += 1;
-                        ti += 1;
-                        continue;
-                    }
-                }
-                c if c == t[ti] => {
-                    pi += 1;
-                    ti += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn match_char_class(rest: &[char], ch: char) -> Option<(bool, usize)> {
-    let mut i = 0;
-    let mut negate = false;
-    if i < rest.len() && (rest[i] == '!' || rest[i] == '^') {
-        negate = true;
-        i += 1;
-    }
-    let start = i;
-    let mut matched = false;
-    while i < rest.len() {
-        if rest[i] == ']' && i > start {
-            return Some((if negate { !matched } else { matched }, i + 1));
-        }
-        if i + 2 < rest.len() && rest[i + 1] == '-' && rest[i + 2] != ']' {
-            if ch >= rest[i] && ch <= rest[i + 2] {
-                matched = true;
-            }
-            i += 3;
-        } else {
-            if ch == rest[i] {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    None
+    gix::glob::wildmatch(pattern.into(), text.into(), gix::glob::wildmatch::Mode::empty())
 }
 
 fn has_glob_meta(s: &str) -> bool {
@@ -310,9 +175,7 @@ fn bre_to_ere(pat: &str) -> String {
         if c == '\\' && i + 1 < chars.len() {
             let next = chars[i + 1];
             match next {
-                '+' | '?' | '|' | '(' | ')' | '{' | '}' => {
-                    out.push(next);
-                }
+                '+' | '?' | '|' | '(' | ')' | '{' | '}' => out.push(next),
                 _ => {
                     out.push('\\');
                     out.push(next);
@@ -333,7 +196,7 @@ fn bre_to_ere(pat: &str) -> String {
     out
 }
 
-fn kind_name(kind: Kind) -> &'static str {
+pub(crate) fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Blob => "blob",
         Kind::Tree => "tree",
@@ -351,17 +214,18 @@ pub(crate) fn cmd_merge_base(repo: &gix::Repository, args: &[String]) -> ExitCod
     let mut independent = false;
     let mut revs: Vec<String> = Vec::new();
 
-    for a in args {
-        if a.starts_with('-') {
-            match a.as_str() {
-                "-a" | "--all" => show_all = true,
-                "--is-ancestor" => is_ancestor = true,
-                "--octopus" => octopus = true,
-                "--independent" => independent = true,
-                other => return fallback_l3(&format!("merge-base option '{other}'")),
-            }
-        } else {
-            revs.push(a.clone());
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = match parser.next() {
+        Ok(a) => a,
+        Err(e) => return fallback_l3(&format!("merge-base option '{e}'")),
+    } {
+        match arg {
+            Short('a') | Long("all") => show_all = true,
+            Long("is-ancestor") => is_ancestor = true,
+            Long("octopus") => octopus = true,
+            Long("independent") => independent = true,
+            Value(v) => revs.push(v.to_string_lossy().into_owned()),
+            other => return fallback_arg("merge-base", other),
         }
     }
 
@@ -370,16 +234,10 @@ pub(crate) fn cmd_merge_base(repo: &gix::Repository, args: &[String]) -> ExitCod
             eprintln!("usage: git merge-base --is-ancestor <commit> <commit>");
             return exit_with_code(129);
         }
-        let c1 = match resolve_commit_id(repo, &revs[0]) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!("{e}");
-                return exit_with_code(128);
-            }
-        };
-        let c2 = match resolve_commit_id(repo, &revs[1]) {
-            Ok(id) => id,
-            Err(e) => {
+        let (c1, c2) = match (resolve_commit_id(repo, &revs[0]), resolve_commit_id(repo, &revs[1]))
+        {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
                 eprintln!("{e}");
                 return exit_with_code(128);
             }
@@ -416,24 +274,14 @@ pub(crate) fn cmd_merge_base(repo: &gix::Repository, args: &[String]) -> ExitCod
                 unique.push(id);
             }
         }
-        let mut kept: Vec<gix::ObjectId> = Vec::new();
         for (i, &cand) in unique.iter().enumerate() {
-            let mut dominated = false;
-            for (j, &other) in unique.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                if repo.is_ancestor(cand, other).unwrap_or(false) {
-                    dominated = true;
-                    break;
-                }
-            }
+            let dominated = unique
+                .iter()
+                .enumerate()
+                .any(|(j, &other)| i != j && repo.is_ancestor(cand, other).unwrap_or(false));
             if !dominated {
-                kept.push(cand);
+                println!("{cand}");
             }
-        }
-        for id in kept {
-            println!("{id}");
         }
         return ExitCode::SUCCESS;
     }
@@ -486,24 +334,22 @@ pub(crate) fn cmd_symbolic_ref(repo: &gix::Repository, args: &[String]) -> ExitC
     let mut short = false;
     let mut quiet = false;
     let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
+    let (pre, post) = split_and_normalize_args(args, &[], |_| None);
+    let mut parser = lexopt::Parser::from_args(pre);
+    while let Some(arg) = match parser.next() {
+        Ok(a) => a,
+        Err(e) => return fallback_l3(&format!("symbolic-ref option '{e}'")),
+    } {
+        match arg {
+            Long("short") => short = true,
+            Short('q') | Long("quiet") => quiet = true,
+            Short('d') | Long("delete") | Short('m') => return fallback_l3("symbolic-ref write"),
+            Value(v) => positional.push(v.to_string_lossy().into_owned()),
+            other => return fallback_arg("symbolic-ref", other),
         }
-        if !end_opts && a.starts_with('-') {
-            match a.as_str() {
-                "--short" => short = true,
-                "-q" | "--quiet" => quiet = true,
-                "-d" | "--delete" | "-m" => return fallback_l3("symbolic-ref write"),
-                other => return fallback_l3(&format!("symbolic-ref option '{other}'")),
-            }
-            continue;
-        }
-        positional.push(a.clone());
     }
+    positional.extend(post.iter().cloned());
 
     if positional.len() >= 2 {
         return fallback_l3("symbolic-ref write");
@@ -541,6 +387,34 @@ pub(crate) fn cmd_symbolic_ref(repo: &gix::Repository, args: &[String]) -> ExitC
 
 // ==================== 3. git show-ref ====================
 
+fn print_show_ref_entry(
+    repo: &gix::Repository,
+    name: &str,
+    oid: gix::ObjectId,
+    abbrev: Option<usize>,
+    hash_only: bool,
+    dereference: bool,
+) {
+    let fmt = |id: &gix::oid| match abbrev {
+        Some(n) => short_hex(id, n.max(4)),
+        None => id.to_hex().to_string(),
+    };
+    if hash_only {
+        println!("{}", fmt(&oid));
+    } else {
+        println!("{} {name}", fmt(&oid));
+    }
+    if dereference {
+        if let Some((peeled, _)) = peel_tag_oid(repo, oid) {
+            if hash_only {
+                println!("{}", fmt(&peeled));
+            } else {
+                println!("{} {name}^{{}}", fmt(&peeled));
+            }
+        }
+    }
+}
+
 pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode {
     let mut heads_only = false;
     let mut tags_only = false;
@@ -552,49 +426,40 @@ pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode 
     let mut verify = false;
     let mut exists_mode = false;
     let mut patterns: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') {
-            match a.as_str() {
-                "--heads" => heads_only = true,
-                "--tags" => tags_only = true,
-                "--head" => include_head = true,
-                "-d" | "--dereference" => dereference = true,
-                "-s" | "--hash" => hash_only = true,
-                s if s.starts_with("--hash=") => {
-                    hash_only = true;
-                    abbrev = s["--hash=".len()..].parse::<usize>().ok();
+    let (pre, post) = split_and_normalize_args(args, &[], |_| None);
+    let mut parser = lexopt::Parser::from_args(pre);
+    while let Some(arg) = match parser.next() {
+        Ok(a) => a,
+        Err(e) => return fallback_l3(&format!("show-ref option '{e}'")),
+    } {
+        match arg {
+            Long("heads") => heads_only = true,
+            Long("tags") => tags_only = true,
+            Long("head") => include_head = true,
+            Short('d') | Long("dereference") => dereference = true,
+            Short('s') => hash_only = true,
+            Long("hash") => {
+                hash_only = true;
+                if let Ok(Some(v)) = opt_maybe_val_str(&mut parser) {
+                    abbrev = v.parse::<usize>().ok();
                 }
-                "--abbrev" => abbrev = Some(7),
-                s if s.starts_with("--abbrev=") => {
-                    abbrev = s["--abbrev=".len()..].parse::<usize>().ok();
-                }
-                "-q" | "--quiet" => quiet = true,
-                "--verify" => verify = true,
-                "--exists" => exists_mode = true,
-                other => return fallback_l3(&format!("show-ref option '{other}'")),
             }
-            i += 1;
-            continue;
+            Long("abbrev") => {
+                abbrev = opt_maybe_val_str(&mut parser)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .or(Some(7));
+            }
+            Short('q') | Long("quiet") => quiet = true,
+            Long("verify") => verify = true,
+            Long("exists") => exists_mode = true,
+            Value(v) => patterns.push(v.to_string_lossy().into_owned()),
+            other => return fallback_arg("show-ref", other),
         }
-        patterns.push(a.clone());
-        i += 1;
     }
-
-    let fmt_oid = |id: &gix::oid| -> String {
-        match abbrev {
-            Some(n) => short_hex(id, n.max(4)),
-            None => id.to_hex().to_string(),
-        }
-    };
+    patterns.extend(post.iter().cloned());
 
     if exists_mode {
         if patterns.len() != 1 {
@@ -630,7 +495,7 @@ pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode 
                 repo.try_find_reference(p.as_str())
                     .ok()
                     .flatten()
-                    .and_then(|r| ref_direct_oid(repo, &r))
+                    .and_then(|mut r| ref_direct_oid(&mut r))
             };
             let Some(oid) = oid else {
                 if !quiet {
@@ -642,20 +507,7 @@ pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode 
         }
         if !quiet {
             for (name, oid) in resolved {
-                if hash_only {
-                    println!("{}", fmt_oid(&oid));
-                } else {
-                    println!("{} {name}", fmt_oid(&oid));
-                }
-                if dereference {
-                    if let Some((peeled, _)) = peel_tag_oid(repo, oid) {
-                        if hash_only {
-                            println!("{}", fmt_oid(&peeled));
-                        } else {
-                            println!("{} {name}^{{}}", fmt_oid(&peeled));
-                        }
-                    }
-                }
+                print_show_ref_entry(repo, &name, oid, abbrev, hash_only, dereference);
             }
         }
         return ExitCode::SUCCESS;
@@ -666,32 +518,26 @@ pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode 
     };
 
     let mut entries: Vec<(String, gix::ObjectId)> = Vec::new();
+    let mut push_ref = |mut r: gix::Reference<'_>| {
+        let name = r.name().as_bstr().to_str_lossy().into_owned();
+        if let Some(oid) = ref_direct_oid(&mut r) {
+            entries.push((name, oid));
+        }
+    };
 
     if heads_only || tags_only {
         if heads_only {
             if let Ok(local) = refs.local_branches() {
-                for r in local.flatten() {
-                    if let Some(oid) = ref_direct_oid(repo, &r) {
-                        entries.push((r.name().as_bstr().to_str_lossy().into_owned(), oid));
-                    }
-                }
+                local.flatten().for_each(&mut push_ref);
             }
         }
         if tags_only {
             if let Ok(tags) = refs.tags() {
-                for r in tags.flatten() {
-                    if let Some(oid) = ref_direct_oid(repo, &r) {
-                        entries.push((r.name().as_bstr().to_str_lossy().into_owned(), oid));
-                    }
-                }
+                tags.flatten().for_each(&mut push_ref);
             }
         }
     } else if let Ok(all) = refs.all() {
-        for r in all.flatten() {
-            if let Some(oid) = ref_direct_oid(repo, &r) {
-                entries.push((r.name().as_bstr().to_str_lossy().into_owned(), oid));
-            }
-        }
+        all.flatten().for_each(&mut push_ref);
     }
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -706,7 +552,10 @@ pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode 
     for (name, oid) in entries {
         if !patterns.is_empty() {
             let ok = patterns.iter().any(|p| {
-                name == *p || (name.len() > p.len() && name.ends_with(p.as_str()) && name.as_bytes()[name.len() - p.len() - 1] == b'/')
+                name == *p
+                    || (name.len() > p.len()
+                        && name.ends_with(p.as_str())
+                        && name.as_bytes()[name.len() - p.len() - 1] == b'/')
             });
             if !ok {
                 continue;
@@ -714,20 +563,7 @@ pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode 
         }
         matched_any = true;
         if !quiet {
-            if hash_only {
-                println!("{}", fmt_oid(&oid));
-            } else {
-                println!("{} {name}", fmt_oid(&oid));
-            }
-            if dereference {
-                if let Some((peeled, _)) = peel_tag_oid(repo, oid) {
-                    if hash_only {
-                        println!("{}", fmt_oid(&peeled));
-                    } else {
-                        println!("{} {name}^{{}}", fmt_oid(&peeled));
-                    }
-                }
-            }
+            print_show_ref_entry(repo, &name, oid, abbrev, hash_only, dereference);
         }
     }
 
@@ -739,6 +575,31 @@ pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode 
 }
 
 // ==================== 4. git for-each-ref ====================
+
+#[derive(Default, Clone)]
+struct SigInfo {
+    name: String,
+    email: String,
+    time: Option<gix::date::Time>,
+}
+
+impl SigInfo {
+    fn from_sig(sig: gix::actor::SignatureRef<'_>) -> Self {
+        Self {
+            name: sig.name.to_str_lossy().into_owned(),
+            email: sig.email.to_str_lossy().into_owned(),
+            time: sig.time().ok(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ActorKind {
+    Author,
+    Committer,
+    Tagger,
+    Creator,
+}
 
 struct RefRecord {
     full_name: String,
@@ -752,22 +613,27 @@ struct RefRecord {
     peeled_oid: Option<gix::ObjectId>,
     peeled_kind: Option<Kind>,
     commit_id: Option<gix::ObjectId>,
-    author_name: String,
-    author_email: String,
-    author_time: Option<gix::date::Time>,
-    committer_name: String,
-    committer_email: String,
-    committer_time: Option<gix::date::Time>,
-    tagger_name: String,
-    tagger_email: String,
-    tagger_time: Option<gix::date::Time>,
-    creator_str: String,
-    creator_time: Option<gix::date::Time>,
+    author: SigInfo,
+    committer: SigInfo,
+    tagger: SigInfo,
+    creator: SigInfo,
+    has_creator: bool,
     subject: String,
     body: String,
     contents: String,
     upstream: Option<String>,
     upstream_short: Option<String>,
+}
+
+impl RefRecord {
+    fn sig(&self, kind: ActorKind) -> &SigInfo {
+        match kind {
+            ActorKind::Author => &self.author,
+            ActorKind::Committer => &self.committer,
+            ActorKind::Tagger => &self.tagger,
+            ActorKind::Creator => &self.creator,
+        }
+    }
 }
 
 fn strip_ref_components(name: &str, count: usize, from_right: bool) -> String {
@@ -803,8 +669,7 @@ fn parse_for_each_ref_format(fmt: &str) -> Result<Vec<FmtToken>, String> {
                     return Err(format!("for-each-ref unclosed atom in '{fmt}'"));
                 };
                 let atom = &fmt[i + 2..i + 2 + close_rel];
-                let parsed = parse_atom(atom)?;
-                tokens.push(FmtToken::Atom(parsed));
+                tokens.push(FmtToken::Atom(parse_atom(atom)?));
                 i = i + 2 + close_rel + 1;
                 continue;
             }
@@ -850,17 +715,18 @@ enum RefAtom {
     Subject,
     Body,
     Contents,
-    AuthorName,
-    AuthorEmail,
-    AuthorDate(Option<String>),
-    CommitterName,
-    CommitterEmail,
-    CommitterDate(Option<String>),
-    TaggerName,
-    TaggerEmail,
-    TaggerDate(Option<String>),
-    Creator,
-    CreatorDate(Option<String>),
+    ActorName(ActorKind),
+    ActorEmail(ActorKind),
+    ActorDate(ActorKind, Option<String>),
+}
+
+fn validate_date_mod(atom: &str, m: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(mode) = m {
+        if format_date_mode(gix::date::Time::new(0, 0), Some(mode)).is_none() {
+            return Err(format!("for-each-ref atom '{atom}'"));
+        }
+    }
+    Ok(m.map(String::from))
 }
 
 fn parse_atom(atom: &str) -> Result<RefAtom, String> {
@@ -868,30 +734,44 @@ fn parse_atom(atom: &str) -> Result<RefAtom, String> {
         Some((b, m)) => (b, Some(m)),
         None => (atom, None),
     };
+    let parse_short = |m: &str| -> Result<usize, String> {
+        m["short=".len()..]
+            .parse::<usize>()
+            .map(|n| n.max(4))
+            .map_err(|_| format!("for-each-ref atom '{atom}'"))
+    };
     match (base, mod_str) {
         ("refname", None) => Ok(RefAtom::RefName),
         ("refname", Some("short")) => Ok(RefAtom::RefNameShort),
         ("refname", Some(m)) if m.starts_with("strip=") || m.starts_with("lstrip=") => {
-            let num = m.split_once('=').unwrap().1.parse::<usize>().map_err(|_| format!("for-each-ref atom '{atom}'"))?;
+            let num = m
+                .split_once('=')
+                .unwrap()
+                .1
+                .parse::<usize>()
+                .map_err(|_| format!("for-each-ref atom '{atom}'"))?;
             Ok(RefAtom::RefNameStrip(num, false))
         }
         ("refname", Some(m)) if m.starts_with("rstrip=") => {
-            let num = m.split_once('=').unwrap().1.parse::<usize>().map_err(|_| format!("for-each-ref atom '{atom}'"))?;
+            let num = m
+                .split_once('=')
+                .unwrap()
+                .1
+                .parse::<usize>()
+                .map_err(|_| format!("for-each-ref atom '{atom}'"))?;
             Ok(RefAtom::RefNameStrip(num, true))
         }
         ("objectname", None) => Ok(RefAtom::ObjectName),
         ("objectname", Some("short")) => Ok(RefAtom::ObjectNameShort(7)),
         ("objectname", Some(m)) if m.starts_with("short=") => {
-            let n = m["short=".len()..].parse::<usize>().map_err(|_| format!("for-each-ref atom '{atom}'"))?;
-            Ok(RefAtom::ObjectNameShort(n.max(4)))
+            Ok(RefAtom::ObjectNameShort(parse_short(m)?))
         }
         ("objecttype", None) => Ok(RefAtom::ObjectType),
         ("objectsize", None) => Ok(RefAtom::ObjectSize),
         ("*objectname", None) => Ok(RefAtom::PeeledObjectName),
         ("*objectname", Some("short")) => Ok(RefAtom::PeeledObjectNameShort(7)),
         ("*objectname", Some(m)) if m.starts_with("short=") => {
-            let n = m["short=".len()..].parse::<usize>().map_err(|_| format!("for-each-ref atom '{atom}'"))?;
-            Ok(RefAtom::PeeledObjectNameShort(n.max(4)))
+            Ok(RefAtom::PeeledObjectNameShort(parse_short(m)?))
         }
         ("*objecttype", None) => Ok(RefAtom::PeeledObjectType),
         ("HEAD", None) => Ok(RefAtom::Head),
@@ -902,44 +782,20 @@ fn parse_atom(atom: &str) -> Result<RefAtom, String> {
         ("subject", None) | ("contents", Some("subject")) => Ok(RefAtom::Subject),
         ("body", None) | ("contents", Some("body")) => Ok(RefAtom::Body),
         ("contents", None) => Ok(RefAtom::Contents),
-        ("authorname", None) => Ok(RefAtom::AuthorName),
-        ("authoremail", None) => Ok(RefAtom::AuthorEmail),
-        ("authordate", m) => {
-            if let Some(mode) = m {
-                if format_date_mode(gix::date::Time::new(0, 0), Some(mode)).is_none() {
-                    return Err(format!("for-each-ref atom '{atom}'"));
-                }
-            }
-            Ok(RefAtom::AuthorDate(m.map(String::from)))
-        }
-        ("committername", None) => Ok(RefAtom::CommitterName),
-        ("committeremail", None) => Ok(RefAtom::CommitterEmail),
+        ("authorname", None) => Ok(RefAtom::ActorName(ActorKind::Author)),
+        ("committername", None) => Ok(RefAtom::ActorName(ActorKind::Committer)),
+        ("taggername", None) => Ok(RefAtom::ActorName(ActorKind::Tagger)),
+        ("creator", None) => Ok(RefAtom::ActorName(ActorKind::Creator)),
+        ("authoremail", None) => Ok(RefAtom::ActorEmail(ActorKind::Author)),
+        ("committeremail", None) => Ok(RefAtom::ActorEmail(ActorKind::Committer)),
+        ("taggeremail", None) => Ok(RefAtom::ActorEmail(ActorKind::Tagger)),
+        ("authordate", m) => Ok(RefAtom::ActorDate(ActorKind::Author, validate_date_mod(atom, m)?)),
         ("committerdate", m) => {
-            if let Some(mode) = m {
-                if format_date_mode(gix::date::Time::new(0, 0), Some(mode)).is_none() {
-                    return Err(format!("for-each-ref atom '{atom}'"));
-                }
-            }
-            Ok(RefAtom::CommitterDate(m.map(String::from)))
+            Ok(RefAtom::ActorDate(ActorKind::Committer, validate_date_mod(atom, m)?))
         }
-        ("taggername", None) => Ok(RefAtom::TaggerName),
-        ("taggeremail", None) => Ok(RefAtom::TaggerEmail),
-        ("taggerdate", m) => {
-            if let Some(mode) = m {
-                if format_date_mode(gix::date::Time::new(0, 0), Some(mode)).is_none() {
-                    return Err(format!("for-each-ref atom '{atom}'"));
-                }
-            }
-            Ok(RefAtom::TaggerDate(m.map(String::from)))
-        }
-        ("creator", None) => Ok(RefAtom::Creator),
+        ("taggerdate", m) => Ok(RefAtom::ActorDate(ActorKind::Tagger, validate_date_mod(atom, m)?)),
         ("creatordate", m) => {
-            if let Some(mode) = m {
-                if format_date_mode(gix::date::Time::new(0, 0), Some(mode)).is_none() {
-                    return Err(format!("for-each-ref atom '{atom}'"));
-                }
-            }
-            Ok(RefAtom::CreatorDate(m.map(String::from)))
+            Ok(RefAtom::ActorDate(ActorKind::Creator, validate_date_mod(atom, m)?))
         }
         _ => Err(format!("for-each-ref atom '%({atom})'")),
     }
@@ -999,54 +855,22 @@ fn render_ref_format(tokens: &[FmtToken], rec: &RefRecord) -> String {
                 RefAtom::Subject => out.push_str(&rec.subject),
                 RefAtom::Body => out.push_str(&rec.body),
                 RefAtom::Contents => out.push_str(&rec.contents),
-                RefAtom::AuthorName => out.push_str(&rec.author_name),
-                RefAtom::AuthorEmail => {
-                    if !rec.author_email.is_empty() {
+                RefAtom::ActorName(ActorKind::Creator) => {
+                    if rec.has_creator {
+                        out.push_str(&format!("{} <{}>", rec.creator.name, rec.creator.email));
+                    }
+                }
+                RefAtom::ActorName(kind) => out.push_str(&rec.sig(*kind).name),
+                RefAtom::ActorEmail(kind) => {
+                    let email = &rec.sig(*kind).email;
+                    if !email.is_empty() {
                         out.push('<');
-                        out.push_str(&rec.author_email);
+                        out.push_str(email);
                         out.push('>');
                     }
                 }
-                RefAtom::AuthorDate(m) => {
-                    if let Some(t) = rec.author_time {
-                        if let Some(s) = format_date_mode(t, m.as_deref()) {
-                            out.push_str(&s);
-                        }
-                    }
-                }
-                RefAtom::CommitterName => out.push_str(&rec.committer_name),
-                RefAtom::CommitterEmail => {
-                    if !rec.committer_email.is_empty() {
-                        out.push('<');
-                        out.push_str(&rec.committer_email);
-                        out.push('>');
-                    }
-                }
-                RefAtom::CommitterDate(m) => {
-                    if let Some(t) = rec.committer_time {
-                        if let Some(s) = format_date_mode(t, m.as_deref()) {
-                            out.push_str(&s);
-                        }
-                    }
-                }
-                RefAtom::TaggerName => out.push_str(&rec.tagger_name),
-                RefAtom::TaggerEmail => {
-                    if !rec.tagger_email.is_empty() {
-                        out.push('<');
-                        out.push_str(&rec.tagger_email);
-                        out.push('>');
-                    }
-                }
-                RefAtom::TaggerDate(m) => {
-                    if let Some(t) = rec.tagger_time {
-                        if let Some(s) = format_date_mode(t, m.as_deref()) {
-                            out.push_str(&s);
-                        }
-                    }
-                }
-                RefAtom::Creator => out.push_str(&rec.creator_str),
-                RefAtom::CreatorDate(m) => {
-                    if let Some(t) = rec.creator_time {
+                RefAtom::ActorDate(kind, m) => {
+                    if let Some(t) = rec.sig(*kind).time {
                         if let Some(s) = format_date_mode(t, m.as_deref()) {
                             out.push_str(&s);
                         }
@@ -1072,13 +896,9 @@ enum SortKey {
     ObjectName,
     ObjectType,
     ObjectSize,
-    AuthorDate,
-    CommitterDate,
-    TaggerDate,
-    CreatorDate,
     Subject,
-    AuthorName,
-    CommitterName,
+    ActorDate(ActorKind),
+    ActorName(ActorKind),
 }
 
 fn parse_sort_spec(raw: &str) -> Result<SortSpec, String> {
@@ -1096,19 +916,24 @@ fn parse_sort_spec(raw: &str) -> Result<SortSpec, String> {
         "objectname" => SortKey::ObjectName,
         "objecttype" => SortKey::ObjectType,
         "objectsize" => SortKey::ObjectSize,
-        "authordate" => SortKey::AuthorDate,
-        "committerdate" => SortKey::CommitterDate,
-        "taggerdate" => SortKey::TaggerDate,
-        "creatordate" => SortKey::CreatorDate,
+        "authordate" => SortKey::ActorDate(ActorKind::Author),
+        "committerdate" => SortKey::ActorDate(ActorKind::Committer),
+        "taggerdate" => SortKey::ActorDate(ActorKind::Tagger),
+        "creatordate" => SortKey::ActorDate(ActorKind::Creator),
         "subject" | "contents:subject" => SortKey::Subject,
-        "authorname" => SortKey::AuthorName,
-        "committername" => SortKey::CommitterName,
+        "authorname" => SortKey::ActorName(ActorKind::Author),
+        "committername" => SortKey::ActorName(ActorKind::Committer),
         other => return Err(format!("for-each-ref sort key '{other}'")),
     };
     Ok(SortSpec { desc, key })
 }
 
-fn compare_ref_records(a: &RefRecord, b: &RefRecord, spec: &SortSpec, ignore_case: bool) -> std::cmp::Ordering {
+fn compare_ref_records(
+    a: &RefRecord,
+    b: &RefRecord,
+    spec: &SortSpec,
+    ignore_case: bool,
+) -> std::cmp::Ordering {
     let cmp_str = |x: &str, y: &str| {
         if ignore_case {
             x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase())
@@ -1123,13 +948,14 @@ fn compare_ref_records(a: &RefRecord, b: &RefRecord, spec: &SortSpec, ignore_cas
         SortKey::ObjectName => a.oid.cmp(&b.oid),
         SortKey::ObjectType => kind_name(a.kind).cmp(kind_name(b.kind)),
         SortKey::ObjectSize => a.size.cmp(&b.size),
-        SortKey::AuthorDate => a.author_time.map(|t| t.seconds).unwrap_or(0).cmp(&b.author_time.map(|t| t.seconds).unwrap_or(0)),
-        SortKey::CommitterDate => a.committer_time.map(|t| t.seconds).unwrap_or(0).cmp(&b.committer_time.map(|t| t.seconds).unwrap_or(0)),
-        SortKey::TaggerDate => a.tagger_time.map(|t| t.seconds).unwrap_or(0).cmp(&b.tagger_time.map(|t| t.seconds).unwrap_or(0)),
-        SortKey::CreatorDate => a.creator_time.map(|t| t.seconds).unwrap_or(0).cmp(&b.creator_time.map(|t| t.seconds).unwrap_or(0)),
         SortKey::Subject => cmp_str(&a.subject, &b.subject),
-        SortKey::AuthorName => cmp_str(&a.author_name, &b.author_name),
-        SortKey::CommitterName => cmp_str(&a.committer_name, &b.committer_name),
+        SortKey::ActorDate(k) => a
+            .sig(k)
+            .time
+            .map(|t| t.seconds)
+            .unwrap_or(0)
+            .cmp(&b.sig(k).time.map(|t| t.seconds).unwrap_or(0)),
+        SortKey::ActorName(k) => cmp_str(&a.sig(k).name, &b.sig(k).name),
     };
     if spec.desc { ord.reverse() } else { ord }
 }
@@ -1140,7 +966,10 @@ fn matches_ref_pattern(refname: &str, pat: &str, ignore_case: bool) -> bool {
         return true;
     }
     let (rn, p): (Cow<'_, str>, Cow<'_, str>) = if ignore_case {
-        (Cow::Owned(refname.to_ascii_lowercase()), Cow::Owned(pat_clean.to_ascii_lowercase()))
+        (
+            Cow::Owned(refname.to_ascii_lowercase()),
+            Cow::Owned(pat_clean.to_ascii_lowercase()),
+        )
     } else {
         (Cow::Borrowed(refname), Cow::Borrowed(pat_clean))
     };
@@ -1153,7 +982,7 @@ fn matches_ref_pattern(refname: &str, pat: &str, ignore_case: bool) -> bool {
 
 fn build_ref_record(
     repo: &gix::Repository,
-    r: &gix::Reference<'_>,
+    r: &mut gix::Reference<'_>,
     head_ref_name: Option<&str>,
 ) -> Option<RefRecord> {
     let full_name = r.name().as_bstr().to_str_lossy().into_owned();
@@ -1165,7 +994,7 @@ fn build_ref_record(
         ),
         TargetRef::Object(_) => (None, None),
     };
-    let oid = ref_direct_oid(repo, r)?;
+    let oid = ref_direct_oid(r)?;
     let obj = repo.find_object(oid).ok()?;
     let kind = obj.kind;
     let size = obj.data.len();
@@ -1174,17 +1003,11 @@ fn build_ref_record(
     let peeled_oid = peeled.map(|p| p.0);
     let peeled_kind = peeled.map(|p| p.1);
 
-    let mut author_name = String::new();
-    let mut author_email = String::new();
-    let mut author_time = None;
-    let mut committer_name = String::new();
-    let mut committer_email = String::new();
-    let mut committer_time = None;
-    let mut tagger_name = String::new();
-    let mut tagger_email = String::new();
-    let mut tagger_time = None;
-    let mut creator_str = String::new();
-    let mut creator_time = None;
+    let mut author = SigInfo::default();
+    let mut committer = SigInfo::default();
+    let mut tagger = SigInfo::default();
+    let mut creator = SigInfo::default();
+    let mut has_creator = false;
     let mut subject = String::new();
     let mut body = String::new();
     let mut contents = String::new();
@@ -1210,25 +1033,14 @@ fn build_ref_record(
         Kind::Commit => {
             commit_id = Some(oid);
             if let Ok(commit) = obj.try_into_commit() {
-                let (s, b, c) = extract_msg(commit.message_raw_sloppy());
-                subject = s;
-                body = b;
-                contents = c;
+                (subject, body, contents) = extract_msg(commit.message_raw_sloppy());
                 if let Ok(a) = commit.author() {
-                    author_name = a.name.to_str_lossy().into_owned();
-                    author_email = a.email.to_str_lossy().into_owned();
-                    author_time = a.time().ok();
+                    author = SigInfo::from_sig(a);
                 }
                 if let Ok(c) = commit.committer() {
-                    committer_name = c.name.to_str_lossy().into_owned();
-                    committer_email = c.email.to_str_lossy().into_owned();
-                    committer_time = c.time().ok();
-                    creator_time = committer_time;
-                    creator_str = format!(
-                        "{} <{}>",
-                        committer_name,
-                        committer_email
-                    );
+                    committer = SigInfo::from_sig(c);
+                    creator = committer.clone();
+                    has_creator = true;
                 }
             }
         }
@@ -1238,16 +1050,11 @@ fn build_ref_record(
             }
             if let Ok(tag) = obj.try_into_tag() {
                 if let Ok(tag_ref) = tag.decode() {
-                    let (s, b, c) = extract_msg(tag_ref.message);
-                    subject = s;
-                    body = b;
-                    contents = c;
+                    (subject, body, contents) = extract_msg(tag_ref.message);
                     if let Ok(Some(t)) = tag_ref.tagger() {
-                        tagger_name = t.name.to_str_lossy().into_owned();
-                        tagger_email = t.email.to_str_lossy().into_owned();
-                        tagger_time = t.time().ok();
-                        creator_time = tagger_time;
-                        creator_str = format!("{} <{}>", tagger_name, tagger_email);
+                        tagger = SigInfo::from_sig(t);
+                        creator = tagger.clone();
+                        has_creator = true;
                     }
                 }
             }
@@ -1294,17 +1101,11 @@ fn build_ref_record(
         peeled_oid,
         peeled_kind,
         commit_id,
-        author_name,
-        author_email,
-        author_time,
-        committer_name,
-        committer_email,
-        committer_time,
-        tagger_name,
-        tagger_email,
-        tagger_time,
-        creator_str,
-        creator_time,
+        author,
+        committer,
+        tagger,
+        creator,
+        has_creator,
         subject,
         body,
         contents,
@@ -1324,130 +1125,113 @@ pub(crate) fn cmd_for_each_ref(repo: &gix::Repository, args: &[String]) -> ExitC
     let mut no_contains: Option<String> = None;
     let mut points_at: Option<String> = None;
     let mut patterns: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') {
-            match a.as_str() {
-                "--format" if i + 1 < args.len() => {
-                    i += 1;
-                    format = args[i].clone();
+    let (pre, post) = split_and_normalize_args(args, &["--format", "--sort", "--count"], |_| None);
+    let mut parser = lexopt::Parser::from_args(pre);
+    while let Some(arg) = match parser.next() {
+        Ok(a) => a,
+        Err(e) => return fallback_l3(&format!("for-each-ref option '{e}'")),
+    } {
+        match arg {
+            Long("format") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    format = v;
                 }
-                s if s.starts_with("--format=") => {
-                    format = s["--format=".len()..].to_string();
-                }
-                "--sort" if i + 1 < args.len() => {
-                    i += 1;
-                    match parse_sort_spec(&args[i]) {
-                        Ok(sp) => sorts.push(sp),
-                        Err(e) => return fallback_l3(&e),
-                    }
-                }
-                s if s.starts_with("--sort=") => {
-                    match parse_sort_spec(&s["--sort=".len()..]) {
-                        Ok(sp) => sorts.push(sp),
-                        Err(e) => return fallback_l3(&e),
-                    }
-                }
-                "--count" if i + 1 < args.len() => {
-                    i += 1;
-                    count = args[i].parse::<usize>().ok();
-                }
-                s if s.starts_with("--count=") => {
-                    count = s["--count=".len()..].parse::<usize>().ok();
-                }
-                "--ignore-case" => ignore_case = true,
-                "--merged" => merged = Some("HEAD".to_string()),
-                s if s.starts_with("--merged=") => {
-                    merged = Some(s["--merged=".len()..].to_string());
-                }
-                "--no-merged" => no_merged = Some("HEAD".to_string()),
-                s if s.starts_with("--no-merged=") => {
-                    no_merged = Some(s["--no-merged=".len()..].to_string());
-                }
-                "--contains" => contains = Some("HEAD".to_string()),
-                s if s.starts_with("--contains=") => {
-                    contains = Some(s["--contains=".len()..].to_string());
-                }
-                "--no-contains" => no_contains = Some("HEAD".to_string()),
-                s if s.starts_with("--no-contains=") => {
-                    no_contains = Some(s["--no-contains=".len()..].to_string());
-                }
-                "--points-at" => points_at = Some("HEAD".to_string()),
-                s if s.starts_with("--points-at=") => {
-                    points_at = Some(s["--points-at=".len()..].to_string());
-                }
-                "--no-color" | "--color=never" => {}
-                other => return fallback_l3(&format!("for-each-ref option '{other}'")),
             }
-            i += 1;
-            continue;
+            Long("sort") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    match parse_sort_spec(&v) {
+                        Ok(sp) => sorts.push(sp),
+                        Err(e) => return fallback_l3(&e),
+                    }
+                }
+            }
+            Long("count") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    count = v.parse::<usize>().ok();
+                }
+            }
+            Long("ignore-case") => ignore_case = true,
+            Long("merged") => {
+                merged = Some(
+                    opt_maybe_val_str(&mut parser)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "HEAD".to_string()),
+                );
+            }
+            Long("no-merged") => {
+                no_merged = Some(
+                    opt_maybe_val_str(&mut parser)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "HEAD".to_string()),
+                );
+            }
+            Long("contains") => {
+                contains = Some(
+                    opt_maybe_val_str(&mut parser)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "HEAD".to_string()),
+                );
+            }
+            Long("no-contains") => {
+                no_contains = Some(
+                    opt_maybe_val_str(&mut parser)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "HEAD".to_string()),
+                );
+            }
+            Long("points-at") => {
+                points_at = Some(
+                    opt_maybe_val_str(&mut parser)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "HEAD".to_string()),
+                );
+            }
+            Long("no-color") => {}
+            Long("color") => {
+                if let Err(code) = check_color_never("for-each-ref", &mut parser) {
+                    return code;
+                }
+            }
+            Value(v) => patterns.push(v.to_string_lossy().into_owned()),
+            other => return fallback_arg("for-each-ref", other),
         }
-        patterns.push(a.clone());
-        i += 1;
     }
+    patterns.extend(post.iter().cloned());
 
     let tokens = match parse_for_each_ref_format(&format) {
         Ok(t) => t,
         Err(e) => return fallback_l3(&e),
     };
 
-    let merged_id = match merged {
-        Some(ref rev) => match resolve_commit_id(repo, rev) {
-            Ok(id) => Some(id),
-            Err(e) => {
-                eprintln!("{e}");
-                return exit_with_code(128);
-            }
-        },
-        None => None,
-    };
-    let no_merged_id = match no_merged {
-        Some(ref rev) => match resolve_commit_id(repo, rev) {
-            Ok(id) => Some(id),
-            Err(e) => {
-                eprintln!("{e}");
-                return exit_with_code(128);
-            }
-        },
-        None => None,
-    };
-    let contains_id = match contains {
-        Some(ref rev) => match resolve_commit_id(repo, rev) {
-            Ok(id) => Some(id),
-            Err(e) => {
-                eprintln!("{e}");
-                return exit_with_code(128);
-            }
-        },
-        None => None,
-    };
-    let no_contains_id = match no_contains {
-        Some(ref rev) => match resolve_commit_id(repo, rev) {
-            Ok(id) => Some(id),
-            Err(e) => {
-                eprintln!("{e}");
-                return exit_with_code(128);
-            }
-        },
-        None => None,
-    };
-    let points_at_id = match points_at {
-        Some(ref rev) => match repo.rev_parse_single(rev.as_str()) {
-            Ok(id) => Some(id.detach()),
-            Err(_) => {
-                eprintln!("fatal: Not a valid object name {rev}");
-                return exit_with_code(128);
-            }
-        },
-        None => None,
+    let (merged_id, no_merged_id, contains_id, no_contains_id, points_at_id) = match (
+        resolve_opt_commit(repo, &merged),
+        resolve_opt_commit(repo, &no_merged),
+        resolve_opt_commit(repo, &contains),
+        resolve_opt_commit(repo, &no_contains),
+        points_at
+            .as_deref()
+            .map(|rev| {
+                repo.rev_parse_single(rev)
+                    .map(|id| id.detach())
+                    .map_err(|_| format!("fatal: Not a valid object name {rev}"))
+            })
+            .transpose(),
+    ) {
+        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => (a, b, c, d, e),
+        (Err(e), _, _, _, _)
+        | (_, Err(e), _, _, _)
+        | (_, _, Err(e), _, _)
+        | (_, _, _, Err(e), _)
+        | (_, _, _, _, Err(e)) => {
+            eprintln!("{e}");
+            return exit_with_code(128);
+        }
     };
 
     let head_ref_name = repo
@@ -1464,12 +1248,16 @@ pub(crate) fn cmd_for_each_ref(repo: &gix::Repository, args: &[String]) -> ExitC
     };
 
     let mut records: Vec<RefRecord> = Vec::new();
-    for r in all.flatten() {
-        let full = r.name().as_bstr().to_str_lossy();
-        if !patterns.is_empty() && !patterns.iter().any(|p| matches_ref_pattern(&full, p, ignore_case)) {
+    for mut r in all.flatten() {
+        let full = r.name().as_bstr().to_str_lossy().into_owned();
+        if !patterns.is_empty()
+            && !patterns
+                .iter()
+                .any(|p| matches_ref_pattern(&full, p, ignore_case))
+        {
             continue;
         }
-        let Some(rec) = build_ref_record(repo, &r, head_ref_name.as_deref()) else {
+        let Some(rec) = build_ref_record(repo, &mut r, head_ref_name.as_deref()) else {
             continue;
         };
         if let Some(pid) = points_at_id {
@@ -1477,39 +1265,26 @@ pub(crate) fn cmd_for_each_ref(repo: &gix::Repository, args: &[String]) -> ExitC
                 continue;
             }
         }
+        let is_anc = |anc: gix::ObjectId, desc: gix::ObjectId| {
+            repo.is_ancestor(anc, desc).unwrap_or(false)
+        };
         if let Some(mid) = merged_id {
-            let ok = rec
-                .commit_id
-                .and_then(|cid| repo.is_ancestor(cid, mid).ok())
-                .unwrap_or(false);
-            if !ok {
+            if !rec.commit_id.is_some_and(|cid| is_anc(cid, mid)) {
                 continue;
             }
         }
         if let Some(nmid) = no_merged_id {
-            let is_m = rec
-                .commit_id
-                .and_then(|cid| repo.is_ancestor(cid, nmid).ok())
-                .unwrap_or(false);
-            if is_m {
+            if rec.commit_id.is_some_and(|cid| is_anc(cid, nmid)) {
                 continue;
             }
         }
         if let Some(cid_target) = contains_id {
-            let ok = rec
-                .commit_id
-                .and_then(|cid| repo.is_ancestor(cid_target, cid).ok())
-                .unwrap_or(false);
-            if !ok {
+            if !rec.commit_id.is_some_and(|cid| is_anc(cid_target, cid)) {
                 continue;
             }
         }
         if let Some(ncid_target) = no_contains_id {
-            let has_c = rec
-                .commit_id
-                .and_then(|cid| repo.is_ancestor(ncid_target, cid).ok())
-                .unwrap_or(false);
-            if has_c {
+            if rec.commit_id.is_some_and(|cid| is_anc(ncid_target, cid)) {
                 continue;
             }
         }
@@ -1547,105 +1322,65 @@ fn collect_filtered_describe_names(
     exclude_globs: &[String],
 ) -> Result<gix::hashtable::HashMap<gix::ObjectId, Cow<'static, BStr>>, String> {
     let platform = repo.references().map_err(|e| format!("fatal: {e}"))?;
-    let name_allowed = |name: &str| -> bool {
-        if !match_globs.is_empty() && !match_globs.iter().any(|g| glob_match(g, name)) {
-            return false;
+    let iter = match select {
+        SelectRef::AllRefs => platform.all().map_err(|e| format!("fatal: {e}"))?,
+        SelectRef::AnnotatedTags | SelectRef::AllTags => {
+            platform.tags().map_err(|e| format!("fatal: {e}"))?
         }
-        if exclude_globs.iter().any(|g| glob_match(g, name)) {
-            return false;
-        }
-        true
     };
 
-    let mut map: gix::hashtable::HashMap<gix::ObjectId, Cow<'static, BStr>> = Default::default();
-    match select {
-        SelectRef::AnnotatedTags => {
-            let mut items: Vec<(gix::ObjectId, i64, gix::bstr::BString)> = Vec::new();
-            if let Ok(tags) = platform.tags() {
-                for r in tags.flatten() {
-                    let short = r.name().shorten().to_str_lossy().into_owned();
-                    if !name_allowed(&short) {
-                        continue;
-                    }
-                    let Some(oid) = ref_direct_oid(repo, &r) else {
-                        continue;
-                    };
-                    let Ok(obj) = repo.find_object(oid) else {
-                        continue;
-                    };
-                    if obj.kind != Kind::Tag {
-                        continue;
-                    }
-                    let Ok(tag) = obj.try_into_tag() else {
-                        continue;
-                    };
-                    let tag_time = tag
-                        .tagger()
-                        .ok()
-                        .flatten()
-                        .map(|s| s.seconds())
-                        .unwrap_or(0);
-                    let Ok(target) = tag.target_id() else {
-                        continue;
-                    };
-                    let Ok(target_obj) = repo.find_object(target.detach()) else {
-                        continue;
-                    };
-                    let Ok(commit) = target_obj.peel_to_commit() else {
-                        continue;
-                    };
-                    items.push((commit.id, tag_time, r.name().shorten().to_owned()));
-                }
-            }
-            items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
-            for (cid, _, name) in items {
-                map.insert(cid, Cow::Owned(name));
-            }
+    let mut items: Vec<(gix::ObjectId, u8, i64, gix::bstr::BString)> = Vec::new();
+    for mut r in iter.flatten() {
+        let short_bstr = r.name().shorten().to_owned();
+        let short = short_bstr.to_str_lossy();
+        if (!match_globs.is_empty() && !match_globs.iter().any(|g| glob_match(g, &short)))
+            || exclude_globs.iter().any(|g| glob_match(g, &short))
+        {
+            continue;
         }
-        SelectRef::AllTags | SelectRef::AllRefs => {
-            let iter = match select {
-                SelectRef::AllRefs => platform.all().map_err(|e| format!("fatal: {e}"))?,
-                _ => platform.tags().map_err(|e| format!("fatal: {e}"))?,
+        let Some(direct_id) = ref_direct_oid(&mut r) else {
+            continue;
+        };
+        let Ok(obj) = repo.find_object(direct_id) else {
+            continue;
+        };
+        let is_tag = obj.kind == Kind::Tag;
+        if matches!(select, SelectRef::AnnotatedTags) && !is_tag {
+            continue;
+        }
+        let (tag_time, commit_id) = if is_tag {
+            let Ok(tag) = obj.try_into_tag() else {
+                continue;
             };
-            let mut items: Vec<(gix::ObjectId, u8, i64, gix::bstr::BString)> = Vec::new();
-            for mut r in iter.flatten() {
-                let short = r.name().shorten().to_str_lossy().into_owned();
-                if !name_allowed(&short) {
-                    continue;
-                }
-                let direct_id = ref_direct_oid(repo, &r);
-                let Ok(peeled) = r.peel_to_id() else {
-                    continue;
-                };
-                let Ok(obj) = repo.find_object(peeled.detach()) else {
-                    continue;
-                };
-                if obj.kind != Kind::Commit {
-                    continue;
-                }
-                let (prio, tag_time) = match direct_id {
-                    Some(did) if did != peeled.detach() => {
-                        let tt = repo
-                            .find_object(did)
-                            .ok()
-                            .and_then(|o| o.try_into_tag().ok())
-                            .and_then(|t| t.tagger().ok().flatten().map(|s| s.seconds()))
-                            .unwrap_or(0);
-                        (1u8, tt)
-                    }
-                    _ => (0u8, 0i64),
-                };
-                items.push((peeled.detach(), prio, tag_time, r.name().shorten().to_owned()));
-            }
-            items.sort_by(|a, b| {
-                a.1.cmp(&b.1)
-                    .then_with(|| a.2.cmp(&b.2))
-                    .then_with(|| b.3.cmp(&a.3))
-            });
-            for (cid, _, _, name) in items {
-                map.insert(cid, Cow::Owned(name));
-            }
-        }
+            let tt = tag.tagger().ok().flatten().map(|s| s.seconds()).unwrap_or(0);
+            let Ok(target) = tag.target_id() else {
+                continue;
+            };
+            let Ok(commit) = repo.find_object(target.detach()).and_then(|o| Ok(o.peel_to_commit()))
+            else {
+                continue;
+            };
+            let Ok(commit) = commit else {
+                continue;
+            };
+            (tt, commit.id)
+        } else {
+            let Ok(commit) = obj.peel_to_commit() else {
+                continue;
+            };
+            (0i64, commit.id)
+        };
+        items.push((commit_id, u8::from(is_tag), tag_time, short_bstr));
+    }
+
+    items.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    let mut map: gix::hashtable::HashMap<gix::ObjectId, Cow<'static, BStr>> = Default::default();
+    for (cid, _, _, name) in items {
+        map.insert(cid, Cow::Owned(name));
     }
     Ok(map)
 }
@@ -1663,55 +1398,49 @@ pub(crate) fn cmd_describe(repo: &gix::Repository, args: &[String]) -> ExitCode 
     let mut exclude_globs: Vec<String> = Vec::new();
     let mut revs: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a.starts_with('-') {
-            match a.as_str() {
-                "--tags" => select = SelectRef::AllTags,
-                "--all" => select = SelectRef::AllRefs,
-                "--always" => always = true,
-                "--long" => long = true,
-                "--exact-match" => exact_match = true,
-                "--first-parent" => first_parent = true,
-                "--dirty" => dirty_suffix = Some("-dirty".to_string()),
-                s if s.starts_with("--dirty=") => {
-                    dirty_suffix = Some(s["--dirty=".len()..].to_string());
-                }
-                "--abbrev" if i + 1 < args.len() => {
-                    i += 1;
-                    abbrev = args[i].parse::<usize>().ok();
-                }
-                s if s.starts_with("--abbrev=") => {
-                    abbrev = s["--abbrev=".len()..].parse::<usize>().ok();
-                }
-                "--candidates" if i + 1 < args.len() => {
-                    i += 1;
-                    max_candidates = args[i].parse::<usize>().ok();
-                }
-                s if s.starts_with("--candidates=") => {
-                    max_candidates = s["--candidates=".len()..].parse::<usize>().ok();
-                }
-                "--match" if i + 1 < args.len() => {
-                    i += 1;
-                    match_globs.push(args[i].clone());
-                }
-                s if s.starts_with("--match=") => {
-                    match_globs.push(s["--match=".len()..].to_string());
-                }
-                "--exclude" if i + 1 < args.len() => {
-                    i += 1;
-                    exclude_globs.push(args[i].clone());
-                }
-                s if s.starts_with("--exclude=") => {
-                    exclude_globs.push(s["--exclude=".len()..].to_string());
-                }
-                other => return fallback_l3(&format!("describe option '{other}'")),
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = match parser.next() {
+        Ok(a) => a,
+        Err(e) => return fallback_l3(&format!("describe option '{e}'")),
+    } {
+        match arg {
+            Long("tags") => select = SelectRef::AllTags,
+            Long("all") => select = SelectRef::AllRefs,
+            Long("always") => always = true,
+            Long("long") => long = true,
+            Long("exact-match") => exact_match = true,
+            Long("first-parent") => first_parent = true,
+            Long("dirty") => {
+                dirty_suffix = Some(
+                    opt_maybe_val_str(&mut parser)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "-dirty".to_string()),
+                );
             }
-        } else {
-            revs.push(a.clone());
+            Long("abbrev") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    abbrev = v.parse::<usize>().ok();
+                }
+            }
+            Long("candidates") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    max_candidates = v.parse::<usize>().ok();
+                }
+            }
+            Long("match") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    match_globs.push(v);
+                }
+            }
+            Long("exclude") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    exclude_globs.push(v);
+                }
+            }
+            Value(v) => revs.push(v.to_string_lossy().into_owned()),
+            other => return fallback_arg("describe", other),
         }
-        i += 1;
     }
 
     if dirty_suffix.is_some() && !revs.is_empty() {
@@ -1725,8 +1454,7 @@ pub(crate) fn cmd_describe(repo: &gix::Repository, args: &[String]) -> ExitCode 
         revs
     };
 
-    let use_custom_names = !match_globs.is_empty() || !exclude_globs.is_empty();
-    let custom_names = if use_custom_names {
+    let custom_names = if !match_globs.is_empty() || !exclude_globs.is_empty() {
         match collect_filtered_describe_names(repo, select, &match_globs, &exclude_globs) {
             Ok(m) => Some(m),
             Err(e) => {
@@ -1738,15 +1466,10 @@ pub(crate) fn cmd_describe(repo: &gix::Repository, args: &[String]) -> ExitCode 
         None
     };
 
-    let dirty_active = if let Some(ref suf) = dirty_suffix {
-        if repo.is_dirty().unwrap_or(false) {
-            Some(suf.clone())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let dirty_active = dirty_suffix
+        .as_ref()
+        .filter(|_| repo.is_dirty().unwrap_or(false))
+        .cloned();
 
     for spec in &targets {
         let commit_id = match resolve_commit_id(repo, spec) {
@@ -1780,8 +1503,7 @@ pub(crate) fn cmd_describe(repo: &gix::Repository, args: &[String]) -> ExitCode 
                     return exit_with_code(128);
                 }
             };
-            let hex_len = abbrev.unwrap_or(7);
-            let mut fmt = outcome.into_format(hex_len);
+            let mut fmt = outcome.into_format(abbrev.unwrap_or(7));
             fmt.dirty_suffix = dirty_active.clone();
             fmt
         } else {
@@ -1857,59 +1579,43 @@ pub(crate) fn cmd_shortlog(repo: &gix::Repository, args: &[String]) -> ExitCode 
     let mut limit: Option<usize> = None;
     let mut revs: Vec<String> = Vec::new();
     let mut pathspecs: Vec<String> = Vec::new();
-    let mut in_paths = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !in_paths && a == "--" {
-            in_paths = true;
-            i += 1;
-            continue;
-        }
-        if !in_paths && a.starts_with('-') {
-            match a.as_str() {
-                "-s" | "--summary" => summary = true,
-                "-n" | "--numbered" => numbered = true,
-                "-e" | "--email" => show_email = true,
-                "-c" | "--committer" => use_committer = true,
-                "--all" => all_refs = true,
-                "--no-merges" => no_merges = true,
-                "--merges" => merges_only = true,
-                "--no-color" | "--color=never" => {}
-                "--max-count" if i + 1 < args.len() => {
-                    i += 1;
-                    limit = args[i].parse::<usize>().ok();
-                }
-                s if s.starts_with("--max-count=") => {
-                    limit = s["--max-count=".len()..].parse::<usize>().ok();
-                }
-                s if s.len() > 1 && s[1..].bytes().all(|b| b.is_ascii_digit()) => {
-                    limit = s[1..].parse::<usize>().ok();
-                }
-                s if s.len() > 2 && !s.starts_with("--") && s[1..].chars().all(|c| matches!(c, 's' | 'n' | 'e' | 'c')) => {
-                    for ch in s[1..].chars() {
-                        match ch {
-                            's' => summary = true,
-                            'n' => numbered = true,
-                            'e' => show_email = true,
-                            'c' => use_committer = true,
-                            _ => {}
-                        }
-                    }
-                }
-                other => return fallback_l3(&format!("shortlog option '{other}'")),
-            }
-            i += 1;
-            continue;
-        }
-        if in_paths {
-            pathspecs.push(a.clone());
+    let (pre, post) = split_and_normalize_args(args, &["--max-count"], |a| {
+        if a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+            Some(format!("--max-count={}", &a[1..]))
         } else {
-            revs.push(a.clone());
+            None
         }
-        i += 1;
+    });
+    let mut parser = lexopt::Parser::from_args(pre);
+    while let Some(arg) = match parser.next() {
+        Ok(a) => a,
+        Err(e) => return fallback_l3(&format!("shortlog option '{e}'")),
+    } {
+        match arg {
+            Short('s') | Long("summary") => summary = true,
+            Short('n') | Long("numbered") => numbered = true,
+            Short('e') | Long("email") => show_email = true,
+            Short('c') | Long("committer") => use_committer = true,
+            Long("all") => all_refs = true,
+            Long("no-merges") => no_merges = true,
+            Long("merges") => merges_only = true,
+            Long("no-color") => {}
+            Long("color") => {
+                if let Err(code) = check_color_never("shortlog", &mut parser) {
+                    return code;
+                }
+            }
+            Long("max-count") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    limit = v.parse::<usize>().ok();
+                }
+            }
+            Value(v) => revs.push(v.to_string_lossy().into_owned()),
+            other => return fallback_arg("shortlog", other),
+        }
     }
+    pathspecs.extend(post.iter().cloned());
 
     let mut tips: Vec<gix::ObjectId> = Vec::new();
     let mut hidden: Vec<gix::ObjectId> = Vec::new();
@@ -1937,54 +1643,9 @@ pub(crate) fn cmd_shortlog(repo: &gix::Repository, args: &[String]) -> ExitCode 
         }
     } else {
         for r in &revs {
-            if let Some((l, right)) = r.split_once("...") {
-                let l_spec = if l.is_empty() { "HEAD" } else { l };
-                let r_spec = if right.is_empty() { "HEAD" } else { right };
-                let (Ok(lid), Ok(rid)) = (resolve_commit_id(repo, l_spec), resolve_commit_id(repo, r_spec)) else {
-                    eprintln!("fatal: bad revision '{r}'");
-                    return exit_with_code(128);
-                };
-                tips.push(lid);
-                tips.push(rid);
-                if let Ok(bases) = repo.merge_bases_many(lid, &[rid]) {
-                    for b in bases {
-                        hidden.push(b.detach());
-                    }
-                }
-            } else if let Some((l, right)) = r.split_once("..") {
-                let r_spec = if right.is_empty() { "HEAD" } else { right };
-                match resolve_commit_id(repo, r_spec) {
-                    Ok(rid) => tips.push(rid),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return exit_with_code(128);
-                    }
-                }
-                if !l.is_empty() {
-                    match resolve_commit_id(repo, l) {
-                        Ok(lid) => hidden.push(lid),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return exit_with_code(128);
-                        }
-                    }
-                }
-            } else if let Some(neg) = r.strip_prefix('^') {
-                match resolve_commit_id(repo, neg) {
-                    Ok(id) => hidden.push(id),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return exit_with_code(128);
-                    }
-                }
-            } else {
-                match resolve_commit_id(repo, r) {
-                    Ok(id) => tips.push(id),
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return exit_with_code(128);
-                    }
-                }
+            if let Err(e) = parse_rev_range(repo, r, &mut tips, &mut hidden) {
+                eprintln!("{e}");
+                return exit_with_code(128);
             }
         }
     }
@@ -2009,10 +1670,7 @@ pub(crate) fn cmd_shortlog(repo: &gix::Repository, args: &[String]) -> ExitCode 
             continue;
         };
         let parent_count = commit.parent_ids().count();
-        if no_merges && parent_count > 1 {
-            continue;
-        }
-        if merges_only && parent_count <= 1 {
+        if (no_merges && parent_count > 1) || (merges_only && parent_count <= 1) {
             continue;
         }
 
@@ -2030,13 +1688,8 @@ pub(crate) fn cmd_shortlog(repo: &gix::Repository, args: &[String]) -> ExitCode 
                     }
                 }
             }
-            let touched = cur_blobs.iter().any(|(p, (oid, _))| {
-                matches_pathspecs(p, &pathspecs)
-                    && parent_blobs.get(p).map(|(po, _)| po != oid).unwrap_or(true)
-            }) || parent_blobs.keys().any(|p| {
-                matches_pathspecs(p, &pathspecs) && !cur_blobs.contains_key(p)
-            });
-            if !touched {
+            if diff_blob_maps(&parent_blobs, &cur_blobs, &pathspecs, |a, b| a.0 == b.0).is_empty()
+            {
                 continue;
             }
         }
@@ -2113,10 +1766,7 @@ pub(crate) fn cmd_diff_tree(repo: &gix::Repository, args: &[String]) -> ExitCode
     let mut recursive = false;
     let mut root = false;
     let mut no_commit_id = false;
-    let mut name_only = false;
-    let mut name_status = false;
-    let mut stat = false;
-    let mut numstat = false;
+    let mut diff_mode: Option<DiffOutputMode> = None;
     let mut patch = false;
     let mut first_parent_merge = false;
     let mut zero = false;
@@ -2124,90 +1774,77 @@ pub(crate) fn cmd_diff_tree(repo: &gix::Repository, args: &[String]) -> ExitCode
     let mut context: u32 = 3;
     let mut revs: Vec<String> = Vec::new();
     let mut pathspecs: Vec<String> = Vec::new();
-    let mut in_paths = false;
 
-    for a in args {
-        if !in_paths && a == "--" {
-            in_paths = true;
-            continue;
-        }
-        if !in_paths && a.starts_with('-') {
-            match a.as_str() {
-                "-r" => recursive = true,
-                "-t" => {}
-                "--root" => root = true,
-                "--no-commit-id" => no_commit_id = true,
-                "--name-only" => name_only = true,
-                "--name-status" => name_status = true,
-                "--stat" => stat = true,
-                "--numstat" => numstat = true,
-                "--raw" => {}
-                "-p" | "-u" | "--patch" => patch = true,
-                "-m" | "--first-parent" => first_parent_merge = true,
-                "-z" => zero = true,
-                "--abbrev" => abbrev = Some(7),
-                s if s.starts_with("--abbrev=") => {
-                    abbrev = s["--abbrev=".len()..].parse::<usize>().ok();
-                }
-                s if s.starts_with("-U") => {
-                    context = s[2..].parse::<u32>().unwrap_or(3);
-                }
-                s if s.starts_with("--unified=") => {
-                    context = s["--unified=".len()..].parse::<u32>().unwrap_or(3);
-                }
-                "--no-color" | "--color=never" => {}
-                s if s.len() > 2 && !s.starts_with("--") && s[1..].chars().all(|c| matches!(c, 'r' | 't' | 'p' | 'u' | 'm' | 'z')) => {
-                    for ch in s[1..].chars() {
-                        match ch {
-                            'r' => recursive = true,
-                            'p' | 'u' => patch = true,
-                            'm' => first_parent_merge = true,
-                            'z' => zero = true,
-                            't' => {}
-                            _ => {}
-                        }
-                    }
-                }
-                other => return fallback_l3(&format!("diff-tree option '{other}'")),
+    let (pre, post) = split_and_normalize_args(args, &["-U", "--unified"], |_| None);
+    let mut parser = lexopt::Parser::from_args(pre);
+    while let Some(arg) = match parser.next() {
+        Ok(a) => a,
+        Err(e) => return fallback_l3(&format!("diff-tree option '{e}'")),
+    } {
+        match arg {
+            Short('r') => recursive = true,
+            Short('t') | Long("raw") | Long("no-color") => {}
+            Long("root") => root = true,
+            Long("no-commit-id") => no_commit_id = true,
+            Long("name-only") => diff_mode = Some(DiffOutputMode::NameOnly),
+            Long("name-status") => diff_mode = Some(DiffOutputMode::NameStatus),
+            Long("stat") => diff_mode = Some(DiffOutputMode::Stat),
+            Long("numstat") => diff_mode = Some(DiffOutputMode::Numstat),
+            Short('p') | Short('u') | Long("patch") => patch = true,
+            Short('m') | Long("first-parent") => first_parent_merge = true,
+            Short('z') => zero = true,
+            Long("abbrev") => {
+                abbrev = opt_maybe_val_str(&mut parser)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .or(Some(7));
             }
-            continue;
-        }
-        if in_paths {
-            pathspecs.push(a.clone());
-        } else if revs.len() < 2 && resolve_tree_id(repo, a).is_ok() {
-            revs.push(a.clone());
-        } else {
-            pathspecs.push(a.clone());
+            Short('U') | Long("unified") => {
+                context = opt_val_str(&mut parser)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(3);
+            }
+            Long("color") => {
+                if let Err(code) = check_color_never("diff-tree", &mut parser) {
+                    return code;
+                }
+            }
+            Value(v) => {
+                let s = v.to_string_lossy().into_owned();
+                if revs.len() < 2 && resolve_tree_id(repo, &s).is_ok() {
+                    revs.push(s);
+                } else {
+                    pathspecs.push(s);
+                }
+            }
+            other => return fallback_arg("diff-tree", other),
         }
     }
+    pathspecs.extend(post.iter().cloned());
 
     if revs.is_empty() {
         eprintln!("usage: git diff-tree [-r] [--root] [--no-commit-id] [--name-only|--name-status|--stat|--numstat|-p] <tree-ish> [<tree-ish>]");
         return exit_with_code(129);
     }
 
-    let load_entries = |tree_id: gix::ObjectId| -> Result<BTreeMap<String, (gix::ObjectId, u32)>, String> {
-        if recursive {
-            let mut map = BTreeMap::new();
-            collect_tree_blobs(repo, tree_id, "", &mut map)?;
-            Ok(map)
-        } else {
-            collect_direct_tree_entries(repo, tree_id)
-        }
-    };
+    let load_entries =
+        |tree_id: gix::ObjectId| -> Result<BTreeMap<String, (gix::ObjectId, u32)>, String> {
+            if recursive {
+                let mut map = BTreeMap::new();
+                collect_tree_blobs(repo, tree_id, "", &mut map)?;
+                Ok(map)
+            } else {
+                collect_direct_tree_entries(repo, tree_id)
+            }
+        };
 
     let mut commit_header: Option<gix::ObjectId> = None;
     let (old_entries, new_entries) = if revs.len() >= 2 {
-        let t1 = match resolve_tree_id(repo, &revs[0]) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!("{e}");
-                return exit_with_code(128);
-            }
-        };
-        let t2 = match resolve_tree_id(repo, &revs[1]) {
-            Ok(id) => id,
-            Err(e) => {
+        let (t1, t2) = match (resolve_tree_id(repo, &revs[0]), resolve_tree_id(repo, &revs[1])) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
                 eprintln!("{e}");
                 return exit_with_code(128);
             }
@@ -2231,10 +1868,7 @@ pub(crate) fn cmd_diff_tree(repo: &gix::Repository, args: &[String]) -> ExitCode
             return exit_with_code(128);
         };
         let parents: Vec<gix::ObjectId> = commit.parent_ids().map(|id| id.detach()).collect();
-        if parents.is_empty() && !root {
-            return ExitCode::SUCCESS;
-        }
-        if parents.len() > 1 && !first_parent_merge {
+        if (parents.is_empty() && !root) || (parents.len() > 1 && !first_parent_merge) {
             return ExitCode::SUCCESS;
         }
         commit_header = Some(commit_id);
@@ -2272,45 +1906,7 @@ pub(crate) fn cmd_diff_tree(repo: &gix::Repository, args: &[String]) -> ExitCode
         (old_map, new_map)
     };
 
-    let mut all_paths: Vec<String> = old_entries
-        .keys()
-        .chain(new_entries.keys())
-        .cloned()
-        .collect();
-    all_paths.sort();
-    all_paths.dedup();
-
-    let fmt_oid = |oid: Option<gix::ObjectId>| -> String {
-        match oid {
-            Some(id) => match abbrev {
-                Some(n) => short_hex(&id, n.max(4)),
-                None => id.to_string(),
-            },
-            None => match abbrev {
-                Some(n) => "0".repeat(n.max(4)),
-                None => "0".repeat(40),
-            },
-        }
-    };
-
-    let mut diff_rows: Vec<(char, String, Option<(gix::ObjectId, u32)>, Option<(gix::ObjectId, u32)>)> = Vec::new();
-    for p in all_paths {
-        if !matches_pathspecs(&p, &pathspecs) {
-            continue;
-        }
-        let o = old_entries.get(&p).copied();
-        let n = new_entries.get(&p).copied();
-        if o == n {
-            continue;
-        }
-        let st = match (o, n) {
-            (None, Some(_)) => 'A',
-            (Some(_), None) => 'D',
-            _ => 'M',
-        };
-        diff_rows.push((st, p, o, n));
-    }
-
+    let diff_rows = diff_blob_maps(&old_entries, &new_entries, &pathspecs, |a, b| a == b);
     if diff_rows.is_empty() {
         return ExitCode::SUCCESS;
     }
@@ -2322,34 +1918,37 @@ pub(crate) fn cmd_diff_tree(repo: &gix::Repository, args: &[String]) -> ExitCode
         }
     }
 
+    let fmt_oid = |oid: Option<gix::ObjectId>| -> String {
+        match oid {
+            Some(id) => match abbrev {
+                Some(n) => short_hex(&id, n.max(4)),
+                None => id.to_string(),
+            },
+            None => "0".repeat(abbrev.map(|n| n.max(4)).unwrap_or(40)),
+        }
+    };
+    let effective_mode = diff_mode.or_else(|| patch.then_some(DiffOutputMode::Patch(context)));
+
     for (st, p, o, n) in diff_rows {
-        if name_only {
-            print!("{p}{term}");
-        } else if name_status {
-            if zero {
-                print!("{st}\0{p}\0");
+        if let Some(mode) = effective_mode {
+            let needs_bytes = matches!(
+                mode,
+                DiffOutputMode::Numstat | DiffOutputMode::Stat | DiffOutputMode::Patch(_)
+            );
+            let (ob, nb) = if needs_bytes {
+                let load = |e: Option<&(gix::ObjectId, u32)>| {
+                    e.and_then(|(id, _)| repo.find_object(*id).ok().map(|obj| obj.data.clone()))
+                };
+                (load(o), load(n))
             } else {
-                println!("{st}\t{p}");
-            }
-        } else if numstat {
-            let ob = o.and_then(|(id, _)| repo.find_object(id).ok().map(|obj| obj.data.clone()));
-            let nb = n.and_then(|(id, _)| repo.find_object(id).ok().map(|obj| obj.data.clone()));
-            let (add, del) = count_diff_lines(ob.as_deref().unwrap_or(&[]), nb.as_deref().unwrap_or(&[]));
-            print!("{add}\t{del}\t{p}{term}");
-        } else if stat {
-            let ob = o.and_then(|(id, _)| repo.find_object(id).ok().map(|obj| obj.data.clone()));
-            let nb = n.and_then(|(id, _)| repo.find_object(id).ok().map(|obj| obj.data.clone()));
-            let (add, del) = count_diff_lines(ob.as_deref().unwrap_or(&[]), nb.as_deref().unwrap_or(&[]));
-            println!(" {p} | {} {}{}", add + del, "+".repeat(add.min(20)), "-".repeat(del.min(20)));
-        } else if patch {
-            let ob = o.and_then(|(id, _)| repo.find_object(id).ok().map(|obj| obj.data.clone()));
-            let nb = n.and_then(|(id, _)| repo.find_object(id).ok().map(|obj| obj.data.clone()));
-            print!("{}", unified_diff_bytes(&p, ob.as_deref(), nb.as_deref(), context));
+                (None, None)
+            };
+            emit_diff_entry(mode, st, p, ob.as_deref(), nb.as_deref(), zero);
         } else {
-            let om = o.map(|(_, m)| m).unwrap_or(0);
-            let nm = n.map(|(_, m)| m).unwrap_or(0);
-            let oo = fmt_oid(o.map(|(id, _)| id));
-            let no = fmt_oid(n.map(|(id, _)| id));
+            let om = o.map(|(_, m)| *m).unwrap_or(0);
+            let nm = n.map(|(_, m)| *m).unwrap_or(0);
+            let oo = fmt_oid(o.map(|(id, _)| *id));
+            let no = fmt_oid(n.map(|(id, _)| *id));
             if zero {
                 print!(":{om:06o} {nm:06o} {oo} {no} {st}\0{p}\0");
             } else {
@@ -2390,124 +1989,87 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
     let mut after_ctx: usize = 0;
     let mut patterns: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
-    let mut pathspecs: Vec<String> = Vec::new();
-    let mut in_paths = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !in_paths && a == "--" {
-            in_paths = true;
-            i += 1;
-            continue;
-        }
-        if !in_paths && a.starts_with('-') && a.len() > 1 {
-            match a.as_str() {
-                "--cached" => cached = true,
-                "-i" | "--ignore-case" => ignore_case = true,
-                "-v" | "--invert-match" => invert_match = true,
-                "-n" | "--line-number" => line_number = true,
-                "-l" | "--files-with-matches" | "--name-only" => files_with_matches = true,
-                "-L" | "--files-without-match" => files_without_match = true,
-                "-c" | "--count" => count_only = true,
-                "-h" => show_filename = Some(false),
-                "-H" => show_filename = Some(true),
-                "-F" | "--fixed-strings" => pattern_mode = GrepPatternMode::Fixed,
-                "-E" | "--extended-regexp" => pattern_mode = GrepPatternMode::Extended,
-                "-G" | "--basic-regexp" => pattern_mode = GrepPatternMode::Basic,
-                "-w" | "--word-regexp" => word_regexp = true,
-                "-q" | "--quiet" => quiet = true,
-                "-I" => skip_binary = true,
-                "-o" | "--only-matching" => only_matching = true,
-                "--full-name" => full_name = true,
-                "--no-color" | "--color=never" => {}
-                "-e" if i + 1 < args.len() => {
-                    i += 1;
-                    patterns.push(args[i].clone());
-                }
-                s if s.starts_with("--regexp=") => {
-                    patterns.push(s["--regexp=".len()..].to_string());
-                }
-                "-m" | "--max-count" if i + 1 < args.len() => {
-                    i += 1;
-                    max_count = args[i].parse::<usize>().ok();
-                }
-                s if s.starts_with("--max-count=") => {
-                    max_count = s["--max-count=".len()..].parse::<usize>().ok();
-                }
-                "-A" | "--after-context" if i + 1 < args.len() => {
-                    i += 1;
-                    after_ctx = args[i].parse::<usize>().unwrap_or(0);
-                }
-                s if s.starts_with("--after-context=") => {
-                    after_ctx = s["--after-context=".len()..].parse::<usize>().unwrap_or(0);
-                }
-                s if s.starts_with("-A") && s[2..].bytes().all(|b| b.is_ascii_digit()) => {
-                    after_ctx = s[2..].parse::<usize>().unwrap_or(0);
-                }
-                "-B" | "--before-context" if i + 1 < args.len() => {
-                    i += 1;
-                    before_ctx = args[i].parse::<usize>().unwrap_or(0);
-                }
-                s if s.starts_with("--before-context=") => {
-                    before_ctx = s["--before-context=".len()..].parse::<usize>().unwrap_or(0);
-                }
-                s if s.starts_with("-B") && s[2..].bytes().all(|b| b.is_ascii_digit()) => {
-                    before_ctx = s[2..].parse::<usize>().unwrap_or(0);
-                }
-                "-C" | "--context" if i + 1 < args.len() => {
-                    i += 1;
-                    let n = args[i].parse::<usize>().unwrap_or(0);
-                    before_ctx = n;
-                    after_ctx = n;
-                }
-                s if s.starts_with("--context=") => {
-                    let n = s["--context=".len()..].parse::<usize>().unwrap_or(0);
-                    before_ctx = n;
-                    after_ctx = n;
-                }
-                s if s.starts_with("-C") && s[2..].bytes().all(|b| b.is_ascii_digit()) => {
-                    let n = s[2..].parse::<usize>().unwrap_or(0);
-                    before_ctx = n;
-                    after_ctx = n;
-                }
-                s if !s.starts_with("--")
-                    && s[1..].chars().all(|c| {
-                        matches!(c, 'i' | 'v' | 'n' | 'l' | 'L' | 'c' | 'h' | 'H' | 'F' | 'E' | 'G' | 'w' | 'q' | 'I' | 'o')
-                    }) =>
-                {
-                    for ch in s[1..].chars() {
-                        match ch {
-                            'i' => ignore_case = true,
-                            'v' => invert_match = true,
-                            'n' => line_number = true,
-                            'l' => files_with_matches = true,
-                            'L' => files_without_match = true,
-                            'c' => count_only = true,
-                            'h' => show_filename = Some(false),
-                            'H' => show_filename = Some(true),
-                            'F' => pattern_mode = GrepPatternMode::Fixed,
-                            'E' => pattern_mode = GrepPatternMode::Extended,
-                            'G' => pattern_mode = GrepPatternMode::Basic,
-                            'w' => word_regexp = true,
-                            'q' => quiet = true,
-                            'I' => skip_binary = true,
-                            'o' => only_matching = true,
-                            _ => {}
-                        }
-                    }
-                }
-                other => return fallback_l3(&format!("grep option '{other}'")),
+    let (pre, post) = split_and_normalize_args(
+        args,
+        &[
+            "-e",
+            "--regexp",
+            "-m",
+            "--max-count",
+            "-A",
+            "--after-context",
+            "-B",
+            "--before-context",
+            "-C",
+            "--context",
+        ],
+        |_| None,
+    );
+    let mut parser = lexopt::Parser::from_args(pre);
+    while let Some(arg) = match parser.next() {
+        Ok(a) => a,
+        Err(e) => return fallback_l3(&format!("grep option '{e}'")),
+    } {
+        match arg {
+            Long("cached") => cached = true,
+            Short('i') | Long("ignore-case") => ignore_case = true,
+            Short('v') | Long("invert-match") => invert_match = true,
+            Short('n') | Long("line-number") => line_number = true,
+            Short('l') | Long("files-with-matches") | Long("name-only") => {
+                files_with_matches = true
             }
-            i += 1;
-            continue;
+            Short('L') | Long("files-without-match") => files_without_match = true,
+            Short('c') | Long("count") => count_only = true,
+            Short('h') => show_filename = Some(false),
+            Short('H') => show_filename = Some(true),
+            Short('F') | Long("fixed-strings") => pattern_mode = GrepPatternMode::Fixed,
+            Short('E') | Long("extended-regexp") => pattern_mode = GrepPatternMode::Extended,
+            Short('G') | Long("basic-regexp") => pattern_mode = GrepPatternMode::Basic,
+            Short('w') | Long("word-regexp") => word_regexp = true,
+            Short('q') | Long("quiet") => quiet = true,
+            Short('I') => skip_binary = true,
+            Short('o') | Long("only-matching") => only_matching = true,
+            Long("full-name") => full_name = true,
+            Long("no-color") => {}
+            Long("color") => {
+                if let Err(code) = check_color_never("grep", &mut parser) {
+                    return code;
+                }
+            }
+            Short('e') | Long("regexp") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    patterns.push(v);
+                }
+            }
+            Short('m') | Long("max-count") => {
+                if let Ok(v) = opt_val_str(&mut parser) {
+                    max_count = v.parse::<usize>().ok();
+                }
+            }
+            Short('A') | Long("after-context") => {
+                after_ctx = opt_val_str(&mut parser)
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+            }
+            Short('B') | Long("before-context") => {
+                before_ctx = opt_val_str(&mut parser)
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+            }
+            Short('C') | Long("context") => {
+                let n = opt_val_str(&mut parser)
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                before_ctx = n;
+                after_ctx = n;
+            }
+            Value(v) => positional.push(v.to_string_lossy().into_owned()),
+            other => return fallback_arg("grep", other),
         }
-        if in_paths {
-            pathspecs.push(a.clone());
-        } else {
-            positional.push(a.clone());
-        }
-        i += 1;
     }
 
     let mut pos_iter = positional.into_iter();
@@ -2521,10 +2083,10 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
 
     // Disambiguate remaining positional args before `--` into tree-ishes vs pathspecs
     let mut tree_specs: Vec<(String, gix::ObjectId)> = Vec::new();
-    let mut pre_dd_pathspecs: Vec<String> = Vec::new();
+    let mut pathspecs: Vec<String> = Vec::new();
     let wt_dir = repo.workdir().map(|p| p.to_path_buf());
     for arg in pos_iter {
-        if pre_dd_pathspecs.is_empty() {
+        if pathspecs.is_empty() {
             let exists_in_wt = wt_dir
                 .as_ref()
                 .map(|wt| wt.join(&arg).exists())
@@ -2536,10 +2098,9 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
                 }
             }
         }
-        pre_dd_pathspecs.push(arg);
+        pathspecs.push(arg);
     }
-    pre_dd_pathspecs.extend(pathspecs);
-    let pathspecs = pre_dd_pathspecs;
+    pathspecs.extend(post.iter().cloned());
 
     // Build compiled regexes
     let mut regexes = Vec::with_capacity(patterns.len());
@@ -2568,7 +2129,6 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
         cwd_rel_prefix(repo)
     };
 
-    // Normalize pathspecs relative to cwd_prefix
     let effective_pathspecs: Vec<String> = if cwd_prefix.is_empty() {
         pathspecs
     } else if pathspecs.is_empty() {
@@ -2633,7 +2193,6 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
 
         let text = String::from_utf8_lossy(bytes);
         let lines: Vec<&str> = text.split('\n').collect();
-        // Drop trailing empty element if file ends with '\n'
         let line_slice: &[&str] = if text.ends_with('\n') && !lines.is_empty() {
             &lines[..lines.len() - 1]
         } else {
@@ -2674,12 +2233,10 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
         if quiet {
             return true;
         }
-
         if files_with_matches {
             println!("{display_path}");
             return false;
         }
-
         if count_only {
             if print_filename {
                 println!("{display_path}:{}", matching_indices.len());
@@ -2721,7 +2278,6 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
             return false;
         }
 
-        // Context lines (`-A`, `-B`, `-C`)
         let match_set: HashSet<usize> = matching_indices.iter().copied().collect();
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for &idx in &matching_indices {
@@ -2741,8 +2297,7 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
                 println!("--");
             }
             for idx in *start..=*end {
-                let is_m = match_set.contains(&idx);
-                let sep = if is_m { ':' } else { '-' };
+                let sep = if match_set.contains(&idx) { ':' } else { '-' };
                 let line_clean = line_slice[idx].strip_suffix('\r').unwrap_or(line_slice[idx]);
                 if print_filename {
                     print!("{display_path}{sep}");
