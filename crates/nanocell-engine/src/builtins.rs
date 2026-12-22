@@ -225,12 +225,11 @@ pub async fn run_native_builtin(
                 .await
         }
         NativeBuiltinKind::Patch => {
-            crate::builtins_patch_bc::run_patch(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
+            crate::builtins_patch::run_patch(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
                 .await
         }
         NativeBuiltinKind::Bc => {
-            crate::builtins_patch_bc::run_bc(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
-                .await
+            crate::builtins_bc::run_bc(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe).await
         }
         NativeBuiltinKind::Sqlite3 => {
             crate::builtins_sqlite::run_sqlite3(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
