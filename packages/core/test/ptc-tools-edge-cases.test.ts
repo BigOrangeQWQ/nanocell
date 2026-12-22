@@ -245,15 +245,15 @@ all_doc = ptc.all()
       ]);
 
       // Bash -> interpreter bridge (`python3` and `node` inside a pipeline calling PTC tools from nested cwd!)
-      const l2Bridge = await cell.exec(
+      const bashBridge = await cell.exec(
         `cd /work/nested/dir
          python3 -c 'import json, ptc; print(json.dumps((await ptc.github.search(query="pipe", limit=1))["data"]))' \\
            | node -e 'const d = JSON.parse(stdin); const s = (await ptc.slack.post_message({ channel: "#ci", text: d.source + ":" + d.query })).data; console.log(JSON.stringify(s));' \\
            | jq -r '.args.text'`,
         { runtime: 'bash' }
       );
-      expect(l2Bridge.exitCode, l2Bridge.stderr).toBe(0);
-      expect(l2Bridge.stdout.trim()).toBe('github:pipe');
+      expect(bashBridge.exitCode, bashBridge.stderr).toBe(0);
+      expect(bashBridge.stdout.trim()).toBe('github:pipe');
 
       // CLI tool works in Bash and audit separates `ptc.call` vs `tool.call`
       const cliRes = await cell.exec(`cli_only_cmd a b`, { runtime: 'bash' });

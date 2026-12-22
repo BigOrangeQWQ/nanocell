@@ -195,6 +195,11 @@ export function resolveOsSandboxBackend(
   backend: OsSandboxBackend = DEFAULT_OS_SANDBOX_BACKEND,
   opts: { moduleSpecifier?: string; native?: OsSandboxNativeOptions } = {}
 ): 'wasm-os' | 'native' | null {
+  if (backend !== 'wasm-os' && backend !== 'native' && backend !== 'auto') {
+    throw new Error(
+      `Invalid OS Sandbox backend: ${JSON.stringify(backend)} (expected 'wasm-os' | 'native' | 'auto')`
+    );
+  }
   const nativeAvailable = (): boolean =>
     detectOsSandboxDriver(opts.native?.driver ?? 'auto', opts.native) !== null;
   const wasmAvailable = (): boolean => isOsSandboxPackageAvailable(opts.moduleSpecifier);

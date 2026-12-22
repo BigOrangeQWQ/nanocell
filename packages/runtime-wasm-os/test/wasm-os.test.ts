@@ -4,7 +4,7 @@ import { HostTimeoutError, MemoryAuditLog, createWasiHost } from '@nanocell/wasi
 import { FsError } from 'unkernel';
 import { NanocellUnkernelFs, WasmOsRuntime } from '../src/index.js';
 
-const supportsL3 =
+const supportsOs =
   Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24 &&
   'Suspending' in WebAssembly;
 
@@ -58,7 +58,7 @@ describe('@nanocell/runtime-wasm-os (OS Sandbox unkernel Wasm-Linux)', () => {
     }
   });
 
-  it.runIf(supportsL3)(
+  it.runIf(supportsOs)(
     'lazily boots real Wasm-Linux (unkernel), mounts SqliteVfs+PolicyVfs via 9p, bridges HostCommandBus, and rolls back on timeout',
     async () => {
       using vfs = new SqliteVfs();
@@ -152,8 +152,8 @@ describe('@nanocell/runtime-wasm-os (OS Sandbox unkernel Wasm-Linux)', () => {
     30_000
   );
 
-  // Opt-in: downloads the ~74 MiB Debian image once. Run with `NANOCELL_TEST_L3_IMAGE=1`.
-  it.runIf(supportsL3 && Boolean(process.env.NANOCELL_TEST_L3_IMAGE))(
+  // Opt-in: downloads the ~74 MiB Debian image once. Run with `NANOCELL_TEST_OS_IMAGE=1`.
+  it.runIf(supportsOs && Boolean(process.env.NANOCELL_TEST_OS_IMAGE))(
     'ships the default Debian userland with a real curl and apt',
     async () => {
       using vfs = new SqliteVfs();

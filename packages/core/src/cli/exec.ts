@@ -17,7 +17,7 @@ function inferFileExecutionHints(filePath: string): {
 } {
   const ext = path.extname(filePath).toLowerCase();
   const filename = path.basename(filePath);
-  if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
+  if (ext === '.ts' || ext === '.mts' || ext === '.cts' || ext === '.tsx') {
     return { runtime: 'ts', jsLanguage: 'ts', filename };
   }
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
@@ -52,9 +52,11 @@ export async function handleExecSubcommand(
     }
     const hints = inferFileExecutionHints(resolvedFilePath);
     scriptFilename = hints.filename;
-    jsLanguage = hints.jsLanguage;
     if (!parsed.runtimeExplicit && hints.runtime) {
       effectiveRuntime = hints.runtime;
+      jsLanguage = hints.jsLanguage;
+    } else if (effectiveRuntime === 'ts' || effectiveRuntime === 'js') {
+      jsLanguage = effectiveRuntime;
     }
   }
 

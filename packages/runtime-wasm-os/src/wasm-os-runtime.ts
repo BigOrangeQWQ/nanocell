@@ -54,7 +54,7 @@ if [ ! -x /usr/bin/git ]; then
     exit 127
   fi
   $helper git >&2 || {
-    echo "git: could not install git; enable OS Sandbox networking (os.kernelOptions.net) and retry" >&2
+    echo "git: could not install git; enable OS Sandbox networking (os: { network: true }) and retry" >&2
     exit 127
   }
 fi

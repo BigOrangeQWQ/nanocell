@@ -2,7 +2,7 @@
   "name": "@nanocell/wasi-host",
   "version": "0.3.0",
   "type": "module",
-  "description": "WASI 0.3 Meta Framework host layer: handle state machine, stream primitives, policy guard, timeout cancellation, audit & command bus",
+  "description": "Nanocell WASI 0.3 host layer: handle state machine, stream primitives, policy guard, timeout cancellation, audit & command bus",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

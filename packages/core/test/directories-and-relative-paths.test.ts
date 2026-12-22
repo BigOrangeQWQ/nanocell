@@ -329,7 +329,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across Core S
         );
 
         // 4. QuickJS & Monty direct `cwd` + `chdir` + relative/parent/absolute reads
-        const l1Js = await cell.execJs(
+        const jsRes = await cell.execJs(
           `const fs = require('node:fs');
            const before = process.cwd();
            const r1 = fs.readFileSync('../mid.txt', 'utf8').trim();
@@ -340,8 +340,8 @@ describe('Directories, relative paths, symlinks, and cwd semantics across Core S
            return { before, after, r1, r2, r3 };`,
           { cwd: '/work/sub/deep' }
         );
-        expect(l1Js.exitCode, l1Js.error ?? l1Js.stderr).toBe(0);
-        expect(l1Js.value).toEqual({
+        expect(jsRes.exitCode, jsRes.error ?? jsRes.stderr).toBe(0);
+        expect(jsRes.value).toEqual({
           before: '/work/sub/deep',
           after: '/work/sub',
           r1: 'MID',
@@ -349,7 +349,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across Core S
           r3: 'MID',
         });
 
-        const l1Py = await cell.execPy(
+        const pyRes = await cell.execPy(
           `import os
 from pathlib import Path
 before = os.getcwd()
@@ -361,8 +361,8 @@ r3 = open('./mid.txt').read().strip()
 (before, after, r1, r2, r3)`,
           { cwd: '/work/sub/deep' }
         );
-        expect(l1Py.exitCode, l1Py.error ?? l1Py.stderr).toBe(0);
-        expect(l1Py.value).toEqual(['/work/sub/deep', '/work/sub', 'MID', 'TOP', 'MID']);
+        expect(pyRes.exitCode, pyRes.error ?? pyRes.stderr).toBe(0);
+        expect(pyRes.value).toEqual(['/work/sub/deep', '/work/sub', 'MID', 'TOP', 'MID']);
       } finally {
         fs.rmSync(roHostDir, { recursive: true, force: true });
       }

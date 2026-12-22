@@ -6,8 +6,10 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   HostTimeoutError,
+  MemoryVfs,
   OsSandboxUnavailableError,
   createNanocell,
+  resolveOsSandboxBackend,
   selectShellRuntime,
 } from '../src/index.js';
 
@@ -820,4 +822,43 @@ totals
     },
     30_000
   );
+
+  it('validates runtime/os.backend, enforces directive word boundaries, supports runtime js, and preserves defaults on JS VFS fallback', async () => {
+    // 1. Router word-boundary checks & invalid runtime/backend rejection
+    expect(selectShellRuntime('#!osascript\necho hi', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('#!coreutils\necho hi', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('# @runtime osascript\necho hi', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('#!os\necho hi', 'auto', { osAvailable: true })).toBe('os');
+    expect(selectShellRuntime('# @runtime os\necho hi', 'auto', { osAvailable: true })).toBe('os');
+    expect(() => selectShellRuntime('echo hi', 'l3' as never)).toThrow(/Invalid runtime/);
+    expect(() => resolveOsSandboxBackend('l3' as never)).toThrow(/Invalid OS Sandbox backend/);
+
+    // 2. Explicit `runtime: 'js'` and invalid runtime rejection on `cell.exec`
+    await using cell = createNanocell({ os: false });
+    const jsRes = await cell.exec('return 20 + 22;', { runtime: 'js' });
+    expect(jsRes.runtime).toBe('js');
+    expect(jsRes.exitCode).toBe(0);
+    expect(jsRes.value).toBe(42);
+    await expect(cell.exec('echo hi', { runtime: 'l1' as never })).rejects.toThrow(/Invalid runtime/);
+
+    // 3. Pure-JS VFS fallback forwards `args` and does not let `allowNetwork: undefined` override `os: { network: false }`
+    const jsVfs = new MemoryVfs();
+    await using jsVfsCell = createNanocell({
+      vfs: jsVfs,
+      os: { network: false },
+    });
+    const argsRes = await jsVfsCell.exec('printf "%s:%s" "$1" "$2"', {
+      runtime: 'bash',
+      args: ['alpha', 'beta'],
+    });
+    expect(argsRes.exitCode).toBe(0);
+    expect(argsRes.stdout).toBe('alpha:beta');
+
+    const netRes = await jsVfsCell.exec('curl -sS http://127.0.0.1:1/', {
+      runtime: 'bash',
+      allowNetwork: undefined,
+    });
+    expect(netRes.exitCode).not.toBe(0);
+    expect(netRes.stderr.toLowerCase()).toMatch(/network|blocked|denied|disabled|connect/);
+  });
 });

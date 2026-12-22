@@ -418,4 +418,59 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       fs.rmSync(fakeHome, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('validates unknown flags, numeric options, NANOCELL_NO_OS, and -f/--runtime precedence', () => {
+    const fakeHome = makeTempDir('nanocell-cli-edges-');
+    const scriptsDir = makeTempDir('nanocell-cli-ext-');
+    try {
+      const env = { NANOCELL_HOME: fakeHome };
+
+      // 1. Unknown flags and retired flags fail fast instead of being executed as script text
+      const unknownFlag = runCli(['exec', '--no-l3', 'echo hi'], { env });
+      expect(unknownFlag.status).toBe(1);
+      expect(unknownFlag.stderr).toContain('Unknown option: --no-l3');
+
+      // 2. Invalid --timeout / --mem / --cwd values fail fast
+      expect(runCli(['exec', '--timeout', 'abc', 'echo hi'], { env }).status).toBe(1);
+      expect(runCli(['exec', '--timeout', '-5', 'echo hi'], { env }).status).toBe(1);
+      expect(runCli(['exec', '--mem', '0', 'echo hi'], { env }).status).toBe(1);
+      expect(runCli(['exec', '--cwd'], { env }).status).toBe(1);
+
+      // 3. NANOCELL_NO_OS=1 disables OS Sandbox
+      const noOsEnv = runCli(['exec', '--runtime', 'os', 'uname -s'], {
+        env: { ...env, NANOCELL_NO_OS: '1' },
+      });
+      expect(noOsEnv.status).toBe(1);
+      expect(noOsEnv.stderr).toContain('disabled');
+
+      // 4. `-f` supports `.tsx` auto-inference and respects explicit `--runtime ts` / `--runtime js`
+      const tsxFile = path.join(scriptsDir, 'view.tsx');
+      const jsWithTsSyntax = path.join(scriptsDir, 'typed.js');
+      const tsAsJs = path.join(scriptsDir, 'plain.ts');
+      fs.writeFileSync(tsxFile, 'const x: number = 21; return x * 2;\n');
+      fs.writeFileSync(jsWithTsSyntax, 'const n: number = 19; return n + 23;\n');
+      fs.writeFileSync(tsAsJs, 'return 6 * 7;\n');
+
+      const tsxRun = runCli(['exec', '--no-os', '-f', tsxFile, '--json'], { env });
+      expect(tsxRun.status, tsxRun.stderr).toBe(0);
+      expect(JSON.parse(tsxRun.stdout)).toMatchObject({ runtime: 'ts', value: 42 });
+
+      const overrideToTs = runCli(
+        ['exec', '--no-os', '-f', jsWithTsSyntax, '--runtime', 'ts', '--json'],
+        { env }
+      );
+      expect(overrideToTs.status, overrideToTs.stderr).toBe(0);
+      expect(JSON.parse(overrideToTs.stdout)).toMatchObject({ runtime: 'ts', value: 42 });
+
+      const overrideToJs = runCli(
+        ['exec', '--no-os', '-f', tsAsJs, '--runtime', 'js', '--json'],
+        { env }
+      );
+      expect(overrideToJs.status, overrideToJs.stderr).toBe(0);
+      expect(JSON.parse(overrideToJs.stdout)).toMatchObject({ runtime: 'js', value: 42 });
+    } finally {
+      fs.rmSync(scriptsDir, { recursive: true, force: true });
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

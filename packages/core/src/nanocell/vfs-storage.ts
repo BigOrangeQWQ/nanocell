@@ -149,10 +149,6 @@ export class NanocellVfsStorage {
     this.nativeVfs?.syncPtcRegistry(ptcToolsDir, registry);
   }
 
-  syncVirtualBin(catalog: Record<string, string[]>): void {
-    this.nativeVfs?.syncVirtualBin(catalog);
-  }
-
   syncVirtualBinFromEngine(
     engine?: NativeEngineHandle,
     opts?: JsVirtualBinOptions

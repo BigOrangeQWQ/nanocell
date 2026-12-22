@@ -38,7 +38,7 @@ Usage:
   nanocell swap [name] [--fresh]           Switch active sandbox, or wipe & recreate (--fresh)
 
 Exec Options:
-  -f, --file <path>                        Read script/code from a host file (auto-infers runtime for .ts/.js/.py)
+  -f, --file <path>                        Read script/code from a host file (auto-infers runtime for .ts/.tsx/.js/.py)
   --runtime <auto|ts|js|py|bash|os>        Execution runtime (default: auto)
   --no-os                                  Disable optional OS Sandbox fallback (also NANOCELL_NO_OS=1)
   --os-backend <wasm-os|native|auto>       OS Sandbox backend (default: wasm-os; auto prefers native)
@@ -153,11 +153,23 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
       if (!v) throw new Error(`Missing sandbox name for ${a}`);
       rmName = v;
     } else if (a === '--cwd') {
-      cwd = args[++i];
+      const v = args[++i];
+      if (!v) throw new Error('Missing path for --cwd');
+      cwd = v;
     } else if (a === '--timeout') {
-      timeoutMs = Number(args[++i]);
+      const v = args[++i];
+      const n = Number(v);
+      if (!v || v.trim() === '' || !Number.isFinite(n) || n < 0) {
+        throw new Error(`Invalid --timeout value: ${v ?? '(missing)'}`);
+      }
+      timeoutMs = n;
     } else if (a === '--mem') {
-      memMiB = Number(args[++i]);
+      const v = args[++i];
+      const n = Number(v);
+      if (!v || v.trim() === '' || !Number.isFinite(n) || n <= 0) {
+        throw new Error(`Invalid --mem value: ${v ?? '(missing)'}`);
+      }
+      memMiB = n;
     } else if (a === '--atomic') {
       atomic = true;
     } else if (a === '--json') {
@@ -173,6 +185,8 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
     } else if (a === '-h' || a === '--help') {
       printHelp(version);
       process.exit(0);
+    } else if (a.startsWith('-') && a !== '-') {
+      throw new Error(`Unknown option: ${a}`);
     } else {
       positional.push(a);
     }

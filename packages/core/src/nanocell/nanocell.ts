@@ -423,9 +423,9 @@ export class Nanocell {
   /** Execute TypeScript/JavaScript code directly via unified Rust `nanocell-core` (QuickJS-NG + Oxc). */
   async execJs(code: string, opts: QuickJsExecOptions = {}): Promise<NanocellJsExecResult> {
     const runOpts = {
-      cwd: this.workDir,
-      allowNetwork: this.osState.runtimeOpts.network,
       ...opts,
+      cwd: opts.cwd ?? this.workDir,
+      allowNetwork: opts.allowNetwork ?? this.osState.runtimeOpts.network,
       env: { HOME: this.homeDir, TMPDIR: '/tmp', ...(opts.env ?? {}) },
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
@@ -440,9 +440,9 @@ export class Nanocell {
   /** Execute Python code directly via unified Rust `nanocell-core` (Monty). */
   async execPy(code: string, opts: MontyExecOptions = {}): Promise<NanocellPyExecResult> {
     const runOpts = {
-      cwd: this.workDir,
-      allowNetwork: this.osState.runtimeOpts.network,
       ...opts,
+      cwd: opts.cwd ?? this.workDir,
+      allowNetwork: opts.allowNetwork ?? this.osState.runtimeOpts.network,
       env: { HOME: this.homeDir, TMPDIR: '/tmp', ...(opts.env ?? {}) },
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
@@ -463,7 +463,7 @@ export class Nanocell {
     opts: OsSandboxExecOptions = {}
   ): Promise<NanocellExecResult> {
     const osSandbox = await this.getOsSandbox();
-    const res = await osSandbox.exec(commandOrArgv, { cwd: this.workDir, ...opts });
+    const res = await osSandbox.exec(commandOrArgv, { ...opts, cwd: opts.cwd ?? this.workDir });
     return {
       runtime: 'os',
       exitCode: res.exitCode,

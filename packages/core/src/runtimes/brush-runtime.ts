@@ -48,6 +48,7 @@ export interface BrushIsolatedExecOptions {
   /** SQLite `.db` path (WAL mode) or `':memory:'`. */
   sqliteFilename: string;
   policy?: Omit<PolicyVfsOptions, 'onAudit'>;
+  args?: readonly string[];
   env?: Record<string, string>;
   cwd?: string;
   stdin?: Uint8Array | string;
@@ -257,6 +258,7 @@ export class BrushRuntime {
       : mirror;
 
     const res = await engine.execBash(execVfs, script, {
+      args: opts.args,
       cwd,
       env: opts.env,
       stdin: opts.stdin,
@@ -295,6 +297,7 @@ export class BrushRuntime {
     using vfs = NativeVfsAdapter.sqlite({ filename: opts.sqliteFilename });
     const execVfs = opts.policy ? vfs.withPolicy(opts.policy) : vfs;
     const res = await engine.execBash(execVfs, script, {
+      args: opts.args,
       cwd,
       env: opts.env,
       stdin: opts.stdin,

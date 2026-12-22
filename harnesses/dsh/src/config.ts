@@ -107,9 +107,10 @@ export interface NanocellPluginConfig {
   diffBasisMaxBytes?: number;
   /**
    * Toggle bundled WASI `.wasm` components by name (`rg`, `sed`, `diffutils`, `awk-rs`/`awk`, `jaq`,
-   * `find`, `tar`, `strings`, `monty`, `curl`, `git`, `coreutils`). `false` disables the component
-   * and unregisters its commands (e.g. `rg: false` removes `rg` and `grep`); omitted keys stay enabled.
-   * `brush` (the shell) cannot be disabled. Applies process-wide to the shared native engine.
+   * `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`, `coreutils`, plus embedded `monty`/`quickjs`
+   * shell bridges). `false` disables the component and unregisters its commands (e.g. `rg: false`
+   * removes `rg` and `grep`); omitted keys stay enabled. `brush` (the shell) cannot be disabled.
+   * Applies process-wide to the shared native engine.
    */
   wasm?: Record<string, boolean>;
   /** Allow outbound HTTP/HTTPS requests in Core Sandbox shell (`curl`/`wget`/`xh`/`python3`/`node`/`js`/`ts`/`tsx`) and PTC (`fetch`/`axios`). Default: `true`. */

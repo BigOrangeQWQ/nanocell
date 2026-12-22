@@ -41,12 +41,8 @@ export function ensureJspiIfNeeded(parsed: ParsedCli): void {
   // The Core Sandbox (QuickJS/Monty + Brush + WASI toolbox on Rust Wasmtime 51) runs natively without V8 JSPI.
   if (parsed.subcommand !== 'exec') return;
   if (parsed.noOs) return;
-  if (
-    parsed.runtime === 'ts' ||
-    parsed.runtime === 'js' ||
-    parsed.runtime === 'py' ||
-    parsed.runtime === 'bash'
-  ) {
+  // Only `bash` never escalates to OS Sandbox; `ts`/`js`/`py`/`auto`/`os` may fall back on unsupported features.
+  if (parsed.runtime === 'bash') {
     return;
   }
   if (resolveOsSandboxBackend(parsed.osBackend ?? 'wasm-os') !== 'wasm-os') return;

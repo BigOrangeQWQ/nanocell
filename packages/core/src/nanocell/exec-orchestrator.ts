@@ -21,6 +21,7 @@ import {
 } from '@nanocell/wasi-host';
 import type { OsSandboxExecOptions } from '../os-sandbox-loader.js';
 import {
+  assertValidRequestedRuntime,
   isCurlUnsupportedError,
   isGitUnsupportedError,
   isMontyUnsupportedError,
@@ -144,9 +145,9 @@ export async function execBashScript(
   }
 
   const res = await ctx.getBash().exec(script, {
-    cwd: ctx.workDir,
-    allowNetwork: effectiveAllowNetwork,
     ...opts,
+    cwd: opts.cwd ?? ctx.workDir,
+    allowNetwork: effectiveAllowNetwork,
     env: mergedEnv,
   });
   return {
@@ -233,6 +234,7 @@ export async function execRouted(
   opts: NanocellExecOptions = {}
 ): Promise<NanocellExecResult> {
   const requested = opts.runtime ?? 'auto';
+  assertValidRequestedRuntime(requested);
   const cwd = opts.cwd ?? ctx.workDir;
   const runOs = (
     commandOrArgv: string | readonly [string, ...string[]],
@@ -481,9 +483,9 @@ export function createPolicyView(
       });
       const brush = new BrushRuntime(scopedHost);
       const res = await brush.exec(script, {
-        cwd: ctx.workDir,
-        allowNetwork: effectiveAllowNetwork,
         ...opts,
+        cwd: opts.cwd ?? ctx.workDir,
+        allowNetwork: effectiveAllowNetwork,
       });
       return {
         runtime: 'bash',

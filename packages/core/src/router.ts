@@ -1,6 +1,23 @@
 export type ExecutionRuntime = 'ts' | 'js' | 'py' | 'bash' | 'os';
 export type RequestedRuntime = 'auto' | ExecutionRuntime;
 
+const VALID_REQUESTED_RUNTIMES = new Set<string>(['auto', 'ts', 'js', 'py', 'bash', 'os']);
+const OS_DIRECTIVE_RE = /^(?:#!os|#\s*@runtime\s+os)(?:\s|$)/;
+const CORE_DIRECTIVE_RE = /^(?:#!core|#\s*@runtime\s+core)(?:\s|$)/;
+
+/**
+ * Validate a caller-supplied `runtime` selector at runtime (rejecting typos and retired tier names).
+ */
+export function assertValidRequestedRuntime(
+  requested: unknown
+): asserts requested is RequestedRuntime {
+  if (typeof requested !== 'string' || !VALID_REQUESTED_RUNTIMES.has(requested)) {
+    throw new Error(
+      `Invalid runtime: ${JSON.stringify(requested)} (expected 'auto' | 'ts' | 'js' | 'py' | 'bash' | 'os')`
+    );
+  }
+}
+
 /**
  * Commands & Linux kernel interfaces that are not provided by the Core Sandbox WASI toolbox
  * and should route straight to the OS Sandbox when `runtime: 'auto'`.
@@ -95,14 +112,15 @@ export function selectShellRuntime(
   requested: RequestedRuntime = 'auto',
   opts: SelectShellRuntimeOptions = {}
 ): 'bash' | 'os' {
+  assertValidRequestedRuntime(requested);
   if (requested === 'bash' || requested === 'os') {
     return requested;
   }
   const trimmed = script.trim();
-  if (trimmed.startsWith('#!os') || trimmed.startsWith('# @runtime os')) {
+  if (OS_DIRECTIVE_RE.test(trimmed)) {
     return 'os';
   }
-  if (trimmed.startsWith('#!core') || trimmed.startsWith('# @runtime core')) {
+  if (CORE_DIRECTIVE_RE.test(trimmed)) {
     return 'bash';
   }
   if (opts.osAvailable === false) {

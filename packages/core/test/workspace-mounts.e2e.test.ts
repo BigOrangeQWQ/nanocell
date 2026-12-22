@@ -108,21 +108,21 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
       });
       try {
         // Request from Bash and immediately read + verify write denied
-        const l2Res = await approvedCell.exec(`
+        const bashRes = await approvedCell.exec(`
           nanocell-mount "${dirA}" /mnt/a --cow --reason "inspect docs"
           cat /mnt/a/a.txt
           echo x > /mnt/a/a.txt 2>/dev/null; echo "WR=$?"
           nanocell-mount list
         `);
-        expect(l2Res.exitCode).toBe(0);
-        expect(l2Res.stdout).toContain('mounted');
-        expect(l2Res.stdout).toContain('from-a');
-        expect(l2Res.stdout).toContain('WR=1');
-        expect(l2Res.stdout).toContain('/mnt/a\tro\t');
+        expect(bashRes.exitCode).toBe(0);
+        expect(bashRes.stdout).toContain('mounted');
+        expect(bashRes.stdout).toContain('from-a');
+        expect(bashRes.stdout).toContain('WR=1');
+        expect(bashRes.stdout).toContain('/mnt/a\tro\t');
         expect(seenRequests[0]?.reason).toBe('inspect docs');
 
         // Request denied dirB via `ptc.requestMount(...)`
-        const l1Deny = await approvedCell.execJs(`
+        const jsDeny = await approvedCell.execJs(`
           const res = await ptc.requestMount({
             hostDir: ${JSON.stringify(dirB)},
             guestPath: "/mnt/b",
@@ -130,8 +130,8 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
           });
           return { ok: res.ok, payload: res.data };
         `);
-        expect(l1Deny.exitCode).toBe(0);
-        expect(l1Deny.value).toMatchObject({
+        expect(jsDeny.exitCode).toBe(0);
+        expect(jsDeny.value).toMatchObject({
           ok: true,
           payload: { granted: false, mode: 'deny', reason: 'not allowlisted' },
         });
