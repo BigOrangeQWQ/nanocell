@@ -257,6 +257,26 @@ impl StagedToolRegistry {
         }
     }
 
+    /// Remove a staged tool specification by name. Returns `true` if removed.
+    pub fn remove_tool(&self, name: &str) -> bool {
+        self.tools
+            .write()
+            .map(|mut g| g.remove(name).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Remove all staged tool specifications. Returns `true` if any were present.
+    pub fn clear(&self) -> bool {
+        self.tools
+            .write()
+            .map(|mut g| {
+                let had = !g.is_empty();
+                g.clear();
+                had
+            })
+            .unwrap_or(false)
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.tools
             .read()

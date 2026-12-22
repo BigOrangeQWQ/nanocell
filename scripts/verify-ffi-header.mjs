@@ -201,6 +201,37 @@ if (!headerSrc.includes('#ifdef __cplusplus') || !headerSrc.includes('extern "C"
   errors.push('Header is missing C++ extern "C" guard.');
 }
 
+// Guard against GCC/Clang `-Werror=comment` triggered by `/*` (e.g. `/dev/*`) inside block comments.
+{
+  let inBlock = false;
+  let inLine = false;
+  let line = 1;
+  for (let i = 0; i < headerSrc.length; i++) {
+    const ch = headerSrc[i];
+    const next = headerSrc[i + 1];
+    if (ch === '\n') {
+      line++;
+      inLine = false;
+    } else if (inLine) {
+      continue;
+    } else if (inBlock) {
+      if (ch === '*' && next === '/') {
+        inBlock = false;
+        i++;
+      } else if (ch === '/' && next === '*') {
+        errors.push(`Header line ${line} contains nested '/*' inside a block comment (breaks GCC/Clang -Werror=comment).`);
+        i++;
+      }
+    } else if (ch === '/' && next === '/') {
+      inLine = true;
+      i++;
+    } else if (ch === '/' && next === '*') {
+      inBlock = true;
+      i++;
+    }
+  }
+}
+
 const abiVersionMatch = rustLibSrc.match(/pub const NANOCELL_FFI_ABI_VERSION:\s*u32\s*=\s*(\d+)\s*;/);
 if (!abiVersionMatch) {
   errors.push('Missing NANOCELL_FFI_ABI_VERSION constant in crates/nanocell-ffi/src/lib.rs.');

@@ -1770,7 +1770,9 @@ name = "nanocell-ffi"
 version = "0.3.0"
 dependencies = [
  "nanocell-core",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

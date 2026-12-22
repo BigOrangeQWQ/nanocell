@@ -22,6 +22,11 @@ static void fail_with_buf(const char* stage, NanocellBuffer err) {
     exit(1);
 }
 
+static void fail_msg(const char* stage, const char* msg) {
+    fprintf(stderr, "[c_smoke] %s failed: %s\n", stage, msg);
+    exit(1);
+}
+
 static bool buf_contains(NanocellBuffer buf, const char* needle) {
     size_t needle_len = strlen(needle);
     if (buf.ptr == NULL || buf.len < needle_len) {
@@ -39,15 +44,13 @@ static size_t append_json_escaped(char* dst, size_t cap, size_t offset, const ch
     for (const unsigned char* p = (const unsigned char*)src; *p != '\0'; p++) {
         if (*p == '\\' || *p == '"') {
             if (offset + 2 >= cap) {
-                fprintf(stderr, "[c_smoke] config buffer overflow\n");
-                exit(1);
+                fail_msg("append_json_escaped", "buffer overflow");
             }
             dst[offset++] = '\\';
             dst[offset++] = (char)*p;
         } else {
             if (offset + 1 >= cap) {
-                fprintf(stderr, "[c_smoke] config buffer overflow\n");
-                exit(1);
+                fail_msg("append_json_escaped", "buffer overflow");
             }
             dst[offset++] = (char)*p;
         }
@@ -59,8 +62,7 @@ static size_t append_json_escaped(char* dst, size_t cap, size_t offset, const ch
 static size_t append_literal(char* dst, size_t cap, size_t offset, const char* src) {
     size_t n = strlen(src);
     if (offset + n >= cap) {
-        fprintf(stderr, "[c_smoke] config buffer overflow\n");
-        exit(1);
+        fail_msg("append_literal", "buffer overflow");
     }
     memcpy(dst + offset, src, n);
     offset += n;
@@ -68,7 +70,92 @@ static size_t append_literal(char* dst, size_t cap, size_t offset, const char* s
     return offset;
 }
 
-static void smoke_ptc_cb_ex(
+static void extract_json_string_field(NanocellBuffer buf, const char* key, char* out, size_t out_cap) {
+    char pattern[128];
+    size_t off = 0;
+    off = append_literal(pattern, sizeof(pattern), off, "\"");
+    off = append_literal(pattern, sizeof(pattern), off, key);
+    off = append_literal(pattern, sizeof(pattern), off, "\":\"");
+
+    if (buf.ptr == NULL || buf.len < off) {
+        fail_msg("extract_json_string_field", "key not found");
+    }
+    for (size_t i = 0; i + off <= buf.len; i++) {
+        if (memcmp(buf.ptr + i, pattern, off) == 0) {
+            size_t start = i + off;
+            size_t end = start;
+            while (end < buf.len && buf.ptr[end] != '"') {
+                end++;
+            }
+            size_t len = end - start;
+            if (len + 1 > out_cap) {
+                fail_msg("extract_json_string_field", "value too long");
+            }
+            memcpy(out, buf.ptr + start, len);
+            out[len] = '\0';
+            return;
+        }
+    }
+    fail_msg("extract_json_string_field", "key missing in JSON");
+}
+
+typedef struct SmokeStreamState {
+    size_t stdout_bytes;
+    size_t stderr_bytes;
+} SmokeStreamState;
+
+static void smoke_output_cb(
+    void* user_data,
+    uint8_t stream_id,
+    const uint8_t* chunk_ptr,
+    size_t chunk_len
+) {
+    (void)chunk_ptr;
+    SmokeStreamState* st = (SmokeStreamState*)user_data;
+    if (st == NULL) {
+        return;
+    }
+    if (stream_id == NANOCELL_STREAM_STDOUT) {
+        st->stdout_bytes += chunk_len;
+    } else if (stream_id == NANOCELL_STREAM_STDERR) {
+        st->stderr_bytes += chunk_len;
+    }
+}
+
+typedef struct SmokeAuditState {
+    size_t total_events;
+    bool saw_fs_denied;
+    bool saw_ptc_call;
+    bool saw_mount;
+} SmokeAuditState;
+
+static void smoke_audit_cb(
+    void* user_data,
+    const uint8_t* event_json_ptr,
+    size_t event_json_len
+) {
+    SmokeAuditState* st = (SmokeAuditState*)user_data;
+    if (st == NULL || event_json_ptr == NULL) {
+        return;
+    }
+    st->total_events++;
+    NanocellBuffer view = { (uint8_t*)event_json_ptr, event_json_len, 0 };
+    if (buf_contains(view, "\"kind\":\"fs.denied\"")) {
+        st->saw_fs_denied = true;
+    }
+    if (buf_contains(view, "\"kind\":\"ptc.call\"")) {
+        st->saw_ptc_call = true;
+    }
+    if (buf_contains(view, "\"kind\":\"mount.mounted\"")) {
+        st->saw_mount = true;
+    }
+}
+
+typedef struct SmokeCallbackCtx {
+    const NanocellSessionHandle* session;
+} SmokeCallbackCtx;
+
+static void smoke_ptc_cb(
     void* user_data,
     const uint8_t* meta_json_ptr,
     size_t meta_json_len,
@@ -77,9 +164,6 @@ static void smoke_ptc_cb_ex(
     const NanocellCancelToken* cancel_token,
     NanocellReplySink* reply_sink
 ) {
-    (void)user_data;
-    (void)meta_json_ptr;
-    (void)meta_json_len;
     (void)binary_ptr;
     (void)binary_len;
     if (cancel_token == NULL || nanocell_cancel_is_requested(cancel_token) != 0) {
@@ -87,8 +171,49 @@ static void smoke_ptc_cb_ex(
         nanocell_reply_set_error(reply_sink, (const uint8_t*)err, strlen(err));
         return;
     }
+    NanocellBuffer meta = { (uint8_t*)meta_json_ptr, meta_json_len, 0 };
+    if (buf_contains(meta, "\"name\":\"mount_virtual\"")) {
+        SmokeCallbackCtx* ctx = (SmokeCallbackCtx*)user_data;
+        const char* spec =
+            "{\"kind\":\"virtualFiles\",\"guestPath\":\"/approved\",\"files\":{\"note.txt\":\"granted-by-host\"}}";
+        NanocellBuffer err = { NULL, 0, 0 };
+        int32_t rc = nanocell_session_mount(ctx->session, (const uint8_t*)spec, strlen(spec), &err);
+        if (rc != NANOCELL_OK) {
+            nanocell_reply_set_error(reply_sink, err.ptr, err.len);
+            nanocell_buffer_free(err);
+            return;
+        }
+        nanocell_buffer_free(err);
+        const char* reply = "{\"mounted\":\"/approved\"}";
+        nanocell_reply_set_json(reply_sink, (const uint8_t*)reply, strlen(reply));
+        return;
+    }
     const char* reply = "{\"ok\":true,\"answer\":42}";
     nanocell_reply_set_json(reply_sink, (const uint8_t*)reply, strlen(reply));
+}
+
+static void smoke_cli_cb(
+    void* user_data,
+    const uint8_t* req_json_ptr,
+    size_t req_json_len,
+    const uint8_t* stdin_ptr,
+    size_t stdin_len,
+    const NanocellCancelToken* cancel_token,
+    NanocellCliReplySink* reply_sink
+) {
+    (void)user_data;
+    (void)stdin_ptr;
+    (void)stdin_len;
+    if (cancel_token == NULL || nanocell_cancel_is_requested(cancel_token) != 0) {
+        const char* e = "cancelled\n";
+        nanocell_cli_reply_set(reply_sink, 130, NULL, 0, (const uint8_t*)e, strlen(e));
+        return;
+    }
+    NanocellBuffer req = { (uint8_t*)req_json_ptr, req_json_len, 0 };
+    if (buf_contains(req, "\"command\":\"host-echo\"")) {
+        const char* out = "CLI_BRIDGE_OK\n";
+        nanocell_cli_reply_set(reply_sink, 0, (const uint8_t*)out, strlen(out), NULL, 0);
+    }
 }
 
 int main(int argc, char** argv) {
@@ -96,17 +221,24 @@ int main(int argc, char** argv) {
     const char* aot_cache_dir = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : NULL;
 
     uint32_t abi = nanocell_ffi_abi_version();
-    if (abi != NANOCELL_FFI_ABI_VERSION) {
+    if (abi != NANOCELL_FFI_ABI_VERSION || abi != 2u) {
         fprintf(stderr, "[c_smoke] unexpected ABI version: %u (expected %u)\n", abi, NANOCELL_FFI_ABI_VERSION);
         return 1;
     }
 
     NanocellBuffer caps = nanocell_ffi_capabilities_json();
-    if (!buf_contains(caps, "\"abiVersion\":1") ||
-        !buf_contains(caps, "\"crateVersion\":") ||
-        !buf_contains(caps, "\"targetTriple\":") ||
-        !buf_contains(caps, "\"buildProfile\":")) {
-        fprintf(stderr, "[c_smoke] capabilities JSON missing metadata: ");
+    if (!buf_contains(caps, "\"abiVersion\":2") ||
+        !buf_contains(caps, "\"hostMounts\":true") ||
+        !buf_contains(caps, "\"overlayCow\":true") ||
+        !buf_contains(caps, "\"snapshots\":true") ||
+        !buf_contains(caps, "\"streamingOutput\":true") ||
+        !buf_contains(caps, "\"shellCommands\":true") ||
+        !buf_contains(caps, "\"shellInterpreters\":true") ||
+        !buf_contains(caps, "\"audit\":true") ||
+        !buf_contains(caps, "\"customDevices\":false") ||
+        !buf_contains(caps, "\"toolbox\":{") ||
+        !buf_contains(caps, "\"brush.wasm\"")) {
+        fprintf(stderr, "[c_smoke] capabilities JSON missing v2 fields: ");
         print_buf_snippet(stderr, caps);
         fprintf(stderr, "\n");
         nanocell_buffer_free(caps);
@@ -148,37 +280,95 @@ int main(int argc, char** argv) {
     }
     nanocell_buffer_free(err);
 
+    SmokeAuditState audit = { 0, false, false, false };
+    if (nanocell_session_set_audit_handler(sess, smoke_audit_cb, &audit) != NANOCELL_OK) {
+        fail_msg("nanocell_session_set_audit_handler", "non-OK status");
+    }
+
+    /* 1. Policy + Privileged VFS + full POSIX surface */
+    const char* fs_policy =
+        "{\"defaultAccess\":\"rw\",\"rules\":[{\"prefix\":\"/work/ro\",\"access\":\"ro\"}]}";
+    if (nanocell_session_set_fs_policy(sess, (const uint8_t*)fs_policy, strlen(fs_policy), &err) != NANOCELL_OK) {
+        fail_with_buf("nanocell_session_set_fs_policy", err);
+    }
+    nanocell_buffer_free(err);
+
+    const char* ro_file = "/work/ro/cfg.txt";
+    const char* cfg_body = "locked";
+    int32_t denied_rc = nanocell_session_vfs_write(
+        sess,
+        (const uint8_t*)ro_file,
+        strlen(ro_file),
+        (const uint8_t*)cfg_body,
+        strlen(cfg_body),
+        0,
+        NANOCELL_VFS_FLAG_RECURSIVE,
+        &err
+    );
+    if (denied_rc != NANOCELL_ERR_POLICY || !buf_contains(err, "\"kind\":\"policy\"")) {
+        fail_with_buf("policy denial check", err);
+    }
+    nanocell_buffer_free(err);
+
+    if (nanocell_session_vfs_write(
+            sess,
+            (const uint8_t*)ro_file,
+            strlen(ro_file),
+            (const uint8_t*)cfg_body,
+            strlen(cfg_body),
+            0644,
+            NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_RECURSIVE,
+            &err
+        ) != NANOCELL_OK) {
+        fail_with_buf("privileged vfs_write", err);
+    }
+    nanocell_buffer_free(err);
+
     const char* path = "/work/input.txt";
-    const char* content = "hello nanocell ffi\n";
+    const char* part1 = "hello ";
+    const char* part2 = "nanocell v2\n";
     if (nanocell_session_vfs_write(
             sess,
             (const uint8_t*)path,
             strlen(path),
-            (const uint8_t*)content,
-            strlen(content),
-            1,
+            (const uint8_t*)part1,
+            strlen(part1),
+            0,
+            NANOCELL_VFS_FLAG_RECURSIVE,
             &err
         ) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_vfs_write", err);
+        fail_with_buf("vfs_write", err);
+    }
+    nanocell_buffer_free(err);
+    if (nanocell_session_vfs_write(
+            sess,
+            (const uint8_t*)path,
+            strlen(path),
+            (const uint8_t*)part2,
+            strlen(part2),
+            0,
+            NANOCELL_VFS_FLAG_APPEND,
+            &err
+        ) != NANOCELL_OK) {
+        fail_with_buf("vfs_write(append)", err);
     }
     nanocell_buffer_free(err);
 
-    NanocellBuffer read_back = nanocell_session_vfs_read(
-        sess,
-        (const uint8_t*)path,
-        strlen(path),
-        &err
-    );
-    if (err.ptr != NULL || read_back.ptr == NULL || read_back.len != strlen(content) ||
-        memcmp(read_back.ptr, content, read_back.len) != 0) {
-        nanocell_buffer_free(read_back);
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_vfs_read", err);
+    size_t written = 0;
+    const char* patch = "V2";
+    if (nanocell_session_vfs_write_range(
+            sess,
+            (const uint8_t*)path,
+            strlen(path),
+            15,
+            (const uint8_t*)patch,
+            2,
+            NANOCELL_VFS_FLAG_NONE,
+            &written,
+            &err
+        ) != NANOCELL_OK || written != 2) {
+        fail_with_buf("vfs_write_range", err);
     }
-    nanocell_buffer_free(read_back);
     nanocell_buffer_free(err);
 
     NanocellBuffer range_buf = nanocell_session_vfs_read_range(
@@ -186,196 +376,349 @@ int main(int argc, char** argv) {
         (const uint8_t*)path,
         strlen(path),
         6,
-        8,
+        11,
+        NANOCELL_VFS_FLAG_NONE,
         &err
     );
-    if (err.ptr != NULL || range_buf.ptr == NULL || range_buf.len != 8 ||
-        memcmp(range_buf.ptr, "nanocell", 8) != 0) {
+    if (err.ptr != NULL || range_buf.len != 11 || memcmp(range_buf.ptr, "nanocell V2", 11) != 0) {
         nanocell_buffer_free(range_buf);
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_vfs_read_range", err);
+        fail_with_buf("vfs_read_range", err);
     }
     nanocell_buffer_free(range_buf);
     nanocell_buffer_free(err);
 
-    /* VFS stat / mkdir / list_dir / rm smoke */
-    NanocellBuffer stat_buf = nanocell_session_vfs_stat(sess, (const uint8_t*)path, strlen(path), &err);
-    if (err.ptr != NULL || !buf_contains(stat_buf, "\"type\":\"file\"")) {
-        nanocell_buffer_free(stat_buf);
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_vfs_stat", err);
-    }
-    nanocell_buffer_free(stat_buf);
-    nanocell_buffer_free(err);
-
-    const char* tmp_dir = "/work/tmp_dir";
-    if (nanocell_session_vfs_mkdir(sess, (const uint8_t*)tmp_dir, strlen(tmp_dir), 1, &err) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_vfs_mkdir", err);
+    /* symlink + lstat + readlink + realpath + seed */
+    const char* link_path = "/work/input.link";
+    if (nanocell_session_vfs_link(
+            sess,
+            (const uint8_t*)path,
+            strlen(path),
+            (const uint8_t*)link_path,
+            strlen(link_path),
+            NANOCELL_VFS_FLAG_SYMLINK,
+            &err
+        ) != NANOCELL_OK) {
+        fail_with_buf("vfs_link(symlink)", err);
     }
     nanocell_buffer_free(err);
 
-    const char* work_dir = "/work";
-    NanocellBuffer list_buf = nanocell_session_vfs_list_dir(sess, (const uint8_t*)work_dir, strlen(work_dir), &err);
-    if (err.ptr != NULL || !buf_contains(list_buf, "tmp_dir")) {
-        nanocell_buffer_free(list_buf);
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_vfs_list_dir", err);
+    NanocellBuffer lstat_buf = nanocell_session_vfs_stat(
+        sess,
+        (const uint8_t*)link_path,
+        strlen(link_path),
+        NANOCELL_VFS_FLAG_NOFOLLOW,
+        &err
+    );
+    if (err.ptr != NULL || !buf_contains(lstat_buf, "\"type\":\"symlink\"")) {
+        nanocell_buffer_free(lstat_buf);
+        fail_with_buf("vfs_stat(nofollow)", err);
     }
-    nanocell_buffer_free(list_buf);
+    nanocell_buffer_free(lstat_buf);
     nanocell_buffer_free(err);
 
-    if (nanocell_session_vfs_rm(sess, (const uint8_t*)tmp_dir, strlen(tmp_dir), 1, 0, &err) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_vfs_rm", err);
+    NanocellBuffer real_buf = nanocell_session_vfs_realpath(
+        sess,
+        (const uint8_t*)link_path,
+        strlen(link_path),
+        NANOCELL_VFS_FLAG_NONE,
+        &err
+    );
+    if (err.ptr != NULL || real_buf.len != strlen(path) || memcmp(real_buf.ptr, path, real_buf.len) != 0) {
+        nanocell_buffer_free(real_buf);
+        fail_with_buf("vfs_realpath", err);
+    }
+    nanocell_buffer_free(real_buf);
+    nanocell_buffer_free(err);
+
+    const char* seed_json =
+        "{\"files\":{\"seeded.bin\":{\"content\":\"AQID\",\"encoding\":\"base64\",\"mode\":420}}}";
+    if (nanocell_session_vfs_seed(sess, (const uint8_t*)seed_json, strlen(seed_json), &err) != NANOCELL_OK) {
+        fail_with_buf("vfs_seed", err);
     }
     nanocell_buffer_free(err);
 
-    /* Register PTC callback & verify replace + stubs + network policy */
-    const char* temp_specs = "[{\"name\":\"stale_tool\",\"description\":\"temp\"}]";
-    if (nanocell_session_register_ptc_tools(sess, (const uint8_t*)temp_specs, strlen(temp_specs), &err) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_register_ptc_tools", err);
+    uint8_t exists = 0;
+    const char* seeded_path = "/work/seeded.bin";
+    if (nanocell_session_vfs_exists(
+            sess,
+            (const uint8_t*)seeded_path,
+            strlen(seeded_path),
+            NANOCELL_VFS_FLAG_NONE,
+            &exists,
+            &err
+        ) != NANOCELL_OK || exists != 1) {
+        fail_with_buf("vfs_exists", err);
     }
     nanocell_buffer_free(err);
-    const char* specs = "[{\"name\":\"ping_host\",\"description\":\"ping\"}]";
-    if (nanocell_session_replace_ptc_tools(sess, (const uint8_t*)specs, strlen(specs), &err) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_replace_ptc_tools", err);
+
+    /* 2. Memory mount + Composite snapshot + rollback + rev + gc */
+    const char* mem_mount = "{\"kind\":\"memory\",\"guestPath\":\"/scratch\"}";
+    if (nanocell_session_mount(sess, (const uint8_t*)mem_mount, strlen(mem_mount), &err) != NANOCELL_OK) {
+        fail_with_buf("session_mount(memory)", err);
     }
     nanocell_buffer_free(err);
-    if (nanocell_session_replace_staged_tools(sess, NULL, 0, &err) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_replace_staged_tools", err);
+
+    int32_t bad_ov = nanocell_session_overlay_discard(
+        sess,
+        (const uint8_t*)"/scratch",
+        8,
+        &err
+    );
+    if (bad_ov != NANOCELL_ERR_NOT_SUPPORTED) {
+        fail_with_buf("overlay_discard non-cow check", err);
     }
     nanocell_buffer_free(err);
-    if (nanocell_session_set_ptc_handler_ex(sess, smoke_ptc_cb_ex, NULL) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_set_ptc_handler_ex", err);
+
+    int64_t rev_before = 0;
+    if (nanocell_session_vfs_rev(sess, &rev_before, &err) != NANOCELL_OK) {
+        fail_with_buf("vfs_rev", err);
     }
-    if (nanocell_session_abort_all(sess) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_abort_all", err);
+    nanocell_buffer_free(err);
+
+    NanocellBuffer snap_buf = nanocell_session_snapshot_create(sess, (const uint8_t*)"s0", 2, &err);
+    if (err.ptr != NULL || snap_buf.ptr == NULL) {
+        nanocell_buffer_free(snap_buf);
+        fail_with_buf("snapshot_create", err);
+    }
+    char snap_id[128];
+    extract_json_string_field(snap_buf, "id", snap_id, sizeof(snap_id));
+    nanocell_buffer_free(snap_buf);
+    nanocell_buffer_free(err);
+
+    const char* ephem = "/work/ephemeral.txt";
+    if (nanocell_session_vfs_write(
+            sess,
+            (const uint8_t*)ephem,
+            strlen(ephem),
+            (const uint8_t*)"tmp",
+            3,
+            0,
+            NANOCELL_VFS_FLAG_NONE,
+            &err
+        ) != NANOCELL_OK) {
+        fail_with_buf("vfs_write(ephemeral)", err);
+    }
+    nanocell_buffer_free(err);
+
+    if (nanocell_session_snapshot_rollback(sess, (const uint8_t*)snap_id, strlen(snap_id), &err) != NANOCELL_OK) {
+        fail_with_buf("snapshot_rollback", err);
+    }
+    nanocell_buffer_free(err);
+
+    exists = 1;
+    if (nanocell_session_vfs_exists(
+            sess,
+            (const uint8_t*)ephem,
+            strlen(ephem),
+            NANOCELL_VFS_FLAG_NONE,
+            &exists,
+            &err
+        ) != NANOCELL_OK || exists != 0) {
+        fail_with_buf("post-rollback exists check", err);
+    }
+    nanocell_buffer_free(err);
+
+    NanocellBuffer gc_buf = nanocell_session_vfs_gc(sess, &err);
+    if (err.ptr != NULL || !buf_contains(gc_buf, "\"removedBlobs\"")) {
+        nanocell_buffer_free(gc_buf);
+        fail_with_buf("vfs_gc", err);
+    }
+    nanocell_buffer_free(gc_buf);
+    nanocell_buffer_free(err);
+
+    /* 3. PTC tools + reentrant mount inside PTC callback + streaming L1 TS/Py exec */
+    const char* ptc_set =
+        "{\"mode\":\"replace\",\"tools\":[{\"name\":\"ping_host\",\"description\":\"ping\"},{\"name\":\"mount_virtual\",\"description\":\"mount\"}]}";
+    if (nanocell_session_ptc_set_tools(sess, (const uint8_t*)ptc_set, strlen(ptc_set), &err) != NANOCELL_OK) {
+        fail_with_buf("ptc_set_tools", err);
+    }
+    nanocell_buffer_free(err);
+
+    SmokeCallbackCtx cb_ctx = { sess };
+    if (nanocell_session_ptc_set_handler(sess, smoke_ptc_cb, &cb_ctx) != NANOCELL_OK) {
+        fail_msg("ptc_set_handler", "non-OK status");
     }
 
-    const char* lang = "py";
-    NanocellBuffer stubs = nanocell_session_generate_stubs(sess, (const uint8_t*)lang, strlen(lang), &err);
+    const char* inspect_req = "{\"action\":\"generateStubs\",\"language\":\"py\"}";
+    NanocellBuffer stubs = nanocell_session_ptc_inspect(
+        sess,
+        (const uint8_t*)inspect_req,
+        strlen(inspect_req),
+        &err
+    );
     if (err.ptr != NULL || !buf_contains(stubs, "async def ping_host")) {
         nanocell_buffer_free(stubs);
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_generate_stubs", err);
+        fail_with_buf("ptc_inspect(generateStubs)", err);
     }
     nanocell_buffer_free(stubs);
     nanocell_buffer_free(err);
 
-    const char* net_policy = "{\"allowNetwork\":false}";
-    if (nanocell_session_set_network_policy(sess, (const uint8_t*)net_policy, strlen(net_policy), &err) != NANOCELL_OK) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_set_network_policy", err);
+    const char* usage_json = "{\"seq\":2,\"entries\":{\"default.ping_host\":{\"totalCalls\":2,\"recentEma\":1.5,\"lastSeq\":2}}}";
+    if (nanocell_session_ptc_restore_usage(
+            sess,
+            (const uint8_t*)usage_json,
+            strlen(usage_json),
+            &err
+        ) != NANOCELL_OK) {
+        fail_with_buf("ptc_restore_usage", err);
     }
     nanocell_buffer_free(err);
+    const char* usage_inspect_req = "{\"action\":\"usageSnapshot\"}";
+    NanocellBuffer usage_snap = nanocell_session_ptc_inspect(
+        sess,
+        (const uint8_t*)usage_inspect_req,
+        strlen(usage_inspect_req),
+        &err
+    );
+    if (err.ptr != NULL || !buf_contains(usage_snap, "\"totalCalls\":2")) {
+        nanocell_buffer_free(usage_snap);
+        fail_with_buf("ptc_inspect(usageSnapshot)", err);
+    }
+    nanocell_buffer_free(usage_snap);
+    nanocell_buffer_free(err);
 
-    /* L1 TypeScript + PTC smoke test */
+    SmokeStreamState stream_st = { 0, 0 };
+    NanocellExecOutput ts_out = { { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
     const char* ts_req =
-        "{\"code\":\"const txt: string = fs.readFile('/work/input.txt').trim(); const r = await ptc.ping_host({}); return txt.length + r.data.answer;\",\"tier\":\"ts\"}";
-    NanocellBuffer ts_res = nanocell_session_exec(
-        rt,
-        sess,
-        (const uint8_t*)ts_req,
-        strlen(ts_req),
-        NULL,
-        0,
-        NULL,
-        &err
-    );
-    if (err.ptr != NULL || !buf_contains(ts_res, "\"exitCode\":0") || !buf_contains(ts_res, "\"valueJson\":\"60\"")) {
-        fprintf(stderr, "[c_smoke] unexpected TS result: ");
-        print_buf_snippet(stderr, ts_res);
-        fprintf(stderr, "\n");
-        nanocell_buffer_free(ts_res);
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_exec(ts)", err);
-    }
-    nanocell_buffer_free(ts_res);
-    nanocell_buffer_free(err);
-
-    /* L1 Python smoke test */
-    const char* py_req = "{\"code\":\"print(6 * 7)\",\"tier\":\"py\"}";
-    NanocellBuffer py_res = nanocell_session_exec(
-        rt,
-        sess,
-        (const uint8_t*)py_req,
-        strlen(py_req),
-        NULL,
-        0,
-        NULL,
-        &err
-    );
-    if (err.ptr != NULL || !buf_contains(py_res, "\"exitCode\":0") || !buf_contains(py_res, "42")) {
-        fprintf(stderr, "[c_smoke] unexpected Python result: ");
-        print_buf_snippet(stderr, py_res);
-        fprintf(stderr, "\n");
-        nanocell_buffer_free(py_res);
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_session_exec(py)", err);
-    }
-    nanocell_buffer_free(py_res);
-    nanocell_buffer_free(err);
-
-    /* L2 Bash + WASI 0.3 toolbox smoke test (including POSIX 127 on unknown cmd) */
-    if (wasm_dir != NULL) {
-        const char* bash_req =
-            "{\"code\":\"cat /work/input.txt | tr 'a-z' 'A-Z'; no_such_cmd_xyz 2>/dev/null; echo EXIT:$?\",\"tier\":\"bash\"}";
-        NanocellBuffer bash_res = nanocell_session_exec(
+        "{\"code\":\"const r = await ptc.ping_host({}); await ptc.mount_virtual({}); console.log(fs.readFile('/approved/note.txt')); return r.data.answer;\",\"tier\":\"ts\"}";
+    if (nanocell_session_exec(
             rt,
             sess,
-            (const uint8_t*)bash_req,
-            strlen(bash_req),
+            (const uint8_t*)ts_req,
+            strlen(ts_req),
             NULL,
             0,
             NULL,
+            smoke_output_cb,
+            &stream_st,
+            &ts_out,
             &err
-        );
-        if (err.ptr != NULL || !buf_contains(bash_res, "\"exitCode\":0") ||
-            !buf_contains(bash_res, "HELLO NANOCELL FFI") ||
-            !buf_contains(bash_res, "EXIT:127")) {
-            fprintf(stderr, "[c_smoke] unexpected Bash result: ");
-            print_buf_snippet(stderr, bash_res);
-            fprintf(stderr, "\n");
-            nanocell_buffer_free(bash_res);
-            nanocell_session_destroy(sess);
-            nanocell_runtime_destroy(rt);
-            fail_with_buf("nanocell_session_exec(bash)", err);
+        ) != NANOCELL_OK) {
+        nanocell_exec_output_free(ts_out);
+        fail_with_buf("session_exec(ts)", err);
+    }
+    if (!buf_contains(ts_out.meta_json, "\"exitCode\":0") ||
+        !buf_contains(ts_out.meta_json, "\"valueJson\":\"42\"") ||
+        !buf_contains(ts_out.stdout_bytes, "granted-by-host") ||
+        stream_st.stdout_bytes == 0) {
+        fprintf(stderr, "[c_smoke] unexpected TS output meta=");
+        print_buf_snippet(stderr, ts_out.meta_json);
+        fprintf(stderr, " stdout=");
+        print_buf_snippet(stderr, ts_out.stdout_bytes);
+        fprintf(stderr, "\n");
+        nanocell_exec_output_free(ts_out);
+        return 1;
+    }
+    nanocell_exec_output_free(ts_out);
+    nanocell_buffer_free(err);
+
+    /* L1 Python with captureOutput: false + live stream callback */
+    SmokeStreamState py_stream = { 0, 0 };
+    NanocellExecOutput py_out = { { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
+    const char* py_req = "{\"code\":\"print(6 * 7)\",\"tier\":\"py\",\"captureOutput\":false}";
+    if (nanocell_session_exec(
+            rt,
+            sess,
+            (const uint8_t*)py_req,
+            strlen(py_req),
+            NULL,
+            0,
+            NULL,
+            smoke_output_cb,
+            &py_stream,
+            &py_out,
+            &err
+        ) != NANOCELL_OK) {
+        nanocell_exec_output_free(py_out);
+        fail_with_buf("session_exec(py)", err);
+    }
+    if (!buf_contains(py_out.meta_json, "\"exitCode\":0") ||
+        py_out.stdout_bytes.len != 0 ||
+        py_stream.stdout_bytes == 0) {
+        nanocell_exec_output_free(py_out);
+        fail_msg("session_exec(py captureOutput=false)", "stream or capture mismatch");
+    }
+    nanocell_exec_output_free(py_out);
+    nanocell_buffer_free(err);
+
+    /* 4. L2 Bash + Shell Command + binary stdout + native L1 interpreters */
+    if (wasm_dir != NULL) {
+        const char* cli_cmds = "[\"host-echo\"]";
+        if (nanocell_session_cli_set_handler(
+                sess,
+                (const uint8_t*)cli_cmds,
+                strlen(cli_cmds),
+                smoke_cli_cb,
+                NULL,
+                &err
+            ) != NANOCELL_OK) {
+            fail_with_buf("cli_set_handler", err);
         }
-        nanocell_buffer_free(bash_res);
         nanocell_buffer_free(err);
+
+        NanocellBuffer cmds_buf = nanocell_session_list_commands(sess, &err);
+        if (err.ptr != NULL || !buf_contains(cmds_buf, "\"host-echo\"")) {
+            nanocell_buffer_free(cmds_buf);
+            fail_with_buf("session_list_commands", err);
+        }
+        nanocell_buffer_free(cmds_buf);
+        nanocell_buffer_free(err);
+
+        NanocellExecOutput bash_out = { { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
+        const char* bash_req =
+            "{\"code\":\"host-echo; printf 'A\\\\0B'; echo ''; no_such_cmd_xyz 2>/dev/null; echo EXIT:$?\",\"tier\":\"bash\"}";
+        if (nanocell_session_exec(
+                rt,
+                sess,
+                (const uint8_t*)bash_req,
+                strlen(bash_req),
+                NULL,
+                0,
+                NULL,
+                NULL,
+                NULL,
+                &bash_out,
+                &err
+            ) != NANOCELL_OK) {
+            nanocell_exec_output_free(bash_out);
+            fail_with_buf("session_exec(bash)", err);
+        }
+        bool found_nul = false;
+        for (size_t i = 0; i + 2 < bash_out.stdout_bytes.len; i++) {
+            if (bash_out.stdout_bytes.ptr[i] == 'A' &&
+                bash_out.stdout_bytes.ptr[i + 1] == '\0' &&
+                bash_out.stdout_bytes.ptr[i + 2] == 'B') {
+                found_nul = true;
+                break;
+            }
+        }
+        if (!buf_contains(bash_out.meta_json, "\"exitCode\":0") ||
+            !buf_contains(bash_out.stdout_bytes, "CLI_BRIDGE_OK") ||
+            !buf_contains(bash_out.stdout_bytes, "EXIT:127") ||
+            !found_nul) {
+            nanocell_exec_output_free(bash_out);
+            fail_msg("session_exec(bash)", "missing CLI bridge, binary NUL byte, or POSIX 127");
+        }
+        nanocell_exec_output_free(bash_out);
+        nanocell_buffer_free(err);
+    }
+
+    if (!audit.saw_fs_denied || !audit.saw_ptc_call || !audit.saw_mount) {
+        fail_msg("audit verification", "missing expected audit events");
     }
 
     NanocellAbortHandle* abort_h = nanocell_abort_create(rt);
     if (abort_h == NULL) {
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-        fail_with_buf("nanocell_abort_create", err);
+        fail_msg("nanocell_abort_create", "returned NULL");
     }
     nanocell_abort_trigger(abort_h);
     nanocell_abort_destroy(abort_h);
 
     nanocell_session_destroy(sess);
     nanocell_runtime_destroy(rt);
-    printf("[c_smoke] OK (abi=%u, l1=ts+py+ptc, l2=%s)\n", abi, wasm_dir != NULL ? "bash+toolbox" : "skipped");
+    printf("[c_smoke] OK (abi=%u, audit_events=%zu, l2=%s)\n",
+           abi,
+           audit.total_events,
+           wasm_dir != NULL ? "bash+toolbox+cli" : "skipped");
     return 0;
 }

@@ -24,12 +24,13 @@ pub use path::{
     validate_windows_path,
 };
 pub use policy_vfs::{
-    AuditCallback, FsAccessLevel, FsAuditEvent, FsPolicyRule, PolicyVfs, PolicyVfsOptions,
+    AuditCallback, CompiledFsPolicy, FsAccessLevel, FsAuditEvent, FsPolicyRule, PolicyVfs,
+    PolicyVfsOptions, SharedFsPolicy,
 };
 pub use schema::{DEFAULT_CHUNK_SIZE, ROOT_INO, SCHEMA_VERSION, VFS_SCHEMA_SQL};
 pub use sqlite_vfs::{SqliteVfs, SqliteVfsOptions};
 pub use types::{
-    CommitResult, DiffEntry, DiffKind, FileType, GcResult, MkdirOptions, RmOptions, SnapshotInfo,
-    Vfs, VfsChange, VfsChangeOp, VfsDirent, VfsQuota, VfsStat, WhiteoutEntry, WhiteoutKind,
-    WriteFileOptions, run_transaction,
+    CommitResult, DiffEntry, DiffKind, FileType, GcResult, MkdirOptions, RmOptions,
+    SharedVfsHandle, SnapshotInfo, Vfs, VfsChange, VfsChangeOp, VfsDirent, VfsQuota, VfsStat,
+    WhiteoutEntry, WhiteoutKind, WriteFileOptions, run_transaction,
 };

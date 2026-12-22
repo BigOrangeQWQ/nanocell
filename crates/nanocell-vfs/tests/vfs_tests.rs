@@ -751,3 +751,108 @@ fn mount_vfs_tmpfs_excluded_from_diff_and_virtual_points_but_rolls_back() {
     mount.unmount("/tmp").unwrap();
     assert!(!mount.exists("/tmp"));
 }
+
+#[test]
+fn mount_vfs_rev_is_monotonic_across_unmount_and_preserves_checkpoints() {
+    let root = SqliteVfs::in_memory().unwrap();
+    let repo = SqliteVfs::in_memory().unwrap();
+    let mut mount = MountVfs::new(Box::new(root));
+    mount.mount("/repo", Box::new(repo)).unwrap();
+
+    for i in 0..5 {
+        mount
+            .write_file(
+                &format!("/root_{i}.txt"),
+                b"r",
+                WriteFileOptions::default(),
+            )
+            .unwrap();
+        mount
+            .write_file(
+                &format!("/repo/file_{i}.txt"),
+                b"m",
+                WriteFileOptions::default(),
+            )
+            .unwrap();
+    }
+
+    let rev1 = mount.get_rev().unwrap();
+    mount.unmount("/repo").unwrap();
+
+    let rev_after_unmount = mount.get_rev().unwrap();
+    assert!(
+        rev_after_unmount >= rev1,
+        "get_rev must remain monotonic across unmount: rev1={rev1}, after={rev_after_unmount}"
+    );
+
+    for i in 0..5 {
+        mount
+            .write_file(
+                &format!("/after_{i}.txt"),
+                b"a",
+                WriteFileOptions::default(),
+            )
+            .unwrap();
+    }
+    let rev2 = mount.get_rev().unwrap();
+    assert!(rev2 > rev1, "rev2={rev2} must exceed rev1={rev1}");
+
+    let changes = mount.get_changes_since(rev1).unwrap();
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert!(
+        paths.contains(&"/after_0.txt") && paths.contains(&"/after_4.txt"),
+        "expected /after_*.txt changes since rev1={rev1}, got {paths:?}"
+    );
+}
+
+#[test]
+fn mount_vfs_changes_since_tracks_secondary_mount_and_rejects_evicted_checkpoint() {
+    let root = SqliteVfs::in_memory().unwrap();
+    let repo = SqliteVfs::in_memory().unwrap();
+    let mut mount = MountVfs::new(Box::new(root));
+    mount.mount("/repo", Box::new(repo)).unwrap();
+
+    for i in 0..5 {
+        mount
+            .write_file(&format!("/r_{i}.txt"), b"r", WriteFileOptions::default())
+            .unwrap();
+    }
+    mount
+        .write_file("/repo/init.txt", b"0", WriteFileOptions::default())
+        .unwrap();
+    let base_rev = mount.get_rev().unwrap();
+
+    // Secondary mount write should be visible immediately against the checkpoint.
+    mount
+        .write_file("/repo/early.txt", b"1", WriteFileOptions::default())
+        .unwrap();
+    let early_changes = mount.get_changes_since(base_rev).unwrap();
+    assert!(
+        early_changes.iter().any(|c| c.path == "/repo/early.txt"),
+        "expected /repo/early.txt in changes since base_rev={base_rev}"
+    );
+
+    // Exceed 256 get_rev checkpoints on root `/` while `/repo` stays at low rev.
+    for i in 0..260 {
+        mount
+            .write_file("/churn.txt", format!("{i}").as_bytes(), WriteFileOptions::default())
+            .unwrap();
+        let _ = mount.get_rev().unwrap();
+    }
+    mount
+        .write_file("/repo/important.txt", b"must-see", WriteFileOptions::default())
+        .unwrap();
+
+    match mount.get_changes_since(base_rev) {
+        Ok(changes) => {
+            let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+            assert!(
+                paths.contains(&"/repo/important.txt"),
+                "silently dropped /repo/important.txt after checkpoint eviction (base_rev={base_rev})"
+            );
+        }
+        Err(err) => {
+            assert_eq!(err.code, VfsErrorCode::Einval);
+        }
+    }
+}
