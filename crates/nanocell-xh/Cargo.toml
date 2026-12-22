@@ -7,12 +7,13 @@ description = "HTTPie-style CLI (xh / http / https) for nanocell L2, reusing the
 
 [dependencies]
 nanocell-curl = { path = "../nanocell-curl" }
-flate2.workspace = true
 lexopt = "0.3"
-mime_guess = "2"
 serde.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }
 nanocell-wasi-init-cwd = { path = "../../wasi/init-cwd", optional = true }
+
+[dev-dependencies]
+flate2.workspace = true
 
 [features]
 default = []

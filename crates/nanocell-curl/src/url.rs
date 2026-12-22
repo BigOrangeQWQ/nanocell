@@ -106,14 +106,7 @@ impl Url {
 
     /// `host[:port]`, omitting the scheme's default port.
     pub fn authority(&self) -> String {
-        let host = self.host();
-        if self.port() == default_port(self.scheme()) {
-            host.to_string()
-        } else if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{}", self.port())
-        } else {
-            format!("{}:{}", host, self.port())
-        }
+        self.inner[Position::BeforeHost..Position::AfterPort].to_string()
     }
 
     /// Value for the HTTP `Host` header.
@@ -121,19 +114,26 @@ impl Url {
         self.authority()
     }
 
-    /// Path plus query, as serialized by `url` (already percent-encoded).
-    pub fn request_target(&self) -> String {
-        let mut target = self
-            .raw_path
-            .clone()
-            .unwrap_or_else(|| self.path().to_string());
-        if let Some(query) = self.query() {
-            if !query.is_empty() {
-                target.push('?');
+    fn format_target(&self, wire: bool) -> String {
+        let mut target = match &self.raw_path {
+            Some(path) if wire => path.replace(' ', "%20"),
+            Some(path) => path.clone(),
+            None => self.path().to_string(),
+        };
+        if let Some(query) = self.query().filter(|q| !q.is_empty()) {
+            target.push('?');
+            if wire {
+                target.push_str(&query.replace("%20", "+"));
+            } else {
                 target.push_str(query);
             }
         }
         target
+    }
+
+    /// Path plus query, as serialized by `url` (already percent-encoded).
+    pub fn request_target(&self) -> String {
+        self.format_target(false)
     }
 
     /// Request target with curl's on-the-wire encoding.
@@ -141,18 +141,7 @@ impl Url {
     /// The `url` crate correctly turns spaces in the path into `%20`; curl's
     /// query writer uses `+` for spaces, so mirror that here.
     pub fn wire_target(&self) -> String {
-        let mut target = self
-            .raw_path
-            .clone()
-            .map(|path| path.replace(' ', "%20"))
-            .unwrap_or_else(|| self.path().to_string());
-        if let Some(query) = self.query() {
-            if !query.is_empty() {
-                target.push('?');
-                target.push_str(&query.replace("%20", "+"));
-            }
-        }
-        target
+        self.format_target(true)
     }
 
     /// The URL as shown by `%{url_effective}` and verbose output.
@@ -229,10 +218,6 @@ fn has_scheme(input: &str) -> bool {
         && candidate
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-fn default_port(scheme: &str) -> u16 {
-    if scheme == "https" { 443 } else { 80 }
 }
 
 fn percent_decode(input: &str) -> String {
