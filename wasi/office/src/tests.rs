@@ -290,3 +290,151 @@ fn transparent_zstd_bzip2_and_gzip_decompression() {
     let gz_bytes = gz_enc.finish().unwrap();
     assert_eq!(maybe_decompress(gz_bytes).unwrap(), payload);
 }
+
+#[test]
+fn docconv_html_and_rtf_to_markdown() {
+    let html = br#"<!DOCTYPE html><html><head><title>Ignored</title><style>body{color:red}</style></head><body><h1>Monthly Brief</h1><p>Hello <b>World</b> &amp; team.</p><table><tr><th>Item</th><th>Qty</th></tr><tr><td>Pen</td><td>10</td></tr></table></body></html>"#;
+    let md = crate::docconv::html_to_markdown(html).unwrap();
+    assert!(md.contains("# Monthly Brief"), "md was:\n{md}");
+    assert!(md.contains("Hello **World** & team."), "md was:\n{md}");
+    assert!(md.contains("| Pen | 10 |"), "md was:\n{md}");
+    assert!(!md.contains("Ignored"), "head title should be skipped:\n{md}");
+    assert!(!md.contains("color:red"), "style should be skipped:\n{md}");
+
+    let rtf = br#"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Hello RTF\par Second line.\par}"#;
+    let rtf_md = crate::docconv::rtf_to_markdown(rtf).unwrap();
+    assert!(rtf_md.contains("Hello RTF"), "rtf_md was:\n{rtf_md}");
+    assert!(rtf_md.contains("Second line."), "rtf_md was:\n{rtf_md}");
+
+    let rtf_styled = br#"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Plain {\b Bold} and {\i Italic}\par}"#;
+    let styled_md = crate::docconv::rtf_to_markdown(rtf_styled).unwrap();
+    assert!(styled_md.contains("**Bold**"), "styled_md was:\n{styled_md}");
+    assert!(styled_md.contains("*Italic*"), "styled_md was:\n{styled_md}");
+}
+
+#[cfg(feature = "email")]
+#[test]
+fn email_eml_roundtrip_rfc2047_and_html_fallback() {
+    let eml = crate::email::create_eml_bytes(
+        "Alice <alice@acme.com>",
+        "bob@acme.com",
+        Some("carol@acme.com"),
+        "Q4 Invoice",
+        "Please find attached.",
+        &[("attach.txt".to_string(), b"attached-invoice-data\n".to_vec())],
+    );
+    let parsed = crate::email::parse_email_bytes(&eml).unwrap();
+    assert_eq!(parsed.format, "eml");
+    assert_eq!(parsed.from, "Alice <alice@acme.com>");
+    assert_eq!(parsed.to, "bob@acme.com");
+    assert_eq!(parsed.cc.as_deref(), Some("carol@acme.com"));
+    assert_eq!(parsed.subject, "Q4 Invoice");
+    assert_eq!(parsed.text_body, "Please find attached.");
+    assert_eq!(parsed.attachments.len(), 1);
+    assert_eq!(parsed.attachments[0].filename, "attach.txt");
+    assert_eq!(parsed.attachments[0].data, b"attached-invoice-data\n");
+
+    let md = crate::email::email_to_markdown(&parsed);
+    assert!(md.contains("# Q4 Invoice"));
+
+    // RFC 2047 UTF-8 Base64 subject + HTML-only body
+    let raw_html_eml = concat!(
+        "From: =?UTF-8?B?5byg5LiJ?= <zhang@example.com>\r\n",
+        "To: bob@example.com\r\n",
+        "Subject: =?UTF-8?B?5rWL6K+V6YKu5Lu2?=\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "\r\n",
+        "<h1>Report</h1><p>Hello <b>Bob</b></p>\r\n",
+    );
+    let parsed2 = crate::email::parse_email_bytes(raw_html_eml.as_bytes()).unwrap();
+    assert_eq!(parsed2.subject, "测试邮件");
+    assert!(parsed2.from.contains("张三"));
+    assert!(parsed2.text_body.contains("# Report"));
+    assert!(parsed2.text_body.contains("Hello **Bob**"));
+}
+
+#[cfg(feature = "ical")]
+#[test]
+fn ical_and_vcf_calcard_parsing() {
+    let ics = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "UID:1",
+        "SUMMARY:Design Sync",
+        "DTSTART:20261222T100000Z",
+        "DTEND:20261222T110000Z",
+        "ATTENDEE:mailto:alice@example.com",
+        "END:VEVENT",
+        "BEGIN:VEVENT",
+        "UID:2",
+        "SUMMARY:Client Call",
+        "DTSTART:20261222T103000Z",
+        "DTEND:20261222T113000Z",
+        "END:VEVENT",
+        "END:VCALENDAR",
+    ]
+    .join("\r\n");
+
+    let events = crate::ical::parse_ics(ics.as_bytes()).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].summary, "Design Sync");
+    assert_eq!(events[0].start, "20261222T100000Z");
+    assert_eq!(events[0].end.as_deref(), Some("20261222T110000Z"));
+    assert_eq!(events[0].attendees, vec!["alice@example.com"]);
+
+    let conflicts = crate::ical::detect_conflicts(&events);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].first_summary, "Design Sync");
+    assert_eq!(conflicts[0].second_summary, "Client Call");
+
+    let created = crate::ical::create_ics_event(
+        "Launch Review",
+        "20261223T090000Z",
+        Some("20261223T100000Z"),
+        Some("Room A"),
+        Some("Final check"),
+        &["dev@example.com".to_string()],
+    );
+    let reparsed = crate::ical::parse_ics(created.as_bytes()).unwrap();
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0].summary, "Launch Review");
+    assert_eq!(reparsed[0].location.as_deref(), Some("Room A"));
+    assert_eq!(reparsed[0].attendees, vec!["dev@example.com"]);
+
+    let vcf = [
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        "FN:Alice Zhang",
+        "ORG:Acme Labs;R&D",
+        "TITLE:Staff Engineer",
+        "EMAIL:alice@example.com",
+        "TEL:+1-555-0100",
+        "END:VCARD",
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        "FN:Alice Duplicate",
+        "EMAIL:ALICE@EXAMPLE.COM",
+        "END:VCARD",
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        "FN:Bob Li",
+        "EMAIL:bob@example.com",
+        "END:VCARD",
+    ]
+    .join("\r\n");
+
+    let contacts = crate::ical::parse_vcf(vcf.as_bytes()).unwrap();
+    assert_eq!(contacts.len(), 3);
+    assert_eq!(contacts[0].full_name, "Alice Zhang");
+    assert_eq!(contacts[0].org.as_deref(), Some("Acme Labs; R&D"));
+    assert_eq!(contacts[0].title.as_deref(), Some("Staff Engineer"));
+    assert_eq!(contacts[0].phones, vec!["+1-555-0100"]);
+
+    let deduped = crate::ical::dedup_vcards(contacts);
+    assert_eq!(deduped.len(), 2);
+    let csv = crate::ical::vcards_to_csv(&deduped).unwrap();
+    assert!(csv.contains("Alice Zhang"));
+    assert!(!csv.contains("Alice Duplicate"));
+    assert!(csv.contains("Bob Li"));
+}

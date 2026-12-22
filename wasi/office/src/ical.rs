@@ -1,8 +1,17 @@
 use std::collections::HashSet;
 
+use calcard::common::PartialDateTime;
+use calcard::icalendar::utils::strip_mailto_scheme;
+use calcard::icalendar::{
+    ICalendarComponent, ICalendarComponentType, ICalendarProperty, ICalendarValue,
+    ICalendarValueType,
+};
+use calcard::vcard::{VCard, VCardProperty, VCardValue};
+use calcard::{Entry, Parser as CalCardParser};
+use lexopt::prelude::*;
 use serde::Serialize;
 
-use crate::util::{next_arg, read_input_bytes, write_text_output};
+use crate::util::{lexopt_next_str, lexopt_val_str, read_input_bytes, write_text_output};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,28 +45,6 @@ pub struct VCardContact {
     pub phones: Vec<String>,
 }
 
-/// Unfold RFC 5545 / RFC 6350 continuation lines (CRLF/LF followed by space or tab).
-fn unfold_rfc_lines(input: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for raw in input.lines() {
-        let line = raw.trim_end_matches('\r');
-        if (line.starts_with(' ') || line.starts_with('\t')) && !lines.is_empty() {
-            lines.last_mut().unwrap().push_str(&line[1..]);
-        } else {
-            lines.push(line.to_string());
-        }
-    }
-    lines
-}
-
-fn unescape_ics_text(s: &str) -> String {
-    s.replace("\\n", "\n")
-        .replace("\\N", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
-}
-
 fn escape_ics_text(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace(';', "\\;")
@@ -80,12 +67,29 @@ fn sortable_dt(raw: &str) -> String {
     }
 }
 
-pub fn parse_ics(bytes: &[u8]) -> Result<Vec<CalendarEvent>, String> {
-    let text = String::from_utf8_lossy(bytes);
-    let lines = unfold_rfc_lines(&text);
-    let mut events = Vec::new();
-    let mut in_event = false;
-    let mut cur = CalendarEvent {
+fn format_ical_datetime(dt: &PartialDateTime) -> String {
+    let mut out = String::new();
+    let kind = if dt.hour.is_some() {
+        ICalendarValueType::DateTime
+    } else {
+        ICalendarValueType::Date
+    };
+    let _ = dt.format_as_ical(&mut out, &kind);
+    out
+}
+
+fn format_ical_value(val: &ICalendarValue) -> Option<String> {
+    match val {
+        ICalendarValue::PartialDateTime(dt) => Some(format_ical_datetime(dt)),
+        ICalendarValue::RecurrenceRule(rule) => Some(rule.to_string()),
+        ICalendarValue::Text(s) => Some(s.clone()),
+        ICalendarValue::Uri(u) => u.as_str().map(|s| s.to_string()),
+        other => other.as_text().map(|s| s.to_string()),
+    }
+}
+
+fn component_to_event(comp: &ICalendarComponent) -> CalendarEvent {
+    let mut ev = CalendarEvent {
         uid: String::new(),
         summary: String::new(),
         start: String::new(),
@@ -95,52 +99,64 @@ pub fn parse_ics(bytes: &[u8]) -> Result<Vec<CalendarEvent>, String> {
         rrule: None,
         attendees: Vec::new(),
     };
-
-    for line in lines {
-        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
-            in_event = true;
-            cur = CalendarEvent {
-                uid: String::new(),
-                summary: String::new(),
-                start: String::new(),
-                end: None,
-                location: None,
-                description: None,
-                rrule: None,
-                attendees: Vec::new(),
-            };
-            continue;
-        }
-        if line.eq_ignore_ascii_case("END:VEVENT") {
-            if in_event {
-                events.push(cur.clone());
-                in_event = false;
-            }
-            continue;
-        }
-        if !in_event {
-            continue;
-        }
-        let Some((lhs, val)) = line.split_once(':') else {
+    for entry in &comp.entries {
+        let Some(first) = entry.values.first() else {
             continue;
         };
-        let prop = lhs.split(';').next().unwrap_or("").to_ascii_uppercase();
-        match prop.as_str() {
-            "UID" => cur.uid = val.trim().to_string(),
-            "SUMMARY" => cur.summary = unescape_ics_text(val.trim()),
-            "DTSTART" => cur.start = val.trim().to_string(),
-            "DTEND" => cur.end = Some(val.trim().to_string()),
-            "LOCATION" => cur.location = Some(unescape_ics_text(val.trim())),
-            "DESCRIPTION" => cur.description = Some(unescape_ics_text(val.trim())),
-            "RRULE" => cur.rrule = Some(val.trim().to_string()),
-            "ATTENDEE" => {
-                let addr = val
-                    .trim()
-                    .strip_prefix("mailto:")
-                    .or_else(|| val.trim().strip_prefix("MAILTO:"))
-                    .unwrap_or(val.trim());
-                cur.attendees.push(addr.to_string());
+        match entry.name {
+            ICalendarProperty::Uid => {
+                if let Some(v) = format_ical_value(first) {
+                    ev.uid = v;
+                }
             }
+            ICalendarProperty::Summary => {
+                if let Some(v) = format_ical_value(first) {
+                    ev.summary = v;
+                }
+            }
+            ICalendarProperty::Dtstart => {
+                if let Some(v) = format_ical_value(first) {
+                    ev.start = v;
+                }
+            }
+            ICalendarProperty::Dtend => {
+                ev.end = format_ical_value(first);
+            }
+            ICalendarProperty::Location => {
+                ev.location = format_ical_value(first);
+            }
+            ICalendarProperty::Description => {
+                ev.description = format_ical_value(first);
+            }
+            ICalendarProperty::Rrule => {
+                ev.rrule = format_ical_value(first);
+            }
+            ICalendarProperty::Attendee => {
+                if let Some(v) = format_ical_value(first) {
+                    ev.attendees
+                        .push(strip_mailto_scheme(v.trim()).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    ev
+}
+
+pub fn parse_ics(bytes: &[u8]) -> Result<Vec<CalendarEvent>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut parser = CalCardParser::new(&text);
+    let mut events = Vec::new();
+    loop {
+        match parser.entry() {
+            Entry::ICalendar(ical) => {
+                for comp in &ical.components {
+                    if comp.component_type == ICalendarComponentType::VEvent {
+                        events.push(component_to_event(comp));
+                    }
+                }
+            }
+            Entry::Eof => break,
             _ => {}
         }
     }
@@ -184,14 +200,7 @@ pub fn create_ics_event(
     description: Option<&str>,
     attendees: &[String],
 ) -> String {
-    let norm_dt = |s: &str| -> String {
-        let clean = s.trim().replace(['-', ':'], "");
-        if clean.len() == 8 {
-            clean
-        } else {
-            clean
-        }
-    };
+    let norm_dt = |s: &str| -> String { s.trim().replace(['-', ':'], "") };
     let mut out = String::new();
     out.push_str("BEGIN:VCALENDAR\r\n");
     out.push_str("VERSION:2.0\r\n");
@@ -219,59 +228,78 @@ pub fn create_ics_event(
 
 // ==================== vCard (.vcf) ====================
 
-pub fn parse_vcf(bytes: &[u8]) -> Result<Vec<VCardContact>, String> {
-    let text = String::from_utf8_lossy(bytes);
-    let lines = unfold_rfc_lines(&text);
-    let mut contacts = Vec::new();
-    let mut in_card = false;
-    let mut cur = VCardContact {
+fn vcard_to_contact(card: &VCard) -> VCardContact {
+    let mut contact = VCardContact {
         full_name: String::new(),
         org: None,
         title: None,
         emails: Vec::new(),
         phones: Vec::new(),
     };
-
-    for line in lines {
-        if line.eq_ignore_ascii_case("BEGIN:VCARD") {
-            in_card = true;
-            cur = VCardContact {
-                full_name: String::new(),
-                org: None,
-                title: None,
-                emails: Vec::new(),
-                phones: Vec::new(),
-            };
-            continue;
-        }
-        if line.eq_ignore_ascii_case("END:VCARD") {
-            if in_card {
-                contacts.push(cur.clone());
-                in_card = false;
+    for entry in &card.entries {
+        match entry.name {
+            VCardProperty::Fn => {
+                if let Some(v) = entry.values.first().and_then(|v| v.as_text()) {
+                    contact.full_name = v.trim().to_string();
+                }
             }
-            continue;
+            VCardProperty::Org => {
+                let parts: Vec<&str> = entry
+                    .values
+                    .iter()
+                    .flat_map(|v| match v {
+                        VCardValue::Component(items) => items.iter().map(String::as_str).collect(),
+                        other => other.as_text().into_iter().collect::<Vec<_>>(),
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !parts.is_empty() {
+                    contact.org = Some(parts.join("; "));
+                }
+            }
+            VCardProperty::Title => {
+                if let Some(v) = entry.values.first().and_then(|v| v.as_text()) {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        contact.title = Some(t.to_string());
+                    }
+                }
+            }
+            VCardProperty::Email => {
+                for v in &entry.values {
+                    if let Some(s) = v.as_text() {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            contact.emails.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+            VCardProperty::Tel => {
+                for v in &entry.values {
+                    if let Some(s) = v.as_text() {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            contact.phones.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        if !in_card {
-            continue;
-        }
-        let Some((lhs, val)) = line.split_once(':') else {
-            continue;
-        };
-        let prop = lhs
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let clean = val.trim().to_string();
-        match prop.as_str() {
-            "FN" => cur.full_name = unescape_ics_text(&clean),
-            "ORG" => cur.org = Some(clean.trim_end_matches(';').to_string()),
-            "TITLE" => cur.title = Some(unescape_ics_text(&clean)),
-            "EMAIL" if !clean.is_empty() => cur.emails.push(clean),
-            "TEL" if !clean.is_empty() => cur.phones.push(clean),
+    }
+    contact
+}
+
+pub fn parse_vcf(bytes: &[u8]) -> Result<Vec<VCardContact>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut parser = CalCardParser::new(&text);
+    let mut contacts = Vec::new();
+    loop {
+        match parser.entry() {
+            Entry::VCard(card) => contacts.push(vcard_to_contact(&card)),
+            Entry::Eof => break,
             _ => {}
         }
     }
@@ -344,11 +372,19 @@ pub fn run_ical(args: &[String]) -> Result<i32, String> {
         "events" | "list" | "info" => {
             let mut file: Option<String> = None;
             let mut json = false;
-            for a in &args[1..] {
-                match a.as_str() {
-                    "--json" => json = true,
-                    s if !s.starts_with('-') || s == "-" => file = Some(s.to_string()),
-                    other => return Err(format!("ical events: unknown option '{other}'")),
+            let mut parser = lexopt::Parser::from_args(&args[1..]);
+            while let Some(arg) = parser
+                .next()
+                .map_err(|e| format!("ical events: {e}"))?
+            {
+                match arg {
+                    Short('h') | Long("help") => {
+                        print_ical_help();
+                        return Ok(0);
+                    }
+                    Long("json") => json = true,
+                    Value(val) => file = Some(lexopt_val_str(val)?),
+                    other => return Err(format!("ical events: {}", other.unexpected())),
                 }
             }
             let path = file.ok_or_else(|| "ical events: missing input .ics file".to_string())?;
@@ -376,14 +412,23 @@ pub fn run_ical(args: &[String]) -> Result<i32, String> {
         "conflicts" => {
             let mut file: Option<String> = None;
             let mut json = false;
-            for a in &args[1..] {
-                match a.as_str() {
-                    "--json" => json = true,
-                    s if !s.starts_with('-') || s == "-" => file = Some(s.to_string()),
-                    other => return Err(format!("ical conflicts: unknown option '{other}'")),
+            let mut parser = lexopt::Parser::from_args(&args[1..]);
+            while let Some(arg) = parser
+                .next()
+                .map_err(|e| format!("ical conflicts: {e}"))?
+            {
+                match arg {
+                    Short('h') | Long("help") => {
+                        print_ical_help();
+                        return Ok(0);
+                    }
+                    Long("json") => json = true,
+                    Value(val) => file = Some(lexopt_val_str(val)?),
+                    other => return Err(format!("ical conflicts: {}", other.unexpected())),
                 }
             }
-            let path = file.ok_or_else(|| "ical conflicts: missing input .ics file".to_string())?;
+            let path =
+                file.ok_or_else(|| "ical conflicts: missing input .ics file".to_string())?;
             let bytes = read_input_bytes(&path)?;
             let events = parse_ics(&bytes)?;
             let conflicts = detect_conflicts(&events);
@@ -414,22 +459,29 @@ pub fn run_ical(args: &[String]) -> Result<i32, String> {
             let mut location: Option<String> = None;
             let mut description: Option<String> = None;
             let mut attendees: Vec<String> = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--summary" => summary = next_arg(args, &mut i)?.to_string(),
-                    "--start" => start = next_arg(args, &mut i)?.to_string(),
-                    "--end" => end = Some(next_arg(args, &mut i)?.to_string()),
-                    "--location" => location = Some(next_arg(args, &mut i)?.to_string()),
-                    "--description" => description = Some(next_arg(args, &mut i)?.to_string()),
-                    "--attendee" => attendees.push(next_arg(args, &mut i)?.to_string()),
-                    "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-                    s if !s.starts_with('-') => out_path = Some(s.to_string()),
-                    other => return Err(format!("ical create: unknown option '{other}'")),
+            let mut parser = lexopt::Parser::from_args(&args[1..]);
+            while let Some(arg) = parser
+                .next()
+                .map_err(|e| format!("ical create: {e}"))?
+            {
+                match arg {
+                    Short('h') | Long("help") => {
+                        print_ical_help();
+                        return Ok(0);
+                    }
+                    Long("summary") => summary = lexopt_next_str(&mut parser)?,
+                    Long("start") => start = lexopt_next_str(&mut parser)?,
+                    Long("end") => end = Some(lexopt_next_str(&mut parser)?),
+                    Long("location") => location = Some(lexopt_next_str(&mut parser)?),
+                    Long("description") => description = Some(lexopt_next_str(&mut parser)?),
+                    Long("attendee") => attendees.push(lexopt_next_str(&mut parser)?),
+                    Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+                    Value(val) => out_path = Some(lexopt_val_str(val)?),
+                    other => return Err(format!("ical create: {}", other.unexpected())),
                 }
-                i += 1;
             }
-            let dest = out_path.ok_or_else(|| "ical create: missing output .ics path".to_string())?;
+            let dest =
+                out_path.ok_or_else(|| "ical create: missing output .ics path".to_string())?;
             if summary.is_empty() || start.is_empty() {
                 return Err("ical create: --summary and --start are required".to_string());
             }
@@ -467,18 +519,21 @@ pub fn run_vcf(args: &[String]) -> Result<i32, String> {
         "text".to_string()
     };
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--dedup" => dedup = true,
-            "-f" | "--format" => fmt = next_arg(rest, &mut i)?.to_ascii_lowercase(),
-            "--json" => fmt = "json".to_string(),
-            "--csv" => fmt = "csv".to_string(),
-            "-o" | "--output" => out = Some(next_arg(rest, &mut i)?.to_string()),
-            s if !s.starts_with('-') || s == "-" => file = Some(s.to_string()),
-            other => return Err(format!("vcf: unknown option '{other}'")),
+    let mut parser = lexopt::Parser::from_args(rest);
+    while let Some(arg) = parser.next().map_err(|e| format!("vcf: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
+                print_vcf_help();
+                return Ok(0);
+            }
+            Long("dedup") => dedup = true,
+            Short('f') | Long("format") => fmt = lexopt_next_str(&mut parser)?.to_ascii_lowercase(),
+            Long("json") => fmt = "json".to_string(),
+            Long("csv") => fmt = "csv".to_string(),
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("vcf: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "vcf: missing input .vcf file".to_string())?;
     let bytes = read_input_bytes(&path)?;

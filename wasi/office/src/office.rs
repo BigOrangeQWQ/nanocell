@@ -1,7 +1,10 @@
+use lexopt::prelude::*;
 use serde::Serialize;
 
 use crate::detect::{OfficeFormat, detect_format};
-use crate::util::{extract_zip_media, next_arg, read_input_bytes, write_text_output};
+use crate::util::{
+    extract_zip_media, lexopt_next_str, lexopt_val_str, read_input_bytes, write_text_output,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,15 +46,19 @@ pub fn run_office(args: &[String]) -> Result<i32, String> {
 pub fn run_office_info(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut json = false;
-    for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| format!("office info: {e}"))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: office info <file> [--json]\n")?;
                 return Ok(0);
             }
-            "--json" => json = true,
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("office info: unknown option '{other}'")),
+            Long("json") => json = true,
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("office info: {}", other.unexpected())),
         }
     }
     let path = file.ok_or_else(|| "office info: missing input file".to_string())?;
@@ -146,29 +153,29 @@ pub fn run_office2md(args: &[String]) -> Result<i32, String> {
     let mut extract_images: Option<String> = None;
     let mut json = false;
     let mut out: Option<String> = None;
-    let mut i = 0;
+    let mut parser = lexopt::Parser::from_args(args);
 
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| format!("office2md: {e}"))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: office2md <file> [--pages 1-5] [--slides 1-3] [--sheet <name|idx>] [--extract-images <dir>] [--json] [-o <out>]\n",
                 )?;
                 return Ok(0);
             }
-            "--pages" => pages = Some(next_arg(args, &mut i)?.to_string()),
-            "--slides" => slides = Some(next_arg(args, &mut i)?.to_string()),
-            "--sheet" | "-s" => sheet = Some(next_arg(args, &mut i)?.to_string()),
-            "--extract-images" => {
-                extract_images = Some(next_arg(args, &mut i)?.to_string())
-            }
-            "--json" => json = true,
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("office2md: unknown option '{other}'")),
+            Long("pages") => pages = Some(lexopt_next_str(&mut parser)?),
+            Long("slides") => slides = Some(lexopt_next_str(&mut parser)?),
+            Long("sheet") | Short('s') => sheet = Some(lexopt_next_str(&mut parser)?),
+            Long("extract-images") => extract_images = Some(lexopt_next_str(&mut parser)?),
+            Long("json") => json = true,
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("office2md: {}", other.unexpected())),
         }
-        i += 1;
     }
 
     let path = file.ok_or_else(|| "office2md: missing input file".to_string())?;
