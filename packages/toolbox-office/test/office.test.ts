@@ -6,6 +6,7 @@ import {
   OFFICE_TOOLBOX_MANIFEST,
   WASM_DIR,
   listOfficeCommands,
+  office,
   registerOfficeToolbox,
   resolveOfficeWasmPath,
 } from '../src/index.js';
@@ -290,4 +291,161 @@ describe('@nanocell/toolbox-office', () => {
       }
     }
   );
+
+  it(
+    'supports PDF watermark & transparent PNG stamp, Excel merge & split, and office2md for HTML/RTF/ODT',
+    { timeout: 60_000 },
+    async () => {
+      await using cell = createNanocell({ l3: false });
+      registerOfficeToolbox(cell);
+
+      cell.seedFiles({
+        'q1.csv': 'Dept,Amount\nEng,100\nSales,200\n',
+        'q2.csv': 'Dept,Amount\nEng,150\nHR,80\n',
+        'page.html':
+          '<!DOCTYPE html><html><head><title>Ignored</title><style>body{color:red}</style></head><body><h1>Monthly Brief</h1><p>Hello <b>World</b> &amp; team.</p><table><tr><th>Item</th><th>Qty</th></tr><tr><td>Pen</td><td>10</td></tr></table></body></html>',
+        'memo.rtf': '{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}Hello RTF\\par Second line.\\par}',
+        'contract.md': '# Service Agreement\n\nClause 1: Confidentiality.\n',
+      });
+
+      // 1. Excel merge (rows & sheets) + split (--by-col & --by sheets)
+      const xlRes = await cell.exec(`
+        set -e
+        xlsx write /work/q1.xlsx --from /work/q1.csv --sheet Data
+        xlsx write /work/q2.xlsx --from /work/q2.csv --sheet Data
+        xlsx merge /work/q1.xlsx /work/q2.xlsx -o /work/all_rows.xlsx --mode rows --sheet Data
+        xlsx read /work/all_rows.xlsx --format csv
+        echo "---SPLIT---"
+        xlsx split /work/all_rows.xlsx -o /work/by_dept --by-col Dept
+        ls /work/by_dept | sort
+        echo "---ENG---"
+        xlsx read /work/by_dept/Eng.xlsx --format csv
+      `);
+      expect(xlRes.exitCode, xlRes.stderr).toBe(0);
+      expect(xlRes.stdout).toContain('Eng,100');
+      expect(xlRes.stdout).toContain('HR,80');
+      expect(xlRes.stdout).toContain('Eng.xlsx');
+      expect(xlRes.stdout).toContain('Sales.xlsx');
+      expect(xlRes.stdout).toContain('Eng,150');
+
+      // 2. PDF watermark + PNG stamp (using qr-generated PNG as stamp image!)
+      const pdfRes = await cell.exec(`
+        set -e
+        pdf create /work/contract.pdf --from /work/contract.md --title "Agreement"
+        qr "APPROVED-2026" -o /work/seal.png --size 128
+        pdf watermark /work/contract.pdf -o /work/wm.pdf --text "CONFIDENTIAL" --opacity 0.25 --angle 45
+        pdf stamp /work/wm.pdf -o /work/signed.pdf --image /work/seal.png --pages 1 --x 420 --y 80 --width 96
+        pdf info /work/signed.pdf --json
+      `);
+      expect(pdfRes.exitCode, pdfRes.stderr).toBe(0);
+      expect(pdfRes.stdout).toContain('"pages": 1');
+      expect(cell.fs.readFile('/work/signed.pdf').length).toBeGreaterThan(
+        cell.fs.readFile('/work/contract.pdf').length
+      );
+
+      // 3. office2md for HTML and RTF
+      const convRes = await cell.exec(`
+        set -e
+        office2md /work/page.html
+        echo "---RTF---"
+        office2md /work/memo.rtf
+      `);
+      expect(convRes.exitCode, convRes.stderr).toBe(0);
+      expect(convRes.stdout).toContain('# Monthly Brief');
+      expect(convRes.stdout).toContain('Hello **World** & team.');
+      expect(convRes.stdout).toContain('| Pen | 10 |');
+      expect(convRes.stdout).toContain('Hello RTF');
+      expect(convRes.stdout).toContain('Second line.');
+    }
+  );
+
+  it(
+    'runs email (.eml), ical/vcf, chart (SVG), and image (resize/convert/img2pdf/qr)',
+    { timeout: 60_000 },
+    async () => {
+      await using cell = createNanocell({ l3: false });
+      registerOfficeToolbox(cell);
+
+      cell.seedFiles({
+        'attach.txt': 'attached-invoice-data\n',
+        'cal.ics': [
+          'BEGIN:VCALENDAR',
+          'VERSION:2.0',
+          'BEGIN:VEVENT',
+          'UID:1',
+          'SUMMARY:Design Sync',
+          'DTSTART:20261222T100000Z',
+          'DTEND:20261222T110000Z',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:2',
+          'SUMMARY:Client Call',
+          'DTSTART:20261222T103000Z',
+          'DTEND:20261222T113000Z',
+          'END:VEVENT',
+          'END:VCALENDAR',
+        ].join('\r\n'),
+        'contacts.vcf': [
+          'BEGIN:VCARD',
+          'VERSION:3.0',
+          'FN:Alice Zhang',
+          'EMAIL:alice@example.com',
+          'END:VCARD',
+          'BEGIN:VCARD',
+          'VERSION:3.0',
+          'FN:Alice Duplicate',
+          'EMAIL:ALICE@EXAMPLE.COM',
+          'END:VCARD',
+          'BEGIN:VCARD',
+          'VERSION:3.0',
+          'FN:Bob Li',
+          'EMAIL:bob@example.com',
+          'END:VCARD',
+        ].join('\r\n'),
+        'rev.csv': 'Quarter,Revenue,Profit\nQ1,100,20\nQ2,140,35\nQ3,180,50\n',
+      });
+
+      const res = await cell.exec(`
+        set -e
+        email create /work/draft.eml --from alice@acme.com --to bob@acme.com --subject "Q4 Invoice" --body "Please find attached." --attach /work/attach.txt
+        email read /work/draft.eml --format md
+        email attachments /work/draft.eml -o /work/att_out
+        cat /work/att_out/attach.txt
+        echo "---ICAL---"
+        ical conflicts /work/cal.ics --json
+        echo "---VCF---"
+        vcf list /work/contacts.vcf --dedup --format csv
+        echo "---CHART---"
+        chart bar --from /work/rev.csv --title "Q1-Q3" -o /work/bar.svg
+        chart pie --from /work/rev.csv --y Revenue -o /work/pie.svg
+        echo "---IMG---"
+        qr "https://nanocell.dev" -o /work/qr.png --size 200
+        img resize /work/qr.png -o /work/qr_small.jpg --width 100 --quality 80
+        img info /work/qr_small.jpg --json
+        img2pdf /work/qr.png /work/qr_small.jpg -o /work/scans.pdf
+        pdf info /work/scans.pdf --json
+      `);
+      expect(res.exitCode, res.stderr).toBe(0);
+      expect(res.stdout).toContain('# Q4 Invoice');
+      expect(res.stdout).toContain('attached-invoice-data');
+      expect(res.stdout).toContain('Design Sync');
+      expect(res.stdout).toContain('Client Call');
+      expect(res.stdout).toContain('Alice Zhang');
+      expect(res.stdout).not.toContain('Alice Duplicate');
+      expect(res.stdout).toContain('"width": 100');
+      expect(res.stdout).toContain('"format": "jpeg"');
+      expect(res.stdout).toContain('"pages": 2');
+
+      const barSvg = new TextDecoder().decode(cell.fs.readFile('/work/bar.svg'));
+      expect(barSvg).toContain('<svg');
+      expect(barSvg).toContain('Q1-Q3');
+    }
+  );
+
+  it('composes cleanly via functional office() plugin with createNanocell({ use })', async () => {
+    await using cell = createNanocell({ l3: false, use: [office({ include: ['pdf'] })] });
+    const res = await cell.exec('pdf --help >/dev/null && echo OK', { tier: 'l2' });
+    expect(res.exitCode, res.stderr).toBe(0);
+    expect(res.stdout.trim()).toBe('OK');
+  });
 });

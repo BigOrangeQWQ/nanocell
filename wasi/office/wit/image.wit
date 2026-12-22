@@ -1,0 +1,38 @@
+package nanocell:office@0.1.0;
+
+/// Office image utilities (inspect, resize, crop, format conversion with EXIF stripping, images-to-PDF, and QR generation).
+interface image {
+    record image-info {
+        format: string,
+        width: u32,
+        height: u32,
+        color-type: string,
+        bytes: u64,
+    }
+
+    /// Inspect format, dimensions, color type, and size of a PNG/JPEG/WebP/GIF/BMP file in VFS.
+    info: async func(path: string) -> result<image-info, string>;
+
+    /// Resize an image in VFS (aspect-preserving unless exact=true) and write to output path.
+    resize: async func(
+        path: string,
+        output: string,
+        width: option<u32>,
+        height: option<u32>,
+        exact: bool,
+        quality: option<u8>,
+    ) -> result<u64, string>;
+
+    /// Convert an image to PNG/JPEG/WebP/BMP (stripping EXIF metadata) and write to output path.
+    convert: async func(path: string, output: string, quality: option<u8>) -> result<u64, string>;
+
+    /// Combine one or more scanned/receipt images in VFS into a single multi-page PDF.
+    images-to-pdf: async func(inputs: list<string>, output: string) -> result<u32, string>;
+
+    /// Generate a QR code in SVG (or PNG if output ends with .png) and write to output path in VFS.
+    generate-qr: async func(text: string, output: string, size: option<u32>) -> result<u64, string>;
+}
+
+world image-exports {
+    export image;
+}

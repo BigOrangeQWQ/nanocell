@@ -1,4 +1,4 @@
-#[cfg(any(feature = "excel", feature = "docx", feature = "pptx"))]
+#[cfg(any(feature = "excel", feature = "docx", feature = "pptx", feature = "docconv"))]
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -9,9 +9,12 @@ pub enum OfficeFormat {
     Pptx,
     Xlsx,
     Ods,
+    Odt,
     Doc,
     Ppt,
     Xls,
+    Html,
+    Rtf,
     Unknown,
 }
 
@@ -23,9 +26,12 @@ impl OfficeFormat {
             OfficeFormat::Pptx => "pptx",
             OfficeFormat::Xlsx => "xlsx",
             OfficeFormat::Ods => "ods",
+            OfficeFormat::Odt => "odt",
             OfficeFormat::Doc => "doc",
             OfficeFormat::Ppt => "ppt",
             OfficeFormat::Xls => "xls",
+            OfficeFormat::Html => "html",
+            OfficeFormat::Rtf => "rtf",
             OfficeFormat::Unknown => "unknown",
         }
     }
@@ -43,8 +49,8 @@ pub fn detect_format(bytes: &[u8], path_hint: Option<&str>) -> OfficeFormat {
         return OfficeFormat::Pdf;
     }
 
-    // 2. ZIP container (OOXML: docx/pptx/xlsx, or OpenDocument: ods)
-    #[cfg(any(feature = "excel", feature = "docx", feature = "pptx"))]
+    // 2. ZIP container (OOXML: docx/pptx/xlsx, or OpenDocument: ods/odt)
+    #[cfg(any(feature = "excel", feature = "docx", feature = "pptx", feature = "docconv"))]
     if bytes.len() >= 4 && &bytes[..4] == b"PK\x03\x04"
         && let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes))
     {
@@ -54,6 +60,9 @@ pub fn detect_format(bytes: &[u8], path_hint: Option<&str>) -> OfficeFormat {
             let _ = mt.read_to_string(&mut s);
             if s.contains("spreadsheet") {
                 return OfficeFormat::Ods;
+            }
+            if s.contains("opendocument.text") {
+                return OfficeFormat::Odt;
             }
         }
         let mut has_word = false;
@@ -99,6 +108,26 @@ pub fn detect_format(bytes: &[u8], path_hint: Option<&str>) -> OfficeFormat {
         }
     }
 
+    // 3b. RTF (`{\rtf`) and HTML (`<!DOCTYPE html` / `<html`)
+    let trimmed_start = bytes
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let head_slice = &bytes[trimmed_start..bytes.len().min(trimmed_start + 512)];
+    if head_slice.starts_with(b"{\\rtf") {
+        return OfficeFormat::Rtf;
+    }
+    if let Ok(head_str) = std::str::from_utf8(head_slice) {
+        let lower = head_str.to_ascii_lowercase();
+        if lower.starts_with("<!doctype html")
+            || lower.starts_with("<html")
+            || lower.contains("<html ")
+            || lower.contains("<body")
+        {
+            return OfficeFormat::Html;
+        }
+    }
+
     // 4. Fallback to file extension
     if let Some(p) = path_hint
         && let Some(ext) = Path::new(p).extension().and_then(|e| e.to_str())
@@ -109,9 +138,12 @@ pub fn detect_format(bytes: &[u8], path_hint: Option<&str>) -> OfficeFormat {
             "pptx" => OfficeFormat::Pptx,
             "xlsx" | "xlsm" | "xlsb" => OfficeFormat::Xlsx,
             "ods" => OfficeFormat::Ods,
+            "odt" => OfficeFormat::Odt,
             "doc" => OfficeFormat::Doc,
             "ppt" => OfficeFormat::Ppt,
             "xls" => OfficeFormat::Xls,
+            "html" | "htm" | "xhtml" => OfficeFormat::Html,
+            "rtf" => OfficeFormat::Rtf,
             _ => OfficeFormat::Unknown,
         };
     }

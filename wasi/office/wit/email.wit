@@ -1,0 +1,44 @@
+package nanocell:office@0.1.0;
+
+/// Email (.eml / Outlook .msg) parsing, Markdown conversion, attachment extraction, and draft creation.
+interface email {
+    record attachment-info {
+        filename: string,
+        content-type: string,
+        size: u64,
+    }
+
+    record email-summary {
+        format: string,
+        sender: string,
+        to: string,
+        cc: option<string>,
+        subject: string,
+        date: option<string>,
+        body: string,
+        attachments: list<attachment-info>,
+    }
+
+    /// Parse an .eml or Outlook .msg file in the sandbox VFS and return structured headers, body, and attachment metadata.
+    parse: async func(path: string) -> result<email-summary, string>;
+
+    /// Convert an .eml or Outlook .msg file in the sandbox VFS to clean Markdown.
+    to-markdown: async func(path: string) -> result<string, string>;
+
+    /// Extract all attachments from an .eml or .msg file into a VFS directory, returning written file paths.
+    extract-attachments: async func(path: string, out-dir: string) -> result<list<string>, string>;
+
+    /// Create an RFC 5322 .eml file in the sandbox VFS with optional attachment VFS paths.
+    create: async func(
+        output: string,
+        sender: string,
+        to: string,
+        subject: string,
+        body: string,
+        attachments: list<string>,
+    ) -> result<u64, string>;
+}
+
+world email-exports {
+    export email;
+}

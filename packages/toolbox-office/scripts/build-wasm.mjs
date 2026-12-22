@@ -36,6 +36,10 @@ const COMPONENTS = [
   { id: 'pptx', bin: 'pptx', features: 'pptx', outputFile: 'pptx.wasm' },
   { id: 'pdf', bin: 'pdf', features: 'pdf', outputFile: 'pdf.wasm' },
   { id: 'office', bin: 'office', features: 'all', outputFile: 'office.wasm' },
+  { id: 'email', bin: 'email', features: 'email', outputFile: 'email.wasm' },
+  { id: 'ical', bin: 'ical', features: 'ical', outputFile: 'ical.wasm' },
+  { id: 'chart', bin: 'chart', features: 'chart', outputFile: 'chart.wasm' },
+  { id: 'image', bin: 'image', features: 'img', outputFile: 'image.wasm' },
 ];
 
 function verifyWasmBinary(filePath) {

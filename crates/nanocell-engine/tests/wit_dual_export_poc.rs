@@ -45,7 +45,9 @@ async fn wit_ptc_reflects_embedded_docs_and_invokes_values_and_streams() {
         .expect("load_wit_ptc_file");
 
     let funcs = comp.functions();
-    assert_eq!(funcs.len(), 7, "expected all 7 exported pdf WIT functions");
+    assert_eq!(funcs.len(), 9, "expected all 9 exported pdf WIT functions");
+    assert!(comp.get_function("pdf", "watermark").is_some());
+    assert!(comp.get_function("pdf", "stamp").is_some());
 
     let info_spec = comp.get_function("pdf", "info").expect("pdf.info");
     assert_eq!(info_spec.namespace, "pdf");
