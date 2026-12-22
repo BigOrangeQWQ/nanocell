@@ -30,21 +30,18 @@ use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 use wasmtime::component::types::{ComponentItem, Type};
 use wasmtime::component::{
-    Component, InstancePre, Linker, ResourceTable, Source, StreamAny, StreamConsumer, StreamReader,
-    StreamResult, Val,
+    Component, InstancePre, Linker, Source, StreamAny, StreamConsumer, StreamReader, StreamResult,
+    Val,
 };
-use wasmtime::{Engine, Result, Store, StoreContextMut, StoreLimitsBuilder};
+use wasmtime::{Engine, Result, Store, StoreContextMut};
 use wasmtime_wasi::WasiCtx;
-use wasmtime_wasi_http::WasiHttpCtx;
 
 use crate::aot::{AotCache, AotLoadStats};
 use crate::engine::{ExecAbortHandle, TimedOutcome, run_with_timeout_and_abort};
-use crate::fs_p3::{
-    DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, NanocellFsState, ProcessDevIo, SharedVfs,
-};
+use crate::fs_p3::{DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs};
 use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::registry::{
-    ChildState, NanocellHttpHooks, component_uses_initial_cwd, link_base_wasi,
+    ChildState, ChildStoreParams, build_child_store, component_uses_initial_cwd, link_base_wasi,
 };
 
 /// Custom WebAssembly Component section name that may carry raw `.wit` source text
@@ -465,50 +462,34 @@ impl WitPtcComponent {
         default_memory_limit_bytes: usize,
         opts: &WitPtcInvokeOptions,
     ) -> (Store<ChildState>, Arc<NetworkBlockTracker>) {
-        let devices = opts.devices.clone().unwrap_or(default_devices);
-        let network_policy = opts
-            .network_policy
-            .clone()
-            .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(opts.allow_network)));
         let network_blocks = Arc::new(NetworkBlockTracker::default());
-        let memory_limit = opts
-            .memory_limit_bytes
-            .unwrap_or(default_memory_limit_bytes);
-
         let mut wasi_builder = WasiCtx::builder();
         wasi_builder.initial_cwd(&opts.cwd);
         if !opts.env.is_empty() {
             wasi_builder.envs(&opts.env);
         }
-
-        let state = ChildState {
-            wasi: wasi_builder.build(),
-            table: ResourceTable::new(),
-            fs: NanocellFsState::new(
+        let store = build_child_store(
+            &self.engine,
+            ChildStoreParams {
+                wasi: wasi_builder.build(),
                 vfs,
-                devices,
-                ProcessDevIo::default(),
-                opts.device_policy.clone(),
-                opts.cwd.clone(),
-                opts.env.clone(),
-                opts.max_open_handles,
-            )
-            .with_single_root_preopen(self.uses_initial_cwd),
-            http: WasiHttpCtx::new(),
-            http_hooks: NanocellHttpHooks {
-                network_policy,
+                devices: opts.devices.clone().unwrap_or(default_devices),
+                dev_io: ProcessDevIo::default(),
+                device_policy: opts.device_policy.clone(),
+                cwd: opts.cwd.clone(),
+                env: opts.env.clone(),
+                max_open_handles: opts.max_open_handles,
+                single_root_preopen: self.uses_initial_cwd,
+                network_policy: opts
+                    .network_policy
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(opts.allow_network))),
                 network_blocks: Arc::clone(&network_blocks),
+                memory_limit_bytes: opts
+                    .memory_limit_bytes
+                    .unwrap_or(default_memory_limit_bytes),
             },
-            limits: StoreLimitsBuilder::new()
-                .memory_size(memory_limit)
-                .instances(64)
-                .tables(64)
-                .build(),
-        };
-
-        let mut store = Store::new(&self.engine, state);
-        store.limiter(|s| &mut s.limits);
-        store.epoch_deadline_async_yield_and_update(1);
+        );
         (store, network_blocks)
     }
 
@@ -718,13 +699,21 @@ impl WitPtcComponent {
 
 // --- Zero-boxing WASI 0.3 Stream Consumers ---
 
-struct BytesCollectConsumer {
-    buf: Arc<Mutex<Vec<u8>>>,
-    max_bytes: usize,
+struct CollectConsumer<T> {
+    items: Arc<Mutex<Vec<T>>>,
+    limit: usize,
     done: Option<oneshot::Sender<()>>,
 }
 
-impl<D> StreamConsumer<D> for BytesCollectConsumer {
+impl<T> Drop for CollectConsumer<T> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.done.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl<D> StreamConsumer<D> for CollectConsumer<u8> {
     type Item = u8;
 
     fn poll_consume(
@@ -738,9 +727,8 @@ impl<D> StreamConsumer<D> for BytesCollectConsumer {
         let chunk = direct.remaining()?;
         let n = chunk.len();
         if n > 0 {
-            if let Ok(mut guard) = self.buf.lock() {
-                let avail = self.max_bytes.saturating_sub(guard.len());
-                let take = n.min(avail);
+            if let Ok(mut guard) = self.items.lock() {
+                let take = n.min(self.limit.saturating_sub(guard.len()));
                 if take > 0 {
                     guard.extend_from_slice(&chunk[..take]);
                 }
@@ -751,21 +739,7 @@ impl<D> StreamConsumer<D> for BytesCollectConsumer {
     }
 }
 
-impl Drop for BytesCollectConsumer {
-    fn drop(&mut self) {
-        if let Some(tx) = self.done.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-struct StringsCollectConsumer {
-    items: Arc<Mutex<Vec<String>>>,
-    max_items: usize,
-    done: Option<oneshot::Sender<()>>,
-}
-
-impl<D> StreamConsumer<D> for StringsCollectConsumer {
+impl<D> StreamConsumer<D> for CollectConsumer<String> {
     type Item = String;
 
     fn poll_consume(
@@ -780,23 +754,33 @@ impl<D> StreamConsumer<D> for StringsCollectConsumer {
         if !batch.is_empty()
             && let Ok(mut guard) = self.items.lock()
         {
-            for item in batch {
-                if guard.len() >= self.max_items {
-                    break;
-                }
-                guard.push(item);
-            }
+            let avail = self.limit.saturating_sub(guard.len());
+            guard.extend(batch.into_iter().take(avail));
         }
         Poll::Ready(Ok(StreamResult::Completed))
     }
 }
 
-impl Drop for StringsCollectConsumer {
-    fn drop(&mut self) {
-        if let Some(tx) = self.done.take() {
-            let _ = tx.send(());
-        }
-    }
+async fn collect_stream<T>(
+    accessor: &wasmtime::component::Accessor<ChildState>,
+    stream_any: StreamAny,
+    limit: usize,
+) -> Result<Vec<T>>
+where
+    T: wasmtime::component::Lift + Send + 'static,
+    CollectConsumer<T>: StreamConsumer<ChildState, Item = T>,
+{
+    let reader = stream_any.try_into_stream_reader::<T>()?;
+    let items = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = oneshot::channel();
+    let consumer = CollectConsumer {
+        items: Arc::clone(&items),
+        limit,
+        done: Some(tx),
+    };
+    accessor.with(|mut s| reader.pipe(&mut s, consumer))?;
+    let _ = rx.await;
+    Ok(std::mem::take(&mut *items.lock().unwrap()))
 }
 
 async fn drain_stream_any(
@@ -806,36 +790,16 @@ async fn drain_stream_any(
     max_bytes: usize,
 ) -> Result<WitPtcValue> {
     match elem_ty {
-        Some(Type::U8) => {
-            let reader = stream_any.try_into_stream_reader::<u8>()?;
-            let buf = Arc::new(Mutex::new(Vec::new()));
-            let (tx, rx) = oneshot::channel();
-            let consumer = BytesCollectConsumer {
-                buf: Arc::clone(&buf),
-                max_bytes,
-                done: Some(tx),
-            };
-            accessor.with(|mut s| reader.pipe(&mut s, consumer))?;
-            let _ = rx.await;
-            let bytes = std::mem::take(&mut *buf.lock().unwrap());
-            Ok(WitPtcValue::Binary(bytes))
-        }
-        Some(Type::String) => {
-            let reader = stream_any.try_into_stream_reader::<String>()?;
-            let items = Arc::new(Mutex::new(Vec::new()));
-            let (tx, rx) = oneshot::channel();
-            let consumer = StringsCollectConsumer {
-                items: Arc::clone(&items),
-                max_items: DEFAULT_MAX_STREAM_ITEMS,
-                done: Some(tx),
-            };
-            accessor.with(|mut s| reader.pipe(&mut s, consumer))?;
-            let _ = rx.await;
-            let collected = std::mem::take(&mut *items.lock().unwrap());
-            Ok(WitPtcValue::Json(Value::Array(
-                collected.into_iter().map(Value::String).collect(),
-            )))
-        }
+        Some(Type::U8) => Ok(WitPtcValue::Binary(
+            collect_stream::<u8>(accessor, stream_any, max_bytes).await?,
+        )),
+        Some(Type::String) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<String>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        ))),
         other => Err(wasmtime::format_err!(
             "unsupported dynamic stream element type: {other:?}"
         )),
@@ -907,51 +871,53 @@ fn format_wit_error_val(val: Val) -> String {
     }
 }
 
+fn f64_to_json(f: f64) -> Value {
+    serde_json::Number::from_f64(f)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
 /// Convert a Wasmtime [`Val`] into a structured [`serde_json::Value`] (`kebab-case` record keys
 /// normalized to `snake_case` for ergonomic JS/Python access).
 pub fn wit_val_to_json(val: Val) -> Value {
     match val {
         Val::Bool(b) => Value::Bool(b),
-        Val::S8(n) => Value::from(n),
-        Val::U8(n) => Value::from(n),
-        Val::S16(n) => Value::from(n),
-        Val::U16(n) => Value::from(n),
-        Val::S32(n) => Value::from(n),
-        Val::U32(n) => Value::from(n),
-        Val::S64(n) => Value::from(n),
-        Val::U64(n) => Value::from(n),
-        Val::Float32(f) => serde_json::Number::from_f64(f as f64)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        Val::Float64(f) => serde_json::Number::from_f64(f)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
+        Val::S8(n) => n.into(),
+        Val::U8(n) => n.into(),
+        Val::S16(n) => n.into(),
+        Val::U16(n) => n.into(),
+        Val::S32(n) => n.into(),
+        Val::U32(n) => n.into(),
+        Val::S64(n) => n.into(),
+        Val::U64(n) => n.into(),
+        Val::Float32(f) => f64_to_json(f as f64),
+        Val::Float64(f) => f64_to_json(f),
         Val::Char(c) => Value::String(c.to_string()),
-        Val::String(s) => Value::String(s),
-        Val::List(items) => Value::Array(items.into_iter().map(wit_val_to_json).collect()),
-        Val::Tuple(items) => Value::Array(items.into_iter().map(wit_val_to_json).collect()),
-        Val::Record(fields) => {
-            let mut map = Map::new();
-            for (k, v) in fields {
-                map.insert(kebab_to_snake(&k), wit_val_to_json(v));
-            }
-            Value::Object(map)
+        Val::String(s) | Val::Enum(s) => Value::String(s),
+        Val::List(items) | Val::Tuple(items) | Val::FixedLengthList(items) => {
+            Value::Array(items.into_iter().map(wit_val_to_json).collect())
         }
-        Val::Map(entries) => {
-            let mut map = Map::new();
-            for (k, v) in entries {
-                let key = match k {
-                    Val::String(s) => s,
-                    other => wit_val_to_json(other).to_string(),
-                };
-                map.insert(key, wit_val_to_json(v));
-            }
-            Value::Object(map)
-        }
-        Val::Enum(case) => Value::String(case),
+        Val::Record(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| (kebab_to_snake(&k), wit_val_to_json(v)))
+                .collect(),
+        ),
+        Val::Map(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| {
+                    let key = match k {
+                        Val::String(s) => s,
+                        other => wit_val_to_json(other).to_string(),
+                    };
+                    (key, wit_val_to_json(v))
+                })
+                .collect(),
+        ),
         Val::Flags(flags) => Value::Array(flags.into_iter().map(Value::String).collect()),
-        Val::Option(Some(inner)) => wit_val_to_json(*inner),
-        Val::Option(None) => Value::Null,
+        Val::Option(Some(inner)) | Val::Result(Ok(Some(inner))) => wit_val_to_json(*inner),
+        Val::Option(None) | Val::Result(Ok(None)) => Value::Null,
         Val::Variant(tag, payload) => {
             let mut map = Map::new();
             map.insert("tag".to_string(), Value::String(tag));
@@ -960,17 +926,12 @@ pub fn wit_val_to_json(val: Val) -> Value {
             }
             Value::Object(map)
         }
-        Val::Result(Ok(Some(v))) => wit_val_to_json(*v),
-        Val::Result(Ok(None)) => Value::Null,
         Val::Result(Err(Some(e))) => {
             let mut map = Map::new();
             map.insert("error".to_string(), wit_val_to_json(*e));
             Value::Object(map)
         }
         Val::Result(Err(None)) => Value::Bool(false),
-        Val::FixedLengthList(items) => {
-            Value::Array(items.into_iter().map(wit_val_to_json).collect())
-        }
         Val::Resource(_) | Val::Future(_) | Val::Stream(_) | Val::ErrorContext(_) => Value::Null,
     }
 }
@@ -1017,6 +978,22 @@ fn extract_binary_from_json_or_slot(
     }
 }
 
+fn wrap_stream<T>(
+    store: &mut Store<ChildState>,
+    items: Vec<T>,
+    label: &str,
+) -> Result<Val, String>
+where
+    T: wasmtime::component::Lower + wasmtime::component::Lift + Send + Sync + 'static,
+    Vec<T>: wasmtime::component::StreamProducer<ChildState, Item = T>,
+{
+    let reader = StreamReader::new(&mut *store, items)
+        .map_err(|e| format!("create {label}: {e}"))?;
+    StreamAny::try_from_stream_reader(&mut *store, reader)
+        .map(Val::Stream)
+        .map_err(|e| format!("wrap {label}: {e}"))
+}
+
 fn json_to_wit_val(
     store: &mut Store<ChildState>,
     raw: Option<&Value>,
@@ -1039,11 +1016,7 @@ fn json_to_wit_val(
         return match st.ty() {
             Some(Type::U8) => {
                 let bytes = extract_binary_from_json_or_slot(raw, binary_slot)?;
-                let reader = StreamReader::new(&mut *store, bytes)
-                    .map_err(|e| format!("create stream<u8>: {e}"))?;
-                let any = StreamAny::try_from_stream_reader(&mut *store, reader)
-                    .map_err(|e| format!("wrap stream<u8>: {e}"))?;
-                Ok(Val::Stream(any))
+                wrap_stream(store, bytes, "stream<u8>")
             }
             Some(Type::String) => {
                 let arr = raw
@@ -1057,11 +1030,7 @@ fn json_to_wit_val(
                             .ok_or_else(|| "expected string item in stream<string>".to_string())
                     })
                     .collect::<Result<_, _>>()?;
-                let reader = StreamReader::new(&mut *store, items)
-                    .map_err(|e| format!("create stream<string>: {e}"))?;
-                let any = StreamAny::try_from_stream_reader(&mut *store, reader)
-                    .map_err(|e| format!("wrap stream<string>: {e}"))?;
-                Ok(Val::Stream(any))
+                wrap_stream(store, items, "stream<string>")
             }
             other => Err(format!("unsupported stream parameter element type {other:?}")),
         };
@@ -1081,18 +1050,14 @@ fn json_to_wit_val(
             .as_bool()
             .map(Val::Bool)
             .ok_or_else(|| "expected boolean".to_string()),
-        Type::S8 => parse_signed(val, i8::MIN as i64, i8::MAX as i64).map(|n| Val::S8(n as i8)),
-        Type::S16 => {
-            parse_signed(val, i16::MIN as i64, i16::MAX as i64).map(|n| Val::S16(n as i16))
-        }
-        Type::S32 => {
-            parse_signed(val, i32::MIN as i64, i32::MAX as i64).map(|n| Val::S32(n as i32))
-        }
-        Type::S64 => parse_signed(val, i64::MIN, i64::MAX).map(Val::S64),
-        Type::U8 => parse_unsigned(val, u8::MAX as u64).map(|n| Val::U8(n as u8)),
-        Type::U16 => parse_unsigned(val, u16::MAX as u64).map(|n| Val::U16(n as u16)),
-        Type::U32 => parse_unsigned(val, u32::MAX as u64).map(|n| Val::U32(n as u32)),
-        Type::U64 => parse_unsigned(val, u64::MAX).map(Val::U64),
+        Type::S8 => parse_int(val).map(Val::S8),
+        Type::S16 => parse_int(val).map(Val::S16),
+        Type::S32 => parse_int(val).map(Val::S32),
+        Type::S64 => parse_int(val).map(Val::S64),
+        Type::U8 => parse_uint(val).map(Val::U8),
+        Type::U16 => parse_uint(val).map(Val::U16),
+        Type::U32 => parse_uint(val).map(Val::U32),
+        Type::U64 => parse_uint(val).map(Val::U64),
         Type::Float32 => val
             .as_f64()
             .map(|f| Val::Float32(f as f32))
@@ -1215,34 +1180,28 @@ fn json_to_wit_val(
     }
 }
 
-fn parse_signed(val: &Value, min: i64, max: i64) -> Result<i64, String> {
+fn parse_int<T: TryFrom<i64>>(val: &Value) -> Result<T, String> {
     let n = val
         .as_i64()
         .or_else(|| {
             val.as_f64()
-                .filter(|f| f.fract() == 0.0 && *f >= min as f64 && *f <= max as f64)
+                .filter(|f| f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
                 .map(|f| f as i64)
         })
         .ok_or_else(|| "expected integer".to_string())?;
-    if n < min || n > max {
-        return Err(format!("integer {n} out of range [{min}, {max}]"));
-    }
-    Ok(n)
+    T::try_from(n).map_err(|_| format!("integer {n} out of range"))
 }
 
-fn parse_unsigned(val: &Value, max: u64) -> Result<u64, String> {
+fn parse_uint<T: TryFrom<u64>>(val: &Value) -> Result<T, String> {
     let n = val
         .as_u64()
         .or_else(|| {
             val.as_f64()
-                .filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= max as f64)
+                .filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= u64::MAX as f64)
                 .map(|f| f as u64)
         })
         .ok_or_else(|| "expected non-negative integer".to_string())?;
-    if n > max {
-        return Err(format!("integer {n} exceeds max {max}"));
-    }
-    Ok(n)
+    T::try_from(n).map_err(|_| format!("integer {n} out of range"))
 }
 
 // --- WIT Type -> JSON Schema Reflection ---
@@ -1539,58 +1498,14 @@ impl WitDocIndex {
 }
 
 /// Extract a named Custom Section (Section ID 0) from either a WebAssembly Component binary
-/// or an embedded Core WebAssembly Module (Component Section ID 1).
+/// or an embedded Core WebAssembly Module.
 pub fn extract_custom_section(wasm_bytes: &[u8], section_name: &str) -> Option<Vec<u8>> {
-    if wasm_bytes.len() < 8 || &wasm_bytes[..4] != b"\0asm" {
-        return None;
-    }
-    let is_component = wasm_bytes[6] == 1 && wasm_bytes[7] == 0;
-    let mut pos = 8usize;
-    while pos < wasm_bytes.len() {
-        let section_id = wasm_bytes[pos];
-        pos += 1;
-        let (sec_len, next) = read_uleb128(wasm_bytes, pos)?;
-        pos = next;
-        let end = pos.checked_add(sec_len as usize)?;
-        if end > wasm_bytes.len() {
-            return None;
-        }
-        let payload = &wasm_bytes[pos..end];
-        if section_id == 0 {
-            if let Some((name_len, name_start)) = read_uleb128(payload, 0) {
-                let name_end = name_start.checked_add(name_len as usize)?;
-                if name_end <= payload.len()
-                    && std::str::from_utf8(&payload[name_start..name_end]).ok() == Some(section_name)
-                {
-                    return Some(payload[name_end..].to_vec());
-                }
-            }
-        } else if is_component
-            && section_id == 1
-            && payload.len() >= 8
-            && &payload[..4] == b"\0asm"
-            && let Some(found) = extract_custom_section(payload, section_name)
+    for payload in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
+        let Ok(payload) = payload else { break };
+        if let wasmparser::Payload::CustomSection(reader) = payload
+            && reader.name() == section_name
         {
-            return Some(found);
-        }
-        pos = end;
-    }
-    None
-}
-
-fn read_uleb128(buf: &[u8], mut pos: usize) -> Option<(u32, usize)> {
-    let mut result = 0u32;
-    let mut shift = 0u32;
-    while pos < buf.len() {
-        let byte = buf[pos];
-        pos += 1;
-        result |= ((byte & 0x7f) as u32).checked_shl(shift)?;
-        if (byte & 0x80) == 0 {
-            return Some((result, pos));
-        }
-        shift += 7;
-        if shift > 35 {
-            return None;
+            return Some(reader.data().to_vec());
         }
     }
     None

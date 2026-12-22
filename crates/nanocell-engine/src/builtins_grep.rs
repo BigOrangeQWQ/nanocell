@@ -5,33 +5,38 @@ use nanocell_vfs::FileType;
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::builtins::{
-    drain_stdin_once, lexopt_next_str, lexopt_val_str, resolve_path, try_read_pipe_source,
+    BuiltinErr, BuiltinResult, drain_stdin_once, finish_builtin_result, lexopt_os, lexopt_str,
+    resolve_path, try_read_pipe_source,
 };
-use crate::builtins_fs::glob_match_single as glob_match;
+use crate::builtins_fs::{glob_match_single as glob_match, join_child_path, read_sorted_dir};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum PatternMode {
+    #[default]
     Basic,
     Extended,
     Fixed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum DirAction {
+    #[default]
     Read,
     Recurse,
     Skip,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum BinaryMode {
+    #[default]
     Binary,
     Text,
     WithoutMatch,
 }
 
+#[derive(Default)]
 struct GrepOptions {
     mode: PatternMode,
     ignore_case: bool,
@@ -52,7 +57,7 @@ struct GrepOptions {
     no_group_separator: bool,
     no_messages: bool,
     null_after_filename: bool,
-    label: String,
+    label: Option<String>,
     binary_mode: BinaryMode,
     dir_action: DirAction,
     dereference_recursive: bool,
@@ -66,68 +71,31 @@ struct GrepOptions {
     show_version: bool,
 }
 
-impl Default for GrepOptions {
-    fn default() -> Self {
-        Self {
-            mode: PatternMode::Basic,
-            ignore_case: false,
-            invert_match: false,
-            word_regexp: false,
-            line_regexp: false,
-            count_only: false,
-            files_with_matches: false,
-            files_without_match: false,
-            quiet: false,
-            line_number: false,
-            byte_offset: false,
-            only_matching: false,
-            with_filename: None,
-            max_count: None,
-            after_context: 0,
-            before_context: 0,
-            no_group_separator: false,
-            no_messages: false,
-            null_after_filename: false,
-            label: "(standard input)".to_string(),
-            binary_mode: BinaryMode::Binary,
-            dir_action: DirAction::Read,
-            dereference_recursive: false,
-            includes: Vec::new(),
-            excludes: Vec::new(),
-            exclude_dirs: Vec::new(),
-            patterns: Vec::new(),
-            pattern_files: Vec::new(),
-            operands: Vec::new(),
-            show_help: false,
-            show_version: false,
-        }
-    }
-}
-
-fn parse_grep_options(args: &[String]) -> Result<GrepOptions, String> {
+fn parse_grep_options(args: &[String]) -> Result<GrepOptions, BuiltinErr> {
     let mut opts = GrepOptions::default();
     let mut parser = lexopt::Parser::from_args(args.iter());
     let mut positionals: Vec<String> = Vec::new();
     let mut has_explicit_pattern = false;
 
-    let next_str = |p: &mut lexopt::Parser| lexopt_next_str(p).map_err(|e| format!("grep: {e}"));
-    let next_usize = |p: &mut lexopt::Parser, err_msg: &str| -> Result<usize, String> {
-        next_str(p)?.parse::<usize>().map_err(|_| format!("grep: {err_msg}"))
+    let next_usize = |p: &mut lexopt::Parser, err_msg: &str| -> Result<usize, BuiltinErr> {
+        lexopt_str(p)?
+            .parse::<usize>()
+            .map_err(|_| BuiltinErr::code(2, err_msg))
     };
 
-    while let Some(arg) = parser.next().map_err(|e| format!("grep: {e}"))? {
+    while let Some(arg) = parser.next().map_err(|e| BuiltinErr::code(2, e.to_string()))? {
         match arg {
             Short('E') | Long("extended-regexp") => opts.mode = PatternMode::Extended,
             Short('G') | Long("basic-regexp") => opts.mode = PatternMode::Basic,
             Short('F') | Long("fixed-strings") => opts.mode = PatternMode::Fixed,
             Short('P') | Long("perl-regexp") => opts.mode = PatternMode::Extended,
             Short('e') | Long("regexp") => {
-                let pat = next_str(&mut parser)?;
+                let pat = lexopt_str(&mut parser).map_err(|e| e.with_code(2))?;
                 has_explicit_pattern = true;
                 opts.patterns.extend(pat.split('\n').map(str::to_string));
             }
             Short('f') | Long("file") => {
-                let file = next_str(&mut parser)?;
+                let file = lexopt_str(&mut parser).map_err(|e| e.with_code(2))?;
                 has_explicit_pattern = true;
                 opts.pattern_files.push(file);
             }
@@ -148,11 +116,11 @@ fn parse_grep_options(args: &[String]) -> Result<GrepOptions, String> {
             Short('Z') | Long("null") => opts.null_after_filename = true,
             Short('a') | Long("text") => opts.binary_mode = BinaryMode::Text,
             Short('I') => opts.binary_mode = BinaryMode::WithoutMatch,
-            Long("binary-files") => match next_str(&mut parser)?.as_str() {
+            Long("binary-files") => match lexopt_str(&mut parser).map_err(|e| e.with_code(2))?.as_str() {
                 "binary" => opts.binary_mode = BinaryMode::Binary,
                 "text" => opts.binary_mode = BinaryMode::Text,
                 "without-match" => opts.binary_mode = BinaryMode::WithoutMatch,
-                other => return Err(format!("grep: unknown binary-files type '{other}'")),
+                other => return Err(BuiltinErr::code(2, format!("unknown binary-files type '{other}'"))),
             },
             Short('m') | Long("max-count") => {
                 opts.max_count = Some(next_usize(&mut parser, "invalid max count")?);
@@ -172,7 +140,9 @@ fn parse_grep_options(args: &[String]) -> Result<GrepOptions, String> {
             Long("color") | Long("colour") => {
                 let _ = parser.optional_value();
             }
-            Long("label") => opts.label = next_str(&mut parser)?,
+            Long("label") => {
+                opts.label = Some(lexopt_str(&mut parser).map_err(|e| e.with_code(2))?);
+            }
             Short('r') | Long("recursive") => {
                 opts.dir_action = DirAction::Recurse;
                 opts.dereference_recursive = false;
@@ -181,15 +151,25 @@ fn parse_grep_options(args: &[String]) -> Result<GrepOptions, String> {
                 opts.dir_action = DirAction::Recurse;
                 opts.dereference_recursive = true;
             }
-            Short('d') | Long("directories") => match next_str(&mut parser)?.as_str() {
-                "read" => opts.dir_action = DirAction::Read,
-                "recurse" => opts.dir_action = DirAction::Recurse,
-                "skip" => opts.dir_action = DirAction::Skip,
-                other => return Err(format!("grep: unknown directories method '{other}'")),
-            },
-            Long("include") => opts.includes.push(next_str(&mut parser)?),
-            Long("exclude") => opts.excludes.push(next_str(&mut parser)?),
-            Long("exclude-dir") => opts.exclude_dirs.push(next_str(&mut parser)?),
+            Short('d') | Long("directories") => {
+                match lexopt_str(&mut parser).map_err(|e| e.with_code(2))?.as_str() {
+                    "read" => opts.dir_action = DirAction::Read,
+                    "recurse" => opts.dir_action = DirAction::Recurse,
+                    "skip" => opts.dir_action = DirAction::Skip,
+                    other => {
+                        return Err(BuiltinErr::code(
+                            2,
+                            format!("unknown directories method '{other}'"),
+                        ));
+                    }
+                }
+            }
+            Long("include") => opts.includes.push(lexopt_str(&mut parser).map_err(|e| e.with_code(2))?),
+            Long("exclude") => opts.excludes.push(lexopt_str(&mut parser).map_err(|e| e.with_code(2))?),
+            Long("exclude-dir") => {
+                opts.exclude_dirs
+                    .push(lexopt_str(&mut parser).map_err(|e| e.with_code(2))?);
+            }
             Long("line-buffered") => {}
             Short('V') | Long("version") => {
                 opts.show_version = true;
@@ -199,14 +179,14 @@ fn parse_grep_options(args: &[String]) -> Result<GrepOptions, String> {
                 opts.show_help = true;
                 return Ok(opts);
             }
-            Value(val) => positionals.push(lexopt_val_str(val).map_err(|e| format!("grep: {e}"))?),
-            other => return Err(format!("grep: {}", other.unexpected())),
+            Value(val) => positionals.push(lexopt_os(val).map_err(|e| e.with_code(2))?),
+            other => return Err(BuiltinErr::code(2, other.unexpected().to_string())),
         }
     }
 
     if !has_explicit_pattern {
         if positionals.is_empty() {
-            return Err("grep: missing search pattern".to_string());
+            return Err(BuiltinErr::code(2, "missing search pattern"));
         }
         let first = positionals.remove(0);
         opts.patterns.extend(first.split('\n').map(str::to_string));
@@ -293,7 +273,7 @@ fn bre_to_ere(pat: &str) -> String {
     out
 }
 
-fn compile_patterns(opts: &GrepOptions) -> Result<Option<Regex>, String> {
+fn compile_patterns(opts: &GrepOptions) -> Result<Option<Regex>, BuiltinErr> {
     if opts.patterns.is_empty() {
         // Empty `-f` pattern file matches nothing.
         return Ok(None);
@@ -317,7 +297,7 @@ fn compile_patterns(opts: &GrepOptions) -> Result<Option<Regex>, String> {
         .case_insensitive(opts.ignore_case)
         .unicode(true)
         .build()
-        .map_err(|e| format!("grep: invalid pattern: {e}"))?;
+        .map_err(|e| BuiltinErr::code(2, format!("invalid pattern: {e}")))?;
     Ok(Some(re))
 }
 
@@ -394,14 +374,6 @@ fn matches_file_filters(basename: &str, opts: &GrepOptions) -> bool {
     true
 }
 
-fn join_display(base: &str, child: &str) -> String {
-    if base == "/" {
-        format!("/{child}")
-    } else {
-        format!("{}/{child}", base.trim_end_matches('/'))
-    }
-}
-
 fn basename_of(path: &str) -> &str {
     path.trim_end_matches('/')
         .rsplit('/')
@@ -441,7 +413,7 @@ fn iter_lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
             return None;
         }
         let start = pos;
-        match data[pos..].iter().position(|&b| b == b'\n') {
+        match memchr::memchr(b'\n', &data[pos..]) {
             Some(rel) => {
                 let line = &data[start..start + rel];
                 pos = start + rel + 1;
@@ -457,8 +429,7 @@ fn iter_lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
 }
 
 fn is_probably_binary(data: &[u8]) -> bool {
-    let check_len = data.len().min(8192);
-    data[..check_len].contains(&0)
+    memchr::memchr(0, &data[..data.len().min(8192)]).is_some()
 }
 
 struct SearchState {
@@ -476,24 +447,51 @@ fn search_buffer(
     state: &mut SearchState,
     out: &mut Vec<u8>,
 ) -> bool {
+    let emit_filename = |out: &mut Vec<u8>| {
+        out.extend_from_slice(display_name.as_bytes());
+        out.push(if opts.null_after_filename { 0 } else { b'\n' });
+    };
+    let emit_count = |out: &mut Vec<u8>, n: usize| {
+        write_prefix(
+            out,
+            display_name,
+            show_filename,
+            None,
+            None,
+            b':',
+            opts.null_after_filename,
+        );
+        out.extend_from_slice(n.to_string().as_bytes());
+        out.push(b'\n');
+    };
+    let emit_line = |out: &mut Vec<u8>,
+                     state: &mut SearchState,
+                     line_no: usize,
+                     byte_off: usize,
+                     sep: u8,
+                     content: &[u8]| {
+        write_prefix(
+            out,
+            display_name,
+            show_filename,
+            opts.line_number.then_some(line_no),
+            opts.byte_offset.then_some(byte_off),
+            sep,
+            opts.null_after_filename,
+        );
+        out.extend_from_slice(content);
+        out.push(b'\n');
+        state.printed_any_line = true;
+    };
+
     let binary = opts.max_count != Some(0)
         && opts.binary_mode != BinaryMode::Text
         && is_probably_binary(data);
     if opts.max_count == Some(0) || (binary && opts.binary_mode == BinaryMode::WithoutMatch) {
         if opts.files_without_match {
-            out.extend_from_slice(display_name.as_bytes());
-            out.push(if opts.null_after_filename { 0 } else { b'\n' });
+            emit_filename(out);
         } else if opts.count_only {
-            write_prefix(
-                out,
-                display_name,
-                show_filename,
-                None,
-                None,
-                b':',
-                opts.null_after_filename,
-            );
-            out.extend_from_slice(b"0\n");
+            emit_count(out, 0);
         }
         return false;
     }
@@ -523,26 +521,14 @@ fn search_buffer(
         }
         if opts.files_with_matches {
             if match_count > 0 {
-                out.extend_from_slice(display_name.as_bytes());
-                out.push(if opts.null_after_filename { 0 } else { b'\n' });
+                emit_filename(out);
             }
         } else if opts.files_without_match {
             if match_count == 0 {
-                out.extend_from_slice(display_name.as_bytes());
-                out.push(if opts.null_after_filename { 0 } else { b'\n' });
+                emit_filename(out);
             }
         } else if opts.count_only {
-            write_prefix(
-                out,
-                display_name,
-                show_filename,
-                None,
-                None,
-                b':',
-                opts.null_after_filename,
-            );
-            out.extend_from_slice(match_count.to_string().as_bytes());
-            out.push(b'\n');
+            emit_count(out, match_count);
         }
         return false;
     }
@@ -584,49 +570,16 @@ fn search_buffer(
                 if last_printed_line.is_some_and(|prev| ctx_no <= prev) {
                     continue;
                 }
-                write_prefix(
-                    out,
-                    display_name,
-                    show_filename,
-                    opts.line_number.then_some(ctx_no),
-                    opts.byte_offset.then_some(ctx_off),
-                    b'-',
-                    opts.null_after_filename,
-                );
-                out.extend_from_slice(ctx_line);
-                out.push(b'\n');
+                emit_line(out, state, ctx_no, ctx_off, b'-', ctx_line);
                 last_printed_line = Some(ctx_no);
-                state.printed_any_line = true;
             }
 
             if opts.only_matching && !opts.invert_match {
                 for (ms, me) in line_only_matches(re, line, opts) {
-                    write_prefix(
-                        out,
-                        display_name,
-                        show_filename,
-                        opts.line_number.then_some(line_no),
-                        opts.byte_offset.then_some(byte_off + ms),
-                        b':',
-                        opts.null_after_filename,
-                    );
-                    out.extend_from_slice(&line[ms..me]);
-                    out.push(b'\n');
-                    state.printed_any_line = true;
+                    emit_line(out, state, line_no, byte_off + ms, b':', &line[ms..me]);
                 }
             } else {
-                write_prefix(
-                    out,
-                    display_name,
-                    show_filename,
-                    opts.line_number.then_some(line_no),
-                    opts.byte_offset.then_some(byte_off),
-                    b':',
-                    opts.null_after_filename,
-                );
-                out.extend_from_slice(line);
-                out.push(b'\n');
-                state.printed_any_line = true;
+                emit_line(out, state, line_no, byte_off, b':', line);
             }
 
             last_printed_line = Some(line_no);
@@ -639,19 +592,8 @@ fn search_buffer(
             }
         } else if after_remaining > 0 {
             after_remaining -= 1;
-            write_prefix(
-                out,
-                display_name,
-                show_filename,
-                opts.line_number.then_some(line_no),
-                opts.byte_offset.then_some(byte_off),
-                b'-',
-                opts.null_after_filename,
-            );
-            out.extend_from_slice(line);
-            out.push(b'\n');
+            emit_line(out, state, line_no, byte_off, b'-', line);
             last_printed_line = Some(line_no);
-            state.printed_any_line = true;
         } else if opts.before_context > 0 {
             if before_buf.len() == opts.before_context {
                 before_buf.pop_front();
@@ -701,25 +643,44 @@ pub async fn run_grep_builtin(
     stderr_pipe: BytePipe,
     extra_fds: BTreeMap<u32, (BytePipe, bool)>,
 ) -> i32 {
-    let mut opts = match parse_grep_options(args) {
-        Ok(o) => o,
-        Err(msg) => {
-            let _ = stderr_pipe.write_all_async(format!("{msg}\n").as_bytes()).await;
-            return 2;
-        }
-    };
+    let res = run_grep_inner(
+        ctx,
+        args,
+        has_stdin,
+        stdin_was_spliced,
+        &stdin_pipe,
+        &stdout_pipe,
+        &stderr_pipe,
+        &extra_fds,
+    )
+    .await;
+    finish_builtin_result("grep", res, &stderr_pipe).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_grep_inner(
+    ctx: &ChildRunContext,
+    args: &[String],
+    has_stdin: bool,
+    stdin_was_spliced: bool,
+    stdin_pipe: &BytePipe,
+    stdout_pipe: &BytePipe,
+    stderr_pipe: &BytePipe,
+    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
+) -> BuiltinResult {
+    let mut opts = parse_grep_options(args)?;
 
     if opts.show_version {
         let _ = stdout_pipe
             .write_all_async(b"grep (nanocell native builtin) 1.0\n")
             .await;
-        return 0;
+        return Ok(0);
     }
     if opts.show_help {
         let _ = stdout_pipe
             .write_all_async(b"Usage: grep [OPTION]... PATTERNS [FILE]...\n")
             .await;
-        return 0;
+        return Ok(0);
     }
 
     // Track whether stdin has already been drained (e.g. by `-f -` or an earlier `-` operand).
@@ -731,27 +692,22 @@ pub async fn run_grep_builtin(
         let bytes = if let Some(b) = try_read_pipe_source(
             &ctx.cwd,
             &pf,
-            &stdin_pipe,
+            stdin_pipe,
             &mut stdin_consumed,
-            Some(&extra_fds),
+            Some(extra_fds),
         )
         .await
         {
             b
         } else {
             let full = resolve_path(&ctx.cwd, &pf);
-            let read_res = ctx.vfs.lock().unwrap().read_file(&full);
-            match read_res {
-                Ok(b) => b,
-                Err(e) => {
-                    if !opts.no_messages {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("grep: {pf}: {}\n", e.message).as_bytes())
-                            .await;
-                    }
-                    return 2;
+            ctx.vfs.lock().unwrap().read_file(&full).map_err(|e| {
+                if opts.no_messages {
+                    BuiltinErr::raw(2, "")
+                } else {
+                    BuiltinErr::code(2, format!("{pf}: {}", e.message))
                 }
-            }
+            })?
         };
         let text = String::from_utf8_lossy(&bytes);
         let trimmed = text.strip_suffix('\n').unwrap_or(&text);
@@ -763,20 +719,15 @@ pub async fn run_grep_builtin(
         }
     }
 
-    let regex = match compile_patterns(&opts) {
-        Ok(r) => r,
-        Err(msg) => {
-            let _ = stderr_pipe.write_all_async(format!("{msg}\n").as_bytes()).await;
-            return 2;
-        }
-    };
+    let regex = compile_patterns(&opts)?;
 
     // Resolve default operand when none supplied.
     if opts.operands.is_empty() {
         if opts.dir_action == DirAction::Recurse {
             let stdin_readable = !stdin_consumed
                 && (stdin_was_spliced || (has_stdin && stdin_pipe.peek_has_data().await));
-            opts.operands.push(if stdin_readable { "-" } else { "." }.to_string());
+            opts.operands
+                .push(if stdin_readable { "-" } else { "." }.to_string());
         } else {
             opts.operands.push("-".to_string());
         }
@@ -787,6 +738,7 @@ pub async fn run_grep_builtin(
             || (opts.dir_action == DirAction::Recurse
                 && opts.operands.first().map(String::as_str) != Some("-"))
     });
+    let stdin_label = opts.label.as_deref().unwrap_or("(standard input)");
 
     let mut state = SearchState {
         any_matched: false,
@@ -800,21 +752,21 @@ pub async fn run_grep_builtin(
         if let Some(dl) = ctx.deadline
             && std::time::Instant::now() >= dl
         {
-            return 124;
+            return Ok(124);
         }
 
         if op == "-" {
-            let data = drain_stdin_once(&stdin_pipe, &mut stdin_consumed).await;
+            let data = drain_stdin_once(stdin_pipe, &mut stdin_consumed).await;
             if search_buffer(
                 &data,
-                &opts.label,
+                stdin_label,
                 regex.as_ref(),
                 &opts,
                 show_filename,
                 &mut state,
                 &mut out_buf,
             ) {
-                return 0;
+                return Ok(0);
             }
             continue;
         }
@@ -822,9 +774,9 @@ pub async fn run_grep_builtin(
         if let Some(data) = try_read_pipe_source(
             &ctx.cwd,
             op,
-            &stdin_pipe,
+            stdin_pipe,
             &mut stdin_consumed,
-            Some(&extra_fds),
+            Some(extra_fds),
         )
         .await
         {
@@ -837,7 +789,7 @@ pub async fn run_grep_builtin(
                 &mut state,
                 &mut out_buf,
             ) {
-                return 0;
+                return Ok(0);
             }
             continue;
         }
@@ -867,7 +819,7 @@ pub async fn run_grep_builtin(
                         if let Some(dl) = ctx.deadline
                             && std::time::Instant::now() >= dl
                         {
-                            return 124;
+                            return Ok(124);
                         }
                         let visit_key = if opts.dereference_recursive {
                             ctx.vfs
@@ -881,11 +833,7 @@ pub async fn run_grep_builtin(
                         if !visited_dirs.insert(visit_key) {
                             continue;
                         }
-                        let entries = {
-                            let mut g = ctx.vfs.lock().unwrap();
-                            g.readdir(&dir_vfs)
-                        };
-                        let mut entries = match entries {
+                        let entries = match read_sorted_dir(ctx, &dir_vfs) {
                             Ok(e) => e,
                             Err(e) => {
                                 state.had_error = true;
@@ -897,13 +845,12 @@ pub async fn run_grep_builtin(
                                 continue;
                             }
                         };
-                        entries.sort_by(|a, b| a.name.cmp(&b.name));
 
                         // Push subdirectories in reverse so lexicographical order is preserved on LIFO stack.
                         let mut subdirs = Vec::new();
                         for entry in entries {
-                            let child_vfs = join_display(&dir_vfs, &entry.name);
-                            let child_disp = join_display(&dir_disp, &entry.name);
+                            let child_vfs = join_child_path(&dir_vfs, &entry.name);
+                            let child_disp = join_child_path(&dir_disp, &entry.name);
                             let ftype = if entry.file_type == FileType::Symlink {
                                 if opts.dereference_recursive {
                                     ctx.vfs
@@ -946,7 +893,7 @@ pub async fn run_grep_builtin(
                                     &mut err_buf,
                                 )
                             {
-                                return 0;
+                                return Ok(0);
                             }
                         }
                         for sub in subdirs.into_iter().rev() {
@@ -972,7 +919,7 @@ pub async fn run_grep_builtin(
                     &mut out_buf,
                     &mut err_buf,
                 ) {
-                    return 0;
+                    return Ok(0);
                 }
             }
         }
@@ -985,13 +932,13 @@ pub async fn run_grep_builtin(
         let _ = stderr_pipe.write_all_async(&err_buf).await;
     }
 
-    if state.had_error {
+    Ok(if state.had_error {
         2
     } else if state.any_matched {
         0
     } else {
         1
-    }
+    })
 }
 
 #[cfg(test)]

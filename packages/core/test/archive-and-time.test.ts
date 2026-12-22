@@ -74,6 +74,11 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
     expect(meta.wasmFiles).not.toContain('tar.wasm');
     for (const cmd of [
       'tar',
+      'zip',
+      'unzip',
+      'gzip',
+      'gunzip',
+      'zcat',
       '7z',
       '7za',
       'zstd',

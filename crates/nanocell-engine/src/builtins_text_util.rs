@@ -6,8 +6,8 @@ use nanocell_vfs::WriteFileOptions;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::builtins::{
-    BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, read_one_input, resolve_encoding,
-    resolve_path, vfs_read_bytes, vfs_write_bytes,
+    ArgAction, BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, normalize_cli_args,
+    read_one_input, resolve_encoding, resolve_path, vfs_read_bytes, vfs_write_bytes,
 };
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
@@ -359,22 +359,16 @@ pub(crate) async fn run_jo(
 
     // Preserve negative numeric literals (e.g. `jo -a -1 -2.5`) and dash-prefixed k=v tokens
     // as positional values before `--`, while delegating all flag parsing to `lexopt`.
-    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
-    let mut past_dd = false;
-    for a in args {
-        if !past_dd && a == "--" {
-            past_dd = true;
-            normalized.push(a.clone());
-        } else if !past_dd
-            && a.starts_with('-')
+    let normalized = normalize_cli_args(args, |a| {
+        if a.starts_with('-')
             && a.len() > 1
             && (a.parse::<f64>().is_ok() || a.contains('=') || a.contains('@'))
         {
-            normalized.push(format!("\0{a}"));
+            ArgAction::Replace(format!("\0{a}"), false)
         } else {
-            normalized.push(a.clone());
+            ArgAction::Pass
         }
-    }
+    });
 
     let mut parser = lexopt::Parser::from_args(normalized.iter());
     while let Some(arg) = parser.next()? {

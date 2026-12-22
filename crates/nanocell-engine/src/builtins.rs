@@ -23,6 +23,7 @@ pub(crate) fn lexopt_val_str(val: std::ffi::OsString) -> Result<String, String> 
         .map_err(|_| "invalid UTF-8 argument".to_string())
 }
 
+#[derive(Debug)]
 pub(crate) struct BuiltinErr {
     pub code: i32,
     pub msg: String,
@@ -86,6 +87,88 @@ pub(crate) fn lexopt_str(parser: &mut lexopt::Parser) -> Result<String, BuiltinE
 
 pub(crate) fn lexopt_os(val: std::ffi::OsString) -> Result<String, BuiltinErr> {
     lexopt_val_str(val).map_err(BuiltinErr::from)
+}
+
+pub(crate) enum ArgAction {
+    /// Keep token as-is.
+    Pass,
+    /// Keep token as-is and pass the next token untouched as its option value.
+    TakeValue,
+    /// Rewrite token (and optionally pass the next token untouched as its option value).
+    Replace(String, bool),
+    /// Keep this token and all remaining tokens untouched.
+    Stop,
+    /// Emit `"--"` before this token, then pass this and all remaining tokens untouched.
+    EndOptionsAndPass,
+}
+
+/// Normalize non-POSIX CLI tokens (single-dash long flags, negative operands, bare `-`)
+/// before handing the argument list to `lexopt::Parser::from_args`.
+pub(crate) fn normalize_cli_args(
+    args: &[String],
+    mut classify: impl FnMut(&str) -> ArgAction,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut past_opts = false;
+    let mut expect_val = false;
+    for a in args {
+        if past_opts || expect_val {
+            expect_val = false;
+            out.push(a.clone());
+            continue;
+        }
+        if a == "--" {
+            past_opts = true;
+            out.push(a.clone());
+            continue;
+        }
+        match classify(a) {
+            ArgAction::Pass => out.push(a.clone()),
+            ArgAction::TakeValue => {
+                expect_val = true;
+                out.push(a.clone());
+            }
+            ArgAction::Replace(s, takes_val) => {
+                expect_val = takes_val;
+                out.push(s);
+            }
+            ArgAction::Stop => {
+                past_opts = true;
+                out.push(a.clone());
+            }
+            ArgAction::EndOptionsAndPass => {
+                past_opts = true;
+                out.push("--".to_string());
+                out.push(a.clone());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) async fn finish_builtin_result(
+    err_prefix: &str,
+    res: BuiltinResult,
+    stderr_pipe: &BytePipe,
+) -> i32 {
+    match res {
+        Ok(code) => code,
+        Err(e) => {
+            if !e.msg.is_empty() {
+                let text = if e.raw {
+                    if e.msg.ends_with('\n') {
+                        e.msg
+                    } else {
+                        format!("{}\n", e.msg)
+                    }
+                } else {
+                    format!("{err_prefix}: {}\n", e.msg)
+                };
+                let _ = stderr_pipe.write_all_async(text.as_bytes()).await;
+            }
+            e.code
+        }
+    }
 }
 
 pub(crate) fn resolve_path(cwd: &str, p: &str) -> String {
@@ -191,101 +274,96 @@ pub(crate) fn resolve_encoding(name: &str) -> Option<&'static encoding_rs::Encod
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeBuiltinKind {
-    Column,
-    Rev,
-    Stat,
-    Mktemp,
-    Nl,
-    Wc,
-    Gzip,
-    Gunzip,
-    Zcat,
-    Du,
-    Df,
-    Chmod,
-    Tree,
-    File,
-    Xxd,
-    Zip,
-    Unzip,
-    Date,
-    Cal,
-    Dadd,
-    Ddiff,
-    Iconv,
-    Dos2Unix,
-    Unix2Dos,
-    Jo,
-    Gron,
-    Patch,
-    Bc,
-    Sqlite3,
-    Pwd,
-    Readlink,
-    Realpath,
+pub(crate) struct BuiltinIo<'a> {
+    pub stdin: &'a BytePipe,
+    pub stdout: &'a BytePipe,
+    pub stderr: &'a BytePipe,
+    pub extra_fds: &'a BTreeMap<u32, (BytePipe, bool)>,
 }
 
-impl NativeBuiltinKind {
-    fn err_prefix(self) -> &'static str {
-        match self {
-            Self::Column => "column",
-            Self::Rev => "rev",
-            Self::Stat => "stat",
-            Self::Mktemp => "mktemp",
-            Self::Nl => "nl",
-            Self::Wc => "wc",
-            Self::Gzip => "gzip",
-            Self::Gunzip => "gunzip",
-            Self::Zcat => "zcat",
-            Self::Du => "du",
-            Self::Df => "df",
-            Self::Chmod => "chmod",
-            Self::Tree => "tree",
-            Self::File => "file",
-            Self::Xxd => "xxd",
-            Self::Zip => "zip error",
-            Self::Unzip => "unzip",
-            Self::Date => "date",
-            Self::Cal => "cal",
-            Self::Dadd => "dadd",
-            Self::Ddiff => "ddiff",
-            Self::Iconv => "iconv",
-            Self::Dos2Unix => "dos2unix",
-            Self::Unix2Dos => "unix2dos",
-            Self::Jo => "jo",
-            Self::Gron => "gron",
-            Self::Patch => "patch",
-            Self::Bc => "bc",
-            Self::Sqlite3 => "sqlite3",
-            Self::Pwd => "pwd",
-            Self::Readlink => "readlink",
-            Self::Realpath => "realpath",
+macro_rules! define_native_builtins {
+    ($($variant:ident => $cmd:literal : |$ctx:ident, $args:ident, $io:ident| $body:expr),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum NativeBuiltinKind {
+            $($variant),+
         }
-    }
+
+        impl NativeBuiltinKind {
+            fn err_prefix(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $cmd),+
+                }
+            }
+        }
+
+        pub(crate) const ALL_NATIVE_BUILTIN_SPECS: &[(&str, NativeBuiltinKind)] = &[
+            $(($cmd, NativeBuiltinKind::$variant)),+
+        ];
+
+        async fn dispatch_native_builtin(
+            kind: NativeBuiltinKind,
+            ctx: &ChildRunContext,
+            args: &[String],
+            io: &BuiltinIo<'_>,
+        ) -> BuiltinResult {
+            match kind {
+                $(NativeBuiltinKind::$variant => {
+                    let ($ctx, $args, $io) = (ctx, args, io);
+                    $body
+                }),+
+            }
+        }
+    };
+}
+
+define_native_builtins! {
+    Column   => "column"   : |ctx, args, io| run_column(ctx, args, io).await,
+    Rev      => "rev"      : |ctx, args, io| run_rev(ctx, args, io).await,
+    Stat     => "stat"     : |ctx, args, io| run_stat(ctx, args, io.stdout, io.stderr).await,
+    Mktemp   => "mktemp"   : |ctx, args, io| run_mktemp(ctx, args, io.stdout, io.stderr).await,
+    Nl       => "nl"       : |ctx, args, io| run_nl(ctx, args, io).await,
+    Wc       => "wc"       : |ctx, args, io| run_wc(ctx, args, io).await,
+    Du       => "du"       : |ctx, args, io| crate::builtins_fs::run_du(ctx, args, io.stdout, io.stderr).await,
+    Df       => "df"       : |ctx, args, io| crate::builtins_fs::run_df(ctx, args, io.stdout, io.stderr).await,
+    Chmod    => "chmod"    : |ctx, args, io| crate::builtins_fs::run_chmod(ctx, args, io.stdout, io.stderr).await,
+    Tree     => "tree"     : |ctx, args, io| crate::builtins_fs::run_tree(ctx, args, io.stdout, io.stderr).await,
+    File     => "file"     : |ctx, args, io| crate::builtins_inspect::run_file(ctx, args, io.stdin, io.stdout).await,
+    Xxd      => "xxd"      : |ctx, args, io| crate::builtins_inspect::run_xxd(ctx, args, io.stdin, io.stdout, io.extra_fds).await,
+    Date     => "date"     : |ctx, args, io| crate::builtins_time::run_date(ctx, args, io.stdout).await,
+    Cal      => "cal"      : |ctx, args, io| crate::builtins_time::run_cal(ctx, args, io.stdout).await,
+    Dadd     => "dadd"     : |ctx, args, io| crate::builtins_time::run_dadd(ctx, args, io.stdin, io.stdout).await,
+    Ddiff    => "ddiff"    : |ctx, args, io| crate::builtins_time::run_ddiff(ctx, args, io.stdout).await,
+    Iconv    => "iconv"    : |ctx, args, io| crate::builtins_text_util::run_iconv(ctx, args, io.stdin, io.stdout).await,
+    Dos2Unix => "dos2unix" : |ctx, args, io| crate::builtins_text_util::run_line_ending_conv(false, ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Unix2Dos => "unix2dos" : |ctx, args, io| crate::builtins_text_util::run_line_ending_conv(true, ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Jo       => "jo"       : |ctx, args, io| crate::builtins_text_util::run_jo(ctx, args, io.stdin, io.stdout).await,
+    Gron     => "gron"     : |ctx, args, io| crate::builtins_text_util::run_gron(ctx, args, io.stdin, io.stdout).await,
+    Patch    => "patch"    : |ctx, args, io| crate::builtins_patch::run_patch(ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Sqlite3  => "sqlite3"  : |ctx, args, io| crate::builtins_sqlite::run_sqlite3(ctx, args, io.stdin, io.stdout).await,
+    Pwd      => "pwd"      : |ctx, args, io| run_pwd(ctx, args, io.stdout).await,
+    Readlink => "readlink" : |ctx, args, io| run_readlink(ctx, args, io.stdout, io.stderr).await,
+    Realpath => "realpath" : |ctx, args, io| run_realpath(ctx, args, io.stdout, io.stderr).await,
 }
 
 async fn read_input_sources(
     ctx: &ChildRunContext,
     files: &[String],
-    stdin_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
+    io: &BuiltinIo<'_>,
     cmd_name: &str,
-    stderr_pipe: &BytePipe,
 ) -> (Vec<Vec<u8>>, bool) {
     if files.is_empty() {
-        return (vec![stdin_pipe.drain_all_async().await], false);
+        return (vec![io.stdin.drain_all_async().await], false);
     }
     let mut outputs = Vec::with_capacity(files.len());
     let mut had_err = false;
     let mut stdin_used = false;
     for f in files {
-        match read_one_input(ctx, f, stdin_pipe, &mut stdin_used, Some(extra_fds)).await {
+        match read_one_input(ctx, f, io.stdin, &mut stdin_used, Some(io.extra_fds)).await {
             Ok((bytes, _)) => outputs.push(bytes),
             Err(e) => {
                 had_err = true;
-                let _ = stderr_pipe
+                let _ = io
+                    .stderr
                     .write_all_async(format!("{cmd_name}: {}\n", e.msg).as_bytes())
                     .await;
             }
@@ -303,163 +381,19 @@ pub async fn run_native_builtin(
     stderr_pipe: BytePipe,
     extra_fds: BTreeMap<u32, (BytePipe, bool)>,
 ) -> i32 {
-    let res: BuiltinResult = match kind {
-        NativeBuiltinKind::Column => {
-            run_column(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Rev => {
-            run_rev(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Stat => run_stat(ctx, args, &stdout_pipe, &stderr_pipe).await,
-        NativeBuiltinKind::Mktemp => run_mktemp(ctx, args, &stdout_pipe, &stderr_pipe).await,
-        NativeBuiltinKind::Nl => {
-            run_nl(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Wc => {
-            run_wc(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Gzip => {
-            run_gzip_family(
-                GzipFlavor::Gzip,
-                ctx,
-                args,
-                &stdin_pipe,
-                &stdout_pipe,
-                &stderr_pipe,
-                &extra_fds,
-            )
-            .await
-        }
-        NativeBuiltinKind::Gunzip => {
-            run_gzip_family(
-                GzipFlavor::Gunzip,
-                ctx,
-                args,
-                &stdin_pipe,
-                &stdout_pipe,
-                &stderr_pipe,
-                &extra_fds,
-            )
-            .await
-        }
-        NativeBuiltinKind::Zcat => {
-            run_gzip_family(
-                GzipFlavor::Zcat,
-                ctx,
-                args,
-                &stdin_pipe,
-                &stdout_pipe,
-                &stderr_pipe,
-                &extra_fds,
-            )
-            .await
-        }
-        NativeBuiltinKind::Du => {
-            crate::builtins_fs::run_du(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Df => {
-            crate::builtins_fs::run_df(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Chmod => {
-            crate::builtins_fs::run_chmod(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Tree => {
-            crate::builtins_fs::run_tree(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::File => {
-            crate::builtins_inspect::run_file(ctx, args, &stdin_pipe, &stdout_pipe).await
-        }
-        NativeBuiltinKind::Xxd => {
-            crate::builtins_inspect::run_xxd(ctx, args, &stdin_pipe, &stdout_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Zip => {
-            crate::builtins_zip::run_zip(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Unzip => {
-            crate::builtins_zip::run_unzip(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Date => crate::builtins_time::run_date(ctx, args, &stdout_pipe).await,
-        NativeBuiltinKind::Cal => crate::builtins_time::run_cal(ctx, args, &stdout_pipe).await,
-        NativeBuiltinKind::Dadd => {
-            crate::builtins_time::run_dadd(ctx, args, &stdin_pipe, &stdout_pipe).await
-        }
-        NativeBuiltinKind::Ddiff => crate::builtins_time::run_ddiff(ctx, args, &stdout_pipe).await,
-        NativeBuiltinKind::Iconv => {
-            crate::builtins_text_util::run_iconv(ctx, args, &stdin_pipe, &stdout_pipe).await
-        }
-        NativeBuiltinKind::Dos2Unix => {
-            crate::builtins_text_util::run_line_ending_conv(
-                false,
-                ctx,
-                args,
-                &stdin_pipe,
-                &stdout_pipe,
-                &stderr_pipe,
-            )
-            .await
-        }
-        NativeBuiltinKind::Unix2Dos => {
-            crate::builtins_text_util::run_line_ending_conv(
-                true,
-                ctx,
-                args,
-                &stdin_pipe,
-                &stdout_pipe,
-                &stderr_pipe,
-            )
-            .await
-        }
-        NativeBuiltinKind::Jo => {
-            crate::builtins_text_util::run_jo(ctx, args, &stdin_pipe, &stdout_pipe).await
-        }
-        NativeBuiltinKind::Gron => {
-            crate::builtins_text_util::run_gron(ctx, args, &stdin_pipe, &stdout_pipe).await
-        }
-        NativeBuiltinKind::Patch => {
-            crate::builtins_patch::run_patch(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
-                .await
-        }
-        NativeBuiltinKind::Bc => {
-            crate::builtins_bc::run_bc(ctx, args, &stdin_pipe, &stdout_pipe).await
-        }
-        NativeBuiltinKind::Sqlite3 => {
-            crate::builtins_sqlite::run_sqlite3(ctx, args, &stdin_pipe, &stdout_pipe).await
-        }
-        NativeBuiltinKind::Pwd => run_pwd(ctx, args, &stdout_pipe).await,
-        NativeBuiltinKind::Readlink => run_readlink(ctx, args, &stdout_pipe, &stderr_pipe).await,
-        NativeBuiltinKind::Realpath => run_realpath(ctx, args, &stdout_pipe, &stderr_pipe).await,
+    let io = BuiltinIo {
+        stdin: &stdin_pipe,
+        stdout: &stdout_pipe,
+        stderr: &stderr_pipe,
+        extra_fds: &extra_fds,
     };
-
-    match res {
-        Ok(code) => code,
-        Err(e) => {
-            if !e.msg.is_empty() {
-                let text = if e.raw {
-                    if e.msg.ends_with('\n') {
-                        e.msg
-                    } else {
-                        format!("{}\n", e.msg)
-                    }
-                } else {
-                    format!("{}: {}\n", kind.err_prefix(), e.msg)
-                };
-                let _ = stderr_pipe.write_all_async(text.as_bytes()).await;
-            }
-            e.code
-        }
-    }
+    let res = dispatch_native_builtin(kind, ctx, args, &io).await;
+    finish_builtin_result(kind.err_prefix(), res, &stderr_pipe).await
 }
 
 // ==================== `column` ====================
 
-async fn run_column(
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> BuiltinResult {
+async fn run_column(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut table_mode = false;
     let mut sep_chars: Option<String> = None;
     let mut out_sep = "  ".to_string();
@@ -488,8 +422,7 @@ async fn run_column(
         }
     }
 
-    let (inputs, had_err) =
-        read_input_sources(ctx, &files, stdin_pipe, extra_fds, "column", stderr_pipe).await;
+    let (inputs, had_err) = read_input_sources(ctx, &files, io, "column").await;
     let mut combined = String::new();
     for bytes in inputs {
         combined.push_str(&String::from_utf8_lossy(&bytes));
@@ -499,7 +432,7 @@ async fn run_column(
     }
 
     if !table_mode {
-        let _ = stdout_pipe.write_all_async(combined.as_bytes()).await;
+        let _ = io.stdout.write_all_async(combined.as_bytes()).await;
         return Ok(if had_err { 1 } else { 0 });
     }
 
@@ -540,20 +473,13 @@ async fn run_column(
         }
         out.push('\n');
     }
-    let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+    let _ = io.stdout.write_all_async(out.as_bytes()).await;
     Ok(if had_err { 1 } else { 0 })
 }
 
 // ==================== `rev` ====================
 
-async fn run_rev(
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> BuiltinResult {
+async fn run_rev(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut files = Vec::new();
     let mut parser = lexopt::Parser::from_args(args.iter());
     while let Some(arg) = parser.next()? {
@@ -563,8 +489,7 @@ async fn run_rev(
         }
     }
 
-    let (inputs, had_err) =
-        read_input_sources(ctx, &files, stdin_pipe, extra_fds, "rev", stderr_pipe).await;
+    let (inputs, had_err) = read_input_sources(ctx, &files, io, "rev").await;
     let mut out = String::new();
     for bytes in inputs {
         let text = String::from_utf8_lossy(&bytes);
@@ -589,7 +514,7 @@ async fn run_rev(
         }
     }
     if !out.is_empty() {
-        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+        let _ = io.stdout.write_all_async(out.as_bytes()).await;
     }
     Ok(if had_err { 1 } else { 0 })
 }
@@ -980,14 +905,7 @@ async fn run_mktemp(
 
 // ==================== `nl` (GNU `nl` blank-line tab parity) ====================
 
-async fn run_nl(
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> BuiltinResult {
+async fn run_nl(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut body_style = 't';
     let mut width = 6usize;
     let mut sep = "\t".to_string();
@@ -1038,8 +956,7 @@ async fn run_nl(
         }
     }
 
-    let (inputs, had_err) =
-        read_input_sources(ctx, &files, stdin_pipe, extra_fds, "nl", stderr_pipe).await;
+    let (inputs, had_err) = read_input_sources(ctx, &files, io, "nl").await;
     let mut line_no = start_num;
     let mut out = String::new();
     for bytes in inputs {
@@ -1072,7 +989,7 @@ async fn run_nl(
         }
     }
     if !out.is_empty() {
-        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+        let _ = io.stdout.write_all_async(out.as_bytes()).await;
     }
     Ok(if had_err { 1 } else { 0 })
 }
@@ -1139,14 +1056,7 @@ fn num_digits(n: u64) -> usize {
     }
 }
 
-async fn run_wc(
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> BuiltinResult {
+async fn run_wc(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut show_lines = false;
     let mut show_words = false;
     let mut show_chars = false;
@@ -1191,13 +1101,13 @@ async fn run_wc(
 
     if files.is_empty() {
         any_non_regular = true;
-        let c = count_wc(&stdin_pipe.drain_all_async().await);
+        let c = count_wc(&io.stdin.drain_all_async().await);
         total = c;
         entries.push((None, c));
     } else {
         let mut stdin_used = false;
         for f in &files {
-            match read_one_input(ctx, f, stdin_pipe, &mut stdin_used, Some(extra_fds)).await {
+            match read_one_input(ctx, f, io.stdin, &mut stdin_used, Some(io.extra_fds)).await {
                 Ok((data, from_pipe)) => {
                     any_non_regular |= from_pipe;
                     let c = count_wc(&data);
@@ -1206,7 +1116,8 @@ async fn run_wc(
                 }
                 Err(e) => {
                     had_err = true;
-                    let _ = stderr_pipe
+                    let _ = io
+                        .stderr
                         .write_all_async(format!("wc: {}\n", e.msg).as_bytes())
                         .await;
                 }
@@ -1277,251 +1188,9 @@ async fn run_wc(
     }
 
     if !out.is_empty() {
-        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+        let _ = io.stdout.write_all_async(out.as_bytes()).await;
     }
     Ok(if had_err { 1 } else { 0 })
-}
-
-// ==================== `gzip` / `gunzip` / `zcat` ====================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GzipFlavor {
-    Gzip,
-    Gunzip,
-    Zcat,
-}
-
-fn gzip_transform(input: &[u8], decompress: bool, level: u32) -> Result<Vec<u8>, String> {
-    if decompress {
-        use flate2::read::MultiGzDecoder;
-        use std::io::Read as _;
-        if input.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut dec = MultiGzDecoder::new(input);
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out).map_err(|e| e.to_string())?;
-        Ok(out)
-    } else {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-        use std::io::Write as _;
-        let mut enc = GzEncoder::new(Vec::new(), Compression::new(level.min(9)));
-        enc.write_all(input).map_err(|e| e.to_string())?;
-        enc.finish().map_err(|e| e.to_string())
-    }
-}
-
-fn strip_gzip_suffix(path: &str) -> Option<String> {
-    for (sfx, repl) in [
-        (".gz", ""),
-        (".GZ", ""),
-        (".tgz", ".tar"),
-        (".TGZ", ".tar"),
-        (".z", ""),
-        (".Z", ""),
-    ] {
-        if let Some(stem) = path.strip_suffix(sfx)
-            && !stem.is_empty()
-        {
-            return Some(format!("{stem}{repl}"));
-        }
-    }
-    None
-}
-
-async fn run_gzip_family(
-    flavor: GzipFlavor,
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> BuiltinResult {
-    let cmd_name = match flavor {
-        GzipFlavor::Gzip => "gzip",
-        GzipFlavor::Gunzip => "gunzip",
-        GzipFlavor::Zcat => "zcat",
-    };
-
-    let mut decompress = matches!(flavor, GzipFlavor::Gunzip | GzipFlavor::Zcat);
-    let mut to_stdout = matches!(flavor, GzipFlavor::Zcat);
-    let mut keep = false;
-    let mut force = false;
-    let mut quiet = false;
-    let mut test_only = false;
-    let mut level: u32 = 6;
-    let mut files: Vec<String> = Vec::new();
-
-    let mut parser = lexopt::Parser::from_args(args.iter());
-    while let Some(arg) = parser.next()? {
-        match arg {
-            Short('d') | Long("decompress") | Long("uncompress") => decompress = true,
-            Short('c') | Long("stdout") | Long("to-stdout") => to_stdout = true,
-            Short('k') | Long("keep") => keep = true,
-            Short('f') | Long("force") => force = true,
-            Short('q') | Long("quiet") => quiet = true,
-            Short('t') | Long("test") => {
-                test_only = true;
-                decompress = true;
-            }
-            Long("fast") => level = 1,
-            Long("best") => level = 9,
-            Short(ch @ '1'..='9') => level = ch.to_digit(10).unwrap_or(6),
-            Short('n' | 'N' | 'v') | Long("no-name") | Long("name") | Long("verbose") => {}
-            Value(val) => {
-                if let Ok(s) = lexopt_val_str(val) {
-                    files.push(s);
-                }
-            }
-            other => return Err(other.unexpected().into()),
-        }
-    }
-
-    if files.is_empty() {
-        files.push("-".to_string());
-    }
-
-    let mut exit_code = 0;
-    let mut stdin_consumed = false;
-    for f in &files {
-        if f == "-" {
-            let input = drain_stdin_once(stdin_pipe, &mut stdin_consumed).await;
-            match gzip_transform(&input, decompress, level) {
-                Ok(out) => {
-                    if !test_only && !out.is_empty() {
-                        let _ = stdout_pipe.write_all_async(&out).await;
-                    }
-                }
-                Err(e) => {
-                    exit_code = 1;
-                    if !quiet {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("{cmd_name}: stdin: {e}\n").as_bytes())
-                            .await;
-                    }
-                }
-            }
-            continue;
-        }
-
-        let mut full = resolve_path(&ctx.cwd, f);
-        let mut from_extra_fd = false;
-        let input_res: Result<(Vec<u8>, Option<u32>), String> =
-            if let Some(bytes) =
-                try_read_pipe_source(&ctx.cwd, f, stdin_pipe, &mut stdin_consumed, Some(extra_fds))
-                    .await
-            {
-                from_extra_fd = true;
-                Ok((bytes, None))
-            } else if full.starts_with("/dev/fd/") {
-                Err("No such file or directory".to_string())
-            } else {
-                let mut vfs = ctx.vfs.lock().unwrap();
-                if decompress && !vfs.exists(&full) && !full.ends_with(".gz") {
-                    let with_gz = format!("{full}.gz");
-                    if vfs.exists(&with_gz) {
-                        full = with_gz;
-                    }
-                }
-                let mode = vfs.stat(&full).ok().map(|s| s.mode);
-                vfs.read_file(&full)
-                    .map(|b| (b, mode))
-                    .map_err(|e| e.message)
-            };
-
-        let (input, src_mode) = match input_res {
-            Ok(v) => v,
-            Err(msg) => {
-                exit_code = 1;
-                if !quiet {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("{cmd_name}: {f}: {msg}\n").as_bytes())
-                        .await;
-                }
-                continue;
-            }
-        };
-
-        let out = match gzip_transform(&input, decompress, level) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                exit_code = 1;
-                if !quiet {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("{cmd_name}: {f}: {e}\n").as_bytes())
-                        .await;
-                }
-                continue;
-            }
-        };
-
-        if test_only {
-            continue;
-        }
-
-        if to_stdout || from_extra_fd {
-            if !out.is_empty() {
-                let _ = stdout_pipe.write_all_async(&out).await;
-            }
-            continue;
-        }
-
-        let dst_path = if decompress {
-            match strip_gzip_suffix(&full) {
-                Some(p) => p,
-                None => {
-                    exit_code = 1;
-                    if !quiet {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("{cmd_name}: {f}: unknown suffix -- ignored\n").as_bytes(),
-                            )
-                            .await;
-                    }
-                    continue;
-                }
-            }
-        } else {
-            format!("{full}.gz")
-        };
-
-        let write_res: Result<(), String> = {
-            let mut vfs = ctx.vfs.lock().unwrap();
-            if !force && vfs.exists(&dst_path) {
-                Err(format!("{dst_path}: already exists"))
-            } else {
-                match vfs.write_file(
-                    &dst_path,
-                    &out,
-                    WriteFileOptions {
-                        mode: src_mode,
-                        recursive: false,
-                    },
-                ) {
-                    Ok(()) => {
-                        if !keep {
-                            let _ = vfs.unlink(&full);
-                        }
-                        Ok(())
-                    }
-                    Err(e) => Err(e.message),
-                }
-            }
-        };
-
-        if let Err(msg) = write_res {
-            exit_code = 1;
-            if !quiet {
-                let _ = stderr_pipe
-                    .write_all_async(format!("{cmd_name}: {msg}\n").as_bytes())
-                    .await;
-            }
-        }
-    }
-
-    Ok(exit_code)
 }
 
 // ==================== pwd / readlink / realpath ====================

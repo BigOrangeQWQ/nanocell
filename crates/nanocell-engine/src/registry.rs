@@ -14,7 +14,7 @@ use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
 
 use crate::aot::{AotCache, AotLoadStats};
-use crate::builtins::NativeBuiltinKind;
+use crate::builtins::{ALL_NATIVE_BUILTIN_SPECS, NativeBuiltinKind};
 use crate::fs_p3::{
     DevicePolicyChecker, HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo, SharedVfs,
     add_to_linker as add_fs_to_linker,
@@ -37,6 +37,7 @@ pub const DEFAULT_TOOLBOX_WASM_FILES: &[&str] = &[
     "jaq.wasm",
     "find.wasm",
     "archive.wasm",
+    "bc.wasm",
     "strings.wasm",
     "curl.wasm",
     "git.wasm",
@@ -58,17 +59,17 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
 
 /// Engine-native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity).
 pub const L2_NATIVE_BUILTIN_COMMANDS: &[&str] = &[
-    "bash", "bc", "brush", "cal", "chmod", "column", "dadd", "date", "ddiff", "df", "dos2unix",
-    "du", "env", "file", "grep", "gron", "gunzip", "gzip", "iconv", "jo", "mktemp", "nl", "patch",
-    "pwd", "readlink", "realpath", "rev", "sh", "sqlite3", "stat", "tree", "unix2dos", "unzip",
-    "wc", "which", "xargs", "xxd", "zcat", "zip",
+    "bash", "brush", "cal", "chmod", "column", "dadd", "date", "ddiff", "df", "dos2unix", "du",
+    "env", "file", "grep", "gron", "iconv", "jo", "mktemp", "nl", "patch", "pwd", "readlink",
+    "realpath", "rev", "sh", "sqlite3", "stat", "tree", "unix2dos", "wc", "which", "xargs", "xxd",
 ];
 
 /// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
 pub const L2_WASM_TOOLBOX_COMMANDS: &[&str] = &[
-    "7z", "7za", "awk", "bunzip2", "bzcat", "bzip2", "cmp", "curl", "diff", "find", "git", "http",
-    "https", "jaq", "jq", "lsar", "ouch", "rg", "sed", "strings", "tar", "tomlq", "unar", "unxz",
-    "unzstd", "wget", "xh", "xq", "xz", "xzcat", "yq", "zstd", "zstdcat",
+    "7z", "7za", "awk", "bc", "bunzip2", "bzcat", "bzip2", "cmp", "curl", "diff", "find", "git",
+    "gunzip", "gzip", "http", "https", "jaq", "jq", "lsar", "ouch", "rg", "sed", "strings", "tar",
+    "tomlq", "unar", "unxz", "unzip", "unzstd", "wget", "xh", "xq", "xz", "xzcat", "yq", "zcat",
+    "zip", "zstd", "zstdcat",
 ];
 
 /// Sorted deduplicated union of all default L2 toolbox commands.
@@ -375,6 +376,52 @@ pub struct ChildRunContext {
     pub network_blocks: Arc<NetworkBlockTracker>,
 }
 
+pub(crate) struct ChildStoreParams {
+    pub wasi: WasiCtx,
+    pub vfs: SharedVfs,
+    pub devices: Arc<VirtualDeviceRegistry>,
+    pub dev_io: ProcessDevIo,
+    pub device_policy: Option<DevicePolicyChecker>,
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub max_open_handles: usize,
+    pub single_root_preopen: bool,
+    pub network_policy: Arc<NetworkPolicy>,
+    pub network_blocks: Arc<NetworkBlockTracker>,
+    pub memory_limit_bytes: usize,
+}
+
+pub(crate) fn build_child_store(engine: &Engine, params: ChildStoreParams) -> Store<ChildState> {
+    let state = ChildState {
+        wasi: params.wasi,
+        table: ResourceTable::new(),
+        fs: NanocellFsState::new(
+            params.vfs,
+            params.devices,
+            params.dev_io,
+            params.device_policy,
+            params.cwd,
+            params.env,
+            params.max_open_handles,
+        )
+        .with_single_root_preopen(params.single_root_preopen),
+        http: WasiHttpCtx::new(),
+        http_hooks: NanocellHttpHooks {
+            network_policy: params.network_policy,
+            network_blocks: params.network_blocks,
+        },
+        limits: StoreLimitsBuilder::new()
+            .memory_size(params.memory_limit_bytes)
+            .instances(64)
+            .tables(64)
+            .build(),
+    };
+    let mut store = Store::new(engine, state);
+    store.limiter(|s| &mut s.limits);
+    store.epoch_deadline_async_yield_and_update(1);
+    store
+}
+
 pub async fn run_child_component(
     resolved: &ResolvedCommand,
     ctx: &ChildRunContext,
@@ -402,34 +449,23 @@ pub async fn run_child_component(
         extra_fds,
     };
 
-    let state = ChildState {
-        wasi: builder.build(),
-        table: ResourceTable::new(),
-        fs: NanocellFsState::new(
-            Arc::clone(&ctx.vfs),
-            Arc::clone(&ctx.devices),
+    let mut store = build_child_store(
+        &ctx.engine,
+        ChildStoreParams {
+            wasi: builder.build(),
+            vfs: Arc::clone(&ctx.vfs),
+            devices: Arc::clone(&ctx.devices),
             dev_io,
-            ctx.device_policy.clone(),
-            ctx.cwd.clone(),
-            ctx.env.clone(),
-            ctx.max_open_handles,
-        )
-        .with_single_root_preopen(resolved.uses_initial_cwd),
-        http: WasiHttpCtx::new(),
-        http_hooks: NanocellHttpHooks {
+            device_policy: ctx.device_policy.clone(),
+            cwd: ctx.cwd.clone(),
+            env: ctx.env.clone(),
+            max_open_handles: ctx.max_open_handles,
+            single_root_preopen: resolved.uses_initial_cwd,
             network_policy: Arc::clone(&ctx.network_policy),
             network_blocks: Arc::clone(&ctx.network_blocks),
+            memory_limit_bytes: ctx.memory_limit_bytes,
         },
-        limits: StoreLimitsBuilder::new()
-            .memory_size(ctx.memory_limit_bytes)
-            .instances(64)
-            .tables(64)
-            .build(),
-    };
-
-    let mut store = Store::new(&ctx.engine, state);
-    store.limiter(|s| &mut s.limits);
-    store.epoch_deadline_async_yield_and_update(1);
+    );
 
     match resolved.pre.instantiate_async(&mut store).await {
         Ok(cmd) => {
@@ -676,40 +712,7 @@ impl EngineRegistry {
         let mut g = self.entries.write().unwrap();
 
         // 0. Fast native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity)
-        for (name, kind) in [
-            ("column", NativeBuiltinKind::Column),
-            ("rev", NativeBuiltinKind::Rev),
-            ("stat", NativeBuiltinKind::Stat),
-            ("mktemp", NativeBuiltinKind::Mktemp),
-            ("nl", NativeBuiltinKind::Nl),
-            ("wc", NativeBuiltinKind::Wc),
-            ("gzip", NativeBuiltinKind::Gzip),
-            ("gunzip", NativeBuiltinKind::Gunzip),
-            ("zcat", NativeBuiltinKind::Zcat),
-            ("du", NativeBuiltinKind::Du),
-            ("df", NativeBuiltinKind::Df),
-            ("chmod", NativeBuiltinKind::Chmod),
-            ("tree", NativeBuiltinKind::Tree),
-            ("file", NativeBuiltinKind::File),
-            ("xxd", NativeBuiltinKind::Xxd),
-            ("zip", NativeBuiltinKind::Zip),
-            ("unzip", NativeBuiltinKind::Unzip),
-            ("date", NativeBuiltinKind::Date),
-            ("cal", NativeBuiltinKind::Cal),
-            ("dadd", NativeBuiltinKind::Dadd),
-            ("ddiff", NativeBuiltinKind::Ddiff),
-            ("iconv", NativeBuiltinKind::Iconv),
-            ("dos2unix", NativeBuiltinKind::Dos2Unix),
-            ("unix2dos", NativeBuiltinKind::Unix2Dos),
-            ("jo", NativeBuiltinKind::Jo),
-            ("gron", NativeBuiltinKind::Gron),
-            ("patch", NativeBuiltinKind::Patch),
-            ("bc", NativeBuiltinKind::Bc),
-            ("sqlite3", NativeBuiltinKind::Sqlite3),
-            ("pwd", NativeBuiltinKind::Pwd),
-            ("readlink", NativeBuiltinKind::Readlink),
-            ("realpath", NativeBuiltinKind::Realpath),
-        ] {
+        for &(name, kind) in ALL_NATIVE_BUILTIN_SPECS {
             g.entry(name.to_string())
                 .or_insert(BinarySpec::NativeBuiltin(kind));
         }
@@ -832,9 +835,16 @@ const TOOLBOX_SPECS: &[ToolboxSpec] = &[
         component_name: "nanocell-archive",
         multicall_argv0: None,
         commands: &[
-            "tar", "7z", "7za", "zstd", "unzstd", "zstdcat", "xz", "unxz", "xzcat", "bzip2",
-            "bunzip2", "bzcat", "ouch", "unar", "lsar",
+            "tar", "zip", "unzip", "gzip", "gunzip", "zcat", "7z", "7za", "zstd", "unzstd",
+            "zstdcat", "xz", "unxz", "xzcat", "bzip2", "bunzip2", "bzcat", "ouch", "unar", "lsar",
         ],
+        needs_http: false,
+    },
+    ToolboxSpec {
+        file: "bc.wasm",
+        component_name: "nanocell-bc",
+        multicall_argv0: None,
+        commands: &["bc"],
         needs_http: false,
     },
     ToolboxSpec {
@@ -883,4 +893,28 @@ fn is_wasm_disabled(disabled: &[String], file: &str) -> bool {
         let d = d.trim_end_matches(".wasm");
         d == stem || Some(d) == alias
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_and_toolbox_command_lists_stay_in_sync() {
+        let mut expected_native: Vec<&str> = ALL_NATIVE_BUILTIN_SPECS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["bash", "brush", "env", "grep", "sh", "which", "xargs"])
+            .collect();
+        expected_native.sort_unstable();
+        assert_eq!(L2_NATIVE_BUILTIN_COMMANDS, expected_native.as_slice());
+
+        let mut expected_wasm: Vec<&str> = TOOLBOX_SPECS
+            .iter()
+            .filter(|s| s.file != "coreutils.wasm")
+            .flat_map(|s| s.commands.iter().copied())
+            .collect();
+        expected_wasm.sort_unstable();
+        assert_eq!(L2_WASM_TOOLBOX_COMMANDS, expected_wasm.as_slice());
+    }
 }

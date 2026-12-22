@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createNanocell, getL2ToolboxMetadata, selectShellTier } from '../src/index.js';
 
 describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML ergonomics', () => {
-  it('registers iconv/dos2unix/unix2dos/jo/gron/patch/bc/sqlite3 as native builtins and yq/tomlq/xq on jaq.wasm', () => {
+  it('registers iconv/dos2unix/unix2dos/jo/gron/patch/sqlite3 as native builtins and bc/yq/tomlq/xq on wasm toolbox', () => {
     const meta = getL2ToolboxMetadata();
+    expect(meta.wasmFiles).toContain('bc.wasm');
     for (const cmd of [
       'iconv',
       'dos2unix',
@@ -11,13 +12,12 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
       'jo',
       'gron',
       'patch',
-      'bc',
       'sqlite3',
     ]) {
       expect(meta.nativeBuiltinCommands).toContain(cmd);
       expect(selectShellTier(`${cmd} --help`, 'auto', { l3Available: true })).toBe('l2');
     }
-    for (const cmd of ['jq', 'jaq', 'yq', 'tomlq', 'xq']) {
+    for (const cmd of ['bc', 'jq', 'jaq', 'yq', 'tomlq', 'xq']) {
       expect(meta.wasmToolboxCommands).toContain(cmd);
       expect(selectShellTier(`${cmd} --help`, 'auto', { l3Available: true })).toBe('l2');
     }

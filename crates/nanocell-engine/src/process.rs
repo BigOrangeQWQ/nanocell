@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -7,11 +8,14 @@ use nanocell_vfs::{FileType, VirtualDeviceRegistry, join_path, normalize_path};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle};
 use wasmtime::component::{Accessor, HasData, Linker, Resource, ResourceTable};
-use wasmtime::{Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-use crate::builtins::{lexopt_next_str, lexopt_val_str, run_native_builtin};
+use crate::builtins::{
+    ArgAction, BuiltinErr, BuiltinResult, finish_builtin_result, lexopt_next_str, lexopt_os,
+    lexopt_str, lexopt_val_str, normalize_cli_args, run_native_builtin,
+};
 use crate::builtins_grep::run_grep_builtin;
 use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo, SharedVfs};
 use crate::grep_adapter::run_rg_wrapper;
@@ -370,6 +374,102 @@ pub(crate) fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Assemble the `brush -c` wrapper script with optional `cd`, prelude `set` lines, and `set --` args.
+pub(crate) fn build_effective_bash_script(
+    cwd: &str,
+    prelude_lines: &[String],
+    pos_args: &[String],
+    body: &str,
+) -> String {
+    let mut script = String::new();
+    if cwd != "/" {
+        script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(cwd)));
+    }
+    for line in prelude_lines {
+        script.push_str(line);
+        script.push('\n');
+    }
+    if !pos_args.is_empty() {
+        script.push_str("set --");
+        for arg in pos_args {
+            script.push(' ');
+            script.push_str(&shell_single_quote(arg));
+        }
+        script.push('\n');
+    }
+    script.push_str(body);
+    script
+}
+
+pub(crate) struct BrushStoreParams {
+    pub wasi: WasiCtx,
+    pub vfs: SharedVfs,
+    pub devices: Arc<VirtualDeviceRegistry>,
+    pub dev_io: ProcessDevIo,
+    pub device_policy: Option<crate::fs_p3::DevicePolicyChecker>,
+    pub env: Vec<(String, String)>,
+    pub max_open_handles: usize,
+    pub registry: Arc<EngineRegistry>,
+    pub brush_pre: Arc<CommandPre<BrushState>>,
+    pub shell_depth: usize,
+    pub host_handler: Option<HostCommandHandler>,
+    pub native_commands: Arc<HashMap<String, Option<NativeCommandHandler>>>,
+    pub network_policy: Arc<NetworkPolicy>,
+    pub network_blocks: Arc<NetworkBlockTracker>,
+    pub max_output_bytes: usize,
+    pub memory_limit_bytes: usize,
+    pub deadline: Option<Instant>,
+}
+
+pub(crate) fn build_brush_store(
+    engine: &Engine,
+    params: BrushStoreParams,
+) -> (Store<BrushState>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let fs_state = NanocellFsState::new(
+        params.vfs,
+        params.devices,
+        params.dev_io,
+        params.device_policy,
+        "/".to_string(),
+        params.env,
+        params.max_open_handles,
+    )
+    .with_single_root_preopen(true);
+    let open_counter = Arc::clone(&fs_state.open_counter);
+    let peak_counter = Arc::clone(&fs_state.peak_open_handles);
+    let (notifier, progress_rx) = ProgressNotifier::new();
+
+    let state = BrushState {
+        wasi: params.wasi,
+        table: ResourceTable::new(),
+        fs: fs_state,
+        limits: StoreLimitsBuilder::new()
+            .memory_size(params.memory_limit_bytes)
+            .instances(64)
+            .tables(64)
+            .build(),
+        registry: params.registry,
+        brush_pre: params.brush_pre,
+        shell_depth: params.shell_depth,
+        host_handler: params.host_handler,
+        native_commands: params.native_commands,
+        network_policy: params.network_policy,
+        network_blocks: params.network_blocks,
+        max_output_bytes: params.max_output_bytes,
+        memory_limit_bytes: params.memory_limit_bytes,
+        deadline: params.deadline,
+        notifier,
+        progress_rx,
+        child_abort_handles: Vec::new(),
+        host_pipes: Arc::new(Mutex::new(HostPipeTable::default())),
+    };
+
+    let mut store = Store::new(engine, state);
+    store.limiter(|s| &mut s.limits);
+    store.epoch_deadline_async_yield_and_update(1);
+    (store, open_counter, peak_counter)
+}
+
 fn drain_raw_args(parser: &mut lexopt::Parser) -> Vec<String> {
     parser
         .raw_args()
@@ -443,46 +543,28 @@ impl ProcessDispatcher {
         ctx: &ChildRunContext,
         args: &[String],
         stdout_pipe: &BytePipe,
-        stderr_pipe: &BytePipe,
-    ) -> i32 {
+    ) -> BuiltinResult {
         let mut show_all = false;
         let mut silent = false;
         let mut targets: Vec<String> = Vec::new();
         let mut parser = lexopt::Parser::from_args(args);
 
-        loop {
-            match parser.next() {
-                Ok(None) => break,
-                Ok(Some(Short('a'))) => show_all = true,
-                Ok(Some(Short('s'))) => silent = true,
-                Ok(Some(Value(val))) => {
-                    if let Ok(s) = lexopt_val_str(val) {
-                        targets.push(s);
-                    }
+        while let Some(arg) = parser.next().map_err(|e| BuiltinErr::code(2, e.to_string()))? {
+            match arg {
+                Short('a') => show_all = true,
+                Short('s') => silent = true,
+                Value(val) => targets.push(lexopt_os(val).map_err(|e| e.with_code(2))?),
+                Short(other) => {
+                    return Err(BuiltinErr::code(2, format!("illegal option -- {other}")));
                 }
-                Ok(Some(Short(other))) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("which: illegal option -- {other}\n").as_bytes())
-                        .await;
-                    return 2;
-                }
-                Ok(Some(Long(other))) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("which: illegal option -- {other}\n").as_bytes())
-                        .await;
-                    return 2;
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("which: {e}\n").as_bytes())
-                        .await;
-                    return 2;
+                Long(other) => {
+                    return Err(BuiltinErr::code(2, format!("illegal option -- {other}")));
                 }
             }
         }
 
         if targets.is_empty() {
-            return 1;
+            return Ok(1);
         }
 
         let path_env = ctx
@@ -569,7 +651,7 @@ impl ProcessDispatcher {
         if !out.is_empty() {
             let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
         }
-        if all_found { 0 } else { 1 }
+        Ok(if all_found { 0 } else { 1 })
     }
 
     async fn run_shell_builtin(
@@ -732,28 +814,14 @@ impl ProcessDispatcher {
 
         let clean_script = raw_script.strip_prefix('\u{FEFF}').unwrap_or(&raw_script);
         let cwd = normalize_path(&ctx.cwd).unwrap_or_else(|_| "/".to_string());
-        let mut effective_script = String::new();
-        if cwd != "/" {
-            effective_script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(&cwd)));
-        }
-        for sl in &set_lines {
-            effective_script.push_str(sl);
-            effective_script.push('\n');
-        }
-        if !pos_args.is_empty() {
-            effective_script.push_str("set --");
-            for p in &pos_args {
-                effective_script.push(' ');
-                effective_script.push_str(&shell_single_quote(p));
-            }
-            effective_script.push('\n');
-        }
-        effective_script.push_str(clean_script);
+        let effective_script =
+            build_effective_bash_script(&cwd, &set_lines, &pos_args, clean_script);
 
         let mut builder = WasiCtx::builder();
         builder
             .args(&["brush", "-c", &effective_script])
             .envs(&ctx.env)
+            .initial_cwd("/")
             .stdin(child_stdin.clone())
             .stdout(stdout_pipe.clone())
             .stderr(stderr_pipe.clone());
@@ -767,45 +835,28 @@ impl ProcessDispatcher {
             extra_fds,
         };
 
-        let fs_state = NanocellFsState::new(
-            Arc::clone(&ctx.vfs),
-            Arc::clone(&ctx.devices),
-            dev_io,
-            ctx.device_policy.clone(),
-            "/".to_string(),
-            ctx.env.clone(),
-            ctx.max_open_handles,
+        let (mut store, _, _) = build_brush_store(
+            &ctx.engine,
+            BrushStoreParams {
+                wasi: builder.build(),
+                vfs: Arc::clone(&ctx.vfs),
+                devices: Arc::clone(&ctx.devices),
+                dev_io,
+                device_policy: ctx.device_policy.clone(),
+                env: ctx.env.clone(),
+                max_open_handles: ctx.max_open_handles,
+                registry: Arc::clone(&self.registry),
+                brush_pre: Arc::clone(&self.brush_pre),
+                shell_depth: self.shell_depth + 1,
+                host_handler: self.host_handler.clone(),
+                native_commands: Arc::clone(&self.native_commands),
+                network_policy: Arc::clone(&ctx.network_policy),
+                network_blocks: Arc::clone(&ctx.network_blocks),
+                max_output_bytes: ctx.max_output_bytes,
+                memory_limit_bytes: ctx.memory_limit_bytes,
+                deadline: ctx.deadline,
+            },
         );
-
-        let (notifier, progress_rx) = ProgressNotifier::new();
-        let state = BrushState {
-            wasi: builder.build(),
-            table: ResourceTable::new(),
-            fs: fs_state,
-            limits: StoreLimitsBuilder::new()
-                .memory_size(ctx.memory_limit_bytes)
-                .instances(64)
-                .tables(64)
-                .build(),
-            registry: Arc::clone(&self.registry),
-            brush_pre: Arc::clone(&self.brush_pre),
-            shell_depth: self.shell_depth + 1,
-            host_handler: self.host_handler.clone(),
-            native_commands: Arc::clone(&self.native_commands),
-            network_policy: Arc::clone(&ctx.network_policy),
-            network_blocks: Arc::clone(&ctx.network_blocks),
-            max_output_bytes: ctx.max_output_bytes,
-            memory_limit_bytes: ctx.memory_limit_bytes,
-            deadline: ctx.deadline,
-            notifier,
-            progress_rx,
-            child_abort_handles: Vec::new(),
-            host_pipes: Arc::new(Mutex::new(HostPipeTable::default())),
-        };
-
-        let mut store = Store::new(&ctx.engine, state);
-        store.limiter(|s| &mut s.limits);
-        store.epoch_deadline_async_yield_and_update(1);
 
         match self.brush_pre.instantiate_async(&mut store).await {
             Ok(cmd) => {
@@ -902,14 +953,21 @@ impl ProcessDispatcher {
                         126
                     }
                 },
-                BinarySpec::EnvBuiltin => self.run_env_builtin(ctx, args, io).await,
-                BinarySpec::XargsBuiltin => {
-                    self.run_xargs_builtin(&ctx, args, io.stdin, io.stdout, io.stderr)
+                BinarySpec::EnvBuiltin => {
+                    let stderr = io.stderr.clone();
+                    finish_builtin_result("env", self.run_env_builtin(ctx, args, io).await, &stderr)
                         .await
                 }
+                BinarySpec::XargsBuiltin => {
+                    let stderr = io.stderr.clone();
+                    let res = self
+                        .run_xargs_builtin(&ctx, args, io.stdin, io.stdout, io.stderr)
+                        .await;
+                    finish_builtin_result("xargs", res, &stderr).await
+                }
                 BinarySpec::WhichBuiltin => {
-                    self.run_which_builtin(&ctx, args, &io.stdout, &io.stderr)
-                        .await
+                    let res = self.run_which_builtin(&ctx, args, &io.stdout).await;
+                    finish_builtin_result("which", res, &io.stderr).await
                 }
                 BinarySpec::ShellBuiltin => self.run_shell_builtin(&ctx, cmd_name, args, io).await,
                 BinarySpec::NativeBuiltin(kind) => {
@@ -940,48 +998,40 @@ impl ProcessDispatcher {
         })
     }
 
-    async fn run_env_builtin(&self, mut ctx: ChildRunContext, args: &[String], io: SpawnIo) -> i32 {
+    async fn run_env_builtin(
+        &self,
+        mut ctx: ChildRunContext,
+        args: &[String],
+        io: SpawnIo,
+    ) -> BuiltinResult {
         let mut env_map: BTreeMap<String, String> = ctx.env.iter().cloned().collect();
 
         // Normalize bare `-` (legacy POSIX synonym for `-i`) before `--` or the command operand.
-        let mut norm_args: Vec<String> = Vec::with_capacity(args.len());
-        let mut expect_val = false;
-        let mut past_opts = false;
-        for a in args {
-            if past_opts {
-                norm_args.push(a.clone());
-            } else if expect_val {
-                expect_val = false;
-                norm_args.push(a.clone());
-            } else if a == "--" {
-                past_opts = true;
-                norm_args.push(a.clone());
-            } else if a == "-" {
-                norm_args.push("-i".to_string());
+        let norm_args = normalize_cli_args(args, |a| {
+            if a == "-" {
+                ArgAction::Replace("-i".to_string(), false)
             } else if a == "-u" || a == "--unset" {
-                expect_val = true;
-                norm_args.push(a.clone());
+                ArgAction::TakeValue
+            } else if !a.starts_with('-') && !a.split_once('=').is_some_and(|(k, _)| !k.is_empty())
+            {
+                ArgAction::Stop
             } else {
-                norm_args.push(a.clone());
-                if !a.starts_with('-') && !a.split_once('=').is_some_and(|(k, _)| !k.is_empty()) {
-                    past_opts = true;
-                }
+                ArgAction::Pass
             }
-        }
+        });
 
         let mut parser = lexopt::Parser::from_args(&norm_args);
         let mut sub_cmd_and_args: Option<(String, Vec<String>)> = None;
 
-        loop {
-            match parser.next() {
-                Ok(None) => break,
-                Ok(Some(Short('i') | Long("ignore-environment"))) => env_map.clear(),
-                Ok(Some(Short('u') | Long("unset"))) => {
+        while let Some(arg) = parser.next().map_err(|e| BuiltinErr::code(125, e.to_string()))? {
+            match arg {
+                Short('i') | Long("ignore-environment") => env_map.clear(),
+                Short('u') | Long("unset") => {
                     if let Ok(name) = lexopt_next_str(&mut parser) {
                         env_map.remove(&name);
                     }
                 }
-                Ok(Some(Value(val))) => {
+                Value(val) => {
                     let s = lexopt_val_str(val).unwrap_or_default();
                     if let Some((k, v)) = s.split_once('=')
                         && !k.is_empty()
@@ -993,26 +1043,11 @@ impl ProcessDispatcher {
                     sub_cmd_and_args = Some((cmd, drain_raw_args(&mut parser)));
                     break;
                 }
-                Ok(Some(Short(c))) => {
-                    let _ = io
-                        .stderr
-                        .write_all_async(format!("env: invalid option -- '{c}'\n").as_bytes())
-                        .await;
-                    return 125;
+                Short(c) => {
+                    return Err(BuiltinErr::code(125, format!("invalid option -- '{c}'")));
                 }
-                Ok(Some(Long(l))) => {
-                    let _ = io
-                        .stderr
-                        .write_all_async(format!("env: unrecognized option '--{l}'\n").as_bytes())
-                        .await;
-                    return 125;
-                }
-                Err(e) => {
-                    let _ = io
-                        .stderr
-                        .write_all_async(format!("env: {e}\n").as_bytes())
-                        .await;
-                    return 125;
+                Long(l) => {
+                    return Err(BuiltinErr::code(125, format!("unrecognized option '--{l}'")));
                 }
             }
         }
@@ -1028,15 +1063,15 @@ impl ProcessDispatcher {
             if !out.is_empty() {
                 let _ = io.stdout.write_all_async(out.as_bytes()).await;
             }
-            return 0;
+            return Ok(0);
         };
 
         ctx.env = env_map.into_iter().collect();
 
         if let Some(spec) = self.resolve(&sub_cmd) {
-            return self
+            return Ok(self
                 .dispatch(spec, ctx, &sub_cmd, &sub_args, io, "nanocell")
-                .await;
+                .await);
         }
 
         let stdin_bytes = io.stdin.drain_all_async().await;
@@ -1047,13 +1082,14 @@ impl ProcessDispatcher {
             cwd: ctx.cwd,
             stdin: stdin_bytes,
         };
-        self.run_host_fallback(
-            host_req,
-            &io.stdout,
-            &io.stderr,
-            &format!("env: '{sub_cmd}': No such file or directory\n"),
-        )
-        .await
+        Ok(self
+            .run_host_fallback(
+                host_req,
+                &io.stdout,
+                &io.stderr,
+                &format!("env: '{sub_cmd}': No such file or directory\n"),
+            )
+            .await)
     }
 
     async fn run_xargs_invocation(
@@ -1101,7 +1137,7 @@ impl ProcessDispatcher {
         stdin_pipe: BytePipe,
         stdout_pipe: BytePipe,
         stderr_pipe: BytePipe,
-    ) -> i32 {
+    ) -> BuiltinResult {
         let mut null_delim = false;
         let mut custom_delim: Option<u8> = None;
         let mut replace_str: Option<String> = None;
@@ -1115,128 +1151,68 @@ impl ProcessDispatcher {
         let mut parser = lexopt::Parser::from_args(args);
         let mut cmd_and_args: Option<(String, Vec<String>)> = None;
 
-        loop {
-            match parser.next() {
-                Ok(None) => break,
-                Ok(Some(Short('0') | Long("null"))) => null_delim = true,
-                Ok(Some(Short('r') | Long("no-run-if-empty"))) => no_run_if_empty = true,
-                Ok(Some(Short('t') | Long("verbose"))) => verbose = true,
-                Ok(Some(Short('d') | Long("delimiter"))) => match lexopt_next_str(&mut parser) {
-                    Ok(val) => custom_delim = unescape_xargs_delim(&val),
-                    Err(_) => {
-                        let _ = stderr_pipe
-                            .write_all_async(b"xargs: option requires an argument -- 'd'\n")
-                            .await;
-                        return 1;
-                    }
-                },
-                Ok(Some(Short('I'))) => match lexopt_next_str(&mut parser) {
-                    Ok(val) => replace_str = Some(val),
-                    Err(_) => {
-                        let _ = stderr_pipe
-                            .write_all_async(b"xargs: option requires an argument -- 'I'\n")
-                            .await;
-                        return 1;
-                    }
-                },
-                Ok(Some(Long("replace"))) => {
+        let next_pos_usize = |p: &mut lexopt::Parser, flag: char| -> Result<usize, BuiltinErr> {
+            let val = lexopt_str(p)
+                .map_err(|_| BuiltinErr::msg(format!("option requires an argument -- '{flag}'")))?;
+            val.parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| BuiltinErr::msg(format!("invalid number for -{flag}: '{val}'")))
+        };
+
+        while let Some(arg) = parser.next()? {
+            match arg {
+                Short('0') | Long("null") => null_delim = true,
+                Short('r') | Long("no-run-if-empty") => no_run_if_empty = true,
+                Short('t') | Long("verbose") => verbose = true,
+                Short('d') | Long("delimiter") => {
+                    let val = lexopt_str(&mut parser)
+                        .map_err(|_| BuiltinErr::msg("option requires an argument -- 'd'"))?;
+                    custom_delim = unescape_xargs_delim(&val);
+                }
+                Short('I') => {
+                    replace_str = Some(
+                        lexopt_str(&mut parser)
+                            .map_err(|_| BuiltinErr::msg("option requires an argument -- 'I'"))?,
+                    );
+                }
+                Long("replace") => {
                     let val = parser
                         .optional_value()
                         .and_then(|v| lexopt_val_str(v).ok())
                         .unwrap_or_default();
-                    replace_str = Some(if val.is_empty() {
-                        "{}".to_string()
-                    } else {
-                        val
-                    });
+                    replace_str = Some(if val.is_empty() { "{}".to_string() } else { val });
                 }
-                Ok(Some(Short('n') | Long("max-args"))) => match lexopt_next_str(&mut parser) {
-                    Ok(val) => match val.parse::<usize>() {
-                        Ok(n) if n > 0 => max_args = Some(n),
-                        _ => {
-                            let _ = stderr_pipe
-                                .write_all_async(
-                                    format!("xargs: invalid number for -n: '{val}'\n").as_bytes(),
-                                )
-                                .await;
-                            return 1;
-                        }
-                    },
-                    Err(_) => {
-                        let _ = stderr_pipe
-                            .write_all_async(b"xargs: option requires an argument -- 'n'\n")
-                            .await;
-                        return 1;
-                    }
-                },
-                Ok(Some(Short('L') | Long("max-lines"))) => match lexopt_next_str(&mut parser) {
-                    Ok(val) => match val.parse::<usize>() {
-                        Ok(n) if n > 0 => max_lines = Some(n),
-                        _ => {
-                            let _ = stderr_pipe
-                                .write_all_async(
-                                    format!("xargs: invalid number for -L: '{val}'\n").as_bytes(),
-                                )
-                                .await;
-                            return 1;
-                        }
-                    },
-                    Err(_) => {
-                        let _ = stderr_pipe
-                            .write_all_async(b"xargs: option requires an argument -- 'L'\n")
-                            .await;
-                        return 1;
-                    }
-                },
-                Ok(Some(Short('P') | Long("max-procs"))) => match lexopt_next_str(&mut parser) {
-                    Ok(val) => match val.parse::<usize>() {
-                        Ok(0) => max_procs = 16,
-                        Ok(n) => max_procs = n.min(64),
+                Short('n') | Long("max-args") => max_args = Some(next_pos_usize(&mut parser, 'n')?),
+                Short('L') | Long("max-lines") => {
+                    max_lines = Some(next_pos_usize(&mut parser, 'L')?);
+                }
+                Short('P') | Long("max-procs") => {
+                    let val = lexopt_str(&mut parser)
+                        .map_err(|_| BuiltinErr::msg("option requires an argument -- 'P'"))?;
+                    max_procs = match val.parse::<usize>() {
+                        Ok(0) => 16,
+                        Ok(n) => n.min(64),
                         Err(_) => {
-                            let _ = stderr_pipe
-                                .write_all_async(
-                                    format!("xargs: invalid number for -P: '{val}'\n").as_bytes(),
-                                )
-                                .await;
-                            return 1;
+                            return Err(BuiltinErr::msg(format!(
+                                "invalid number for -P: '{val}'"
+                            )));
                         }
-                    },
-                    Err(_) => {
-                        let _ = stderr_pipe
-                            .write_all_async(b"xargs: option requires an argument -- 'P'\n")
-                            .await;
-                        return 1;
-                    }
-                },
-                Ok(Some(Short('E') | Long("eof"))) => {
+                    };
+                }
+                Short('E') | Long("eof") => {
                     if let Ok(val) = lexopt_next_str(&mut parser) {
                         eof_str = Some(val);
                     }
                 }
-                Ok(Some(Value(val))) => {
+                Value(val) => {
                     let first = lexopt_val_str(val).unwrap_or_default();
                     let name = first.rsplit('/').next().unwrap_or(&first).to_string();
                     cmd_and_args = Some((name, drain_raw_args(&mut parser)));
                     break;
                 }
-                Ok(Some(Short(c))) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: invalid option '-{c}'\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-                Ok(Some(Long(l))) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: invalid option '--{l}'\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
+                Short(c) => return Err(BuiltinErr::msg(format!("invalid option '-{c}'"))),
+                Long(l) => return Err(BuiltinErr::msg(format!("invalid option '--{l}'"))),
             }
         }
 
@@ -1275,15 +1251,9 @@ impl ProcessDispatcher {
                 {
                     break;
                 }
-                match parse_xargs_default_items(line.as_bytes()) {
-                    Ok(mut toks) => batch_args.append(&mut toks),
-                    Err(msg) => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("{msg}\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                }
+                let mut toks =
+                    parse_xargs_default_items(line.as_bytes()).map_err(|m| BuiltinErr::raw(1, m))?;
+                batch_args.append(&mut toks);
                 line_count += 1;
                 if line_count >= lines_per {
                     let mut full = base_args.clone();
@@ -1303,15 +1273,7 @@ impl ProcessDispatcher {
             } else if let Some(d) = custom_delim {
                 parse_xargs_delim_items(&stdin_bytes, d)
             } else {
-                match parse_xargs_default_items(&stdin_bytes) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("{msg}\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                }
+                parse_xargs_default_items(&stdin_bytes).map_err(|m| BuiltinErr::raw(1, m))?
             };
 
             let mut items = Vec::with_capacity(raw_items.len());
@@ -1340,7 +1302,7 @@ impl ProcessDispatcher {
         }
 
         if invocations.is_empty() {
-            return 0;
+            return Ok(0);
         }
 
         if max_procs <= 1 || invocations.len() == 1 {
@@ -1364,16 +1326,16 @@ impl ProcessDispatcher {
                     )
                     .await;
                 if code == 127 || code == 126 {
-                    return code;
+                    return Ok(code);
                 }
                 if code == 255 {
-                    return 124;
+                    return Ok(124);
                 }
                 if code != 0 {
                     final_code = 123;
                 }
             }
-            return final_code;
+            return Ok(final_code);
         }
 
         // Parallel execution (`-P N`): bound concurrency with Semaphore and flush outputs atomically
@@ -1431,7 +1393,7 @@ impl ProcessDispatcher {
                 Err(_) => {}
             }
         }
-        final_code
+        Ok(final_code)
     }
 }
 

@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
-use http::header::{HeaderName, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
 use serde::{Deserialize, Serialize};
+use url::Url;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions};
 
 use crate::net_policy::{NetworkBlockTracker, NetworkPolicy, send_request_with_policy_tracked};
@@ -143,106 +144,52 @@ fn map_wasi_http_error(err: HttpError, url: &str) -> HttpClientError {
     }
 }
 
-fn origin_tuple(uri: &Uri) -> (String, String, u16) {
-    let scheme = uri
-        .scheme_str()
-        .unwrap_or("http")
-        .to_ascii_lowercase();
-    let host = uri.host().unwrap_or("").to_ascii_lowercase();
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let port = uri.port_u16().unwrap_or(default_port);
-    (scheme, host, port)
-}
-
-fn resolve_redirect_url(base: &Uri, location: &str) -> Result<String, HttpClientError> {
-    let loc = location.trim();
-    if loc.is_empty() {
+fn parse_http_url(raw: &str) -> Result<Url, HttpClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(HttpClientError::new(
-            HttpErrorKind::Protocol,
-            "Empty redirect Location header",
+            HttpErrorKind::InvalidUrl,
+            "URL must not be empty",
         ));
     }
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return Ok(loc.to_string());
+    let mut url = Url::parse(trimmed).map_err(|_| {
+        HttpClientError::new(HttpErrorKind::InvalidUrl, format!("Invalid URL: '{trimmed}'"))
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(HttpClientError::new(
+            HttpErrorKind::InvalidUrl,
+            format!(
+                "Unsupported URL scheme '{}' (only http and https are supported)",
+                url.scheme()
+            ),
+        ));
     }
-    let scheme = base.scheme_str().unwrap_or("http");
-    if let Some(rest) = loc.strip_prefix("//") {
-        return Ok(format!("{scheme}://{rest}"));
+    if url.host_str().is_none() {
+        return Err(HttpClientError::new(
+            HttpErrorKind::InvalidUrl,
+            format!("URL missing host: '{trimmed}'"),
+        ));
     }
-    let authority = base
-        .authority()
-        .map(|a| a.as_str())
-        .ok_or_else(|| HttpClientError::new(HttpErrorKind::InvalidUrl, "Base URI missing host"))?;
-    if loc.starts_with('/') {
-        return Ok(format!("{scheme}://{authority}{loc}"));
-    }
-    if loc.starts_with('?') {
-        let base_path = base.path();
-        return Ok(format!("{scheme}://{authority}{base_path}{loc}"));
-    }
-    if loc.starts_with('#') {
-        let pq = base.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        return Ok(format!("{scheme}://{authority}{pq}{loc}"));
-    }
-    let base_path = base.path();
-    let dir = match base_path.rfind('/') {
-        Some(idx) => &base_path[..=idx],
-        None => "/",
-    };
-    let (rel_path, query) = match loc.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (loc, None),
-    };
-    let combined = format!("{dir}{rel_path}");
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in combined.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    let trailing_slash = rel_path.ends_with('/') || rel_path.ends_with("/.") || rel_path.ends_with("/..");
-    let mut joined = format!("/{}", segments.join("/"));
-    if trailing_slash && joined != "/" {
-        joined.push('/');
-    }
-    if let Some(q) = query {
-        Ok(format!("{scheme}://{authority}{joined}?{q}"))
-    } else {
-        Ok(format!("{scheme}://{authority}{joined}"))
-    }
+    url.set_fragment(None);
+    Ok(url)
 }
 
-fn strip_fragment(raw: &str) -> &str {
-    match raw.find('#') {
-        Some(idx) => &raw[..idx],
-        None => raw,
-    }
-}
-
-fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, HttpClientError> {
+fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, HttpClientError> {
     let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| {
             HttpClientError::new(
                 HttpErrorKind::Protocol,
                 format!("Failed to decompress HTTP response body: {e}"),
             )
         })?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > limit {
-            return Err(HttpClientError::new(
-                HttpErrorKind::BodyTooLarge,
-                format!("Decompressed HTTP response body exceeded limit of {limit} bytes"),
-            ));
-        }
-        out.extend_from_slice(&buf[..n]);
+    if out.len() > limit {
+        return Err(HttpClientError::new(
+            HttpErrorKind::BodyTooLarge,
+            format!("Decompressed HTTP response body exceeded limit of {limit} bytes"),
+        ));
     }
     Ok(out)
 }
@@ -297,6 +244,27 @@ fn check_abort_and_deadline(
     Ok(None)
 }
 
+async fn hop_timeout<T>(
+    fut: impl std::future::Future<Output = T>,
+    remaining: Option<Duration>,
+    timeout_msg: impl FnOnce() -> String,
+) -> Result<T, HttpClientError> {
+    match remaining {
+        Some(dur) => tokio::time::timeout(dur, fut)
+            .await
+            .map_err(|_| HttpClientError::new(HttpErrorKind::Timeout, timeout_msg())),
+        None => Ok(fut.await),
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Execute an outbound HTTP/HTTPS request enforcing `policy` on every hop.
 pub async fn execute_http_request(
     policy: Arc<NetworkPolicy>,
@@ -305,16 +273,12 @@ pub async fn execute_http_request(
     abort_flag: Option<Arc<AtomicBool>>,
     outer_deadline: Option<Instant>,
 ) -> Result<HttpResponse, HttpClientError> {
-    let mut current_url = strip_fragment(req.url.trim()).to_string();
-    if current_url.is_empty() {
-        return Err(HttpClientError::new(
-            HttpErrorKind::InvalidUrl,
-            "URL must not be empty",
-        ));
-    }
+    let mut current_url = parse_http_url(&req.url)?;
 
     let mut current_method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
-        .map_err(|e| HttpClientError::new(HttpErrorKind::Protocol, format!("Invalid HTTP method: {e}")))?;
+        .map_err(|e| {
+            HttpClientError::new(HttpErrorKind::Protocol, format!("Invalid HTTP method: {e}"))
+        })?;
 
     let mut current_headers = req.headers;
     let mut current_body = req.body;
@@ -334,102 +298,75 @@ pub async fn execute_http_request(
     let mut redirects_followed: u32 = 0;
 
     loop {
+        let url_str = current_url.as_str();
         let remaining =
-            check_abort_and_deadline(abort_flag.as_deref(), effective_deadline, &current_url)?;
+            check_abort_and_deadline(abort_flag.as_deref(), effective_deadline, url_str)?;
 
-        let uri: Uri = current_url.parse().map_err(|_| {
-            HttpClientError::new(
-                HttpErrorKind::InvalidUrl,
-                format!("Invalid URL: '{current_url}'"),
-            )
+        let uri: Uri = url_str.parse().map_err(|_| {
+            HttpClientError::new(HttpErrorKind::InvalidUrl, format!("Invalid URL: '{url_str}'"))
         })?;
-        let scheme = uri.scheme_str().unwrap_or("");
-        if scheme != "http" && scheme != "https" {
-            return Err(HttpClientError::new(
-                HttpErrorKind::InvalidUrl,
-                format!("Unsupported URL scheme '{scheme}' (only http and https are supported)"),
-            ));
-        }
         let authority = uri
             .authority()
             .ok_or_else(|| {
                 HttpClientError::new(
                     HttpErrorKind::InvalidUrl,
-                    format!("URL missing host: '{current_url}'"),
+                    format!("URL missing host: '{url_str}'"),
                 )
             })?
             .as_str()
             .to_string();
 
-        let mut builder = Request::builder()
-            .method(current_method.clone())
-            .uri(uri.clone());
-
-        let mut has_host = false;
-        let mut has_user_agent = false;
-        let mut has_accept = false;
-        let mut has_accept_encoding = false;
-        let mut has_content_length = false;
-
+        let mut headers = HeaderMap::new();
         for (k, v) in &current_headers {
-            let Ok(name) = HeaderName::from_bytes(k.trim().as_bytes()) else {
-                continue;
-            };
-            let Ok(val) = HeaderValue::from_str(v.trim()) else {
-                continue;
-            };
-            let lower = name.as_str();
-            if lower == "host" {
-                has_host = true;
-            } else if lower == "user-agent" {
-                has_user_agent = true;
-            } else if lower == "accept" {
-                has_accept = true;
-            } else if lower == "accept-encoding" {
-                has_accept_encoding = true;
-            } else if lower == "content-length" {
-                has_content_length = true;
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.trim().as_bytes()),
+                HeaderValue::from_str(v.trim()),
+            ) {
+                headers.append(name, val);
             }
-            builder = builder.header(name, val);
         }
-
-        if !has_host {
-            builder = builder.header(http::header::HOST, authority);
+        if let Ok(hv) = HeaderValue::from_str(&authority) {
+            headers.entry(http::header::HOST).or_insert(hv);
         }
-        if !has_user_agent {
-            builder = builder.header(http::header::USER_AGENT, "nanocell-http/0.3");
+        headers
+            .entry(http::header::USER_AGENT)
+            .or_insert(HeaderValue::from_static("nanocell-http/0.3"));
+        headers
+            .entry(http::header::ACCEPT)
+            .or_insert(HeaderValue::from_static("*/*"));
+        if req.decompress {
+            headers
+                .entry(http::header::ACCEPT_ENCODING)
+                .or_insert(HeaderValue::from_static("gzip, deflate"));
         }
-        if !has_accept {
-            builder = builder.header(http::header::ACCEPT, "*/*");
-        }
-        if req.decompress && !has_accept_encoding {
-            builder = builder.header(http::header::ACCEPT_ENCODING, "gzip, deflate");
-        }
-        if !has_content_length
-            && (!current_body.is_empty()
-                || matches!(current_method, Method::POST | Method::PUT | Method::PATCH))
+        if !current_body.is_empty()
+            || matches!(current_method, Method::POST | Method::PUT | Method::PATCH)
         {
-            builder = builder.header(
-                http::header::CONTENT_LENGTH,
-                current_body.len().to_string(),
-            );
+            headers
+                .entry(http::header::CONTENT_LENGTH)
+                .or_insert_with(|| HeaderValue::from(current_body.len()));
         }
 
         let body = Full::new(Bytes::from(current_body.clone()))
             .map_err(|infallible| match infallible {})
             .boxed_unsync();
-        let http_req = builder.body(body).map_err(|e| {
-            HttpClientError::new(
-                HttpErrorKind::Protocol,
-                format!("Failed to build HTTP request: {e}"),
-            )
-        })?;
+        let mut http_req = Request::builder()
+            .method(current_method.clone())
+            .uri(uri)
+            .body(body)
+            .map_err(|e| {
+                HttpClientError::new(
+                    HttpErrorKind::Protocol,
+                    format!("Failed to build HTTP request: {e}"),
+                )
+            })?;
+        *http_req.headers_mut() = headers;
 
-        let hop_timeout = remaining.unwrap_or(Duration::from_millis(DEFAULT_HTTP_TIMEOUT_MS));
+        let per_hop = remaining.unwrap_or(Duration::from_millis(DEFAULT_HTTP_TIMEOUT_MS));
         let req_opts = RequestOptions {
-            connect_timeout: Some(hop_timeout),
-            first_byte_timeout: Some(hop_timeout),
-            between_bytes_timeout: Some(hop_timeout),
+            connect_timeout: Some(per_hop),
+            first_byte_timeout: Some(per_hop),
+            between_bytes_timeout: Some(per_hop),
         };
 
         let send_fut = send_request_with_policy_tracked(
@@ -438,23 +375,13 @@ pub async fn execute_http_request(
             http_req,
             Some(req_opts),
         );
+        let (res, io_fut) = hop_timeout(send_fut, remaining, || {
+            format!("Request to '{url_str}' timed out")
+        })
+        .await?
+        .map_err(|e| map_wasi_http_error(e, url_str))?;
 
-        let (res, io_fut) = match remaining {
-            Some(dur) => tokio::time::timeout(dur, send_fut)
-                .await
-                .map_err(|_| {
-                    HttpClientError::new(
-                        HttpErrorKind::Timeout,
-                        format!("Request to '{current_url}' timed out"),
-                    )
-                })?
-                .map_err(|e| map_wasi_http_error(e, &current_url))?,
-            None => send_fut
-                .await
-                .map_err(|e| map_wasi_http_error(e, &current_url))?,
-        };
-
-        let io_task = tokio::spawn(std::pin::Pin::from(io_fut));
+        let _io_guard = AbortOnDrop(tokio::spawn(std::pin::Pin::from(io_fut)));
 
         let status = res.status().as_u16();
         let status_text = res
@@ -480,93 +407,93 @@ pub async fn execute_http_request(
         }
 
         let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
-        if is_redirect && req.follow_redirects {
-            if let Some(loc) = location_header {
-                io_task.abort();
-                if redirects_followed >= max_redirects {
-                    return Err(HttpClientError::new(
-                        HttpErrorKind::TooManyRedirects,
-                        format!("Exceeded maximum redirects ({max_redirects})"),
-                    ));
-                }
-                let next_url = strip_fragment(&resolve_redirect_url(&uri, &loc)?).to_string();
-                let next_uri: Uri = next_url.parse().map_err(|_| {
-                    HttpClientError::new(
-                        HttpErrorKind::InvalidUrl,
-                        format!("Invalid redirect target URL: '{next_url}'"),
-                    )
-                })?;
-
-                // Strip sensitive headers on cross-origin redirect.
-                if origin_tuple(&uri) != origin_tuple(&next_uri) {
-                    current_headers.retain(|(k, _)| {
-                        !k.eq_ignore_ascii_case("authorization")
-                            && !k.eq_ignore_ascii_case("proxy-authorization")
-                            && !k.eq_ignore_ascii_case("cookie")
-                    });
-                }
-                // Always clear explicit Host so next hop sets the right Host.
-                current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("host"));
-
-                // Standard RFC / Fetch / requests method downgrade rules.
-                let downgrade_to_get = status == 303
-                    && current_method != Method::HEAD
-                    || (matches!(status, 301 | 302) && current_method == Method::POST);
-                if downgrade_to_get {
-                    current_method = Method::GET;
-                    current_body.clear();
-                    current_headers.retain(|(k, _)| {
-                        !k.eq_ignore_ascii_case("content-length")
-                            && !k.eq_ignore_ascii_case("content-type")
-                    });
-                }
-
-                current_url = next_url;
-                redirects_followed += 1;
-                continue;
+        if is_redirect
+            && req.follow_redirects
+            && let Some(loc) = location_header
+        {
+            if redirects_followed >= max_redirects {
+                return Err(HttpClientError::new(
+                    HttpErrorKind::TooManyRedirects,
+                    format!("Exceeded maximum redirects ({max_redirects})"),
+                ));
             }
+            let loc = loc.trim();
+            if loc.is_empty() {
+                return Err(HttpClientError::new(
+                    HttpErrorKind::Protocol,
+                    "Empty redirect Location header",
+                ));
+            }
+            let mut next_url = current_url.join(loc).map_err(|_| {
+                HttpClientError::new(
+                    HttpErrorKind::InvalidUrl,
+                    format!("Invalid redirect target URL: '{loc}'"),
+                )
+            })?;
+            next_url.set_fragment(None);
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(HttpClientError::new(
+                    HttpErrorKind::InvalidUrl,
+                    format!(
+                        "Unsupported URL scheme '{}' (only http and https are supported)",
+                        next_url.scheme()
+                    ),
+                ));
+            }
+
+            // Strip sensitive headers on cross-origin redirect.
+            if current_url.origin() != next_url.origin() {
+                current_headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("authorization")
+                        && !k.eq_ignore_ascii_case("proxy-authorization")
+                        && !k.eq_ignore_ascii_case("cookie")
+                });
+            }
+            // Always clear explicit Host so next hop sets the right Host.
+            current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("host"));
+
+            // Standard RFC / Fetch / requests method downgrade rules.
+            let downgrade_to_get = status == 303
+                && current_method != Method::HEAD
+                || (matches!(status, 301 | 302) && current_method == Method::POST);
+            if downgrade_to_get {
+                current_method = Method::GET;
+                current_body.clear();
+                current_headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("content-length")
+                        && !k.eq_ignore_ascii_case("content-type")
+                });
+            }
+
+            current_url = next_url;
+            redirects_followed += 1;
+            continue;
         }
 
         // Read bounded response body while monitoring abort & deadline.
         let mut resp_body = res.into_body();
         let mut collected = Vec::new();
         while let Some(frame_res) = {
-            let rem = check_abort_and_deadline(
-                abort_flag.as_deref(),
-                effective_deadline,
-                &current_url,
-            )?;
-            let next_fut = resp_body.frame();
-            match rem {
-                Some(dur) => tokio::time::timeout(dur, next_fut).await.map_err(|_| {
-                    io_task.abort();
-                    HttpClientError::new(
-                        HttpErrorKind::Timeout,
-                        format!("Timed out reading response body from '{current_url}'"),
-                    )
-                })?,
-                None => next_fut.await,
-            }
+            let rem =
+                check_abort_and_deadline(abort_flag.as_deref(), effective_deadline, url_str)?;
+            hop_timeout(resp_body.frame(), rem, || {
+                format!("Timed out reading response body from '{url_str}'")
+            })
+            .await?
         } {
-            let frame = frame_res.map_err(|e| {
-                io_task.abort();
-                map_wasi_http_error(e, &current_url)
-            })?;
+            let frame = frame_res.map_err(|e| map_wasi_http_error(e, url_str))?;
             if let Ok(chunk) = frame.into_data() {
                 if collected.len().saturating_add(chunk.len()) > max_body {
-                    io_task.abort();
                     return Err(HttpClientError::new(
                         HttpErrorKind::BodyTooLarge,
                         format!(
-                            "HTTP response body from '{current_url}' exceeded limit of {max_body} bytes"
+                            "HTTP response body from '{url_str}' exceeded limit of {max_body} bytes"
                         ),
                     ));
                 }
                 collected.extend_from_slice(&chunk);
             }
         }
-
-        io_task.abort();
 
         let (final_body, was_decompressed) = if req.decompress && current_method != Method::HEAD {
             decompress_body_if_needed(content_encoding.as_deref(), collected, max_body)?
@@ -580,7 +507,7 @@ pub async fn execute_http_request(
         return Ok(HttpResponse {
             status,
             status_text,
-            url: current_url,
+            url: current_url.into(),
             headers: resp_headers,
             body: final_body,
             redirected: redirects_followed > 0,

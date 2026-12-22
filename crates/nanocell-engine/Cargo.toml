@@ -27,14 +27,15 @@ webpki-roots = "1"
 libc.workspace = true
 getrandom.workspace = true
 flate2.workspace = true
-zip.workspace = true
 encoding_rs.workspace = true
 jiff.workspace = true
 diffy.workspace = true
-bigdecimal.workspace = true
 csv.workspace = true
 lexopt = "0.3.2"
+memchr = "2"
 regex = "1.13.2"
+url = "2"
+wasmparser = "0.264"
 
 [dev-dependencies]
 tempfile = "3"

@@ -7,7 +7,9 @@ use nanocell_vfs::{MkdirOptions, WriteFileOptions, dirname};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
-use crate::builtins::{BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, resolve_path};
+use crate::builtins::{
+    ArgAction, BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, normalize_cli_args, resolve_path,
+};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
@@ -40,6 +42,31 @@ impl Default for SqliteOptions {
             null_value: String::new(),
             readonly: false,
         }
+    }
+}
+
+impl SqliteOptions {
+    fn set_mode(&mut self, mode: &str) -> Result<(), String> {
+        match mode.to_ascii_lowercase().as_str() {
+            "list" => self.mode = OutputMode::List,
+            "csv" => self.mode = OutputMode::Csv,
+            "tabs" => {
+                self.mode = OutputMode::List;
+                self.separator = "\t".to_string();
+            }
+            "json" => self.mode = OutputMode::Json,
+            "line" => self.mode = OutputMode::Line,
+            "column" => {
+                self.mode = OutputMode::Column;
+                self.headers = true;
+            }
+            "markdown" => {
+                self.mode = OutputMode::Markdown;
+                self.headers = true;
+            }
+            other => return Err(format!("unknown mode '{other}'")),
+        }
+        Ok(())
     }
 }
 
@@ -395,25 +422,7 @@ fn run_dot_command(
         }
         ".mode" => {
             if let Some(m) = parts.get(1) {
-                match m.to_ascii_lowercase().as_str() {
-                    "list" => opts.mode = OutputMode::List,
-                    "csv" => opts.mode = OutputMode::Csv,
-                    "tabs" => {
-                        opts.mode = OutputMode::List;
-                        opts.separator = "\t".to_string();
-                    }
-                    "json" => opts.mode = OutputMode::Json,
-                    "line" => opts.mode = OutputMode::Line,
-                    "column" => {
-                        opts.mode = OutputMode::Column;
-                        opts.headers = true;
-                    }
-                    "markdown" => {
-                        opts.mode = OutputMode::Markdown;
-                        opts.headers = true;
-                    }
-                    other => return Err(format!("unknown mode '{other}'")),
-                }
+                opts.set_mode(m)?;
             }
         }
         ".separator" => {
@@ -595,31 +604,17 @@ pub(crate) async fn run_sqlite3(
 
     // Normalize sqlite3's traditional single-dash long flags (`-json`, `-csv`, `-cmd`, ...)
     // to `--<flag>` before `--` so `lexopt` parses both `-flag` and `--flag` forms uniformly.
-    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
-    let mut past_dd = false;
-    let mut expect_val = false;
-    for a in args {
-        if expect_val {
-            expect_val = false;
-            normalized.push(a.clone());
-        } else if !past_dd && a == "--" {
-            past_dd = true;
-            normalized.push(a.clone());
-        } else if !past_dd
-            && let Some(name) = a.strip_prefix("--").or_else(|| a.strip_prefix('-'))
-        {
+    let normalized = normalize_cli_args(args, |a| {
+        if let Some(name) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) {
             if SQLITE_VAL_FLAGS.contains(&name) {
-                expect_val = true;
-                normalized.push(format!("--{name}"));
-            } else if !a.starts_with("--") && SQLITE_BOOL_FLAGS.contains(&name) {
-                normalized.push(format!("--{name}"));
-            } else {
-                normalized.push(a.clone());
+                return ArgAction::Replace(format!("--{name}"), true);
             }
-        } else {
-            normalized.push(a.clone());
+            if !a.starts_with("--") && SQLITE_BOOL_FLAGS.contains(&name) {
+                return ArgAction::Replace(format!("--{name}"), false);
+            }
         }
-    }
+        ArgAction::Pass
+    });
 
     let mut parser = lexopt::Parser::from_args(normalized.iter());
     while let Some(arg) = parser.next()? {
@@ -644,21 +639,8 @@ pub(crate) async fn run_sqlite3(
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
                 return Ok(0);
             }
-            Long("json") => opts.mode = OutputMode::Json,
-            Long("csv") => opts.mode = OutputMode::Csv,
-            Long("list") => opts.mode = OutputMode::List,
-            Long("tabs") => {
-                opts.mode = OutputMode::List;
-                opts.separator = "\t".to_string();
-            }
-            Long("line") => opts.mode = OutputMode::Line,
-            Long("column") => {
-                opts.mode = OutputMode::Column;
-                opts.headers = true;
-            }
-            Long("markdown") => {
-                opts.mode = OutputMode::Markdown;
-                opts.headers = true;
+            Long(m @ ("json" | "csv" | "list" | "tabs" | "line" | "column" | "markdown")) => {
+                opts.set_mode(m)?;
             }
             Long("header") => opts.headers = true,
             Long("noheader") => opts.headers = false,
