@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { createNanocell, PtcReply } from '../src/index.js';
 
-describe('PTC tools edge cases: multi-namespace, JSON/MCP formats, >50 disclosure, L1+L2 bridge, binary & concurrency', () => {
+describe('PTC tools edge cases: multi-namespace, JSON/MCP formats, >50 disclosure, shell bridge, binary & concurrency', () => {
   it(
-    'registers preset, default, MCP, OpenAI, and Anthropic JSON tools and routes disambiguated calls across JS, Python, and L2 Bash',
+    'registers preset, default, MCP, OpenAI, and Anthropic JSON tools and routes disambiguated calls across JS, Python, and Bash',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       // 1. Preset tool
       cell.ptc.registerPreset({
@@ -159,7 +159,7 @@ describe('PTC tools edge cases: multi-namespace, JSON/MCP formats, >50 disclosur
         async (req) => ({ pong: (req.args as { msg?: string }).msg ?? '' })
       );
 
-      // 5. CLI tool registered on `cell.registerTool` MUST remain isolated from L1 `ptc`
+      // 5. CLI tool registered on `cell.registerTool` MUST remain isolated from `ptc`
       cell.registerTool('cli_only_cmd', async (req) => ({
         exitCode: 0,
         stdout: `cli:${req.args.join(',')}\n`,
@@ -181,7 +181,7 @@ describe('PTC tools edge cases: multi-namespace, JSON/MCP formats, >50 disclosur
       expect(() => cell.fs.writeFile(`${toolsDir}/hack.txt`, 'nope')).toThrow();
       expect(cell.diff(snap.id).some((d) => d.path.startsWith(toolsDir))).toBe(false);
 
-      // L1 QuickJS: call preset, colliding namespaces (`github.search` vs `slack.search`),
+      // QuickJS: call preset, colliding namespaces (`github.search` vs `slack.search`),
       // hyphenated tool via bracket & `ptc.call`, Anthropic `db.query_rows`, Unicode args, and `ptc.list`
       const jsRes = await cell.execJs(
         `import ptc from 'ptc';
@@ -217,7 +217,7 @@ describe('PTC tools edge cases: multi-namespace, JSON/MCP formats, >50 disclosur
         hasCliTool: false,
       });
 
-      // L1 Monty Python: positional args, keyword args, single dict arg, `ptc.call`, hyphenated ns alias, `ptc.list`, `ptc.all`
+      // Monty Python: positional args, keyword args, single dict arg, `ptc.call`, hyphenated ns alias, `ptc.list`, `ptc.all`
       expect(cell.fs.readTextFile(`${toolsDir}/github.pyi`)).toContain('ptc.call("github.get-issue"');
       const pyRes = await cell.execPy(
         `import ptc
@@ -244,19 +244,19 @@ all_doc = ptc.all()
         true,
       ]);
 
-      // L2 Bash -> L1 bridge (`python3` and `node` inside a pipeline calling PTC tools from nested cwd!)
+      // Bash -> interpreter bridge (`python3` and `node` inside a pipeline calling PTC tools from nested cwd!)
       const l2Bridge = await cell.exec(
         `cd /work/nested/dir
          python3 -c 'import json, ptc; print(json.dumps((await ptc.github.search(query="pipe", limit=1))["data"]))' \\
            | node -e 'const d = JSON.parse(stdin); const s = (await ptc.slack.post_message({ channel: "#ci", text: d.source + ":" + d.query })).data; console.log(JSON.stringify(s));' \\
            | jq -r '.args.text'`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(l2Bridge.exitCode, l2Bridge.stderr).toBe(0);
       expect(l2Bridge.stdout.trim()).toBe('github:pipe');
 
-      // CLI tool works in L2 Bash and audit separates `ptc.call` vs `tool.call`
-      const cliRes = await cell.exec(`cli_only_cmd a b`, { tier: 'l2' });
+      // CLI tool works in Bash and audit separates `ptc.call` vs `tool.call`
+      const cliRes = await cell.exec(`cli_only_cmd a b`, { runtime: 'bash' });
       expect(cliRes.exitCode).toBe(0);
       expect(cliRes.stdout.trim()).toBe('cli:a,b');
 
@@ -275,7 +275,7 @@ all_doc = ptc.all()
       let maxObserved = 0;
 
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         maxConcurrentPtc: 3,
       });
 
@@ -426,7 +426,7 @@ batch = await asyncio.gather(
       expect((pyErr.value as [boolean, string, number])[1]).toContain('boom-7');
       expect((pyErr.value as [boolean, string, number])[2]).toBe(10);
 
-      // 6. Dynamic register & unregister live-syncs stubs and L2 Bash `python3`/`node`
+      // 6. Dynamic register & unregister live-syncs stubs and Bash `python3`/`node`
       cell.ptc.register({
         name: 'ephemeral_tool',
         namespace: 'dyn',
@@ -437,7 +437,7 @@ batch = await asyncio.gather(
       expect(cell.fs.exists(`${cell.ptc.toolsDir}/dyn.d.ts`)).toBe(true);
       const liveCall = await cell.exec(
         `python3 -c 'import ptc; print((await ptc.dyn.ephemeral_tool())["data"]["alive"])'`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(liveCall.exitCode, liveCall.stderr).toBe(0);
       expect(liveCall.stdout.trim()).toBe('True');
@@ -446,7 +446,7 @@ batch = await asyncio.gather(
       expect(cell.fs.exists(`${cell.ptc.toolsDir}/dyn.d.ts`)).toBe(false);
       const afterUnreg = await cell.exec(
         `python3 -c 'import ptc; print(await ptc.dyn.ephemeral_tool())'`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(afterUnreg.exitCode).not.toBe(0);
     }

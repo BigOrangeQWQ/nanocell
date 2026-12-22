@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, '../dist/cli.js');
-const supportsL3 = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24;
+const supportsOsSandbox = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24;
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -24,8 +24,8 @@ function runCli(
     env: {
       ...process.env,
       // Keep the CLI suite offline: use unkernel's bundled base shell instead of the
-      // default Debian image download (the Debian default is opt-in via NANOCELL_TEST_L3_IMAGE).
-      NANOCELL_L3_DISTRO: 'busybox',
+      // default Debian image download (the Debian default is opt-in via NANOCELL_TEST_OS_IMAGE).
+      NANOCELL_OS_DISTRO: 'busybox',
       ...opts.env,
     },
     input: opts.input,
@@ -35,7 +35,7 @@ function runCli(
 }
 
 describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swap)', () => {
-  it('runs exec across L1 (ts/py), L2 (RIIR), and L3 (unkernel), persists VFS state, and rejects removed subcommands', () => {
+  it('runs exec across Core Sandbox (ts/py/bash) and OS Sandbox (unkernel), persists VFS state, and rejects removed subcommands', () => {
     const fakeHome = makeTempDir('nanocell-cli-home-');
     const hostCwd = makeTempDir('nanocell-cli-cwd-');
     try {
@@ -51,18 +51,18 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
 
       // 2. CWD is never auto-mounted
       const noAutoMount = runCli(
-        ['exec', '--no-l3', 'test ! -f /work/host-only.txt && echo ISOLATED'],
+        ['exec', '--no-os', 'test ! -f /work/host-only.txt && echo ISOLATED'],
         { cwd: hostCwd, env }
       );
       expect(noAutoMount.status).toBe(0);
       expect(noAutoMount.stdout.trim()).toBe('ISOLATED');
 
-      // 3. L1 TypeScript execution via `exec --tier l1`
+      // 3. Core Sandbox TypeScript execution via `exec --runtime ts`
       const jsRes = runCli(
         [
           'exec',
-          '--tier',
-          'l1',
+          '--runtime',
+          'ts',
           '--json',
           'const n: number = 21 * 2; console.log("ok"); fs.writeFile("/work/from-js.txt", String(n)); return n;',
         ],
@@ -71,15 +71,15 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       expect(jsRes.status).toBe(0);
       const jsJson = JSON.parse(jsRes.stdout);
       expect(jsJson.sandbox).toBe('default');
-      expect(jsJson.tier).toBe('l1');
+      expect(jsJson.runtime).toBe('ts');
       expect(jsJson.value).toBe(42);
       expect(jsJson.stdout).toBe('ok\n');
 
-      // 4. L1 Python execution via `exec --tier py` (sees file written in previous `exec`!)
+      // 4. Core Sandbox Python execution via `exec --runtime py` (sees file written in previous `exec`!)
       const pyRes = runCli(
         [
           'exec',
-          '--tier',
+          '--runtime',
           'py',
           '--json',
           'from pathlib import Path; v = int(Path("/work/from-js.txt").read_text()); print("hi-py"); v + sum(x * x for x in range(5))',
@@ -88,36 +88,36 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       );
       expect(pyRes.status).toBe(0);
       const pyJson = JSON.parse(pyRes.stdout);
-      expect(pyJson.tier).toBe('py');
+      expect(pyJson.runtime).toBe('py');
       expect(pyJson.value).toBe(72);
       expect(pyJson.stdout).toBe('hi-py\n');
 
-      // 5. L2 Bash + RIIR pipeline + shell-triggered `node` & `python3`
-      const l2Res = runCli(
+      // 5. Core Sandbox Bash + WASI toolbox pipeline + shell-triggered `node` & `python3`
+      const bashRes = runCli(
         [
           'exec',
-          '--no-l3',
+          '--no-os',
           '--json',
           `printf "b\\na\\nb\\n" | sort | uniq -c | awk '{print $1 ":" $2}'; node -p "6*7"; python3 -c "print(6*7)"`,
         ],
         { env }
       );
-      expect(l2Res.status).toBe(0);
-      const l2Json = JSON.parse(l2Res.stdout);
-      expect(l2Json.tier).toBe('l2');
-      expect(l2Json.stdout).toBe('1:a\n2:b\n42\n42\n');
+      expect(bashRes.status).toBe(0);
+      const bashJson = JSON.parse(bashRes.stdout);
+      expect(bashJson.runtime).toBe('bash');
+      expect(bashJson.stdout).toBe('1:a\n2:b\n42\n42\n');
 
-      // 6. L3 unkernel Wasm-Linux via `exec --tier l3` (auto-bootstraps JSPI on Node 24+)
-      if (supportsL3) {
-        const l3Res = runCli(['exec', '--tier', 'l3', 'uname -s'], { env });
-        expect(l3Res.status).toBe(0);
-        expect(l3Res.stdout.trim()).toBe('Linux');
+      // 6. OS Sandbox unkernel Wasm-Linux via `exec --runtime os` (auto-bootstraps JSPI on Node 24+)
+      if (supportsOsSandbox) {
+        const osRes = runCli(['exec', '--runtime', 'os', 'uname -s'], { env });
+        expect(osRes.status).toBe(0);
+        expect(osRes.stdout.trim()).toBe('Linux');
       }
 
-      // 7. Minimal mode (`--no-l3`): disables L3 cleanly
-      const minL3 = runCli(['exec', '--no-l3', '--tier', 'l3', 'uname -s'], { env });
-      expect(minL3.status).toBe(1);
-      expect(minL3.stderr).toContain('disabled');
+      // 7. Core Sandbox only mode (`--no-os`): disables OS Sandbox cleanly
+      const noOsRes = runCli(['exec', '--no-os', '--runtime', 'os', 'uname -s'], { env });
+      expect(noOsRes.status).toBe(1);
+      expect(noOsRes.stderr).toContain('disabled');
     } finally {
       fs.rmSync(fakeHome, { recursive: true, force: true });
       fs.rmSync(hostCwd, { recursive: true, force: true });
@@ -161,7 +161,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       const editRes = runCli(
         [
           'exec',
-          '--no-l3',
+          '--no-os',
           `
             cat /mnt/docs/guide.md
             echo nope > /mnt/docs/guide.md 2>/dev/null; echo "RO_RC=$?"
@@ -179,7 +179,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       const artRes = runCli(
         [
           'exec',
-          '--no-l3',
+          '--no-os',
           '--cwd',
           '/',
           `
@@ -250,7 +250,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       expect(um.status).toBe(0);
       expect(JSON.parse(um.stdout).removed).toBe(true);
       const afterUm = runCli(
-        ['exec', '--no-l3', 'cat /mnt/docs/guide.md 2>/dev/null; echo "RC=$?"'],
+        ['exec', '--no-os', 'cat /mnt/docs/guide.md 2>/dev/null; echo "RC=$?"'],
         { env }
       );
       expect(afterUm.stdout).toContain('RC=1');
@@ -261,7 +261,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       expect(JSON.parse(sw2.stdout).sandbox).toBe('task2');
 
       const task2Check = runCli(
-        ['exec', '--no-l3', 'test ! -f /artifacts/a.txt && echo FRESH_TASK2 > /work/t2.txt && cat /work/t2.txt'],
+        ['exec', '--no-os', 'test ! -f /artifacts/a.txt && echo FRESH_TASK2 > /work/t2.txt && cat /work/t2.txt'],
         { env }
       );
       expect(task2Check.status).toBe(0);
@@ -279,7 +279,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       expect(freshRes.status).toBe(0);
       expect(JSON.parse(freshRes.stdout)).toMatchObject({ sandbox: 'task2', fresh: true });
       const afterFresh = runCli(
-        ['exec', '--no-l3', 'test ! -f /work/t2.txt && echo WIPED_OK'],
+        ['exec', '--no-os', 'test ! -f /work/t2.txt && echo WIPED_OK'],
         { env }
       );
       expect(afterFresh.status).toBe(0);
@@ -287,7 +287,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
 
       // Switching back to `default` preserves its state; `swap --rm task2` deletes task2
       expect(runCli(['swap', 'default'], { env }).status).toBe(0);
-      const defaultStillHasArtifacts = runCli(['exec', '--no-l3', 'cat /artifacts/a.txt'], { env });
+      const defaultStillHasArtifacts = runCli(['exec', '--no-os', 'cat /artifacts/a.txt'], { env });
       expect(defaultStillHasArtifacts.status).toBe(0);
       expect(defaultStillHasArtifacts.stdout.trim()).toBe('art1');
 
@@ -307,23 +307,23 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
     try {
       const env = { NANOCELL_HOME: fakeHome };
 
-      // 1. Host stdin piped as data into L2 Bash/RIIR, L1 JS, and L1 Python
-      const l2Pipe = runCli(['exec', '--no-l3', 'sort | uniq -c | awk \'{print $1 ":" $2}\''], {
+      // 1. Host stdin piped as data into Core Sandbox Bash, JS, and Python
+      const bashPipe = runCli(['exec', '--no-os', 'sort | uniq -c | awk \'{print $1 ":" $2}\''], {
         env,
         input: 'b\na\nb\n',
       });
-      expect(l2Pipe.status).toBe(0);
-      expect(l2Pipe.stdout).toBe('1:a\n2:b\n');
+      expect(bashPipe.status).toBe(0);
+      expect(bashPipe.stdout).toBe('1:a\n2:b\n');
 
       const jsPipe = runCli(
-        ['exec', '--tier', 'l1', 'console.log(JSON.parse(stdin).x * 2)'],
+        ['exec', '--runtime', 'ts', 'console.log(JSON.parse(stdin).x * 2)'],
         { env, input: '{"x":21}' }
       );
       expect(jsPipe.status).toBe(0);
       expect(jsPipe.stdout.trim()).toBe('42');
 
       const pyPipe = runCli(
-        ['exec', '--tier', 'py', 'print(sum(int(x) for x in stdin_text.split(",")))'],
+        ['exec', '--runtime', 'py', 'print(sum(int(x) for x in stdin_text.split(",")))'],
         { env, input: '10,20,12' }
       );
       expect(pyPipe.status).toBe(0);
@@ -333,7 +333,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       const binPayload = Buffer.from([0x00, 0x01, 0x02, 0xfe, 0xff, 0x42]);
       const pushBin = spawnSync(
         process.execPath,
-        [CLI_PATH, 'exec', '--no-l3', 'cat > /work/blob.bin'],
+        [CLI_PATH, 'exec', '--no-os', 'cat > /work/blob.bin'],
         { env: { ...process.env, ...env }, input: binPayload, timeout: 15_000 }
       );
       expect(pushBin.status).toBe(0);
@@ -347,14 +347,14 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       expect(Buffer.compare(pullBin.stdout, binPayload)).toBe(0);
 
       // 3. Script piped via stdin (no script arg and explicit `-`)
-      const scriptStdin = runCli(['exec', '--no-l3'], {
+      const scriptStdin = runCli(['exec', '--no-os'], {
         env,
         input: 'echo piped-script-ok > /work/ps.txt\ncat /work/ps.txt\n',
       });
       expect(scriptStdin.status).toBe(0);
       expect(scriptStdin.stdout.trim()).toBe('piped-script-ok');
 
-      const dashScript = runCli(['exec', '--no-l3', '-'], {
+      const dashScript = runCli(['exec', '--no-os', '-'], {
         env,
         input: 'echo dash-script-ok\n',
       });
@@ -367,7 +367,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
           'sh',
           [
             '-c',
-            `"${process.execPath}" "${CLI_PATH}" exec --no-l3 'yes stream-pipe-ok' | head -n 3`,
+            `"${process.execPath}" "${CLI_PATH}" exec --no-os 'yes stream-pipe-ok' | head -n 3`,
           ],
           { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 10_000 }
         );
@@ -375,7 +375,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
         expect(hostPipe.stdout).toBe('stream-pipe-ok\nstream-pipe-ok\nstream-pipe-ok\n');
       }
 
-      // 5. `-f` / `--file` executes host .sh, .ts, and .py files (auto-inferring tier + accepting piped stdin)
+      // 5. `-f` / `--file` executes host .sh, .ts, and .py files (auto-inferring runtime + accepting piped stdin)
       const scriptsDir = makeTempDir('nanocell-cli-scripts-');
       try {
         const shFile = path.join(scriptsDir, 'job.sh');
@@ -391,17 +391,17 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
           'nums = [int(x) for x in stdin_text.strip().split(",")]\nprint(sum(nums))\nsum(nums)\n'
         );
 
-        const shRun = runCli(['exec', '--no-l3', '-f', shFile], { env, input: 'hello-file\n' });
+        const shRun = runCli(['exec', '--no-os', '-f', shFile], { env, input: 'hello-file\n' });
         expect(shRun.status).toBe(0);
         expect(shRun.stdout).toBe('HELLO-FILE\n');
 
         const tsRun = runCli(['exec', '-f', tsFile, '--json'], { env, input: '{"n":14}' });
         expect(tsRun.status).toBe(0);
-        expect(JSON.parse(tsRun.stdout)).toMatchObject({ tier: 'l1', value: 42, stdout: '42\n' });
+        expect(JSON.parse(tsRun.stdout)).toMatchObject({ runtime: 'ts', value: 42, stdout: '42\n' });
 
         const pyRun = runCli(['exec', '--file', pyFile, '--json'], { env, input: '10,12,20\n' });
         expect(pyRun.status).toBe(0);
-        expect(JSON.parse(pyRun.stdout)).toMatchObject({ tier: 'py', value: 42, stdout: '42\n' });
+        expect(JSON.parse(pyRun.stdout)).toMatchObject({ runtime: 'py', value: 42, stdout: '42\n' });
 
         // Missing file & conflict with inline script fail cleanly
         const missingRes = runCli(['exec', '-f', path.join(scriptsDir, 'nope.sh')], { env });

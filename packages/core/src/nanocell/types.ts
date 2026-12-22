@@ -27,11 +27,15 @@ import type {
   QuickJsExecOptions,
   QuickJsExecResult,
 } from '../runtimes/index.js';
-import type { L3RuntimeFactory, L3RuntimeLike, L3RuntimeOptions } from '../l3-loader.js';
-import type { ExecutionTier, RequestedTier } from '../router.js';
+import type {
+  OsSandboxRuntimeFactory,
+  OsSandboxRuntimeLike,
+  OsSandboxRuntimeOptions,
+} from '../os-sandbox-loader.js';
+import type { ExecutionRuntime, RequestedRuntime } from '../router.js';
 
-export type NanocellL3RuntimeOpts = Pick<
-  L3RuntimeOptions,
+export type NanocellOsRuntimeOpts = Pick<
+  OsSandboxRuntimeOptions,
   | 'backend'
   | 'native'
   | 'memoryMiB'
@@ -42,14 +46,14 @@ export type NanocellL3RuntimeOpts = Pick<
   | 'kernelOptions'
 >;
 
-export type NanocellL3Config =
+export type NanocellOsConfig =
   | false
-  | L3RuntimeLike
-  | (NanocellL3RuntimeOpts & {
-      /** Set `false` to explicitly disable L3 even when `@nanocell/runtime-wasm-os` is installed. */
+  | OsSandboxRuntimeLike
+  | (NanocellOsRuntimeOpts & {
+      /** Set `false` to explicitly disable OS Sandbox even when `@nanocell/runtime-wasm-os` is installed. */
       enabled?: boolean;
-      /** Custom L3 runtime factory (overrides dynamic import of `@nanocell/runtime-wasm-os`). */
-      factory?: L3RuntimeFactory;
+      /** Custom OS Sandbox runtime factory (overrides dynamic import of `@nanocell/runtime-wasm-os`). */
+      factory?: OsSandboxRuntimeFactory;
       /** Override the optional peer package specifier (mostly for testing / custom wrappers). */
       moduleSpecifier?: string;
     });
@@ -234,7 +238,7 @@ export interface PtcRenderAllOptions {
 export interface NanocellPtc {
   /** Read-only virtual VFS directory where `.d.ts` and `.pyi` tool declarations are mounted (`<homeDir>/nanocell/tools`). */
   readonly toolsDir: string;
-  /** Declare or update a structured L1 PTC tool (automatically refreshes `<homeDir>/nanocell/tools`). */
+  /** Declare or update a structured Core Sandbox PTC tool (automatically refreshes `<homeDir>/nanocell/tools`). */
   register<TArgs = Record<string, unknown>, TResult = unknown>(
     def: PtcToolDefinition<TArgs, TResult>
   ): NanocellPtc;
@@ -302,7 +306,7 @@ export interface NanocellPolicyView {
   readonly vfs: Vfs;
   /** Policy-enforced ergonomic filesystem facade. */
   readonly fs: NanocellFsOps;
-  /** Execute a (single- or multi-line) Bash script on L2 under this scoped policy. */
+  /** Execute a (single- or multi-line) Bash script in the Core Sandbox under this scoped policy. */
   exec(script: string, opts?: BrushExecOptions): Promise<NanocellExecResult>;
 }
 
@@ -341,33 +345,33 @@ export interface NanocellOptions {
   files?: SeedFilesMap;
   /** VFS storage quota applied when Nanocell constructs the VFS. */
   quota?: VfsQuota;
-  /** Shared working directory exposed identically across L1, L2, and L3. Default: `'/work'`. */
+  /** Shared working directory exposed identically across Core Sandbox and OS Sandbox. Default: `'/work'`. */
   workDir?: string;
   /**
-   * Shared `$HOME` directory (`~`) across L1 (QuickJS/Monty) and L2 (Brush Bash).
+   * Shared `$HOME` directory (`~`) across Core Sandbox interpreters (QuickJS/Monty) and Bash.
    * Generated `.d.ts` and `.pyi` declarations for PTC tools are mounted read-only at
    * `<homeDir>/nanocell/tools`. Default: `'/root'`.
    */
   homeDir?: string;
-  /** Initial pre-registered L1 PTC tools (`preset` namespace by default; excluded from call counting and always expanded in `ptc.all()`). */
+  /** Initial pre-registered Core Sandbox PTC tools (`preset` namespace by default; excluded from call counting and always expanded in `ptc.all()`). */
   ptcTools?: ReadonlyArray<PtcToolDefinition<any, any>>;
   /** Optional MCP server definitions to register as PTC namespaces at startup. */
   mcpServers?: ReadonlyArray<PtcMcpServerDefinition>;
-  /** Max concurrent in-flight L1 PTC tool calls. Default: `8`. */
+  /** Max concurrent in-flight PTC tool calls. Default: `8`. */
   maxConcurrentPtc?: number;
-  /** Default max `binaryInput` size in bytes per L1 PTC tool call. Default: `16 MiB`. */
+  /** Default max `binaryInput` size in bytes per PTC tool call. Default: `16 MiB`. */
   maxPtcBinaryInputBytes?: number;
-  /** Capability policy enforced uniformly across L1, L2, and L3. */
+  /** Capability policy enforced uniformly across Core Sandbox and OS Sandbox. */
   policy?: PolicyVfsOptions;
   /**
-   * Host-side approval callback invoked when sandbox code calls `nanocell-mount` (L2/L3 CLI),
-   * `ptc.requestMount` (L1 PTC), or `cell.requestMount`. When omitted, dynamic mount requests fail closed (`'deny'`).
+   * Host-side approval callback invoked when sandbox code calls `nanocell-mount` (Bash/OS CLI),
+   * `ptc.requestMount` (PTC), or `cell.requestMount`. When omitted, dynamic mount requests fail closed (`'deny'`).
    */
   onMountRequest?: MountRequestHandler;
-  /** Register `nanocell-mount` CLI command on `HostCommandBus` for L2/L3 shells (default `true`). */
+  /** Register `nanocell-mount` CLI command on `HostCommandBus` for Bash/OS shells (default `true`). */
   registerMountCommand?: boolean;
   /**
-   * Register `requestMount` on L1 `cell.ptc` (defaults to `true` when `onMountRequest` is provided,
+   * Register `requestMount` on `cell.ptc` (defaults to `true` when `onMountRequest` is provided,
    * otherwise `false` so `ptc.list()` stays empty until tools are declared).
    */
   registerMountPtc?: boolean;
@@ -381,16 +385,16 @@ export interface NanocellOptions {
   /** Default max stdout/stderr capture bytes before UTF-8 safe truncation. */
   maxOutputBytes?: number;
   /**
-   * Optional L3 configuration. Backends:
+   * Optional OS Sandbox configuration. Backends:
    * - `'wasm-os'` (default): `@nanocell/runtime-wasm-os` / `unkernel` Debian or Alpine Linux.
-   * - `'native'`: host OS sandbox (macOS Seatbelt or Linux bubblewrap) via `OsSandboxRuntime`.
+   * - `'native'`: host OS sandbox (macOS Seatbelt or Linux bubblewrap) via `NativeOsSandboxRuntime`.
    * - `'auto'`: prefer the native driver when available, otherwise fall back to `'wasm-os'`.
    *
-   * - Omit or pass an options object: lazy-loaded on first L3 use when the selected backend is available.
-   * - Pass `false` (or `{ enabled: false }`): strict minimal L1+L2 deployment; L3 is never loaded or booted.
-   * - Pass an `L3RuntimeLike` instance or `{ factory }`: inject a custom L3 runtime.
+   * - Omit or pass an options object: lazy-loaded on first OS Sandbox use when the selected backend is available.
+   * - Pass `false` (or `{ enabled: false }`): Core Sandbox only mode; OS Sandbox is never loaded or booted.
+   * - Pass an `OsSandboxRuntimeLike` instance or `{ factory }`: inject a custom OS Sandbox runtime.
    */
-  l3?: NanocellL3Config;
+  os?: NanocellOsConfig;
   /** Automatically register `node`, `qjs`, `python`, and `python3` shell commands (default `true`). */
   registerShellInterpreters?: boolean;
   /** Optional custom shared `NativeWasmEngine` instance. */
@@ -403,18 +407,18 @@ export interface NanocellOptions {
 }
 
 export interface NanocellExecOptions {
-  /** Positional parameters (`$1`, `$2`, `$@`, `$#`) for Bash scripts on L2 (ignored by L1/py/L3). */
+  /** Positional parameters (`$1`, `$2`, `$@`, `$#`) for Bash scripts in the Core Sandbox (ignored by ts/js/py/os). */
   args?: readonly string[];
-  /** Execution tier: `'auto'` (default), `'l1'` (QuickJS TS/JS), `'py'` (Monty Python), `'l2'` (brush + RIIR), `'l3'` (unkernel Linux). */
-  tier?: RequestedTier;
+  /** Execution runtime: `'auto'` (default), `'ts'` / `'js'` (QuickJS), `'py'` (Monty Python), `'bash'` (Brush + WASI toolbox), `'os'` (OS Sandbox). */
+  runtime?: RequestedRuntime;
   /**
-   * Automatically escalate to L3 when:
-   * - `tier: 'auto'` and L2 hits exit 127 (command not found) or Monty/QuickJS unsupported errors
-   * - `tier: 'py'` and Monty hits `ModuleNotFoundError` / `NotImplementedError`
-   * - `tier: 'l1'` and QuickJS hits ESM module syntax or missing Node.js globals (`require`, `process`, `Buffer`, `fetch`, etc.)
+   * Automatically escalate to OS Sandbox when:
+   * - `runtime: 'auto'` and Bash hits exit 127 (command not found) or unsupported interpreter/tool errors
+   * - `runtime: 'py'` and Monty hits `ModuleNotFoundError` / `NotImplementedError`
+   * - `runtime: 'ts' | 'js'` and QuickJS hits ESM module syntax or missing Node.js globals (`require`, `process`, `Buffer`, `fetch`, etc.)
    * Default: `true`.
    */
-  fallbackToL3?: boolean;
+  fallbackToOs?: boolean;
   /** Working directory (default `cell.workDir`, i.e. `'/work'`). */
   cwd?: string;
   env?: Record<string, string>;
@@ -428,14 +432,14 @@ export interface NanocellExecOptions {
   atomic?: boolean;
   /** Also rollback VFS on non-zero exit when `atomic: true`. */
   rollbackOnNonZeroExit?: boolean;
-  /** Allow outbound HTTP/HTTPS requests from L1 (`fetch`/`axios`/`requests`/`urllib3`/`urllib`) and L2 (`curl`/`wget`/`xh`). Defaults to `l3.network` or `true`. */
+  /** Allow outbound HTTP/HTTPS requests from Core Sandbox scripts (`fetch`/`axios`/`requests`/`urllib3`/`urllib`) and toolbox (`curl`/`wget`/`xh`). Defaults to `os.network` or `true`. */
   allowNetwork?: boolean;
-  /** L1 QuickJS-specific options when `tier: 'l1'`. */
+  /** Core Sandbox QuickJS-specific options when `runtime: 'ts' | 'js'`. */
   quickjs?: Pick<
     QuickJsExecOptions,
     'language' | 'memoryLimitBytes' | 'maxStackSizeBytes' | 'filename' | 'networkPolicy'
   >;
-  /** L1 Monty-specific options when `tier: 'py'`. */
+  /** Core Sandbox Monty-specific options when `runtime: 'py'`. */
   monty?: Pick<
     MontyExecOptions,
     'memoryLimitBytes' | 'maxRecursionDepth' | 'scriptName' | 'inputs' | 'networkPolicy'
@@ -443,30 +447,30 @@ export interface NanocellExecOptions {
 }
 
 export interface NanocellExecResult {
-  tier: ExecutionTier | 'py';
-  escalatedFrom?: ExecutionTier | 'py';
+  runtime: ExecutionRuntime;
+  escalatedFrom?: ExecutionRuntime;
   exitCode: number;
   stdout: string;
   stderr: string;
-  /** Zero-copy V8 external Buffer transferred from Rust Wasmtime L2 (`0 memcpy`). */
+  /** Zero-copy V8 external Buffer transferred from Rust Wasmtime (`0 memcpy`). */
   readonly stdoutBytes?: Uint8Array;
-  /** Zero-copy V8 external Buffer transferred from Rust Wasmtime L2 (`0 memcpy`). */
+  /** Zero-copy V8 external Buffer transferred from Rust Wasmtime (`0 memcpy`). */
   readonly stderrBytes?: Uint8Array;
-  /** Populated for L1 QuickJS / Monty executions that return a value. */
+  /** Populated for QuickJS / Monty executions that return a value. */
   value?: unknown;
-  /** Guest error message if an L1 QuickJS / Monty execution threw (undefined on success). */
+  /** Guest error message if a QuickJS / Monty execution threw (undefined on success). */
   error?: string;
   stdoutTruncated?: boolean;
   stderrTruncated?: boolean;
   durationMs: number;
-  /** Optional structured L1/L2 -> L3 escalation hint emitted by Rust engines. */
+  /** Optional structured Core Sandbox -> OS Sandbox escalation hint emitted by Rust engines. */
   escalationHint?: string;
 }
 
 export interface NanocellJsExecResult extends QuickJsExecResult {
-  tier: 'l1';
+  runtime: 'ts' | 'js';
 }
 
 export interface NanocellPyExecResult extends MontyExecResult {
-  tier: 'py';
+  runtime: 'py';
 }

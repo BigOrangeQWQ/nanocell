@@ -7,7 +7,7 @@ describe('QuickJS-NG (JS/TS) built-in Node, Web, vendor stdlib & module edge cas
     'tests node:path, node:url, node:querystring, node:buffer, node:events, node:util, and node:assert',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       const res = await cell.execJs(`
 import path from 'node:path';
@@ -100,7 +100,7 @@ return 'ok';
     'tests node:fs, node:fs/promises, node:process, node:timers, timers/promises, and Web APIs',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       const res = await cell.execJs(
         `
@@ -180,7 +180,7 @@ return 'ok';
     'tests vendored/bundled libraries: zod, dayjs, yaml, toml, papaparse, csv-parse/stringify, dotenv, uuid, nanoid',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       const res = await cell.execJs(`
 import assert from 'node:assert/strict';
@@ -296,7 +296,7 @@ return 'ok';
 
       try {
         await using cell = createNanocell({
-          l3: false,
+          os: false,
           files: {
             // Circular CJS modules
             'circ-a.cjs': `exports.done = false; const b = require('./circ-b.cjs'); exports.bDone = b.done; exports.done = true;`,

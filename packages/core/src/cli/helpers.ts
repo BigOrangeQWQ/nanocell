@@ -3,10 +3,10 @@ import {
   createNanocell,
   ensureSandboxDir,
   loadSandboxState,
-  resolveL3Backend,
-  type L3Backend,
+  resolveOsSandboxBackend,
   type Nanocell,
   type NanocellMountConfig,
+  type OsSandboxBackend,
   type PersistedMount,
 } from '../index.js';
 import type { ParsedCli } from './args.js';
@@ -37,12 +37,19 @@ export function writeStreamChunk(stream: NodeJS.WriteStream, chunk: Uint8Array):
 }
 
 export function ensureJspiIfNeeded(parsed: ParsedCli): void {
-  // JSPI (`WebAssembly.Suspending`) is only required by optional L3 (`@nanocell/runtime-wasm-os` / `unkernel`, Node 24+).
-  // L1 (QuickJS/Monty) and L2 (Brush + RIIR on Rust Wasmtime 51) run natively without V8 JSPI.
+  // JSPI (`WebAssembly.Suspending`) is only required by the optional Wasm-Linux OS Sandbox (`@nanocell/runtime-wasm-os` / `unkernel`, Node 24+).
+  // The Core Sandbox (QuickJS/Monty + Brush + WASI toolbox on Rust Wasmtime 51) runs natively without V8 JSPI.
   if (parsed.subcommand !== 'exec') return;
-  if (parsed.noL3) return;
-  if (parsed.tier === 'l1' || parsed.tier === 'py' || parsed.tier === 'l2') return;
-  if (resolveL3Backend(parsed.l3Backend ?? 'wasm-os') !== 'wasm-os') return;
+  if (parsed.noOs) return;
+  if (
+    parsed.runtime === 'ts' ||
+    parsed.runtime === 'js' ||
+    parsed.runtime === 'py' ||
+    parsed.runtime === 'bash'
+  ) {
+    return;
+  }
+  if (resolveOsSandboxBackend(parsed.osBackend ?? 'wasm-os') !== 'wasm-os') return;
   if ('Suspending' in WebAssembly) return;
   if (process.env.NANOCELL_JSPI_REEXEC === '1') return;
 
@@ -62,7 +69,7 @@ export function ensureJspiIfNeeded(parsed: ParsedCli): void {
 
 export function openPersistedSandbox(
   sandboxName: string,
-  opts: { noL3?: boolean; memMiB?: number; l3Backend?: L3Backend } = {}
+  opts: { noOs?: boolean; memMiB?: number; osBackend?: OsSandboxBackend } = {}
 ): { cell: Nanocell; mounts: PersistedMount[] } {
   const paths = ensureSandboxDir(sandboxName);
   const state = loadSandboxState(sandboxName);
@@ -77,12 +84,12 @@ export function openPersistedSandbox(
   const cell = createNanocell({
     sqliteFilename: paths.vfsPath,
     mounts: mountConfigs.length > 0 ? mountConfigs : undefined,
-    l3: opts.noL3
+    os: opts.noOs
       ? false
-      : opts.memMiB !== undefined || opts.l3Backend !== undefined
+      : opts.memMiB !== undefined || opts.osBackend !== undefined
         ? {
             ...(opts.memMiB !== undefined ? { memoryMiB: opts.memMiB } : {}),
-            ...(opts.l3Backend !== undefined ? { backend: opts.l3Backend } : {}),
+            ...(opts.osBackend !== undefined ? { backend: opts.osBackend } : {}),
           }
         : undefined,
   });

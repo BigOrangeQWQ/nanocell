@@ -15,15 +15,15 @@ import {
 } from '@nanocell/wasi-host';
 import {
   loadNativeBinding,
-  type JsL1VfsRequest,
-  type JsL1VfsResponse,
+  type JsInProcessVfsRequest,
+  type JsInProcessVfsResponse,
   type JsPtcToolRequest,
   type JsPtcToolResponse,
   type JsPtcToolSpec,
   type NativeAddonBinding,
   type NativeEngineHandle,
-  type NativeL1AbortHandleBinding,
   type NativePtcRegistryHandle,
+  type NativeScriptAbortHandleBinding,
   type NativeVfsHandle,
 } from './binding.js';
 import { NativeVfsAdapter } from './native-vfs.js';
@@ -33,15 +33,17 @@ const DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_QUICKJS_MAX_STACK_BYTES = 512 * 1024;
 const DEFAULT_MONTY_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MONTY_MAX_RECURSION_DEPTH = 500;
-const DEFAULT_L1_MAX_OUTPUT_BYTES = 256 * 1024;
+const DEFAULT_SCRIPT_MAX_OUTPUT_BYTES = 256 * 1024;
 
 /**
- * Synchronous JS VFS bridge fallback used when L1 QuickJS / Monty runs against a
+ * Synchronous JS VFS bridge fallback used when QuickJS / Monty runs against a
  * pure-TypeScript `Vfs` (e.g. `SqliteVfs`, `MemoryVfs`, or JS `PolicyVfs`) rather
  * than a Rust-resident `NativeVfsAdapter`.
  */
-export function createJsVfsBridge(vfs: Vfs): (req: JsL1VfsRequest) => JsL1VfsResponse {
-  return (req: JsL1VfsRequest): JsL1VfsResponse => {
+export function createJsVfsBridge(
+  vfs: Vfs
+): (req: JsInProcessVfsRequest) => JsInProcessVfsResponse {
+  return (req: JsInProcessVfsRequest): JsInProcessVfsResponse => {
     try {
       switch (req.op) {
         case 'readFile': {
@@ -154,37 +156,39 @@ registerNativePtcParser((rawJson, opts) => {
 });
 
 // Wire the Rust `NativePtcRegistry` (`Arc<nanocell_core::PtcRegistry>`) into `PtcToolBus` on load.
-registerNativePtcRegistryFactory((maxConcurrent, defaultMaxBinaryInputBytes): NativePtcRegistryLike => {
-  const native = new (loadNativeBinding().NativePtcRegistry)(
-    maxConcurrent,
-    defaultMaxBinaryInputBytes
-  );
-  return {
-    nativeHandle: native,
-    upsertSpecs: (specs) => native.upsertSpecs(toNativePtcSpecs(specs)),
-    replaceSpecs: (specs) => native.replaceSpecs(toNativePtcSpecs(specs)),
-    removeTool: (name) => native.removeTool(name),
-    removeNamespace: (ns) => native.removeNamespace(ns),
-    clear: () => native.clear(),
-    hasTool: (name) => native.hasTool(name),
-    resolveSpec: (name) => native.resolveSpec(name),
-    listDispatchNames: () => native.listDispatchNames(),
-    listNamespaces: () => native.listNamespaces(),
-    listSpecs: (ns) => fromNativePtcSpecs(native.listSpecs(ns)),
-    recordCall: (name) => native.recordCall(name),
-    getUsageSnapshot: () => JSON.parse(native.getUsageSnapshotJson()) as PtcUsageSnapshot,
-    getUsageJson: () => native.getUsageSnapshotJson(),
-    resetUsage: () => native.resetUsage(),
-    restoreUsage: (snapshot) => native.restoreUsageJson(JSON.stringify(snapshot)),
-    renderAll: (lang, dir, full) => native.renderAll(lang, dir, full),
-    renderNamespace: (ns, lang, dir) => native.renderNamespace(ns, lang, dir),
-    generateStubs: (lang) => native.generateStubs(lang),
-    generateFiles: () => native.generateFiles(),
-  };
-});
+registerNativePtcRegistryFactory(
+  (maxConcurrent, defaultMaxBinaryInputBytes): NativePtcRegistryLike => {
+    const native = new (loadNativeBinding().NativePtcRegistry)(
+      maxConcurrent,
+      defaultMaxBinaryInputBytes
+    );
+    return {
+      nativeHandle: native,
+      upsertSpecs: (specs) => native.upsertSpecs(toNativePtcSpecs(specs)),
+      replaceSpecs: (specs) => native.replaceSpecs(toNativePtcSpecs(specs)),
+      removeTool: (name) => native.removeTool(name),
+      removeNamespace: (ns) => native.removeNamespace(ns),
+      clear: () => native.clear(),
+      hasTool: (name) => native.hasTool(name),
+      resolveSpec: (name) => native.resolveSpec(name),
+      listDispatchNames: () => native.listDispatchNames(),
+      listNamespaces: () => native.listNamespaces(),
+      listSpecs: (ns) => fromNativePtcSpecs(native.listSpecs(ns)),
+      recordCall: (name) => native.recordCall(name),
+      getUsageSnapshot: () => JSON.parse(native.getUsageSnapshotJson()) as PtcUsageSnapshot,
+      getUsageJson: () => native.getUsageSnapshotJson(),
+      resetUsage: () => native.resetUsage(),
+      restoreUsage: (snapshot) => native.restoreUsageJson(JSON.stringify(snapshot)),
+      renderAll: (lang, dir, full) => native.renderAll(lang, dir, full),
+      renderNamespace: (ns, lang, dir) => native.renderNamespace(ns, lang, dir),
+      generateStubs: (lang) => native.generateStubs(lang),
+      generateFiles: () => native.generateFiles(),
+    };
+  }
+);
 
 /**
- * Create the N-API PTC dispatch bridge connecting Rust L1 runtimes (QuickJS / Monty)
+ * Create the N-API PTC dispatch bridge connecting Rust in-process runtimes (QuickJS / Monty)
  * back to a TypeScript `PtcToolBus`.
  */
 export function createNativePtcHandler(
@@ -257,7 +261,7 @@ export function resolveNativeVfsHandle(
   return undefined;
 }
 
-export interface NativeL1RawResult {
+export interface NativeScriptRawResult {
   exitCode: number;
   valueJson?: string;
   error?: string;
@@ -270,7 +274,7 @@ export interface NativeL1RawResult {
   escalationHint?: string;
 }
 
-export interface NativeL1ExecResult {
+export interface NativeScriptExecResult {
   exitCode: number;
   value: unknown;
   error?: string;
@@ -282,11 +286,11 @@ export interface NativeL1ExecResult {
   escalationHint?: string;
 }
 
-export interface NativeL1RunContext {
+export interface NativeScriptRunContext {
   binding: NativeAddonBinding;
   nativeHandle?: NativeVfsHandle;
-  vfsBridge?: (req: JsL1VfsRequest) => JsL1VfsResponse;
-  abortHandle?: NativeL1AbortHandleBinding;
+  vfsBridge?: (req: JsInProcessVfsRequest) => JsInProcessVfsResponse;
+  abortHandle?: NativeScriptAbortHandleBinding;
   nativePtc?: NativePtcRegistryHandle;
   stdinText: string;
   ptcToolNames?: string[];
@@ -295,7 +299,7 @@ export interface NativeL1RunContext {
   ptcHandler: (req: JsPtcToolRequest) => Promise<JsPtcToolResponse | null>;
 }
 
-export interface ExecuteNativeL1Params {
+export interface ExecuteNativeScriptParams {
   component: 'quickjs' | 'monty';
   auditArg: string;
   snapshotLabel: string;
@@ -308,17 +312,17 @@ export interface ExecuteNativeL1Params {
   signal?: AbortSignal;
   atomic?: boolean;
   rollbackOnError?: boolean;
-  invoke: (ctx: NativeL1RunContext) => Promise<NativeL1RawResult>;
+  invoke: (ctx: NativeScriptRunContext) => Promise<NativeScriptRawResult>;
 }
 
 /**
- * Shared execution harness for native Rust L1 runtimes (QuickJS-NG & Monty):
+ * Shared execution harness for native Rust in-process script runtimes (QuickJS-NG & Monty):
  * handles abort pre-checks, atomic VFS snapshots/rollback, audit events,
  * zero-copy NativeVfs vs JS VFS bridge fallback, PTC dispatch, and timeout/abort errors.
  */
-export async function executeNativeL1(
-  params: ExecuteNativeL1Params
-): Promise<NativeL1ExecResult> {
+export async function executeNativeScript(
+  params: ExecuteNativeScriptParams
+): Promise<NativeScriptExecResult> {
   const {
     component,
     auditArg,
@@ -343,7 +347,7 @@ export async function executeNativeL1(
   onAudit?.({ ts: Date.now(), kind: 'exec.start', component, args: [auditArg] });
 
   const binding = loadNativeBinding();
-  const abortHandle = signal ? new binding.NativeL1AbortHandle() : undefined;
+  const abortHandle = signal ? new binding.NativeScriptAbortHandle() : undefined;
   const onAbort = () => {
     abortHandle?.abort();
   };
@@ -487,15 +491,15 @@ export async function execNativeQuickJs(
   host: WasiHost,
   code: string,
   opts: NativeQuickJsRunOptions = {}
-): Promise<NativeL1ExecResult> {
+): Promise<NativeScriptExecResult> {
   const cwd = normalizePath(opts.cwd ?? '/');
   const language = opts.language ?? 'ts';
   const filename = opts.filename ?? (language === 'ts' ? 'agent-tool.ts' : 'agent-tool.js');
-  const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_L1_MAX_OUTPUT_BYTES;
+  const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_SCRIPT_MAX_OUTPUT_BYTES;
   const memoryLimitBytes = opts.memoryLimitBytes ?? DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES;
   const maxStackSizeBytes = opts.maxStackSizeBytes ?? DEFAULT_QUICKJS_MAX_STACK_BYTES;
 
-  return executeNativeL1({
+  return executeNativeScript({
     component: 'quickjs',
     auditArg: filename,
     snapshotLabel: '__quickjs_atomic',
@@ -546,14 +550,14 @@ export async function execNativeMonty(
   host: WasiHost,
   code: string,
   opts: NativeMontyRunOptions = {}
-): Promise<NativeL1ExecResult> {
+): Promise<NativeScriptExecResult> {
   const cwd = normalizePath(opts.cwd ?? '/');
   const scriptName = opts.scriptName ?? 'main.py';
-  const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_L1_MAX_OUTPUT_BYTES;
+  const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_SCRIPT_MAX_OUTPUT_BYTES;
   const memoryLimitBytes = opts.memoryLimitBytes ?? DEFAULT_MONTY_MEMORY_LIMIT_BYTES;
   const maxRecursionDepth = opts.maxRecursionDepth ?? DEFAULT_MONTY_MAX_RECURSION_DEPTH;
 
-  return executeNativeL1({
+  return executeNativeScript({
     component: 'monty',
     auditArg: scriptName,
     snapshotLabel: '__monty_atomic',

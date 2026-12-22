@@ -16,7 +16,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
       fs.writeFileSync(path.join(dirRo, 'ref.txt'), 'readonly-ref\n');
       fs.writeFileSync(path.join(dirCow, 'item.txt'), 'v1\n');
 
-      const cell = createNanocell({ l3: false });
+      const cell = createNanocell({ os: false });
       try {
         expect(cell.listMounts()).toEqual([]);
 
@@ -29,7 +29,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
           { guestPath: '/mnt/ref', hostDir: dirRo, mode: 'ro' },
         ]);
 
-        // L2 sees both mounts immediately; RO blocks writes; CoW isolates edits
+        // Bash sees both mounts immediately; RO blocks writes; CoW isolates edits
         const res = await cell.exec(`
           cat /mnt/ref/ref.txt
           echo nope > /mnt/ref/ref.txt 2>/dev/null; echo "RO_WRITE=$?"
@@ -84,7 +84,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
       fs.writeFileSync(path.join(dirB, 'b.txt'), 'from-b\n');
 
       // 1. No onMountRequest handler -> fail closed
-      const closedCell = createNanocell({ l3: false });
+      const closedCell = createNanocell({ os: false });
       try {
         const denyBash = await closedCell.exec(`nanocell-mount "${dirA}" /mnt/a --ro`);
         expect(denyBash.exitCode).toBe(1);
@@ -97,7 +97,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
       // 2. With onMountRequest handler -> approves dirA as ro, denies dirB
       const seenRequests: MountRequest[] = [];
       const approvedCell = createNanocell({
-        l3: false,
+        os: false,
         onMountRequest: (req) => {
           seenRequests.push(req);
           if (req.hostDir === dirA) {
@@ -107,7 +107,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
         },
       });
       try {
-        // Request from L2 Bash and immediately read + verify write denied
+        // Request from Bash and immediately read + verify write denied
         const l2Res = await approvedCell.exec(`
           nanocell-mount "${dirA}" /mnt/a --cow --reason "inspect docs"
           cat /mnt/a/a.txt
@@ -121,7 +121,7 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
         expect(l2Res.stdout).toContain('/mnt/a\tro\t');
         expect(seenRequests[0]?.reason).toBe('inspect docs');
 
-        // Request denied dirB via L1 `ptc.requestMount(...)`
+        // Request denied dirB via `ptc.requestMount(...)`
         const l1Deny = await approvedCell.execJs(`
           const res = await ptc.requestMount({
             hostDir: ${JSON.stringify(dirB)},

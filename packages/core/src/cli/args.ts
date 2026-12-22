@@ -1,11 +1,11 @@
-import type { HostMountMode, L3Backend, RequestedTier } from '../index.js';
+import type { HostMountMode, OsSandboxBackend, RequestedRuntime } from '../index.js';
 
 export interface ParsedCli {
   subcommand: string;
   sandbox?: string;
   file?: string;
-  tier: RequestedTier;
-  tierExplicit: boolean;
+  runtime: RequestedRuntime;
+  runtimeExplicit: boolean;
   mountMode?: HostMountMode;
   all: boolean;
   diff: boolean;
@@ -18,14 +18,14 @@ export interface ParsedCli {
   memMiB?: number;
   atomic: boolean;
   json: boolean;
-  noL3: boolean;
-  l3Backend?: L3Backend;
+  noOs: boolean;
+  osBackend?: OsSandboxBackend;
   positional: string[];
   payload: string;
 }
 
 export function printHelp(version: string): void {
-  console.log(`nanocell v${version} — lightweight tiered sandbox CLI (L1 QuickJS+Monty / L2 Brush+RIIR / L3 unkernel)
+  console.log(`nanocell v${version} — lightweight sandbox CLI (Core Sandbox: QuickJS+Monty+Brush+WASI / OS Sandbox: unkernel or native)
 
 Usage:
   nanocell exec [options] [script|-]       Run script/code in the active sandbox (pipes stdin as data, or script if omitted/'-')
@@ -38,13 +38,13 @@ Usage:
   nanocell swap [name] [--fresh]           Switch active sandbox, or wipe & recreate (--fresh)
 
 Exec Options:
-  -f, --file <path>                        Read script/code from a host file (auto-infers tier for .ts/.js/.py)
-  --tier <auto|l1|py|l2|l3>                Execution tier (default: auto)
-  --no-l3                                  Disable optional L3 fallback (also NANOCELL_NO_L3=1)
-  --l3-backend <wasm-os|native|auto>       L3 backend (default: wasm-os; auto prefers native)
+  -f, --file <path>                        Read script/code from a host file (auto-infers runtime for .ts/.js/.py)
+  --runtime <auto|ts|js|py|bash|os>        Execution runtime (default: auto)
+  --no-os                                  Disable optional OS Sandbox fallback (also NANOCELL_NO_OS=1)
+  --os-backend <wasm-os|native|auto>       OS Sandbox backend (default: wasm-os; auto prefers native)
   --cwd <path>                             Working directory inside sandbox (default: /work)
   --timeout <ms>                           Execution timeout in milliseconds
-  --mem <mb>                               Memory limit in MiB (L1 QuickJS/Monty or L3 guest RAM)
+  --mem <mb>                               Memory limit in MiB (QuickJS/Monty or OS Sandbox guest RAM)
   --atomic                                 Snapshot VFS before execution and rollback on timeout/error
 
 Mount / Pull / Swap Options:
@@ -84,8 +84,8 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
   const subcommand = args[0]!;
   let sandbox: string | undefined;
   let file: string | undefined;
-  let tier: RequestedTier = 'auto';
-  let tierExplicit = false;
+  let runtime: RequestedRuntime = 'auto';
+  let runtimeExplicit = false;
   let mountMode: HostMountMode | undefined;
   let sawRo = false;
   let sawCow = false;
@@ -100,8 +100,8 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
   let memMiB: number | undefined;
   let atomic = false;
   let json = false;
-  let noL3 = process.env.NANOCELL_NO_L3 === '1';
-  let l3Backend: L3Backend | undefined;
+  let noOs = process.env.NANOCELL_NO_OS === '1';
+  let osBackend: OsSandboxBackend | undefined;
   const positional: string[] = [];
 
   for (let i = 1; i < args.length; i++) {
@@ -118,13 +118,20 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
       const v = args[++i];
       if (!v) throw new Error(`Missing path for ${a}`);
       file = v;
-    } else if (a === '--tier') {
+    } else if (a === '--runtime') {
       const v = args[++i];
-      if (v !== 'auto' && v !== 'l1' && v !== 'py' && v !== 'l2' && v !== 'l3') {
-        throw new Error(`Invalid --tier: ${v}`);
+      if (
+        v !== 'auto' &&
+        v !== 'ts' &&
+        v !== 'js' &&
+        v !== 'py' &&
+        v !== 'bash' &&
+        v !== 'os'
+      ) {
+        throw new Error(`Invalid --runtime: ${v}`);
       }
-      tier = v;
-      tierExplicit = true;
+      runtime = v;
+      runtimeExplicit = true;
     } else if (a === '--ro') {
       sawRo = true;
       mountMode = 'ro';
@@ -155,14 +162,14 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
       atomic = true;
     } else if (a === '--json') {
       json = true;
-    } else if (a === '--no-l3') {
-      noL3 = true;
-    } else if (a === '--l3-backend') {
+    } else if (a === '--no-os') {
+      noOs = true;
+    } else if (a === '--os-backend') {
       const v = args[++i];
       if (v !== 'auto' && v !== 'native' && v !== 'wasm-os') {
-        throw new Error(`Invalid --l3-backend: ${v}`);
+        throw new Error(`Invalid --os-backend: ${v}`);
       }
-      l3Backend = v;
+      osBackend = v;
     } else if (a === '-h' || a === '--help') {
       printHelp(version);
       process.exit(0);
@@ -179,8 +186,8 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
     subcommand,
     sandbox,
     file,
-    tier,
-    tierExplicit,
+    runtime,
+    runtimeExplicit,
     mountMode,
     all,
     diff,
@@ -193,8 +200,8 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
     memMiB,
     atomic,
     json,
-    noL3,
-    l3Backend,
+    noOs,
+    osBackend,
     positional,
     payload: positional.join(' '),
   };

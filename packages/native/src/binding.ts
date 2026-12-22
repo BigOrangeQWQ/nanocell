@@ -186,7 +186,7 @@ export interface JsHostCommandResponse {
   stderr?: Buffer | string;
 }
 
-export interface JsL2ToolboxMetadata {
+export interface JsToolboxMetadata {
   wasmFiles: string[];
   coreutilsCommands: string[];
   nativeBuiltinCommands: string[];
@@ -224,8 +224,8 @@ export interface JsVirtualBinOptions {
   hostCommands?: string[];
   userRegisteredTools?: string[];
   registerShellInterpreters?: boolean;
-  l3Available?: boolean;
-  l3Distro?: string;
+  osAvailable?: boolean;
+  osDistro?: string;
 }
 
 export interface JsResolvedPtcSpec {
@@ -399,19 +399,19 @@ export interface NativeEngineHandle {
     code: string,
     opts?: JsQuickJsExecOptions,
     nativeVfs?: NativeVfsHandle,
-    abortHandle?: NativeL1AbortHandleBinding,
+    abortHandle?: NativeScriptAbortHandleBinding,
     nativePtc?: NativePtcRegistryHandle
   ): Promise<JsQuickJsExecResult>;
   execPy(
     code: string,
     opts?: JsMontyExecOptions,
     nativeVfs?: NativeVfsHandle,
-    abortHandle?: NativeL1AbortHandleBinding,
+    abortHandle?: NativeScriptAbortHandleBinding,
     nativePtc?: NativePtcRegistryHandle
   ): Promise<JsMontyExecResult>;
 }
 
-export interface JsL1VfsRequest {
+export interface JsInProcessVfsRequest {
   op: string;
   path: string;
   path2?: string;
@@ -421,7 +421,7 @@ export interface JsL1VfsRequest {
   force?: boolean;
 }
 
-export interface JsL1VfsResponse {
+export interface JsInProcessVfsResponse {
   ok?: boolean;
   text?: string;
   data?: Buffer;
@@ -430,7 +430,7 @@ export interface JsL1VfsResponse {
   errorMessage?: string;
 }
 
-export interface NativeL1AbortHandleBinding {
+export interface NativeScriptAbortHandleBinding {
   abort(): void;
   isAborted(): boolean;
 }
@@ -489,7 +489,7 @@ export interface JsQuickJsExecOptions {
   ptcHandler?: (
     req: JsPtcToolRequest
   ) => Promise<JsPtcToolResponse | null | undefined>;
-  vfsBridge?: (req: JsL1VfsRequest) => JsL1VfsResponse;
+  vfsBridge?: (req: JsInProcessVfsRequest) => JsInProcessVfsResponse;
 }
 
 export interface JsQuickJsExecResult {
@@ -531,7 +531,7 @@ export interface JsMontyExecOptions {
   ptcHandler?: (
     req: JsPtcToolRequest
   ) => Promise<JsPtcToolResponse | null | undefined>;
-  vfsBridge?: (req: JsL1VfsRequest) => JsL1VfsResponse;
+  vfsBridge?: (req: JsInProcessVfsRequest) => JsInProcessVfsResponse;
 }
 
 export interface JsMontyExecResult {
@@ -554,24 +554,24 @@ export interface NativeAddonBinding {
   NativeVfs: NativeVfsConstructor;
   NativeDeviceRegistry: new (randomSeed?: number) => NativeDeviceRegistryHandle;
   NativeEngine: new (opts?: JsEngineOptions) => NativeEngineHandle;
-  NativeL1AbortHandle: new () => NativeL1AbortHandleBinding;
+  NativeScriptAbortHandle: new () => NativeScriptAbortHandleBinding;
   NativePtcRegistry: new (
     maxConcurrent?: number,
     defaultMaxBinaryInputBytes?: number
   ) => NativePtcRegistryHandle;
-  getL2ToolboxMetadata(): JsL2ToolboxMetadata;
+  getToolboxMetadata(): JsToolboxMetadata;
   execQuickjs(
     code: string,
     opts?: JsQuickJsExecOptions,
     nativeVfs?: NativeVfsHandle,
-    abortHandle?: NativeL1AbortHandleBinding,
+    abortHandle?: NativeScriptAbortHandleBinding,
     nativePtc?: NativePtcRegistryHandle
   ): Promise<JsQuickJsExecResult>;
   execMonty(
     code: string,
     opts?: JsMontyExecOptions,
     nativeVfs?: NativeVfsHandle,
-    abortHandle?: NativeL1AbortHandleBinding,
+    abortHandle?: NativeScriptAbortHandleBinding,
     nativePtc?: NativePtcRegistryHandle
   ): Promise<JsMontyExecResult>;
   generatePtcStubs(specs: JsPtcToolSpec[], language: 'ts' | 'py' | string): string;
@@ -603,35 +603,30 @@ let cachedBinding: NativeAddonBinding | null = null;
 function resolvePlatformTriple(): {
   platformTag: string;
   packageName: string;
-  minPackageName: string;
 } {
   const { platform, arch } = process;
   if (platform === 'darwin' && arch === 'arm64') {
     return {
       platformTag: 'darwin-arm64',
       packageName: '@nanocell/native-darwin-arm64',
-      minPackageName: '@nanocell/native-min-darwin-arm64',
     };
   }
   if (platform === 'linux' && arch === 'x64') {
     return {
       platformTag: 'linux-x64-gnu',
       packageName: '@nanocell/native-linux-x64-gnu',
-      minPackageName: '@nanocell/native-min-linux-x64-gnu',
     };
   }
   if (platform === 'linux' && arch === 'arm64') {
     return {
       platformTag: 'linux-arm64-gnu',
       packageName: '@nanocell/native-linux-arm64-gnu',
-      minPackageName: '@nanocell/native-min-linux-arm64-gnu',
     };
   }
   if (platform === 'win32' && arch === 'x64') {
     return {
       platformTag: 'win32-x64-msvc',
       packageName: '@nanocell/native-win32-x64-msvc',
-      minPackageName: '@nanocell/native-min-win32-x64-msvc',
     };
   }
   throw new Error(
@@ -646,7 +641,7 @@ export function loadNativeBinding(): NativeAddonBinding {
 
   const req = createRequire(import.meta.url);
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const { platformTag, packageName, minPackageName } = resolvePlatformTriple();
+  const { platformTag, packageName } = resolvePlatformTriple();
 
   const envPath = process.env.NANOCELL_NATIVE_PATH?.trim();
   if (envPath) {
@@ -665,15 +660,6 @@ export function loadNativeBinding(): NativeAddonBinding {
     if (fs.existsSync(p)) {
       cachedBinding = req(p) as NativeAddonBinding;
       return cachedBinding;
-    }
-  }
-
-  for (const pkg of [packageName, minPackageName]) {
-    try {
-      cachedBinding = req(pkg) as NativeAddonBinding;
-      return cachedBinding;
-    } catch {
-      // Try next optional native package candidate
     }
   }
 

@@ -8,7 +8,7 @@ const supportsL3 =
   Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24 &&
   'Suspending' in WebAssembly;
 
-describe('@nanocell/runtime-wasm-os (L3 unkernel Wasm-Linux)', () => {
+describe('@nanocell/runtime-wasm-os (OS Sandbox unkernel Wasm-Linux)', () => {
   it('adapts SqliteVfs + PolicyVfs to unkernel 9p Fs interface with open-unlink and errno mapping', () => {
     using vfs = new SqliteVfs();
     vfs.mkdir('/secrets', { recursive: true });
@@ -101,7 +101,7 @@ describe('@nanocell/runtime-wasm-os (L3 unkernel Wasm-Linux)', () => {
           uname -s
           cat /work/input.txt | wc -l
           echo "written-by-linux" > /work/from-linux.txt
-          host-echo hello-from-l3
+          host-echo hello-from-os
           cat /work/secrets/api.key 2>/dev/null || echo "DENY_OK"
           echo "bad" > /work/ro/spec.txt 2>/dev/null || echo "RO_OK"
         `);
@@ -110,7 +110,7 @@ describe('@nanocell/runtime-wasm-os (L3 unkernel Wasm-Linux)', () => {
         expect(res.exitCode).toBe(0);
         expect(res.stdout).toContain('Linux\n');
         expect(res.stdout).toContain('3\n');
-        expect(res.stdout).toContain('from-host:hello-from-l3\n');
+        expect(res.stdout).toContain('from-host:hello-from-os\n');
         expect(res.stdout).toContain('DENY_OK\n');
         expect(res.stdout).toContain('RO_OK\n');
         expect(res.stdout).not.toContain('DO_NOT_LEAK');

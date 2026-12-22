@@ -1,5 +1,5 @@
 import type { AgentSandbox } from './sandbox.js';
-import type { AgentDecision, AgentEvent, AgentTier, CommandRecord } from './types.js';
+import type { AgentDecision, AgentEvent, AgentRuntime, CommandRecord } from './types.js';
 
 /** What a policy gets to look at before choosing the next action. */
 export interface AgentObservation {
@@ -41,7 +41,7 @@ async function executeDecision(sandbox: AgentSandbox, decision: AgentDecision): 
   switch (decision.type) {
     case 'exec':
       return sandbox.exec(decision.command, {
-        ...(decision.tier ? { tier: decision.tier } : {}),
+        ...(decision.runtime ? { runtime: decision.runtime } : {}),
         ...(decision.timeoutMs ? { timeoutMs: decision.timeoutMs } : {}),
       });
     case 'read':
@@ -116,7 +116,7 @@ export async function runAgentLoop(
 
 /** Decision builders handed to scenario scripts. They only build decisions; the loop runs them. */
 export interface AgentToolkit {
-  exec(command: string, options?: { tier?: AgentTier; timeoutMs?: number }): AgentDecision;
+  exec(command: string, options?: { runtime?: AgentRuntime; timeoutMs?: number }): AgentDecision;
   read(path: string): AgentDecision;
   write(path: string, content: string): AgentDecision;
   list(path?: string): AgentDecision;

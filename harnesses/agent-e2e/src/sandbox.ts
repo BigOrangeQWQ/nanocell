@@ -1,5 +1,5 @@
 import type { Nanocell, NanocellExecResult } from '@nanocell/core';
-import type { AgentTier, CommandRecord } from './types.js';
+import type { AgentRuntime, CommandRecord } from './types.js';
 
 export interface AgentSandboxOptions {
   /** Working directory for `exec` and relative `cell.fs` paths. Defaults to the cell's workDir. */
@@ -48,16 +48,16 @@ export class AgentSandbox {
     return record;
   }
 
-  /** Run a shell command (or L1 snippet) through the tier router and record the result. */
+  /** Run a shell command (or Core Sandbox script) through the runtime router and record the result. */
   async exec(
     command: string,
-    options: { tier?: AgentTier; timeoutMs?: number } = {}
+    options: { runtime?: AgentRuntime; timeoutMs?: number } = {}
   ): Promise<CommandRecord> {
     const started = performance.now();
     let result: NanocellExecResult;
     try {
       result = await this.cell.exec(command, {
-        tier: options.tier ?? 'auto',
+        runtime: options.runtime ?? 'auto',
         cwd: this.cwd,
         timeoutMs: options.timeoutMs ?? this.defaults.timeoutMs ?? 180_000,
       });
@@ -65,7 +65,7 @@ export class AgentSandbox {
       this.record({
         action: 'exec',
         command,
-        tier: options.tier,
+        runtime: options.runtime,
         exitCode: 70,
         durationMs: Math.round(performance.now() - started),
         stdout: '',
@@ -77,7 +77,7 @@ export class AgentSandbox {
     return this.record({
       action: 'exec',
       command,
-      ...(result.tier ? { tier: result.tier } : {}),
+      ...(result.runtime ? { runtime: result.runtime } : {}),
       ...(result.escalatedFrom ? { escalatedFrom: result.escalatedFrom } : {}),
       exitCode: result.exitCode,
       durationMs: Math.round(result.durationMs ?? performance.now() - started),
@@ -131,12 +131,12 @@ export class AgentSandbox {
     return names;
   }
 
-  /** Tiers that actually served commands so far, in first-use order. */
-  tiersUsed(): string[] {
-    const tiers: string[] = [];
+  /** Runtimes that actually served commands so far, in first-use order. */
+  runtimesUsed(): string[] {
+    const runtimes: string[] = [];
     for (const record of this.records) {
-      if (record.tier && !tiers.includes(record.tier)) tiers.push(record.tier);
+      if (record.runtime && !runtimes.includes(record.runtime)) runtimes.push(record.runtime);
     }
-    return tiers;
+    return runtimes;
   }
 }

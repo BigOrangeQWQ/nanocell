@@ -1,7 +1,5 @@
 /**
- * Shared public re-exports surfaced by both `@nanocell/core` (`index.ts`) and
- * `@nanocell/lite-core` (`lite.ts`). Contains zero L3 runtime imports so the lite
- * bundle tree-shakes cleanly.
+ * Public re-exports surfaced by `@nanocell/core` alongside the Core Sandbox and OS Sandbox APIs.
  */
 export * from './router.js';
 export {
@@ -86,15 +84,15 @@ export {
   NativeVfsAdapter,
   NativeWasmEngine,
   configureSharedNativeEngine,
-  getL2ToolboxMetadata,
   getSharedNativeEngine,
+  getToolboxMetadata,
   isNativeVfsAdapter,
   resetSharedNativeEngine,
   type HostMountInfo,
   type HostMountMode,
-  type L2ToolboxMetadata,
   type MountHostDirOptions,
   type NativeBashExecOptions,
   type NativeBashExecResult,
+  type ToolboxMetadata,
 } from '@nanocell/native';
 export { WASM_DIR, resolveToolboxWasmPath } from '@nanocell/toolbox';

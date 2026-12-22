@@ -54,7 +54,7 @@ if [ ! -x /usr/bin/git ]; then
     exit 127
   fi
   $helper git >&2 || {
-    echo "git: could not install git; enable L3 networking (l3.kernelOptions.net) and retry" >&2
+    echo "git: could not install git; enable OS Sandbox networking (os.kernelOptions.net) and retry" >&2
     exit 127
   }
 fi
@@ -63,11 +63,11 @@ exec /usr/bin/git "$@"
 
 function defaultDataDiskPath(distro: WasmOsDistroName): string {
   const cacheRoot = process.env.XDG_CACHE_HOME?.trim() || path.join(os.homedir(), '.cache');
-  return path.join(cacheRoot, 'nanocell', 'l3', `${distro}-data.img`);
+  return path.join(cacheRoot, 'nanocell', 'os', `${distro}-data.img`);
 }
 
 /**
- * Linux userland behind L3:
+ * Linux userland behind the Wasm-Linux OS Sandbox:
  * - `'debian'` (default): Debian slim with real `curl`, `wget`, `apt`, bash and friends.
  * - `'alpine'`: Alpine minirootfs with `apk` and a busybox `curl` shim.
  * - `'busybox'`: unkernel's bundled base initramfs, no distro.
@@ -95,7 +95,7 @@ export interface WasmOsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
    * - `'busybox'`: unkernel's bundled base initramfs (no download, no distro tools).
    * - an erofs/ext4 image path or URL is passed to `unkernel` as-is.
    *
-   * When omitted, `NANOCELL_L3_DISTRO` overrides the default.
+   * When omitted, `NANOCELL_OS_DISTRO` overrides the default.
    */
   distro?: WasmOsDistroName | CreateKernelOptions['distro'];
   /** Cache directory for downloaded distro images. Default: unkernel's (`~/.cache/unkernel`). */
@@ -105,7 +105,7 @@ export interface WasmOsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
   /**
    * Keep userland changes (for example `apt-get install git`) across boots by attaching
    * unkernel's persistent data disk. `true` (default for the named `debian`/`alpine` images)
-   * stores the disk at `$XDG_CACHE_HOME/nanocell/l3/<distro>-data.img` (or `~/.cache/...`);
+   * stores the disk at `$XDG_CACHE_HOME/nanocell/os/<distro>-data.img` (or `~/.cache/...`);
    * a string sets an explicit path; `false` keeps every boot ephemeral.
    */
   persist?: boolean | string;
@@ -178,7 +178,7 @@ async function readReadableStreamToBytes(stream: ReadableStream<Uint8Array>): Pr
 }
 
 /**
- * L3 Fallback Runtime powered by `unkernel` (real Linux kernel compiled to WebAssembly).
+ * OS Sandbox runtime powered by `unkernel` (real Linux kernel compiled to WebAssembly).
  *
  * - **Lazy boot**: constructing `WasmOsRuntime` consumes 0 ms and 0 MB RAM; the Linux
  *   kernel boots on the first `exec()` or explicit `boot()`.
@@ -233,7 +233,7 @@ export class WasmOsRuntime {
         : new WasiHost({ vfs: vfsOrHost, ...hostOpts });
     this.mountPath = normalizePath(mountPath);
     this.vfsBasePrefix = normalizePath(vfsBasePrefix);
-    const envDistro = process.env.NANOCELL_L3_DISTRO?.trim();
+    const envDistro = process.env.NANOCELL_OS_DISTRO?.trim();
     this.distro = distro ?? (envDistro ? envDistro : DEFAULT_DISTRO);
     this.memoryMiB =
       memoryMiB ??
@@ -273,7 +273,7 @@ export class WasmOsRuntime {
           });
         } catch (err) {
           throw new Error(
-            `L3 ${setting} image is not available: ${err instanceof Error ? err.message : String(err)}. ` +
+            `OS Sandbox ${setting} image is not available: ${err instanceof Error ? err.message : String(err)}. ` +
               `Pre-populate the unkernel cache (\`UNKERNEL_CACHE_DIR\`) or pass \`distro: 'busybox'\` ` +
               `to use unkernel's bundled base shell instead.`,
             { cause: err }
@@ -306,7 +306,7 @@ export class WasmOsRuntime {
         if (typeof this.persist === 'string' && this.persist.length > 0) throw err;
         diskPath = path.join(
           os.tmpdir(),
-          `nanocell-l3-${process.getuid?.() ?? 'user'}`,
+          `nanocell-os-${process.getuid?.() ?? 'user'}`,
           path.basename(diskPath)
         );
         await fs.mkdir(path.dirname(diskPath), { recursive: true });
@@ -335,7 +335,7 @@ export class WasmOsRuntime {
       return { kernel, disk };
     } catch (err) {
       this.onWarning?.(
-        `L3 persistent disk ${diskPath} is unavailable (${
+        `OS Sandbox persistent disk ${diskPath} is unavailable (${
           err instanceof Error ? err.message : String(err)
         }); booting with an ephemeral root overlay.`
       );
@@ -481,8 +481,8 @@ export class WasmOsRuntime {
       this.lastObservedVfsRev !== null &&
       this.host.rawVfs.getRev() !== this.lastObservedVfsRev
     ) {
-      // L1/L2/host or VFS rollback mutated the shared VFS outside L3; flush Linux's 9p
-      // dentry/inode/page caches so L3 never hits stale `metatimeout=1000` entries.
+      // Core Sandbox, host, or VFS rollback mutated the shared VFS outside Wasm-Linux; flush
+      // Linux's 9p dentry/inode/page caches so it never hits stale `metatimeout=1000` entries.
       await vm.exec('/bin/sh', ['-c', 'echo 3 > /proc/sys/vm/drop_caches'], { cwd: '/' });
     }
 

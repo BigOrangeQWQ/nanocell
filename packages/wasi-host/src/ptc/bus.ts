@@ -81,7 +81,7 @@ function normalizeSpec(spec: PtcToolSpec): {
 }
 
 /**
- * Structured, binary-safe 2-tier Programmatic Tool Calling (PTC) bus dedicated to L1 code sandboxes
+ * Structured, binary-safe 2-tier Programmatic Tool Calling (PTC) bus dedicated to in-process code runtimes
  * (QuickJS TS/JS and Monty Python 3).
  *
  * Delegates spec storage, namespace resolution, usage tracking, and stub/catalog rendering to

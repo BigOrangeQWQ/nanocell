@@ -339,11 +339,11 @@ export class NanocellSandboxSession implements NanocellSandboxSessionLike {
   }
 
   get description(): string {
-    const tiers = this.#cell.l3Available
-      ? 'L1 in-process JS/TS (QuickJS) & Python (Monty), L2 Brush Bash 5 + 90+ Rust WASI CLI tools (rg, jq, sed, awk, find, tar, diff, gzip, curl, read-only git), and L3 on-demand Wasm-Linux.'
-      : 'L1 in-process JS/TS (QuickJS) & Python (Monty) and L2 Brush Bash 5 + 90+ Rust WASI CLI tools (rg, jq, sed, awk, find, tar, diff, gzip, curl, read-only git).';
+    const capabilities = this.#cell.osAvailable
+      ? 'Core Sandbox (in-process JS/TS via QuickJS, Python via Monty, Brush Bash 5 + 90+ Rust WASI CLI tools: rg, jq, sed, awk, find, tar, diff, gzip, curl, read-only git) and optional OS Sandbox (on-demand Wasm-Linux or native OS sandbox).'
+      : 'Core Sandbox (in-process JS/TS via QuickJS, Python via Monty, Brush Bash 5 + 90+ Rust WASI CLI tools: rg, jq, sed, awk, find, tar, diff, gzip, curl, read-only git).';
     return [
-      `Nanocell local sandbox with ${tiers}`,
+      `Nanocell local sandbox with ${capabilities}`,
       'Filesystem changes and executed commands share the same persistent transactional VFS.',
       `Current working directory: ${this.#cell.workDir}`,
     ].join('\n');
@@ -666,7 +666,7 @@ export class NanocellSandboxSession implements NanocellSandboxSessionLike {
  * a {@link Nanocell} instance.
  *
  * Exposes `cell` for Nanocell-specific operations (CoW snapshots, rollback, diffs,
- * host tool registration, direct L1 JS/TS/Python execution), while `restricted()`
+ * host tool registration, direct JS/TS/Python execution), while `restricted()`
  * returns a narrowed {@link NanocellSandboxSession} safe to pass as `experimental_sandbox`
  * to `@ai-sdk/tool-bash` and other AI SDK tools.
  */
@@ -762,7 +762,7 @@ export function createNanocellNetworkSandboxSessionFromCell(
  * import { createNanocellSandboxSession } from '@nanocell/ai-sdk';
  *
  * await using session = await createNanocellSandboxSession({
- *   l3: false,
+ *   os: false,
  *   files: { 'notes.txt': 'hello from nanocell\n' },
  * });
  * const bash = createBashTool();

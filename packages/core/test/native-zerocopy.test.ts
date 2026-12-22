@@ -14,7 +14,7 @@ const STRINGS_WASM_PATH = path.resolve(__dirname, '../../toolbox/wasm/strings.wa
 
 describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   it('streams 2 MiB pinned stdin zero-copy (>4KiB path) and small stdin (<=4KiB path), returning zero-copy external Buffer stdoutBytes with lazy stdout', async () => {
-    await using cell = createNanocell({ l3: false });
+    await using cell = createNanocell({ os: false });
 
     // Small stdin (<= 4 KiB copy fast path)
     const small = await cell.exec('tr a-z A-Z', {
@@ -62,7 +62,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   });
 
   it('delivers micro-batched streaming chunks via onStdoutChunk without data loss', async () => {
-    await using cell = createNanocell({ l3: false });
+    await using cell = createNanocell({ os: false });
     const chunks: Uint8Array[] = [];
     const res = await cell.exec('seq 1 1000', {
       onStdoutChunk: (chunk) => {
@@ -80,7 +80,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   });
 
   it('aborts infinite CPU loops cleanly via AbortSignal with atomic VFS rollback', async () => {
-    await using cell = createNanocell({ l3: false });
+    await using cell = createNanocell({ os: false });
     cell.vfs.writeFile('/work/state.txt', 'original\n');
 
     const ac = new AbortController();
@@ -102,7 +102,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   });
 
   it('dynamically compiles & registers third-party .wasm bytes asynchronously (zero-copy pinned Buffer)', async () => {
-    await using cell = createNanocell({ l3: false });
+    await using cell = createNanocell({ os: false });
     const wasmBytes = fs.readFileSync(STRINGS_WASM_PATH);
     const stats = await cell.registerWasip3Bytes('dyn-strings-napi', wasmBytes);
     expect(stats.name).toBe('dyn-strings-napi');
@@ -121,7 +121,7 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
     const script = `cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`;
 
     // 1. Rust Wasmtime 51 N-API v3 (default)
-    await using nativeCell = createNanocell({ l3: false });
+    await using nativeCell = createNanocell({ os: false });
     nativeCell.vfs.writeFile('/work/words.txt', 'banana\napple\ncherry\napple\nbanana\napple\n');
     // Warmup
     const w0 = await nativeCell.exec(script);

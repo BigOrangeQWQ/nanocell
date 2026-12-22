@@ -82,7 +82,7 @@ export interface GcResult {
 
 /**
  * Synchronous POSIX-oriented VFS contract.
- * Designed for direct integration with WASI (L2 brush-core) and QuickJS-WASM (L1).
+ * Designed for direct integration with WASI Brush and in-process QuickJS/Monty runtimes.
  */
 export interface Vfs {
   // File I/O

@@ -3,7 +3,7 @@ import { SqliteVfs } from '@nanocell/vfs';
 import { HostTimeoutError, MemoryAuditLog, createWasiHost } from '@nanocell/wasi-host';
 import { MontyRuntime } from '../src/index.js';
 
-describe('@nanocell/runtime-monty (L1 Python Sandbox)', () => {
+describe('MontyRuntime (Core Sandbox Python)', () => {
   it('executes Python with stdlib (json/re), print capture, env, cwd, and trailing return value', async () => {
     using vfs = new SqliteVfs();
     await using py = new MontyRuntime(vfs);

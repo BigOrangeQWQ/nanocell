@@ -13,19 +13,19 @@ import {
 
 /**
  * Slow, network-dependent scenario (downloads pytest and a managed Python via uv and boots
- * the Debian L3 image). Opt in with NANOCELL_E2E_L3=1 so the default `pnpm test` stays fast
+ * the Debian OS Sandbox image). Opt in with NANOCELL_E2E_OS=1 so the default `pnpm test` stays fast
  * and offline; the standalone runner `pnpm --filter @nanocell/agent-e2e e2e` always runs it.
  */
-const enabled = process.env.NANOCELL_E2E_L3 === '1';
+const enabled = process.env.NANOCELL_E2E_OS === '1';
 
-describe.runIf(enabled)('simulated agent: python project (L1 + L2 + L3)', () => {
+describe.runIf(enabled)('simulated agent: python project (Core Sandbox + OS Sandbox)', () => {
   it(
     'fixes the project with uv/pytest, fetches a page with curl and commits with git',
     async () => {
       await using cell = createNanocell({
         workDir: '/work',
         files: pythonProjectFiles,
-        l3: { network: true },
+        os: { network: true },
       });
       const sandbox = new AgentSandbox(cell, { cwd: PYTHON_PROJECT_DIR, timeoutMs: 600_000 });
 

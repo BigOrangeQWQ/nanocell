@@ -23,10 +23,10 @@ const INTERPRETER_NAMES = new Set(['node', 'qjs', 'python', 'python3']);
 /**
  * Local Unix-domain-socket bridge that exposes Nanocell's `HostCommandBus` tools
  * (e.g. `cell.registerTool(...)` / `nanocell-mount`) as real executable shims inside
- * host-process L3 backends (`bwrap`, `seatbelt`) and Docker sidecar containers.
+ * host-process OS Sandbox backends (`bwrap`, `seatbelt`) and Docker sidecar containers.
  *
- * Interpreter shims (`node`, `qjs`, `python`, `python3`) are excluded so L3 escalations
- * run the real native/Linux interpreters without looping back into L1.
+ * Interpreter shims (`node`, `qjs`, `python`, `python3`) are excluded so OS Sandbox escalations
+ * run the real native/Linux interpreters without looping back into the Core Sandbox.
  */
 export class HostCommandBridge {
   readonly baseDir: string;

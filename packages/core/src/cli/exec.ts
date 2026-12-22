@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { HostAbortedError, type RequestedTier } from '../index.js';
+import { HostAbortedError, type RequestedRuntime } from '../index.js';
 import type { ParsedCli } from './args.js';
 import {
   ensureJspiIfNeeded,
@@ -11,20 +11,20 @@ import {
 } from './helpers.js';
 
 function inferFileExecutionHints(filePath: string): {
-  tier?: RequestedTier;
+  runtime?: RequestedRuntime;
   jsLanguage?: 'ts' | 'js';
   filename: string;
 } {
   const ext = path.extname(filePath).toLowerCase();
   const filename = path.basename(filePath);
   if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
-    return { tier: 'l1', jsLanguage: 'ts', filename };
+    return { runtime: 'ts', jsLanguage: 'ts', filename };
   }
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
-    return { tier: 'l1', jsLanguage: 'js', filename };
+    return { runtime: 'js', jsLanguage: 'js', filename };
   }
   if (ext === '.py') {
-    return { tier: 'py', filename };
+    return { runtime: 'py', filename };
   }
   return { filename };
 }
@@ -37,7 +37,7 @@ export async function handleExecSubcommand(
     throw new Error('Cannot specify both -f/--file and an inline <script> argument');
   }
 
-  let effectiveTier = parsed.tier;
+  let effectiveRuntime = parsed.runtime;
   let jsLanguage: 'ts' | 'js' | undefined;
   let scriptFilename: string | undefined;
   let resolvedFilePath: string | undefined;
@@ -53,13 +53,13 @@ export async function handleExecSubcommand(
     const hints = inferFileExecutionHints(resolvedFilePath);
     scriptFilename = hints.filename;
     jsLanguage = hints.jsLanguage;
-    if (!parsed.tierExplicit && hints.tier) {
-      effectiveTier = hints.tier;
+    if (!parsed.runtimeExplicit && hints.runtime) {
+      effectiveRuntime = hints.runtime;
     }
   }
 
-  // Re-exec with JSPI (if needed for L3) BEFORE reading process.stdin so piped stdin is preserved!
-  ensureJspiIfNeeded({ ...parsed, tier: effectiveTier });
+  // Re-exec with JSPI (if needed for Wasm-Linux OS Sandbox) BEFORE reading process.stdin so piped stdin is preserved!
+  ensureJspiIfNeeded({ ...parsed, runtime: effectiveRuntime });
 
   const stdinIsPiped = !process.stdin.isTTY;
   let script = resolvedFilePath ? fs.readFileSync(resolvedFilePath, 'utf8') : parsed.payload;
@@ -85,9 +85,9 @@ export async function handleExecSubcommand(
   }
 
   const { cell } = openPersistedSandbox(sandboxName, {
-    noL3: parsed.noL3,
+    noOs: parsed.noOs,
     memMiB: parsed.memMiB,
-    l3Backend: parsed.l3Backend,
+    osBackend: parsed.osBackend,
   });
 
   const ac = new AbortController();
@@ -115,7 +115,7 @@ export async function handleExecSubcommand(
 
   try {
     const res = await cell.exec(script, {
-      tier: effectiveTier,
+      runtime: effectiveRuntime,
       cwd: parsed.cwd,
       stdin: stdinData,
       timeoutMs: parsed.timeoutMs,

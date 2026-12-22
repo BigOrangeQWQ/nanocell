@@ -27,7 +27,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     await using cell = createNanocell({
       hostDir,
       workDir: '/work',
-      l3: false,
+      os: false,
     });
 
     cell.mountMemory('/tmp', {
@@ -60,13 +60,13 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     const dbPath = path.join(dbDir, 'sandbox.db');
 
     {
-      await using cell = createNanocell({ sqliteFilename: dbPath, l3: false });
+      await using cell = createNanocell({ sqliteFilename: dbPath, os: false });
       expect(cell.fs.exists('/tmp')).toBe(true);
 
       const snap = cell.snapshot('before-tmp');
       await cell.exec(
         `echo persist-work > /work/keep.txt && echo scratch-tmp > /tmp/ephemeral.txt`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(cell.fs.readTextFile('/tmp/ephemeral.txt')).toBe('scratch-tmp\n');
 
@@ -78,7 +78,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
       // Atomic rollback still cleans up `/tmp` writes on failed atomic execution
       const failedAtomic = await cell.exec(
         `echo should-rollback > /tmp/atomic-fail.txt && exit 1`,
-        { tier: 'l2', atomic: true, rollbackOnNonZeroExit: true }
+        { runtime: 'bash', atomic: true, rollbackOnNonZeroExit: true }
       );
       expect(failedAtomic.exitCode).toBe(1);
       expect(cell.fs.exists('/tmp/atomic-fail.txt')).toBe(false);
@@ -92,7 +92,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     }
 
     // Reopening persistent SQLite DB preserves `/work/keep.txt` while `/tmp` is fresh and empty
-    await using reopened = createNanocell({ sqliteFilename: dbPath, l3: false });
+    await using reopened = createNanocell({ sqliteFilename: dbPath, os: false });
     expect(reopened.fs.readTextFile('/work/keep.txt')).toBe('persist-work\n');
     expect(reopened.fs.exists('/tmp')).toBe(true);
     expect(reopened.fs.exists('/tmp/ephemeral.txt')).toBe(false);
@@ -106,7 +106,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     await using cell = createNanocell({
       hostDir,
       workDir: '/work',
-      l3: false,
+      os: false,
     });
 
     cell.fs.writeFile('/work/a.txt', 'modified\n');
@@ -128,7 +128,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     await using cell = createNanocell({
       hostDir,
       workDir: '/work',
-      l3: false,
+      os: false,
     });
 
     const rwAudit: AuditEvent[] = [];
@@ -152,19 +152,19 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     rwView.fs.writeFile('/work/data.txt', 'v2\n');
     expect(roView.fs.readTextFile('/work/data.txt')).toBe('v2\n');
 
-    // roView blocks both fs writes and L2 bash writes with audit events
+    // roView blocks both fs writes and Bash writes with audit events
     expect(() => roView.fs.writeFile('/work/data.txt', 'v3\n')).toThrow();
     const bashRo = await roView.exec('echo v3 > /work/data.txt');
     expect(bashRo.exitCode).not.toBe(0);
     expect(roAudit.some((e) => e.kind === 'fs.denied')).toBe(true);
 
-    // Deny rule blocks reading secret.txt from L2 bash even in rwView
+    // Deny rule blocks reading secret.txt from Bash even in rwView
     const bashSecret = await rwView.exec('cat /work/secret.txt');
     expect(bashSecret.exitCode).not.toBe(0);
     expect(rwAudit.some((e) => e.kind === 'fs.denied')).toBe(true);
   });
 
-  it('enforces browse-only list policy in L2 and shares live CoW upper via mountAlias', async () => {
+  it('enforces browse-only list policy in Bash and shares live CoW upper via mountAlias', async () => {
     const hostDir = makeTempDir('nc-core-list-alias-');
     fs.mkdirSync(path.join(hostDir, 'sub'), { recursive: true });
     fs.writeFileSync(path.join(hostDir, 'sub', 'info.txt'), 'secret-content\n');
@@ -172,7 +172,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     await using cell = createNanocell({
       hostDir,
       workDir: '/work',
-      l3: false,
+      os: false,
     });
 
     // Attach live alias pointing to `/work`
@@ -180,7 +180,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     cell.fs.privileged.writeFile('/work/sub/live.txt', 'from-work\n');
     expect(cell.fs.privileged.readTextFile('/alias/work/sub/live.txt')).toBe('from-work\n');
 
-    // List-only view lets L2 `ls` browse directory names, while `cat` fails with list-only audit
+    // List-only view lets Bash `ls` browse directory names, while `cat` fails with list-only audit
     const listAudit: AuditEvent[] = [];
     const listView = cell.withPolicy({
       defaultAccess: 'list',
@@ -204,7 +204,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     fs.writeFileSync(path.join(hostDriveDir, 'system.ini'), 'host-data\n');
 
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       mounts: [
         { hostDir: hostDriveDir, guestPath: '/host/mnt/c', mode: 'cow' },
         {
@@ -231,7 +231,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     // Default diffFromHost() targets primary workspace mount (/work), NOT /host/mnt/c
     expect(cell.diffFromHost().map((d) => d.path)).toEqual(['/xx yy.txt']);
 
-    // Windows filename validation allows internal spaces and blocks illegal NTFS names in both FS API and L2 Bash
+    // Windows filename validation allows internal spaces and blocks illegal NTFS names in both FS API and Bash
     expect(cell.fs.readTextFile('/work/xx yy.txt')).toBe('spaces ok\n');
     expect(() => cell.fs.writeFile('/work/bad:name.txt', 'nope')).toThrow();
     expect(() => cell.fs.writeFile('/work/CON.txt', 'nope')).toThrow();

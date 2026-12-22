@@ -508,7 +508,7 @@ catch (error) { return 'denied'; }`,
     }
   });
 
-  it('supports 2-tier ptc module, ~/nanocell/tools, fetch/axios, and L2 js/ts/tsx + python3 HTTP in DSH', async () => {
+  it('supports 2-tier ptc module, ~/nanocell/tools, fetch/axios, and Bash js/ts/tsx + python3 HTTP in DSH', async () => {
     const server = http.createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, path: req.url, from: req.headers['x-dsh'] ?? null }));
@@ -594,7 +594,7 @@ return { viaPtc, viaGlobal, errInfo, allSummary, listTools, dts, fRes, aData: aR
       expect(val.fRes).toEqual({ ok: true, path: '/fetch', from: 'ptc-fetch' });
       expect(val.aData).toEqual({ ok: true, path: '/axios', from: 'ptc-axios' });
 
-      // L2 shell in DSH supports tsx + axios and python3 + requests
+      // Core Sandbox shell in DSH supports tsx + axios and python3 + requests
       const shell = ctx.get('shell') as NanocellShellExecutor;
       const runShell = async (command: string) => {
         const exec = await shell.execute(shell.resolve({ command, workdir: workspaceDir }));
@@ -978,7 +978,7 @@ return { viaPtc, viaGlobal, errInfo, allSummary, listTools, dts, fRes, aData: aR
     await fiber;
 
     try {
-      // Warm up L2 AOT cache before timed tests
+      // Warm up Wasmtime AOT cache before timed tests
       const warm = await (await ctx.shell.execute(ctx.shell.resolve({ command: 'echo warm' }))).result();
       expect(warm.exitCode).toBe(0);
 
@@ -1217,7 +1217,7 @@ return { viaPtc, viaGlobal, errInfo, allSummary, listTools, dts, fRes, aData: aR
       await ctx.fs.writeText(t, 'yes\n');
       expect(await ctx.fs.readText(t)).toBe('yes\n');
 
-      // Warm up L2 then start a long-running command and dispose plugin mid-flight
+      // Warm up Wasmtime then start a long-running command and dispose plugin mid-flight
       await (await ctx.shell.execute(ctx.shell.resolve({ command: 'echo warm' }))).result();
       const longProc = await ctx.shell.execute(
         ctx.shell.resolve({
@@ -2113,7 +2113,7 @@ return { viaPtc, viaGlobal, errInfo, allSummary, listTools, dts, fRes, aData: aR
       expect(usrBinEntries).toContain('which');
       expect(usrBinEntries).toContain('bash');
       const jqStubTarget = await ctx.fs.resolve('/usr/bin/jq');
-      expect(await ctx.fs.readText(jqStubTarget)).toContain('# tier: l2');
+      expect(await ctx.fs.readText(jqStubTarget)).toContain('# runtime: core');
       // Writing to /usr/bin must be denied
       const forbiddenBinFile = await ctx.fs.resolve('/usr/bin/malicious');
       await expect(

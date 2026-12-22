@@ -1,6 +1,6 @@
 # `@nanocell/ai-sdk`
 
-Nanocell sandbox adapters for the **Vercel AI SDK** ecosystem — a drop-in local, containerless upgrade to `just-bash` with sub-millisecond Rust WASI CLI tools (`rg`, `jq`, `sed`, `awk`, `find`, `tar`, `diff`, `gzip`, `curl`, read-only `git`), in-process QuickJS TS/JS & Monty Python, transactional SQLite CoW snapshots/rollback, `PolicyVfs` path rules, and optional on-demand L3 Wasm-Linux.
+Nanocell sandbox adapters for the **Vercel AI SDK** ecosystem — a drop-in local, containerless upgrade to `just-bash` with sub-millisecond Rust WASI CLI tools (`rg`, `jq`, `sed`, `awk`, `find`, `tar`, `diff`, `gzip`, `curl`, read-only `git`), in-process QuickJS TS/JS & Monty Python, transactional SQLite CoW snapshots/rollback, `PolicyVfs` path rules, and optional on-demand Wasm-Linux OS Sandbox.
 
 Supports **both** Vercel AI SDK sandbox contracts in one lightweight package (only depends on `@nanocell/core` at runtime):
 
@@ -15,7 +15,7 @@ import { createBashTool } from 'bash-tool';
 import { createBashToolSandbox } from '@nanocell/ai-sdk';
 
 await using sandbox = createBashToolSandbox({
-  l3: false, // strict minimal L1+L2 footprint (omit to allow lazy L3 Linux fallback)
+  os: false, // Core Sandbox only footprint (omit to allow lazy OS Sandbox fallback)
   policy: {
     rules: [{ prefix: '/workspace/secrets', access: 'deny' }],
   },
@@ -46,7 +46,7 @@ import { createBashTool } from '@ai-sdk/tool-bash';
 import { createNanocellSandboxSession } from '@nanocell/ai-sdk';
 
 await using session = await createNanocellSandboxSession({
-  l3: false,
+  os: false,
   files: {
     'notes.txt': 'Apples: 10\nPears: 20\n',
   },
@@ -74,7 +74,7 @@ import {
   createNanocellNetworkSandboxSessionFromCell,
 } from '@nanocell/ai-sdk';
 
-await using cell = createNanocell({ l3: false });
+await using cell = createNanocell({ os: false });
 
 const bashToolSandbox = createBashToolSandboxFromCell(cell);
 const restrictedSession = createNanocellSandboxSessionFromCell(cell);

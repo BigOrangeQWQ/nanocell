@@ -106,13 +106,13 @@ export interface NanocellPluginConfig {
   /** Maximum byte size for contextual diff basis (`before`/`after`). Default: 10 MiB. */
   diffBasisMaxBytes?: number;
   /**
-   * Toggle bundled L2 `.wasm` components by name (`rg`, `sed`, `diffutils`, `awk-rs`/`awk`, `jaq`,
+   * Toggle bundled WASI `.wasm` components by name (`rg`, `sed`, `diffutils`, `awk-rs`/`awk`, `jaq`,
    * `find`, `tar`, `strings`, `monty`, `curl`, `git`, `coreutils`). `false` disables the component
    * and unregisters its commands (e.g. `rg: false` removes `rg` and `grep`); omitted keys stay enabled.
    * `brush` (the shell) cannot be disabled. Applies process-wide to the shared native engine.
    */
   wasm?: Record<string, boolean>;
-  /** Allow outbound HTTP/HTTPS requests in L2 shell (`curl`/`wget`/`xh`/`python3`/`node`/`js`/`ts`/`tsx`) and L1 PTC (`fetch`/`axios`). Default: `true`. */
+  /** Allow outbound HTTP/HTTPS requests in Core Sandbox shell (`curl`/`wget`/`xh`/`python3`/`node`/`js`/`ts`/`tsx`) and PTC (`fetch`/`axios`). Default: `true`. */
   allowNetwork?: boolean;
   /** Use native Rust Wasmtime + NativeVfs engine. Default: `true`. */
   useNative?: boolean;

@@ -160,7 +160,7 @@ function mountProviderWhenSlotFree(
  *   mount layout, bidirectional VFS symlink mirrors, session host-access grants, `/nanocell-access`
  *   owner RPC channel, and Cordis lifecycle reclamation.
  * - `ctx.fs` ({@link NanocellFileSystem}): sandboxed filesystem provider (unless `provideFs: false`).
- * - `ctx.shell` ({@link NanocellShellExecutor}): L2 Brush shell provider (unless `provideShell: false`).
+ * - `ctx.shell` ({@link NanocellShellExecutor}): Core Sandbox Brush shell provider (unless `provideShell: false`).
  * - `nanocell_request_host_access` tool on `ctx.tools` (when `ctx.tools` is present and `provideAccessTool !== false`).
  *
  * Every resource (mounts, symlinks, `/tmp` memory VFS, pending access requests, active executions,

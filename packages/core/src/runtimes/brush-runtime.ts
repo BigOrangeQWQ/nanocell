@@ -38,7 +38,7 @@ export interface BrushExecOptions {
   atomic?: boolean;
   /** Rollback VFS on non-zero exit when `atomic: true`. */
   rollbackOnNonZeroExit?: boolean;
-  /** Allow outbound HTTP/HTTPS requests from L2 WASI HTTP tools (`curl`). Default: `true`. */
+  /** Allow outbound HTTP/HTTPS requests from WASI HTTP tools (`curl`/`wget`/`xh`). Default: `true`. */
   allowNetwork?: boolean;
 }
 
@@ -203,10 +203,10 @@ function toBrushResult(res: NativeBashExecResult): BrushExecResult {
 }
 
 /**
- * L2 Shell Runtime powered by Wasmtime 51 (`@nanocell/native`) running our forked Rust
+ * Shell runtime powered by Wasmtime 51 (`@nanocell/native`) running our forked Rust
  * `brush-core` + 14 pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg`/`grep`, `sed`,
  * `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`) plus
- * direct in-process Rust L2->L1 bridges for `python3`/`python` and `node`/`qjs`/`js`/`ts`/`tsx`.
+ * direct in-process Rust interpreter bridges for `python3`/`python` and `node`/`qjs`/`js`/`ts`/`tsx`.
  */
 export class BrushRuntime {
   readonly host: WasiHost;

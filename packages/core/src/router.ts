@@ -1,20 +1,20 @@
-export type ExecutionTier = 'l1' | 'l2' | 'l3';
-export type RequestedTier = 'auto' | 'py' | ExecutionTier;
+export type ExecutionRuntime = 'ts' | 'js' | 'py' | 'bash' | 'os';
+export type RequestedRuntime = 'auto' | ExecutionRuntime;
 
 /**
- * Commands & Linux kernel interfaces that are not provided by L2's pure-WASI RIIR toolbox
- * and should route straight to L3 (`unkernel` Wasm-Linux) when `tier: 'auto'`.
+ * Commands & Linux kernel interfaces that are not provided by the Core Sandbox WASI toolbox
+ * and should route straight to the OS Sandbox when `runtime: 'auto'`.
  */
-const L3_COMMAND_PATTERNS: readonly RegExp[] = [
+const OS_SANDBOX_COMMAND_PATTERNS: readonly RegExp[] = [
   /(?:^|[;&|(\s])(?:bzip2|xz|patch|ps|free|dmesg|mount|umount|ip|ifconfig|ping|vi|ash|apk|apt|apt-get|make|gcc|cc)(?:$|\s)/,
   /(?:^|[;&|(\s])git\s+(?:(?:-C|-c|--git-dir|--work-tree)\s+\S+\s+|(?:--git-dir|--work-tree|--no-pager|--bare)\S*\s+)*(?:add|am|apply|archive|bisect|checkout|cherry-pick|clean|clone|commit|daemon|fetch|gc|init|merge|mv|notes|pull|push|rebase|reflog|remote\s+(?:add|remove|rm|rename|set-url|prune|update)|reset|restore|revert|rm|sparse-checkout|stash|submodule|switch|worktree)(?=$|[\s;&|)])/,
   /\/proc\/|\/sys\/|\/dev\/(?!null\b|zero\b|full\b|urandom\b|random\b|tty\b|stdin\b|stdout\b|stderr\b|fd\/)/,
   /(?:^|[;&|(\s])uname\b/,
 ];
 
-export interface SelectShellTierOptions {
-  /** Whether optional L3 (`@nanocell/runtime-wasm-os`) is enabled and available. Default: `true`. */
-  l3Available?: boolean;
+export interface SelectShellRuntimeOptions {
+  /** Whether the optional OS Sandbox (`@nanocell/runtime-wasm-os` or native OS driver) is enabled and available. Default: `true`. */
+  osAvailable?: boolean;
 }
 
 const MONTY_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
@@ -41,12 +41,12 @@ const CURL_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
 ];
 
 const GIT_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
-  /nanocell-git:\s*unsupported in L2 read-only mode \(requires L3\):/i,
+  /nanocell-git:\s*unsupported in read-only mode \(requires OS Sandbox\):/i,
 ];
 
 /**
- * Returns `true` when an L2 `nanocell-curl` error indicates an unsupported protocol or CLI option
- * that should automatically escalate to full `curl` on L3.
+ * Returns `true` when a WASI `nanocell-curl` error indicates an unsupported protocol or CLI option
+ * that should automatically escalate to full `curl` in the OS Sandbox.
  */
 export function isCurlUnsupportedError(text: string): boolean {
   if (!text) return false;
@@ -54,8 +54,8 @@ export function isCurlUnsupportedError(text: string): boolean {
 }
 
 /**
- * Returns `true` when an L2 `gitoxide` (`nanocell-git`) error indicates a write, network,
- * or unsupported read-only subcommand/flag that should automatically escalate to full `git` on L3.
+ * Returns `true` when a WASI `gitoxide` (`nanocell-git`) error indicates a write, network,
+ * or unsupported read-only subcommand/flag that should automatically escalate to full `git` in the OS Sandbox.
  */
 export function isGitUnsupportedError(text: string): boolean {
   if (!text) return false;
@@ -63,9 +63,9 @@ export function isGitUnsupportedError(text: string): boolean {
 }
 
 /**
- * Returns `true` when a Monty (L1/L2 Python) error indicates a missing module (`ModuleNotFoundError` /
+ * Returns `true` when a Monty (Python) error indicates a missing module (`ModuleNotFoundError` /
  * `NoModule`) or an unimplemented Python feature (`NotImplementedError` / `NotImpl`) that can
- * escalate to full CPython on L3.
+ * escalate to full CPython in the OS Sandbox.
  */
 export function isMontyUnsupportedError(text: string): boolean {
   if (!text) return false;
@@ -73,9 +73,9 @@ export function isMontyUnsupportedError(text: string): boolean {
 }
 
 /**
- * Returns `true` when a QuickJS (L1 JS/TS) error indicates ESM module syntax or a Node.js
- * runtime global (`require`, `process`, `Buffer`, `fetch`, etc.) not provided by L1 QuickJS
- * that can escalate to full Node.js on L3.
+ * Returns `true` when a QuickJS (JS/TS) error indicates ESM module syntax or a Node.js
+ * runtime global (`require`, `process`, `Buffer`, etc.) not provided by QuickJS
+ * that can escalate to full Node.js in the OS Sandbox.
  */
 export function isQuickJsUnsupportedError(text: string): boolean {
   if (!text) return false;
@@ -83,35 +83,35 @@ export function isQuickJsUnsupportedError(text: string): boolean {
 }
 
 /**
- * Decide whether a shell script should start on L2 (`brush` + RIIR) or jump directly
- * to L3 (`unkernel` Wasm-Linux).
+ * Decide whether a shell script should start in the Core Sandbox (`'bash'`) or jump directly
+ * to the OS Sandbox (`'os'`).
  *
- * When `l3Available` is `false` (minimal deployment without L3), heuristic `auto` routing
- * always stays on L2, while explicit `requested === 'l3'` or `#!l3` directives still return
- * `'l3'` so callers get a clear `L3UnavailableError` instead of silent misrouting.
+ * When `osAvailable` is `false` (Core Sandbox only), heuristic `auto` routing always stays
+ * on `'bash'`, while explicit `requested === 'os'` or `#!os` directives still return `'os'`
+ * so callers get a clear `OsSandboxUnavailableError` instead of silent misrouting.
  */
-export function selectShellTier(
+export function selectShellRuntime(
   script: string,
-  requested: RequestedTier = 'auto',
-  opts: SelectShellTierOptions = {}
-): 'l2' | 'l3' {
-  if (requested === 'l2' || requested === 'l3') {
+  requested: RequestedRuntime = 'auto',
+  opts: SelectShellRuntimeOptions = {}
+): 'bash' | 'os' {
+  if (requested === 'bash' || requested === 'os') {
     return requested;
   }
   const trimmed = script.trim();
-  if (trimmed.startsWith('#!l3') || trimmed.startsWith('# @tier l3')) {
-    return 'l3';
+  if (trimmed.startsWith('#!os') || trimmed.startsWith('# @runtime os')) {
+    return 'os';
   }
-  if (trimmed.startsWith('#!l2') || trimmed.startsWith('# @tier l2')) {
-    return 'l2';
+  if (trimmed.startsWith('#!core') || trimmed.startsWith('# @runtime core')) {
+    return 'bash';
   }
-  if (opts.l3Available === false) {
-    return 'l2';
+  if (opts.osAvailable === false) {
+    return 'bash';
   }
-  for (const pattern of L3_COMMAND_PATTERNS) {
+  for (const pattern of OS_SANDBOX_COMMAND_PATTERNS) {
     if (pattern.test(trimmed)) {
-      return 'l3';
+      return 'os';
     }
   }
-  return 'l2';
+  return 'bash';
 }

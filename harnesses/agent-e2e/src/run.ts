@@ -18,8 +18,8 @@ import {
 } from './index.js';
 
 /**
- * JSPI (`WebAssembly.Suspending`) is only needed by L3 on Node 24 where it is still behind a
- * flag; L1/L2 work without it. Re-exec ourselves once with the flag instead of failing.
+ * JSPI (`WebAssembly.Suspending`) is only needed by the Wasm-Linux OS Sandbox on Node 24 where it is still behind a
+ * flag; the Core Sandbox works without it. Re-exec ourselves once with the flag instead of failing.
  */
 function ensureJspi(): void {
   if ('Suspending' in WebAssembly) return;
@@ -45,7 +45,7 @@ async function main(): Promise<void> {
   const cell = createNanocell({
     workDir: '/work',
     files: pythonProjectFiles,
-    l3: { network: true },
+    os: { network: true },
   });
   const sandbox = new AgentSandbox(cell, { cwd: PYTHON_PROJECT_DIR, timeoutMs: 600_000 });
 
@@ -57,14 +57,14 @@ async function main(): Promise<void> {
         const { record } = event;
         const line = record.command.split('\n')[0]?.slice(0, 88) ?? '';
         console.error(
-          `[step ${String(event.step).padStart(2)}] ${record.action.padEnd(5)} tier=${(record.tier ?? '-').padEnd(2)} exit=${String(record.exitCode).padStart(3)} ${String(record.durationMs).padStart(6)} ms  ${line}`
+          `[step ${String(event.step).padStart(2)}] ${record.action.padEnd(5)} runtime=${(record.runtime ?? '-').padEnd(4)} exit=${String(record.exitCode).padStart(3)} ${String(record.durationMs).padStart(6)} ms  ${line}`
         );
       },
     });
 
     const checks = verifyPythonProject(run, sandbox);
     const report = buildAgentReport({
-      scenario: 'python-project (L1 + L2 + L3, uv/curl/git)',
+      scenario: 'python-project (Core Sandbox + OS Sandbox, uv/curl/git)',
       run,
       wallMilliseconds: performance.now() - started,
       checks,

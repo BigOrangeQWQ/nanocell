@@ -103,7 +103,7 @@ describe('@nanocell/harness-runtime', () => {
     expect(view.fs.readTextFile(`${posixExtra}/guide.md`)).toBe('# Guide\n');
     expect(() => view.fs.writeFile(`${posixExtra}/guide.md`, 'nope')).toThrow();
 
-    // /tmp ephemeral scratch works in L2 and never leaks to workspace diff
+    // /tmp ephemeral scratch works in Bash and never leaks to workspace diff
     const tmpRes = await view.exec(
       'f=$(mktemp /tmp/agent.XXXXXX) && echo junk > "$f" && cat "$f"',
       { env: hc.defaultEnv() }

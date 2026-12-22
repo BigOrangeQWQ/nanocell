@@ -164,7 +164,7 @@ export class MountLayout {
     this.hostPrefix = normalizePath(opts.hostPrefix ?? DEFAULT_HOST_MOUNT_PREFIX);
     this.tmpPath = normalizePath(opts.tmpPath ?? DEFAULT_TMP_MOUNT);
 
-    // Ensure `$HOME` exists in the root VFS so `~` expansion works immediately in L2.
+    // Ensure `$HOME` exists in the root VFS so `~` expansion works immediately in Bash.
     if (!this.cell.fs.privileged.exists(this.agentHome)) {
       this.cell.fs.privileged.mkdir(this.agentHome, { recursive: true, mode: 0o755 });
     }

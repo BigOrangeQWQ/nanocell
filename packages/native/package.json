@@ -16,7 +16,6 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "build:native": "node scripts/build-native.mjs",
-    "build:native:minify": "node scripts/build-native.mjs --minify",
     "build:native:debug": "node scripts/build-native.mjs --debug",
     "build:native:darwin-arm64": "node scripts/build-native.mjs --target aarch64-apple-darwin",
     "build:native:linux-x64-gnu": "node scripts/build-native.mjs --target x86_64-unknown-linux-gnu",

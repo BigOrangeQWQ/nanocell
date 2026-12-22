@@ -120,7 +120,7 @@ export async function handlePullSubcommand(
     throw new Error('Conflicting flags: cannot pass both --diff and --commit');
   }
 
-  const { cell, mounts } = openPersistedSandbox(sandboxName, { noL3: true });
+  const { cell, mounts } = openPersistedSandbox(sandboxName, { noOs: true });
 
   try {
     if (parsed.diff) {

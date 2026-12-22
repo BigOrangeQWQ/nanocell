@@ -119,20 +119,20 @@ const FIXES: Fix[] = [
 ];
 
 /**
- * The simulated agent: explore (L2), reason about the expected word counts with L1 Python,
- * run the real toolchain in L3 (uv → pytest), read the failure, patch the file, re-run until
- * green, then fetch with curl and commit with git. Everything happens in one cell.
+ * The simulated agent: explore (`bash`), reason about the expected word counts with Core Sandbox Python,
+ * run the real toolchain in the OS Sandbox (`uv` -> `pytest`), read the failure, patch the file, re-run until
+ * green, then fetch with `curl` and commit with `git`. Everything happens in one cell.
  */
 export function createPythonProjectScript(): AgentScript {
   return async function* (tools: AgentToolkit) {
-    // 1. Look around with ordinary L2 commands and the VFS API.
+    // 1. Look around with ordinary Core Sandbox shell commands and the VFS API.
     yield tools.list('src/wordstat');
-    const readme = yield tools.exec('cat README.md', { tier: 'l2' });
+    const readme = yield tools.exec('cat README.md', { runtime: 'bash' });
     if (!readme.stdout.includes('uv run')) {
       return 'README is missing the test command';
     }
 
-    // 2. Use L1 Python (Monty) to work out the expected counts from the failing example.
+    // 2. Use Core Sandbox Python (Monty) to work out the expected counts from the failing example.
     const reasoning = [
       'text = "one,two three"',
       'import re',
@@ -144,13 +144,13 @@ export function createPythonProjectScript(): AgentScript {
       'best = max(counts, key=lambda w: counts[w])',
       'print("top:", best)',
     ].join('\n');
-    yield tools.exec(reasoning, { tier: 'py' });
+    yield tools.exec(reasoning, { runtime: 'py' });
 
-    // 3. Run the project's own tests through the real toolchain (L3: uv → pytest).
+    // 3. Run the project's own tests through the real toolchain (OS Sandbox: uv -> pytest).
     let source = '';
     let passed = false;
     for (let attempt = 0; attempt < 6; attempt += 1) {
-      const tests = yield tools.exec(PYTEST, { tier: 'l3', timeoutMs: 600_000 });
+      const tests = yield tools.exec(PYTEST, { runtime: 'os', timeoutMs: 600_000 });
       const output = `${tests.stdout}\n${tests.stderr}`;
       if (tests.exitCode === 0 && output.includes('passed')) {
         passed = true;
@@ -169,32 +169,32 @@ export function createPythonProjectScript(): AgentScript {
 
       source = source.replace(fix.needle, fix.replacement);
       yield tools.write('src/wordstat/core.py', source);
-      // Show the change through L2, the way a coding agent reviews its own edit.
-      yield tools.exec('rg -n "total|top\\[" src/wordstat/core.py', { tier: 'l2' });
+      // Show the change through Core Sandbox Bash, the way a coding agent reviews its own edit.
+      yield tools.exec('rg -n "total|top\\[" src/wordstat/core.py', { runtime: 'bash' });
     }
 
     if (!passed) return 'stopped: tests never passed';
 
-    // 4. curl the page referenced by the README into docs/ (L3, real network).
+    // 4. curl the page referenced by the README into docs/ (OS Sandbox, real network).
     const fetched = yield tools.exec(
       'mkdir -p docs && curl -sS -o docs/example.html https://example.com && wc -c < docs/example.html',
-      { tier: 'l3', timeoutMs: 120_000 }
+      { runtime: 'os', timeoutMs: 120_000 }
     );
     if (fetched.exitCode !== 0) return 'stopped: curl failed';
 
-    // 5. Commit the fix and the downloaded page (L3 git).
+    // 5. Commit the fix and the downloaded page (OS Sandbox git).
     const git = yield tools.exec(
       'git init -q && git add -A && git -c user.email=agent@nanocell.local -c user.name="nanocell agent" commit -qm "fix(wordstat): count words correctly and report the top word" && git log --oneline -1 && git status --porcelain',
-      { tier: 'l3', timeoutMs: 300_000 }
+      { runtime: 'os', timeoutMs: 300_000 }
     );
     if (git.exitCode !== 0) return `stopped: git failed: ${git.stderr.slice(0, 200)}`;
     const commit = git.stdout.split(/\s+/)[0] ?? 'unknown';
 
-    // 6. One last L2 check that the committed tree has no leftover work.
-    const status = yield tools.exec('git status --porcelain | wc -l', { tier: 'l2' });
+    // 6. One last Core Sandbox check that the committed tree has no leftover work.
+    const status = yield tools.exec('git status --porcelain | wc -l', { runtime: 'bash' });
     const clean = status.stdout.trim() === '0';
 
-    yield tools.exec('ls docs; echo; git log --oneline -1', { tier: 'l2' });
+    yield tools.exec('ls docs; echo; git log --oneline -1', { runtime: 'bash' });
 
     return `tests pass, downloaded docs/example.html, committed ${commit}${clean ? ' (clean tree)' : ' (dirty tree)'}`;
   };
@@ -210,11 +210,11 @@ export function verifyPythonProject(
     checks.push({ name, passed, ...(detail ? { detail } : {}) });
   };
 
-  const tiers = sandbox.tiersUsed();
+  const runtimes = sandbox.runtimesUsed();
   push('agent finished within its step budget', run.finished && run.stopReason === 'finished', run.stopReason);
-  push('used L2 commands', tiers.includes('l2'), tiers.join(', '));
-  push('used L1 Python (monty)', tiers.includes('py'), tiers.join(', '));
-  push('used L3 Linux', tiers.includes('l3'), tiers.join(', '));
+  push('used Core Sandbox bash commands', runtimes.includes('bash'), runtimes.join(', '));
+  push('used Core Sandbox Python (monty)', runtimes.includes('py'), runtimes.join(', '));
+  push('used OS Sandbox Linux', runtimes.includes('os'), runtimes.join(', '));
 
   const pytestRuns = run.records.filter((record) => record.command.includes('pytest'));
   const firstRun = pytestRuns[0];
@@ -228,7 +228,7 @@ export function verifyPythonProject(
   push('the agent wrote the corrected source', run.records.some((record) => record.action === 'write'));
 
   const curl = run.records.find((record) => record.command.includes('curl'));
-  push('curl fetched the README page in L3', Boolean(curl && curl.exitCode === 0), curl ? curl.stdout.trim() : 'no curl step');
+  push('curl fetched the README page in OS Sandbox', Boolean(curl && curl.exitCode === 0), curl ? curl.stdout.trim() : 'no curl step');
   push(
     'fetched page is in the shared VFS',
     sandbox.cell.fs.exists('/work/project/docs/example.html') &&
@@ -237,7 +237,7 @@ export function verifyPythonProject(
 
   const gitLog = run.records.find((record) => record.command.includes('git log --oneline'));
   push('git commit exists', Boolean(gitLog && gitLog.exitCode === 0 && /[0-9a-f]{7}/.test(gitLog.stdout)), gitLog?.stdout.split('\n')[0]?.trim());
-  push('L3 was booted exactly once and stayed up', sandbox.cell.l3Booted);
+  push('OS Sandbox was booted exactly once and stayed up', sandbox.cell.osBooted);
   push(
     'a transient failure was not fatal',
     run.finished && run.records.some((record) => record.command.includes('pytest') && record.exitCode !== 0)

@@ -39,7 +39,7 @@ async function readStreamText(stream: ReadableStream<Uint8Array>): Promise<strin
 
 describe('@nanocell/ai-sdk — bash-tool adapter', () => {
   it('integrates cleanly with vercel-labs/bash-tool (bash, readFile, writeFile)', async () => {
-    await using sandbox = createBashToolSandbox({ l3: false });
+    await using sandbox = createBashToolSandbox({ os: false });
 
     // Compile-time structural compatibility check against upstream `bash-tool` Sandbox
     const typedSandbox: BashToolSandbox = sandbox;
@@ -61,7 +61,7 @@ describe('@nanocell/ai-sdk — bash-tool adapter', () => {
     expect(bashOut.exitCode).toBe(0);
     expect(bashOut.stdout).toBe('1,2,3,');
 
-    // In-process L1 Python + JS work out of the box via Nanocell shell shims
+    // In-process Python + JS work out of the box via Nanocell shell shims
     const pyOut = (await tools.bash.execute!(
       { command: `python3 -c "print(sum([10, 20, 12]))"` },
       ctx
@@ -90,7 +90,7 @@ describe('@nanocell/ai-sdk — bash-tool adapter', () => {
 
   it('enforces PolicyVfs across bash, readFile, and writeFiles', async () => {
     await using sandbox = createBashToolSandbox({
-      l3: false,
+      os: false,
       policy: {
         rules: [
           { prefix: '/workspace/secret', access: 'deny' },
@@ -115,7 +115,7 @@ describe('@nanocell/ai-sdk — bash-tool adapter', () => {
   });
 
   it('createBashToolSandboxFromCell preserves caller ownership by default', async () => {
-    await using cell = createNanocell({ l3: false, workDir: '/workspace' });
+    await using cell = createNanocell({ os: false, workDir: '/workspace' });
     const sandbox = createBashToolSandboxFromCell(cell);
 
     await sandbox.writeFiles([{ path: 'hello.txt', content: Buffer.from('world') }]);
@@ -132,7 +132,7 @@ describe('@nanocell/ai-sdk — bash-tool adapter', () => {
 describe('@nanocell/ai-sdk — AI SDK v7 SandboxSession & @ai-sdk/tool-bash adapter', () => {
   it('integrates cleanly with @ai-sdk/tool-bash and satisfies HarnessV1NetworkSandboxSession', async () => {
     await using session = await createNanocellSandboxSession({
-      l3: false,
+      os: false,
       sandboxId: 'nb-session-1',
       files: {
         'numbers.txt': '30\n10\n20\n',
@@ -186,7 +186,7 @@ describe('@nanocell/ai-sdk — AI SDK v7 SandboxSession & @ai-sdk/tool-bash adap
   });
 
   it('implements full SandboxSession filesystem semantics', async () => {
-    await using session = await createNanocellSandboxSession({ l3: false });
+    await using session = await createNanocellSandboxSession({ os: false });
     const s = session.restricted();
 
     // Missing reads return null
@@ -259,7 +259,7 @@ describe('@nanocell/ai-sdk — AI SDK v7 SandboxSession & @ai-sdk/tool-bash adap
 
   it('supports run() env/cwd/maxOutputLength and spawn() streaming + stdin rejection', async () => {
     await using session = await createNanocellSandboxSession({
-      l3: false,
+      os: false,
       execOptions: { env: { BASE_VAR: 'from-base', OVERRIDE_ME: 'base' } },
     });
     const s = session.restricted();
@@ -315,7 +315,7 @@ describe('@nanocell/ai-sdk — AI SDK v7 SandboxSession & @ai-sdk/tool-bash adap
   it('supports templates, getPortEndpoint rejection, and FromCell wrappers', async () => {
     // Template prepares files via restricted session
     await using templated = await createNanocellSandboxSession({
-      l3: false,
+      os: false,
       template: {
         identity: 'seed-v1',
         async prepare({ session }) {
@@ -331,7 +331,7 @@ describe('@nanocell/ai-sdk — AI SDK v7 SandboxSession & @ai-sdk/tool-bash adap
     );
 
     // FromCell wrappers share cell state and do not close caller-owned cell by default
-    await using cell = createNanocell({ l3: false });
+    await using cell = createNanocell({ os: false });
     const restricted = createNanocellSandboxSessionFromCell(cell);
     const network = createNanocellNetworkSandboxSessionFromCell(cell, {
       sandboxId: 'wrapped-1',

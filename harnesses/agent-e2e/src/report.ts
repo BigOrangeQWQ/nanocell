@@ -1,7 +1,7 @@
 import type { AgentRunResult } from './agent.js';
 import type { CommandRecord } from './types.js';
 
-export interface TierStats {
+export interface RuntimeStats {
   count: number;
   milliseconds: number;
 }
@@ -24,7 +24,7 @@ export interface AgentReport {
   commandMilliseconds: number;
   commands: number;
   actions: Record<string, number>;
-  tiers: Record<string, TierStats>;
+  runtimes: Record<string, RuntimeStats>;
   escalations: number;
   checks: AgentCheck[];
   transcript: CommandRecord[];
@@ -40,7 +40,7 @@ export interface BuildReportOptions {
 /** Aggregate a finished run into the shape the CLI/tests assert on. */
 export function buildAgentReport(options: BuildReportOptions): AgentReport {
   const { run } = options;
-  const tiers: Record<string, TierStats> = {};
+  const runtimes: Record<string, RuntimeStats> = {};
   const actions: Record<string, number> = {};
   let commandMilliseconds = 0;
   let commands = 0;
@@ -51,8 +51,8 @@ export function buildAgentReport(options: BuildReportOptions): AgentReport {
     if (record.action === 'exec') {
       commands += 1;
       commandMilliseconds += record.durationMs;
-      const key = record.tier ?? 'unknown';
-      const stats = (tiers[key] ??= { count: 0, milliseconds: 0 });
+      const key = record.runtime ?? 'unknown';
+      const stats = (runtimes[key] ??= { count: 0, milliseconds: 0 });
       stats.count += 1;
       stats.milliseconds += record.durationMs;
       if (record.escalatedFrom) escalations += 1;
@@ -71,7 +71,7 @@ export function buildAgentReport(options: BuildReportOptions): AgentReport {
     commandMilliseconds: Math.round(commandMilliseconds),
     commands,
     actions,
-    tiers,
+    runtimes,
     escalations,
     checks: options.checks ?? [],
     transcript: run.records,
@@ -97,19 +97,19 @@ export function formatAgentReport(report: AgentReport): string {
     `- outcome: **${report.finished ? 'finished' : `stopped (${report.stopReason})`}** in ${report.steps} steps, ${report.wallMilliseconds} ms wall` +
       ` (${report.commands} commands, ${report.commandMilliseconds} ms inside commands)`
   );
-  lines.push(`- tiers: ${Object.entries(report.tiers).map(([tier, s]) => `${tier}×${s.count} (${s.milliseconds} ms)`).join(', ') || '—'}`);
+  lines.push(`- runtimes: ${Object.entries(report.runtimes).map(([rt, s]) => `${rt}×${s.count} (${s.milliseconds} ms)`).join(', ') || '—'}`);
   lines.push(`- escalations: ${report.escalations}`);
   if (report.finishSummary) lines.push(`- agent summary: ${report.finishSummary}`);
   if (report.error) lines.push(`- error: ${report.error}`);
   lines.push('');
   lines.push('### Transcript');
   lines.push('');
-  lines.push('| # | action | tier | exit | ms | command | output |');
+  lines.push('| # | action | runtime | exit | ms | command | output |');
   lines.push('| ---: | --- | --- | ---: | ---: | --- | --- |');
   for (const record of report.transcript) {
     const output = [record.stdout, record.stderr].filter(Boolean).join(' ');
     lines.push(
-      `| ${record.step} | ${record.action} | ${record.tier ?? '—'} | ${record.exitCode} | ${record.durationMs} | \`${escapePipes(shorten(record.command, 72)).replace(/`/g, "'")}\` | ${escapePipes(shorten(output))} |`
+      `| ${record.step} | ${record.action} | ${record.runtime ?? '—'} | ${record.exitCode} | ${record.durationMs} | \`${escapePipes(shorten(record.command, 72)).replace(/`/g, "'")}\` | ${escapePipes(shorten(output))} |`
     );
   }
   if (report.checks.length > 0) {

@@ -15,8 +15,8 @@ export interface CliCatalogContext {
   commandBus: HostCommandBus;
   registerShellInterpreters: boolean;
   userRegisteredTools: ReadonlySet<string>;
-  l3Available: boolean;
-  l3Distro?: string;
+  osAvailable: boolean;
+  osDistro?: string;
   hasNativeEngine: boolean;
   getNativeEngine: () => NativeWasmEngine;
 }
@@ -30,9 +30,9 @@ export function syncVirtualBin(
   ctx: CliCatalogContext
 ): string[] {
   const rawDistro =
-    typeof ctx.l3Distro === 'string'
-      ? ctx.l3Distro
-      : process.env.NANOCELL_L3_DISTRO?.trim() || 'debian';
+    typeof ctx.osDistro === 'string'
+      ? ctx.osDistro
+      : process.env.NANOCELL_OS_DISTRO?.trim() || 'debian';
 
   return storage.syncVirtualBinFromEngine(
     ctx.hasNativeEngine ? ctx.getNativeEngine().native : undefined,
@@ -40,8 +40,8 @@ export function syncVirtualBin(
       hostCommands: ctx.commandBus.list(),
       userRegisteredTools: Array.from(ctx.userRegisteredTools),
       registerShellInterpreters: ctx.registerShellInterpreters,
-      l3Available: ctx.l3Available,
-      l3Distro: rawDistro,
+      osAvailable: ctx.osAvailable,
+      osDistro: rawDistro,
     }
   );
 }

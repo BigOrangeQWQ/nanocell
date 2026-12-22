@@ -108,7 +108,7 @@ function asBufferArg(data: Uint8Array | string): Buffer | string {
 
 /**
  * TypeScript `InodeVfs` adapter backed by Rust-resident `NativeVfs`.
- * - Shared zero-copy with L2 Wasmtime (`NativeWasmEngine`) via `.native` handle (0 N-API calls during Bash exec)
+ * - Shared zero-copy with Core Sandbox Wasmtime (`NativeWasmEngine`) via `.native` handle (0 N-API calls during Bash exec)
  * - JS reads return V8 external `Buffer` (`0 memcpy`); JS writes borrow V8 `ArrayBuffer` (`0 copy`)
  */
 export class NativeVfsAdapter implements InodeVfs {

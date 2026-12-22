@@ -30,7 +30,7 @@ function toFsAttr(st: VfsStat): FsAttr {
     mtimeMs: st.mtimeMs,
     ctimeMs: st.ctimeMs,
     ino: st.ino,
-    // version: 0 ensures the Linux 9p client always reads fresh bytes if L1/L2 or host mutated the VFS
+    // version: 0 ensures the Linux 9p client always reads fresh bytes if the Core Sandbox or host mutated the VFS
     version: 0,
   };
 }

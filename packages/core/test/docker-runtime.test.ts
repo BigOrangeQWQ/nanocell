@@ -9,7 +9,7 @@ import {
   buildDockerCreateArgs,
   buildDockerExecArgs,
   isDockerAvailable,
-} from '../src/l3/docker-runtime.js';
+} from '../src/os-sandbox/docker-runtime.js';
 
 function isDockerDaemonReachable(): boolean {
   if (process.env.NANOCELL_TEST_DOCKER !== '1') return false;
@@ -27,7 +27,7 @@ function isDockerDaemonReachable(): boolean {
 
 const hasLiveDocker = isDockerDaemonReachable();
 
-describe('L3 Docker Sidecar Runtime', () => {
+describe('OS Sandbox Docker Sidecar Runtime', () => {
   it('builds hardened docker create args with cap-drop, pids/mem/cpu limits, network toggle, and deny masking', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-docker-unit-'));
     try {
@@ -108,11 +108,11 @@ describe('L3 Docker Sidecar Runtime', () => {
     ]);
   });
 
-  it('can be injected explicitly via l3.factory without enabling multi-backend routing by default', async () => {
+  it('can be injected explicitly via os.factory without enabling multi-backend routing by default', async () => {
     expect(isDockerAvailable('/nonexistent/path/to/docker-binary')).toBe(false);
 
     await using dockerCell = createNanocell({
-      l3: {
+      os: {
         factory: (host, opts) =>
           new DockerRuntime(host, {
             image: 'alpine:3.20',
@@ -123,10 +123,10 @@ describe('L3 Docker Sidecar Runtime', () => {
           }),
       },
     });
-    expect(dockerCell.l3Available).toBe(true);
-    const l3 = await dockerCell.getL3();
-    expect(l3).toBeInstanceOf(DockerRuntime);
-    expect(l3.booted).toBe(false);
+    expect(dockerCell.osAvailable).toBe(true);
+    const osSandbox = await dockerCell.getOsSandbox();
+    expect(osSandbox).toBeInstanceOf(DockerRuntime);
+    expect(osSandbox.booted).toBe(false);
   });
 
   it.runIf(hasLiveDocker)(
@@ -134,7 +134,7 @@ describe('L3 Docker Sidecar Runtime', () => {
     async () => {
       await using cell = createNanocell({
         files: { 'hello.txt': 'from-nanocell-docker\n' },
-        l3: {
+        os: {
           factory: (host, opts) =>
             new DockerRuntime(host, {
               image: 'alpine:3.20',
@@ -146,10 +146,10 @@ describe('L3 Docker Sidecar Runtime', () => {
         },
       });
       const res = await cell.exec('cat hello.txt && echo created-in-docker > out.txt', {
-        tier: 'l3',
+        runtime: 'os',
         timeoutMs: 30_000,
       });
-      expect(res.tier).toBe('l3');
+      expect(res.runtime).toBe('os');
       expect(res.exitCode).toBe(0);
       expect(res.stdout).toContain('from-nanocell-docker\n');
       expect(cell.fs.readTextFile('out.txt')).toBe('created-in-docker\n');
