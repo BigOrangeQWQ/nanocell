@@ -587,7 +587,7 @@ int32_t nanocell_session_abort_all(const NanocellSessionHandle* session);
 
 /**
  * @brief Hot-updates the session's default filesystem capability policy (`PolicyVfs`
- *        and `/dev/*` device policy checker) while preserving automatic read-only
+ *        and `/dev` device policy checker) while preserving automatic read-only
  *        rules on built-in virtual directories (`/usr/bin`, `/usr/lib/nanocell`,
  *        `<homeDir>/nanocell/tools`, and user virtual mounts).
  *
@@ -720,7 +720,7 @@ int32_t nanocell_session_exec(
  * - `"virtualFiles"`: `{ kind: "virtualFiles", guestPath, files: Record<relPath, string>, mode? }`
  * - `"virtualHostDir"`: `{ kind: "virtualHostDir", guestPath, hostDir }`
  *
- * Reserved paths (`"/"`, `"/dev"`, `"/dev/*"`) are rejected with
+ * Reserved paths (`"/"`, `"/dev"`, and paths under `"/dev/"`) are rejected with
  * `NANOCELL_ERR_INVALID_ARG`. Safe to call reentrantly inside host PTC, Staged,
  * or Shell Command callbacks. Emits `mount.mounted` audit event.
  *
