@@ -62,8 +62,10 @@ pub fn is_quickjs_unsupported_error(text: &str) -> bool {
     {
         return true;
     }
-    if let Some(idx) = text.find("Cannot find module ") {
-        let rest = &text[idx + "Cannot find module ".len()..];
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find("Cannot find module ") {
+        let after_prefix = search_from + rel + "Cannot find module ".len();
+        let rest = &text[after_prefix..];
         if let Some(quote) = rest.bytes().next()
             && (quote == b'\'' || quote == b'"')
         {
@@ -72,6 +74,7 @@ pub fn is_quickjs_unsupported_error(text: &str) -> bool {
                 return true;
             }
         }
+        search_from = after_prefix;
     }
     const NODE_GLOBALS: &[&str] = &[
         "require",
@@ -84,11 +87,14 @@ pub fn is_quickjs_unsupported_error(text: &str) -> bool {
         "ReadableStream",
         "WebAssembly",
     ];
-    if let Some(ref_idx) = text.find("ReferenceError:") {
-        let after = &text[ref_idx..];
-        if contains_ascii_ci(after, "is not defined") {
-            for global in NODE_GLOBALS {
-                if contains_word(after, global) {
+    // Match `ReferenceError: '<global>' is not defined` (or unquoted) on the error line only,
+    // so stack frames like `at /work/process.js:1:1` never trigger false L3 escalation.
+    for line in text.lines() {
+        if let Some(ref_idx) = line.find("ReferenceError:") {
+            let msg = line[ref_idx + "ReferenceError:".len()..].trim();
+            if let Some(is_not_idx) = msg.to_ascii_lowercase().find(" is not defined") {
+                let ident = msg[..is_not_idx].trim().trim_matches(|c| c == '\'' || c == '"');
+                if NODE_GLOBALS.contains(&ident) {
                     return true;
                 }
             }
@@ -111,7 +117,7 @@ pub fn detect_interpreter_escalation_hint(exit_code: i32, stderr: &str) -> Optio
 
 /// Detect whether a QuickJS execution failure warrants automatic L3 Node.js escalation.
 pub fn detect_quickjs_escalation_hint(
-    code: &str,
+    _code: &str,
     exit_code: i32,
     error: Option<&str>,
     stderr: &str,
@@ -120,13 +126,7 @@ pub fn detect_quickjs_escalation_hint(
         return None;
     }
     let err_text = error.unwrap_or(stderr);
-    let uses_esm = code.lines().any(|line| {
-        let t = line.trim_start();
-        t.starts_with("import ") || t.starts_with("export ")
-    });
-    if is_quickjs_unsupported_error(err_text)
-        || (uses_esm && contains_ascii_ci(err_text, "syntaxerror"))
-    {
+    if is_quickjs_unsupported_error(err_text) {
         return Some(EscalationHint::QuickjsUnsupported);
     }
     None
@@ -187,5 +187,29 @@ mod tests {
             ),
             None
         );
+        // Stack frames mentioning `process.js` or `module.js` must NOT trigger false escalation.
+        assert_eq!(
+            detect_quickjs_escalation_hint(
+                "myTypo()",
+                1,
+                Some("ReferenceError: 'myTypo' is not defined\n    at /work/process.js:1:1"),
+                ""
+            ),
+            None
+        );
+        // Plain SyntaxError in an ESM script must NOT falsely escalate now that QuickJS supports ESM.
+        assert_eq!(
+            detect_quickjs_escalation_hint(
+                "import fs from 'node:fs';\nconst = ;",
+                1,
+                Some("SyntaxError: unexpected token"),
+                ""
+            ),
+            None
+        );
+        // Second `Cannot find module` for a bare specifier is still detected after a relative miss.
+        assert!(is_quickjs_unsupported_error(
+            "Cannot find module './local'\nCannot find module 'node:crypto'"
+        ));
     }
 }

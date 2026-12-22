@@ -121,7 +121,7 @@ describe('Multi-stage pipelines, pipefail, SIGPIPE backpressure, and mixed-backe
       expect(grepRRedir.exitCode, grepRRedir.stderr).toBe(0);
       expect(grepRRedir.stdout.trim()).toBe('needle_in_a');
 
-      // 7. `env` builtin dispatches SortWrapper, RgWrapper, and XargsBuiltin cleanly in pipelines
+      // 7. `env` builtin dispatches coreutils `sort`, `RgWrapper`, and `XargsBuiltin` cleanly in pipelines
       const envSort = await cell.exec(`printf 'b\\na\\nb\\n' | env LC_ALL=C sort -u`, {
         tier: 'l2',
       });

@@ -10,14 +10,15 @@ use wasmtime::{Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-use crate::builtins::{format_sort_disorder, run_native_builtin};
+use crate::builtins::run_native_builtin;
+use crate::builtins_grep::run_grep_builtin;
 use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo, SharedVfs};
-use crate::grep_adapter::{run_grep_adapter, run_rg_wrapper};
+use crate::grep_adapter::run_rg_wrapper;
 use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{BytePipe, PipeReadState, ProgressNotifier};
 use crate::registry::{
     BinarySpec, ChildRunContext, EngineRegistry, HostCommandHandler, HostCommandRequest,
-    NativeCommandHandler, NativeCommandInvocation, ResolvedCommand, extract_exit_code,
+    NativeCommandHandler, NativeCommandInvocation, extract_exit_code,
     run_child_component,
 };
 
@@ -755,67 +756,6 @@ async fn run_shell_builtin(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_sort_wrapper(
-    coreutils_pre: &ResolvedCommand,
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: BytePipe,
-    stdout_pipe: BytePipe,
-    stderr_pipe: BytePipe,
-    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
-    let mut full_args = Vec::with_capacity(2 + args.len());
-    full_args.push("coreutils".to_string());
-    full_args.push("sort".to_string());
-    full_args.extend(args.iter().cloned());
-    let is_check = args.iter().any(|a| {
-        a == "-c"
-            || a == "-C"
-            || a == "--check"
-            || a.starts_with("--check=")
-            || (a.starts_with('-') && !a.starts_with("--") && (a.contains('c') || a.contains('C')))
-    });
-    if !is_check {
-        run_child_component(
-            coreutils_pre,
-            ctx,
-            &full_args,
-            stdin_pipe,
-            stdout_pipe,
-            stderr_pipe,
-            extra_fds,
-        )
-        .await
-    } else {
-        let cap_stderr = BytePipe::new(None);
-        let cap_stderr_drain = cap_stderr.clone();
-        let drain_handle = tokio::spawn(async move { cap_stderr_drain.drain_all_async().await });
-        let code = run_child_component(
-            coreutils_pre,
-            ctx,
-            &full_args,
-            stdin_pipe,
-            stdout_pipe,
-            cap_stderr.clone(),
-            extra_fds,
-        )
-        .await;
-        cap_stderr.close_write();
-        let err_bytes = drain_handle.await.unwrap_or_default();
-        if code != 0 && String::from_utf8_lossy(&err_bytes).contains("sort-error-disorder") {
-            if let Some(msg) = format_sort_disorder(ctx, args) {
-                let _ = stderr_pipe.write_all_async(msg.as_bytes()).await;
-            } else if !err_bytes.is_empty() {
-                let _ = stderr_pipe.write_all_async(&err_bytes).await;
-            }
-        } else if !err_bytes.is_empty() {
-            let _ = stderr_pipe.write_all_async(&err_bytes).await;
-        }
-        code
-    }
-}
-
 /// Unified `BinarySpec` dispatcher shared by direct child `spawn`, `env`, and `xargs`,
 /// guaranteeing identical WASI/native/builtin command semantics across all entry points.
 #[allow(clippy::too_many_arguments)]
@@ -866,30 +806,19 @@ fn dispatch_binary_spec<'a>(
                     126
                 }
             },
-            BinarySpec::GrepAdapter { rg_pre } => match rg_pre.resolve().await {
-                Ok(resolved) => {
-                    run_grep_adapter(
-                        &resolved,
-                        &ctx,
-                        args,
-                        has_stdin,
-                        stdin_was_spliced,
-                        stdin_pipe,
-                        stdout_pipe,
-                        stderr_pipe,
-                        extra_fds,
-                    )
-                    .await
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(
-                            format!("{err_prefix}: load component error: {e}\n").as_bytes(),
-                        )
-                        .await;
-                    126
-                }
-            },
+            BinarySpec::GrepBuiltin => {
+                run_grep_builtin(
+                    &ctx,
+                    args,
+                    has_stdin,
+                    stdin_was_spliced,
+                    stdin_pipe,
+                    stdout_pipe,
+                    stderr_pipe,
+                    extra_fds,
+                )
+                .await
+            }
             BinarySpec::RgWrapper { rg_pre } => match rg_pre.resolve().await {
                 Ok(resolved) => {
                     run_rg_wrapper(
@@ -898,28 +827,6 @@ fn dispatch_binary_spec<'a>(
                         args,
                         has_stdin,
                         stdin_was_spliced,
-                        stdin_pipe,
-                        stdout_pipe,
-                        stderr_pipe,
-                        extra_fds,
-                    )
-                    .await
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(
-                            format!("{err_prefix}: load component error: {e}\n").as_bytes(),
-                        )
-                        .await;
-                    126
-                }
-            },
-            BinarySpec::SortWrapper { coreutils_pre } => match coreutils_pre.resolve().await {
-                Ok(resolved) => {
-                    run_sort_wrapper(
-                        &resolved,
-                        &ctx,
-                        args,
                         stdin_pipe,
                         stdout_pipe,
                         stderr_pipe,

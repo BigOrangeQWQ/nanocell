@@ -35,6 +35,7 @@ const UPSTREAM_COMPONENTS = {
     mainRelPath: 'crates/core/main.rs',
     mainPattern: /fn main\(\)\s*->\s*ExitCode\s*\{/,
     extraCargoArgs: ['--bin', 'rg'],
+    grepCliDir: 'grep-cli-0.1.13',
   },
   sed: {
     crateDir: 'sed-0.3.0',
@@ -92,11 +93,64 @@ function preparePatchedUucore(uucoreDirName, buildRoot) {
       'any(target_env = "p2", target_env = "p3")'
     );
     fs.writeFileSync(fsRs, content, 'utf8');
+
+    // Patch `build.rs` so copied `uucore` still discovers `uu_*-<ver>/locales/en-US.ftl`
+    // in the real Cargo registry cache (matching `CARGO_PKG_VERSION` to avoid duplicate arms).
+    const buildRs = path.join(dst, 'build.rs');
+    let buildContent = fs.readFileSync(buildRs, 'utf8');
+    const regTarget = `    let Some(registry_dir) = Path::new(&manifest_dir).parent() else {
+        return Ok(()); // nothing to scan
+    };`;
+    const regReplacement = `    let registry_dir_override = env::var("UUCORE_REGISTRY_SRC_DIR").ok().map(PathBuf::from);
+    let Some(registry_dir) = registry_dir_override
+        .as_deref()
+        .or_else(|| Path::new(&manifest_dir).parent())
+    else {
+        return Ok(()); // nothing to scan
+    };`;
+    if (!buildContent.includes(regTarget)) {
+      throw new Error(`Failed to locate registry_dir lookup in ${buildRs}`);
+    }
+    buildContent = buildContent.replace(regTarget, regReplacement);
+
+    const verTarget = `let Some((util_part, _)) = dir_name.split_once('-') &&`;
+    const verReplacement = `let Some((util_part, ver)) = dir_name.split_once('-') &&
+                ver == env!("CARGO_PKG_VERSION") &&`;
+    if (!buildContent.includes(verTarget)) {
+      throw new Error(`Failed to locate uu_* version match in ${buildRs}`);
+    }
+    buildContent = buildContent.replace(verTarget, verReplacement);
+    fs.writeFileSync(buildRs, buildContent, 'utf8');
+  }
+  return { dst, registrySrcDir: path.dirname(src) };
+}
+
+function preparePatchedGrepCli(grepCliDirName, buildRoot) {
+  const src = findCrateInCargoCache(grepCliDirName);
+  const dst = path.join(buildRoot, grepCliDirName);
+  if (!fs.existsSync(dst)) {
+    fs.cpSync(src, dst, { recursive: true });
+    const libRs = path.join(dst, 'src', 'lib.rs');
+    let content = fs.readFileSync(libRs, 'utf8');
+    const target = `    #[cfg(not(any(unix, windows)))]
+    fn imp() -> bool {
+        log::debug!("on non-{{Unix,Windows}}, assuming stdin is not readable");
+        false
+    }`;
+    const replacement = `    #[cfg(not(any(unix, windows)))]
+    fn imp() -> bool {
+        std::env::var_os("NANOCELL_STDIN_READABLE").is_some_and(|v| v == "1")
+    }`;
+    if (!content.includes(target)) {
+      throw new Error(`Failed to locate non-Unix/Windows is_readable_stdin() stub in ${libRs}`);
+    }
+    content = content.replace(target, replacement);
+    fs.writeFileSync(libRs, content, 'utf8');
   }
   return dst;
 }
 
-function patchCrateWithInitCwd(workDir, spec, initCwdPath, patchedUucorePath) {
+function patchCrateWithInitCwd(workDir, spec, initCwdPath, patchCrates) {
   const cargoTomlPath = path.join(workDir, 'Cargo.toml');
   let cargoToml = fs.readFileSync(cargoTomlPath, 'utf8');
   if (!cargoToml.includes('nanocell-wasi-init-cwd')) {
@@ -107,8 +161,11 @@ function patchCrateWithInitCwd(workDir, spec, initCwdPath, patchedUucorePath) {
       cargoToml += `\n[dependencies]\n${depLine}`;
     }
   }
-  if (patchedUucorePath) {
-    cargoToml += `\n[patch.crates-io]\nuucore = { path = ${JSON.stringify(patchedUucorePath)} }\n`;
+  if (patchCrates.length > 0) {
+    cargoToml += `\n[patch.crates-io]\n`;
+    for (const [crateName, cratePath] of patchCrates) {
+      cargoToml += `${crateName} = { path = ${JSON.stringify(cratePath)} }\n`;
+    }
   }
   fs.writeFileSync(cargoTomlPath, cargoToml, 'utf8');
 
@@ -141,10 +198,17 @@ async function buildUpstreamComponent(name, { toolchain, outDir, minify, wasmOpt
   fs.cpSync(srcDir, workDir, { recursive: true });
 
   const initCwdPath = path.join(repoRoot, 'wasi', 'init-cwd');
-  const patchedUucorePath = spec.uucoreDir
-    ? preparePatchedUucore(spec.uucoreDir, buildRoot)
-    : null;
-  patchCrateWithInitCwd(workDir, spec, initCwdPath, patchedUucorePath);
+  const patchCrates = [];
+  const cargoEnv = { ...process.env, LANG: 'C', LC_ALL: 'C' };
+  if (spec.uucoreDir) {
+    const uucore = preparePatchedUucore(spec.uucoreDir, buildRoot);
+    patchCrates.push(['uucore', uucore.dst]);
+    cargoEnv.UUCORE_REGISTRY_SRC_DIR = uucore.registrySrcDir;
+  }
+  if (spec.grepCliDir) {
+    patchCrates.push(['grep-cli', preparePatchedGrepCli(spec.grepCliDir, buildRoot)]);
+  }
+  patchCrateWithInitCwd(workDir, spec, initCwdPath, patchCrates);
 
   const cargoArgs = [
     `+${toolchain}`,
@@ -174,7 +238,7 @@ async function buildUpstreamComponent(name, { toolchain, outDir, minify, wasmOpt
   cargoArgs.push(...spec.extraCargoArgs);
 
   console.log(`[build-upstream-l2-wasm] (${name}) cargo ${cargoArgs.join(' ')}`);
-  runCommand('cargo', cargoArgs, { cwd: workDir });
+  runCommand('cargo', cargoArgs, { cwd: workDir, env: cargoEnv });
 
   const builtAbs = path.join(
     buildRoot,
@@ -206,6 +270,12 @@ async function buildUpstreamComponent(name, { toolchain, outDir, minify, wasmOpt
   const raw = fs.readFileSync(destAbs);
   if (!raw.includes(Buffer.from('get-initial-cwd'))) {
     throw new Error(`Built ${spec.outputName} does not import get-initial-cwd!`);
+  }
+  if (spec.grepCliDir && !raw.includes(Buffer.from('NANOCELL_STDIN_READABLE'))) {
+    throw new Error(`Built ${spec.outputName} does not contain patched NANOCELL_STDIN_READABLE check!`);
+  }
+  if (name === 'coreutils' && !raw.includes(Buffer.from('disorder:'))) {
+    throw new Error(`Built ${spec.outputName} is missing embedded uutils en-US locale strings!`);
   }
   const mb = (raw.length / (1024 * 1024)).toFixed(2);
   console.log(

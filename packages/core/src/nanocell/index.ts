@@ -19,6 +19,7 @@ export type {
   NanocellPolicyView,
   NanocellPtc,
   NanocellPyExecResult,
+  PtcRenderAllOptions,
   NanocellSeedFilesOptions,
   NanocellStdlibOptions,
   SeedFileValue,

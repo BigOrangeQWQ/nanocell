@@ -145,7 +145,12 @@ impl NativePtcRegistry {
     }
 
     #[napi]
-    pub fn render_all(&self, language: String, display_tools_dir: Option<String>) -> String {
+    pub fn render_all(
+        &self,
+        language: String,
+        display_tools_dir: Option<String>,
+        full: Option<bool>,
+    ) -> String {
         let specs = self.inner.list_specs();
         let dir = display_tools_dir
             .as_deref()
@@ -153,10 +158,11 @@ impl NativePtcRegistry {
             .unwrap_or("~/nanocell/tools");
         let catalog = PtcRenderedCatalog::build(&specs, dir);
         let usage = self.inner.usage_snapshot();
+        let expand_all = full.unwrap_or(false);
         if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-            catalog.render_py_all(&usage)
+            catalog.render_py_all_with_mode(&usage, expand_all)
         } else {
-            catalog.render_ts_all(&usage)
+            catalog.render_ts_all_with_mode(&usage, expand_all)
         }
     }
 

@@ -598,7 +598,7 @@ fn run_inner(
                 headers.set("Authorization", format!("Basic {}", base64_encode(cred.as_bytes())));
             }
         }
-        ("basic", _, _) | ("bearer", _, _) => {}
+        ("bearer", None, None) => {}
         (other, _, _) => return Err(Fail::new(format!("unsupported --auth-type '{other}' (use basic or bearer)"))),
     }
 

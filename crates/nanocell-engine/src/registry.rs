@@ -57,15 +57,15 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
 
 /// Engine-native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity).
 pub const L2_NATIVE_BUILTIN_COMMANDS: &[&str] = &[
-    "bash", "brush", "chmod", "column", "df", "du", "env", "file", "gunzip", "gzip", "mktemp",
-    "nl", "pwd", "readlink", "realpath", "rev", "sh", "stat", "tree", "unzip", "wc", "which",
-    "xargs", "xxd", "zcat", "zip",
+    "bash", "brush", "chmod", "column", "df", "du", "env", "file", "grep", "gunzip", "gzip",
+    "mktemp", "nl", "pwd", "readlink", "realpath", "rev", "sh", "stat", "tree", "unzip", "wc",
+    "which", "xargs", "xxd", "zcat", "zip",
 ];
 
 /// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
 pub const L2_WASM_TOOLBOX_COMMANDS: &[&str] = &[
-    "awk", "cmp", "curl", "diff", "find", "git", "grep", "jaq", "jq", "rg", "sed", "strings",
-    "tar", "wget", "xh", "http", "https",
+    "awk", "cmp", "curl", "diff", "find", "git", "jaq", "jq", "rg", "sed", "strings", "tar",
+    "wget", "xh", "http", "https",
 ];
 
 /// Sorted deduplicated union of all default L2 toolbox commands.
@@ -307,15 +307,10 @@ pub enum BinarySpec {
         argv_prefix: Vec<String>,
         component_name: String,
     },
-    GrepAdapter {
-        rg_pre: Arc<LazyCommandPre>,
-    },
     RgWrapper {
         rg_pre: Arc<LazyCommandPre>,
     },
-    SortWrapper {
-        coreutils_pre: Arc<LazyCommandPre>,
-    },
+    GrepBuiltin,
     EnvBuiltin,
     XargsBuiltin,
     WhichBuiltin,
@@ -734,6 +729,8 @@ impl EngineRegistry {
             g.entry(name.to_string())
                 .or_insert(BinarySpec::NativeBuiltin(kind));
         }
+        g.entry("grep".to_string())
+            .or_insert(BinarySpec::GrepBuiltin);
         g.entry("env".to_string()).or_insert(BinarySpec::EnvBuiltin);
         g.entry("xargs".to_string()).or_insert(BinarySpec::XargsBuiltin);
         g.entry("which".to_string()).or_insert(BinarySpec::WhichBuiltin);
@@ -747,13 +744,6 @@ impl EngineRegistry {
         if !off("coreutils.wasm") && cu_path.exists() {
             let pre = self.make_lazy_child_pre("uutils-coreutils", cu_path);
             for &cmd in UUTILS_COREUTILS_COMMANDS {
-                if cmd == "sort" {
-                    g.entry("sort".to_string())
-                        .or_insert_with(|| BinarySpec::SortWrapper {
-                            coreutils_pre: Arc::clone(&pre),
-                        });
-                    continue;
-                }
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
                     pre: Arc::clone(&pre),
                     argv_prefix: vec!["coreutils".to_string(), cmd.to_string()],
@@ -762,15 +752,12 @@ impl EngineRegistry {
             }
         }
 
-        // 2. ripgrep (`rg` + GNU-compatible `grep` adapter)
+        // 2. ripgrep (`rg`)
         let rg_path = wasm_dir.join("rg.wasm");
         if !off("rg.wasm") && rg_path.exists() {
             let pre = self.make_lazy_child_pre("ripgrep", rg_path);
-            g.entry("rg".to_string()).or_insert_with(|| BinarySpec::RgWrapper {
-                rg_pre: Arc::clone(&pre),
-            });
-            g.entry("grep".to_string())
-                .or_insert_with(|| BinarySpec::GrepAdapter { rg_pre: pre });
+            g.entry("rg".to_string())
+                .or_insert_with(|| BinarySpec::RgWrapper { rg_pre: pre });
         }
 
         // 3. uutils/sed

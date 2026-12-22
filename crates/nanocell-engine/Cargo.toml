@@ -27,6 +27,8 @@ libc.workspace = true
 getrandom.workspace = true
 flate2.workspace = true
 zip.workspace = true
+lexopt = "0.3.2"
+regex = "1.13.2"
 
 [dev-dependencies]
 tempfile = "3"

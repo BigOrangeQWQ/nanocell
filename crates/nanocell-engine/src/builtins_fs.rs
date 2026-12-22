@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
+use lexopt::prelude::*;
 use nanocell_vfs::{FileType, VfsStat, join_path, normalize_path};
 
+use crate::builtins::{lexopt_next_str, lexopt_val_str};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
@@ -309,136 +311,82 @@ pub async fn run_du(
         ..Default::default()
     };
     let mut targets: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut end_opts = false;
 
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--summarize" => opts.summarize = true,
-                "--all" => opts.all = true,
-                "--human-readable" => {
-                    opts.human = true;
-                    opts.si = false;
-                }
-                "--si" => {
-                    opts.si = true;
-                    opts.human = false;
-                }
-                "--bytes" => {
-                    opts.bytes = true;
-                    opts.apparent_size = true;
-                }
-                "--apparent-size" => opts.apparent_size = true,
-                "--total" => opts.total = true,
-                "--null" => opts.null_term = true,
-                "--dereference" => opts.dereference = true,
-                _ if a.starts_with("--max-depth=") => {
-                    let v = &a["--max-depth=".len()..];
-                    match v.parse::<usize>() {
-                        Ok(n) => opts.max_depth = Some(n),
-                        Err(_) => {
-                            let _ = stderr_pipe
-                                .write_all_async(
-                                    format!("du: invalid maximum depth '{v}'\n").as_bytes(),
-                                )
-                                .await;
-                            return 1;
-                        }
-                    }
-                }
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("du: unrecognized option '{a}'\n").as_bytes())
-                        .await;
-                    return 1;
-                }
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('s') | Long("summarize"))) => opts.summarize = true,
+            Ok(Some(Short('a') | Long("all"))) => opts.all = true,
+            Ok(Some(Short('h') | Long("human-readable"))) => {
+                opts.human = true;
+                opts.si = false;
             }
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            let chars: Vec<char> = a[1..].chars().collect();
-            let mut j = 0;
-            while j < chars.len() {
-                match chars[j] {
-                    's' => opts.summarize = true,
-                    'a' => opts.all = true,
-                    'h' => {
-                        opts.human = true;
-                        opts.si = false;
-                    }
-                    'H' => {
-                        opts.si = true;
-                        opts.human = false;
-                    }
-                    'b' => {
-                        opts.bytes = true;
-                        opts.apparent_size = true;
-                    }
-                    'k' => {
-                        opts.human = false;
-                        opts.si = false;
-                        opts.bytes = false;
-                        opts.block_size = 1024;
-                    }
-                    'm' => {
-                        opts.human = false;
-                        opts.si = false;
-                        opts.bytes = false;
-                        opts.block_size = 1024 * 1024;
-                    }
-                    'c' => opts.total = true,
-                    '0' => opts.null_term = true,
-                    'L' => opts.dereference = true,
-                    'x' | 'P' => {}
-                    'd' => {
-                        let rest: String = chars[j + 1..].iter().collect();
-                        let val_str = if !rest.is_empty() {
-                            rest
-                        } else if i + 1 < args.len() {
-                            i += 1;
-                            args[i].clone()
-                        } else {
-                            let _ = stderr_pipe
-                                .write_all_async(b"du: option requires an argument -- 'd'\n")
-                                .await;
-                            return 1;
-                        };
-                        match val_str.parse::<usize>() {
-                            Ok(n) => opts.max_depth = Some(n),
-                            Err(_) => {
-                                let _ = stderr_pipe
-                                    .write_all_async(
-                                        format!("du: invalid maximum depth '{val_str}'\n")
-                                            .as_bytes(),
-                                    )
-                                    .await;
-                                return 1;
-                            }
-                        }
-                        break;
-                    }
-                    other => {
+            Ok(Some(Short('H') | Long("si"))) => {
+                opts.si = true;
+                opts.human = false;
+            }
+            Ok(Some(Short('b') | Long("bytes"))) => {
+                opts.bytes = true;
+                opts.apparent_size = true;
+            }
+            Ok(Some(Long("apparent-size"))) => opts.apparent_size = true,
+            Ok(Some(Short('k'))) => {
+                opts.human = false;
+                opts.si = false;
+                opts.bytes = false;
+                opts.block_size = 1024;
+            }
+            Ok(Some(Short('m'))) => {
+                opts.human = false;
+                opts.si = false;
+                opts.bytes = false;
+                opts.block_size = 1024 * 1024;
+            }
+            Ok(Some(Short('c') | Long("total"))) => opts.total = true,
+            Ok(Some(Short('0') | Long("null"))) => opts.null_term = true,
+            Ok(Some(Short('L') | Long("dereference"))) => opts.dereference = true,
+            Ok(Some(Short('x' | 'P'))) => {}
+            Ok(Some(Short('d') | Long("max-depth"))) => {
+                let val_str = match lexopt_next_str(&mut parser) {
+                    Ok(v) => v,
+                    Err(e) => {
                         let _ = stderr_pipe
-                            .write_all_async(format!("du: invalid option -- '{other}'\n").as_bytes())
+                            .write_all_async(format!("du: {e}\n").as_bytes())
+                            .await;
+                        return 1;
+                    }
+                };
+                match val_str.parse::<usize>() {
+                    Ok(n) => opts.max_depth = Some(n),
+                    Err(_) => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("du: invalid maximum depth '{val_str}'\n").as_bytes(),
+                            )
                             .await;
                         return 1;
                     }
                 }
-                j += 1;
             }
-            i += 1;
-            continue;
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    targets.push(s);
+                }
+            }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("du: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("du: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        targets.push(a.clone());
-        i += 1;
     }
 
     if targets.is_empty() {
@@ -541,70 +489,56 @@ pub async fn run_df(
     let mut inodes_mode = false;
     let mut block_size: u64 = 1024;
     let mut targets: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--human-readable" => {
-                    human = true;
-                    si = false;
-                }
-                "--si" => {
-                    si = true;
-                    human = false;
-                }
-                "--print-type" => print_type = true,
-                "--inodes" => inodes_mode = true,
-                "--portability" | "--all" | "--local" | "--total" => {}
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("df: unrecognized option '{a}'\n").as_bytes())
-                        .await;
-                    return 1;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('h') | Long("human-readable"))) => {
+                human = true;
+                si = false;
+            }
+            Ok(Some(Short('H') | Long("si"))) => {
+                si = true;
+                human = false;
+            }
+            Ok(Some(Short('k'))) => {
+                human = false;
+                si = false;
+                block_size = 1024;
+            }
+            Ok(Some(Short('m'))) => {
+                human = false;
+                si = false;
+                block_size = 1024 * 1024;
+            }
+            Ok(Some(Short('T') | Long("print-type"))) => print_type = true,
+            Ok(Some(Short('i') | Long("inodes"))) => inodes_mode = true,
+            Ok(Some(
+                Short('P' | 'a' | 'l' | 't')
+                | Long("portability")
+                | Long("all")
+                | Long("local")
+                | Long("total"),
+            )) => {}
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    targets.push(s);
                 }
             }
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'h' => {
-                        human = true;
-                        si = false;
-                    }
-                    'H' => {
-                        si = true;
-                        human = false;
-                    }
-                    'k' => {
-                        human = false;
-                        si = false;
-                        block_size = 1024;
-                    }
-                    'm' => {
-                        human = false;
-                        si = false;
-                        block_size = 1024 * 1024;
-                    }
-                    'T' => print_type = true,
-                    'i' => inodes_mode = true,
-                    'P' | 'a' | 'l' | 't' => {}
-                    other => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("df: invalid option -- '{other}'\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("df: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
             }
-            continue;
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("df: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        targets.push(a.clone());
     }
 
     // Virtual filesystem defaults: 1 GiB capacity, 1M inodes (or 64 MiB for /tmp)
@@ -1413,113 +1347,80 @@ pub async fn run_tree(
 ) -> i32 {
     let mut opts = TreeOpts::default();
     let mut targets: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut end_opts = false;
 
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--noreport" => opts.no_report = true,
-                "--dirsfirst" => opts.dirs_first = true,
-                "--fromfile" => {}
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("tree: Invalid argument `{a}`.\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            let chars: Vec<char> = a[1..].chars().collect();
-            let mut j = 0;
-            while j < chars.len() {
-                match chars[j] {
-                    'a' => opts.show_all = true,
-                    'd' => opts.dirs_only = true,
-                    'f' => opts.full_path = true,
-                    'i' => opts.no_indent = true,
-                    'p' => opts.show_perms = true,
-                    's' => opts.show_size = true,
-                    'h' => opts.human = true,
-                    'F' => opts.classify = true,
-                    'r' => opts.reverse = true,
-                    'J' => opts.json = true,
-                    'n' | 'C' => {}
-                    'L' => {
-                        let rest: String = chars[j + 1..].iter().collect();
-                        let val_str = if !rest.is_empty() {
-                            rest
-                        } else if i + 1 < args.len() {
-                            i += 1;
-                            args[i].clone()
-                        } else {
-                            let _ = stderr_pipe
-                                .write_all_async(b"tree: Missing argument to -L option.\n")
-                                .await;
-                            return 1;
-                        };
-                        match val_str.parse::<usize>() {
-                            Ok(n) if n > 0 => opts.max_level = Some(n),
-                            _ => {
-                                let _ = stderr_pipe
-                                    .write_all_async(
-                                        b"tree: Invalid level, must be greater than 0.\n",
-                                    )
-                                    .await;
-                                return 1;
-                            }
-                        }
-                        break;
-                    }
-                    'I' | 'P' => {
-                        let flag = chars[j];
-                        let rest: String = chars[j + 1..].iter().collect();
-                        let pat = if !rest.is_empty() {
-                            rest
-                        } else if i + 1 < args.len() {
-                            i += 1;
-                            args[i].clone()
-                        } else {
-                            let _ = stderr_pipe
-                                .write_all_async(
-                                    format!("tree: Missing argument to -{flag} option.\n")
-                                        .as_bytes(),
-                                )
-                                .await;
-                            return 1;
-                        };
-                        if flag == 'I' {
-                            opts.ignore_pattern = Some(pat);
-                        } else {
-                            opts.include_pattern = Some(pat);
-                        }
-                        break;
-                    }
-                    other => {
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('a'))) => opts.show_all = true,
+            Ok(Some(Short('d'))) => opts.dirs_only = true,
+            Ok(Some(Short('f'))) => opts.full_path = true,
+            Ok(Some(Short('i'))) => opts.no_indent = true,
+            Ok(Some(Short('p'))) => opts.show_perms = true,
+            Ok(Some(Short('s'))) => opts.show_size = true,
+            Ok(Some(Short('h'))) => opts.human = true,
+            Ok(Some(Short('F'))) => opts.classify = true,
+            Ok(Some(Short('r'))) => opts.reverse = true,
+            Ok(Some(Short('J'))) => opts.json = true,
+            Ok(Some(Long("noreport"))) => opts.no_report = true,
+            Ok(Some(Long("dirsfirst"))) => opts.dirs_first = true,
+            Ok(Some(Short('n' | 'C') | Long("fromfile"))) => {}
+            Ok(Some(Short('L'))) => {
+                let val_str = match lexopt_next_str(&mut parser) {
+                    Ok(v) => v,
+                    Err(_) => {
                         let _ = stderr_pipe
-                            .write_all_async(
-                                format!("tree: Invalid argument `-{other}`.\n").as_bytes(),
-                            )
+                            .write_all_async(b"tree: Missing argument to -L option.\n")
+                            .await;
+                        return 1;
+                    }
+                };
+                match val_str.parse::<usize>() {
+                    Ok(n) if n > 0 => opts.max_level = Some(n),
+                    _ => {
+                        let _ = stderr_pipe
+                            .write_all_async(b"tree: Invalid level, must be greater than 0.\n")
                             .await;
                         return 1;
                     }
                 }
-                j += 1;
             }
-            i += 1;
-            continue;
+            Ok(Some(Short(flag @ ('I' | 'P')))) => {
+                let pat = match lexopt_next_str(&mut parser) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("tree: Missing argument to -{flag} option.\n").as_bytes(),
+                            )
+                            .await;
+                        return 1;
+                    }
+                };
+                if flag == 'I' {
+                    opts.ignore_pattern = Some(pat);
+                } else {
+                    opts.include_pattern = Some(pat);
+                }
+            }
+            Ok(Some(Value(val))) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    targets.push(s);
+                }
+            }
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("tree: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("tree: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        targets.push(a.clone());
-        i += 1;
     }
 
     if targets.is_empty() {

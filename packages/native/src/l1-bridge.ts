@@ -176,7 +176,7 @@ registerNativePtcRegistryFactory((maxConcurrent, defaultMaxBinaryInputBytes): Na
     getUsageJson: () => native.getUsageSnapshotJson(),
     resetUsage: () => native.resetUsage(),
     restoreUsage: (snapshot) => native.restoreUsageJson(JSON.stringify(snapshot)),
-    renderAll: (lang, dir) => native.renderAll(lang, dir),
+    renderAll: (lang, dir, full) => native.renderAll(lang, dir, full),
     renderNamespace: (ns, lang, dir) => native.renderNamespace(ns, lang, dir),
     generateStubs: (lang) => native.generateStubs(lang),
     generateFiles: () => native.generateFiles(),

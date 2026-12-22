@@ -730,6 +730,32 @@ impl NanocellSession {
         self.ptc_registry.restore_usage(snapshot);
     }
 
+    /// Render the `ptc.all()` catalog for external/host callers (`"ts"` `.d.ts` or `"py"` `.pyi`).
+    /// When `full` is `true`, expands every namespace and every tool without progressive-disclosure truncation.
+    pub fn ptc_all(&self, language: &str, full: bool) -> String {
+        let specs = self.all_tool_specs();
+        let catalog = PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
+        let usage = self.ptc_registry.usage_snapshot();
+        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+            catalog.render_py_all_with_mode(&usage, full)
+        } else {
+            catalog.render_ts_all_with_mode(&usage, full)
+        }
+    }
+
+    /// Render the `ptc.list(namespace)` catalog for external/host callers (`"ts"` `.d.ts` or `"py"` `.pyi`).
+    /// When `namespace` is `None` or empty, falls back to progressive-disclosure `ptc.all()`.
+    pub fn ptc_list(&self, namespace: Option<&str>, language: &str) -> String {
+        let specs = self.all_tool_specs();
+        let catalog = PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
+        let usage = self.ptc_registry.usage_snapshot();
+        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+            catalog.lookup_py_list(namespace, &usage)
+        } else {
+            catalog.lookup_ts_list(namespace, &usage)
+        }
+    }
+
     /// Register or update PTC tool specifications.
     pub fn register_ptc_tools(&self, specs: Vec<PtcToolSpec>) {
         self.ptc_registry.upsert_specs(specs);
@@ -898,26 +924,12 @@ impl NanocellSession {
 
     /// Render the progressive-disclosure `ptc.all()` catalog (`"ts"` or `"py"`).
     pub fn ptc_render_all(&self, language: &str) -> String {
-        let specs = self.all_tool_specs();
-        let catalog = PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
-        let usage = self.ptc_usage_snapshot();
-        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-            catalog.render_py_all(&usage)
-        } else {
-            catalog.render_ts_all(&usage)
-        }
+        self.ptc_all(language, false)
     }
 
     /// Render the concrete `ptc.list(namespace)` declarations (`"ts"` or `"py"`).
     pub fn ptc_render_namespace(&self, namespace: &str, language: &str) -> String {
-        let specs = self.all_tool_specs();
-        let catalog = PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
-        let usage = self.ptc_usage_snapshot();
-        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-            catalog.lookup_py_list(Some(namespace), &usage)
-        } else {
-            catalog.lookup_ts_list(Some(namespace), &usage)
-        }
+        self.ptc_list(Some(namespace), language)
     }
 
     /// Generate TypeScript or Python ambient stubs for all registered PTC & staged tools.

@@ -587,13 +587,16 @@ pub fn prepare_entry_source(
     filename: &str,
     wrap_async_iife: bool,
 ) -> Result<PreparedEntry, String> {
+    let is_tsx = filename.to_ascii_lowercase().ends_with(".tsx");
     let is_ts = language.eq_ignore_ascii_case("ts") || is_typescript_path(filename);
 
     // Quick path when there is clearly no static ESM import/export
     let maybe_esm = code.contains("import") || code.contains("export");
     if maybe_esm {
         let allocator = oxc_allocator::Allocator::default();
-        let source_type = if is_ts {
+        let source_type = if is_tsx {
+            oxc_span::SourceType::tsx().with_module(true)
+        } else if is_ts {
             oxc_span::SourceType::ts().with_module(true)
         } else {
             oxc_span::SourceType::mjs()
