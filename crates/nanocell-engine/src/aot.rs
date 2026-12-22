@@ -53,16 +53,35 @@ pub struct AotCache {
 }
 
 impl AotCache {
-    /// Resolve default cache dir (`$NANOCELL_CACHE_DIR` or `/tmp/nanocell-<uid>/aot-cache` on Unix,
-    /// `%TEMP%\nanocell\aot-cache` on Windows / non-Unix).
+    /// Resolve default cache dir following the XDG Base Directory Specification:
+    ///   1. `$NANOCELL_CACHE_DIR`
+    ///   2. `$XDG_CACHE_HOME/nanocell/aot`
+    ///   3. `$HOME/.cache/nanocell/aot` on Unix (fallback: `/tmp/nanocell-<uid>/aot-cache`)
+    ///      or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows (fallback: `%TEMP%\nanocell\aot-cache`).
     pub fn default_cache_dir() -> PathBuf {
         if let Ok(env_dir) = std::env::var("NANOCELL_CACHE_DIR") {
-            if !env_dir.is_empty() {
-                return PathBuf::from(env_dir);
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = xdg_cache.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("nanocell").join("aot");
             }
         }
         #[cfg(unix)]
         {
+            if let Ok(home) = std::env::var("HOME") {
+                let trimmed = home.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed)
+                        .join(".cache")
+                        .join("nanocell")
+                        .join("aot");
+                }
+            }
             let uid = unsafe { libc::geteuid() };
             let tmp_root = Path::new("/tmp");
             let base = if tmp_root.is_dir() {
@@ -74,6 +93,15 @@ impl AotCache {
         }
         #[cfg(not(unix))]
         {
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let trimmed = local_app_data.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed)
+                        .join("nanocell")
+                        .join("cache")
+                        .join("aot");
+                }
+            }
             std::env::temp_dir().join("nanocell").join("aot-cache")
         }
     }

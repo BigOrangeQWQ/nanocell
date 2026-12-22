@@ -38,10 +38,74 @@ export interface SandboxSummary {
   hasVfs: boolean;
 }
 
+function resolveXdgSubdir(
+  specificEnv: string | undefined,
+  xdgEnv: string | undefined,
+  fallbackRelativeSegments: readonly string[]
+): string {
+  const specific = specificEnv?.trim();
+  if (specific) return path.resolve(specific);
+  const overrideHome = process.env.NANOCELL_HOME?.trim();
+  if (overrideHome) return path.resolve(overrideHome);
+  const xdg = xdgEnv?.trim();
+  if (xdg) return path.join(path.resolve(xdg), 'nanocell');
+  return path.join(os.homedir(), ...fallbackRelativeSegments, 'nanocell');
+}
+
+/**
+ * User configuration directory (XDG Base Directory Specification):
+ * `$NANOCELL_CONFIG_DIR` -> `$NANOCELL_HOME` -> `$XDG_CONFIG_HOME/nanocell` -> `~/.config/nanocell`.
+ */
+export function getNanocellConfigDir(): string {
+  return resolveXdgSubdir(
+    process.env.NANOCELL_CONFIG_DIR,
+    process.env.XDG_CONFIG_HOME,
+    ['.config']
+  );
+}
+
+/**
+ * Persistent sandbox data directory (XDG Base Directory Specification):
+ * `$NANOCELL_DATA_DIR` -> `$NANOCELL_HOME` -> `$XDG_DATA_HOME/nanocell` -> `~/.local/share/nanocell`.
+ */
+export function getNanocellDataDir(): string {
+  return resolveXdgSubdir(
+    process.env.NANOCELL_DATA_DIR,
+    process.env.XDG_DATA_HOME,
+    ['.local', 'share']
+  );
+}
+
+/**
+ * Runtime state directory (XDG Base Directory Specification):
+ * `$NANOCELL_STATE_DIR` -> `$NANOCELL_HOME` -> `$XDG_STATE_HOME/nanocell` -> `~/.local/state/nanocell`.
+ */
+export function getNanocellStateDir(): string {
+  return resolveXdgSubdir(
+    process.env.NANOCELL_STATE_DIR,
+    process.env.XDG_STATE_HOME,
+    ['.local', 'state']
+  );
+}
+
+/**
+ * Recomputable cache directory (XDG Base Directory Specification):
+ * `$NANOCELL_CACHE_DIR` -> `$XDG_CACHE_HOME/nanocell` -> `~/.cache/nanocell`.
+ */
+export function getNanocellCacheDir(): string {
+  const specific = process.env.NANOCELL_CACHE_DIR?.trim();
+  if (specific) return path.resolve(specific);
+  const xdg = process.env.XDG_CACHE_HOME?.trim();
+  if (xdg) return path.join(path.resolve(xdg), 'nanocell');
+  return path.join(os.homedir(), '.cache', 'nanocell');
+}
+
+/**
+ * Backward-compatible alias for {@link getNanocellDataDir}.
+ * Resolves `$NANOCELL_DATA_DIR` -> `$NANOCELL_HOME` -> `$XDG_DATA_HOME/nanocell` -> `~/.local/share/nanocell`.
+ */
 export function getNanocellHomeDir(): string {
-  return process.env.NANOCELL_HOME
-    ? path.resolve(process.env.NANOCELL_HOME)
-    : path.join(os.homedir(), '.nanocell');
+  return getNanocellDataDir();
 }
 
 export function validateSandboxName(name: string): string {
@@ -55,11 +119,11 @@ export function validateSandboxName(name: string): string {
 }
 
 export function getActiveSandboxPath(): string {
-  return path.join(getNanocellHomeDir(), 'active-sandbox');
+  return path.join(getNanocellStateDir(), 'active-sandbox');
 }
 
 export function getSandboxesRootDir(): string {
-  return path.join(getNanocellHomeDir(), 'sandboxes');
+  return path.join(getNanocellDataDir(), 'sandboxes');
 }
 
 export function getActiveSandboxName(): string {
