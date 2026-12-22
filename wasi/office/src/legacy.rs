@@ -1,10 +1,9 @@
 use std::io::{Cursor, Read};
 
-use lexopt::prelude::*;
 use serde::Serialize;
 
 use crate::util::{
-    lexopt_next_str, lexopt_val_str, parse_range_spec, read_input_bytes, write_text_output,
+    decode_utf16le, parse_file_and_out, parse_range_spec, read_input_bytes, write_text_output,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,14 +46,6 @@ fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
 fn read_i32_le(data: &[u8], off: usize) -> Option<i32> {
     let slice = data.get(off..off + 4)?;
     Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn decode_utf16le(bytes: &[u8]) -> String {
-    let mut u16s = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-    }
-    String::from_utf16_lossy(&u16s)
 }
 
 fn clean_ms_doc_text(raw: &str) -> String {
@@ -501,60 +492,51 @@ pub fn ppt_to_text(bytes: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn run_doc2txt(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("doc2txt: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: doc2txt <file.doc> [-o <out.txt>]\n")?;
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("doc2txt: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "doc2txt: missing input .doc file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    // Also tolerate .docx passed to doc2txt gracefully
-    #[cfg(feature = "docx")]
-    if crate::detect::detect_format(&bytes, Some(&path)) == crate::detect::OfficeFormat::Docx {
-        let doc = crate::docx::parse_docx(&bytes, false)?;
-        write_text_output(out.as_deref(), &crate::docx::render_docx_text(&doc, false))?;
+fn run_legacy_to_txt(
+    args: &[String],
+    cmd: &str,
+    usage: &str,
+    extract: impl FnOnce(&[u8], &str) -> Result<String, String>,
+) -> Result<i32, String> {
+    let Some((path, out)) = parse_file_and_out(args, cmd, usage, false)? else {
         return Ok(0);
-    }
-    let text = extract_legacy_doc_text(&bytes)?;
+    };
+    let bytes = read_input_bytes(&path)?;
+    let text = extract(&bytes, &path)?;
     write_text_output(out.as_deref(), &text)?;
     Ok(0)
 }
 
-pub fn run_ppt2txt(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("ppt2txt: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: ppt2txt <file.ppt> [-o <out.txt>]\n")?;
-                return Ok(0);
+pub fn run_doc2txt(args: &[String]) -> Result<i32, String> {
+    run_legacy_to_txt(
+        args,
+        "doc2txt",
+        "Usage: doc2txt <file.doc> [-o <out.txt>]\n",
+        |bytes, _path| {
+            #[cfg(feature = "docx")]
+            if crate::detect::detect_format(bytes, Some(_path)) == crate::detect::OfficeFormat::Docx
+            {
+                let doc = crate::docx::parse_docx(bytes, false)?;
+                return Ok(crate::docx::render_docx_text(&doc, false));
             }
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("ppt2txt: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "ppt2txt: missing input .ppt file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    // Also tolerate .pptx passed to ppt2txt gracefully
-    #[cfg(feature = "pptx")]
-    if crate::detect::detect_format(&bytes, Some(&path)) == crate::detect::OfficeFormat::Pptx {
-        let doc = crate::pptx::parse_pptx(&bytes, None)?;
-        write_text_output(out.as_deref(), &crate::pptx::render_pptx_text(&doc, true))?;
-        return Ok(0);
-    }
-    let text = ppt_to_text(&bytes)?;
-    write_text_output(out.as_deref(), &text)?;
-    Ok(0)
+            extract_legacy_doc_text(bytes)
+        },
+    )
+}
+
+pub fn run_ppt2txt(args: &[String]) -> Result<i32, String> {
+    run_legacy_to_txt(
+        args,
+        "ppt2txt",
+        "Usage: ppt2txt <file.ppt> [-o <out.txt>]\n",
+        |bytes, _path| {
+            #[cfg(feature = "pptx")]
+            if crate::detect::detect_format(bytes, Some(_path)) == crate::detect::OfficeFormat::Pptx
+            {
+                let doc = crate::pptx::parse_pptx(bytes, None)?;
+                return Ok(crate::pptx::render_pptx_text(&doc, true));
+            }
+            ppt_to_text(bytes)
+        },
+    )
 }

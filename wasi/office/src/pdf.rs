@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -11,8 +11,9 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use serde::Serialize;
 
 use crate::util::{
-    lexopt_next_str, lexopt_val_str, parse_range_spec, read_input_bytes, write_bytes_output,
-    write_text_output,
+    add_flate_image_xobject, decode_utf16be, decode_utf16le, lexopt_next_parse, lexopt_next_str,
+    lexopt_val_str, load_template_vars, parse_file_and_json, parse_merge_args, parse_range_spec,
+    read_all_inputs, read_input_bytes, write_bytes_output, write_json_output, write_text_output,
 };
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -56,31 +57,19 @@ pub struct PdfPageText {
 }
 
 fn decode_pdf_string(bytes: &[u8]) -> String {
-    // UTF-16BE BOM
-    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let mut u16s = Vec::with_capacity((bytes.len() - 2) / 2);
-        for chunk in bytes[2..].chunks_exact(2) {
-            u16s.push(u16::from_be_bytes([chunk[0], chunk[1]]));
-        }
-        return String::from_utf16_lossy(&u16s);
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16be(&bytes[2..]);
     }
-    // UTF-16LE BOM
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let mut u16s = Vec::with_capacity((bytes.len() - 2) / 2);
-        for chunk in bytes[2..].chunks_exact(2) {
-            u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-        }
-        return String::from_utf16_lossy(&u16s);
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16le(&bytes[2..]);
     }
-    // UTF-8 BOM
-    if bytes.len() >= 3 && bytes[..3] == [0xEF, 0xBB, 0xBF] {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(&bytes[3..]).into_owned();
     }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
-    let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
-    decoded.into_owned()
+    encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned()
 }
 
 fn encode_pdf_string(s: &str) -> Object {
@@ -587,67 +576,25 @@ fn update_pdf_meta(bytes: &[u8], updates: &[(String, String)]) -> Result<Vec<u8>
     save_pdf_bytes(&mut doc)
 }
 
-// --- Minimal pure-Rust PNG writer for FlateDecode / raw PDF image extraction ---
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+fn encode_png(
+    width: u32,
+    height: u32,
+    color: png::ColorType,
+    raw_pixels: &[u8],
+) -> Result<Vec<u8>, String> {
+    let expected = (width as usize) * (height as usize) * color.samples();
+    let pixels = raw_pixels
+        .get(..expected)
+        .ok_or_else(|| "insufficient image pixel data for PNG encoding".to_string())?;
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, width, height);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wtr = enc.write_header().map_err(|e| e.to_string())?;
+        wtr.write_image_data(pixels).map_err(|e| e.to_string())?;
     }
-    !crc
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    let start = out.len();
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(payload);
-    let c = crc32(&out[start..]);
-    out.extend_from_slice(&c.to_be_bytes());
-}
-
-fn encode_png(width: u32, height: u32, color_type: u8, raw_pixels: &[u8]) -> Result<Vec<u8>, String> {
-    let channels: usize = match color_type {
-        0 => 1, // Grayscale
-        2 => 3, // RGB
-        6 => 4, // RGBA
-        _ => return Err(format!("unsupported PNG color type {color_type}")),
-    };
-    let stride = (width as usize) * channels;
-    if raw_pixels.len() < stride * (height as usize) {
-        return Err("insufficient image pixel data for PNG encoding".to_string());
-    }
-    let mut filtered = Vec::with_capacity((stride + 1) * (height as usize));
-    for y in 0..(height as usize) {
-        filtered.push(0u8); // filter type None
-        let row = &raw_pixels[y * stride..(y + 1) * stride];
-        filtered.extend_from_slice(row);
-    }
-    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
-    z.write_all(&filtered).map_err(|e| e.to_string())?;
-    let idat = z.finish().map_err(|e| e.to_string())?;
-
-    let mut png = Vec::with_capacity(idat.len() + 64);
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(color_type);
-    ihdr.push(0);
-    ihdr.push(0);
-    ihdr.push(0);
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &idat);
-    write_png_chunk(&mut png, b"IEND", &[]);
-    Ok(png)
+    Ok(out)
 }
 
 fn extract_pdf_images(
@@ -736,8 +683,8 @@ fn extract_pdf_images(
                         .ok()
                         .and_then(|o| o.as_name().ok());
                     let color_type = match cs {
-                        Some(b"DeviceGray") => 0u8,
-                        _ => 2u8,
+                        Some(b"DeviceGray") => png::ColorType::Grayscale,
+                        _ => png::ColorType::Rgb,
                     };
                     if let Ok(decompressed) = stream.decompressed_content()
                         && width > 0
@@ -761,30 +708,63 @@ fn extract_pdf_images(
     Ok(written)
 }
 
+fn add_type1_font(doc: &mut Document, base_font: &[u8]) -> ObjectId {
+    doc.add_object(Dictionary::from_iter(vec![
+        ("Type", Object::Name(b"Font".to_vec())),
+        ("Subtype", Object::Name(b"Type1".to_vec())),
+        ("BaseFont", Object::Name(base_font.to_vec())),
+        ("Encoding", Object::Name(b"WinAnsiEncoding".to_vec())),
+    ]))
+}
+
+fn add_opacity_gstate(doc: &mut Document, opacity: f32) -> ObjectId {
+    let alpha = opacity.clamp(0.02, 1.0) as f64;
+    doc.add_object(Dictionary::from_iter(vec![
+        ("Type", Object::Name(b"ExtGState".to_vec())),
+        ("ca", Object::Real(alpha)),
+        ("CA", Object::Real(alpha)),
+    ]))
+}
+
+fn format_metadata_lines(meta: &PdfMetadata, aligned: bool) -> String {
+    let mut out = String::new();
+    let fields: &[(&str, &Option<String>)] = if aligned {
+        &[
+            ("Title:          ", &meta.title),
+            ("Author:         ", &meta.author),
+            ("Subject:        ", &meta.subject),
+            ("Creator:        ", &meta.creator),
+            ("Producer:       ", &meta.producer),
+        ]
+    } else {
+        &[
+            ("Title: ", &meta.title),
+            ("Author: ", &meta.author),
+            ("Subject: ", &meta.subject),
+            ("Keywords: ", &meta.keywords),
+            ("Creator: ", &meta.creator),
+            ("Producer: ", &meta.producer),
+        ]
+    };
+    for &(prefix, val) in fields {
+        if let Some(v) = val {
+            out.push_str(prefix);
+            out.push_str(v);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Create a clean multi-page PDF from Markdown or plain text using standard PDF fonts
 /// (Helvetica / Helvetica-Bold / Courier) with automatic word wrapping and pagination.
 pub fn create_pdf_from_text(input: &str, title: Option<&str>) -> Result<Vec<u8>, String> {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
 
-    let font_regular_id = doc.add_object(Dictionary::from_iter(vec![
-        ("Type", Object::Name(b"Font".to_vec())),
-        ("Subtype", Object::Name(b"Type1".to_vec())),
-        ("BaseFont", Object::Name(b"Helvetica".to_vec())),
-        ("Encoding", Object::Name(b"WinAnsiEncoding".to_vec())),
-    ]));
-    let font_bold_id = doc.add_object(Dictionary::from_iter(vec![
-        ("Type", Object::Name(b"Font".to_vec())),
-        ("Subtype", Object::Name(b"Type1".to_vec())),
-        ("BaseFont", Object::Name(b"Helvetica-Bold".to_vec())),
-        ("Encoding", Object::Name(b"WinAnsiEncoding".to_vec())),
-    ]));
-    let font_mono_id = doc.add_object(Dictionary::from_iter(vec![
-        ("Type", Object::Name(b"Font".to_vec())),
-        ("Subtype", Object::Name(b"Type1".to_vec())),
-        ("BaseFont", Object::Name(b"Courier".to_vec())),
-        ("Encoding", Object::Name(b"WinAnsiEncoding".to_vec())),
-    ]));
+    let font_regular_id = add_type1_font(&mut doc, b"Helvetica");
+    let font_bold_id = add_type1_font(&mut doc, b"Helvetica-Bold");
+    let font_mono_id = add_type1_font(&mut doc, b"Courier");
 
     let resources_id = doc.add_object(Dictionary::from_iter(vec![(
         "Font",
@@ -1007,18 +987,10 @@ pub fn run_pdftotext(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             Short('f') => {
-                first = Some(
-                    lexopt_next_str(&mut parser)?
-                        .parse()
-                        .map_err(|_| "pdftotext: invalid -f page number".to_string())?,
-                );
+                first = Some(lexopt_next_parse(&mut parser, "pdftotext: invalid -f page number")?);
             }
             Short('l') => {
-                last = Some(
-                    lexopt_next_str(&mut parser)?
-                        .parse()
-                        .map_err(|_| "pdftotext: invalid -l page number".to_string())?,
-                );
+                last = Some(lexopt_next_parse(&mut parser, "pdftotext: invalid -l page number")?);
             }
             Long("layout") | Long("raw") | Long("nopgbrk") | Short('q') => {
                 // Accepted Poppler compatibility flags
@@ -1071,50 +1043,23 @@ pub fn run_pdfsplit(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut json = false;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("pdf info: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: pdfinfo <file.pdf> [--json]\n")?;
-                return Ok(0);
-            }
-            Long("json") => json = true,
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("pdf info: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "pdf info: missing input PDF file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    let info = inspect_pdf(&bytes)?;
+    let Some((path, json)) =
+        parse_file_and_json(args, "pdf info", "Usage: pdfinfo <file.pdf> [--json]\n")?
+    else {
+        return Ok(0);
+    };
+    let info = inspect_pdf(&read_input_bytes(&path)?)?;
     if json {
-        let s = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
-        write_text_output(None, &format!("{s}\n"))?;
+        write_json_output(None, &info)?;
     } else {
-        let mut out = String::new();
-        if let Some(t) = &info.metadata.title {
-            out.push_str(&format!("Title:          {t}\n"));
-        }
-        if let Some(a) = &info.metadata.author {
-            out.push_str(&format!("Author:         {a}\n"));
-        }
-        if let Some(s) = &info.metadata.subject {
-            out.push_str(&format!("Subject:        {s}\n"));
-        }
-        if let Some(c) = &info.metadata.creator {
-            out.push_str(&format!("Creator:        {c}\n"));
-        }
-        if let Some(p) = &info.metadata.producer {
-            out.push_str(&format!("Producer:       {p}\n"));
-        }
-        out.push_str(&format!("Pages:          {}\n", info.pages));
+        let mut out = format_metadata_lines(&info.metadata, true);
         out.push_str(&format!(
-            "Encrypted:      {}\n",
-            if info.encrypted { "yes" } else { "no" }
+            "Pages:          {}\nEncrypted:      {}\nPDF version:    {}\nForm fields:    {}\n",
+            info.pages,
+            if info.encrypted { "yes" } else { "no" },
+            info.version,
+            info.form_field_count
         ));
-        out.push_str(&format!("PDF version:    {}\n", info.version));
-        out.push_str(&format!("Form fields:    {}\n", info.form_field_count));
         if !info.outlines.is_empty() {
             out.push_str("Outlines:\n");
             for o in &info.outlines {
@@ -1179,30 +1124,17 @@ fn run_text(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_merge(args: &[String]) -> Result<i32, String> {
-    let mut files: Vec<String> = Vec::new();
-    let mut out_path: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("pdf merge: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: pdf merge <a.pdf> <b.pdf> ... -o <out.pdf>\n")?;
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => files.push(lexopt_val_str(val)?),
-            other => return Err(format!("pdf merge: {}", other.unexpected())),
-        }
-    }
-    let dest = out_path.ok_or_else(|| "pdf merge: missing -o <out.pdf>".to_string())?;
-    if files.is_empty() {
-        return Err("pdf merge: missing input PDF files".to_string());
-    }
-    let mut inputs = Vec::with_capacity(files.len());
-    for f in &files {
-        inputs.push(read_input_bytes(f)?);
-    }
-    let merged = merge_pdfs(&inputs)?;
-    write_bytes_output(Some(&dest), &merged)?;
+    let Some(m) = parse_merge_args(
+        args,
+        "pdf merge",
+        "Usage: pdf merge <a.pdf> <b.pdf> ... -o <out.pdf>\n",
+        false,
+    )?
+    else {
+        return Ok(0);
+    };
+    let merged = merge_pdfs(&read_all_inputs(&m.inputs)?)?;
+    write_bytes_output(Some(&m.output), &merged)?;
     Ok(0)
 }
 
@@ -1298,11 +1230,7 @@ fn run_rotate(args: &[String]) -> Result<i32, String> {
             Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
             Long("pages") => pages = Some(lexopt_next_str(&mut parser)?),
             Long("angle") => {
-                angle = Some(
-                    lexopt_next_str(&mut parser)?
-                        .parse()
-                        .map_err(|_| "pdf rotate: invalid --angle".to_string())?,
-                );
+                angle = Some(lexopt_next_parse(&mut parser, "pdf rotate: invalid --angle")?);
             }
             Value(val) => file = Some(lexopt_val_str(val)?),
             other => return Err(format!("pdf rotate: {}", other.unexpected())),
@@ -1377,23 +1305,9 @@ fn run_meta(args: &[String]) -> Result<i32, String> {
         let doc = load_pdf(&bytes)?;
         let meta = extract_metadata(&doc);
         if json {
-            let s = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-            write_text_output(None, &format!("{s}\n"))?;
+            write_json_output(None, &meta)?;
         } else {
-            let mut out = String::new();
-            for (label, val) in [
-                ("Title", &meta.title),
-                ("Author", &meta.author),
-                ("Subject", &meta.subject),
-                ("Keywords", &meta.keywords),
-                ("Creator", &meta.creator),
-                ("Producer", &meta.producer),
-            ] {
-                if let Some(v) = val {
-                    out.push_str(&format!("{label}: {v}\n"));
-                }
-            }
-            write_text_output(None, &out)?;
+            write_text_output(None, &format_metadata_lines(&meta, false))?;
         }
     } else {
         let dest = out_path.unwrap_or_else(|| src.clone());
@@ -1430,21 +1344,7 @@ fn run_form(args: &[String]) -> Result<i32, String> {
     let bytes = read_input_bytes(&src)?;
     if let Some(fp) = fill_path {
         let dest = out_path.ok_or_else(|| "pdf form --fill: missing -o <out.pdf>".to_string())?;
-        let raw_json = read_input_bytes(&fp)?;
-        let val: serde_json::Value = serde_json::from_slice(&raw_json)
-            .map_err(|e| format!("pdf form: invalid JSON '{fp}': {e}"))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| "pdf form: JSON must be an object mapping field -> value".to_string())?;
-        let mut map = BTreeMap::new();
-        for (k, v) in obj {
-            let s = match v {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Null => String::new(),
-                other => other.to_string(),
-            };
-            map.insert(k.clone(), s);
-        }
+        let map = load_template_vars(Some(&fp), &[])?;
         let mut doc = load_pdf(&bytes)?;
         let acro_id = doc
             .catalog()
@@ -1481,8 +1381,7 @@ fn run_form(args: &[String]) -> Result<i32, String> {
         let doc = load_pdf(&bytes)?;
         let fields = list_form_fields(&doc);
         if json {
-            let s = serde_json::to_string_pretty(&fields).map_err(|e| e.to_string())?;
-            write_text_output(None, &format!("{s}\n"))?;
+            write_json_output(None, &fields)?;
         } else {
             let mut out = String::new();
             for f in &fields {
@@ -1716,19 +1615,8 @@ pub fn watermark_pdf(
         None => pages_map.keys().copied().collect(),
     };
 
-    let mut font_dict = Dictionary::new();
-    font_dict.set("Type", Object::Name(b"Font".to_vec()));
-    font_dict.set("Subtype", Object::Name(b"Type1".to_vec()));
-    font_dict.set("BaseFont", Object::Name(b"Helvetica-Bold".to_vec()));
-    font_dict.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
-    let font_id = doc.add_object(Object::Dictionary(font_dict));
-
-    let alpha = opacity.clamp(0.02, 1.0);
-    let mut gs_dict = Dictionary::new();
-    gs_dict.set("Type", Object::Name(b"ExtGState".to_vec()));
-    gs_dict.set("ca", Object::Real(alpha as f64));
-    gs_dict.set("CA", Object::Real(alpha as f64));
-    let gs_id = doc.add_object(Object::Dictionary(gs_dict));
+    let font_id = add_type1_font(&mut doc, b"Helvetica-Bold");
+    let gs_id = add_opacity_gstate(&mut doc, opacity);
 
     let (r, g, b) = parse_hex_color(color_hex);
     let rad = angle_deg.to_radians();
@@ -1864,38 +1752,18 @@ fn embed_image_xobject(doc: &mut Document, img_bytes: &[u8]) -> Result<(ObjectId
             }
         }
 
-        let smask_id = if let Some(a_bytes) = alpha {
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&a_bytes).map_err(|e| e.to_string())?;
-            let compressed_a = enc.finish().map_err(|e| e.to_string())?;
-            let mut mdict = Dictionary::new();
-            mdict.set("Type", Object::Name(b"XObject".to_vec()));
-            mdict.set("Subtype", Object::Name(b"Image".to_vec()));
-            mdict.set("Width", Object::Integer(w as i64));
-            mdict.set("Height", Object::Integer(h as i64));
-            mdict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
-            mdict.set("BitsPerComponent", Object::Integer(8));
-            mdict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
-            Some(doc.add_object(Object::Stream(Stream::new(mdict, compressed_a))))
-        } else {
-            None
+        let smask_id = match alpha {
+            Some(a_bytes) => Some(add_flate_image_xobject(
+                doc,
+                w,
+                h,
+                b"DeviceGray",
+                &a_bytes,
+                None,
+            )?),
+            None => None,
         };
-
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(&rgb).map_err(|e| e.to_string())?;
-        let compressed_rgb = enc.finish().map_err(|e| e.to_string())?;
-        let mut dict = Dictionary::new();
-        dict.set("Type", Object::Name(b"XObject".to_vec()));
-        dict.set("Subtype", Object::Name(b"Image".to_vec()));
-        dict.set("Width", Object::Integer(w as i64));
-        dict.set("Height", Object::Integer(h as i64));
-        dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
-        dict.set("BitsPerComponent", Object::Integer(8));
-        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
-        if let Some(sid) = smask_id {
-            dict.set("SMask", Object::Reference(sid));
-        }
-        let id = doc.add_object(Object::Stream(Stream::new(dict, compressed_rgb)));
+        let id = add_flate_image_xobject(doc, w, h, b"DeviceRGB", &rgb, smask_id)?;
         return Ok((id, w, h));
     }
 
@@ -1923,12 +1791,7 @@ pub fn stamp_pdf(
         (None, None) => (120.0, 120.0 * aspect),
     };
 
-    let alpha = opacity.clamp(0.02, 1.0);
-    let mut gs_dict = Dictionary::new();
-    gs_dict.set("Type", Object::Name(b"ExtGState".to_vec()));
-    gs_dict.set("ca", Object::Real(alpha as f64));
-    gs_dict.set("CA", Object::Real(alpha as f64));
-    let gs_id = doc.add_object(Object::Dictionary(gs_dict));
+    let gs_id = add_opacity_gstate(&mut doc, opacity);
 
     let pages_map = doc.get_pages();
     let total = pages_map.len();
@@ -1982,21 +1845,9 @@ fn run_watermark(args: &[String]) -> Result<i32, String> {
             Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
             Long("text") | Short('t') => text = Some(lexopt_next_str(&mut parser)?),
             Long("pages") => pages = Some(lexopt_next_str(&mut parser)?),
-            Long("opacity") => {
-                opacity = lexopt_next_str(&mut parser)?
-                    .parse()
-                    .map_err(|_| "invalid --opacity")?;
-            }
-            Long("angle") => {
-                angle = lexopt_next_str(&mut parser)?
-                    .parse()
-                    .map_err(|_| "invalid --angle")?;
-            }
-            Long("size") => {
-                size = lexopt_next_str(&mut parser)?
-                    .parse()
-                    .map_err(|_| "invalid --size")?;
-            }
+            Long("opacity") => opacity = lexopt_next_parse(&mut parser, "invalid --opacity")?,
+            Long("angle") => angle = lexopt_next_parse(&mut parser, "invalid --angle")?,
+            Long("size") => size = lexopt_next_parse(&mut parser, "invalid --size")?,
             Long("color") => color = lexopt_next_str(&mut parser)?,
             Value(val) => in_path = Some(lexopt_val_str(val)?),
             other => return Err(format!("pdf watermark: {}", other.unexpected())),
@@ -2034,35 +1885,11 @@ fn run_stamp(args: &[String]) -> Result<i32, String> {
             Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
             Long("image") | Long("stamp") => img_path = Some(lexopt_next_str(&mut parser)?),
             Long("pages") | Long("page") => pages = Some(lexopt_next_str(&mut parser)?),
-            Long("x") => {
-                x = lexopt_next_str(&mut parser)?
-                    .parse()
-                    .map_err(|_| "invalid --x")?;
-            }
-            Long("y") => {
-                y = lexopt_next_str(&mut parser)?
-                    .parse()
-                    .map_err(|_| "invalid --y")?;
-            }
-            Long("width") => {
-                width = Some(
-                    lexopt_next_str(&mut parser)?
-                        .parse()
-                        .map_err(|_| "invalid --width")?,
-                );
-            }
-            Long("height") => {
-                height = Some(
-                    lexopt_next_str(&mut parser)?
-                        .parse()
-                        .map_err(|_| "invalid --height")?,
-                );
-            }
-            Long("opacity") => {
-                opacity = lexopt_next_str(&mut parser)?
-                    .parse()
-                    .map_err(|_| "invalid --opacity")?;
-            }
+            Long("x") => x = lexopt_next_parse(&mut parser, "invalid --x")?,
+            Long("y") => y = lexopt_next_parse(&mut parser, "invalid --y")?,
+            Long("width") => width = Some(lexopt_next_parse(&mut parser, "invalid --width")?),
+            Long("height") => height = Some(lexopt_next_parse(&mut parser, "invalid --height")?),
+            Long("opacity") => opacity = lexopt_next_parse(&mut parser, "invalid --opacity")?,
             Value(val) => in_path = Some(lexopt_val_str(val)?),
             other => return Err(format!("pdf stamp: {}", other.unexpected())),
         }
@@ -2076,6 +1903,3 @@ fn run_stamp(args: &[String]) -> Result<i32, String> {
     write_bytes_output(Some(&dest), &out)?;
     Ok(0)
 }
-
-#[allow(dead_code)]
-fn _unused_map_guard(_: HashMap<String, String>) {}

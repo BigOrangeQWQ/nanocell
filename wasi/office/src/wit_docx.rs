@@ -1,30 +1,20 @@
-#[cfg(target_os = "wasi")]
-#[unsafe(link_section = "nanocell:wit-source")]
-#[used]
-static EMBEDDED_DOCX_WIT_SOURCE: [u8; include_bytes!("../wit/docx.wit").len()] =
-    *include_bytes!("../wit/docx.wit");
+crate::define_wit_component!(
+    EMBEDDED_DOCX_WIT_SOURCE,
+    DocxWitComponent,
+    "docx-exports",
+    "wit/docx.wit"
+);
 
 #[cfg(target_os = "wasi")]
-pub mod bindings {
-    wit_bindgen::generate!({
-        world: "docx-exports",
-        path: "wit/docx.wit",
-        pub_export_macro: true,
-    });
-}
+use bindings::exports::nanocell::office::docx as wit;
 
 #[cfg(target_os = "wasi")]
-pub struct DocxWitComponent;
-
-#[cfg(target_os = "wasi")]
-impl bindings::exports::nanocell::office::docx::Guest for DocxWitComponent {
-    async fn info(
-        path: String,
-    ) -> Result<bindings::exports::nanocell::office::docx::DocxInfo, String> {
+impl wit::Guest for DocxWitComponent {
+    async fn info(path: String) -> Result<wit::DocxInfo, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let bytes = crate::util::read_input_bytes(&path)?;
         let info = crate::docx::inspect_docx(&bytes)?;
-        Ok(bindings::exports::nanocell::office::docx::DocxInfo {
+        Ok(wit::DocxInfo {
             format: info.format.to_string(),
             title: info.metadata.title,
             author: info.metadata.creator,
@@ -39,8 +29,7 @@ impl bindings::exports::nanocell::office::docx::Guest for DocxWitComponent {
     async fn to_markdown(path: String, include_comments: bool) -> Result<String, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let bytes = crate::util::read_input_bytes(&path)?;
-        let fmt = crate::detect::detect_format(&bytes, Some(&path));
-        if fmt == crate::detect::OfficeFormat::Doc {
+        if crate::detect::detect_format(&bytes, Some(&path)) == crate::detect::OfficeFormat::Doc {
             return crate::legacy::doc_to_markdown(&bytes);
         }
         let doc = crate::docx::parse_docx(&bytes, false)?;
@@ -62,12 +51,11 @@ impl bindings::exports::nanocell::office::docx::Guest for DocxWitComponent {
     async fn render_template(
         template_path: String,
         output: String,
-        vars: Vec<bindings::exports::nanocell::office::docx::TemplateVar>,
+        vars: Vec<wit::TemplateVar>,
     ) -> Result<u64, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let tpl = crate::util::read_input_bytes(&template_path)?;
-        let map: std::collections::BTreeMap<String, String> =
-            vars.into_iter().map(|v| (v.key, v.value)).collect();
+        let map = vars.into_iter().map(|v| (v.key, v.value)).collect();
         let rendered = crate::docx::apply_docx_template(&tpl, &map)?;
         crate::util::write_bytes_output(Some(&output), &rendered)?;
         Ok(rendered.len() as u64)

@@ -173,19 +173,22 @@ impl World for NanocellTypstWorld {
     }
 }
 
+fn format_diags(errs: &[typst::diag::SourceDiagnostic]) -> String {
+    errs.iter()
+        .map(|e| e.message.to_string())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn compile_document(
     source: String,
     root: PathBuf,
     font_dirs: &[String],
 ) -> Result<PagedDocument, String> {
     let world = NanocellTypstWorld::new(root, source, font_dirs);
-    let warned = typst::compile::<PagedDocument>(&world);
-    warned.output.map_err(|errs| {
-        errs.iter()
-            .map(|e| e.message.to_string())
-            .collect::<Vec<_>>()
-            .join("; ")
-    })
+    typst::compile::<PagedDocument>(&world)
+        .output
+        .map_err(|errs| format_diags(&errs))
 }
 
 fn render_pdf_bytes(
@@ -195,12 +198,7 @@ fn render_pdf_bytes(
 ) -> Result<(Vec<u8>, u32), String> {
     let doc = compile_document(source, root, font_dirs)?;
     let pages = doc.pages().len() as u32;
-    let pdf = typst_pdf::pdf(&doc, &PdfOptions::default()).map_err(|errs| {
-        errs.iter()
-            .map(|e| e.message.to_string())
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
+    let pdf = typst_pdf::pdf(&doc, &PdfOptions::default()).map_err(|errs| format_diags(&errs))?;
     Ok((pdf, pages))
 }
 
@@ -217,6 +215,77 @@ fn render_svg_pages(
         .collect())
 }
 
+fn infer_root_dir(explicit: Option<String>, in_path: &str) -> PathBuf {
+    explicit.map(PathBuf::from).unwrap_or_else(|| {
+        if in_path == "-" {
+            PathBuf::from(".")
+        } else {
+            Path::new(in_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        }
+    })
+}
+
+fn write_output_bytes(out_path: &str, bytes: &[u8]) -> Result<(), String> {
+    if out_path == "-" {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(bytes).map_err(|e| e.to_string())?;
+        return stdout.flush().map_err(|e| e.to_string());
+    }
+    if let Some(parent) = Path::new(out_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::write(out_path, bytes).map_err(|e| format!("{out_path}: {e}"))
+}
+
+fn compile_and_write(
+    source: String,
+    root_dir: PathBuf,
+    font_dirs: &[String],
+    out_path: &str,
+    format: Option<&str>,
+) -> Result<u32, String> {
+    let is_svg = format == Some("svg") || out_path.to_ascii_lowercase().ends_with(".svg");
+    if is_svg {
+        let svgs = render_svg_pages(source, root_dir, font_dirs)?;
+        let count = svgs.len() as u32;
+        if out_path == "-" {
+            let mut stdout = io::stdout().lock();
+            for svg in &svgs {
+                stdout.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
+            }
+            stdout.flush().map_err(|e| e.to_string())?;
+        } else if svgs.len() <= 1 || !out_path.contains("{n}") {
+            let body = svgs.first().map(String::as_bytes).unwrap_or(&[]);
+            write_output_bytes(out_path, body)?;
+        } else {
+            for (idx, svg) in svgs.iter().enumerate() {
+                let page_out = out_path.replace("{n}", &(idx + 1).to_string());
+                write_output_bytes(&page_out, svg.as_bytes())?;
+            }
+        }
+        Ok(count)
+    } else {
+        let (pdf, pages) = render_pdf_bytes(source, root_dir, font_dirs)?;
+        write_output_bytes(out_path, &pdf)?;
+        Ok(pages)
+    }
+}
+
+#[cfg(target_os = "wasi")]
+fn spawn_byte_stream(bytes: Vec<u8>) -> wit_bindgen::StreamReader<u8> {
+    let (mut tx, rx) = bindings::wit_stream::new();
+    wit_bindgen::spawn_local(async move {
+        let _ = tx.write_all(bytes).await;
+    });
+    rx
+}
+
 #[cfg(target_os = "wasi")]
 pub struct TypstWitComponent;
 
@@ -231,12 +300,7 @@ impl bindings::exports::nanocell::typst::typst::Guest for TypstWitComponent {
         nanocell_wasi_init_cwd::init_cwd();
         let root_dir = root.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         let (pdf, pages) = render_pdf_bytes(source, root_dir, &font_dirs)?;
-        if let Some(parent) = Path::new(&output).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
-        }
-        fs::write(&output, &pdf).map_err(|e| format!("{output}: {e}"))?;
+        write_output_bytes(&output, &pdf)?;
         Ok(pages)
     }
 
@@ -246,11 +310,7 @@ impl bindings::exports::nanocell::typst::typst::Guest for TypstWitComponent {
     ) -> Result<wit_bindgen::StreamReader<u8>, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let (pdf, _) = render_pdf_bytes(source, PathBuf::from("."), &font_dirs)?;
-        let (mut tx, rx) = bindings::wit_stream::new();
-        wit_bindgen::spawn_local(async move {
-            let _ = tx.write_all(pdf).await;
-        });
-        Ok(rx)
+        Ok(spawn_byte_stream(pdf))
     }
 
     async fn compile_svg(source: String, font_dirs: Vec<String>) -> Result<Vec<String>, String> {
@@ -265,27 +325,21 @@ impl bindings::exports::nanocell::typst::typst::Guest for TypstWitComponent {
     ) -> Result<u32, String> {
         nanocell_wasi_init_cwd::init_cwd();
         let src = fs::read_to_string(&input_path).map_err(|e| format!("{input_path}: {e}"))?;
-        let root_dir = Path::new(&input_path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        if output_path.to_ascii_lowercase().ends_with(".svg") {
-            let svgs = render_svg_pages(src, root_dir, &font_dirs)?;
-            let count = svgs.len() as u32;
-            let body = svgs.first().cloned().unwrap_or_default();
-            fs::write(&output_path, body).map_err(|e| format!("{output_path}: {e}"))?;
-            Ok(count)
-        } else {
-            let (pdf, pages) = render_pdf_bytes(src, root_dir, &font_dirs)?;
-            fs::write(&output_path, &pdf).map_err(|e| format!("{output_path}: {e}"))?;
-            Ok(pages)
-        }
+        let root_dir = infer_root_dir(None, &input_path);
+        compile_and_write(src, root_dir, &font_dirs, &output_path, None)
     }
 }
 
 #[cfg(target_os = "wasi")]
 bindings::export!(TypstWitComponent with_types_in bindings);
+
+fn next_arg_str(parser: &mut lexopt::Parser, flag: &str, expect: &str) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|_| format!("{flag} requires {expect}"))?
+        .into_string()
+        .map_err(|_| format!("{flag} must be valid UTF-8"))
+}
 
 fn print_help() {
     println!(
@@ -321,29 +375,15 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
                         print_help();
                         return Ok(0);
                     }
-                    Long("root") => {
-                        let v = parser
-                            .value()
-                            .map_err(|_| "--root requires a directory".to_string())?
-                            .into_string()
-                            .map_err(|_| "--root must be valid UTF-8".to_string())?;
-                        root = Some(v);
-                    }
+                    Long("root") => root = Some(next_arg_str(&mut parser, "--root", "a directory")?),
                     Long("font-path") => {
-                        let v = parser
-                            .value()
-                            .map_err(|_| "--font-path requires a directory".to_string())?
-                            .into_string()
-                            .map_err(|_| "--font-path must be valid UTF-8".to_string())?;
-                        font_dirs.push(v);
+                        font_dirs.push(next_arg_str(&mut parser, "--font-path", "a directory")?);
                     }
                     Short('f') | Long("format") => {
-                        let v = parser
-                            .value()
-                            .map_err(|_| "--format requires pdf or svg".to_string())?
-                            .into_string()
-                            .map_err(|_| "--format must be valid UTF-8".to_string())?;
-                        format = Some(v.to_ascii_lowercase());
+                        format = Some(
+                            next_arg_str(&mut parser, "--format", "pdf or svg")?
+                                .to_ascii_lowercase(),
+                        );
                     }
                     Value(val) => {
                         let s = val
@@ -377,63 +417,12 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
                     "-".to_string()
                 } else {
                     let ext = format.as_deref().unwrap_or("pdf");
-                    let p = Path::new(&in_path);
-                    p.with_extension(ext).to_string_lossy().into_owned()
+                    Path::new(&in_path).with_extension(ext).to_string_lossy().into_owned()
                 }
             });
 
-            let root_dir = root.map(PathBuf::from).unwrap_or_else(|| {
-                if in_path == "-" {
-                    PathBuf::from(".")
-                } else {
-                    Path::new(&in_path)
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| PathBuf::from("."))
-                }
-            });
-
-            let is_svg = format.as_deref() == Some("svg")
-                || out_path.to_ascii_lowercase().ends_with(".svg");
-
-            if is_svg {
-                let svgs = render_svg_pages(source, root_dir, &font_dirs)?;
-                if out_path == "-" {
-                    let mut stdout = io::stdout().lock();
-                    for svg in &svgs {
-                        stdout.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
-                    }
-                    stdout.flush().map_err(|e| e.to_string())?;
-                } else if svgs.len() <= 1 || !out_path.contains("{n}") {
-                    let body = svgs.first().cloned().unwrap_or_default();
-                    if let Some(parent) = Path::new(&out_path).parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                        }
-                    }
-                    fs::write(&out_path, body).map_err(|e| format!("{out_path}: {e}"))?;
-                } else {
-                    for (idx, svg) in svgs.iter().enumerate() {
-                        let page_out = out_path.replace("{n}", &(idx + 1).to_string());
-                        fs::write(&page_out, svg).map_err(|e| format!("{page_out}: {e}"))?;
-                    }
-                }
-            } else {
-                let (pdf, _) = render_pdf_bytes(source, root_dir, &font_dirs)?;
-                if out_path == "-" {
-                    let mut stdout = io::stdout().lock();
-                    stdout.write_all(&pdf).map_err(|e| e.to_string())?;
-                    stdout.flush().map_err(|e| e.to_string())?;
-                } else {
-                    if let Some(parent) = Path::new(&out_path).parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                        }
-                    }
-                    fs::write(&out_path, &pdf).map_err(|e| format!("{out_path}: {e}"))?;
-                }
-            }
+            let root_dir = infer_root_dir(root, &in_path);
+            compile_and_write(source, root_dir, &font_dirs, &out_path, format.as_deref())?;
             Ok(0)
         }
         "fonts" => {
@@ -446,12 +435,7 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
                         return Ok(0);
                     }
                     Long("font-path") => {
-                        let v = parser
-                            .value()
-                            .map_err(|_| "--font-path requires a directory".to_string())?
-                            .into_string()
-                            .map_err(|_| "--font-path must be valid UTF-8".to_string())?;
-                        font_dirs.push(v);
+                        font_dirs.push(next_arg_str(&mut parser, "--font-path", "a directory")?);
                     }
                     other => return Err(format!("{}", other.unexpected())),
                 }

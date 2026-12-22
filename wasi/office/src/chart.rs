@@ -2,7 +2,10 @@ use std::fmt::Write as _;
 
 use lexopt::prelude::*;
 
-use crate::util::{lexopt_next_str, lexopt_val_str, read_input_bytes, write_text_output, xml_escape};
+use crate::util::{
+    lexopt_next_parse, lexopt_next_str, lexopt_val_str, read_input_bytes, write_text_output,
+    xml_escape,
+};
 
 const PALETTE: [&str; 8] = [
     "#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#06B6D4", "#EC4899", "#64748B",
@@ -214,28 +217,31 @@ fn render_legend(s: &mut String, series: &[ChartSeries], w: u32, y: f64) {
     }
 }
 
-fn render_bar(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String {
-    let mut svg = svg_header(w, h, title);
+struct PlotBox {
+    left: f64,
+    top: f64,
+    pw: f64,
+    ph: f64,
+}
+
+fn draw_cartesian_grid(
+    svg: &mut String,
+    title: Option<&str>,
+    multi_series: bool,
+    w: u32,
+    h: u32,
+    y_min: f64,
+    y_span: f64,
+) -> PlotBox {
     let top = if title.is_some() { 64.0 } else { 32.0 };
-    let bottom = if data.series.len() > 1 { 72.0 } else { 48.0 };
+    let bottom = if multi_series { 72.0 } else { 48.0 };
     let left = 64.0;
-    let right = 24.0;
-    let pw = (w as f64 - left - right).max(100.0);
+    let pw = (w as f64 - left - 24.0).max(100.0);
     let ph = (h as f64 - top - bottom).max(80.0);
-
-    let max_val = data
-        .series
-        .iter()
-        .flat_map(|s| s.values.iter().copied())
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let y_max = max_val * 1.12;
-
-    // Gridlines
     for step in 0..=4 {
         let ratio = step as f64 / 4.0;
         let gy = top + ph * (1.0 - ratio);
-        let gv = y_max * ratio;
+        let gv = y_min + y_span * ratio;
         let _ = writeln!(
             svg,
             "<line x1=\"{left:.1}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"#E2E8F0\" stroke-width=\"1\"/>\
@@ -246,6 +252,20 @@ fn render_bar(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String {
             fmt_num(gv)
         );
     }
+    PlotBox { left, top, pw, ph }
+}
+
+fn render_bar(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String {
+    let mut svg = svg_header(w, h, title);
+    let max_val = data
+        .series
+        .iter()
+        .flat_map(|s| s.values.iter().copied())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let y_max = max_val * 1.12;
+    let PlotBox { left, top, pw, ph } =
+        draw_cartesian_grid(&mut svg, title, data.series.len() > 1, w, h, 0.0, y_max);
 
     let n_groups = data.labels.len();
     let n_ser = data.series.len();
@@ -290,55 +310,66 @@ fn render_bar(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String {
     svg
 }
 
-fn render_hbar(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String {
+fn render_horizontal_bars(
+    labels: &[String],
+    starts: &[f64],
+    lengths: &[f64],
+    max_end: f64,
+    title: Option<&str>,
+    w: u32,
+    h: u32,
+    is_gantt: bool,
+) -> String {
     let mut svg = svg_header(w, h, title);
-    let top = if title.is_some() { 56.0 } else { 24.0 };
-    let left = 120.0;
-    let right = 56.0;
-    let bottom = 36.0;
+    let (top_t, top_p, left, right, ratio, lo, hi, rx, min_bw) = if is_gantt {
+        (60.0, 28.0, 130.0, 36.0, 0.58, 10.0, 28.0, 4u8, 4.0)
+    } else {
+        (56.0, 24.0, 120.0, 56.0, 0.62, 8.0, 32.0, 3u8, 0.0)
+    };
+    let top = if title.is_some() { top_t } else { top_p };
     let pw = (w as f64 - left - right).max(100.0);
-    let ph = (h as f64 - top - bottom).max(80.0);
-    let ser = &data.series[0];
-    let max_val = ser
-        .values
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let row_h = ph / (data.labels.len() as f64);
-    let bar_h = (row_h * 0.62).clamp(8.0, 32.0);
+    let ph = (h as f64 - top - 36.0).max(80.0);
+    let row_h = ph / (labels.len() as f64);
+    let bar_h = (row_h * ratio).clamp(lo, hi);
 
-    for (idx, lbl) in data.labels.iter().enumerate() {
-        let val = ser.values.get(idx).copied().unwrap_or(0.0).max(0.0);
-        let bw = (val / max_val) * pw;
+    for (idx, lbl) in labels.iter().enumerate() {
+        let s = starts.get(idx).copied().unwrap_or(0.0).max(0.0);
+        let len = lengths.get(idx).copied().unwrap_or(0.0).max(0.0);
+        let bx = left + (s / max_end) * pw;
+        let bw = ((len / max_end) * pw).max(min_bw);
         let y = top + (idx as f64) * row_h + (row_h - bar_h) / 2.0;
         let color = PALETTE[idx % PALETTE.len()];
-        let _ = writeln!(
+        let _ = write!(
             svg,
             "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"12\" fill=\"#334155\">{}</text>\
-             <rect x=\"{left:.1}\" y=\"{y:.1}\" width=\"{bw:.1}\" height=\"{bar_h:.1}\" rx=\"3\" fill=\"{color}\"/>\
-             <text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#475569\">{}</text>",
+             <rect x=\"{bx:.1}\" y=\"{y:.1}\" width=\"{bw:.1}\" height=\"{bar_h:.1}\" rx=\"{rx}\" fill=\"{color}\"/>",
             left - 10.0,
             y + bar_h * 0.72,
             xml_escape(lbl),
-            left + bw + 6.0,
-            y + bar_h * 0.72,
-            fmt_num(val)
         );
+        if !is_gantt {
+            let _ = write!(
+                svg,
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#475569\">{}</text>",
+                bx + bw + 6.0,
+                y + bar_h * 0.72,
+                fmt_num(len)
+            );
+        }
+        svg.push('\n');
     }
     svg.push_str("</svg>\n");
     svg
 }
 
+fn render_hbar(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String {
+    let vals = &data.series[0].values;
+    let max_val = vals.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+    render_horizontal_bars(&data.labels, &[], vals, max_val, title, w, h, false)
+}
+
 fn render_line(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String {
     let mut svg = svg_header(w, h, title);
-    let top = if title.is_some() { 64.0 } else { 32.0 };
-    let bottom = if data.series.len() > 1 { 72.0 } else { 48.0 };
-    let left = 64.0;
-    let right = 24.0;
-    let pw = (w as f64 - left - right).max(100.0);
-    let ph = (h as f64 - top - bottom).max(80.0);
-
     let max_val = data
         .series
         .iter()
@@ -351,21 +382,8 @@ fn render_line(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String 
         .flat_map(|s| s.values.iter().copied())
         .fold(0.0_f64, f64::min);
     let span = (max_val - min_val).max(1.0) * 1.1;
-
-    for step in 0..=4 {
-        let ratio = step as f64 / 4.0;
-        let gy = top + ph * (1.0 - ratio);
-        let gv = min_val + span * ratio;
-        let _ = writeln!(
-            svg,
-            "<line x1=\"{left:.1}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"#E2E8F0\" stroke-width=\"1\"/>\
-             <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"11\" fill=\"#64748B\">{}</text>",
-            left + pw,
-            left - 8.0,
-            gy + 4.0,
-            fmt_num(gv)
-        );
-    }
+    let PlotBox { left, top, pw, ph } =
+        draw_cartesian_grid(&mut svg, title, data.series.len() > 1, w, h, min_val, span);
 
     let n = data.labels.len();
     let x_for = |idx: usize| -> f64 {
@@ -474,51 +492,18 @@ fn render_pie(data: &ChartData, title: Option<&str>, w: u32, h: u32, donut: bool
 
 fn render_gantt(data: &ChartData, title: Option<&str>, w: u32, h: u32) -> String {
     // Expects 2 numeric series: start offset and duration (or 1 series = duration from 0)
-    let mut svg = svg_header(w, h, title);
-    let top = if title.is_some() { 60.0 } else { 28.0 };
-    let left = 130.0;
-    let right = 36.0;
-    let bottom = 36.0;
-    let pw = (w as f64 - left - right).max(100.0);
-    let ph = (h as f64 - top - bottom).max(80.0);
-
-    let starts: Vec<f64> = if data.series.len() >= 2 {
-        data.series[0].values.clone()
+    let (starts, raw_durs): (&[f64], &[f64]) = if data.series.len() >= 2 {
+        (&data.series[0].values, &data.series[1].values)
     } else {
-        vec![0.0; data.labels.len()]
+        (&[], &data.series[0].values)
     };
-    let durs: Vec<f64> = if data.series.len() >= 2 {
-        data.series[1].values.clone()
-    } else {
-        data.series[0].values.clone()
-    };
-    let max_end = starts
-        .iter()
-        .zip(durs.iter())
-        .map(|(s, d)| s + d)
+    let durs: Vec<f64> = (0..data.labels.len())
+        .map(|i| raw_durs.get(i).copied().unwrap_or(1.0).max(0.1))
+        .collect();
+    let max_end = (0..data.labels.len())
+        .map(|i| starts.get(i).copied().unwrap_or(0.0) + durs[i])
         .fold(1.0_f64, f64::max);
-
-    let row_h = ph / (data.labels.len() as f64);
-    let bar_h = (row_h * 0.58).clamp(10.0, 28.0);
-
-    for (idx, lbl) in data.labels.iter().enumerate() {
-        let s = starts.get(idx).copied().unwrap_or(0.0).max(0.0);
-        let d = durs.get(idx).copied().unwrap_or(1.0).max(0.1);
-        let bx = left + (s / max_end) * pw;
-        let bw = ((d / max_end) * pw).max(4.0);
-        let y = top + (idx as f64) * row_h + (row_h - bar_h) / 2.0;
-        let color = PALETTE[idx % PALETTE.len()];
-        let _ = writeln!(
-            svg,
-            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"12\" fill=\"#334155\">{}</text>\
-             <rect x=\"{bx:.1}\" y=\"{y:.1}\" width=\"{bw:.1}\" height=\"{bar_h:.1}\" rx=\"4\" fill=\"{color}\"/>",
-            left - 10.0,
-            y + bar_h * 0.72,
-            xml_escape(lbl)
-        );
-    }
-    svg.push_str("</svg>\n");
-    svg
+    render_horizontal_bars(&data.labels, starts, &durs, max_end, title, w, h, true)
 }
 
 pub fn render_chart_from_bytes(
@@ -566,16 +551,8 @@ pub fn run_chart(args: &[String]) -> Result<i32, String> {
             Long("title") => title = Some(lexopt_next_str(&mut parser)?),
             Long("x") => x_col = Some(lexopt_next_str(&mut parser)?),
             Long("y") => y_cols = Some(lexopt_next_str(&mut parser)?),
-            Long("width") => {
-                width = lexopt_next_str(&mut parser)?
-                    .parse()
-                    .map_err(|_| "invalid --width")?;
-            }
-            Long("height") => {
-                height = lexopt_next_str(&mut parser)?
-                    .parse()
-                    .map_err(|_| "invalid --height")?;
-            }
+            Long("width") => width = lexopt_next_parse(&mut parser, "invalid --width")?,
+            Long("height") => height = lexopt_next_parse(&mut parser, "invalid --height")?,
             Value(val) => from_path = lexopt_val_str(val)?,
             other => return Err(format!("chart: {}", other.unexpected())),
         }

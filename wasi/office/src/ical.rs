@@ -11,7 +11,10 @@ use calcard::{Entry, Parser as CalCardParser};
 use lexopt::prelude::*;
 use serde::Serialize;
 
-use crate::util::{lexopt_next_str, lexopt_val_str, read_input_bytes, write_text_output};
+use crate::util::{
+    lexopt_next_str, lexopt_val_str, parse_file_and_json, read_input_bytes, write_json_output,
+    write_text_output,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -343,15 +346,14 @@ pub fn vcards_to_csv(contacts: &[VCardContact]) -> Result<String, String> {
     String::from_utf8(data).map_err(|e| e.to_string())
 }
 
-pub fn print_ical_help() {
-    let _ = write_text_output(
-        None,
-        "Usage: ical <subcommand> [options]\n\n\
+const ICAL_HELP: &str = "Usage: ical <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 events    <file.ics> [--json]\n\
          \x20 conflicts <file.ics> [--json]\n\
-         \x20 create    <out.ics> --summary \"...\" --start <YYYYMMDDTHHMMSSZ> [--end ...] [--location ...] [--description ...] [--attendee ...]\n",
-    );
+         \x20 create    <out.ics> --summary \"...\" --start <YYYYMMDDTHHMMSSZ> [--end ...] [--location ...] [--description ...] [--attendee ...]\n";
+
+pub fn print_ical_help() {
+    let _ = write_text_output(None, ICAL_HELP);
 }
 
 pub fn print_vcf_help() {
@@ -370,31 +372,13 @@ pub fn run_ical(args: &[String]) -> Result<i32, String> {
     }
     match args[0].as_str() {
         "events" | "list" | "info" => {
-            let mut file: Option<String> = None;
-            let mut json = false;
-            let mut parser = lexopt::Parser::from_args(&args[1..]);
-            while let Some(arg) = parser
-                .next()
-                .map_err(|e| format!("ical events: {e}"))?
-            {
-                match arg {
-                    Short('h') | Long("help") => {
-                        print_ical_help();
-                        return Ok(0);
-                    }
-                    Long("json") => json = true,
-                    Value(val) => file = Some(lexopt_val_str(val)?),
-                    other => return Err(format!("ical events: {}", other.unexpected())),
-                }
-            }
-            let path = file.ok_or_else(|| "ical events: missing input .ics file".to_string())?;
-            let bytes = read_input_bytes(&path)?;
-            let events = parse_ics(&bytes)?;
+            let Some((path, json)) = parse_file_and_json(&args[1..], "ical events", ICAL_HELP)?
+            else {
+                return Ok(0);
+            };
+            let events = parse_ics(&read_input_bytes(&path)?)?;
             if json {
-                write_text_output(
-                    None,
-                    &format!("{}\n", serde_json::to_string_pretty(&events).unwrap()),
-                )?;
+                write_json_output(None, &events)?;
             } else {
                 let mut out = String::new();
                 for ev in &events {
@@ -410,33 +394,15 @@ pub fn run_ical(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "conflicts" => {
-            let mut file: Option<String> = None;
-            let mut json = false;
-            let mut parser = lexopt::Parser::from_args(&args[1..]);
-            while let Some(arg) = parser
-                .next()
-                .map_err(|e| format!("ical conflicts: {e}"))?
-            {
-                match arg {
-                    Short('h') | Long("help") => {
-                        print_ical_help();
-                        return Ok(0);
-                    }
-                    Long("json") => json = true,
-                    Value(val) => file = Some(lexopt_val_str(val)?),
-                    other => return Err(format!("ical conflicts: {}", other.unexpected())),
-                }
-            }
-            let path =
-                file.ok_or_else(|| "ical conflicts: missing input .ics file".to_string())?;
-            let bytes = read_input_bytes(&path)?;
-            let events = parse_ics(&bytes)?;
+            let Some((path, json)) =
+                parse_file_and_json(&args[1..], "ical conflicts", ICAL_HELP)?
+            else {
+                return Ok(0);
+            };
+            let events = parse_ics(&read_input_bytes(&path)?)?;
             let conflicts = detect_conflicts(&events);
             if json {
-                write_text_output(
-                    None,
-                    &format!("{}\n", serde_json::to_string_pretty(&conflicts).unwrap()),
-                )?;
+                write_json_output(None, &conflicts)?;
             } else if conflicts.is_empty() {
                 write_text_output(None, "No conflicts detected.\n")?;
             } else {

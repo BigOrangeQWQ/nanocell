@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
 use lexopt::prelude::*;
@@ -7,12 +7,14 @@ use quick_xml::{Reader as XmlReader, Writer as XmlWriter};
 use serde::{Deserialize, Serialize};
 
 use crate::ooxml_common::{
-    OoxmlMetadata as DocxMetadata, parse_core_properties, replace_placeholders_in_xml_paragraphs,
+    OoxmlMetadata as DocxMetadata, list_zip_media, load_core_metadata, parse_rels, read_zip_entry,
+    replace_placeholders_in_xml_paragraphs, transform_zip,
 };
 use crate::util::{
-    extract_zip_media, format_md_table, lexopt_next_str, lexopt_val_str, load_template_vars,
-    parse_range_spec, read_input_bytes, write_bytes_output, write_text_output, xml_attr_str,
-    xml_escape, xml_general_ref_str,
+    extract_zip_media, format_md_table, lexopt_next_str, lexopt_val_str, parse_file_and_json,
+    parse_file_and_out, parse_range_spec, parse_template_args, read_input_bytes,
+    write_bytes_output, write_json_output, write_text_output, xml_attr_str, xml_escape,
+    xml_general_ref_str,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,39 +54,6 @@ pub struct PptxInfo {
     pub media_files: Vec<String>,
 }
 
-fn parse_rels(xml: &[u8]) -> HashMap<String, (String, String)> {
-    let mut rdr = XmlReader::from_reader(xml);
-    let mut buf = Vec::new();
-    let mut map = HashMap::new();
-    loop {
-        match rdr.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e))
-                if e.local_name().as_ref() == "Relationship" =>
-            {
-                let mut id = None;
-                let mut rel_type = String::new();
-                let mut target = None;
-                for a in e.attributes().flatten() {
-                    match a.key.local_name().as_ref() {
-                        "Id" => id = xml_attr_str(&a),
-                        "Type" => rel_type = xml_attr_str(&a).unwrap_or_default(),
-                        "Target" => target = xml_attr_str(&a),
-                        _ => {}
-                    }
-                }
-                if let (Some(i), Some(t)) = (id, target) {
-                    map.insert(i, (rel_type, t));
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    map
-}
-
 fn resolve_ppt_path(base_dir: &str, target: &str) -> String {
     if let Some(abs) = target.strip_prefix('/') {
         return abs.to_string();
@@ -103,21 +72,11 @@ fn resolve_ppt_path(base_dir: &str, target: &str) -> String {
 }
 
 fn ordered_slide_paths(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>, String> {
-    let mut pres_xml = Vec::new();
-    let has_pres = archive
-        .by_name("ppt/presentation.xml")
-        .ok()
-        .and_then(|mut f| f.read_to_end(&mut pres_xml).ok())
-        .is_some();
-    let mut rels_xml = Vec::new();
-    let has_rels = archive
-        .by_name("ppt/_rels/presentation.xml.rels")
-        .ok()
-        .and_then(|mut f| f.read_to_end(&mut rels_xml).ok())
-        .is_some();
-
-    if has_pres && has_rels {
-        let rels = parse_rels(&rels_xml);
+    if let (Some(pres_xml), Some(rels_xml)) = (
+        read_zip_entry(archive, "ppt/presentation.xml"),
+        read_zip_entry(archive, "ppt/_rels/presentation.xml.rels"),
+    ) {
+        let rels = parse_rels(&rels_xml).unwrap_or_default();
         let mut rdr = XmlReader::from_reader(pres_xml.as_slice());
         let mut buf = Vec::new();
         let mut paths = Vec::new();
@@ -187,21 +146,23 @@ fn parse_slide_xml(xml: &[u8], index: usize, notes: Option<String>) -> Result<Pp
 
     loop {
         match rdr.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e))
+                if in_sp && e.local_name().as_ref() == "ph" =>
+            {
+                for a in e.attributes().flatten() {
+                    if a.key.local_name().as_ref() == "type"
+                        && let Some(v) = xml_attr_str(&a)
+                        && matches!(v.as_str(), "title" | "ctrTitle")
+                    {
+                        sp_is_title = true;
+                    }
+                }
+            }
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 "sp" => {
                     in_sp = true;
                     sp_is_title = false;
                     sp_paras.clear();
-                }
-                "ph" if in_sp => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == "type"
-                            && let Some(v) = xml_attr_str(&a)
-                            && matches!(v.as_str(), "title" | "ctrTitle")
-                        {
-                            sp_is_title = true;
-                        }
-                    }
                 }
                 "tbl" => {
                     in_tbl = true;
@@ -216,20 +177,7 @@ fn parse_slide_xml(xml: &[u8], index: usize, notes: Option<String>) -> Result<Pp
                 "t" if in_p => in_t = true,
                 _ => {}
             },
-            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "ph" if in_sp => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == "type"
-                            && let Some(v) = xml_attr_str(&a)
-                            && matches!(v.as_str(), "title" | "ctrTitle")
-                        {
-                            sp_is_title = true;
-                        }
-                    }
-                }
-                "br" if in_p => p_text.push('\n'),
-                _ => {}
-            },
+            Ok(Event::Empty(e)) if in_p && e.local_name().as_ref() == "br" => p_text.push('\n'),
             Ok(Event::Text(t)) if in_p && in_t => {
                 p_text.push_str(&t.xml10_content());
             }
@@ -354,26 +302,8 @@ pub fn parse_pptx(bytes: &[u8], slide_range: Option<&str>) -> Result<PptxDocumen
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| format!("failed to open pptx archive: {e}"))?;
 
-    let mut media_files = Vec::new();
-    for i in 0..archive.len() {
-        if let Ok(f) = archive.by_index_raw(i)
-            && let Ok(name) = f.name()
-            && name.starts_with("ppt/media/")
-            && !f.is_dir()
-        {
-            media_files.push(name.trim_start_matches("ppt/media/").to_string());
-        }
-    }
-    media_files.sort();
-
-    let metadata = match archive.by_name("docProps/core.xml") {
-        Ok(mut f) => {
-            let mut xml = Vec::new();
-            let _ = f.read_to_end(&mut xml);
-            parse_core_properties(&xml)
-        }
-        Err(_) => DocxMetadata::default(),
-    };
+    let media_files = list_zip_media(&mut archive, "ppt/media/");
+    let metadata = load_core_metadata(&mut archive);
 
     let slide_paths = ordered_slide_paths(&mut archive)?;
     let total = slide_paths.len();
@@ -392,7 +322,6 @@ pub fn parse_pptx(bytes: &[u8], slide_range: Option<&str>) -> Result<PptxDocumen
             .read_to_end(&mut slide_xml)
             .map_err(|e| format!("failed to read '{slide_path}': {e}"))?;
 
-        // Locate speaker notes via slide rels
         let notes = find_slide_notes(&mut archive, slide_path);
         slides.push(parse_slide_xml(&slide_xml, idx, notes)?);
     }
@@ -409,27 +338,13 @@ fn find_slide_notes(
     slide_path: &str,
 ) -> Option<String> {
     let (dir, fname) = slide_path.rsplit_once('/')?;
-    let rels_path = format!("{dir}/_rels/{fname}.rels");
-    let mut rels_xml = Vec::new();
-    archive
-        .by_name(&rels_path)
-        .ok()?
-        .read_to_end(&mut rels_xml)
-        .ok()?;
-    let rels = parse_rels(&rels_xml);
+    let rels_xml = read_zip_entry(archive, &format!("{dir}/_rels/{fname}.rels"))?;
+    let rels = parse_rels(&rels_xml).ok()?;
     let notes_target = rels.values().find_map(|(ty, tgt)| {
-        if ty.ends_with("/notesSlide") {
-            Some(resolve_ppt_path(dir, tgt))
-        } else {
-            None
-        }
+        ty.ends_with("/notesSlide")
+            .then(|| resolve_ppt_path(dir, tgt))
     })?;
-    let mut notes_xml = Vec::new();
-    archive
-        .by_name(&notes_target)
-        .ok()?
-        .read_to_end(&mut notes_xml)
-        .ok()?;
+    let notes_xml = read_zip_entry(archive, &notes_target)?;
     parse_notes_xml(&notes_xml)
 }
 
@@ -585,49 +500,32 @@ pub fn apply_pptx_template(
     vars: &BTreeMap<String, String>,
     keep_slides: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(pptx_bytes))
-        .map_err(|e| format!("failed to open pptx template: {e}"))?;
-    let total_slides = ordered_slide_paths(&mut archive)?.len();
-    let keep_list = match keep_slides {
-        Some(spec) => Some(parse_range_spec(spec, total_slides)?),
-        None => None,
+    let keep_list = if let Some(spec) = keep_slides {
+        let mut archive = zip::ZipArchive::new(Cursor::new(pptx_bytes))
+            .map_err(|e| format!("failed to open pptx template: {e}"))?;
+        let total = ordered_slide_paths(&mut archive)?.len();
+        Some(parse_range_spec(spec, total)?)
+    } else {
+        None
     };
 
-    let mut out_cursor = Cursor::new(Vec::new());
-    {
-        let mut zw = zip::ZipWriter::new(&mut out_cursor);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for i in 0..archive.len() {
-            let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
-            if f.is_dir() {
-                continue;
-            }
-            let name = f.name().map(|c| c.into_owned()).unwrap_or_default();
-            let mut data = Vec::new();
-            f.read_to_end(&mut data).map_err(|e| e.to_string())?;
-
-            if name == "ppt/presentation.xml"
-                && let Some(keep) = &keep_list
-            {
-                data = filter_presentation_slides(&data, keep)?;
-            } else if ((name.starts_with("ppt/slides/slide")
-                || name.starts_with("ppt/notesSlides/notesSlide"))
-                && name.ends_with(".xml"))
-                && let Ok(text) = String::from_utf8(data.clone())
-            {
-                let replaced = replace_placeholders_in_xml_paragraphs(
-                    &text, "<a:p", "</a:p>", "<a:t", "</a:t>", vars,
-                );
-                data = replaced.into_bytes();
-            }
-
-            zw.start_file(name, options).map_err(|e| e.to_string())?;
-            zw.write_all(&data).map_err(|e| e.to_string())?;
+    transform_zip(pptx_bytes, |name, data| {
+        if name == "ppt/presentation.xml"
+            && let Some(keep) = &keep_list
+        {
+            return filter_presentation_slides(&data, keep);
         }
-        zw.finish().map_err(|e| e.to_string())?;
-    }
-    Ok(out_cursor.into_inner())
+        let is_text_xml = (name.starts_with("ppt/slides/slide")
+            || name.starts_with("ppt/notesSlides/notesSlide"))
+            && name.ends_with(".xml");
+        if is_text_xml && let Ok(text) = std::str::from_utf8(&data) {
+            return Ok(
+                replace_placeholders_in_xml_paragraphs(text, "<a:p", "</a:p>", "<a:t", "</a:t>", vars)
+                    .into_bytes(),
+            );
+        }
+        Ok(data)
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -851,17 +749,16 @@ pub fn create_pptx_from_input(input_bytes: &[u8], input_path: &str) -> Result<Ve
     Ok(out_cursor.into_inner())
 }
 
-pub fn print_help() {
-    let _ = write_text_output(
-        None,
-        "Usage: pptx <subcommand> [options]\n\n\
+const HELP_TEXT: &str = "Usage: pptx <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 info     <file> [--json]\n\
          \x20 read     <file> [--slides 1-5] [--format md|text|json] [--notes] [--no-notes] [--extract-images <dir>] [-o <out>]\n\
          \x20 create   <out.pptx> --from <in.md|in.json|->\n\
          \x20 template <in.pptx> -o <out.pptx> [--vars vars.json] [--var key=val] [--keep-slides 1,3,5]\n\n\
-         Classic aliases: pptx2txt <file> [-o <out>], ppt2txt <file> [-o <out>]\n",
-    );
+         Classic aliases: pptx2txt <file> [-o <out>], ppt2txt <file> [-o <out>]\n";
+
+pub fn print_help() {
+    let _ = write_text_output(None, HELP_TEXT);
 }
 
 pub fn run_pptx(args: &[String]) -> Result<i32, String> {
@@ -879,48 +776,25 @@ pub fn run_pptx(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_pptx2txt(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("pptx2txt: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: pptx2txt <file> [-o <out.txt>]\n")?;
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("pptx2txt: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "pptx2txt: missing input file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    let doc = parse_pptx(&bytes, None)?;
+    let Some((path, out)) =
+        parse_file_and_out(args, "pptx2txt", "Usage: pptx2txt <file> [-o <out.txt>]\n", false)?
+    else {
+        return Ok(0);
+    };
+    let doc = parse_pptx(&read_input_bytes(&path)?, None)?;
     write_text_output(out.as_deref(), &render_pptx_text(&doc, true))?;
     Ok(0)
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut json = false;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("pptx info: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: pptx info <file> [--json]\n")?;
-                return Ok(0);
-            }
-            Long("json") => json = true,
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("pptx info: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "pptx info: missing input file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    let info = inspect_pptx(&bytes)?;
+    let Some((path, json)) =
+        parse_file_and_json(args, "pptx info", "Usage: pptx info <file> [--json]\n")?
+    else {
+        return Ok(0);
+    };
+    let info = inspect_pptx(&read_input_bytes(&path)?)?;
     if json {
-        let s = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
-        write_text_output(None, &format!("{s}\n"))?;
+        write_json_output(None, &info)?;
     } else {
         let mut out = format!(
             "Format: pptx\nSlides: {}\nMedia: {}\n",
@@ -1010,40 +884,11 @@ fn run_create(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_template(args: &[String]) -> Result<i32, String> {
-    let mut in_path: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut vars_file: Option<String> = None;
-    let mut inline_vars: Vec<(String, String)> = Vec::new();
-    let mut keep_slides: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| format!("pptx template: {e}"))?
-    {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Long("vars") => vars_file = Some(lexopt_next_str(&mut parser)?),
-            Long("var") => {
-                let raw = lexopt_next_str(&mut parser)?;
-                let (k, v) = raw
-                    .split_once('=')
-                    .ok_or_else(|| format!("--var expects key=value, got '{raw}'"))?;
-                inline_vars.push((k.to_string(), v.to_string()));
-            }
-            Long("keep-slides") => keep_slides = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => in_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("pptx template: {}", other.unexpected())),
-        }
-    }
-    let src = in_path.ok_or_else(|| "pptx template: missing input .pptx path".to_string())?;
-    let dest = out_path.ok_or_else(|| "pptx template: missing -o <out.pptx>".to_string())?;
-    let vars = load_template_vars(vars_file.as_deref(), &inline_vars)?;
-    let bytes = read_input_bytes(&src)?;
-    let rendered = apply_pptx_template(&bytes, &vars, keep_slides.as_deref())?;
-    write_bytes_output(Some(&dest), &rendered)?;
+    let Some(t) = parse_template_args(args, "pptx template", HELP_TEXT, true)? else {
+        return Ok(0);
+    };
+    let rendered =
+        apply_pptx_template(&read_input_bytes(&t.input)?, &t.vars, t.keep_slides.as_deref())?;
+    write_bytes_output(Some(&t.output), &rendered)?;
     Ok(0)
 }
