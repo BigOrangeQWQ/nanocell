@@ -1,23 +1,29 @@
-name: L2 WASI Toolbox
+name: WASI Toolbox
 
 on:
   push:
     branches: [main]
     paths:
       - 'crates/nanocell-curl/**'
+      - 'crates/nanocell-xh/**'
       - 'wasi/**'
       - 'packages/toolbox/wasm/**'
-      - 'scripts/build-l2-wasm.mjs'
+      - 'scripts/build-toolbox-wasm.mjs'
+      - 'scripts/build-upstream-toolbox-wasm.mjs'
+      - 'scripts/optimize-toolbox-wasm.mjs'
       - 'scripts/package-toolbox.mjs'
-      - '.github/workflows/l2-toolbox.yml'
+      - '.github/workflows/toolbox.yml'
   pull_request:
     paths:
       - 'crates/nanocell-curl/**'
+      - 'crates/nanocell-xh/**'
       - 'wasi/**'
       - 'packages/toolbox/wasm/**'
-      - 'scripts/build-l2-wasm.mjs'
+      - 'scripts/build-toolbox-wasm.mjs'
+      - 'scripts/build-upstream-toolbox-wasm.mjs'
+      - 'scripts/optimize-toolbox-wasm.mjs'
       - 'scripts/package-toolbox.mjs'
-      - '.github/workflows/l2-toolbox.yml'
+      - '.github/workflows/toolbox.yml'
   workflow_dispatch:
     inputs:
       nightly_toolchain:
@@ -30,6 +36,11 @@ on:
         required: false
         type: string
         default: ''
+      rebuild_upstream:
+        description: 'Also rebuild the 5 upstream Rust CLI components (coreutils, rg, sed, diffutils, awk-rs)'
+        required: false
+        type: boolean
+        default: false
       brush_repo:
         description: 'Optional GitHub repo (owner/name) of forked brush source to rebuild brush.wasm'
         required: false
@@ -40,17 +51,12 @@ on:
         required: false
         type: string
         default: 'main'
-      publish_release:
-        description: 'Publish standalone l2-toolbox-v<version> GitHub Release on workflow_dispatch'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: l2-toolbox-${{ github.ref }}
+  group: toolbox-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -76,6 +82,10 @@ jobs:
             workspace_dir: wasi/git
           - component: curl
             workspace_dir: .
+          - component: wget
+            workspace_dir: .
+          - component: xh
+            workspace_dir: .
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -91,7 +101,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: l2-wasm-${{ matrix.component }}-${{ inputs.nightly_toolchain || 'nightly' }}
+          key: toolbox-wasm-${{ matrix.component }}-${{ inputs.nightly_toolchain || 'nightly' }}
           workspaces: ${{ matrix.workspace_dir }}
 
       - name: Setup Node.js
@@ -99,7 +109,14 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Cross-compile ${{ matrix.component }} to wasm32-wasip3
+      - name: Install Binaryen (wasm-opt v134)
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz \
+            | tar -xz -C /tmp
+          echo "/tmp/binaryen-version_134.a/bin" >> "$GITHUB_PATH"
+          /tmp/binaryen-version_134.a/bin/wasm-opt --version
+
+      - name: Cross-compile & optimize ${{ matrix.component }} (wasm32-wasip3, -Os)
         env:
           COMPONENT: ${{ matrix.component }}
           NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain || 'nightly' }}
@@ -108,16 +125,105 @@ jobs:
             echo "Invalid nightly_toolchain: $NIGHTLY_TOOLCHAIN" >&2
             exit 1
           fi
-          node scripts/build-l2-wasm.mjs \
+          node scripts/build-toolbox-wasm.mjs \
             --component "$COMPONENT" \
             --toolchain "$NIGHTLY_TOOLCHAIN" \
-            --out-dir dist/l2-overrides
+            --out-dir dist/toolbox-overrides
 
       - name: Upload built component
         uses: actions/upload-artifact@v4
         with:
-          name: l2-wasm-${{ matrix.component }}
-          path: dist/l2-overrides/*.wasm
+          name: toolbox-wasm-${{ matrix.component }}
+          path: dist/toolbox-overrides/*.wasm
+          if-no-files-found: error
+
+  build-upstream-components:
+    name: Build Upstream WASI 0.3 (${{ matrix.component }})
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_upstream }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: coreutils
+            crate: coreutils
+            version: "0.13.0"
+          - component: rg
+            crate: ripgrep
+            version: "16.0.0"
+          - component: sed
+            crate: sed
+            version: "0.3.0"
+          - component: diffutils
+            crate: diffutils
+            version: "0.6.0"
+          - component: awk-rs
+            crate: awk-rs
+            version: "0.2.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust nightly (wasm32-wasip3)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.nightly_toolchain || 'nightly' }}
+          targets: wasm32-wasip3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Binaryen (wasm-opt v134)
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz \
+            | tar -xz -C /tmp
+          echo "/tmp/binaryen-version_134.a/bin" >> "$GITHUB_PATH"
+          /tmp/binaryen-version_134.a/bin/wasm-opt --version
+
+      - name: Pre-fetch pinned upstream crate sources into Cargo cache
+        env:
+          CRATE_NAME: ${{ matrix.crate }}
+          CRATE_VER: ${{ matrix.version }}
+          NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain || 'nightly' }}
+        run: |
+          TMP_FETCH=$(mktemp -d)
+          cat > "$TMP_FETCH/Cargo.toml" <<EOF
+          [package]
+          name = "fetch-stub"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          ${CRATE_NAME} = "=${CRATE_VER}"
+          EOF
+          mkdir -p "$TMP_FETCH/src"
+          echo "fn main() {}" > "$TMP_FETCH/src/main.rs"
+          cargo +"$NIGHTLY_TOOLCHAIN" fetch --manifest-path "$TMP_FETCH/Cargo.toml"
+          rm -rf "$TMP_FETCH"
+
+      - name: Cross-compile & optimize upstream ${{ matrix.component }} (wasm32-wasip3, -Os)
+        env:
+          COMPONENT: ${{ matrix.component }}
+          NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain || 'nightly' }}
+        run: |
+          if [[ ! "$NIGHTLY_TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid nightly_toolchain: $NIGHTLY_TOOLCHAIN" >&2
+            exit 1
+          fi
+          node scripts/build-upstream-toolbox-wasm.mjs \
+            --component "$COMPONENT" \
+            --toolchain "$NIGHTLY_TOOLCHAIN" \
+            --out-dir dist/toolbox-overrides
+
+      - name: Upload built upstream component
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolbox-wasm-${{ matrix.component }}
+          path: dist/toolbox-overrides/*.wasm
           if-no-files-found: error
 
   build-brush:
@@ -150,7 +256,14 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Cross-compile brush to wasm32-wasip3
+      - name: Install Binaryen (wasm-opt v134)
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz \
+            | tar -xz -C /tmp
+          echo "/tmp/binaryen-version_134.a/bin" >> "$GITHUB_PATH"
+          /tmp/binaryen-version_134.a/bin/wasm-opt --version
+
+      - name: Cross-compile & optimize brush (wasm32-wasip3, -Os)
         working-directory: nanocell
         env:
           NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain || 'nightly' }}
@@ -159,25 +272,23 @@ jobs:
             echo "Invalid nightly_toolchain: $NIGHTLY_TOOLCHAIN" >&2
             exit 1
           fi
-          node scripts/build-l2-wasm.mjs \
+          node scripts/build-toolbox-wasm.mjs \
             --component brush \
             --brush-dir ../brush \
             --toolchain "$NIGHTLY_TOOLCHAIN" \
-            --out-dir dist/l2-overrides
+            --out-dir dist/toolbox-overrides
 
       - name: Upload built brush.wasm
         uses: actions/upload-artifact@v4
         with:
-          name: l2-wasm-brush
-          path: nanocell/dist/l2-overrides/brush.wasm
+          name: toolbox-wasm-brush
+          path: nanocell/dist/toolbox-overrides/brush.wasm
           if-no-files-found: error
 
   assemble-and-verify:
-    name: Assemble & Verify L2 Toolbox
-    permissions:
-      contents: write
-    needs: [build-in-repo-components, build-brush]
-    if: ${{ !failure() && !cancelled() && needs.build-in-repo-components.result == 'success' && (needs.build-brush.result == 'success' || needs.build-brush.result == 'skipped') }}
+    name: Assemble & Verify WASI Toolbox
+    needs: [build-in-repo-components, build-upstream-components, build-brush]
+    if: ${{ !failure() && !cancelled() && needs.build-in-repo-components.result == 'success' && (needs.build-upstream-components.result == 'success' || needs.build-upstream-components.result == 'skipped') && (needs.build-brush.result == 'success' || needs.build-brush.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -199,9 +310,9 @@ jobs:
       - name: Download rebuilt WASI 0.3 components
         uses: actions/download-artifact@v4
         with:
-          pattern: l2-wasm-*
+          pattern: toolbox-wasm-*
           merge-multiple: true
-          path: dist/l2-overrides
+          path: dist/toolbox-overrides
 
       - name: Resolve toolbox version
         id: ver
@@ -220,14 +331,14 @@ jobs:
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Package assembled L2 toolbox
+      - name: Package assembled WASI toolbox
         env:
           TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           node scripts/package-toolbox.mjs \
-            --override-dir dist/l2-overrides \
+            --override-dir dist/toolbox-overrides \
             --version "$TOOLBOX_VERSION"
-          unzip -t dist/toolbox/nanocell-l2-toolbox-*.zip
+          unzip -t dist/toolbox/nanocell-toolbox-*.zip
 
       - name: Build nanocell-ffi and smoke-test assembled toolbox
         env:
@@ -240,34 +351,18 @@ jobs:
         run: |
           node scripts/generate-checksums.mjs \
             --out dist/toolbox/SHA256SUMS.txt \
-            dist/toolbox/nanocell-l2-toolbox-*.tar.gz \
-            dist/toolbox/nanocell-l2-toolbox-*.zip \
+            dist/toolbox/nanocell-toolbox-*.tar.gz \
+            dist/toolbox/nanocell-toolbox-*.zip \
             dist/toolbox/toolbox-manifest.json
           cat dist/toolbox/SHA256SUMS.txt
 
-      - name: Upload assembled L2 toolbox bundle
+      - name: Upload verified WASI toolbox bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nanocell-l2-toolbox-${{ steps.ver.outputs.version }}
+          name: nanocell-toolbox-${{ steps.ver.outputs.version }}
           path: |
-            dist/toolbox/nanocell-l2-toolbox-*.tar.gz
-            dist/toolbox/nanocell-l2-toolbox-*.zip
+            dist/toolbox/nanocell-toolbox-*.tar.gz
+            dist/toolbox/nanocell-toolbox-*.zip
             dist/toolbox/toolbox-manifest.json
             dist/toolbox/SHA256SUMS.txt
           if-no-files-found: error
-
-      - name: Publish standalone L2 toolbox GitHub Release
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          TAG="l2-toolbox-v${TOOLBOX_VERSION}"
-          gh release create "$TAG" \
-            --target "$GITHUB_SHA" \
-            --title "Nanocell L2 Toolbox v${TOOLBOX_VERSION}" \
-            --generate-notes \
-            dist/toolbox/nanocell-l2-toolbox-*.tar.gz \
-            dist/toolbox/nanocell-l2-toolbox-*.zip \
-            dist/toolbox/toolbox-manifest.json \
-            dist/toolbox/SHA256SUMS.txt

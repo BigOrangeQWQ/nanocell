@@ -5,16 +5,19 @@
  * every toolbox component honors `wasi:cli/environment.get-initial-cwd` and runs cleanly with a
  * single `/` root preopen.
  *
+ * Uses the canonical single release profile (`opt-level="s"`, fat LTO, `codegen-units=1`,
+ * `strip=true`, `panic="abort"`) followed by Binaryen `wasm-opt -Os` when available.
+ *
  * Usage:
- *   node scripts/build-upstream-l2-wasm.mjs --all --minify
- *   node scripts/build-upstream-l2-wasm.mjs --component coreutils --minify
+ *   node scripts/build-upstream-toolbox-wasm.mjs --all
+ *   node scripts/build-upstream-toolbox-wasm.mjs --component coreutils --out-dir dist/toolbox-overrides
  */
 
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { repoRoot, runCommand } from './_lib.mjs';
-import { findWasmOpt, optimizeWasmFile } from './optimize-l2-wasm.mjs';
+import { findWasmOpt, optimizeWasmFile } from './optimize-toolbox-wasm.mjs';
 
 const WASM_TARGET = 'wasm32-wasip3';
 
@@ -184,7 +187,7 @@ function patchCrateWithInitCwd(workDir, spec, initCwdPath, patchCrates) {
   }
 }
 
-async function buildUpstreamComponent(name, { toolchain, outDir, minify, wasmOptTool, buildRoot }) {
+async function buildUpstreamComponent(name, { toolchain, outDir, wasmOptTool, buildRoot }) {
   const spec = UPSTREAM_COMPONENTS[name];
   if (!spec) {
     throw new Error(
@@ -220,24 +223,20 @@ async function buildUpstreamComponent(name, { toolchain, outDir, minify, wasmOpt
     '--release',
     '--target-dir',
     path.join(buildRoot, 'target'),
+    '--config',
+    'profile.release.opt-level="s"',
+    '--config',
+    'profile.release.lto=true',
+    '--config',
+    'profile.release.codegen-units=1',
+    '--config',
+    'profile.release.strip=true',
+    '--config',
+    'profile.release.panic="abort"',
+    ...spec.extraCargoArgs,
   ];
-  if (minify) {
-    cargoArgs.push(
-      '--config',
-      'profile.release.opt-level="z"',
-      '--config',
-      'profile.release.lto=true',
-      '--config',
-      'profile.release.codegen-units=1',
-      '--config',
-      'profile.release.strip=true',
-      '--config',
-      'profile.release.panic="abort"'
-    );
-  }
-  cargoArgs.push(...spec.extraCargoArgs);
 
-  console.log(`[build-upstream-l2-wasm] (${name}) cargo ${cargoArgs.join(' ')}`);
+  console.log(`[build-upstream-toolbox-wasm] (${name}) cargo ${cargoArgs.join(' ')}`);
   runCommand('cargo', cargoArgs, { cwd: workDir, env: cargoEnv });
 
   const builtAbs = path.join(
@@ -255,15 +254,15 @@ async function buildUpstreamComponent(name, { toolchain, outDir, minify, wasmOpt
   const destAbs = path.join(outDir, spec.outputName);
   fs.copyFileSync(builtAbs, destAbs);
 
-  if (minify && wasmOptTool) {
+  if (wasmOptTool) {
     const r = await optimizeWasmFile(destAbs, destAbs, {
       wasmOptBin: wasmOptTool.bin,
-      level: 'Oz',
+      level: 'Os',
       stripCustom: true,
     });
     const pct = (((r.beforeBytes - r.afterBytes) / r.beforeBytes) * 100).toFixed(1);
     console.log(
-      `[build-upstream-l2-wasm] wasm-opt -Oz ${spec.outputName}: ${(r.beforeBytes / (1024 * 1024)).toFixed(2)} MB -> ${(r.afterBytes / (1024 * 1024)).toFixed(2)} MB (-${pct}%)`
+      `[build-upstream-toolbox-wasm] wasm-opt -Os ${spec.outputName}: ${(r.beforeBytes / (1024 * 1024)).toFixed(2)} MB -> ${(r.afterBytes / (1024 * 1024)).toFixed(2)} MB (-${pct}%)`
     );
   }
 
@@ -279,7 +278,7 @@ async function buildUpstreamComponent(name, { toolchain, outDir, minify, wasmOpt
   }
   const mb = (raw.length / (1024 * 1024)).toFixed(2);
   console.log(
-    `[build-upstream-l2-wasm] staged ${spec.outputName} (${mb} MB, initial-cwd=yes) -> ${path.relative(repoRoot, destAbs)}`
+    `[build-upstream-toolbox-wasm] staged ${spec.outputName} (${mb} MB, initial-cwd=yes) -> ${path.relative(repoRoot, destAbs)}`
   );
 }
 
@@ -287,14 +286,14 @@ async function main() {
   const args = process.argv.slice(2);
   let toolchain = 'nightly';
   let outDir = path.join(repoRoot, 'packages', 'toolbox', 'wasm');
-  let minify = false;
+  let noOpt = false;
   let buildAll = false;
   const selected = [];
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--all') buildAll = true;
-    else if (a === '--minify') minify = true;
+    else if (a === '--no-opt') noOpt = true;
     else if (a === '--component' && args[i + 1]) selected.push(args[++i]);
     else if (a === '--toolchain' && args[i + 1]) toolchain = args[++i];
     else if (a === '--out-dir' && args[i + 1]) outDir = path.resolve(repoRoot, args[++i]);
@@ -302,15 +301,22 @@ async function main() {
 
   const targets = buildAll ? Object.keys(UPSTREAM_COMPONENTS) : selected;
   if (targets.length === 0) {
-    console.error('Usage: node scripts/build-upstream-l2-wasm.mjs --all [--minify] | --component <name>');
+    console.error(
+      'Usage: node scripts/build-upstream-toolbox-wasm.mjs --all [--no-opt] | --component <name>'
+    );
     process.exit(1);
   }
 
-  const wasmOptTool = minify ? findWasmOpt() : null;
+  const wasmOptTool = noOpt ? null : findWasmOpt();
+  if (!noOpt && !wasmOptTool) {
+    console.warn(
+      '[build-upstream-toolbox-wasm] WARN: wasm-opt not found on PATH; skipping post-link wasm-opt -Os pass.'
+    );
+  }
   const buildRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-upstream-wasi-'));
   try {
     for (const name of targets) {
-      await buildUpstreamComponent(name, { toolchain, outDir, minify, wasmOptTool, buildRoot });
+      await buildUpstreamComponent(name, { toolchain, outDir, wasmOptTool, buildRoot });
     }
   } finally {
     fs.rmSync(buildRoot, { recursive: true, force: true });

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Validate and package the platform-independent L2 WASI 0.3 `.wasm` toolbox
+ * Validate and package the platform-independent WASI 0.3 `.wasm` toolbox
  * for distribution to all host languages (Node.js, C#, C/C++, Go, Python, Rust).
  *
  * Usage:
  *   node scripts/package-toolbox.mjs --verify-only
  *   node scripts/package-toolbox.mjs
- *   node scripts/package-toolbox.mjs --version 0.2.3 --out-dir dist/toolbox
- *   node scripts/package-toolbox.mjs --override-dir dist/l2-overrides --version l2-dev
+ *   node scripts/package-toolbox.mjs --version 0.3.0 --out-dir dist/toolbox
+ *   node scripts/package-toolbox.mjs --override-dir dist/toolbox-overrides --version toolbox-dev
  */
 
 import * as fs from 'node:fs';
@@ -80,13 +80,13 @@ function assertToolboxListSyncedWithCode() {
     }
   }
   if (diffs.length > 0) {
-    throw new Error(`L2 toolbox component list drift detected:\n  - ${diffs.join('\n  - ')}`);
+    throw new Error(`Toolbox component list drift detected:\n  - ${diffs.join('\n  - ')}`);
   }
 }
 
 function validateWasmBinary(filePath) {
   if (!fs.existsSync(filePath)) {
-    throw new Error(`Missing required L2 wasm component: ${filePath}`);
+    throw new Error(`Missing required toolbox wasm component: ${filePath}`);
   }
   const stat = fs.statSync(filePath);
   if (!stat.isFile() || stat.size < 8) {
@@ -111,7 +111,6 @@ let versionOverride = null;
 let wasmDir = path.join(repoRoot, 'packages/toolbox/wasm');
 let overrideDir = null;
 let outDir = path.join(repoRoot, 'dist/toolbox');
-let suffix = '';
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -125,11 +124,9 @@ for (let i = 0; i < argv.length; i++) {
     overrideDir = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--out-dir' && i + 1 < argv.length) {
     outDir = path.resolve(repoRoot, argv[++i]);
-  } else if (arg === '--suffix' && i + 1 < argv.length) {
-    suffix = argv[++i];
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/package-toolbox.mjs [--verify-only] [--version <semver>] [--wasm-dir <dir>] [--override-dir <dir>] [--out-dir <dir>] [--suffix <str>]'
+      'Usage: node scripts/package-toolbox.mjs [--verify-only] [--version <semver>] [--wasm-dir <dir>] [--override-dir <dir>] [--out-dir <dir>]'
     );
     process.exit(0);
   } else {
@@ -177,7 +174,7 @@ for (const spec of REQUIRED_COMPONENTS) {
 
 if (overrideDir && overrideMatches === 0) {
   throw new Error(
-    `--override-dir '${overrideDir}' did not contain any recognized L2 .wasm component.`
+    `--override-dir '${overrideDir}' did not contain any recognized toolbox .wasm component.`
   );
 }
 
@@ -189,7 +186,7 @@ if (verifyOnly) {
   process.exit(0);
 }
 
-const bundleName = `nanocell-l2-toolbox-${releaseVersion}${suffix}`;
+const bundleName = `nanocell-toolbox-${releaseVersion}`;
 const bundleDir = path.join(outDir, bundleName);
 const bundleWasmDir = path.join(bundleDir, 'wasm');
 
@@ -208,7 +205,7 @@ fs.copyFileSync(
 
 const manifest = {
   schemaVersion: 1,
-  package: 'nanocell-l2-toolbox',
+  package: 'nanocell-toolbox',
   version: releaseVersion,
   wasmTarget: 'wasm32-wasip3',
   wasmtimeVersion: wasmtimeMatch ? wasmtimeMatch[1] : null,
@@ -226,7 +223,7 @@ const manifest = {
   })),
 };
 
-const manifestName = `toolbox-manifest${suffix}.json`;
+const manifestName = 'toolbox-manifest.json';
 const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
 fs.writeFileSync(path.join(bundleDir, 'toolbox-manifest.json'), manifestJson, 'utf8');
 fs.writeFileSync(path.join(outDir, manifestName), manifestJson, 'utf8');

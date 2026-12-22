@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
  * Compile and run the standalone C11 smoke test (`crates/nanocell-ffi/tests/c_smoke.c`)
- * against a staged or archived `nanocell-ffi` SDK bundle and L2 `.wasm` toolbox.
+ * against a staged or archived `nanocell-ffi` SDK bundle and WASI `.wasm` toolbox.
  *
  * Usage:
  *   node scripts/test-ffi-smoke.mjs
- *   node scripts/test-ffi-smoke.mjs --ffi-dir dist/ffi/nanocell-ffi-0.2.2-win32-x64-msvc
- *   node scripts/test-ffi-smoke.mjs --ffi-archive dist/ffi/nanocell-ffi-0.2.2-linux-x64-gnu.tar.gz --toolbox-archive dist/toolbox/nanocell-l2-toolbox-0.2.2.tar.gz
+ *   node scripts/test-ffi-smoke.mjs --ffi-dir dist/ffi/nanocell-ffi-0.3.0-win32-x64-msvc
+ *   node scripts/test-ffi-smoke.mjs --ffi-archive dist/ffi/nanocell-ffi-0.3.0-linux-x64-gnu.tar.gz --toolbox-archive dist/toolbox/nanocell-toolbox-0.3.0.tar.gz
  */
 
 import * as fs from 'node:fs';
@@ -29,7 +29,7 @@ let ffiArchive = null;
 let wasmDir = null;
 let toolboxArchive = null;
 let fromDist = false;
-let skipL2 = false;
+let skipToolbox = false;
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -43,11 +43,11 @@ for (let i = 0; i < argv.length; i++) {
     toolboxArchive = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--from-dist') {
     fromDist = true;
-  } else if (arg === '--skip-l2') {
-    skipL2 = true;
+  } else if (arg === '--skip-toolbox') {
+    skipToolbox = true;
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/test-ffi-smoke.mjs [--from-dist] [--ffi-dir <dir> | --ffi-archive <file>] [--wasm-dir <dir> | --toolbox-archive <file>] [--skip-l2]'
+      'Usage: node scripts/test-ffi-smoke.mjs [--from-dist] [--ffi-dir <dir> | --ffi-archive <file>] [--wasm-dir <dir> | --toolbox-archive <file>] [--skip-toolbox]'
     );
     process.exit(0);
   } else {
@@ -81,21 +81,19 @@ if (fromDist) {
     const ext = `.${hostInfo.archiveExt}`;
     ffiArchive = findSingleArchive(
       path.join(repoRoot, 'dist/ffi'),
-      (name) =>
-        name.startsWith('nanocell-ffi-') &&
-        (name.endsWith(`-${tag}${ext}`) || name.endsWith(`-${tag}-min${ext}`)),
+      (name) => name.startsWith('nanocell-ffi-') && name.endsWith(`-${tag}${ext}`),
       `FFI (${tag})`
     );
     if (!ffiArchive) {
       throw new Error(`No FFI archive for '${tag}' found under dist/ffi.`);
     }
   }
-  if (!skipL2 && !toolboxArchive && !wasmDir) {
+  if (!skipToolbox && !toolboxArchive && !wasmDir) {
     const ext = `.${hostInfo.archiveExt}`;
     toolboxArchive = findSingleArchive(
       path.join(repoRoot, 'dist/toolbox'),
-      (name) => name.startsWith('nanocell-l2-toolbox-') && name.endsWith(ext),
-      'L2 toolbox'
+      (name) => name.startsWith('nanocell-toolbox-') && name.endsWith(ext),
+      'toolbox'
     );
   }
 }
@@ -122,7 +120,7 @@ try {
   }
 
   let resolvedWasmDir = '';
-  if (!skipL2) {
+  if (!skipToolbox) {
     if (toolboxArchive) {
       const extractedToolbox = extractArchive(
         toolboxArchive,

@@ -27,13 +27,13 @@ This repository bundles precompiled WebAssembly (WASI 0.3) components under `pac
 
 | Project | License | Usage in `nanocell` |
 | --- | --- | --- |
-| [bytecodealliance/wasmtime](https://github.com/bytecodealliance/wasmtime) (`wasmtime`, `wasmtime-wasi`) | Apache-2.0 WITH LLVM-exception | L2 WASI 0.3 WebAssembly runtime, Cranelift AOT compiler, PoolingAllocator, epoch preemption. |
+| [bytecodealliance/wasmtime](https://github.com/bytecodealliance/wasmtime) (`wasmtime`, `wasmtime-wasi`) | Apache-2.0 WITH LLVM-exception | Core Sandbox WASI 0.3 WebAssembly runtime, Cranelift AOT compiler, PoolingAllocator, epoch preemption. |
 | [napi-rs/napi-rs](https://github.com/napi-rs/napi-rs) (`napi`, `napi-derive`, `napi-build`) | MIT | Zero-copy Node.js N-API v3 bindings (`crates/nanocell-napi`). |
 | [rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) & [SQLite](https://www.sqlite.org/copyright.html) | MIT (SQLite: Public Domain) | Embedded SQLite VFS with CAS deduplication, snapshots, and CoW overlay. |
 | [tokio-rs/tokio](https://github.com/tokio-rs/tokio) | MIT | Async runtime driving concurrent WASI 0.3 pipelines and host pipes. |
-| [DelSkayn/rquickjs](https://github.com/DelSkayn/rquickjs) & [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) | MIT | Native in-process L1 JavaScript/TypeScript sandbox inside `crates/nanocell-core` / `crates/nanocell-napi`. |
+| [DelSkayn/rquickjs](https://github.com/DelSkayn/rquickjs) & [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) | MIT | Native in-process Core Sandbox JavaScript/TypeScript engine inside `crates/nanocell-core` / `crates/nanocell-napi`. |
 | [oxc-project/oxc](https://github.com/oxc-project/oxc) (`oxc_parser`, `oxc_semantic`, `oxc_transformer`, `oxc_codegen`) | MIT | Native Rust TypeScript type stripping inside `crates/nanocell-napi`. |
-| [pydantic/monty](https://github.com/pydantic/monty) (`monty`, `monty-types`) | MIT AND Python-2.0.1 | Native in-process L1 Python 3 sandbox inside `crates/nanocell-core` / `crates/nanocell-napi`. |
+| [pydantic/monty](https://github.com/pydantic/monty) (`monty`, `monty-types`) | MIT AND Python-2.0.1 | Native in-process Core Sandbox Python 3 engine inside `crates/nanocell-core` / `crates/nanocell-napi`. |
 | [astral-sh/ruff](https://github.com/astral-sh/ruff) (`ruff_python_parser`, `ruff_python_ast`, `ruff_python_codegen`) | MIT | Transitive parser dependency of `monty`. |
 
 ### Weak Copyleft / Dual-Licensed Transitive Rust Crates
@@ -47,7 +47,7 @@ This repository bundles precompiled WebAssembly (WASI 0.3) components under `pac
 
 | Package | License | Notes |
 | --- | --- | --- |
-| `unkernel` (optional L3 via `@nanocell/runtime-wasm-os`) | MIT AND GPL-2.0-only | **Not bundled** in this repository. Installed separately by users who opt in to L3 Wasm-Linux execution. Its Linux kernel image is subject to `GPL-2.0-only`. |
+| `unkernel` (optional OS Sandbox via `@nanocell/runtime-wasm-os`) | MIT AND GPL-2.0-only | **Not bundled** in this repository. Installed separately by users who opt in to OS Sandbox Wasm-Linux execution. Its Linux kernel image is subject to `GPL-2.0-only`. |
 
 ---
 

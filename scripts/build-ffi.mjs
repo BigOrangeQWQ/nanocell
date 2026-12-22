@@ -5,11 +5,10 @@
  *
  * Usage:
  *   node scripts/build-ffi.mjs                                  # host target, release
- *   node scripts/build-ffi.mjs --minify --archive               # host target, size-optimized (release-min)
  *   node scripts/build-ffi.mjs --debug                          # host target, debug
  *   node scripts/build-ffi.mjs --target x86_64-unknown-linux-gnu --archive
  *   node scripts/build-ffi.mjs --target x86_64-pc-windows-msvc --stage-only --archive
- *   node scripts/build-ffi.mjs --version 0.2.3 --out-dir dist/ffi --archive
+ *   node scripts/build-ffi.mjs --version 0.3.0 --out-dir dist/ffi --archive
  *   node scripts/build-ffi.mjs --target x86_64-unknown-linux-gnu --glibc 2.28 --archive
  */
 
@@ -91,7 +90,6 @@ const argv = process.argv.slice(2);
 let rustTarget = null;
 let explicitTargetFlag = false;
 let isDebug = false;
-let isMinify = false;
 let stageOnly = false;
 let shouldArchive = false;
 let versionOverride = null;
@@ -114,24 +112,18 @@ for (let i = 0; i < argv.length; i++) {
     glibcBaselineLabel = argv[++i];
   } else if (arg === '--debug') {
     isDebug = true;
-  } else if (arg === '--minify') {
-    isMinify = true;
   } else if (arg === '--stage-only') {
     stageOnly = true;
   } else if (arg === '--archive') {
     shouldArchive = true;
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/build-ffi.mjs [--target <triple>] [--version <semver>] [--out-dir <dir>] [--glibc <ver>] [--glibc-baseline <ver>] [--debug] [--minify] [--stage-only] [--archive]'
+      'Usage: node scripts/build-ffi.mjs [--target <triple>] [--version <semver>] [--out-dir <dir>] [--glibc <ver>] [--glibc-baseline <ver>] [--debug] [--stage-only] [--archive]'
     );
     process.exit(0);
   } else {
     throw new Error(`Unknown argument: ${arg}`);
   }
-}
-
-if (isDebug && isMinify) {
-  throw new Error('Cannot combine --debug and --minify');
 }
 
 const hostTarget = detectHostTarget();
@@ -145,16 +137,14 @@ if (!info) {
 
 const meta = readMetadataFromRepo();
 const releaseVersion = versionOverride ?? meta.packageVersion;
-const profile = isDebug ? 'debug' : isMinify ? 'release-min' : 'release';
+const profile = isDebug ? 'debug' : 'release';
 const useZigbuild = Boolean(glibcVersion);
 const useTargetSubdir = useZigbuild || (explicitTargetFlag && effectiveTarget !== hostTarget);
 
 if (!stageOnly) {
   const cargoSubcmd = useZigbuild ? 'zigbuild' : 'build';
   const cargoArgs = [cargoSubcmd, '-p', 'nanocell-ffi'];
-  if (isMinify) {
-    cargoArgs.push('--profile', 'release-min');
-  } else if (!isDebug) {
+  if (!isDebug) {
     cargoArgs.push('--release');
   }
   if (useZigbuild) {
@@ -175,16 +165,17 @@ if (!fs.existsSync(builtLib)) {
   throw new Error(`Built FFI library not found at ${builtLib}`);
 }
 
-const suffix = isMinify ? '-min' : '';
-const bundleName = `nanocell-ffi-${releaseVersion}-${info.platformTag}${suffix}`;
+const bundleName = `nanocell-ffi-${releaseVersion}-${info.platformTag}`;
 const bundleDir = path.join(outDirArg, bundleName);
 const libDir = path.join(bundleDir, 'lib');
 const pkgConfigDir = path.join(libDir, 'pkgconfig');
 const includeDir = path.join(bundleDir, 'include');
+const docsDir = path.join(bundleDir, 'docs');
 
 fs.rmSync(bundleDir, { recursive: true, force: true });
 fs.mkdirSync(pkgConfigDir, { recursive: true });
 fs.mkdirSync(includeDir, { recursive: true });
+fs.mkdirSync(docsDir, { recursive: true });
 
 const stagedLib = path.join(libDir, info.libName);
 fs.copyFileSync(builtLib, stagedLib);
@@ -207,6 +198,12 @@ fs.copyFileSync(
   path.join(repoRoot, 'crates/nanocell-ffi/include/nanocell_ffi.h'),
   path.join(includeDir, 'nanocell_ffi.h')
 );
+for (const docFile of [`ffi-abi-v${meta.abiVersion}.md`, `ffi-abi-v${meta.abiVersion}.zh-CN.md`]) {
+  const srcDoc = path.join(repoRoot, 'docs', docFile);
+  if (fs.existsSync(srcDoc)) {
+    fs.copyFileSync(srcDoc, path.join(docsDir, docFile));
+  }
+}
 fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(bundleDir, 'LICENSE'));
 fs.copyFileSync(
   path.join(repoRoot, 'THIRD_PARTY_NOTICES.md'),

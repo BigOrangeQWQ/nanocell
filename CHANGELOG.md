@@ -6,31 +6,51 @@ All notable changes to this project will be documented in this file.
 
 ### BREAKINGCHANGE:
 
-- **BREAKINGCHANGE: 合并退役独立的 `@nanocell/runtime-quickjs`、`@nanocell/runtime-monty` 与 `@nanocell/runtime-brush` 包，拆出纯资产基础工具包 `@nanocell/toolbox`**：
-  - `QuickJsRuntime`、`MontyRuntime` 与 `BrushRuntime` 已直接合入 `@nanocell/core`（保留完全相同的类与类型导出），`getL2ToolboxMetadata()` 移入 `@nanocell/native` 并由 `@nanocell/core` 统一重导出；直接从旧三个子包导入的调用方请改为从 `@nanocell/core` 导入。
-  - 原 `packages/runtime-brush/wasm/*.wasm` 基础 WASI 0.3 工具资产迁入零依赖纯资产包 `@nanocell/toolbox`（`packages/toolbox/wasm/`，便于后续按场景组合扩展其它 WASI 工具集）；6 个独立 WASI 0.3 Rust guest crate（`brush`、`find`、`git`、`jaq`、`strings`、`tar`）迁至顶层 `wasi/` 目录。
-  - 仅保留可选 L3 peer 依赖包 `@nanocell/runtime-wasm-os`（Node.js 24+ `unkernel`）。
+- **BREAKINGCHANGE: 全仓库统一迁移至两层沙箱架构命名（`Core Sandbox` / `OS Sandbox`），彻底移除历史 `L1` / `L2` / `L3` 与 `tier` 标识**：
+  - **两层架构语义**：原进程内 JS/TS（QuickJS-NG + Oxc）、Python 3（Monty）与 Wasmtime WASI 0.3 Shell/工具箱（Brush + 14 个纯 Rust 工具组件）统一为 **Core Sandbox (`core`)**；原可选外层 Linux/宿主机 OS 沙箱统一为 **OS Sandbox (`os`)**（见 `GLOSSARY.md` 与 `docs/adr/0004-core-os-sandbox-model-and-ffi-v3.md`）。
+  - **TypeScript SDK (`@nanocell/core`) 迁移**：
+    - `createNanocell({ l3 })` → `createNanocell({ os })`；`cell.l3Available` → `cell.osAvailable`；`cell.l3Booted` → `cell.osBooted`；`cell.getL3()` → `cell.getOsSandbox()`；`cell.l1` / `cell.l2` 惰性访问器 → `cell.js` / `cell.bash`。
+    - `cell.exec(code, { tier, fallbackToL3 })` → `cell.exec(code, { runtime, fallbackToOs })`（`runtime` 取值 `'auto' | 'ts' | 'js' | 'py' | 'bash' | 'os'`）；返回值 `res.tier` → `res.runtime`。
+    - 路由与加载器导出：`selectShellTier` → `selectShellRuntime`，`L3UnavailableError` → `OsSandboxUnavailableError`，`loadL3Runtime` / `resolveL3Backend` / `isL3PackageAvailable` / `isL3RuntimeInstance` → `loadOsSandboxRuntime` / `resolveOsSandboxBackend` / `isOsSandboxPackageAvailable` / `isOsSandboxRuntimeInstance`，`OsSandboxRuntime`（原原生驱动类）重命名为 `NativeOsSandboxRuntime`（对应选项类型 `NativeOsSandboxRuntimeOptions`）；内联路由指令 `#!l2` / `#!l3` → `#!core` / `#!os`。
+    - 虚拟 `/usr/bin/<cmd>` 存根头注释由 `# tier: l1|l2|l3` 更新为 `# runtime: core` / `# runtime: os` / `# runtime: core, os`；只读 `git.wasm` 升级前缀更新为 `nanocell-git: unsupported in read-only mode (requires OS Sandbox):`。
+  - **CLI (`nanocell`) 与环境变量迁移**：
+    - `--tier <auto|l1|py|l2|l3>` → `--runtime <auto|ts|js|py|bash|os>`；`--no-l3` → `--no-os`；`--l3-backend` → `--os-backend`。
+    - `NANOCELL_NO_L3` → `NANOCELL_NO_OS`；`NANOCELL_L3_DISTRO` → `NANOCELL_OS_DISTRO`；`@nanocell/runtime-wasm-os` 持久化目录前缀 `~/.cache/nanocell/l3/` 迁至 `~/.cache/nanocell/os/`。
+  - **Rust / N-API 导出迁移**：`nanocell_core::ExecTier`（含 `L3`）→ `ExecRuntime`（仅 `Auto | Ts | Js | Py | Bash`）；`nanocell_engine::L2_NATIVE_BUILTIN_COMMANDS` / `L2_WASM_TOOLBOX_COMMANDS` → `NATIVE_BUILTIN_COMMANDS` / `WASM_TOOLBOX_COMMANDS`；`@nanocell/native` 的 `getL2ToolboxMetadata()` → `getToolboxMetadata()`。
+- **BREAKINGCHANGE: `crates/nanocell-ffi` C-ABI 升级至 v3（`NANOCELL_FFI_ABI_VERSION = 3`，66 个导出函数签名不变，详见 `docs/ffi-abi-v3.md`）**：
+  - `nanocell_ffi_abi_version()` 返回值由 `2` 升级为 `3`。
+  - `nanocell_ffi_capabilities_json()` 移除 `"l3Available"` 字段，将 `"tiers"` 重命名为 `"runtimes"`（`["ts", "js", "py", "bash"]`）。
+  - `SessionExecRequest`、`NanocellExecOutput.meta_json` 与 `SessionAuditEvent`（`exec.*`、`network.blocked`）中 `"tier"` 字段统一重命名为 `"runtime"`；`SessionExecRequest.runtime` 仅接受 `"auto" | "ts" | "js" | "py" | "bash"`，传入非法值（如旧 `"l3"`）返回 `NANOCELL_ERR_INVALID_ARG`。
+  - 发布压缩包 `nanocell-ffi-<ver>-<platform>.{tar.gz,zip}` 现内置 `include/nanocell_ffi.h` 与中英双语 `docs/ffi-abi-v3{,.zh-CN}.md`，GitHub Release 顶层同时附带独立的 `nanocell_ffi.h`。
+- **BREAKINGCHANGE: 单一主线发布构建与 Release 产物矩阵收敛（退役双轨 `release-min`、`-min` 与 `@nanocell/lite-core` / `@nanocell/native-min-*`，详见 `docs/adr/0005-single-profile-release-architecture.md`）**：
+  - `[profile.release]` 统一升级为 `opt-level = 3` + Fat LTO（`lto = true`）+ `codegen-units = 1` + `strip = "symbols"`（保留 `panic = "unwind"` 以确保 FFI `catch_unwind` 安全），移除 `[profile.release-min]`、`--minify` 与 `scripts/build-npm-lite.mjs`；全部 14 个 `.wasm` 组件在提交前统一经 `wasm-opt -Os` 优化并直接复用。
+  - GitHub Release 产物收敛为精确 10 文件（4 平台 FFI 归档 + Windows `.pdb` 符号包 + 独立 `nanocell_ffi.h` + 3 个平台无关 `nanocell-toolbox-<ver>` 文件 + `SHA256SUMS.txt`，不再上传裸 `.node` 文件）；npm 每次发布锁定全量 13 个非私有 workspace 包；`.github/workflows/l2-toolbox.yml` 升级为 `.github/workflows/toolbox.yml`（补全 8 个仓库内组件含 `wget`/`xh` 及可选上游重建，不再创建独立 GitHub Release）。
 
-- **BREAKINGCHANGE: L1（QuickJS / Monty）彻底解耦 `HostCommandBus`，移除全局 `tools` 绑定**：
-  - `cell.registerTool()` 注册的 Shell/CLI 命令仅在 L2/L3 Bash（`HostCommandBus`）中可见，不再暴露到 L1 QuickJS / Monty 的全局 `tools` 对象。
-  - LLM 结构化工具统一迁移至独立的 `PtcToolBus`（`cell.ptc.*`、`cell.definePtcTool()`、`createNanocell({ ptcTools })`），在 L1 中通过 `import ptc` / `import * as ptc from 'ptc'` 或全局 `ptc` 访问（`ptc.<namespace>.<tool>(...)`，预注册/默认命名空间及无歧义工具兼容扁平 `ptc.<tool>(...)` 与 `ptc.call(...)`）。
-  - L1 PTC 工具调用审计事件类型变更为 `kind: 'ptc.call'`（原先混用 `kind: 'tool.call'`；`tool.call` 现仅记录 L2/L3 CLI 工具调用）。
+- **BREAKINGCHANGE: 合并退役独立的 `@nanocell/runtime-quickjs`、`@nanocell/runtime-monty` 与 `@nanocell/runtime-brush` 包，拆出纯资产基础工具包 `@nanocell/toolbox`**：
+  - `QuickJsRuntime`、`MontyRuntime` 与 `BrushRuntime` 已直接合入 `@nanocell/core`（保留完全相同的类与类型导出），`getToolboxMetadata()` 移入 `@nanocell/native` 并由 `@nanocell/core` 统一重导出；直接从旧三个子包导入的调用方请改为从 `@nanocell/core` 导入。
+  - 原 `packages/runtime-brush/wasm/*.wasm` 基础 WASI 0.3 工具资产迁入零依赖纯资产包 `@nanocell/toolbox`（`packages/toolbox/wasm/`，便于后续按场景组合扩展其它 WASI 工具集）；6 个独立 WASI 0.3 Rust guest crate（`brush`、`find`、`git`、`jaq`、`strings`、`tar`）迁至顶层 `wasi/` 目录。
+  - 仅保留可选 OS Sandbox peer 依赖包 `@nanocell/runtime-wasm-os`（Node.js 24+ `unkernel`）。
+
+- **BREAKINGCHANGE: QuickJS / Monty 彻底解耦 `HostCommandBus`，移除全局 `tools` 绑定**：
+  - `cell.registerTool()` 注册的 Shell/CLI 命令仅在 Bash / OS Sandbox（`HostCommandBus`）中可见，不再暴露到 QuickJS / Monty 的全局 `tools` 对象。
+  - LLM 结构化工具统一迁移至独立的 `PtcToolBus`（`cell.ptc.*`、`createNanocell({ ptcTools })`），在 QuickJS / Monty 中通过 `import ptc` / `import * as ptc from 'ptc'` 或全局 `ptc` 访问（`ptc.<namespace>.<tool>(...)`，预注册/默认命名空间及无歧义工具兼容扁平 `ptc.<tool>(...)` 与 `ptc.call(...)`）。
+  - PTC 工具调用审计事件类型变更为 `kind: 'ptc.call'`（原先混用 `kind: 'tool.call'`；`tool.call` 现仅记录 Shell CLI 工具调用）。
   - Rust `nanocell-core` 移除 `build_bash_ptc_bridge` 导出（Bash 不再桥接 PTC 工具）。
 - **BREAKINGCHANGE: 移除 `@nanocell/core` 的 `cell.execBash()` / `tx.execBash()`**：
-  - 请统一迁移为 `cell.exec(script, { tier: 'l2' })`（或使用默认自动路由 `cell.exec(script)`）。
+  - 请统一迁移为 `cell.exec(script, { runtime: 'bash' })`（或使用默认自动路由 `cell.exec(script)`）。
 - **BREAKINGCHANGE: PTC 虚拟类型存根目录结构与 `ptc.list()` / `ptc.all()` 行为调整**：
   - `<homeDir>/nanocell/tools`（默认 `/root/nanocell/tools`，可通过 `homeDir` 配置）下不再为每个工具生成单独的 `<tool>.pyi` / `<tool>.d.ts`，改为按 namespace 聚合生成：`index.d.ts`、`__init__.pyi`、`<namespace>.d.ts`、`<namespace>.pyi`。
   - `ptc.list(namespace)` 改为按命名空间返回该 namespace 的完整 `.pyi` / `.d.ts` 定义；跨命名空间总览请使用 `ptc.all()`（总工具数 `<= 50` 时展开全部 namespace，超过 50 时自动启用渐进式披露策略）。
 - **BREAKINGCHANGE: 退役遗留纯 JS WASI 0.3 / JCO 宿主与 `Nanocell` `useNative: false` 双路径，移除历史兼容别名**：
   - `@nanocell/wasi-host` 退役遗留纯 JS WASI 0.3 / JCO 宿主（移除 `HandleTable`、`ManagedDescriptor`、`HostProcessTable`、`WasiBinaryRegistry`、`WasmModuleLoader`、`WasiHost.runCliComponent`、`streams`、`clocks`、`createPipeDeviceSpec`、`worker-runner`、`registerDefaultDevices`、`createDefaultDeviceRegistry`、`WasiFsError` / `WasiErrorTag` / `VFS_TO_WASI_ERROR` / `HostExitSignal`，同步移除 `@bytecodealliance/preview3-shim` 依赖），`WasiHost` 收敛为轻量能力上下文容器，`VirtualDeviceRegistry` 仅承载自定义 `/dev/...` 设备（标准 `/dev/*` 统一由 Rust `NativeDeviceRegistry` 提供）；`BrushRuntime.execIsolated` 改用独立的 `BrushIsolatedExecOptions`。
   - `@nanocell/core` 移除 `createNanocell({ useNative: false })` 双路径、`shell-shims`（`createQuickJsShellHandler` / `createMontyShellHandler`）、`parseInlineShebang` / `wrapShebangScript`（已下沉到 `nanocell-engine`）、`cell.definePtcTool()`（请用 `cell.ptc.register()`），以及 `registerWasmFile()` / `registerWasmBytes()` 别名（含 `NativeWasmEngine`，请用 `registerWasip3File()` / `registerWasip3Bytes()`）；`@nanocell/native` 移除字符串拼接版 `withPositionalArgs`（改由 Rust 原生 `args` 透传）。
-  - `@nanocell/runtime-brush` 移除无操作兼容垫片 `registerDefaultToolbox` / `registerHostBinaries` 与静态重复命令数组（`UUTILS_COREUTILS_COMMANDS` / `L2_NATIVE_BUILTIN_COMMANDS` / `L2_WASM_TOOLBOX_COMMANDS` / `L2_DEFAULT_TOOLBOX_COMMANDS` / `DEFAULT_TOOLBOX_WASM_FILES`），统一改用从 Rust 动态读取的 `getL2ToolboxMetadata()`。
-- **BREAKINGCHANGE: `crates/nanocell-ffi` C-ABI 升级至 v2（`NANOCELL_FFI_ABI_VERSION = 2`，66 个导出符号，详见 `docs/ffi-abi-v2.md`）**：
+  - 静态重复命令清单统一改由从 Rust 动态读取的 `getToolboxMetadata()` 提供。
+- **BREAKINGCHANGE: `crates/nanocell-ffi` C-ABI 重构（66 个导出符号，详见 `docs/ffi-abi-v3.md`）**：
   - **执行结果改为三通道二进制安全输出**：`nanocell_session_exec` 签名新增 `on_output`、`output_user_data` 与 `NanocellExecOutput* out_result` 参数并返回 `int32_t` 状态码；原始未转义的 `stdout_bytes` / `stderr_bytes` 与结构化 `meta_json` 分离返回，使用新增的 `nanocell_exec_output_free()` 释放。
   - **统一结构化错误与细粒度状态码**：新增 `NANOCELL_ERR_INVALID_ARG`（`-3`）、`NANOCELL_ERR_VFS`（`-4`）、`NANOCELL_ERR_POLICY`（`-5`）与 `NANOCELL_ERR_NOT_SUPPORTED`（`-6`），`out_error` 统一返回包含 `code`/`kind`/`message`/`syscall?`/`path?` 的 UTF-8 JSON。
-  - **合并与规范化导出符号**：移除 v1 遗留的无 `cancel_token` 回调签名（`NanocellPtcCallbackEx`/`NanocellStagedCallbackEx` 合并为唯一规范的 `NanocellPtcCallback`/`NanocellStagedCallback`）；PTC / Staged 工具管理统一为 `nanocell_session_ptc_{set_tools,remove_tools,inspect,restore_usage,set_handler}` 与 `nanocell_session_staged_{set_tools,set_handler}`（取代原 `register_*`/`replace_*`/`generate_stubs`）；所有 VFS 导出统一携带 `uint32_t flags` 位掩码（默认走 `PolicyVfs`，传 `NANOCELL_VFS_FLAG_PRIVILEGED` 绕过策略），`nanocell_session_vfs_rm` 升级为 `nanocell_session_vfs_remove`；`nanocell_runtime_register_wasip3_{file,bytes}` 改为返回 `AotLoadStats` JSON `NanocellBuffer`；`nanocell_ffi_capabilities_json` 同步暴露权威 L2 `toolbox` 元数据。
+  - **合并与规范化导出符号**：移除 v1 遗留的无 `cancel_token` 回调签名（`NanocellPtcCallbackEx`/`NanocellStagedCallbackEx` 合并为唯一规范的 `NanocellPtcCallback`/`NanocellStagedCallback`）；PTC / Staged 工具管理统一为 `nanocell_session_ptc_{set_tools,remove_tools,inspect,restore_usage,set_handler}` 与 `nanocell_session_staged_{set_tools,set_handler}`（取代原 `register_*`/`replace_*`/`generate_stubs`）；所有 VFS 导出统一携带 `uint32_t flags` 位掩码（默认走 `PolicyVfs`，传 `NANOCELL_VFS_FLAG_PRIVILEGED` 绕过策略），`nanocell_session_vfs_rm` 升级为 `nanocell_session_vfs_remove`；`nanocell_runtime_register_wasip3_{file,bytes}` 改为返回 `AotLoadStats` JSON `NanocellBuffer`；`nanocell_ffi_capabilities_json` 同步暴露权威 WASI `toolbox` 元数据。
 - **BREAKINGCHANGE: Rust crate 内部 API 签名变更（仅影响直接依赖 Rust crate 的宿主）**：
-  - `nanocell_core::PtcToolSpec` 新增 `namespace`、`namespace_description`、`preset`、`output_schema`、`source` 字段；`PtcToolRequest` 新增 `namespace` 与 `name` 字段（FFI 回调 `meta_json` 同步附加 `namespace`、`name`，C-ABI v1 保持二进制兼容）。
+  - `nanocell_core::PtcToolSpec` 新增 `namespace`、`namespace_description`、`preset`、`output_schema`、`source` 字段；`PtcToolRequest` 新增 `namespace` 与 `name` 字段。
   - `nanocell_core::SessionConfig` 统一使用 `fs_policy: Option<FsPolicyConfig>`，移除重复的扁平字段 `policy_rules` 与 `default_access`；`nanocell_vfs::SharedMountVfs` 收敛为通用 `SharedVfsHandle<V>` 的类型别名。
   - `nanocell_engine::NanocellFsState::new` 新增 `env: Vec<(String, String)>` 参数（用于将 `HOME` 纳入 WASI 0.3 preopen 回退根目录）。
 
@@ -50,8 +70,8 @@ All notable changes to this project will be documented in this file.
   - `nanocell-engine` 新增一等 `BinarySpec::NativeCommand` 与 `ExecOptions::native_commands` 每次执行级覆写/屏蔽机制（完整支持 `which`、`env`、`xargs`、shebang 与子 Shell 嵌套，并透传截止时间 `deadline`、流式 `BytePipe`、作用域 `PolicyVfs`、`NetworkPolicy` 与 `NetworkBlockTracker`）。
   - `nanocell-core` 新增 `shell_bridge`（`register_l1_shell_interpreters` / `build_l1_native_command_overrides`），将 L2 Bash 中的 `python3`/`python` 与 `node`/`qjs`/`js`/`ts`/`tsx` 直接在 Rust 进程内转接回 L1 Monty 与 L1 QuickJS 执行，支持实时流式管道、`AbortOnDrop` 硬超时中断与原子 VFS 回滚、网络拦截计数上报及 `NanocellSession` 会话级 PTC 工具调用。
   - `nanocell-napi`、`@nanocell/native` 与 `@nanocell/core` 全面接入该直连桥接，同时保持 `cell.registerTool()` 用户覆写优先及 `registerShellInterpreters: false` 屏蔽语义；Node SDK、纯 Rust SDK 与 C-ABI FFI 三端 L1/L2 行为 100% 一致。
-  - **退役 `monty.wasm`**：移除 `packages/runtime-brush/wasm/monty.wasm`（-6.53 MB 原始体积 / -2.35 MB gzip）与 `packages/runtime-monty/rust/`，L2 `python3`/`python` 统一走上述进程内 L1 Monty 桥接。
-  - **可选 `minify` 体积优化构建与 `@nanocell/lite-core` 精简 npm 发行版**：保留默认 `[profile.release]`（`opt-level = 3`）全速配置不变，新增独立 `[profile.release-min]`（`opt-level = "z"` + fat LTO + `strip = "symbols"`）、`--minify` 构建选项（`build:native:minify`、`build:ffi:minify`、`scripts/build-l2-wasm.mjs --minify` + Binaryen `scripts/optimize-l2-wasm.mjs`），以及通过 `scripts/build-npm-lite.mjs` 与 Release CI 发布的无 L3 fallback 单包精简版 `@nanocell/lite-core` + `@nanocell/native-min-*`（同时附带 `-min` FFI / L2 toolbox GitHub Release 产物）。
+  - **退役 `monty.wasm`**：移除 `monty.wasm`（-6.53 MB 原始体积 / -2.35 MB gzip）与 `packages/runtime-monty/rust/`，Bash 中 `python3`/`python` 统一走进程内 Monty 桥接。
+  - **零 pnpm 原生 N-API 冒烟验证（`scripts/test-napi-smoke.mjs`）**：跨 4 大发布平台（Linux manylinux_2_28 x64/arm64、macOS arm64、Windows x64）在构建阶段同时验证 C11 FFI v3 与 Node N-API `.node` 二进制可用性。
   - **统一 WASI 0.3（`wasip3`）CLI 组件动态注册（支持 `wasi:http/client` 与多别名）**：新增语义更明确的 `register_wasip3_file` / `register_wasip3_bytes`（TS：`registerWasip3File` / `registerWasip3Bytes`，C-ABI FFI：`nanocell_runtime_register_wasip3_file` / `nanocell_runtime_register_wasip3_bytes`，原 `register_wasm_*` 保留为兼容别名）；统一改用 `http_child_linker` 使任意导出 `wasi:cli/run` 的第三方 WASI 0.3 组件均可按需使用受 `NetworkPolicy` 管控的 `wasi:http/client`，支持 `aliases` 多命令绑定并对误传 core Wasm 模块给出清晰报错。
   - **L1 QuickJS stdlib 字节码缓存与 L2 AOT 缓存校验快路径**：
     - `nanocell-core` 对不可变内置 `/usr/lib/nanocell/js/*` ESM 标准库（`bootstrap.js`/`web.js`/`buffer.js` 及 `zod`/`yaml`/`dayjs` 等 vendor 库）启用进程级 `Module::write` / `Module::load`（`JS_READ_OBJ_ROM_DATA` 零拷贝）字节码缓存，并跳过重复的 Oxc ESM 语法探测，显著降低每次 L1 QuickJS 启动与模块导入延迟（同时严格保留 `PolicyVfs` 与外部扩展覆盖校验）。
