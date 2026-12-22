@@ -6,6 +6,14 @@ A local-first, containerless tiered sandbox for AI agents built over a transacti
 
 ### Core Topology
 
+**Core Sandbox**:
+The containerless pure-Rust execution layer (`core`) combining in-process scripting runtimes with the WASI 0.3 shell and CLI toolbox over the **Session** virtual filesystem.
+_Avoid_: L1, L2, embedded tier, local tier
+
+**OS Sandbox**:
+The optional outer operating-system-level sandbox layer (`os`) providing full OS or Linux container/VM isolation when workloads exceed the **Core Sandbox**.
+_Avoid_: L3, fallback VM, Linux tier
+
 **Runtime**:
 The process-wide execution host shared across multiple **Sessions**, owning pooled execution engines and compiled component caches.
 _Avoid_: Engine, global context, host
@@ -58,7 +66,7 @@ _Avoid_: Root access, admin mode, unsafe access
 
 **PTC Tool**:
 A structured, binary-safe host capability exposed to in-process code runtimes under a two-tier namespace catalog.
-_Avoid_: Function tool, L1 tool, callback tool
+_Avoid_: Function tool, in-process tool, callback tool
 
 **Staged Tool**:
 An external host capability whose declared filesystem inputs and outputs are safely exported to an isolated host staging directory, executed by the host, and atomically committed back into the **Session**.
