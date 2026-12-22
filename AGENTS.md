@@ -63,7 +63,7 @@ pnpm version:set <semver>      # Sync all package.json files and CLI VERSION con
 - **CLI minimalism**: Keep the CLI focused on the 5 persistent-sandbox commands (`exec`, `mount`, `unmount`, `pull`, `swap`), supporting host `stdin`/`stdout` pipes and `exec -f/--file`.
 - **Native / WASI changes**: Whenever editing `crates/*`, rebuild the local native addon (`pnpm --filter @nanocell/native build:native`) before running `pnpm test`. When editing `crates/nanocell-ffi`, keep `include/nanocell_ffi.h` in sync and run `pnpm verify:ffi` + `pnpm test:ffi:smoke`.
 - **Cold-AOT test stability**: Tests that enforce tight `timeoutMs` limits on Wasmtime L2 executions should warm up `brush.wasm` / `coreutils.wasm` first (or use generous vitest `testTimeout`) so parallel CI runners do not flake during cold Cranelift compilation.
-- **Changelog**: After completing feature, fix, or behavioral changes, update `CHANGELOG.md` under `## [Unreleased]`. Any breaking API, CLI, runtime, or FFI change MUST be explicitly documented under `### BREAKINGCHANGE:` with a `BREAKINGCHANGE:` prefix and clear migration guidance.
+- **Changelog**: After completing feature, fix, or behavioral changes, update both `CHANGELOG.md` (English) and `CHANGELOG_CN.md` (Simplified Chinese) under `## [Unreleased]`. Any breaking API, CLI, runtime, or FFI change MUST be explicitly documented under `### BREAKINGCHANGE:` with a `BREAKINGCHANGE:` prefix and clear migration guidance.
 - **Verification**: Run `pnpm build`, `pnpm typecheck`, `pnpm test`, and (when Rust code changed) `cargo test --release --workspace` before committing.
 
 ## Commit Message Guidelines
