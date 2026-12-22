@@ -159,6 +159,10 @@
 - **代码库模块化拆分与跨包去重**：
   - 拆分 TS 与 Rust 多个大型单文件模块：`packages/core/src/nanocell.ts` → `nanocell/{types,vfs-storage,fs-facade,ptc-facade,mount-approval,virtual-layers,exec-orchestrator,nanocell}.ts`、`packages/core/src/cli.ts` → `cli/{args,helpers,exec,mount,pull,swap}.ts`、`packages/wasi-host/src/ptc-bus.ts` → `ptc/{types,parser,bus,index}.ts`，以及 `crates/nanocell-core/src/{ptc,monty,quickjs}` 拆为目录子模块。
   - 抽取 `@nanocell/native` `l1-bridge.ts`、`packages/core/src/l3/subprocess-runner.ts` 与 `packages/core/src/shared-exports.ts`，消除跨包重复实现。
+  - 系统性精简 `.wasm` 相关 Rust crate（净减少约 4,570 行代码，保持或提升运行性能并缩减 `.wasm` 体积）：
+    - `crates/nanocell-engine`：在 10 个 `builtins*.rs` 模块统一 `BuiltinErr`/`Result` 错误传播并合并重复的 `resolve_path`/`glob_match`/`resolve_encoding`/管道输入辅助函数；收拢 `fs_p3.rs` 的 7 个流适配器与 `*_at` 路径解析；将 `process.rs`（`xargs`/`env`/`which`）及 `chmod`/`rev` 迁至 `lexopt` 并引入 `ProcessDispatcher`；将 `registry.rs` 工具箱注册与 `builtins_inspect.rs` 魔数表改为声明式数据表；去重 `aot.rs`、`wit_ptc.rs`/`engine.rs` 超时中止逻辑与 `net_policy.rs` 代理/TLS 握手。
+    - `crates/nanocell-curl` 与 `crates/nanocell-xh`：`wget` CLI 解析迁至 `lexopt` 并直接构造 `Config`；合并 `options.rs` 长短参数分支并改用 `#[derive(Default)]`；统一流式 HTTP 头格式化、`transport.rs` 单趟分块/响应头解析、6 个二进制入口 `cli_main` 与 `curl`/`xh` 共享工具函数；移除 `wasi_transport.rs` 中的请求体拷贝与多余 `HashSet`；优化 `xh` 参数切分（`O(n)`）与原地 JSON 键排序；移除 `nanocell-curl` 未使用的 `mime` 与 `serde_json` 依赖。
+    - `wasi/*` Guest 组件：`wasi/git` 复用已链接的 `gix` diff/date/glob/peel 能力、合并 diff/commit/tree/rev-range 辅助并将 22 个子命令迁至 `lexopt`；`wasi/office` 收拢 CLI/OOXML/WIT/二进制样板，并用已链接的 `png` crate 替换 `pdf.rs` 手写 PNG 编码器；`wasi/archive` 统一 `tar` 解压实现（同步为 `tar -x` 补齐 `read_bounded` zip-bomb 防护）与格式/流分发；`wasi/jaq` 将 7 处泛型 `data::run` 调用收敛为 1 处以减少单态化体积；统一 `wasi/brush` 管道泵、`wasi/strings` 扫描状态机、`wasi/find` 表达式解析与 `wasi/typst` 编译落盘逻辑。
 
 ### Fixed
 
