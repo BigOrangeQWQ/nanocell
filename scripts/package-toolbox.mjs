@@ -75,7 +75,16 @@ function assertToolboxListSyncedWithCode() {
   const constFiles = new Set(
     [...constBlockMatch[1].matchAll(/"([^"]+\.wasm)"/g)].map((m) => m[1])
   );
+  const specsBlockMatch = registryRs.match(
+    /TOOLBOX_SPECS:\s*&\[ToolboxSpec\]\s*=\s*&\[([\s\S]*?)\n\];/
+  );
+  if (!specsBlockMatch) {
+    throw new Error(
+      'Could not locate TOOLBOX_SPECS in crates/nanocell-engine/src/registry.rs'
+    );
+  }
   const rustFiles = new Set([
+    ...[...specsBlockMatch[1].matchAll(/file:\s*"([^"]+\.wasm)"/g)].map((m) => m[1]),
     ...[...registryRs.matchAll(/wasm_dir\.join\("([^"]+\.wasm)"\)/g)].map((m) => m[1]),
     ...[...engineRs.matchAll(/wasm_dir\.join\("([^"]+\.wasm)"\)/g)].map((m) => m[1]),
   ]);
