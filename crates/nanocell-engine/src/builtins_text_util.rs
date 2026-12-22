@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use encoding_rs::Encoding;
+use lexopt::prelude::*;
 use nanocell_vfs::{WriteFileOptions, join_path, normalize_path};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::builtins::{lexopt_next_str, lexopt_val_str};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
@@ -81,11 +83,10 @@ pub async fn run_iconv(
     let mut list_only = false;
     let mut files: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        match a.as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('h') | Long("help"))) => {
                 let help = "Usage: iconv [-f FROM_ENC] [-t TO_ENC] [-c] [-o OUT] [FILE...]\n\
                     \x20 -f, --from-code=ENC   input encoding (default: auto; supports gbk/gb18030/utf-8/utf-16le/big5/shift-jis/...)\n\
                     \x20 -t, --to-code=ENC     output encoding (default: utf-8; suffix //IGNORE supported)\n\
@@ -95,64 +96,59 @@ pub async fn run_iconv(
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
                 return 0;
             }
-            "-l" | "--list" => list_only = true,
-            "-c" => ignore_errors = true,
-            "-s" | "--silent" => {}
-            "-f" | "--from-code" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
+            Ok(Some(Short('l') | Long("list"))) => list_only = true,
+            Ok(Some(Short('c'))) => ignore_errors = true,
+            Ok(Some(Short('s') | Long("silent"))) => {}
+            Ok(Some(Short('f') | Long("from-code"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => from_enc = Some(v),
+                Err(e) => {
                     let _ = stderr_pipe
-                        .write_all_async(b"iconv: option '-f' requires an argument\n")
+                        .write_all_async(format!("iconv: {e}\n").as_bytes())
                         .await;
                     return 1;
-                };
-                from_enc = Some(v.clone());
-            }
-            other if other.starts_with("--from-code=") => {
-                from_enc = Some(other["--from-code=".len()..].to_string());
-            }
-            other if other.starts_with("-f") && other.len() > 2 => {
-                from_enc = Some(other[2..].to_string());
-            }
-            "-t" | "--to-code" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
+                }
+            },
+            Ok(Some(Short('t') | Long("to-code"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => to_enc = Some(v),
+                Err(e) => {
                     let _ = stderr_pipe
-                        .write_all_async(b"iconv: option '-t' requires an argument\n")
+                        .write_all_async(format!("iconv: {e}\n").as_bytes())
                         .await;
                     return 1;
-                };
-                to_enc = Some(v.clone());
-            }
-            other if other.starts_with("--to-code=") => {
-                to_enc = Some(other["--to-code=".len()..].to_string());
-            }
-            other if other.starts_with("-t") && other.len() > 2 => {
-                to_enc = Some(other[2..].to_string());
-            }
-            "-o" | "--output" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
+                }
+            },
+            Ok(Some(Short('o') | Long("output"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => output_file = Some(v),
+                Err(e) => {
                     let _ = stderr_pipe
-                        .write_all_async(b"iconv: option '-o' requires an argument\n")
+                        .write_all_async(format!("iconv: {e}\n").as_bytes())
                         .await;
                     return 1;
-                };
-                output_file = Some(v.clone());
-            }
-            other if other.starts_with("--output=") => {
-                output_file = Some(other["--output=".len()..].to_string());
-            }
-            "-" => files.push("-".to_string()),
-            other if other.starts_with('-') => {
+                }
+            },
+            Ok(Some(Value(val))) => match lexopt_val_str(val) {
+                Ok(s) => files.push(s),
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("iconv: {e}\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            },
+            Ok(Some(other)) => {
                 let _ = stderr_pipe
-                    .write_all_async(format!("iconv: unrecognized option '{other}'\n").as_bytes())
+                    .write_all_async(format!("iconv: {}\n", other.unexpected()).as_bytes())
                     .await;
                 return 1;
             }
-            val => files.push(val.to_string()),
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("iconv: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        i += 1;
     }
 
     if list_only {
@@ -339,9 +335,10 @@ pub async fn run_line_ending_conv(
     let mut quiet = false;
     let mut files: Vec<String> = Vec::new();
 
-    for a in args {
-        match a.as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('h') | Long("help"))) => {
                 let _ = stdout_pipe
                     .write_all_async(
                         format!(
@@ -352,17 +349,39 @@ pub async fn run_line_ending_conv(
                     .await;
                 return 0;
             }
-            "-n" | "--newfile" => newfile_mode = true,
-            "-r" | "--remove-bom" => strip_bom = true,
-            "-k" | "--keepdate" | "-f" | "--force" | "-o" | "--oldfile" => {}
-            "-q" | "--quiet" => quiet = true,
-            other if other.starts_with('-') && other.len() > 1 => {
+            Ok(Some(Short('n') | Long("newfile"))) => newfile_mode = true,
+            Ok(Some(Short('r') | Long("remove-bom"))) => strip_bom = true,
+            Ok(Some(
+                Short('k')
+                | Long("keepdate")
+                | Short('f')
+                | Long("force")
+                | Short('o')
+                | Long("oldfile"),
+            )) => {}
+            Ok(Some(Short('q') | Long("quiet"))) => quiet = true,
+            Ok(Some(Value(val))) => match lexopt_val_str(val) {
+                Ok(s) => files.push(s),
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("{cmd}: {e}\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            },
+            Ok(Some(other)) => {
                 let _ = stderr_pipe
-                    .write_all_async(format!("{cmd}: unrecognized option '{other}'\n").as_bytes())
+                    .write_all_async(format!("{cmd}: {}\n", other.unexpected()).as_bytes())
                     .await;
                 return 1;
             }
-            val => files.push(val.to_string()),
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("{cmd}: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
     }
 
@@ -510,42 +529,70 @@ pub async fn run_jo(
     let mut skip_empty = false;
     let mut items: Vec<String> = Vec::new();
 
-    let mut end_opts = false;
+    // Preserve negative numeric literals (e.g. `jo -a -1 -2.5`) and dash-prefixed k=v tokens
+    // as positional values before `--`, while delegating all flag parsing to `lexopt`.
+    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
+    let mut past_dd = false;
     for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
+        if !past_dd && a == "--" {
+            past_dd = true;
+            normalized.push(a.clone());
+        } else if !past_dd
+            && a.starts_with('-')
+            && a.len() > 1
+            && (a.parse::<f64>().is_ok() || a.contains('=') || a.contains('@'))
+        {
+            normalized.push(format!("\0{a}"));
+        } else {
+            normalized.push(a.clone());
         }
-        if !end_opts && a == "-h" || a == "--help" {
-            let help = "Usage: jo [-a] [-p] [-n] [--] [word...]\n\n\
-                Build JSON objects or arrays safely without shell quote-escaping pain.\n\
-                \x20 key=val       auto-typed JSON field (int/float/bool/null/nested JSON/string)\n\
-                \x20 key:=json     raw JSON literal value\n\
-                \x20 key@file      read string content from VFS file\n\
-                \x20 key:=@file    read & parse JSON from VFS file\n\
-                \x20 -s key=val    force string value (prefix token with -s)\n\
-                \x20 -a            create a JSON array from words (or stdin lines if empty)\n\
-                \x20 -p            pretty-print JSON\n\
-                \x20 -n            omit keys with empty values\n";
-            let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
-            return 0;
-        }
-        if !end_opts && a.starts_with('-') && a.len() > 1 && !a.starts_with("-s") {
-            let mut valid = true;
-            for ch in a[1..].chars() {
-                match ch {
-                    'a' => array_mode = true,
-                    'p' => pretty = true,
-                    'n' => skip_empty = true,
-                    'B' | 'e' => {}
-                    _ => valid = false,
+    }
+
+    let mut parser = lexopt::Parser::from_args(normalized.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('h') | Long("help"))) => {
+                let help = "Usage: jo [-a] [-p] [-n] [--] [word...]\n\n\
+                    Build JSON objects or arrays safely without shell quote-escaping pain.\n\
+                    \x20 key=val       auto-typed JSON field (int/float/bool/null/nested JSON/string)\n\
+                    \x20 key:=json     raw JSON literal value\n\
+                    \x20 key@file      read string content from VFS file\n\
+                    \x20 key:=@file    read & parse JSON from VFS file\n\
+                    \x20 -s key=val    force string value (prefix token with -s)\n\
+                    \x20 -a            create a JSON array from words (or stdin lines if empty)\n\
+                    \x20 -p            pretty-print JSON\n\
+                    \x20 -n            omit keys with empty values\n";
+                let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
+                return 0;
+            }
+            Ok(Some(Short('a'))) => array_mode = true,
+            Ok(Some(Short('p'))) => pretty = true,
+            Ok(Some(Short('n'))) => skip_empty = true,
+            Ok(Some(Short('B' | 'e'))) => {}
+            Ok(Some(Short('s'))) => items.push("-s".to_string()),
+            Ok(Some(Value(val))) => match lexopt_val_str(val) {
+                Ok(s) => items.push(s.strip_prefix('\0').unwrap_or(&s).to_string()),
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("jo: {e}\n").as_bytes())
+                        .await;
+                    return 1;
                 }
+            },
+            Ok(Some(other)) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("jo: {}\n", other.unexpected()).as_bytes())
+                    .await;
+                return 1;
             }
-            if valid {
-                continue;
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("jo: {e}\n").as_bytes())
+                    .await;
+                return 1;
             }
         }
-        items.push(a.clone());
     }
 
     if items.is_empty() && array_mode {
@@ -873,26 +920,48 @@ pub async fn run_gron(
     let mut values_only = false;
     let mut file: Option<String> = None;
 
-    for a in args {
-        match a.as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    loop {
+        match parser.next() {
+            Ok(Some(Short('h') | Long("help"))) => {
                 let help = "Usage: gron [-u|--ungron] [-v|--values] [FILE]\n\n\
                     Make JSON greppable by flattening into discrete assignment statements,\n\
                     or pass -u/--ungron to reconstruct valid JSON from grepped lines.\n";
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
                 return 0;
             }
-            "-u" | "--ungron" => ungron = true,
-            "-v" | "--values" => values_only = true,
-            "-m" | "--monochrome" | "-n" | "--nocolor" | "-c" | "--colorize" => {}
-            "-" => file = Some("-".to_string()),
-            other if other.starts_with('-') => {
+            Ok(Some(Short('u') | Long("ungron"))) => ungron = true,
+            Ok(Some(Short('v') | Long("values"))) => values_only = true,
+            Ok(Some(
+                Short('m')
+                | Long("monochrome")
+                | Short('n')
+                | Long("nocolor")
+                | Short('c')
+                | Long("colorize"),
+            )) => {}
+            Ok(Some(Value(val))) => match lexopt_val_str(val) {
+                Ok(s) => file = Some(s),
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("gron: {e}\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            },
+            Ok(Some(other)) => {
                 let _ = stderr_pipe
-                    .write_all_async(format!("gron: unrecognized option '{other}'\n").as_bytes())
+                    .write_all_async(format!("gron: {}\n", other.unexpected()).as_bytes())
                     .await;
                 return 1;
             }
-            val => file = Some(val.to_string()),
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("gron: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
     }
 

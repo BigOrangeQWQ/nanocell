@@ -2,10 +2,12 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lexopt::prelude::*;
 use nanocell_vfs::{MkdirOptions, WriteFileOptions, dirname, join_path, normalize_path};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
+use crate::builtins::{lexopt_next_str, lexopt_val_str};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
@@ -627,11 +629,60 @@ pub async fn run_sqlite3(
     let mut init_cmds: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        match a.as_str() {
-            "-h" | "-help" | "--help" => {
+    // Normalize sqlite3's traditional single-dash long flags (`-json`, `-csv`, `-cmd`, ...)
+    // to `--<flag>` before `--` so `lexopt` parses both `-flag` and `--flag` forms uniformly.
+    let mut normalized: Vec<&str> = Vec::with_capacity(args.len());
+    let mut past_dd = false;
+    let mut expect_val = false;
+    for a in args {
+        if expect_val {
+            expect_val = false;
+            normalized.push(a.as_str());
+            continue;
+        }
+        if !past_dd && a == "--" {
+            past_dd = true;
+            normalized.push(a.as_str());
+        } else if !past_dd {
+            match a.as_str() {
+                "-help" => normalized.push("--help"),
+                "-json" => normalized.push("--json"),
+                "-csv" => normalized.push("--csv"),
+                "-list" => normalized.push("--list"),
+                "-tabs" => normalized.push("--tabs"),
+                "-line" => normalized.push("--line"),
+                "-column" => normalized.push("--column"),
+                "-markdown" => normalized.push("--markdown"),
+                "-header" => normalized.push("--header"),
+                "-noheader" => normalized.push("--noheader"),
+                "-readonly" => normalized.push("--readonly"),
+                "-bail" => normalized.push("--bail"),
+                "-batch" => normalized.push("--batch"),
+                "-interactive" => normalized.push("--interactive"),
+                "-noinit" => normalized.push("--noinit"),
+                "-separator" | "--separator" => {
+                    expect_val = true;
+                    normalized.push("--separator");
+                }
+                "-nullvalue" | "--nullvalue" => {
+                    expect_val = true;
+                    normalized.push("--nullvalue");
+                }
+                "-cmd" | "--cmd" => {
+                    expect_val = true;
+                    normalized.push("--cmd");
+                }
+                other => normalized.push(other),
+            }
+        } else {
+            normalized.push(a.as_str());
+        }
+    }
+
+    let mut parser = lexopt::Parser::from_args(normalized);
+    loop {
+        match parser.next() {
+            Ok(Some(Short('h') | Long("help"))) => {
                 let help = "Usage: sqlite3 [OPTIONS] [FILENAME [SQL...]]\n\n\
                     Options:\n\
                     \x20 -json             set output mode to JSON\n\
@@ -651,63 +702,74 @@ pub async fn run_sqlite3(
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
                 return 0;
             }
-            "-json" | "--json" => opts.mode = OutputMode::Json,
-            "-csv" | "--csv" => opts.mode = OutputMode::Csv,
-            "-list" | "--list" => opts.mode = OutputMode::List,
-            "-tabs" | "--tabs" => opts.mode = OutputMode::Tabs,
-            "-line" | "--line" => opts.mode = OutputMode::Line,
-            "-column" | "--column" => {
+            Ok(Some(Long("json"))) => opts.mode = OutputMode::Json,
+            Ok(Some(Long("csv"))) => opts.mode = OutputMode::Csv,
+            Ok(Some(Long("list"))) => opts.mode = OutputMode::List,
+            Ok(Some(Long("tabs"))) => opts.mode = OutputMode::Tabs,
+            Ok(Some(Long("line"))) => opts.mode = OutputMode::Line,
+            Ok(Some(Long("column"))) => {
                 opts.mode = OutputMode::Column;
                 opts.headers = true;
             }
-            "-markdown" | "--markdown" => {
+            Ok(Some(Long("markdown"))) => {
                 opts.mode = OutputMode::Markdown;
                 opts.headers = true;
             }
-            "-header" | "--header" => opts.headers = true,
-            "-noheader" | "--noheader" => opts.headers = false,
-            "-readonly" | "--readonly" => opts.readonly = true,
-            "-bail" | "--bail" => opts.bail = true,
-            "-batch" | "-interactive" | "-noinit" => {}
-            "-separator" | "--separator" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
+            Ok(Some(Long("header"))) => opts.headers = true,
+            Ok(Some(Long("noheader"))) => opts.headers = false,
+            Ok(Some(Long("readonly"))) => opts.readonly = true,
+            Ok(Some(Long("bail"))) => opts.bail = true,
+            Ok(Some(Long("batch") | Long("interactive") | Long("noinit"))) => {}
+            Ok(Some(Long("separator"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => opts.separator = v,
+                Err(e) => {
                     let _ = stderr_pipe
-                        .write_all_async(b"sqlite3: -separator requires an argument\n")
+                        .write_all_async(format!("sqlite3: {e}\n").as_bytes())
                         .await;
                     return 1;
-                };
-                opts.separator = v.clone();
-            }
-            "-nullvalue" | "--nullvalue" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
+                }
+            },
+            Ok(Some(Long("nullvalue"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => opts.null_value = v,
+                Err(e) => {
                     let _ = stderr_pipe
-                        .write_all_async(b"sqlite3: -nullvalue requires an argument\n")
+                        .write_all_async(format!("sqlite3: {e}\n").as_bytes())
                         .await;
                     return 1;
-                };
-                opts.null_value = v.clone();
-            }
-            "-cmd" | "--cmd" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
+                }
+            },
+            Ok(Some(Long("cmd"))) => match lexopt_next_str(&mut parser) {
+                Ok(v) => init_cmds.push(v),
+                Err(e) => {
                     let _ = stderr_pipe
-                        .write_all_async(b"sqlite3: -cmd requires an argument\n")
+                        .write_all_async(format!("sqlite3: {e}\n").as_bytes())
                         .await;
                     return 1;
-                };
-                init_cmds.push(v.clone());
-            }
-            other if other.starts_with('-') => {
+                }
+            },
+            Ok(Some(Value(val))) => match lexopt_val_str(val) {
+                Ok(s) => positional.push(s),
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("sqlite3: {e}\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+            },
+            Ok(Some(other)) => {
                 let _ = stderr_pipe
-                    .write_all_async(format!("sqlite3: unknown option '{other}'\n").as_bytes())
+                    .write_all_async(format!("sqlite3: {}\n", other.unexpected()).as_bytes())
                     .await;
                 return 1;
             }
-            val => positional.push(val.to_string()),
+            Ok(None) => break,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("sqlite3: {e}\n").as_bytes())
+                    .await;
+                return 1;
+            }
         }
-        i += 1;
     }
 
     let db_arg = positional.first().map(|s| s.as_str()).unwrap_or(":memory:");
