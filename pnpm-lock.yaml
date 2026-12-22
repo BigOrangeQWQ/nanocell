@@ -174,6 +174,8 @@ importers:
 
   packages/toolbox: {}
 
+  packages/toolbox-office: {}
+
   packages/vfs: {}
 
   packages/wasi-host:
