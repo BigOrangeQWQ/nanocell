@@ -72,28 +72,29 @@ if (updatedCargo !== cargoSrc) {
   fs.writeFileSync(cargoTomlPath, updatedCargo);
 }
 
-let changelogStatus = 'unchanged';
-const changelogPath = path.join(repoRoot, 'CHANGELOG.md');
-if (!skipChangelog && fs.existsSync(changelogPath)) {
-  const rawChangelog = fs.readFileSync(changelogPath, 'utf8').replace(/\r\n/g, '\n');
+function promoteChangelog(fileName) {
+  const filePath = path.join(repoRoot, fileName);
+  if (skipChangelog || !fs.existsSync(filePath)) return 'unchanged';
+  const rawChangelog = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
   const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const hasVersionSection = new RegExp(`^##\\s+\\[${escapedVersion}\\]`, 'm').test(rawChangelog);
-  if (!hasVersionSection) {
-    const unreleasedRe = /^(##\s+\[Unreleased\][^\n]*\n)([\s\S]*?)(?=^##\s+\[|(?![\s\S]))/m;
-    const match = unreleasedRe.exec(rawChangelog);
-    if (match && match[2].trim().length > 0) {
-      const today = new Date().toISOString().slice(0, 10);
-      const promoted = `${match[1]}\n## [${version}] - ${today}\n\n${match[2].trim()}\n\n`;
-      const updatedChangelog =
-        rawChangelog.slice(0, match.index) +
-        promoted +
-        rawChangelog.slice(match.index + match[0].length);
-      fs.writeFileSync(changelogPath, updatedChangelog.replace(/\n{3,}$/, '\n'), 'utf8');
-      changelogStatus = `promoted [Unreleased] -> [${version}] - ${today}`;
-    }
-  }
+  if (hasVersionSection) return 'unchanged';
+  const unreleasedRe = /^(##\s+\[Unreleased\][^\n]*\n)([\s\S]*?)(?=^##\s+\[|(?![\s\S]))/m;
+  const match = unreleasedRe.exec(rawChangelog);
+  if (!match || match[2].trim().length === 0) return 'unchanged';
+  const today = new Date().toISOString().slice(0, 10);
+  const promoted = `${match[1]}\n## [${version}] - ${today}\n\n${match[2].trim()}\n\n`;
+  const updatedChangelog =
+    rawChangelog.slice(0, match.index) +
+    promoted +
+    rawChangelog.slice(match.index + match[0].length);
+  fs.writeFileSync(filePath, updatedChangelog.replace(/\n{3,}$/, '\n'), 'utf8');
+  return `promoted [Unreleased] -> [${version}] - ${today}`;
 }
 
+const changelogStatus = promoteChangelog('CHANGELOG.md');
+const changelogCnStatus = promoteChangelog('CHANGELOG_CN.md');
+
 console.log(
-  `Updated ${packageJsonPaths.length} package.json files, CLI version, and Cargo.toml workspace version to ${version} (CHANGELOG.md: ${changelogStatus})`,
+  `Updated ${packageJsonPaths.length} package.json files, CLI version, and Cargo.toml workspace version to ${version} (CHANGELOG.md: ${changelogStatus}, CHANGELOG_CN.md: ${changelogCnStatus})`,
 );
