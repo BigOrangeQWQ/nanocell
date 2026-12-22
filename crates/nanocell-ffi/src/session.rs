@@ -125,11 +125,6 @@ pub unsafe extern "C" fn nanocell_session_abort_all(session: *const NanocellSess
         // SAFETY: Caller provides a live `NanocellSessionHandle`.
         let sess = unsafe { &*session };
         sess.inner.abort_all();
-        if let Ok(g) = sess.cli_gate.lock()
-            && let Some(gate) = g.as_ref()
-        {
-            gate.cancel_inflight();
-        }
         NANOCELL_OK
     }));
     res.unwrap_or(NANOCELL_ERR_PANIC)

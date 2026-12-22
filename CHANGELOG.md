@@ -31,6 +31,7 @@ All notable changes to this project will be documented in this file.
   - **合并与规范化导出符号**：移除 v1 遗留的无 `cancel_token` 回调签名（`NanocellPtcCallbackEx`/`NanocellStagedCallbackEx` 合并为唯一规范的 `NanocellPtcCallback`/`NanocellStagedCallback`）；PTC / Staged 工具管理统一为 `nanocell_session_ptc_{set_tools,remove_tools,inspect,set_handler}` 与 `nanocell_session_staged_{set_tools,set_handler}`（取代原 `register_*`/`replace_*`/`generate_stubs`）；所有 VFS 导出统一携带 `uint32_t flags` 位掩码（默认走 `PolicyVfs`，传 `NANOCELL_VFS_FLAG_PRIVILEGED` 绕过策略），`nanocell_session_vfs_rm` 升级为 `nanocell_session_vfs_remove`；`nanocell_runtime_register_wasip3_{file,bytes}` 改为返回 `AotLoadStats` JSON `NanocellBuffer`。
 - **BREAKINGCHANGE: Rust crate 内部 API 签名变更（仅影响直接依赖 Rust crate 的宿主）**：
   - `nanocell_core::PtcToolSpec` 新增 `namespace`、`namespace_description`、`preset`、`output_schema`、`source` 字段；`PtcToolRequest` 新增 `namespace` 与 `name` 字段（FFI 回调 `meta_json` 同步附加 `namespace`、`name`，C-ABI v1 保持二进制兼容）。
+  - `nanocell_core::SessionConfig` 统一使用 `fs_policy: Option<FsPolicyConfig>`，移除重复的扁平字段 `policy_rules` 与 `default_access`；`nanocell_vfs::SharedMountVfs` 收敛为通用 `SharedVfsHandle<V>` 的类型别名。
   - `nanocell_engine::NanocellFsState::new` 新增 `env: Vec<(String, String)>` 参数（用于将 `HOME` 纳入 WASI 0.3 preopen 回退根目录）。
 
 ### Added

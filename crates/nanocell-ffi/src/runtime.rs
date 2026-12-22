@@ -8,6 +8,7 @@ use nanocell_core::{
     AotLoadStats, CancelToken, CombinedAbortHandle, CoreError, CoreResult, NanocellRuntime,
     RegisterWasmOptions, RuntimeConfig,
 };
+use serde::Deserialize;
 
 use crate::buffer::{
     NanocellBuffer, bytes_from_raw, clear_error, finish_buffer, finish_ptr, str_from_raw,
@@ -76,6 +77,17 @@ pub unsafe extern "C" fn nanocell_runtime_destroy(runtime: *mut NanocellRuntimeH
     }));
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterWasip3OptsDto {
+    #[serde(default)]
+    argv_prefix: Option<Vec<String>>,
+    #[serde(default)]
+    component_name: Option<String>,
+    #[serde(default)]
+    aliases: Option<Vec<String>>,
+}
+
 fn parse_register_wasip3_opts(
     opts_json_ptr: *const u8,
     opts_json_len: usize,
@@ -85,53 +97,12 @@ fn parse_register_wasip3_opts(
     }
     // SAFETY: Caller guarantees `(opts_json_ptr, opts_json_len)` is valid readable UTF-8 for this call.
     let raw = unsafe { str_from_raw(opts_json_ptr, opts_json_len) }?;
-    let val: serde_json::Value = serde_json::from_str(raw)
+    let dto = serde_json::from_str::<RegisterWasip3OptsDto>(raw)
         .map_err(|e| CoreError::invalid_arg(format!("invalid register_wasip3 options JSON: {e}")))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| CoreError::invalid_arg("register_wasip3 options must be a JSON object"))?;
-    let argv_prefix = match obj.get("argvPrefix") {
-        Some(serde_json::Value::Array(arr)) => Some(
-            arr.iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| CoreError::invalid_arg("argvPrefix elements must be strings"))
-                })
-                .collect::<CoreResult<Vec<_>>>()?,
-        ),
-        Some(serde_json::Value::Null) | None => None,
-        Some(_) => {
-            return Err(CoreError::invalid_arg(
-                "argvPrefix must be an array of strings",
-            ));
-        }
-    };
-    let component_name = match obj.get("componentName") {
-        Some(serde_json::Value::String(s)) => Some(s.clone()),
-        Some(serde_json::Value::Null) | None => None,
-        Some(_) => return Err(CoreError::invalid_arg("componentName must be a string")),
-    };
-    let aliases = match obj.get("aliases") {
-        Some(serde_json::Value::Array(arr)) => arr
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| CoreError::invalid_arg("aliases elements must be strings"))
-            })
-            .collect::<CoreResult<Vec<_>>>()?,
-        Some(serde_json::Value::Null) | None => Vec::new(),
-        Some(_) => {
-            return Err(CoreError::invalid_arg(
-                "aliases must be an array of strings",
-            ));
-        }
-    };
     Ok(RegisterWasmOptions {
-        argv_prefix,
-        component_name,
-        aliases,
+        argv_prefix: dto.argv_prefix,
+        component_name: dto.component_name,
+        aliases: dto.aliases.unwrap_or_default(),
     })
 }
 

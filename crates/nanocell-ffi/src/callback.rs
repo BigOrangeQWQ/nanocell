@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use nanocell_core::{
@@ -24,8 +24,6 @@ pub(crate) struct CallbackGate {
     state: Mutex<(bool, usize)>,
     cv: Condvar,
     cancelled: Arc<AtomicBool>,
-    next_token_id: AtomicU64,
-    inflight_tokens: Mutex<Vec<(u64, CancelToken)>>,
 }
 
 pub(crate) struct CallbackEnterGuard<'a> {
@@ -38,24 +36,6 @@ impl Drop for CallbackEnterGuard<'_> {
         guard.1 = guard.1.saturating_sub(1);
         if guard.1 == 0 {
             self.gate.cv.notify_all();
-        }
-    }
-}
-
-struct TokenRegistryGuard<'a> {
-    gate: &'a CallbackGate,
-    id: u64,
-}
-
-impl Drop for TokenRegistryGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self
-            .gate
-            .inflight_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|(id, _)| *id == self.id) {
-            guard.swap_remove(pos);
         }
     }
 }
@@ -74,8 +54,6 @@ impl CallbackGate {
             state: Mutex::new((true, 0)),
             cv: Condvar::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
-            next_token_id: AtomicU64::new(1),
-            inflight_tokens: Mutex::new(Vec::new()),
         }
     }
 
@@ -92,34 +70,9 @@ impl CallbackGate {
         Some(CallbackEnterGuard { gate: self })
     }
 
-    fn register_token(&self, token: CancelToken) -> TokenRegistryGuard<'_> {
-        let id = self.next_token_id.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self
-            .inflight_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.push((id, token));
-        TokenRegistryGuard { gate: self, id }
-    }
-
-    /// Signal cancellation to all currently in-flight callbacks without deactivating the gate.
-    pub(crate) fn cancel_inflight(&self) {
-        let tokens: Vec<CancelToken> = self
-            .inflight_tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(_, tok)| tok.clone())
-            .collect();
-        for tok in tokens {
-            tok.cancel();
-        }
-    }
-
-    /// Prevent future entries, cancel all in-flight tokens, and block until in-flight calls return.
+    /// Prevent future entries, signal cancellation, and block until in-flight calls return.
     pub(crate) fn deactivate_and_wait(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.cancel_inflight();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.0 = false;
         while guard.1 > 0 {
@@ -678,7 +631,6 @@ pub unsafe extern "C" fn nanocell_session_cli_set_handler(
                                             .to_vec(),
                                     });
                                 };
-                                let _tok_guard = gate_c.register_token(cancel_token.clone());
                                 let mut sink = NanocellCliReplySink { response: None };
                                 let sink_ptr = &mut sink as *mut NanocellCliReplySink;
                                 let req_bytes = req_json.as_bytes();

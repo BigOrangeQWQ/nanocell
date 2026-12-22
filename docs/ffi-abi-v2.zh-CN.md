@@ -185,7 +185,7 @@ typedef void (*NanocellCliCallback)(
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
 | `nanocell_session_mount` | `(session, spec_json, out_error) -> int32_t` | 多态 Tagged JSON 挂载入口（`"kind": "host" \| "memory" \| "alias" \| "virtualFiles" \| "virtualHostDir"`）。详见 §4.3 |
-| `nanocell_session_unmount` | `(session, guest_path, out_error) -> int32_t` | 拒绝卸载 `"/"`；触发 `mount.unmounted` 审计事件 |
+| `nanocell_session_unmount` | `(session, guest_path, out_error) -> int32_t` | 拒绝卸载 `"/"` 以及仍有活跃别名引用的宿主挂载目标；刷新虚拟挂载只读策略并触发 `mount.unmounted` 审计事件 |
 | `nanocell_session_list_mounts` | `(session, out_error) -> NanocellBuffer` | 返回所有活跃非根挂载 JSON 数组（`kind`、`guestPath`、`hostDir?`、`mode?`、`targetGuestPath?`） |
 | `nanocell_session_overlay_diff` | `(session, guest_path, out_error) -> NanocellBuffer` | 预览相对宿主机下层目录的暂存变更（`DiffEntry[]` JSON）；必须显式传入 `guest_path`，对非 `cow` 挂载返回 `NANOCELL_ERR_NOT_SUPPORTED` |
 | `nanocell_session_overlay_commit` | `(session, guest_path, opts_json, out_error) -> NanocellBuffer` | 将 **Overlay** 暂存变更写回宿主机目录（`opts_json`: `{ checkCaseConflicts?: bool }`）；返回 `CommitResult` JSON；拒绝非 `cow` 挂载 |
@@ -202,7 +202,7 @@ typedef void (*NanocellCliCallback)(
 | `nanocell_session_snapshot_delete` | `(session, snapshot_id, out_error) -> int32_t` | 删除指定快照元数据 |
 | `nanocell_session_vfs_tx` | `(session, op, out_error) -> int32_t` | 显式 VFS 事务控制（`NANOCELL_TX_BEGIN / COMMIT / ROLLBACK`） |
 | `nanocell_session_vfs_rev` | `(session, out_rev, out_error) -> int32_t` | 读取当前单调递增修订号（`int64_t`） |
-| `nanocell_session_vfs_changes_since` | `(session, since_rev, out_error) -> NanocellBuffer` | 查询 `since_rev` 之后的变更记录（`VfsChange[]` JSON） |
+| `nanocell_session_vfs_changes_since` | `(session, since_rev, out_error) -> NanocellBuffer` | 查询 `since_rev` 之后的变更记录（`VfsChange[]` JSON；多挂载场景下若检查点已被淘汰或未知则返回 `EINVAL`） |
 | `nanocell_session_vfs_gc` | `(session, out_error) -> NanocellBuffer` | 执行 CAS Blob 垃圾回收；返回 `GcResult` JSON |
 
 ### 3.7 路径级 POSIX VFS 操作（18）
@@ -229,7 +229,7 @@ typedef void (*NanocellCliCallback)(
 - `nanocell_session_vfs_link(session, target_or_existing, link_path, flags /* PRIVILEGED|SYMLINK */, out_error) -> int32_t`
 - `nanocell_session_vfs_readlink(session, path, flags /* PRIVILEGED */, out_error) -> NanocellBuffer`
 - `nanocell_session_vfs_realpath(session, path, flags /* PRIVILEGED */, out_error) -> NanocellBuffer`
-- `nanocell_session_vfs_seed(session, seed_json, out_error) -> int32_t`（`{ baseDir?, privileged?: true, files: Record<path, string | { content, encoding?: "utf8"|"base64", mode? }> }`）
+- `nanocell_session_vfs_seed(session, seed_json, out_error) -> int32_t`（原子事务批量写入，相对 `baseDir` 按 `workDir` 解析；`{ baseDir?, privileged?: true, files: Record<path, string | { content, encoding?: "utf8"|"base64", mode? }> }`）
 
 ### 3.8 PTC 工具、Staged 工具、Shell Command 与回复通道（12）
 
@@ -301,7 +301,7 @@ typedef void (*NanocellCliCallback)(
 ### 4.2 `SessionExecRequest` 与 `NanocellExecOutput.meta_json`
 
 **请求载荷（`req_json`）**：
-- `code`、`tier`（`"auto" | "ts" | "js" | "py" | "bash" | "l3"`）、`args`（Bash 位置参数 `$1..$N`）、`cwd`、`env`、`filename`
+- `code`、`tier`（`"auto" | "ts" | "js" | "py" | "bash" | "l3"`）、`args`（透传至 Bash 位置参数 `$1..$N` 及 L1 `argv`）、`cwd`、`env`、`filename`
 - `timeoutMs`（`0` 表示禁用超时，缺省默认 `60000`）、`memoryLimitBytes`、`maxOutputBytes`、`maxOpenHandles`
 - `atomic`、`rollbackOnNonZeroExit`、`captureOutput`（默认 `true`；纯流式消费时可设 `false` 避免双重缓冲）
 - `fsPolicyOverride`（可选 `{ defaultAccess, rules }`，仅对本次执行生效的零拷贝策略覆盖）
@@ -321,8 +321,8 @@ typedef void (*NanocellCliCallback)(
 | `kind` | 必填字段 | 可选字段 | 行为说明 |
 | :--- | :--- | :--- | :--- |
 | `"host"` | `hostDir`、`guestPath` | `mode`（默认 `"cow"`，可选 `"ro"`）、`upperDbFilename`、`quota`、`validateWindowsFilenames` | 挂载 **Host Mount**；仅 `cow` 模式支持 **Overlay** diff/commit/discard |
-| `"memory"` | `guestPath` | `quota` | 挂载临时 **Memory Mount**（带配额时使用内存 SQLite，否则使用 `MemoryVfs`） |
-| `"alias"` | `guestPath`、`targetGuestPath` | — | 挂载 **Alias Mount**，零拷贝共享同一底层 **Host Mount** 实例 |
+| `"memory"` | `guestPath` | `quota` | 挂载临时 **Memory Mount**（继承会话 `quota`，带配额时使用内存 SQLite，否则使用 `MemoryVfs`） |
+| `"alias"` | `guestPath`、`targetGuestPath` | — | 挂载 **Alias Mount**，零拷贝共享同一底层 **Host Mount** 实例（拒绝自别名；排除在事务/快照/Diff/修订追踪/GC 之外；卸载或替换源挂载前须先卸载别名） |
 | `"virtualFiles"` | `guestPath`、`files`（`Record<relPath, string>`） | `mode`（默认 `0o644`） | 挂载只读 **Virtual Mount**，排除在快照、Diff、修订追踪与 GC 之外 |
 | `"virtualHostDir"` | `guestPath`、`hostDir` | — | 将宿主机目录以只读 **Virtual Mount** 形式挂载（如 `/usr/lib/nanocell/ext/*` 外部标准库扩展），排除在快照、Diff、修订追踪与 GC 之外 |
 
@@ -334,7 +334,7 @@ typedef void (*NanocellCliCallback)(
 
 - **多会话并发**：多个 `NanocellSessionHandle` 可在多线程下安全共享同一个 `NanocellRuntimeHandle`。
 - **回调重入安全**：执行 `nanocell_session_exec` 期间，引擎仅在单次底层文件调用时短暂加锁 `vfs`，**在触发宿主 PTC、Staged 或 Shell Command 回调时绝不持有 `vfs` 或 `mount_root` 锁**。宿主可在回调线程内部直接重入调用 `nanocell_session_mount`、`nanocell_session_unmount`、`nanocell_session_list_mounts` 或 `nanocell_session_vfs_*`，零死锁风险。
-- **推荐的动态审批挂载范式**：宿主若需允许 Agent 按需申请访问宿主机目录，可自行注册 **PTC Tool**（供 L1 调用）和/或 **Shell Command**（供 L2 调用），并定义业务友好的参数结构（例如逻辑项目名而非暴露宿主机绝对路径）。宿主审批通过后在回调中直接调用 `nanocell_session_mount`，同一条脚本的后续语句将立即看到新挂载的目录。
+- **推荐的动态审批挂载范式**：宿主若需允许 Agent 按需申请访问宿主机目录，可自行注册 **PTC Tool**（供 L1 调用）和/或 **Shell Command**（供 L2 调用），并定义业务友好的参数结构（例如逻辑项目名而非暴露宿主机绝对路径）。宿主审批通过后在回调中直接调用 `nanocell_session_mount`（默认拒绝策略下可同步调用 `nanocell_session_set_fs_policy` 放行），同一条脚本的后续语句将立即看到新挂载的目录与最新策略。
 
 ---
 

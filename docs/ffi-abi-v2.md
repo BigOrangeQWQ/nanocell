@@ -186,7 +186,7 @@ typedef void (*NanocellCliCallback)(
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
 | `nanocell_session_mount` | `(session, spec_json, out_error) -> int32_t` | Polymorphic tagged JSON mount (`"kind": "host" \| "memory" \| "alias" \| "virtualFiles" \| "virtualHostDir"`). See §4.3 |
-| `nanocell_session_unmount` | `(session, guest_path, out_error) -> int32_t` | Rejects `"/"`; emits `mount.unmounted` audit event |
+| `nanocell_session_unmount` | `(session, guest_path, out_error) -> int32_t` | Rejects `"/"` and targets still referenced by active aliases; refreshes virtual-mount policy rules and emits `mount.unmounted` audit event |
 | `nanocell_session_list_mounts` | `(session, out_error) -> NanocellBuffer` | JSON array of active non-root mounts (`kind`, `guestPath`, `hostDir?`, `mode?`, `targetGuestPath?`) |
 | `nanocell_session_overlay_diff` | `(session, guest_path, out_error) -> NanocellBuffer` | Returns `DiffEntry[]` JSON vs lower host directory; requires explicit `guest_path` and rejects non-`cow` mounts (`NANOCELL_ERR_NOT_SUPPORTED`) |
 | `nanocell_session_overlay_commit` | `(session, guest_path, opts_json, out_error) -> NanocellBuffer` | Commits staged **Overlay** changes to host disk (`opts_json`: `{ checkCaseConflicts?: bool }`); returns `CommitResult` JSON; rejects non-`cow` mounts |
@@ -203,7 +203,7 @@ typedef void (*NanocellCliCallback)(
 | `nanocell_session_snapshot_delete` | `(session, snapshot_id, out_error) -> int32_t` | Removes snapshot metadata |
 | `nanocell_session_vfs_tx` | `(session, op, out_error) -> int32_t` | Explicit VFS transaction (`NANOCELL_TX_BEGIN / COMMIT / ROLLBACK`) |
 | `nanocell_session_vfs_rev` | `(session, out_rev, out_error) -> int32_t` | Writes current monotonic revision (`int64_t`) |
-| `nanocell_session_vfs_changes_since` | `(session, since_rev, out_error) -> NanocellBuffer` | Returns `VfsChange[]` JSON since `since_rev` |
+| `nanocell_session_vfs_changes_since` | `(session, since_rev, out_error) -> NanocellBuffer` | Returns `VfsChange[]` JSON since `since_rev` (returns `EINVAL` if a multi-mount checkpoint was evicted or is unknown) |
 | `nanocell_session_vfs_gc` | `(session, out_error) -> NanocellBuffer` | Runs CAS blob garbage collection; returns `GcResult` JSON |
 
 ### 3.7 Path-Based POSIX VFS Operations (18)
@@ -230,7 +230,7 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 - `nanocell_session_vfs_link(session, target_or_existing, link_path, flags /* PRIVILEGED|SYMLINK */, out_error) -> int32_t`
 - `nanocell_session_vfs_readlink(session, path, flags /* PRIVILEGED */, out_error) -> NanocellBuffer`
 - `nanocell_session_vfs_realpath(session, path, flags /* PRIVILEGED */, out_error) -> NanocellBuffer`
-- `nanocell_session_vfs_seed(session, seed_json, out_error) -> int32_t` (`{ baseDir?, privileged?: true, files: Record<path, string | { content, encoding?: "utf8"|"base64", mode? }> }`)
+- `nanocell_session_vfs_seed(session, seed_json, out_error) -> int32_t` (atomic batch write; relative `baseDir` resolves against `workDir`; `{ baseDir?, privileged?: true, files: Record<path, string | { content, encoding?: "utf8"|"base64", mode? }> }`)
 
 ### 3.8 PTC Tools, Staged Tools, Shell Commands & Reply Sinks (12)
 
@@ -302,7 +302,7 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 ### 4.2 `SessionExecRequest` & `NanocellExecOutput.meta_json`
 
 **Request (`req_json`)**:
-- `code`, `tier` (`"auto" | "ts" | "js" | "py" | "bash" | "l3"`), `args` (`string[]` for Bash `$1..$N`), `cwd`, `env`, `filename`
+- `code`, `tier` (`"auto" | "ts" | "js" | "py" | "bash" | "l3"`), `args` (`string[]` forwarded to Bash `$1..$N` and L1 `argv`), `cwd`, `env`, `filename`
 - `timeoutMs` (`0` disables timeout, `null`/omitted defaults to `60000`), `memoryLimitBytes`, `maxOutputBytes`, `maxOpenHandles`
 - `atomic`, `rollbackOnNonZeroExit`, `captureOutput` (default `true`; set `false` when consuming purely via `on_output` stream callback)
 - `fsPolicyOverride` (optional `{ defaultAccess, rules }` applied zero-copy to this execution only)
@@ -322,8 +322,8 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 | `kind` | Required Fields | Optional Fields | Behavior |
 | :--- | :--- | :--- | :--- |
 | `"host"` | `hostDir`, `guestPath` | `mode` (`"cow"` default or `"ro"`), `upperDbFilename`, `quota`, `validateWindowsFilenames` | Attaches a **Host Mount**; `cow` supports **Overlay** diff/commit/discard |
-| `"memory"` | `guestPath` | `quota` | Attaches an ephemeral **Memory Mount** (in-memory SQLite when `quota` is set, else `MemoryVfs`) |
-| `"alias"` | `guestPath`, `targetGuestPath` | — | Attaches an **Alias Mount** sharing the exact underlying **Host Mount** instance |
+| `"memory"` | `guestPath` | `quota` | Attaches an ephemeral **Memory Mount** (inherits session `quota`; uses in-memory SQLite when quota is set, else `MemoryVfs`) |
+| `"alias"` | `guestPath`, `targetGuestPath` | — | Attaches an **Alias Mount** sharing the exact underlying **Host Mount** instance (rejects self-alias; excluded from transactions/snapshots/diffs/revisions/GC; unmount aliases before unmounting or replacing target) |
 | `"virtualFiles"` | `guestPath`, `files` (`Record<relPath, string>`) | `mode` (default `0o644`) | Attaches a read-only **Virtual Mount** excluded from snapshots, diffs, revisions, and GC |
 | `"virtualHostDir"` | `guestPath`, `hostDir` | — | Attaches a read-only host directory as a **Virtual Mount** (e.g. external stdlib extensions under `/usr/lib/nanocell/ext/*`), excluded from snapshots, diffs, revisions, and GC |
 
@@ -335,7 +335,7 @@ Reserved mount targets (`"/"`, `"/dev"`, `"/dev/*"`) are unconditionally rejecte
 
 - **Concurrent sessions**: Multiple `NanocellSessionHandle` instances share one `NanocellRuntimeHandle` safely across threads.
 - **Callback reentrancy**: During `nanocell_session_exec`, the engine acquires the VFS lock only for individual filesystem calls and **never holds `vfs` or `mount_root` locks while invoking host PTC, Staged, or Shell Command callbacks**. Hosts may safely call `nanocell_session_mount`, `nanocell_session_unmount`, `nanocell_session_list_mounts`, or `nanocell_session_vfs_*` directly from inside a host callback with zero deadlock risk.
-- **Recommended dynamic mount approval pattern**: Rather than hardcoding a fixed guest protocol, hosts that want agent-initiated host directory access register a **PTC Tool** (for L1) and/or a **Shell Command** (for L2) with their own schema (for instance, logical workspace identifiers instead of raw host paths). After host-side approval, the callback calls `nanocell_session_mount` directly; subsequent statements in the same execution immediately observe the newly mounted directory.
+- **Recommended dynamic mount approval pattern**: Rather than hardcoding a fixed guest protocol, hosts that want agent-initiated host directory access register a **PTC Tool** (for L1) and/or a **Shell Command** (for L2) with their own schema (for instance, logical workspace identifiers instead of raw host paths). After host-side approval, the callback calls `nanocell_session_mount` (and `nanocell_session_set_fs_policy` when widening a default-deny policy) directly; subsequent statements in the same execution immediately observe both the newly mounted directory and live policy update.
 
 ---
 

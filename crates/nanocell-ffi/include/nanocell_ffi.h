@@ -274,8 +274,8 @@ typedef void (*NanocellOutputCallback)(
  * `exec.start`, `exec.end`, `exec.timeout`, `exec.abort`, `tool.call`,
  * `ptc.call`, `mount.mounted`, `mount.unmounted`, `network.blocked`).
  * Keep implementations fast and non-blocking; do NOT call
- * `nanocell_session_set_audit_handler` or `nanocell_session_destroy` from inside
- * this callback.
+ * `nanocell_session_set_audit_handler`, `nanocell_session_destroy`, or trigger
+ * recursive policy denials from inside this callback.
  *
  * @param user_data       Opaque thread-safe caller context.
  * @param event_json_ptr  Borrowed UTF-8 JSON audit event bytes.
@@ -740,7 +740,9 @@ int32_t nanocell_session_mount(
 /**
  * @brief Dynamically unmounts a non-root guest path from `session`.
  *
- * Rejects `"/"` with `NANOCELL_ERR_INVALID_ARG`. Emits `mount.unmounted` audit event.
+ * Rejects `"/"` and host mount targets still referenced by active alias mounts
+ * with `NANOCELL_ERR_INVALID_ARG`. Refreshes auto read-only virtual mount policy
+ * rules and emits a `mount.unmounted` audit event.
  *
  * @param session         Live session handle.
  * @param guest_path_ptr  UTF-8 guest mount path (e.g. `"/repo"`).
@@ -958,6 +960,10 @@ int32_t nanocell_session_vfs_rev(
 /**
  * @brief Returns filesystem change records (`VfsChange[]`) emitted strictly
  *        after `since_rev`.
+ *
+ * On multi-mount sessions, returns `NANOCELL_ERR_VFS` (`EINVAL`) if `since_rev > 0`
+ * refers to an unknown or evicted revision checkpoint; pass `0` or call
+ * `nanocell_session_vfs_rev` to establish a fresh checkpoint.
  *
  * @param session    Live session handle.
  * @param since_rev  Exclusive lower bound revision returned by a previous `nanocell_session_vfs_rev`.
@@ -1361,7 +1367,10 @@ NanocellBuffer nanocell_session_vfs_realpath(
 );
 
 /**
- * @brief Bulk-writes seed files into the VFS, creating parent directories automatically.
+ * @brief Bulk-writes seed files atomically into the VFS, creating parent directories automatically.
+ *
+ * Relative `baseDir` values resolve against `session.workDir`. If any file fails
+ * (e.g. policy denial or quota exceeded), all writes in the batch are rolled back.
  *
  * Request schema:
  * `{ "baseDir"?: string, "privileged"?: boolean (default true), "files": Record<path, string | { "content": string, "encoding"?: "utf8"|"base64", "mode"?: uint32 }> }`.
