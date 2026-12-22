@@ -44,6 +44,30 @@
 
 ### Added
 
+- **开放第三方 WASI 0.3 工具包清单（`nanocell-toolbox.toml`）与函数式 SDK 插件组合（`use` / `toolbox()` / `office()` / `typst()`）**：
+  - 在 `@nanocell/core`、`@nanocell/toolbox-office` 与 `@nanocell/toolbox-typst` 新增零依赖 TOML 解析器（`parseToml`）、声明式工具包加载器（`loadToolbox`、`loadToolboxManifest`、`resolveToolboxManifestPath`、`cell.loadToolbox()`）及函数式插件组合 API（`createNanocell({ use: [...] })`、`cell.use(...)`、`toolbox(source, opts?)`、`office(opts?)`、`typst(opts?)`、`NanocellPlugin`，以及 `NanocellOptions.env`）。
+  - 第三方与官方 WASI 0.3 工具包可通过 `nanocell-toolbox.toml`（兼容 `.json`）声明 `[[components]]`、`sha256` 校验、命令/别名、`[presets]` 与 `ptc`/`capabilities` 元数据；Nanocell 仅直接加载 WASI 0.3 Component 二进制（绝不执行第三方宿主机 JS），默认执行 SHA-256 校验、防路径穿越与核心内置命令防覆盖保护，按 `Nanocell` 实例隔离动态注册的引擎，并坚持“安装不等于启用”（SDK 通过 `use` 或 `cell.loadToolbox()` 显式组合）。
+  - 为 `@nanocell/toolbox-office` 与 `@nanocell/toolbox-typst` 补充正式 `nanocell-toolbox.toml`（含真实 SHA-256 摘要及 `package.json` `"nanocell": { "toolbox": "./nanocell-toolbox.toml" }` 声明）。
+
+- **扩展 `@nanocell/toolbox-office`（9 个 CLI + WIT PTC 双导出组件）与新增独立排版包 `@nanocell/toolbox-typst`**：
+  - 为 `@nanocell/toolbox-office` 全部 9 个组件补齐类型化 WIT PTC 双导出接口（`nanocell:office/{excel,docx,pptx,pdf,office,email,ical,chart,image}@0.1.0`）与内嵌 `nanocell:wit-source` 文档注释，并为 `registerOfficeToolbox()` 新增场景预设（`preset: 'docs' | 'data' | 'comms' | 'media' | 'all'`）。
+  - 增强存量核心组件：`pdf.wasm` 新增 `pdf watermark`（半透明旋转文字水印）与 `pdf stamp`（支持透明 PNG `/SMask` 与 JPEG 公章/签名叠加）；`excel.wasm` 新增 `xlsx merge`（按表或按行合并）与 `xlsx split`（按表或按列拆分）；`office.wasm`（`office2md`/`office info`）新增 HTML、RTF 与 ODT 魔数识别与 Markdown 转换。
+  - 新增 4 个办公垂直组件：`email.wasm`（解析 `.eml` MIME/RFC 2047 与 Outlook `.msg` CFB、抽附件、生成 `.eml` 草稿）、`ical.wasm`（解析/生成 `.ics` 日程与冲突检测、`.vcf` 通讯录去重与转 CSV）、`chart.wasm`（从 CSV/JSON 生成 `bar`/`hbar`/`line`/`pie`/`donut`/`gantt` 矢量 SVG 图表）以及 `image.wasm`（`img` 查信息/缩放/裁切/旋转/格式转换并去除 EXIF、`img2pdf` 多图合 PDF 与 `qr` 二维码 SVG/PNG 生成）。
+  - 新增独立可选排版包 `@nanocell/toolbox-typst`（`wasi/typst` -> `typst.wasm`，双导出 `typst` CLI 与 `nanocell:typst/typst@0.1.0` WIT PTC），基于纯 Rust Typst 0.15 生成出版级 PDF/SVG，内置基础字体并支持 `--font-path` 从 VFS 加载自定义中文字体。
+
+- **内置编码清洗、SQL、补丁、高精度计算与 JSON/YAML 易用性全家桶（`iconv`、`dos2unix`/`unix2dos`、`sqlite3`、`patch`、`bc`、`jo`、`gron`、`yq`/`tomlq`/`xq`、`jq -i`）**：
+  - 新增引擎原生 Rust 内建命令（`crates/nanocell-engine/src/builtins_{text_util,patch_bc,sqlite}.rs`）：`iconv`（支持自动/显式 GBK/GB18030/UTF-16/Shift-JIS/Big5/UTF-8 编码转换）、`dos2unix` / `unix2dos`（CRLF 与 UTF-8 BOM 清洗）、`sqlite3`（直接复用内置 `rusqlite`，支持 VFS `.db` 持久化与 `:memory:`、`-json`/`-csv`/`-column`/`-markdown` 以及 `.import`/`.tables`/`.schema`）、`patch`（统一 diff 打补丁，支持 `-p`/`-R`/`-i`/`--dry-run`，并移出 `L3_COMMAND_PATTERNS`）、`bc`（任意精度十进制计算器，含 `-l` 数学库）、`jo`（免引号地狱一行构造安全 JSON）以及 `gron`（JSON 扁平化配合 `rg`/`grep` 搜索及 `--ungron` 还原）。
+  - 升级 `jaq.wasm`（`wasi/jaq`）为多命令组件（`jq`/`jaq`/`yq`/`tomlq`/`xq`），开放已链接的 `jaq-fmts` 全格式读写转换（`json`/`yaml`/`toml`/`xml`/`csv`/`tsv`/`cbor`，支持 `-p`/`--from`、`-o`/`--to`），并新增 `-i` / `--in-place` 原地修改文件支持。
+
+- **内置 L2 万用压缩工具链（`archive.wasm` 替换 `tar.wasm`）与原生 `zip`/`unzip` 增强**：
+  - 将 `@nanocell/toolbox` 原 `tar.wasm`（`wasi/tar`）升级替换为纯 Rust WASI 0.3 多命令组件 `archive.wasm`（`wasi/archive`），统一提供 `tar`（新增 `-j`/bzip2、`-J`/xz、`--zstd`、`-a` 及类 `bsdtar` 直接解 `.zip`/`.7z`）、`7z`/`7za`（支持 AES-256 加密）、`zstd`/`unzstd`/`zstdcat`、`xz`/`unxz`/`xzcat`、`bzip2`/`bunzip2`/`bzcat`、`ouch`（魔数自动识别 `d`/`c`/`l`/`cat`）与 `unar`/`lsar`，内置 Windows 中文 GBK/GB18030/Shift-JIS/Big5 文件名乱码自动修复以及 Zip-Slip 与解压配额防护。
+  - 增强引擎原生 `zip` / `unzip`（`crates/nanocell-engine/src/builtins_zip.rs`）：新增 `-P` AES-256 加密/解密、加密包无密码 `-l` 列目录、非 UTF-8 文件名 GBK/Shift-JIS/Big5 自动解码修复以及 `-O <charset>` 显式编码指定。
+  - 从路由表 `L3_COMMAND_PATTERNS` 移除 `bzip2` 与 `xz`，使其默认留在 L2 原生执行。
+
+- **引擎原生时间感知内建命令（`date`、`cal`、`dadd`、`ddiff`）与会话级时区透传**：
+  - 基于纯 Rust `jiff`（内嵌完整 IANA 时区库并默认继承宿主机本地时区）新增 `crates/nanocell-engine/src/builtins_time.rs`：`date`（优先覆盖 `coreutils.wasm`，支持 `TZ=`/`--tz`、GNU `-d` 相对时间/时间戳/`excel:<serial>` 序列号、`-r <file>` 读取 VFS mtime 及 `--json` 结构化时间快照）、`cal`（`-1`/`-3`/`-y`/`-m`/`-w`/`--json`）、`dadd`（支持自然月对齐与 `+Nb` 工作日加减）及 `ddiff`（支持日历天数/工作日/周数差与 `--json`）。
+  - 在 `SessionConfig`（`crates/nanocell-core`）与 `NanocellOptions`（`@nanocell/core`）新增可选 `timezone` 配置，自动向 L1/L2 执行环境注入默认 `TZ`（支持单次执行通过 `env.TZ` 覆写）。
+
 - **WASI 0.3 WIT 反射与原生 PTC 工具桥接（`crates/nanocell-engine`、`crates/nanocell-core`、`.agents/skills/ptc-wit`）**：
   - 新增 `nanocell_engine::wit_ptc`（`WitPtcComponent`、`load_wit_ptc_{file,bytes}`、`invoke_wit_ptc`），可直接从双导出 `.wasm` 组件反射 WIT 接口、参数/记录/变体类型、内嵌 WIT 文档注释，并原生支持零装箱 `stream<u8>` / `stream<string>` 载荷。
   - 新增 `nanocell_core::ptc::wit_bridge`（`WitPtcRegistry`、`WitPtcRegisterOptions`、`wit_func_spec_to_ptc_spec`）与 `NanocellSession::{register_wasip3_ptc_file, register_wasip3_ptc_bytes, unregister_wasip3_ptc_component, unregister_wasip3_ptc_namespace}`，将 WASI 0.3 组件的 WIT 导出函数原生暴露为 L1 QuickJS / Monty 的 `ptc.*` 工具，自动生成 `~/nanocell/tools/*.{d.ts,pyi}` 存根、记录调用热度与 `SessionAuditEvent::PtcCall` 审计事件，并严格执行每次执行级 `PolicyVfs` / `NetworkPolicy` 策略。
