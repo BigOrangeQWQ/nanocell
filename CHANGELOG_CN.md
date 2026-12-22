@@ -8,6 +8,11 @@
 
 ### BREAKINGCHANGE:
 
+- **BREAKINGCHANGE: 遵循 XDG Base Directory 规范拆分 CLI 配置、持久化沙箱数据、运行状态与 AOT 缓存目录**：
+  - CLI 持久化沙箱目录由 `~/.nanocell/sandboxes/<name>/` 迁至 `$XDG_DATA_HOME/nanocell/sandboxes/<name>/`（默认 `~/.local/share/nanocell/sandboxes/<name>/`）；`active-sandbox` 状态文件迁至 `$XDG_STATE_HOME/nanocell/active-sandbox`（默认 `~/.local/state/nanocell/active-sandbox`）。
+  - 用户级配置位于 `$XDG_CONFIG_HOME/nanocell/config.toml`（默认 `~/.config/nanocell/config.toml`）；Wasmtime 默认 AOT 缓存目录由 `/tmp/nanocell-<uid>/aot-cache` 迁至 `$XDG_CACHE_HOME/nanocell/aot`（默认 `~/.cache/nanocell/aot`，与 `~/.cache/nanocell/l3/` 统一归入缓存目录）。
+  - **迁移方式**：如需沿用旧单目录结构，可设置 `NANOCELL_HOME=~/.nanocell`；或将既有数据迁入 XDG 目录（`mkdir -p ~/.local/share/nanocell ~/.local/state/nanocell && mv ~/.nanocell/sandboxes ~/.local/share/nanocell/ && mv ~/.nanocell/active-sandbox ~/.local/state/nanocell/`）。
+
 - **BREAKINGCHANGE: 合并退役独立运行时包 `@nanocell/runtime-quickjs`、`@nanocell/runtime-monty` 与 `@nanocell/runtime-brush`，拆出纯资产工具包 `@nanocell/toolbox`**：
   - `QuickJsRuntime`、`MontyRuntime` 与 `BrushRuntime` 已直接合入 `@nanocell/core`（类与类型签名保持完全一致），`getL2ToolboxMetadata()` 移入 `@nanocell/native` 并由 `@nanocell/core` 统一重导出；直接从旧三个子包导入的调用方请改为从 `@nanocell/core` 导入。
   - 原 `packages/runtime-brush/wasm/` 下的基础 WASI 0.3 `.wasm` 工具资产迁入零依赖纯资产包 `@nanocell/toolbox`（`packages/toolbox/wasm/`，便于后续按场景组合扩展其它 WASI 工具集）；独立 WASI 0.3 Rust guest crate（`brush`、`find`、`git`、`jaq`、`strings`、`tar`）迁至顶层 `wasi/` 目录。
@@ -44,10 +49,11 @@
 
 ### Added
 
-- **开放第三方 WASI 0.3 工具包清单（`nanocell-toolbox.toml`）与函数式 SDK 插件组合（`use` / `toolbox()` / `office()` / `typst()`）**：
-  - 在 `@nanocell/core`、`@nanocell/toolbox-office` 与 `@nanocell/toolbox-typst` 新增零依赖 TOML 解析器（`parseToml`）、声明式工具包加载器（`loadToolbox`、`loadToolboxManifest`、`resolveToolboxManifestPath`、`cell.loadToolbox()`）及函数式插件组合 API（`createNanocell({ use: [...] })`、`cell.use(...)`、`toolbox(source, opts?)`、`office(opts?)`、`typst(opts?)`、`NanocellPlugin`，以及 `NanocellOptions.env`）。
-  - 第三方与官方 WASI 0.3 工具包可通过 `nanocell-toolbox.toml`（兼容 `.json`）声明 `[[components]]`、`sha256` 校验、命令/别名、`[presets]` 与 `ptc`/`capabilities` 元数据；Nanocell 仅直接加载 WASI 0.3 Component 二进制（绝不执行第三方宿主机 JS），默认执行 SHA-256 校验、防路径穿越与核心内置命令防覆盖保护，按 `Nanocell` 实例隔离动态注册的引擎，并坚持“安装不等于启用”（SDK 通过 `use` 或 `cell.loadToolbox()` 显式组合）。
+- **开放第三方 WASI 0.3 工具包清单（`nanocell-toolbox.toml`）、函数式 SDK 插件组合（`use` / `toolbox()` / `office()` / `typst()`）与 `config.toml` CLI 启动**：
+  - 在 `@nanocell/core`、`@nanocell/toolbox-office` 与 `@nanocell/toolbox-typst` 新增零依赖 TOML 解析器（`parseToml`）、声明式工具包加载器（`loadToolbox`、`loadToolboxManifest`、`resolveToolboxManifestPath`、`cell.loadToolbox()`）、函数式插件组合 API（`createNanocell({ use: [...] })`、`cell.use(...)`、`toolbox(source, opts?)`、`office(opts?)`、`typst(opts?)`、`NanocellPlugin`）及配置文件加载器（`resolveNanocellConfigPath`、`parseNanocellConfigToml`、`loadNanocellConfig`、`configToNanocellOptions`、`createNanocellFromConfig`）。
+  - 第三方与官方 WASI 0.3 工具包可通过 `nanocell-toolbox.toml`（兼容 `.json`）声明 `[[components]]`、`sha256` 校验、命令/别名、`[presets]` 与 `ptc`/`capabilities` 元数据；Nanocell 仅直接加载 WASI 0.3 Component 二进制（绝不执行第三方宿主机 JS），默认执行 SHA-256 校验、防路径穿越与核心内置命令防覆盖保护，按 `Nanocell` 实例隔离动态注册的引擎，并坚持“安装不等于启用”（SDK 通过 `use` 显式组合，TOML 通过 `enabled = true` 显式开关）。
   - 为 `@nanocell/toolbox-office` 与 `@nanocell/toolbox-typst` 补充正式 `nanocell-toolbox.toml`（含真实 SHA-256 摘要及 `package.json` `"nanocell": { "toolbox": "./nanocell-toolbox.toml" }` 声明）。
+  - `nanocell` CLI 新增 `-c`/`--config <path>` 与 `--no-config` 全局参数，按 `--config` > `NANOCELL_CONFIG` > `./nanocell.toml` > `$XDG_CONFIG_HOME/nanocell/config.toml`（默认 `~/.config/nanocell/config.toml`，同时兼容 `NANOCELL_CONFIG_DIR`/`NANOCELL_HOME`）优先级自动发现配置，并在 `NanocellOptions` 中新增 `env`、`use` 与 XDG 目录辅助函数（`getNanocellConfigDir`、`getNanocellDataDir`、`getNanocellStateDir`、`getNanocellCacheDir`）。
 
 - **扩展 `@nanocell/toolbox-office`（9 个 CLI + WIT PTC 双导出组件）与新增独立排版包 `@nanocell/toolbox-typst`**：
   - 为 `@nanocell/toolbox-office` 全部 9 个组件补齐类型化 WIT PTC 双导出接口（`nanocell:office/{excel,docx,pptx,pdf,office,email,ical,chart,image}@0.1.0`）与内嵌 `nanocell:wit-source` 文档注释，并为 `registerOfficeToolbox()` 新增场景预设（`preset: 'docs' | 'data' | 'comms' | 'media' | 'all'`）。

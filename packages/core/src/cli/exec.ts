@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { HostAbortedError, type RequestedTier } from '../index.js';
+import { HostAbortedError, type NanocellConfigFile, type RequestedTier } from '../index.js';
 import type { ParsedCli } from './args.js';
 import {
   ensureJspiIfNeeded,
@@ -31,13 +31,19 @@ function inferFileExecutionHints(filePath: string): {
 
 export async function handleExecSubcommand(
   parsed: ParsedCli,
-  sandboxName: string
+  sandboxName: string,
+  config?: NanocellConfigFile
 ): Promise<void> {
   if (parsed.file && parsed.payload) {
     throw new Error('Cannot specify both -f/--file and an inline <script> argument');
   }
 
-  let effectiveTier = parsed.tier;
+  let effectiveTier = parsed.tierExplicit ? parsed.tier : (config?.tier ?? parsed.tier);
+  const effectiveCwd = parsed.cwd ?? config?.workDir;
+  const effectiveTimeoutMs = parsed.timeoutMs ?? config?.timeoutMs;
+  const effectiveMemMiB = parsed.memMiB ?? config?.memMiB;
+  const effectiveNoL3 = parsed.noL3 || config?.l3?.enabled === false;
+  const effectiveL3Backend = parsed.l3Backend ?? config?.l3?.backend;
   let jsLanguage: 'ts' | 'js' | undefined;
   let scriptFilename: string | undefined;
   let resolvedFilePath: string | undefined;
@@ -59,7 +65,12 @@ export async function handleExecSubcommand(
   }
 
   // Re-exec with JSPI (if needed for L3) BEFORE reading process.stdin so piped stdin is preserved!
-  ensureJspiIfNeeded({ ...parsed, tier: effectiveTier });
+  ensureJspiIfNeeded({
+    ...parsed,
+    tier: effectiveTier,
+    noL3: effectiveNoL3,
+    l3Backend: effectiveL3Backend,
+  });
 
   const stdinIsPiped = !process.stdin.isTTY;
   let script = resolvedFilePath ? fs.readFileSync(resolvedFilePath, 'utf8') : parsed.payload;
@@ -85,9 +96,10 @@ export async function handleExecSubcommand(
   }
 
   const { cell } = openPersistedSandbox(sandboxName, {
-    noL3: parsed.noL3,
-    memMiB: parsed.memMiB,
-    l3Backend: parsed.l3Backend,
+    noL3: effectiveNoL3,
+    memMiB: effectiveMemMiB,
+    l3Backend: effectiveL3Backend,
+    config,
   });
 
   const ac = new AbortController();
@@ -116,9 +128,9 @@ export async function handleExecSubcommand(
   try {
     const res = await cell.exec(script, {
       tier: effectiveTier,
-      cwd: parsed.cwd,
+      cwd: effectiveCwd,
       stdin: stdinData,
-      timeoutMs: parsed.timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
       signal: ac.signal,
       atomic: parsed.atomic,
       rollbackOnNonZeroExit: parsed.atomic,
@@ -138,17 +150,17 @@ export async function handleExecSubcommand(
             writeStreamChunk(process.stderr, chunk);
           },
       quickjs:
-        parsed.memMiB || jsLanguage || scriptFilename
+        effectiveMemMiB || jsLanguage || scriptFilename
           ? {
-              memoryLimitBytes: parsed.memMiB ? parsed.memMiB * 1024 * 1024 : undefined,
+              memoryLimitBytes: effectiveMemMiB ? effectiveMemMiB * 1024 * 1024 : undefined,
               language: jsLanguage,
               filename: scriptFilename,
             }
           : undefined,
       monty:
-        parsed.memMiB || scriptFilename
+        effectiveMemMiB || scriptFilename
           ? {
-              memoryLimitBytes: parsed.memMiB ? parsed.memMiB * 1024 * 1024 : undefined,
+              memoryLimitBytes: effectiveMemMiB ? effectiveMemMiB * 1024 * 1024 : undefined,
               scriptName: scriptFilename,
             }
           : undefined,

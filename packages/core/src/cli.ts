@@ -1,5 +1,9 @@
 #!/usr/bin/env node
-import { resolveSandboxName } from './index.js';
+import {
+  loadNanocellConfig,
+  resolveNanocellConfigPath,
+  resolveSandboxName,
+} from './index.js';
 import { parseArgs, printHelp } from './cli/args.js';
 import { handleExecSubcommand } from './cli/exec.js';
 import { handleMountSubcommand, handleUnmountSubcommand } from './cli/mount.js';
@@ -10,11 +14,13 @@ const VERSION = '0.3.0';
 
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv, VERSION);
-  const sandboxName = resolveSandboxName(parsed.sandbox);
+  const configPath = parsed.noConfig ? null : resolveNanocellConfigPath(parsed.configPath);
+  const config = configPath ? loadNanocellConfig(configPath) : undefined;
+  const sandboxName = resolveSandboxName(parsed.sandbox ?? config?.sandbox);
 
   switch (parsed.subcommand) {
     case 'exec':
-      await handleExecSubcommand(parsed, sandboxName);
+      await handleExecSubcommand(parsed, sandboxName, config);
       return;
     case 'mount':
       handleMountSubcommand(parsed, sandboxName);
@@ -23,7 +29,7 @@ async function main(): Promise<void> {
       handleUnmountSubcommand(parsed, sandboxName);
       return;
     case 'pull':
-      await handlePullSubcommand(parsed, sandboxName);
+      await handlePullSubcommand(parsed, sandboxName, config);
       return;
     case 'swap':
       handleSwapSubcommand(parsed);

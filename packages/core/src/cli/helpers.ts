@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import {
+  configToNanocellOptions,
   createNanocell,
   ensureSandboxDir,
   loadSandboxState,
   resolveL3Backend,
   type L3Backend,
   type Nanocell,
+  type NanocellConfigFile,
+  type NanocellL3Config,
   type NanocellMountConfig,
   type PersistedMount,
 } from '../index.js';
@@ -62,7 +65,12 @@ export function ensureJspiIfNeeded(parsed: ParsedCli): void {
 
 export function openPersistedSandbox(
   sandboxName: string,
-  opts: { noL3?: boolean; memMiB?: number; l3Backend?: L3Backend } = {}
+  opts: {
+    noL3?: boolean;
+    memMiB?: number;
+    l3Backend?: L3Backend;
+    config?: NanocellConfigFile;
+  } = {}
 ): { cell: Nanocell; mounts: PersistedMount[] } {
   const paths = ensureSandboxDir(sandboxName);
   const state = loadSandboxState(sandboxName);
@@ -74,17 +82,26 @@ export function openPersistedSandbox(
     upperDbFilename: m.mode === 'cow' ? paths.overlayPath(m.id) : undefined,
   }));
 
+  const baseFromCfg = opts.config ? configToNanocellOptions(opts.config) : {};
+
+  let l3: NanocellL3Config | undefined = baseFromCfg.l3;
+  if (opts.noL3) {
+    l3 = false;
+  } else if (opts.memMiB !== undefined || opts.l3Backend !== undefined) {
+    const existingL3 =
+      l3 && typeof l3 === 'object' && !('exec' in l3) ? l3 : {};
+    l3 = {
+      ...existingL3,
+      ...(opts.memMiB !== undefined ? { memoryMiB: opts.memMiB } : {}),
+      ...(opts.l3Backend !== undefined ? { backend: opts.l3Backend } : {}),
+    };
+  }
+
   const cell = createNanocell({
+    ...baseFromCfg,
     sqliteFilename: paths.vfsPath,
     mounts: mountConfigs.length > 0 ? mountConfigs : undefined,
-    l3: opts.noL3
-      ? false
-      : opts.memMiB !== undefined || opts.l3Backend !== undefined
-        ? {
-            ...(opts.memMiB !== undefined ? { memoryMiB: opts.memMiB } : {}),
-            ...(opts.l3Backend !== undefined ? { backend: opts.l3Backend } : {}),
-          }
-        : undefined,
+    ...(l3 !== undefined ? { l3 } : {}),
   });
 
   return { cell, mounts: state.mounts };
