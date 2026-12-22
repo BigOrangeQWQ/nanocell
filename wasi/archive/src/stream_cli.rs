@@ -2,6 +2,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use lexopt::prelude::*;
+
 use crate::common::{StreamKind, compress_stream, decompress_stream};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,93 +70,90 @@ pub fn run_stream(
     let mut level: Option<u32> = None;
     let mut files: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    let mut end_opts = false;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
+    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
+    let mut seen_dd = false;
+    let mut expect_val = false;
+    for a in args {
+        if expect_val {
+            normalized.push(a.clone());
+            expect_val = false;
             continue;
         }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--decompress" | "--uncompress" => decompress = true,
-                "--compress" => decompress = false,
-                "--stdout" | "--to-stdout" => to_stdout = true,
-                "--keep" => keep = true,
-                "--rm" => keep = false,
-                "--force" => force = true,
-                "--quiet" => quiet = true,
-                "--test" => {
-                    decompress = true;
-                    test_only = true;
-                }
-                "--help" => {
-                    let _ = writeln!(
-                        io::stdout(),
-                        "Usage: {} [-d] [-c] [-k] [-f] [-q] [-t] [-o OUT] [FILE...]",
-                        tool.name()
-                    );
-                    return Ok(0);
-                }
-                other => return Err(format!("unrecognized option '{other}'")),
-            }
-            i += 1;
+        if seen_dd {
+            normalized.push(a.clone());
             continue;
         }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
+        if a == "--" {
+            seen_dd = true;
+            normalized.push(a.clone());
+        } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
             // Numeric compression level like -1 .. -19
-            if let Ok(n) = a[1..].parse::<u32>() {
-                level = Some(n);
-                i += 1;
+            if a[1..].bytes().all(|b| b.is_ascii_digit()) {
+                normalized.push(format!("--level={}", &a[1..]));
                 continue;
             }
             let mut chars = a[1..].chars();
             while let Some(ch) = chars.next() {
-                match ch {
-                    'd' => decompress = true,
-                    'z' => decompress = false,
-                    'c' => to_stdout = true,
-                    'k' => keep = true,
-                    'f' => force = true,
-                    'q' => quiet = true,
-                    'v' => {}
-                    't' => {
-                        decompress = true;
-                        test_only = true;
+                if ch == 'o' {
+                    if chars.next().is_none() {
+                        expect_val = true;
                     }
-                    '0'..='9' => level = Some((ch as u8 - b'0') as u32),
-                    'o' => {
-                        let rest: String = chars.collect();
-                        if !rest.is_empty() {
-                            output_path = Some(rest);
-                        } else {
-                            i += 1;
-                            output_path = Some(
-                                args.get(i)
-                                    .ok_or_else(|| "option '-o' requires an argument".to_string())?
-                                    .clone(),
-                            );
-                        }
-                        break;
-                    }
-                    'h' => {
-                        let _ = writeln!(
-                            io::stdout(),
-                            "Usage: {} [-d] [-c] [-k] [-f] [-q] [-t] [-o OUT] [FILE...]",
-                            tool.name()
-                        );
-                        return Ok(0);
-                    }
-                    other => return Err(format!("invalid option -- '{other}'")),
+                    break;
                 }
             }
-            i += 1;
-            continue;
+            normalized.push(a.clone());
+        } else {
+            normalized.push(a.clone());
         }
-        files.push(a.clone());
-        i += 1;
+    }
+
+    let mut parser = lexopt::Parser::from_args(normalized);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('d') | Long("decompress") | Long("uncompress") => decompress = true,
+            Short('z') | Long("compress") => decompress = false,
+            Short('c') | Long("stdout") | Long("to-stdout") => to_stdout = true,
+            Short('k') | Long("keep") => keep = true,
+            Long("rm") => keep = false,
+            Short('f') | Long("force") => force = true,
+            Short('q') | Long("quiet") => quiet = true,
+            Short('v') => {}
+            Short('t') | Long("test") => {
+                decompress = true;
+                test_only = true;
+            }
+            Short(ch @ '0'..='9') => level = Some((ch as u8 - b'0') as u32),
+            Long("level") => {
+                let v = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                level = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid compression level: '{v}'"))?,
+                );
+            }
+            Short('o') => {
+                output_path = Some(
+                    parser
+                        .value()
+                        .map_err(|_| "option '-o' requires an argument".to_string())?
+                        .string()
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            Short('h') | Long("help") => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "Usage: {} [-d] [-c] [-k] [-f] [-q] [-t] [-o OUT] [FILE...]",
+                    tool.name()
+                );
+                return Ok(0);
+            }
+            Value(val) => files.push(val.string().map_err(|e| e.to_string())?),
+            other => return Err(other.unexpected().to_string()),
+        }
     }
 
     if files.is_empty() {

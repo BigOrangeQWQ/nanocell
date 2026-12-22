@@ -2,6 +2,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+use lexopt::prelude::*;
+
 use crate::common::{ExtractOptions, create_archive, extract_archive, list_archive};
 
 fn print_help(prog: &str) {
@@ -39,60 +41,94 @@ pub fn run(prog: &str, args: &[String]) -> Result<i32, String> {
     let mut json = false;
     let mut positional: Vec<String> = Vec::new();
 
-    let mut i = 1;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "-h" || a == "--help" {
-            print_help(prog);
-            return Ok(0);
-        } else if a == "-y" || a == "-aoa" {
-            overwrite = true;
-        } else if a == "-aos" {
-            overwrite = false;
-        } else if a == "--json" {
-            json = true;
-        } else if let Some(d) = a.strip_prefix("-o") {
-            if !d.is_empty() {
-                dest_dir = PathBuf::from(d);
-            } else {
-                i += 1;
-                dest_dir = PathBuf::from(
-                    args.get(i)
-                        .ok_or_else(|| "-o requires a directory".to_string())?,
-                );
-            }
-        } else if let Some(p) = a.strip_prefix("-p") {
-            if !p.is_empty() {
-                password = Some(p.to_string());
-            } else {
-                i += 1;
-                password = Some(
-                    args.get(i)
-                        .ok_or_else(|| "-p requires a password".to_string())?
-                        .clone(),
-                );
-            }
-        } else if let Some(e) = a.strip_prefix("-e") {
-            if !e.is_empty() {
-                encoding = Some(e.to_string());
-            } else {
-                i += 1;
-                encoding = Some(
-                    args.get(i)
-                        .ok_or_else(|| "-e requires an encoding".to_string())?
-                        .clone(),
-                );
-            }
-        } else if let Some(ex) = a.strip_prefix("-x!") {
-            excludes.push(ex.to_string());
-        } else if a.starts_with("-m") || a.starts_with("-t") || a == "-r" {
-            // Accept common 7z switches like -mhe=on, -mx=9, -tzip, -t7z, -r
-        } else if a.starts_with('-') {
-            return Err(format!("unknown switch: '{a}'"));
-        } else {
-            positional.push(a.clone());
+    let mut normalized: Vec<String> = Vec::with_capacity(args.len().saturating_sub(1));
+    let mut seen_dd = false;
+    let mut expect_val = false;
+    for a in &args[1..] {
+        if expect_val {
+            normalized.push(a.clone());
+            expect_val = false;
+            continue;
         }
-        i += 1;
+        if seen_dd {
+            normalized.push(a.clone());
+            continue;
+        }
+        if a == "--" {
+            seen_dd = true;
+            normalized.push(a.clone());
+        } else if a == "-aoa" {
+            normalized.push("--aoa".to_string());
+        } else if a == "-aos" {
+            normalized.push("--aos".to_string());
+        } else if let Some(ex) = a.strip_prefix("-x!") {
+            normalized.push(format!("--exclude={ex}"));
+        } else if let Some(rest) = a.strip_prefix("-m") {
+            normalized.push(format!("--method={rest}"));
+        } else if let Some(rest) = a.strip_prefix("-t") {
+            normalized.push(format!("--type={rest}"));
+        } else {
+            if matches!(a.as_str(), "-o" | "-p" | "-e") {
+                expect_val = true;
+            }
+            normalized.push(a.clone());
+        }
+    }
+
+    let mut parser = lexopt::Parser::from_args(normalized);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('h') | Long("help") => {
+                print_help(prog);
+                return Ok(0);
+            }
+            Short('y') | Long("aoa") => overwrite = true,
+            Long("aos") => overwrite = false,
+            Long("json") => json = true,
+            Short('o') => {
+                let v = parser
+                    .value()
+                    .map_err(|_| "-o requires a directory".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                dest_dir = PathBuf::from(v);
+            }
+            Short('p') => {
+                let v = parser
+                    .value()
+                    .map_err(|_| "-p requires a password".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                password = Some(v);
+            }
+            Short('e') => {
+                let v = parser
+                    .value()
+                    .map_err(|_| "-e requires an encoding".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                encoding = Some(v);
+            }
+            Long("exclude") => {
+                let ex = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                excludes.push(ex);
+            }
+            Long("method") | Long("type") => {
+                // Accept common 7z switches like -mhe=on, -mx=9, -tzip, -t7z
+                let _ = parser.value().map_err(|e| e.to_string())?;
+            }
+            Short('r') => {
+                // Accept common 7z recursive switch
+            }
+            Value(val) => {
+                positional.push(val.string().map_err(|e| e.to_string())?);
+            }
+            other => return Err(other.unexpected().to_string()),
+        }
     }
 
     if positional.is_empty() {

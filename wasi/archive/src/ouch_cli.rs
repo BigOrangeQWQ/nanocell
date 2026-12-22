@@ -2,6 +2,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+use lexopt::prelude::*;
+
 use crate::common::{ExtractOptions, cat_member, create_archive, extract_archive, list_archive};
 
 fn print_help() {
@@ -37,6 +39,14 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     }
 }
 
+fn next_str(parser: &mut lexopt::Parser, missing_msg: &str) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|_| missing_msg.to_string())?
+        .string()
+        .map_err(|e| e.to_string())
+}
+
 fn run_decompress(args: &[String]) -> Result<i32, String> {
     let mut dest_dir = PathBuf::from(".");
     let mut password: Option<String> = None;
@@ -47,61 +57,38 @@ fn run_decompress(args: &[String]) -> Result<i32, String> {
     let mut filters: Vec<String> = Vec::new();
     let mut archives: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-d" | "--dir" | "-o" | "-C" => {
-                i += 1;
-                dest_dir = PathBuf::from(
-                    args.get(i)
-                        .ok_or_else(|| "--dir requires a directory".to_string())?,
-                );
+            Short('d') | Long("dir") | Short('o') | Short('C') => {
+                dest_dir = PathBuf::from(next_str(&mut parser, "--dir requires a directory")?);
             }
-            "-p" | "--password" => {
-                i += 1;
-                password = Some(
-                    args.get(i)
-                        .ok_or_else(|| "--password requires a value".to_string())?
-                        .clone(),
-                );
+            Short('p') | Long("password") => {
+                password = Some(next_str(&mut parser, "--password requires a value")?);
             }
-            "-e" | "--encoding" => {
-                i += 1;
-                encoding = Some(
-                    args.get(i)
-                        .ok_or_else(|| "--encoding requires a value".to_string())?
-                        .clone(),
-                );
+            Short('e') | Long("encoding") => {
+                encoding = Some(next_str(&mut parser, "--encoding requires a value")?);
             }
-            "--strip" | "--strip-components" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "--strip requires a number".to_string())?;
+            Long("strip") | Long("strip-components") => {
+                let v = next_str(&mut parser, "--strip requires a number")?;
                 strip_components = v
                     .parse()
                     .map_err(|_| format!("invalid --strip value: '{v}'"))?;
             }
-            "--only" => {
-                i += 1;
-                filters.push(
-                    args.get(i)
-                        .ok_or_else(|| "--only requires a glob pattern".to_string())?
-                        .clone(),
-                );
+            Long("only") => {
+                filters.push(next_str(&mut parser, "--only requires a glob pattern")?);
             }
-            "-y" | "--yes" => overwrite = true,
-            "-n" | "--no" => overwrite = false,
-            "-v" | "--verbose" => verbose = true,
-            "-q" | "--quiet" => verbose = false,
-            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
-            val => archives.push(val.to_string()),
+            Short('y') | Long("yes") => overwrite = true,
+            Short('n') | Long("no") => overwrite = false,
+            Short('v') | Long("verbose") => verbose = true,
+            Short('q') | Long("quiet") => verbose = false,
+            Value(val) => archives.push(val.string().map_err(|e| e.to_string())?),
+            other => return Err(other.unexpected().to_string()),
         }
-        i += 1;
     }
 
     if archives.is_empty() {
@@ -132,45 +119,31 @@ fn run_compress(args: &[String]) -> Result<i32, String> {
     let mut verbose = false;
     let mut positional: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-p" | "--password" => {
-                i += 1;
-                password = Some(
-                    args.get(i)
-                        .ok_or_else(|| "--password requires a value".to_string())?
-                        .clone(),
-                );
+            Short('p') | Long("password") => {
+                password = Some(next_str(&mut parser, "--password requires a value")?);
             }
-            "-l" | "--level" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "--level requires a number".to_string())?;
+            Short('l') | Long("level") => {
+                let v = next_str(&mut parser, "--level requires a number")?;
                 level = Some(
                     v.parse()
                         .map_err(|_| format!("invalid --level value: '{v}'"))?,
                 );
             }
-            "-x" | "--exclude" => {
-                i += 1;
-                excludes.push(
-                    args.get(i)
-                        .ok_or_else(|| "--exclude requires a pattern".to_string())?
-                        .clone(),
-                );
+            Short('x') | Long("exclude") => {
+                excludes.push(next_str(&mut parser, "--exclude requires a pattern")?);
             }
-            "-y" | "--yes" | "-q" | "--quiet" => {}
-            "-v" | "--verbose" => verbose = true,
-            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
-            val => positional.push(val.to_string()),
+            Short('y') | Long("yes") | Short('q') | Long("quiet") => {}
+            Short('v') | Long("verbose") => verbose = true,
+            Value(val) => positional.push(val.string().map_err(|e| e.to_string())?),
+            other => return Err(other.unexpected().to_string()),
         }
-        i += 1;
     }
 
     if positional.len() < 2 {
@@ -196,35 +169,24 @@ fn run_list(args: &[String]) -> Result<i32, String> {
     let mut json = false;
     let mut archive_path: Option<String> = None;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-p" | "--password" => {
-                i += 1;
-                password = Some(
-                    args.get(i)
-                        .ok_or_else(|| "--password requires a value".to_string())?
-                        .clone(),
-                );
+            Short('p') | Long("password") => {
+                password = Some(next_str(&mut parser, "--password requires a value")?);
             }
-            "-e" | "--encoding" => {
-                i += 1;
-                encoding = Some(
-                    args.get(i)
-                        .ok_or_else(|| "--encoding requires a value".to_string())?
-                        .clone(),
-                );
+            Short('e') | Long("encoding") => {
+                encoding = Some(next_str(&mut parser, "--encoding requires a value")?);
             }
-            "--json" | "-j" => json = true,
-            "-t" | "--tree" => {}
-            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
-            val => archive_path = Some(val.to_string()),
+            Long("json") | Short('j') => json = true,
+            Short('t') | Long("tree") => {}
+            Value(val) => archive_path = Some(val.string().map_err(|e| e.to_string())?),
+            other => return Err(other.unexpected().to_string()),
         }
-        i += 1;
     }
 
     let path = archive_path.ok_or_else(|| "missing archive path".to_string())?;
@@ -253,29 +215,18 @@ fn run_cat(args: &[String]) -> Result<i32, String> {
     let mut encoding: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-p" | "--password" => {
-                i += 1;
-                password = Some(
-                    args.get(i)
-                        .ok_or_else(|| "--password requires a value".to_string())?
-                        .clone(),
-                );
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('p') | Long("password") => {
+                password = Some(next_str(&mut parser, "--password requires a value")?);
             }
-            "-e" | "--encoding" => {
-                i += 1;
-                encoding = Some(
-                    args.get(i)
-                        .ok_or_else(|| "--encoding requires a value".to_string())?
-                        .clone(),
-                );
+            Short('e') | Long("encoding") => {
+                encoding = Some(next_str(&mut parser, "--encoding requires a value")?);
             }
-            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
-            val => positional.push(val.to_string()),
+            Value(val) => positional.push(val.string().map_err(|e| e.to_string())?),
+            other => return Err(other.unexpected().to_string()),
         }
-        i += 1;
     }
 
     if positional.len() != 2 {

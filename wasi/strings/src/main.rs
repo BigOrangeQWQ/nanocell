@@ -1,3 +1,4 @@
+use lexopt::prelude::*;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::process;
@@ -115,211 +116,115 @@ fn validate_unicode_method(raw: &str) -> Result<(), String> {
     }
 }
 
+fn next_str(parser: &mut lexopt::Parser) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|e| e.to_string())?
+        .string()
+        .map_err(|e| e.to_string())
+}
+
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut opts = Options::default();
-    let mut i = 0;
-    let mut end_of_flags = false;
 
-    while i < args.len() {
-        let arg = &args[i];
-        if !end_of_flags && arg == "--" {
-            end_of_flags = true;
-            i += 1;
+    // Normalize legacy `-<number>` -> `-n <number>` and standalone `-` -> `-a` before `--`
+    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
+    let mut seen_dd = false;
+    let mut expect_val = false;
+    for arg in args {
+        if expect_val {
+            normalized.push(arg.clone());
+            expect_val = false;
             continue;
         }
-
-        // In GNU binutils strings, standalone `-` acts as `-a` (scan entire file)
-        // and does not count as a filename operand; if no filenames are provided,
-        // stdin is scanned.
-        if arg == "-" {
-            i += 1;
+        if seen_dd {
+            normalized.push(arg.clone());
             continue;
         }
-
-        if !end_of_flags && arg.starts_with("--") {
-            if arg == "--all" || arg == "--data" {
-                // Full scan is always used in this raw-byte implementation.
-            } else if arg == "--print-file-name" {
-                opts.print_filename = true;
-            } else if arg == "--include-all-whitespace" {
-                opts.include_all_whitespace = true;
-            } else if arg == "--help" {
-                opts.show_help = true;
-                return Ok(opts);
-            } else if arg == "--version" {
-                opts.show_version = true;
-                return Ok(opts);
-            } else if let Some(v) = arg.strip_prefix("--bytes=") {
-                opts.min_len = parse_min_len(v)?;
-            } else if arg == "--bytes" {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "option '--bytes' requires an argument".to_string())?;
-                opts.min_len = parse_min_len(v)?;
-            } else if let Some(v) = arg.strip_prefix("--radix=") {
-                opts.radix = parse_radix(v)?;
-            } else if arg == "--radix" {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "option '--radix' requires an argument".to_string())?;
-                opts.radix = parse_radix(v)?;
-            } else if let Some(v) = arg.strip_prefix("--encoding=") {
-                opts.encoding = parse_encoding(v)?;
-            } else if arg == "--encoding" {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "option '--encoding' requires an argument".to_string())?;
-                opts.encoding = parse_encoding(v)?;
-            } else if let Some(v) = arg.strip_prefix("--output-separator=") {
-                opts.separator = v.as_bytes().to_vec();
-            } else if arg == "--output-separator" {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "option '--output-separator' requires an argument".to_string())?;
-                opts.separator = v.as_bytes().to_vec();
-            } else if arg.starts_with("--target=") {
-                // Accepted for GNU CLI compatibility.
-            } else if arg == "--target" {
-                i += 1;
-                if i >= args.len() {
-                    return Err("option '--target' requires an argument".to_string());
-                }
-            } else if let Some(v) = arg.strip_prefix("--unicode=") {
-                validate_unicode_method(v)?;
-            } else if arg == "--unicode" {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "option '--unicode' requires an argument".to_string())?;
-                validate_unicode_method(v)?;
-            } else {
-                return Err(format!("unrecognized option '{arg}'"));
-            }
-            i += 1;
-            continue;
-        }
-
-        if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
+        if arg == "--" {
+            seen_dd = true;
+            normalized.push(arg.clone());
+        } else if arg == "-" {
+            // In GNU binutils strings, standalone `-` acts as `-a` (scan entire file)
+            // and does not count as a filename operand; if no filenames are provided,
+            // stdin is scanned.
+            normalized.push("-a".to_string());
+        } else if matches!(
+            arg.as_str(),
+            "--bytes" | "--radix" | "--encoding" | "--output-separator" | "--target" | "--unicode"
+        ) {
+            normalized.push(arg.clone());
+            expect_val = true;
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
             let body = &arg[1..];
-            // Legacy `-<number>` syntax (e.g. `strings -6 file`)
             if body.bytes().all(|b| b.is_ascii_digit()) {
-                opts.min_len = parse_min_len(body)?;
-                i += 1;
+                normalized.push("-n".to_string());
+                normalized.push(body.to_string());
                 continue;
             }
-
-            let mut chars = body.chars().peekable();
+            let mut chars = body.chars();
             while let Some(ch) = chars.next() {
-                match ch {
-                    'a' | 'd' => {}
-                    'f' => opts.print_filename = true,
-                    'o' => opts.radix = Radix::Octal,
-                    'w' => opts.include_all_whitespace = true,
-                    'h' | 'H' => {
-                        opts.show_help = true;
-                        return Ok(opts);
+                if matches!(ch, 'n' | 't' | 'e' | 's' | 'T' | 'U') {
+                    if chars.next().is_none() {
+                        expect_val = true;
                     }
-                    'v' | 'V' => {
-                        opts.show_version = true;
-                        return Ok(opts);
-                    }
-                    'n' => {
-                        let rest: String = chars.collect();
-                        let val = if !rest.is_empty() {
-                            rest
-                        } else {
-                            i += 1;
-                            args.get(i)
-                                .ok_or_else(|| "option requires an argument -- 'n'".to_string())?
-                                .clone()
-                        };
-                        opts.min_len = parse_min_len(&val)?;
-                        break;
-                    }
-                    't' => {
-                        let rest: String = chars.collect();
-                        let val = if !rest.is_empty() {
-                            rest
-                        } else {
-                            i += 1;
-                            args.get(i)
-                                .ok_or_else(|| "option requires an argument -- 't'".to_string())?
-                                .clone()
-                        };
-                        opts.radix = parse_radix(&val)?;
-                        break;
-                    }
-                    'e' => {
-                        let rest: String = chars.collect();
-                        let val = if !rest.is_empty() {
-                            rest
-                        } else {
-                            i += 1;
-                            args.get(i)
-                                .ok_or_else(|| "option requires an argument -- 'e'".to_string())?
-                                .clone()
-                        };
-                        opts.encoding = parse_encoding(&val)?;
-                        break;
-                    }
-                    's' => {
-                        let rest: String = chars.collect();
-                        let val = if !rest.is_empty() {
-                            rest
-                        } else {
-                            i += 1;
-                            args.get(i)
-                                .ok_or_else(|| "option requires an argument -- 's'".to_string())?
-                                .clone()
-                        };
-                        opts.separator = val.into_bytes();
-                        break;
-                    }
-                    'T' => {
-                        let rest: String = chars.collect();
-                        if rest.is_empty() {
-                            i += 1;
-                            if i >= args.len() {
-                                return Err("option requires an argument -- 'T'".to_string());
-                            }
-                        }
-                        break;
-                    }
-                    'U' => {
-                        let rest: String = chars.collect();
-                        let val = if !rest.is_empty() {
-                            rest
-                        } else {
-                            i += 1;
-                            args.get(i)
-                                .ok_or_else(|| "option requires an argument -- 'U'".to_string())?
-                                .clone()
-                        };
-                        validate_unicode_method(&val)?;
-                        break;
-                    }
-                    '0'..='9' => {
-                        let mut num = String::new();
-                        num.push(ch);
-                        for c in chars.by_ref() {
-                            num.push(c);
-                        }
-                        opts.min_len = parse_min_len(&num)?;
-                        break;
-                    }
-                    other => return Err(format!("invalid option -- '{other}'")),
+                    break;
                 }
             }
-            i += 1;
-            continue;
+            normalized.push(arg.clone());
+        } else {
+            normalized.push(arg.clone());
         }
+    }
 
-        opts.files.push(arg.clone());
-        i += 1;
+    let mut parser = lexopt::Parser::from_args(normalized);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('a') | Short('d') | Long("all") | Long("data") => {
+                // Full scan is always used in this raw-byte implementation.
+            }
+            Short('f') | Long("print-file-name") => opts.print_filename = true,
+            Short('o') => opts.radix = Radix::Octal,
+            Short('w') | Long("include-all-whitespace") => opts.include_all_whitespace = true,
+            Short('h') | Short('H') | Long("help") => {
+                opts.show_help = true;
+                return Ok(opts);
+            }
+            Short('v') | Short('V') | Long("version") => {
+                opts.show_version = true;
+                return Ok(opts);
+            }
+            Short('n') | Long("bytes") => {
+                opts.min_len = parse_min_len(&next_str(&mut parser)?)?;
+            }
+            Short('t') | Long("radix") => {
+                opts.radix = parse_radix(&next_str(&mut parser)?)?;
+            }
+            Short('e') | Long("encoding") => {
+                opts.encoding = parse_encoding(&next_str(&mut parser)?)?;
+            }
+            Short('s') | Long("output-separator") => {
+                opts.separator = next_str(&mut parser)?.into_bytes();
+            }
+            Short('T') | Long("target") => {
+                // Accepted for GNU CLI compatibility.
+                let _ = next_str(&mut parser)?;
+            }
+            Short('U') | Long("unicode") => {
+                validate_unicode_method(&next_str(&mut parser)?)?;
+            }
+            Short(ch @ '0'..='9') => {
+                let mut num = String::from(ch);
+                if let Some(rest) = parser.optional_value() {
+                    num.push_str(&rest.string().map_err(|e| e.to_string())?);
+                }
+                opts.min_len = parse_min_len(&num)?;
+            }
+            Value(val) => {
+                opts.files.push(val.string().map_err(|e| e.to_string())?);
+            }
+            other => return Err(other.unexpected().to_string()),
+        }
     }
 
     Ok(opts)

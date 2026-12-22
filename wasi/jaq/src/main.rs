@@ -8,6 +8,7 @@ use jaq_all::{
     },
     load,
 };
+use lexopt::prelude::*;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::path::Path;
@@ -97,7 +98,6 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
     let mut explicit_to: Option<Format> = None;
     let mut filter_str: Option<String> = None;
     let mut files: Vec<String> = Vec::new();
-    let mut end_of_flags = false;
     let mut pos_mode = ArgPosMode::Files;
 
     // Preserve insertion order for both variable bindings and `$ARGS`
@@ -129,205 +129,156 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
         0
     };
 
-    let mut args = raw_args[start_idx..].iter().cloned().peekable();
-    while let Some(arg) = args.next() {
-        if !end_of_flags && arg == "--" {
-            end_of_flags = true;
-            continue;
-        }
-
-        if !end_of_flags && arg.starts_with("--") {
-            if let Some(v) = arg.strip_prefix("--from=").or_else(|| arg.strip_prefix("--input-format=")) {
-                explicit_from = Some(parse_format_name(v)?);
-                continue;
+    let mut parser = lexopt::Parser::from_args(&raw_args[start_idx..]);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('r') | Long("raw-output") => raw_output = true,
+            Short('j') | Long("join-output") => {
+                raw_output = true;
+                join_output = true;
             }
-            if let Some(v) = arg.strip_prefix("--to=").or_else(|| arg.strip_prefix("--output-format=")) {
-                explicit_to = Some(parse_format_name(v)?);
-                continue;
+            Short('c') | Long("compact-output") => compact = true,
+            Short('n') | Long("null-input") => null_input = true,
+            Short('R') | Long("raw-input") => raw_input = true,
+            Short('s') | Long("slurp") => slurp = true,
+            Short('e') | Long("exit-status") => exit_status = true,
+            Short('S') | Long("sort-keys") => sort_keys = true,
+            Short('i') | Long("in-place") | Long("inplace") => in_place = true,
+            Short('y') if is_yq => explicit_to = Some(Format::Yaml),
+            Short('t') if is_tomlq => explicit_to = Some(Format::Toml),
+            Short('x') if is_xq => explicit_to = Some(Format::Xml),
+            Short('p') | Long("from") | Long("input-format") => {
+                let v = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                explicit_from = Some(parse_format_name(&v)?);
             }
-            match arg.as_str() {
-                "--raw-output" => raw_output = true,
-                "--join-output" => {
-                    raw_output = true;
-                    join_output = true;
-                }
-                "--compact-output" => compact = true,
-                "--null-input" => null_input = true,
-                "--raw-input" => raw_input = true,
-                "--slurp" => slurp = true,
-                "--exit-status" => exit_status = true,
-                "--sort-keys" => sort_keys = true,
-                "--in-place" | "--inplace" => in_place = true,
-                "--from" | "--input-format" => {
-                    let v = args
-                        .next()
-                        .ok_or_else(|| format!("{arg} takes 1 parameter"))?;
-                    explicit_from = Some(parse_format_name(&v)?);
-                }
-                "--to" | "--output-format" => {
-                    let v = args
-                        .next()
-                        .ok_or_else(|| format!("{arg} takes 1 parameter"))?;
-                    explicit_to = Some(parse_format_name(&v)?);
-                }
-                "--from-file" => {
-                    let path = args
-                        .next()
-                        .ok_or_else(|| "--from-file takes 1 parameter".to_string())?;
-                    let content = fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not open {path}: {e}"))?;
-                    filter_str = Some(content);
-                }
-                "--arg" => {
-                    let name = args
-                        .next()
-                        .ok_or_else(|| "--arg takes two parameters (e.g. --arg varname value)".to_string())?;
-                    let val = args
-                        .next()
-                        .ok_or_else(|| "--arg takes two parameters (e.g. --arg varname value)".to_string())?;
-                    bind_var(name, Val::from(val), true);
-                }
-                "--argjson" => {
-                    let name = args
-                        .next()
-                        .ok_or_else(|| "--argjson takes two parameters (e.g. --argjson varname text)".to_string())?;
-                    let raw = args
-                        .next()
-                        .ok_or_else(|| "--argjson takes two parameters (e.g. --argjson varname text)".to_string())?;
-                    let val = parse_single_json(&raw, "--argjson")?;
-                    bind_var(name, val, true);
-                }
-                "--rawfile" => {
-                    let name = args
-                        .next()
-                        .ok_or_else(|| "--rawfile takes two parameters".to_string())?;
-                    let path = args
-                        .next()
-                        .ok_or_else(|| "--rawfile takes two parameters".to_string())?;
-                    let content = fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not open {path}: {e}"))?;
-                    bind_var(name, Val::from(content), false);
-                }
-                "--slurpfile" => {
-                    let name = args
-                        .next()
-                        .ok_or_else(|| "--slurpfile takes two parameters".to_string())?;
-                    let path = args
-                        .next()
-                        .ok_or_else(|| "--slurpfile takes two parameters".to_string())?;
-                    let f = File::open(&path)
-                        .map_err(|e| format!("Could not open {path}: {e}"))?;
-                    let mut arr: Vec<Val> = Vec::new();
-                    for item in fmts::read::json::read_many(BufReader::new(f)) {
-                        arr.push(item.map_err(|e| e.to_string())?);
-                    }
-                    bind_var(name, Val::Arr(arr.into()), false);
-                }
-                "--args" => {
-                    pos_mode = ArgPosMode::Args;
-                }
-                "--jsonargs" => {
-                    pos_mode = ArgPosMode::JsonArgs;
-                }
-                "--help" => {
-                    println!(
-                        "Usage: {prog} [OPTIONS] FILTER [FILE...]\n\n\
-                         Options:\n\
-                         \x20 -i, --in-place          edit input file(s) in-place\n\
-                         \x20 -p, --from=FMT          input format (json|yaml|toml|xml|csv|tsv|cbor|raw)\n\
-                         \x20 -o, --to=FMT            output format (json|yaml|toml|xml|csv|tsv|cbor|raw)\n\
-                         \x20 -r, --raw-output        output strings without quotes\n\
-                         \x20 -c, --compact-output    compact JSON output\n\
-                         \x20 -s, --slurp             read all inputs into an array\n\
-                         \x20 -n, --null-input        do not read input\n\
-                         \x20 -R, --raw-input         read lines as strings\n\
-                         \x20 -S, --sort-keys         sort object keys\n\
-                         \x20 -e, --exit-status       set exit code based on output\n\
-                         \x20 --arg NAME VALUE        bind string variable\n\
-                         \x20 --argjson NAME JSON     bind JSON variable"
-                    );
-                    return Ok(0);
-                }
-                other => return Err(format!("unknown option: {other}")),
+            Short('o') | Long("to") | Long("output-format") => {
+                let v = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                explicit_to = Some(parse_format_name(&v)?);
             }
-            continue;
-        }
-
-        if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
-            let mut chars = arg[1..].chars().peekable();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    'r' => raw_output = true,
-                    'j' => {
-                        raw_output = true;
-                        join_output = true;
+            Short('f') | Long("from-file") => {
+                let path = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                let content = fs::read_to_string(&path)
+                    .map_err(|e| format!("Could not open {path}: {e}"))?;
+                filter_str = Some(content);
+            }
+            Long("arg") => {
+                let name = parser
+                    .value()
+                    .map_err(|_| "--arg takes two parameters (e.g. --arg varname value)".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                let val = parser
+                    .value()
+                    .map_err(|_| "--arg takes two parameters (e.g. --arg varname value)".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                bind_var(name, Val::from(val), true);
+            }
+            Long("argjson") => {
+                let name = parser
+                    .value()
+                    .map_err(|_| {
+                        "--argjson takes two parameters (e.g. --argjson varname text)".to_string()
+                    })?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                let raw = parser
+                    .value()
+                    .map_err(|_| {
+                        "--argjson takes two parameters (e.g. --argjson varname text)".to_string()
+                    })?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                let val = parse_single_json(&raw, "--argjson")?;
+                bind_var(name, val, true);
+            }
+            Long("rawfile") => {
+                let name = parser
+                    .value()
+                    .map_err(|_| "--rawfile takes two parameters".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                let path = parser
+                    .value()
+                    .map_err(|_| "--rawfile takes two parameters".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                let content = fs::read_to_string(&path)
+                    .map_err(|e| format!("Could not open {path}: {e}"))?;
+                bind_var(name, Val::from(content), false);
+            }
+            Long("slurpfile") => {
+                let name = parser
+                    .value()
+                    .map_err(|_| "--slurpfile takes two parameters".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                let path = parser
+                    .value()
+                    .map_err(|_| "--slurpfile takes two parameters".to_string())?
+                    .string()
+                    .map_err(|e| e.to_string())?;
+                let f =
+                    File::open(&path).map_err(|e| format!("Could not open {path}: {e}"))?;
+                let mut arr: Vec<Val> = Vec::new();
+                for item in fmts::read::json::read_many(BufReader::new(f)) {
+                    arr.push(item.map_err(|e| e.to_string())?);
+                }
+                bind_var(name, Val::Arr(arr.into()), false);
+            }
+            Long("args") => pos_mode = ArgPosMode::Args,
+            Long("jsonargs") => pos_mode = ArgPosMode::JsonArgs,
+            Long("help") => {
+                println!(
+                    "Usage: {prog} [OPTIONS] FILTER [FILE...]\n\n\
+                     Options:\n\
+                     \x20 -i, --in-place          edit input file(s) in-place\n\
+                     \x20 -p, --from=FMT          input format (json|yaml|toml|xml|csv|tsv|cbor|raw)\n\
+                     \x20 -o, --to=FMT            output format (json|yaml|toml|xml|csv|tsv|cbor|raw)\n\
+                     \x20 -r, --raw-output        output strings without quotes\n\
+                     \x20 -c, --compact-output    compact JSON output\n\
+                     \x20 -s, --slurp             read all inputs into an array\n\
+                     \x20 -n, --null-input        do not read input\n\
+                     \x20 -R, --raw-input         read lines as strings\n\
+                     \x20 -S, --sort-keys         sort object keys\n\
+                     \x20 -e, --exit-status       set exit code based on output\n\
+                     \x20 --arg NAME VALUE        bind string variable\n\
+                     \x20 --argjson NAME JSON     bind JSON variable"
+                );
+                return Ok(0);
+            }
+            Short('h') => {
+                println!("Usage: {prog} [OPTIONS] FILTER [FILE...]");
+                return Ok(0);
+            }
+            Value(val) => {
+                let s = val.string().map_err(|e| e.to_string())?;
+                if filter_str.is_none() {
+                    filter_str = Some(s);
+                } else {
+                    match pos_mode {
+                        ArgPosMode::Files => files.push(s),
+                        ArgPosMode::Args => positional_args.push(Val::from(s)),
+                        ArgPosMode::JsonArgs => {
+                            let v = parse_single_json(&s, "--jsonargs")?;
+                            positional_args.push(v);
+                        }
                     }
-                    'c' => compact = true,
-                    'n' => null_input = true,
-                    'R' => raw_input = true,
-                    's' => slurp = true,
-                    'e' => exit_status = true,
-                    'S' => sort_keys = true,
-                    'i' => in_place = true,
-                    'y' if is_yq => explicit_to = Some(Format::Yaml),
-                    't' if is_tomlq => explicit_to = Some(Format::Toml),
-                    'x' if is_xq => explicit_to = Some(Format::Xml),
-                    'p' => {
-                        let rest: String = chars.collect();
-                        let val = if rest.is_empty() {
-                            args.next()
-                                .ok_or_else(|| "-p takes 1 format parameter".to_string())?
-                        } else {
-                            rest
-                        };
-                        explicit_from = Some(parse_format_name(&val)?);
-                        break;
-                    }
-                    'o' => {
-                        let rest: String = chars.collect();
-                        let val = if rest.is_empty() {
-                            args.next()
-                                .ok_or_else(|| "-o takes 1 format parameter".to_string())?
-                        } else {
-                            rest
-                        };
-                        explicit_to = Some(parse_format_name(&val)?);
-                        break;
-                    }
-                    'f' => {
-                        let rest: String = chars.collect();
-                        let path = if rest.is_empty() {
-                            args.next()
-                                .ok_or_else(|| "-f takes 1 parameter".to_string())?
-                        } else {
-                            rest
-                        };
-                        let content = fs::read_to_string(&path)
-                            .map_err(|e| format!("Could not open {path}: {e}"))?;
-                        filter_str = Some(content);
-                        break;
-                    }
-                    'h' => {
-                        println!("Usage: {prog} [OPTIONS] FILTER [FILE...]");
-                        return Ok(0);
-                    }
-                    other => return Err(format!("unknown option: -{other}")),
                 }
             }
-            continue;
-        }
-
-        if filter_str.is_none() {
-            filter_str = Some(arg);
-        } else {
-            match pos_mode {
-                ArgPosMode::Files => files.push(arg),
-                ArgPosMode::Args => positional_args.push(Val::from(arg)),
-                ArgPosMode::JsonArgs => {
-                    let v = parse_single_json(&arg, "--jsonargs")?;
-                    positional_args.push(v);
-                }
-            }
+            other => return Err(other.unexpected().to_string()),
         }
     }
 
