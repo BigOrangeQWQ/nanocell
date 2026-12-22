@@ -1,24 +1,34 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::buffer::{bytes_from_raw, str_from_raw};
 use crate::*;
 
+struct TestCallbackCtx {
+    session: *const NanocellSessionHandle,
+    saw_cancel: AtomicBool,
+}
+
+unsafe impl Send for TestCallbackCtx {}
+unsafe impl Sync for TestCallbackCtx {}
+
 extern "C" fn test_ptc_cb(
-    _ud: *mut c_void,
+    ud: *mut c_void,
     meta_ptr: *const u8,
     meta_len: usize,
     _bin_ptr: *const u8,
     _bin_len: usize,
+    cancel_token: *const NanocellCancelToken,
     reply_sink: *mut NanocellReplySink,
 ) {
+    assert_eq!(unsafe { nanocell_cancel_is_requested(cancel_token) }, 0);
     let meta = unsafe { str_from_raw(meta_ptr, meta_len) }.unwrap();
     let val: serde_json::Value = serde_json::from_str(meta).unwrap();
-    match val["tool"].as_str().unwrap_or("") {
+    match val["name"].as_str().unwrap_or("") {
         "bin_echo" => {
             let data = [0x89u8, 0x50, 0x4E, 0x47];
             unsafe {
-                // Empty media type must fall back to "application/octet-stream".
                 nanocell_reply_set_binary(
                     reply_sink,
                     std::ptr::null(),
@@ -40,8 +50,21 @@ extern "C" fn test_ptc_cb(
                 nanocell_reply_set_text(reply_sink, reply.as_ptr(), reply.len());
             }
         }
+        "reentrant_mount" => {
+            let ctx = unsafe { &*(ud as *const TestCallbackCtx) };
+            let spec = br#"{"kind":"virtualFiles","guestPath":"/reentrant","files":{"ok.txt":"mounted-inside-callback"}}"#;
+            let mut err = NanocellBuffer::empty();
+            let rc = unsafe {
+                nanocell_session_mount(ctx.session, spec.as_ptr(), spec.len(), &mut err)
+            };
+            assert_eq!(rc, NANOCELL_OK, "reentrant mount failed");
+            unsafe { nanocell_buffer_free(err) };
+            let reply = br#"{"mounted":"/reentrant"}"#;
+            unsafe {
+                nanocell_reply_set_json(reply_sink, reply.as_ptr(), reply.len());
+            }
+        }
         _ => unsafe {
-            // Null/empty error must fall back to "host tool error".
             nanocell_reply_set_error(reply_sink, std::ptr::null(), 0);
         },
     }
@@ -53,10 +76,10 @@ extern "C" fn slow_user_data_cb(
     _meta_len: usize,
     _bin_ptr: *const u8,
     _bin_len: usize,
+    _cancel_token: *const NanocellCancelToken,
     reply_sink: *mut NanocellReplySink,
 ) {
     std::thread::sleep(std::time::Duration::from_millis(80));
-    // SAFETY: `ud` points to an `AtomicBool` freed only after `nanocell_session_destroy`.
     let flag = unsafe { &*(ud as *const AtomicBool) };
     assert!(
         flag.load(Ordering::SeqCst),
@@ -77,7 +100,6 @@ extern "C" fn cancel_aware_ptc_cb(
     cancel_token: *const NanocellCancelToken,
     reply_sink: *mut NanocellReplySink,
 ) {
-    // SAFETY: `ud` points to an `AtomicBool` freed only after `nanocell_session_destroy`.
     let observed = unsafe { &*(ud as *const AtomicBool) };
     for _ in 0..200 {
         if unsafe { nanocell_cancel_is_requested(cancel_token) } != 0 {
@@ -99,7 +121,6 @@ extern "C" fn cancel_aware_staged_cb(
     cancel_token: *const NanocellCancelToken,
     reply_sink: *mut NanocellReplySink,
 ) {
-    // SAFETY: `ud` points to an `AtomicBool` freed only after `nanocell_session_destroy`.
     let observed = unsafe { &*(ud as *const AtomicBool) };
     for _ in 0..200 {
         if unsafe { nanocell_cancel_is_requested(cancel_token) } != 0 {
@@ -114,30 +135,137 @@ extern "C" fn cancel_aware_staged_cb(
     unsafe { nanocell_reply_set_json(reply_sink, reply.as_ptr(), reply.len()) };
 }
 
-#[test]
-fn c_abi_end_to_end_session_ptc_vfs_and_safety_guards() {
-    assert_eq!(nanocell_ffi_abi_version(), NANOCELL_FFI_ABI_VERSION);
-    let caps_buf = nanocell_ffi_capabilities_json();
-    unsafe {
-        let caps: serde_json::Value =
-            serde_json::from_str(str_from_raw(caps_buf.ptr, caps_buf.len).unwrap()).unwrap();
-        nanocell_buffer_free(caps_buf);
-        assert_eq!(caps["abiVersion"], NANOCELL_FFI_ABI_VERSION);
-        assert_eq!(caps["crateVersion"], env!("CARGO_PKG_VERSION"));
-        assert_ne!(caps["targetTriple"], "unknown");
-        assert_ne!(caps["buildProfile"], "unknown");
+struct StreamCollector {
+    stdout: Mutex<Vec<u8>>,
+    stderr: Mutex<Vec<u8>>,
+    chunks: AtomicUsize,
+}
+
+extern "C" fn stream_collect_cb(
+    ud: *mut c_void,
+    stream_id: u8,
+    chunk_ptr: *const u8,
+    chunk_len: usize,
+) {
+    let col = unsafe { &*(ud as *const StreamCollector) };
+    let bytes = unsafe { bytes_from_raw(chunk_ptr, chunk_len) }.unwrap_or(&[]);
+    col.chunks.fetch_add(1, Ordering::SeqCst);
+    if stream_id == NANOCELL_STREAM_STDOUT {
+        col.stdout.lock().unwrap().extend_from_slice(bytes);
+    } else if stream_id == NANOCELL_STREAM_STDERR {
+        col.stderr.lock().unwrap().extend_from_slice(bytes);
     }
+}
+
+extern "C" fn audit_collect_cb(ud: *mut c_void, ptr: *const u8, len: usize) {
+    let list = unsafe { &*(ud as *const Mutex<Vec<serde_json::Value>>) };
+    if let Ok(s) = unsafe { str_from_raw(ptr, len) }
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(s)
+    {
+        list.lock().unwrap().push(v);
+    }
+}
+
+extern "C" fn cli_test_cb(
+    ud: *mut c_void,
+    req_ptr: *const u8,
+    req_len: usize,
+    stdin_ptr: *const u8,
+    stdin_len: usize,
+    cancel_token: *const NanocellCancelToken,
+    reply_sink: *mut NanocellCliReplySink,
+) {
+    let ctx = unsafe { &*(ud as *const TestCallbackCtx) };
+    let raw = unsafe { str_from_raw(req_ptr, req_len) }.unwrap();
+    let req: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let stdin = unsafe { bytes_from_raw(stdin_ptr, stdin_len) }.unwrap();
+    match req["command"].as_str().unwrap_or("") {
+        "cli-echo" => {
+            let mut out = b"ECHO:".to_vec();
+            out.extend_from_slice(stdin);
+            unsafe {
+                nanocell_cli_reply_set(reply_sink, 0, out.as_ptr(), out.len(), std::ptr::null(), 0);
+            }
+        }
+        "cli-mount" => {
+            let spec = br#"{"kind":"virtualFiles","guestPath":"/cli_mounted","files":{"hi.txt":"from-cli-cb"}}"#;
+            let mut err = NanocellBuffer::empty();
+            let rc = unsafe {
+                nanocell_session_mount(ctx.session, spec.as_ptr(), spec.len(), &mut err)
+            };
+            unsafe { nanocell_buffer_free(err) };
+            let out = if rc == NANOCELL_OK { b"MOUNTED\n".as_slice() } else { b"ERR\n".as_slice() };
+            unsafe {
+                nanocell_cli_reply_set(reply_sink, rc, out.as_ptr(), out.len(), std::ptr::null(), 0);
+            }
+        }
+        "cli-hang" => {
+            for _ in 0..200 {
+                if unsafe { nanocell_cancel_is_requested(cancel_token) } != 0 {
+                    ctx.saw_cancel.store(true, Ordering::SeqCst);
+                    let err_msg = b"cli-cancelled\n";
+                    unsafe {
+                        nanocell_cli_reply_set(
+                            reply_sink,
+                            130,
+                            std::ptr::null(),
+                            0,
+                            err_msg.as_ptr(),
+                            err_msg.len(),
+                        );
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_buf_json(buf: NanocellBuffer) -> serde_json::Value {
+    let v = unsafe {
+        let s = str_from_raw(buf.ptr, buf.len).unwrap();
+        serde_json::from_str::<serde_json::Value>(s).unwrap()
+    };
+    unsafe { nanocell_buffer_free(buf) };
+    v
+}
+
+#[test]
+fn c_abi_v2_capabilities_errors_full_vfs_and_ptc_reentrancy() {
+    assert_eq!(nanocell_ffi_abi_version(), 2);
+    let caps = parse_buf_json(nanocell_ffi_capabilities_json());
+    assert_eq!(caps["abiVersion"], 2);
+    assert_eq!(caps["hostMounts"], true);
+    assert_eq!(caps["overlayCow"], true);
+    assert_eq!(caps["snapshots"], true);
+    assert_eq!(caps["streamingOutput"], true);
+    assert_eq!(caps["shellCommands"], true);
+    assert_eq!(caps["shellInterpreters"], true);
+    assert_eq!(caps["audit"], true);
+    assert_eq!(caps["customDevices"], false);
+
     unsafe {
         let mut err = NanocellBuffer::empty();
         let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
         assert!(!rt.is_null());
-        nanocell_buffer_free(err);
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
 
-        let mut err = NanocellBuffer::empty();
         let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
         assert!(!sess.is_null());
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
 
-        // 1. Reject `(NULL, len > 0)` instead of silently truncating to empty
+        let audit_events = Box::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let audit_ud = (&*audit_events as *const Mutex<Vec<serde_json::Value>>
+            as *mut Mutex<Vec<serde_json::Value>>)
+            .cast::<c_void>();
+        assert_eq!(
+            nanocell_session_set_audit_handler(sess, Some(audit_collect_cb), audit_ud),
+            NANOCELL_OK
+        );
+
+        // Structured INVALID_ARG error on unknown flag bits and `(NULL, len > 0)`
         let path = b"/work/guard.txt";
         assert_eq!(
             nanocell_session_vfs_write(
@@ -145,202 +273,472 @@ fn c_abi_end_to_end_session_ptc_vfs_and_safety_guards() {
                 path.as_ptr(),
                 path.len(),
                 std::ptr::null(),
-                16,
-                1,
-                &mut err
-            ),
-            NANOCELL_ERR
-        );
-        assert!(!err.ptr.is_null());
-        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
-
-        // 2. Reject empty or NUL-terminated path in vfs_rm (must NOT wipe /work)
-        let keep = b"/work/keep.txt";
-        let keep_data = b"safe";
-        assert_eq!(
-            nanocell_session_vfs_write(
-                sess,
-                keep.as_ptr(),
-                keep.len(),
-                keep_data.as_ptr(),
-                keep_data.len(),
-                1,
-                &mut err
-            ),
-            NANOCELL_OK
-        );
-        let bad_nul = b"tmp.txt\0";
-        assert_eq!(
-            nanocell_session_vfs_rm(sess, bad_nul.as_ptr(), bad_nul.len(), 1, 1, &mut err),
-            NANOCELL_ERR
-        );
-        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
-        assert_eq!(
-            nanocell_session_vfs_rm(sess, std::ptr::null(), 0, 1, 1, &mut err),
-            NANOCELL_ERR
-        );
-        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
-
-        // 3. Empty file read returns NULL ptr (never dangling 0x1)
-        let empty_path = b"/work/empty.bin";
-        assert_eq!(
-            nanocell_session_vfs_write(
-                sess,
-                empty_path.as_ptr(),
-                empty_path.len(),
-                std::ptr::null(),
+                8,
                 0,
-                1,
+                NANOCELL_VFS_FLAG_NONE,
+                &mut err
+            ),
+            NANOCELL_ERR_INVALID_ARG
+        );
+        let err_json = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(err_json["kind"], "invalid_arg");
+        assert_eq!(err_json["code"], "INVALID_ARG");
+
+        assert_eq!(
+            nanocell_session_vfs_read(sess, path.as_ptr(), path.len(), 1u32 << 20, &mut err).ptr,
+            std::ptr::null_mut()
+        );
+        let flag_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(flag_err["kind"], "invalid_arg");
+
+        // Policy enforcement + PRIVILEGED bypass
+        let fs_policy =
+            br#"{"defaultAccess":"rw","rules":[{"prefix":"/work/ro","access":"ro"}]}"#;
+        assert_eq!(
+            nanocell_session_set_fs_policy(sess, fs_policy.as_ptr(), fs_policy.len(), &mut err),
+            NANOCELL_OK
+        );
+        let ro_path = b"/work/ro/secret.txt";
+        assert_eq!(
+            nanocell_session_vfs_write(
+                sess,
+                ro_path.as_ptr(),
+                ro_path.len(),
+                b"no".as_ptr(),
+                2,
+                0,
+                NANOCELL_VFS_FLAG_RECURSIVE,
+                &mut err
+            ),
+            NANOCELL_ERR_POLICY
+        );
+        let pol_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(pol_err["kind"], "policy");
+        assert_eq!(pol_err["code"], "EROFS");
+
+        assert_eq!(
+            nanocell_session_vfs_write(
+                sess,
+                ro_path.as_ptr(),
+                ro_path.len(),
+                b"yes".as_ptr(),
+                3,
+                0o600,
+                NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_RECURSIVE,
                 &mut err
             ),
             NANOCELL_OK
         );
-        let empty_buf =
-            nanocell_session_vfs_read(sess, empty_path.as_ptr(), empty_path.len(), &mut err);
+
+        // Full 18 VFS exports smoke: write, append, write_range, truncate, read, read_range,
+        // stat, lstat, exists, list_dir, mkdir, rename, copy, chmod, utimes, link(hard+sym),
+        // readlink, realpath, remove(dir_only/file_only), seed
+        let f1 = b"/work/a.txt";
+        assert_eq!(
+            nanocell_session_vfs_write(
+                sess,
+                f1.as_ptr(),
+                f1.len(),
+                b"hello ".as_ptr(),
+                6,
+                0o644,
+                NANOCELL_VFS_FLAG_NONE,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_vfs_write(
+                sess,
+                f1.as_ptr(),
+                f1.len(),
+                b"world!".as_ptr(),
+                6,
+                0,
+                NANOCELL_VFS_FLAG_APPEND,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let mut written = 0usize;
+        assert_eq!(
+            nanocell_session_vfs_write_range(
+                sess,
+                f1.as_ptr(),
+                f1.len(),
+                6,
+                b"WORLD".as_ptr(),
+                5,
+                NANOCELL_VFS_FLAG_NONE,
+                &mut written,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert_eq!(written, 5);
+        assert_eq!(
+            nanocell_session_vfs_truncate(sess, f1.as_ptr(), f1.len(), 11, 0, &mut err),
+            NANOCELL_OK
+        );
+        let full_buf = nanocell_session_vfs_read(sess, f1.as_ptr(), f1.len(), 0, &mut err);
         assert!(err.ptr.is_null());
-        assert!(empty_buf.ptr.is_null());
-        assert_eq!(empty_buf.len, 0);
-        nanocell_buffer_free(empty_buf);
+        assert_eq!(bytes_from_raw(full_buf.ptr, full_buf.len).unwrap(), b"hello WORLD");
+        nanocell_buffer_free(full_buf);
 
-        // 4. VFS mkdir, stat, list_dir, rm
-        let dir = b"/work/sub";
+        let part_buf =
+            nanocell_session_vfs_read_range(sess, f1.as_ptr(), f1.len(), 6, 5, 0, &mut err);
+        assert_eq!(bytes_from_raw(part_buf.ptr, part_buf.len).unwrap(), b"WORLD");
+        nanocell_buffer_free(part_buf);
+
+        let f_copy = b"/work/b.txt";
         assert_eq!(
-            nanocell_session_vfs_mkdir(sess, dir.as_ptr(), dir.len(), 1, &mut err),
+            nanocell_session_vfs_copy(sess, f1.as_ptr(), f1.len(), f_copy.as_ptr(), f_copy.len(), 0, &mut err),
             NANOCELL_OK
         );
-        let stat_buf = nanocell_session_vfs_stat(sess, keep.as_ptr(), keep.len(), &mut err);
+        let f_ren = b"/work/c.txt";
+        assert_eq!(
+            nanocell_session_vfs_rename(sess, f_copy.as_ptr(), f_copy.len(), f_ren.as_ptr(), f_ren.len(), 0, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_vfs_chmod(sess, f_ren.as_ptr(), f_ren.len(), 0o750, 0, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_vfs_utimes(
+                sess,
+                f_ren.as_ptr(),
+                f_ren.len(),
+                1_700_000_000_000,
+                1_700_000_001_000,
+                0,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let st = parse_buf_json(nanocell_session_vfs_stat(
+            sess,
+            f_ren.as_ptr(),
+            f_ren.len(),
+            0,
+            &mut err,
+        ));
+        assert_eq!(st["mode"].as_u64().unwrap() & 0o777, 0o750);
+        assert_eq!(st["mtimeMs"], 1_700_000_001_000i64);
+
+        let hard = b"/work/c.hard";
+        assert_eq!(
+            nanocell_session_vfs_link(sess, f_ren.as_ptr(), f_ren.len(), hard.as_ptr(), hard.len(), 0, &mut err),
+            NANOCELL_OK
+        );
+        let sym = b"/work/c.sym";
+        assert_eq!(
+            nanocell_session_vfs_link(
+                sess,
+                f_ren.as_ptr(),
+                f_ren.len(),
+                sym.as_ptr(),
+                sym.len(),
+                NANOCELL_VFS_FLAG_SYMLINK,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let lstat = parse_buf_json(nanocell_session_vfs_stat(
+            sess,
+            sym.as_ptr(),
+            sym.len(),
+            NANOCELL_VFS_FLAG_NOFOLLOW,
+            &mut err,
+        ));
+        assert_eq!(lstat["type"], "symlink");
+        let rl = nanocell_session_vfs_readlink(sess, sym.as_ptr(), sym.len(), 0, &mut err);
+        assert_eq!(str_from_raw(rl.ptr, rl.len).unwrap(), "/work/c.txt");
+        nanocell_buffer_free(rl);
+        let rp = nanocell_session_vfs_realpath(sess, sym.as_ptr(), sym.len(), 0, &mut err);
+        assert_eq!(str_from_raw(rp.ptr, rp.len).unwrap(), "/work/c.txt");
+        nanocell_buffer_free(rp);
+
+        // DIR_ONLY / FILE_ONLY remove & mkdir
+        let d = b"/work/dir1/nested";
+        assert_eq!(
+            nanocell_session_vfs_mkdir(
+                sess,
+                d.as_ptr(),
+                d.len(),
+                0o755,
+                NANOCELL_VFS_FLAG_RECURSIVE,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_vfs_remove(
+                sess,
+                d.as_ptr(),
+                d.len(),
+                NANOCELL_VFS_FLAG_DIR_ONLY,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_vfs_remove(
+                sess,
+                hard.as_ptr(),
+                hard.len(),
+                NANOCELL_VFS_FLAG_FILE_ONLY,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let mut ex = 99u8;
+        assert_eq!(
+            nanocell_session_vfs_exists(sess, hard.as_ptr(), hard.len(), 0, &mut ex, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(ex, 0);
+
+        // Bulk seed (base64 + UTF-8)
+        let seed = br#"{"files":{"bin.dat":{"content":"AQIDBA==","encoding":"base64"},"txt.md":"hi"}}"#;
+        assert_eq!(
+            nanocell_session_vfs_seed(sess, seed.as_ptr(), seed.len(), &mut err),
+            NANOCELL_OK
+        );
+        let bin_buf =
+            nanocell_session_vfs_read(sess, b"/work/bin.dat".as_ptr(), 13, 0, &mut err);
+        assert_eq!(bytes_from_raw(bin_buf.ptr, bin_buf.len).unwrap(), &[1, 2, 3, 4]);
+        nanocell_buffer_free(bin_buf);
+
+        let dir_entries = parse_buf_json(nanocell_session_vfs_list_dir(
+            sess,
+            b"/work".as_ptr(),
+            5,
+            0,
+            &mut err,
+        ));
+        assert!(dir_entries.as_array().unwrap().len() >= 3);
+
+        // PTC set_tools, inspect, remove_tools, reentrant mount + streaming exec + L3 not_supported
+        let ptc_req = br#"{
+            "mode":"replace",
+            "parseOptions":{"defaultNamespace":"demo"},
+            "tools":[
+                {"name":"bin_echo","description":"png","returnsBinary":true},
+                {"name":"json_echo","description":"json"},
+                {"name":"text_echo","description":"text"},
+                {"name":"reentrant_mount","description":"mounts /reentrant"},
+                {"name":"remove_me","description":"temp"}
+            ]
+        }"#;
+        assert_eq!(
+            nanocell_session_ptc_set_tools(sess, ptc_req.as_ptr(), ptc_req.len(), &mut err),
+            NANOCELL_OK
+        );
+        let rm_req = br#"{"names":["demo.remove_me"]}"#;
+        assert_eq!(
+            nanocell_session_ptc_remove_tools(sess, rm_req.as_ptr(), rm_req.len(), &mut err),
+            NANOCELL_OK
+        );
+        let list_ns_req = br#"{"action":"listNamespaces"}"#;
+        let list_ns = parse_buf_json(nanocell_session_ptc_inspect(
+            sess,
+            list_ns_req.as_ptr(),
+            list_ns_req.len(),
+            &mut err,
+        ));
+        assert_eq!(list_ns, serde_json::json!(["demo"]));
+
+        let list_req = br#"{"action":"list"}"#;
+        let list_names = parse_buf_json(nanocell_session_ptc_inspect(
+            sess,
+            list_req.as_ptr(),
+            list_req.len(),
+            &mut err,
+        ));
+        assert!(!list_names.to_string().contains("remove_me"));
+
+        let render_ns_req = br#"{"action":"renderNamespace","namespace":"demo","language":"ts"}"#;
+        let render_ns = nanocell_session_ptc_inspect(
+            sess,
+            render_ns_req.as_ptr(),
+            render_ns_req.len(),
+            &mut err,
+        );
         assert!(err.ptr.is_null());
-        let stat_json: serde_json::Value =
-            serde_json::from_str(str_from_raw(stat_buf.ptr, stat_buf.len).unwrap()).unwrap();
-        nanocell_buffer_free(stat_buf);
-        assert_eq!(stat_json["type"], "file");
-        assert_eq!(stat_json["size"], 4);
-        assert!(stat_json.get("rev").is_some());
+        assert!(str_from_raw(render_ns.ptr, render_ns.len).unwrap().contains("bin_echo"));
+        nanocell_buffer_free(render_ns);
 
-        let work = b"/work";
-        let list_buf = nanocell_session_vfs_list_dir(sess, work.as_ptr(), work.len(), &mut err);
-        assert!(err.ptr.is_null());
-        let list_str = str_from_raw(list_buf.ptr, list_buf.len).unwrap().to_string();
-        nanocell_buffer_free(list_buf);
-        assert!(list_str.contains("keep.txt"));
-        assert!(list_str.contains("sub"));
+        let files_req = br#"{"action":"generateFiles"}"#;
+        let files_map = parse_buf_json(nanocell_session_ptc_inspect(
+            sess,
+            files_req.as_ptr(),
+            files_req.len(),
+            &mut err,
+        ));
+        assert!(files_map.as_object().unwrap().contains_key("index.d.ts"));
 
+        let cb_ctx = Box::new(TestCallbackCtx {
+            session: sess,
+            saw_cancel: AtomicBool::new(false),
+        });
+        let cb_ud = (&*cb_ctx as *const TestCallbackCtx as *mut TestCallbackCtx).cast::<c_void>();
         assert_eq!(
-            nanocell_session_vfs_rm(sess, dir.as_ptr(), dir.len(), 1, 0, &mut err),
+            nanocell_session_ptc_set_handler(sess, Some(test_ptc_cb), cb_ud),
             NANOCELL_OK
         );
 
-        // 5. PTC binary/json/text/error replies + stubs + network policy
-        let specs = br#"[
-            {"name":"bin_echo","description":"echo png","returnsBinary":true},
-            {"name":"json_echo","description":"echo json"},
-            {"name":"text_echo","description":"echo text"},
-            {"name":"fail_echo","description":"echo error"}
-        ]"#;
-        assert_eq!(
-            nanocell_session_register_ptc_tools(sess, specs.as_ptr(), specs.len(), &mut err),
-            NANOCELL_OK
-        );
-        assert_eq!(
-            nanocell_session_set_ptc_handler(sess, Some(test_ptc_cb), std::ptr::null_mut()),
-            NANOCELL_OK
-        );
+        let stream = Box::new(StreamCollector {
+            stdout: Mutex::new(Vec::new()),
+            stderr: Mutex::new(Vec::new()),
+            chunks: AtomicUsize::new(0),
+        });
+        let stream_ud = (&*stream as *const StreamCollector as *mut StreamCollector).cast::<c_void>();
 
-        let lang = b"ts";
-        let stubs = nanocell_session_generate_stubs(sess, lang.as_ptr(), lang.len(), &mut err);
-        assert!(err.ptr.is_null());
-        assert!(
-            str_from_raw(stubs.ptr, stubs.len)
-                .unwrap()
-                .contains("function bin_echo")
-        );
-        nanocell_buffer_free(stubs);
-
-        let policy = br#"{"allowNetwork":true,"blockPrivateNetworks":true,"defaultDeny":true}"#;
-        assert_eq!(
-            nanocell_session_set_network_policy(sess, policy.as_ptr(), policy.len(), &mut err),
-            NANOCELL_OK
-        );
-
-        let req = serde_json::json!({
+        let exec_req = serde_json::json!({
             "code": r#"
-                const b = await ptc.bin_echo({});
-                const j = await ptc.json_echo({});
-                const t = await ptc.text_echo({});
-                const e = await ptc.fail_echo({});
-                fs.writeFile('/work/out.png', b.binary);
-                return { mime: b.mediaType, len: b.binary.length, sum: j.data.sum, txt: t.data, err: e.error };
+                const b = await ptc.demo.bin_echo({});
+                const j = await ptc.demo.json_echo({});
+                const t = await ptc.demo.text_echo({});
+                await ptc.demo.reentrant_mount({});
+                const note = fs.readFile('/reentrant/ok.txt');
+                console.log('STREAM_OUT:' + note);
+                console.error('STREAM_ERR');
+                return { mime: b.mediaType, sum: j.data.sum, txt: t.data, note };
             "#,
             "tier": "ts"
         })
         .to_string();
-        let out_buf = nanocell_session_exec(
-            rt,
-            sess,
-            req.as_ptr(),
-            req.len(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            &mut err,
+        let mut out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                exec_req.as_ptr(),
+                exec_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                Some(stream_collect_cb),
+                stream_ud,
+                &mut out,
+                &mut err
+            ),
+            NANOCELL_OK
         );
-        assert!(err.ptr.is_null());
-        let parsed: serde_json::Value =
-            serde_json::from_str(str_from_raw(out_buf.ptr, out_buf.len).unwrap()).unwrap();
-        nanocell_buffer_free(out_buf);
-        assert_eq!(parsed["exitCode"], 0);
+        let meta = parse_buf_json(std::mem::replace(&mut out.meta_json, NanocellBuffer::empty()));
+        assert_eq!(meta["exitCode"], 0);
         let val: serde_json::Value =
-            serde_json::from_str(parsed["valueJson"].as_str().unwrap()).unwrap();
+            serde_json::from_str(meta["valueJson"].as_str().unwrap()).unwrap();
         assert_eq!(val["mime"], "application/octet-stream");
-        assert_eq!(val["len"], 4);
         assert_eq!(val["sum"], 42);
         assert_eq!(val["txt"], "hello-text");
-        assert_eq!(val["err"], "host tool error");
-
-        let out_path = b"/work/out.png";
-        let read_buf =
-            nanocell_session_vfs_read(sess, out_path.as_ptr(), out_path.len(), &mut err);
-        assert!(err.ptr.is_null());
-        assert_eq!(
-            bytes_from_raw(read_buf.ptr, read_buf.len).unwrap(),
-            &[0x89, 0x50, 0x4E, 0x47]
+        assert_eq!(val["note"], "mounted-inside-callback");
+        assert!(
+            str_from_raw(out.stdout_bytes.ptr, out.stdout_bytes.len)
+                .unwrap()
+                .contains("STREAM_OUT:mounted-inside-callback")
         );
-        nanocell_buffer_free(read_buf);
+        assert!(
+            String::from_utf8_lossy(&stream.stdout.lock().unwrap())
+                .contains("STREAM_OUT:mounted-inside-callback")
+        );
+        assert!(
+            String::from_utf8_lossy(&stream.stderr.lock().unwrap()).contains("STREAM_ERR")
+        );
+        nanocell_exec_output_free(out);
 
-        // 6. Abort handle interrupts infinite Python loop
-        let abort = nanocell_abort_create(rt);
-        assert!(!abort.is_null());
-        let abort_addr = abort as usize;
-        let trigger_thread = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            nanocell_abort_trigger(abort_addr as *const NanocellAbortHandle);
-        });
-        let py_loop = r#"{"code":"while True:\n    pass","tier":"py","timeoutMs":5000}"#;
-        let aborted_buf = nanocell_session_exec(
-            rt,
+        // Usage snapshot updated
+        let usage_req = br#"{"action":"usageSnapshot"}"#;
+        let usage = parse_buf_json(nanocell_session_ptc_inspect(
             sess,
-            py_loop.as_ptr(),
-            py_loop.len(),
-            std::ptr::null(),
-            0,
-            abort,
+            usage_req.as_ptr(),
+            usage_req.len(),
             &mut err,
+        ));
+        assert!(usage["seq"].as_u64().unwrap() >= 4);
+
+        // captureOutput: false delivers chunks without buffering stdout_bytes
+        stream.stdout.lock().unwrap().clear();
+        let py_req = br#"{"code":"print('STREAM_ONLY_PY')","tier":"py","captureOutput":false}"#;
+        let mut py_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                py_req.as_ptr(),
+                py_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                Some(stream_collect_cb),
+                stream_ud,
+                &mut py_out,
+                &mut err
+            ),
+            NANOCELL_OK
         );
-        let _ = trigger_thread.join();
-        assert!(err.ptr.is_null());
-        let aborted_val: serde_json::Value =
-            serde_json::from_str(str_from_raw(aborted_buf.ptr, aborted_buf.len).unwrap()).unwrap();
-        nanocell_buffer_free(aborted_buf);
-        assert_eq!(aborted_val["aborted"], true);
-        nanocell_abort_destroy(abort);
+        assert_eq!(py_out.stdout_bytes.len, 0);
+        assert!(
+            String::from_utf8_lossy(&stream.stdout.lock().unwrap()).contains("STREAM_ONLY_PY")
+        );
+        nanocell_exec_output_free(py_out);
+
+        // L3 tier returns NANOCELL_ERR_NOT_SUPPORTED
+        let l3_req = br#"{"code":"echo hi","tier":"l3"}"#;
+        let mut l3_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                l3_req.as_ptr(),
+                l3_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut l3_out,
+                &mut err
+            ),
+            NANOCELL_ERR_NOT_SUPPORTED
+        );
+        let l3_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(l3_err["kind"], "not_supported");
+        nanocell_exec_output_free(l3_out);
+
+        // Audit events captured fs.denied, ptc.call, mount.mounted, exec.start, exec.end
+        assert_eq!(
+            nanocell_session_set_audit_handler(sess, None, std::ptr::null_mut()),
+            NANOCELL_OK
+        );
+        let kinds: Vec<String> = audit_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["kind"].as_str().map(str::to_string))
+            .collect();
+        assert!(kinds.iter().any(|k| k == "fs.denied"));
+        assert!(kinds.iter().any(|k| k == "ptc.call"));
+        assert!(kinds.iter().any(|k| k == "mount.mounted"));
+        assert!(kinds.iter().any(|k| k == "exec.start"));
+        assert!(kinds.iter().any(|k| k == "exec.end"));
 
         nanocell_session_destroy(sess);
+        drop(cb_ctx);
+        drop(stream);
+        drop(audit_events);
         nanocell_runtime_destroy(rt);
     }
 }
 
 #[test]
-fn c_abi_session_destroy_waits_for_inflight_callback_after_timeout() {
+fn c_abi_v2_mounts_overlays_snapshots_tx_rev_changes_and_gc() {
+    let host_cow = tempfile::tempdir().unwrap();
+    std::fs::write(host_cow.path().join("base.txt"), "base\n").unwrap();
+    let host_ro = tempfile::tempdir().unwrap();
+    std::fs::write(host_ro.path().join("ro.txt"), "readonly\n").unwrap();
+
     unsafe {
         let mut err = NanocellBuffer::empty();
         let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
@@ -348,71 +746,250 @@ fn c_abi_session_destroy_waits_for_inflight_callback_after_timeout() {
         let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
         assert!(!sess.is_null());
 
-        let user_ctx = Box::new(AtomicBool::new(true));
-        let ud_ptr = (&*user_ctx as *const AtomicBool as *mut AtomicBool).cast::<c_void>();
-
-        let specs = br#"[{"name":"slow_cb","description":"slow"}]"#;
+        let cow_spec = serde_json::json!({
+            "kind": "host",
+            "hostDir": host_cow.path(),
+            "guestPath": "/repo",
+            "mode": "cow"
+        })
+        .to_string();
         assert_eq!(
-            nanocell_session_register_ptc_tools(sess, specs.as_ptr(), specs.len(), &mut err),
+            nanocell_session_mount(sess, cow_spec.as_ptr(), cow_spec.len(), &mut err),
             NANOCELL_OK
         );
+        let ro_spec = serde_json::json!({
+            "kind": "host",
+            "hostDir": host_ro.path(),
+            "guestPath": "/ro_mount",
+            "mode": "ro"
+        })
+        .to_string();
         assert_eq!(
-            nanocell_session_set_ptc_handler(sess, Some(slow_user_data_cb), ud_ptr),
+            nanocell_session_mount(sess, ro_spec.as_ptr(), ro_spec.len(), &mut err),
+            NANOCELL_OK
+        );
+        let alias_spec = br#"{"kind":"alias","guestPath":"/repo_alias","targetGuestPath":"/repo"}"#;
+        assert_eq!(
+            nanocell_session_mount(sess, alias_spec.as_ptr(), alias_spec.len(), &mut err),
             NANOCELL_OK
         );
 
-        let req = r#"{"code":"return await ptc.slow_cb({});","tier":"ts","timeoutMs":20}"#;
-        let res_buf = nanocell_session_exec(
-            rt,
+        let mounts = parse_buf_json(nanocell_session_list_mounts(sess, &mut err));
+        assert_eq!(mounts.as_array().unwrap().len(), 3);
+
+        // Write via alias, inspect diff on /repo, discard, re-write, commit to host
+        assert_eq!(
+            nanocell_session_vfs_write(
+                sess,
+                b"/repo_alias/new.txt".as_ptr(),
+                19,
+                b"staged".as_ptr(),
+                6,
+                0,
+                0,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let diff = parse_buf_json(nanocell_session_overlay_diff(
             sess,
-            req.as_ptr(),
-            req.len(),
+            b"/repo".as_ptr(),
+            5,
+            &mut err,
+        ));
+        assert_eq!(diff.as_array().unwrap().len(), 1);
+
+        // Non-cow mount must reject overlay ops with NOT_SUPPORTED
+        let ro_commit = nanocell_session_overlay_commit(
+            sess,
+            b"/ro_mount".as_ptr(),
+            9,
             std::ptr::null(),
             0,
-            std::ptr::null(),
             &mut err,
         );
-        assert!(err.ptr.is_null());
-        let parsed: serde_json::Value =
-            serde_json::from_str(str_from_raw(res_buf.ptr, res_buf.len).unwrap()).unwrap();
-        nanocell_buffer_free(res_buf);
-        assert_eq!(parsed["timedOut"], true);
+        assert!(ro_commit.ptr.is_null());
+        let ro_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(ro_err["kind"], "not_supported");
 
-        // Destroy session while callback may still be running; must wait before returning
-        // so invalidating & freeing `user_ctx` afterwards cannot UAF.
+        assert_eq!(
+            nanocell_session_overlay_discard(sess, b"/repo".as_ptr(), 5, &mut err),
+            NANOCELL_OK
+        );
+        let diff_after = parse_buf_json(nanocell_session_overlay_diff(
+            sess,
+            b"/repo".as_ptr(),
+            5,
+            &mut err,
+        ));
+        assert!(diff_after.as_array().unwrap().is_empty());
+
+        assert_eq!(
+            nanocell_session_vfs_write(
+                sess,
+                b"/repo/commit.txt".as_ptr(),
+                16,
+                b"committed".as_ptr(),
+                9,
+                0,
+                0,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let commit_res = parse_buf_json(nanocell_session_overlay_commit(
+            sess,
+            b"/repo".as_ptr(),
+            5,
+            br#"{"checkCaseConflicts":true}"#.as_ptr(),
+            27,
+            &mut err,
+        ));
+        assert_eq!(commit_res["added"], 1);
+        assert_eq!(
+            std::fs::read_to_string(host_cow.path().join("commit.txt")).unwrap(),
+            "committed"
+        );
+
+        // Explicit TX begin / rollback & begin / commit
+        assert_eq!(nanocell_session_vfs_tx(sess, NANOCELL_TX_BEGIN, &mut err), NANOCELL_OK);
+        assert_eq!(
+            nanocell_session_vfs_write(sess, b"/work/tx_rb.txt".as_ptr(), 15, b"x".as_ptr(), 1, 0, 0, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(nanocell_session_vfs_tx(sess, NANOCELL_TX_ROLLBACK, &mut err), NANOCELL_OK);
+        let mut ex = 1u8;
+        assert_eq!(
+            nanocell_session_vfs_exists(sess, b"/work/tx_rb.txt".as_ptr(), 15, 0, &mut ex, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(ex, 0);
+
+        assert_eq!(nanocell_session_vfs_tx(sess, NANOCELL_TX_BEGIN, &mut err), NANOCELL_OK);
+        assert_eq!(
+            nanocell_session_vfs_write(sess, b"/work/tx_ok.txt".as_ptr(), 15, b"y".as_ptr(), 1, 0, 0, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(nanocell_session_vfs_tx(sess, NANOCELL_TX_COMMIT, &mut err), NANOCELL_OK);
+
+        // Snapshots, rev, changes_since, gc
+        let mut rev0 = 0i64;
+        assert_eq!(nanocell_session_vfs_rev(sess, &mut rev0, &mut err), NANOCELL_OK);
+        let snap1 = parse_buf_json(nanocell_session_snapshot_create(
+            sess,
+            b"snap1".as_ptr(),
+            5,
+            &mut err,
+        ));
+        let snap1_id = snap1["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            nanocell_session_vfs_write(sess, b"/work/post.txt".as_ptr(), 14, b"z".as_ptr(), 1, 0, 0, &mut err),
+            NANOCELL_OK
+        );
+        let changes = parse_buf_json(nanocell_session_vfs_changes_since(sess, rev0, &mut err));
+        assert!(!changes.as_array().unwrap().is_empty());
+
+        let snap_diff = parse_buf_json(nanocell_session_snapshot_diff(
+            sess,
+            snap1_id.as_ptr(),
+            snap1_id.len(),
+            std::ptr::null(),
+            0,
+            &mut err,
+        ));
+        assert!(!snap_diff.as_array().unwrap().is_empty());
+
+        let snaps = parse_buf_json(nanocell_session_snapshot_list(sess, &mut err));
+        assert_eq!(snaps.as_array().unwrap().len(), 1);
+
+        assert_eq!(
+            nanocell_session_snapshot_rollback(sess, snap1_id.as_ptr(), snap1_id.len(), &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_snapshot_delete(sess, snap1_id.as_ptr(), snap1_id.len(), &mut err),
+            NANOCELL_OK
+        );
+        let gc = parse_buf_json(nanocell_session_vfs_gc(sess, &mut err));
+        assert!(gc.get("removedBlobs").is_some());
+
+        // Unmount works and rejects "/"
+        assert_eq!(
+            nanocell_session_unmount(sess, b"/".as_ptr(), 1, &mut err),
+            NANOCELL_ERR_INVALID_ARG
+        );
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(
+            nanocell_session_unmount(sess, b"/repo_alias".as_ptr(), 11, &mut err),
+            NANOCELL_OK
+        );
+
         nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn c_abi_v2_teardown_drain_and_cancel_propagation() {
+    unsafe {
+        assert_eq!(nanocell_cancel_is_requested(std::ptr::null()), 0);
+        let mut err = NanocellBuffer::empty();
+        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+        assert!(!rt.is_null());
+
+        // 1. session_destroy waits for slow in-flight PTC callback
+        let sess1 = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        let user_ctx = Box::new(AtomicBool::new(true));
+        let ud_ptr = (&*user_ctx as *const AtomicBool as *mut AtomicBool).cast::<c_void>();
+        let specs = br#"{"mode":"replace","tools":[{"name":"slow_cb","description":"slow"}]}"#;
+        assert_eq!(
+            nanocell_session_ptc_set_tools(sess1, specs.as_ptr(), specs.len(), &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_ptc_set_handler(sess1, Some(slow_user_data_cb), ud_ptr),
+            NANOCELL_OK
+        );
+        let req = br#"{"code":"return await ptc.slow_cb({});","tier":"ts","timeoutMs":20}"#;
+        let mut out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess1,
+                req.as_ptr(),
+                req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let meta = parse_buf_json(std::mem::replace(&mut out.meta_json, NanocellBuffer::empty()));
+        assert_eq!(meta["timedOut"], true);
+        nanocell_exec_output_free(out);
+
+        nanocell_session_destroy(sess1);
         user_ctx.store(false, Ordering::SeqCst);
         drop(user_ctx);
 
-        nanocell_runtime_destroy(rt);
-    }
-}
-
-#[test]
-fn c_abi_cancel_token_propagates_to_ptc_and_staged_callbacks() {
-    unsafe {
-        assert_eq!(nanocell_cancel_is_requested(std::ptr::null()), 0);
-
-        let mut err = NanocellBuffer::empty();
-        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
-        assert!(!rt.is_null());
-        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
-        assert!(!sess.is_null());
-
-        // 1. PTC `*_ex` callback receives cancel signal on `nanocell_session_abort_all`
+        // 2. Cancel token propagates to PTC and staged callbacks + staged remove/clear
+        let sess2 = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
         let ptc_cancel_seen = Box::new(AtomicBool::new(false));
         let ptc_ud = (&*ptc_cancel_seen as *const AtomicBool as *mut AtomicBool).cast::<c_void>();
-        let specs = br#"[{"name":"hang_ptc","description":"waits for cancel"}]"#;
+        let hang_specs = br#"{"mode":"replace","tools":[{"name":"hang_ptc","description":"wait"}]}"#;
         assert_eq!(
-            nanocell_session_register_ptc_tools(sess, specs.as_ptr(), specs.len(), &mut err),
+            nanocell_session_ptc_set_tools(sess2, hang_specs.as_ptr(), hang_specs.len(), &mut err),
             NANOCELL_OK
         );
         assert_eq!(
-            nanocell_session_set_ptc_handler_ex(sess, Some(cancel_aware_ptc_cb), ptc_ud),
+            nanocell_session_ptc_set_handler(sess2, Some(cancel_aware_ptc_cb), ptc_ud),
             NANOCELL_OK
         );
-
-        let sess_addr = sess as usize;
+        let sess_addr = sess2 as usize;
         let aborter = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(40));
             assert_eq!(
@@ -420,77 +997,100 @@ fn c_abi_cancel_token_propagates_to_ptc_and_staged_callbacks() {
                 NANOCELL_OK
             );
         });
-        let req = r#"{"code":"return await ptc.hang_ptc({});","tier":"ts","timeoutMs":5000}"#;
-        let out = nanocell_session_exec(
-            rt,
-            sess,
-            req.as_ptr(),
-            req.len(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            &mut err,
+        let hang_req = br#"{"code":"return await ptc.hang_ptc({});","tier":"ts","timeoutMs":5000}"#;
+        let mut hang_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess2,
+                hang_req.as_ptr(),
+                hang_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut hang_out,
+                &mut err
+            ),
+            NANOCELL_OK
         );
         let _ = aborter.join();
-        assert!(err.ptr.is_null());
-        let parsed: serde_json::Value =
-            serde_json::from_str(str_from_raw(out.ptr, out.len).unwrap()).unwrap();
-        nanocell_buffer_free(out);
-        assert_eq!(parsed["aborted"], true);
+        let hang_meta =
+            parse_buf_json(std::mem::replace(&mut hang_out.meta_json, NanocellBuffer::empty()));
+        assert_eq!(hang_meta["aborted"], true);
+        nanocell_exec_output_free(hang_out);
 
-        // 2. Staged `*_ex` callback receives cancel signal on per-tool timeout
         let staged_cancel_seen = Box::new(AtomicBool::new(false));
         let staged_ud =
             (&*staged_cancel_seen as *const AtomicBool as *mut AtomicBool).cast::<c_void>();
-        let staged_specs =
-            br#"[{"name":"hang_staged","description":"waits","limits":{"timeoutMs":30}}]"#;
+        let staged_set = br#"{"mode":"upsert","specs":[{"name":"hang_staged","description":"wait","limits":{"timeoutMs":30}},{"name":"drop_staged","description":"drop"}]}"#;
         assert_eq!(
-            nanocell_session_register_staged_tools(
-                sess,
-                staged_specs.as_ptr(),
-                staged_specs.len(),
+            nanocell_session_staged_set_tools(
+                sess2,
+                staged_set.as_ptr(),
+                staged_set.len(),
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let staged_rm = br#"{"mode":"remove","names":["drop_staged"]}"#;
+        assert_eq!(
+            nanocell_session_staged_set_tools(
+                sess2,
+                staged_rm.as_ptr(),
+                staged_rm.len(),
                 &mut err
             ),
             NANOCELL_OK
         );
         assert_eq!(
-            nanocell_session_set_staged_handler_ex(sess, Some(cancel_aware_staged_cb), staged_ud),
+            nanocell_session_staged_set_handler(sess2, Some(cancel_aware_staged_cb), staged_ud),
             NANOCELL_OK
         );
-
         let staged_req =
-            r#"{"code":"return await ptc.hang_staged({});","tier":"ts","timeoutMs":5000}"#;
-        let staged_out = nanocell_session_exec(
-            rt,
-            sess,
-            staged_req.as_ptr(),
-            staged_req.len(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            &mut err,
+            br#"{"code":"return await ptc.hang_staged({});","tier":"ts","timeoutMs":5000}"#;
+        let mut staged_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess2,
+                staged_req.as_ptr(),
+                staged_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut staged_out,
+                &mut err
+            ),
+            NANOCELL_OK
         );
-        assert!(err.ptr.is_null());
-        let staged_parsed: serde_json::Value =
-            serde_json::from_str(str_from_raw(staged_out.ptr, staged_out.len).unwrap()).unwrap();
-        nanocell_buffer_free(staged_out);
+        let staged_meta =
+            parse_buf_json(std::mem::replace(&mut staged_out.meta_json, NanocellBuffer::empty()));
         assert!(
-            staged_parsed["valueJson"]
+            staged_meta["valueJson"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("timed out")
         );
+        nanocell_exec_output_free(staged_out);
 
-        // `session_destroy` waits for callbacks, which should have exited quickly via cancel
-        nanocell_session_destroy(sess);
-        assert!(
-            ptc_cancel_seen.load(Ordering::SeqCst),
-            "PTC *_ex callback must observe nanocell_cancel_is_requested == 1"
+        let staged_clear = br#"{"mode":"clear"}"#;
+        assert_eq!(
+            nanocell_session_staged_set_tools(
+                sess2,
+                staged_clear.as_ptr(),
+                staged_clear.len(),
+                &mut err
+            ),
+            NANOCELL_OK
         );
-        assert!(
-            staged_cancel_seen.load(Ordering::SeqCst),
-            "Staged *_ex callback must observe nanocell_cancel_is_requested == 1"
-        );
+
+        nanocell_session_destroy(sess2);
+        assert!(ptc_cancel_seen.load(Ordering::SeqCst));
+        assert!(staged_cancel_seen.load(Ordering::SeqCst));
         drop(ptc_cancel_seen);
         drop(staged_cancel_seen);
         nanocell_runtime_destroy(rt);
@@ -498,89 +1098,7 @@ fn c_abi_cancel_token_propagates_to_ptc_and_staged_callbacks() {
 }
 
 #[test]
-fn c_abi_replace_tools_and_vfs_read_range() {
-    unsafe {
-        let mut err = NanocellBuffer::empty();
-        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
-        assert!(!rt.is_null());
-        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
-        assert!(!sess.is_null());
-
-        // 1. Replace PTC & staged tool specs atomically (and clear with empty slice)
-        let init = br#"[{"name":"old_tool","description":"old"}]"#;
-        assert_eq!(
-            nanocell_session_register_ptc_tools(sess, init.as_ptr(), init.len(), &mut err),
-            NANOCELL_OK
-        );
-        let next = br#"[{"name":"new_tool","description":"new"}]"#;
-        assert_eq!(
-            nanocell_session_replace_ptc_tools(sess, next.as_ptr(), next.len(), &mut err),
-            NANOCELL_OK
-        );
-        let lang = b"ts";
-        let stubs = nanocell_session_generate_stubs(sess, lang.as_ptr(), lang.len(), &mut err);
-        assert!(err.ptr.is_null());
-        let stubs_str = str_from_raw(stubs.ptr, stubs.len).unwrap().to_string();
-        nanocell_buffer_free(stubs);
-        assert!(!stubs_str.contains("old_tool"));
-        assert!(stubs_str.contains("new_tool"));
-
-        let staged = br#"[{"name":"s_tool","description":"staged"}]"#;
-        assert_eq!(
-            nanocell_session_replace_staged_tools(sess, staged.as_ptr(), staged.len(), &mut err),
-            NANOCELL_OK
-        );
-        assert_eq!(
-            nanocell_session_replace_ptc_tools(sess, std::ptr::null(), 0, &mut err),
-            NANOCELL_OK
-        );
-        assert_eq!(
-            nanocell_session_replace_staged_tools(sess, std::ptr::null(), 0, &mut err),
-            NANOCELL_OK
-        );
-        let empty_stubs =
-            nanocell_session_generate_stubs(sess, lang.as_ptr(), lang.len(), &mut err);
-        assert!(err.ptr.is_null());
-        let empty_str = str_from_raw(empty_stubs.ptr, empty_stubs.len)
-            .unwrap()
-            .to_string();
-        nanocell_buffer_free(empty_stubs);
-        assert!(!empty_str.contains("new_tool"));
-        assert!(!empty_str.contains("s_tool"));
-
-        // 2. `vfs_read_range` reads slices without reading full file and returns NULL on EOF
-        let p = b"/work/slice.txt";
-        let payload = b"abcdefghij";
-        assert_eq!(
-            nanocell_session_vfs_write(
-                sess,
-                p.as_ptr(),
-                p.len(),
-                payload.as_ptr(),
-                payload.len(),
-                1,
-                &mut err
-            ),
-            NANOCELL_OK
-        );
-        let part = nanocell_session_vfs_read_range(sess, p.as_ptr(), p.len(), 2, 4, &mut err);
-        assert!(err.ptr.is_null());
-        assert_eq!(bytes_from_raw(part.ptr, part.len).unwrap(), b"cdef");
-        nanocell_buffer_free(part);
-
-        let eof = nanocell_session_vfs_read_range(sess, p.as_ptr(), p.len(), 50, 10, &mut err);
-        assert!(err.ptr.is_null());
-        assert!(eof.ptr.is_null());
-        assert_eq!(eof.len, 0);
-        nanocell_buffer_free(eof);
-
-        nanocell_session_destroy(sess);
-        nanocell_runtime_destroy(rt);
-    }
-}
-
-#[test]
-fn ffi_registers_wasip3_cli_component_with_aliases_and_rejects_core_module() {
+fn c_abi_v2_l2_wasip3_cli_reentrancy_devices_and_binary_stdout() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/toolbox/wasm");
     let strings_path = wasm_dir.join("strings.wasm");
@@ -592,12 +1110,12 @@ fn ffi_registers_wasip3_cli_component_with_aliases_and_rejects_core_module() {
         let mut err = NanocellBuffer::empty();
         let cfg = serde_json::json!({ "wasmDir": wasm_dir }).to_string();
         let rt = nanocell_runtime_create(cfg.as_ptr(), cfg.len(), &mut err);
-        assert!(!rt.is_null(), "err={:?}", str_from_raw(err.ptr, err.len));
+        assert!(!rt.is_null());
 
-        // 1. Core Wasm module must fail cleanly via out_error
+        // 1. WASI 0.3 bytes rejects core module; file registration returns AotLoadStats JSON
         let bad_cmd = b"bad-core";
         let core_bytes = b"\x00asm\x01\x00\x00\x00";
-        let rc = nanocell_runtime_register_wasip3_bytes(
+        let bad_buf = nanocell_runtime_register_wasip3_bytes(
             rt,
             bad_cmd.as_ptr(),
             bad_cmd.len(),
@@ -607,16 +1125,14 @@ fn ffi_registers_wasip3_cli_component_with_aliases_and_rejects_core_module() {
             0,
             &mut err,
         );
-        assert_eq!(rc, NANOCELL_ERR);
+        assert!(bad_buf.ptr.is_null());
         assert!(!err.ptr.is_null());
-        nanocell_buffer_free(err);
-        err = NanocellBuffer::empty();
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
 
-        // 2. Register real WASI 0.3 component via file with alias
         let cmd = b"ffi-strings";
         let path_str = strings_path.to_string_lossy();
         let opts = br#"{"aliases":["ffi-str-alias"]}"#;
-        let rc2 = nanocell_runtime_register_wasip3_file(
+        let stats_buf = nanocell_runtime_register_wasip3_file(
             rt,
             cmd.as_ptr(),
             cmd.len(),
@@ -626,34 +1142,621 @@ fn ffi_registers_wasip3_cli_component_with_aliases_and_rejects_core_module() {
             opts.len(),
             &mut err,
         );
-        assert_eq!(rc2, NANOCELL_OK, "err={:?}", str_from_raw(err.ptr, err.len));
+        assert!(err.ptr.is_null());
+        let stats = parse_buf_json(stats_buf);
+        assert!(stats["wasmBytes"].as_u64().unwrap() > 0);
+        assert!(stats.get("cacheHit").is_some());
 
-        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
-        assert!(!sess.is_null());
+        // 2. Deterministic devices.randomSeed across two sessions
+        let seed_cfg = br#"{"devices":{"randomSeed":123456789}}"#;
+        let s_a = nanocell_session_create(rt, seed_cfg.as_ptr(), seed_cfg.len(), &mut err);
+        let s_b = nanocell_session_create(rt, seed_cfg.as_ptr(), seed_cfg.len(), &mut err);
+        assert!(!s_a.is_null() && !s_b.is_null());
+        let rand_req = br#"{"code":"head -c 16 /dev/urandom","tier":"bash"}"#;
+        let mut r_a = NanocellExecOutput::empty();
+        let mut r_b = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                s_a,
+                rand_req.as_ptr(),
+                rand_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut r_a,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                s_b,
+                rand_req.as_ptr(),
+                rand_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut r_b,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert_eq!(r_a.stdout_bytes.len, 16);
+        assert_eq!(
+            bytes_from_raw(r_a.stdout_bytes.ptr, r_a.stdout_bytes.len).unwrap(),
+            bytes_from_raw(r_b.stdout_bytes.ptr, r_b.stdout_bytes.len).unwrap()
+        );
+        nanocell_exec_output_free(r_a);
+        nanocell_exec_output_free(r_b);
+        nanocell_session_destroy(s_b);
 
-        let req = serde_json::json!({
-            "code": "printf '\\x00hello-ffi\\x00' | ffi-str-alias",
+        // 3. Shell Command handler + /usr/bin list_commands + reentrant mount + binary stdout + cancel
+        let cli_ctx = Arc::new(TestCallbackCtx {
+            session: s_a,
+            saw_cancel: AtomicBool::new(false),
+        });
+        let cli_ud = (&*cli_ctx as *const TestCallbackCtx as *mut TestCallbackCtx).cast::<c_void>();
+        let cli_cmds = br#"["cli-echo","cli-mount","cli-hang"]"#;
+        assert_eq!(
+            nanocell_session_cli_set_handler(
+                s_a,
+                cli_cmds.as_ptr(),
+                cli_cmds.len(),
+                Some(cli_test_cb),
+                cli_ud,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let cmd_list = parse_buf_json(nanocell_session_list_commands(s_a, &mut err));
+        let cmd_arr: Vec<&str> = cmd_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(cmd_arr.contains(&"cli-echo"));
+        assert!(cmd_arr.contains(&"ffi-str-alias"));
+
+        let bash_req = serde_json::json!({
+            "code": "printf 'hi' | cli-echo; echo ''; cli-mount; cat /cli_mounted/hi.txt; echo ''; printf '\\x00hello-ffi\\x00' | ffi-str-alias; echo \"$1\"",
+            "args": ["POS_ARG_1"],
             "tier": "bash"
         })
         .to_string();
-        let out = nanocell_session_exec(
-            rt,
+        let mut bash_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                s_a,
+                bash_req.as_ptr(),
+                bash_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut bash_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let bash_stdout = str_from_raw(bash_out.stdout_bytes.ptr, bash_out.stdout_bytes.len)
+            .unwrap()
+            .to_string();
+        assert!(bash_stdout.contains("ECHO:hi"));
+        assert!(bash_stdout.contains("MOUNTED"));
+        assert!(bash_stdout.contains("from-cli-cb"));
+        assert!(bash_stdout.contains("hello-ffi"));
+        assert!(bash_stdout.contains("POS_ARG_1"));
+        nanocell_exec_output_free(bash_out);
+
+        // CLI callback cancellation via timeout
+        let hang_cli_req = br#"{"code":"cli-hang","tier":"bash","timeoutMs":80}"#;
+        let mut hang_cli_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                s_a,
+                hang_cli_req.as_ptr(),
+                hang_cli_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut hang_cli_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let hang_cli_meta = parse_buf_json(std::mem::replace(
+            &mut hang_cli_out.meta_json,
+            NanocellBuffer::empty(),
+        ));
+        assert_eq!(hang_cli_meta["timedOut"], true);
+        nanocell_exec_output_free(hang_cli_out);
+
+        // Clearing CLI handler drains in-flight calls and removes stubs from /usr/bin
+        assert_eq!(
+            nanocell_session_cli_set_handler(
+                s_a,
+                std::ptr::null(),
+                0,
+                None,
+                std::ptr::null_mut(),
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert!(cli_ctx.saw_cancel.load(Ordering::SeqCst));
+        let cmd_list_after = parse_buf_json(nanocell_session_list_commands(s_a, &mut err));
+        assert!(!cmd_list_after.to_string().contains("cli-echo"));
+
+        nanocell_session_destroy(s_a);
+        drop(cli_ctx);
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn c_abi_v2_abort_all_cancels_inflight_cli_callback() {
+    let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/toolbox/wasm");
+    if !wasm_dir.join("brush.wasm").exists() {
+        return;
+    }
+
+    unsafe {
+        let mut err = NanocellBuffer::empty();
+        let cfg = serde_json::json!({ "wasmDir": wasm_dir }).to_string();
+        let rt = nanocell_runtime_create(cfg.as_ptr(), cfg.len(), &mut err);
+        assert!(!rt.is_null());
+        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!sess.is_null());
+
+        // Warm up brush.wasm AOT cache before timed abort test.
+        let warm_req = br#"{"code":"true","tier":"bash"}"#;
+        let mut warm_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                warm_req.as_ptr(),
+                warm_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut warm_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        nanocell_exec_output_free(warm_out);
+
+        let cli_ctx = Arc::new(TestCallbackCtx {
+            session: sess,
+            saw_cancel: AtomicBool::new(false),
+        });
+        let cli_ud = (&*cli_ctx as *const TestCallbackCtx as *mut TestCallbackCtx).cast::<c_void>();
+        let cli_cmds = br#"["cli-hang"]"#;
+        assert_eq!(
+            nanocell_session_cli_set_handler(
+                sess,
+                cli_cmds.as_ptr(),
+                cli_cmds.len(),
+                Some(cli_test_cb),
+                cli_ud,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+
+        let sess_addr = sess as usize;
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            assert_eq!(
+                nanocell_session_abort_all(sess_addr as *const NanocellSessionHandle),
+                NANOCELL_OK
+            );
+        });
+
+        let req = br#"{"code":"cli-hang","tier":"bash","timeoutMs":5000}"#;
+        let mut out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                req.as_ptr(),
+                req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let _ = aborter.join();
+        let meta = parse_buf_json(std::mem::replace(&mut out.meta_json, NanocellBuffer::empty()));
+        assert_eq!(meta["aborted"], true);
+        nanocell_exec_output_free(out);
+
+        // Drain in-flight CLI handler and verify it observed cancellation promptly.
+        assert_eq!(
+            nanocell_session_cli_set_handler(
+                sess,
+                std::ptr::null(),
+                0,
+                None,
+                std::ptr::null_mut(),
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert!(cli_ctx.saw_cancel.load(Ordering::SeqCst));
+
+        nanocell_session_destroy(sess);
+        drop(cli_ctx);
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn c_abi_v2_default_deny_reentrant_mount_alias_dedup_and_seed_atomicity() {
+    let host_dir = tempfile::tempdir().unwrap();
+    std::fs::write(host_dir.path().join("base.txt"), "base").unwrap();
+
+    unsafe {
+        let mut err = NanocellBuffer::empty();
+        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+        assert!(!rt.is_null());
+
+        let sess_cfg = br#"{
+            "fsPolicy": {
+                "defaultAccess": "deny",
+                "rules": [{ "prefix": "/work", "access": "rw" }]
+            }
+        }"#;
+        let sess = nanocell_session_create(rt, sess_cfg.as_ptr(), sess_cfg.len(), &mut err);
+        assert!(!sess.is_null());
+
+        // Privileged seed under /private, then mount & unmount virtualFiles at /private.
+        assert_eq!(
+            nanocell_session_vfs_write(
+                sess,
+                b"/private/secret.txt".as_ptr(),
+                19,
+                b"secret".as_ptr(),
+                6,
+                0,
+                NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_RECURSIVE,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let vmount = br#"{"kind":"virtualFiles","guestPath":"/private","files":{"pub.txt":"ok"}}"#;
+        assert_eq!(
+            nanocell_session_mount(sess, vmount.as_ptr(), vmount.len(), &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_unmount(sess, b"/private".as_ptr(), 8, &mut err),
+            NANOCELL_OK
+        );
+        let leaked = nanocell_session_vfs_read(sess, b"/private/secret.txt".as_ptr(), 19, 0, &mut err);
+        assert!(leaked.ptr.is_null());
+        let leak_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(leak_err["kind"], "policy");
+
+        // Reentrant virtualFiles mount inside PTC callback must be immediately readable under defaultAccess=deny.
+        let ptc_set = br#"{"mode":"replace","tools":[{"name":"reentrant_mount","description":"mount"}]}"#;
+        assert_eq!(
+            nanocell_session_ptc_set_tools(sess, ptc_set.as_ptr(), ptc_set.len(), &mut err),
+            NANOCELL_OK
+        );
+        let cb_ctx = Box::new(TestCallbackCtx {
+            session: sess,
+            saw_cancel: AtomicBool::new(false),
+        });
+        let cb_ud = (&*cb_ctx as *const TestCallbackCtx as *mut TestCallbackCtx).cast::<c_void>();
+        assert_eq!(
+            nanocell_session_ptc_set_handler(sess, Some(test_ptc_cb), cb_ud),
+            NANOCELL_OK
+        );
+
+        let exec_req = br#"{
+            "code": "await ptc.reentrant_mount({}); return [fs.readFile('/reentrant/ok.txt'), argv];",
+            "args": ["arg1"],
+            "tier": "ts"
+        }"#;
+        let mut out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                exec_req.as_ptr(),
+                exec_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let meta = parse_buf_json(std::mem::replace(&mut out.meta_json, NanocellBuffer::empty()));
+        assert_eq!(meta["exitCode"], 0, "meta={meta}");
+        let val: serde_json::Value =
+            serde_json::from_str(meta["valueJson"].as_str().unwrap()).unwrap();
+        assert_eq!(val[0], "mounted-inside-callback");
+        assert_eq!(val[1], serde_json::json!(["main.ts", "arg1"]));
+        nanocell_exec_output_free(out);
+
+        // Widen policy to rw for alias + seed atomicity checks.
+        assert_eq!(
+            nanocell_session_set_fs_policy(
+                sess,
+                br#"{"defaultAccess":"rw","rules":[{"prefix":"/work/z_ro","access":"ro"}]}"#.as_ptr(),
+                70,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+
+        let seed_bad = br#"{"privileged":false,"files":{"a_ok.txt":"1","z_ro/fail.txt":"2"}}"#;
+        assert_eq!(
+            nanocell_session_vfs_seed(sess, seed_bad.as_ptr(), seed_bad.len(), &mut err),
+            NANOCELL_ERR_POLICY
+        );
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        let mut ex = 1u8;
+        assert_eq!(
+            nanocell_session_vfs_exists(sess, b"/work/a_ok.txt".as_ptr(), 14, 0, &mut ex, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(ex, 0);
+
+        let cow_spec = serde_json::json!({
+            "kind": "host",
+            "hostDir": host_dir.path(),
+            "guestPath": "/repo",
+            "mode": "cow"
+        })
+        .to_string();
+        assert_eq!(
+            nanocell_session_mount(sess, cow_spec.as_ptr(), cow_spec.len(), &mut err),
+            NANOCELL_OK
+        );
+        let alias_spec = br#"{"kind":"alias","guestPath":"/repo_alias","targetGuestPath":"/repo"}"#;
+        assert_eq!(
+            nanocell_session_mount(sess, alias_spec.as_ptr(), alias_spec.len(), &mut err),
+            NANOCELL_OK
+        );
+        let self_alias = br#"{"kind":"alias","guestPath":"/repo","targetGuestPath":"/repo"}"#;
+        assert_eq!(
+            nanocell_session_mount(sess, self_alias.as_ptr(), self_alias.len(), &mut err),
+            NANOCELL_ERR_INVALID_ARG
+        );
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        let snap = parse_buf_json(nanocell_session_snapshot_create(
             sess,
-            req.as_ptr(),
-            req.len(),
+            b"s0".as_ptr(),
+            2,
+            &mut err,
+        ));
+        let snap_id = snap["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            nanocell_session_vfs_write(
+                sess,
+                b"/repo/one.txt".as_ptr(),
+                13,
+                b"1".as_ptr(),
+                1,
+                0,
+                0,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let diff = parse_buf_json(nanocell_session_snapshot_diff(
+            sess,
+            snap_id.as_ptr(),
+            snap_id.len(),
             std::ptr::null(),
             0,
-            std::ptr::null(),
+            &mut err,
+        ));
+        assert_eq!(diff.as_array().unwrap().len(), 1);
+        assert_eq!(diff[0]["path"], "/repo/one.txt");
+
+        assert_eq!(
+            nanocell_session_unmount(sess, b"/repo".as_ptr(), 5, &mut err),
+            NANOCELL_ERR_INVALID_ARG
+        );
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        nanocell_session_destroy(sess);
+        drop(cb_ctx);
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn c_abi_v2_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
+    unsafe {
+        // Capabilities JSON exposes authoritative L2 toolbox metadata.
+        let caps = parse_buf_json(nanocell_ffi_capabilities_json());
+        let wasm_files = caps["toolbox"]["wasmFiles"].as_array().unwrap();
+        assert!(wasm_files.iter().any(|v| v == "brush.wasm"));
+        assert!(wasm_files.iter().any(|v| v == "coreutils.wasm"));
+        assert!(caps["toolbox"]["coreutilsCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "cat"));
+        assert!(caps["toolbox"]["nativeBuiltinCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "pwd"));
+        assert!(caps["toolbox"]["wasmToolboxCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "rg"));
+        assert!(!caps["toolbox"]["defaultCommands"].as_array().unwrap().is_empty());
+
+        let mut err = NanocellBuffer::empty();
+        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+        assert!(!rt.is_null());
+        let s1 = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!s1.is_null());
+
+        let ptc_req = br#"{
+            "mode": "replace",
+            "tools": [{ "namespace": "kb", "name": "json_echo", "description": "echo" }]
+        }"#;
+        assert_eq!(
+            nanocell_session_ptc_set_tools(s1, ptc_req.as_ptr(), ptc_req.len(), &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_ptc_set_handler(s1, Some(test_ptc_cb), std::ptr::null_mut()),
+            NANOCELL_OK
+        );
+
+        let exec_req = br#"{"code":"return await ptc.kb.json_echo({});","tier":"ts"}"#;
+        let mut out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                s1,
+                exec_req.as_ptr(),
+                exec_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        nanocell_exec_output_free(out);
+
+        let inspect_usage = br#"{"action":"usageSnapshot"}"#;
+        let snap_buf = nanocell_session_ptc_inspect(
+            s1,
+            inspect_usage.as_ptr(),
+            inspect_usage.len(),
             &mut err,
         );
         assert!(err.ptr.is_null());
-        let json: serde_json::Value =
-            serde_json::from_str(str_from_raw(out.ptr, out.len).unwrap()).unwrap();
-        nanocell_buffer_free(out);
-        assert_eq!(json["exitCode"], 0);
-        assert_eq!(json["stdout"], "hello-ffi\n");
+        let snap_bytes = std::slice::from_raw_parts(snap_buf.ptr, snap_buf.len).to_vec();
+        nanocell_buffer_free(snap_buf);
 
-        nanocell_session_destroy(sess);
+        // Restore exported usage snapshot into a brand-new session.
+        let s2 = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!s2.is_null());
+        assert_eq!(
+            nanocell_session_ptc_restore_usage(s2, snap_bytes.as_ptr(), snap_bytes.len(), &mut err),
+            NANOCELL_OK
+        );
+        let restored = parse_buf_json(nanocell_session_ptc_inspect(
+            s2,
+            inspect_usage.as_ptr(),
+            inspect_usage.len(),
+            &mut err,
+        ));
+        assert_eq!(restored["seq"], 1);
+        assert_eq!(restored["entries"]["kb.json_echo"]["totalCalls"], 1);
+
+        // Malformed usage JSON returns NANOCELL_ERR_INVALID_ARG.
+        let bad_json = br#"{"seq":"oops"}"#;
+        assert_eq!(
+            nanocell_session_ptc_restore_usage(s2, bad_json.as_ptr(), bad_json.len(), &mut err),
+            NANOCELL_ERR_INVALID_ARG
+        );
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        // Memory mount with excludeFromDiff=true is excluded from snapshot_diff but rolls back.
+        let tmpfs_spec = br#"{"kind":"memory","guestPath":"/scratch","excludeFromDiff":true}"#;
+        assert_eq!(
+            nanocell_session_mount(s2, tmpfs_spec.as_ptr(), tmpfs_spec.len(), &mut err),
+            NANOCELL_OK
+        );
+        let snap = parse_buf_json(nanocell_session_snapshot_create(
+            s2,
+            b"t0".as_ptr(),
+            2,
+            &mut err,
+        ));
+        let snap_id = snap["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            nanocell_session_vfs_write(
+                s2,
+                b"/scratch/a.tmp".as_ptr(),
+                14,
+                b"tmp".as_ptr(),
+                3,
+                0,
+                0,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_vfs_write(
+                s2,
+                b"/work/b.txt".as_ptr(),
+                11,
+                b"keep".as_ptr(),
+                4,
+                0,
+                0,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let diff = parse_buf_json(nanocell_session_snapshot_diff(
+            s2,
+            snap_id.as_ptr(),
+            snap_id.len(),
+            std::ptr::null(),
+            0,
+            &mut err,
+        ));
+        assert_eq!(diff.as_array().unwrap().len(), 1);
+        assert_eq!(diff[0]["path"], "/work/b.txt");
+
+        assert_eq!(
+            nanocell_session_snapshot_rollback(s2, snap_id.as_ptr(), snap_id.len(), &mut err),
+            NANOCELL_OK
+        );
+        let mut ex = 1u8;
+        assert_eq!(
+            nanocell_session_vfs_exists(s2, b"/scratch/a.tmp".as_ptr(), 14, 0, &mut ex, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(ex, 0);
+
+        nanocell_session_destroy(s2);
+        nanocell_session_destroy(s1);
         nanocell_runtime_destroy(rt);
     }
 }

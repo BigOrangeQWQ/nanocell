@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
@@ -11,17 +10,26 @@ use crate::path::{
 };
 use crate::policy_vfs::{FsAccessLevel, PolicyVfs, PolicyVfsOptions};
 use crate::types::{
-    DiffEntry, FileType, GcResult, MkdirOptions, RmOptions, SnapshotInfo, Vfs, VfsChange,
-    VfsDirent, VfsStat, WriteFileOptions, now_ms,
+    DiffEntry, FileType, GcResult, MkdirOptions, RmOptions, SharedVfsHandle, SnapshotInfo, Vfs,
+    VfsChange, VfsDirent, VfsStat, WriteFileOptions, now_ms,
 };
 
 const MAX_SYMLINK_DEPTH: usize = 40;
+const MAX_REV_CHECKPOINTS: usize = 256;
 
 struct MountEntry {
+    id: u64,
     mount_point: String,
     vfs: Box<dyn Vfs>,
     virtual_mount: bool,
     exclude_from_diff: bool,
+    alias: bool,
+}
+
+impl MountEntry {
+    fn is_tracked(&self) -> bool {
+        !self.virtual_mount && !self.alias
+    }
 }
 
 struct CompositeSnapshot {
@@ -33,7 +41,13 @@ struct CompositeSnapshot {
 /// (e.g. `/` -> `SqliteVfs`, `/repo` -> `OverlayVfs`, `/tmp` -> `MemoryVfs`).
 pub struct MountVfs {
     mounts: Vec<MountEntry>,
+    next_mount_id: u64,
     snapshots: HashMap<String, CompositeSnapshot>,
+    composite_rev: i64,
+    last_tracked_revs: HashMap<u64, i64>,
+    rev_checkpoints: BTreeMap<i64, HashMap<u64, i64>>,
+    evicted_through_rev: Option<i64>,
+    has_multi_mount_history: bool,
     next_virtual_ino: i64,
     virtual_inodes: HashMap<i64, (String, String, i64)>,
 }
@@ -42,19 +56,27 @@ impl MountVfs {
     pub fn new(root: Box<dyn Vfs>) -> Self {
         Self {
             mounts: vec![MountEntry {
+                id: 1,
                 mount_point: "/".to_string(),
                 vfs: root,
                 virtual_mount: false,
                 exclude_from_diff: false,
+                alias: false,
             }],
+            next_mount_id: 2,
             snapshots: HashMap::new(),
+            composite_rev: 0,
+            last_tracked_revs: HashMap::new(),
+            rev_checkpoints: BTreeMap::new(),
+            evicted_through_rev: None,
+            has_multi_mount_history: false,
             next_virtual_ino: 1,
             virtual_inodes: HashMap::new(),
         }
     }
 
     pub fn mount(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
-        self.mount_inner(mount_point, vfs, false, false)
+        self.mount_inner(mount_point, vfs, false, false, false)
     }
 
     /// Mount an ephemeral writable `tmpfs` (such as default `/tmp` backed by `MemoryVfs`).
@@ -64,14 +86,22 @@ impl MountVfs {
     /// diffs), and is NOT returned by `virtual_mount_points()` (preserving strict `PolicyVfs`
     /// default-deny isolation).
     pub fn mount_tmpfs(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
-        self.mount_inner(mount_point, vfs, false, true)
+        self.mount_inner(mount_point, vfs, false, true, false)
     }
 
     /// Mount an ephemeral virtual filesystem (such as `/usr/bin`) that is visible to
     /// reads/stats/readdir across the VFS but excluded from snapshots, diffs, revisions,
     /// transactions, and GC so it never perturbs user/workspace VFS state.
     pub fn mount_virtual(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
-        self.mount_inner(mount_point, vfs, true, true)
+        self.mount_inner(mount_point, vfs, true, true, false)
+    }
+
+    /// Mount an alias sharing an already-mounted backend instance. Like virtual mounts,
+    /// aliases are excluded from transactions, snapshots, diffs, revisions, and GC so the
+    /// underlying storage is never double-counted or double-transacted; unlike virtual mounts,
+    /// aliases are not listed by [`Self::virtual_mount_points`].
+    pub fn mount_alias(&mut self, mount_point: &str, vfs: Box<dyn Vfs>) -> VfsResult<()> {
+        self.mount_inner(mount_point, vfs, false, true, true)
     }
 
     /// Populate and mount (or atomically replace) a read-only virtual in-memory directory
@@ -136,14 +166,26 @@ impl MountVfs {
         vfs: Box<dyn Vfs>,
         virtual_mount: bool,
         exclude_from_diff: bool,
+        alias: bool,
     ) -> VfsResult<()> {
         let norm = normalize_path(mount_point)?;
+        let replaced_tracked = self
+            .mounts
+            .iter()
+            .any(|m| m.mount_point == norm && m.is_tracked());
         self.mounts.retain(|m| m.mount_point != norm);
+        let id = self.next_mount_id;
+        self.next_mount_id += 1;
+        if (!virtual_mount && !alias && norm != "/") || replaced_tracked {
+            self.has_multi_mount_history = true;
+        }
         self.mounts.push(MountEntry {
+            id,
             mount_point: norm,
             vfs,
             virtual_mount,
             exclude_from_diff,
+            alias,
         });
         self.mounts
             .sort_by(|a, b| b.mount_point.len().cmp(&a.mount_point.len()));
@@ -158,6 +200,11 @@ impl MountVfs {
                 "cannot unmount root (\"/\")",
             ));
         }
+        let was_tracked = self
+            .mounts
+            .iter()
+            .find(|m| m.mount_point == norm)
+            .map(MountEntry::is_tracked);
         let before = self.mounts.len();
         self.mounts.retain(|m| m.mount_point != norm);
         if self.mounts.len() == before {
@@ -165,6 +212,9 @@ impl MountVfs {
                 VfsError::new(VfsErrorCode::Enoent, format!("no mount at {norm}"))
                     .with_path(&norm),
             );
+        }
+        if was_tracked == Some(true) {
+            self.has_multi_mount_history = true;
         }
         Ok(())
     }
@@ -552,7 +602,7 @@ impl Vfs for MountVfs {
 
     fn begin_tx(&mut self) -> VfsResult<()> {
         for m in &mut self.mounts {
-            if m.virtual_mount {
+            if !m.is_tracked() {
                 continue;
             }
             m.vfs.begin_tx()?;
@@ -562,7 +612,7 @@ impl Vfs for MountVfs {
 
     fn commit_tx(&mut self) -> VfsResult<()> {
         for m in &mut self.mounts {
-            if m.virtual_mount {
+            if !m.is_tracked() {
                 continue;
             }
             m.vfs.commit_tx()?;
@@ -572,7 +622,7 @@ impl Vfs for MountVfs {
 
     fn rollback_tx(&mut self) -> VfsResult<()> {
         for m in &mut self.mounts {
-            if m.virtual_mount {
+            if !m.is_tracked() {
                 continue;
             }
             let _ = m.vfs.rollback_tx();
@@ -586,7 +636,7 @@ impl Vfs for MountVfs {
         let mut total_nodes = 0usize;
         let mut total_rev = 0i64;
         for m in &mut self.mounts {
-            if m.virtual_mount {
+            if !m.is_tracked() {
                 continue;
             }
             let info = m.vfs.snapshot(name)?;
@@ -630,7 +680,7 @@ impl Vfs for MountVfs {
             .child_snapshots
             .clone();
         for m in &mut self.mounts {
-            if m.virtual_mount {
+            if !m.is_tracked() {
                 continue;
             }
             if let Some(cid) = child_snaps.get(&m.mount_point) {
@@ -672,9 +722,9 @@ impl Vfs for MountVfs {
         let mut all_diffs = Vec::new();
         for m in &mut self.mounts {
             // Snapshot diffs cover sandbox + workspace mounts only; exclude virtual mounts
-            // (e.g. `/usr/bin`), ephemeral tmpfs mounts (`/tmp`), and `/host` mounts so host
-            // trees and scratch temp files are never duplicated in diff output.
-            if m.virtual_mount || m.exclude_from_diff || is_host_namespace_path(&m.mount_point) {
+            // (e.g. `/usr/bin`), aliases, ephemeral tmpfs mounts (`/tmp`), and `/host` mounts
+            // so shared overlays, host trees, and scratch temp files are never duplicated.
+            if !m.is_tracked() || m.exclude_from_diff || is_host_namespace_path(&m.mount_point) {
                 continue;
             }
             if let Some(from_cid) = from_children.get(&m.mount_point) {
@@ -703,6 +753,9 @@ impl Vfs for MountVfs {
             )
         })?;
         for m in &mut self.mounts {
+            if !m.is_tracked() {
+                continue;
+            }
             if let Some(cid) = snap.child_snapshots.get(&m.mount_point) {
                 let _ = m.vfs.delete_snapshot(cid);
             }
@@ -712,22 +765,74 @@ impl Vfs for MountVfs {
 
     fn get_rev(&mut self) -> VfsResult<i64> {
         let mut total = 0i64;
+        let mut per_mount = HashMap::new();
         for m in &mut self.mounts {
-            if m.virtual_mount {
+            if !m.is_tracked() {
                 continue;
             }
-            total += m.vfs.get_rev()?;
+            let r = m.vfs.get_rev()?;
+            per_mount.insert(m.id, r);
+            total += r;
         }
-        Ok(total)
+        if self.rev_checkpoints.is_empty() && self.evicted_through_rev.is_none() {
+            self.composite_rev = total;
+            self.last_tracked_revs = per_mount.clone();
+            self.rev_checkpoints.insert(self.composite_rev, per_mount);
+        } else if per_mount != self.last_tracked_revs {
+            let delta: i64 = per_mount
+                .iter()
+                .map(|(id, &r)| {
+                    let prev = self.last_tracked_revs.get(id).copied().unwrap_or(0);
+                    (r - prev).max(0)
+                })
+                .sum();
+            self.composite_rev += delta.max(1);
+            self.last_tracked_revs = per_mount.clone();
+            self.rev_checkpoints.insert(self.composite_rev, per_mount);
+            while self.rev_checkpoints.len() > MAX_REV_CHECKPOINTS {
+                if let Some(first_key) = self.rev_checkpoints.keys().next().copied() {
+                    self.rev_checkpoints.remove(&first_key);
+                    self.evicted_through_rev = Some(first_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(self.composite_rev)
     }
 
     fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
+        let checkpoint = if rev <= 0 {
+            None
+        } else if let Some(map) = self.rev_checkpoints.get(&rev) {
+            Some(map.clone())
+        } else if self.evicted_through_rev.is_some_and(|ev| rev <= ev) {
+            return Err(VfsError::new(
+                VfsErrorCode::Einval,
+                format!(
+                    "revision checkpoint {rev} has been evicted; call get_rev() to establish a fresh checkpoint"
+                ),
+            )
+            .with_syscall("getChangesSince"));
+        } else if self.has_multi_mount_history {
+            return Err(VfsError::new(
+                VfsErrorCode::Einval,
+                format!("unknown multi-mount revision checkpoint {rev}"),
+            )
+            .with_syscall("getChangesSince"));
+        } else {
+            None
+        };
         let mut out = Vec::new();
         for m in &mut self.mounts {
-            if m.virtual_mount {
+            if !m.is_tracked() {
                 continue;
             }
-            for mut ch in m.vfs.get_changes_since(rev)? {
+            let mount_since = match &checkpoint {
+                Some(map) => map.get(&m.id).copied().unwrap_or(0),
+                None => rev.max(0),
+            };
+            for mut ch in m.vfs.get_changes_since(mount_since)? {
                 if m.mount_point != "/" {
                     ch.path = join_path(&[&m.mount_point, &ch.path])?;
                 }
@@ -741,7 +846,7 @@ impl Vfs for MountVfs {
     fn gc(&mut self) -> VfsResult<GcResult> {
         let mut res = GcResult::default();
         for m in &mut self.mounts {
-            if m.virtual_mount {
+            if !m.is_tracked() {
                 continue;
             }
             let g = m.vfs.gc()?;
@@ -888,160 +993,4 @@ impl Vfs for MountVfs {
 /// Shared `Arc<Mutex<MountVfs>>` adapter implementing [`Vfs`] so an outer [`PolicyVfs`] can
 /// wrap the mount table while virtual directories (such as `<home>/nanocell/tools`) are
 /// dynamically refreshed through the shared `MountVfs` handle.
-#[derive(Clone)]
-pub struct SharedMountVfs(pub Arc<Mutex<MountVfs>>);
-
-impl SharedMountVfs {
-    fn lock_mount(&self) -> VfsResult<std::sync::MutexGuard<'_, MountVfs>> {
-        self.0
-            .lock()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "MountVfs lock poisoned"))
-    }
-}
-
-impl Vfs for SharedMountVfs {
-    fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
-        self.lock_mount()?.read_file(path)
-    }
-    fn read_text_file(&mut self, path: &str) -> VfsResult<String> {
-        self.lock_mount()?.read_text_file(path)
-    }
-    fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
-        self.lock_mount()?.write_file(path, data, opts)
-    }
-    fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        self.lock_mount()?.append_file(path, data)
-    }
-    fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
-        self.lock_mount()?.truncate(path, length)
-    }
-    fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        self.lock_mount()?.read_at(path, offset, length)
-    }
-    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        self.lock_mount()?.read_at_into(path, offset, dst)
-    }
-    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.lock_mount()?.write_at(path, offset, data)
-    }
-    fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
-        self.lock_mount()?.mkdir(path, opts)
-    }
-    fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        self.lock_mount()?.readdir(path)
-    }
-    fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
-        self.lock_mount()?.rmdir(path, recursive)
-    }
-    fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        self.lock_mount()?.stat(path)
-    }
-    fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        self.lock_mount()?.lstat(path)
-    }
-    fn exists(&mut self, path: &str) -> bool {
-        self.0.lock().map(|mut g| g.exists(path)).unwrap_or(false)
-    }
-    fn unlink(&mut self, path: &str) -> VfsResult<()> {
-        self.lock_mount()?.unlink(path)
-    }
-    fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
-        self.lock_mount()?.rm(path, opts)
-    }
-    fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
-        self.lock_mount()?.rename(old_path, new_path)
-    }
-    fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        self.lock_mount()?.copy_file(src, dst)
-    }
-    fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
-        self.lock_mount()?.chmod(path, mode)
-    }
-    fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
-        self.lock_mount()?.utimes(path, atime_ms, mtime_ms)
-    }
-    fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
-        self.lock_mount()?.symlink(target, link_path)
-    }
-    fn readlink(&mut self, path: &str) -> VfsResult<String> {
-        self.lock_mount()?.readlink(path)
-    }
-    fn realpath(&mut self, path: &str) -> VfsResult<String> {
-        self.lock_mount()?.realpath(path)
-    }
-    fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
-        self.lock_mount()?.link(existing_path, new_path)
-    }
-    fn begin_tx(&mut self) -> VfsResult<()> {
-        self.lock_mount()?.begin_tx()
-    }
-    fn commit_tx(&mut self) -> VfsResult<()> {
-        self.lock_mount()?.commit_tx()
-    }
-    fn rollback_tx(&mut self) -> VfsResult<()> {
-        self.lock_mount()?.rollback_tx()
-    }
-    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
-        self.lock_mount()?.snapshot(name)
-    }
-    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
-        self.lock_mount()?.list_snapshots()
-    }
-    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        self.lock_mount()?.rollback(snapshot_id)
-    }
-    fn diff(
-        &mut self,
-        from_snapshot_id: &str,
-        to_snapshot_id: Option<&str>,
-    ) -> VfsResult<Vec<DiffEntry>> {
-        self.lock_mount()?.diff(from_snapshot_id, to_snapshot_id)
-    }
-    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        self.lock_mount()?.delete_snapshot(snapshot_id)
-    }
-    fn get_rev(&mut self) -> VfsResult<i64> {
-        self.lock_mount()?.get_rev()
-    }
-    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
-        self.lock_mount()?.get_changes_since(rev)
-    }
-    fn gc(&mut self) -> VfsResult<GcResult> {
-        self.lock_mount()?.gc()
-    }
-    fn supports_inode(&self) -> bool {
-        self.0
-            .lock()
-            .map(|g| g.supports_inode())
-            .unwrap_or(false)
-    }
-    fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        self.lock_mount()?.open_inode(path, follow_last)
-    }
-    fn close_inode(&mut self, ino: i64) {
-        if let Ok(mut g) = self.0.lock() {
-            g.close_inode(ino);
-        }
-    }
-    fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
-        self.lock_mount()?.stat_inode(ino)
-    }
-    fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        self.lock_mount()?.read_inode_at(ino, offset, length)
-    }
-    fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        self.lock_mount()?.read_inode_at_into(ino, offset, dst)
-    }
-    fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.lock_mount()?.write_inode_at(ino, offset, data)
-    }
-    fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
-        self.lock_mount()?.append_inode(ino, data)
-    }
-    fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
-        self.lock_mount()?.truncate_inode(ino, length)
-    }
-    fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
-        self.lock_mount()?.readdir_inode(ino)
-    }
-}
+pub type SharedMountVfs = SharedVfsHandle<MountVfs>;
