@@ -54,12 +54,16 @@ pub enum MountSpec {
         #[serde(default)]
         validate_windows_filenames: Option<bool>,
     },
-    /// Attach an ephemeral in-memory filesystem branch (e.g. `/tmp`).
+    /// Attach an ephemeral in-memory filesystem branch (e.g. `/tmp` or `/var/tmp`).
+    /// When `exclude_from_diff` is `true`, uses `MountVfs::mount_tmpfs` so writes participate
+    /// in `snapshot`/`rollback` but are excluded from `diff()`.
     #[serde(rename_all = "camelCase")]
     Memory {
         guest_path: String,
         #[serde(default)]
         quota: Option<VfsQuota>,
+        #[serde(default)]
+        exclude_from_diff: bool,
     },
     /// Attach an alias path sharing the exact underlying **Host Mount** instance.
     #[serde(rename_all = "camelCase")]
@@ -262,7 +266,11 @@ impl SessionMounts {
                 }
                 Ok(info)
             }
-            MountSpec::Memory { guest_path, quota } => {
+            MountSpec::Memory {
+                guest_path,
+                quota,
+                exclude_from_diff,
+            } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
                 self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
                 let mounted = create_memory_backed_vfs(quota.or(default_quota))?;
@@ -270,7 +278,11 @@ impl SessionMounts {
                     let mut root = mount_root
                         .lock()
                         .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
-                    root.mount(&norm_guest, mounted)?;
+                    if exclude_from_diff {
+                        root.mount_tmpfs(&norm_guest, mounted)?;
+                    } else {
+                        root.mount(&norm_guest, mounted)?;
+                    }
                 }
                 if let Ok(mut ovs) = self.overlays.lock() {
                     ovs.remove(&norm_guest);

@@ -907,6 +907,7 @@ fn mounts_overlays_snapshots_policy_override_audit_and_privileged_vfs() {
                         max_total_size: Some(4096),
                         max_nodes: Some(32),
                     }),
+                    exclude_from_diff: false,
                 },
             ],
             fs_policy: Some(FsPolicyConfig {
@@ -1341,6 +1342,7 @@ fn memory_backend_and_memory_mount_enforce_session_quota() {
             mounts: vec![MountSpec::Memory {
                 guest_path: "/tmp".to_string(),
                 quota: None,
+                exclude_from_diff: false,
             }],
             ..SessionConfig::default()
         })
@@ -1517,4 +1519,89 @@ fn l1_tiers_forward_args_and_vfs_seed_resolves_relative_base_dir() {
         .unwrap();
     assert!(session.vfs_exists_ex("/work/sub/x.txt", true).unwrap());
     assert!(!session.vfs_exists_ex("/sub/x.txt", true).unwrap());
+}
+
+#[test]
+fn restore_ptc_usage_and_memory_tmpfs_exclude_from_diff() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let s1 = rt.create_session(SessionConfig::default()).unwrap();
+
+    // Register a non-preset PTC tool, invoke it once, and export its usage snapshot.
+    s1.register_ptc_tools(vec![PtcToolSpec {
+        name: "search_docs".to_string(),
+        namespace: Some("kb".to_string()),
+        description: "Search knowledge base".to_string(),
+        ..PtcToolSpec::default()
+    }]);
+    s1.set_ptc_handler(Some(Arc::new(|_req| {
+        Box::pin(async { Some(PtcToolResponse::ok_json(serde_json::json!({ "hits": 3 }))) })
+    })));
+
+    let res = rt
+        .block_on(s1.exec(
+            SessionExecRequest {
+                code: "return await ptc.kb.search_docs({});".to_string(),
+                tier: ExecTier::Ts,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(res.exit_code, 0, "err={:?}", res.error);
+    let snap_usage = s1.ptc_usage_snapshot();
+    assert_eq!(snap_usage.seq, 1);
+    assert_eq!(
+        snap_usage
+            .entries
+            .get("kb.search_docs")
+            .map(|e| e.total_calls),
+        Some(1)
+    );
+
+    // Restore usage snapshot into a fresh session and verify persistence.
+    let s2 = rt.create_session(SessionConfig::default()).unwrap();
+    s2.restore_ptc_usage(snap_usage.clone());
+    let restored = s2.ptc_usage_snapshot();
+    assert_eq!(restored.seq, 1);
+    assert_eq!(
+        restored.entries.get("kb.search_docs").map(|e| e.total_calls),
+        Some(1)
+    );
+
+    // MountSpec::Memory with exclude_from_diff=true participates in rollback but not diff.
+    s2.mount(MountSpec::Memory {
+        guest_path: "/scratch".to_string(),
+        quota: None,
+        exclude_from_diff: true,
+    })
+    .unwrap();
+    s2.mount(MountSpec::Memory {
+        guest_path: "/tracked_mem".to_string(),
+        quota: None,
+        exclude_from_diff: false,
+    })
+    .unwrap();
+
+    let snap = s2.snapshot_create(Some("before_tmpfs")).unwrap();
+    s2.vfs_write_file_ex("/scratch/ephemeral.txt", b"tmp", None, false, false, false)
+        .unwrap();
+    s2.vfs_write_file_ex("/tracked_mem/keep.txt", b"mem", None, false, false, false)
+        .unwrap();
+    s2.vfs_write_file_ex("/work/main.txt", b"work", None, false, false, false)
+        .unwrap();
+
+    let diff_paths: Vec<String> = s2
+        .snapshot_diff(&snap.id, None)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    assert_eq!(diff_paths, vec!["/tracked_mem/keep.txt", "/work/main.txt"]);
+
+    // Atomic rollback still reclaims tmpfs mutations.
+    s2.snapshot_rollback(&snap.id).unwrap();
+    assert!(!s2.vfs_exists_ex("/scratch/ephemeral.txt", false).unwrap());
+    assert!(!s2.vfs_exists_ex("/tracked_mem/keep.txt", false).unwrap());
+    assert!(!s2.vfs_exists_ex("/work/main.txt", false).unwrap());
 }

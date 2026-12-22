@@ -34,4 +34,4 @@ Every exported `extern "C"` symbol in `crates/nanocell-ffi` follows five rules:
 ## Consequences
 
 - Existing v1 FFI consumers must update bindings once for ABI v2 before `v0.3.0` stabilizes.
-- The entire A–F feature set fits in 65 clean, symmetrical C exports with zero legacy overloads and complete header documentation in `nanocell_ffi.h`.
+- The entire A–F feature set fits in 66 clean, symmetrical C exports with zero legacy overloads and complete header documentation in `nanocell_ffi.h`.

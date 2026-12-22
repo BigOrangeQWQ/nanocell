@@ -724,6 +724,12 @@ impl NanocellSession {
         self.ptc_registry.reset_usage();
     }
 
+    /// Restore progressive-disclosure call counts and recency weights from a previously
+    /// exported [`PtcUsageSnapshot`].
+    pub fn restore_ptc_usage(&self, snapshot: PtcUsageSnapshot) {
+        self.ptc_registry.restore_usage(snapshot);
+    }
+
     /// Register or update PTC tool specifications.
     pub fn register_ptc_tools(&self, specs: Vec<PtcToolSpec>) {
         self.ptc_registry.upsert_specs(specs);

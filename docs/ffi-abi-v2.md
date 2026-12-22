@@ -139,14 +139,14 @@ typedef void (*NanocellCliCallback)(
 
 ---
 
-## 3. Complete Exported Function Inventory (65 Exports)
+## 3. Complete Exported Function Inventory (66 Exports)
 
 ### 3.1 Metadata & Memory Management (4)
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
 | `nanocell_ffi_abi_version` | `() -> uint32_t` | Returns `2` |
-| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | Capability & build metadata JSON (`abiVersion`, `crateVersion`, `targetTriple`, `buildProfile`, `gitSha`, `tiers`, `l3Available`, `ptc`, `binarySafePtc`, `stagedExternalTools`, `networkPolicy`, `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`, `snapshots`, `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`, `customDevices: false`) |
+| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | Capability & build metadata JSON (`abiVersion`, `crateVersion`, `targetTriple`, `buildProfile`, `gitSha`, `tiers`, `l3Available`, `ptc`, `binarySafePtc`, `stagedExternalTools`, `networkPolicy`, `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`, `snapshots`, `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`, `customDevices: false`, and authoritative L2 `toolbox`: `{ wasmFiles, coreutilsCommands, nativeBuiltinCommands, wasmToolboxCommands, defaultCommands }`) |
 | `nanocell_buffer_free` | `(NanocellBuffer buf) -> void` | Idempotent for empty buffers |
 | `nanocell_exec_output_free` | `(NanocellExecOutput out) -> void` | Frees all three `NanocellExecOutput` buffers |
 
@@ -232,7 +232,7 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 - `nanocell_session_vfs_realpath(session, path, flags /* PRIVILEGED */, out_error) -> NanocellBuffer`
 - `nanocell_session_vfs_seed(session, seed_json, out_error) -> int32_t` (atomic batch write; relative `baseDir` resolves against `workDir`; `{ baseDir?, privileged?: true, files: Record<path, string | { content, encoding?: "utf8"|"base64", mode? }> }`)
 
-### 3.8 PTC Tools, Staged Tools, Shell Commands & Reply Sinks (12)
+### 3.8 PTC Tools, Staged Tools, Shell Commands & Reply Sinks (13)
 
 **Reply Sinks (5)**:
 - `nanocell_reply_set_json(reply_sink, json_ptr, json_len) -> void`
@@ -241,10 +241,11 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 - `nanocell_reply_set_error(reply_sink, err_ptr, err_len) -> void`
 - `nanocell_cli_reply_set(reply_sink, exit_code, stdout_ptr, stdout_len, stderr_ptr, stderr_len) -> void` (leaving `reply_sink` unset signals unhandled → Bash POSIX `127`)
 
-**PTC Tools (4)**:
+**PTC Tools (5)**:
 - `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t` (`{ mode: "upsert"|"replace", parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools: <any supported JSON/MCP/OpenAI/Anthropic/Nanocell payload> }`)
 - `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t` (`{ names?: string[], namespaces?: string[], clearAll?: bool, resetUsage?: bool }`)
 - `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer` (`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot", namespace?: string, language?: "ts"|"py" }`)
+- `nanocell_session_ptc_restore_usage(session, snapshot_json, out_error) -> int32_t` (restores a `PtcUsageSnapshot` JSON previously exported by `ptc_inspect` `action: "usageSnapshot"`)
 - `nanocell_session_ptc_set_handler(session, callback, user_data) -> int32_t`
 
 **Staged Tools (2)**:
@@ -322,7 +323,7 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 | `kind` | Required Fields | Optional Fields | Behavior |
 | :--- | :--- | :--- | :--- |
 | `"host"` | `hostDir`, `guestPath` | `mode` (`"cow"` default or `"ro"`), `upperDbFilename`, `quota`, `validateWindowsFilenames` | Attaches a **Host Mount**; `cow` supports **Overlay** diff/commit/discard |
-| `"memory"` | `guestPath` | `quota` | Attaches an ephemeral **Memory Mount** (inherits session `quota`; uses in-memory SQLite when quota is set, else `MemoryVfs`) |
+| `"memory"` | `guestPath` | `quota`, `excludeFromDiff` (default `false`) | Attaches an ephemeral **Memory Mount** (inherits session `quota`; uses in-memory SQLite when quota is set, else `MemoryVfs`; set `excludeFromDiff: true` for `tmpfs` semantics excluded from `snapshot_diff` while participating in `snapshot_rollback`) |
 | `"alias"` | `guestPath`, `targetGuestPath` | — | Attaches an **Alias Mount** sharing the exact underlying **Host Mount** instance (rejects self-alias; excluded from transactions/snapshots/diffs/revisions/GC; unmount aliases before unmounting or replacing target) |
 | `"virtualFiles"` | `guestPath`, `files` (`Record<relPath, string>`) | `mode` (default `0o644`) | Attaches a read-only **Virtual Mount** excluded from snapshots, diffs, revisions, and GC |
 | `"virtualHostDir"` | `guestPath`, `hostDir` | — | Attaches a read-only host directory as a **Virtual Mount** (e.g. external stdlib extensions under `/usr/lib/nanocell/ext/*`), excluded from snapshots, diffs, revisions, and GC |

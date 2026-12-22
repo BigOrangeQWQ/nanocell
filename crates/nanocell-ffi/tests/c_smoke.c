@@ -235,7 +235,9 @@ int main(int argc, char** argv) {
         !buf_contains(caps, "\"shellCommands\":true") ||
         !buf_contains(caps, "\"shellInterpreters\":true") ||
         !buf_contains(caps, "\"audit\":true") ||
-        !buf_contains(caps, "\"customDevices\":false")) {
+        !buf_contains(caps, "\"customDevices\":false") ||
+        !buf_contains(caps, "\"toolbox\":{") ||
+        !buf_contains(caps, "\"brush.wasm\"")) {
         fprintf(stderr, "[c_smoke] capabilities JSON missing v2 fields: ");
         print_buf_snippet(stderr, caps);
         fprintf(stderr, "\n");
@@ -549,6 +551,30 @@ int main(int argc, char** argv) {
         fail_with_buf("ptc_inspect(generateStubs)", err);
     }
     nanocell_buffer_free(stubs);
+    nanocell_buffer_free(err);
+
+    const char* usage_json = "{\"seq\":2,\"entries\":{\"default.ping_host\":{\"totalCalls\":2,\"recentEma\":1.5,\"lastSeq\":2}}}";
+    if (nanocell_session_ptc_restore_usage(
+            sess,
+            (const uint8_t*)usage_json,
+            strlen(usage_json),
+            &err
+        ) != NANOCELL_OK) {
+        fail_with_buf("ptc_restore_usage", err);
+    }
+    nanocell_buffer_free(err);
+    const char* usage_inspect_req = "{\"action\":\"usageSnapshot\"}";
+    NanocellBuffer usage_snap = nanocell_session_ptc_inspect(
+        sess,
+        (const uint8_t*)usage_inspect_req,
+        strlen(usage_inspect_req),
+        &err
+    );
+    if (err.ptr != NULL || !buf_contains(usage_snap, "\"totalCalls\":2")) {
+        nanocell_buffer_free(usage_snap);
+        fail_with_buf("ptc_inspect(usageSnapshot)", err);
+    }
+    nanocell_buffer_free(usage_snap);
     nanocell_buffer_free(err);
 
     SmokeStreamState stream_st = { 0, 0 };

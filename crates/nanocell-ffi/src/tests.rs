@@ -1594,3 +1594,169 @@ fn c_abi_v2_default_deny_reentrant_mount_alias_dedup_and_seed_atomicity() {
         nanocell_runtime_destroy(rt);
     }
 }
+
+#[test]
+fn c_abi_v2_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
+    unsafe {
+        // Capabilities JSON exposes authoritative L2 toolbox metadata.
+        let caps = parse_buf_json(nanocell_ffi_capabilities_json());
+        let wasm_files = caps["toolbox"]["wasmFiles"].as_array().unwrap();
+        assert!(wasm_files.iter().any(|v| v == "brush.wasm"));
+        assert!(wasm_files.iter().any(|v| v == "coreutils.wasm"));
+        assert!(caps["toolbox"]["coreutilsCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "cat"));
+        assert!(caps["toolbox"]["nativeBuiltinCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "pwd"));
+        assert!(caps["toolbox"]["wasmToolboxCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "rg"));
+        assert!(!caps["toolbox"]["defaultCommands"].as_array().unwrap().is_empty());
+
+        let mut err = NanocellBuffer::empty();
+        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+        assert!(!rt.is_null());
+        let s1 = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!s1.is_null());
+
+        let ptc_req = br#"{
+            "mode": "replace",
+            "tools": [{ "namespace": "kb", "name": "json_echo", "description": "echo" }]
+        }"#;
+        assert_eq!(
+            nanocell_session_ptc_set_tools(s1, ptc_req.as_ptr(), ptc_req.len(), &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_ptc_set_handler(s1, Some(test_ptc_cb), std::ptr::null_mut()),
+            NANOCELL_OK
+        );
+
+        let exec_req = br#"{"code":"return await ptc.kb.json_echo({});","tier":"ts"}"#;
+        let mut out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                s1,
+                exec_req.as_ptr(),
+                exec_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        nanocell_exec_output_free(out);
+
+        let inspect_usage = br#"{"action":"usageSnapshot"}"#;
+        let snap_buf = nanocell_session_ptc_inspect(
+            s1,
+            inspect_usage.as_ptr(),
+            inspect_usage.len(),
+            &mut err,
+        );
+        assert!(err.ptr.is_null());
+        let snap_bytes = std::slice::from_raw_parts(snap_buf.ptr, snap_buf.len).to_vec();
+        nanocell_buffer_free(snap_buf);
+
+        // Restore exported usage snapshot into a brand-new session.
+        let s2 = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!s2.is_null());
+        assert_eq!(
+            nanocell_session_ptc_restore_usage(s2, snap_bytes.as_ptr(), snap_bytes.len(), &mut err),
+            NANOCELL_OK
+        );
+        let restored = parse_buf_json(nanocell_session_ptc_inspect(
+            s2,
+            inspect_usage.as_ptr(),
+            inspect_usage.len(),
+            &mut err,
+        ));
+        assert_eq!(restored["seq"], 1);
+        assert_eq!(restored["entries"]["kb.json_echo"]["totalCalls"], 1);
+
+        // Malformed usage JSON returns NANOCELL_ERR_INVALID_ARG.
+        let bad_json = br#"{"seq":"oops"}"#;
+        assert_eq!(
+            nanocell_session_ptc_restore_usage(s2, bad_json.as_ptr(), bad_json.len(), &mut err),
+            NANOCELL_ERR_INVALID_ARG
+        );
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        // Memory mount with excludeFromDiff=true is excluded from snapshot_diff but rolls back.
+        let tmpfs_spec = br#"{"kind":"memory","guestPath":"/scratch","excludeFromDiff":true}"#;
+        assert_eq!(
+            nanocell_session_mount(s2, tmpfs_spec.as_ptr(), tmpfs_spec.len(), &mut err),
+            NANOCELL_OK
+        );
+        let snap = parse_buf_json(nanocell_session_snapshot_create(
+            s2,
+            b"t0".as_ptr(),
+            2,
+            &mut err,
+        ));
+        let snap_id = snap["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            nanocell_session_vfs_write(
+                s2,
+                b"/scratch/a.tmp".as_ptr(),
+                14,
+                b"tmp".as_ptr(),
+                3,
+                0,
+                0,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        assert_eq!(
+            nanocell_session_vfs_write(
+                s2,
+                b"/work/b.txt".as_ptr(),
+                11,
+                b"keep".as_ptr(),
+                4,
+                0,
+                0,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let diff = parse_buf_json(nanocell_session_snapshot_diff(
+            s2,
+            snap_id.as_ptr(),
+            snap_id.len(),
+            std::ptr::null(),
+            0,
+            &mut err,
+        ));
+        assert_eq!(diff.as_array().unwrap().len(), 1);
+        assert_eq!(diff[0]["path"], "/work/b.txt");
+
+        assert_eq!(
+            nanocell_session_snapshot_rollback(s2, snap_id.as_ptr(), snap_id.len(), &mut err),
+            NANOCELL_OK
+        );
+        let mut ex = 1u8;
+        assert_eq!(
+            nanocell_session_vfs_exists(s2, b"/scratch/a.tmp".as_ptr(), 14, 0, &mut ex, &mut err),
+            NANOCELL_OK
+        );
+        assert_eq!(ex, 0);
+
+        nanocell_session_destroy(s2);
+        nanocell_session_destroy(s1);
+        nanocell_runtime_destroy(rt);
+    }
+}

@@ -380,7 +380,9 @@ uint32_t nanocell_ffi_abi_version(void);
  * `gitSha`, `tiers`, `l3Available`, `ptc`, `binarySafePtc`, `stagedExternalTools`,
  * `networkPolicy`, `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`,
  * `snapshots`, `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`,
- * and `customDevices` (`false` in ABI v2).
+ * `customDevices` (`false` in ABI v2), and `toolbox` (`wasmFiles`,
+ * `coreutilsCommands`, `nativeBuiltinCommands`, `wasmToolboxCommands`,
+ * `defaultCommands`).
  *
  * @return Owned `NanocellBuffer` that MUST be freed via `nanocell_buffer_free`.
  */
@@ -715,7 +717,7 @@ int32_t nanocell_session_exec(
  *
  * Polymorphic `spec_json` discriminated by `"kind"`:
  * - `"host"`: `{ kind: "host", hostDir, guestPath, mode?: "cow"|"ro", upperDbFilename?, quota?, validateWindowsFilenames? }`
- * - `"memory"`: `{ kind: "memory", guestPath, quota? }`
+ * - `"memory"`: `{ kind: "memory", guestPath, quota?, excludeFromDiff? }`
  * - `"alias"`: `{ kind: "alias", guestPath, targetGuestPath }`
  * - `"virtualFiles"`: `{ kind: "virtualFiles", guestPath, files: Record<relPath, string>, mode? }`
  * - `"virtualHostDir"`: `{ kind: "virtualHostDir", guestPath, hostDir }`
@@ -1389,7 +1391,7 @@ int32_t nanocell_session_vfs_seed(
 );
 
 /* ========================================================================= */
-/* 11. PTC Tools, Staged Tools, Shell Commands & Reply Sinks (12)            */
+/* 11. PTC Tools, Staged Tools, Shell Commands & Reply Sinks (13)            */
 /* ========================================================================= */
 
 /**
@@ -1555,6 +1557,26 @@ NanocellBuffer nanocell_session_ptc_inspect(
     const NanocellSessionHandle* session,
     const uint8_t* req_json_ptr,
     size_t req_json_len,
+    NanocellBuffer* out_error
+);
+
+/**
+ * @brief Restores progressive-disclosure PTC tool call counts and recency weights
+ *        from a previously exported `PtcUsageSnapshot` JSON payload.
+ *
+ * Accepts the exact JSON object produced by `nanocell_session_ptc_inspect` with
+ * `action: "usageSnapshot"` (`{ "seq": uint64, "entries": Record<catalogKey, { "totalCalls": uint64, "recentEma": double, "lastSeq": uint64 }> }`).
+ *
+ * @param session            Live session handle.
+ * @param snapshot_json_ptr  UTF-8 JSON `PtcUsageSnapshot`.
+ * @param snapshot_json_len  Byte length of `snapshot_json_ptr`.
+ * @param out_error          Optional structured error output.
+ * @return `NANOCELL_OK` on success, or negative `NANOCELL_ERR_*` status code.
+ */
+int32_t nanocell_session_ptc_restore_usage(
+    const NanocellSessionHandle* session,
+    const uint8_t* snapshot_json_ptr,
+    size_t snapshot_json_len,
     NanocellBuffer* out_error
 );
 

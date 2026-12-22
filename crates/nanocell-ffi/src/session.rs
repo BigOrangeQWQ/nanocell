@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use nanocell_core::{
     CoreError, CoreResult, FsPolicyConfig, NanocellSession, NetworkPolicy, OutputChunkCallback,
-    PtcJsonParseOptions, SessionConfig, SessionExecRequest, StagedToolSpec, parse_ptc_tools_value,
+    PtcJsonParseOptions, PtcUsageSnapshot, SessionConfig, SessionExecRequest, StagedToolSpec,
+    parse_ptc_tools_value,
 };
 use serde::Deserialize;
 
@@ -574,6 +575,40 @@ pub unsafe extern "C" fn nanocell_session_ptc_inspect(
     }));
     // SAFETY: Caller guarantees `out_error` is null or writable.
     unsafe { finish_buffer(res, out_error, "nanocell_session_ptc_inspect") }
+}
+
+/// Restores progressive-disclosure PTC tool call counts and recency weights from a
+/// `PtcUsageSnapshot` JSON payload previously returned by `nanocell_session_ptc_inspect`
+/// (`action: "usageSnapshot"`).
+///
+/// # Safety
+/// `session` must be a live handle; `(snapshot_json_ptr, snapshot_json_len)` must be valid
+/// UTF-8 JSON; `out_error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_session_ptc_restore_usage(
+    session: *const NanocellSessionHandle,
+    snapshot_json_ptr: *const u8,
+    snapshot_json_len: usize,
+    out_error: *mut NanocellBuffer,
+) -> i32 {
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { clear_error(out_error) };
+    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
+        if session.is_null() {
+            return Err(CoreError::invalid_arg("session handle is null"));
+        }
+        // SAFETY: Caller provides a live `NanocellSessionHandle`.
+        let sess = unsafe { &*session };
+        // SAFETY: Caller passes valid UTF-8 JSON slice.
+        let raw = unsafe { str_from_raw(snapshot_json_ptr, snapshot_json_len) }?;
+        let snapshot = serde_json::from_str::<PtcUsageSnapshot>(raw).map_err(|e| {
+            CoreError::invalid_arg(format!("invalid PtcUsageSnapshot JSON: {e}"))
+        })?;
+        sess.inner.restore_ptc_usage(snapshot);
+        Ok(())
+    }));
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { finish_status(res, out_error, "nanocell_session_ptc_restore_usage") }
 }
 
 #[derive(Deserialize)]

@@ -138,14 +138,14 @@ typedef void (*NanocellCliCallback)(
 
 ---
 
-## 3. 完整导出函数总表（共 65 个）
+## 3. 完整导出函数总表（共 66 个）
 
 ### 3.1 元信息与内存管理（4）
 
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
 | `nanocell_ffi_abi_version` | `() -> uint32_t` | 返回 `2` |
-| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | 构建与能力探测 JSON（`abiVersion`、`crateVersion`、`targetTriple`、`buildProfile`、`gitSha`、`tiers`、`l3Available`、`ptc`、`binarySafePtc`、`stagedExternalTools`、`networkPolicy`、`wasip3Plugins`、`wasip3Http`、`hostMounts`、`overlayCow`、`snapshots`、`streamingOutput`、`shellCommands`、`shellInterpreters`、`audit`、`customDevices: false`） |
+| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | 构建与能力探测 JSON（`abiVersion`、`crateVersion`、`targetTriple`、`buildProfile`、`gitSha`、`tiers`、`l3Available`、`ptc`、`binarySafePtc`、`stagedExternalTools`、`networkPolicy`、`wasip3Plugins`、`wasip3Http`、`hostMounts`、`overlayCow`、`snapshots`、`streamingOutput`、`shellCommands`、`shellInterpreters`、`audit`、`customDevices: false`，以及权威 L2 `toolbox` 元数据：`wasmFiles`、`coreutilsCommands`、`nativeBuiltinCommands`、`wasmToolboxCommands`、`defaultCommands`） |
 | `nanocell_buffer_free` | `(NanocellBuffer buf) -> void` | 空缓冲调用安全幂等 |
 | `nanocell_exec_output_free` | `(NanocellExecOutput out) -> void` | 一次性释放 `NanocellExecOutput` 全部三个缓冲 |
 
@@ -231,7 +231,7 @@ typedef void (*NanocellCliCallback)(
 - `nanocell_session_vfs_realpath(session, path, flags /* PRIVILEGED */, out_error) -> NanocellBuffer`
 - `nanocell_session_vfs_seed(session, seed_json, out_error) -> int32_t`（原子事务批量写入，相对 `baseDir` 按 `workDir` 解析；`{ baseDir?, privileged?: true, files: Record<path, string | { content, encoding?: "utf8"|"base64", mode? }> }`）
 
-### 3.8 PTC 工具、Staged 工具、Shell Command 与回复通道（12）
+### 3.8 PTC 工具、Staged 工具、Shell Command 与回复通道（13）
 
 **回复通道（5）**：
 - `nanocell_reply_set_json(reply_sink, json_ptr, json_len) -> void`
@@ -240,10 +240,11 @@ typedef void (*NanocellCliCallback)(
 - `nanocell_reply_set_error(reply_sink, err_ptr, err_len) -> void`
 - `nanocell_cli_reply_set(reply_sink, exit_code, stdout_ptr, stdout_len, stderr_ptr, stderr_len) -> void`（回调中未设置即视作未处理，由 Bash 返回 POSIX `127`）
 
-**PTC 工具（4）**：
+**PTC 工具（5）**：
 - `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t`（`{ mode: "upsert"|"replace", parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools: <任意受支持的 JSON/MCP/OpenAI/Anthropic/Nanocell 定义> }`）
 - `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t`（`{ names?: string[], namespaces?: string[], clearAll?: bool, resetUsage?: bool }`）
 - `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer`（`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot", namespace?: string, language?: "ts"|"py" }`）
+- `nanocell_session_ptc_restore_usage(session, snapshot_json, out_error) -> int32_t`（从先前由 `ptc_inspect` `action: "usageSnapshot"` 导出的 `PtcUsageSnapshot` JSON 恢复用量与衰减权重）
 - `nanocell_session_ptc_set_handler(session, callback, user_data) -> int32_t`
 
 **Staged 工具（2）**：
@@ -321,7 +322,7 @@ typedef void (*NanocellCliCallback)(
 | `kind` | 必填字段 | 可选字段 | 行为说明 |
 | :--- | :--- | :--- | :--- |
 | `"host"` | `hostDir`、`guestPath` | `mode`（默认 `"cow"`，可选 `"ro"`）、`upperDbFilename`、`quota`、`validateWindowsFilenames` | 挂载 **Host Mount**；仅 `cow` 模式支持 **Overlay** diff/commit/discard |
-| `"memory"` | `guestPath` | `quota` | 挂载临时 **Memory Mount**（继承会话 `quota`，带配额时使用内存 SQLite，否则使用 `MemoryVfs`） |
+| `"memory"` | `guestPath` | `quota`、`excludeFromDiff`（默认 `false`） | 挂载临时 **Memory Mount**（继承会话 `quota`，带配额时使用内存 SQLite，否则使用 `MemoryVfs`；`excludeFromDiff: true` 时按 `tmpfs` 语义排除出 `snapshot_diff`，仍参与 `snapshot_rollback`） |
 | `"alias"` | `guestPath`、`targetGuestPath` | — | 挂载 **Alias Mount**，零拷贝共享同一底层 **Host Mount** 实例（拒绝自别名；排除在事务/快照/Diff/修订追踪/GC 之外；卸载或替换源挂载前须先卸载别名） |
 | `"virtualFiles"` | `guestPath`、`files`（`Record<relPath, string>`） | `mode`（默认 `0o644`） | 挂载只读 **Virtual Mount**，排除在快照、Diff、修订追踪与 GC 之外 |
 | `"virtualHostDir"` | `guestPath`、`hostDir` | — | 将宿主机目录以只读 **Virtual Mount** 形式挂载（如 `/usr/lib/nanocell/ext/*` 外部标准库扩展），排除在快照、Diff、修订追踪与 GC 之外 |

@@ -17,7 +17,10 @@ mod tests;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use nanocell_core::MontyTrackingAllocator;
+use nanocell_core::{
+    DEFAULT_TOOLBOX_WASM_FILES, L2_NATIVE_BUILTIN_COMMANDS, L2_WASM_TOOLBOX_COMMANDS,
+    MontyTrackingAllocator, UUTILS_COREUTILS_COMMANDS, default_toolbox_commands,
+};
 
 pub use buffer::{
     NanocellBuffer, NanocellExecOutput, nanocell_buffer_free, nanocell_exec_output_free,
@@ -43,8 +46,9 @@ pub use session::{
     NanocellSessionHandle, nanocell_session_abort_all, nanocell_session_create,
     nanocell_session_destroy, nanocell_session_exec, nanocell_session_list_commands,
     nanocell_session_ptc_inspect, nanocell_session_ptc_remove_tools,
-    nanocell_session_ptc_set_tools, nanocell_session_set_fs_policy,
-    nanocell_session_set_network_policy, nanocell_session_staged_set_tools,
+    nanocell_session_ptc_restore_usage, nanocell_session_ptc_set_tools,
+    nanocell_session_set_fs_policy, nanocell_session_set_network_policy,
+    nanocell_session_staged_set_tools,
 };
 pub use snapshot::{
     nanocell_session_snapshot_create, nanocell_session_snapshot_delete,
@@ -121,7 +125,14 @@ pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
             "shellCommands": true,
             "shellInterpreters": true,
             "audit": true,
-            "customDevices": false
+            "customDevices": false,
+            "toolbox": {
+                "wasmFiles": DEFAULT_TOOLBOX_WASM_FILES,
+                "coreutilsCommands": UUTILS_COREUTILS_COMMANDS,
+                "nativeBuiltinCommands": L2_NATIVE_BUILTIN_COMMANDS,
+                "wasmToolboxCommands": L2_WASM_TOOLBOX_COMMANDS,
+                "defaultCommands": default_toolbox_commands()
+            }
         });
         if let Some(sha) = option_env!("NANOCELL_BUILD_GIT_SHA")
             && let Some(obj) = payload.as_object_mut()
