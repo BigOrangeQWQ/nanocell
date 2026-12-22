@@ -54,10 +54,10 @@ pub(crate) fn exit_with_code(code: i32) -> ExitCode {
 
 mod readonly_ext;
 
-const L3_FALLBACK_PREFIX: &str = "nanocell-git: unsupported in L2 read-only mode (requires L3):";
+const OS_FALLBACK_PREFIX: &str = "nanocell-git: unsupported in read-only mode (requires OS Sandbox):";
 
-pub(crate) fn fallback_l3(detail: &str) -> ExitCode {
-    eprintln!("{L3_FALLBACK_PREFIX} {detail}");
+pub(crate) fn fallback_os(detail: &str) -> ExitCode {
+    eprintln!("{OS_FALLBACK_PREFIX} {detail}");
     exit_with_code(1)
 }
 
@@ -401,7 +401,7 @@ fn cmd_rev_parse(repo: &gix::Repository, args: &[String]) -> ExitCode {
                 short_len = Some(n);
             }
             s if s.starts_with('-') => {
-                return fallback_l3(&format!("rev-parse option '{s}'"));
+                return fallback_os(&format!("rev-parse option '{s}'"));
             }
             _ => revs.push(a.clone()),
         }
@@ -487,7 +487,7 @@ fn cmd_status(repo: &gix::Repository, args: &[String]) -> ExitCode {
                 "-u" | "-unormal" | "--untracked-files" | "--untracked-files=normal" => {
                     untracked_mode = UntrackedMode::Normal;
                 }
-                "--ignored" => return fallback_l3("status --ignored"),
+                "--ignored" => return fallback_os("status --ignored"),
                 other => {
                     // git status -sb, -bs and similar clusters of the two boolean flags.
                     if other.starts_with('-')
@@ -503,7 +503,7 @@ fn cmd_status(repo: &gix::Repository, args: &[String]) -> ExitCode {
                             }
                         }
                     } else {
-                        return fallback_l3(&format!("status option '{other}'"));
+                        return fallback_os(&format!("status option '{other}'"));
                     }
                 }
             }
@@ -858,7 +858,7 @@ fn cmd_log(repo: &gix::Repository, args: &[String]) -> ExitCode {
                     }
                 }
             } else {
-                return fallback_l3(&format!("log option '{a}'"));
+                return fallback_os(&format!("log option '{a}'"));
             }
             i += 1;
             continue;
@@ -1025,7 +1025,7 @@ fn cmd_show(repo: &gix::Repository, args: &[String]) -> ExitCode {
             s if s.starts_with("--format=") => {
                 custom_format = Some(s["--format=".len()..].to_string());
             }
-            s if s.starts_with('-') => return fallback_l3(&format!("show option '{s}'")),
+            s if s.starts_with('-') => return fallback_os(&format!("show option '{s}'")),
             _ => {
                 if target.is_none() {
                     target = Some(a.clone());
@@ -1151,7 +1151,7 @@ fn cmd_diff(repo: &gix::Repository, args: &[String]) -> ExitCode {
                 s if s.starts_with("--unified=") => {
                     context = s["--unified=".len()..].parse::<u32>().unwrap_or(3);
                 }
-                other => return fallback_l3(&format!("diff option '{other}'")),
+                other => return fallback_os(&format!("diff option '{other}'")),
             }
             continue;
         }
@@ -1310,8 +1310,8 @@ fn cmd_branch(repo: &gix::Repository, args: &[String]) -> ExitCode {
             "-l" | "--list" => list_mode = true,
             "--no-color" | "--color=never" => {}
             other => {
-                // Any branch creation/deletion/rename falls back to L3
-                return fallback_l3(&format!("branch '{other}'"));
+                // Any branch creation/deletion/rename falls back to OS Sandbox
+                return fallback_os(&format!("branch '{other}'"));
             }
         }
     }
@@ -1393,11 +1393,11 @@ fn cmd_tag(repo: &gix::Repository, args: &[String]) -> ExitCode {
     for a in args {
         match a.as_str() {
             "-l" | "--list" => list_only = true,
-            other => return fallback_l3(&format!("tag '{other}'")),
+            other => return fallback_os(&format!("tag '{other}'")),
         }
     }
     if !list_only {
-        return fallback_l3("tag mutation");
+        return fallback_os("tag mutation");
     }
     let Ok(refs) = repo.references() else {
         return exit_with_code(128);
@@ -1430,7 +1430,7 @@ fn cmd_ls_files(repo: &gix::Repository, args: &[String]) -> ExitCode {
             match a.as_str() {
                 "-c" | "--cached" => {}
                 "-z" => zero = true,
-                other => return fallback_l3(&format!("ls-files option '{other}'")),
+                other => return fallback_os(&format!("ls-files option '{other}'")),
             }
             continue;
         }
@@ -1461,7 +1461,7 @@ fn cmd_ls_tree(repo: &gix::Repository, args: &[String]) -> ExitCode {
             match a.as_str() {
                 "-r" => recursive = true,
                 "--name-only" => name_only = true,
-                other => return fallback_l3(&format!("ls-tree option '{other}'")),
+                other => return fallback_os(&format!("ls-tree option '{other}'")),
             }
         } else if rev.is_none() {
             rev = Some(a.clone());
@@ -1577,7 +1577,7 @@ fn cmd_cat_file(repo: &gix::Repository, args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        other => fallback_l3(&format!("cat-file '{other}'")),
+        other => fallback_os(&format!("cat-file '{other}'")),
     }
 }
 
@@ -1606,7 +1606,7 @@ fn cmd_blame(repo: &gix::Repository, args: &[String]) -> ExitCode {
             continue;
         }
         if a.starts_with('-') {
-            return fallback_l3(&format!("blame option '{a}'"));
+            return fallback_os(&format!("blame option '{a}'"));
         }
         if file_path.is_none() {
             file_path = Some(a.clone());
@@ -1682,7 +1682,7 @@ fn cmd_remote(repo: &gix::Repository, args: &[String]) -> ExitCode {
                 i += 1;
                 get_url = Some(args[i].clone());
             }
-            other => return fallback_l3(&format!("remote '{other}'")),
+            other => return fallback_os(&format!("remote '{other}'")),
         }
         i += 1;
     }
@@ -1732,13 +1732,13 @@ fn cmd_config(repo: &gix::Repository, args: &[String]) -> ExitCode {
             "-l" | "--list" => list = true,
             "--get" => get = true,
             "--local" => {}
-            s if s.starts_with('-') => return fallback_l3(&format!("config option '{s}'")),
+            s if s.starts_with('-') => return fallback_os(&format!("config option '{s}'")),
             _ => positional.push(a.clone()),
         }
     }
 
     if !list && positional.len() >= 2 {
-        return fallback_l3("config write");
+        return fallback_os("config write");
     }
 
     let snap = repo.config_snapshot();
@@ -1769,7 +1769,7 @@ fn cmd_config(repo: &gix::Repository, args: &[String]) -> ExitCode {
         return exit_with_code(1);
     }
 
-    fallback_l3("config")
+    fallback_os("config")
 }
 
 fn cmd_rev_list(repo: &gix::Repository, args: &[String]) -> ExitCode {
@@ -1789,7 +1789,7 @@ fn cmd_rev_list(repo: &gix::Repository, args: &[String]) -> ExitCode {
                 limit = args[i].parse::<usize>().ok();
             }
             s if s.starts_with("-n") => limit = s[2..].parse::<usize>().ok(),
-            s if s.starts_with('-') => return fallback_l3(&format!("rev-list option '{s}'")),
+            s if s.starts_with('-') => return fallback_os(&format!("rev-list option '{s}'")),
             _ => rev = Some(a.clone()),
         }
         i += 1;
@@ -1854,8 +1854,8 @@ fn main() -> ExitCode {
             "--help" | "-h" => {
                 println!(
                     "usage: git [-C <path>] <command> [<args>]\n\
-                     Read-only L2 commands (gitoxide): status, diff, diff-tree, log, shortlog, show, grep, rev-parse, rev-list, merge-base, describe, branch, tag, show-ref, for-each-ref, symbolic-ref, ls-files, ls-tree, cat-file, blame, remote, config\n\
-                     Write/network commands escalate automatically to L3 when available."
+                     Read-only commands (gitoxide): status, diff, diff-tree, log, shortlog, show, grep, rev-parse, rev-list, merge-base, describe, branch, tag, show-ref, for-each-ref, symbolic-ref, ls-files, ls-tree, cat-file, blame, remote, config\n\
+                     Write/network commands escalate automatically to the OS Sandbox when available."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1900,12 +1900,12 @@ fn main() -> ExitCode {
     let sub = raw_args[i].as_str();
     let sub_args = &raw_args[i + 1..];
 
-    // Fast-path write/network subcommands straight to L3 fallback sentinel without touching disk
+    // Fast-path write/network subcommands straight to OS Sandbox fallback sentinel without touching disk
     match sub {
         "add" | "am" | "apply" | "bisect" | "checkout" | "cherry-pick" | "clean" | "clone"
         | "commit" | "fetch" | "gc" | "init" | "merge" | "mv" | "pull" | "push" | "rebase"
         | "reset" | "restore" | "revert" | "rm" | "stash" | "submodule" | "switch" | "worktree" => {
-            return fallback_l3(&format!("subcommand '{sub}'"));
+            return fallback_os(&format!("subcommand '{sub}'"));
         }
         _ => {}
     }
@@ -1941,6 +1941,6 @@ fn main() -> ExitCode {
         "shortlog" => readonly_ext::cmd_shortlog(&repo, sub_args),
         "diff-tree" => readonly_ext::cmd_diff_tree(&repo, sub_args),
         "merge-base" => readonly_ext::cmd_merge_base(&repo, sub_args),
-        other => fallback_l3(&format!("subcommand '{other}'")),
+        other => fallback_os(&format!("subcommand '{other}'")),
     }
 }

@@ -9,7 +9,7 @@ use gix::refs::TargetRef;
 use regex::RegexBuilder;
 
 use crate::{
-    civil_from_days, collect_tree_blobs, count_diff_lines, exit_with_code, fallback_l3,
+    civil_from_days, collect_tree_blobs, count_diff_lines, exit_with_code, fallback_os,
     format_timestamp, index_blobs, is_binary, matches_pathspecs, short_hex, unified_diff_bytes,
 };
 
@@ -358,7 +358,7 @@ pub(crate) fn cmd_merge_base(repo: &gix::Repository, args: &[String]) -> ExitCod
                 "--is-ancestor" => is_ancestor = true,
                 "--octopus" => octopus = true,
                 "--independent" => independent = true,
-                other => return fallback_l3(&format!("merge-base option '{other}'")),
+                other => return fallback_os(&format!("merge-base option '{other}'")),
             }
         } else {
             revs.push(a.clone());
@@ -497,8 +497,8 @@ pub(crate) fn cmd_symbolic_ref(repo: &gix::Repository, args: &[String]) -> ExitC
             match a.as_str() {
                 "--short" => short = true,
                 "-q" | "--quiet" => quiet = true,
-                "-d" | "--delete" | "-m" => return fallback_l3("symbolic-ref write"),
-                other => return fallback_l3(&format!("symbolic-ref option '{other}'")),
+                "-d" | "--delete" | "-m" => return fallback_os("symbolic-ref write"),
+                other => return fallback_os(&format!("symbolic-ref option '{other}'")),
             }
             continue;
         }
@@ -506,7 +506,7 @@ pub(crate) fn cmd_symbolic_ref(repo: &gix::Repository, args: &[String]) -> ExitC
     }
 
     if positional.len() >= 2 {
-        return fallback_l3("symbolic-ref write");
+        return fallback_os("symbolic-ref write");
     }
 
     let Some(name) = positional.first() else {
@@ -580,7 +580,7 @@ pub(crate) fn cmd_show_ref(repo: &gix::Repository, args: &[String]) -> ExitCode 
                 "-q" | "--quiet" => quiet = true,
                 "--verify" => verify = true,
                 "--exists" => exists_mode = true,
-                other => return fallback_l3(&format!("show-ref option '{other}'")),
+                other => return fallback_os(&format!("show-ref option '{other}'")),
             }
             i += 1;
             continue;
@@ -1347,13 +1347,13 @@ pub(crate) fn cmd_for_each_ref(repo: &gix::Repository, args: &[String]) -> ExitC
                     i += 1;
                     match parse_sort_spec(&args[i]) {
                         Ok(sp) => sorts.push(sp),
-                        Err(e) => return fallback_l3(&e),
+                        Err(e) => return fallback_os(&e),
                     }
                 }
                 s if s.starts_with("--sort=") => {
                     match parse_sort_spec(&s["--sort=".len()..]) {
                         Ok(sp) => sorts.push(sp),
-                        Err(e) => return fallback_l3(&e),
+                        Err(e) => return fallback_os(&e),
                     }
                 }
                 "--count" if i + 1 < args.len() => {
@@ -1385,7 +1385,7 @@ pub(crate) fn cmd_for_each_ref(repo: &gix::Repository, args: &[String]) -> ExitC
                     points_at = Some(s["--points-at=".len()..].to_string());
                 }
                 "--no-color" | "--color=never" => {}
-                other => return fallback_l3(&format!("for-each-ref option '{other}'")),
+                other => return fallback_os(&format!("for-each-ref option '{other}'")),
             }
             i += 1;
             continue;
@@ -1396,7 +1396,7 @@ pub(crate) fn cmd_for_each_ref(repo: &gix::Repository, args: &[String]) -> ExitC
 
     let tokens = match parse_for_each_ref_format(&format) {
         Ok(t) => t,
-        Err(e) => return fallback_l3(&e),
+        Err(e) => return fallback_os(&e),
     };
 
     let merged_id = match merged {
@@ -1706,7 +1706,7 @@ pub(crate) fn cmd_describe(repo: &gix::Repository, args: &[String]) -> ExitCode 
                 s if s.starts_with("--exclude=") => {
                     exclude_globs.push(s["--exclude=".len()..].to_string());
                 }
-                other => return fallback_l3(&format!("describe option '{other}'")),
+                other => return fallback_os(&format!("describe option '{other}'")),
             }
         } else {
             revs.push(a.clone());
@@ -1898,7 +1898,7 @@ pub(crate) fn cmd_shortlog(repo: &gix::Repository, args: &[String]) -> ExitCode 
                         }
                     }
                 }
-                other => return fallback_l3(&format!("shortlog option '{other}'")),
+                other => return fallback_os(&format!("shortlog option '{other}'")),
             }
             i += 1;
             continue;
@@ -2168,7 +2168,7 @@ pub(crate) fn cmd_diff_tree(repo: &gix::Repository, args: &[String]) -> ExitCode
                         }
                     }
                 }
-                other => return fallback_l3(&format!("diff-tree option '{other}'")),
+                other => return fallback_os(&format!("diff-tree option '{other}'")),
             }
             continue;
         }
@@ -2497,7 +2497,7 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> ExitCode {
                         }
                     }
                 }
-                other => return fallback_l3(&format!("grep option '{other}'")),
+                other => return fallback_os(&format!("grep option '{other}'")),
             }
             i += 1;
             continue;
