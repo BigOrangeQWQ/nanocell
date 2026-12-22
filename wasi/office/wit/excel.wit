@@ -1,0 +1,64 @@
+package nanocell:office@0.1.0;
+
+/// Spreadsheet (xlsx/xls/ods) inspection, reading, creation, merging, and splitting tools.
+interface excel {
+    record sheet-info {
+        name: string,
+        rows: u32,
+        cols: u32,
+        headers: list<string>,
+    }
+
+    record workbook-info {
+        format: string,
+        sheet-count: u32,
+        sheets: list<sheet-info>,
+    }
+
+    record sheet-rows {
+        sheet: string,
+        rows: list<list<string>>,
+    }
+
+    /// Inspect sheets, row/column dimensions, and header names of an xlsx/xls/ods file in the sandbox VFS.
+    info: async func(path: string) -> result<workbook-info, string>;
+
+    /// Read rows from a worksheet (optional sheet name/index, A1 range like "A1:F50", and row limit).
+    read-rows: async func(
+        path: string,
+        sheet: option<string>,
+        range: option<string>,
+        limit: option<u32>,
+    ) -> result<sheet-rows, string>;
+
+    /// Convert a spreadsheet (or single sheet) to Markdown table(s).
+    to-markdown: async func(path: string, sheet: option<string>) -> result<string, string>;
+
+    /// Create an .xlsx file in the sandbox VFS from CSV text.
+    create-from-csv: async func(
+        output: string,
+        csv-text: string,
+        sheet-name: option<string>,
+        header-bold: bool,
+    ) -> result<u64, string>;
+
+    /// Merge multiple workbooks in the sandbox VFS into one .xlsx (mode: "sheets" or "rows").
+    merge: async func(
+        inputs: list<string>,
+        output: string,
+        mode: option<string>,
+        sheet: option<string>,
+    ) -> result<u32, string>;
+
+    /// Split a workbook into multiple .xlsx files in out-dir, either per sheet or grouped by column name/index.
+    split: async func(
+        path: string,
+        out-dir: string,
+        by-col: option<string>,
+        sheet: option<string>,
+    ) -> result<list<string>, string>;
+}
+
+world excel-exports {
+    export excel;
+}

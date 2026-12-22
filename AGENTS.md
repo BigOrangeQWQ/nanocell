@@ -45,7 +45,7 @@ pnpm typecheck                 # Typecheck all workspace packages
 
 # Cross-language C-ABI v3 FFI SDK & WASI toolbox bundles
 pnpm verify:ffi                # Verify crates/nanocell-ffi exports match include/nanocell_ffi.h
-pnpm verify:toolbox            # Verify all 14 WASI .wasm components match Rust registries
+pnpm verify:toolbox            # Verify all 15 WASI .wasm components match Rust registries
 pnpm verify:changelog          # Verify CHANGELOG.md release notes format
 pnpm build:ffi                 # Build and archive nanocell-ffi SDK bundle into dist/ffi/
 pnpm package:toolbox           # Package platform-independent WASI toolbox into dist/toolbox/
@@ -68,11 +68,13 @@ pnpm version:set <semver>      # Sync all package.json files, Cargo.toml workspa
 
 - **Domain terminology**: Use **Core Sandbox** (`core`) and **OS Sandbox** (`os`) consistently across code, tests, CLI, FFI, and docs (see `GLOSSARY.md` and `docs/adr/0004-core-os-sandbox-model-and-ffi-v3.md`). Do not reintroduce retired `L1`/`L2`/`L3` or `tier` naming.
 - **Public SDK style**: Keep `@nanocell/core` organized under Style 1 namespaces (`cell.exec*`, `cell.fs.*` + `cell.fs.privileged.*`, `cell.seedFiles`, `cell.atomic`, `cell.snapshot`/`rollback`/`diff`, `cell.mount`/`unmount`/`listMounts`/`requestMount`, `cell.osAvailable`/`cell.osBooted`/`cell.getOsSandbox()`). Always enforce `PolicyVfs` by default on `cell.fs.*` and require explicit `{ privileged: true }` or `cell.fs.privileged.*` to bypass policy.
-- **CLI minimalism**: Keep the CLI focused on the 5 persistent-sandbox commands (`exec`, `mount`, `unmount`, `pull`, `swap`), supporting host `stdin`/`stdout` pipes, `exec -f/--file`, `--runtime`, `--no-os`, and `--os-backend`.
+- **CLI minimalism**: Keep the CLI focused on the 5 persistent-sandbox commands (`exec`, `mount`, `unmount`, `pull`, `swap`), supporting host `stdin`/`stdout` pipes, `exec -f/--file`, `-c/--config`, `--runtime`, `--no-os`, and `--os-backend`.
 - **Single-profile releases**: Release builds use `[profile.release]` (Fat LTO + `opt-level = 3` + `strip = "symbols"`, preserving `panic = "unwind"` for FFI panic safety) and pre-optimized (`wasm-opt -Os`) `.wasm` files committed under `packages/toolbox/wasm/` (see `docs/adr/0005-single-profile-release-architecture.md`).
 - **Native / WASI changes**: Whenever editing `crates/*`, rebuild the local native addon (`pnpm --filter @nanocell/native build:native`) before running `pnpm test`. When editing `crates/nanocell-ffi`, keep `include/nanocell_ffi.h` and `docs/ffi-abi-v3{,.zh-CN}.md` in sync and run `pnpm verify:ffi` + `pnpm test:ffi:smoke`.
+- **Rust CLI argument parsing (`lexopt`)**: All native Rust builtins in `crates/nanocell-engine` (and new Rust CLI tools) MUST parse flags and positional arguments with `lexopt` (`lexopt::Parser::from_args(...)` and shared helpers `lexopt_str` / `lexopt_val_str` in `crates/nanocell-engine/src/builtins.rs`) instead of ad-hoc hand-rolled `while i < args.len()` / `for a in args` loops. When a tool requires non-POSIX single-dash long flags (e.g. `sqlite3 -json`, `xxd -ps`) or negative numeric/duration operands (e.g. `dadd 2026-01-01 -5d`), normalize those tokens cleanly before passing them to `lexopt::Parser::from_args(...)`.
+- **Reuse upstream tools & crates**: For WASI 0.3 `.wasm` tools and native Rust builtins, reuse upstream Rust binaries/projects whenever possible and prefer battle-tested crates (e.g. `diffy`, `bigdecimal`, `jiff`, `encoding_rs`, `rusqlite`, `lexopt`) over hand-rolling large parsers, diff engines, or big-number arithmetic.
 - **Cold-AOT test stability**: Tests that enforce tight `timeoutMs` limits on Wasmtime executions should warm up `brush.wasm` / `coreutils.wasm` first (or use generous vitest `testTimeout`) so parallel CI runners do not flake during cold Cranelift compilation.
-- **Changelog**: After completing feature, fix, or behavioral changes, update `CHANGELOG.md` under `## [Unreleased]`. Any breaking API, CLI, runtime, or FFI change MUST be explicitly documented under `### BREAKINGCHANGE:` with a `BREAKINGCHANGE:` prefix and clear migration guidance.
+- **Changelog**: After completing feature, fix, or behavioral changes, update both `CHANGELOG.md` (English) and `CHANGELOG_CN.md` (Simplified Chinese) under `## [Unreleased]`. Any breaking API, CLI, runtime, or FFI change MUST be explicitly documented under `### BREAKINGCHANGE:` with a `BREAKINGCHANGE:` prefix and clear migration guidance.
 - **Verification**: Run `pnpm build`, `pnpm typecheck`, `pnpm test`, and (when Rust code changed) `cargo test --release --workspace` before committing.
 
 ## Commit Message Guidelines

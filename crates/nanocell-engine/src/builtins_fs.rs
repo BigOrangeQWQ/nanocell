@@ -1,18 +1,48 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use lexopt::prelude::*;
-use nanocell_vfs::{FileType, VfsStat, join_path, normalize_path};
+use nanocell_vfs::{FileType, VfsDirent, VfsError, VfsStat};
 
-use crate::builtins::{lexopt_next_str, lexopt_val_str};
+use crate::builtins::{
+    ArgAction, BuiltinErr, BuiltinResult, lexopt_str, lexopt_val_str, normalize_cli_args,
+    resolve_path,
+};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
-fn resolve_path(cwd: &str, p: &str) -> String {
-    if p.starts_with('/') {
-        normalize_path(p).unwrap_or_else(|_| p.to_string())
+/// Join a child entry name onto a VFS or display path without producing duplicate slashes.
+pub(crate) fn join_child_path(base: &str, child: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.is_empty() {
+        format!("/{child}")
     } else {
-        join_path(&[cwd, p]).unwrap_or_else(|_| p.to_string())
+        format!("{trimmed}/{child}")
     }
+}
+
+/// Stat or lstat a VFS path based on `follow_symlinks`.
+pub(crate) fn stat_vfs_path(
+    ctx: &ChildRunContext,
+    vfs_path: &str,
+    follow_symlinks: bool,
+) -> Result<VfsStat, VfsError> {
+    let mut vfs = crate::lock_vfs(&ctx.vfs)?;
+    if follow_symlinks {
+        vfs.stat(vfs_path)
+    } else {
+        vfs.lstat(vfs_path)
+    }
+}
+
+/// Read a VFS directory and sort its entries lexicographically by name.
+pub(crate) fn read_sorted_dir(
+    ctx: &ChildRunContext,
+    vfs_path: &str,
+) -> Result<Vec<VfsDirent>, VfsError> {
+    let mut entries = crate::lock_vfs(&ctx.vfs)?.readdir(vfs_path)?;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
 fn format_human_size(bytes: u64, si: bool) -> String {
@@ -71,7 +101,7 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     glob_match_single(pattern, text)
 }
 
-fn glob_match_single(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match_single(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -207,14 +237,7 @@ fn du_walk(
     out: &mut String,
     err: &mut String,
 ) -> Option<u64> {
-    let st = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| {
-        if opts.dereference {
-            vfs.stat(vfs_path)
-        } else {
-            vfs.lstat(vfs_path)
-        }
-    });
-    let st = match st {
+    let st = match stat_vfs_path(ctx, vfs_path, opts.dereference) {
         Ok(s) => s,
         Err(e) => {
             err.push_str(&format!("du: cannot access '{display_path}': {}\n", e.message));
@@ -238,8 +261,7 @@ fn du_walk(
         return Some(sz);
     }
 
-    let entries = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| vfs.readdir(vfs_path));
-    let mut entries = match entries {
+    let entries = match read_sorted_dir(ctx, vfs_path) {
         Ok(list) => list,
         Err(e) => {
             err.push_str(&format!(
@@ -249,7 +271,6 @@ fn du_walk(
             return None;
         }
     };
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut total: u64 = if opts.apparent_size || opts.bytes {
         4096
@@ -257,18 +278,8 @@ fn du_walk(
         0
     };
     for ent in entries {
-        let child_vfs = if vfs_path == "/" {
-            format!("/{}", ent.name)
-        } else {
-            format!("{vfs_path}/{}", ent.name)
-        };
-        let child_disp = if display_path == "/" {
-            format!("/{}", ent.name)
-        } else if display_path.ends_with('/') {
-            format!("{display_path}{}", ent.name)
-        } else {
-            format!("{display_path}/{}", ent.name)
-        };
+        let child_vfs = join_child_path(vfs_path, &ent.name);
+        let child_disp = join_child_path(display_path, &ent.name);
         if let Some(sub) = du_walk(
             ctx,
             &child_vfs,
@@ -296,12 +307,12 @@ fn du_walk(
     Some(total)
 }
 
-pub async fn run_du(
+pub(crate) async fn run_du(
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
     stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut opts = DuOpts {
         block_size: 1024,
         ..Default::default()
@@ -309,79 +320,52 @@ pub async fn run_du(
     let mut targets: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('s') | Long("summarize"))) => opts.summarize = true,
-            Ok(Some(Short('a') | Long("all"))) => opts.all = true,
-            Ok(Some(Short('h') | Long("human-readable"))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('s') | Long("summarize") => opts.summarize = true,
+            Short('a') | Long("all") => opts.all = true,
+            Short('h') | Long("human-readable") => {
                 opts.human = true;
                 opts.si = false;
             }
-            Ok(Some(Short('H') | Long("si"))) => {
+            Short('H') | Long("si") => {
                 opts.si = true;
                 opts.human = false;
             }
-            Ok(Some(Short('b') | Long("bytes"))) => {
+            Short('b') | Long("bytes") => {
                 opts.bytes = true;
                 opts.apparent_size = true;
             }
-            Ok(Some(Long("apparent-size"))) => opts.apparent_size = true,
-            Ok(Some(Short('k'))) => {
+            Long("apparent-size") => opts.apparent_size = true,
+            Short('k') => {
                 opts.human = false;
                 opts.si = false;
                 opts.bytes = false;
                 opts.block_size = 1024;
             }
-            Ok(Some(Short('m'))) => {
+            Short('m') => {
                 opts.human = false;
                 opts.si = false;
                 opts.bytes = false;
                 opts.block_size = 1024 * 1024;
             }
-            Ok(Some(Short('c') | Long("total"))) => opts.total = true,
-            Ok(Some(Short('0') | Long("null"))) => opts.null_term = true,
-            Ok(Some(Short('L') | Long("dereference"))) => opts.dereference = true,
-            Ok(Some(Short('x' | 'P'))) => {}
-            Ok(Some(Short('d') | Long("max-depth"))) => {
-                let val_str = match lexopt_next_str(&mut parser) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("du: {e}\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                };
-                match val_str.parse::<usize>() {
-                    Ok(n) => opts.max_depth = Some(n),
-                    Err(_) => {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("du: invalid maximum depth '{val_str}'\n").as_bytes(),
-                            )
-                            .await;
-                        return 1;
-                    }
-                }
+            Short('c') | Long("total") => opts.total = true,
+            Short('0') | Long("null") => opts.null_term = true,
+            Short('L') | Long("dereference") => opts.dereference = true,
+            Short('x' | 'P') => {}
+            Short('d') | Long("max-depth") => {
+                let val_str = lexopt_str(&mut parser)?;
+                let n = val_str
+                    .parse::<usize>()
+                    .map_err(|_| BuiltinErr::msg(format!("invalid maximum depth '{val_str}'")))?;
+                opts.max_depth = Some(n);
             }
-            Ok(Some(Value(val))) => {
+            Value(val) => {
                 if let Ok(s) = lexopt_val_str(val) {
                     targets.push(s);
                 }
             }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("du: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("du: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
@@ -423,7 +407,7 @@ pub async fn run_du(
     if !err.is_empty() {
         let _ = stderr_pipe.write_all_async(err.as_bytes()).await;
     }
-    if had_err { 1 } else { 0 }
+    Ok(if had_err { 1 } else { 0 })
 }
 
 // ==================== `df` ====================
@@ -438,8 +422,9 @@ fn sum_vfs_tree(ctx: &ChildRunContext, root: &str, max_nodes: usize) -> (u64, u6
         if inodes as usize >= max_nodes {
             break;
         }
-        let st = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| vfs.lstat(&cur));
-        let Ok(st) = st else { continue };
+        let Ok(st) = stat_vfs_path(ctx, &cur, false) else {
+            continue;
+        };
         if st.ino != 0 && !seen.insert(st.ino) {
             continue;
         }
@@ -449,15 +434,9 @@ fn sum_vfs_tree(ctx: &ChildRunContext, root: &str, max_nodes: usize) -> (u64, u6
             if cur == "/host" && root == "/" {
                 continue;
             }
-            let list = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| vfs.readdir(&cur));
-            if let Ok(entries) = list {
+            if let Ok(entries) = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| vfs.readdir(&cur)) {
                 for ent in entries {
-                    let child = if cur == "/" {
-                        format!("/{}", ent.name)
-                    } else {
-                        format!("{cur}/{}", ent.name)
-                    };
-                    stack.push(child);
+                    stack.push(join_child_path(&cur, &ent.name));
                 }
             }
         } else {
@@ -467,12 +446,47 @@ fn sum_vfs_tree(ctx: &ChildRunContext, root: &str, max_nodes: usize) -> (u64, u6
     (bytes, inodes)
 }
 
-pub async fn run_df(
+struct DfRow {
+    fs: &'static str,
+    fs_type: &'static str,
+    total: u64,
+    used: u64,
+    itotal: u64,
+    iused: u64,
+    mount: &'static str,
+}
+
+fn push_df_row(
+    ctx: &ChildRunContext,
+    rows: &mut Vec<DfRow>,
+    scan_root: &str,
+    max_nodes: usize,
+    is_tmp: bool,
+    mount: &'static str,
+) {
+    let (used, iused) = sum_vfs_tree(ctx, scan_root, max_nodes);
+    let (fs, fs_type, cap, itotal) = if is_tmp {
+        ("tmpfs", "tmpfs", 64 * 1024 * 1024, 4096)
+    } else {
+        ("nanocell-vfs", "sqlitevfs", 1024 * 1024 * 1024, 1_048_576)
+    };
+    rows.push(DfRow {
+        fs,
+        fs_type,
+        total: cap.max(used),
+        used,
+        itotal,
+        iused,
+        mount,
+    });
+}
+
+pub(crate) async fn run_df(
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
     stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut human = false;
     let mut si = false;
     let mut print_type = false;
@@ -481,85 +495,45 @@ pub async fn run_df(
     let mut targets: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('h') | Long("human-readable"))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("human-readable") => {
                 human = true;
                 si = false;
             }
-            Ok(Some(Short('H') | Long("si"))) => {
+            Short('H') | Long("si") => {
                 si = true;
                 human = false;
             }
-            Ok(Some(Short('k'))) => {
+            Short('k') => {
                 human = false;
                 si = false;
                 block_size = 1024;
             }
-            Ok(Some(Short('m'))) => {
+            Short('m') => {
                 human = false;
                 si = false;
                 block_size = 1024 * 1024;
             }
-            Ok(Some(Short('T') | Long("print-type"))) => print_type = true,
-            Ok(Some(Short('i') | Long("inodes"))) => inodes_mode = true,
-            Ok(Some(
-                Short('P' | 'a' | 'l' | 't')
-                | Long("portability")
-                | Long("all")
-                | Long("local")
-                | Long("total"),
-            )) => {}
-            Ok(Some(Value(val))) => {
+            Short('T') | Long("print-type") => print_type = true,
+            Short('i') | Long("inodes") => inodes_mode = true,
+            Short('P' | 'a' | 'l' | 't') | Long("portability" | "all" | "local" | "total") => {}
+            Value(val) => {
                 if let Ok(s) = lexopt_val_str(val) {
                     targets.push(s);
                 }
             }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("df: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("df: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
-    // Virtual filesystem defaults: 1 GiB capacity, 1M inodes (or 64 MiB for /tmp)
-    let mut rows: Vec<(String, String, u64, u64, u64, u64, String)> = Vec::new();
+    let mut rows: Vec<DfRow> = Vec::new();
     let mut had_err = false;
 
     if targets.is_empty() {
-        let (root_used, root_inodes) = sum_vfs_tree(ctx, "/", 8192);
-        let root_total: u64 = 1024 * 1024 * 1024; // 1 GiB virtual capacity
-        rows.push((
-            "nanocell-vfs".to_string(),
-            "sqlitevfs".to_string(),
-            root_total.max(root_used),
-            root_used,
-            1_048_576,
-            root_inodes,
-            "/".to_string(),
-        ));
-        let has_tmp = crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists("/tmp"));
-        if has_tmp {
-            let (tmp_used, tmp_inodes) = sum_vfs_tree(ctx, "/tmp", 4096);
-            let tmp_total: u64 = 64 * 1024 * 1024;
-            rows.push((
-                "tmpfs".to_string(),
-                "tmpfs".to_string(),
-                tmp_total.max(tmp_used),
-                tmp_used,
-                4096,
-                tmp_inodes,
-                "/tmp".to_string(),
-            ));
+        push_df_row(ctx, &mut rows, "/", 8192, false, "/");
+        if crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists("/tmp")) {
+            push_df_row(ctx, &mut rows, "/tmp", 4096, true, "/tmp");
         }
     } else {
         for t in &targets {
@@ -573,69 +547,45 @@ pub async fn run_df(
                 continue;
             }
             if full == "/tmp" || full.starts_with("/tmp/") {
-                let (tmp_used, tmp_inodes) = sum_vfs_tree(ctx, "/tmp", 4096);
-                let tmp_total: u64 = 64 * 1024 * 1024;
-                rows.push((
-                    "tmpfs".to_string(),
-                    "tmpfs".to_string(),
-                    tmp_total.max(tmp_used),
-                    tmp_used,
-                    4096,
-                    tmp_inodes,
-                    "/tmp".to_string(),
-                ));
+                push_df_row(ctx, &mut rows, "/tmp", 4096, true, "/tmp");
             } else {
-                let (used, inodes) = sum_vfs_tree(ctx, &full, 4096);
-                let total: u64 = 1024 * 1024 * 1024;
-                rows.push((
-                    "nanocell-vfs".to_string(),
-                    "sqlitevfs".to_string(),
-                    total.max(used),
-                    used,
-                    1_048_576,
-                    inodes,
-                    if full.starts_with("/home/agent/workspace") {
-                        "/home/agent/workspace".to_string()
-                    } else {
-                        "/".to_string()
-                    },
-                ));
+                let mount = if full.starts_with("/home/agent/workspace") {
+                    "/home/agent/workspace"
+                } else {
+                    "/"
+                };
+                push_df_row(ctx, &mut rows, &full, 4096, false, mount);
             }
         }
     }
 
     let mut out = String::new();
-    if inodes_mode {
+    let fmt_line = |out: &mut String,
+                    fs: &str,
+                    ty: &str,
+                    c1: &str,
+                    c2: &str,
+                    c3: &str,
+                    c4: &str,
+                    mnt: &str| {
         if print_type {
-            out.push_str(&format!(
-                "{:<14} {:<10} {:>10} {:>10} {:>10} {:>5} {}\n",
-                "Filesystem", "Type", "Inodes", "IUsed", "IFree", "IUse%", "Mounted on"
-            ));
+            let _ = writeln!(out, "{fs:<14} {ty:<10} {c1:>10} {c2:>10} {c3:>10} {c4:>5} {mnt}");
         } else {
-            out.push_str(&format!(
-                "{:<14} {:>10} {:>10} {:>10} {:>5} {}\n",
-                "Filesystem", "Inodes", "IUsed", "IFree", "IUse%", "Mounted on"
-            ));
+            let _ = writeln!(out, "{fs:<14} {c1:>10} {c2:>10} {c3:>10} {c4:>5} {mnt}");
         }
-        for (fs_name, fs_type, _, _, itotal, iused, mount) in rows {
-            let ifree = itotal.saturating_sub(iused);
-            let pct = if itotal == 0 {
-                0
-            } else {
-                (iused * 100).div_ceil(itotal)
-            };
-            if print_type {
-                out.push_str(&format!(
-                    "{:<14} {:<10} {:>10} {:>10} {:>10} {:>4}% {}\n",
-                    fs_name, fs_type, itotal, iused, ifree, pct, mount
-                ));
-            } else {
-                out.push_str(&format!(
-                    "{:<14} {:>10} {:>10} {:>10} {:>4}% {}\n",
-                    fs_name, itotal, iused, ifree, pct, mount
-                ));
-            }
-        }
+    };
+
+    if inodes_mode {
+        fmt_line(
+            &mut out,
+            "Filesystem",
+            "Type",
+            "Inodes",
+            "IUsed",
+            "IFree",
+            "IUse%",
+            "Mounted on",
+        );
     } else {
         let size_hdr = if human || si {
             "Size"
@@ -644,58 +594,57 @@ pub async fn run_df(
         } else {
             "1K-blocks"
         };
-        if print_type {
-            out.push_str(&format!(
-                "{:<14} {:<10} {:>10} {:>10} {:>10} {:>5} {}\n",
-                "Filesystem", "Type", size_hdr, "Used", "Available", "Use%", "Mounted on"
-            ));
+        fmt_line(
+            &mut out,
+            "Filesystem",
+            "Type",
+            size_hdr,
+            "Used",
+            "Available",
+            "Use%",
+            "Mounted on",
+        );
+    }
+
+    let fmt_size = |v: u64| {
+        if human || si {
+            format_human_size(v, si)
         } else {
-            out.push_str(&format!(
-                "{:<14} {:>10} {:>10} {:>10} {:>5} {}\n",
-                "Filesystem", size_hdr, "Used", "Available", "Use%", "Mounted on"
-            ));
+            (v / block_size.max(1)).to_string()
         }
-        for (fs_name, fs_type, total, used, _, _, mount) in rows {
-            let avail = total.saturating_sub(used);
-            let pct = if total == 0 {
-                0
-            } else {
-                (used * 100).div_ceil(total)
-            };
-            let fmt_val = |v: u64| {
-                if human || si {
-                    format_human_size(v, si)
-                } else {
-                    (v / block_size.max(1)).to_string()
-                }
-            };
-            if print_type {
-                out.push_str(&format!(
-                    "{:<14} {:<10} {:>10} {:>10} {:>10} {:>4}% {}\n",
-                    fs_name,
-                    fs_type,
-                    fmt_val(total),
-                    fmt_val(used),
-                    fmt_val(avail),
-                    pct,
-                    mount
-                ));
-            } else {
-                out.push_str(&format!(
-                    "{:<14} {:>10} {:>10} {:>10} {:>4}% {}\n",
-                    fs_name,
-                    fmt_val(total),
-                    fmt_val(used),
-                    fmt_val(avail),
-                    pct,
-                    mount
-                ));
-            }
-        }
+    };
+
+    for row in rows {
+        let (tot, used) = if inodes_mode {
+            (row.itotal, row.iused)
+        } else {
+            (row.total, row.used)
+        };
+        let free = tot.saturating_sub(used);
+        let pct = if tot == 0 {
+            0
+        } else {
+            (used * 100).div_ceil(tot)
+        };
+        let (c1, c2, c3) = if inodes_mode {
+            (tot.to_string(), used.to_string(), free.to_string())
+        } else {
+            (fmt_size(tot), fmt_size(used), fmt_size(free))
+        };
+        fmt_line(
+            &mut out,
+            row.fs,
+            row.fs_type,
+            &c1,
+            &c2,
+            &c3,
+            &format!("{pct}%"),
+            row.mount,
+        );
     }
 
     let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
-    if had_err { 1 } else { 0 }
+    Ok(if had_err { 1 } else { 0 })
 }
 
 // ==================== `chmod` ====================
@@ -717,16 +666,16 @@ struct SymOp {
 }
 
 fn parse_chmod_spec(spec: &str) -> Result<ChmodSpec, String> {
+    let invalid = || format!("invalid mode: '{spec}'");
     if !spec.is_empty() && spec.bytes().all(|b| (b'0'..=b'7').contains(&b)) && spec.len() <= 4 {
-        let mode = u32::from_str_radix(spec, 8)
-            .map_err(|_| format!("chmod: invalid mode: '{spec}'"))?;
+        let mode = u32::from_str_radix(spec, 8).map_err(|_| invalid())?;
         return Ok(ChmodSpec::Octal(mode & 0o7777));
     }
 
     let mut clauses = Vec::new();
     for part in spec.split(',') {
         if part.is_empty() {
-            return Err(format!("chmod: invalid mode: '{spec}'"));
+            return Err(invalid());
         }
         let chars: Vec<char> = part.chars().collect();
         let mut idx = 0;
@@ -758,20 +707,20 @@ fn parse_chmod_spec(spec: &str) -> Result<ChmodSpec, String> {
             who_mask = 0o7777;
         }
         if idx >= chars.len() {
-            return Err(format!("chmod: invalid mode: '{spec}'"));
+            return Err(invalid());
         }
         let mut ops = Vec::new();
         while idx < chars.len() {
             let op = chars[idx];
-            if op != '+' && op != '-' && op != '=' {
-                return Err(format!("chmod: invalid mode: '{spec}'"));
+            if !matches!(op, '+' | '-' | '=') {
+                return Err(invalid());
             }
             idx += 1;
             let mut perms = String::new();
-            while idx < chars.len() && chars[idx] != '+' && chars[idx] != '-' && chars[idx] != '=' {
+            while idx < chars.len() && !matches!(chars[idx], '+' | '-' | '=') {
                 match chars[idx] {
                     'r' | 'w' | 'x' | 'X' | 's' | 't' | 'u' | 'g' | 'o' => perms.push(chars[idx]),
-                    _ => return Err(format!("chmod: invalid mode: '{spec}'")),
+                    _ => return Err(invalid()),
                 }
                 idx += 1;
             }
@@ -900,24 +849,14 @@ fn chmod_apply_path(
     }
     let mut ok = true;
     if recursive && st.file_type == FileType::Dir {
-        let entries = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readdir(vfs_path));
-        match entries {
-            Ok(mut list) => {
-                list.sort_by(|a, b| a.name.cmp(&b.name));
+        match read_sorted_dir(ctx, vfs_path) {
+            Ok(list) => {
                 for ent in list {
                     if ent.file_type == FileType::Symlink {
                         continue;
                     }
-                    let child_vfs = if vfs_path == "/" {
-                        format!("/{}", ent.name)
-                    } else {
-                        format!("{vfs_path}/{}", ent.name)
-                    };
-                    let child_disp = if display_path == "/" {
-                        format!("/{}", ent.name)
-                    } else {
-                        format!("{display_path}/{}", ent.name)
-                    };
+                    let child_vfs = join_child_path(vfs_path, &ent.name);
+                    let child_disp = join_child_path(display_path, &ent.name);
                     if !chmod_apply_path(
                         ctx,
                         &child_vfs,
@@ -948,107 +887,86 @@ fn chmod_apply_path(
     ok
 }
 
-pub async fn run_chmod(
+pub(crate) async fn run_chmod(
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
     stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut recursive = false;
     let mut verbose = false;
     let mut changes = false;
     let mut silent = false;
     let mut reference_file: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
-    let mut end_opts = false;
 
-    for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
+    // Normalize negative symbolic modes (e.g. `-x`, `-w`, `-rwx`) before `--` so `lexopt`
+    // parses them as the mode operand rather than rejecting them as unknown short flags.
+    let mut has_ref = false;
+    let mut seen_mode = false;
+    let normalized = normalize_cli_args(args, |a| {
+        if a == "--reference" {
+            has_ref = true;
+            ArgAction::TakeValue
+        } else if a.starts_with("--reference=") {
+            has_ref = true;
+            ArgAction::Pass
+        } else if a.starts_with("--") {
+            ArgAction::Pass
+        } else if a.starts_with('-') && a.len() > 1 {
+            if a[1..].chars().all(|c| matches!(c, 'R' | 'v' | 'c' | 'f')) {
+                ArgAction::Pass
+            } else if !has_ref && !seen_mode {
+                seen_mode = true;
+                ArgAction::EndOptionsAndPass
+            } else {
+                ArgAction::Pass
+            }
+        } else {
+            if !has_ref && !seen_mode {
+                seen_mode = true;
+            }
+            ArgAction::Pass
         }
-        if !end_opts && a.starts_with("--") {
-            match a.as_str() {
-                "--recursive" => recursive = true,
-                "--verbose" => verbose = true,
-                "--changes" => changes = true,
-                "--silent" | "--quiet" => silent = true,
-                _ if a.starts_with("--reference=") => {
-                    reference_file = Some(a["--reference=".len()..].to_string());
-                }
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("chmod: unrecognized option '{a}'\n").as_bytes())
-                        .await;
-                    return 1;
+    });
+
+    let mut parser = lexopt::Parser::from_args(normalized.iter());
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('R') | Long("recursive") => recursive = true,
+            Short('v') | Long("verbose") => verbose = true,
+            Short('c') | Long("changes") => changes = true,
+            Short('f') | Long("silent") | Long("quiet") => silent = true,
+            Long("reference") => reference_file = Some(lexopt_str(&mut parser)?),
+            Value(val) => {
+                if let Ok(s) = lexopt_val_str(val) {
+                    positional.push(s);
                 }
             }
-            continue;
+            other => return Err(other.unexpected().into()),
         }
-        // Carefully distinguish symbolic mode like `-x` or `-w` from flags once mode is still needed!
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            let is_flag_only = a[1..].chars().all(|c| matches!(c, 'R' | 'v' | 'c' | 'f'));
-            if is_flag_only {
-                for c in a[1..].chars() {
-                    match c {
-                        'R' => recursive = true,
-                        'v' => verbose = true,
-                        'c' => changes = true,
-                        'f' => silent = true,
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-            // Otherwise treat as symbolic mode (e.g. `-x`, `-w`, `-rwx`) if no mode parsed yet
-            if reference_file.is_none() && positional.is_empty() {
-                positional.push(a.clone());
-                end_opts = true;
-                continue;
-            }
-        }
-        positional.push(a.clone());
     }
 
     let (spec, files) = if let Some(ref_path) = reference_file {
         let full = resolve_path(&ctx.cwd, &ref_path);
-        let st_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
-        let st = match st_res {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("chmod: failed to get attributes of '{ref_path}': {}\n", e.message)
-                            .as_bytes(),
-                    )
-                    .await;
-                return 1;
-            }
-        };
+        let st = crate::lock_vfs(&ctx.vfs)
+            .and_then(|mut g| g.stat(&full))
+            .map_err(|e| {
+                BuiltinErr::msg(format!(
+                    "failed to get attributes of '{ref_path}': {}",
+                    e.message
+                ))
+            })?;
         (ChmodSpec::Octal(st.mode & 0o7777), &positional[..])
     } else {
         if positional.len() < 2 {
-            let _ = stderr_pipe
-                .write_all_async(b"chmod: missing operand\n")
-                .await;
-            return 1;
+            return Err("missing operand".into());
         }
-        match parse_chmod_spec(&positional[0]) {
-            Ok(s) => (s, &positional[1..]),
-            Err(msg) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("{msg}\n").as_bytes())
-                    .await;
-                return 1;
-            }
-        }
+        (parse_chmod_spec(&positional[0])?, &positional[1..])
     };
 
     if files.is_empty() {
-        let _ = stderr_pipe
-            .write_all_async(b"chmod: missing operand\n")
-            .await;
-        return 1;
+        return Err("missing operand".into());
     }
 
     let mut out = String::new();
@@ -1069,7 +987,7 @@ pub async fn run_chmod(
     if !err.is_empty() {
         let _ = stderr_pipe.write_all_async(err.as_bytes()).await;
     }
-    if all_ok { 0 } else { 1 }
+    Ok(if all_ok { 0 } else { 1 })
 }
 
 // ==================== `tree` ====================
@@ -1148,6 +1066,52 @@ fn tree_decorate(
     label
 }
 
+fn read_filtered_tree_entries(
+    ctx: &ChildRunContext,
+    vfs_path: &str,
+    opts: &TreeOpts,
+    apply_sort_opts: bool,
+) -> Option<Vec<VfsDirent>> {
+    let mut entries = crate::lock_vfs(&ctx.vfs)
+        .and_then(|mut g| g.readdir(vfs_path))
+        .ok()?;
+    entries.retain(|e| {
+        if !opts.show_all && e.name.starts_with('.') {
+            return false;
+        }
+        if opts.dirs_only && e.file_type != FileType::Dir {
+            return false;
+        }
+        if let Some(ref pat) = opts.ignore_pattern
+            && glob_match(pat, &e.name)
+        {
+            return false;
+        }
+        if e.file_type != FileType::Dir
+            && let Some(ref pat) = opts.include_pattern
+            && !glob_match(pat, &e.name)
+        {
+            return false;
+        }
+        true
+    });
+    entries.sort_by(|a, b| {
+        if apply_sort_opts && opts.dirs_first {
+            let ad = a.file_type == FileType::Dir;
+            let bd = b.file_type == FileType::Dir;
+            if ad != bd {
+                return bd.cmp(&ad);
+            }
+        }
+        if apply_sort_opts && opts.reverse {
+            b.name.cmp(&a.name)
+        } else {
+            a.name.cmp(&b.name)
+        }
+    });
+    Some(entries)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tree_walk_text(
     ctx: &ChildRunContext,
@@ -1163,61 +1127,15 @@ fn tree_walk_text(
     if opts.max_level.is_some_and(|ml| depth >= ml) {
         return;
     }
-    let Ok(mut entries) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readdir(vfs_path)) else {
+    let Some(entries) = read_filtered_tree_entries(ctx, vfs_path, opts, true) else {
         return;
     };
-    entries.retain(|e| {
-        if !opts.show_all && e.name.starts_with('.') {
-            return false;
-        }
-        if opts.dirs_only && e.file_type != FileType::Dir {
-            return false;
-        }
-        if let Some(ref pat) = opts.ignore_pattern {
-            if glob_match(pat, &e.name) {
-                return false;
-            }
-        }
-        if e.file_type != FileType::Dir {
-            if let Some(ref pat) = opts.include_pattern {
-                if !glob_match(pat, &e.name) {
-                    return false;
-                }
-            }
-        }
-        true
-    });
-
-    entries.sort_by(|a, b| {
-        if opts.dirs_first {
-            let ad = a.file_type == FileType::Dir;
-            let bd = b.file_type == FileType::Dir;
-            if ad != bd {
-                return bd.cmp(&ad);
-            }
-        }
-        if opts.reverse {
-            b.name.cmp(&a.name)
-        } else {
-            a.name.cmp(&b.name)
-        }
-    });
 
     let total = entries.len();
     for (idx, ent) in entries.into_iter().enumerate() {
         let is_last = idx + 1 == total;
-        let child_vfs = if vfs_path == "/" {
-            format!("/{}", ent.name)
-        } else {
-            format!("{vfs_path}/{}", ent.name)
-        };
-        let child_disp = if disp_prefix == "/" {
-            format!("/{}", ent.name)
-        } else if disp_prefix.ends_with('/') {
-            format!("{disp_prefix}{}", ent.name)
-        } else {
-            format!("{disp_prefix}/{}", ent.name)
-        };
+        let child_vfs = join_child_path(vfs_path, &ent.name);
+        let child_disp = join_child_path(disp_prefix, &ent.name);
 
         let shown_name = if opts.full_path {
             child_disp.as_str()
@@ -1268,56 +1186,29 @@ fn tree_walk_json(
     file_count: &mut usize,
 ) -> serde_json::Value {
     let mut children = Vec::new();
-    if opts.max_level.is_none_or(|ml| depth < ml) {
-        let readdir_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readdir(vfs_path));
-        if let Ok(mut entries) = readdir_res {
-            entries.retain(|e| {
-                if !opts.show_all && e.name.starts_with('.') {
-                    return false;
-                }
-                if opts.dirs_only && e.file_type != FileType::Dir {
-                    return false;
-                }
-                if let Some(ref pat) = opts.ignore_pattern {
-                    if glob_match(pat, &e.name) {
-                        return false;
-                    }
-                }
-                if e.file_type != FileType::Dir {
-                    if let Some(ref pat) = opts.include_pattern {
-                        if !glob_match(pat, &e.name) {
-                            return false;
-                        }
-                    }
-                }
-                true
-            });
-            entries.sort_by(|a, b| a.name.cmp(&b.name));
-            for ent in entries {
-                let child_vfs = if vfs_path == "/" {
-                    format!("/{}", ent.name)
-                } else {
-                    format!("{vfs_path}/{}", ent.name)
+    if opts.max_level.is_none_or(|ml| depth < ml)
+        && let Some(entries) = read_filtered_tree_entries(ctx, vfs_path, opts, false)
+    {
+        for ent in entries {
+            let child_vfs = join_child_path(vfs_path, &ent.name);
+            if ent.file_type == FileType::Dir {
+                *dir_count += 1;
+                children.push(tree_walk_json(
+                    ctx,
+                    &child_vfs,
+                    &ent.name,
+                    depth + 1,
+                    opts,
+                    dir_count,
+                    file_count,
+                ));
+            } else {
+                *file_count += 1;
+                let kind = match ent.file_type {
+                    FileType::Symlink => "link",
+                    _ => "file",
                 };
-                if ent.file_type == FileType::Dir {
-                    *dir_count += 1;
-                    children.push(tree_walk_json(
-                        ctx,
-                        &child_vfs,
-                        &ent.name,
-                        depth + 1,
-                        opts,
-                        dir_count,
-                        file_count,
-                    ));
-                } else {
-                    *file_count += 1;
-                    let kind = match ent.file_type {
-                        FileType::Symlink => "link",
-                        _ => "file",
-                    };
-                    children.push(serde_json::json!({ "type": kind, "name": ent.name }));
-                }
+                children.push(serde_json::json!({ "type": kind, "name": ent.name }));
             }
         }
     }
@@ -1328,87 +1219,56 @@ fn tree_walk_json(
     })
 }
 
-pub async fn run_tree(
+pub(crate) async fn run_tree(
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+    _stderr_pipe: &BytePipe,
+) -> BuiltinResult {
     let mut opts = TreeOpts::default();
     let mut targets: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('a'))) => opts.show_all = true,
-            Ok(Some(Short('d'))) => opts.dirs_only = true,
-            Ok(Some(Short('f'))) => opts.full_path = true,
-            Ok(Some(Short('i'))) => opts.no_indent = true,
-            Ok(Some(Short('p'))) => opts.show_perms = true,
-            Ok(Some(Short('s'))) => opts.show_size = true,
-            Ok(Some(Short('h'))) => opts.human = true,
-            Ok(Some(Short('F'))) => opts.classify = true,
-            Ok(Some(Short('r'))) => opts.reverse = true,
-            Ok(Some(Short('J'))) => opts.json = true,
-            Ok(Some(Long("noreport"))) => opts.no_report = true,
-            Ok(Some(Long("dirsfirst"))) => opts.dirs_first = true,
-            Ok(Some(Short('n' | 'C') | Long("fromfile"))) => {}
-            Ok(Some(Short('L'))) => {
-                let val_str = match lexopt_next_str(&mut parser) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let _ = stderr_pipe
-                            .write_all_async(b"tree: Missing argument to -L option.\n")
-                            .await;
-                        return 1;
-                    }
-                };
-                match val_str.parse::<usize>() {
-                    Ok(n) if n > 0 => opts.max_level = Some(n),
-                    _ => {
-                        let _ = stderr_pipe
-                            .write_all_async(b"tree: Invalid level, must be greater than 0.\n")
-                            .await;
-                        return 1;
-                    }
-                }
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('a') => opts.show_all = true,
+            Short('d') => opts.dirs_only = true,
+            Short('f') => opts.full_path = true,
+            Short('i') => opts.no_indent = true,
+            Short('p') => opts.show_perms = true,
+            Short('s') => opts.show_size = true,
+            Short('h') => opts.human = true,
+            Short('F') => opts.classify = true,
+            Short('r') => opts.reverse = true,
+            Short('J') => opts.json = true,
+            Long("noreport") => opts.no_report = true,
+            Long("dirsfirst") => opts.dirs_first = true,
+            Short('n' | 'C') | Long("fromfile") => {}
+            Short('L') => {
+                let val_str =
+                    lexopt_str(&mut parser).map_err(|_| "Missing argument to -L option.")?;
+                let n = val_str
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or("Invalid level, must be greater than 0.")?;
+                opts.max_level = Some(n);
             }
-            Ok(Some(Short(flag @ ('I' | 'P')))) => {
-                let pat = match lexopt_next_str(&mut parser) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("tree: Missing argument to -{flag} option.\n").as_bytes(),
-                            )
-                            .await;
-                        return 1;
-                    }
-                };
+            Short(flag @ ('I' | 'P')) => {
+                let pat = lexopt_str(&mut parser)
+                    .map_err(|_| format!("Missing argument to -{flag} option."))?;
                 if flag == 'I' {
                     opts.ignore_pattern = Some(pat);
                 } else {
                     opts.include_pattern = Some(pat);
                 }
             }
-            Ok(Some(Value(val))) => {
+            Value(val) => {
                 if let Ok(s) = lexopt_val_str(val) {
                     targets.push(s);
                 }
             }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("tree: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("tree: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
@@ -1451,7 +1311,7 @@ pub async fn run_tree(
         let _ = stdout_pipe
             .write_all_async(format!("{s}\n").as_bytes())
             .await;
-        return if had_err { 2 } else { 0 };
+        return Ok(if had_err { 2 } else { 0 });
     }
 
     let mut out = String::new();
@@ -1495,5 +1355,5 @@ pub async fn run_tree(
     }
 
     let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
-    if had_err { 2 } else { 0 }
+    Ok(if had_err { 2 } else { 0 })
 }

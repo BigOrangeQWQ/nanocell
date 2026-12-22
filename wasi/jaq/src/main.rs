@@ -8,17 +8,39 @@ use jaq_all::{
     },
     load,
 };
+use lexopt::prelude::*;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Cursor, Read, Write};
+use std::path::Path;
 use std::process;
+
+fn parse_format_name(name: &str) -> Result<Format, String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "j" => "json",
+        "y" | "yml" => "yaml",
+        "t" => "toml",
+        "x" | "xhtml" => "xml",
+        "text" => "raw",
+        other => other,
+    };
+    Format::parse(canonical).ok_or_else(|| {
+        format!("unsupported format '{lower}' (expected json, yaml, toml, xml, csv, tsv, cbor, raw)")
+    })
+}
 
 fn main() {
     nanocell_wasi_init_cwd::init_cwd();
-    match run() {
+    let all_args: Vec<String> = std::env::args().collect();
+    let prog = all_args
+        .first()
+        .and_then(|raw| Path::new(raw).file_name().and_then(|s| s.to_str()).or(Some(raw.as_str())))
+        .unwrap_or("jq");
+    match run(prog, all_args.get(1..).unwrap_or(&[])) {
         Ok(0) => {}
         Ok(code) => process::exit(code),
         Err(err) => {
-            let _ = writeln!(io::stderr(), "jq: {err}");
+            let _ = writeln!(io::stderr(), "{prog}: {err}");
             process::exit(2);
         }
     }
@@ -44,23 +66,134 @@ enum ArgPosMode {
     JsonArgs,
 }
 
-fn run() -> Result<i32, String> {
-    let mut raw_output = false;
-    let mut join_output = false;
-    let mut compact = false;
-    let mut null_input = false;
-    let mut raw_input = false;
-    let mut slurp = false;
-    let mut exit_status = false;
-    let mut sort_keys = false;
+fn next_str(parser: &mut lexopt::Parser, err_msg: Option<&str>) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|e| err_msg.map(str::to_string).unwrap_or_else(|| e.to_string()))?
+        .string()
+        .map_err(|e| e.to_string())
+}
+
+fn next_pair(parser: &mut lexopt::Parser, err_msg: &str) -> Result<(String, String), String> {
+    Ok((next_str(parser, Some(err_msg))?, next_str(parser, Some(err_msg))?))
+}
+
+fn read_input_sources(files: &[String]) -> Result<Vec<(String, Option<&str>, Vec<u8>)>, String> {
+    if files.is_empty() {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        return Ok(vec![("<stdin>".to_string(), None, buf)]);
+    }
+    let mut out = Vec::with_capacity(files.len());
+    let mut stdin_used = false;
+    for path in files {
+        if path == "-" {
+            if std::mem::replace(&mut stdin_used, true) {
+                continue;
+            }
+            let mut buf = Vec::new();
+            io::stdin().read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            out.push(("<stdin>".to_string(), None, buf));
+        } else {
+            let buf = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            out.push((path.clone(), Some(path.as_str()), buf));
+        }
+    }
+    Ok(out)
+}
+
+struct ExecCtx<'a> {
+    filter: &'a data::Filter,
+    var_values: Vec<Val>,
+    pp: Pp,
+    raw_output: bool,
+    join_output: bool,
+    last_truthy: Option<bool>,
+}
+
+impl ExecCtx<'_> {
+    fn run(
+        &mut self,
+        fname: &str,
+        inputs: &mut dyn Iterator<Item = Result<Val, String>>,
+        null_input: bool,
+        out_fmt: Format,
+        sink: &mut dyn Write,
+    ) -> Result<(), String> {
+        let runner = Runner {
+            null_input,
+            color_err: false,
+            writer: Writer {
+                format: out_fmt,
+                pp: self.pp.clone(),
+                join: self.join_output,
+            },
+        };
+        let fname_val = Val::from(fname.to_string());
+        data::run(
+            &runner,
+            self.filter,
+            Vars::new(self.var_values.clone()),
+            (&fname_val, inputs),
+            io::Error::other,
+            |v| {
+                let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
+                self.last_truthy = Some(!matches!(val, Val::Null | Val::Bool(false)));
+                if self.raw_output || matches!(runner.writer.format, Format::Raw) {
+                    if let Val::TStr(ref s) | Val::BStr(ref s) = val {
+                        sink.write_all(s)?;
+                        if !self.join_output {
+                            sink.write_all(b"\n")?;
+                        }
+                        return Ok(());
+                    }
+                }
+                fmts::write::write(sink, &runner.writer, &val)
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn run_bytes(
+        &mut self,
+        fname: &str,
+        in_fmt: Format,
+        out_fmt: Format,
+        buf: &[u8],
+        slurp: bool,
+        sink: &mut dyn Write,
+    ) -> Result<(), String> {
+        let s = fmts::read::bytes_str(in_fmt, buf).map_err(|e| format!("{fname}: {e}"))?;
+        let mut inputs = fmts::read::read(in_fmt, Cursor::new(buf), s, slurp)
+            .map(|r| r.map_err(|e| e.to_string()));
+        self.run(fname, &mut inputs, false, out_fmt, sink)
+    }
+
+    fn exit_code(&self, exit_status: bool) -> i32 {
+        if !exit_status {
+            return 0;
+        }
+        match self.last_truthy {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 4,
+        }
+    }
+}
+
+fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
+    let (is_yq, is_tomlq, is_xq) = (prog == "yq", prog == "tomlq", prog == "xq");
+
+    let (mut raw_output, mut join_output, mut compact) = (false, false, false);
+    let (mut null_input, mut raw_input, mut slurp) = (false, false, false);
+    let (mut exit_status, mut sort_keys, mut in_place) = (false, false, false);
+    let (mut explicit_from, mut explicit_to) = (None, None);
     let mut filter_str: Option<String> = None;
     let mut files: Vec<String> = Vec::new();
-    let mut end_of_flags = false;
     let mut pos_mode = ArgPosMode::Files;
 
     // Preserve insertion order for both variable bindings and `$ARGS`
-    let mut var_names: Vec<String> = Vec::new();
-    let mut var_values: Vec<Val> = Vec::new();
+    let (mut var_names, mut var_values): (Vec<String>, Vec<Val>) = (Vec::new(), Vec::new());
     let mut named_args: Map = Map::default();
     let mut positional_args: Vec<Val> = Vec::new();
 
@@ -76,143 +209,133 @@ fn run() -> Result<i32, String> {
         }
     };
 
-    let mut args = std::env::args().skip(1).peekable();
-    while let Some(arg) = args.next() {
-        if !end_of_flags && arg == "--" {
-            end_of_flags = true;
-            continue;
-        }
-
-        if !end_of_flags && arg.starts_with("--") {
-            match arg.as_str() {
-                "--raw-output" => raw_output = true,
-                "--join-output" => {
-                    raw_output = true;
-                    join_output = true;
-                }
-                "--compact-output" => compact = true,
-                "--null-input" => null_input = true,
-                "--raw-input" => raw_input = true,
-                "--slurp" => slurp = true,
-                "--exit-status" => exit_status = true,
-                "--sort-keys" => sort_keys = true,
-                "--from-file" => {
-                    let path = args
-                        .next()
-                        .ok_or_else(|| "--from-file takes 1 parameter".to_string())?;
-                    let content = fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not open {path}: {e}"))?;
-                    filter_str = Some(content);
-                }
-                "--arg" => {
-                    let name = args
-                        .next()
-                        .ok_or_else(|| "--arg takes two parameters (e.g. --arg varname value)".to_string())?;
-                    let val = args
-                        .next()
-                        .ok_or_else(|| "--arg takes two parameters (e.g. --arg varname value)".to_string())?;
-                    bind_var(name, Val::from(val), true);
-                }
-                "--argjson" => {
-                    let name = args
-                        .next()
-                        .ok_or_else(|| "--argjson takes two parameters (e.g. --argjson varname text)".to_string())?;
-                    let raw = args
-                        .next()
-                        .ok_or_else(|| "--argjson takes two parameters (e.g. --argjson varname text)".to_string())?;
-                    let val = parse_single_json(&raw, "--argjson")?;
-                    bind_var(name, val, true);
-                }
-                "--rawfile" => {
-                    let name = args
-                        .next()
-                        .ok_or_else(|| "--rawfile takes two parameters".to_string())?;
-                    let path = args
-                        .next()
-                        .ok_or_else(|| "--rawfile takes two parameters".to_string())?;
-                    let content = fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not open {path}: {e}"))?;
-                    bind_var(name, Val::from(content), false);
-                }
-                "--slurpfile" => {
-                    let name = args
-                        .next()
-                        .ok_or_else(|| "--slurpfile takes two parameters".to_string())?;
-                    let path = args
-                        .next()
-                        .ok_or_else(|| "--slurpfile takes two parameters".to_string())?;
-                    let f = File::open(&path)
-                        .map_err(|e| format!("Could not open {path}: {e}"))?;
-                    let mut arr: Vec<Val> = Vec::new();
-                    for item in fmts::read::json::read_many(BufReader::new(f)) {
-                        arr.push(item.map_err(|e| e.to_string())?);
-                    }
-                    bind_var(name, Val::Arr(arr.into()), false);
-                }
-                "--args" => {
-                    pos_mode = ArgPosMode::Args;
-                }
-                "--jsonargs" => {
-                    pos_mode = ArgPosMode::JsonArgs;
-                }
-                "--help" => {
-                    println!("Usage: jq [OPTIONS] FILTER [FILE...]");
-                    return Ok(0);
-                }
-                other => return Err(format!("unknown option: {other}")),
+    // Accept mikefarah/yq-style `yq eval ...` / `yq e ...` leading subcommand
+    let start_idx = usize::from(is_yq && matches!(raw_args.first().map(String::as_str), Some("eval" | "e")));
+    let mut parser = lexopt::Parser::from_args(&raw_args[start_idx..]);
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('r') | Long("raw-output") => raw_output = true,
+            Short('j') | Long("join-output") => {
+                raw_output = true;
+                join_output = true;
             }
-            continue;
-        }
-
-        if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
-            let mut chars = arg[1..].chars().peekable();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    'r' => raw_output = true,
-                    'j' => {
-                        raw_output = true;
-                        join_output = true;
+            Short('c') | Long("compact-output") => compact = true,
+            Short('n') | Long("null-input") => null_input = true,
+            Short('R') | Long("raw-input") => raw_input = true,
+            Short('s') | Long("slurp") => slurp = true,
+            Short('e') | Long("exit-status") => exit_status = true,
+            Short('S') | Long("sort-keys") => sort_keys = true,
+            Short('i') | Long("in-place") | Long("inplace") => in_place = true,
+            Short('y') if is_yq => explicit_to = Some(Format::Yaml),
+            Short('t') if is_tomlq => explicit_to = Some(Format::Toml),
+            Short('x') if is_xq => explicit_to = Some(Format::Xml),
+            Short('p') | Long("from") | Long("input-format") => {
+                explicit_from = Some(parse_format_name(&next_str(&mut parser, None)?)?);
+            }
+            Short('o') | Long("to") | Long("output-format") => {
+                explicit_to = Some(parse_format_name(&next_str(&mut parser, None)?)?);
+            }
+            Short('f') | Long("from-file") => {
+                let path = next_str(&mut parser, None)?;
+                filter_str = Some(fs::read_to_string(&path).map_err(|e| format!("Could not open {path}: {e}"))?);
+            }
+            Long("arg") => {
+                let (name, val) = next_pair(&mut parser, "--arg takes two parameters (e.g. --arg varname value)")?;
+                bind_var(name, Val::from(val), true);
+            }
+            Long("argjson") => {
+                let (name, raw) = next_pair(&mut parser, "--argjson takes two parameters (e.g. --argjson varname text)")?;
+                bind_var(name, parse_single_json(&raw, "--argjson")?, true);
+            }
+            Long("rawfile") => {
+                let (name, path) = next_pair(&mut parser, "--rawfile takes two parameters")?;
+                let content = fs::read_to_string(&path).map_err(|e| format!("Could not open {path}: {e}"))?;
+                bind_var(name, Val::from(content), false);
+            }
+            Long("slurpfile") => {
+                let (name, path) = next_pair(&mut parser, "--slurpfile takes two parameters")?;
+                let f = File::open(&path).map_err(|e| format!("Could not open {path}: {e}"))?;
+                let arr: Vec<Val> = fmts::read::json::read_many(BufReader::new(f))
+                    .map(|r| r.map_err(|e| e.to_string()))
+                    .collect::<Result<_, _>>()?;
+                bind_var(name, Val::Arr(arr.into()), false);
+            }
+            Long("args") => pos_mode = ArgPosMode::Args,
+            Long("jsonargs") => pos_mode = ArgPosMode::JsonArgs,
+            Long("help") => {
+                println!(
+                    "Usage: {prog} [OPTIONS] FILTER [FILE...]\n\n\
+                     Options:\n\
+                     \x20 -i, --in-place          edit input file(s) in-place\n\
+                     \x20 -p, --from=FMT          input format (json|yaml|toml|xml|csv|tsv|cbor|raw)\n\
+                     \x20 -o, --to=FMT            output format (json|yaml|toml|xml|csv|tsv|cbor|raw)\n\
+                     \x20 -r, --raw-output        output strings without quotes\n\
+                     \x20 -c, --compact-output    compact JSON output\n\
+                     \x20 -s, --slurp             read all inputs into an array\n\
+                     \x20 -n, --null-input        do not read input\n\
+                     \x20 -R, --raw-input         read lines as strings\n\
+                     \x20 -S, --sort-keys         sort object keys\n\
+                     \x20 -e, --exit-status       set exit code based on output\n\
+                     \x20 --arg NAME VALUE        bind string variable\n\
+                     \x20 --argjson NAME JSON     bind JSON variable"
+                );
+                return Ok(0);
+            }
+            Short('h') => {
+                println!("Usage: {prog} [OPTIONS] FILTER [FILE...]");
+                return Ok(0);
+            }
+            Value(val) => {
+                let s = val.string().map_err(|e| e.to_string())?;
+                if filter_str.is_none() {
+                    filter_str = Some(s);
+                } else {
+                    match pos_mode {
+                        ArgPosMode::Files => files.push(s),
+                        ArgPosMode::Args => positional_args.push(Val::from(s)),
+                        ArgPosMode::JsonArgs => positional_args.push(parse_single_json(&s, "--jsonargs")?),
                     }
-                    'c' => compact = true,
-                    'n' => null_input = true,
-                    'R' => raw_input = true,
-                    's' => slurp = true,
-                    'e' => exit_status = true,
-                    'S' => sort_keys = true,
-                    'f' => {
-                        let rest: String = chars.collect();
-                        let path = if rest.is_empty() {
-                            args.next()
-                                .ok_or_else(|| "-f takes 1 parameter".to_string())?
-                        } else {
-                            rest
-                        };
-                        let content = fs::read_to_string(&path)
-                            .map_err(|e| format!("Could not open {path}: {e}"))?;
-                        filter_str = Some(content);
-                        break;
-                    }
-                    other => return Err(format!("unknown option: -{other}")),
                 }
             }
-            continue;
-        }
-
-        if filter_str.is_none() {
-            filter_str = Some(arg);
-        } else {
-            match pos_mode {
-                ArgPosMode::Files => files.push(arg),
-                ArgPosMode::Args => positional_args.push(Val::from(arg)),
-                ArgPosMode::JsonArgs => {
-                    let v = parse_single_json(&arg, "--jsonargs")?;
-                    positional_args.push(v);
-                }
-            }
+            other => return Err(other.unexpected().to_string()),
         }
     }
-
     drop(bind_var);
+
+    if in_place && (files.is_empty() || files.iter().any(|f| f == "-")) {
+        return Err("-i/--in-place requires at least one file path (not stdin)".to_string());
+    }
+
+    let default_from = if raw_input {
+        Format::Raw
+    } else if is_yq {
+        Format::Yaml
+    } else if is_tomlq {
+        Format::Toml
+    } else if is_xq {
+        Format::Xml
+    } else {
+        Format::Json
+    };
+
+    let resolve_input_fmt = |path_opt: Option<&str>| -> Format {
+        explicit_from
+            .or_else(|| raw_input.then_some(Format::Raw))
+            .or_else(|| {
+                is_yq.then(|| {
+                    path_opt
+                        .and_then(|p| Path::new(p).extension()?.to_str())
+                        .and_then(Format::parse)
+                })?
+            })
+            .unwrap_or(default_from)
+    };
+
+    let resolve_output_fmt = |in_fmt: Format| -> Format {
+        explicit_to
+            .or_else(|| in_place.then_some(in_fmt))
+            .unwrap_or(if is_yq { Format::Yaml } else { Format::Json })
+    };
 
     // Build `$ARGS = { positional: [...], named: {...} }`
     let mut args_obj: Map = Map::default();
@@ -224,18 +347,13 @@ fn run() -> Result<i32, String> {
     let filter_src = filter_str.unwrap_or_else(|| ".".to_string());
     let filter = jaq_all::compile_with(&filter_src, jaq_all::defs(), data::funs(), &var_names)
         .map_err(|frs| {
-            let mut msg = String::new();
-            for fr in &frs {
-                msg.push_str(&format!("{}", load::FileReportsDisp::new(fr)));
-            }
-            msg
+            frs.iter()
+                .map(|fr| format!("{}", load::FileReportsDisp::new(fr)))
+                .collect::<String>()
         })?;
 
     let pp = if compact {
-        Pp {
-            sort_keys,
-            ..Pp::default()
-        }
+        Pp { sort_keys, ..Pp::default() }
     } else {
         Pp {
             indent: Some("  ".to_string()),
@@ -245,243 +363,64 @@ fn run() -> Result<i32, String> {
         }
     };
 
-    let runner = Runner {
-        null_input,
-        color_err: false,
-        writer: Writer {
-            format: Format::Json,
-            pp,
-            join: join_output,
-        },
+    let mut ctx = ExecCtx {
+        filter: &filter,
+        var_values,
+        pp,
+        raw_output,
+        join_output,
+        last_truthy: None,
     };
+
+    if in_place {
+        for path in &files {
+            let raw_bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let in_fmt = resolve_input_fmt(Some(path));
+            let mut out_buf = Vec::new();
+            ctx.run_bytes(path, in_fmt, resolve_output_fmt(in_fmt), &raw_bytes, slurp, &mut out_buf)?;
+            fs::write(path, &out_buf).map_err(|e| format!("{path}: {e}"))?;
+        }
+        return Ok(ctx.exit_code(exit_status));
+    }
 
     let mut stdout = io::stdout().lock();
-    let mut last_truthy: Option<bool> = None;
-
-    let mut emit_val = |val: Val| -> io::Result<()> {
-        last_truthy = Some(!matches!(val, Val::Null | Val::Bool(false)));
-        if raw_output {
-            if let Val::TStr(ref s) = val {
-                stdout.write_all(s)?;
-                if !join_output {
-                    stdout.write_all(b"\n")?;
-                }
-                return Ok(());
-            }
-            if let Val::BStr(ref s) = val {
-                stdout.write_all(s)?;
-                if !join_output {
-                    stdout.write_all(b"\n")?;
-                }
-                return Ok(());
-            }
-        }
-        fmts::write::write(&mut stdout, &runner.writer, &val)
-    };
-
-    let make_vars = || Vars::new(var_values.clone());
-
     if null_input {
-        let empty = std::iter::empty::<Result<Val, String>>();
-        let fname = Val::from("<null>".to_string());
-        data::run(
-            &runner,
-            &filter,
-            make_vars(),
-            (&fname, empty),
-            io::Error::other,
-            |v| {
-                let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
-                emit_val(val)
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    } else if raw_input {
-        // GNU jq concatenates all input files (and `-` for stdin) into one raw stream
-        let mut combined = String::new();
-        if files.is_empty() {
-            io::stdin()
-                .read_to_string(&mut combined)
-                .map_err(|e| e.to_string())?;
-        } else {
-            let mut stdin_used = false;
-            for path in &files {
-                if path == "-" {
-                    if !stdin_used {
-                        stdin_used = true;
-                        io::stdin()
-                            .read_to_string(&mut combined)
-                            .map_err(|e| e.to_string())?;
-                    }
-                } else {
-                    let content = fs::read_to_string(path)
-                        .map_err(|e| format!("{path}: {e}"))?;
-                    combined.push_str(&content);
-                }
-            }
-        }
-
-        let fname = Val::from(files.first().cloned().unwrap_or_else(|| "<stdin>".to_string()));
-        if slurp {
-            let one = std::iter::once(Ok::<Val, String>(Val::from(combined)));
-            data::run(
-                &runner,
-                &filter,
-                make_vars(),
-                (&fname, one),
-                io::Error::other,
-                |v| {
-                    let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
-                    emit_val(val)
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            let lines: Vec<Val> = split_raw_lines(&combined)
-                .into_iter()
-                .map(|s| Val::from(s.to_string()))
-                .collect();
-            let iter = lines.into_iter().map(Ok::<Val, String>);
-            data::run(
-                &runner,
-                &filter,
-                make_vars(),
-                (&fname, iter),
-                io::Error::other,
-                |v| {
-                    let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
-                    emit_val(val)
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    } else if slurp {
-        let mut arr: Vec<Val> = Vec::new();
-        if files.is_empty() {
-            for item in fmts::read::json::read_many(BufReader::new(io::stdin())) {
-                arr.push(item.map_err(|e| e.to_string())?);
-            }
-        } else {
-            let mut stdin_used = false;
-            for path in &files {
-                if path == "-" {
-                    if !stdin_used {
-                        stdin_used = true;
-                        for item in fmts::read::json::read_many(BufReader::new(io::stdin())) {
-                            arr.push(item.map_err(|e| e.to_string())?);
-                        }
-                    }
-                } else {
-                    let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
-                    for item in fmts::read::json::read_many(BufReader::new(f)) {
-                        arr.push(item.map_err(|e| e.to_string())?);
-                    }
-                }
-            }
-        }
-        let one = std::iter::once(Ok::<Val, String>(Val::Arr(arr.into())));
-        let fname = Val::from(files.first().cloned().unwrap_or_else(|| "<stdin>".to_string()));
-        data::run(
-            &runner,
-            &filter,
-            make_vars(),
-            (&fname, one),
-            io::Error::other,
-            |v| {
-                let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
-                emit_val(val)
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    } else if files.is_empty() {
-        let inputs = fmts::read::json::read_many(BufReader::new(io::stdin()));
-        let fname = Val::from("<stdin>".to_string());
-        data::run(
-            &runner,
-            &filter,
-            make_vars(),
-            (&fname, inputs),
-            io::Error::other,
-            |v| {
-                let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
-                emit_val(val)
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        ctx.run("<null>", &mut std::iter::empty(), true, resolve_output_fmt(default_from), &mut stdout)?;
     } else {
-        let mut stdin_used = false;
-        for path in files {
-            if path == "-" {
-                if !stdin_used {
-                    stdin_used = true;
-                    let inputs = fmts::read::json::read_many(BufReader::new(io::stdin()));
-                    let fname = Val::from("<stdin>".to_string());
-                    data::run(
-                        &runner,
-                        &filter,
-                        make_vars(),
-                        (&fname, inputs),
-                        io::Error::other,
-                        |v| {
-                            let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
-                            emit_val(val)
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
+        let sources = read_input_sources(&files)?;
+        let first_fname = files.first().map(String::as_str).unwrap_or("<stdin>");
+        if raw_input {
+            let mut combined = String::new();
+            for (label, _, bytes) in sources {
+                combined.push_str(&String::from_utf8(bytes).map_err(|e| format!("{label}: {e}"))?);
+            }
+            let out_fmt = resolve_output_fmt(Format::Raw);
+            if slurp {
+                ctx.run(first_fname, &mut std::iter::once(Ok(Val::from(combined))), false, out_fmt, &mut stdout)?;
             } else {
-                let f = File::open(&path).map_err(|e| format!("{path}: {e}"))?;
-                let inputs = fmts::read::json::read_many(BufReader::new(f));
-                let fname = Val::from(path);
-                data::run(
-                    &runner,
-                    &filter,
-                    make_vars(),
-                    (&fname, inputs),
-                    io::Error::other,
-                    |v| {
-                        let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
-                        emit_val(val)
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+                let mut iter = combined.lines().map(|s| Ok(Val::from(s.to_string())));
+                ctx.run(first_fname, &mut iter, false, out_fmt, &mut stdout)?;
+            }
+        } else if slurp {
+            let mut arr: Vec<Val> = Vec::new();
+            let first_in_fmt = sources.first().map(|(_, p, _)| resolve_input_fmt(*p)).unwrap_or(default_from);
+            for (_, path_hint, buf) in &sources {
+                let in_fmt = resolve_input_fmt(*path_hint);
+                let s = fmts::read::bytes_str(in_fmt, buf).map_err(|e| e.to_string())?;
+                for item in fmts::read::read(in_fmt, Cursor::new(buf.as_slice()), s, false) {
+                    arr.push(item.map_err(|e| e.to_string())?);
+                }
+            }
+            let mut one = std::iter::once(Ok(Val::Arr(arr.into())));
+            ctx.run(first_fname, &mut one, false, resolve_output_fmt(first_in_fmt), &mut stdout)?;
+        } else {
+            for (label, path_hint, buf) in sources {
+                let in_fmt = resolve_input_fmt(path_hint);
+                ctx.run_bytes(&label, in_fmt, resolve_output_fmt(in_fmt), &buf, false, &mut stdout)?;
             }
         }
     }
 
     stdout.flush().map_err(|e| e.to_string())?;
-
-    if exit_status {
-        match last_truthy {
-            Some(true) => Ok(0),
-            Some(false) => Ok(1),
-            None => Ok(4),
-        }
-    } else {
-        Ok(0)
-    }
-}
-
-fn split_raw_lines(s: &str) -> Vec<&str> {
-    if s.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut start = 0;
-    let bytes = s.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            let end = if i > start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            out.push(&s[start..end]);
-            start = i + 1;
-        }
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
+    Ok(ctx.exit_code(exit_status))
 }

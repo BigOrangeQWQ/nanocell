@@ -1,44 +1,49 @@
 # nanocell
 
-**A lightweight, local-first, containerless sandbox for AI Agents — sub-millisecond shell pipelines, in-process JS/TS & Python execution, and optional on-demand Linux over a single transactional SQLite filesystem.**
+**A lightweight, containerless sandbox for AI agents — sub-millisecond shell, in-process JS/TS & Python, and transactional SQLite VFS with zero Docker or VM overhead.**
 
-> Inspired by [Cloudflare Computer](https://github.com/cloudflare/computer), Nanocell brings a similar zero-Docker agent execution model to local Node.js and native FFI environments.
+> Inspired by [Cloudflare Computer](https://github.com/cloudflare/computer), Nanocell brings a similar tiered, zero-Docker agent execution model to local Node.js environments.
 
 ## Architecture
 
-Nanocell executes agent workloads across a **two-layer model** (**Core Sandbox** + optional **OS Sandbox**), sharing the exact same virtual filesystem, path-level security policy, virtual devices, and host tool bus:
+Nanocell executes agent workloads across **two tiers** over a single transactional SQLite filesystem, sharing uniform path & network policies, tool buses, and audit logs:
 
 ![Nanocell Architecture](./assets/architecture.jpg)
 
-- **Core Sandbox (`core`) — Unified Pure-Rust In-Process Sandbox**:
-  - **In-process JS/TS & Python**: Runs TypeScript/JavaScript natively via [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) (`rquickjs`) + [Oxc](https://oxc.rs/) type stripping (`runtime: 'ts' | 'js'`) and Python 3 via [Monty](https://github.com/pydantic/monty) (`runtime: 'py'`), with hard memory limits, CPU preemption, binary-safe PTC, and a read-only `/usr/lib/nanocell` stdlib.
-  - **Native WASI 0.3 Bash 5 & Rust Toolbox**: Runs a forked [Brush](https://github.com/reubeno/brush) Bash 5 shell and pure-Rust WASI 0.3 CLI components (90+ commands: `uutils/coreutils`, `ripgrep`/`grep`, `sed`, `awk`, `diffutils`, `jaq`/`jq`, `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`, plus engine-native `xargs`/`gzip`/`gunzip`/`zcat` and direct Rust shell-to-interpreter bridges for `python3`/`node`/`js`/`ts`/`tsx`) on **[Wasmtime](https://github.com/bytecodealliance/wasmtime)** via zero-copy N-API bindings (`@nanocell/native`) or standalone C-ABI v3 FFI (`nanocell_ffi.{dll,so,dylib}`) with Cranelift AOT caching and epoch preemption (`runtime: 'bash'`).
-- **OS Sandbox (`os`) — Optional Wasm-Linux / Native OS Fallback**: Powered by [unkernel](https://github.com/pithings/unkernel) (`@nanocell/runtime-wasm-os`, optional peer dependency). Boots a real Linux kernel in WebAssembly lazily only when a command requires Linux (or escalates on `exit 127` / unsupported interpreter or tool features), mounting the same VFS at `/work` over 9p. The default userland is **Debian slim** (downloaded once, ~74 MiB, then cached), so `curl`, `wget`, `apt`, `bash`, `vim-tiny`, `htop` and friends work out of the box. Guest networking is **on by default** over the host's sockets (`os: { network: false }` for an offline guest), and a preinstalled `git` shim installs git through the image's own `apt` on first use — changes persist across boots through unkernel's data disk (`os: { persist: false }` to keep every boot ephemeral). Use `os: { distro: 'alpine' | 'busybox' }` for a ~4 MiB Alpine image or unkernel's bundled base shell, `os: { distro: '<path-or-url>' }` for a custom erofs/ext4 image, and `NANOCELL_OS_DISTRO` to override the default per process. Set `os: { backend: 'native' }` (or `--os-backend native`) to use the host OS sandbox through `NativeOsSandboxRuntime` — macOS Seatbelt (`sandbox-exec`) or Linux bubblewrap (`bwrap`) — with optional `os.native` driver/path settings; `backend: 'auto'` prefers native when available and falls back to `wasm-os`. The default remains `backend: 'wasm-os'` for Debian compatibility. Omit the package or pass `os: false` / `--no-os` for a Core Sandbox only deployment with zero Linux VM overhead.
-- **Transactional SQLite VFS & Security Layer**: Embedded [SQLite](https://www.sqlite.org/) POSIX filesystem with content-addressed (CAS) deduplication, instant snapshots and rollback (`--atomic`), storage quotas, and Copy-on-Write host directory overlays so host files stay untouched until committed. Both layers enforce uniform `rw` / `ro` / `list` / `deny` path policies, support custom `/dev/*` devices, and share a single `registerTool()` host bridge.
+- **L1 — Local Runtime (In-Process & WASI 0.3)**: Runs a forked [Brush](https://github.com/reubeno/brush) Bash 5 shell and 90+ pure-Rust WASI 0.3 CLI tools (`coreutils`, `rg`/`grep`, `sed`, `awk`, `jq`, `find`, `tar`, `curl`, `wget`, `xh`, `git`, plus direct in-process `node`/`python3`) on [Wasmtime](https://github.com/bytecodealliance/wasmtime) with Cranelift AOT caching — sub-millisecond pipelines with zero Docker or VM boot.
+- **PTC & WIT Components (Built into L1)**: Runs Programmatic Tool Calling in-process via [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) + [Oxc](https://oxc.rs/) (TS/JS) and [Monty](https://github.com/pydantic/monty) (Python 3), with built-in stdlib, policy-guarded HTTP (`fetch`/`axios`/`requests`), and progressive tool discovery (`ptc.*`). Invokes MCP/host tools as well as typed **WASI 0.3 WIT components** (such as [`@nanocell/toolbox-office`](./packages/toolbox-office) for PDF/Office) directly over the shared VFS.
+- **L2 — Optional OS Fallback**: Lazily escalates Linux-specific workloads to [unkernel](https://github.com/pithings/unkernel) (Wasm-Linux with cached Debian/Alpine/BusyBox images via `@nanocell/runtime-wasm-os`) or a **Native OS Sandbox** (macOS Seatbelt / Linux `bwrap`), sharing the same workspace and network policy. Omit it for a pure zero-VM L1 deployment.
+- **Transactional SQLite POSIX VFS & Security Layer**: Embedded [SQLite](https://www.sqlite.org/) POSIX filesystem with CAS deduplication, instant snapshots/rollback, Copy-on-Write host mounts, ephemeral `/tmp`, virtual `/dev/*`, uniform `rw`/`ro`/`deny` path rules, and domain/CIDR network policies — accessible from Node.js (`@nanocell/core`), the CLI, and a cross-language [C-ABI v2 FFI](./docs/ffi-abi-v2.md) library.
 
 ## Agent Harnesses & Integrations
 
 Nanocell ships first-party adapters for popular AI agent frameworks and harnesses:
 
-- **Vercel AI SDK & `bash-tool` ([`@nanocell/ai-sdk`](./harnesses/ai-sdk))** — Drop-in local, containerless upgrade to `just-bash` (981/981 `just-bash` conformance + 90+ Rust WASI CLI tools, QuickJS/Monty, SQLite CoW snapshots, and optional OS Sandbox). Supports both **`bash-tool`** (AI SDK v6 & v7) and **`@ai-sdk/tool-bash` / `@ai-sdk/harness`** (AI SDK v7 `Experimental_SandboxSession` / `HarnessV1NetworkSandboxSession`):
+- **Vercel AI SDK & `bash-tool` ([`@nanocell/ai-sdk`](./harnesses/ai-sdk))** — Drop-in local, containerless upgrade to `just-bash` (981/981 `just-bash` conformance + 90+ Rust WASI CLI tools, in-process QuickJS/Monty PTC, SQLite CoW snapshots, and optional Linux fallback). Supports both **`bash-tool`** (AI SDK v6 & v7) and **`@ai-sdk/tool-bash` / `@ai-sdk/harness`** (AI SDK v7 `Experimental_SandboxSession` / `HarnessV1NetworkSandboxSession`):
   ```ts
   // With `bash-tool` (AI SDK v6 & v7)
   import { createBashTool } from 'bash-tool';
   import { createBashToolSandbox } from '@nanocell/ai-sdk';
 
-  await using sandbox = createBashToolSandbox({ os: false });
+  await using sandbox = createBashToolSandbox({ l3: false });
   const { tools } = await createBashTool({ sandbox, files: { 'data.json': '{"items":[3,1,2]}\n' } });
 
   // With `@ai-sdk/tool-bash` & `@ai-sdk/harness` (AI SDK v7)
   import { createBashTool as createAiSdkBashTool } from '@ai-sdk/tool-bash';
   import { createNanocellSandboxSession } from '@nanocell/ai-sdk';
 
-  await using session = await createNanocellSandboxSession({ os: false });
+  await using session = await createNanocellSandboxSession({ l3: false });
   const bash = createAiSdkBashTool(); // pass `experimental_sandbox: session.restricted()`
   ```
-- **DeepSeek Harness / DSH ([`@nanocell/dsh-nanocell`](./harnesses/dsh))** — Cordis plugin providing a consistent cross-platform Linux Bash environment (macOS, Linux, and Windows) and policy-guarded sandboxed filesystem for DeepSeek Harness, with 3-layer CoW/RO mount isolation, browse-only `/host` discovery, interactive session host-access grants, and live plugin hot-swap (built on [`@nanocell/harness-runtime`](./harnesses/runtime)). Its `ptcRuntime` is Nanocell-backed: PTC programs execute in the in-process Core Sandbox QuickJS runtime under the session's `PolicyVfs`, with `tools` bindings bridged over `PtcToolBus`. On Node.js 24+, its optional dependency automatically installs the Wasm-Linux OS Sandbox runtime (`@nanocell/runtime-wasm-os` / `unkernel`). See [`DEVELOPMENT.md`](./harnesses/dsh/DEVELOPMENT.md) for the local hot-reload loop.
+- **DeepSeek Harness / DSH ([`@nanocell/dsh-nanocell`](./harnesses/dsh))** — Cordis plugin providing a consistent cross-platform Linux Bash environment (macOS, Linux, and Windows) and policy-guarded sandboxed filesystem for DeepSeek Harness, with 3-layer CoW/RO mount isolation, default read-only skill mounts (`~/.agents`, `~/.dsh/skills`, `~/.dsh/preset-skills`), browse-only `/host` discovery, interactive host-access grants, and live plugin hot-swap (built on [`@nanocell/harness-runtime`](./harnesses/runtime)). Its `ptcRuntime` executes PTC programs in the in-process QuickJS runtime under `PolicyVfs` with namespaced `PtcToolBus` bindings, read-only `~/nanocell/tools/*.d.ts` stubs, and built-in `fetch`/`axios`. On Node.js 24+, its optional dependency installs `@nanocell/runtime-wasm-os` (`unkernel`) automatically. See [`DEVELOPMENT.md`](./harnesses/dsh/DEVELOPMENT.md) for the local hot-reload loop.
 
 ## Quickstart (SDK)
+
+```bash
+pnpm add @nanocell/core
+# Optional: PDF & Office WASI 0.3 toolbox / Wasm-Linux OS fallback (Node.js 24+)
+pnpm add @nanocell/toolbox-office @nanocell/runtime-wasm-os
+```
 
 ```ts
 import { createNanocell } from '@nanocell/core';
@@ -56,42 +61,56 @@ await using cell = createNanocell({
   },
 });
 
-// Register a structured PTC tool (for QuickJS/Monty) and a Shell CLI tool (for Bash/OS)
+// 1. Register structured PTC tools (also supports `cell.ptc.registerMcp()` & `registerJson()`)
 cell.ptc.register({
   name: 'sign',
   description: 'Sign a payload tag',
-  parameters: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'] },
+  parameters: {
+    type: 'object',
+    properties: { tag: { type: 'string' } },
+    required: ['tag'],
+  },
   execute: ({ tag }: { tag: string }) => ({ sig: `SIG:${tag}` }),
 });
-cell.registerTool('sign-cli', (req) => ({ exitCode: 0, stdout: `SIG:${req.args.join('-')}\n` }));
 
-// Core Sandbox QuickJS TS (~0.12ms): compute and write to /work/data.json
+// 2. PTC in TypeScript (QuickJS-NG + Oxc, ~0.6 ms): call ptc.* tools & write VFS
 await cell.execJs(`
-  const sig = await ptc.sign({ tag: 'v1' });
-  fs.writeFile('/work/data.json', JSON.stringify({ sig: sig.data.sig, items: [3, 1, 2] }));
+  import ptc from 'ptc';
+  const { sig } = (await ptc.sign({ tag: 'v1' })).data;
+  fs.writeFile('/work/data.json', JSON.stringify({ sig, items: [3, 1, 2] }));
 `);
 
-// Core Sandbox Brush + Rust CLI toolbox: stays fast in-process without booting Linux
-const bashRes = await cell.exec(`jq -r '.items[]' /work/data.json | sort -n`);
+// 3. PTC in Python 3 (Monty, ~0.1 ms): same ptc.* tools & shared VFS
+const py = await cell.execPy("import ptc\n(await ptc.sign(tag='py'))['data']['sig']");
 
-// OS Sandbox (unkernel Wasm-Linux): auto-routed for Linux kernel workloads
-const osRes = await cell.exec(`uname -s && sign-cli os`);
+// 4. Shell & WASI 0.3 CLI (Brush + 90+ Rust tools, sub-ms, zero VM boot)
+const sh = await cell.exec(`jq -r '.items[]' /work/data.json | sort -n`);
 
-// Policy-aware filesystem facade (`cell.fs.privileged.*` or `{ privileged: true }` bypasses PolicyVfs)
+// 5. Policy-aware VFS facade (`cell.fs.privileged.*` or `{ privileged: true }` bypasses policy)
 const config = cell.fs.readTextFile('ro/config.json');
+```
+
+Add pluggable WASI 0.3 toolboxes (or load any custom `wasm32-wasip3` component with `cell.registerWasip3File()`):
+
+```ts
+import { registerOfficeToolbox } from '@nanocell/toolbox-office';
+
+registerOfficeToolbox(cell); // adds pdf, pdftotext, xlsx, docx, pptx, office2md
+const md = await cell.exec('office2md /work/report.pdf');
+const rows = await cell.exec('xlsx read /work/sales.xlsx --format jsonl | jq -c "select(.Qty > 5)"');
 ```
 
 ## Quickstart (CLI)
 
-The CLI operates on a persistent sandbox (stored in `~/.nanocell/sandboxes/<name>/`) with just **5 commands**: `exec`, `mount`, `unmount`, `pull`, and `swap`.
+The CLI operates on a persistent sandbox (following the XDG Base Directory Specification: sandboxes in `~/.local/share/nanocell/sandboxes/<name>/`, active state in `~/.local/state/nanocell/active-sandbox`, config in `~/.config/nanocell/config.toml`, caches in `~/.cache/nanocell/`) with just **5 commands**: `exec`, `mount`, `unmount`, `pull`, and `swap`.
 
 ```bash
-# Execute Core Sandbox (Bash + Rust CLI toolbox, TypeScript/JS, Python) or OS Sandbox (Wasm-Linux / native)
+# Execute Bash + Rust WASI CLI, in-process TypeScript/JS or Python, or optional OS fallback
 nanocell exec 'printf "b\na\nb\n" | sort | uniq -c; node -p "6*7"; python3 -c "print(6*7)"'
-nanocell exec --runtime ts 'const x: number = 21 * 2; console.log(x); return x;'
-nanocell exec --runtime py 'sum(x * x for x in range(5))'
-nanocell exec --runtime os 'uname -a'
-nanocell exec --no-os 'echo "Core Sandbox only deployment"'
+nanocell exec --tier l1 'const x: number = 21 * 2; console.log(x); return x;'
+nanocell exec --tier py 'sum(x * x for x in range(5))'
+nanocell exec --no-l3 'echo "zero-VM local execution"'
+nanocell exec --tier l3 --l3-backend auto 'uname -a'
 
 # Explicitly mount host directories (CoW by default, or --ro) & manage mounts
 nanocell mount ./my-repo /work
@@ -116,40 +135,24 @@ nanocell swap task-2                     # switch active sandbox
 nanocell swap --fresh                    # wipe & recreate current sandbox
 ```
 
-## Native C-ABI FFI v3 & Distribution
-
-Non-Node hosts (C#, C/C++, Go, Python) consume the standalone C-ABI v3 dynamic library (`nanocell_ffi.{dll,so,dylib}`) and platform-independent WASI 0.3 toolbox from GitHub Releases:
-
-- **Contract & header**: [`crates/nanocell-ffi/include/nanocell_ffi.h`](./crates/nanocell-ffi/include/nanocell_ffi.h), [`docs/ffi-abi-v3.md`](./docs/ffi-abi-v3.md) ([简体中文](./docs/ffi-abi-v3.zh-CN.md))
-- **Prebuilt platform FFI SDKs**: `linux-x64-gnu` (glibc 2.28), `linux-arm64-gnu` (glibc 2.28), `darwin-arm64`, `win32-x64-msvc` (plus standalone `nanocell_ffi.h`, optional Windows `.pdb` symbols, and `nanocell-toolbox-<ver>.{tar.gz,zip}`)
-
 ## Benchmarks
 
-Measured locally via `pnpm bench` on Apple M5 (`darwin-arm64`, Node.js v24.15.0, warm AOT cache).
+Measured locally via `pnpm bench` on Apple M5 (`darwin-arm64`, Node.js v24.24.0, warm AOT cache).
 
-### Execution Speed
+### Speed & Memory
 
-| Workload | Layer / Runtime | Avg | p50 | p95 | Notes |
-| --- | --- | ---: | ---: | ---: | --- |
-| TypeScript compute (`QuickJS-NG` + `Oxc`) | Core (`ts`) | **0.12 ms** | 0.11 ms | 0.17 ms | Native Oxc type stripping + in-process eval |
-| Python 3 compute (`Monty`) | Core (`py`) | **0.04 ms** | 0.03 ms | 0.06 ms | In-process Rust Python micro-VM (zero child procs) |
-| `echo hello` (`Brush`) | Core (`bash`) | **0.14 ms** | 0.14 ms | 0.18 ms | Wasmtime 51 via N-API v3 |
-| 4-stage pipeline (`cat \| sort \| uniq -c \| awk`) | Core (`bash`) | **0.51 ms** | 0.50 ms | 0.56 ms | Pure-Rust WASI 0.3 components |
-| `jq` + `rg` search pipeline | Core (`bash`) | **0.91 ms** | 0.90 ms | 0.98 ms | 50-item JSON filter + regex match |
-| 2 MiB stdin → `wc -c` | Core (`bash`) | **2.70 ms** | — | — | Zero-copy pinned `Buffer` (~741 MiB/s) |
-| Native SQLite VFS (`500 × 1 KiB` files) | VFS | **10.25 ms** | — | — | Read `6.90 ms` · Snapshot `0.74 ms` · Rollback `2.10 ms` |
-| `uname -s` (`unkernel` Wasm-Linux, default Debian userland) | OS (`os`) | **3.24 ms** | 2.14 ms | — | Lazy cold boot `226.7 ms` from cached image (only if OS Sandbox invoked); `NANOCELL_OS_DISTRO=busybox` benchmarks the base shell |
+| Tier | Workload | Latency (Avg / p95) | Private RAM (RSS) | Notes |
+| --- | --- | ---: | ---: | --- |
+| **L1 (PTC)** | TypeScript (`QuickJS-NG` + `Oxc`) | **0.64 ms** / 0.87 ms | **28.6 MiB** *(97.3 MiB)* | Full L1 runtime (`--no-l3`, **+0.4 MiB** over shell-only); native Oxc type stripping |
+| **L1 (PTC)** | Python 3 (`Monty`) | **0.09 ms** / 0.12 ms | — | In-process Rust Python micro-VM (zero child procs; shares L1 footprint) |
+| **L1 (Shell)** | `echo hello` (`Brush`) | **0.26 ms** / 0.38 ms | **28.2 MiB** *(92.0 MiB)* | Shell-only after 50 pipelines (**+14.5 MiB** over `13.7 MiB` Node baseline) |
+| **L1 (Shell)** | 4-stage pipeline (`cat \| sort \| uniq -c \| awk`) | **1.28 ms** / 1.57 ms | — | Pure-Rust WASI 0.3 components |
+| **L1 (Shell)** | `jq` + `rg` search pipeline | **1.98 ms** / 2.11 ms | — | 50-item JSON filter + regex match |
+| **L1 (Shell)** | 2 MiB stdin → `wc -c` | **4.38 ms** | — | Zero-copy pinned `Buffer` (~457 MiB/s) |
+| **VFS** | Native SQLite VFS (`500 × 1 KiB` files) | **15.79 ms** | — | Read `11.16 ms` · Snapshot `1.51 ms` · Rollback `3.11 ms` |
+| **L2 (Fallback)** | `uname -s` (`unkernel` Debian userland) | **7.98 ms** *(p50 5.49)* | **216.6 MiB** *(263.7 MiB)* | With L2 booted; lazy cold boot `369.1 ms` (only allocated if escalated) |
 
-### Memory Footprint
-
-Measured in isolated Node.js processes (`Physical Footprint` = private dirty RAM via `vmmap`; `RSS` also includes clean, OS-evictable read-only `.cwasm`/`.node` `mmap` pages):
-
-| Configuration | Physical Footprint | Total RSS | V8 Heap Used | Notes |
-| --- | ---: | ---: | ---: | --- |
-| Node.js baseline | 13.4 MiB | 46.8 MiB | 4.7 MiB | Empty Node.js process |
-| Core Sandbox Bash only (after 50 pipelines) | **26.3 MiB** | 89.2 MiB | 7.3 MiB | Only **+12.9 MiB** private RAM over empty Node |
-| Core Sandbox Full (`QuickJS-NG` + `Oxc` + `Monty` + `Brush`) | **26.5 MiB** | 93.6 MiB | 7.4 MiB | Core Sandbox only (`--no-os`), **+0.2 MiB** over Bash only |
-| Core + OS Sandbox (`unkernel` 256 MiB guest, Debian userland) | **210.6 MiB** | 254.0 MiB | 13.4 MiB | Only allocated after first OS Sandbox command |
+> Memory measured in isolated Node.js processes (`Private RAM` = private dirty RAM via `vmmap` Physical Footprint; `RSS` also includes clean, OS-evictable read-only `.cwasm`/`.node` `mmap` pages). Empty Node.js baseline: `13.7 MiB` private RAM (`48.1 MiB` RSS, `4.9 MiB` V8 heap); V8 heap used: `7.3 MiB` (L1 shell), `7.4 MiB` (full L1), `13.6 MiB` (with L2 256 MiB guest). Set `NANOCELL_L3_DISTRO=busybox` to benchmark the minimal base shell instead.
 
 ### Conformance & Test Suites
 
@@ -170,7 +173,7 @@ pnpm test && cargo test --release --workspace
 ```
 
 ## Development
-Requires **Node.js 22.18+** (Node.js 24+ for optional OS Sandbox `@nanocell/runtime-wasm-os`) and **pnpm 10+**.
+Requires **Node.js 22.18+** (Node.js 24+ for optional Wasm-Linux `@nanocell/runtime-wasm-os`) and **pnpm 10+**.
 
 ```bash
 pnpm install
@@ -185,5 +188,5 @@ pnpm test
   - [Wasmtime](https://github.com/bytecodealliance/wasmtime) & [napi-rs](https://github.com/napi-rs/napi-rs) — WASI 0.3 execution engine and zero-copy Node.js native bindings.
   - [Brush](https://github.com/reubeno/brush), [uutils](https://github.com/uutils/coreutils), [ripgrep](https://github.com/BurntSushi/ripgrep), and [jaq](https://github.com/01mf02/jaq) — pure-Rust Bash 5 shell and CLI toolchain.
   - [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) ([rquickjs](https://github.com/DelSkayn/rquickjs)), [Oxc](https://oxc.rs/), & [Pydantic Monty](https://github.com/pydantic/monty) — native in-process JS/TS and Python sandboxes.
-  - [SQLite](https://www.sqlite.org/) & [unkernel](https://github.com/pithings/unkernel) — transactional VFS backing store and optional Wasm-Linux OS Sandbox runtime.
+  - [SQLite](https://www.sqlite.org/) & [unkernel](https://github.com/pithings/unkernel) — transactional VFS backing store and optional Wasm-Linux fallback runtime.
 - *See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the complete list of bundled components, upstream licenses, and copyright notices.*

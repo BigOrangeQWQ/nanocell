@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::AddAssign;
 
 use lexopt::prelude::*;
 use nanocell_vfs::{
     FileType, MkdirOptions, VfsError, VfsErrorCode, VfsStat, WriteFileOptions, dirname, join_path,
     normalize_path,
 };
+
+use crate::pipes::BytePipe;
+use crate::registry::ChildRunContext;
 
 pub(crate) fn lexopt_next_str(parser: &mut lexopt::Parser) -> Result<String, String> {
     parser
@@ -19,34 +23,155 @@ pub(crate) fn lexopt_val_str(val: std::ffi::OsString) -> Result<String, String> 
         .map_err(|_| "invalid UTF-8 argument".to_string())
 }
 
-use crate::pipes::BytePipe;
-use crate::registry::ChildRunContext;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeBuiltinKind {
-    Column,
-    Rev,
-    Stat,
-    Mktemp,
-    Nl,
-    Wc,
-    Gzip,
-    Gunzip,
-    Zcat,
-    Du,
-    Df,
-    Chmod,
-    Tree,
-    File,
-    Xxd,
-    Zip,
-    Unzip,
-    Pwd,
-    Readlink,
-    Realpath,
+#[derive(Debug)]
+pub(crate) struct BuiltinErr {
+    pub code: i32,
+    pub msg: String,
+    pub raw: bool,
 }
 
-fn resolve_path(cwd: &str, p: &str) -> String {
+impl BuiltinErr {
+    pub(crate) fn msg(msg: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            msg: msg.into(),
+            raw: false,
+        }
+    }
+
+    pub(crate) fn code(code: i32, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            msg: msg.into(),
+            raw: false,
+        }
+    }
+
+    pub(crate) fn raw(code: i32, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            msg: msg.into(),
+            raw: true,
+        }
+    }
+
+    pub(crate) fn with_code(mut self, code: i32) -> Self {
+        self.code = code;
+        self
+    }
+}
+
+impl From<String> for BuiltinErr {
+    fn from(msg: String) -> Self {
+        Self::msg(msg)
+    }
+}
+
+impl From<&str> for BuiltinErr {
+    fn from(msg: &str) -> Self {
+        Self::msg(msg)
+    }
+}
+
+impl From<lexopt::Error> for BuiltinErr {
+    fn from(e: lexopt::Error) -> Self {
+        Self::msg(e.to_string())
+    }
+}
+
+pub(crate) type BuiltinResult = Result<i32, BuiltinErr>;
+
+pub(crate) fn lexopt_str(parser: &mut lexopt::Parser) -> Result<String, BuiltinErr> {
+    lexopt_next_str(parser).map_err(BuiltinErr::from)
+}
+
+pub(crate) fn lexopt_os(val: std::ffi::OsString) -> Result<String, BuiltinErr> {
+    lexopt_val_str(val).map_err(BuiltinErr::from)
+}
+
+pub(crate) enum ArgAction {
+    /// Keep token as-is.
+    Pass,
+    /// Keep token as-is and pass the next token untouched as its option value.
+    TakeValue,
+    /// Rewrite token (and optionally pass the next token untouched as its option value).
+    Replace(String, bool),
+    /// Keep this token and all remaining tokens untouched.
+    Stop,
+    /// Emit `"--"` before this token, then pass this and all remaining tokens untouched.
+    EndOptionsAndPass,
+}
+
+/// Normalize non-POSIX CLI tokens (single-dash long flags, negative operands, bare `-`)
+/// before handing the argument list to `lexopt::Parser::from_args`.
+pub(crate) fn normalize_cli_args(
+    args: &[String],
+    mut classify: impl FnMut(&str) -> ArgAction,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut past_opts = false;
+    let mut expect_val = false;
+    for a in args {
+        if past_opts || expect_val {
+            expect_val = false;
+            out.push(a.clone());
+            continue;
+        }
+        if a == "--" {
+            past_opts = true;
+            out.push(a.clone());
+            continue;
+        }
+        match classify(a) {
+            ArgAction::Pass => out.push(a.clone()),
+            ArgAction::TakeValue => {
+                expect_val = true;
+                out.push(a.clone());
+            }
+            ArgAction::Replace(s, takes_val) => {
+                expect_val = takes_val;
+                out.push(s);
+            }
+            ArgAction::Stop => {
+                past_opts = true;
+                out.push(a.clone());
+            }
+            ArgAction::EndOptionsAndPass => {
+                past_opts = true;
+                out.push("--".to_string());
+                out.push(a.clone());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) async fn finish_builtin_result(
+    err_prefix: &str,
+    res: BuiltinResult,
+    stderr_pipe: &BytePipe,
+) -> i32 {
+    match res {
+        Ok(code) => code,
+        Err(e) => {
+            if !e.msg.is_empty() {
+                let text = if e.raw {
+                    if e.msg.ends_with('\n') {
+                        e.msg
+                    } else {
+                        format!("{}\n", e.msg)
+                    }
+                } else {
+                    format!("{err_prefix}: {}\n", e.msg)
+                };
+                let _ = stderr_pipe.write_all_async(text.as_bytes()).await;
+            }
+            e.code
+        }
+    }
+}
+
+pub(crate) fn resolve_path(cwd: &str, p: &str) -> String {
     if p.starts_with('/') {
         normalize_path(p).unwrap_or_else(|_| p.to_string())
     } else {
@@ -54,46 +179,188 @@ fn resolve_path(cwd: &str, p: &str) -> String {
     }
 }
 
+pub(crate) fn vfs_read_bytes(ctx: &ChildRunContext, path: &str) -> Result<Vec<u8>, BuiltinErr> {
+    let full = resolve_path(&ctx.cwd, path);
+    crate::lock_vfs(&ctx.vfs)
+        .and_then(|mut g| g.read_file(&full))
+        .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))
+}
+
+pub(crate) fn vfs_write_bytes(
+    ctx: &ChildRunContext,
+    path: &str,
+    data: &[u8],
+    opts: WriteFileOptions,
+) -> Result<(), BuiltinErr> {
+    let full = resolve_path(&ctx.cwd, path);
+    crate::lock_vfs(&ctx.vfs)
+        .and_then(|mut g| g.write_file(&full, data, opts))
+        .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))
+}
+
+pub(crate) async fn drain_stdin_once(stdin_pipe: &BytePipe, stdin_used: &mut bool) -> Vec<u8> {
+    if *stdin_used {
+        Vec::new()
+    } else {
+        *stdin_used = true;
+        stdin_pipe.drain_all_async().await
+    }
+}
+
+pub(crate) async fn try_read_pipe_source(
+    cwd: &str,
+    path: &str,
+    stdin_pipe: &BytePipe,
+    stdin_used: &mut bool,
+    extra_fds: Option<&BTreeMap<u32, (BytePipe, bool)>>,
+) -> Option<Vec<u8>> {
+    if path == "-" {
+        return Some(drain_stdin_once(stdin_pipe, stdin_used).await);
+    }
+    if let Some(fds) = extra_fds {
+        let full = resolve_path(cwd, path);
+        if let Some(rest) = full.strip_prefix("/dev/fd/")
+            && let Ok(fd_num) = rest.parse::<u32>()
+            && let Some((pipe, _)) = fds.get(&fd_num)
+        {
+            return Some(pipe.drain_all_async().await);
+        }
+    }
+    None
+}
+
+pub(crate) async fn read_one_input(
+    ctx: &ChildRunContext,
+    path: &str,
+    stdin_pipe: &BytePipe,
+    stdin_used: &mut bool,
+    extra_fds: Option<&BTreeMap<u32, (BytePipe, bool)>>,
+) -> Result<(Vec<u8>, bool), BuiltinErr> {
+    if let Some(bytes) =
+        try_read_pipe_source(&ctx.cwd, path, stdin_pipe, stdin_used, extra_fds).await
+    {
+        return Ok((bytes, true));
+    }
+    Ok((vfs_read_bytes(ctx, path)?, false))
+}
+
+pub(crate) fn resolve_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
+    let cleaned = name
+        .trim()
+        .trim_end_matches("//IGNORE")
+        .trim_end_matches("//TRANSLIT")
+        .trim_end_matches("//ignore")
+        .trim_end_matches("//translit")
+        .to_ascii_lowercase();
+    match cleaned.as_str() {
+        "utf8-bom" => Some(encoding_rs::UTF_8),
+        "utf16" | "utf-16" | "utf16le" => Some(encoding_rs::UTF_16LE),
+        "utf16be" => Some(encoding_rs::UTF_16BE),
+        "gbk" | "gb2312" | "gb18030" | "cp936" | "zh" | "chinese" => Some(encoding_rs::GB18030),
+        "cp950" => Some(encoding_rs::BIG5),
+        "cp932" | "jp" => Some(encoding_rs::SHIFT_JIS),
+        "eucjp" => Some(encoding_rs::EUC_JP),
+        "euckr" | "cp949" | "kr" => Some(encoding_rs::EUC_KR),
+        "cp1252" => Some(encoding_rs::WINDOWS_1252),
+        "cp1250" => Some(encoding_rs::WINDOWS_1250),
+        "cp1251" => Some(encoding_rs::WINDOWS_1251),
+        "koi8r" => Some(encoding_rs::KOI8_R),
+        "cp866" => Some(encoding_rs::IBM866),
+        _ => encoding_rs::Encoding::for_label(cleaned.as_bytes()),
+    }
+}
+
+pub(crate) struct BuiltinIo<'a> {
+    pub stdin: &'a BytePipe,
+    pub stdout: &'a BytePipe,
+    pub stderr: &'a BytePipe,
+    pub extra_fds: &'a BTreeMap<u32, (BytePipe, bool)>,
+}
+
+macro_rules! define_native_builtins {
+    ($($variant:ident => $cmd:literal : |$ctx:ident, $args:ident, $io:ident| $body:expr),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum NativeBuiltinKind {
+            $($variant),+
+        }
+
+        impl NativeBuiltinKind {
+            fn err_prefix(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $cmd),+
+                }
+            }
+        }
+
+        pub(crate) const ALL_NATIVE_BUILTIN_SPECS: &[(&str, NativeBuiltinKind)] = &[
+            $(($cmd, NativeBuiltinKind::$variant)),+
+        ];
+
+        async fn dispatch_native_builtin(
+            kind: NativeBuiltinKind,
+            ctx: &ChildRunContext,
+            args: &[String],
+            io: &BuiltinIo<'_>,
+        ) -> BuiltinResult {
+            match kind {
+                $(NativeBuiltinKind::$variant => {
+                    let ($ctx, $args, $io) = (ctx, args, io);
+                    $body
+                }),+
+            }
+        }
+    };
+}
+
+define_native_builtins! {
+    Column   => "column"   : |ctx, args, io| run_column(ctx, args, io).await,
+    Rev      => "rev"      : |ctx, args, io| run_rev(ctx, args, io).await,
+    Stat     => "stat"     : |ctx, args, io| run_stat(ctx, args, io.stdout, io.stderr).await,
+    Mktemp   => "mktemp"   : |ctx, args, io| run_mktemp(ctx, args, io.stdout, io.stderr).await,
+    Nl       => "nl"       : |ctx, args, io| run_nl(ctx, args, io).await,
+    Wc       => "wc"       : |ctx, args, io| run_wc(ctx, args, io).await,
+    Du       => "du"       : |ctx, args, io| crate::builtins_fs::run_du(ctx, args, io.stdout, io.stderr).await,
+    Df       => "df"       : |ctx, args, io| crate::builtins_fs::run_df(ctx, args, io.stdout, io.stderr).await,
+    Chmod    => "chmod"    : |ctx, args, io| crate::builtins_fs::run_chmod(ctx, args, io.stdout, io.stderr).await,
+    Tree     => "tree"     : |ctx, args, io| crate::builtins_fs::run_tree(ctx, args, io.stdout, io.stderr).await,
+    File     => "file"     : |ctx, args, io| crate::builtins_inspect::run_file(ctx, args, io.stdin, io.stdout).await,
+    Xxd      => "xxd"      : |ctx, args, io| crate::builtins_inspect::run_xxd(ctx, args, io.stdin, io.stdout, io.extra_fds).await,
+    Date     => "date"     : |ctx, args, io| crate::builtins_time::run_date(ctx, args, io.stdout).await,
+    Cal      => "cal"      : |ctx, args, io| crate::builtins_time::run_cal(ctx, args, io.stdout).await,
+    Dadd     => "dadd"     : |ctx, args, io| crate::builtins_time::run_dadd(ctx, args, io.stdin, io.stdout).await,
+    Ddiff    => "ddiff"    : |ctx, args, io| crate::builtins_time::run_ddiff(ctx, args, io.stdout).await,
+    Iconv    => "iconv"    : |ctx, args, io| crate::builtins_text_util::run_iconv(ctx, args, io.stdin, io.stdout).await,
+    Dos2Unix => "dos2unix" : |ctx, args, io| crate::builtins_text_util::run_line_ending_conv(false, ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Unix2Dos => "unix2dos" : |ctx, args, io| crate::builtins_text_util::run_line_ending_conv(true, ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Jo       => "jo"       : |ctx, args, io| crate::builtins_text_util::run_jo(ctx, args, io.stdin, io.stdout).await,
+    Gron     => "gron"     : |ctx, args, io| crate::builtins_text_util::run_gron(ctx, args, io.stdin, io.stdout).await,
+    Patch    => "patch"    : |ctx, args, io| crate::builtins_patch::run_patch(ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Sqlite3  => "sqlite3"  : |ctx, args, io| crate::builtins_sqlite::run_sqlite3(ctx, args, io.stdin, io.stdout).await,
+    Pwd      => "pwd"      : |ctx, args, io| run_pwd(ctx, args, io.stdout).await,
+    Readlink => "readlink" : |ctx, args, io| run_readlink(ctx, args, io.stdout, io.stderr).await,
+    Realpath => "realpath" : |ctx, args, io| run_realpath(ctx, args, io.stdout, io.stderr).await,
+}
+
 async fn read_input_sources(
     ctx: &ChildRunContext,
     files: &[String],
-    stdin_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
+    io: &BuiltinIo<'_>,
     cmd_name: &str,
-    stderr_pipe: &BytePipe,
 ) -> (Vec<Vec<u8>>, bool) {
     if files.is_empty() {
-        return (vec![stdin_pipe.drain_all_async().await], false);
+        return (vec![io.stdin.drain_all_async().await], false);
     }
     let mut outputs = Vec::with_capacity(files.len());
     let mut had_err = false;
     let mut stdin_used = false;
     for f in files {
-        if f == "-" {
-            if !stdin_used {
-                stdin_used = true;
-                outputs.push(stdin_pipe.drain_all_async().await);
-            } else {
-                outputs.push(Vec::new());
-            }
-            continue;
-        }
-        let full = resolve_path(&ctx.cwd, f);
-        if let Some(rest) = full.strip_prefix("/dev/fd/") {
-            if let Ok(fd_num) = rest.parse::<u32>() {
-                if let Some((pipe, _)) = extra_fds.get(&fd_num) {
-                    outputs.push(pipe.drain_all_async().await);
-                    continue;
-                }
-            }
-        }
-        let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&full));
-        match read_res {
-            Ok(bytes) => outputs.push(bytes),
+        match read_one_input(ctx, f, io.stdin, &mut stdin_used, Some(io.extra_fds)).await {
+            Ok((bytes, _)) => outputs.push(bytes),
             Err(e) => {
                 had_err = true;
-                let _ = stderr_pipe
-                    .write_all_async(format!("{cmd_name}: {f}: {}\n", e.message).as_bytes())
+                let _ = io
+                    .stderr
+                    .write_all_async(format!("{cmd_name}: {}\n", e.msg).as_bytes())
                     .await;
             }
         }
@@ -110,78 +377,19 @@ pub async fn run_native_builtin(
     stderr_pipe: BytePipe,
     extra_fds: BTreeMap<u32, (BytePipe, bool)>,
 ) -> i32 {
-    match kind {
-        NativeBuiltinKind::Column => {
-            run_column(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Rev => {
-            run_rev(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Stat => run_stat(ctx, args, &stdout_pipe, &stderr_pipe).await,
-        NativeBuiltinKind::Mktemp => run_mktemp(ctx, args, &stdout_pipe, &stderr_pipe).await,
-        NativeBuiltinKind::Nl => {
-            run_nl(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Wc => {
-            run_wc(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Gzip => {
-            run_gzip_family(GzipFlavor::Gzip, ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Gunzip => {
-            run_gzip_family(GzipFlavor::Gunzip, ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Zcat => {
-            run_gzip_family(GzipFlavor::Zcat, ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe, &extra_fds).await
-        }
-        NativeBuiltinKind::Du => {
-            crate::builtins_fs::run_du(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Df => {
-            crate::builtins_fs::run_df(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Chmod => {
-            crate::builtins_fs::run_chmod(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Tree => {
-            crate::builtins_fs::run_tree(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::File => {
-            crate::builtins_inspect::run_file(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Xxd => {
-            crate::builtins_inspect::run_xxd(
-                ctx,
-                args,
-                &stdin_pipe,
-                &stdout_pipe,
-                &stderr_pipe,
-                &extra_fds,
-            )
-            .await
-        }
-        NativeBuiltinKind::Zip => {
-            crate::builtins_zip::run_zip(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Unzip => {
-            crate::builtins_zip::run_unzip(ctx, args, &stdout_pipe, &stderr_pipe).await
-        }
-        NativeBuiltinKind::Pwd => run_pwd(ctx, args, &stdout_pipe, &stderr_pipe).await,
-        NativeBuiltinKind::Readlink => run_readlink(ctx, args, &stdout_pipe, &stderr_pipe).await,
-        NativeBuiltinKind::Realpath => run_realpath(ctx, args, &stdout_pipe, &stderr_pipe).await,
-    }
+    let io = BuiltinIo {
+        stdin: &stdin_pipe,
+        stdout: &stdout_pipe,
+        stderr: &stderr_pipe,
+        extra_fds: &extra_fds,
+    };
+    let res = dispatch_native_builtin(kind, ctx, args, &io).await;
+    finish_builtin_result(kind.err_prefix(), res, &stderr_pipe).await
 }
 
 // ==================== `column` ====================
 
-async fn run_column(
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
+async fn run_column(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut table_mode = false;
     let mut sep_chars: Option<String> = None;
     let mut out_sep = "  ".to_string();
@@ -210,19 +418,18 @@ async fn run_column(
         }
     }
 
-    let (inputs, had_err) =
-        read_input_sources(ctx, &files, stdin_pipe, extra_fds, "column", stderr_pipe).await;
+    let (inputs, had_err) = read_input_sources(ctx, &files, io, "column").await;
     let mut combined = String::new();
     for bytes in inputs {
         combined.push_str(&String::from_utf8_lossy(&bytes));
     }
     if combined.is_empty() {
-        return if had_err { 1 } else { 0 };
+        return Ok(if had_err { 1 } else { 0 });
     }
 
     if !table_mode {
-        let _ = stdout_pipe.write_all_async(combined.as_bytes()).await;
-        return if had_err { 1 } else { 0 };
+        let _ = io.stdout.write_all_async(combined.as_bytes()).await;
+        return Ok(if had_err { 1 } else { 0 });
     }
 
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -262,32 +469,23 @@ async fn run_column(
         }
         out.push('\n');
     }
-    let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
-    if had_err { 1 } else { 0 }
+    let _ = io.stdout.write_all_async(out.as_bytes()).await;
+    Ok(if had_err { 1 } else { 0 })
 }
 
 // ==================== `rev` ====================
 
-async fn run_rev(
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
+async fn run_rev(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut files = Vec::new();
-    let mut end_opts = false;
-    for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
+    let mut parser = lexopt::Parser::from_args(args.iter());
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Value(val) => files.push(lexopt_os(val)?),
+            other => return Err(other.unexpected().into()),
         }
-        files.push(a.clone());
     }
 
-    let (inputs, had_err) =
-        read_input_sources(ctx, &files, stdin_pipe, extra_fds, "rev", stderr_pipe).await;
+    let (inputs, had_err) = read_input_sources(ctx, &files, io, "rev").await;
     let mut out = String::new();
     for bytes in inputs {
         let text = String::from_utf8_lossy(&bytes);
@@ -299,9 +497,7 @@ async fn run_rev(
                     Some(c) => (c, true),
                     None => (line, false),
                 };
-                for rc in core.chars().rev() {
-                    out.push(rc);
-                }
+                out.extend(core.chars().rev());
                 if has_cr {
                     out.push('\r');
                 }
@@ -310,17 +506,14 @@ async fn run_rev(
             }
         }
         if start < text.len() {
-            for rc in text[start..].chars().rev() {
-                out.push(rc);
-            }
+            out.extend(text[start..].chars().rev());
         }
     }
     if !out.is_empty() {
-        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+        let _ = io.stdout.write_all_async(out.as_bytes()).await;
     }
-    if had_err { 1 } else { 0 }
+    Ok(if had_err { 1 } else { 0 })
 }
-
 
 // ==================== `stat` ====================
 
@@ -387,7 +580,7 @@ async fn run_stat(
     args: &[String],
     stdout_pipe: &BytePipe,
     stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut format: Option<String> = None;
     let mut dereference = false;
     let mut trailing_newline = true;
@@ -419,8 +612,7 @@ async fn run_stat(
     }
 
     if files.is_empty() {
-        let _ = stderr_pipe.write_all_async(b"stat: missing operand\n").await;
-        return 1;
+        return Err("missing operand".into());
     }
 
     let mut had_err = false;
@@ -463,9 +655,8 @@ async fn run_stat(
     if !out.is_empty() {
         let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
     }
-    if had_err { 1 } else { 0 }
+    Ok(if had_err { 1 } else { 0 })
 }
-
 
 // ==================== `mktemp` (100% GNU coreutils parity) ====================
 
@@ -489,9 +680,8 @@ fn find_x_run(s: &str) -> Option<(usize, usize)> {
             while i > 0 && bytes[i - 1] == b'X' {
                 i -= 1;
             }
-            let start = i;
-            if end - start >= 3 {
-                return Some((start, end));
+            if end - i >= 3 {
+                return Some((i, end));
             }
         }
     }
@@ -503,11 +693,11 @@ async fn run_mktemp(
     args: &[String],
     stdout_pipe: &BytePipe,
     stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut make_dir = false;
     let mut dry_run = false;
     let mut quiet = false;
-    let mut tmpdir_opt: Option<Option<String>> = None; // None = not specified; Some(None) = --tmpdir; Some(Some(dir)) = -p dir
+    let mut tmpdir_opt: Option<Option<String>> = None;
     let mut suffix_opt: Option<String> = None;
     let mut template_arg: Option<String> = None;
 
@@ -524,7 +714,7 @@ async fn run_mktemp(
             }
             Short('p') => {
                 let val = lexopt_next_str(&mut parser).unwrap_or_default();
-                tmpdir_opt = Some(if val.is_empty() { None } else { Some(val) });
+                tmpdir_opt = Some((!val.is_empty()).then_some(val));
             }
             Long("tmpdir") => {
                 let val = parser
@@ -543,8 +733,7 @@ async fn run_mktemp(
                     if template_arg.is_none() {
                         template_arg = Some(s);
                     } else {
-                        let _ = stderr_pipe.write_all_async(b"mktemp: too many templates\n").await;
-                        return 1;
+                        return Err("too many templates".into());
                     }
                 }
             }
@@ -558,50 +747,26 @@ async fn run_mktemp(
         .find(|(k, _)| k == "TMPDIR")
         .map(|(_, v)| v.as_str())
         .filter(|v| !v.is_empty());
+    let default_dir = || env_tmpdir.unwrap_or("/tmp").to_string();
 
     let (base_dir, raw_template) = match (template_arg, tmpdir_opt) {
-        (None, None) => {
-            let dir = env_tmpdir.unwrap_or("/tmp").to_string();
-            (Some(dir), "tmp.XXXXXXXXXX".to_string())
-        }
-        (None, Some(None)) => {
-            let dir = env_tmpdir.unwrap_or("/tmp").to_string();
-            (Some(dir), "tmp.XXXXXXXXXX".to_string())
-        }
+        (None, None | Some(None)) => (Some(default_dir()), "tmp.XXXXXXXXXX".to_string()),
         (None, Some(Some(dir))) => (Some(dir), "tmp.XXXXXXXXXX".to_string()),
         (Some(tmpl), None) => (None, tmpl),
-        (Some(tmpl), Some(None)) => {
-            if tmpl.starts_with('/') {
-                (None, tmpl)
-            } else {
-                let dir = env_tmpdir.unwrap_or("/tmp").to_string();
-                (Some(dir), tmpl)
-            }
-        }
-        (Some(tmpl), Some(Some(dir))) => {
-            if tmpl.starts_with('/') {
-                (None, tmpl)
-            } else {
-                (Some(dir), tmpl)
-            }
+        (Some(tmpl), Some(dir_opt)) => {
+            let base = (!tmpl.starts_with('/')).then(|| dir_opt.unwrap_or_else(default_dir));
+            (base, tmpl)
         }
     };
 
     let (prefix_part, x_len, suffix_part) = if let Some(suf) = &suffix_opt {
         if suf.contains('/') {
-            let _ = stderr_pipe
-                .write_all_async(format!("mktemp: invalid suffix '{suf}', contains directory separator\n").as_bytes())
-                .await;
-            return 1;
+            return Err(format!("invalid suffix '{suf}', contains directory separator").into());
         }
         if !raw_template.ends_with("XXX") {
-            let _ = stderr_pipe
-                .write_all_async(
-                    format!("mktemp: with --suffix, template '{raw_template}' must end in X\n")
-                        .as_bytes(),
-                )
-                .await;
-            return 1;
+            return Err(
+                format!("with --suffix, template '{raw_template}' must end in X").into(),
+            );
         }
         let x_count = raw_template.bytes().rev().take_while(|&b| b == b'X').count();
         (
@@ -616,15 +781,8 @@ async fn run_mktemp(
                 end - start,
                 raw_template[end..].to_string(),
             ),
-            None => {
-                // GNU mktemp ALWAYS reports template error even with -q
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("mktemp: too few X's in template '{raw_template}'\n").as_bytes(),
-                    )
-                    .await;
-                return 1;
-            }
+            // GNU mktemp ALWAYS reports template error even with -q
+            None => return Err(format!("too few X's in template '{raw_template}'").into()),
         }
     };
 
@@ -650,7 +808,7 @@ async fn run_mktemp(
                 let _ = stdout_pipe
                     .write_all_async(format!("{display_path}\n").as_bytes())
                     .await;
-                return 0;
+                return Ok(0);
             }
             continue;
         }
@@ -703,23 +861,23 @@ async fn run_mktemp(
             CreateOutcome::Exists => continue,
             CreateOutcome::MissingParent => {
                 if !quiet {
+                    let kind_str = if make_dir { "directory" } else { "file" };
                     let _ = stderr_pipe
                         .write_all_async(
                             format!(
-                                "mktemp: failed to create {} via template '{display_path}': No such file or directory\n",
-                                if make_dir { "directory" } else { "file" }
+                                "mktemp: failed to create {kind_str} via template '{display_path}': No such file or directory\n"
                             )
                             .as_bytes(),
                         )
                         .await;
                 }
-                return 1;
+                return Ok(1);
             }
             CreateOutcome::Created => {
                 let _ = stdout_pipe
                     .write_all_async(format!("{display_path}\n").as_bytes())
                     .await;
-                return 0;
+                return Ok(0);
             }
             CreateOutcome::Err(msg) => {
                 if !quiet {
@@ -730,7 +888,7 @@ async fn run_mktemp(
                         )
                         .await;
                 }
-                return 1;
+                return Ok(1);
             }
         }
     }
@@ -740,25 +898,18 @@ async fn run_mktemp(
             .write_all_async(b"mktemp: too many retries creating temporary file\n")
             .await;
     }
-    1
+    Ok(1)
 }
 
 // ==================== `nl` (GNU `nl` blank-line tab parity) ====================
 
-async fn run_nl(
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
-    let mut body_style = 't'; // 't' = non-empty, 'a' = all, 'n' = none
+async fn run_nl(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
+    let mut body_style = 't';
     let mut width = 6usize;
     let mut sep = "\t".to_string();
     let mut start_num = 1i64;
     let mut incr = 1i64;
-    let mut format = "rn".to_string(); // rn, ln, rz
+    let mut format = "rn".to_string();
     let mut files = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
@@ -803,8 +954,7 @@ async fn run_nl(
         }
     }
 
-    let (inputs, had_err) =
-        read_input_sources(ctx, &files, stdin_pipe, extra_fds, "nl", stderr_pipe).await;
+    let (inputs, had_err) = read_input_sources(ctx, &files, io, "nl").await;
     let mut line_no = start_num;
     let mut out = String::new();
     for bytes in inputs {
@@ -837,11 +987,10 @@ async fn run_nl(
         }
     }
     if !out.is_empty() {
-        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+        let _ = io.stdout.write_all_async(out.as_bytes()).await;
     }
-    if had_err { 1 } else { 0 }
+    Ok(if had_err { 1 } else { 0 })
 }
-
 
 // ==================== `wc` (fast native GNU coreutils parity) ====================
 
@@ -852,6 +1001,16 @@ struct WcCounts {
     chars: u64,
     bytes: u64,
     max_line_len: u64,
+}
+
+impl AddAssign for WcCounts {
+    fn add_assign(&mut self, rhs: Self) {
+        self.lines += rhs.lines;
+        self.words += rhs.words;
+        self.chars += rhs.chars;
+        self.bytes += rhs.bytes;
+        self.max_line_len = self.max_line_len.max(rhs.max_line_len);
+    }
 }
 
 fn count_wc(data: &[u8]) -> WcCounts {
@@ -866,9 +1025,7 @@ fn count_wc(data: &[u8]) -> WcCounts {
         c.chars += 1;
         if ch == '\n' {
             c.lines += 1;
-            if cur_line_len > c.max_line_len {
-                c.max_line_len = cur_line_len;
-            }
+            c.max_line_len = c.max_line_len.max(cur_line_len);
             cur_line_len = 0;
             in_word = false;
         } else {
@@ -885,9 +1042,7 @@ fn count_wc(data: &[u8]) -> WcCounts {
             }
         }
     }
-    if cur_line_len > c.max_line_len {
-        c.max_line_len = cur_line_len;
-    }
+    c.max_line_len = c.max_line_len.max(cur_line_len);
     c
 }
 
@@ -899,14 +1054,7 @@ fn num_digits(n: u64) -> usize {
     }
 }
 
-async fn run_wc(
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
+async fn run_wc(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut show_lines = false;
     let mut show_words = false;
     let mut show_chars = false;
@@ -916,40 +1064,20 @@ async fn run_wc(
     let mut files = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('l') | Long("lines"))) => show_lines = true,
-            Ok(Some(Short('w') | Long("words"))) => show_words = true,
-            Ok(Some(Short('m') | Long("chars"))) => show_chars = true,
-            Ok(Some(Short('c') | Long("bytes"))) => show_bytes = true,
-            Ok(Some(Short('L') | Long("max-line-length"))) => show_max_len = true,
-            Ok(Some(Long("total"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => total_mode = v,
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("wc: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Value(val))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('l') | Long("lines") => show_lines = true,
+            Short('w') | Long("words") => show_words = true,
+            Short('m') | Long("chars") => show_chars = true,
+            Short('c') | Long("bytes") => show_bytes = true,
+            Short('L') | Long("max-line-length") => show_max_len = true,
+            Long("total") => total_mode = lexopt_str(&mut parser)?,
+            Value(val) => {
                 if let Ok(s) = lexopt_val_str(val) {
                     files.push(s);
                 }
             }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("wc: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("wc: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
@@ -971,72 +1099,30 @@ async fn run_wc(
 
     if files.is_empty() {
         any_non_regular = true;
-        let data = stdin_pipe.drain_all_async().await;
-        let c = count_wc(&data);
+        let c = count_wc(&io.stdin.drain_all_async().await);
         total = c;
         entries.push((None, c));
     } else {
         let mut stdin_used = false;
         for f in &files {
-            if f == "-" {
-                any_non_regular = true;
-                let data = if !stdin_used {
-                    stdin_used = true;
-                    stdin_pipe.drain_all_async().await
-                } else {
-                    Vec::new()
-                };
-                let c = count_wc(&data);
-                total.lines += c.lines;
-                total.words += c.words;
-                total.chars += c.chars;
-                total.bytes += c.bytes;
-                total.max_line_len = total.max_line_len.max(c.max_line_len);
-                entries.push((Some(f.clone()), c));
-                continue;
-            }
-            let full = resolve_path(&ctx.cwd, f);
-            if let Some(rest) = full.strip_prefix("/dev/fd/") {
-                if let Ok(fd_num) = rest.parse::<u32>() {
-                    if let Some((pipe, _)) = extra_fds.get(&fd_num) {
-                        any_non_regular = true;
-                        let data = pipe.drain_all_async().await;
-                        let c = count_wc(&data);
-                        total.lines += c.lines;
-                        total.words += c.words;
-                        total.chars += c.chars;
-                        total.bytes += c.bytes;
-                        total.max_line_len = total.max_line_len.max(c.max_line_len);
-                        entries.push((Some(f.clone()), c));
-                        continue;
-                    }
-                }
-            }
-            let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&full));
-            match read_res {
-                Ok(data) => {
+            match read_one_input(ctx, f, io.stdin, &mut stdin_used, Some(io.extra_fds)).await {
+                Ok((data, from_pipe)) => {
+                    any_non_regular |= from_pipe;
                     let c = count_wc(&data);
-                    total.lines += c.lines;
-                    total.words += c.words;
-                    total.chars += c.chars;
-                    total.bytes += c.bytes;
-                    total.max_line_len = total.max_line_len.max(c.max_line_len);
+                    total += c;
                     entries.push((Some(f.clone()), c));
                 }
                 Err(e) => {
                     had_err = true;
-                    let _ = stderr_pipe
-                        .write_all_async(format!("wc: {f}: {}\n", e.message).as_bytes())
+                    let _ = io
+                        .stderr
+                        .write_all_async(format!("wc: {}\n", e.msg).as_bytes())
                         .await;
                 }
             }
         }
     }
 
-    // GNU coreutils compute_number_width():
-    // - single file (or stdin) with single column -> width 1 (no padding)
-    // - stdin / pipe with multiple columns -> min width 7
-    // - regular files with multiple columns or multiple files -> digits(total.bytes)
     let width = if files.len() <= 1 && num_cols == 1 {
         1
     } else if any_non_regular {
@@ -1095,335 +1181,23 @@ async fn run_wc(
         _ => files.len() > 1,
     };
     if show_total {
-        let label = if total_mode == "only" {
-            None
-        } else {
-            Some("total")
-        };
+        let label = (total_mode != "only").then_some("total");
         out.push_str(&format_row(&total, label));
     }
 
     if !out.is_empty() {
-        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+        let _ = io.stdout.write_all_async(out.as_bytes()).await;
     }
-    if had_err { 1 } else { 0 }
-}
-
-// ==================== `gzip` / `gunzip` / `zcat` ====================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GzipFlavor {
-    Gzip,
-    Gunzip,
-    Zcat,
-}
-
-fn gzip_compress(input: &[u8], level: u32) -> Result<Vec<u8>, String> {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write as _;
-
-    let mut enc = GzEncoder::new(Vec::new(), Compression::new(level.min(9)));
-    enc.write_all(input).map_err(|e| e.to_string())?;
-    enc.finish().map_err(|e| e.to_string())
-}
-
-fn gzip_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
-    use flate2::read::MultiGzDecoder;
-    use std::io::Read as _;
-
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut dec = MultiGzDecoder::new(input);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out).map_err(|e| e.to_string())?;
-    Ok(out)
-}
-
-fn strip_gzip_suffix(path: &str) -> Option<String> {
-    if let Some(stem) = path.strip_suffix(".gz").or_else(|| path.strip_suffix(".GZ")) {
-        if !stem.is_empty() {
-            return Some(stem.to_string());
-        }
-    }
-    if let Some(stem) = path.strip_suffix(".tgz").or_else(|| path.strip_suffix(".TGZ")) {
-        if !stem.is_empty() {
-            return Some(format!("{stem}.tar"));
-        }
-    }
-    if let Some(stem) = path.strip_suffix(".z").or_else(|| path.strip_suffix(".Z")) {
-        if !stem.is_empty() {
-            return Some(stem.to_string());
-        }
-    }
-    None
-}
-
-async fn run_gzip_family(
-    flavor: GzipFlavor,
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: &BytePipe,
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-    extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
-    let cmd_name = match flavor {
-        GzipFlavor::Gzip => "gzip",
-        GzipFlavor::Gunzip => "gunzip",
-        GzipFlavor::Zcat => "zcat",
-    };
-
-    let mut decompress = matches!(flavor, GzipFlavor::Gunzip | GzipFlavor::Zcat);
-    let mut to_stdout = matches!(flavor, GzipFlavor::Zcat);
-    let mut keep = false;
-    let mut force = false;
-    let mut quiet = false;
-    let mut test_only = false;
-    let mut level: u32 = 6;
-    let mut files: Vec<String> = Vec::new();
-
-    let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('d') | Long("decompress") | Long("uncompress"))) => decompress = true,
-            Ok(Some(Short('c') | Long("stdout") | Long("to-stdout"))) => to_stdout = true,
-            Ok(Some(Short('k') | Long("keep"))) => keep = true,
-            Ok(Some(Short('f') | Long("force"))) => force = true,
-            Ok(Some(Short('q') | Long("quiet"))) => quiet = true,
-            Ok(Some(Short('t') | Long("test"))) => {
-                test_only = true;
-                decompress = true;
-            }
-            Ok(Some(Long("fast"))) => level = 1,
-            Ok(Some(Long("best"))) => level = 9,
-            Ok(Some(Short(ch @ '1'..='9'))) => level = ch.to_digit(10).unwrap_or(6),
-            Ok(Some(
-                Short('n' | 'N' | 'v') | Long("no-name") | Long("name") | Long("verbose"),
-            )) => {}
-            Ok(Some(Value(val))) => {
-                if let Ok(s) = lexopt_val_str(val) {
-                    files.push(s);
-                }
-            }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("{cmd_name}: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("{cmd_name}: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
-        }
-    }
-
-    if files.is_empty() {
-        let input = stdin_pipe.drain_all_async().await;
-        let res = if decompress {
-            gzip_decompress(&input)
-        } else {
-            gzip_compress(&input, level)
-        };
-        return match res {
-            Ok(out) => {
-                if !test_only && !out.is_empty() {
-                    let _ = stdout_pipe.write_all_async(&out).await;
-                }
-                0
-            }
-            Err(e) => {
-                if !quiet {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("{cmd_name}: stdin: {e}\n").as_bytes())
-                        .await;
-                }
-                1
-            }
-        };
-    }
-
-    let mut exit_code = 0;
-    let mut stdin_consumed = false;
-    for f in &files {
-        if f == "-" {
-            let input = if !stdin_consumed {
-                stdin_consumed = true;
-                stdin_pipe.drain_all_async().await
-            } else {
-                Vec::new()
-            };
-            let res = if decompress {
-                gzip_decompress(&input)
-            } else {
-                gzip_compress(&input, level)
-            };
-            match res {
-                Ok(out) => {
-                    if !test_only && !out.is_empty() {
-                        let _ = stdout_pipe.write_all_async(&out).await;
-                    }
-                }
-                Err(e) => {
-                    exit_code = 1;
-                    if !quiet {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("{cmd_name}: stdin: {e}\n").as_bytes())
-                            .await;
-                    }
-                }
-            }
-            continue;
-        }
-
-        let mut full = resolve_path(&ctx.cwd, f);
-        let mut from_extra_fd = false;
-        let input_res: Result<(Vec<u8>, Option<u32>), String> =
-            if let Some(rest) = full.strip_prefix("/dev/fd/") {
-                if let Ok(fd_num) = rest.parse::<u32>() {
-                    if let Some((pipe, _)) = extra_fds.get(&fd_num) {
-                        from_extra_fd = true;
-                        Ok((pipe.drain_all_async().await, None))
-                    } else {
-                        Err("No such file or directory".to_string())
-                    }
-                } else {
-                    Err("No such file or directory".to_string())
-                }
-            } else {
-                match crate::lock_vfs(&ctx.vfs) {
-                    Err(e) => Err(e.message),
-                    Ok(mut vfs) => {
-                        if decompress && !vfs.exists(&full) && !full.ends_with(".gz") {
-                            let with_gz = format!("{full}.gz");
-                            if vfs.exists(&with_gz) {
-                                full = with_gz;
-                            }
-                        }
-                        let mode = vfs.stat(&full).ok().map(|s| s.mode);
-                        vfs.read_file(&full)
-                            .map(|b| (b, mode))
-                            .map_err(|e| e.message)
-                    }
-                }
-            };
-
-        let (input, src_mode) = match input_res {
-            Ok(v) => v,
-            Err(msg) => {
-                exit_code = 1;
-                if !quiet {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("{cmd_name}: {f}: {msg}\n").as_bytes())
-                        .await;
-                }
-                continue;
-            }
-        };
-
-        let transformed = if decompress {
-            gzip_decompress(&input)
-        } else {
-            gzip_compress(&input, level)
-        };
-        let out = match transformed {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                exit_code = 1;
-                if !quiet {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("{cmd_name}: {f}: {e}\n").as_bytes())
-                        .await;
-                }
-                continue;
-            }
-        };
-
-        if test_only {
-            continue;
-        }
-
-        if to_stdout || from_extra_fd {
-            if !out.is_empty() {
-                let _ = stdout_pipe.write_all_async(&out).await;
-            }
-            continue;
-        }
-
-        let dst_path = if decompress {
-            match strip_gzip_suffix(&full) {
-                Some(p) => p,
-                None => {
-                    exit_code = 1;
-                    if !quiet {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("{cmd_name}: {f}: unknown suffix -- ignored\n").as_bytes(),
-                            )
-                            .await;
-                    }
-                    continue;
-                }
-            }
-        } else {
-            format!("{full}.gz")
-        };
-
-        let write_res: Result<(), String> = match crate::lock_vfs(&ctx.vfs) {
-            Err(e) => Err(e.message),
-            Ok(mut vfs) => {
-                if !force && vfs.exists(&dst_path) {
-                    Err(format!("{dst_path}: already exists"))
-                } else {
-                    match vfs.write_file(
-                        &dst_path,
-                        &out,
-                        WriteFileOptions {
-                            mode: src_mode,
-                            recursive: false,
-                        },
-                    ) {
-                        Ok(()) => {
-                            if !keep {
-                                let _ = vfs.unlink(&full);
-                            }
-                            Ok(())
-                        }
-                        Err(e) => Err(e.message),
-                    }
-                }
-            }
-        };
-
-        if let Err(msg) = write_res {
-            exit_code = 1;
-            if !quiet {
-                let _ = stderr_pipe
-                    .write_all_async(format!("{cmd_name}: {msg}\n").as_bytes())
-                    .await;
-            }
-        }
-    }
-
-    exit_code
+    Ok(if had_err { 1 } else { 0 })
 }
 
 // ==================== pwd / readlink / realpath ====================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CanonicalizeMode {
-    /// Every path component must exist (`-e` / `--canonicalize-existing`).
     Existing,
-    /// All components except the last must exist (`-f` / `-E` / `--canonicalize`).
     Canonicalize,
-    /// No components need exist (`-m` / `--canonicalize-missing`).
     Missing,
-    /// Lexically normalize without expanding symlinks (`-s` / `--no-symlinks`).
     NoSymlinks,
 }
 
@@ -1433,11 +1207,13 @@ fn canonicalize_vfs_path(
     mode: CanonicalizeMode,
 ) -> Result<String, VfsError> {
     if raw_path.is_empty() {
-        return Err(VfsError::new(VfsErrorCode::Enoent, "No such file or directory"));
+        return Err(VfsError::new(
+            VfsErrorCode::Enoent,
+            "No such file or directory",
+        ));
     }
     if mode == CanonicalizeMode::NoSymlinks {
-        let abs = resolve_path(&ctx.cwd, raw_path);
-        return Ok(abs);
+        return Ok(resolve_path(&ctx.cwd, raw_path));
     }
 
     let start_abs = if raw_path.starts_with('/') {
@@ -1546,9 +1322,7 @@ fn relative_path_between(target: &str, base: &str) -> String {
     for _ in common..b_parts.len() {
         out.push("..");
     }
-    for &p in &t_parts[common..] {
-        out.push(p);
-    }
+    out.extend_from_slice(&t_parts[common..]);
     if out.is_empty() {
         ".".to_string()
     } else {
@@ -1560,28 +1334,15 @@ async fn run_pwd(
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut physical = false;
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('P') | Long("physical"))) => physical = true,
-            Ok(Some(Short('L') | Long("logical"))) => physical = false,
-            Ok(Some(Value(_))) => {}
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("pwd: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("pwd: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('P') | Long("physical") => physical = true,
+            Short('L') | Long("logical") => physical = false,
+            Value(_) => {}
+            other => return Err(other.unexpected().into()),
         }
     }
 
@@ -1608,7 +1369,7 @@ async fn run_pwd(
     let _ = stdout_pipe
         .write_all_async(format!("{chosen}\n").as_bytes())
         .await;
-    0
+    Ok(0)
 }
 
 async fn run_readlink(
@@ -1616,7 +1377,7 @@ async fn run_readlink(
     args: &[String],
     stdout_pipe: &BytePipe,
     stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut mode: Option<CanonicalizeMode> = None;
     let mut no_newline = false;
     let mut zero = false;
@@ -1624,51 +1385,29 @@ async fn run_readlink(
     let mut files: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('f') | Long("canonicalize"))) => {
-                mode = Some(CanonicalizeMode::Canonicalize);
-            }
-            Ok(Some(Short('e') | Long("canonicalize-existing"))) => {
-                mode = Some(CanonicalizeMode::Existing);
-            }
-            Ok(Some(Short('m') | Long("canonicalize-missing"))) => {
-                mode = Some(CanonicalizeMode::Missing);
-            }
-            Ok(Some(Short('n') | Long("no-newline"))) => no_newline = true,
-            Ok(Some(Short('z') | Long("zero"))) => zero = true,
-            Ok(Some(Short('q' | 's') | Long("quiet") | Long("silent"))) => verbose = false,
-            Ok(Some(Short('v') | Long("verbose"))) => verbose = true,
-            Ok(Some(Value(val))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('f') | Long("canonicalize") => mode = Some(CanonicalizeMode::Canonicalize),
+            Short('e') | Long("canonicalize-existing") => mode = Some(CanonicalizeMode::Existing),
+            Short('m') | Long("canonicalize-missing") => mode = Some(CanonicalizeMode::Missing),
+            Short('n') | Long("no-newline") => no_newline = true,
+            Short('z') | Long("zero") => zero = true,
+            Short('q' | 's') | Long("quiet") | Long("silent") => verbose = false,
+            Short('v') | Long("verbose") => verbose = true,
+            Value(val) => {
                 if let Ok(s) = lexopt_val_str(val) {
                     files.push(s);
                 }
             }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("readlink: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("readlink: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
     if files.is_empty() {
-        let _ = stderr_pipe
-            .write_all_async(b"readlink: missing operand\n")
-            .await;
-        return 1;
+        return Err("missing operand".into());
     }
 
-    let suppress_delim = no_newline && files.len() == 1;
-    let delim: &[u8] = if suppress_delim {
+    let delim: &[u8] = if no_newline && files.len() == 1 {
         b""
     } else if zero {
         b"\0"
@@ -1702,7 +1441,7 @@ async fn run_readlink(
             }
         }
     }
-    exit_code
+    Ok(exit_code)
 }
 
 async fn run_realpath(
@@ -1710,7 +1449,7 @@ async fn run_realpath(
     args: &[String],
     stdout_pipe: &BytePipe,
     stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut mode = CanonicalizeMode::Canonicalize;
     let mut quiet = false;
     let mut zero = false;
@@ -1719,91 +1458,42 @@ async fn run_realpath(
     let mut files: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('e') | Long("canonicalize-existing"))) => mode = CanonicalizeMode::Existing,
-            Ok(Some(Short('E'))) => mode = CanonicalizeMode::Canonicalize,
-            Ok(Some(Short('m') | Long("canonicalize-missing"))) => mode = CanonicalizeMode::Missing,
-            Ok(Some(Short('s') | Long("strip") | Long("no-symlinks"))) => {
-                mode = CanonicalizeMode::NoSymlinks;
-            }
-            Ok(Some(Short('L' | 'P') | Long("logical") | Long("physical"))) => {}
-            Ok(Some(Short('q') | Long("quiet"))) => quiet = true,
-            Ok(Some(Short('z') | Long("zero"))) => zero = true,
-            Ok(Some(Long("relative-to"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => relative_to = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("realpath: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Long("relative-base"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => relative_base = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("realpath: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Value(val))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('e') | Long("canonicalize-existing") => mode = CanonicalizeMode::Existing,
+            Short('E') => mode = CanonicalizeMode::Canonicalize,
+            Short('m') | Long("canonicalize-missing") => mode = CanonicalizeMode::Missing,
+            Short('s') | Long("strip") | Long("no-symlinks") => mode = CanonicalizeMode::NoSymlinks,
+            Short('L' | 'P') | Long("logical") | Long("physical") => {}
+            Short('q') | Long("quiet") => quiet = true,
+            Short('z') | Long("zero") => zero = true,
+            Long("relative-to") => relative_to = Some(lexopt_str(&mut parser)?),
+            Long("relative-base") => relative_base = Some(lexopt_str(&mut parser)?),
+            Value(val) => {
                 if let Ok(s) = lexopt_val_str(val) {
                     files.push(s);
                 }
             }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("realpath: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("realpath: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
     if files.is_empty() {
-        let _ = stderr_pipe
-            .write_all_async(b"realpath: missing operand\n")
-            .await;
-        return 1;
+        return Err("missing operand".into());
     }
 
-    let resolved_rel_to = match &relative_to {
-        Some(dir) => match canonicalize_vfs_path(ctx, dir, mode) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                if !quiet {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("realpath: {dir}: {}\n", e.message).as_bytes())
-                        .await;
-                }
-                return 1;
+    let resolve_opt_dir = |opt: &Option<String>| -> Result<Option<String>, BuiltinErr> {
+        let Some(dir) = opt else { return Ok(None) };
+        canonicalize_vfs_path(ctx, dir, mode).map(Some).map_err(|e| {
+            if quiet {
+                BuiltinErr::raw(1, "")
+            } else {
+                BuiltinErr::msg(format!("{dir}: {}", e.message))
             }
-        },
-        None => None,
+        })
     };
-    let resolved_rel_base = match &relative_base {
-        Some(dir) => match canonicalize_vfs_path(ctx, dir, mode) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                if !quiet {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("realpath: {dir}: {}\n", e.message).as_bytes())
-                        .await;
-                }
-                return 1;
-            }
-        },
-        None => None,
-    };
+    let resolved_rel_to = resolve_opt_dir(&relative_to)?;
+    let resolved_rel_base = resolve_opt_dir(&relative_base)?;
 
     let delim: &[u8] = if zero { b"\0" } else { b"\n" };
     let mut exit_code = 0;
@@ -1813,9 +1503,8 @@ async fn run_realpath(
             Ok(canon) => {
                 let mut out = canon.clone();
                 if let Some(ref base) = resolved_rel_base {
-                    let inside = canon == *base
-                        || base == "/"
-                        || canon.starts_with(&format!("{base}/"));
+                    let inside =
+                        canon == *base || base == "/" || canon.starts_with(&format!("{base}/"));
                     if inside {
                         let anchor = resolved_rel_to.as_deref().unwrap_or(base.as_str());
                         out = relative_path_between(&canon, anchor);
@@ -1836,5 +1525,5 @@ async fn run_realpath(
             }
         }
     }
-    exit_code
+    Ok(exit_code)
 }

@@ -52,6 +52,8 @@ export interface ExecOrchestratorContext {
   readonly auditSink: AuditSink;
   readonly workDir: string;
   readonly homeDir: string;
+  readonly timezone?: string;
+  readonly defaultEnv?: Readonly<Record<string, string>>;
   readonly ptcToolsDir: string;
   readonly osAvailable: boolean;
   readonly defaultNetwork?: boolean;
@@ -100,7 +102,13 @@ export async function execBashScript(
   script: string,
   opts: BrushExecOptions = {}
 ): Promise<NanocellExecResult> {
-  const mergedEnv = { HOME: ctx.homeDir, TMPDIR: '/tmp', ...(opts.env ?? {}) };
+  const mergedEnv = {
+    ...(ctx.defaultEnv ?? {}),
+    HOME: ctx.homeDir,
+    TMPDIR: '/tmp',
+    ...(ctx.timezone ? { TZ: ctx.timezone } : {}),
+    ...(opts.env ?? {}),
+  };
   const effectiveAllowNetwork = opts.allowNetwork ?? ctx.defaultNetwork;
 
   if (ctx.nativeExecVfs) {

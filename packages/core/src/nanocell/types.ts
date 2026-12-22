@@ -33,6 +33,13 @@ import type {
   OsSandboxRuntimeOptions,
 } from '../os-sandbox-loader.js';
 import type { ExecutionRuntime, RequestedRuntime } from '../router.js';
+import type { Nanocell } from './nanocell.js';
+
+/** Functional plugin composed via `createNanocell({ use: [...] })` or `cell.use(...)`. */
+export type NanocellPlugin = (cell: Nanocell) => void;
+
+/** Accepted plugin entry; falsy values are skipped so `cond && typst()` works cleanly. */
+export type NanocellPluginInput = NanocellPlugin | false | null | undefined;
 
 export type NanocellOsRuntimeOpts = Pick<
   OsSandboxRuntimeOptions,
@@ -353,6 +360,20 @@ export interface NanocellOptions {
    * `<homeDir>/nanocell/tools`. Default: `'/root'`.
    */
   homeDir?: string;
+  /**
+   * Optional default IANA timezone (e.g. `'Asia/Shanghai'`, `'UTC'`, `'+08:00'`) injected as
+   * `TZ` for executions unless overridden per-call via `opts.env.TZ`.
+   * Defaults to the host's local timezone for native `date`/`cal`/`dadd`/`ddiff` builtins.
+   */
+  timezone?: string;
+  /** Optional default environment variables merged into Core Sandbox and OS Sandbox executions (per-call `opts.env` overrides). */
+  env?: Record<string, string>;
+  /**
+   * Functional plugins composed into this sandbox at startup, e.g. `office({ preset: 'data' })`,
+   * `typst()`, `toolbox('./packs/acme')`, or custom `(cell) => void` extensions.
+   * Falsy entries (`false | null | undefined`) are ignored for ergonomic conditional composition.
+   */
+  use?: readonly NanocellPluginInput[];
   /** Initial pre-registered Core Sandbox PTC tools (`preset` namespace by default; excluded from call counting and always expanded in `ptc.all()`). */
   ptcTools?: ReadonlyArray<PtcToolDefinition<any, any>>;
   /** Optional MCP server definitions to register as PTC namespaces at startup. */

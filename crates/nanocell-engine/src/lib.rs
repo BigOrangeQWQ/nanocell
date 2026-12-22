@@ -3,7 +3,10 @@ pub mod builtins;
 pub mod builtins_fs;
 pub mod builtins_grep;
 pub mod builtins_inspect;
-pub mod builtins_zip;
+pub mod builtins_patch;
+pub mod builtins_sqlite;
+pub mod builtins_text_util;
+pub mod builtins_time;
 pub mod engine;
 pub mod escalation;
 pub mod fs_p3;
@@ -13,6 +16,7 @@ pub mod net_policy;
 pub mod pipes;
 pub mod process;
 pub mod registry;
+pub mod wit_ptc;
 
 pub use aot::{AotCache, AotLoadStats};
 pub use engine::{
@@ -45,6 +49,12 @@ pub use registry::{
     NATIVE_BUILTIN_COMMANDS, NativeCommandFuture, NativeCommandHandler, NativeCommandInvocation,
     RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS,
     default_toolbox_commands,
+};
+pub use wit_ptc::{
+    DEFAULT_MAX_STREAM_BYTES, DEFAULT_MAX_STREAM_ITEMS, WIT_SOURCE_CUSTOM_SECTION,
+    WitPtcComponent, WitPtcFuncSpec, WitPtcInvokeOptions, WitPtcInvokeOutput, WitPtcLoadOptions,
+    WitPtcParamSpec, WitPtcRawValOutput, WitPtcValue, extract_custom_section,
+    wit_type_to_json_schema, wit_val_to_json,
 };
 
 /// Lock a [`SharedVfs`], surfacing mutex poisoning as `VfsErrorCode::Eio` instead of panicking.

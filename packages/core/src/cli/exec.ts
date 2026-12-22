@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { HostAbortedError, type RequestedRuntime } from '../index.js';
+import { HostAbortedError, type NanocellConfigFile, type RequestedRuntime } from '../index.js';
 import type { ParsedCli } from './args.js';
 import {
   ensureJspiIfNeeded,
@@ -31,13 +31,21 @@ function inferFileExecutionHints(filePath: string): {
 
 export async function handleExecSubcommand(
   parsed: ParsedCli,
-  sandboxName: string
+  sandboxName: string,
+  config?: NanocellConfigFile
 ): Promise<void> {
   if (parsed.file && parsed.payload) {
     throw new Error('Cannot specify both -f/--file and an inline <script> argument');
   }
 
-  let effectiveRuntime = parsed.runtime;
+  let effectiveRuntime = parsed.runtimeExplicit
+    ? parsed.runtime
+    : (config?.runtime ?? parsed.runtime);
+  const effectiveCwd = parsed.cwd ?? config?.workDir;
+  const effectiveTimeoutMs = parsed.timeoutMs ?? config?.timeoutMs;
+  const effectiveMemMiB = parsed.memMiB ?? config?.memMiB;
+  const effectiveNoOs = parsed.noOs || config?.os?.enabled === false;
+  const effectiveOsBackend = parsed.osBackend ?? config?.os?.backend;
   let jsLanguage: 'ts' | 'js' | undefined;
   let scriptFilename: string | undefined;
   let resolvedFilePath: string | undefined;
@@ -61,7 +69,12 @@ export async function handleExecSubcommand(
   }
 
   // Re-exec with JSPI (if needed for Wasm-Linux OS Sandbox) BEFORE reading process.stdin so piped stdin is preserved!
-  ensureJspiIfNeeded({ ...parsed, runtime: effectiveRuntime });
+  ensureJspiIfNeeded({
+    ...parsed,
+    runtime: effectiveRuntime,
+    noOs: effectiveNoOs,
+    osBackend: effectiveOsBackend,
+  });
 
   const stdinIsPiped = !process.stdin.isTTY;
   let script = resolvedFilePath ? fs.readFileSync(resolvedFilePath, 'utf8') : parsed.payload;
@@ -87,9 +100,10 @@ export async function handleExecSubcommand(
   }
 
   const { cell } = openPersistedSandbox(sandboxName, {
-    noOs: parsed.noOs,
-    memMiB: parsed.memMiB,
-    osBackend: parsed.osBackend,
+    noOs: effectiveNoOs,
+    memMiB: effectiveMemMiB,
+    osBackend: effectiveOsBackend,
+    config,
   });
 
   const ac = new AbortController();
@@ -118,9 +132,9 @@ export async function handleExecSubcommand(
   try {
     const res = await cell.exec(script, {
       runtime: effectiveRuntime,
-      cwd: parsed.cwd,
+      cwd: effectiveCwd,
       stdin: stdinData,
-      timeoutMs: parsed.timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
       signal: ac.signal,
       atomic: parsed.atomic,
       rollbackOnNonZeroExit: parsed.atomic,
@@ -140,17 +154,17 @@ export async function handleExecSubcommand(
             writeStreamChunk(process.stderr, chunk);
           },
       quickjs:
-        parsed.memMiB || jsLanguage || scriptFilename
+        effectiveMemMiB || jsLanguage || scriptFilename
           ? {
-              memoryLimitBytes: parsed.memMiB ? parsed.memMiB * 1024 * 1024 : undefined,
+              memoryLimitBytes: effectiveMemMiB ? effectiveMemMiB * 1024 * 1024 : undefined,
               language: jsLanguage,
               filename: scriptFilename,
             }
           : undefined,
       monty:
-        parsed.memMiB || scriptFilename
+        effectiveMemMiB || scriptFilename
           ? {
-              memoryLimitBytes: parsed.memMiB ? parsed.memMiB * 1024 * 1024 : undefined,
+              memoryLimitBytes: effectiveMemMiB ? effectiveMemMiB * 1024 * 1024 : undefined,
               scriptName: scriptFilename,
             }
           : undefined,

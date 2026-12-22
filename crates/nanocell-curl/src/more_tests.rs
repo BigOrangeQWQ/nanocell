@@ -130,16 +130,10 @@ fn writeout_covers_every_known_variable() {
         size_download: 10,
         size_upload: 2,
         size_header: 20,
-        size_delivered: 10,
         time_total: std::time::Duration::from_millis(1),
-        time_connect: std::time::Duration::from_millis(1),
-        time_pretransfer: std::time::Duration::from_millis(1),
-        time_starttransfer: std::time::Duration::from_millis(1),
-        time_posttransfer: std::time::Duration::ZERO,
         num_redirects: 1,
         num_connects: 2,
         num_headers: 3,
-        num_retries: 0,
         remote_ip: "127.0.0.1".into(),
         remote_port: 80,
         local_ip: "127.0.0.1".into(),
@@ -152,10 +146,7 @@ fn writeout_covers_every_known_variable() {
         errormsg: String::new(),
         urlnum: 0,
         referer: "http://ref".into(),
-        stderr: "err".into(),
-        stdout: "out".into(),
         header_json: "[]".into(),
-        json: "{}".into(),
     };
     let template = concat!(
         "%{http_code} %{response_code} %{url_effective} %{url} %{method} %{scheme} ",
@@ -266,7 +257,7 @@ fn parses_remaining_valid_long_options() {
     assert_eq!(cfg.method.as_deref(), Some("POST"));
     assert!(cfg.head && cfg.include && cfg.show_headers);
     assert!(cfg.location && cfg.location_trusted);
-    assert_eq!(cfg.max_redirs, 3);
+    assert_eq!(cfg.max_redirs, Some(3));
     assert!(cfg.post301 && cfg.post302 && cfg.post303);
     assert_eq!(cfg.fail, FailMode::FailWithBody);
     assert!(cfg.fail_early);

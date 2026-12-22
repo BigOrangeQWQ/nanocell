@@ -1,0 +1,35 @@
+package nanocell:office@0.1.0;
+
+/// Publication-ready SVG chart generation (bar, hbar, line, pie, donut, gantt) from CSV/JSON or typed series.
+interface chart {
+    record data-series {
+        name: string,
+        values: list<f64>,
+    }
+
+    /// Render a chart SVG from typed labels and series (kind: "bar", "hbar", "line", "pie", "donut", "gantt").
+    render-svg: async func(
+        kind: string,
+        labels: list<string>,
+        series: list<data-series>,
+        title: option<string>,
+        width: option<u32>,
+        height: option<u32>,
+    ) -> result<string, string>;
+
+    /// Render a chart SVG from a CSV or JSON file in the sandbox VFS and write it to output path.
+    render-from-file: async func(
+        kind: string,
+        input-path: string,
+        output-path: string,
+        title: option<string>,
+        x-col: option<string>,
+        y-cols: option<string>,
+        width: option<u32>,
+        height: option<u32>,
+    ) -> result<u64, string>;
+}
+
+world chart-exports {
+    export chart;
+}

@@ -1,10 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import {
+  configToNanocellOptions,
   createNanocell,
   ensureSandboxDir,
   loadSandboxState,
   resolveOsSandboxBackend,
   type Nanocell,
+  type NanocellConfigFile,
+  type NanocellOsConfig,
   type NanocellMountConfig,
   type OsSandboxBackend,
   type PersistedMount,
@@ -65,7 +68,12 @@ export function ensureJspiIfNeeded(parsed: ParsedCli): void {
 
 export function openPersistedSandbox(
   sandboxName: string,
-  opts: { noOs?: boolean; memMiB?: number; osBackend?: OsSandboxBackend } = {}
+  opts: {
+    noOs?: boolean;
+    memMiB?: number;
+    osBackend?: OsSandboxBackend;
+    config?: NanocellConfigFile;
+  } = {}
 ): { cell: Nanocell; mounts: PersistedMount[] } {
   const paths = ensureSandboxDir(sandboxName);
   const state = loadSandboxState(sandboxName);
@@ -77,17 +85,26 @@ export function openPersistedSandbox(
     upperDbFilename: m.mode === 'cow' ? paths.overlayPath(m.id) : undefined,
   }));
 
+  const baseFromCfg = opts.config ? configToNanocellOptions(opts.config) : {};
+
+  let osConfig: NanocellOsConfig | undefined = baseFromCfg.os;
+  if (opts.noOs) {
+    osConfig = false;
+  } else if (opts.memMiB !== undefined || opts.osBackend !== undefined) {
+    const existingOs =
+      osConfig && typeof osConfig === 'object' && !('exec' in osConfig) ? osConfig : {};
+    osConfig = {
+      ...existingOs,
+      ...(opts.memMiB !== undefined ? { memoryMiB: opts.memMiB } : {}),
+      ...(opts.osBackend !== undefined ? { backend: opts.osBackend } : {}),
+    };
+  }
+
   const cell = createNanocell({
+    ...baseFromCfg,
     sqliteFilename: paths.vfsPath,
     mounts: mountConfigs.length > 0 ? mountConfigs : undefined,
-    os: opts.noOs
-      ? false
-      : opts.memMiB !== undefined || opts.osBackend !== undefined
-        ? {
-            ...(opts.memMiB !== undefined ? { memoryMiB: opts.memMiB } : {}),
-            ...(opts.osBackend !== undefined ? { backend: opts.osBackend } : {}),
-          }
-        : undefined,
+    ...(osConfig !== undefined ? { os: osConfig } : {}),
   });
 
   return { cell, mounts: state.mounts };

@@ -545,5 +545,5 @@ typedef void (*NanocellCliCallback)(
 | 沙箱动态申请挂载 | 内置 `onMountRequest`、`nanocell-mount`、`ptc.requestMount` | 由宿主用 `session_mount` + PTC / Shell Command 回调自由组合 | 解耦底层机制与宿主审批交互，避免向沙箱暴露宿主机真实路径格式 |
 | 自定义 `/dev/*` 设备 | 提供 `cell.registerDevice(path, spec)` 回调桥 | 内置标准 POSIX `/dev/*` + `devices.randomSeed` + `/dev/*` 策略拦截（`customDevices: false`） | 避免 v3 阶段引入有状态的跨语言设备描述符表，同时保留向后兼容的增量扩展点 |
 | 底层 Inode 句柄 | `@nanocell/native` 暴露 `openInode` 等方法 | 不暴露 | 仅服务内部 WASI/9p 驱动，宿主侧已有完整路径分片读写 |
-| 命名沙箱持久化目录 | `sandbox-store.ts`（`~/.nanocell/sandboxes`） | 留给宿主或上层 SDK 管理 | 属于应用层目录约定，非沙箱内核原语 |
+| 命名沙箱持久化目录 | `sandbox-store.ts`（`~/.local/share/nanocell/sandboxes`） | 留给宿主或上层 SDK 管理 | 属于应用层目录约定，非沙箱内核原语 |
 | Staged External Tools | TS SDK 暂未暴露 | 原生提供（`nanocell_session_staged_*`） | Rust 内置的重型外部宿主程序暂存导出与原子回写桥接 |

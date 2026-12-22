@@ -222,6 +222,10 @@ pub struct SessionConfig {
     /// mounted read-only at `<homeDir>/nanocell/tools`. Default: `"/root"`.
     #[serde(default = "default_home_dir")]
     pub home_dir: String,
+    /// Optional default IANA timezone (e.g. `"Asia/Shanghai"`, `"UTC"`, `"+08:00"`) injected as
+    /// `TZ` for executions unless overridden per-call in `env`. Defaults to host local timezone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     /// Optional VFS storage quota (max total bytes, max files, max single file size).
     pub quota: Option<VfsQuota>,
     /// Optional declarative mounts attached on startup.
@@ -286,6 +290,7 @@ impl Default for SessionConfig {
             sqlite_filename: None,
             work_dir: default_work_dir(),
             home_dir: default_home_dir(),
+            timezone: None,
             quota: None,
             mounts: Vec::new(),
             files: BTreeMap::new(),

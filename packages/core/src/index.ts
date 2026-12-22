@@ -1,9 +1,12 @@
+export * from './config.js';
 export * from './os-sandbox-loader.js';
 export * from './os-sandbox/native-os-sandbox-runtime.js';
 export * from './os-sandbox/docker-runtime.js';
 export * from './nanocell/index.js';
 export * from './sandbox-store.js';
 export * from './router.js';
+export * from './toml-parser.js';
+export * from './toolbox-loader.js';
 export {
   MemoryVfs,
   MountVfs,

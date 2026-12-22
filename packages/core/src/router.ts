@@ -23,7 +23,7 @@ export function assertValidRequestedRuntime(
  * and should route straight to the OS Sandbox when `runtime: 'auto'`.
  */
 const OS_SANDBOX_COMMAND_PATTERNS: readonly RegExp[] = [
-  /(?:^|[;&|(\s])(?:bzip2|xz|patch|ps|free|dmesg|mount|umount|ip|ifconfig|ping|vi|ash|apk|apt|apt-get|make|gcc|cc)(?:$|\s)/,
+  /(?:^|[;&|(\s])(?:ps|free|dmesg|mount|umount|ip|ifconfig|ping|vi|ash|apk|apt|apt-get|make|gcc|cc)(?:$|\s)/,
   /(?:^|[;&|(\s])git\s+(?:(?:-C|-c|--git-dir|--work-tree)\s+\S+\s+|(?:--git-dir|--work-tree|--no-pager|--bare)\S*\s+)*(?:add|am|apply|archive|bisect|checkout|cherry-pick|clean|clone|commit|daemon|fetch|gc|init|merge|mv|notes|pull|push|rebase|reflog|remote\s+(?:add|remove|rm|rename|set-url|prune|update)|reset|restore|revert|rm|sparse-checkout|stash|submodule|switch|worktree)(?=$|[\s;&|)])/,
   /\/proc\/|\/sys\/|\/dev\/(?!null\b|zero\b|full\b|urandom\b|random\b|tty\b|stdin\b|stdout\b|stderr\b|fd\/)/,
   /(?:^|[;&|(\s])uname\b/,

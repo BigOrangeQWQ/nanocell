@@ -38,8 +38,8 @@ use crate::mount::{MountInfo, MountSpec, OverlayCommitOptions, SessionMounts};
 use crate::ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcJsonParseOptions,
     PtcRegistry, PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolSpec,
-    PtcUsageSnapshot, generate_ptc_tool_files, generate_python_stubs, generate_typescript_stubs,
-    parse_ptc_tools_json, parse_ptc_tools_value,
+    PtcUsageSnapshot, WitPtcRegisterOptions, WitPtcRegistry, generate_ptc_tool_files,
+    generate_python_stubs, generate_typescript_stubs, parse_ptc_tools_json, parse_ptc_tools_value,
 };
 use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
@@ -311,10 +311,15 @@ impl NanocellRuntime {
             audit_sink,
             work_dir,
             home_dir,
+            timezone: config.timezone,
             ptc_tools_dir,
             register_shell_interpreters: config.register_shell_interpreters,
             network_policy: RwLock::new(Arc::new(config.network_policy)),
             ptc_registry: Arc::new(PtcRegistry::with_limits(
+                max_concurrent_ptc,
+                max_ptc_binary_input_bytes,
+            )),
+            wit_ptc_registry: Arc::new(WitPtcRegistry::new(
                 max_concurrent_ptc,
                 max_ptc_binary_input_bytes,
             )),
@@ -382,10 +387,12 @@ pub struct NanocellSession {
     audit_sink: SharedAuditSink,
     work_dir: String,
     home_dir: String,
+    timezone: Option<String>,
     ptc_tools_dir: String,
     register_shell_interpreters: bool,
     network_policy: RwLock<Arc<NetworkPolicy>>,
     ptc_registry: Arc<PtcRegistry>,
+    wit_ptc_registry: Arc<WitPtcRegistry>,
     staged_registry: Arc<StagedToolRegistry>,
     cli_handler: RwLock<Option<HostCommandHandler>>,
     cli_commands: RwLock<Vec<String>>,
@@ -781,6 +788,62 @@ impl NanocellSession {
         self.ptc_registry.set_handler(handler);
     }
 
+    /// Load, reflect, and register a WASI 0.3 (`.wasm`) component exporting typed WIT
+    /// interfaces as native L1 PTC tools on this session (automatically refreshes `~/nanocell/tools`).
+    pub fn register_wasip3_ptc_file(
+        &self,
+        wasm_path: &std::path::Path,
+        opts: WitPtcRegisterOptions,
+    ) -> Result<(Vec<PtcToolSpec>, AotLoadStats), String> {
+        let (comp, stats) = self
+            .executor
+            .engine()
+            .load_wit_ptc_file(wasm_path, opts.load)
+            .map_err(|e| format!("register_wasip3_ptc_file failed: {e:#}"))?;
+        let specs = self
+            .wit_ptc_registry
+            .register_component(comp, opts.preset, opts.max_binary_input_bytes);
+        self.sync_ptc_virtual_dir();
+        Ok((specs, stats))
+    }
+
+    /// Load, reflect, and register an in-memory WASI 0.3 (`.wasm`) component exporting typed WIT
+    /// interfaces as native L1 PTC tools on this session (automatically refreshes `~/nanocell/tools`).
+    pub fn register_wasip3_ptc_bytes(
+        &self,
+        wasm_bytes: &[u8],
+        opts: WitPtcRegisterOptions,
+    ) -> Result<(Vec<PtcToolSpec>, AotLoadStats), String> {
+        let (comp, stats) = self
+            .executor
+            .engine()
+            .load_wit_ptc_bytes(wasm_bytes, opts.load)
+            .map_err(|e| format!("register_wasip3_ptc_bytes failed: {e:#}"))?;
+        let specs = self
+            .wit_ptc_registry
+            .register_component(comp, opts.preset, opts.max_binary_input_bytes);
+        self.sync_ptc_virtual_dir();
+        Ok((specs, stats))
+    }
+
+    /// Unregister all WIT-backed PTC tools belonging to `component_name`.
+    pub fn unregister_wasip3_ptc_component(&self, component_name: &str) -> usize {
+        let removed = self.wit_ptc_registry.unregister_component(component_name);
+        if removed > 0 {
+            self.sync_ptc_virtual_dir();
+        }
+        removed
+    }
+
+    /// Unregister all WIT-backed PTC tools belonging to `namespace`.
+    pub fn unregister_wasip3_ptc_namespace(&self, namespace: &str) -> usize {
+        let removed = self.wit_ptc_registry.unregister_namespace(namespace);
+        if removed > 0 {
+            self.sync_ptc_virtual_dir();
+        }
+        removed
+    }
+
     /// Register or update staged external heavy tools.
     pub fn register_staged_tools(&self, specs: Vec<StagedToolSpec>) {
         self.staged_registry.upsert_specs(specs);
@@ -850,9 +913,15 @@ impl NanocellSession {
         let _ = self.sync_virtual_bin();
     }
 
-    /// List all PTC + staged external tool specs exposed in this session.
+    /// List all PTC + WIT-backed + staged external tool specs exposed in this session.
     pub fn all_tool_specs(&self) -> Vec<PtcToolSpec> {
         let mut specs = self.ptc_registry.list_specs();
+        for wit in self.wit_ptc_registry.list_ptc_specs() {
+            let key = wit.catalog_key();
+            if !specs.iter().any(|s| s.catalog_key() == key) {
+                specs.push(wit);
+            }
+        }
         for staged in self.staged_registry.list_ptc_specs() {
             let key = staged.catalog_key();
             if !specs.iter().any(|s| s.catalog_key() == key) {
@@ -941,14 +1010,23 @@ impl NanocellSession {
     fn build_unified_ptc_handler(
         &self,
         vfs: SharedVfs,
+        device_policy: Option<DevicePolicyChecker>,
+        network_policy: Arc<NetworkPolicy>,
         exec_cancel: CancelToken,
     ) -> PtcToolHandler {
+        let executor = Arc::clone(&self.executor);
+        let default_mem = self.default_memory_limit_bytes;
         let staged = Arc::clone(&self.staged_registry);
+        let wit_ptc = Arc::clone(&self.wit_ptc_registry);
         let ptc = Arc::clone(&self.ptc_registry);
         let audit = self.audit_sink.clone();
         Arc::new(move |mut req: PtcToolRequest| {
+            let executor = Arc::clone(&executor);
             let vfs = Arc::clone(&vfs);
+            let device_policy = device_policy.clone();
+            let network_policy = Arc::clone(&network_policy);
             let staged = Arc::clone(&staged);
+            let wit_ptc = Arc::clone(&wit_ptc);
             let ptc = Arc::clone(&ptc);
             let audit = audit.clone();
             let cancel = exec_cancel.child();
@@ -967,6 +1045,32 @@ impl NanocellSession {
                         .record_call(&format!("{}.{}", req.namespace, req.name));
                     let resp = staged
                         .try_execute_with_cancel(&vfs, &st_name, req.args, &req.cwd, Some(cancel))
+                        .await;
+                    if let Some(ref r) = resp {
+                        audit.emit(SessionAuditEvent::PtcCall {
+                            ts: now_ms(),
+                            tool: tool_label,
+                            ok: r.ok,
+                            duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        });
+                    }
+                    return resp;
+                }
+                if wit_ptc.has_tool(&req.tool, &req.namespace, &req.name) {
+                    ptc.usage_tracker()
+                        .record_call(&format!("{}.{}", req.namespace, req.name));
+                    req.cancel_token = cancel;
+                    let abort = executor.engine().create_abort_handle();
+                    let resp = wit_ptc
+                        .try_execute(
+                            executor.engine(),
+                            vfs,
+                            device_policy,
+                            network_policy,
+                            default_mem,
+                            req,
+                            abort,
+                        )
                         .await;
                     if let Some(ref r) = resp {
                         audit.emit(SessionAuditEvent::PtcCall {
@@ -1086,8 +1190,12 @@ impl NanocellSession {
             exec_id,
             cancel: exec_cancel.clone(),
         };
-        let unified_ptc =
-            self.build_unified_ptc_handler(Arc::clone(&exec_vfs), exec_cancel.clone());
+        let unified_ptc = self.build_unified_ptc_handler(
+            Arc::clone(&exec_vfs),
+            exec_device_policy.clone(),
+            Arc::clone(&net_policy),
+            exec_cancel.clone(),
+        );
         let cli_handler = self.build_audited_cli_handler();
         let mut exec_env = req.env;
         exec_env
@@ -1096,6 +1204,11 @@ impl NanocellSession {
         exec_env
             .entry("TMPDIR".to_string())
             .or_insert_with(|| "/tmp".to_string());
+        if let Some(ref tz) = self.timezone {
+            exec_env
+                .entry("TZ".to_string())
+                .or_insert_with(|| tz.clone());
+        }
 
         let runtime_label = match req.runtime {
             ExecRuntime::Ts => "ts",

@@ -1,4 +1,12 @@
-use std::time::Duration;
+use std::borrow::Cow;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::error::{CurlError, Result};
+use crate::transport::HttpResponse;
+use crate::url::Url;
 
 /// Small case-insensitive, insertion-ordered header multimap.
 ///
@@ -84,11 +92,22 @@ pub fn base64_encode(input: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(input)
 }
 
+/// Formats an HTTP Basic `Authorization` header value (`Basic <base64>`),
+/// appending `:` when `credentials` does not already contain one.
+pub fn basic_auth_header(credentials: &str) -> String {
+    let encoded = if credentials.contains(':') {
+        base64_encode(credentials.as_bytes())
+    } else {
+        base64_encode(format!("{credentials}:").as_bytes())
+    };
+    format!("Basic {encoded}")
+}
+
 /// Percent-encodes everything except RFC 3986 unreserved characters.
 ///
 /// `space_as_plus` is used for `application/x-www-form-urlencoded` data.
 pub fn percent_encode(input: &[u8], space_as_plus: bool) -> String {
-    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
+    use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
     const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
         .remove(b'.')
@@ -114,6 +133,200 @@ pub fn parse_seconds(value: &str) -> Option<Duration> {
 /// Formats a duration in seconds with six decimals, like curl's time variables.
 pub fn format_seconds(duration: Duration) -> String {
     format!("{:.6}", duration.as_secs_f64())
+}
+
+/// Standard HTTP reason phrase for common status codes.
+pub fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        410 => "Gone",
+        413 => "Content Too Large",
+        418 => "I'm a teapot",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// Returns `path` if it does not exist, or the first non-existent `path{sep}N`
+/// (`N = 1, 2, ...`).
+pub fn unique_path(path: &Path, sep: char) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    for n in 1u32.. {
+        let candidate = PathBuf::from(format!("{}{sep}{n}", path.display()));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Extracts a safe local filename from `url`'s final path segment, or `fallback`
+/// when the path ends with `/`, is empty, or decodes to `.` / `..` / a path
+/// containing `/`.
+pub fn remote_name_or(url: &Url, fallback: &str) -> String {
+    let last = url.path().rsplit('/').next().unwrap_or("");
+    let decoded = percent_encoding::percent_decode_str(last).decode_utf8_lossy();
+    if decoded.is_empty() || decoded == "." || decoded == ".." || decoded.contains('/') {
+        fallback.to_string()
+    } else {
+        decoded.into_owned()
+    }
+}
+
+/// Guesses a MIME type from a file path, falling back to `application/octet-stream`.
+pub fn guess_mime(path: impl AsRef<Path>) -> String {
+    mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .to_string()
+}
+
+/// A single part in a `multipart/form-data` payload (owned or borrowed).
+pub struct MultipartPart<'a> {
+    pub name: Cow<'a, str>,
+    pub filename: Option<Cow<'a, str>>,
+    pub content_type: Option<Cow<'a, str>>,
+    pub data: Cow<'a, [u8]>,
+}
+
+impl<'a> MultipartPart<'a> {
+    pub fn new(
+        name: impl Into<Cow<'a, str>>,
+        filename: Option<Cow<'a, str>>,
+        content_type: Option<Cow<'a, str>>,
+        data: impl Into<Cow<'a, [u8]>>,
+    ) -> Self {
+        Self { name: name.into(), filename, content_type, data: data.into() }
+    }
+}
+
+/// Encodes `parts` as a `multipart/form-data` body, returning `(body, boundary)`.
+pub fn encode_multipart(parts: &[MultipartPart<'_>]) -> (Vec<u8>, String) {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ SEQ
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // Match libcurl's 46-byte multipart boundary length.
+    let boundary = format!("------------------------------{seed:016x}");
+    let mut body = Vec::new();
+    for part in parts {
+        let _ = write!(
+            body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"",
+            part.name
+        );
+        if let Some(filename) = &part.filename {
+            let _ = write!(body, "; filename=\"{filename}\"");
+        }
+        body.extend_from_slice(b"\r\n");
+        if let Some(ct) = &part.content_type {
+            let _ = write!(body, "Content-Type: {ct}\r\n");
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(&part.data);
+        body.extend_from_slice(b"\r\n");
+    }
+    let _ = write!(body, "--{boundary}--\r\n");
+    (body, boundary)
+}
+
+/// Decodes `gzip`/`x-gzip`/`deflate` response bodies. Returns `None` for other
+/// encodings so callers can handle `br`/`zstd` separately (keeping those codecs
+/// out of `xh.wasm` via DCE).
+pub fn decode_gzip_deflate(body: &[u8], encoding: &str) -> Option<std::io::Result<Vec<u8>>> {
+    let mut out = Vec::new();
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => Some(
+            flate2::read::GzDecoder::new(body)
+                .read_to_end(&mut out)
+                .map(|_| out),
+        ),
+        "deflate" => {
+            if flate2::read::ZlibDecoder::new(body)
+                .read_to_end(&mut out)
+                .is_ok()
+            {
+                return Some(Ok(out));
+            }
+            out.clear();
+            Some(
+                flate2::read::DeflateDecoder::new(body)
+                    .read_to_end(&mut out)
+                    .map(|_| out),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an HTTP redirect from `resp` and mutates `(url, method, headers, body)`
+/// for the next hop. Returns `Ok(true)` if a redirect was applied, `Ok(false)` if
+/// `resp` is not a redirect, or `Err(TooManyRedirects)` when `hops >= max_redirects`.
+#[allow(clippy::too_many_arguments)]
+pub fn follow_redirect(
+    url: &mut Url,
+    method: &mut String,
+    headers: &mut HeaderMap,
+    body: &mut Vec<u8>,
+    resp: &HttpResponse,
+    hops: u32,
+    max_redirects: u32,
+    downgrade_body: bool,
+    keep_method: bool,
+    keep_auth: bool,
+) -> Result<bool> {
+    if !(300..400).contains(&resp.status) {
+        return Ok(false);
+    }
+    let Some(loc) = resp
+        .headers
+        .get("location")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    if hops >= max_redirects {
+        return Err(CurlError::TooManyRedirects(max_redirects));
+    }
+    let next = url.resolve(loc)?;
+    if !keep_auth && (next.host() != url.host() || next.port() != url.port()) {
+        headers.remove("authorization");
+    }
+    if downgrade_body {
+        if !keep_method && method != "HEAD" {
+            *method = "GET".to_string();
+        }
+        body.clear();
+        headers.remove("content-type");
+        headers.remove("content-length");
+    }
+    *url = next;
+    Ok(true)
 }
 
 

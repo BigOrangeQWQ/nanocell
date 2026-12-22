@@ -241,6 +241,7 @@ mod parser;
 mod registry;
 mod render;
 mod usage;
+mod wit_bridge;
 
 pub use parser::{PtcJsonParseOptions, parse_ptc_tools_json, parse_ptc_tools_value};
 pub use registry::{
@@ -252,6 +253,7 @@ pub use render::{
     PtcRenderedCatalog, generate_ptc_tool_files, generate_python_stubs, generate_typescript_stubs,
 };
 pub use usage::{PtcToolUsageEntry, PtcUsageSnapshot, PtcUsageTracker, select_tools_for_all};
+pub use wit_bridge::{WitPtcRegisterOptions, WitPtcRegistry, wit_func_spec_to_ptc_spec};
 
 #[cfg(test)]
 mod tests;

@@ -8,24 +8,22 @@ use nanocell_vfs::{
     DefaultDevicesOptions, VirtualDeviceRegistry, create_default_device_registry, normalize_path,
 };
 use serde::{Deserialize, Serialize};
-use wasmtime::component::{Linker, ResourceTable};
+use wasmtime::component::Linker;
 use wasmtime::error::Context;
 use wasmtime::{
-    Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig, Result, Store,
-    StoreLimitsBuilder,
+    Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig, Result,
 };
 use wasmtime_wasi::WasiCtx;
 use wasmtime_wasi::p3::bindings::CommandPre;
 
 use crate::aot::{AotCache, AotLoadStats};
-use crate::fs_p3::{
-    DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, NanocellFsState, ProcessDevIo, SharedVfs,
-};
+use crate::fs_p3::{DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs};
 use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
-use crate::pipes::{
-    BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, ProgressNotifier,
+use crate::pipes::{BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback};
+use crate::process::{
+    BrushState, BrushStoreParams, add_to_linker as add_process_to_linker, build_brush_store,
+    build_effective_bash_script,
 };
-use crate::process::{BrushState, HostPipeTable, add_to_linker as add_process_to_linker};
 use crate::registry::{
     DEFAULT_MEMORY_LIMIT_BYTES, EngineRegistry, HostCommandHandler, NativeCommandHandler,
     RegisterWasmOptions, extract_exit_code, link_base_wasi,
@@ -51,7 +49,7 @@ pub struct EngineOptions {
     pub wasm_dir: Option<PathBuf>,
     /// Enable on-disk AOT `.cwasm` cache. Default: `true`.
     pub aot_cache: bool,
-    /// Custom AOT cache directory (defaults to `$NANOCELL_CACHE_DIR`, `/tmp/nanocell-<uid>/aot-cache` on Unix, or `%TEMP%\nanocell\aot-cache` on Windows).
+    /// Custom AOT cache directory (defaults to `$NANOCELL_CACHE_DIR`, `$XDG_CACHE_HOME/nanocell/aot`, `~/.cache/nanocell/aot` on Unix, or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows).
     pub aot_cache_dir: Option<PathBuf>,
     /// Epoch ticker interval in milliseconds for hard timeouts. Default: 10ms.
     pub epoch_tick_ms: u64,
@@ -115,6 +113,45 @@ impl ExecAbortHandle {
             return;
         }
         notified.await;
+    }
+}
+
+pub(crate) enum TimedOutcome<T> {
+    Completed(Result<T>),
+    TimedOut,
+    Aborted,
+}
+
+pub(crate) async fn run_with_timeout_and_abort<T, F>(
+    fut: F,
+    timeout: Option<Duration>,
+    abort: Option<&ExecAbortHandle>,
+) -> TimedOutcome<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    if abort.is_some_and(ExecAbortHandle::is_aborted) {
+        return TimedOutcome::Aborted;
+    }
+    match (timeout, abort) {
+        (Some(dur), Some(ah)) => tokio::select! {
+            biased;
+            _ = ah.cancelled() => TimedOutcome::Aborted,
+            res = tokio::time::timeout(dur, fut) => match res {
+                Ok(r) => TimedOutcome::Completed(r),
+                Err(_) => TimedOutcome::TimedOut,
+            },
+        },
+        (Some(dur), None) => match tokio::time::timeout(dur, fut).await {
+            Ok(r) => TimedOutcome::Completed(r),
+            Err(_) => TimedOutcome::TimedOut,
+        },
+        (None, Some(ah)) => tokio::select! {
+            biased;
+            _ = ah.cancelled() => TimedOutcome::Aborted,
+            res = fut => TimedOutcome::Completed(res),
+        },
+        (None, None) => TimedOutcome::Completed(fut.await),
     }
 }
 
@@ -219,10 +256,6 @@ pub struct ExecResult {
     pub network_blocked_count: usize,
     pub network_blocked_targets: Vec<String>,
     pub escalation_hint: Option<crate::escalation::EscalationHint>,
-}
-
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn build_wasmtime_engine(pooling: bool) -> Result<Engine> {
@@ -452,19 +485,7 @@ impl NanocellEngine {
         let cwd = normalize_path(&opts.cwd).unwrap_or_else(|_| "/".to_string());
         let wrapped = wrap_shebang_script(script);
         let body = wrapped.as_deref().unwrap_or(script);
-        let mut effective_script = String::new();
-        if cwd != "/" {
-            effective_script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(&cwd)));
-        }
-        if !opts.args.is_empty() {
-            effective_script.push_str("set --");
-            for arg in &opts.args {
-                effective_script.push(' ');
-                effective_script.push_str(&shell_single_quote(arg));
-            }
-            effective_script.push('\n');
-        }
-        effective_script.push_str(body);
+        let effective_script = build_effective_bash_script(&cwd, &[], &opts.args, body);
 
         // Optional atomic snapshot before execution
         let snap_id = if opts.atomic {
@@ -527,18 +548,6 @@ impl NanocellEngine {
             extra_fds: BTreeMap::new(),
         };
 
-        let fs_state = NanocellFsState::new(
-            Arc::clone(&vfs),
-            devices,
-            dev_io,
-            opts.device_policy.clone(),
-            "/".to_string(),
-            env_pairs.clone(),
-            opts.max_open_handles,
-        )
-        .with_single_root_preopen(true);
-        let open_counter = Arc::clone(&fs_state.open_counter);
-        let peak_counter = Arc::clone(&fs_state.peak_open_handles);
         let mem_limit = opts
             .memory_limit_bytes
             .unwrap_or(self.default_memory_limit_bytes);
@@ -553,40 +562,34 @@ impl NanocellEngine {
             .filter(|&ms| ms > 0)
             .map(|ms| Instant::now() + Duration::from_millis(ms));
 
-        let (notifier, progress_rx) = ProgressNotifier::new();
-        let state = BrushState {
-            wasi: builder.build(),
-            table: ResourceTable::new(),
-            fs: fs_state,
-            limits: StoreLimitsBuilder::new()
-                .memory_size(mem_limit)
-                .instances(64)
-                .tables(64)
-                .build(),
-            registry: Arc::clone(&self.registry),
-            brush_pre: Arc::clone(&brush_pre),
-            shell_depth: 0,
-            host_handler: opts.host_handler.clone(),
-            native_commands: Arc::new(opts.native_commands),
-            network_policy: effective_net_policy,
-            network_blocks: Arc::clone(&network_blocks),
-            max_output_bytes: opts.max_output_bytes,
-            memory_limit_bytes: mem_limit,
-            deadline,
-            notifier,
-            progress_rx,
-            child_abort_handles: Vec::new(),
-            host_pipes: Arc::new(std::sync::Mutex::new(HostPipeTable::default())),
-        };
+        let (mut store, open_counter, peak_counter) = build_brush_store(
+            &self.engine,
+            BrushStoreParams {
+                wasi: builder.build(),
+                vfs: Arc::clone(&vfs),
+                devices,
+                dev_io,
+                device_policy: opts.device_policy.clone(),
+                env: env_pairs,
+                max_open_handles: opts.max_open_handles,
+                registry: Arc::clone(&self.registry),
+                brush_pre: Arc::clone(&brush_pre),
+                shell_depth: 0,
+                host_handler: opts.host_handler.clone(),
+                native_commands: Arc::new(opts.native_commands),
+                network_policy: effective_net_policy,
+                network_blocks: Arc::clone(&network_blocks),
+                max_output_bytes: opts.max_output_bytes,
+                memory_limit_bytes: mem_limit,
+                deadline,
+            },
+        );
 
         let (exit_code, timed_out, aborted, run_err) = {
             if opts.abort_handle.as_ref().is_some_and(|h| h.is_aborted()) {
+                drop(store);
                 (130, false, true, None)
             } else {
-                let mut store = Store::new(&self.engine, state);
-                store.limiter(|s| &mut s.limits);
-                store.epoch_deadline_async_yield_and_update(1);
-
                 let run_fut = async {
                     let cmd = brush_pre.instantiate_async(&mut store).await?;
                     let res = store
@@ -595,41 +598,22 @@ impl NanocellEngine {
                     Ok::<i32, wasmtime::Error>(extract_exit_code(res))
                 };
 
-                let abort_ref = opts.abort_handle.as_ref();
-                match (opts.timeout_ms, abort_ref) {
-                    (Some(ms), Some(ah)) => {
-                        tokio::select! {
-                            biased;
-                            _ = ah.cancelled() => (130, false, true, None),
-                            res = tokio::time::timeout(Duration::from_millis(ms), run_fut) => match res {
-                                Ok(Ok(code)) => (code, false, false, None),
-                                Ok(Err(e)) => (1, false, false, Some(e)),
-                                Err(_) => (124, true, false, None),
-                            }
-                        }
-                    }
-                    (Some(ms), None) => match tokio::time::timeout(Duration::from_millis(ms), run_fut).await {
-                        Ok(Ok(code)) => (code, false, false, None),
-                        Ok(Err(e)) => (1, false, false, Some(e)),
-                        Err(_) => (124, true, false, None),
-                    },
-                    (None, Some(ah)) => {
-                        tokio::select! {
-                            biased;
-                            _ = ah.cancelled() => (130, false, true, None),
-                            res = run_fut => match res {
-                                Ok(code) => (code, false, false, None),
-                                Err(e) => (1, false, false, Some(e)),
-                            }
-                        }
-                    }
-                    (None, None) => match run_fut.await {
-                        Ok(code) => (code, false, false, None),
-                        Err(e) => (1, false, false, Some(e)),
-                    },
-                }
+                let out = match run_with_timeout_and_abort(
+                    run_fut,
+                    opts.timeout_ms.map(Duration::from_millis),
+                    opts.abort_handle.as_ref(),
+                )
+                .await
+                {
+                    TimedOutcome::Completed(Ok(code)) => (code, false, false, None),
+                    TimedOutcome::Completed(Err(e)) => (1, false, false, Some(e)),
+                    TimedOutcome::TimedOut => (124, true, false, None),
+                    TimedOutcome::Aborted => (130, false, true, None),
+                };
+                drop(store);
+                out
             }
-            // Store drops right here: releases all WASI descriptors & aborts all child tasks!
+            // Store has been dropped: all WASI descriptors released & all child tasks aborted!
         };
 
         // Handle atomic rollback / snapshot cleanup
@@ -699,6 +683,75 @@ impl NanocellEngine {
             network_blocked_targets,
             escalation_hint,
         })
+    }
+
+    /// Load, link, and reflect a WASI 0.3 `.wasm` component file exposing custom WIT
+    /// interfaces for L1 PTC (including dual-export CLI+WIT components).
+    pub fn load_wit_ptc_file(
+        &self,
+        wasm_path: &Path,
+        opts: crate::wit_ptc::WitPtcLoadOptions,
+    ) -> Result<(Arc<crate::wit_ptc::WitPtcComponent>, AotLoadStats)> {
+        let (comp, stats) =
+            crate::wit_ptc::WitPtcComponent::load_file(&self.engine, &self.cache, wasm_path, opts)?;
+        Ok((Arc::new(comp), stats))
+    }
+
+    /// Load, link, and reflect an in-memory WASI 0.3 `.wasm` component exposing custom WIT
+    /// interfaces for L1 PTC.
+    pub fn load_wit_ptc_bytes(
+        &self,
+        wasm_bytes: &[u8],
+        opts: crate::wit_ptc::WitPtcLoadOptions,
+    ) -> Result<(Arc<crate::wit_ptc::WitPtcComponent>, AotLoadStats)> {
+        let (comp, stats) =
+            crate::wit_ptc::WitPtcComponent::load_bytes(&self.engine, &self.cache, wasm_bytes, opts)?;
+        Ok((Arc::new(comp), stats))
+    }
+
+    /// Dynamically invoke an exported WIT function on `comp` using JSON/binary arguments
+    /// over `vfs` with full `PolicyVfs`, `NetworkPolicy`, memory limits, and epoch timeout.
+    pub async fn invoke_wit_ptc(
+        &self,
+        comp: &crate::wit_ptc::WitPtcComponent,
+        vfs: SharedVfs,
+        interface_or_ns: &str,
+        func_name: &str,
+        args: &serde_json::Value,
+        opts: crate::wit_ptc::WitPtcInvokeOptions,
+    ) -> Result<crate::wit_ptc::WitPtcInvokeOutput> {
+        comp.invoke(
+            vfs,
+            Arc::clone(&self.default_devices),
+            self.default_memory_limit_bytes,
+            interface_or_ns,
+            func_name,
+            args,
+            opts,
+        )
+        .await
+    }
+
+    /// Zero-JSON raw [`wasmtime::component::Val`] invocation fast path for direct L1 integration.
+    pub async fn invoke_wit_ptc_vals(
+        &self,
+        comp: &crate::wit_ptc::WitPtcComponent,
+        vfs: SharedVfs,
+        interface_or_ns: &str,
+        func_name: &str,
+        params: Vec<wasmtime::component::Val>,
+        opts: crate::wit_ptc::WitPtcInvokeOptions,
+    ) -> Result<crate::wit_ptc::WitPtcRawValOutput> {
+        comp.invoke_raw_vals(
+            vfs,
+            Arc::clone(&self.default_devices),
+            self.default_memory_limit_bytes,
+            interface_or_ns,
+            func_name,
+            params,
+            opts,
+        )
+        .await
     }
 
     /// Execute a bash script inside `brush.wasm` over `vfs` with full RIIR toolbox,

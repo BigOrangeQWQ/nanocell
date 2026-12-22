@@ -1,18 +1,18 @@
+use std::borrow::Cow;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
-
-use flate2::read::{DeflateDecoder, GzDecoder};
-use std::io::Read;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{format_error, CurlError, Result};
-use crate::options::{Config, DataPart, FailMode, HeaderAction, OutputTarget};
+use crate::options::{parse_args, Config, DataPart, FailMode, HeaderAction, OutputTarget};
 use crate::transport::{HttpRequest, HttpResponse, Transport};
 use crate::url::Url;
-use crate::util::{base64_encode, percent_encode};
-use crate::writeout::{render, WriteOutContext};
+use crate::util::{
+    basic_auth_header, decode_gzip_deflate, encode_multipart, follow_redirect, guess_mime,
+    percent_encode, unique_path, MultipartPart,
+};
+use crate::writeout::{render_to, WriteOutContext};
 use crate::{DEFAULT_USER_AGENT, VERSION};
 
 const MAX_REDIRECTS_DEFAULT: u32 = 50;
@@ -26,12 +26,41 @@ pub struct Client<T: Transport> {
     reported_error: bool,
 }
 
-/// Summary of a completed [`Client::run`] call.
-#[derive(Debug, Clone)]
-pub struct TransferOutcome {
-    pub exit_code: i32,
-    pub effective_url: String,
-    pub http_code: u16,
+/// Shared CLI entrypoint for host (`curl`) and WASI (`curl-wasi`) binaries.
+pub fn cli_main<T: Transport>(transport: T) -> i32 {
+    let config = match parse_args(std::env::args().skip(1)) {
+        Ok(config) => config,
+        Err(err) => {
+            eprint!("{}", format_error(&err));
+            return err.exit_code();
+        }
+    };
+    if config.help {
+        print!("{}", help_text());
+        return 0;
+    }
+    if config.version {
+        print!("{}", version_text());
+        return 0;
+    }
+    if let Some(path) = &config.trace {
+        let _ = fs::write(path, b"");
+    }
+
+    let mut stdout = io::stdout().lock();
+    match &config.stderr_file {
+        Some(path) if path.as_os_str() != "-" => match fs::File::create(path) {
+            Ok(mut file) => run_with_io(config, transport, &mut stdout, &mut file),
+            Err(err) => {
+                let _ = writeln!(stdout, "curl: (23) Failed writing stderr: {err}");
+                23
+            }
+        },
+        _ => {
+            let mut stderr = io::stderr().lock();
+            run_with_io(config, transport, &mut stdout, &mut stderr)
+        }
+    }
 }
 
 /// Runs a parsed configuration against `transport`, writing to `stdout` and
@@ -85,12 +114,9 @@ impl<T: Transport> Client<T> {
         }
         if self.config.upload_glob {
             if let Some(first) = self.config.urls.first().cloned() {
-                let mut urls = Vec::new();
-                for _ in &self.config.upload_files {
-                    urls.push(first.clone());
-                }
-                urls.extend(self.config.urls.iter().skip(1).cloned());
-                self.config.urls = urls;
+                self.config.urls = std::iter::repeat_n(first, self.config.upload_files.len())
+                    .chain(self.config.urls.iter().skip(1).cloned())
+                    .collect();
             }
         }
         for path in &self.config.cookie_files {
@@ -135,27 +161,14 @@ impl<T: Transport> Client<T> {
             Url::parse(raw_url)?
         };
         let mut redirects = 0u32;
-        let upload_path = self
-            .config
-            .upload_files
-            .get(index)
-            .cloned()
-            .or_else(|| {
-                if index == 0 {
-                    self.config.upload_file.clone()
-                } else {
-                    None
-                }
-            });
+        let upload_path = self.config.upload_files.get(index).cloned();
         let has_upload = upload_path.is_some();
         let mut method = if has_upload {
             self.config
                 .method
                 .clone()
                 .unwrap_or_else(|| "PUT".to_string())
-        } else if self.config.upload_files.is_empty()
-            && self.config.upload_file.is_none()
-        {
+        } else if self.config.upload_files.is_empty() {
             self.config.effective_method().to_string()
         } else {
             self.config
@@ -163,20 +176,17 @@ impl<T: Transport> Client<T> {
                 .clone()
                 .unwrap_or_else(|| "GET".to_string())
         };
+        let mut multipart_boundary = None;
         let mut body = if let Some(path) = &upload_path {
             fs::read(path)
                 .map_err(|e| CurlError::Read(format!("{}: {e}", path.display())))?
+        } else if !self.config.forms.is_empty() {
+            let (multipart_body, boundary) = self.build_multipart()?;
+            multipart_boundary = Some(boundary);
+            multipart_body
         } else {
             self.request_body_without_upload()?
         };
-        let multipart = if !has_upload && !self.config.forms.is_empty() {
-            Some(self.build_multipart()?)
-        } else {
-            None
-        };
-        if let Some((multipart_body, _, _)) = &multipart {
-            body = multipart_body.clone();
-        }
         let mut redirect_url = String::new();
         let mut dump_blocks = Vec::new();
         let mut include_blocks = Vec::new();
@@ -230,28 +240,21 @@ impl<T: Transport> Client<T> {
         if let Some(value) = &referer {
             headers.set("Referer", value);
         }
-        if let Some((_, _, boundary)) = &multipart {
-            if let Some(existing) = headers.get("content-type") {
-                headers.set(
-                    "Content-Type",
-                    format!("{existing}; boundary={boundary}"),
-                );
-            } else {
-                headers.set(
-                    "Content-Type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                );
-            }
+        if let Some(boundary) = &multipart_boundary {
+            let ct = match headers.get("content-type") {
+                Some(existing) => format!("{existing}; boundary={boundary}"),
+                None => format!("multipart/form-data; boundary={boundary}"),
+            };
+            headers.set("Content-Type", ct);
         }
         if let Some(offset) = resume_from.filter(|offset| *offset > 0) {
             headers.set("Range", format!("bytes={offset}-"));
         }
         let response = loop {
-            let request_headers = headers.clone();
             let request = HttpRequest {
                 method: method.clone(),
                 url: url.clone(),
-                headers: request_headers,
+                headers: headers.clone(),
                 body: body.clone(),
                 request_target: self.config.request_target.clone(),
                 allow_http09: self.config.allow_http09,
@@ -265,13 +268,7 @@ impl<T: Transport> Client<T> {
             let resp = match self.transport.send(request) {
                 Ok(response) => response,
                 Err(error) => {
-                    self.emit_error_write_out(
-                        &url,
-                        index,
-                        &error,
-                        &method,
-                        stdout,
-                    )?;
+                    self.emit_error_write_out(&url, index, &error, &method, stdout, stderr)?;
                     return Err(error);
                 }
             };
@@ -286,60 +283,37 @@ impl<T: Transport> Client<T> {
             dump_blocks.extend_from_slice(&response_headers);
             include_blocks.extend_from_slice(&response_headers);
 
-            let location = resp
-                .headers
-                .get("location")
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
+            let downgrade = resp.status == 303
+                || ((resp.status == 301 && !self.config.post301)
+                    || (resp.status == 302 && !self.config.post302))
+                    && !has_upload;
+            let old_url = url.effective();
             if self.config.location
-                && resp.status >= 300
-                && resp.status < 400
-                && let Some(loc) = location.as_deref()
+                && follow_redirect(
+                    &mut url,
+                    &mut method,
+                    &mut headers,
+                    &mut body,
+                    &resp,
+                    redirects,
+                    self.config.max_redirs.unwrap_or(MAX_REDIRECTS_DEFAULT),
+                    downgrade,
+                    self.config.method.is_some(),
+                    self.config.location_trusted,
+                )?
             {
-                if redirects >= self.config.max_redirs {
-                    let limit = if self.config.max_redirs_given {
-                        self.config.max_redirs
-                    } else {
-                        MAX_REDIRECTS_DEFAULT
-                    };
-                    return Err(CurlError::TooManyRedirects(limit));
-                }
-                let next = url.resolve(loc)?;
-                redirect_url = next.effective();
+                redirect_url = url.effective();
                 if self.config.verbose {
                     let _ = writeln!(
                         stderr,
-                        "* Issue another request to this URL: '{}'",
-                        next.effective()
+                        "* Issue another request to this URL: '{redirect_url}'"
                     );
                 }
-                let old_host = url.host().to_string();
-                let old_url = url.effective();
                 if auto_referer {
                     referer = Some(old_url);
                     headers.set("Referer", referer.as_deref().unwrap_or(""));
                 }
-                url = next;
                 redirects += 1;
-
-                let status = resp.status;
-                if status == 303
-                    || (status == 301 && !self.config.post301)
-                    || (status == 302 && !self.config.post302)
-                {
-                    let preserve_upload = status != 303 && has_upload;
-                    if !preserve_upload {
-                        if self.config.method.is_none() && method != "HEAD" {
-                            method = "GET".to_string();
-                        }
-                        body.clear();
-                        headers.remove("content-type");
-                    }
-                }
-                if old_host != url.host() && !self.config.location_trusted {
-                    headers.remove("authorization");
-                }
                 headers.remove("cookie");
                 if let Some(cookie) = self.cookie_header(&url) {
                     headers.set("cookie", cookie);
@@ -374,18 +348,13 @@ impl<T: Transport> Client<T> {
             }
         }
 
-        if let Some(time_cond) = &self.config.time_cond {
-            if !time_cond.starts_with('-') {
-                if let (Some(cond), Some(last_modified)) = (
-                    http_date_seconds(&normalize_http_date(time_cond)),
-                    response
-                        .headers
-                        .get("last-modified")
-                        .and_then(http_date_seconds),
-                ) {
-                    if last_modified <= cond {
-                        output_body.clear();
-                    }
+        if let Some(time_cond) = self.config.time_cond.as_deref().filter(|s| !s.starts_with('-')) {
+            if let (Some(cond), Some(last_modified)) = (
+                parse_http_date(time_cond),
+                response.headers.get("last-modified").and_then(parse_http_date),
+            ) {
+                if last_modified <= cond {
+                    output_body.clear();
                 }
             }
         }
@@ -428,26 +397,12 @@ impl<T: Transport> Client<T> {
                         .map_err(|e| CurlError::Write(e.to_string()))?;
                 }
                 OutputTarget::Null => {}
-                OutputTarget::File(path) => {
-                    let mut path = expand_path(path, index);
-                    if path.is_relative() {
-                        if let Some(dir) = &self.config.output_dir {
-                            path = dir.join(path);
-                        }
-                    }
-                    if self.config.no_clobber && path.exists() {
-                        path = no_clobber_path(&path);
-                    }
-                    if self.config.create_dirs {
-                        ensure_parent_dirs(&path)?;
-                    }
-                    write_file(&path, &payload)?;
-                    filename_effective = path.display().to_string();
-                }
-                OutputTarget::RemoteName => {
-                    let mut path = PathBuf::from(url.remote_name());
-                    if let Some(dir) = &self.config.output_dir {
-                        path = dir.join(path);
+                OutputTarget::File(_) | OutputTarget::RemoteName => {
+                    let Some(mut path) = self.resolve_output_path(&target, index, &url) else {
+                        return Err(CurlError::Write("missing output path".to_string()));
+                    };
+                    if self.config.no_clobber {
+                        path = unique_path(&path, '.');
                     }
                     if self.config.create_dirs {
                         ensure_parent_dirs(&path)?;
@@ -458,7 +413,14 @@ impl<T: Transport> Client<T> {
             }
         }
 
-        let mut ctx = WriteOutContext {
+        let elapsed = started.elapsed();
+        let (exitcode, errormsg) = if fail {
+            let err = CurlError::HttpError(response.status);
+            (err.exit_code(), err.to_string())
+        } else {
+            (0, String::new())
+        };
+        let ctx = WriteOutContext {
             http_code: response.status,
             url_effective: url.effective(),
             url: raw_url.to_string(),
@@ -467,12 +429,7 @@ impl<T: Transport> Client<T> {
             size_download: output_body.len() as u64,
             size_upload: body.len() as u64,
             size_header: header_block.len() as u64,
-            size_delivered: output_body.len() as u64,
-            time_total: started.elapsed(),
-            time_connect: started.elapsed(),
-            time_pretransfer: started.elapsed(),
-            time_starttransfer: started.elapsed(),
-            time_posttransfer: started.elapsed(),
+            time_total: elapsed,
             num_redirects: redirects,
             num_connects: redirects + 1,
             num_headers: response.headers.len() as u32,
@@ -487,20 +444,11 @@ impl<T: Transport> Client<T> {
             http_version: strip_http(&response.http_version),
             urlnum: index,
             referer: referer.clone().unwrap_or_default(),
-            ..Default::default()
-        };
-        ctx.exitcode = if fail {
-            CurlError::HttpError(response.status).exit_code()
-        } else {
-            0
-        };
-        ctx.errormsg = if fail {
-            CurlError::HttpError(response.status).to_string()
-        } else {
-            String::new()
+            exitcode,
+            errormsg,
         };
         if let Some(template) = &self.config.write_out {
-            emit_write_out(template, &ctx, stdout, stderr)?;
+            render_to(template, &ctx, stdout, stderr)?;
         }
 
         if let Some(path) = &self.config.cookie_jar {
@@ -520,6 +468,7 @@ impl<T: Transport> Client<T> {
         error: &CurlError,
         method: &str,
         stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
     ) -> Result<()> {
         let Some(template) = &self.config.write_out else {
             return Ok(());
@@ -534,108 +483,59 @@ impl<T: Transport> Client<T> {
             urlnum: index,
             ..Default::default()
         };
-        let text = render(template, &ctx)?;
-        stdout
-            .write_all(text.as_bytes())
-            .map_err(|e| CurlError::Write(e.to_string()))
+        render_to(template, &ctx, stdout, stderr)
     }
 
-    fn build_multipart(&self) -> Result<(Vec<u8>, String, String)> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or(0)
-            ^ COUNTER.fetch_add(1, Ordering::Relaxed);
-        const ALPHANUMERIC: &[u8] =
-            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        let mut state = seed;
-        let mut random = String::with_capacity(22);
-        for _ in 0..22 {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            random.push(ALPHANUMERIC[(state >> 33) as usize % ALPHANUMERIC.len()] as char);
-        }
-        let boundary = format!("------------------------{random}");
-        let mut body = Vec::new();
+    fn build_multipart(&self) -> Result<(Vec<u8>, String)> {
+        let mut parts = Vec::with_capacity(self.config.forms.len());
         for part in &self.config.forms {
-            let (data, filename) = if let Some(path) = &part.file {
-                let data = fs::read(path).map_err(|err| {
-                    CurlError::Read(format!("{}: {err}", path.display()))
-                })?;
-                let filename = part.filename.clone().or_else(|| {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                });
-                (data, filename)
+            let mut fname = part.filename.as_deref().map(Cow::Borrowed);
+            let mut ct = part.content_type.as_deref().map(Cow::Borrowed);
+            let data = if let Some(path) = &part.file {
+                let bytes = fs::read(path)
+                    .map_err(|err| CurlError::Read(format!("{}: {err}", path.display())))?;
+                fname = fname.or_else(|| path.file_name().map(|n| Cow::Owned(n.to_string_lossy().into_owned())));
+                ct = ct.or_else(|| Some(Cow::Owned(guess_mime(path))));
+                Cow::Owned(bytes)
             } else {
-                (
-                    part.text.clone().unwrap_or_default().into_bytes(),
-                    part.filename.clone(),
-                )
+                Cow::Borrowed(part.text.as_deref().unwrap_or("").as_bytes())
             };
-            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-            let mut disposition = format!(
-                "Content-Disposition: form-data; name=\"{}\"",
-                part.name
-            );
-            if let Some(filename) = &filename {
-                disposition.push_str(&format!("; filename=\"{filename}\""));
-            }
-            body.extend_from_slice(disposition.as_bytes());
-            body.extend_from_slice(b"\r\n");
-            let content_type = part.content_type.clone().or_else(|| {
-                part.file.as_deref().map(|path| {
-                    mime_guess::from_path(path)
-                        .first_or_octet_stream()
-                        .to_string()
-                })
-            });
-            if let Some(content_type) = content_type {
-                body.extend_from_slice(
-                    format!("Content-Type: {content_type}\r\n").as_bytes(),
-                );
-            }
-            body.extend_from_slice(b"\r\n");
-            body.extend_from_slice(&data);
-            body.extend_from_slice(b"\r\n");
+            parts.push(MultipartPart::new(part.name.as_str(), fname, ct, data));
         }
-        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-        let content_type = format!("multipart/form-data; boundary={boundary}");
-        Ok((body, content_type, boundary))
+        Ok(encode_multipart(&parts))
+    }
+
+    fn resolve_output_path(&self, target: &OutputTarget, index: usize, url: &Url) -> Option<PathBuf> {
+        let mut path = match target {
+            OutputTarget::File(p) => expand_path(p, index),
+            OutputTarget::RemoteName => PathBuf::from(url.remote_name()),
+            OutputTarget::Stdout | OutputTarget::Null => return None,
+        };
+        if path.is_relative() {
+            if let Some(dir) = &self.config.output_dir {
+                path = dir.join(path);
+            }
+        }
+        Some(path)
     }
 
     fn resume_offset(&self, index: usize, url: &Url) -> Result<Option<u64>> {
         let Some(value) = &self.config.continue_at else {
             return Ok(None);
         };
-        if self.config.upload_file.is_some() || !self.config.upload_files.is_empty() {
+        if !self.config.upload_files.is_empty() {
             return Err(CurlError::UploadResume);
         }
         if value == "-" {
-            let path = match self.output_target(index) {
-                OutputTarget::File(path) => expand_path(&path, index),
-                OutputTarget::RemoteName => {
-                    let mut path = PathBuf::from(url.remote_name());
-                    if let Some(dir) = &self.config.output_dir {
-                        path = dir.join(path);
-                    }
-                    path
-                }
-                OutputTarget::Stdout | OutputTarget::Null => {
-                    return Err(CurlError::Usage(
-                        "-C - requires a file output".to_string(),
-                    ));
-                }
-            };
-            let offset = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-            Ok(Some(offset))
+            let path = self
+                .resolve_output_path(&self.output_target(index), index, url)
+                .ok_or_else(|| CurlError::Usage("-C - requires a file output".into()))?;
+            Ok(Some(fs::metadata(&path).map_or(0, |m| m.len())))
         } else {
-            let offset = value.parse::<u64>().map_err(|_| {
-                CurlError::Usage(format!("invalid --continue-at value: {value}"))
-            })?;
-            Ok(Some(offset))
+            value
+                .parse()
+                .map(Some)
+                .map_err(|_| CurlError::Usage(format!("invalid --continue-at value: {value}")))
         }
     }
 
@@ -643,24 +543,18 @@ impl<T: Transport> Client<T> {
         if self.config.remote_name || self.config.remote_name_all {
             return OutputTarget::RemoteName;
         }
-        if let Some(target) = self.config.outputs.get(index) {
-            return target.clone();
-        }
-        if let Some(target) = self.config.outputs.first() {
-            return target.clone();
-        }
-        OutputTarget::Stdout
+        self.config
+            .outputs
+            .get(index)
+            .or_else(|| self.config.outputs.first())
+            .cloned()
+            .unwrap_or(OutputTarget::Stdout)
     }
 
     fn request_body_without_upload(&self) -> Result<Vec<u8>> {
-        if self.config.data.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut out = Vec::new();
         for (i, part) in self.config.data.iter().enumerate() {
-            if i > 0 {
-                out.push(b'&');
-            }
+            if i > 0 { out.push(b'&'); }
             out.extend_from_slice(&resolve_data(part)?);
         }
         Ok(out)
@@ -668,47 +562,27 @@ impl<T: Transport> Client<T> {
 
     fn base_headers(&mut self, url: &Url) -> crate::util::HeaderMap {
         let mut headers = crate::util::HeaderMap::new();
-        let user_agent = match &self.config.user_agent {
-            Some(value) => value.clone(),
-            None => DEFAULT_USER_AGENT.to_string(),
-        };
-        if !user_agent.is_empty() {
-            headers.set("User-Agent", user_agent);
+        let ua = self.config.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
+        if !ua.is_empty() {
+            headers.set("User-Agent", ua);
         }
-        headers.set("Accept", "*/*");
+        headers.set("Accept", if self.config.json { "application/json" } else { "*/*" });
         if self.config.compressed {
             headers.set("Accept-Encoding", "br, zstd, gzip, deflate");
         }
         if let Some(time_cond) = &self.config.time_cond {
-            let (name, value) = if let Some(value) = time_cond.strip_prefix('-') {
-                ("If-Unmodified-Since", value)
-            } else {
-                ("If-Modified-Since", time_cond.as_str())
-            };
+            let (name, value) = time_cond
+                .strip_prefix('-')
+                .map_or(("If-Modified-Since", time_cond.as_str()), |v| ("If-Unmodified-Since", v));
             headers.set(name, normalize_http_date(value));
         }
         if let Some(range) = &self.config.range {
-            let range = if range.contains('-') {
-                range.clone()
-            } else {
-                format!("{range}-")
-            };
-            headers.set("Range", format!("bytes={range}"));
+            let suffix = if range.contains('-') { "" } else { "-" };
+            headers.set("Range", format!("bytes={range}{suffix}"));
         }
-        if !self.config.data.is_empty() {
-            if !self.config.get {
-                if self.config.json {
-                    headers.set("Content-Type", "application/json");
-                } else {
-                    headers.set(
-                        "Content-Type",
-                        "application/x-www-form-urlencoded",
-                    );
-                }
-            }
-        }
-        if self.config.json {
-            headers.set("Accept", "application/json");
+        if !self.config.data.is_empty() && !self.config.get {
+            let ct = if self.config.json { "application/json" } else { "application/x-www-form-urlencoded" };
+            headers.set("Content-Type", ct);
         }
         if let Some(auth) = self.authorization(url) {
             headers.set("Authorization", auth);
@@ -719,7 +593,6 @@ impl<T: Transport> Client<T> {
         for action in &self.config.headers {
             match action {
                 HeaderAction::Set(name, value) => headers.set(name, value),
-                HeaderAction::Append(name, value) => headers.append(name, value),
                 HeaderAction::Remove(name) => headers.remove(name),
             }
         }
@@ -728,23 +601,18 @@ impl<T: Transport> Client<T> {
 
     fn load_netrc(&self) -> Result<Option<netrc::Netrc>> {
         let path = self.config.netrc_file.clone().or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|home| PathBuf::from(home).join(".netrc"))
+            std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".netrc"))
         });
         let Some(path) = path else {
             return if self.config.netrc_optional || self.config.netrc_file.is_none() {
                 Ok(None)
             } else {
-                Err(CurlError::Read("no netrc file path".to_string()))
+                Err(CurlError::Read("no netrc file path".into()))
             };
         };
         if !path.is_file() {
             return if self.config.netrc_file.is_some() && !self.config.netrc_optional {
-                Err(CurlError::Read(format!(
-                    "{}: netrc file not found",
-                    path.display()
-                )))
+                Err(CurlError::Read(format!("{}: netrc file not found", path.display())))
             } else {
                 Ok(None)
             };
@@ -761,8 +629,8 @@ impl<T: Transport> Client<T> {
         netrc
             .hosts
             .iter()
-            .find(|(machine, _)| machine.eq_ignore_ascii_case(host))
-            .map(|(_, machine)| machine)
+            .find(|(m, _)| m.eq_ignore_ascii_case(host))
+            .map(|(_, m)| m)
             .or(netrc.default.as_ref())
     }
 
@@ -770,76 +638,37 @@ impl<T: Transport> Client<T> {
         if self.config.no_basic {
             return None;
         }
-        let credentials = if let Some(user) = &self.config.user {
-            if user.is_empty() {
-                return None;
-            }
-            user.clone()
-        } else if let Some(user) = url.user() {
-            if user.is_empty() {
-                return None;
-            }
-            format!(
-                "{}:{}",
-                user,
-                url.password().as_deref().unwrap_or("")
-            )
-        } else if let Some(machine) = self.netrc_machine(url.host()) {
-            if machine.login.is_empty() {
-                return None;
-            }
-            format!(
-                "{}:{}",
-                machine.login,
-                machine.password.as_deref().unwrap_or("")
-            )
+        let creds: Cow<'_, str> = if let Some(u) = self.config.user.as_deref() {
+            (!u.is_empty()).then_some(Cow::Borrowed(u))?
+        } else if let Some(u) = url.user() {
+            (!u.is_empty()).then(|| Cow::Owned(format!("{u}:{}", url.password().as_deref().unwrap_or(""))))?
+        } else if let Some(m) = self.netrc_machine(url.host()) {
+            (!m.login.is_empty()).then(|| Cow::Owned(format!("{}:{}", m.login, m.password.as_deref().unwrap_or(""))))?
         } else {
             return None;
         };
-        let credentials = if credentials.contains(':') {
-            credentials
-        } else {
-            format!("{credentials}:")
-        };
-        Some(format!(
-            "Basic {}",
-            base64_encode(credentials.as_bytes())
-        ))
+        Some(basic_auth_header(&creds))
     }
 
     fn cookie_header(&self, url: &Url) -> Option<String> {
-        let mut parts = Vec::new();
         let cookie_host = self
             .config
             .headers
             .iter()
             .rev()
-            .find_map(|action| match action {
-                HeaderAction::Set(name, value) | HeaderAction::Append(name, value)
-                    if name.eq_ignore_ascii_case("host") =>
-                {
-                    Some(value.split(':').next().unwrap_or(value).to_ascii_lowercase())
+            .find_map(|a| match a {
+                HeaderAction::Set(n, v) if n.eq_ignore_ascii_case("host") => {
+                    Some(v.split(':').next().unwrap_or(v).to_ascii_lowercase())
                 }
                 _ => None,
             })
             .unwrap_or_else(|| url.host().to_ascii_lowercase());
-        parts.extend(self.cookies.header_for(
-            &cookie_host,
-            url.path(),
-            url.is_https(),
-        ));
-        if let Some(explicit) = &self.config.cookie_header {
-            if explicit.contains('=') {
-                // Preserve the user's literal formatting (including the space
-                // after `;` choices) instead of re-serializing the pairs.
-                parts.push(explicit.clone());
-            }
+        let mut parts = self.cookies.header_for(&cookie_host, url.path(), url.is_https());
+        if let Some(explicit) = self.config.cookie_header.as_ref().filter(|s| s.contains('=')) {
+            // Preserve the user's literal formatting instead of re-serializing pairs.
+            parts.push(explicit.clone());
         }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("; "))
-        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     fn verbose_request(&self, request: &HttpRequest, stderr: &mut dyn Write) {
@@ -848,33 +677,17 @@ impl<T: Transport> Client<T> {
         }
         let _ = writeln!(
             stderr,
-            "*   Trying {}:{}...",
-            request.url.host(), request.url.port()
-        );
-        let _ = writeln!(
-            stderr,
-            "* Connected to {} ({}) port {}",
+            "*   Trying {}:{}...\n* Connected to {} ({}) port {}",
+            request.url.host(),
+            request.url.port(),
             request.url.host(),
             request.url.host(),
             request.url.port()
         );
-        let _ = writeln!(
-            stderr,
-            "> {} {} HTTP/1.1",
-            request.method,
-            request.url.request_target()
-        );
-        let _ = writeln!(stderr, "> Host: {}", request.url.host_header());
-        for (name, value) in request.headers.iter() {
-            let _ = writeln!(stderr, "> {name}: {value}");
-        }
+        let _ = request.write_head(stderr, "> ", "\n", false);
         let _ = writeln!(stderr, ">");
         if !request.body.is_empty() {
-            let _ = writeln!(
-                stderr,
-                "> [{} bytes data]",
-                request.body.len()
-            );
+            let _ = writeln!(stderr, "> [{} bytes data]", request.body.len());
         }
     }
 
@@ -882,14 +695,7 @@ impl<T: Transport> Client<T> {
         if !self.config.verbose {
             return;
         }
-        let _ = writeln!(
-            stderr,
-            "< {} {} {}",
-            response.http_version, response.status, response.reason
-        );
-        for (name, value) in response.headers.iter() {
-            let _ = writeln!(stderr, "< {name}: {value}");
-        }
+        let _ = response.write_head(stderr, "< ", "\n");
         let _ = writeln!(stderr, "<");
     }
 
@@ -897,98 +703,57 @@ impl<T: Transport> Client<T> {
         let Some(path) = &self.config.trace else {
             return;
         };
-        let mut text = String::new();
-        text.push_str(&format!(
-            "== Info: Trying {}:{}...\n",
-            request.url.host(), request.url.port()
-        ));
-        text.push_str(&format!(
-            "=> Send header, {} bytes\n",
+        let mut out = Vec::new();
+        let _ = writeln!(
+            out,
+            "== Info: Trying {}:{}...\n=> Send header, {} bytes",
+            request.url.host(),
+            request.url.port(),
             request.headers.len()
-        ));
-        text.push_str(&format!(
-            "=> Send header: {} {} HTTP/1.1\n",
-            request.method,
-            request.url.request_target()
-        ));
-        for (name, value) in request.headers.iter() {
-            text.push_str(&format!("=> Send header: {name}: {value}\n"));
-        }
-        let _ = append_file(path, text.as_bytes());
+        );
+        let _ = request.write_head(&mut out, "=> Send header: ", "\n", false);
+        let _ = append_file(path, &out);
     }
 
     fn trace_response(&self, response: &HttpResponse) {
         let Some(path) = &self.config.trace else {
             return;
         };
-        let mut text = String::new();
-        text.push_str(&format!(
-            "<= Recv header: {} {} {}\n",
-            response.http_version, response.status, response.reason
-        ));
-        for (name, value) in response.headers.iter() {
-            text.push_str(&format!("<= Recv header: {name}: {value}\n"));
-        }
-        let _ = append_file(path, text.as_bytes());
+        let mut out = Vec::new();
+        let _ = response.write_head(&mut out, "<= Recv header: ", "\n");
+        let _ = append_file(path, &out);
     }
 }
 
-fn emit_write_out(
-    template: &str,
-    ctx: &WriteOutContext,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> Result<()> {
-    let template = if let Some(index) = template.find("%{onerror}") {
-        if ctx.exitcode == 0 {
-            return Ok(());
-        }
-        let mut stripped = template.to_string();
-        stripped.replace_range(index..index + "%{onerror}".len(), "");
-        stripped
-    } else {
-        template.to_string()
-    };
-    let mut rest = template.as_str();
-    let mut to_stderr = false;
-    loop {
-        let next = [
-            rest.find("%{stderr}").map(|index| (index, true)),
-            rest.find("%{stdout}").map(|index| (index, false)),
-        ]
-        .into_iter()
-        .flatten()
-        .min_by_key(|(index, _)| *index);
-        let Some((index, switch)) = next else {
-            if !rest.is_empty() {
-                let text = render(rest, ctx)?;
-                let sink: &mut dyn Write = if to_stderr { stderr } else { stdout };
-                sink.write_all(text.as_bytes())
-                    .map_err(|e| CurlError::Write(e.to_string()))?;
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
-            break;
-        };
-        if index > 0 {
-            let text = render(&rest[..index], ctx)?;
-            let sink: &mut dyn Write = if to_stderr { stderr } else { stdout };
-            sink.write_all(text.as_bytes())
-                .map_err(|e| CurlError::Write(e.to_string()))?;
+            c => out.push(c),
         }
-        let marker_len = if switch { "%{stderr}".len() } else { "%{stdout}".len() };
-        rest = &rest[index + marker_len..];
-        to_stderr = switch;
     }
-    Ok(())
+    out.push('"');
 }
 
 fn response_header_json(response: &HttpResponse) -> String {
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
     for (name, value) in response.headers.iter() {
         let key = name.to_ascii_lowercase();
         if let Some((_, values)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
-            values.push(value.to_string());
+            values.push(value);
         } else {
-            groups.push((key, vec![value.to_string()]));
+            groups.push((key, vec![value]));
         }
     }
     let mut out = String::from("{");
@@ -996,112 +761,74 @@ fn response_header_json(response: &HttpResponse) -> String {
         if index > 0 {
             out.push_str(",\n");
         }
-        out.push_str(&serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string()));
-        out.push(':');
-        out.push_str(&serde_json::to_string(values).unwrap_or_else(|_| "[]".to_string()));
+        push_json_str(&mut out, name);
+        out.push_str(":[");
+        for (j, value) in values.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, value);
+        }
+        out.push(']');
     }
     out.push_str("\n}");
     out
 }
 
-
 fn resolve_data(part: &DataPart) -> Result<Vec<u8>> {
-    let (name, value, from_file) = if part.urlencode {
-        if let Some(rest) = part.value.strip_prefix('=') {
-            (String::new(), rest.to_string(), false)
-        } else if let Some((name, rest)) = part.value.split_once('=') {
-            (name.to_string(), rest.to_string(), false)
-        } else if let Some((name, rest)) = part.value.split_once('@') {
-            (name.to_string(), rest.to_string(), true)
-        } else if let Some(rest) = part.value.strip_prefix('@') {
-            (String::new(), rest.to_string(), true)
+    let (name, raw, from_file) = if part.urlencode {
+        if let Some((n, r)) = part.value.split_once('=') {
+            (n, r, false)
+        } else if let Some((n, r)) = part.value.split_once('@') {
+            (n, r, true)
         } else {
-            (String::new(), part.value.clone(), false)
+            ("", part.value.as_str(), false)
         }
-    } else if part.at_file {
-        if let Some(path) = part.value.strip_prefix('@') {
-            (String::new(), path.to_string(), true)
-        } else {
-            (String::new(), part.value.clone(), false)
-        }
+    } else if let Some(path) = part.at_file.then(|| part.value.strip_prefix('@')).flatten() {
+        ("", path, true)
     } else {
-        (String::new(), part.value.clone(), part.at_file)
+        ("", part.value.as_str(), false)
     };
-
-    let bytes = if from_file {
-        fs::read(&value).map_err(|e| CurlError::Read(format!("{value}: {e}")))?
+    let mut bytes = if from_file {
+        fs::read(raw).map_err(|e| CurlError::Read(format!("{raw}: {e}")))?
     } else {
-        value.into_bytes()
+        raw.as_bytes().to_vec()
     };
-    let bytes = if part.binary {
-        bytes
-    } else {
-        bytes
-            .into_iter()
-            .filter(|b| *b != b'\r' && *b != b'\n')
-            .collect()
-    };
-    let bytes = if part.urlencode {
-        percent_encode(&bytes, true).into_bytes()
-    } else {
-        bytes
-    };
-    if name.is_empty() {
-        Ok(bytes)
-    } else {
-        let mut out = name.into_bytes();
-        out.push(b'=');
-        out.extend_from_slice(&bytes);
-        Ok(out)
+    if !part.binary {
+        bytes.retain(|b| *b != b'\r' && *b != b'\n');
     }
+    if part.urlencode {
+        bytes = percent_encode(&bytes, true).into_bytes();
+    }
+    if name.is_empty() {
+        return Ok(bytes);
+    }
+    let mut out = Vec::with_capacity(name.len() + 1 + bytes.len());
+    out.extend_from_slice(name.as_bytes());
+    out.push(b'=');
+    out.extend_from_slice(&bytes);
+    Ok(out)
 }
 
-
-
 fn decode_body(body: &[u8], encoding: &str) -> std::io::Result<Vec<u8>> {
-    let encoding = encoding.trim().to_ascii_lowercase();
-    let mut out = Vec::new();
-    match encoding.as_str() {
-        "gzip" | "x-gzip" => {
-            GzDecoder::new(body).read_to_end(&mut out)?;
-        }
-        "deflate" => {
-            DeflateDecoder::new(body).read_to_end(&mut out)?;
-        }
-        "br" => {
-            let mut decoder = brotli::Decompressor::new(body, 4096);
-            decoder.read_to_end(&mut out)?;
-        }
-        "zstd" => {
-            let mut decoder = ruzstd::decoding::StreamingDecoder::new(body)
-                .map_err(std::io::Error::other)?;
-            decoder.read_to_end(&mut out)?;
-        }
-        _ => return Ok(body.to_vec()),
+    if let Some(res) = decode_gzip_deflate(body, encoding) {
+        return res;
     }
+    let mut out = Vec::new();
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "br" => brotli::Decompressor::new(body, 4096).read_to_end(&mut out)?,
+        "zstd" => ruzstd::decoding::StreamingDecoder::new(body)
+            .map_err(std::io::Error::other)?
+            .read_to_end(&mut out)?,
+        _ => return Ok(body.to_vec()),
+    };
     Ok(out)
 }
 
 fn render_headers(response: &HttpResponse) -> Vec<u8> {
-    let newline = response.newline;
     let mut out = Vec::new();
-    if response.reason.is_empty() {
-        let _ = write!(
-            out,
-            "{} {}{newline}",
-            response.http_version, response.status
-        );
-    } else {
-        let _ = write!(
-            out,
-            "{} {} {}{newline}",
-            response.http_version, response.status, response.reason
-        );
-    }
-    for (name, value) in response.headers.iter() {
-        let _ = write!(out, "{name}: {value}{newline}");
-    }
-    out.extend_from_slice(newline.as_bytes());
+    let _ = response.write_head(&mut out, "", response.newline);
+    out.extend_from_slice(response.newline.as_bytes());
     out
 }
 
@@ -1110,16 +837,6 @@ fn strip_http(version: &str) -> String {
         .strip_prefix("HTTP/")
         .unwrap_or(version)
         .to_string()
-}
-
-fn no_clobber_path(path: &Path) -> PathBuf {
-    for suffix in 1u32.. {
-        let candidate = PathBuf::from(format!("{}.{suffix}", path.display()));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    path.to_path_buf()
 }
 
 fn expand_path(path: &Path, index: usize) -> PathBuf {
@@ -1157,6 +874,12 @@ fn append_file(path: &Path, contents: &[u8]) -> Result<()> {
         .map_err(|e| CurlError::Write(format!("{}: {e}", path.display())))
 }
 
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cookie {
     name: String,
@@ -1167,6 +890,28 @@ struct Cookie {
     expires: i64,
     host_only: bool,
     created: u64,
+}
+
+impl Cookie {
+    fn is_expired(&self, now: i64) -> bool {
+        self.expires != 0 && self.expires < now
+    }
+
+    fn matches(&self, host: &str, path: &str, secure_ok: bool) -> bool {
+        if self.name.is_empty() || (self.secure && !secure_ok) {
+            return false;
+        }
+        let (h, d) = (host.as_bytes(), self.domain.as_bytes());
+        let domain_ok = h.eq_ignore_ascii_case(d)
+            || (!self.host_only
+                && h.len() > d.len()
+                && h[h.len() - d.len() - 1] == b'.'
+                && h[h.len() - d.len()..].eq_ignore_ascii_case(d));
+        let path_ok = path == self.path
+            || (path.starts_with(&self.path)
+                && (self.path.ends_with('/') || path.as_bytes().get(self.path.len()) == Some(&b'/')));
+        domain_ok && path_ok
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1180,17 +925,12 @@ impl CookieJar {
         let Ok(text) = fs::read_to_string(path) else {
             return Ok(());
         };
-        for line in text.lines() {
-            let line = line.trim_end();
-            if line.is_empty() {
-                continue;
-            }
-            let (http_only, line) = match line.strip_prefix("#HttpOnly_") {
-                Some(rest) => (true, rest),
+        for line in text.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+            let line = match line.strip_prefix("#HttpOnly_") {
+                Some(rest) => rest,
                 None if line.starts_with('#') => continue,
-                None => (false, line),
+                None => line,
             };
-            let _ = http_only;
             let fields: Vec<&str> = if line.contains('\t') {
                 line.split('\t').collect()
             } else {
@@ -1199,21 +939,14 @@ impl CookieJar {
             if fields.len() < 7 {
                 continue;
             }
-            let domain = fields[0].trim_start_matches('.').to_string();
-            let include_sub = fields[1].eq_ignore_ascii_case("TRUE");
-            let path = fields[2].to_string();
-            let secure = fields[3].eq_ignore_ascii_case("TRUE");
-            let expires = fields[4].parse::<i64>().unwrap_or(0);
-            let name = fields[5].to_string();
-            let value = fields[6..].join("\t");
             self.insert(Cookie {
-                name,
-                value,
-                domain,
-                path,
-                secure,
-                expires,
-                host_only: !include_sub,
+                domain: fields[0].trim_start_matches('.').to_string(),
+                host_only: !fields[1].eq_ignore_ascii_case("TRUE"),
+                path: fields[2].to_string(),
+                secure: fields[3].eq_ignore_ascii_case("TRUE"),
+                expires: fields[4].parse().unwrap_or(0),
+                name: fields[5].to_string(),
+                value: fields[6..].join("\t"),
                 created: 0,
             });
         }
@@ -1222,64 +955,42 @@ impl CookieJar {
 
     fn store(&mut self, url: &Url, response: &HttpResponse) {
         for value in response.headers.get_all("set-cookie") {
-            let Ok(cookie) = cookie::Cookie::parse(value) else {
+            let Ok(c) = cookie::Cookie::parse(value) else {
                 continue;
             };
-            let name = cookie.name().to_string();
-            if name.is_empty() {
+            if c.name().is_empty() {
                 continue;
             }
-            let domain = cookie
-                .domain()
-                .map(|domain| domain.trim_start_matches('.').to_string());
-            let host_only = domain.is_none();
-            let domain = domain.unwrap_or_else(|| url.host().to_ascii_lowercase());
-            let path = cookie
-                .path()
-                .map(str::to_string)
-                .unwrap_or_else(|| default_cookie_path(url.path()));
-            let expires = cookie
-                .expires()
-                .and_then(|expiration| match expiration {
-                    cookie::Expiration::DateTime(time) => Some(time.unix_timestamp()),
-                    cookie::Expiration::Session => None,
-                })
-                .or_else(|| {
-                    cookie.max_age().map(|age| {
-                        cookie::time::OffsetDateTime::now_utc().unix_timestamp()
-                            + age.whole_seconds()
-                    })
-                })
-                .unwrap_or(0);
-            let secure = cookie.secure().unwrap_or(false);
+            let explicit_domain = c.domain().map(|d| d.trim_start_matches('.').to_string());
+            let expires = match c.expires() {
+                Some(cookie::Expiration::DateTime(t)) => t.unix_timestamp(),
+                _ => c.max_age().map_or(0, |a| now_unix() + a.whole_seconds()),
+            };
             self.insert(Cookie {
-                name,
-                value: cookie.value().to_string(),
-                domain,
-                path,
-                secure,
+                name: c.name().to_string(),
+                value: c.value().to_string(),
+                host_only: explicit_domain.is_none(),
+                domain: explicit_domain.unwrap_or_else(|| url.host().to_ascii_lowercase()),
+                path: c.path().map_or_else(|| default_cookie_path(url.path()), str::to_string),
+                secure: c.secure().unwrap_or(false),
                 expires,
-                host_only,
                 created: 0,
             });
         }
     }
 
     fn insert(&mut self, mut cookie: Cookie) {
-        if cookie.expires != 0
-            && cookie.expires
-                < cookie::time::OffsetDateTime::now_utc().unix_timestamp()
-        {
+        if cookie.is_expired(now_unix()) {
             return;
         }
         if cookie.created == 0 {
             self.next_id = self.next_id.wrapping_add(1);
             cookie.created = self.next_id;
         }
-        if let Some(existing) = self.cookies.iter_mut().find(|existing| {
-            existing.name == cookie.name
-                && existing.domain.eq_ignore_ascii_case(&cookie.domain)
-                && existing.path == cookie.path
+        if let Some(existing) = self.cookies.iter_mut().find(|e| {
+            e.name == cookie.name
+                && e.domain.eq_ignore_ascii_case(&cookie.domain)
+                && e.path == cookie.path
         }) {
             *existing = cookie;
         } else {
@@ -1288,70 +999,38 @@ impl CookieJar {
     }
 
     fn header_for(&self, host: &str, path: &str, secure_ok: bool) -> Vec<String> {
-        let host = host.to_ascii_lowercase();
         let mut matching: Vec<&Cookie> = self
             .cookies
             .iter()
-            .filter(|cookie| {
-                if cookie.name.is_empty() {
-                    return false;
-                }
-                if cookie.secure && !secure_ok {
-                    return false;
-                }
-                let cookie_domain = cookie.domain.to_ascii_lowercase();
-                let domain_ok = if cookie.host_only {
-                    host == cookie_domain
-                } else {
-                    host == cookie_domain
-                        || host.ends_with(&format!(".{cookie_domain}"))
-                };
-                let path_ok = path == cookie.path
-                    || (path.starts_with(&cookie.path)
-                        && (cookie.path.ends_with('/')
-                            || path.as_bytes().get(cookie.path.len()) == Some(&b'/')));
-                domain_ok && path_ok
-            })
+            .filter(|c| c.matches(host, path, secure_ok))
             .collect();
-        matching.sort_by(|a, b| {
-            b.path
-                .len()
-                .cmp(&a.path.len())
-                .then(a.created.cmp(&b.created))
-        });
-        matching
-            .into_iter()
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-            .collect()
+        matching.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.created.cmp(&b.created)));
+        matching.into_iter().map(|c| format!("{}={}", c.name, c.value)).collect()
     }
 
     fn write_netscape(&self, path: &Path) -> Result<()> {
-        let mut out = String::new();
-        out.push_str("# Netscape HTTP Cookie File\n");
-        out.push_str("# https://curl.se/docs/http-cookies.html\n");
-        out.push_str("# This file was generated by libcurl! Edit at your own risk.\n\n");
-        let now = cookie::time::OffsetDateTime::now_utc().unix_timestamp();
-        for cookie in &self.cookies {
-            if cookie.expires != 0 && cookie.expires < now {
-                continue;
-            }
-            let domain = if cookie.host_only {
-                cookie.domain.clone()
-            } else {
-                format!(".{}", cookie.domain)
-            };
-            out.push_str(&format!(
-                "{domain}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                if cookie.host_only { "FALSE" } else { "TRUE" },
-                cookie.path,
-                if cookie.secure { "TRUE" } else { "FALSE" },
-                cookie.expires,
-                cookie.name,
-                cookie.value
-            ));
+        use std::fmt::Write as _;
+        let mut out = String::from(
+            "# Netscape HTTP Cookie File\n\
+             # https://curl.se/docs/http-cookies.html\n\
+             # This file was generated by libcurl! Edit at your own risk.\n\n",
+        );
+        let now = now_unix();
+        for c in self.cookies.iter().filter(|c| !c.is_expired(now)) {
+            let dot = if c.host_only { "" } else { "." };
+            let _ = writeln!(
+                out,
+                "{dot}{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                c.domain,
+                if c.host_only { "FALSE" } else { "TRUE" },
+                c.path,
+                if c.secure { "TRUE" } else { "FALSE" },
+                c.expires,
+                c.name,
+                c.value
+            );
         }
-        fs::write(path, out)
-            .map_err(|e| CurlError::Write(format!("{}: {e}", path.display())))
+        write_file(path, out.as_bytes())
     }
 }
 
@@ -1361,124 +1040,89 @@ pub(crate) fn expand_urls(urls: &[String]) -> Vec<String> {
     for url in urls {
         expand_one(url, 0, &mut out);
     }
-    if out.is_empty() {
-        urls.to_vec()
-    } else {
-        out
-    }
+    if out.is_empty() { urls.to_vec() } else { out }
 }
 
 fn expand_one(url: &str, start: usize, out: &mut Vec<String>) {
     let bytes = url.as_bytes();
     let mut index = start;
     while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 2,
-            b'{' => {
-                if let Some(end) = matching(url, index, '{', '}') {
-                    let body = &url[index + 1..end];
-                    let parts = split_top_level(body, ',');
-                    if parts.len() > 1 {
-                        for part in parts {
-                            let mut next = String::with_capacity(url.len());
-                            next.push_str(&url[..index]);
-                            next.push_str(&part);
-                            next.push_str(&url[end + 1..]);
-                            expand_one(&next, index + part.len(), out);
-                        }
-                        return;
-                    }
-                }
-                index += 1;
-            }
-            b'[' => {
-                if let Some(end) = matching(url, index, '[', ']') {
-                    let body = &url[index + 1..end];
-                    if let Some(values) = expand_range(body) {
-                        for value in values {
-                            let mut next = String::with_capacity(url.len());
-                            next.push_str(&url[..index]);
-                            next.push_str(&value);
-                            next.push_str(&url[end + 1..]);
-                            expand_one(&next, index + value.len(), out);
-                        }
-                        return;
-                    }
-                }
-                index += 1;
-            }
-            _ => index += 1,
-        }
-    }
-    out.push(url.to_string());
-}
-
-fn matching(input: &str, start: usize, open: char, close: char) -> Option<usize> {
-    let bytes = input.as_bytes();
-    let mut depth = 0usize;
-    let mut index = start;
-    while index < bytes.len() {
         if bytes[index] == b'\\' {
             index += 2;
             continue;
         }
-        let ch = bytes[index] as char;
-        if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(index);
+        let expanded = match bytes[index] {
+            b'{' => scan_group(url, index, '}').filter(|(_, parts)| parts.len() > 1),
+            b'[' => scan_group(url, index, ']').and_then(|(end, parts)| {
+                if parts.len() > 1 {
+                    Some((end, parts.into_iter().map(|s| s.trim().to_string()).collect()))
+                } else {
+                    expand_range(&parts[0]).map(|v| (end, v))
+                }
+            }),
+            _ => None,
+        };
+        if let Some((end, values)) = expanded {
+            for value in values {
+                let mut next = String::with_capacity(url.len());
+                next.push_str(&url[..index]);
+                next.push_str(&value);
+                next.push_str(&url[end + 1..]);
+                expand_one(&next, index + value.len(), out);
             }
+            return;
         }
         index += 1;
+    }
+    out.push(url.to_string());
+}
+
+/// Single-pass scanner that finds the matching `close` delimiter for the opener
+/// at `start` while splitting top-level `,` items and preserving `\` escapes.
+fn scan_group(input: &str, start: usize, close: char) -> Option<(usize, Vec<String>)> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut chars = input[start + 1..].char_indices();
+    while let Some((off, ch)) = chars.next() {
+        if ch == '\\' {
+            cur.push(ch);
+            if let Some((_, next)) = chars.next() {
+                cur.push(next);
+            }
+            continue;
+        }
+        if ch == close && depth == 0 {
+            parts.push(cur);
+            return Some((start + 1 + off, parts));
+        }
+        match ch {
+            '{' | '[' => { depth += 1; cur.push(ch); }
+            '}' | ']' => { depth = depth.saturating_sub(1); cur.push(ch); }
+            ',' if depth == 0 => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
     }
     None
 }
 
-fn split_top_level(input: &str, delimiter: char) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0usize;
-    let mut escaped = false;
-    for ch in input.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                current.push(ch);
-            }
-            '{' | '[' => {
-                depth += 1;
-                current.push(ch);
-            }
-            '}' | ']' => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            _ if ch == delimiter && depth == 0 => {
-                parts.push(std::mem::take(&mut current));
-            }
-            _ => current.push(ch),
-        }
+fn stepped_range(
+    a: i64,
+    b: i64,
+    step: i64,
+    mut fmt: impl FnMut(i64) -> Option<String>,
+) -> Option<Vec<String>> {
+    let delta = if a <= b { step } else { -step };
+    let mut out = Vec::new();
+    let mut v = a;
+    while if delta > 0 { v <= b } else { v >= b } {
+        out.push(fmt(v)?);
+        v += delta;
     }
-    parts.push(current);
-    parts
+    Some(out)
 }
 
 fn expand_range(body: &str) -> Option<Vec<String>> {
-    if body.contains(',') {
-        return Some(
-            split_top_level(body, ',')
-                .into_iter()
-                .map(|piece| piece.trim().to_string())
-                .collect(),
-        );
-    }
     let (range, step) = match body.split_once(':') {
         Some((range, step)) => (range, step.parse::<i64>().ok()?),
         None => (body, 1),
@@ -1487,39 +1131,11 @@ fn expand_range(body: &str) -> Option<Vec<String>> {
     let step = step.max(1);
     let width = start.len().max(end.len());
     if let (Ok(a), Ok(b)) = (start.parse::<i64>(), end.parse::<i64>()) {
-        let mut out = Vec::new();
-        let mut value = a;
-        if a <= b {
-            while value <= b {
-                out.push(format!("{value:0width$}"));
-                value += step;
-            }
-        } else {
-            while value >= b {
-                out.push(format!("{value:0width$}"));
-                value -= step;
-            }
-        }
-        return Some(out);
+        return stepped_range(a, b, step, |v| Some(format!("{v:0width$}")));
     }
-    let a = start.chars().next()?;
-    let b = end.chars().next()?;
-    let mut out = Vec::new();
-    let mut value = a as i64;
-    let end = b as i64;
-    let step = step;
-    if value <= end {
-        while value <= end {
-            out.push(char::from_u32(value as u32)?.to_string());
-            value += step;
-        }
-    } else {
-        while value >= end {
-            out.push(char::from_u32(value as u32)?.to_string());
-            value -= step;
-        }
-    }
-    Some(out)
+    let a = start.chars().next()? as i64;
+    let b = end.chars().next()? as i64;
+    stepped_range(a, b, step, |v| char::from_u32(v as u32).map(|c| c.to_string()))
 }
 
 fn uppercase_percent(input: &str) -> String {
@@ -1540,48 +1156,46 @@ fn uppercase_percent(input: &str) -> String {
     out
 }
 
-fn normalize_http_date(value: &str) -> String {
-    let format = time::macros::format_description!(
-        "[month repr:short] [day] [hour]:[minute]:[second] [year] GMT"
-    );
-    let mut normalized = value.trim().to_string();
-    if let Some(first) = normalized.get_mut(0..1) {
-        first.make_ascii_uppercase();
+fn parse_http_date(value: &str) -> Option<SystemTime> {
+    let s = value.trim();
+    if let Ok(t) = httpdate::parse_http_date(s) {
+        return Some(t);
     }
-    let Ok(parsed) = time::PrimitiveDateTime::parse(&normalized, &format) else {
-        return value.to_string();
+    // Retry without weekday (handles wrong-weekday Last-Modified headers in curl tests)
+    // or curl `-z` weekday-less format like `"dec 12 12:00:00 1999 GMT"`.
+    let tail = if let Some((_, rest)) = s.split_once(", ") {
+        Cow::Borrowed(rest)
+    } else {
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        let [mon, day, hms, year, tz] = parts.as_slice() else {
+            return None;
+        };
+        if !tz.eq_ignore_ascii_case("GMT") || mon.len() != 3 || !mon.is_ascii() {
+            return None;
+        }
+        let day: u8 = day.parse().ok()?;
+        let mon = format!(
+            "{}{}",
+            mon[..1].to_ascii_uppercase(),
+            mon[1..].to_ascii_lowercase()
+        );
+        Cow::Owned(format!("{day:02} {mon} {year} {hms} GMT"))
     };
-    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!(
-        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
-        WEEKDAYS[parsed.weekday().number_days_from_monday() as usize],
-        parsed.day(),
-        MONTHS[parsed.month() as usize - 1],
-        parsed.year(),
-        parsed.hour(),
-        parsed.minute(),
-        parsed.second()
-    )
+    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        .into_iter()
+        .find_map(|wd| httpdate::parse_http_date(&format!("{wd}, {tail}")).ok())
 }
 
-fn http_date_seconds(value: &str) -> Option<i64> {
-    let format = time::macros::format_description!(
-        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
-    );
-    let parsed = time::PrimitiveDateTime::parse(value.trim(), &format).ok()?;
-    Some(parsed.assume_utc().unix_timestamp())
+fn normalize_http_date(value: &str) -> String {
+    parse_http_date(value)
+        .map(httpdate::fmt_http_date)
+        .unwrap_or_else(|| value.to_string())
 }
 
 fn default_cookie_path(request_path: &str) -> String {
-    if request_path == "/" || request_path.is_empty() {
-        return "/".to_string();
-    }
     match request_path.rfind('/') {
-        Some(0) | None => "/".to_string(),
-        Some(index) => request_path[..index].to_string(),
+        Some(i) if i > 0 => request_path[..i].to_string(),
+        _ => "/".to_string(),
     }
 }
 

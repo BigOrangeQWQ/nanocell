@@ -43,7 +43,9 @@ pub use nanocell_engine::{
     AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, DomainPattern, EscalationHint, HostCommandHandler,
     HostCommandRequest, HostCommandResponse, IpCidr, NATIVE_BUILTIN_COMMANDS, NetworkDeniedReason,
     NetworkPolicy, OutputChunkCallback, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
-    WASM_TOOLBOX_COMMANDS, default_toolbox_commands,
+    WASM_TOOLBOX_COMMANDS, WitPtcComponent, WitPtcFuncSpec, WitPtcInvokeOptions,
+    WitPtcInvokeOutput, WitPtcLoadOptions, WitPtcParamSpec, WitPtcValue,
+    default_toolbox_commands,
 };
 pub use nanocell_vfs::{
     CommitResult, DiffEntry, FsAccessLevel, FsPolicyRule, GcResult, SnapshotInfo, VfsChange,
@@ -55,10 +57,11 @@ pub use ptc::{
     PTC_ALL_MAX_TOOLS_PER_NAMESPACE, PTC_PROGRESSIVE_THRESHOLD, PTC_RECENCY_DECAY,
     PtcJsonParseOptions, PtcPayload, PtcRegistry, PtcRenderedCatalog, PtcToolFuture,
     PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec, PtcToolUsageEntry,
-    PtcUsageSnapshot, PtcUsageTracker, generate_ptc_tool_files, generate_python_stubs,
-    generate_typescript_stubs, is_valid_identifier, is_valid_js_property_name,
-    is_valid_python_identifier, parse_ptc_tools_json, parse_ptc_tools_value, resolve_ptc_spec,
-    sanitize_identifier_alias, select_tools_for_all,
+    PtcUsageSnapshot, PtcUsageTracker, WitPtcRegisterOptions, WitPtcRegistry,
+    generate_ptc_tool_files, generate_python_stubs, generate_typescript_stubs, is_valid_identifier,
+    is_valid_js_property_name, is_valid_python_identifier, parse_ptc_tools_json,
+    parse_ptc_tools_value, resolve_ptc_spec, sanitize_identifier_alias, select_tools_for_all,
+    wit_func_spec_to_ptc_spec,
 };
 pub use quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,

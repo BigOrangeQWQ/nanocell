@@ -23,9 +23,35 @@ const REQUIRED_COMPONENTS = [
   { file: 'sed.wasm', source: 'upstream-prebuilt', commands: ['sed'] },
   { file: 'diffutils.wasm', source: 'upstream-prebuilt', commands: ['diff', 'cmp'] },
   { file: 'awk-rs.wasm', source: 'upstream-prebuilt', commands: ['awk'] },
-  { file: 'jaq.wasm', source: 'in-repo', commands: ['jq', 'jaq'] },
+  { file: 'jaq.wasm', source: 'in-repo', commands: ['jq', 'jaq', 'yq', 'tomlq', 'xq'] },
   { file: 'find.wasm', source: 'in-repo', commands: ['find'] },
-  { file: 'tar.wasm', source: 'in-repo', commands: ['tar'] },
+  {
+    file: 'archive.wasm',
+    source: 'in-repo',
+    commands: [
+      'tar',
+      'zip',
+      'unzip',
+      'gzip',
+      'gunzip',
+      'zcat',
+      '7z',
+      '7za',
+      'zstd',
+      'unzstd',
+      'zstdcat',
+      'xz',
+      'unxz',
+      'xzcat',
+      'bzip2',
+      'bunzip2',
+      'bzcat',
+      'ouch',
+      'unar',
+      'lsar',
+    ],
+  },
+  { file: 'bc.wasm', source: 'in-repo', commands: ['bc'] },
   { file: 'strings.wasm', source: 'in-repo', commands: ['strings'] },
   { file: 'curl.wasm', source: 'in-repo', commands: ['curl'] },
   { file: 'git.wasm', source: 'in-repo', commands: ['git'] },
@@ -55,7 +81,16 @@ function assertToolboxListSyncedWithCode() {
   const constFiles = new Set(
     [...constBlockMatch[1].matchAll(/"([^"]+\.wasm)"/g)].map((m) => m[1])
   );
+  const specsBlockMatch = registryRs.match(
+    /TOOLBOX_SPECS:\s*&\[ToolboxSpec\]\s*=\s*&\[([\s\S]*?)\n\];/
+  );
+  if (!specsBlockMatch) {
+    throw new Error(
+      'Could not locate TOOLBOX_SPECS in crates/nanocell-engine/src/registry.rs'
+    );
+  }
   const rustFiles = new Set([
+    ...[...specsBlockMatch[1].matchAll(/file:\s*"([^"]+\.wasm)"/g)].map((m) => m[1]),
     ...[...registryRs.matchAll(/wasm_dir\.join\("([^"]+\.wasm)"\)/g)].map((m) => m[1]),
     ...[...engineRs.matchAll(/wasm_dir\.join\("([^"]+\.wasm)"\)/g)].map((m) => m[1]),
   ]);

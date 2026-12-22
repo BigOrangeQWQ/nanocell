@@ -1,0 +1,69 @@
+package nanocell:office@0.1.0;
+
+/// PDF inspection, text extraction, page manipulation, and streaming creation tools.
+interface pdf {
+    record page-text {
+        page: u32,
+        text: string,
+    }
+
+    record pdf-info {
+        version: string,
+        pages: u32,
+        encrypted: bool,
+        title: option<string>,
+        author: option<string>,
+        outlines: list<string>,
+        form-field-count: u32,
+    }
+
+    /// Inspect metadata, page count, outlines, and form fields of a PDF file in the sandbox VFS.
+    info: async func(path: string) -> result<pdf-info, string>;
+
+    /// Inspect a PDF directly from a zero-boxing binary byte stream without writing to VFS.
+    info-from-stream: async func(data: stream<u8>) -> result<pdf-info, string>;
+
+    /// Extract text from selected 1-indexed pages (e.g. "1-3,5") of a PDF file in the sandbox VFS.
+    extract-text: async func(path: string, pages: option<string>) -> result<list<page-text>, string>;
+
+    /// Stream extracted text page-by-page as a WASI 0.3 string stream.
+    stream-pages: async func(path: string) -> result<stream<string>, string>;
+
+    /// Merge multiple PDF files in the sandbox VFS into a single output PDF file, returning total pages.
+    merge: async func(inputs: list<string>, output: string) -> result<u32, string>;
+
+    /// Create a PDF from Markdown or plain text and return raw PDF bytes.
+    create-bytes: async func(markdown: string, title: option<string>) -> result<list<u8>, string>;
+
+    /// Create a PDF from Markdown or plain text and stream raw PDF bytes with zero Val::U8 boxing.
+    create-pdf-stream: async func(markdown: string, title: option<string>) -> result<stream<u8>, string>;
+
+    /// Overlay a semi-transparent rotated text watermark on selected PDF pages (e.g. "1-3") and write output PDF to VFS.
+    watermark: async func(
+        path: string,
+        output: string,
+        text: string,
+        pages: option<string>,
+        opacity: option<f32>,
+        angle: option<f32>,
+        font-size: option<f32>,
+        color: option<string>,
+    ) -> result<u64, string>;
+
+    /// Stamp a PNG (preserving alpha transparency) or JPEG seal/signature image onto selected PDF pages in VFS.
+    stamp: async func(
+        path: string,
+        image-path: string,
+        output: string,
+        pages: option<string>,
+        x: f32,
+        y: f32,
+        width: option<f32>,
+        height: option<f32>,
+        opacity: option<f32>,
+    ) -> result<u64, string>;
+}
+
+world pdf-exports {
+    export pdf;
+}

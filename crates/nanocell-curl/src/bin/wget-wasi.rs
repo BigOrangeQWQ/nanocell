@@ -4,33 +4,10 @@
 
 #[cfg(all(target_os = "wasi", feature = "wasi"))]
 fn main() {
-    use std::io;
-
     nanocell_wasi_init_cwd::init_cwd();
-
-    use nanocell_curl::wasi_transport::WasiTransport;
-    use nanocell_curl::wget::{help_text, parse_wget_args, run_wget, version_text, Parsed};
-
-    let code = match parse_wget_args(std::env::args().skip(1)) {
-        Ok(Parsed::Help) => {
-            print!("{}", help_text());
-            0
-        }
-        Ok(Parsed::Version) => {
-            print!("{}", version_text());
-            0
-        }
-        Ok(Parsed::Run(opts)) => {
-            let mut out = io::stdout().lock();
-            let mut err = io::stderr().lock();
-            run_wget(opts, || WasiTransport, &mut out, &mut err)
-        }
-        Err(msg) => {
-            eprintln!("wget: {msg}");
-            2
-        }
-    };
-    std::process::exit(code);
+    std::process::exit(nanocell_curl::wget::cli_main(|| {
+        nanocell_curl::wasi_transport::WasiTransport
+    }));
 }
 
 #[cfg(not(all(target_os = "wasi", feature = "wasi")))]

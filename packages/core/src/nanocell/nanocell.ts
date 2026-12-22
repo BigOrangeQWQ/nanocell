@@ -37,6 +37,17 @@ import {
   type VirtualDeviceSpec,
 } from '@nanocell/wasi-host';
 import {
+  configToNanocellOptions,
+  loadNanocellConfig,
+  type NanocellConfigFile,
+} from '../config.js';
+import {
+  loadToolbox as loadToolboxManifestIntoTarget,
+  type LoadToolboxOptions,
+  type LoadedToolboxResult,
+  type ToolPackManifest,
+} from '../toolbox-loader.js';
+import {
   DEFAULT_OS_SANDBOX_BACKEND,
   DEFAULT_OS_SANDBOX_MODULE,
   OsSandboxUnavailableError,
@@ -69,6 +80,8 @@ import type {
   NanocellOsRuntimeOpts,
   NanocellMountConfig,
   NanocellOptions,
+  NanocellPlugin,
+  NanocellPluginInput,
   NanocellPolicyView,
   NanocellPtc,
   NanocellPyExecResult,
@@ -170,6 +183,7 @@ export class Nanocell {
   readonly audit: MemoryAuditLog;
   readonly workDir: string;
   readonly homeDir: string;
+  readonly timezone?: string;
   readonly ptcToolsDir: string;
   /**
    * True when OS Sandbox fallback is enabled AND either an explicit OS Sandbox runtime/factory was provided
@@ -181,6 +195,8 @@ export class Nanocell {
   private readonly nativeExecVfs: NativeVfsAdapter | null;
   private readonly nativeDevices: NativeDeviceRegistryAdapter | null;
   private readonly customNativeEngine?: NativeWasmEngine;
+  private isolatedNativeEngine?: NativeWasmEngine;
+  private readonly defaultEnv?: Readonly<Record<string, string>>;
   private readonly onMountRequest?: MountRequestHandler;
   private readonly maxOpenHandles?: number;
   private readonly maxOutputBytes?: number;
@@ -200,6 +216,8 @@ export class Nanocell {
   constructor(opts: NanocellOptions = {}) {
     this.workDir = normalizePath(opts.workDir ?? '/work');
     this.homeDir = normalizePath(opts.homeDir ?? '/root');
+    this.timezone = opts.timezone;
+    this.defaultEnv = opts.env ? { ...opts.env } : undefined;
     this.ptcToolsDir = joinPath(this.homeDir, 'nanocell/tools');
     this.audit = new MemoryAuditLog();
     this.auditSink = (event) => {
@@ -293,13 +311,25 @@ export class Nanocell {
       this.seedFiles(opts.files);
     }
 
+    if (opts.use && opts.use.length > 0) {
+      this.use(...opts.use);
+    }
+
     this.ptcBus.onChange(() => {
       syncVirtualPtcTools(this.storage, this.ptcBus, this.ptcToolsDir);
     });
   }
 
   private getNativeEngine(): NativeWasmEngine {
-    return this.customNativeEngine ?? getSharedNativeEngine();
+    return this.customNativeEngine ?? this.isolatedNativeEngine ?? getSharedNativeEngine();
+  }
+
+  private ensureMutableNativeEngine(): NativeWasmEngine {
+    if (this.customNativeEngine) return this.customNativeEngine;
+    if (!this.isolatedNativeEngine) {
+      this.isolatedNativeEngine = new NativeWasmEngine();
+    }
+    return this.isolatedNativeEngine;
   }
 
   private getCliCatalogContext() {
@@ -309,7 +339,9 @@ export class Nanocell {
       userRegisteredTools: this.userRegisteredTools,
       osAvailable: this.osAvailable,
       osDistro: this.osState.runtimeOpts.distro,
-      hasNativeEngine: Boolean(this.storage.nativeVfs || this.customNativeEngine),
+      hasNativeEngine: Boolean(
+        this.storage.nativeVfs || this.customNativeEngine || this.isolatedNativeEngine
+      ),
       getNativeEngine: () => this.getNativeEngine(),
     };
   }
@@ -328,6 +360,8 @@ export class Nanocell {
       auditSink: this.auditSink,
       workDir: this.workDir,
       homeDir: this.homeDir,
+      timezone: this.timezone,
+      defaultEnv: this.defaultEnv,
       ptcToolsDir: this.ptcToolsDir,
       osAvailable: this.osAvailable,
       defaultNetwork: this.osState.runtimeOpts.network,
@@ -426,12 +460,18 @@ export class Nanocell {
       ...opts,
       cwd: opts.cwd ?? this.workDir,
       allowNetwork: opts.allowNetwork ?? this.osState.runtimeOpts.network,
-      env: { HOME: this.homeDir, TMPDIR: '/tmp', ...(opts.env ?? {}) },
+      env: {
+        ...(this.defaultEnv ?? {}),
+        HOME: this.homeDir,
+        TMPDIR: '/tmp',
+        ...(this.timezone ? { TZ: this.timezone } : {}),
+        ...(opts.env ?? {}),
+      },
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
     };
     const res =
-      this.nativeExecVfs || this.customNativeEngine
+      this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
         ? await this.getNativeEngine().execJs(this.host, code, runOpts)
         : await execNativeQuickJs(this.host, code, runOpts);
     return { runtime: opts.language === 'js' ? 'js' : 'ts', ...res };
@@ -443,12 +483,18 @@ export class Nanocell {
       ...opts,
       cwd: opts.cwd ?? this.workDir,
       allowNetwork: opts.allowNetwork ?? this.osState.runtimeOpts.network,
-      env: { HOME: this.homeDir, TMPDIR: '/tmp', ...(opts.env ?? {}) },
+      env: {
+        ...(this.defaultEnv ?? {}),
+        HOME: this.homeDir,
+        TMPDIR: '/tmp',
+        ...(this.timezone ? { TZ: this.timezone } : {}),
+        ...(opts.env ?? {}),
+      },
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
     };
     const res =
-      this.nativeExecVfs || this.customNativeEngine
+      this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
         ? await this.getNativeEngine().execPy(this.host, code, runOpts)
         : await execNativeMonty(this.host, code, runOpts);
     return { runtime: 'py', ...res };
@@ -463,7 +509,19 @@ export class Nanocell {
     opts: OsSandboxExecOptions = {}
   ): Promise<NanocellExecResult> {
     const osSandbox = await this.getOsSandbox();
-    const res = await osSandbox.exec(commandOrArgv, { ...opts, cwd: opts.cwd ?? this.workDir });
+    const mergedEnv =
+      this.defaultEnv || this.timezone || opts.env
+        ? {
+            ...(this.defaultEnv ?? {}),
+            ...(this.timezone ? { TZ: this.timezone } : {}),
+            ...(opts.env ?? {}),
+          }
+        : undefined;
+    const res = await osSandbox.exec(commandOrArgv, {
+      ...opts,
+      cwd: opts.cwd ?? this.workDir,
+      ...(mergedEnv ? { env: mergedEnv } : {}),
+    });
     return {
       runtime: 'os',
       exitCode: res.exitCode,
@@ -487,6 +545,20 @@ export class Nanocell {
   }
 
   // --- Extensibility & Tool Registration ---
+
+  /**
+   * Compose one or more functional plugins onto this sandbox (`(cell) => void`).
+   * Falsy values (`false | null | undefined`) are safely ignored for ergonomic conditional composition:
+   * `cell.use(office({ preset: 'data' }), needTypst && typst())`.
+   */
+  use(...plugins: readonly NanocellPluginInput[]): this {
+    for (const plugin of plugins) {
+      if (typeof plugin === 'function') {
+        plugin(this);
+      }
+    }
+    return this;
+  }
 
   /** Register a Shell CLI command on `HostCommandBus` callable from Core Sandbox (`brush`) and OS Sandbox (`unkernel` / native OS sandbox). */
   registerTool(name: string, handler: HostCommandHandler): this {
@@ -512,7 +584,7 @@ export class Nanocell {
     wasmPath: string,
     opts?: JsRegisterWasmOptions
   ): JsAotLoadStats {
-    const stats = this.getNativeEngine().registerWasip3File(cmdName, wasmPath, opts);
+    const stats = this.ensureMutableNativeEngine().registerWasip3File(cmdName, wasmPath, opts);
     this.refreshVirtualBin();
     return stats;
   }
@@ -526,9 +598,25 @@ export class Nanocell {
     wasmBytes: Uint8Array,
     opts?: JsRegisterWasmOptions
   ): Promise<JsAotLoadStats> {
-    const stats = await this.getNativeEngine().registerWasip3Bytes(cmdName, wasmBytes, opts);
+    const stats = await this.ensureMutableNativeEngine().registerWasip3Bytes(
+      cmdName,
+      wasmBytes,
+      opts
+    );
     this.refreshVirtualBin();
     return stats;
+  }
+
+  /**
+   * Dynamically load and register an official or third-party WASI 0.3 ToolPack
+   * (`nanocell-toolbox.toml` / `.json`) into an isolated per-cell Wasmtime engine
+   * without executing any third-party host JavaScript.
+   */
+  loadToolbox(
+    source: string | ToolPackManifest,
+    opts: LoadToolboxOptions = {}
+  ): LoadedToolboxResult {
+    return loadToolboxManifestIntoTarget(this, source, opts);
   }
 
   /**
@@ -661,4 +749,17 @@ export class Nanocell {
 
 export function createNanocell(opts: NanocellOptions = {}): Nanocell {
   return new Nanocell(opts);
+}
+
+/**
+ * Create a {@link Nanocell} instance from a `nanocell.toml` / `config.toml` file path
+ * or an already-parsed {@link NanocellConfigFile}, with optional programmatic overrides.
+ */
+export function createNanocellFromConfig(
+  configPathOrObj: string | NanocellConfigFile,
+  overrides: Partial<NanocellOptions> = {}
+): Nanocell {
+  const cfg =
+    typeof configPathOrObj === 'string' ? loadNanocellConfig(configPathOrObj) : configPathOrObj;
+  return new Nanocell(configToNanocellOptions(cfg, overrides));
 }

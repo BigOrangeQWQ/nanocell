@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -52,16 +53,35 @@ pub struct AotCache {
 }
 
 impl AotCache {
-    /// Resolve default cache dir (`$NANOCELL_CACHE_DIR` or `/tmp/nanocell-<uid>/aot-cache` on Unix,
-    /// `%TEMP%\nanocell\aot-cache` on Windows / non-Unix).
+    /// Resolve default cache dir following the XDG Base Directory Specification:
+    ///   1. `$NANOCELL_CACHE_DIR`
+    ///   2. `$XDG_CACHE_HOME/nanocell/aot`
+    ///   3. `$HOME/.cache/nanocell/aot` on Unix (fallback: `/tmp/nanocell-<uid>/aot-cache`)
+    ///      or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows (fallback: `%TEMP%\nanocell\aot-cache`).
     pub fn default_cache_dir() -> PathBuf {
         if let Ok(env_dir) = std::env::var("NANOCELL_CACHE_DIR") {
-            if !env_dir.is_empty() {
-                return PathBuf::from(env_dir);
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = xdg_cache.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("nanocell").join("aot");
             }
         }
         #[cfg(unix)]
         {
+            if let Ok(home) = std::env::var("HOME") {
+                let trimmed = home.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed)
+                        .join(".cache")
+                        .join("nanocell")
+                        .join("aot");
+                }
+            }
             // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
             let uid = unsafe { libc::geteuid() };
             let tmp_root = Path::new("/tmp");
@@ -74,6 +94,15 @@ impl AotCache {
         }
         #[cfg(not(unix))]
         {
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let trimmed = local_app_data.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed)
+                        .join("nanocell")
+                        .join("cache")
+                        .join("aot");
+                }
+            }
             std::env::temp_dir().join("nanocell").join("aot-cache")
         }
     }
@@ -258,6 +287,22 @@ impl AotCache {
         (Some(fp), None)
     }
 
+    fn atomic_write_private(dest: &Path, tmp_prefix: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp_path = dest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{tmp_prefix}.tmp.{}.{nanos}", std::process::id()));
+        fs::write(&tmp_path, bytes)?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_path, dest)
+    }
+
     fn write_stat_index(
         &self,
         cache_dir: &Path,
@@ -275,88 +320,55 @@ impl AotCache {
             config_tag: self.config_tag.clone(),
             key: key.to_string(),
         };
-        let Ok(json) = serde_json::to_vec(&entry) else {
-            return;
-        };
-        let tmp_path = cache_dir.join(format!(
-            "idx-{}.tmp.{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        if fs::write(&tmp_path, &json).is_ok() {
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-            }
-            let _ = fs::rename(&tmp_path, &idx_path);
+        if let Ok(json) = serde_json::to_vec(&entry) {
+            let _ = Self::atomic_write_private(&idx_path, "idx", &json);
         }
     }
 
-    pub fn load_from_file(
-        &self,
+    fn compile_uncached(
         engine: &Engine,
         name: &str,
-        wasm_path: &Path,
+        wasm_bytes: &[u8],
     ) -> Result<(Component, AotLoadStats)> {
-        let Some(cache_dir) = &self.dir else {
-            let t0 = Instant::now();
-            let bytes = fs::read(wasm_path).with_context(|| format!("read wasm {wasm_path:?}"))?;
-            let comp = Component::new(engine, &bytes)
-                .with_context(|| format!("compile component {name}"))?;
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            return Ok((
-                comp,
-                AotLoadStats {
-                    name: name.to_string(),
-                    wasm_bytes: bytes.len(),
-                    cwasm_bytes: 0,
-                    cache_hit: false,
-                    compile_ms: Some(ms),
-                    load_ms: ms,
-                },
-            ));
-        };
+        let t0 = Instant::now();
+        let comp = Component::new(engine, wasm_bytes)
+            .with_context(|| format!("compile component {name}"))?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((
+            comp,
+            AotLoadStats {
+                name: name.to_string(),
+                wasm_bytes: wasm_bytes.len(),
+                cwasm_bytes: 0,
+                cache_hit: false,
+                compile_ms: Some(ms),
+                load_ms: ms,
+            },
+        ))
+    }
 
-        // Fast path: 1 stat syscall against our 0700 UID-trusted stat index (zero .wasm file reads!).
-        let (fp_opt, fast_hit) = self.try_fast_stat_key(cache_dir, wasm_path);
-        let (key, wasm_bytes_len, used_fast_path) = if let Some((k, len)) = fast_hit {
-            (k, len, true)
-        } else {
-            let (k, len) = self.cache_key_from_file(wasm_path)?;
-            (k, len, false)
-        };
+    fn load_or_compile_cached<'a>(
+        &self,
+        engine: &Engine,
+        cache_dir: &Path,
+        name: &str,
+        key: &str,
+        wasm_bytes_len: usize,
+        read_wasm: impl FnOnce() -> Result<Cow<'a, [u8]>>,
+    ) -> Result<(Component, AotLoadStats)> {
         let cwasm_path = cache_dir.join(format!("{key}.cwasm"));
 
         let (cache_hit, compile_ms) = if Self::is_trusted_cache_file(&cwasm_path) {
             (true, None)
         } else {
-            let wasm_bytes =
-                fs::read(wasm_path).with_context(|| format!("read wasm {wasm_path:?}"))?;
+            let wasm_bytes = read_wasm()?;
             let t0 = Instant::now();
             let compiled = engine
                 .precompile_component(&wasm_bytes)
                 .with_context(|| format!("precompile component {name}"))?;
-            let tmp_path = cache_dir.join(format!(
-                "{key}.cwasm.tmp.{}.{}",
-                std::process::id(),
-                t0.elapsed().as_nanos()
-            ));
-            fs::write(&tmp_path, &compiled)?;
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-            }
-            fs::rename(&tmp_path, &cwasm_path)?;
+            Self::atomic_write_private(&cwasm_path, &format!("{key}.cwasm"), &compiled)?;
             (false, Some(t0.elapsed().as_secs_f64() * 1000.0))
         };
-
-        if !used_fast_path
-            && let Some(fp) = fp_opt.or_else(|| Self::stat_fingerprint(wasm_path))
-        {
-            self.write_stat_index(cache_dir, wasm_path, &fp, &key);
-        }
 
         let cwasm_bytes = fs::metadata(&cwasm_path)?.len() as usize;
         let t_load = Instant::now();
@@ -379,6 +391,48 @@ impl AotCache {
         ))
     }
 
+    pub fn load_from_file(
+        &self,
+        engine: &Engine,
+        name: &str,
+        wasm_path: &Path,
+    ) -> Result<(Component, AotLoadStats)> {
+        let Some(cache_dir) = &self.dir else {
+            let bytes = fs::read(wasm_path).with_context(|| format!("read wasm {wasm_path:?}"))?;
+            return Self::compile_uncached(engine, name, &bytes);
+        };
+
+        // Fast path: 1 stat syscall against our 0700 UID-trusted stat index (zero .wasm file reads!).
+        let (fp_opt, fast_hit) = self.try_fast_stat_key(cache_dir, wasm_path);
+        let (key, wasm_bytes_len, used_fast_path) = if let Some((k, len)) = fast_hit {
+            (k, len, true)
+        } else {
+            let (k, len) = self.cache_key_from_file(wasm_path)?;
+            (k, len, false)
+        };
+
+        let res = self.load_or_compile_cached(
+            engine,
+            cache_dir,
+            name,
+            &key,
+            wasm_bytes_len,
+            || {
+                fs::read(wasm_path)
+                    .with_context(|| format!("read wasm {wasm_path:?}"))
+                    .map(Cow::Owned)
+            },
+        )?;
+
+        if !used_fast_path
+            && let Some(fp) = fp_opt.or_else(|| Self::stat_fingerprint(wasm_path))
+        {
+            self.write_stat_index(cache_dir, wasm_path, &fp, &key);
+        }
+
+        Ok(res)
+    }
+
     pub fn load_from_bytes(
         &self,
         engine: &Engine,
@@ -386,66 +440,13 @@ impl AotCache {
         wasm_bytes: &[u8],
     ) -> Result<(Component, AotLoadStats)> {
         let Some(cache_dir) = &self.dir else {
-            let t0 = Instant::now();
-            let comp = Component::new(engine, wasm_bytes)
-                .with_context(|| format!("compile component {name}"))?;
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            return Ok((
-                comp,
-                AotLoadStats {
-                    name: name.to_string(),
-                    wasm_bytes: wasm_bytes.len(),
-                    cwasm_bytes: 0,
-                    cache_hit: false,
-                    compile_ms: Some(ms),
-                    load_ms: ms,
-                },
-            ));
+            return Self::compile_uncached(engine, name, wasm_bytes);
         };
 
         let key = self.cache_key_from_bytes(wasm_bytes);
-        let cwasm_path = cache_dir.join(format!("{key}.cwasm"));
-
-        let (cache_hit, compile_ms) = if Self::is_trusted_cache_file(&cwasm_path) {
-            (true, None)
-        } else {
-            let t0 = Instant::now();
-            let compiled = engine
-                .precompile_component(wasm_bytes)
-                .with_context(|| format!("precompile component {name}"))?;
-            let tmp_path = cache_dir.join(format!(
-                "{key}.cwasm.tmp.{}.{}",
-                std::process::id(),
-                t0.elapsed().as_nanos()
-            ));
-            fs::write(&tmp_path, &compiled)?;
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-            }
-            fs::rename(&tmp_path, &cwasm_path)?;
-            (false, Some(t0.elapsed().as_secs_f64() * 1000.0))
-        };
-
-        let cwasm_bytes = fs::metadata(&cwasm_path)?.len() as usize;
-        let t_load = Instant::now();
-        // SAFETY: `cwasm_path` resides in our 0700 UID-owned private cache directory and was
-        // precompiled by this exact Wasmtime version, target triple, and engine config tag.
-        let component = unsafe { Component::deserialize_file(engine, &cwasm_path) }
-            .with_context(|| format!("deserialize_file {cwasm_path:?}"))?;
-        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-
-        Ok((
-            component,
-            AotLoadStats {
-                name: name.to_string(),
-                wasm_bytes: wasm_bytes.len(),
-                cwasm_bytes,
-                cache_hit,
-                compile_ms,
-                load_ms,
-            },
-        ))
+        self.load_or_compile_cached(engine, cache_dir, name, &key, wasm_bytes.len(), || {
+            Ok(Cow::Borrowed(wasm_bytes))
+        })
     }
 }
 

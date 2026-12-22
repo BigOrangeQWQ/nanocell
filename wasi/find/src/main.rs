@@ -1,4 +1,3 @@
-use globset::{GlobBuilder, GlobMatcher};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -34,8 +33,8 @@ enum SizeCmp {
 enum Expr {
     True,
     False,
-    Name(GlobMatcher),
-    Path(GlobMatcher),
+    Name(String, bool),
+    Path(String, bool),
     Type(FileTypeFilter),
     Empty,
     Size(SizeCmp),
@@ -71,14 +70,102 @@ struct Options {
     expr: Expr,
 }
 
-fn build_glob(pattern: &str, case_insensitive: bool, literal_sep: bool) -> Result<GlobMatcher, String> {
-    GlobBuilder::new(pattern)
-        .case_insensitive(case_insensitive)
-        .literal_separator(literal_sep)
-        .backslash_escape(true)
-        .build()
-        .map(|g| g.compile_matcher())
-        .map_err(|e| format!("invalid pattern '{pattern}': {e}"))
+#[inline]
+fn fold_char(c: char, ci: bool) -> char {
+    if ci { c.to_ascii_lowercase() } else { c }
+}
+
+fn match_char_class(p: &[char], mut i: usize, ch: char, ci: bool) -> Option<(bool, usize)> {
+    let ch = fold_char(ch, ci);
+    let negate = matches!(p.get(i), Some('!' | '^'));
+    if negate {
+        i += 1;
+    }
+    let start = i;
+    let mut matched = false;
+    while i < p.len() {
+        if p[i] == ']' && i > start {
+            return Some((matched ^ negate, i + 1));
+        }
+        let lo = if p[i] == '\\' && i + 1 < p.len() {
+            i += 1;
+            p[i]
+        } else {
+            p[i]
+        };
+        i += 1;
+        if i + 1 < p.len() && p[i] == '-' && p[i + 1] != ']' {
+            i += 1;
+            let hi = if p[i] == '\\' && i + 1 < p.len() {
+                i += 1;
+                p[i]
+            } else {
+                p[i]
+            };
+            i += 1;
+            if ch >= fold_char(lo, ci) && ch <= fold_char(hi, ci) {
+                matched = true;
+            }
+        } else if fold_char(lo, ci) == ch {
+            matched = true;
+        }
+    }
+    None
+}
+
+fn wildmatch(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+            continue;
+        }
+        if pi < p.len() && p[pi] == '?' {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if pi < p.len() && p[pi] == '[' {
+            if let Some((ok, next_pi)) = match_char_class(&p, pi + 1, t[ti], case_insensitive) {
+                if ok {
+                    pi = next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if t[ti] == '[' {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        } else if pi < p.len() {
+            let (pc, step) = if p[pi] == '\\' && pi + 1 < p.len() {
+                (p[pi + 1], 2)
+            } else {
+                (p[pi], 1)
+            };
+            if fold_char(pc, case_insensitive) == fold_char(t[ti], case_insensitive) {
+                pi += step;
+                ti += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn parse_size(raw: &str) -> Result<SizeCmp, String> {
@@ -131,6 +218,11 @@ impl<'a> Parser<'a> {
         tok
     }
 
+    fn require_arg(&mut self, flag: &str) -> Result<&'a str, String> {
+        self.next()
+            .ok_or_else(|| format!("missing argument to `{flag}'"))
+    }
+
     fn parse_comma(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_or()?;
         while self.peek() == Some(",") {
@@ -156,12 +248,10 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 None | Some(")" | "-o" | "-or" | ",") => break,
-                Some("-a" | "-and") => {
-                    self.next();
-                    let right = self.parse_not()?;
-                    left = Expr::And(Box::new(left), Box::new(right));
-                }
-                Some(_) => {
+                Some(tok) => {
+                    if matches!(tok, "-a" | "-and") {
+                        self.next();
+                    }
                     let right = self.parse_not()?;
                     left = Expr::And(Box::new(left), Box::new(right));
                 }
@@ -191,24 +281,16 @@ impl<'a> Parser<'a> {
                 }
                 Ok(expr)
             }
-            "-maxdepth" => {
-                let val = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-maxdepth'".to_string())?;
+            "-maxdepth" | "-mindepth" => {
+                let val = self.require_arg(tok)?;
                 let n: usize = val
                     .parse()
-                    .map_err(|_| format!("invalid argument `{val}' to `-maxdepth'"))?;
-                self.max_depth = Some(n);
-                Ok(Expr::True)
-            }
-            "-mindepth" => {
-                let val = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-mindepth'".to_string())?;
-                let n: usize = val
-                    .parse()
-                    .map_err(|_| format!("invalid argument `{val}' to `-mindepth'"))?;
-                self.min_depth = Some(n);
+                    .map_err(|_| format!("invalid argument `{val}' to `{tok}'"))?;
+                if tok == "-maxdepth" {
+                    self.max_depth = Some(n);
+                } else {
+                    self.min_depth = Some(n);
+                }
                 Ok(Expr::True)
             }
             "-depth" => {
@@ -219,35 +301,17 @@ impl<'a> Parser<'a> {
                 self.follow_links = true;
                 Ok(Expr::True)
             }
-            "-name" => {
-                let pat = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-name'".to_string())?;
-                Ok(Expr::Name(build_glob(pat, false, false)?))
-            }
-            "-iname" => {
-                let pat = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-iname'".to_string())?;
-                Ok(Expr::Name(build_glob(pat, true, false)?))
-            }
-            "-path" | "-wholename" => {
-                let pat = self
-                    .next()
-                    .ok_or_else(|| format!("missing argument to `{tok}'"))?;
-                Ok(Expr::Path(build_glob(pat, false, false)?))
-            }
-            "-ipath" | "-iwholename" => {
-                let pat = self
-                    .next()
-                    .ok_or_else(|| format!("missing argument to `{tok}'"))?;
-                Ok(Expr::Path(build_glob(pat, true, false)?))
+            "-name" | "-iname" | "-path" | "-wholename" | "-ipath" | "-iwholename" => {
+                let pat = self.require_arg(tok)?.to_string();
+                let ci = tok.starts_with("-i");
+                Ok(if matches!(tok, "-name" | "-iname") {
+                    Expr::Name(pat, ci)
+                } else {
+                    Expr::Path(pat, ci)
+                })
             }
             "-type" => {
-                let val = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-type'".to_string())?;
-                let t = match val {
+                let t = match self.require_arg(tok)? {
                     "f" => FileTypeFilter::File,
                     "d" => FileTypeFilter::Dir,
                     "l" => FileTypeFilter::Symlink,
@@ -256,12 +320,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Type(t))
             }
             "-empty" => Ok(Expr::Empty),
-            "-size" => {
-                let val = self
-                    .next()
-                    .ok_or_else(|| "missing argument to `-size'".to_string())?;
-                Ok(Expr::Size(parse_size(val)?))
-            }
+            "-size" => Ok(Expr::Size(parse_size(self.require_arg(tok)?)?)),
             "-true" => Ok(Expr::True),
             "-false" => Ok(Expr::False),
             "-print" => Ok(Expr::Print),
@@ -325,10 +384,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     } else {
         let parsed = parser.parse_comma()?;
         if parser.pos < expr_tokens.len() {
-            return Err(format!(
-                "unexpected token `{}'",
-                expr_tokens[parser.pos]
-            ));
+            return Err(format!("unexpected token `{}'", expr_tokens[parser.pos]));
         }
         if parsed.has_action() {
             parsed
@@ -355,90 +411,91 @@ fn entry_basename(path: &Path) -> String {
     }
 }
 
-fn eval_expr(
-    expr: &Expr,
-    entry: &DirEntry,
-    display_path: &str,
-    stdout: &mut dyn Write,
-    pruned: &mut bool,
-    had_err: &mut bool,
-) -> bool {
-    match expr {
-        Expr::True => true,
-        Expr::False => false,
-        Expr::Name(glob) => {
-            let base = entry_basename(entry.path());
-            glob.is_match(&base)
-        }
-        Expr::Path(glob) => glob.is_match(display_path),
-        Expr::Type(expected) => {
-            let ft = entry.file_type();
-            match expected {
-                FileTypeFilter::File => ft.is_file(),
-                FileTypeFilter::Dir => ft.is_dir(),
-                FileTypeFilter::Symlink => ft.is_symlink(),
+struct EvalCtx<'a> {
+    entry: &'a DirEntry,
+    display_path: &'a str,
+    stdout: &'a mut dyn Write,
+    pruned: bool,
+    had_err: &'a mut bool,
+}
+
+impl EvalCtx<'_> {
+    fn eval(&mut self, expr: &Expr) -> bool {
+        match expr {
+            Expr::True => true,
+            Expr::False => false,
+            Expr::Name(pat, ci) => wildmatch(pat, &entry_basename(self.entry.path()), *ci),
+            Expr::Path(pat, ci) => wildmatch(pat, self.display_path, *ci),
+            Expr::Type(expected) => {
+                let ft = self.entry.file_type();
+                match expected {
+                    FileTypeFilter::File => ft.is_file(),
+                    FileTypeFilter::Dir => ft.is_dir(),
+                    FileTypeFilter::Symlink => ft.is_symlink(),
+                }
             }
-        }
-        Expr::Empty => {
-            let ft = entry.file_type();
-            if ft.is_dir() {
-                fs::read_dir(entry.path())
-                    .map(|mut rd| rd.next().is_none())
-                    .unwrap_or(false)
-            } else if ft.is_file() {
-                entry.metadata().map(|m| m.len() == 0).unwrap_or(false)
-            } else {
-                false
+            Expr::Empty => {
+                let ft = self.entry.file_type();
+                if ft.is_dir() {
+                    fs::read_dir(self.entry.path())
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false)
+                } else if ft.is_file() {
+                    self.entry
+                        .metadata()
+                        .map(|m| m.len() == 0)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
             }
-        }
-        Expr::Size(cmp) => {
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            match *cmp {
-                SizeCmp::Less(n) => len < n,
-                SizeCmp::Exact(n) => len == n,
-                SizeCmp::Greater(n) => len > n,
+            Expr::Size(cmp) => {
+                let len = self.entry.metadata().map(|m| m.len()).unwrap_or(0);
+                match *cmp {
+                    SizeCmp::Less(n) => len < n,
+                    SizeCmp::Exact(n) => len == n,
+                    SizeCmp::Greater(n) => len > n,
+                }
             }
-        }
-        Expr::Print => {
-            let _ = writeln!(stdout, "{display_path}");
-            true
-        }
-        Expr::Print0 => {
-            let _ = write!(stdout, "{display_path}\0");
-            true
-        }
-        Expr::Prune => {
-            if entry.file_type().is_dir() {
-                *pruned = true;
-            }
-            true
-        }
-        Expr::Delete => {
-            let res = if entry.file_type().is_dir() {
-                fs::remove_dir(entry.path())
-            } else {
-                fs::remove_file(entry.path())
-            };
-            if let Err(e) = res {
-                let _ = writeln!(io::stderr(), "find: cannot delete '{display_path}': {e}");
-                *had_err = true;
-                false
-            } else {
+            Expr::Print => {
+                let _ = writeln!(self.stdout, "{}", self.display_path);
                 true
             }
-        }
-        Expr::Not(inner) => !eval_expr(inner, entry, display_path, stdout, pruned, had_err),
-        Expr::And(a, b) => {
-            eval_expr(a, entry, display_path, stdout, pruned, had_err)
-                && eval_expr(b, entry, display_path, stdout, pruned, had_err)
-        }
-        Expr::Or(a, b) => {
-            eval_expr(a, entry, display_path, stdout, pruned, had_err)
-                || eval_expr(b, entry, display_path, stdout, pruned, had_err)
-        }
-        Expr::Comma(a, b) => {
-            let _ = eval_expr(a, entry, display_path, stdout, pruned, had_err);
-            eval_expr(b, entry, display_path, stdout, pruned, had_err)
+            Expr::Print0 => {
+                let _ = write!(self.stdout, "{}\0", self.display_path);
+                true
+            }
+            Expr::Prune => {
+                if self.entry.file_type().is_dir() {
+                    self.pruned = true;
+                }
+                true
+            }
+            Expr::Delete => {
+                let res = if self.entry.file_type().is_dir() {
+                    fs::remove_dir(self.entry.path())
+                } else {
+                    fs::remove_file(self.entry.path())
+                };
+                if let Err(e) = res {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "find: cannot delete '{}': {e}",
+                        self.display_path
+                    );
+                    *self.had_err = true;
+                    false
+                } else {
+                    true
+                }
+            }
+            Expr::Not(inner) => !self.eval(inner),
+            Expr::And(a, b) => self.eval(a) && self.eval(b),
+            Expr::Or(a, b) => self.eval(a) || self.eval(b),
+            Expr::Comma(a, b) => {
+                let _ = self.eval(a);
+                self.eval(b)
+            }
         }
     }
 }
@@ -468,16 +525,15 @@ fn run() -> Result<i32, String> {
                         }
                     }
                     let display_path = entry.path().to_string_lossy().into_owned();
-                    let mut pruned = false;
-                    let _ = eval_expr(
-                        &opts.expr,
-                        &entry,
-                        &display_path,
-                        &mut stdout,
-                        &mut pruned,
-                        &mut had_err,
-                    );
-                    if pruned && !opts.depth_first {
+                    let mut ctx = EvalCtx {
+                        entry: &entry,
+                        display_path: &display_path,
+                        stdout: &mut stdout,
+                        pruned: false,
+                        had_err: &mut had_err,
+                    };
+                    let _ = ctx.eval(&opts.expr);
+                    if ctx.pruned && !opts.depth_first {
                         iter.skip_current_dir();
                     }
                 }

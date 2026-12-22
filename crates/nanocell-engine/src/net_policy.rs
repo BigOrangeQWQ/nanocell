@@ -20,8 +20,9 @@ use http::{Request, Response};
 use http_body::Body;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use wasmtime_wasi_http::io::TokioIo;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody};
 
 const MAX_TRACKED_BLOCKED_TARGETS: usize = 32;
@@ -78,47 +79,33 @@ impl IpCidr {
         let ip: IpAddr = ip_part
             .parse()
             .map_err(|_| format!("invalid IP address in CIDR '{trimmed}'"))?;
+        let parse_prefix = |max: u8, label: &str| -> Result<u8, String> {
+            let prefix = match prefix_part {
+                Some(p) => p
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid {label} prefix in CIDR '{trimmed}'"))?,
+                None => max,
+            };
+            if prefix > max {
+                return Err(format!("{label} prefix out of range (0..={max}) in '{trimmed}'"));
+            }
+            Ok(prefix)
+        };
         match ip {
             IpAddr::V4(v4) => {
-                let prefix = match prefix_part {
-                    Some(p) => p
-                        .parse::<u8>()
-                        .map_err(|_| format!("invalid IPv4 prefix in CIDR '{trimmed}'"))?,
-                    None => 32,
-                };
-                if prefix > 32 {
-                    return Err(format!("IPv4 prefix out of range (0..=32) in '{trimmed}'"));
-                }
-                let mask = if prefix == 0 {
-                    0u32
-                } else {
-                    u32::MAX << (32 - prefix)
-                };
-                let network = u32::from(v4) & mask;
+                let prefix = parse_prefix(32, "IPv4")?;
+                let mask = if prefix == 0 { 0u32 } else { u32::MAX << (32 - prefix) };
                 Ok(Self::V4 {
-                    network,
+                    network: u32::from(v4) & mask,
                     mask,
                     prefix,
                 })
             }
             IpAddr::V6(v6) => {
-                let prefix = match prefix_part {
-                    Some(p) => p
-                        .parse::<u8>()
-                        .map_err(|_| format!("invalid IPv6 prefix in CIDR '{trimmed}'"))?,
-                    None => 128,
-                };
-                if prefix > 128 {
-                    return Err(format!("IPv6 prefix out of range (0..=128) in '{trimmed}'"));
-                }
-                let mask = if prefix == 0 {
-                    0u128
-                } else {
-                    u128::MAX << (128 - prefix)
-                };
-                let network = u128::from(v6) & mask;
+                let prefix = parse_prefix(128, "IPv6")?;
+                let mask = if prefix == 0 { 0u128 } else { u128::MAX << (128 - prefix) };
                 Ok(Self::V6 {
-                    network,
+                    network: u128::from(v6) & mask,
                     mask,
                     prefix,
                 })
@@ -149,19 +136,6 @@ impl fmt::Display for IpCidr {
                 network, prefix, ..
             } => write!(f, "{}/{prefix}", Ipv6Addr::from(network)),
         }
-    }
-}
-
-impl Serialize for IpCidr {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-impl<'de> Deserialize<'de> for IpCidr {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::parse(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -226,18 +200,26 @@ impl fmt::Display for DomainPattern {
     }
 }
 
-impl Serialize for DomainPattern {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.raw)
-    }
+macro_rules! impl_str_serde {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl Serialize for $ty {
+                fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                    s.serialize_str(&self.to_string())
+                }
+            }
+
+            impl<'de> Deserialize<'de> for $ty {
+                fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                    let raw = String::deserialize(d)?;
+                    Self::parse(&raw).map_err(serde::de::Error::custom)
+                }
+            }
+        )+
+    };
 }
 
-impl<'de> Deserialize<'de> for DomainPattern {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::parse(&s).map_err(serde::de::Error::custom)
-    }
-}
+impl_str_serde!(IpCidr, DomainPattern);
 
 /// Outbound network access control configuration shared across WASI HTTP and in-process runtimes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,7 +357,8 @@ impl NetworkPolicy {
         host: &str,
         port: u16,
     ) -> Result<Vec<SocketAddr>, HttpError> {
-        self.resolve_and_validate_tracked(host, port, None).await
+        self.resolve_and_validate_tracked(host, port, None, false)
+            .await
     }
 
     async fn resolve_and_validate_tracked(
@@ -383,6 +366,7 @@ impl NetworkPolicy {
         host: &str,
         port: u16,
         tracker: Option<&NetworkBlockTracker>,
+        allow_unresolved_dns: bool,
     ) -> Result<Vec<SocketAddr>, HttpError> {
         let target = format_target_authority(host, port);
         let record_err = |reason: NetworkDeniedReason| -> HttpError {
@@ -399,11 +383,22 @@ impl NetworkPolicy {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
 
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
-            .await
-            .map_err(|_| HttpError::DestinationNotFound)?
-            .collect();
-        if addrs.is_empty() {
+        let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((clean, port)).await {
+            Ok(iter) => iter.collect(),
+            Err(_) if allow_unresolved_dns => {
+                if self.default_deny && !domain_allowed {
+                    return Err(record_err(NetworkDeniedReason::NotAllowlisted(
+                        host.to_string(),
+                    )));
+                }
+                // When using an upstream proxy, local DNS may not resolve external hosts;
+                // domain deny/allow rules above still apply, while proxy-side DNS/SSRF
+                // isolation must be enforced by the proxy.
+                return Ok(Vec::new());
+            }
+            Err(_) => return Err(HttpError::DestinationNotFound),
+        };
+        if addrs.is_empty() && !allow_unresolved_dns {
             return Err(HttpError::DestinationNotFound);
         }
         for addr in &addrs {
@@ -529,66 +524,6 @@ trait TokioStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {
 }
 impl<T> TokioStream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
 
-/// Minimal adapter bridging `tokio::io::{AsyncRead, AsyncWrite}` to `hyper::rt::{Read, Write}`.
-struct HyperTokioIo<T> {
-    inner: T,
-}
-
-impl<T> HyperTokioIo<T> {
-    fn new(inner: T) -> Self {
-        Self { inner }
-    }
-}
-
-impl<T: AsyncRead + Unpin> hyper::rt::Read for HyperTokioIo<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        // SAFETY: `buf.as_mut()` exposes the uninitialized tail of hyper's read buffer;
-        // `tokio::io::ReadBuf::uninit` only writes into that slice and advances `filled`
-        // strictly by the number of initialized bytes written by `poll_read`.
-        let n = unsafe {
-            let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
-            match Pin::new(&mut self.inner).poll_read(cx, &mut tbuf) {
-                Poll::Ready(Ok(())) => tbuf.filled().len(),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        };
-        // SAFETY: `n` bytes were initialized by `AsyncRead::poll_read`.
-        unsafe {
-            buf.advance(n);
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<T: AsyncWrite + Unpin> hyper::rt::Write for HyperTokioIo<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 struct ParsedProxy {
     host: String,
     port: u16,
@@ -597,36 +532,17 @@ struct ParsedProxy {
 
 fn parse_http_proxy(raw: &str) -> Result<ParsedProxy, HttpError> {
     let uri: http::Uri = raw.trim().parse().map_err(|_| HttpError::HttpRequestDenied)?;
-    let scheme = uri.scheme().map(|s| s.as_str()).unwrap_or("http");
+    let scheme = uri.scheme_str().unwrap_or("http");
     if !scheme.eq_ignore_ascii_case("http") {
         return Err(HttpError::HttpRequestDenied);
     }
     let authority = uri.authority().ok_or(HttpError::HttpRequestDenied)?;
-    let auth_str = authority.as_str();
-    let (userinfo, hostport) = match auth_str.rsplit_once('@') {
-        Some((u, hp)) => (Some(u), hp),
-        None => (None, auth_str),
-    };
-    let (host, port) = if hostport.starts_with('[') {
-        if let Some(end) = hostport.find(']') {
-            let h = &hostport[1..end];
-            let p = hostport[end + 1..]
-                .strip_prefix(':')
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(8080);
-            (h.to_string(), p)
-        } else {
-            return Err(HttpError::HttpRequestDenied);
-        }
-    } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
-        let p = p_str
-            .parse::<u16>()
-            .map_err(|_| HttpError::HttpRequestDenied)?;
-        (h.to_string(), p)
-    } else {
-        (hostport.to_string(), 8080)
-    };
-    let basic_auth = userinfo
+    let host = strip_brackets(authority.host()).to_string();
+    let port = authority.port_u16().unwrap_or(8080);
+    let basic_auth = authority
+        .as_str()
+        .rsplit_once('@')
+        .map(|(u, _)| u)
         .filter(|u| !u.is_empty())
         .map(|u| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(u)));
     Ok(ParsedProxy {
@@ -679,26 +595,13 @@ async fn establish_http_connect_tunnel(
         max_bytes: usize,
     ) -> Result<String, HttpError> {
         let mut buf = Vec::new();
-        loop {
-            let available = reader.fill_buf().await.map_err(HttpError::Connect)?;
-            if available.is_empty() {
-                break;
-            }
-            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                let take = pos + 1;
-                if buf.len() + take > max_bytes {
-                    return Err(HttpError::HttpProtocolError);
-                }
-                buf.extend_from_slice(&available[..take]);
-                reader.consume(take);
-                break;
-            }
-            if buf.len() + available.len() > max_bytes {
-                return Err(HttpError::HttpProtocolError);
-            }
-            buf.extend_from_slice(available);
-            let consumed = available.len();
-            reader.consume(consumed);
+        (&mut *reader)
+            .take((max_bytes + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .await
+            .map_err(HttpError::Connect)?;
+        if buf.len() > max_bytes {
+            return Err(HttpError::HttpProtocolError);
         }
         String::from_utf8(buf).map_err(|_| HttpError::HttpProtocolError)
     }
@@ -829,81 +732,31 @@ pub async fn send_request_with_policy_tracked(
     // DNS resolution + policy validation + TCP/TLS/HTTP handshake are all bounded by `connect_timeout`.
     let tracker_ref = tracker.as_deref();
     let connect_fut = async {
-        let validated_addrs = match &proxy {
-            None => {
-                policy
-                    .resolve_and_validate_tracked(&host, port, tracker_ref)
-                    .await?
-            }
-            Some(_) => {
-                let record_err = |reason: NetworkDeniedReason| -> HttpError {
-                    if let Some(t) = tracker_ref {
-                        t.record(&target_authority, &reason);
-                    }
-                    denied_to_http_error(reason)
-                };
-                let domain_allowed = policy.check_domain(&host).map_err(&record_err)?;
-                let clean = strip_brackets(&host);
-                if let Ok(ip) = clean.parse::<IpAddr>() {
-                    policy.check_ip(ip, domain_allowed).map_err(&record_err)?;
-                } else {
-                    match tokio::net::lookup_host((clean, port)).await {
-                        Ok(addrs) => {
-                            for addr in addrs {
-                                policy
-                                    .check_ip(addr.ip(), domain_allowed)
-                                    .map_err(&record_err)?;
-                            }
-                        }
-                        Err(_) if policy.default_deny && !domain_allowed => {
-                            return Err(record_err(NetworkDeniedReason::NotAllowlisted(
-                                host.clone(),
-                            )));
-                        }
-                        Err(_) => {
-                            // shortcut: when using an upstream proxy, local DNS may not resolve
-                            // external hosts; domain deny/allow rules above still apply, while
-                            // proxy-side DNS resolution/SSRF isolation must be enforced by the proxy.
-                        }
-                    }
-                }
-                Vec::new()
-            }
-        };
+        let validated_addrs = policy
+            .resolve_and_validate_tracked(&host, port, tracker_ref, proxy.is_some())
+            .await?;
 
-        let stream: Box<dyn TokioStream> = match &proxy {
-            None => {
-                let tcp = connect_any(&validated_addrs).await?;
-                if use_tls {
-                    let connector = build_tls_connector()?;
-                    let server_name = tls_server_name_from_host(&host)?;
-                    connector
-                        .connect(server_name, tcp)
-                        .await
-                        .map_err(HttpError::Tls)?
-                        .boxed()
-                } else {
-                    tcp.boxed()
-                }
-            }
-            Some(p) if use_tls => {
-                let tunneled = establish_http_connect_tunnel(p, &target_authority).await?;
-                let connector = build_tls_connector()?;
-                let server_name = tls_server_name_from_host(&host)?;
-                connector
-                    .connect(server_name, tunneled)
-                    .await
-                    .map_err(HttpError::Tls)?
-                    .boxed()
-            }
+        let tcp = match &proxy {
+            None => connect_any(&validated_addrs).await?,
+            Some(p) if use_tls => establish_http_connect_tunnel(p, &target_authority).await?,
             Some(p) => TcpStream::connect((p.host.as_str(), p.port))
                 .await
-                .map_err(HttpError::Connect)?
-                .boxed(),
+                .map_err(HttpError::Connect)?,
+        };
+        let stream: Box<dyn TokioStream> = if use_tls {
+            let connector = build_tls_connector()?;
+            let server_name = tls_server_name_from_host(&host)?;
+            connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(HttpError::Tls)?
+                .boxed()
+        } else {
+            tcp.boxed()
         };
 
         hyper::client::conn::http1::Builder::new()
-            .handshake(HyperTokioIo::new(stream))
+            .handshake(TokioIo::new(stream))
             .await
             .map_err(HttpError::from)
     };
