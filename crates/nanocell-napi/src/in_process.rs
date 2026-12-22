@@ -81,7 +81,7 @@ pub(crate) type JsInProcessVfsTsfn = ThreadsafeFunction<
     true,
 >;
 
-fn parse_vfs_code(code: &str) -> VfsErrorCode {
+pub(crate) fn parse_vfs_code(code: &str) -> VfsErrorCode {
     match code {
         "ENOENT" => VfsErrorCode::Enoent,
         "EEXIST" => VfsErrorCode::Eexist,

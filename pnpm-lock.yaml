@@ -132,6 +132,9 @@ importers:
 
   packages/native:
     dependencies:
+      '@nanocell/toolbox':
+        specifier: workspace:*
+        version: link:../toolbox
       '@nanocell/vfs':
         specifier: workspace:*
         version: link:../vfs

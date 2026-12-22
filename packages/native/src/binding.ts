@@ -316,7 +316,6 @@ export interface NativeVfsHandle {
   mountBuiltinStdlib(): void;
   syncPtcTools(ptcToolsDir: string, specs: JsPtcToolSpec[]): void;
   syncPtcRegistry(ptcToolsDir: string, registry: NativePtcRegistryHandle): void;
-  syncVirtualBin(catalog: Record<string, string[]>): void;
   syncVirtualBinFromEngine(
     engine?: NativeEngineHandle,
     opts?: JsVirtualBinOptions
@@ -373,16 +372,6 @@ export interface NativeEngineHandle {
     opts?: JsRegisterWasmOptions
   ): JsAotLoadStats;
   registerWasip3Bytes(
-    cmdName: string,
-    wasmBytes: Buffer,
-    opts?: JsRegisterWasmOptions
-  ): Promise<JsAotLoadStats>;
-  registerWasmFile(
-    cmdName: string,
-    wasmPath: string,
-    opts?: JsRegisterWasmOptions
-  ): JsAotLoadStats;
-  registerWasmBytes(
     cmdName: string,
     wasmBytes: Buffer,
     opts?: JsRegisterWasmOptions
@@ -525,7 +514,6 @@ export interface JsMontyExecOptions {
   maxOutputBytes?: number;
   allowNetwork?: boolean;
   networkPolicyJson?: string;
-  wrapAsyncIife?: boolean;
   onStdoutChunk?: (chunk: Buffer) => void;
   onStderrChunk?: (chunk: Buffer) => void;
   ptcHandler?: (

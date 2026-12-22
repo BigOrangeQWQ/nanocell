@@ -80,7 +80,14 @@ for (let i = 0; i < argv.length; i++) {
   }
 }
 
-const hostTarget = detectHostTarget();
+let hostTarget = null;
+try {
+  hostTarget = detectHostTarget();
+} catch (err) {
+  if (!rustTarget) {
+    throw err;
+  }
+}
 const effectiveTarget = rustTarget ?? hostTarget;
 const info = TARGET_MAP[effectiveTarget];
 if (!info) {

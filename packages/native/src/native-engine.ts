@@ -1,6 +1,4 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { WASM_DIR } from '@nanocell/toolbox';
 import { VfsError } from '@nanocell/vfs';
 import {
   HostAbortedError,
@@ -229,15 +227,6 @@ export class NativeDeviceRegistryAdapter {
   }
 }
 
-function defaultWasmDir(): string {
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const bundledWasm = path.resolve(__dirname, '../wasm');
-  if (fs.existsSync(bundledWasm)) {
-    return bundledWasm;
-  }
-  return path.resolve(__dirname, '../../toolbox/wasm');
-}
-
 export type ToolboxMetadata = Readonly<{
   wasmFiles: readonly string[];
   coreutilsCommands: readonly string[];
@@ -282,7 +271,7 @@ export class NativeWasmEngine {
   constructor(opts: JsEngineOptions = {}) {
     const binding = loadNativeBinding();
     this.native = new binding.NativeEngine({
-      wasmDir: opts.wasmDir ?? defaultWasmDir(),
+      wasmDir: opts.wasmDir ?? WASM_DIR,
       aotCache: opts.aotCache ?? true,
       aotCacheDir: opts.aotCacheDir,
       epochTickMs: opts.epochTickMs ?? 10,

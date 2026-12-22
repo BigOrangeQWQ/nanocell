@@ -9,6 +9,8 @@ use nanocell_vfs::{
     create_default_device_registry,
 };
 
+use crate::in_process::parse_vfs_code;
+
 #[napi(object)]
 pub struct JsDeviceCallRequest {
     /// `"open"` | `"read"` | `"write"` | `"close"`
@@ -34,28 +36,6 @@ pub struct JsDeviceCallResponse {
 type JsDeviceTsfn =
     ThreadsafeFunction<JsDeviceCallRequest, JsDeviceCallResponse, JsDeviceCallRequest, Status, false, true>;
 
-fn parse_vfs_error_code(code: &str) -> VfsErrorCode {
-    match code {
-        "ENOENT" => VfsErrorCode::Enoent,
-        "EEXIST" => VfsErrorCode::Eexist,
-        "EISDIR" => VfsErrorCode::Eisdir,
-        "ENOTDIR" => VfsErrorCode::Enotdir,
-        "ENOTEMPTY" => VfsErrorCode::Enotempty,
-        "EINVAL" => VfsErrorCode::Einval,
-        "EACCES" => VfsErrorCode::Eacces,
-        "ENOSPC" => VfsErrorCode::Enospc,
-        "ELOOP" => VfsErrorCode::Eloop,
-        "EROFS" => VfsErrorCode::Erofs,
-        "ENAMETOOLONG" => VfsErrorCode::Enametoolong,
-        "EFBIG" => VfsErrorCode::Efbig,
-        "ENXIO" => VfsErrorCode::Enxio,
-        "EBADF" => VfsErrorCode::Ebadf,
-        "EPIPE" => VfsErrorCode::Epipe,
-        "EINTR" => VfsErrorCode::Eintr,
-        _ => VfsErrorCode::Eio,
-    }
-}
-
 fn call_js_device_sync(tsfn: &JsDeviceTsfn, req: JsDeviceCallRequest) -> VfsResult<JsDeviceCallResponse> {
     let (tx, rx) = mpsc::sync_channel::<Result<JsDeviceCallResponse>>(1);
     let status = tsfn.call_with_return_value(
@@ -78,7 +58,7 @@ fn call_js_device_sync(tsfn: &JsDeviceTsfn, req: JsDeviceCallRequest) -> VfsResu
         .map_err(|e| VfsError::new(VfsErrorCode::Eio, e.to_string()))?;
     if let Some(code) = &resp.error_code {
         return Err(VfsError::new(
-            parse_vfs_error_code(code),
+            parse_vfs_code(code),
             resp.error_message
                 .clone()
                 .unwrap_or_else(|| code.clone()),
@@ -210,7 +190,8 @@ pub struct NativeDeviceRegistry {
 
 impl NativeDeviceRegistry {
     pub(crate) fn snapshot_arc(&self) -> Arc<VirtualDeviceRegistry> {
-        Arc::new(self.inner.lock().unwrap().clone())
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::new(guard.clone())
     }
 }
 
@@ -246,7 +227,7 @@ impl NativeDeviceRegistry {
         });
         self.inner
             .lock()
-            .unwrap()
+            .map_err(|_| Error::new(Status::GenericFailure, "device registry lock poisoned"))?
             .register(&device_path, spec)
             .map(|_| ())
             .map_err(crate::vfs::vfs_err_to_napi)
@@ -256,7 +237,7 @@ impl NativeDeviceRegistry {
     pub fn unregister(&self, device_path: String) -> Result<bool> {
         self.inner
             .lock()
-            .unwrap()
+            .map_err(|_| Error::new(Status::GenericFailure, "device registry lock poisoned"))?
             .unregister(&device_path)
             .map_err(crate::vfs::vfs_err_to_napi)
     }

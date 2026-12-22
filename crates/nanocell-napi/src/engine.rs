@@ -323,7 +323,9 @@ pub(crate) fn make_batched_chunk_callback(
             let batcher = Arc::new(Mutex::new(MicroBatcher::new(f)));
             let batcher_cb = Arc::clone(&batcher);
             let cb: OutputChunkCallback = Arc::new(move |chunk: &[u8]| {
-                batcher_cb.lock().unwrap().push(chunk);
+                if let Ok(mut guard) = batcher_cb.lock() {
+                    guard.push(chunk);
+                }
             });
             (Some(cb), Some(batcher))
         }
@@ -411,6 +413,10 @@ impl NativeEngine {
         self.inner.engine()
     }
 
+    pub(crate) fn executor(&self) -> &Arc<CoreExecutor> {
+        &self.inner
+    }
+
     #[napi]
     pub fn list_commands(&self) -> Vec<String> {
         self.inner.engine().registry().list_commands()
@@ -487,28 +493,6 @@ impl NativeEngine {
             )
         })?;
         Ok(stats.into())
-    }
-
-    /// Backwards-compatible alias for [`Self::register_wasip3_file`].
-    #[napi]
-    pub fn register_wasm_file(
-        &self,
-        cmd_name: String,
-        wasm_path: String,
-        opts: Option<JsRegisterWasmOptions>,
-    ) -> Result<JsAotLoadStats> {
-        self.register_wasip3_file(cmd_name, wasm_path, opts)
-    }
-
-    /// Backwards-compatible alias for [`Self::register_wasip3_bytes`].
-    #[napi]
-    pub async fn register_wasm_bytes(
-        &self,
-        cmd_name: String,
-        wasm_bytes: Buffer,
-        opts: Option<JsRegisterWasmOptions>,
-    ) -> Result<JsAotLoadStats> {
-        self.register_wasip3_bytes(cmd_name, wasm_bytes, opts).await
     }
 
     /// Execute a bash script through `nanocell-core::CoreExecutor` over a Rust-resident `NativeVfs`.
@@ -617,7 +601,9 @@ impl NativeEngine {
             if audit_tsfn_opt.is_some() {
                 let events_cb = Arc::clone(&audit_events);
                 exec_opts.on_audit = Some(Arc::new(move |ev: EngineAuditEvent| {
-                    events_cb.lock().unwrap().push(ev.into());
+                    if let Ok(mut guard) = events_cb.lock() {
+                        guard.push(ev.into());
+                    }
                 }));
             }
             exec_opts.host_handler = make_host_handler(o.host_handler);
@@ -651,20 +637,22 @@ impl NativeEngine {
         // Await delivery of final micro-batched chunks and audit events on V8's main thread
         // BEFORE resolving the `execBash` Promise so callers always see complete streaming & audit state.
         if let Some(b) = stdout_batcher {
-            let pending = b.lock().unwrap().take_flush();
+            let pending = b.lock().ok().and_then(|mut g| g.take_flush());
             if let Some((tsfn, batch)) = pending {
                 let _ = tsfn.call_async(Buffer::from(batch)).await;
             }
         }
         if let Some(b) = stderr_batcher {
-            let pending = b.lock().unwrap().take_flush();
+            let pending = b.lock().ok().and_then(|mut g| g.take_flush());
             if let Some((tsfn, batch)) = pending {
                 let _ = tsfn.call_async(Buffer::from(batch)).await;
             }
         }
         if let Some((audit_tsfn, events)) = pending_audit {
-            let drained: Vec<JsEngineAuditEvent> =
-                std::mem::take(&mut *events.lock().unwrap());
+            let drained: Vec<JsEngineAuditEvent> = events
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
             for ev in drained {
                 let _ = audit_tsfn.call_async(ev).await;
             }

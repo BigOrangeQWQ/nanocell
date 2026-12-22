@@ -414,10 +414,6 @@ export class NativeVfsAdapter implements InodeVfs {
     wrapVfs(() => this.native.syncPtcRegistry(ptcToolsDir, registry));
   }
 
-  syncVirtualBin(catalog: Record<string, string[]>): void {
-    wrapVfs(() => this.native.syncVirtualBin(catalog));
-  }
-
   syncVirtualBinFromEngine(
     engine?: NativeEngineHandle,
     opts?: JsVirtualBinOptions
