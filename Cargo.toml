@@ -44,6 +44,7 @@ encoding_rs = "0.8"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 diffy = "0.5"
 bigdecimal = "0.4"
+csv = "1"
 
 [profile.release]
 opt-level = 3

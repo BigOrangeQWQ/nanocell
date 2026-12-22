@@ -110,48 +110,15 @@ fn csv_escape(s: &str) -> String {
 }
 
 fn parse_csv_rows(input: &str, delim: char) -> Vec<Vec<String>> {
+    let delim_byte = if delim.is_ascii() { delim as u8 } else { b',' };
+    let mut rdr = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delim_byte)
+        .from_reader(input.as_bytes());
     let mut rows = Vec::new();
-    let mut cur_row = Vec::new();
-    let mut cur_field = String::new();
-    let mut in_quotes = false;
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_quotes {
-            if ch == '"' {
-                if i + 1 < chars.len() && chars[i + 1] == '"' {
-                    cur_field.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_quotes = false;
-            } else {
-                cur_field.push(ch);
-            }
-        } else if ch == '"' && cur_field.is_empty() {
-            in_quotes = true;
-        } else if ch == delim {
-            cur_row.push(std::mem::take(&mut cur_field));
-        } else if ch == '\r' {
-            if i + 1 < chars.len() && chars[i + 1] == '\n' {
-                i += 1;
-            }
-            cur_row.push(std::mem::take(&mut cur_field));
-            rows.push(std::mem::take(&mut cur_row));
-        } else if ch == '\n' {
-            cur_row.push(std::mem::take(&mut cur_field));
-            rows.push(std::mem::take(&mut cur_row));
-        } else {
-            cur_field.push(ch);
-        }
-        i += 1;
-    }
-
-    if !cur_field.is_empty() || !cur_row.is_empty() {
-        cur_row.push(cur_field);
-        rows.push(cur_row);
+    for rec in rdr.records().flatten() {
+        rows.push(rec.iter().map(|s| s.to_string()).collect());
     }
     rows
 }
