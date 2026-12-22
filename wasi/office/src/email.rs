@@ -1,14 +1,14 @@
 use std::io::{Cursor, Read};
 
-use base64::Engine as _;
 use lexopt::prelude::*;
+use mail_builder::MessageBuilder;
+use mail_builder::headers::address::Address;
 use mail_parser::{AddressList, MessageParser, PartKind};
 use serde::Serialize;
 
 use crate::docconv::html_to_markdown;
 use crate::util::{
-    decode_utf16le, lexopt_next_str, lexopt_val_str, parse_file_and_json, parse_file_and_out,
-    read_input_bytes, write_bytes_output, write_json_output, write_text_output,
+    decode_utf16le, read_input_bytes, write_bytes_output, write_json_output, write_text_output,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,24 +139,22 @@ fn decode_charset(bytes: &[u8]) -> String {
     }
 }
 
-fn decode_utf16le_trimmed(bytes: &[u8]) -> String {
-    decode_utf16le(bytes).trim_end_matches('\0').to_string()
+fn read_cfb_stream(comp: &mut cfb::CompoundFile<Cursor<&[u8]>>, path: &str) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    comp.open_stream(path).ok()?.read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
-fn read_cfb_prop_str(comp: &mut cfb::CompoundFile<Cursor<&[u8]>>, prop_hex: &str) -> Option<String> {
-    let unicode_name = format!("__substg1.0_{prop_hex}001F");
-    if let Ok(mut s) = comp.open_stream(&unicode_name) {
-        let mut buf = Vec::new();
-        if s.read_to_end(&mut buf).is_ok() {
-            return Some(decode_utf16le_trimmed(&buf));
-        }
+fn read_cfb_prop_str(
+    comp: &mut cfb::CompoundFile<Cursor<&[u8]>>,
+    prefix: &str,
+    prop_hex: &str,
+) -> Option<String> {
+    if let Some(buf) = read_cfb_stream(comp, &format!("{prefix}__substg1.0_{prop_hex}001F")) {
+        return Some(decode_utf16le(&buf).trim_end_matches('\0').to_string());
     }
-    let ansi_name = format!("__substg1.0_{prop_hex}001E");
-    if let Ok(mut s) = comp.open_stream(&ansi_name) {
-        let mut buf = Vec::new();
-        if s.read_to_end(&mut buf).is_ok() {
-            return Some(decode_charset(&buf).trim_end_matches('\0').to_string());
-        }
+    if let Some(buf) = read_cfb_stream(comp, &format!("{prefix}__substg1.0_{prop_hex}001E")) {
+        return Some(decode_charset(&buf).trim_end_matches('\0').to_string());
     }
     None
 }
@@ -165,10 +163,10 @@ fn parse_msg(bytes: &[u8]) -> Result<ParsedEmail, String> {
     let mut comp = cfb::CompoundFile::open(Cursor::new(bytes))
         .map_err(|e| format!("invalid Outlook .msg file: {e}"))?;
 
-    let subject = read_cfb_prop_str(&mut comp, "0037").unwrap_or_default();
-    let sender_name = read_cfb_prop_str(&mut comp, "0C1A").unwrap_or_default();
-    let sender_email = read_cfb_prop_str(&mut comp, "0C1F")
-        .or_else(|| read_cfb_prop_str(&mut comp, "0065"))
+    let subject = read_cfb_prop_str(&mut comp, "", "0037").unwrap_or_default();
+    let sender_name = read_cfb_prop_str(&mut comp, "", "0C1A").unwrap_or_default();
+    let sender_email = read_cfb_prop_str(&mut comp, "", "0C1F")
+        .or_else(|| read_cfb_prop_str(&mut comp, "", "0065"))
         .unwrap_or_default();
     let from = match (sender_name.is_empty(), sender_email.is_empty()) {
         (false, false) => format!("{sender_name} <{sender_email}>"),
@@ -176,10 +174,10 @@ fn parse_msg(bytes: &[u8]) -> Result<ParsedEmail, String> {
         (true, false) => sender_email,
         (true, true) => String::new(),
     };
-    let to = read_cfb_prop_str(&mut comp, "0E04").unwrap_or_default();
-    let cc = read_cfb_prop_str(&mut comp, "0E03").filter(|s| !s.is_empty());
-    let mut text_body = read_cfb_prop_str(&mut comp, "1000").unwrap_or_default();
-    let html_body = read_cfb_prop_str(&mut comp, "1013");
+    let to = read_cfb_prop_str(&mut comp, "", "0E04").unwrap_or_default();
+    let cc = read_cfb_prop_str(&mut comp, "", "0E03").filter(|s| !s.is_empty());
+    let mut text_body = read_cfb_prop_str(&mut comp, "", "1000").unwrap_or_default();
+    let html_body = read_cfb_prop_str(&mut comp, "", "1013");
     if text_body.trim().is_empty()
         && let Some(ref html) = html_body
     {
@@ -194,33 +192,17 @@ fn parse_msg(bytes: &[u8]) -> Result<ParsedEmail, String> {
         .collect();
     let mut attachments = Vec::new();
     for dir in attach_dirs {
-        let base = dir.trim_end_matches('/');
-        let fname = read_cfb_prop_str(&mut comp, &format!("{base}/__substg1.0_3707")[12..])
-            .or_else(|| {
-                let p1 = format!("{base}/__substg1.0_3707001F");
-                let p2 = format!("{base}/__substg1.0_3704001F");
-                for p in [p1, p2] {
-                    if let Ok(mut s) = comp.open_stream(&p) {
-                        let mut b = Vec::new();
-                        if s.read_to_end(&mut b).is_ok() {
-                            return Some(decode_utf16le_trimmed(&b));
-                        }
-                    }
-                }
-                None
-            })
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        let fname = read_cfb_prop_str(&mut comp, &prefix, "3707")
+            .or_else(|| read_cfb_prop_str(&mut comp, &prefix, "3704"))
             .unwrap_or_else(|| format!("attachment_{}.bin", attachments.len() + 1));
-        let data_path = format!("{base}/__substg1.0_37010102");
-        if let Ok(mut s) = comp.open_stream(&data_path) {
-            let mut data = Vec::new();
-            if s.read_to_end(&mut data).is_ok() {
-                attachments.push(EmailAttachment {
-                    filename: fname,
-                    content_type: "application/octet-stream".to_string(),
-                    size: data.len(),
-                    data,
-                });
-            }
+        if let Some(data) = read_cfb_stream(&mut comp, &format!("{prefix}__substg1.0_37010102")) {
+            attachments.push(EmailAttachment {
+                filename: fname,
+                content_type: "application/octet-stream".to_string(),
+                size: data.len(),
+                data,
+            });
         }
     }
 
@@ -231,7 +213,7 @@ fn parse_msg(bytes: &[u8]) -> Result<ParsedEmail, String> {
         cc,
         subject,
         date: None,
-        message_id: read_cfb_prop_str(&mut comp, "1035"),
+        message_id: read_cfb_prop_str(&mut comp, "", "1035"),
         text_body: text_body.trim().to_string(),
         html_body,
         attachments,
@@ -282,6 +264,30 @@ pub fn email_to_markdown(email: &ParsedEmail) -> String {
     md
 }
 
+fn parse_mail_address(raw: &str) -> Address<'_> {
+    let mut list: Vec<Address<'_>> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            if let (Some(lt), Some(gt)) = (item.find('<'), item.rfind('>'))
+                && lt < gt
+            {
+                let name = item[..lt].trim().trim_matches('"');
+                let addr = item[lt + 1..gt].trim();
+                Address::new_address((!name.is_empty()).then_some(name), addr)
+            } else {
+                Address::new_address(None::<&str>, item)
+            }
+        })
+        .collect();
+    if list.len() == 1 {
+        list.pop().unwrap()
+    } else {
+        Address::new_list(list)
+    }
+}
+
 pub fn create_eml_bytes(
     from: &str,
     to: &str,
@@ -290,49 +296,20 @@ pub fn create_eml_bytes(
     body: &str,
     attachments: &[(String, Vec<u8>)],
 ) -> Vec<u8> {
-    let mut out = String::new();
-    out.push_str(&format!("From: {from}\r\n"));
-    out.push_str(&format!("To: {to}\r\n"));
-    if let Some(c) = cc {
-        out.push_str(&format!("Cc: {c}\r\n"));
+    let mut builder = MessageBuilder::new().subject(subject).text_body(body);
+    if !from.trim().is_empty() {
+        builder = builder.from(parse_mail_address(from));
     }
-    out.push_str(&format!("Subject: {subject}\r\n"));
-    out.push_str("MIME-Version: 1.0\r\n");
-
-    if attachments.is_empty() {
-        out.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
-        out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-        out.push_str(body);
-        if !body.ends_with('\n') {
-            out.push_str("\r\n");
-        }
-    } else {
-        let boundary = "----NanocellEmailBoundary0123456789";
-        out.push_str(&format!(
-            "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
-        ));
-        out.push_str(&format!("--{boundary}\r\n"));
-        out.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n");
-        out.push_str(body);
-        out.push_str("\r\n");
-        for (fname, data) in attachments {
-            out.push_str(&format!("--{boundary}\r\n"));
-            out.push_str(&format!(
-                "Content-Type: application/octet-stream; name=\"{fname}\"\r\n"
-            ));
-            out.push_str(&format!(
-                "Content-Disposition: attachment; filename=\"{fname}\"\r\n"
-            ));
-            out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-            let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-            for chunk in b64.as_bytes().chunks(76) {
-                out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
-                out.push_str("\r\n");
-            }
-        }
-        out.push_str(&format!("--{boundary}--\r\n"));
+    if !to.trim().is_empty() {
+        builder = builder.to(parse_mail_address(to));
     }
-    out.into_bytes()
+    if let Some(c) = cc.filter(|s| !s.trim().is_empty()) {
+        builder = builder.cc(parse_mail_address(c));
+    }
+    for (fname, data) in attachments {
+        builder = builder.attachment("application/octet-stream", fname.as_str(), data.as_slice());
+    }
+    builder.write_to_vec().unwrap_or_default()
 }
 
 const HELP_TEXT: &str = "Usage: email <subcommand> [options]\n\n\
@@ -395,11 +372,11 @@ pub fn run_email(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
-    let Some((path, json)) = parse_file_and_json(args, "email info", HELP_TEXT)? else {
-        return Ok(0);
-    };
-    let bytes = read_input_bytes(&path)?;
-    let parsed = parse_email_bytes(&bytes)?;
+    crate::parse_cli!(args, "email info", help: HELP_TEXT,
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
+    let parsed = parse_email_bytes(&read_input_bytes(&path)?)?;
     if json {
         write_json_output(None, &parsed)?;
     } else {
@@ -419,25 +396,12 @@ fn run_info(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_read(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut fmt = "md".to_string();
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("email read: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Short('f') | Long("format") => fmt = lexopt_next_str(&mut parser)?.to_ascii_lowercase(),
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("email read: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "email read: missing input file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    let parsed = parse_email_bytes(&bytes)?;
+    crate::parse_cli!(args, "email read", help: HELP_TEXT,
+        pos path: req("missing input file"),
+        opt Short('f') | Long("format") => fmt: lower = "md",
+        opt Short('o') | Long("output") => out: opt,
+    );
+    let parsed = parse_email_bytes(&read_input_bytes(&path)?)?;
     let rendered = match fmt.as_str() {
         "md" | "markdown" => email_to_markdown(&parsed),
         "text" | "txt" => format!("{}\n", parsed.text_body),
@@ -452,13 +416,11 @@ fn run_read(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_attachments(args: &[String]) -> Result<i32, String> {
-    let Some((path, out_dir)) = parse_file_and_out(args, "email attachments", HELP_TEXT, true)?
-    else {
-        return Ok(0);
-    };
-    let dir = out_dir.unwrap();
-    let bytes = read_input_bytes(&path)?;
-    let parsed = parse_email_bytes(&bytes)?;
+    crate::parse_cli!(args, "email attachments", help: HELP_TEXT,
+        pos path: req("missing input file"),
+        opt Short('o') | Long("output") => dir: req("missing -o <output>"),
+    );
+    let parsed = parse_email_bytes(&read_input_bytes(&path)?)?;
     let written = extract_attachments_to_dir(&parsed, &dir)?;
     let listing = written.iter().map(|p| format!("{p}\n")).collect::<String>();
     write_text_output(None, &listing)?;
@@ -466,34 +428,16 @@ fn run_attachments(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_create(args: &[String]) -> Result<i32, String> {
-    let mut out_path: Option<String> = None;
-    let mut from = String::new();
-    let mut to = String::new();
-    let mut cc: Option<String> = None;
-    let mut subject = String::new();
-    let mut body = String::new();
-    let mut body_file: Option<String> = None;
-    let mut attach_paths: Vec<String> = Vec::new();
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("email create: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Long("from") => from = lexopt_next_str(&mut parser)?,
-            Long("to") => to = lexopt_next_str(&mut parser)?,
-            Long("cc") => cc = Some(lexopt_next_str(&mut parser)?),
-            Long("subject") => subject = lexopt_next_str(&mut parser)?,
-            Long("body") => body = lexopt_next_str(&mut parser)?,
-            Long("body-file") => body_file = Some(lexopt_next_str(&mut parser)?),
-            Long("attach") => attach_paths.push(lexopt_next_str(&mut parser)?),
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => out_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("email create: {}", other.unexpected())),
-        }
-    }
-    let dest = out_path.ok_or_else(|| "email create: missing output .eml path".to_string())?;
+    crate::parse_cli!(args, "email create", help: HELP_TEXT,
+        pos_or Short('o') | Long("output") => dest: req("missing output .eml path"),
+        opt Long("from") => from: str = "",
+        opt Long("to") => to: str = "",
+        opt Long("cc") => cc: opt,
+        opt Long("subject") => subject: str = "",
+        opt Long("body") => body: str = "",
+        opt Long("body-file") => body_file: opt,
+        opt Long("attach") => attach_paths: multi,
+    );
     if let Some(bf) = body_file {
         let raw = read_input_bytes(&bf)?;
         body = String::from_utf8_lossy(&raw).into_owned();

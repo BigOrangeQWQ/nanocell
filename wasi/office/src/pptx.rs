@@ -1,20 +1,20 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 
 use lexopt::prelude::*;
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader as XmlReader, Writer as XmlWriter};
+use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
 use crate::ooxml_common::{
-    OoxmlMetadata as DocxMetadata, list_zip_media, load_core_metadata, parse_rels, read_zip_entry,
-    replace_placeholders_in_xml_paragraphs, transform_zip,
+    OoxmlMetadata as DocxMetadata, build_ooxml_package, list_zip_media, load_core_metadata,
+    parse_rels, read_zip_entry, replace_placeholders_in_xml_paragraphs, rewrite_xml_section,
+    transform_zip, write_empty_xml_el,
 };
 use crate::util::{
-    extract_zip_media, format_md_table, lexopt_next_str, lexopt_val_str, parse_file_and_json,
-    parse_file_and_out, parse_range_spec, parse_template_args, read_input_bytes,
-    write_bytes_output, write_json_output, write_text_output, xml_attr_str, xml_escape,
-    xml_general_ref_str,
+    extract_zip_media, format_md_table, load_template_vars, parse_range_spec, read_input_bytes,
+    write_bytes_output, write_json_output, write_text_output, xml_attr, xml_attr_str, xml_escape,
+    xml_event_text,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,13 +149,9 @@ fn parse_slide_xml(xml: &[u8], index: usize, notes: Option<String>) -> Result<Pp
             Ok(Event::Start(e) | Event::Empty(e))
                 if in_sp && e.local_name().as_ref() == "ph" =>
             {
-                for a in e.attributes().flatten() {
-                    if a.key.local_name().as_ref() == "type"
-                        && let Some(v) = xml_attr_str(&a)
-                        && matches!(v.as_str(), "title" | "ctrTitle")
-                    {
-                        sp_is_title = true;
-                    }
+                if xml_attr(&e, "type").is_some_and(|v| matches!(v.as_str(), "title" | "ctrTitle"))
+                {
+                    sp_is_title = true;
                 }
             }
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
@@ -178,11 +174,8 @@ fn parse_slide_xml(xml: &[u8], index: usize, notes: Option<String>) -> Result<Pp
                 _ => {}
             },
             Ok(Event::Empty(e)) if in_p && e.local_name().as_ref() == "br" => p_text.push('\n'),
-            Ok(Event::Text(t)) if in_p && in_t => {
-                p_text.push_str(&t.xml10_content());
-            }
-            Ok(Event::GeneralRef(r)) if in_p && in_t => {
-                if let Some(s) = xml_general_ref_str(&r) {
+            Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_p && in_t => {
+                if let Some(s) = xml_event_text(&ev) {
                     p_text.push_str(&s);
                 }
             }
@@ -264,11 +257,8 @@ fn parse_notes_xml(xml: &[u8]) -> Option<String> {
                 "t" if in_p && !in_fld => in_t = true,
                 _ => {}
             },
-            Ok(Event::Text(t)) if in_p && in_t && !in_fld => {
-                p_text.push_str(&t.xml10_content());
-            }
-            Ok(Event::GeneralRef(r)) if in_p && in_t && !in_fld => {
-                if let Some(s) = xml_general_ref_str(&r) {
+            Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_p && in_t && !in_fld => {
+                if let Some(s) = xml_event_text(&ev) {
                     p_text.push_str(&s);
                 }
             }
@@ -456,43 +446,16 @@ fn filter_presentation_slides(xml: &[u8], keep_1based: &[usize]) -> Result<Vec<u
         buf.clear();
     }
 
-    let mut rdr2 = XmlReader::from_reader(xml);
-    let mut wtr = XmlWriter::new(Cursor::new(Vec::new()));
-    let mut buf2 = Vec::new();
-    let mut in_list = false;
-    loop {
-        match rdr2.read_event_into(&mut buf2) {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == "sldIdLst" => {
-                wtr.write_event(Event::Start(e.into_owned()))
-                    .map_err(|e| e.to_string())?;
-                for &idx in keep_1based {
-                    if let Some(attrs) = sld_attrs.get(idx - 1) {
-                        let mut el = BytesStart::new("p:sldId");
-                        for (k, v) in attrs {
-                            el.push_attribute((k.as_str(), v.as_str()));
-                        }
-                        wtr.write_event(Event::Empty(el))
-                            .map_err(|e| e.to_string())?;
-                    }
-                }
-                in_list = true;
+    rewrite_xml_section(xml, "sldIdLst", true, |wtr| {
+        for &idx in keep_1based {
+            if let Some(attrs) = sld_attrs.get(idx - 1) {
+                let pairs: Vec<(&str, &str)> =
+                    attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                write_empty_xml_el(wtr, "p:sldId", &pairs)?;
             }
-            Ok(Event::End(e)) if e.local_name().as_ref() == "sldIdLst" => {
-                in_list = false;
-                wtr.write_event(Event::End(e.into_owned()))
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(Event::Eof) => break,
-            Ok(ev) => {
-                if !in_list {
-                    wtr.write_event(ev.into_owned()).map_err(|e| e.to_string())?;
-                }
-            }
-            Err(e) => return Err(format!("presentation.xml rewrite error: {e}")),
         }
-        buf2.clear();
-    }
-    Ok(wtr.into_inner().into_inner())
+        Ok(())
+    })
 }
 
 pub fn apply_pptx_template(
@@ -605,148 +568,114 @@ pub fn create_pptx_from_input(input_bytes: &[u8], input_path: &str) -> Result<Ve
         return Err("pptx create: no slides found in input".to_string());
     }
 
-    let mut content_overrides = String::new();
+    let mut overrides: Vec<(String, &str)> = Vec::new();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut pres_rels = String::new();
     let mut sld_id_lst = String::new();
 
-    let mut out_cursor = Cursor::new(Vec::new());
-    {
-        let mut zw = zip::ZipWriter::new(&mut out_cursor);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+    for (idx, slide) in slides.iter().enumerate() {
+        let n = idx + 1;
+        let rid = format!("rId{n}");
+        let sld_id = 256 + idx;
+        overrides.push((
+            format!("/ppt/slides/slide{n}.xml"),
+            "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
+        ));
+        pres_rels.push_str(&format!(
+            "  <Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide{n}.xml\"/>\n"
+        ));
+        sld_id_lst.push_str(&format!("    <p:sldId id=\"{sld_id}\" r:id=\"{rid}\"/>\n"));
 
-        for (idx, slide) in slides.iter().enumerate() {
-            let n = idx + 1;
-            let rid = format!("rId{n}");
-            let sld_id = 256 + idx;
-            content_overrides.push_str(&format!(
-                "  <Override PartName=\"/ppt/slides/slide{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>\n"
-            ));
-            pres_rels.push_str(&format!(
-                "  <Relationship Id=\"{rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide{n}.xml\"/>\n"
-            ));
-            sld_id_lst.push_str(&format!("    <p:sldId id=\"{sld_id}\" r:id=\"{rid}\"/>\n"));
+        let title_sp = slide
+            .title
+            .as_deref()
+            .map(|t| {
+                format!(
+                    "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"457200\" y=\"274638\"/><a:ext cx=\"8229600\" cy=\"1143000\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" sz=\"3200\" b=\"1\"/><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
+                    xml_escape(t)
+                )
+            })
+            .unwrap_or_default();
 
-            let title_sp = slide
-                .title
-                .as_deref()
-                .map(|t| {
-                    format!(
-                        "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"457200\" y=\"274638\"/><a:ext cx=\"8229600\" cy=\"1143000\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" sz=\"3200\" b=\"1\"/><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
-                        xml_escape(t)
-                    )
-                })
-                .unwrap_or_default();
-
-            let mut body_paras = String::new();
-            for line in &slide.body {
-                body_paras.push_str(&format!(
+        let body_paras: String = slide
+            .body
+            .iter()
+            .map(|line| {
+                format!(
                     "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"2000\"/><a:t>{}</a:t></a:r></a:p>",
                     xml_escape(line)
-                ));
-            }
-            let body_sp = if !body_paras.is_empty() {
-                format!(
-                    "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Content 2\"/><p:cNvSpPr/><p:nvPr><p:ph idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"457200\" y=\"1600200\"/><a:ext cx=\"8229600\" cy=\"4525963\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>{body_paras}</p:txBody></p:sp>"
                 )
-            } else {
-                String::new()
-            };
+            })
+            .collect();
+        let body_sp = if !body_paras.is_empty() {
+            format!(
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Content 2\"/><p:cNvSpPr/><p:nvPr><p:ph idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"457200\" y=\"1600200\"/><a:ext cx=\"8229600\" cy=\"4525963\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>{body_paras}</p:txBody></p:sp>"
+            )
+        } else {
+            String::new()
+        };
 
-            let slide_xml = format!(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        let slide_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{title_sp}{body_sp}</p:spTree></p:cSld></p:sld>"#
-            );
-            zw.start_file(format!("ppt/slides/slide{n}.xml"), options)
-                .map_err(|e| e.to_string())?;
-            zw.write_all(slide_xml.as_bytes()).map_err(|e| e.to_string())?;
+        );
+        entries.push((format!("ppt/slides/slide{n}.xml"), slide_xml.into_bytes()));
 
-            if let Some(note_text) = &slide.notes {
-                content_overrides.push_str(&format!(
-                    "  <Override PartName=\"/ppt/notesSlides/notesSlide{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>\n"
-                ));
-                let slide_rel = format!(
-                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        if let Some(note_text) = &slide.notes {
+            overrides.push((
+                format!("/ppt/notesSlides/notesSlide{n}.xml"),
+                "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml",
+            ));
+            let slide_rel = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide{n}.xml"/>
 </Relationships>"#
-                );
-                zw.start_file(format!("ppt/slides/_rels/slide{n}.xml.rels"), options)
-                    .map_err(|e| e.to_string())?;
-                zw.write_all(slide_rel.as_bytes()).map_err(|e| e.to_string())?;
+            );
+            entries.push((format!("ppt/slides/_rels/slide{n}.xml.rels"), slide_rel.into_bytes()));
 
-                let mut note_paras = String::new();
-                for l in note_text.lines() {
-                    note_paras.push_str(&format!(
-                        "<a:p><a:r><a:t>{}</a:t></a:r></a:p>",
-                        xml_escape(l)
-                    ));
-                }
-                let notes_xml = format!(
-                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            let note_paras: String = note_text
+                .lines()
+                .map(|l| format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>", xml_escape(l)))
+                .collect();
+            let notes_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{note_paras}</p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#
-                );
-                zw.start_file(format!("ppt/notesSlides/notesSlide{n}.xml"), options)
-                    .map_err(|e| e.to_string())?;
-                zw.write_all(notes_xml.as_bytes()).map_err(|e| e.to_string())?;
-            }
+            );
+            entries.push((format!("ppt/notesSlides/notesSlide{n}.xml"), notes_xml.into_bytes()));
         }
+    }
 
-        let content_types = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
-  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
-{content_overrides}</Types>"#
-        );
-
-        let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
-</Relationships>"#;
-
-        let presentation_xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let presentation_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:sldIdLst>
 {sld_id_lst}  </p:sldIdLst>
   <p:sldSz cx="9144000" cy="6858000" type="screen4x3"/>
   <p:notesSz cx="6858000" cy="9144000"/>
 </p:presentation>"#
-        );
-
-        let presentation_rels_xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    );
+    let presentation_rels_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 {pres_rels}</Relationships>"#
-        );
+    );
+    entries.push(("ppt/presentation.xml".to_string(), presentation_xml.into_bytes()));
+    entries.push((
+        "ppt/_rels/presentation.xml.rels".to_string(),
+        presentation_rels_xml.into_bytes(),
+    ));
 
-        let title_xml = deck_title
-            .as_deref()
-            .or_else(|| slides.first().and_then(|s| s.title.as_deref()))
-            .map(|t| format!("<dc:title>{}</dc:title>", xml_escape(t)))
-            .unwrap_or_default();
-        let core_xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">{title_xml}<dc:creator>nanocell-office</dc:creator></cp:coreProperties>"#
-        );
-
-        for (name, content) in [
-            ("[Content_Types].xml", content_types.as_bytes()),
-            ("_rels/.rels", root_rels.as_bytes()),
-            ("docProps/core.xml", core_xml.as_bytes()),
-            ("ppt/presentation.xml", presentation_xml.as_bytes()),
-            ("ppt/_rels/presentation.xml.rels", presentation_rels_xml.as_bytes()),
-        ] {
-            zw.start_file(name, options).map_err(|e| e.to_string())?;
-            zw.write_all(content).map_err(|e| e.to_string())?;
-        }
-        zw.finish().map_err(|e| e.to_string())?;
-    }
-    Ok(out_cursor.into_inner())
+    let title = deck_title
+        .as_deref()
+        .or_else(|| slides.first().and_then(|s| s.title.as_deref()));
+    build_ooxml_package(
+        "ppt/presentation.xml",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+        title,
+        &overrides,
+        entries,
+    )
 }
 
 const HELP_TEXT: &str = "Usage: pptx <subcommand> [options]\n\n\
@@ -776,22 +705,20 @@ pub fn run_pptx(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_pptx2txt(args: &[String]) -> Result<i32, String> {
-    let Some((path, out)) =
-        parse_file_and_out(args, "pptx2txt", "Usage: pptx2txt <file> [-o <out.txt>]\n", false)?
-    else {
-        return Ok(0);
-    };
+    crate::parse_cli!(args, "pptx2txt", help: "Usage: pptx2txt <file> [-o <out.txt>]\n",
+        pos path: req("missing input file"),
+        opt Short('o') | Long("output") => out: opt,
+    );
     let doc = parse_pptx(&read_input_bytes(&path)?, None)?;
     write_text_output(out.as_deref(), &render_pptx_text(&doc, true))?;
     Ok(0)
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
-    let Some((path, json)) =
-        parse_file_and_json(args, "pptx info", "Usage: pptx info <file> [--json]\n")?
-    else {
-        return Ok(0);
-    };
+    crate::parse_cli!(args, "pptx info", help: "Usage: pptx info <file> [--json]\n",
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
     let info = inspect_pptx(&read_input_bytes(&path)?)?;
     if json {
         write_json_output(None, &info)?;
@@ -815,32 +742,15 @@ fn run_info(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_read(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut slides: Option<String> = None;
-    let mut format = "md".to_string();
-    let mut notes = true;
-    let mut extract_images: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("pptx read: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Long("slides") => slides = Some(lexopt_next_str(&mut parser)?),
-            Short('f') | Long("format") => {
-                format = lexopt_next_str(&mut parser)?.to_ascii_lowercase()
-            }
-            Long("notes") => notes = true,
-            Long("no-notes") => notes = false,
-            Long("extract-images") => extract_images = Some(lexopt_next_str(&mut parser)?),
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("pptx read: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "pptx read: missing input file".to_string())?;
+    crate::parse_cli!(args, "pptx read", help: HELP_TEXT,
+        pos path: req("missing input file"),
+        opt Long("slides") => slides: opt,
+        opt Short('f') | Long("format") => format: lower = "md",
+        flag Long("notes") => notes = true,
+        on Long("no-notes") => notes = false,
+        opt Long("extract-images") => extract_images: opt,
+        opt Short('o') | Long("output") => out: opt,
+    );
     let bytes = read_input_bytes(&path)?;
     if let Some(dir) = extract_images.as_deref() {
         let _ = extract_zip_media(&bytes, "ppt/media/", dir)?;
@@ -860,22 +770,10 @@ fn run_read(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_create(args: &[String]) -> Result<i32, String> {
-    let mut out_path: Option<String> = None;
-    let mut from_path: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("pptx create: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Long("from") | Short('i') => from_path = Some(lexopt_next_str(&mut parser)?),
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => out_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("pptx create: {}", other.unexpected())),
-        }
-    }
-    let dest = out_path.ok_or_else(|| "pptx create: missing output .pptx path".to_string())?;
+    crate::parse_cli!(args, "pptx create", help: HELP_TEXT,
+        pos_or Short('o') | Long("output") => dest: req("missing output .pptx path"),
+        opt Long("from") | Short('i') => from_path: opt,
+    );
     let src = from_path.as_deref().unwrap_or("-");
     let input_bytes = read_input_bytes(src)?;
     let pptx_bytes = create_pptx_from_input(&input_bytes, src)?;
@@ -884,11 +782,16 @@ fn run_create(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_template(args: &[String]) -> Result<i32, String> {
-    let Some(t) = parse_template_args(args, "pptx template", HELP_TEXT, true)? else {
-        return Ok(0);
-    };
+    crate::parse_cli!(args, "pptx template", help: HELP_TEXT,
+        pos input: req("missing input path"),
+        opt Short('o') | Long("output") => output: req("missing -o <output>"),
+        opt Long("vars") => vars_file: opt,
+        opt Long("var") => raw_vars: multi,
+        opt Long("keep-slides") => keep_slides: opt,
+    );
+    let vars = load_template_vars(vars_file.as_deref(), &raw_vars)?;
     let rendered =
-        apply_pptx_template(&read_input_bytes(&t.input)?, &t.vars, t.keep_slides.as_deref())?;
-    write_bytes_output(Some(&t.output), &rendered)?;
+        apply_pptx_template(&read_input_bytes(&input)?, &vars, keep_slides.as_deref())?;
+    write_bytes_output(Some(&output), &rendered)?;
     Ok(0)
 }

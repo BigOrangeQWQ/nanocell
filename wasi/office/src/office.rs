@@ -2,10 +2,7 @@ use lexopt::prelude::*;
 use serde::Serialize;
 
 use crate::detect::{OfficeFormat, detect_format};
-use crate::util::{
-    extract_zip_media, lexopt_next_str, lexopt_val_str, parse_file_and_json, read_input_bytes,
-    write_json_output, write_text_output,
-};
+use crate::util::{extract_zip_media, read_input_bytes, write_json_output, write_text_output};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,11 +67,10 @@ pub fn run_office(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_office_info(args: &[String]) -> Result<i32, String> {
-    let Some((path, json)) =
-        parse_file_and_json(args, "office info", "Usage: office info <file> [--json]\n")?
-    else {
-        return Ok(0);
-    };
+    crate::parse_cli!(args, "office info", help: "Usage: office info <file> [--json]\n",
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
     let bytes = read_input_bytes(&path)?;
     let fmt = detect_format(&bytes, Some(&path));
 
@@ -148,36 +144,16 @@ pub fn run_office_info(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_office2md(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut pages: Option<String> = None;
-    let mut slides: Option<String> = None;
-    let mut sheet: Option<String> = None;
-    let mut extract_images: Option<String> = None;
-    let mut json = false;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-
-    while let Some(arg) = parser.next().map_err(|e| format!("office2md: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(
-                    None,
-                    "Usage: office2md <file> [--pages 1-5] [--slides 1-3] [--sheet <name|idx>] [--extract-images <dir>] [--json] [-o <out>]\n",
-                )?;
-                return Ok(0);
-            }
-            Long("pages") => pages = Some(lexopt_next_str(&mut parser)?),
-            Long("slides") => slides = Some(lexopt_next_str(&mut parser)?),
-            Long("sheet") | Short('s') => sheet = Some(lexopt_next_str(&mut parser)?),
-            Long("extract-images") => extract_images = Some(lexopt_next_str(&mut parser)?),
-            Long("json") => json = true,
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("office2md: {}", other.unexpected())),
-        }
-    }
-
-    let path = file.ok_or_else(|| "office2md: missing input file".to_string())?;
+    crate::parse_cli!(args, "office2md",
+        help: "Usage: office2md <file> [--pages 1-5] [--slides 1-3] [--sheet <name|idx>] [--extract-images <dir>] [--json] [-o <out>]\n",
+        pos path: req("missing input file"),
+        opt Long("pages") => pages: opt,
+        opt Long("slides") => slides: opt,
+        opt Long("sheet") | Short('s') => sheet: opt,
+        opt Long("extract-images") => extract_images: opt,
+        flag Long("json") => json,
+        opt Short('o') | Long("output") => out: opt,
+    );
     let bytes = read_input_bytes(&path)?;
     let fmt = detect_format(&bytes, Some(&path));
 

@@ -5,7 +5,8 @@ use std::path::Path;
 use std::process;
 use std::str::FromStr;
 
-use lexopt::prelude::*;
+#[cfg(any(feature = "pdf", feature = "img"))]
+use lopdf::dictionary;
 
 /// Standard multicall binary entry point for all WASI/CLI binaries in `wasi/office/src/bin/`.
 pub fn run_multicall_main(
@@ -67,6 +68,114 @@ macro_rules! spawn_wit_stream {
         });
         rx
     }};
+}
+
+/// Implement `From<$src> for $dst` on WASI targets with concise 1:1 field forwarding.
+#[macro_export]
+macro_rules! impl_wit_from {
+    ($src:ty => $dst:ty | $v:ident { $($field:ident $(: $expr:expr)?),* $(,)? }) => {
+        #[cfg(target_os = "wasi")]
+        impl From<$src> for $dst {
+            fn from($v: $src) -> Self {
+                Self {
+                    $($field: $crate::impl_wit_from!(@val $v, $field $(, $expr)?),)*
+                }
+            }
+        }
+    };
+    (@val $v:ident, $field:ident) => { $v.$field };
+    (@val $v:ident, $field:ident, $expr:expr) => { $expr };
+}
+
+/// Initialize WASI CWD and read+decompress a file path for WIT PTC entry points.
+#[cfg(target_os = "wasi")]
+pub fn wit_read(path: &str) -> Result<Vec<u8>, String> {
+    nanocell_wasi_init_cwd::init_cwd();
+    read_input_bytes(path)
+}
+
+/// Initialize WASI CWD and read+decompress a list of file paths for WIT PTC entry points.
+#[cfg(target_os = "wasi")]
+pub fn wit_read_all(paths: &[String]) -> Result<Vec<Vec<u8>>, String> {
+    nanocell_wasi_init_cwd::init_cwd();
+    read_all_inputs(paths)
+}
+
+/// Initialize WASI CWD, write `bytes` to `output`, and return the written byte length as `u64`.
+#[cfg(target_os = "wasi")]
+pub fn wit_write_len(output: &str, bytes: &[u8]) -> Result<u64, String> {
+    nanocell_wasi_init_cwd::init_cwd();
+    write_bytes_output(Some(output), bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// Declarative CLI parser backed 100% by `lexopt::Parser::from_args`.
+/// Returns `Ok(0)` immediately when help is requested (`-h`/`--help`, or `--help` with `long_help:`).
+#[macro_export]
+macro_rules! parse_cli {
+    ($args:expr, $cmd:expr, help: $help:expr, $($spec:tt)*) => {
+        $crate::parse_cli!(@step (__p, $args, $cmd, (lexopt::Arg::Short('h') | lexopt::Arg::Long("help")), $help) {} {} {} $($spec)*);
+    };
+    ($args:expr, $cmd:expr, long_help: $help:expr, $($spec:tt)*) => {
+        $crate::parse_cli!(@step (__p, $args, $cmd, (lexopt::Arg::Long("help")), $help) {} {} {} $($spec)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} pos $v:ident : req($msg:expr), $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Option<String> = None;} {$($m)* lexopt::Arg::Value(__v) => $v = Some($crate::util::lexopt_val_str(__v)?),} {$($o)* let $v = $v.ok_or_else(|| format!("{}: {}", $c, $msg))?;} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} pos $v:ident : multi($msg:expr), $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Vec<String> = Vec::new();} {$($m)* lexopt::Arg::Value(__v) => $v.push($crate::util::lexopt_val_str(__v)?),} {$($o)* if $v.is_empty() { return Err(format!("{}: {}", $c, $msg)); }} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} pos_or $($pat:pat_param)|+ => $v:ident : req($msg:expr), $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Option<String> = None;} {$($m)* $($pat)|+ => $v = Some($crate::util::lexopt_next_str(&mut $p)?), lexopt::Arg::Value(__v) => $v = Some($crate::util::lexopt_val_str(__v)?),} {$($o)* let $v = $v.ok_or_else(|| format!("{}: {}", $c, $msg))?;} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} pos_or $($pat:pat_param)|+ => $v:ident : str = $d:expr, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: String = String::from($d);} {$($m)* $($pat)|+ => $v = $crate::util::lexopt_next_str(&mut $p)?, lexopt::Arg::Value(__v) => $v = $crate::util::lexopt_val_str(__v)?,} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} opt $($pat:pat_param)|+ => $v:ident : opt, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Option<String> = None;} {$($m)* $($pat)|+ => $v = Some($crate::util::lexopt_next_str(&mut $p)?),} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} opt $($pat:pat_param)|+ => $v:ident : req($msg:expr), $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Option<String> = None;} {$($m)* $($pat)|+ => $v = Some($crate::util::lexopt_next_str(&mut $p)?),} {$($o)* let $v = $v.ok_or_else(|| format!("{}: {}", $c, $msg))?;} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} opt $($pat:pat_param)|+ => $v:ident : str = $d:expr, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: String = String::from($d);} {$($m)* $($pat)|+ => $v = $crate::util::lexopt_next_str(&mut $p)?,} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} opt $($pat:pat_param)|+ => $v:ident : lower = $d:expr, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: String = String::from($d);} {$($m)* $($pat)|+ => $v = $crate::util::lexopt_next_str(&mut $p)?.to_ascii_lowercase(),} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} opt $($pat:pat_param)|+ => $v:ident : multi, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Vec<String> = Vec::new();} {$($m)* $($pat)|+ => $v.push($crate::util::lexopt_next_str(&mut $p)?),} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} opt $($pat:pat_param)|+ => $v:ident : parse($ty:ty) = $d:expr, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: $ty = $d;} {$($m)* $($pat)|+ => $v = $crate::util::lexopt_next_parse(&mut $p, concat!("invalid --", stringify!($v)))?,} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} opt $($pat:pat_param)|+ => $v:ident : parse_opt($ty:ty), $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Option<$ty> = None;} {$($m)* $($pat)|+ => $v = Some($crate::util::lexopt_next_parse(&mut $p, concat!("invalid --", stringify!($v)))?),} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} opt $($pat:pat_param)|+ => $v:ident : parse_req($ty:ty, $msg:expr), $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Option<$ty> = None;} {$($m)* $($pat)|+ => $v = Some($crate::util::lexopt_next_parse(&mut $p, concat!("invalid --", stringify!($v)))?),} {$($o)* let $v = $v.ok_or_else(|| format!("{}: {}", $c, $msg))?;} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} flag $($pat:pat_param)|+ => $v:ident $(= $d:expr)?, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: bool = false $(|| $d)?;} {$($m)* $($pat)|+ => $v = true,} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} on $($pat:pat_param)|+ => $body:expr, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)*} {$($m)* $($pat)|+ => $body,} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} on_val $($pat:pat_param)|+ => |$v:ident| $body:expr, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)*} {$($m)* $($pat)|+ => { let $v = $crate::util::lexopt_next_str(&mut $p)?; $body },} {$($o)*} $($r)*);
+    };
+    (@step ($p:ident, $a:expr, $c:expr, ($hp:pat), $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*}) => {
+        $($i)*
+        let mut $p = lexopt::Parser::from_args($a);
+        while let Some(__arg) = $p.next().map_err(|e| format!("{}: {e}", $c))? {
+            match __arg {
+                $hp => { $crate::util::write_text_output(None, $h)?; return Ok(0); }
+                $($m)*
+                __other => return Err(format!("{}: {}", $c, __other.unexpected())),
+            }
+        }
+        $($o)*
+    };
 }
 
 /// Read raw bytes from `path` (or stdin if `path == "-"`).
@@ -150,14 +259,6 @@ pub fn decode_utf16le(bytes: &[u8]) -> String {
         .into_owned()
 }
 
-/// Decode UTF-16BE bytes (ignoring a trailing odd byte if any) via `encoding_rs`.
-pub fn decode_utf16be(bytes: &[u8]) -> String {
-    encoding_rs::UTF_16BE
-        .decode_without_bom_handling(&bytes[..bytes.len() & !1])
-        .0
-        .into_owned()
-}
-
 /// Write binary bytes to a file path or stdout (when `out_path` is `None` or `Some("-")`).
 pub fn write_bytes_output(out_path: Option<&str>, bytes: &[u8]) -> Result<(), String> {
     match out_path {
@@ -233,6 +334,30 @@ pub fn parse_range_spec(spec: &str, max: usize) -> Result<Vec<usize>, String> {
         }
     }
     Ok(out)
+}
+
+/// Trim line ends, collapse consecutive blank lines to a single blank line,
+/// and ensure a single trailing newline when non-empty.
+pub fn collapse_blank_lines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut blank_run = 0usize;
+    for line in input.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run == 1 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    out
 }
 
 /// Escape text for safe inclusion inside XML text nodes or double-quoted attributes.
@@ -349,9 +474,9 @@ pub fn parse_a1_range(range: &str) -> Result<((u32, u32), (u32, u32)), String> {
 /// Parse `--vars <json_file>` and/or repeated `--var key=val` into a `BTreeMap<String, String>`.
 pub fn load_template_vars(
     vars_file: Option<&str>,
-    inline_vars: &[(String, String)],
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut map = std::collections::BTreeMap::new();
+    inline_vars: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
     if let Some(path) = vars_file {
         let raw = read_input_bytes(path)?;
         let val: serde_json::Value = serde_json::from_slice(&raw)
@@ -368,8 +493,11 @@ pub fn load_template_vars(
             map.insert(k.clone(), s);
         }
     }
-    for (k, v) in inline_vars {
-        map.insert(k.clone(), v.clone());
+    for raw in inline_vars {
+        let (k, v) = raw
+            .split_once('=')
+            .ok_or_else(|| format!("--var expects key=value, got '{raw}'"))?;
+        map.insert(k.to_string(), v.to_string());
     }
     Ok(map)
 }
@@ -411,157 +539,6 @@ pub fn lexopt_val_str(val: std::ffi::OsString) -> Result<String, String> {
         .map_err(|_| "invalid UTF-8 argument".to_string())
 }
 
-/// Parse `<file> [--json]` (with `-h`/`--help` returning `Ok(None)`).
-pub fn parse_file_and_json(
-    args: &[String],
-    cmd: &str,
-    help: &str,
-) -> Result<Option<(String, bool)>, String> {
-    let mut file: Option<String> = None;
-    let mut json = false;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("{cmd}: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, help)?;
-                return Ok(None);
-            }
-            Long("json") => json = true,
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("{cmd}: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| format!("{cmd}: missing input file"))?;
-    Ok(Some((path, json)))
-}
-
-/// Parse `<file> [-o|--output <out>]` (with `-h`/`--help` returning `Ok(None)`).
-pub fn parse_file_and_out(
-    args: &[String],
-    cmd: &str,
-    help: &str,
-    require_out: bool,
-) -> Result<Option<(String, Option<String>)>, String> {
-    let mut file: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("{cmd}: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, help)?;
-                return Ok(None);
-            }
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("{cmd}: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| format!("{cmd}: missing input file"))?;
-    if require_out && out.is_none() {
-        return Err(format!("{cmd}: missing -o <output>"));
-    }
-    Ok(Some((path, out)))
-}
-
-/// Parsed arguments for `docx template` and `pptx template`.
-pub struct TemplateArgs {
-    pub input: String,
-    pub output: String,
-    pub vars: BTreeMap<String, String>,
-    pub keep_slides: Option<String>,
-}
-
-/// Parse `<in> -o <out> [--vars vars.json] [--var key=val]... [--keep-slides ...]`.
-pub fn parse_template_args(
-    args: &[String],
-    cmd: &str,
-    help: &str,
-    allow_keep_slides: bool,
-) -> Result<Option<TemplateArgs>, String> {
-    let mut in_path: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut vars_file: Option<String> = None;
-    let mut inline_vars: Vec<(String, String)> = Vec::new();
-    let mut keep_slides: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("{cmd}: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, help)?;
-                return Ok(None);
-            }
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Long("vars") => vars_file = Some(lexopt_next_str(&mut parser)?),
-            Long("var") => {
-                let raw = lexopt_next_str(&mut parser)?;
-                let (k, v) = raw
-                    .split_once('=')
-                    .ok_or_else(|| format!("--var expects key=value, got '{raw}'"))?;
-                inline_vars.push((k.to_string(), v.to_string()));
-            }
-            Long("keep-slides") if allow_keep_slides => {
-                keep_slides = Some(lexopt_next_str(&mut parser)?);
-            }
-            Value(val) => in_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("{cmd}: {}", other.unexpected())),
-        }
-    }
-    let input = in_path.ok_or_else(|| format!("{cmd}: missing input path"))?;
-    let output = out_path.ok_or_else(|| format!("{cmd}: missing -o <output>"))?;
-    let vars = load_template_vars(vars_file.as_deref(), &inline_vars)?;
-    Ok(Some(TemplateArgs {
-        input,
-        output,
-        vars,
-        keep_slides,
-    }))
-}
-
-/// Parsed arguments for `pdf merge`, `xlsx merge`, and `img2pdf`.
-pub struct MergeArgs {
-    pub inputs: Vec<String>,
-    pub output: String,
-    pub mode: String,
-    pub sheet: Option<String>,
-}
-
-/// Parse `<in1> <in2> ... -o <out>` (plus optional `--mode` and `-s/--sheet` when `excel_opts` is true).
-pub fn parse_merge_args(
-    args: &[String],
-    cmd: &str,
-    help: &str,
-    excel_opts: bool,
-) -> Result<Option<MergeArgs>, String> {
-    let mut inputs: Vec<String> = Vec::new();
-    let mut out_path: Option<String> = None;
-    let mut mode = "sheets".to_string();
-    let mut sheet: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("{cmd}: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, help)?;
-                return Ok(None);
-            }
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Long("mode") if excel_opts => mode = lexopt_next_str(&mut parser)?.to_ascii_lowercase(),
-            Short('s') | Long("sheet") if excel_opts => sheet = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => inputs.push(lexopt_val_str(val)?),
-            other => return Err(format!("{cmd}: {}", other.unexpected())),
-        }
-    }
-    if inputs.is_empty() {
-        return Err(format!("{cmd}: missing input files"));
-    }
-    let output = out_path.ok_or_else(|| format!("{cmd}: missing -o <output>"))?;
-    Ok(Some(MergeArgs {
-        inputs,
-        output,
-        mode,
-        sheet,
-    }))
-}
-
 /// Compress raw 8-bit image pixels with FlateDecode and add a PDF Image XObject to `doc`.
 #[cfg(any(feature = "pdf", feature = "img"))]
 pub fn add_flate_image_xobject(
@@ -575,18 +552,81 @@ pub fn add_flate_image_xobject(
     let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     enc.write_all(raw_pixels).map_err(|e| e.to_string())?;
     let compressed = enc.finish().map_err(|e| e.to_string())?;
-    let mut dict = lopdf::Dictionary::new();
-    dict.set("Type", lopdf::Object::Name(b"XObject".to_vec()));
-    dict.set("Subtype", lopdf::Object::Name(b"Image".to_vec()));
-    dict.set("Width", lopdf::Object::Integer(width as i64));
-    dict.set("Height", lopdf::Object::Integer(height as i64));
-    dict.set("ColorSpace", lopdf::Object::Name(color_space.to_vec()));
-    dict.set("BitsPerComponent", lopdf::Object::Integer(8));
-    dict.set("Filter", lopdf::Object::Name(b"FlateDecode".to_vec()));
+    let mut dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => width as i64,
+        "Height" => height as i64,
+        "ColorSpace" => lopdf::Object::Name(color_space.to_vec()),
+        "BitsPerComponent" => 8,
+        "Filter" => "FlateDecode",
+    };
     if let Some(sid) = smask_id {
         dict.set("SMask", lopdf::Object::Reference(sid));
     }
-    Ok(doc.add_object(lopdf::Object::Stream(lopdf::Stream::new(dict, compressed))))
+    Ok(doc.add_object(lopdf::Stream::new(dict, compressed)))
+}
+
+/// Append a Page dictionary to `doc` with the given `media_box` `[w, h]`, `resources`, and `content_bytes`.
+#[cfg(any(feature = "pdf", feature = "img"))]
+pub fn add_pdf_page(
+    doc: &mut lopdf::Document,
+    pages_id: lopdf::ObjectId,
+    width: f64,
+    height: f64,
+    resources: lopdf::Object,
+    content_bytes: Vec<u8>,
+) -> lopdf::Object {
+    let content_id = doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), content_bytes));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), lopdf::Object::Real(width), lopdf::Object::Real(height)],
+        "Resources" => resources,
+        "Contents" => content_id,
+    });
+    lopdf::Object::Reference(page_id)
+}
+
+/// Finalize a newly created PDF (`Pages` + `Catalog` + optional `/Info`) and serialize to bytes.
+#[cfg(any(feature = "pdf", feature = "img"))]
+pub fn finalize_pdf_document(
+    doc: &mut lopdf::Document,
+    pages_id: lopdf::ObjectId,
+    page_ids: Vec<lopdf::Object>,
+    title: Option<&str>,
+    with_info: bool,
+    compress: bool,
+) -> Result<Vec<u8>, String> {
+    let count = page_ids.len() as i64;
+    doc.objects.insert(
+        pages_id,
+        lopdf::Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_ids,
+            "Count" => count,
+        }),
+    );
+    let cat_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", cat_id);
+    if with_info {
+        let mut info = dictionary! { "Producer" => lopdf::text_string("nanocell-office") };
+        if let Some(t) = title {
+            info.set("Title", lopdf::text_string(t));
+        }
+        let info_id = doc.add_object(info);
+        doc.trailer.set("Info", info_id);
+    }
+    if compress {
+        doc.compress();
+    }
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|e| format!("failed to serialize PDF: {e}"))?;
+    Ok(out)
 }
 
 /// Decode a `quick_xml` attribute value to a UTF-8 `String` with XML entities unescaped.
@@ -600,19 +640,33 @@ pub fn xml_attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> Opti
     )
 }
 
-/// Resolve an XML `Event::GeneralRef` (`&amp;`, `&lt;`, `&#123;`, `&#x1F600;`) to its string.
+/// Look up an attribute by local name on a `quick_xml` start/empty tag.
 #[cfg(any(feature = "excel", feature = "docx", feature = "pptx", feature = "docconv"))]
-pub fn xml_general_ref_str(r: &quick_xml::events::BytesRef<'_>) -> Option<String> {
-    if let Ok(Some(ch)) = r.resolve_char_ref() {
-        return Some(ch.to_string());
-    }
-    let name = r.xml10_content();
-    match name.as_ref() {
-        "amp" => Some("&".to_string()),
-        "lt" => Some("<".to_string()),
-        "gt" => Some(">".to_string()),
-        "quot" => Some("\"".to_string()),
-        "apos" => Some("'".to_string()),
+pub fn xml_attr(e: &quick_xml::events::BytesStart<'_>, local_name: &str) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.local_name().as_ref() == local_name)
+        .and_then(|a| xml_attr_str(&a))
+}
+
+/// Extract text content from `Event::Text` or `Event::GeneralRef`.
+#[cfg(any(feature = "excel", feature = "docx", feature = "pptx", feature = "docconv"))]
+pub fn xml_event_text(ev: &quick_xml::events::Event<'_>) -> Option<String> {
+    match ev {
+        quick_xml::events::Event::Text(t) => Some(t.xml10_content().into_owned()),
+        quick_xml::events::Event::GeneralRef(r) => {
+            if let Ok(Some(ch)) = r.resolve_char_ref() {
+                return Some(ch.to_string());
+            }
+            match r.xml10_content().as_ref() {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" => Some("'".to_string()),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

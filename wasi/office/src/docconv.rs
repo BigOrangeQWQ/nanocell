@@ -1,13 +1,18 @@
 use std::borrow::Cow;
+#[cfg(feature = "docconv")]
 use std::io::{Cursor, Read};
 
+#[cfg(feature = "docconv")]
 use quick_xml::Reader as XmlReader;
+#[cfg(feature = "docconv")]
 use quick_xml::events::Event;
 
-use crate::util::{format_md_table, xml_attr_str, xml_general_ref_str};
+#[cfg(feature = "docconv")]
+use crate::util::{collapse_blank_lines, format_md_table, xml_attr, xml_event_text};
 
 // ==================== HTML -> Markdown ====================
 
+#[cfg(feature = "html")]
 fn unescape_plain_ampersands(md: &str) -> String {
     if !md.contains("\\&") {
         return md.to_string();
@@ -39,6 +44,7 @@ fn unescape_plain_ampersands(md: &str) -> String {
     out
 }
 
+#[cfg(feature = "html")]
 pub fn html_to_markdown(bytes: &[u8]) -> Result<String, String> {
     let text: Cow<'_, str> = match std::str::from_utf8(bytes) {
         Ok(s) => Cow::Borrowed(s),
@@ -69,6 +75,7 @@ pub fn html_to_markdown(bytes: &[u8]) -> Result<String, String> {
 
 // ==================== RTF -> Markdown ====================
 
+#[cfg(feature = "docconv")]
 pub fn rtf_to_markdown(bytes: &[u8]) -> Result<String, String> {
     let text: Cow<'_, str> = match std::str::from_utf8(bytes) {
         Ok(s) => Cow::Borrowed(s),
@@ -134,32 +141,12 @@ pub fn rtf_to_markdown(bytes: &[u8]) -> Result<String, String> {
         }
     }
 
-    // Normalize excessive blank lines
-    let mut cleaned = String::with_capacity(out.len());
-    let mut blank_run = 0usize;
-    for line in out.lines() {
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 && !cleaned.is_empty() {
-                cleaned.push('\n');
-            }
-        } else {
-            blank_run = 0;
-            cleaned.push_str(trimmed);
-            cleaned.push('\n');
-        }
-    }
-    let trimmed = cleaned.trim().to_string();
-    if trimmed.is_empty() {
-        Ok(String::new())
-    } else {
-        Ok(format!("{trimmed}\n"))
-    }
+    Ok(collapse_blank_lines(&out))
 }
 
 // ==================== ODT (OpenDocument Text) -> Markdown ====================
 
+#[cfg(feature = "docconv")]
 pub fn odt_to_markdown(bytes: &[u8]) -> Result<String, String> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("invalid ODT archive: {e}"))?;
@@ -189,14 +176,9 @@ pub fn odt_to_markdown(bytes: &[u8]) -> Result<String, String> {
         match rdr.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 "h" => {
-                    let mut lvl = 1u8;
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == "outline-level" {
-                            if let Some(v) = xml_attr_str(&a).and_then(|s| s.parse::<u8>().ok()) {
-                                lvl = v.clamp(1, 6);
-                            }
-                        }
-                    }
+                    let lvl = xml_attr(&e, "outline-level")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .map_or(1, |v| v.clamp(1, 6));
                     in_heading = Some(lvl);
                     cur_text.clear();
                 }
@@ -246,16 +228,8 @@ pub fn odt_to_markdown(bytes: &[u8]) -> Result<String, String> {
                 }
                 _ => {}
             },
-            Ok(Event::Text(t)) => {
-                let s = t.xml10_content();
-                if in_cell {
-                    cur_cell.push_str(&s);
-                } else if in_para || in_heading.is_some() {
-                    cur_text.push_str(&s);
-                }
-            }
-            Ok(Event::GeneralRef(r)) => {
-                if let Some(s) = xml_general_ref_str(&r) {
+            Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) => {
+                if let Some(s) = xml_event_text(&ev) {
                     if in_cell {
                         cur_cell.push_str(&s);
                     } else if in_para || in_heading.is_some() {

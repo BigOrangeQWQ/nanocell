@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use lexopt::prelude::*;
@@ -8,11 +8,12 @@ use quick_xml::{Reader as XmlReader, Writer as XmlWriter};
 use rust_xlsxwriter::{Format, Formula, Workbook};
 use serde::Serialize;
 
-use crate::ooxml_common::{parse_rels, write_zip_entries};
+use crate::ooxml_common::{
+    parse_rels, read_zip_entries, rewrite_xml_section, write_empty_xml_el, write_zip_entries,
+};
 use crate::util::{
-    col_to_letters, format_md_table, lexopt_next_parse, lexopt_next_str, lexopt_val_str,
-    parse_a1_range, parse_a1_ref, parse_file_and_json, parse_merge_args, read_all_inputs,
-    read_input_bytes, write_bytes_output, write_json_output, write_text_output, xml_attr_str,
+    col_to_letters, format_md_table, parse_a1_range, parse_a1_ref, read_all_inputs,
+    read_input_bytes, write_bytes_output, write_json_output, write_text_output, xml_attr,
 };
 
 #[derive(Debug, Serialize)]
@@ -504,20 +505,7 @@ fn edit_xlsx_bytes(
     add_sheets: &[String],
     del_sheets: &[String],
 ) -> Result<Vec<u8>, String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(xlsx_bytes))
-        .map_err(|e| format!("failed to open xlsx zip: {e}"))?;
-
-    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for i in 0..archive.len() {
-        let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
-        if f.is_dir() {
-            continue;
-        }
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        let name = f.name().map(|c| c.into_owned()).unwrap_or_default();
-        entries.insert(name, buf);
-    }
+    let mut entries = read_zip_entries(xlsx_bytes)?;
 
     // Parse workbook.xml and workbook.xml.rels to map sheet names -> zip paths
     let wb_xml = entries
@@ -675,21 +663,11 @@ fn parse_workbook_sheets(xml: &[u8]) -> Result<Vec<SheetXmlRef>, String> {
     loop {
         match rdr.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sheet" => {
-                let mut name = String::new();
-                let mut sheet_id = 0u32;
-                let mut rel_id = String::new();
-                for attr in e.attributes().flatten() {
-                    match attr.key.local_name().as_ref() {
-                        "name" => name = xml_attr_str(&attr).unwrap_or_default(),
-                        "sheetId" => {
-                            sheet_id = xml_attr_str(&attr)
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
-                        }
-                        "id" => rel_id = xml_attr_str(&attr).unwrap_or_default(),
-                        _ => {}
-                    }
-                }
+                let name = xml_attr(&e, "name").unwrap_or_default();
+                let sheet_id = xml_attr(&e, "sheetId")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let rel_id = xml_attr(&e, "id").unwrap_or_default();
                 if !name.is_empty() && !rel_id.is_empty() {
                     sheets.push(SheetXmlRef {
                         name,
@@ -708,101 +686,60 @@ fn parse_workbook_sheets(xml: &[u8]) -> Result<Vec<SheetXmlRef>, String> {
 }
 
 fn rewrite_workbook_xml_sheets(xml: &[u8], sheets: &[SheetXmlRef]) -> Result<Vec<u8>, String> {
-    let mut rdr = XmlReader::from_reader(xml);
-    let mut wtr = XmlWriter::new(Cursor::new(Vec::new()));
-    let mut buf = Vec::new();
-    let mut in_sheets = false;
-    loop {
-        match rdr.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == "sheets" => {
-                wtr.write_event(Event::Start(e.into_owned()))
-                    .map_err(|e| e.to_string())?;
-                for s in sheets {
-                    let mut el = BytesStart::new("sheet");
-                    el.push_attribute(("name", s.name.as_str()));
-                    let sid = s.sheet_id.to_string();
-                    el.push_attribute(("sheetId", sid.as_str()));
-                    el.push_attribute(("r:id", s.rel_id.as_str()));
-                    wtr.write_event(Event::Empty(el))
-                        .map_err(|e| e.to_string())?;
-                }
-                in_sheets = true;
-            }
-            Ok(Event::End(e)) if e.local_name().as_ref() == "sheets" => {
-                in_sheets = false;
-                wtr.write_event(Event::End(e.into_owned()))
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(Event::Eof) => break,
-            Ok(ev) => {
-                if !in_sheets {
-                    wtr.write_event(ev.into_owned()).map_err(|e| e.to_string())?;
-                }
-            }
-            Err(e) => return Err(format!("workbook rewrite error: {e}")),
+    rewrite_xml_section(xml, "sheets", true, |wtr| {
+        for s in sheets {
+            let sid = s.sheet_id.to_string();
+            write_empty_xml_el(
+                wtr,
+                "sheet",
+                &[
+                    ("name", s.name.as_str()),
+                    ("sheetId", sid.as_str()),
+                    ("r:id", s.rel_id.as_str()),
+                ],
+            )?;
         }
-        buf.clear();
-    }
-    Ok(wtr.into_inner().into_inner())
+        Ok(())
+    })
 }
 
 fn append_rels_entries(xml: &[u8], added: &[(String, String)]) -> Result<Vec<u8>, String> {
-    let mut rdr = XmlReader::from_reader(xml);
-    let mut wtr = XmlWriter::new(Cursor::new(Vec::new()));
-    let mut buf = Vec::new();
-    loop {
-        match rdr.read_event_into(&mut buf) {
-            Ok(Event::End(e)) if e.local_name().as_ref() == "Relationships" => {
-                for (id, target) in added {
-                    let mut el = BytesStart::new("Relationship");
-                    el.push_attribute(("Id", id.as_str()));
-                    el.push_attribute((
+    rewrite_xml_section(xml, "Relationships", false, |wtr| {
+        for (id, target) in added {
+            write_empty_xml_el(
+                wtr,
+                "Relationship",
+                &[
+                    ("Id", id.as_str()),
+                    (
                         "Type",
                         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
-                    ));
-                    el.push_attribute(("Target", target.as_str()));
-                    wtr.write_event(Event::Empty(el))
-                        .map_err(|e| e.to_string())?;
-                }
-                wtr.write_event(Event::End(e.into_owned()))
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(Event::Eof) => break,
-            Ok(ev) => wtr.write_event(ev.into_owned()).map_err(|e| e.to_string())?,
-            Err(e) => return Err(format!("rels rewrite error: {e}")),
+                    ),
+                    ("Target", target.as_str()),
+                ],
+            )?;
         }
-        buf.clear();
-    }
-    Ok(wtr.into_inner().into_inner())
+        Ok(())
+    })
 }
 
 fn append_content_type_sheets(xml: &[u8], part_names: &[String]) -> Result<Vec<u8>, String> {
-    let mut rdr = XmlReader::from_reader(xml);
-    let mut wtr = XmlWriter::new(Cursor::new(Vec::new()));
-    let mut buf = Vec::new();
-    loop {
-        match rdr.read_event_into(&mut buf) {
-            Ok(Event::End(e)) if e.local_name().as_ref() == "Types" => {
-                for part in part_names {
-                    let mut el = BytesStart::new("Override");
-                    el.push_attribute(("PartName", part.as_str()));
-                    el.push_attribute((
+    rewrite_xml_section(xml, "Types", false, |wtr| {
+        for part in part_names {
+            write_empty_xml_el(
+                wtr,
+                "Override",
+                &[
+                    ("PartName", part.as_str()),
+                    (
                         "ContentType",
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
-                    ));
-                    wtr.write_event(Event::Empty(el))
-                        .map_err(|e| e.to_string())?;
-                }
-                wtr.write_event(Event::End(e.into_owned()))
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(Event::Eof) => break,
-            Ok(ev) => wtr.write_event(ev.into_owned()).map_err(|e| e.to_string())?,
-            Err(e) => return Err(format!("content types rewrite error: {e}")),
+                    ),
+                ],
+            )?;
         }
-        buf.clear();
-    }
-    Ok(wtr.into_inner().into_inner())
+        Ok(())
+    })
 }
 
 fn write_patched_cell(
@@ -898,13 +835,7 @@ fn patch_worksheet_xml(
                     .map_err(|e| e.to_string())?;
             }
             Ok(Event::Start(e)) if e.local_name().as_ref() == "row" && skip_cell_depth == 0 => {
-                let r_num = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.local_name().as_ref() == "r")
-                    .and_then(|a| xml_attr_str(&a))
-                    .and_then(|s| s.parse::<u32>().ok());
-                if let Some(rn) = r_num {
+                if let Some(rn) = xml_attr(&e, "r").and_then(|s| s.parse::<u32>().ok()) {
                     flush_rows_before(&mut wtr, &mut pending, rn)?;
                     current_row = Some(rn);
                 }
@@ -929,11 +860,7 @@ fn patch_worksheet_xml(
                     _ => unreachable!(),
                 };
                 if e.local_name().as_ref() == "c" {
-                    let cref_attr = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.local_name().as_ref() == "r")
-                        .and_then(|a| xml_attr_str(&a));
+                    let cref_attr = xml_attr(e, "r");
                     if let (Some(rn), Some(cref)) = (current_row, cref_attr.as_deref())
                         && let Ok((_r0, c0)) = parse_a1_ref(cref)
                         && let Some(row_map) = pending.get_mut(&rn)
@@ -996,10 +923,7 @@ fn parse_cell_assignment(raw: &str, is_formula: bool) -> Result<(Option<String>,
     Ok((sheet, cell, patch))
 }
 
-pub fn print_help() {
-    let _ = write_text_output(
-        None,
-        "Usage: xlsx <subcommand> [options]\n\n\
+const HELP_TEXT: &str = "Usage: xlsx <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 info  <file> [--json]\n\
          \x20 read  <file> [--sheet <name|idx>] [--range A1:F50] [--format csv|tsv|md|json|jsonl] [--no-header] [--limit N] [-o <out>]\n\
@@ -1007,8 +931,10 @@ pub fn print_help() {
          \x20 edit  <in.xlsx> -o <out.xlsx> [--set [Sheet!]Cell=Val] [--formula [Sheet!]Cell==EXPR] [--add-sheet Name] [--del-sheet Name]\n\
          \x20 merge <a.xlsx> <b.xlsx> ... -o <out.xlsx> [--mode sheets|rows] [--sheet Name]\n\
          \x20 split <in.xlsx> -o <out_dir> [--by sheets | --by-col <name|idx>] [--sheet Name]\n\n\
-         Classic aliases: xlsx2csv <file> [-s <sheet>] [-o <out>], xls2csv <file> [-s <sheet>] [-o <out>]\n",
-    );
+         Classic aliases: xlsx2csv <file> [-s <sheet>] [-o <out>], xls2csv <file> [-s <sheet>] [-o <out>]\n";
+
+pub fn print_help() {
+    let _ = write_text_output(None, HELP_TEXT);
 }
 
 pub fn run_xlsx(args: &[String]) -> Result<i32, String> {
@@ -1028,39 +954,21 @@ pub fn run_xlsx(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_xlsx2csv(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut sheet: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("xlsx2csv: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(
-                    None,
-                    "Usage: xlsx2csv [-s|--sheet <name|idx>] [-o <out.csv>] <file>\n",
-                )?;
-                return Ok(0);
-            }
-            Short('s') | Long("sheet") => sheet = Some(lexopt_next_str(&mut parser)?),
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("xlsx2csv: {}", other.unexpected())),
-        }
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        write_text_output(
+            None,
+            "Usage: xlsx2csv [-s|--sheet <name|idx>] [-o <out.csv>] <file>\n",
+        )?;
+        return Ok(0);
     }
-    let path = file.ok_or_else(|| "xlsx2csv: missing input file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    let (_name, rows) = extract_sheet_rows(&bytes, sheet.as_deref(), None, None)?;
-    let csv_out = format_rows_csv(&rows, b',')?;
-    write_text_output(out.as_deref(), &csv_out)?;
-    Ok(0)
+    run_read(args)
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
-    let Some((path, json)) =
-        parse_file_and_json(args, "xlsx info", "Usage: xlsx info <file> [--json]\n")?
-    else {
-        return Ok(0);
-    };
+    crate::parse_cli!(args, "xlsx info", help: "Usage: xlsx info <file> [--json]\n",
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
     let bytes = read_input_bytes(&path)?;
     let fmt = crate::detect::detect_format(&bytes, Some(&path)).as_str();
     let info = inspect_workbook(&bytes, fmt)?;
@@ -1086,33 +994,15 @@ fn run_info(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_read(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut sheet: Option<String> = None;
-    let mut range: Option<String> = None;
-    let mut format = "csv".to_string();
-    let mut no_header = false;
-    let mut limit: Option<usize> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("xlsx read: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Short('s') | Long("sheet") => sheet = Some(lexopt_next_str(&mut parser)?),
-            Short('r') | Long("range") => range = Some(lexopt_next_str(&mut parser)?),
-            Short('f') | Long("format") => {
-                format = lexopt_next_str(&mut parser)?.to_ascii_lowercase()
-            }
-            Long("no-header") => no_header = true,
-            Long("limit") => limit = Some(lexopt_next_parse(&mut parser, "invalid --limit")?),
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("xlsx read: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "xlsx read: missing input file".to_string())?;
+    crate::parse_cli!(args, "xlsx read", help: HELP_TEXT,
+        pos path: req("missing input file"),
+        opt Short('s') | Long("sheet") => sheet: opt,
+        opt Short('r') | Long("range") => range: opt,
+        opt Short('f') | Long("format") => format: lower = "csv",
+        flag Long("no-header") => no_header,
+        opt Long("limit") => limit: parse_opt(usize),
+        opt Short('o') | Long("output") => out: opt,
+    );
     let bytes = read_input_bytes(&path)?;
     let (_name, rows) = extract_sheet_rows(&bytes, sheet.as_deref(), range.as_deref(), limit)?;
     let rendered = match format.as_str() {
@@ -1134,28 +1024,13 @@ fn run_read(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_write(args: &[String]) -> Result<i32, String> {
-    let mut out_path: Option<String> = None;
-    let mut from_path: Option<String> = None;
-    let mut sheet = "Sheet1".to_string();
-    let mut header_bold = false;
-    let mut autofit = false;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("xlsx write: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Long("from") | Short('i') => from_path = Some(lexopt_next_str(&mut parser)?),
-            Short('s') | Long("sheet") => sheet = lexopt_next_str(&mut parser)?,
-            Long("header-bold") => header_bold = true,
-            Long("autofit") => autofit = true,
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => out_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("xlsx write: {}", other.unexpected())),
-        }
-    }
-    let dest = out_path.ok_or_else(|| "xlsx write: missing output .xlsx path".to_string())?;
+    crate::parse_cli!(args, "xlsx write", help: HELP_TEXT,
+        pos_or Short('o') | Long("output") => dest: req("missing output .xlsx path"),
+        opt Long("from") | Short('i') => from_path: opt,
+        opt Short('s') | Long("sheet") => sheet: str = "Sheet1",
+        flag Long("header-bold") => header_bold,
+        flag Long("autofit") => autofit,
+    );
     let src = from_path.as_deref().unwrap_or("-");
     let input_bytes = read_input_bytes(src)?;
     let xlsx_bytes = create_xlsx_from_input(&input_bytes, src, &sheet, header_bold, autofit)?;
@@ -1164,37 +1039,23 @@ fn run_write(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_edit(args: &[String]) -> Result<i32, String> {
-    let mut in_path: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut sets: Vec<(Option<String>, String, CellPatch)> = Vec::new();
-    let mut add_sheets: Vec<String> = Vec::new();
-    let mut del_sheets: Vec<String> = Vec::new();
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("xlsx edit: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Long("set") => {
-                let raw = lexopt_next_str(&mut parser)?;
-                sets.push(parse_cell_assignment(&raw, false)?);
-            }
-            Long("formula") => {
-                let raw = lexopt_next_str(&mut parser)?;
-                sets.push(parse_cell_assignment(&raw, true)?);
-            }
-            Long("add-sheet") => add_sheets.push(lexopt_next_str(&mut parser)?),
-            Long("del-sheet") => del_sheets.push(lexopt_next_str(&mut parser)?),
-            Value(val) => in_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("xlsx edit: {}", other.unexpected())),
-        }
+    crate::parse_cli!(args, "xlsx edit", help: HELP_TEXT,
+        pos src: req("missing input .xlsx path"),
+        opt Short('o') | Long("output") => out_path: opt,
+        opt Long("set") => raw_sets: multi,
+        opt Long("formula") => raw_formulas: multi,
+        opt Long("add-sheet") => add_sheets: multi,
+        opt Long("del-sheet") => del_sheets: multi,
+    );
+    let mut sets = Vec::with_capacity(raw_sets.len() + raw_formulas.len());
+    for raw in &raw_sets {
+        sets.push(parse_cell_assignment(raw, false)?);
     }
-    let src = in_path.ok_or_else(|| "xlsx edit: missing input .xlsx path".to_string())?;
+    for raw in &raw_formulas {
+        sets.push(parse_cell_assignment(raw, true)?);
+    }
     let dest = out_path.unwrap_or_else(|| src.clone());
-    let bytes = read_input_bytes(&src)?;
-    let patched = edit_xlsx_bytes(&bytes, &sets, &add_sheets, &del_sheets)?;
+    let patched = edit_xlsx_bytes(&read_input_bytes(&src)?, &sets, &add_sheets, &del_sheets)?;
     write_bytes_output(Some(&dest), &patched)?;
     Ok(0)
 }
@@ -1262,6 +1123,41 @@ fn sanitize_filename_part(raw: &str) -> String {
     }
 }
 
+fn write_single_sheet_xlsx(
+    sheet_name: Option<&str>,
+    rows: &[Vec<Data>],
+    header_bold: bool,
+    strict_name: bool,
+) -> Result<Vec<u8>, String> {
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    if let Some(name) = sheet_name {
+        let res = ws.set_name(name);
+        if strict_name {
+            res.map_err(|e| e.to_string())?;
+        }
+    }
+    write_data_rows_to_sheet(ws, rows, header_bold)?;
+    wb.save_to_buffer().map_err(|e| e.to_string())
+}
+
+fn save_split_sheet(
+    out_dir: &str,
+    stem: &str,
+    sheet_name: Option<&str>,
+    rows: &[Vec<Data>],
+    header_bold: bool,
+) -> Result<String, String> {
+    let out_bytes = write_single_sheet_xlsx(sheet_name, rows, header_bold, false)?;
+    let dest = format!(
+        "{}/{}.xlsx",
+        out_dir.trim_end_matches('/'),
+        sanitize_filename_part(stem)
+    );
+    write_bytes_output(Some(&dest), &out_bytes)?;
+    Ok(dest)
+}
+
 /// Merge multiple spreadsheets either by combining sheets (`mode = "sheets"`) or stacking rows (`mode = "rows"`).
 pub fn merge_workbooks(
     inputs: &[Vec<u8>],
@@ -1271,8 +1167,6 @@ pub fn merge_workbooks(
     if inputs.is_empty() {
         return Err("xlsx merge: at least one input workbook is required".to_string());
     }
-    let mut out_wb = Workbook::new();
-
     if mode.eq_ignore_ascii_case("rows") {
         let mut combined: Vec<Vec<Data>> = Vec::new();
         for (idx, bytes) in inputs.iter().enumerate() {
@@ -1283,21 +1177,22 @@ pub fn merge_workbooks(
             if idx == 0 || combined.is_empty() {
                 combined.extend(rows);
             } else {
-                // Skip header row if it matches the first file's header
                 let first_hdr: Vec<String> = combined[0].iter().map(data_to_string).collect();
                 let cur_hdr: Vec<String> = rows[0].iter().map(data_to_string).collect();
-                let start = if first_hdr == cur_hdr { 1 } else { 0 };
+                let start = usize::from(first_hdr == cur_hdr);
                 combined.extend(rows.into_iter().skip(start));
             }
         }
-        let ws = out_wb.add_worksheet();
-        let name = sheet_selector.unwrap_or("Merged");
-        ws.set_name(name).map_err(|e| e.to_string())?;
-        write_data_rows_to_sheet(ws, &combined, true)?;
-        let out_bytes = out_wb.save_to_buffer().map_err(|e| e.to_string())?;
+        let out_bytes = write_single_sheet_xlsx(
+            Some(sheet_selector.unwrap_or("Merged")),
+            &combined,
+            true,
+            true,
+        )?;
         return Ok((out_bytes, combined.len()));
     }
 
+    let mut out_wb = Workbook::new();
     let mut used_names = Vec::new();
     let mut sheet_count = 0usize;
     for bytes in inputs {
@@ -1352,25 +1247,14 @@ pub fn split_workbook(
 
         let mut groups: BTreeMap<String, Vec<Vec<Data>>> = BTreeMap::new();
         for row in &rows[1..] {
-            let key = row
-                .get(col_idx)
-                .map(data_to_string)
-                .unwrap_or_default();
+            let key = row.get(col_idx).map(data_to_string).unwrap_or_default();
             groups.entry(key).or_default().push(row.clone());
         }
-
         for (key, group_rows) in groups {
-            let mut wb = Workbook::new();
-            let ws = wb.add_worksheet();
             let mut full_rows = Vec::with_capacity(group_rows.len() + 1);
             full_rows.push(header.clone());
             full_rows.extend(group_rows);
-            write_data_rows_to_sheet(ws, &full_rows, true)?;
-            let out_bytes = wb.save_to_buffer().map_err(|e| e.to_string())?;
-            let fname = format!("{}.xlsx", sanitize_filename_part(&key));
-            let dest = format!("{}/{fname}", out_dir.trim_end_matches('/'));
-            write_bytes_output(Some(&dest), &out_bytes)?;
-            created.push(dest);
+            created.push(save_split_sheet(out_dir, &key, None, &full_rows, true)?);
         }
         return Ok(created);
     }
@@ -1383,72 +1267,36 @@ pub fn split_workbook(
             continue;
         };
         let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
-        let mut out_wb = Workbook::new();
-        let ws = out_wb.add_worksheet();
-        let _ = ws.set_name(&name);
-        write_data_rows_to_sheet(ws, &rows, false)?;
-        let out_bytes = out_wb.save_to_buffer().map_err(|e| e.to_string())?;
-        let fname = format!("{}.xlsx", sanitize_filename_part(&name));
-        let dest = format!("{}/{fname}", out_dir.trim_end_matches('/'));
-        write_bytes_output(Some(&dest), &out_bytes)?;
-        created.push(dest);
+        created.push(save_split_sheet(out_dir, &name, Some(&name), &rows, false)?);
     }
     Ok(created)
 }
 
 fn run_merge(args: &[String]) -> Result<i32, String> {
-    let Some(m) = parse_merge_args(
-        args,
-        "xlsx merge",
-        "Usage: xlsx merge <a.xlsx> <b.xlsx> ... -o <out.xlsx> [--mode sheets|rows] [--sheet Name]\n",
-        true,
-    )?
-    else {
-        return Ok(0);
-    };
-    let raw_inputs = read_all_inputs(&m.inputs)?;
-    let (merged, _count) = merge_workbooks(&raw_inputs, &m.mode, m.sheet.as_deref())?;
-    write_bytes_output(Some(&m.output), &merged)?;
+    crate::parse_cli!(args, "xlsx merge",
+        help: "Usage: xlsx merge <a.xlsx> <b.xlsx> ... -o <out.xlsx> [--mode sheets|rows] [--sheet Name]\n",
+        pos inputs: multi("missing input files"),
+        opt Short('o') | Long("output") => output: req("missing -o <output>"),
+        opt Long("mode") => mode: lower = "sheets",
+        opt Short('s') | Long("sheet") => sheet: opt,
+    );
+    let raw_inputs = read_all_inputs(&inputs)?;
+    let (merged, _count) = merge_workbooks(&raw_inputs, &mode, sheet.as_deref())?;
+    write_bytes_output(Some(&output), &merged)?;
     Ok(0)
 }
 
 fn run_split(args: &[String]) -> Result<i32, String> {
-    let mut in_path: Option<String> = None;
-    let mut out_dir: Option<String> = None;
-    let mut by_col: Option<String> = None;
-    let mut sheet: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("xlsx split: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(
-                    None,
-                    "Usage: xlsx split <in.xlsx> -o <out_dir> [--by sheets | --by-col <name|idx>] [--sheet Name]\n",
-                )?;
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out_dir = Some(lexopt_next_str(&mut parser)?),
-            Long("by") => {
-                let v = lexopt_next_str(&mut parser)?;
-                if !v.eq_ignore_ascii_case("sheets") {
-                    by_col = Some(v);
-                }
-            }
-            Long("by-col") => by_col = Some(lexopt_next_str(&mut parser)?),
-            Short('s') | Long("sheet") => sheet = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => in_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("xlsx split: {}", other.unexpected())),
-        }
-    }
-    let src = in_path.ok_or_else(|| "xlsx split: missing input .xlsx path".to_string())?;
-    let dir = out_dir.ok_or_else(|| "xlsx split: missing -o <out_dir>".to_string())?;
-    let bytes = read_input_bytes(&src)?;
-    let files = split_workbook(&bytes, &dir, by_col.as_deref(), sheet.as_deref())?;
-    let mut out = String::new();
-    for f in &files {
-        out.push_str(f);
-        out.push('\n');
-    }
-    write_text_output(None, &out)?;
+    crate::parse_cli!(args, "xlsx split",
+        help: "Usage: xlsx split <in.xlsx> -o <out_dir> [--by sheets | --by-col <name|idx>] [--sheet Name]\n",
+        pos src: req("missing input .xlsx path"),
+        opt Short('o') | Long("output") => dir: req("missing -o <out_dir>"),
+        opt Long("by-col") => by_col: opt,
+        on_val Long("by") => |v| if !v.eq_ignore_ascii_case("sheets") { by_col = Some(v); },
+        opt Short('s') | Long("sheet") => sheet: opt,
+    );
+    let files = split_workbook(&read_input_bytes(&src)?, &dir, by_col.as_deref(), sheet.as_deref())?;
+    let listing: String = files.iter().map(|f| format!("{f}\n")).collect();
+    write_text_output(None, &listing)?;
     Ok(0)
 }

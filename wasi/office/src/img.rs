@@ -3,15 +3,14 @@ use std::io::Cursor;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use lexopt::prelude::*;
-use lopdf::{Dictionary, Document, Object, Stream};
+use lopdf::{Document, Object, dictionary};
 use qrcode::QrCode;
 use qrcode::render::svg as qr_svg;
 use serde::Serialize;
 
 use crate::util::{
-    add_flate_image_xobject, lexopt_next_parse, lexopt_next_str, lexopt_val_str,
-    parse_file_and_json, parse_merge_args, read_all_inputs, read_input_bytes, write_bytes_output,
-    write_json_output, write_text_output,
+    add_flate_image_xobject, add_pdf_page, finalize_pdf_document, read_all_inputs,
+    read_input_bytes, write_bytes_output, write_json_output, write_text_output,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +83,17 @@ fn encode_image(img: &DynamicImage, fmt: ImageFormat, quality: u8) -> Result<Vec
     Ok(out.into_inner())
 }
 
+fn transform_image(
+    bytes: &[u8],
+    out_path: &str,
+    quality: u8,
+    op: impl FnOnce(DynamicImage) -> Result<DynamicImage, String>,
+) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
+    let out = op(img)?;
+    encode_image(&out, infer_output_format(out_path)?, quality)
+}
+
 pub fn resize_image_bytes(
     bytes: &[u8],
     out_path: &str,
@@ -92,23 +102,22 @@ pub fn resize_image_bytes(
     exact: bool,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
-    let (ow, oh) = img.dimensions();
-    let resized = match (width, height, exact) {
-        (Some(w), Some(h), true) => img.resize_exact(w, h, FilterType::Lanczos3),
-        (Some(w), Some(h), false) => img.resize(w, h, FilterType::Lanczos3),
-        (Some(w), None, _) => {
-            let h = ((oh as f64) * (w as f64) / (ow.max(1) as f64)).round().max(1.0) as u32;
-            img.resize_exact(w, h, FilterType::Lanczos3)
-        }
-        (None, Some(h), _) => {
-            let w = ((ow as f64) * (h as f64) / (oh.max(1) as f64)).round().max(1.0) as u32;
-            img.resize_exact(w, h, FilterType::Lanczos3)
-        }
-        (None, None, _) => img,
-    };
-    let fmt = infer_output_format(out_path)?;
-    encode_image(&resized, fmt, quality)
+    transform_image(bytes, out_path, quality, |img| {
+        let (ow, oh) = img.dimensions();
+        Ok(match (width, height, exact) {
+            (Some(w), Some(h), true) => img.resize_exact(w, h, FilterType::Lanczos3),
+            (Some(w), Some(h), false) => img.resize(w, h, FilterType::Lanczos3),
+            (Some(w), None, _) => {
+                let h = ((oh as f64) * (w as f64) / (ow.max(1) as f64)).round().max(1.0) as u32;
+                img.resize_exact(w, h, FilterType::Lanczos3)
+            }
+            (None, Some(h), _) => {
+                let w = ((ow as f64) * (h as f64) / (oh.max(1) as f64)).round().max(1.0) as u32;
+                img.resize_exact(w, h, FilterType::Lanczos3)
+            }
+            (None, None, _) => img,
+        })
+    })
 }
 
 pub fn crop_image_bytes(
@@ -120,17 +129,11 @@ pub fn crop_image_bytes(
     h: u32,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    let mut img =
-        image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
-    let cropped = img.crop(x, y, w, h);
-    let fmt = infer_output_format(out_path)?;
-    encode_image(&cropped, fmt, quality)
+    transform_image(bytes, out_path, quality, |mut img| Ok(img.crop(x, y, w, h)))
 }
 
 pub fn convert_image_bytes(bytes: &[u8], out_path: &str, quality: u8) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
-    let fmt = infer_output_format(out_path)?;
-    encode_image(&img, fmt, quality)
+    transform_image(bytes, out_path, quality, Ok)
 }
 
 pub fn rotate_image_bytes(
@@ -139,16 +142,15 @@ pub fn rotate_image_bytes(
     angle: u32,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
-    let rotated = match angle % 360 {
-        90 => img.rotate90(),
-        180 => img.rotate180(),
-        270 => img.rotate270(),
-        0 => img,
-        other => return Err(format!("invalid rotation angle {other} (expected 90, 180, or 270)")),
-    };
-    let fmt = infer_output_format(out_path)?;
-    encode_image(&rotated, fmt, quality)
+    transform_image(bytes, out_path, quality, |img| match angle % 360 {
+        90 => Ok(img.rotate90()),
+        180 => Ok(img.rotate180()),
+        270 => Ok(img.rotate270()),
+        0 => Ok(img),
+        other => Err(format!(
+            "invalid rotation angle {other} (expected 90, 180, or 270)"
+        )),
+    })
 }
 
 /// Generate a crisp QR code as SVG text or PNG bytes depending on output extension.
@@ -216,47 +218,20 @@ pub fn images_to_pdf_bytes(images: &[Vec<u8>]) -> Result<Vec<u8>, String> {
         let oy = (page_h - draw_h) * 0.5;
 
         let ops = format!("q {draw_w:.2} 0 0 {draw_h:.2} {ox:.2} {oy:.2} cm /Im0 Do Q\n");
-        let content_id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), ops.into_bytes())));
-
-        let mut xobjs = Dictionary::new();
-        xobjs.set("Im0", Object::Reference(img_id));
-        let mut resources = Dictionary::new();
-        resources.set("XObject", Object::Dictionary(xobjs));
-
-        let mut page = Dictionary::new();
-        page.set("Type", Object::Name(b"Page".to_vec()));
-        page.set("Parent", Object::Reference(pages_id));
-        page.set(
-            "MediaBox",
-            Object::Array(vec![
-                Object::Integer(0),
-                Object::Integer(0),
-                Object::Real(page_w as f64),
-                Object::Real(page_h as f64),
-            ]),
-        );
-        page.set("Resources", Object::Dictionary(resources));
-        page.set("Contents", Object::Reference(content_id));
-        let pid = doc.add_object(Object::Dictionary(page));
-        page_ids.push(Object::Reference(pid));
+        let resources = Object::Dictionary(dictionary! {
+            "XObject" => dictionary! { "Im0" => img_id },
+        });
+        page_ids.push(add_pdf_page(
+            &mut doc,
+            pages_id,
+            page_w as f64,
+            page_h as f64,
+            resources,
+            ops.into_bytes(),
+        ));
     }
 
-    let mut pages = Dictionary::new();
-    pages.set("Type", Object::Name(b"Pages".to_vec()));
-    pages.set("Kids", Object::Array(page_ids.clone()));
-    pages.set("Count", Object::Integer(page_ids.len() as i64));
-    doc.objects.insert(pages_id, Object::Dictionary(pages));
-
-    let mut catalog = Dictionary::new();
-    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
-    catalog.set("Pages", Object::Reference(pages_id));
-    let cat_id = doc.add_object(Object::Dictionary(catalog));
-    doc.trailer.set("Root", Object::Reference(cat_id));
-
-    let mut out = Vec::new();
-    doc.save_to(&mut out)
-        .map_err(|e| format!("img2pdf: serialize failed: {e}"))?;
-    Ok(out)
+    finalize_pdf_document(&mut doc, pages_id, page_ids, None, false, false)
 }
 
 const HELP_TEXT: &str = "Usage: img <subcommand> [options]\n\n\
@@ -281,9 +256,10 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
     }
     match args[0].as_str() {
         "info" => {
-            let Some((path, json)) = parse_file_and_json(&args[1..], "img info", HELP_TEXT)? else {
-                return Ok(0);
-            };
+            crate::parse_cli!(&args[1..], "img info", help: HELP_TEXT,
+                pos path: req("missing input file"),
+                flag Long("json") => json,
+            );
             let info = inspect_image(&read_input_bytes(&path)?)?;
             if json {
                 write_json_output(None, &info)?;
@@ -299,127 +275,49 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "resize" => {
-            let mut src = None;
-            let mut dst = None;
-            let mut w = None;
-            let mut h = None;
-            let mut exact = false;
-            let mut quality = 85u8;
-            let mut parser = lexopt::Parser::from_args(&args[1..]);
-            while let Some(arg) = parser.next().map_err(|e| format!("img resize: {e}"))? {
-                match arg {
-                    Long("help") => {
-                        print_help();
-                        return Ok(0);
-                    }
-                    Short('o') | Long("output") => dst = Some(lexopt_next_str(&mut parser)?),
-                    Long("width") | Short('w') => {
-                        w = Some(lexopt_next_parse(&mut parser, "invalid --width")?);
-                    }
-                    Long("height") | Short('h') => {
-                        h = Some(lexopt_next_parse(&mut parser, "invalid --height")?);
-                    }
-                    Long("exact") => exact = true,
-                    Long("quality") | Short('q') => {
-                        quality = lexopt_next_parse(&mut parser, "invalid --quality")?;
-                    }
-                    Value(val) => src = Some(lexopt_val_str(val)?),
-                    other => return Err(format!("img resize: {}", other.unexpected())),
-                }
-            }
-            let src = src.ok_or_else(|| "img resize: missing input file".to_string())?;
-            let dst = dst.ok_or_else(|| "img resize: missing -o <out>".to_string())?;
-            let out = resize_image_bytes(&read_input_bytes(&src)?, &dst, w, h, exact, quality)?;
+            crate::parse_cli!(&args[1..], "img resize", long_help: HELP_TEXT,
+                pos src: req("missing input file"),
+                opt Short('o') | Long("output") => dst: req("missing -o <out>"),
+                opt Long("width") | Short('w') => width: parse_opt(u32),
+                opt Long("height") | Short('h') => height: parse_opt(u32),
+                flag Long("exact") => exact,
+                opt Long("quality") | Short('q') => quality: parse(u8) = 85,
+            );
+            let out = resize_image_bytes(&read_input_bytes(&src)?, &dst, width, height, exact, quality)?;
             write_bytes_output(Some(&dst), &out)?;
             Ok(0)
         }
         "crop" => {
-            let mut src = None;
-            let mut dst = None;
-            let mut x = 0u32;
-            let mut y = 0u32;
-            let mut w = None;
-            let mut h = None;
-            let mut quality = 85u8;
-            let mut parser = lexopt::Parser::from_args(&args[1..]);
-            while let Some(arg) = parser.next().map_err(|e| format!("img crop: {e}"))? {
-                match arg {
-                    Long("help") => {
-                        print_help();
-                        return Ok(0);
-                    }
-                    Short('o') | Long("output") => dst = Some(lexopt_next_str(&mut parser)?),
-                    Long("x") => x = lexopt_next_parse(&mut parser, "invalid --x")?,
-                    Long("y") => y = lexopt_next_parse(&mut parser, "invalid --y")?,
-                    Long("width") | Short('w') => {
-                        w = Some(lexopt_next_parse(&mut parser, "invalid --width")?);
-                    }
-                    Long("height") | Short('h') => {
-                        h = Some(lexopt_next_parse(&mut parser, "invalid --height")?);
-                    }
-                    Long("quality") | Short('q') => {
-                        quality = lexopt_next_parse(&mut parser, "invalid --quality")?;
-                    }
-                    Value(val) => src = Some(lexopt_val_str(val)?),
-                    other => return Err(format!("img crop: {}", other.unexpected())),
-                }
-            }
-            let src = src.ok_or_else(|| "img crop: missing input file".to_string())?;
-            let dst = dst.ok_or_else(|| "img crop: missing -o <out>".to_string())?;
-            let w = w.ok_or_else(|| "img crop: missing --width".to_string())?;
-            let h = h.ok_or_else(|| "img crop: missing --height".to_string())?;
-            let out = crop_image_bytes(&read_input_bytes(&src)?, &dst, x, y, w, h, quality)?;
+            crate::parse_cli!(&args[1..], "img crop", long_help: HELP_TEXT,
+                pos src: req("missing input file"),
+                opt Short('o') | Long("output") => dst: req("missing -o <out>"),
+                opt Long("x") => x: parse(u32) = 0,
+                opt Long("y") => y: parse(u32) = 0,
+                opt Long("width") | Short('w') => width: parse_req(u32, "missing --width"),
+                opt Long("height") | Short('h') => height: parse_req(u32, "missing --height"),
+                opt Long("quality") | Short('q') => quality: parse(u8) = 85,
+            );
+            let out = crop_image_bytes(&read_input_bytes(&src)?, &dst, x, y, width, height, quality)?;
             write_bytes_output(Some(&dst), &out)?;
             Ok(0)
         }
         "convert" => {
-            let mut src = None;
-            let mut dst = None;
-            let mut quality = 85u8;
-            let mut parser = lexopt::Parser::from_args(&args[1..]);
-            while let Some(arg) = parser.next().map_err(|e| format!("img convert: {e}"))? {
-                match arg {
-                    Short('h') | Long("help") => {
-                        print_help();
-                        return Ok(0);
-                    }
-                    Short('o') | Long("output") => dst = Some(lexopt_next_str(&mut parser)?),
-                    Long("quality") | Short('q') => {
-                        quality = lexopt_next_parse(&mut parser, "invalid --quality")?;
-                    }
-                    Value(val) => src = Some(lexopt_val_str(val)?),
-                    other => return Err(format!("img convert: {}", other.unexpected())),
-                }
-            }
-            let src = src.ok_or_else(|| "img convert: missing input file".to_string())?;
-            let dst = dst.ok_or_else(|| "img convert: missing -o <out>".to_string())?;
+            crate::parse_cli!(&args[1..], "img convert", help: HELP_TEXT,
+                pos src: req("missing input file"),
+                opt Short('o') | Long("output") => dst: req("missing -o <out>"),
+                opt Long("quality") | Short('q') => quality: parse(u8) = 85,
+            );
             let out = convert_image_bytes(&read_input_bytes(&src)?, &dst, quality)?;
             write_bytes_output(Some(&dst), &out)?;
             Ok(0)
         }
         "rotate" => {
-            let mut src = None;
-            let mut dst = None;
-            let mut angle = 90u32;
-            let mut quality = 85u8;
-            let mut parser = lexopt::Parser::from_args(&args[1..]);
-            while let Some(arg) = parser.next().map_err(|e| format!("img rotate: {e}"))? {
-                match arg {
-                    Short('h') | Long("help") => {
-                        print_help();
-                        return Ok(0);
-                    }
-                    Short('o') | Long("output") => dst = Some(lexopt_next_str(&mut parser)?),
-                    Long("angle") => angle = lexopt_next_parse(&mut parser, "invalid --angle")?,
-                    Long("quality") | Short('q') => {
-                        quality = lexopt_next_parse(&mut parser, "invalid --quality")?;
-                    }
-                    Value(val) => src = Some(lexopt_val_str(val)?),
-                    other => return Err(format!("img rotate: {}", other.unexpected())),
-                }
-            }
-            let src = src.ok_or_else(|| "img rotate: missing input file".to_string())?;
-            let dst = dst.ok_or_else(|| "img rotate: missing -o <out>".to_string())?;
+            crate::parse_cli!(&args[1..], "img rotate", help: HELP_TEXT,
+                pos src: req("missing input file"),
+                opt Short('o') | Long("output") => dst: req("missing -o <out>"),
+                opt Long("angle") => angle: parse(u32) = 90,
+                opt Long("quality") | Short('q') => quality: parse(u8) = 85,
+            );
             let out = rotate_image_bytes(&read_input_bytes(&src)?, &dst, angle, quality)?;
             write_bytes_output(Some(&dst), &out)?;
             Ok(0)
@@ -431,17 +329,12 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_img2pdf(args: &[String]) -> Result<i32, String> {
-    let Some(m) = parse_merge_args(
-        args,
-        "img2pdf",
-        "Usage: img2pdf <img1> <img2>... -o <out.pdf>\n",
-        false,
-    )?
-    else {
-        return Ok(0);
-    };
-    let pdf = images_to_pdf_bytes(&read_all_inputs(&m.inputs)?)?;
-    write_bytes_output(Some(&m.output), &pdf)?;
+    crate::parse_cli!(args, "img2pdf", help: "Usage: img2pdf <img1> <img2>... -o <out.pdf>\n",
+        pos inputs: multi("missing input files"),
+        opt Short('o') | Long("output") => output: req("missing -o <output>"),
+    );
+    let pdf = images_to_pdf_bytes(&read_all_inputs(&inputs)?)?;
+    write_bytes_output(Some(&output), &pdf)?;
     Ok(0)
 }
 
@@ -451,23 +344,11 @@ pub fn run_qr(args: &[String]) -> Result<i32, String> {
     } else {
         args
     };
-    let mut text: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut size: u32 = 256;
-    let mut parser = lexopt::Parser::from_args(rest);
-    while let Some(arg) = parser.next().map_err(|e| format!("qr: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                write_text_output(None, "Usage: qr <text> [-o <out.svg|out.png>] [--size 256]\n")?;
-                return Ok(0);
-            }
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Long("size") => size = lexopt_next_parse(&mut parser, "invalid --size")?,
-            Value(val) => text = Some(lexopt_val_str(val)?),
-            other => return Err(format!("qr: {}", other.unexpected())),
-        }
-    }
-    let payload = text.ok_or_else(|| "qr: missing text payload to encode".to_string())?;
+    crate::parse_cli!(rest, "qr", help: "Usage: qr <text> [-o <out.svg|out.png>] [--size 256]\n",
+        pos payload: req("missing text payload to encode"),
+        opt Short('o') | Long("output") => out_path: opt,
+        opt Long("size") => size: parse(u32) = 256,
+    );
     match out_path.as_deref() {
         Some(p) if p.to_ascii_lowercase().ends_with(".png") => {
             write_bytes_output(Some(p), &generate_qr_png(&payload, size)?)?;

@@ -3,18 +3,15 @@ use std::collections::HashSet;
 use calcard::common::PartialDateTime;
 use calcard::icalendar::utils::strip_mailto_scheme;
 use calcard::icalendar::{
-    ICalendarComponent, ICalendarComponentType, ICalendarProperty, ICalendarValue,
-    ICalendarValueType,
+    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarProperty, ICalendarValue,
+    ICalendarValueType, Uri,
 };
 use calcard::vcard::{VCard, VCardProperty, VCardValue};
 use calcard::{Entry, Parser as CalCardParser};
 use lexopt::prelude::*;
 use serde::Serialize;
 
-use crate::util::{
-    lexopt_next_str, lexopt_val_str, parse_file_and_json, read_input_bytes, write_json_output,
-    write_text_output,
-};
+use crate::util::{read_input_bytes, write_json_output, write_text_output};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,13 +43,6 @@ pub struct VCardContact {
     pub title: Option<String>,
     pub emails: Vec<String>,
     pub phones: Vec<String>,
-}
-
-fn escape_ics_text(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace(';', "\\;")
-        .replace(',', "\\,")
-        .replace('\n', "\\n")
 }
 
 /// Normalize an iCalendar timestamp like `20261222T093000Z` or `20261222` to sortable `YYYYMMDDTHHMMSS`.
@@ -203,30 +193,39 @@ pub fn create_ics_event(
     description: Option<&str>,
     attendees: &[String],
 ) -> String {
-    let norm_dt = |s: &str| -> String { s.trim().replace(['-', ':'], "") };
-    let mut out = String::new();
-    out.push_str("BEGIN:VCALENDAR\r\n");
-    out.push_str("VERSION:2.0\r\n");
-    out.push_str("PRODID:-//Nanocell//Office Toolbox//EN\r\n");
-    out.push_str("BEGIN:VEVENT\r\n");
-    out.push_str(&format!("UID:nanocell-{}@local\r\n", norm_dt(start)));
-    out.push_str(&format!("SUMMARY:{}\r\n", escape_ics_text(summary)));
-    out.push_str(&format!("DTSTART:{}\r\n", norm_dt(start)));
+    let norm_dt = |s: &str| s.trim().replace(['-', ':'], "");
+    let mut cal = ICalendarComponent::new(ICalendarComponentType::VCalendar);
+    cal.add_property(ICalendarProperty::Version, ICalendarValue::Text("2.0".into()));
+    cal.add_property(
+        ICalendarProperty::Prodid,
+        ICalendarValue::Text("-//Nanocell//Office Toolbox//EN".into()),
+    );
+    cal.component_ids.push(1);
+
+    let mut ev = ICalendarComponent::new(ICalendarComponentType::VEvent);
+    let start_norm = norm_dt(start);
+    ev.add_uid(&format!("nanocell-{start_norm}@local"));
+    ev.add_property(ICalendarProperty::Summary, ICalendarValue::Text(summary.into()));
+    ev.add_property(ICalendarProperty::Dtstart, ICalendarValue::Text(start_norm));
     if let Some(e) = end {
-        out.push_str(&format!("DTEND:{}\r\n", norm_dt(e)));
+        ev.add_property(ICalendarProperty::Dtend, ICalendarValue::Text(norm_dt(e)));
     }
     if let Some(loc) = location {
-        out.push_str(&format!("LOCATION:{}\r\n", escape_ics_text(loc)));
+        ev.add_property(ICalendarProperty::Location, ICalendarValue::Text(loc.into()));
     }
     if let Some(desc) = description {
-        out.push_str(&format!("DESCRIPTION:{}\r\n", escape_ics_text(desc)));
+        ev.add_property(ICalendarProperty::Description, ICalendarValue::Text(desc.into()));
     }
     for att in attendees {
-        out.push_str(&format!("ATTENDEE:mailto:{att}\r\n"));
+        ev.add_property(
+            ICalendarProperty::Attendee,
+            ICalendarValue::Uri(Uri::Location(format!("mailto:{att}"))),
+        );
     }
-    out.push_str("END:VEVENT\r\n");
-    out.push_str("END:VCALENDAR\r\n");
-    out
+    ICalendar {
+        components: vec![cal, ev],
+    }
+    .to_string()
 }
 
 // ==================== vCard (.vcf) ====================
@@ -269,25 +268,21 @@ fn vcard_to_contact(card: &VCard) -> VCardContact {
                     }
                 }
             }
-            VCardProperty::Email => {
-                for v in &entry.values {
-                    if let Some(s) = v.as_text() {
-                        let clean = s.trim();
-                        if !clean.is_empty() {
-                            contact.emails.push(clean.to_string());
-                        }
-                    }
-                }
-            }
-            VCardProperty::Tel => {
-                for v in &entry.values {
-                    if let Some(s) = v.as_text() {
-                        let clean = s.trim();
-                        if !clean.is_empty() {
-                            contact.phones.push(clean.to_string());
-                        }
-                    }
-                }
+            VCardProperty::Email | VCardProperty::Tel => {
+                let dest = if entry.name == VCardProperty::Email {
+                    &mut contact.emails
+                } else {
+                    &mut contact.phones
+                };
+                dest.extend(
+                    entry
+                        .values
+                        .iter()
+                        .filter_map(|v| v.as_text())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                );
             }
             _ => {}
         }
@@ -356,13 +351,12 @@ pub fn print_ical_help() {
     let _ = write_text_output(None, ICAL_HELP);
 }
 
-pub fn print_vcf_help() {
-    let _ = write_text_output(
-        None,
-        "Usage: vcf <subcommand> [options]\n\n\
+const VCF_HELP: &str = "Usage: vcf <subcommand> [options]\n\n\
          Subcommands:\n\
-         \x20 list   <file.vcf> [--dedup] [--format csv|json|text] [-o <out>]\n",
-    );
+         \x20 list   <file.vcf> [--dedup] [--format csv|json|text] [-o <out>]\n";
+
+pub fn print_vcf_help() {
+    let _ = write_text_output(None, VCF_HELP);
 }
 
 pub fn run_ical(args: &[String]) -> Result<i32, String> {
@@ -372,10 +366,10 @@ pub fn run_ical(args: &[String]) -> Result<i32, String> {
     }
     match args[0].as_str() {
         "events" | "list" | "info" => {
-            let Some((path, json)) = parse_file_and_json(&args[1..], "ical events", ICAL_HELP)?
-            else {
-                return Ok(0);
-            };
+            crate::parse_cli!(&args[1..], "ical events", help: ICAL_HELP,
+                pos path: req("missing input file"),
+                flag Long("json") => json,
+            );
             let events = parse_ics(&read_input_bytes(&path)?)?;
             if json {
                 write_json_output(None, &events)?;
@@ -394,11 +388,10 @@ pub fn run_ical(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "conflicts" => {
-            let Some((path, json)) =
-                parse_file_and_json(&args[1..], "ical conflicts", ICAL_HELP)?
-            else {
-                return Ok(0);
-            };
+            crate::parse_cli!(&args[1..], "ical conflicts", help: ICAL_HELP,
+                pos path: req("missing input file"),
+                flag Long("json") => json,
+            );
             let events = parse_ics(&read_input_bytes(&path)?)?;
             let conflicts = detect_conflicts(&events);
             if json {
@@ -418,36 +411,15 @@ pub fn run_ical(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "create" => {
-            let mut out_path: Option<String> = None;
-            let mut summary = String::new();
-            let mut start = String::new();
-            let mut end: Option<String> = None;
-            let mut location: Option<String> = None;
-            let mut description: Option<String> = None;
-            let mut attendees: Vec<String> = Vec::new();
-            let mut parser = lexopt::Parser::from_args(&args[1..]);
-            while let Some(arg) = parser
-                .next()
-                .map_err(|e| format!("ical create: {e}"))?
-            {
-                match arg {
-                    Short('h') | Long("help") => {
-                        print_ical_help();
-                        return Ok(0);
-                    }
-                    Long("summary") => summary = lexopt_next_str(&mut parser)?,
-                    Long("start") => start = lexopt_next_str(&mut parser)?,
-                    Long("end") => end = Some(lexopt_next_str(&mut parser)?),
-                    Long("location") => location = Some(lexopt_next_str(&mut parser)?),
-                    Long("description") => description = Some(lexopt_next_str(&mut parser)?),
-                    Long("attendee") => attendees.push(lexopt_next_str(&mut parser)?),
-                    Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-                    Value(val) => out_path = Some(lexopt_val_str(val)?),
-                    other => return Err(format!("ical create: {}", other.unexpected())),
-                }
-            }
-            let dest =
-                out_path.ok_or_else(|| "ical create: missing output .ics path".to_string())?;
+            crate::parse_cli!(&args[1..], "ical create", help: ICAL_HELP,
+                pos_or Short('o') | Long("output") => dest: req("missing output .ics path"),
+                opt Long("summary") => summary: str = "",
+                opt Long("start") => start: str = "",
+                opt Long("end") => end: opt,
+                opt Long("location") => location: opt,
+                opt Long("description") => description: opt,
+                opt Long("attendee") => attendees: multi,
+            );
             if summary.is_empty() || start.is_empty() {
                 return Err("ical create: --summary and --start are required".to_string());
             }
@@ -477,33 +449,16 @@ pub fn run_vcf(args: &[String]) -> Result<i32, String> {
     } else {
         args
     };
-    let mut file: Option<String> = None;
-    let mut dedup = sub == "dedup";
-    let mut fmt = if sub == "to-csv" {
-        "csv".to_string()
-    } else {
-        "text".to_string()
-    };
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(rest);
-    while let Some(arg) = parser.next().map_err(|e| format!("vcf: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_vcf_help();
-                return Ok(0);
-            }
-            Long("dedup") => dedup = true,
-            Short('f') | Long("format") => fmt = lexopt_next_str(&mut parser)?.to_ascii_lowercase(),
-            Long("json") => fmt = "json".to_string(),
-            Long("csv") => fmt = "csv".to_string(),
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("vcf: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "vcf: missing input .vcf file".to_string())?;
-    let bytes = read_input_bytes(&path)?;
-    let mut contacts = parse_vcf(&bytes)?;
+    let default_fmt = if sub == "to-csv" { "csv" } else { "text" };
+    crate::parse_cli!(rest, "vcf", help: VCF_HELP,
+        pos path: req("missing input .vcf file"),
+        flag Long("dedup") => dedup = sub == "dedup",
+        opt Short('f') | Long("format") => fmt: lower = default_fmt,
+        on Long("json") => fmt = "json".to_string(),
+        on Long("csv") => fmt = "csv".to_string(),
+        opt Short('o') | Long("output") => out: opt,
+    );
+    let mut contacts = parse_vcf(&read_input_bytes(&path)?)?;
     if dedup {
         contacts = dedup_vcards(contacts);
     }

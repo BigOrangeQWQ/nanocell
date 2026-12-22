@@ -1,7 +1,7 @@
 pub mod detect;
 pub mod util;
 
-#[cfg(feature = "docconv")]
+#[cfg(any(feature = "docconv", feature = "html"))]
 pub mod docconv;
 
 #[cfg(any(feature = "excel", feature = "docx", feature = "pptx"))]
