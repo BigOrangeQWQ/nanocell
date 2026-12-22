@@ -4,75 +4,30 @@ use std::path::Path;
 
 use lexopt::prelude::*;
 
-use crate::common::{ArgNorm, StreamKind, compress_stream, decompress_stream, next_str, normalize_args};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum StreamTool {
-    Zstd,
-    Xz,
-    Bzip2,
-}
-
-impl StreamTool {
-    fn kind(self) -> StreamKind {
-        match self {
-            Self::Zstd => StreamKind::Zstd,
-            Self::Xz => StreamKind::Xz,
-            Self::Bzip2 => StreamKind::Bzip2,
-        }
-    }
-
-    fn ext(self) -> &'static str {
-        match self {
-            Self::Zstd => ".zst",
-            Self::Xz => ".xz",
-            Self::Bzip2 => ".bz2",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Zstd => "zstd",
-            Self::Xz => "xz",
-            Self::Bzip2 => "bzip2",
-        }
-    }
-
-    fn strip_suffix(self, path: &str) -> Option<String> {
-        let lower = path.to_ascii_lowercase();
-        let suffixes: &[&str] = match self {
-            Self::Zstd => &[".zst", ".zstd"],
-            Self::Xz => &[".xz", ".lzma"],
-            Self::Bzip2 => &[".bz2", ".bz"],
-        };
-        for sfx in suffixes {
-            if lower.ends_with(sfx) {
-                return Some(path[..path.len() - sfx.len()].to_string());
-            }
-        }
-        None
-    }
-}
+use crate::common::{
+    ArgNorm, StreamKind, compress_stream, decompress_stream, next_str, normalize_args,
+    write_output_file_or_stdout, write_to_stdout,
+};
 
 pub fn run_stream(
-    tool: StreamTool,
+    kind: StreamKind,
     default_decompress: bool,
     default_stdout: bool,
     args: &[String],
 ) -> Result<i32, String> {
     let mut decompress = default_decompress;
     let mut to_stdout = default_stdout;
-    let mut keep = default_stdout || tool == StreamTool::Zstd;
+    let mut keep = default_stdout || kind == StreamKind::Zstd;
     let mut force = false;
     let mut quiet = false;
     let mut test_only = false;
     let mut output_path: Option<String> = None;
     let mut level: Option<u32> = None;
     let mut files: Vec<String> = Vec::new();
+    let name = kind.label();
 
     let normalized = normalize_args(args, |a| {
         if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
-            // Numeric compression level like -1 .. -19
             if a[1..].bytes().all(|b| b.is_ascii_digit()) {
                 return ArgNorm::Replace(format!("--level={}", &a[1..]));
             }
@@ -100,7 +55,9 @@ pub fn run_stream(
             Long("rm") => keep = false,
             Short('f') | Long("force") => force = true,
             Short('q') | Long("quiet") => quiet = true,
-            Short('v') => {}
+            Short('v') | Long("verbose") | Short('n') | Long("no-name") | Short('N') | Long("name") => {}
+            Long("fast") => level = Some(1),
+            Long("best") => level = Some(9),
             Short('t') | Long("test") => {
                 decompress = true;
                 test_only = true;
@@ -119,8 +76,7 @@ pub fn run_stream(
             Short('h') | Long("help") => {
                 let _ = writeln!(
                     io::stdout(),
-                    "Usage: {} [-d] [-c] [-k] [-f] [-q] [-t] [-o OUT] [FILE...]",
-                    tool.name()
+                    "Usage: {name} [-1..-9] [-d] [-c] [-k] [-f] [-q] [-t] [-o OUT] [FILE...]"
                 );
                 return Ok(0);
             }
@@ -133,9 +89,7 @@ pub fn run_stream(
         files.push("-".to_string());
     }
 
-    let kind = tool.kind();
     let mut exit_code = 0;
-
     for f in &files {
         let input = if f == "-" {
             let mut buf = Vec::new();
@@ -147,7 +101,7 @@ pub fn run_stream(
                 Err(e) => {
                     exit_code = 1;
                     if !quiet {
-                        let _ = writeln!(io::stderr(), "{}: {f}: {e}", tool.name());
+                        let _ = writeln!(io::stderr(), "{name}: {f}: {e}");
                     }
                     continue;
                 }
@@ -165,7 +119,7 @@ pub fn run_stream(
             Err(e) => {
                 exit_code = 1;
                 if !quiet {
-                    let _ = writeln!(io::stderr(), "{}: {f}: {e}", tool.name());
+                    let _ = writeln!(io::stderr(), "{name}: {f}: {e}");
                 }
                 continue;
             }
@@ -176,62 +130,45 @@ pub fn run_stream(
         }
 
         if let Some(ref explicit_out) = output_path {
-            if explicit_out == "-" {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(&out_bytes).map_err(|e| e.to_string())?;
-                stdout.flush().map_err(|e| e.to_string())?;
-            } else {
-                if !force && Path::new(explicit_out).exists() {
-                    exit_code = 1;
-                    if !quiet {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "{}: {explicit_out}: already exists",
-                            tool.name()
-                        );
-                    }
-                    continue;
+            if explicit_out != "-" && !force && Path::new(explicit_out).exists() {
+                exit_code = 1;
+                if !quiet {
+                    let _ = writeln!(io::stderr(), "{name}: {explicit_out}: already exists");
                 }
-                fs::write(explicit_out, &out_bytes)
-                    .map_err(|e| format!("{explicit_out}: {e}"))?;
+                continue;
             }
+            write_output_file_or_stdout(Some(explicit_out), &out_bytes)?;
             continue;
         }
 
         if to_stdout || f == "-" {
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&out_bytes).map_err(|e| e.to_string())?;
-            stdout.flush().map_err(|e| e.to_string())?;
+            write_to_stdout(&out_bytes)?;
             continue;
         }
 
         let dst = if decompress {
-            match tool.strip_suffix(f) {
+            match kind.strip_suffix(f) {
                 Some(stripped) => stripped,
                 None => {
                     exit_code = 1;
                     if !quiet {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "{}: {f}: unknown suffix -- ignored",
-                            tool.name()
-                        );
+                        let _ = writeln!(io::stderr(), "{name}: {f}: unknown suffix -- ignored");
                     }
                     continue;
                 }
             }
         } else {
-            format!("{f}{}", tool.ext())
+            format!("{f}{}", kind.primary_ext())
         };
 
         if !force && Path::new(&dst).exists() {
             exit_code = 1;
             if !quiet {
-                let _ = writeln!(io::stderr(), "{}: {dst}: already exists", tool.name());
+                let _ = writeln!(io::stderr(), "{name}: {dst}: already exists");
             }
             continue;
         }
-        fs::write(&dst, &out_bytes).map_err(|e| format!("{dst}: {e}"))?;
+        write_output_file_or_stdout(Some(&dst), &out_bytes)?;
         if !keep {
             let _ = fs::remove_file(f);
         }

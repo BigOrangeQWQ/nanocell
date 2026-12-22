@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use lexopt::prelude::*;
 
 use crate::common::{
-    ArgNorm, ExtractOptions, extract_archive, list_archive, next_str, normalize_args,
-    write_listing_json,
+    ArgNorm, ExtractOptions, ListStyle, extract_archive, list_archive, next_str, normalize_args,
+    print_listing,
 };
 
 pub fn run_unar(args: &[String]) -> Result<i32, String> {
@@ -120,32 +120,15 @@ pub fn run_lsar(args: &[String]) -> Result<i32, String> {
     let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let (fmt, entries) =
         list_archive(&bytes, Some(&path), password.as_deref(), encoding.as_deref())?;
-    let mut stdout = io::stdout().lock();
-    if json {
-        write_listing_json(&mut stdout, Some(&path), fmt, &entries)?;
+    let style = if json {
+        ListStyle::Json {
+            include_archive: true,
+        }
     } else if long {
-        writeln!(stdout, "{path}: {}", fmt.as_str()).map_err(|e| e.to_string())?;
-        for (idx, ent) in entries.iter().enumerate() {
-            let flags = format!(
-                "{}{}",
-                if ent.is_dir { "D" } else { "-" },
-                if ent.encrypted { "E" } else { "-" }
-            );
-            writeln!(
-                stdout,
-                "{:>4}  {flags}  {:>10}  [{}]  {}",
-                idx,
-                ent.size,
-                ent.encoding.as_deref().unwrap_or("UTF-8"),
-                ent.name
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        ListStyle::LsarLong
     } else {
-        for ent in &entries {
-            writeln!(stdout, "{}", ent.name).map_err(|e| e.to_string())?;
-        }
-    }
-    stdout.flush().map_err(|e| e.to_string())?;
+        ListStyle::Plain
+    };
+    print_listing(Some(&path), fmt, &entries, style)?;
     Ok(0)
 }
