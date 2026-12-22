@@ -14,33 +14,19 @@ use std::io::{self, BufReader, Cursor, Read, Write};
 use std::path::Path;
 use std::process;
 
-fn argv0_name(raw: &str) -> &str {
-    Path::new(raw)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(raw)
-}
-
 fn parse_format_name(name: &str) -> Result<Format, String> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "json" | "j" => Ok(Format::Json),
-        "yaml" | "yml" | "y" => Ok(Format::Yaml),
-        "toml" | "t" => Ok(Format::Toml),
-        "xml" | "xhtml" | "x" => Ok(Format::Xml),
-        "csv" => Ok(Format::Csv),
-        "tsv" => Ok(Format::Tsv),
-        "cbor" => Ok(Format::Cbor),
-        "raw" | "text" => Ok(Format::Raw),
-        "raw0" => Ok(Format::Raw0),
-        other => Err(format!(
-            "unsupported format '{other}' (expected json, yaml, toml, xml, csv, tsv, cbor, raw)"
-        )),
-    }
-}
-
-fn format_from_path(path: &str) -> Option<Format> {
-    let ext = Path::new(path).extension()?.to_str()?;
-    Format::parse(ext)
+    let lower = name.trim().to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "j" => "json",
+        "y" | "yml" => "yaml",
+        "t" => "toml",
+        "x" | "xhtml" => "xml",
+        "text" => "raw",
+        other => other,
+    };
+    Format::parse(canonical).ok_or_else(|| {
+        format!("unsupported format '{lower}' (expected json, yaml, toml, xml, csv, tsv, cbor, raw)")
+    })
 }
 
 fn main() {
@@ -48,9 +34,9 @@ fn main() {
     let all_args: Vec<String> = std::env::args().collect();
     let prog = all_args
         .first()
-        .map(|s| argv0_name(s))
+        .and_then(|raw| Path::new(raw).file_name().and_then(|s| s.to_str()).or(Some(raw.as_str())))
         .unwrap_or("jq");
-    match run(prog, if all_args.len() > 1 { &all_args[1..] } else { &[] }) {
+    match run(prog, all_args.get(1..).unwrap_or(&[])) {
         Ok(0) => {}
         Ok(code) => process::exit(code),
         Err(err) => {
@@ -102,10 +88,9 @@ fn read_input_sources(files: &[String]) -> Result<Vec<(String, Option<&str>, Vec
     let mut stdin_used = false;
     for path in files {
         if path == "-" {
-            if stdin_used {
+            if std::mem::replace(&mut stdin_used, true) {
                 continue;
             }
-            stdin_used = true;
             let mut buf = Vec::new();
             io::stdin().read_to_end(&mut buf).map_err(|e| e.to_string())?;
             out.push(("<stdin>".to_string(), None, buf));
@@ -117,76 +102,98 @@ fn read_input_sources(files: &[String]) -> Result<Vec<(String, Option<&str>, Vec
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_filter(
-    filter: &data::Filter,
-    vars: Vars<Val>,
-    fname: &Val,
-    inputs: &mut dyn Iterator<Item = Result<Val, String>>,
-    null_input: bool,
-    out_fmt: Format,
+struct ExecCtx<'a> {
+    filter: &'a data::Filter,
+    var_values: Vec<Val>,
     pp: Pp,
     raw_output: bool,
     join_output: bool,
-    sink: &mut dyn Write,
-    last_truthy: &mut Option<bool>,
-) -> Result<(), String> {
-    let runner = Runner {
-        null_input,
-        color_err: false,
-        writer: Writer {
-            format: out_fmt,
-            pp,
-            join: join_output,
-        },
-    };
-    data::run(
-        &runner,
-        filter,
-        vars,
-        (fname, inputs),
-        io::Error::other,
-        |v| {
-            let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
-            *last_truthy = Some(!matches!(val, Val::Null | Val::Bool(false)));
-            if raw_output || matches!(runner.writer.format, Format::Raw) {
-                if let Val::TStr(ref s) | Val::BStr(ref s) = val {
-                    sink.write_all(s)?;
-                    if !join_output {
-                        sink.write_all(b"\n")?;
+    last_truthy: Option<bool>,
+}
+
+impl ExecCtx<'_> {
+    fn run(
+        &mut self,
+        fname: &str,
+        inputs: &mut dyn Iterator<Item = Result<Val, String>>,
+        null_input: bool,
+        out_fmt: Format,
+        sink: &mut dyn Write,
+    ) -> Result<(), String> {
+        let runner = Runner {
+            null_input,
+            color_err: false,
+            writer: Writer {
+                format: out_fmt,
+                pp: self.pp.clone(),
+                join: self.join_output,
+            },
+        };
+        let fname_val = Val::from(fname.to_string());
+        data::run(
+            &runner,
+            self.filter,
+            Vars::new(self.var_values.clone()),
+            (&fname_val, inputs),
+            io::Error::other,
+            |v| {
+                let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
+                self.last_truthy = Some(!matches!(val, Val::Null | Val::Bool(false)));
+                if self.raw_output || matches!(runner.writer.format, Format::Raw) {
+                    if let Val::TStr(ref s) | Val::BStr(ref s) = val {
+                        sink.write_all(s)?;
+                        if !self.join_output {
+                            sink.write_all(b"\n")?;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
-            }
-            fmts::write::write(sink, &runner.writer, &val)
-        },
-    )
-    .map_err(|e| e.to_string())
+                fmts::write::write(sink, &runner.writer, &val)
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn run_bytes(
+        &mut self,
+        fname: &str,
+        in_fmt: Format,
+        out_fmt: Format,
+        buf: &[u8],
+        slurp: bool,
+        sink: &mut dyn Write,
+    ) -> Result<(), String> {
+        let s = fmts::read::bytes_str(in_fmt, buf).map_err(|e| format!("{fname}: {e}"))?;
+        let mut inputs = fmts::read::read(in_fmt, Cursor::new(buf), s, slurp)
+            .map(|r| r.map_err(|e| e.to_string()));
+        self.run(fname, &mut inputs, false, out_fmt, sink)
+    }
+
+    fn exit_code(&self, exit_status: bool) -> i32 {
+        if !exit_status {
+            return 0;
+        }
+        match self.last_truthy {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 4,
+        }
+    }
 }
 
 fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
-    let is_yq = prog == "yq";
-    let is_tomlq = prog == "tomlq";
-    let is_xq = prog == "xq";
+    let (is_yq, is_tomlq, is_xq) = (prog == "yq", prog == "tomlq", prog == "xq");
 
-    let mut raw_output = false;
-    let mut join_output = false;
-    let mut compact = false;
-    let mut null_input = false;
-    let mut raw_input = false;
-    let mut slurp = false;
-    let mut exit_status = false;
-    let mut sort_keys = false;
-    let mut in_place = false;
-    let mut explicit_from: Option<Format> = None;
-    let mut explicit_to: Option<Format> = None;
+    let (mut raw_output, mut join_output, mut compact) = (false, false, false);
+    let (mut null_input, mut raw_input, mut slurp) = (false, false, false);
+    let (mut exit_status, mut sort_keys, mut in_place) = (false, false, false);
+    let (mut explicit_from, mut explicit_to) = (None, None);
     let mut filter_str: Option<String> = None;
     let mut files: Vec<String> = Vec::new();
     let mut pos_mode = ArgPosMode::Files;
 
     // Preserve insertion order for both variable bindings and `$ARGS`
-    let mut var_names: Vec<String> = Vec::new();
-    let mut var_values: Vec<Val> = Vec::new();
+    let (mut var_names, mut var_values): (Vec<String>, Vec<Val>) = (Vec::new(), Vec::new());
     let mut named_args: Map = Map::default();
     let mut positional_args: Vec<Val> = Vec::new();
 
@@ -203,16 +210,7 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
     };
 
     // Accept mikefarah/yq-style `yq eval ...` / `yq e ...` leading subcommand
-    let start_idx = if is_yq
-        && raw_args
-            .first()
-            .is_some_and(|s| s == "eval" || s == "e")
-    {
-        1
-    } else {
-        0
-    };
-
+    let start_idx = usize::from(is_yq && matches!(raw_args.first().map(String::as_str), Some("eval" | "e")));
     let mut parser = lexopt::Parser::from_args(&raw_args[start_idx..]);
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
@@ -239,38 +237,27 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
             }
             Short('f') | Long("from-file") => {
                 let path = next_str(&mut parser, None)?;
-                let content = fs::read_to_string(&path)
-                    .map_err(|e| format!("Could not open {path}: {e}"))?;
-                filter_str = Some(content);
+                filter_str = Some(fs::read_to_string(&path).map_err(|e| format!("Could not open {path}: {e}"))?);
             }
             Long("arg") => {
-                let (name, val) = next_pair(
-                    &mut parser,
-                    "--arg takes two parameters (e.g. --arg varname value)",
-                )?;
+                let (name, val) = next_pair(&mut parser, "--arg takes two parameters (e.g. --arg varname value)")?;
                 bind_var(name, Val::from(val), true);
             }
             Long("argjson") => {
-                let (name, raw) = next_pair(
-                    &mut parser,
-                    "--argjson takes two parameters (e.g. --argjson varname text)",
-                )?;
+                let (name, raw) = next_pair(&mut parser, "--argjson takes two parameters (e.g. --argjson varname text)")?;
                 bind_var(name, parse_single_json(&raw, "--argjson")?, true);
             }
             Long("rawfile") => {
                 let (name, path) = next_pair(&mut parser, "--rawfile takes two parameters")?;
-                let content = fs::read_to_string(&path)
-                    .map_err(|e| format!("Could not open {path}: {e}"))?;
+                let content = fs::read_to_string(&path).map_err(|e| format!("Could not open {path}: {e}"))?;
                 bind_var(name, Val::from(content), false);
             }
             Long("slurpfile") => {
                 let (name, path) = next_pair(&mut parser, "--slurpfile takes two parameters")?;
-                let f =
-                    File::open(&path).map_err(|e| format!("Could not open {path}: {e}"))?;
-                let mut arr: Vec<Val> = Vec::new();
-                for item in fmts::read::json::read_many(BufReader::new(f)) {
-                    arr.push(item.map_err(|e| e.to_string())?);
-                }
+                let f = File::open(&path).map_err(|e| format!("Could not open {path}: {e}"))?;
+                let arr: Vec<Val> = fmts::read::json::read_many(BufReader::new(f))
+                    .map(|r| r.map_err(|e| e.to_string()))
+                    .collect::<Result<_, _>>()?;
                 bind_var(name, Val::Arr(arr.into()), false);
             }
             Long("args") => pos_mode = ArgPosMode::Args,
@@ -306,17 +293,13 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
                     match pos_mode {
                         ArgPosMode::Files => files.push(s),
                         ArgPosMode::Args => positional_args.push(Val::from(s)),
-                        ArgPosMode::JsonArgs => {
-                            let v = parse_single_json(&s, "--jsonargs")?;
-                            positional_args.push(v);
-                        }
+                        ArgPosMode::JsonArgs => positional_args.push(parse_single_json(&s, "--jsonargs")?),
                     }
                 }
             }
             other => return Err(other.unexpected().to_string()),
         }
     }
-
     drop(bind_var);
 
     if in_place && (files.is_empty() || files.iter().any(|f| f == "-")) {
@@ -336,42 +319,27 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
     };
 
     let resolve_input_fmt = |path_opt: Option<&str>| -> Format {
-        if let Some(f) = explicit_from {
-            return f;
-        }
-        if raw_input {
-            return Format::Raw;
-        }
-        if is_yq {
-            if let Some(p) = path_opt {
-                if let Some(inferred) = format_from_path(p) {
-                    return inferred;
-                }
-            }
-        }
-        default_from
+        explicit_from
+            .or_else(|| raw_input.then_some(Format::Raw))
+            .or_else(|| {
+                is_yq.then(|| {
+                    path_opt
+                        .and_then(|p| Path::new(p).extension()?.to_str())
+                        .and_then(Format::parse)
+                })?
+            })
+            .unwrap_or(default_from)
     };
 
     let resolve_output_fmt = |in_fmt: Format| -> Format {
-        if let Some(f) = explicit_to {
-            return f;
-        }
-        if in_place {
-            return in_fmt;
-        }
-        if is_yq {
-            Format::Yaml
-        } else {
-            Format::Json
-        }
+        explicit_to
+            .or_else(|| in_place.then_some(in_fmt))
+            .unwrap_or(if is_yq { Format::Yaml } else { Format::Json })
     };
 
     // Build `$ARGS = { positional: [...], named: {...} }`
     let mut args_obj: Map = Map::default();
-    args_obj.insert(
-        Val::from("positional".to_string()),
-        Val::Arr(positional_args.into()),
-    );
+    args_obj.insert(Val::from("positional".to_string()), Val::Arr(positional_args.into()));
     args_obj.insert(Val::from("named".to_string()), Val::obj(named_args));
     var_names.push("ARGS".to_string());
     var_values.push(Val::obj(args_obj));
@@ -379,183 +347,80 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
     let filter_src = filter_str.unwrap_or_else(|| ".".to_string());
     let filter = jaq_all::compile_with(&filter_src, jaq_all::defs(), data::funs(), &var_names)
         .map_err(|frs| {
-            let mut msg = String::new();
-            for fr in &frs {
-                msg.push_str(&format!("{}", load::FileReportsDisp::new(fr)));
-            }
-            msg
+            frs.iter()
+                .map(|fr| format!("{}", load::FileReportsDisp::new(fr)))
+                .collect::<String>()
         })?;
 
-    let make_pp = || {
-        if compact {
-            Pp {
-                sort_keys,
-                ..Pp::default()
-            }
-        } else {
-            Pp {
-                indent: Some("  ".to_string()),
-                sep_space: true,
-                styles: Styles::default(),
-                sort_keys,
-            }
+    let pp = if compact {
+        Pp { sort_keys, ..Pp::default() }
+    } else {
+        Pp {
+            indent: Some("  ".to_string()),
+            sep_space: true,
+            styles: Styles::default(),
+            sort_keys,
         }
     };
 
-    let mut last_truthy: Option<bool> = None;
-    let make_vars = || Vars::new(var_values.clone());
+    let mut ctx = ExecCtx {
+        filter: &filter,
+        var_values,
+        pp,
+        raw_output,
+        join_output,
+        last_truthy: None,
+    };
 
     if in_place {
         for path in &files {
             let raw_bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
             let in_fmt = resolve_input_fmt(Some(path));
-            let s = fmts::read::bytes_str(in_fmt, &raw_bytes)
-                .map_err(|e| format!("{path}: {e}"))?
-                .to_string();
-            let mut inputs = fmts::read::read(in_fmt, Cursor::new(raw_bytes.as_slice()), &s, slurp)
-                .map(|r| r.map_err(|e| e.to_string()));
-            let fname = Val::from(path.clone());
-            let mut out_buf: Vec<u8> = Vec::new();
-            execute_filter(
-                &filter,
-                make_vars(),
-                &fname,
-                &mut inputs,
-                false,
-                resolve_output_fmt(in_fmt),
-                make_pp(),
-                raw_output,
-                join_output,
-                &mut out_buf,
-                &mut last_truthy,
-            )?;
+            let mut out_buf = Vec::new();
+            ctx.run_bytes(path, in_fmt, resolve_output_fmt(in_fmt), &raw_bytes, slurp, &mut out_buf)?;
             fs::write(path, &out_buf).map_err(|e| format!("{path}: {e}"))?;
         }
-        return finish_exit_status(exit_status, last_truthy);
+        return Ok(ctx.exit_code(exit_status));
     }
 
     let mut stdout = io::stdout().lock();
-
     if null_input {
-        let mut empty = std::iter::empty::<Result<Val, String>>();
-        let fname = Val::from("<null>".to_string());
-        execute_filter(
-            &filter,
-            make_vars(),
-            &fname,
-            &mut empty,
-            true,
-            resolve_output_fmt(default_from),
-            make_pp(),
-            raw_output,
-            join_output,
-            &mut stdout,
-            &mut last_truthy,
-        )?;
-    } else if raw_input {
-        let sources = read_input_sources(&files)?;
-        let mut combined = String::new();
-        for (label, _, bytes) in sources {
-            let text = String::from_utf8(bytes).map_err(|e| format!("{label}: {e}"))?;
-            combined.push_str(&text);
-        }
-        let fname = Val::from(files.first().cloned().unwrap_or_else(|| "<stdin>".to_string()));
-        let out_fmt = resolve_output_fmt(Format::Raw);
-        if slurp {
-            let mut one = std::iter::once(Ok(Val::from(combined)));
-            execute_filter(
-                &filter,
-                make_vars(),
-                &fname,
-                &mut one,
-                false,
-                out_fmt,
-                make_pp(),
-                raw_output,
-                join_output,
-                &mut stdout,
-                &mut last_truthy,
-            )?;
-        } else {
-            let mut iter = combined.lines().map(|s| Ok(Val::from(s.to_string())));
-            execute_filter(
-                &filter,
-                make_vars(),
-                &fname,
-                &mut iter,
-                false,
-                out_fmt,
-                make_pp(),
-                raw_output,
-                join_output,
-                &mut stdout,
-                &mut last_truthy,
-            )?;
-        }
-    } else if slurp {
-        let sources = read_input_sources(&files)?;
-        let mut arr: Vec<Val> = Vec::new();
-        let mut first_in_fmt = default_from;
-        for (idx, (_, path_hint, buf)) in sources.iter().enumerate() {
-            let in_fmt = resolve_input_fmt(*path_hint);
-            if idx == 0 {
-                first_in_fmt = in_fmt;
-            }
-            let s = fmts::read::bytes_str(in_fmt, buf).map_err(|e| e.to_string())?;
-            for item in fmts::read::read(in_fmt, Cursor::new(buf.as_slice()), s, false) {
-                arr.push(item.map_err(|e| e.to_string())?);
-            }
-        }
-        let mut one = std::iter::once(Ok(Val::Arr(arr.into())));
-        let fname = Val::from(files.first().cloned().unwrap_or_else(|| "<stdin>".to_string()));
-        execute_filter(
-            &filter,
-            make_vars(),
-            &fname,
-            &mut one,
-            false,
-            resolve_output_fmt(first_in_fmt),
-            make_pp(),
-            raw_output,
-            join_output,
-            &mut stdout,
-            &mut last_truthy,
-        )?;
+        ctx.run("<null>", &mut std::iter::empty(), true, resolve_output_fmt(default_from), &mut stdout)?;
     } else {
-        for (label, path_hint, buf) in read_input_sources(&files)? {
-            let in_fmt = resolve_input_fmt(path_hint);
-            let s = fmts::read::bytes_str(in_fmt, &buf).map_err(|e| e.to_string())?;
-            let mut inputs = fmts::read::read(in_fmt, Cursor::new(buf.as_slice()), s, false)
-                .map(|r| r.map_err(|e| e.to_string()));
-            let fname = Val::from(label);
-            execute_filter(
-                &filter,
-                make_vars(),
-                &fname,
-                &mut inputs,
-                false,
-                resolve_output_fmt(in_fmt),
-                make_pp(),
-                raw_output,
-                join_output,
-                &mut stdout,
-                &mut last_truthy,
-            )?;
+        let sources = read_input_sources(&files)?;
+        let first_fname = files.first().map(String::as_str).unwrap_or("<stdin>");
+        if raw_input {
+            let mut combined = String::new();
+            for (label, _, bytes) in sources {
+                combined.push_str(&String::from_utf8(bytes).map_err(|e| format!("{label}: {e}"))?);
+            }
+            let out_fmt = resolve_output_fmt(Format::Raw);
+            if slurp {
+                ctx.run(first_fname, &mut std::iter::once(Ok(Val::from(combined))), false, out_fmt, &mut stdout)?;
+            } else {
+                let mut iter = combined.lines().map(|s| Ok(Val::from(s.to_string())));
+                ctx.run(first_fname, &mut iter, false, out_fmt, &mut stdout)?;
+            }
+        } else if slurp {
+            let mut arr: Vec<Val> = Vec::new();
+            let first_in_fmt = sources.first().map(|(_, p, _)| resolve_input_fmt(*p)).unwrap_or(default_from);
+            for (_, path_hint, buf) in &sources {
+                let in_fmt = resolve_input_fmt(*path_hint);
+                let s = fmts::read::bytes_str(in_fmt, buf).map_err(|e| e.to_string())?;
+                for item in fmts::read::read(in_fmt, Cursor::new(buf.as_slice()), s, false) {
+                    arr.push(item.map_err(|e| e.to_string())?);
+                }
+            }
+            let mut one = std::iter::once(Ok(Val::Arr(arr.into())));
+            ctx.run(first_fname, &mut one, false, resolve_output_fmt(first_in_fmt), &mut stdout)?;
+        } else {
+            for (label, path_hint, buf) in sources {
+                let in_fmt = resolve_input_fmt(path_hint);
+                ctx.run_bytes(&label, in_fmt, resolve_output_fmt(in_fmt), &buf, false, &mut stdout)?;
+            }
         }
     }
 
     stdout.flush().map_err(|e| e.to_string())?;
-    finish_exit_status(exit_status, last_truthy)
-}
-
-fn finish_exit_status(exit_status: bool, last_truthy: Option<bool>) -> Result<i32, String> {
-    if exit_status {
-        match last_truthy {
-            Some(true) => Ok(0),
-            Some(false) => Ok(1),
-            None => Ok(4),
-        }
-    } else {
-        Ok(0)
-    }
+    Ok(ctx.exit_code(exit_status))
 }

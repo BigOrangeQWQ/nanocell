@@ -10,9 +10,11 @@ nanocell-wasi-init-cwd = { path = "../init-cwd" }
 regex = { version = "1", default-features = false, features = ["std", "perf-literal", "unicode-case", "unicode-perl"] }
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = true
+codegen-units = 1
 strip = true
+panic = "abort"
 
 [patch.crates-io]
 memmap2 = { path = "vendor/memmap2" }

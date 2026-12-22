@@ -9,6 +9,8 @@ lexopt = "0.3"
 nanocell-wasi-init-cwd = { path = "../init-cwd" }
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = true
+codegen-units = 1
 strip = true
+panic = "abort"
