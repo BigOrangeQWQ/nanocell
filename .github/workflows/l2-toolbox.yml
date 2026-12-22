@@ -68,8 +68,8 @@ jobs:
             workspace_dir: wasi/find
           - component: jaq
             workspace_dir: wasi/jaq
-          - component: tar
-            workspace_dir: wasi/tar
+          - component: archive
+            workspace_dir: wasi/archive
           - component: strings
             workspace_dir: wasi/strings
           - component: git

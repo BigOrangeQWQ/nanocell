@@ -1,23 +1,14 @@
-#![cfg_attr(target_os = "wasi", feature(wasi_ext))]
-
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Cursor, Read, Write};
-use std::path::{Component, Path, PathBuf};
-use std::process;
-use tar::{Archive, Builder};
+use std::path::{Path, PathBuf};
 
-fn main() {
-    nanocell_wasi_init_cwd::init_cwd();
-    match run() {
-        Ok(0) => {}
-        Ok(code) => process::exit(code),
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "tar: {err}");
-            process::exit(1);
-        }
-    }
-}
+use tar::Archive;
+
+use crate::common::{
+    ArchiveFormat, ExtractOptions, StreamKind, collect_input_paths, compress_stream,
+    create_tar_bytes, decompress_stream, detect_archive_format, detect_format_by_extension,
+    detect_stream_magic, extract_archive, list_archive, sanitize_member_path,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -29,24 +20,27 @@ enum Mode {
 struct TarOptions {
     mode: Mode,
     file: Option<String>,
-    gzip: bool,
+    compression: Option<StreamKind>,
+    auto_compress: bool,
     verbose: bool,
     to_stdout: bool,
     strip_components: usize,
     base_dir: Option<PathBuf>,
-    /// `(optional_dir_override, path)` items for create or extract filters
+    excludes: Vec<String>,
     items: Vec<(Option<PathBuf>, String)>,
 }
 
 fn parse_args(args: &[String]) -> Result<TarOptions, String> {
     let mut mode: Option<Mode> = None;
     let mut file: Option<String> = None;
-    let mut gzip = false;
+    let mut compression: Option<StreamKind> = None;
+    let mut auto_compress = false;
     let mut verbose = false;
     let mut to_stdout = false;
     let mut strip_components: usize = 0;
     let mut current_dir: Option<PathBuf> = None;
     let mut initial_dir: Option<PathBuf> = None;
+    let mut excludes: Vec<String> = Vec::new();
     let mut items: Vec<(Option<PathBuf>, String)> = Vec::new();
 
     let mut i = 0;
@@ -55,7 +49,7 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
     // Legacy bundled first argument without leading `-` (e.g. `tar czf archive.tar.gz dir`)
     if let Some(first) = args.first() {
         if !first.starts_with('-')
-            && first.chars().all(|c| "cxtzfvpOjk".contains(c))
+            && first.chars().all(|c| "cxtzjJafvpOk".contains(c))
             && first.chars().any(|c| "cxt".contains(c))
         {
             let mut chars = first.chars().peekable();
@@ -65,10 +59,13 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
                     'c' => mode = Some(Mode::Create),
                     'x' => mode = Some(Mode::Extract),
                     't' => mode = Some(Mode::List),
-                    'z' => gzip = true,
+                    'z' => compression = Some(StreamKind::Gzip),
+                    'j' => compression = Some(StreamKind::Bzip2),
+                    'J' => compression = Some(StreamKind::Xz),
+                    'a' => auto_compress = true,
                     'v' => verbose = true,
                     'O' => to_stdout = true,
-                    'p' => {}
+                    'p' | 'k' => {}
                     'f' => {
                         let rest: String = chars.collect();
                         if !rest.is_empty() {
@@ -101,14 +98,31 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
                 mode = Some(Mode::Extract);
             } else if arg == "--list" {
                 mode = Some(Mode::List);
-            } else if arg == "--gzip" || arg == "--gunzip" {
-                gzip = true;
+            } else if arg == "--gzip" || arg == "--gunzip" || arg == "--ungzip" {
+                compression = Some(StreamKind::Gzip);
+            } else if arg == "--bzip2" {
+                compression = Some(StreamKind::Bzip2);
+            } else if arg == "--xz" {
+                compression = Some(StreamKind::Xz);
+            } else if arg == "--zstd" {
+                compression = Some(StreamKind::Zstd);
+            } else if arg == "--auto-compress" {
+                auto_compress = true;
             } else if arg == "--verbose" {
                 verbose = true;
             } else if arg == "--to-stdout" {
                 to_stdout = true;
             } else if arg == "--preserve-permissions" || arg == "--same-permissions" {
                 // accepted
+            } else if let Some(v) = arg.strip_prefix("--exclude=") {
+                excludes.push(v.to_string());
+            } else if arg == "--exclude" {
+                i += 1;
+                excludes.push(
+                    args.get(i)
+                        .ok_or_else(|| "option '--exclude' requires an argument".to_string())?
+                        .clone(),
+                );
             } else if let Some(v) = arg.strip_prefix("--file=") {
                 file = Some(v.to_string());
             } else if arg == "--file" {
@@ -146,6 +160,12 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
                 strip_components = v
                     .parse()
                     .map_err(|_| format!("invalid --strip-components value: {v}"))?;
+            } else if arg == "--help" {
+                let _ = writeln!(
+                    io::stdout(),
+                    "Usage: tar [-c|-x|-t] [-z|-j|-J|--zstd|-a] [-f ARCHIVE] [-C DIR] [-v] [-O] [--strip-components N] [FILE...]"
+                );
+                std::process::exit(0);
             } else {
                 return Err(format!("unrecognized option '{arg}'"));
             }
@@ -159,10 +179,13 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
                     'c' => mode = Some(Mode::Create),
                     'x' => mode = Some(Mode::Extract),
                     't' => mode = Some(Mode::List),
-                    'z' => gzip = true,
+                    'z' => compression = Some(StreamKind::Gzip),
+                    'j' => compression = Some(StreamKind::Bzip2),
+                    'J' => compression = Some(StreamKind::Xz),
+                    'a' => auto_compress = true,
                     'v' => verbose = true,
                     'O' => to_stdout = true,
-                    'p' => {}
+                    'p' | 'k' => {}
                     'f' => {
                         let rest: String = chars.collect();
                         if !rest.is_empty() {
@@ -208,134 +231,43 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
     Ok(TarOptions {
         mode,
         file,
-        gzip,
+        compression,
+        auto_compress,
         verbose,
         to_stdout,
         strip_components,
         base_dir: initial_dir,
+        excludes,
         items,
     })
 }
 
-/// Normalize archive member name for `-c`: strip leading `/` and `./` components cleanly.
-fn sanitize_archive_name(raw: &str) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in Path::new(raw).components() {
-        match comp {
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            Component::ParentDir => {}
-            Component::Normal(seg) => out.push(seg),
-        }
+fn infer_create_stream_kind(opts: &TarOptions) -> StreamKind {
+    if let Some(c) = opts.compression {
+        return c;
     }
-    out
-}
-
-fn mtime_secs(meta: &fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn append_path_recursive<W: Write>(
-    builder: &mut Builder<W>,
-    src_path: &Path,
-    archive_name: &Path,
-    verbose: bool,
-) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src_path)
-        .map_err(|e| format!("{}: Cannot stat: {e}", src_path.display()))?;
-
-    if meta.is_dir() {
-        if !archive_name.as_os_str().is_empty() {
-            if verbose {
-                let _ = writeln!(io::stderr(), "{}/", archive_name.display());
+    if opts.auto_compress {
+        if let Some(path) = opts.file.as_deref() {
+            match detect_format_by_extension(path) {
+                Some(ArchiveFormat::TarGz | ArchiveFormat::Gzip) => return StreamKind::Gzip,
+                Some(ArchiveFormat::TarBz2 | ArchiveFormat::Bzip2) => return StreamKind::Bzip2,
+                Some(ArchiveFormat::TarXz | ArchiveFormat::Xz) => return StreamKind::Xz,
+                Some(ArchiveFormat::TarZst | ArchiveFormat::Zstd) => return StreamKind::Zstd,
+                _ => {}
             }
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Directory);
-            header.set_size(0);
-            header.set_mode(0o755);
-            header.set_mtime(mtime_secs(&meta));
-            header.set_cksum();
-            builder
-                .append_data(&mut header, archive_name, io::empty())
-                .map_err(|e| format!("{}: {e}", src_path.display()))?;
         }
-        let mut entries: Vec<_> = fs::read_dir(src_path)
-            .map_err(|e| format!("{}: {e}", src_path.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("{}: {e}", src_path.display()))?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let child_src = entry.path();
-            let child_name = if archive_name.as_os_str().is_empty() {
-                PathBuf::from(entry.file_name())
-            } else {
-                archive_name.join(entry.file_name())
-            };
-            append_path_recursive(builder, &child_src, &child_name, verbose)?;
-        }
-    } else if meta.file_type().is_symlink() {
-        let target = fs::read_link(src_path).map_err(|e| format!("{}: {e}", src_path.display()))?;
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Symlink);
-        header.set_size(0);
-        header.set_mode(0o777);
-        header.set_mtime(mtime_secs(&meta));
-        if verbose {
-            let _ = writeln!(io::stderr(), "{}", archive_name.display());
-        }
-        builder
-            .append_link(&mut header, archive_name, target)
-            .map_err(|e| format!("{}: {e}", src_path.display()))?;
-    } else {
-        if verbose {
-            let _ = writeln!(io::stderr(), "{}", archive_name.display());
-        }
-        let mut f = File::open(src_path).map_err(|e| format!("{}: {e}", src_path.display()))?;
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(meta.len());
-        header.set_mode(0o644);
-        header.set_mtime(mtime_secs(&meta));
-        header.set_cksum();
-        builder
-            .append_data(&mut header, archive_name, &mut f)
-            .map_err(|e| format!("{}: {e}", src_path.display()))?;
     }
-    Ok(())
+    StreamKind::None
 }
 
 fn do_create(opts: &TarOptions) -> Result<i32, String> {
     if opts.items.is_empty() {
         return Err("cowardly refusing to create an empty archive".to_string());
     }
-
-    let mut raw_tar: Vec<u8> = Vec::new();
-    {
-        let mut builder = Builder::new(&mut raw_tar);
-        for (dir_override, raw_item) in &opts.items {
-            let src_path = if Path::new(raw_item).is_absolute() {
-                PathBuf::from(raw_item)
-            } else if let Some(d) = dir_override {
-                d.join(raw_item)
-            } else {
-                PathBuf::from(raw_item)
-            };
-            let arch_name = sanitize_archive_name(raw_item);
-            append_path_recursive(&mut builder, &src_path, &arch_name, opts.verbose)?;
-        }
-        builder.finish().map_err(|e| e.to_string())?;
-    }
-
-    let final_bytes = if opts.gzip {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(&raw_tar).map_err(|e| e.to_string())?;
-        enc.finish().map_err(|e| e.to_string())?
-    } else {
-        raw_tar
-    };
+    let collected = collect_input_paths(&opts.items, &opts.excludes)?;
+    let raw_tar = create_tar_bytes(&collected, opts.verbose)?;
+    let kind = infer_create_stream_kind(opts);
+    let final_bytes = compress_stream(&raw_tar, kind, None)?;
 
     match opts.file.as_deref() {
         None | Some("-") => {
@@ -344,16 +276,21 @@ fn do_create(opts: &TarOptions) -> Result<i32, String> {
             stdout.flush().map_err(|e| e.to_string())?;
         }
         Some(out_path) => {
-            let mut f = File::create(out_path)
-                .map_err(|e| format!("{out_path}: Cannot open: {e}"))?;
+            if let Some(parent) = Path::new(out_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+            }
+            let mut f =
+                File::create(out_path).map_err(|e| format!("{out_path}: Cannot open: {e}"))?;
             f.write_all(&final_bytes).map_err(|e| e.to_string())?;
         }
     }
-
     Ok(0)
 }
 
-fn read_archive_bytes(opts: &TarOptions) -> Result<Vec<u8>, String> {
+fn read_raw_input(opts: &TarOptions) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     match opts.file.as_deref() {
         None | Some("-") => {
@@ -366,39 +303,27 @@ fn read_archive_bytes(opts: &TarOptions) -> Result<Vec<u8>, String> {
                 .map_err(|e| e.to_string())?;
         }
     }
-
-    let is_gzip_magic = raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b;
-    if opts.gzip || is_gzip_magic {
-        let mut dec = GzDecoder::new(Cursor::new(raw));
-        let mut decompressed = Vec::new();
-        dec.read_to_end(&mut decompressed)
-            .map_err(|e| format!("gzip decompression failed: {e}"))?;
-        Ok(decompressed)
-    } else {
-        Ok(raw)
-    }
-}
-
-fn strip_path_components(path: &Path, strip: usize) -> Option<PathBuf> {
-    let comps: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(seg) => Some(seg),
-            _ => None,
-        })
-        .collect();
-    if comps.len() <= strip {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for seg in &comps[strip..] {
-        out.push(seg);
-    }
-    Some(out)
+    Ok(raw)
 }
 
 fn do_list(opts: &TarOptions) -> Result<i32, String> {
-    let tar_bytes = read_archive_bytes(opts)?;
+    let raw = read_raw_input(opts)?;
+    let fmt = detect_archive_format(&raw, opts.file.as_deref());
+    // bsdtar-style support: allow `tar -tf foo.zip` / `foo.7z` in addition to tar.*
+    if matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
+        let (_, entries) = list_archive(&raw, opts.file.as_deref(), None, None)?;
+        let mut stdout = io::stdout().lock();
+        for ent in entries {
+            writeln!(stdout, "{}", ent.name).map_err(|e| e.to_string())?;
+        }
+        stdout.flush().map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+
+    let kind = opts
+        .compression
+        .unwrap_or_else(|| detect_stream_magic(&raw));
+    let tar_bytes = decompress_stream(&raw, kind)?;
     let mut archive = Archive::new(Cursor::new(tar_bytes));
     let mut stdout = io::stdout().lock();
 
@@ -416,7 +341,28 @@ fn do_list(opts: &TarOptions) -> Result<i32, String> {
 }
 
 fn do_extract(opts: &TarOptions) -> Result<i32, String> {
-    let tar_bytes = read_archive_bytes(opts)?;
+    let raw = read_raw_input(opts)?;
+    let fmt = detect_archive_format(&raw, opts.file.as_deref());
+    // bsdtar-style fallback: allow `tar -xf foo.zip` or `tar -xf foo.7z`
+    if !opts.to_stdout && matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
+        let ex_opts = ExtractOptions {
+            dest_dir: opts.base_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
+            password: None,
+            encoding: None,
+            strip_components: opts.strip_components,
+            flatten: false,
+            overwrite: true,
+            verbose: opts.verbose,
+            filters: opts.items.iter().map(|(_, p)| p.clone()).collect(),
+        };
+        extract_archive(&raw, opts.file.as_deref(), &ex_opts)?;
+        return Ok(0);
+    }
+
+    let kind = opts
+        .compression
+        .unwrap_or_else(|| detect_stream_magic(&raw));
+    let tar_bytes = decompress_stream(&raw, kind)?;
     let mut archive = Archive::new(Cursor::new(tar_bytes));
     let dest_root = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let mut stdout = io::stdout().lock();
@@ -424,13 +370,13 @@ fn do_extract(opts: &TarOptions) -> Result<i32, String> {
     for entry_res in archive.entries().map_err(|e| e.to_string())? {
         let mut entry = entry_res.map_err(|e| e.to_string())?;
         let raw_path = entry.path().map_err(|e| e.to_string())?.into_owned();
-        let Some(rel_path) = strip_path_components(&raw_path, opts.strip_components) else {
+        let raw_str = raw_path.to_string_lossy().into_owned();
+        let Some(rel_path) = sanitize_member_path(&raw_str, opts.strip_components) else {
             continue;
         };
 
         if !opts.items.is_empty() {
             let rel_str = rel_path.to_string_lossy();
-            let raw_str = raw_path.to_string_lossy();
             let matched = opts
                 .items
                 .iter()
@@ -466,7 +412,6 @@ fn do_extract(opts: &TarOptions) -> Result<i32, String> {
                 File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
             io::copy(&mut entry, &mut out).map_err(|e| format!("{}: {e}", target.display()))?;
         } else if etype.is_symlink() {
-            // Best-effort symlink extraction (WASI supports symlink_at)
             if let Ok(Some(link_name)) = entry.link_name() {
                 if let Some(parent) = target.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -486,9 +431,8 @@ fn do_extract(opts: &TarOptions) -> Result<i32, String> {
     Ok(0)
 }
 
-fn run() -> Result<i32, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let opts = parse_args(&args)?;
+pub fn run(args: &[String]) -> Result<i32, String> {
+    let opts = parse_args(args)?;
     match opts.mode {
         Mode::Create => do_create(&opts),
         Mode::List => do_list(&opts),

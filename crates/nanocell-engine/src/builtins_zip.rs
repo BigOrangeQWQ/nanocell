@@ -3,7 +3,7 @@ use std::io::{Cursor, Read, Write};
 use lexopt::prelude::*;
 use nanocell_vfs::{FileType, MkdirOptions, WriteFileOptions, dirname, join_path, normalize_path};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::builtins::{lexopt_next_str, lexopt_val_str};
 use crate::builtins_fs::glob_match;
@@ -16,6 +16,45 @@ fn resolve_path(cwd: &str, p: &str) -> String {
     } else {
         join_path(&[cwd, p]).unwrap_or_else(|_| p.to_string())
     }
+}
+
+fn resolve_zip_encoding(name: &str) -> Result<&'static encoding_rs::Encoding, String> {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "utf8" | "utf-8" => Ok(encoding_rs::UTF_8),
+        "gbk" | "gb2312" | "gb18030" | "cp936" | "zh" | "chinese" => Ok(encoding_rs::GB18030),
+        "big5" | "cp950" => Ok(encoding_rs::BIG5),
+        "shift-jis" | "shift_jis" | "sjis" | "cp932" | "jp" => Ok(encoding_rs::SHIFT_JIS),
+        "euc-kr" | "euckr" | "cp949" | "kr" => Ok(encoding_rs::EUC_KR),
+        "cp1252" | "windows-1252" | "latin1" | "iso-8859-1" => Ok(encoding_rs::WINDOWS_1252),
+        "cp866" | "ibm866" => Ok(encoding_rs::IBM866),
+        "windows-1251" | "cp1251" => Ok(encoding_rs::WINDOWS_1251),
+        _ => encoding_rs::Encoding::for_label(lower.as_bytes())
+            .ok_or_else(|| format!("unsupported charset '{name}'")),
+    }
+}
+
+/// Decode raw ZIP entry filename bytes with optional explicit `-O <charset>`, or automatic
+/// UTF-8 -> GB18030 (Windows Chinese ZIP) -> Shift-JIS -> Big5 fallback.
+fn decode_zip_name(raw: &[u8], explicit: Option<&str>) -> Result<String, String> {
+    if let Some(enc_name) = explicit {
+        if !enc_name.eq_ignore_ascii_case("auto") {
+            let enc = resolve_zip_encoding(enc_name)?;
+            let (cow, _, _) = enc.decode(raw);
+            return Ok(cow.into_owned());
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return Ok(s.to_string());
+    }
+    for enc in [encoding_rs::GB18030, encoding_rs::SHIFT_JIS, encoding_rs::BIG5] {
+        let (cow, _, had_errors) = enc.decode(raw);
+        if !had_errors && !cow.chars().any(|c| c.is_control() && c != '\t') {
+            return Ok(cow.into_owned());
+        }
+    }
+    let (cow, _, _) = encoding_rs::GB18030.decode(raw);
+    Ok(cow.into_owned())
 }
 
 /// Sanitize a ZIP member path to prevent Zip Slip (`..` traversal or leading `/`).
@@ -139,6 +178,7 @@ pub async fn run_zip(
     let mut junk_paths = false;
     let mut delete_mode = false;
     let mut level: Option<i64> = None;
+    let mut password: Option<String> = None;
     let mut excludes: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
 
@@ -151,6 +191,15 @@ pub async fn run_zip(
             Ok(Some(Short('d'))) => delete_mode = true,
             Ok(Some(Short('u' | 'f' | 'y' | 'X'))) => {}
             Ok(Some(Short(ch @ '0'..='9'))) => level = Some((ch as u8 - b'0') as i64),
+            Ok(Some(Short('P') | Long("password"))) => match lexopt_next_str(&mut parser) {
+                Ok(p) => password = Some(p),
+                Err(_) => {
+                    let _ = stderr_pipe
+                        .write_all_async(b"zip error: -P requires a password argument\n")
+                        .await;
+                    return 16;
+                }
+            },
             Ok(Some(Short('x'))) => {
                 if let Ok(vals) = parser.values() {
                     for v in vals {
@@ -352,7 +401,13 @@ pub async fn run_zip(
                         continue;
                     }
                 };
-                if let Err(e) = writer.start_file(&name, fopts) {
+                if let Some(ref pwd) = password {
+                    let enc_opts = fopts.with_aes_encryption(AesMode::Aes256, pwd);
+                    if let Err(e) = writer.start_file(&name, enc_opts) {
+                        err.push_str(&format!("zip error: {name}: {e}\n"));
+                        continue;
+                    }
+                } else if let Err(e) = writer.start_file(&name, fopts) {
                     err.push_str(&format!("zip error: {name}: {e}\n"));
                     continue;
                 }
@@ -419,6 +474,8 @@ pub async fn run_unzip(
     let mut quiet = false;
     let mut junk_paths = false;
     let mut dest_dir: Option<String> = None;
+    let mut password: Option<String> = None;
+    let mut charset: Option<String> = None;
     let mut excludes: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
 
@@ -440,6 +497,26 @@ pub async fn run_unzip(
             Ok(Some(Short('q'))) => quiet = true,
             Ok(Some(Short('j'))) => junk_paths = true,
             Ok(Some(Short('a' | 'C' | 'L' | 'u' | 'f'))) => {}
+            Ok(Some(Short('P') | Long("password"))) => match lexopt_next_str(&mut parser) {
+                Ok(p) => password = Some(p),
+                Err(_) => {
+                    let _ = stderr_pipe
+                        .write_all_async(b"unzip: -P requires a password argument\n")
+                        .await;
+                    return 10;
+                }
+            },
+            Ok(Some(Short('O') | Short('I') | Long("encoding"))) => {
+                match lexopt_next_str(&mut parser) {
+                    Ok(enc) => charset = Some(enc),
+                    Err(_) => {
+                        let _ = stderr_pipe
+                            .write_all_async(b"unzip: -O requires a charset argument\n")
+                            .await;
+                        return 10;
+                    }
+                }
+            }
             Ok(Some(Short('d'))) => match lexopt_next_str(&mut parser) {
                 Ok(dir) => dest_dir = Some(dir),
                 Err(_) => {
@@ -542,6 +619,17 @@ pub async fn run_unzip(
         true
     };
 
+    if let Some(ref enc_name) = charset {
+        if !enc_name.eq_ignore_ascii_case("auto") {
+            if let Err(e) = resolve_zip_encoding(enc_name) {
+                let _ = stderr_pipe
+                    .write_all_async(format!("unzip: {e}\n").as_bytes())
+                    .await;
+                return 10;
+            }
+        }
+    }
+
     if list_only {
         let mut out = String::new();
         out.push_str(&format!("Archive:  {raw_archive}\n"));
@@ -550,10 +638,11 @@ pub async fn run_unzip(
         let mut total_bytes: u64 = 0;
         let mut count: usize = 0;
         for idx in 0..archive.len() {
-            let Ok(entry) = archive.by_index(idx) else {
+            let Ok(entry) = archive.by_index_raw(idx) else {
                 continue;
             };
-            let name = entry.name().to_string();
+            let name = decode_zip_name(entry.name_raw(), charset.as_deref())
+                .unwrap_or_else(|_| entry.name().to_string());
             if !matches_filter(&name) {
                 continue;
             }
@@ -583,18 +672,41 @@ pub async fn run_unzip(
             out.push_str(&format!("Archive:  {raw_archive}\n"));
         }
         for idx in 0..archive.len() {
-            let mut entry = match archive.by_index(idx) {
-                Ok(e) => e,
+            let (name, encrypted) = match archive.by_index_raw(idx) {
+                Ok(e) => (
+                    decode_zip_name(e.name_raw(), charset.as_deref())
+                        .unwrap_or_else(|_| e.name().to_string()),
+                    e.encrypted(),
+                ),
                 Err(e) => {
                     errors += 1;
                     out.push_str(&format!("    error: {e}\n"));
                     continue;
                 }
             };
-            let name = entry.name().to_string();
             if !matches_filter(&name) {
                 continue;
             }
+            let entry_res = if encrypted {
+                match password.as_deref() {
+                    Some(pwd) => archive.by_index_decrypt(idx, pwd.as_bytes()),
+                    None => {
+                        errors += 1;
+                        out.push_str(&format!("    testing: {name}   BAD (encrypted, use -P)\n"));
+                        continue;
+                    }
+                }
+            } else {
+                archive.by_index(idx)
+            };
+            let mut entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    errors += 1;
+                    out.push_str(&format!("    testing: {name}   BAD ({e})\n"));
+                    continue;
+                }
+            };
             let mut sink = Vec::new();
             match entry.read_to_end(&mut sink) {
                 Ok(_) => {
@@ -626,8 +738,12 @@ pub async fn run_unzip(
                 .await;
         }
         for idx in 0..archive.len() {
-            let mut entry = match archive.by_index(idx) {
-                Ok(e) => e,
+            let (name, is_dir, encrypted) = match archive.by_index_raw(idx) {
+                Ok(e) => {
+                    let n = decode_zip_name(e.name_raw(), charset.as_deref())
+                        .unwrap_or_else(|_| e.name().to_string());
+                    (n, e.is_dir(), e.encrypted())
+                }
                 Err(e) => {
                     let _ = stderr_pipe
                         .write_all_async(format!("unzip: read error: {e}\n").as_bytes())
@@ -635,10 +751,34 @@ pub async fn run_unzip(
                     return 2;
                 }
             };
-            let name = entry.name().to_string();
-            if entry.is_dir() || !matches_filter(&name) {
+            if is_dir || !matches_filter(&name) {
                 continue;
             }
+            let entry_res = if encrypted {
+                match password.as_deref() {
+                    Some(pwd) => archive.by_index_decrypt(idx, pwd.as_bytes()),
+                    None => {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("unzip: {name}: encrypted entry requires -P password\n")
+                                    .as_bytes(),
+                            )
+                            .await;
+                        return 82;
+                    }
+                }
+            } else {
+                archive.by_index(idx)
+            };
+            let mut entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("unzip: {name}: {e}\n").as_bytes())
+                        .await;
+                    return 2;
+                }
+            };
             let mut data = Vec::new();
             if let Err(e) = entry.read_to_end(&mut data) {
                 let _ = stderr_pipe
@@ -686,15 +826,24 @@ pub async fn run_unzip(
     }
 
     for idx in 0..archive.len() {
-        let mut entry = match archive.by_index(idx) {
-            Ok(e) => e,
+        let (raw_name, is_dir, encrypted, unix_mode, compression) = match archive.by_index_raw(idx) {
+            Ok(e) => {
+                let n = decode_zip_name(e.name_raw(), charset.as_deref())
+                    .unwrap_or_else(|_| e.name().to_string());
+                (
+                    n,
+                    e.is_dir(),
+                    e.encrypted(),
+                    e.unix_mode(),
+                    e.compression(),
+                )
+            }
             Err(e) => {
                 had_err = true;
                 err.push_str(&format!("unzip: read error: {e}\n"));
                 continue;
             }
         };
-        let raw_name = entry.name().to_string();
         if !matches_filter(&raw_name) {
             continue;
         }
@@ -707,7 +856,7 @@ pub async fn run_unzip(
         };
 
         let rel_path = if junk_paths {
-            if entry.is_dir() {
+            if is_dir {
                 continue;
             }
             safe_rel.rsplit('/').next().unwrap_or(&safe_rel).to_string()
@@ -719,12 +868,12 @@ pub async fn run_unzip(
             format!("{base_dir}/{rel_path}")
         });
 
-        if entry.is_dir() {
+        if is_dir {
             if let Err(e) = ctx.vfs.lock().unwrap().mkdir(
                 &target_vfs,
                 MkdirOptions {
                     recursive: true,
-                    mode: entry.unix_mode().map(|m| m & 0o7777),
+                    mode: unix_mode.map(|m| m & 0o7777),
                 },
             ) {
                 had_err = true;
@@ -739,6 +888,29 @@ pub async fn run_unzip(
             continue;
         }
         let _ = overwrite;
+
+        let entry_res = if encrypted {
+            match password.as_deref() {
+                Some(pwd) => archive.by_index_decrypt(idx, pwd.as_bytes()),
+                None => {
+                    had_err = true;
+                    err.push_str(&format!(
+                        "unzip: {rel_path}: encrypted entry requires -P password\n"
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            archive.by_index(idx)
+        };
+        let mut entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                had_err = true;
+                err.push_str(&format!("unzip: {rel_path}: {e}\n"));
+                continue;
+            }
+        };
 
         let mut data = Vec::new();
         if let Err(e) = entry.read_to_end(&mut data) {
@@ -758,10 +930,7 @@ pub async fn run_unzip(
             );
         }
 
-        let mode = entry
-            .unix_mode()
-            .map(|m| m & 0o7777)
-            .filter(|&m| m != 0);
+        let mode = unix_mode.map(|m| m & 0o7777).filter(|&m| m != 0);
         if let Err(e) = ctx.vfs.lock().unwrap().write_file(
             &target_vfs,
             &data,
@@ -775,7 +944,7 @@ pub async fn run_unzip(
             continue;
         }
         if !quiet {
-            let verb = if entry.compression() == CompressionMethod::Stored {
+            let verb = if compression == CompressionMethod::Stored {
                 "extracting"
             } else {
                 "inflating"

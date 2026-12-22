@@ -13,7 +13,7 @@ exclude = [
     "wasi/brush",
     "wasi/find",
     "wasi/jaq",
-    "wasi/tar",
+    "wasi/archive",
     "wasi/strings",
     "wasi/git",
 ]
@@ -39,7 +39,9 @@ wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p2"
 wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = ["p3", "default-send-request"] }
 libc = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
+encoding_rs = "0.8"
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 
 [profile.release]
 opt-level = 3
