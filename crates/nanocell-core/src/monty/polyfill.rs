@@ -122,8 +122,9 @@ fn find_python_prelude_insert_point(parsed: &Parsed<ModModule>) -> Option<(usize
                             tokens.next();
                         }
                         TokenKind::Newline => {
-                            let nl = tokens.next().unwrap();
-                            return Some((nl.end().to_usize(), false));
+                            if let Some(nl) = tokens.next() {
+                                return Some((nl.end().to_usize(), false));
+                            }
                         }
                         _ => {
                             return Some((next.start().to_usize(), true));

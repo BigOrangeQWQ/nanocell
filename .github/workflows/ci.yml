@@ -75,7 +75,9 @@ jobs:
           pnpm --filter @nanocell/vfs build
 
       - name: Run cargo clippy
-        run: cargo clippy -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
+        run: |
+          cargo clippy -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
+          cargo clippy --workspace --lib --bins --no-deps -- -A clippy::all -D clippy::unwrap_used
 
       - name: Run cargo test
         run: cargo test --workspace --release

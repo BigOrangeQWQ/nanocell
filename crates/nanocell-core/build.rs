@@ -29,7 +29,9 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
 }
 
 fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let manifest_dir = PathBuf::from(
+        env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR env var is set by Cargo"),
+    );
     let stdlib_root = manifest_dir.join("stdlib");
     println!("cargo:rerun-if-changed={}", stdlib_root.display());
 
@@ -46,7 +48,7 @@ fn main() {
     }
     generated.push_str("];\n");
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR env var is set by Cargo"));
     fs::write(out_dir.join("stdlib_files.rs"), generated)
         .expect("failed to write generated stdlib_files.rs");
 }
