@@ -23,7 +23,8 @@ const OS_BUSYBOX_EXTRA: &[&str] = &["busybox", "ifconfig"];
 
 /// Return the known OS Sandbox Linux distro CLI commands advertised lazily in `/usr/bin`.
 pub fn os_distro_commands(distro: &str) -> Vec<&'static str> {
-    let extra: &[&str] = match distro {
+    let normalized = distro.trim().to_ascii_lowercase();
+    let extra: &[&str] = match normalized.as_str() {
         "alpine" => OS_ALPINE_EXTRA,
         "busybox" => OS_BUSYBOX_EXTRA,
         _ => OS_DEBIAN_EXTRA,
@@ -52,6 +53,10 @@ pub struct VirtualBinConfig {
     pub user_registered_tools: Vec<String>,
     /// Whether embedded interpreters (`node`/`qjs`/`js`/`ts`/`tsx`/`python`/`python3`) are active in Bash.
     pub register_shell_interpreters: bool,
+    /// Whether embedded Python (`python`/`python3`) is enabled on the runtime.
+    pub enable_python: bool,
+    /// Whether embedded JS/TS (`node`/`qjs`/`js`/`ts`/`tsx`) is enabled on the runtime.
+    pub enable_js: bool,
     /// Whether the optional OS Sandbox layer is enabled.
     pub os_available: bool,
     /// OS Sandbox distro key (`"debian"`, `"alpine"`, `"busybox"`). Defaults to `"debian"`.
@@ -65,6 +70,8 @@ impl Default for VirtualBinConfig {
             host_commands: Vec::new(),
             user_registered_tools: Vec::new(),
             register_shell_interpreters: true,
+            enable_python: true,
+            enable_js: true,
             os_available: false,
             os_distro: None,
         }
@@ -89,20 +96,26 @@ pub fn build_virtual_bin_catalog(cfg: &VirtualBinConfig) -> BTreeMap<String, Vec
     }
 
     if cfg.register_shell_interpreters {
-        for cmd in QUICKJS_BRIDGE_COMMANDS
-            .iter()
-            .chain(PYTHON_BRIDGE_COMMANDS.iter())
-        {
-            add(cmd, "core");
+        if cfg.enable_js {
+            for cmd in QUICKJS_BRIDGE_COMMANDS {
+                add(cmd, "core");
+            }
+        }
+        if cfg.enable_python {
+            for cmd in PYTHON_BRIDGE_COMMANDS {
+                add(cmd, "core");
+            }
         }
     }
 
     let user_tools: BTreeSet<&str> = cfg.user_registered_tools.iter().map(String::as_str).collect();
     for cmd in &cfg.engine_commands {
-        if !cfg.register_shell_interpreters
-            && is_embedded_interpreter(cmd)
-            && !user_tools.contains(cmd.as_str())
-        {
+        let is_py = PYTHON_BRIDGE_COMMANDS.contains(&cmd.as_str());
+        let is_js = QUICKJS_BRIDGE_COMMANDS.contains(&cmd.as_str());
+        let interpreter_disabled =
+            (is_py && (!cfg.register_shell_interpreters || !cfg.enable_python))
+                || (is_js && (!cfg.register_shell_interpreters || !cfg.enable_js));
+        if interpreter_disabled && !user_tools.contains(cmd.as_str()) {
             continue;
         }
         add(cmd, "core");
@@ -164,6 +177,8 @@ mod tests {
             host_commands: vec!["nanocell-mount".into()],
             user_registered_tools: vec!["node".into()],
             register_shell_interpreters: false,
+            enable_python: true,
+            enable_js: true,
             os_available: true,
             os_distro: Some("alpine".into()),
         };
@@ -175,5 +190,40 @@ mod tests {
         assert_eq!(catalog.get("cat").unwrap(), &vec!["core"]);
         assert_eq!(catalog.get("apk").unwrap(), &vec!["os"]);
         assert_eq!(catalog.get("nanocell-mount").unwrap(), &vec!["core", "os"]);
+
+        let files = build_virtual_bin_files(&cfg);
+        assert!(files["cat"].contains("# runtime: core\n"));
+        assert!(files["apk"].contains("# runtime: os\n"));
+        assert!(files["nanocell-mount"].contains("# runtime: core, os\n"));
+    }
+
+    #[test]
+    fn respects_disabled_python_or_js_and_case_insensitive_distro() {
+        let cfg = VirtualBinConfig {
+            engine_commands: vec!["cat".into(), "python3".into(), "node".into(), "ts".into()],
+            host_commands: Vec::new(),
+            user_registered_tools: Vec::new(),
+            register_shell_interpreters: true,
+            enable_python: false,
+            enable_js: true,
+            os_available: true,
+            os_distro: Some(" Alpine ".into()),
+        };
+        let catalog = build_virtual_bin_catalog(&cfg);
+        assert!(!catalog.contains_key("python3"));
+        assert!(!catalog.contains_key("python"));
+        assert!(catalog.contains_key("node"));
+        assert!(catalog.contains_key("ts"));
+        assert!(catalog.contains_key("apk"));
+
+        let js_off = VirtualBinConfig {
+            enable_python: true,
+            enable_js: false,
+            ..cfg
+        };
+        let js_off_catalog = build_virtual_bin_catalog(&js_off);
+        assert!(js_off_catalog.contains_key("python3"));
+        assert!(!js_off_catalog.contains_key("node"));
+        assert!(!js_off_catalog.contains_key("ts"));
     }
 }

@@ -684,9 +684,9 @@ impl EngineRegistry {
         self.register_wasip3_bytes(cmd_name, wasm_bytes, opts)
     }
 
-    /// Lazily register all 10 pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg` + GNU `grep`,
-    /// `sed`, `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `monty`) from `wasm_dir`.
-    /// Components are only mapped and linked on first command invocation.
+    /// Lazily register the pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg`, `sed`,
+    /// `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`) plus
+    /// native Rust builtins from `wasm_dir`. Components are only mapped and linked on first use.
     pub fn register_default_toolbox(&self, wasm_dir: &Path) -> Result<Vec<AotLoadStats>> {
         self.register_default_toolbox_filtered(wasm_dir, &[])
     }
@@ -700,7 +700,6 @@ impl EngineRegistry {
         disabled: &[String],
     ) -> Result<Vec<AotLoadStats>> {
         let off = |file: &str| is_wasm_disabled(disabled, file);
-        let all_stats = Vec::new();
         let mut g = self.entries.write().unwrap();
 
         // 0. Fast native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity)
@@ -887,7 +886,7 @@ impl EngineRegistry {
             });
         }
 
-        Ok(all_stats)
+        Ok(Vec::new())
     }
 
     pub fn get(&self, cmd_name: &str) -> Option<BinarySpec> {

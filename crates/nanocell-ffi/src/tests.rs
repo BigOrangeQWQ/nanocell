@@ -1763,3 +1763,181 @@ fn c_abi_v3_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
         nanocell_runtime_destroy(rt);
     }
 }
+
+#[test]
+fn c_abi_v3_runtime_validation_audit_schema_and_streaming_escalation_hint() {
+    let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/toolbox/wasm");
+    if !wasm_dir.join("brush.wasm").exists() {
+        return;
+    }
+
+    unsafe {
+        assert_eq!(nanocell_ffi_abi_version(), 3);
+        let caps = parse_buf_json(nanocell_ffi_capabilities_json());
+        assert_eq!(caps["abiVersion"], 3);
+        assert_eq!(caps["runtimes"], serde_json::json!(["ts", "js", "py", "bash"]));
+        assert!(caps.get("tiers").is_none());
+        assert!(caps.get("l3Available").is_none());
+
+        let mut err = NanocellBuffer::empty();
+        let cfg = serde_json::json!({ "wasmDir": wasm_dir }).to_string();
+        let rt = nanocell_runtime_create(cfg.as_ptr(), cfg.len(), &mut err);
+        assert!(!rt.is_null());
+        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!sess.is_null());
+
+        let audits: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+        let audit_ud = (&audits as *const Mutex<Vec<serde_json::Value>>).cast_mut().cast::<c_void>();
+        assert_eq!(
+            nanocell_session_set_audit_handler(sess, Some(audit_collect_cb), audit_ud),
+            NANOCELL_OK
+        );
+
+        // 1. Legacy `"tier"` field is strictly rejected (deny_unknown_fields), as are invalid runtimes.
+        for bad_req in [
+            r#"{"code":"return 1","tier":"ts"}"#,
+            r#"{"code":"echo hi","runtime":"os"}"#,
+            r#"{"code":"echo hi","runtime":""}"#,
+        ] {
+            let mut out = NanocellExecOutput::empty();
+            assert_eq!(
+                nanocell_session_exec(
+                    rt,
+                    sess,
+                    bad_req.as_ptr(),
+                    bad_req.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut out,
+                    &mut err
+                ),
+                NANOCELL_ERR_INVALID_ARG,
+                "expected INVALID_ARG for {bad_req}"
+            );
+            nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            nanocell_exec_output_free(out);
+        }
+
+        // 2. Explicit `"runtime": null` defaults cleanly to Auto (`"bash"`), and `"runtime": "js"` works.
+        let null_rt_req = br#"{"code":"echo null-rt-ok","runtime":null}"#;
+        let mut null_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                null_rt_req.as_ptr(),
+                null_rt_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut null_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let null_meta = parse_buf_json(std::mem::replace(
+            &mut null_out.meta_json,
+            NanocellBuffer::empty(),
+        ));
+        assert_eq!(null_meta["runtime"], "bash");
+        assert!(null_meta.get("tier").is_none());
+        assert_eq!(
+            str_from_raw(null_out.stdout_bytes.ptr, null_out.stdout_bytes.len)
+                .unwrap()
+                .trim(),
+            "null-rt-ok"
+        );
+        nanocell_exec_output_free(null_out);
+
+        let js_req = br#"{"code":"return 20 + 22;","runtime":"js"}"#;
+        let mut js_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                js_req.as_ptr(),
+                js_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut js_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let js_meta = parse_buf_json(std::mem::replace(
+            &mut js_out.meta_json,
+            NanocellBuffer::empty(),
+        ));
+        assert_eq!(js_meta["runtime"], "js");
+        assert_eq!(js_meta["valueJson"], "42");
+        assert!(js_meta.get("tier").is_none());
+        nanocell_exec_output_free(js_out);
+
+        // 3. `captureOutput: false` streaming-only Bash execution still computes `escalationHint`
+        //    while leaving returned stdout_bytes/stderr_bytes empty and streaming chunks to callback.
+        let collector = StreamCollector {
+            stdout: Mutex::new(Vec::new()),
+            stderr: Mutex::new(Vec::new()),
+            chunks: AtomicUsize::new(0),
+        };
+        let col_ud = (&collector as *const StreamCollector).cast_mut().cast::<c_void>();
+        let stream_req = br#"{"code":"definitely_missing_cmd_ffi_v3","runtime":"bash","captureOutput":false}"#;
+        let mut stream_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                stream_req.as_ptr(),
+                stream_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                Some(stream_collect_cb),
+                col_ud,
+                &mut stream_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let stream_meta = parse_buf_json(std::mem::replace(
+            &mut stream_out.meta_json,
+            NanocellBuffer::empty(),
+        ));
+        assert_eq!(stream_meta["exitCode"], 127);
+        assert_eq!(stream_meta["escalationHint"], "command-not-found");
+        assert_eq!(stream_out.stdout_bytes.len, 0);
+        assert_eq!(stream_out.stderr_bytes.len, 0);
+        assert!(collector.chunks.load(Ordering::SeqCst) > 0);
+        let streamed_stderr = String::from_utf8_lossy(&collector.stderr.lock().unwrap()).to_string();
+        assert!(streamed_stderr.contains("command not found"), "stderr={streamed_stderr}");
+        nanocell_exec_output_free(stream_out);
+
+        // 4. Audit events carry `"runtime"` and never legacy `"tier"`.
+        assert_eq!(
+            nanocell_session_set_audit_handler(sess, None, std::ptr::null_mut()),
+            NANOCELL_OK
+        );
+        let events = audits.lock().unwrap();
+        let exec_events: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["kind"].as_str().is_some_and(|k| k.starts_with("exec.")))
+            .collect();
+        assert!(!exec_events.is_empty());
+        for ev in exec_events {
+            assert!(ev["runtime"].is_string(), "missing runtime in audit event: {ev}");
+            assert!(ev.get("tier").is_none(), "unexpected legacy tier field: {ev}");
+        }
+
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+    }
+}

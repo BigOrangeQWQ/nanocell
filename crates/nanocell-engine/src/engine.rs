@@ -736,18 +736,18 @@ const SHELL_INTERPRETERS: &[&str] = &[
 ];
 
 /// Parse the first-line `#!` interpreter of an inline script (resolving `/usr/bin/env [-S] cmd`).
-/// Returns `None` when there is no shebang, or for Nanocell's runtime directives (`#!core`, `#!os`).
+/// Returns `None` when there is no shebang, or for Nanocell's exact runtime directives (`#!core`, `#!os`).
 pub fn parse_inline_shebang(script: &str) -> Option<(String, Vec<String>)> {
     let rest = script.strip_prefix("#!")?;
     let first_line = match rest.find('\n') {
         Some(idx) => &rest[..idx],
         None => rest,
     };
-    let (command, args) = crate::process::parse_shebang_line(first_line.trim())?;
-    if command == "core" || command == "os" {
+    let trimmed = first_line.trim();
+    if matches!(trimmed, "core" | "os") {
         return None;
     }
-    Some((command, args))
+    crate::process::parse_shebang_line(trimmed)
 }
 
 /// If `script` starts with a shebang for a non-shell interpreter (e.g. `#!/usr/bin/env python3`),
@@ -788,6 +788,18 @@ mod shebang_tests {
     fn parses_inline_shebang_and_ignores_runtime_directives_and_shells() {
         assert_eq!(parse_inline_shebang("#!os\nls"), None);
         assert_eq!(parse_inline_shebang("#!core\nls"), None);
+        assert_eq!(
+            parse_inline_shebang("#!/usr/bin/env os\nx"),
+            Some(("os".to_string(), Vec::new()))
+        );
+        assert_eq!(
+            parse_inline_shebang("#!/usr/bin/core\nx"),
+            Some(("core".to_string(), Vec::new()))
+        );
+        assert_eq!(
+            parse_inline_shebang("#!osascript\nx"),
+            Some(("osascript".to_string(), Vec::new()))
+        );
         assert_eq!(parse_inline_shebang("echo #!/bin/sh"), None);
         assert_eq!(
             parse_inline_shebang("#!/usr/bin/env -S python3 -u\nx"),

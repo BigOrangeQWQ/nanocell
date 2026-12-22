@@ -29,7 +29,8 @@ impl EscalationHint {
     }
 }
 
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+/// ASCII case-insensitive substring check without allocating lowercased copies.
+pub fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }

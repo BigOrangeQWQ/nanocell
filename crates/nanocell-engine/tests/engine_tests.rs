@@ -1223,6 +1223,10 @@ async fn git_wasm_gitoxide_readonly_and_os_fallback_sentinel() {
         "stderr={}",
         write_res.stderr
     );
+    assert_eq!(
+        write_res.escalation_hint,
+        Some(nanocell_engine::EscalationHint::ToolUnsupported)
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

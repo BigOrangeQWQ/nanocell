@@ -264,7 +264,13 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
                 return 1;
             }
         };
-        let read_res = inv.ctx.vfs.lock().unwrap().read_text_file(&full);
+        let read_res = match inv.ctx.vfs.lock() {
+            Ok(mut guard) => guard.read_text_file(&full),
+            Err(_) => Err(nanocell_vfs::VfsError::new(
+                nanocell_vfs::VfsErrorCode::Eio,
+                "VFS lock poisoned",
+            )),
+        };
         match read_res {
             Ok(code) => {
                 let mut av = Vec::with_capacity(1 + script_args.len());
@@ -343,9 +349,9 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
     .await;
 
     // Wait for all streamed chunks to flush into the pipes before returning exit code.
-    guard.pump_handles.clear();
     let _ = stdout_pump.await;
     let _ = stderr_pump.await;
+    guard.pump_handles.clear();
 
     match res {
         Ok(r) => {
@@ -470,7 +476,13 @@ async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConf
                 return 1;
             }
         };
-        let read_res = inv.ctx.vfs.lock().unwrap().read_text_file(&full);
+        let read_res = match inv.ctx.vfs.lock() {
+            Ok(mut guard) => guard.read_text_file(&full),
+            Err(_) => Err(nanocell_vfs::VfsError::new(
+                nanocell_vfs::VfsErrorCode::Eio,
+                "VFS lock poisoned",
+            )),
+        };
         match read_res {
             Ok(raw) => {
                 let src = strip_leading_shebang(&raw).to_string();
@@ -563,9 +575,9 @@ async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConf
     )
     .await;
 
-    guard.pump_handles.clear();
     let _ = stdout_pump.await;
     let _ = stderr_pump.await;
+    guard.pump_handles.clear();
 
     match res {
         Ok(r) => {

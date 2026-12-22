@@ -31,6 +31,13 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn deserialize_exec_runtime<'de, D>(deserializer: D) -> Result<ExecRuntime, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<ExecRuntime>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Target runtime requested for a Core Sandbox execution.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -320,12 +327,12 @@ pub struct SessionMontyOptions {
 
 /// Request payload for [`crate::NanocellSession::exec`] and [`crate::NanocellSession::exec_raw`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionExecRequest {
     pub code: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_exec_runtime")]
     pub runtime: ExecRuntime,
     #[serde(default)]
     pub cwd: Option<String>,

@@ -20,7 +20,7 @@ pub use engine::{
     ExecStats, NanocellEngine, RawExecResult, parse_inline_shebang, wrap_shebang_script,
 };
 pub use escalation::{
-    EscalationHint, detect_shell_escalation_hint, is_curl_unsupported_error,
+    EscalationHint, contains_ascii_ci, detect_shell_escalation_hint, is_curl_unsupported_error,
     is_git_unsupported_error,
 };
 pub use fs_p3::{

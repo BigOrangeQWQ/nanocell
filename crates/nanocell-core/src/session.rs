@@ -548,43 +548,17 @@ impl NanocellSession {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let mut engine_commands = self.executor.engine().registry().list_commands();
-        // Remove disabled embedded interpreters from the catalog unless host overrides them.
-        if !self.executor.enable_python() {
-            engine_commands.retain(|c| {
-                !PYTHON_BRIDGE_COMMANDS.contains(&c.as_str()) || cli_cmds.iter().any(|h| h == c)
-            });
-        }
-        if !self.executor.enable_js() {
-            engine_commands.retain(|c| {
-                !QUICKJS_BRIDGE_COMMANDS.contains(&c.as_str()) || cli_cmds.iter().any(|h| h == c)
-            });
-        }
         let cfg = VirtualBinConfig {
-            engine_commands,
+            engine_commands: self.executor.engine().registry().list_commands(),
             host_commands: cli_cmds.clone(),
-            user_registered_tools: cli_cmds.clone(),
-            register_shell_interpreters: self.register_shell_interpreters
-                && (self.executor.enable_python() || self.executor.enable_js()),
+            user_registered_tools: cli_cmds,
+            register_shell_interpreters: self.register_shell_interpreters,
+            enable_python: self.executor.enable_python(),
+            enable_js: self.executor.enable_js(),
             os_available: false,
             os_distro: None,
         };
-        let mut files = crate::virtual_bin::build_virtual_bin_files(&cfg);
-        // Strip specific interpreter stubs if individually disabled at the runtime level.
-        if self.register_shell_interpreters && !self.executor.enable_python() {
-            for &cmd in PYTHON_BRIDGE_COMMANDS {
-                if !cli_cmds.iter().any(|h| h == cmd) {
-                    files.remove(cmd);
-                }
-            }
-        }
-        if self.register_shell_interpreters && !self.executor.enable_js() {
-            for &cmd in QUICKJS_BRIDGE_COMMANDS {
-                if !cli_cmds.iter().any(|h| h == cmd) {
-                    files.remove(cmd);
-                }
-            }
-        }
+        let files = crate::virtual_bin::build_virtual_bin_files(&cfg);
         let commands: Vec<String> = files.keys().cloned().collect();
         if let Ok(mut mount) = self.mount_root.lock() {
             let _ = mount.mount_virtual_files("/usr/bin", files, 0o755);
@@ -1379,6 +1353,10 @@ impl NanocellSession {
                     }
                 }
 
+                // Keep a tiny diagnostic stderr buffer even when `capture_output` is `false` so
+                // structured Core -> OS Sandbox escalation hints still work for streaming callers
+                // (captured bytes are discarded below before returning).
+                const ESCALATION_DIAGNOSTIC_CAPTURE_BYTES: usize = 4096;
                 let exec_opts = ExecOptions {
                     args: req.args,
                     cwd,
@@ -1386,7 +1364,11 @@ impl NanocellSession {
                     stdin: stdin_bytes,
                     timeout_ms: effective_timeout_ms,
                     abort_handle: Some(effective_abort.engine.clone()),
-                    max_output_bytes: max_output,
+                    max_output_bytes: if capture_output {
+                        max_output
+                    } else {
+                        ESCALATION_DIAGNOSTIC_CAPTURE_BYTES
+                    },
                     max_open_handles: req
                         .max_open_handles
                         .unwrap_or(self.default_max_open_handles),

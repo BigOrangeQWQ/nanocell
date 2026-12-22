@@ -3,19 +3,7 @@
 //!
 //! Kept in `nanocell-core` so `nanocell-engine` remains strictly WASI/Wasmtime-focused.
 
-use nanocell_engine::EscalationHint;
-
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.len() > h.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
+use nanocell_engine::{EscalationHint, contains_ascii_ci};
 
 fn contains_word(haystack: &str, word: &str) -> bool {
     let bytes = haystack.as_bytes();
@@ -117,7 +105,6 @@ pub fn detect_interpreter_escalation_hint(exit_code: i32, stderr: &str) -> Optio
 
 /// Detect whether a QuickJS execution failure warrants automatic OS Sandbox Node.js escalation.
 pub fn detect_quickjs_escalation_hint(
-    _code: &str,
     exit_code: i32,
     error: Option<&str>,
     stderr: &str,
@@ -171,7 +158,6 @@ mod tests {
         );
         assert_eq!(
             detect_quickjs_escalation_hint(
-                "require('fs')",
                 1,
                 Some("ReferenceError: 'require' is not defined"),
                 ""
@@ -180,7 +166,6 @@ mod tests {
         );
         assert_eq!(
             detect_quickjs_escalation_hint(
-                "myTypo()",
                 1,
                 Some("ReferenceError: 'myTypo' is not defined"),
                 ""
@@ -190,7 +175,6 @@ mod tests {
         // Stack frames mentioning `process.js` or `module.js` must NOT trigger false escalation.
         assert_eq!(
             detect_quickjs_escalation_hint(
-                "myTypo()",
                 1,
                 Some("ReferenceError: 'myTypo' is not defined\n    at /work/process.js:1:1"),
                 ""
@@ -200,7 +184,6 @@ mod tests {
         // Plain SyntaxError in an ESM script must NOT falsely escalate now that QuickJS supports ESM.
         assert_eq!(
             detect_quickjs_escalation_hint(
-                "import fs from 'node:fs';\nconst = ;",
                 1,
                 Some("SyntaxError: unexpected token"),
                 ""

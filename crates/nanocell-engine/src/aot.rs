@@ -62,6 +62,7 @@ impl AotCache {
         }
         #[cfg(unix)]
         {
+            // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
             let uid = unsafe { libc::geteuid() };
             let tmp_root = Path::new("/tmp");
             let base = if tmp_root.is_dir() {
@@ -84,6 +85,7 @@ impl AotCache {
             }
             #[cfg(unix)]
             {
+                // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
                 let current_uid = unsafe { libc::geteuid() };
                 if meta.uid() != current_uid {
                     wasmtime::bail!(
@@ -183,6 +185,7 @@ impl AotCache {
         }
         #[cfg(unix)]
         {
+            // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
             let current_uid = unsafe { libc::geteuid() };
             if meta.uid() != current_uid {
                 return false;
@@ -426,6 +429,8 @@ impl AotCache {
 
         let cwasm_bytes = fs::metadata(&cwasm_path)?.len() as usize;
         let t_load = Instant::now();
+        // SAFETY: `cwasm_path` resides in our 0700 UID-owned private cache directory and was
+        // precompiled by this exact Wasmtime version, target triple, and engine config tag.
         let component = unsafe { Component::deserialize_file(engine, &cwasm_path) }
             .with_context(|| format!("deserialize_file {cwasm_path:?}"))?;
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;

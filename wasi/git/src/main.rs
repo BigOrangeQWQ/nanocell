@@ -227,21 +227,6 @@ pub(crate) fn unified_diff_bytes(
     let new_lines: Vec<&[u8]> = split_lines_keep_endings(new);
 
     let ctx = context as usize;
-    let mut hunks: Vec<(std::ops::Range<u32>, std::ops::Range<u32>)> = Vec::new();
-    for h in diff.hunks() {
-        let before = h.before;
-        let after = h.after;
-        if let Some(last) = hunks.last_mut() {
-            if before.start <= last.0.end + (ctx as u32) * 2
-                && after.start <= last.1.end + (ctx as u32) * 2
-            {
-                last.0.end = before.end;
-                last.1.end = after.end;
-                continue;
-            }
-        }
-        hunks.push((before, after));
-    }
 
     // Build line-by-line hunks using `diff.hunks()` grouped by context
     let raw_hunks: Vec<_> = diff.hunks().collect();
