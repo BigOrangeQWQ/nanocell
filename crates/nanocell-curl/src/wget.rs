@@ -1,20 +1,22 @@
 //! A small GNU-wget-compatible frontend built on top of the curl client loop.
 //!
-//! `wget` argv is parsed into [`Opts`], then every URL is turned into a curl
-//! argument list that is run through [`crate::client::run_with_io`], so the
-//! transport (host `std::net` or WASI `wasi:http`) is shared with `curl`.
+//! `wget` argv is parsed into [`Opts`] via `lexopt`, then each URL is turned
+//! directly into a [`crate::options::Config`] and executed through
+//! [`crate::client::run_with_io`], sharing the transport with `curl`.
 //!
 //! Supported: `-O/-P/-c/-nc/-q/-nv/-S/-i/-T/-t/-U`, `--header`, `--post-data`,
 //! `--post-file`, `--body-data`, `--method`, `--user/--password`, `--spider`,
 //! `--max-redirect`, `--no-check-certificate`, `--compression`, cookies.
 //! Recursive/mirroring modes are rejected with a diagnostic.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::client::run_with_io;
-use crate::options::parse_args;
+use crate::options::{parse_header, push_cookie, Config, DataPart, FailMode, OutputTarget};
 use crate::transport::Transport;
+use crate::url::Url;
+use crate::util::{parse_seconds, remote_name_or, status_reason, unique_path};
 
 pub const WGET_VERSION: &str = "1.21.4";
 const DEFAULT_TRIES: u32 = 1;
@@ -56,45 +58,6 @@ pub enum Parsed {
     Version,
 }
 
-/// Option takes a value (long form).
-fn long_takes_value(name: &str) -> bool {
-    matches!(
-        name,
-        "output-document"
-            | "output-file"
-            | "directory-prefix"
-            | "timeout"
-            | "connect-timeout"
-            | "read-timeout"
-            | "dns-timeout"
-            | "tries"
-            | "header"
-            | "user-agent"
-            | "referer"
-            | "post-data"
-            | "post-file"
-            | "body-data"
-            | "body-file"
-            | "method"
-            | "user"
-            | "password"
-            | "http-user"
-            | "http-password"
-            | "max-redirect"
-            | "input-file"
-            | "load-cookies"
-            | "save-cookies"
-            | "compression"
-            | "execute"
-            | "wait"
-            | "waitretry"
-            | "limit-rate"
-            | "bind-address"
-            | "progress"
-            | "retry-connrefused"
-    )
-}
-
 const IGNORED_LONG_FLAGS: &[&str] = &[
     "no-verbose",
     "verbose",
@@ -117,6 +80,17 @@ const IGNORED_LONG_FLAGS: &[&str] = &[
     "no-dns-cache",
 ];
 
+const IGNORED_LONG_VALUES: &[&str] = &[
+    "output-file",
+    "execute",
+    "wait",
+    "waitretry",
+    "limit-rate",
+    "bind-address",
+    "progress",
+    "retry-connrefused",
+];
+
 const UNSUPPORTED_LONG_FLAGS: &[&str] = &[
     "recursive",
     "mirror",
@@ -128,53 +102,12 @@ const UNSUPPORTED_LONG_FLAGS: &[&str] = &[
     "random-wait",
 ];
 
-fn err_usage(msg: impl Into<String>) -> String {
-    msg.into()
-}
-
-fn apply_long(opts: &mut Opts, name: &str, value: Option<String>) -> Result<(), String> {
-    let val = || value.clone().unwrap_or_default();
-    match name {
-        "output-document" => opts.output_document = Some(val()),
-        "output-file" => {} // log file: progress is not logged to files.
-        "directory-prefix" => opts.prefix = Some(val()),
-        "timeout" | "read-timeout" | "dns-timeout" => opts.timeout = Some(val()),
-        "connect-timeout" => opts.connect_timeout = Some(val()),
-        "tries" => {
-            let n: u32 = val()
-                .parse()
-                .map_err(|_| err_usage(format!("invalid number '{}' for --tries", val())))?;
-            opts.tries = Some(if n == 0 { 20 } else { n });
-        }
-        "header" => opts.headers.push(val()),
-        "user-agent" => opts.user_agent = Some(val()),
-        "referer" => opts.referer = Some(val()),
-        "post-data" | "body-data" => opts.post_data = Some(val()),
-        "post-file" | "body-file" => opts.post_file = Some(val()),
-        "method" => opts.method = Some(val()),
-        "user" | "http-user" => opts.user = Some(val()),
-        "password" | "http-password" => opts.password = Some(val()),
-        "max-redirect" => opts.max_redirect = Some(val()),
-        "input-file" => opts.input_file = Some(val()),
-        "load-cookies" => opts.load_cookies = Some(val()),
-        "save-cookies" => opts.save_cookies = Some(val()),
-        "compression" => opts.compressed = matches!(val().as_str(), "auto" | "gzip"),
-        "quiet" => opts.quiet = true,
-        "no-clobber" => opts.no_clobber = true,
-        "continue" => opts.continue_download = true,
-        "spider" => opts.spider = true,
-        "server-response" => opts.server_response = true,
-        "no-check-certificate" => opts.insecure = true,
-        n if IGNORED_LONG_FLAGS.contains(&n) => {}
-        n if long_takes_value(n) => {}
-        n if UNSUPPORTED_LONG_FLAGS.contains(&n) => {
-            return Err(err_usage(format!(
-                "--{n}: recursive/mirroring modes are not supported by nanocell wget"
-            )));
-        }
-        other => return Err(err_usage(format!("unrecognized option '--{other}'"))),
-    }
-    Ok(())
+fn next_val(parser: &mut lexopt::Parser) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|_| "non-UTF-8 argument".to_string())
 }
 
 /// Parse `wget` arguments (without argv[0]).
@@ -183,96 +116,90 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let args: Vec<String> = args.into_iter().map(Into::into).collect();
-    let mut opts = Opts::default();
-    let mut i = 0;
-    let mut only_positional = false;
-    while i < args.len() {
-        let a = &args[i];
-        i += 1;
-        if only_positional || a == "-" || !a.starts_with('-') {
-            opts.urls.push(a.clone());
-            continue;
-        }
-        if a == "--" {
-            only_positional = true;
-            continue;
-        }
-        if let Some(long) = a.strip_prefix("--") {
-            let (name, inline) = match long.split_once('=') {
-                Some((n, v)) => (n.to_string(), Some(v.to_string())),
-                None => (long.to_string(), None),
-            };
-            match name.as_str() {
-                "help" => return Ok(Parsed::Help),
-                "version" => return Ok(Parsed::Version),
+    use lexopt::prelude::*;
+
+    // Normalize wget's 5 two-letter single-dash flags before passing to lexopt.
+    let mut normalized = Vec::new();
+    let mut after_dd = false;
+    for arg in args.into_iter().map(Into::into) {
+        if !after_dd {
+            match arg.as_str() {
+                "--" => after_dd = true,
+                "-nc" => {
+                    normalized.push("--no-clobber".to_string());
+                    continue;
+                }
+                "-nv" | "-nH" | "-nd" | "-np" => continue,
                 _ => {}
             }
-            let mut value = inline;
-            if long_takes_value(&name) && value.is_none() {
-                value = Some(
-                    args.get(i)
-                        .cloned()
-                        .ok_or_else(|| err_usage(format!("option '--{name}' requires an argument")))?,
-                );
-                i += 1;
-            }
-            apply_long(&mut opts, &name, value)?;
-            continue;
         }
-        // Two-letter negations.
-        match a.as_str() {
-            "-nc" => {
-                opts.no_clobber = true;
-                continue;
+        normalized.push(arg);
+    }
+
+    let mut parser = lexopt::Parser::from_args(normalized);
+    let mut opts = Opts::default();
+
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('h') | Long("help") => return Ok(Parsed::Help),
+            Short('V') | Long("version") => return Ok(Parsed::Version),
+            Short('O') | Long("output-document") => opts.output_document = Some(next_val(&mut parser)?),
+            Short('P') | Long("directory-prefix") => opts.prefix = Some(next_val(&mut parser)?),
+            Short('T') | Long("timeout" | "read-timeout" | "dns-timeout") => {
+                opts.timeout = Some(next_val(&mut parser)?);
             }
-            "-nv" | "-nH" | "-nd" | "-np" => continue,
-            _ => {}
-        }
-        // Bundled short options.
-        let chars: Vec<char> = a[1..].chars().collect();
-        let mut ci = 0;
-        while ci < chars.len() {
-            let c = chars[ci];
-            ci += 1;
-            let takes_value = matches!(c, 'O' | 'o' | 'P' | 'T' | 't' | 'U' | 'i' | 'e' | 'w' | 'Q' | 'B');
-            let mut value = None;
-            if takes_value {
-                let rest: String = chars[ci..].iter().collect();
-                if rest.is_empty() {
-                    value = Some(
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| err_usage(format!("option requires an argument -- '{c}'")))?,
-                    );
-                    i += 1;
-                } else {
-                    value = Some(rest);
-                }
-                ci = chars.len();
+            Long("connect-timeout") => opts.connect_timeout = Some(next_val(&mut parser)?),
+            Short('t') | Long("tries") => {
+                let v = next_val(&mut parser)?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid number '{v}' for --tries"))?;
+                opts.tries = Some(if n == 0 { 20 } else { n });
             }
-            match c {
-                'h' => return Ok(Parsed::Help),
-                'V' => return Ok(Parsed::Version),
-                'q' => opts.quiet = true,
-                'S' => opts.server_response = true,
-                'v' | 'N' | 'E' | 'F' | 'd' | 'L' | 'x' => {}
-                'c' => opts.continue_download = true,
-                'O' => apply_long(&mut opts, "output-document", value)?,
-                'o' => apply_long(&mut opts, "output-file", value)?,
-                'P' => apply_long(&mut opts, "directory-prefix", value)?,
-                'T' => apply_long(&mut opts, "timeout", value)?,
-                't' => apply_long(&mut opts, "tries", value)?,
-                'U' => apply_long(&mut opts, "user-agent", value)?,
-                'i' => apply_long(&mut opts, "input-file", value)?,
-                'e' | 'w' | 'Q' | 'B' => {}
-                'r' | 'm' | 'p' | 'K' | 'H' | 'l' | 'k' | 'b' => {
-                    return Err(err_usage(format!(
-                        "-{c}: recursive/mirroring modes are not supported by nanocell wget"
-                    )))
-                }
-                other => return Err(err_usage(format!("invalid option -- '{other}'"))),
+            Long("header") => opts.headers.push(next_val(&mut parser)?),
+            Short('U') | Long("user-agent") => opts.user_agent = Some(next_val(&mut parser)?),
+            Long("referer") => opts.referer = Some(next_val(&mut parser)?),
+            Long("post-data" | "body-data") => opts.post_data = Some(next_val(&mut parser)?),
+            Long("post-file" | "body-file") => opts.post_file = Some(next_val(&mut parser)?),
+            Long("method") => opts.method = Some(next_val(&mut parser)?),
+            Long("user" | "http-user") => opts.user = Some(next_val(&mut parser)?),
+            Long("password" | "http-password") => opts.password = Some(next_val(&mut parser)?),
+            Long("max-redirect") => opts.max_redirect = Some(next_val(&mut parser)?),
+            Short('i') | Long("input-file") => opts.input_file = Some(next_val(&mut parser)?),
+            Long("load-cookies") => opts.load_cookies = Some(next_val(&mut parser)?),
+            Long("save-cookies") => opts.save_cookies = Some(next_val(&mut parser)?),
+            Long("compression") => {
+                opts.compressed = matches!(next_val(&mut parser)?.as_str(), "auto" | "gzip");
             }
+            Short('q') | Long("quiet") => opts.quiet = true,
+            Long("no-clobber") => opts.no_clobber = true,
+            Short('c') | Long("continue") => opts.continue_download = true,
+            Long("spider") => opts.spider = true,
+            Short('S') | Long("server-response") => opts.server_response = true,
+            Long("no-check-certificate") => opts.insecure = true,
+            Short('o' | 'e' | 'w' | 'Q' | 'B') => {
+                let _ = next_val(&mut parser)?;
+            }
+            Long(n) if IGNORED_LONG_VALUES.contains(&n) => {
+                let _ = next_val(&mut parser)?;
+            }
+            Short('v' | 'N' | 'E' | 'F' | 'd' | 'L' | 'x') => {}
+            Long(n) if IGNORED_LONG_FLAGS.contains(&n) => {}
+            Short(c @ ('r' | 'm' | 'p' | 'K' | 'H' | 'l' | 'k' | 'b')) => {
+                return Err(format!(
+                    "-{c}: recursive/mirroring modes are not supported by nanocell wget"
+                ));
+            }
+            Long(n) if UNSUPPORTED_LONG_FLAGS.contains(&n) => {
+                return Err(format!(
+                    "--{n}: recursive/mirroring modes are not supported by nanocell wget"
+                ));
+            }
+            Long(other) => return Err(format!("unrecognized option '--{other}'")),
+            Short(other) => return Err(format!("invalid option -- '{other}'")),
+            Value(v) => opts
+                .urls
+                .push(v.into_string().map_err(|_| "non-UTF-8 argument".to_string())?),
         }
     }
     Ok(Parsed::Run(opts))
@@ -309,129 +236,100 @@ pub fn version_text() -> String {
 
 /// Normalize a user-supplied URL (`example.com/x` -> `http://example.com/x`).
 pub fn normalize_url(raw: &str) -> Result<String, String> {
-    if let Some((scheme, _)) = raw.split_once("://") {
-        return match scheme.to_ascii_lowercase().as_str() {
-            "http" | "https" => Ok(raw.to_string()),
-            other => Err(format!("Unsupported scheme '{other}'.")),
-        };
-    }
-    Ok(format!("http://{raw}"))
+    Url::parse(raw)
+        .map(|u| u.effective())
+        .map_err(|e| e.to_string())
 }
 
 /// Derive the local file name wget would use for `url`.
 pub fn file_name_for_url(url: &str) -> String {
-    let no_frag = url.split('#').next().unwrap_or(url);
-    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
-    let after_scheme = no_query.split_once("://").map(|x| x.1).unwrap_or(no_query);
-    let path = after_scheme.split_once('/').map(|x| x.1).unwrap_or("");
-    let last = path.rsplit('/').next().unwrap_or("");
-    let decoded = percent_decode(last);
-    if decoded.is_empty() || decoded == "." || decoded == ".." || decoded.contains('/') {
-        "index.html".to_string()
-    } else {
-        decoded
-    }
+    Url::parse(url)
+        .map(|u| remote_name_or(&u, "index.html"))
+        .unwrap_or_else(|_| "index.html".to_string())
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(h * 16 + l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(b: u8) -> Option<u8> {
-    (b as char).to_digit(16).map(|d| d as u8)
-}
-
-/// Build the curl argument list for one URL.
-pub fn curl_args(opts: &Opts, url: &str, out: Option<&Path>) -> Vec<String> {
-    let mut a: Vec<String> = vec!["-q".into(), "-sS".into(), "-L".into(), "--fail".into()];
-    a.push("--max-redirs".into());
-    a.push(opts.max_redirect.clone().unwrap_or_else(|| "20".into()));
-    a.push("-A".into());
-    a.push(
-        opts.user_agent
-            .clone()
-            .unwrap_or_else(|| format!("Wget/{WGET_VERSION}")),
-    );
-    if let Some(r) = &opts.referer {
-        a.push("-e".into());
-        a.push(r.clone());
-    }
+/// Build a curl [`Config`] directly for one URL without serializing/re-parsing argv.
+pub fn to_curl_config(opts: &Opts, url: &str, out: Option<&Path>) -> Result<Config, String> {
+    let max_redirs = match &opts.max_redirect {
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --max-redirect value: {v}"))?,
+        None => 20,
+    };
+    let connect_timeout = match opts.connect_timeout.as_deref().or(opts.timeout.as_deref()) {
+        Some(t) => Some(
+            parse_seconds(t).ok_or_else(|| format!("invalid timeout value: {t}"))?,
+        ),
+        None => None,
+    };
+    let mut cfg = Config {
+        urls: vec![url.to_string()],
+        silent: true,
+        show_error: true,
+        location: true,
+        fail: FailMode::Fail,
+        max_redirs: Some(max_redirs),
+        user_agent: Some(
+            opts.user_agent
+                .clone()
+                .unwrap_or_else(|| format!("Wget/{WGET_VERSION}")),
+        ),
+        referer: opts.referer.clone(),
+        user: opts.user.as_ref().map(|u| match &opts.password {
+            Some(p) => format!("{u}:{p}"),
+            None => u.clone(),
+        }),
+        connect_timeout,
+        insecure: opts.insecure,
+        compressed: opts.compressed,
+        cookie_jar: opts.save_cookies.as_ref().map(PathBuf::from),
+        dump_headers: opts.server_response.then(|| PathBuf::from("/dev/stderr")),
+        continue_at: (opts.continue_download && out.is_some()).then(|| "-".to_string()),
+        ..Config::default()
+    };
     for h in &opts.headers {
-        a.push("-H".into());
-        a.push(h.clone());
+        parse_header(&mut cfg, h).map_err(|e| e.to_string())?;
     }
-    if let Some(user) = &opts.user {
-        a.push("-u".into());
-        a.push(match &opts.password {
-            Some(p) => format!("{user}:{p}"),
-            None => user.clone(),
+    if let Some(c) = &opts.load_cookies {
+        if c.contains('=') {
+            push_cookie(&mut cfg, c);
+        } else {
+            cfg.cookie_files.push(PathBuf::from(c));
+        }
+    }
+    if opts.spider {
+        cfg.head = true;
+        cfg.show_headers = true;
+    } else {
+        if let Some(file) = &opts.post_file {
+            cfg.data.push(DataPart {
+                value: format!("@{file}"),
+                at_file: true,
+                urlencode: false,
+                binary: true,
+            });
+        } else if let Some(data) = &opts.post_data {
+            cfg.data.push(DataPart {
+                value: data.clone(),
+                at_file: true,
+                urlencode: false,
+                binary: true,
+            });
+        }
+        cfg.method = opts.method.clone();
+    }
+    if let Some(path) = out {
+        cfg.create_dirs = true;
+        cfg.outputs.push(if path == Path::new("-") {
+            OutputTarget::Stdout
+        } else {
+            OutputTarget::File(path.to_path_buf())
         });
     }
     if opts.spider {
-        a.push("-I".into());
-    } else if let Some(file) = &opts.post_file {
-        a.push("--data-binary".into());
-        a.push(format!("@{file}"));
-    } else if let Some(data) = &opts.post_data {
-        a.push("--data-binary".into());
-        a.push(data.clone());
+        cfg.outputs.push(OutputTarget::Null);
     }
-    if let Some(m) = &opts.method {
-        if !opts.spider {
-            a.push("-X".into());
-            a.push(m.clone());
-        }
-    }
-    if let Some(t) = opts.connect_timeout.as_ref().or(opts.timeout.as_ref()) {
-        a.push("--connect-timeout".into());
-        a.push(t.clone());
-    }
-    if opts.insecure {
-        a.push("-k".into());
-    }
-    if opts.compressed {
-        a.push("--compressed".into());
-    }
-    if let Some(c) = &opts.load_cookies {
-        a.push("-b".into());
-        a.push(c.clone());
-    }
-    if let Some(c) = &opts.save_cookies {
-        a.push("-c".into());
-        a.push(c.clone());
-    }
-    if opts.continue_download && out.is_some() {
-        a.push("-C".into());
-        a.push("-".into());
-    }
-    if opts.server_response {
-        a.push("-D".into());
-        a.push("/dev/stderr".into());
-    }
-    if let Some(path) = out {
-        a.push("--create-dirs".into());
-        a.push("-o".into());
-        a.push(path.to_string_lossy().into_owned());
-    }
-    if opts.spider {
-        a.push("--out-null".into());
-    }
-    a.push(url.to_string());
-    a
+    Ok(cfg)
 }
 
 /// Map a curl exit code to a wget exit code.
@@ -455,45 +353,37 @@ fn rewrite_error(raw: &str, url: &str) -> String {
     };
     if let Some(code) = msg.split("returned error: ").nth(1) {
         let code = code.trim();
-        return format!("{url}:\nERROR {}.", with_reason(code));
+        let reason = code.parse::<u16>().ok().map(status_reason).unwrap_or("");
+        return if reason.is_empty() {
+            format!("{url}:\nERROR {code}.")
+        } else {
+            format!("{url}:\nERROR {code}: {reason}.")
+        };
     }
     format!("{url}: {msg}")
 }
 
-fn with_reason(code: &str) -> String {
-    let reason = match code {
-        "400" => "Bad Request",
-        "401" => "Unauthorized",
-        "403" => "Forbidden",
-        "404" => "Not Found",
-        "405" => "Method Not Allowed",
-        "408" => "Request Timeout",
-        "410" => "Gone",
-        "429" => "Too Many Requests",
-        "500" => "Internal Server Error",
-        "502" => "Bad Gateway",
-        "503" => "Service Unavailable",
-        "504" => "Gateway Timeout",
-        _ => "",
-    };
-    if reason.is_empty() {
-        code.to_string()
-    } else {
-        format!("{code}: {reason}")
-    }
-}
-
-fn unique_name(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
-    }
-    for n in 1..10_000u32 {
-        let candidate = PathBuf::from(format!("{}.{n}", path.display()));
-        if !candidate.exists() {
-            return candidate;
+/// Shared CLI entrypoint for host (`wget`) and WASI (`wget-wasi`) binaries.
+pub fn cli_main<T: Transport, F: Fn() -> T>(mk_transport: F) -> i32 {
+    match parse_wget_args(std::env::args().skip(1)) {
+        Ok(Parsed::Help) => {
+            print!("{}", help_text());
+            0
+        }
+        Ok(Parsed::Version) => {
+            print!("{}", version_text());
+            0
+        }
+        Ok(Parsed::Run(opts)) => {
+            let mut out = io::stdout().lock();
+            let mut err = io::stderr().lock();
+            run_wget(opts, mk_transport, &mut out, &mut err)
+        }
+        Err(msg) => {
+            eprintln!("wget: {msg}");
+            2
         }
     }
-    path.to_path_buf()
 }
 
 /// Run wget with `mk_transport` producing one transport per attempt.
@@ -511,7 +401,7 @@ where
     if let Some(list) = &opts.input_file {
         let text = if list == "-" {
             let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
+            let _ = io::Read::read_to_string(&mut io::stdin(), &mut s);
             s
         } else {
             match std::fs::read_to_string(list) {
@@ -536,7 +426,10 @@ where
     let to_stdout = opts.output_document.as_deref() == Some("-");
     if let Some(doc) = &opts.output_document {
         if doc != "-" && urls.len() > 1 {
-            let _ = writeln!(stderr, "wget: -O FILE with multiple URLs is not supported (use -O -)");
+            let _ = writeln!(
+                stderr,
+                "wget: -O FILE with multiple URLs is not supported (use -O -)"
+            );
             return 1;
         }
     }
@@ -574,7 +467,7 @@ where
                     }
                     continue;
                 }
-                p = unique_name(&p);
+                p = unique_path(&p, '.');
             }
             Some(p)
         };
@@ -586,20 +479,19 @@ where
             }
         }
 
-        let existed_before = target.as_ref().map(|p| p.exists()).unwrap_or(false);
+        let base_config = match to_curl_config(&opts, &url, target.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = writeln!(stderr, "wget: {e}");
+                return 1;
+            }
+        };
+        let existed_before = target.as_ref().is_some_and(|p| p.exists());
         let mut code = 1;
         let mut err_text = String::new();
         for attempt in 1..=tries {
-            let args = curl_args(&opts, &url, target.as_deref());
-            let config = match parse_args(args) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = writeln!(stderr, "wget: {e}");
-                    return 1;
-                }
-            };
             let mut errbuf: Vec<u8> = Vec::new();
-            code = run_with_io(config, mk_transport(), stdout, &mut errbuf);
+            code = run_with_io(base_config.clone(), mk_transport(), stdout, &mut errbuf);
             err_text = String::from_utf8_lossy(&errbuf).into_owned();
             if code == 0 || !matches!(code, 28 | 52 | 56) || attempt == tries {
                 break;
@@ -616,7 +508,7 @@ where
         } else {
             let _ = writeln!(stderr, "{}", rewrite_error(&err_text, &url));
             if let Some(p) = &target {
-                if !existed_before && std::fs::metadata(p).map(|m| m.len() == 0).unwrap_or(false) {
+                if !existed_before && std::fs::metadata(p).is_ok_and(|m| m.len() == 0) {
                     let _ = std::fs::remove_file(p);
                 }
             }
@@ -649,7 +541,14 @@ mod tests {
 
     #[test]
     fn long_options_with_equals_and_space() {
-        let o = run_opts(&["--header=A: b", "--header", "C: d", "--post-data=x=1", "--no-clobber", "u"]);
+        let o = run_opts(&[
+            "--header=A: b",
+            "--header",
+            "C: d",
+            "--post-data=x=1",
+            "--no-clobber",
+            "u",
+        ]);
         assert_eq!(o.headers, vec!["A: b", "C: d"]);
         assert_eq!(o.post_data.as_deref(), Some("x=1"));
         assert!(o.no_clobber);
@@ -674,19 +573,30 @@ mod tests {
 
     #[test]
     fn url_normalization() {
-        assert_eq!(normalize_url("example.com/x").unwrap(), "http://example.com/x");
+        assert_eq!(
+            normalize_url("example.com/x").unwrap(),
+            "http://example.com/x"
+        );
         assert!(normalize_url("ftp://example.com/x").is_err());
     }
 
     #[test]
     fn curl_args_mapping() {
-        let o = run_opts(&["--user=u", "--password=p", "--post-data=a=b", "-c", "--spider", "x"]);
-        let a = curl_args(&o, "http://x", Some(Path::new("out")));
-        let joined = a.join(" ");
-        assert!(joined.contains("-u u:p"));
-        assert!(joined.contains("-I"));
-        assert!(joined.contains("-C -"));
-        assert!(joined.ends_with("--out-null http://x") || joined.contains("-o out"));
+        let o = run_opts(&[
+            "--user=u",
+            "--password=p",
+            "--post-data=a=b",
+            "-c",
+            "--spider",
+            "x",
+        ]);
+        let cfg = to_curl_config(&o, "http://x", Some(Path::new("out"))).unwrap();
+        assert_eq!(cfg.user.as_deref(), Some("u:p"));
+        assert!(cfg.head);
+        assert_eq!(cfg.continue_at.as_deref(), Some("-"));
+        assert_eq!(cfg.urls, vec!["http://x"]);
+        assert!(cfg.outputs.contains(&OutputTarget::Null));
+        assert!(cfg.outputs.contains(&OutputTarget::File(PathBuf::from("out"))));
     }
 
     #[test]

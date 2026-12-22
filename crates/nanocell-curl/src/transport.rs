@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -20,6 +21,55 @@ pub struct HttpRequest {
     pub version: HttpVersion,
     pub connect_timeout: Option<Duration>,
     pub max_time: Option<Duration>,
+}
+
+impl HttpRequest {
+    /// Writes the HTTP request line and headers to `out`, prefixing every line
+    /// with `prefix` and ending every line with `newline`.
+    ///
+    /// When `wire` is `true`, `Content-Length` and `Transfer-Encoding` headers
+    /// from `self.headers` are skipped and `Content-Length` is synthesized for
+    /// non-empty bodies or body-bearing methods (`POST`/`PUT`/`PATCH`/`DELETE`).
+    pub fn write_head(
+        &self,
+        out: &mut (impl Write + ?Sized),
+        prefix: &str,
+        newline: &str,
+        wire: bool,
+    ) -> std::io::Result<()> {
+        let version = match self.version {
+            HttpVersion::Http10 => "HTTP/1.0",
+            HttpVersion::Http11 => "HTTP/1.1",
+        };
+        let target = self
+            .request_target
+            .as_deref()
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(self.url.wire_target()));
+        write!(out, "{prefix}{} {} {version}{newline}", self.method, target)?;
+        if !self.suppress_host && !self.headers.contains("host") {
+            write!(out, "{prefix}Host: {}{newline}", self.url.host_header())?;
+        }
+        for (name, value) in self.headers.iter() {
+            if wire
+                && (name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("transfer-encoding"))
+            {
+                continue;
+            }
+            write!(out, "{prefix}{name}: {value}{newline}")?;
+        }
+        let need_cl = if wire {
+            !self.body.is_empty()
+                || matches!(self.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+        } else {
+            !self.body.is_empty() && !self.headers.contains("content-length")
+        };
+        if need_cl {
+            write!(out, "{prefix}Content-Length: {}{newline}", self.body.len())?;
+        }
+        Ok(())
+    }
 }
 
 /// A transport-neutral response.
@@ -45,6 +95,30 @@ pub struct HttpResponse {
 impl HttpResponse {
     pub fn content_type(&self) -> Option<&str> {
         self.headers.get("content-type").map(str::trim)
+    }
+
+    /// Writes the HTTP status line and headers to `out`, prefixing every line
+    /// with `prefix` and ending every line with `newline`.
+    pub fn write_head(
+        &self,
+        out: &mut (impl Write + ?Sized),
+        prefix: &str,
+        newline: &str,
+    ) -> std::io::Result<()> {
+        let ver = if self.http_version.starts_with("HTTP/") {
+            Cow::Borrowed(self.http_version.as_str())
+        } else {
+            Cow::Owned(format!("HTTP/{}", self.http_version))
+        };
+        if self.reason.is_empty() {
+            write!(out, "{prefix}{ver} {}{newline}", self.status)?;
+        } else {
+            write!(out, "{prefix}{ver} {} {}{newline}", self.status, self.reason)?;
+        }
+        for (name, value) in self.headers.iter() {
+            write!(out, "{prefix}{name}: {value}{newline}")?;
+        }
+        Ok(())
     }
 }
 
@@ -94,7 +168,8 @@ impl Transport for StdTransport {
                 Some(std::io::ErrorKind::TimedOut) => CurlError::Timeout(detail),
                 _ => CurlError::Connect(format!(
                     "{} port {}: {detail}",
-                    request.url.host(), request.url.port()
+                    request.url.host(),
+                    request.url.port()
                 )),
             }
         })?;
@@ -108,18 +183,12 @@ impl Transport for StdTransport {
         let wire = encode_request(&request);
         stream
             .write_all(&wire)
-            .map_err(map_write_error)?;
-        stream.flush().map_err(map_write_error)?;
+            .map_err(|e| map_io_error(e, CurlError::Send))?;
+        stream
+            .flush()
+            .map_err(|e| map_io_error(e, CurlError::Send))?;
 
-        let (raw, informational) =
-            read_response(&mut stream, &request.method, request.allow_http09)?;
-        if !request.allow_http09 && !raw.starts_with(b"HTTP/") {
-            return Err(CurlError::WeirdReply(
-                "response does not start with an HTTP status line".to_string(),
-            ));
-        }
-        let mut response = parse_response(&raw, request.method == "HEAD")?;
-        response.informational = informational;
+        let mut response = read_response(&mut stream, request.method == "HEAD", request.allow_http09)?;
         response.remote_ip = remote_ip;
         response.local_ip = local.map(|addr| addr.ip().to_string());
         response.local_port = local.map(|addr| addr.port());
@@ -129,235 +198,176 @@ impl Transport for StdTransport {
 
 fn encode_request(request: &HttpRequest) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + request.body.len());
-    let version = match request.version {
-        HttpVersion::Http10 => "HTTP/1.0",
-        HttpVersion::Http11 => "HTTP/1.1",
-    };
-    let target = request
-        .request_target
-        .clone()
-        .unwrap_or_else(|| request.url.wire_target());
-    let _ = std::io::Write::write_fmt(
-        &mut out,
-        format_args!("{} {} {}\r\n", request.method, target, version),
-    );
-    if !request.suppress_host && !request.headers.contains("host") {
-        let _ = std::io::Write::write_fmt(
-            &mut out,
-            format_args!("Host: {}\r\n", request.url.host_header()),
-        );
-    }
-    for (name, value) in request.headers.iter() {
-        if name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("transfer-encoding")
-        {
-            continue;
-        }
-        let _ = std::io::Write::write_fmt(&mut out, format_args!("{name}: {value}\r\n"));
-    }
-    if !request.body.is_empty()
-        || matches!(
-            request.method.as_str(),
-            "POST" | "PUT" | "PATCH" | "DELETE"
-        )
-    {
-        let _ = std::io::Write::write_fmt(
-            &mut out,
-            format_args!("Content-Length: {}\r\n", request.body.len()),
-        );
-    }
+    let _ = request.write_head(&mut out, "", "\r\n", true);
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(&request.body);
     out
 }
 
-fn map_read_error(error: std::io::Error) -> CurlError {
+fn map_io_error(error: std::io::Error, fallback: fn(String) -> CurlError) -> CurlError {
     if matches!(
         error.kind(),
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
     ) {
         CurlError::Timeout(error.to_string())
     } else {
-        CurlError::Recv(error.to_string())
+        fallback(error.to_string())
     }
 }
 
-fn map_write_error(error: std::io::Error) -> CurlError {
-    if matches!(
-        error.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-    ) {
-        CurlError::Timeout(error.to_string())
-    } else {
-        CurlError::Send(error.to_string())
+struct ParsedHead {
+    http_version: String,
+    status: u16,
+    reason: String,
+    headers: HeaderMap,
+    content_length: Option<usize>,
+    chunked: bool,
+    newline: &'static str,
+}
+
+impl ParsedHead {
+    fn into_response(self, body: Vec<u8>, informational: Vec<Vec<u8>>) -> HttpResponse {
+        HttpResponse {
+            http_version: self.http_version,
+            status: self.status,
+            reason: self.reason,
+            headers: self.headers,
+            body,
+            remote_ip: None,
+            local_ip: None,
+            local_port: None,
+            informational,
+            newline: self.newline,
+        }
+    }
+}
+
+fn http09_response(body: Vec<u8>, informational: Vec<Vec<u8>>) -> HttpResponse {
+    HttpResponse {
+        http_version: "HTTP/0.9".to_string(),
+        status: 200,
+        reason: "OK".to_string(),
+        headers: HeaderMap::new(),
+        body,
+        remote_ip: None,
+        local_ip: None,
+        local_port: None,
+        informational,
+        newline: "\r\n",
     }
 }
 
 fn read_response(
     stream: &mut TcpStream,
-    method: &str,
+    is_head: bool,
     allow_http09: bool,
-) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+) -> Result<HttpResponse> {
     let mut informational = Vec::new();
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 8192];
+    let mut parsed_head: Option<(usize, ParsedHead)> = None;
+    let mut is_http09 = false;
     loop {
-        let n = stream.read(&mut tmp).map_err(map_read_error)?;
+        let n = stream
+            .read(&mut tmp)
+            .map_err(|e| map_io_error(e, CurlError::Recv))?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
-        loop {
+        while parsed_head.is_none() && !is_http09 {
             let Some(end) = header_end(&buf) else {
                 break;
             };
-            if is_informational(&buf[..end]) {
+            if !buf.starts_with(b"HTTP/") {
+                if allow_http09 {
+                    is_http09 = true;
+                    break;
+                }
+                return Err(CurlError::WeirdReply(
+                    "response does not start with an HTTP status line".to_string(),
+                ));
+            }
+            let head = parse_head(&buf[..end])?;
+            if (100..200).contains(&head.status) {
                 informational.push(buf[..end].to_vec());
                 buf.drain(..end);
                 continue;
             }
-            if method == "HEAD" {
-                return Ok((buf[..end].to_vec(), informational));
+            parsed_head = Some((end, head));
+        }
+        if let Some((end, ref head)) = parsed_head {
+            if is_head {
+                let (_, head) = parsed_head.unwrap();
+                return Ok(head.into_response(Vec::new(), informational));
             }
-            let (content_length, chunked) = response_body_shape(&buf[..end]);
-            if chunked {
-                if let Some(body_end) = chunked_end(&buf[end..]) {
-                    return Ok((buf[..end + body_end].to_vec(), informational));
+            if head.chunked {
+                let mut decoded = Vec::new();
+                if parse_chunked(&buf[end..], Some(&mut decoded), false)?.is_some() {
+                    let (_, head) = parsed_head.unwrap();
+                    return Ok(head.into_response(decoded, informational));
                 }
-            } else if let Some(length) = content_length {
+            } else if let Some(length) = head.content_length {
                 if buf.len() >= end + length {
-                    return Ok((buf[..end + length].to_vec(), informational));
+                    let (_, head) = parsed_head.unwrap();
+                    return Ok(head.into_response(buf[end..end + length].to_vec(), informational));
                 }
-            } else {
-                // Read until the server closes the connection.
             }
-            break;
         }
         if buf.len() > 64 * 1024 * 1024 {
             return Err(CurlError::Recv("response too large".to_string()));
         }
     }
     if buf.is_empty() {
-        Err(CurlError::EmptyReply)
-    } else if header_end(&buf).is_none() && !allow_http09 {
-        Err(CurlError::WeirdReply(
-            "connection closed before response headers".to_string(),
-        ))
+        return Err(CurlError::EmptyReply);
+    }
+    let Some((end, head)) = parsed_head else {
+        if !allow_http09 {
+            return Err(CurlError::WeirdReply(
+                if !buf.starts_with(b"HTTP/") {
+                    "response does not start with an HTTP status line"
+                } else {
+                    "connection closed before response headers"
+                }
+                .to_string(),
+            ));
+        }
+        return Ok(http09_response(buf, informational));
+    };
+    let body = finish_body(&buf[end..], &head, is_head)?;
+    Ok(head.into_response(body, informational))
+}
+
+fn finish_body(raw_body: &[u8], head: &ParsedHead, is_head: bool) -> Result<Vec<u8>> {
+    if is_head {
+        Ok(Vec::new())
+    } else if head.chunked {
+        decode_chunked(raw_body)
+    } else if let Some(length) = head.content_length {
+        if raw_body.len() < length {
+            return Err(CurlError::Recv(format!(
+                "response body truncated (wanted {length} bytes)"
+            )));
+        }
+        Ok(raw_body[..length].to_vec())
     } else {
-        Ok((buf, informational))
+        Ok(raw_body.to_vec())
     }
 }
 
 fn header_end(buf: &[u8]) -> Option<usize> {
-    let crlf = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4);
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
     // curl's test suite frequently sends LF-only header blocks unless the test
     // file asks for `crlf="headers"`. Pick the earliest terminator so a
     // chunked body's CRLF framing cannot make us swallow the headers.
-    let lf = buf
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .map(|p| p + 2);
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2);
     match (crlf, lf) {
         (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+        (a, b) => a.or(b),
     }
 }
 
-/// Returns `(content_length, chunked)` from the header block.
-fn is_informational(headers: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(headers);
-    let Some(line) = text.lines().next() else {
-        return false;
-    };
-    line.split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .is_some_and(|status| (100..200).contains(&status))
-}
-
-fn response_body_shape(headers: &[u8]) -> (Option<usize>, bool) {
-    let text = String::from_utf8_lossy(headers);
-    let mut length = None;
-    let mut chunked = false;
-    for line in text.split('\n').skip(1) {
-        let line = line.trim_end_matches('\r');
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            if let Some(first) = value.split(',').next() {
-                if let Ok(n) = first.trim().parse::<usize>() {
-                    length = Some(n);
-                }
-            }
-        } else if name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        }
-    }
-    (length, chunked)
-}
-
-fn chunked_end(body: &[u8]) -> Option<usize> {
-    let mut pos = 0;
-    loop {
-        let line_end = body[pos..].windows(2).position(|w| w == b"\r\n")? + pos;
-        let line = &body[pos..line_end];
-        let size_part = line.split(|b| *b == b';').next().unwrap_or(line);
-        let size = usize::from_str_radix(
-            std::str::from_utf8(size_part).ok()?.trim(),
-            16,
-        )
-        .ok()?;
-        pos = line_end + 2;
-        if size == 0 {
-            // Optional trailer section ends with an empty line.
-            let trailer_end = body[pos..].windows(4).position(|w| w == b"\r\n\r\n");
-            if let Some(offset) = trailer_end {
-                return Some(pos + offset + 4);
-            }
-            if body[pos..].starts_with(b"\r\n") {
-                return Some(pos + 2);
-            }
-            return None;
-        }
-        if pos + size + 2 > body.len() {
-            return None;
-        }
-        pos += size;
-        if body.get(pos..pos + 2) != Some(b"\r\n") {
-            return None;
-        }
-        pos += 2;
-    }
-}
-
-fn parse_response(raw: &[u8], is_head: bool) -> Result<HttpResponse> {
-    if !raw.starts_with(b"HTTP/") {
-        return Ok(HttpResponse {
-            http_version: "HTTP/0.9".to_string(),
-            status: 200,
-            reason: "OK".to_string(),
-            headers: HeaderMap::new(),
-            body: raw.to_vec(),
-            remote_ip: None,
-            local_ip: None,
-            local_port: None,
-            informational: Vec::new(),
-            newline: "\r\n",
-        });
-    }
-    let end = header_end(raw).ok_or_else(|| {
-        CurlError::WeirdReply("missing end of response headers".to_string())
-    })?;
-    let head = &raw[..end];
+fn parse_head(head: &[u8]) -> Result<ParsedHead> {
     let text = std::str::from_utf8(head)
         .map_err(|_| CurlError::WeirdReply("non-UTF-8 response headers".to_string()))?;
     let mut lines = text.split('\n');
@@ -374,8 +384,9 @@ fn parse_response(raw: &[u8], is_head: bool) -> Result<HttpResponse> {
         .ok_or_else(|| CurlError::WeirdReply(format!("bad status line: {status_line}")))?;
     let reason = parts.next().unwrap_or("").to_string();
     let mut headers = HeaderMap::new();
-    let mut content_lengths: Vec<u64> = Vec::new();
-    let mut locations: Vec<String> = Vec::new();
+    let mut content_length: Option<u64> = None;
+    let mut location: Option<String> = None;
+    let mut chunked = false;
     for line in lines {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
@@ -418,64 +429,62 @@ fn parse_response(raw: &[u8], is_head: bool) -> Result<HttpResponse> {
                     )));
                 }
                 if let Ok(parsed) = piece.parse::<u64>() {
-                    content_lengths.push(parsed);
+                    if let Some(first) = content_length {
+                        if first != parsed {
+                            return Err(CurlError::WeirdReply(
+                                "conflicting Content-Length headers".to_string(),
+                            ));
+                        }
+                    } else {
+                        content_length = Some(parsed);
+                    }
                 }
                 // Out-of-range values are ignored and the body is read until
                 // the connection closes, matching curl test 395.
             }
-        }
-        if name.eq_ignore_ascii_case("location") {
-            locations.push(value.to_string());
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("location") {
+            if let Some(first) = &location {
+                if first != value {
+                    return Err(CurlError::WeirdReply(
+                        "conflicting Location headers".to_string(),
+                    ));
+                }
+            } else {
+                location = Some(value.to_string());
+            }
         }
         headers.append(name, value);
     }
-    if let Some(first) = content_lengths.first() {
-        if content_lengths.iter().any(|value| value != first) {
-            return Err(CurlError::WeirdReply(
-                "conflicting Content-Length headers".to_string(),
-            ));
-        }
-    }
-    if let Some(first) = locations.first() {
-        if locations.iter().any(|location| location != first) {
-            return Err(CurlError::WeirdReply(
-                "conflicting Location headers".to_string(),
-            ));
-        }
-    }
-    let body_start = end;
-    let (content_length, chunked) = response_body_shape(head);
-    let body = if is_head {
-        Vec::new()
-    } else if chunked {
-        decode_chunked(&raw[body_start..])?
-    } else if let Some(length) = content_length {
-        if raw.len() < body_start + length {
-            return Err(CurlError::Recv(format!(
-                "response body truncated (wanted {length} bytes)"
-            )));
-        }
-        raw[body_start..body_start + length].to_vec()
-    } else {
-        raw[body_start..].to_vec()
-    };
     let newline = if head.windows(2).any(|window| window == b"\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    Ok(HttpResponse {
+    Ok(ParsedHead {
         http_version: version.to_string(),
         status,
         reason,
         headers,
-        body,
-        remote_ip: None,
-        local_ip: None,
-        local_port: None,
-        informational: Vec::new(),
+        content_length: content_length.and_then(|n| usize::try_from(n).ok()),
+        chunked,
         newline,
     })
+}
+
+#[cfg(test)]
+fn parse_response(raw: &[u8], is_head: bool) -> Result<HttpResponse> {
+    if !raw.starts_with(b"HTTP/") {
+        return Ok(http09_response(raw.to_vec(), Vec::new()));
+    }
+    let end = header_end(raw)
+        .ok_or_else(|| CurlError::WeirdReply("missing end of response headers".to_string()))?;
+    let head = parse_head(&raw[..end])?;
+    let body = finish_body(&raw[end..], &head, is_head)?;
+    Ok(head.into_response(body, Vec::new()))
 }
 
 fn valid_header_name(name: &str) -> bool {
@@ -490,38 +499,57 @@ fn valid_header_name(name: &str) -> bool {
         })
 }
 
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+/// Shared chunked transfer-encoding parser. When `out` is `Some`, decoded bytes
+/// are appended in the same pass. When `eof` is `false`, incomplete framing
+/// returns `Ok(None)` so the caller can read more bytes from the stream.
+fn parse_chunked(body: &[u8], mut out: Option<&mut Vec<u8>>, eof: bool) -> Result<Option<usize>> {
     let mut pos = 0;
     loop {
-        let line_end = body[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| CurlError::Recv("truncated chunk size".to_string()))?
-            + pos;
-        let line = &body[pos..line_end];
+        let Some(rel_end) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return if eof {
+                Err(CurlError::Recv("truncated chunk size".to_string()))
+            } else {
+                Ok(None)
+            };
+        };
+        let line = &body[pos..pos + rel_end];
         let size_part = line.split(|b| *b == b';').next().unwrap_or(line);
-        let size = usize::from_str_radix(
-            std::str::from_utf8(size_part)
-                .map_err(|_| CurlError::Recv("invalid chunk size".to_string()))?
-                .trim(),
-            16,
-        )
-        .map_err(|_| CurlError::Recv("invalid chunk size".to_string()))?;
-        pos = line_end + 2;
+        let size = std::str::from_utf8(size_part)
+            .ok()
+            .and_then(|s| usize::from_str_radix(s.trim(), 16).ok())
+            .ok_or_else(|| CurlError::Recv("invalid chunk size".to_string()))?;
+        pos += rel_end + 2;
         if size == 0 {
-            return Ok(out);
+            if body[pos..].starts_with(b"\r\n") {
+                return Ok(Some(pos + 2));
+            }
+            if let Some(off) = body[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(pos + off + 4));
+            }
+            return Ok(eof.then_some(pos));
         }
         if pos + size + 2 > body.len() {
-            return Err(CurlError::Recv("truncated chunk".to_string()));
+            return if eof {
+                Err(CurlError::Recv("truncated chunk".to_string()))
+            } else {
+                Ok(None)
+            };
         }
-        out.extend_from_slice(&body[pos..pos + size]);
+        if let Some(buf) = out.as_deref_mut() {
+            buf.extend_from_slice(&body[pos..pos + size]);
+        }
         pos += size;
         if body.get(pos..pos + 2) != Some(b"\r\n") {
             return Err(CurlError::Recv("malformed chunk terminator".to_string()));
         }
         pos += 2;
     }
+}
+
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    parse_chunked(body, Some(&mut out), true)?;
+    Ok(out)
 }
 
 #[cfg(test)]

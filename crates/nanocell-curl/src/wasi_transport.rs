@@ -13,7 +13,7 @@ use bindings::wasi::http::types::{
 
 use crate::error::{CurlError, Result};
 use crate::transport::{HttpRequest, HttpResponse, Transport};
-use crate::util::HeaderMap;
+use crate::util::{status_reason, HeaderMap};
 
 /// WASI 0.3 `wasi:http/client` transport used by the `curl-wasi` component.
 ///
@@ -30,22 +30,18 @@ impl Transport for WasiTransport {
 
 async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
     let headers = build_fields(&request)?;
-    let (body_writer, body_reader) = bindings::wit_stream::new::<u8>();
-    let has_body = !request.body.is_empty();
-    let (body, body_future): (Option<_>, Option<(_, Vec<u8>)>) = if has_body {
-        (Some(body_reader), Some((body_writer, request.body.clone())))
+    let options = build_options(&request)?;
+    let (body, body_future) = if !request.body.is_empty() {
+        let (writer, reader) = bindings::wit_stream::new::<u8>();
+        (Some(reader), Some((writer, request.body)))
     } else {
-        drop(body_writer);
-        drop(body_reader);
         (None, None)
     };
 
     let (trailer_writer, trailers) = bindings::wit_future::new(|| Ok(None));
     drop(trailer_writer);
 
-    let options = build_options(&request)?;
-    let (outgoing, transmission) =
-        Request::new(headers, body, trailers, options);
+    let (outgoing, transmission) = Request::new(headers, body, trailers, options);
 
     outgoing
         .set_method(&method_of(&request.method))
@@ -63,7 +59,6 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
         .map_err(|_| CurlError::Send("invalid URL authority".to_string()))?;
     let target = request
         .request_target
-        .clone()
         .unwrap_or_else(|| request.url.wire_target());
     outgoing
         .set_path_with_query(Some(&target))
@@ -97,7 +92,7 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
     Ok(HttpResponse {
         http_version: "HTTP/1.1".to_string(),
         status,
-        reason: status_reason(status),
+        reason: status_reason(status).to_string(),
         headers,
         body,
         remote_ip: None,
@@ -110,21 +105,13 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
 
 fn build_fields(request: &HttpRequest) -> Result<Fields> {
     let fields = Fields::new();
-    let mut seen = std::collections::HashSet::new();
     for (name, value) in request.headers.iter() {
         if is_forbidden(name) {
             continue;
         }
-        let key = name.to_ascii_lowercase();
-        if seen.insert(key) {
-            fields
-                .set(name, &[value.as_bytes().to_vec()])
-                .map_err(|e| CurlError::Send(format!("invalid header {name}: {e:?}")))?;
-        } else {
-            fields
-                .append(name, &value.as_bytes().to_vec())
-                .map_err(|e| CurlError::Send(format!("invalid header {name}: {e:?}")))?;
-        }
+        fields
+            .append(name, value.as_bytes())
+            .map_err(|e| CurlError::Send(format!("invalid header {name}: {e:?}")))?;
     }
     if !request.body.is_empty()
         || matches!(
@@ -133,7 +120,10 @@ fn build_fields(request: &HttpRequest) -> Result<Fields> {
         )
     {
         fields
-            .set("content-length", &[request.body.len().to_string().into_bytes()])
+            .set(
+                "content-length",
+                &[request.body.len().to_string().into_bytes()],
+            )
             .map_err(|e| CurlError::Send(format!("invalid content-length: {e:?}")))?;
     }
     Ok(fields)
@@ -214,37 +204,6 @@ fn map_error(error: ErrorCode) -> CurlError {
         }
         ConfigurationError | InternalError(_) => CurlError::Usage(message),
     }
-}
-
-fn status_reason(status: u16) -> String {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        204 => "No Content",
-        301 => "Moved Permanently",
-        302 => "Found",
-        303 => "See Other",
-        304 => "Not Modified",
-        307 => "Temporary Redirect",
-        308 => "Permanent Redirect",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        410 => "Gone",
-        413 => "Content Too Large",
-        418 => "I'm a teapot",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "",
-    }
-    .to_string()
 }
 
 /// Minimal two-future join, since `std::future::join!` is still unstable on

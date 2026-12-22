@@ -6,7 +6,8 @@
 //! certificates, `--verify=no`, nested JSON keys (`a[b]=c` is a literal key),
 //! colored output, `--continue`, chunked uploads, HTTP/2 selection.
 
-use std::io::{Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use lexopt::prelude::*;
@@ -14,7 +15,10 @@ use nanocell_curl::error::CurlError;
 use nanocell_curl::options::HttpVersion;
 use nanocell_curl::transport::{HttpRequest, HttpResponse, Transport};
 use nanocell_curl::url::Url;
-use nanocell_curl::util::{base64_encode, percent_encode, HeaderMap};
+use nanocell_curl::util::{
+    base64_encode, decode_gzip_deflate, encode_multipart, follow_redirect, guess_mime,
+    parse_seconds, percent_encode, remote_name_or, unique_path, HeaderMap, MultipartPart,
+};
 use serde_json::{Map, Value};
 
 const VERSION: &str = "0.1.0";
@@ -98,7 +102,7 @@ const UNSUPPORTED: &[&str] = &[
     "compress", "path-as-is", "unix-socket", "resolve", "interface", "http-version", "style",
     "continue", "all", "response-charset", "response-mime", "format-options", "sorted",
     "unsorted", "ipv4", "ipv6", "native-tls", "https", "http", "pretty-colors", "ca-bundle",
-    "no-check-status", "stream", "debug", "traceback", "headers-file",
+    "no-check-status", "debug", "traceback", "headers-file",
 ];
 
 fn next_opt_str(parser: &mut lexopt::Parser, flag: &str) -> Res<String> {
@@ -149,12 +153,10 @@ fn parse_args(args: &[String]) -> Res<Opts> {
             }
             Long("timeout") => {
                 let v = next_opt_str(&mut parser, "--timeout")?;
-                let secs: f64 = v
-                    .parse()
-                    .ok()
-                    .filter(|s: &f64| s.is_finite() && *s >= 0.0)
-                    .ok_or_else(|| Fail::new(format!("invalid --timeout '{v}'")))?;
-                o.timeout = Some(Duration::from_secs_f64(secs));
+                o.timeout = Some(
+                    parse_seconds(&v)
+                        .ok_or_else(|| Fail::new(format!("invalid --timeout '{v}'")))?,
+                );
             }
             Long("verify") => {
                 let v = next_opt_str(&mut parser, "--verify")?;
@@ -207,21 +209,23 @@ fn parse_args(args: &[String]) -> Res<Opts> {
 /// Splits `key<sep>value`, honoring backslash escapes in the key.
 fn split_item(s: &str) -> Option<(String, &'static str, String)> {
     const SEPS: [&str; 8] = [":=@", "=@", ":=", "==", "=", "@", ":", ";"];
-    let chars: Vec<char> = s.chars().collect();
-    let mut key = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() && "\\=:@;".contains(chars[i + 1]) {
-            key.push(chars[i + 1]);
-            i += 2;
-            continue;
+    let mut key = String::with_capacity(s.len());
+    let mut iter = s.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
+        if ch == '\\' {
+            if let Some(&(_, next)) = iter.peek() {
+                if "\\=:@;".contains(next) {
+                    key.push(next);
+                    iter.next();
+                    continue;
+                }
+            }
         }
-        let tail: String = chars[i..].iter().collect();
+        let tail = &s[i..];
         if let Some(sep) = SEPS.iter().find(|sep| tail.starts_with(**sep)) {
             return Some((key, sep, tail[sep.len()..].to_string()));
         }
-        key.push(chars[i]);
-        i += 1;
+        key.push(ch);
     }
     None
 }
@@ -327,25 +331,33 @@ fn build_body(o: &Opts, env: &mut Env, has_data: bool) -> Res<(Option<Body>, boo
             }
         }
         if multipart {
-            let boundary = format!("xh-boundary-{:x}", std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-            let mut b = Vec::new();
-            for (k, v) in parts {
-                b.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                match v {
-                    Ok(text) => b.extend_from_slice(
-                        format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n{text}\r\n").as_bytes()),
+            let owned: Vec<(String, Option<String>, Option<String>, Vec<u8>)> = parts
+                .into_iter()
+                .map(|(k, v)| match v {
+                    Ok(text) => (k, None, None, text.into_bytes()),
                     Err((fname, data)) => {
-                        let mime = mime_guess::from_path(&fname).first_or_octet_stream();
-                        b.extend_from_slice(format!(
-                            "Content-Disposition: form-data; name=\"{k}\"; filename=\"{fname}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
-                        b.extend_from_slice(&data);
-                        b.extend_from_slice(b"\r\n");
+                        let mime = guess_mime(&fname);
+                        (k, Some(fname), Some(mime), data)
                     }
-                }
-            }
-            b.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-            return Ok((Some(Body { bytes: b, content_type: Some(format!("multipart/form-data; boundary={boundary}")) }), true));
+                })
+                .collect();
+            let mp: Vec<MultipartPart<'_>> = owned
+                .iter()
+                .map(|(name, filename, ct, data)| MultipartPart {
+                    name,
+                    filename: filename.as_deref(),
+                    content_type: ct.as_deref(),
+                    data,
+                })
+                .collect();
+            let (bytes, boundary) = encode_multipart(&mp);
+            return Ok((
+                Some(Body {
+                    bytes,
+                    content_type: Some(format!("multipart/form-data; boundary={boundary}")),
+                }),
+                true,
+            ));
         }
         let encoded: Vec<String> = parts.into_iter().map(|(k, v)| {
             format!("{}={}", percent_encode(k.as_bytes(), true), percent_encode(v.unwrap_or_default().as_bytes(), true))
@@ -372,15 +384,16 @@ fn build_body(o: &Opts, env: &mut Env, has_data: bool) -> Res<(Option<Body>, boo
     Ok((Some(Body { bytes: Value::Object(map).to_string().into_bytes(), content_type: Some("application/json".into()) }), false))
 }
 
-fn sort_value(v: Value) -> Value {
+fn sort_value(v: &mut Value) {
     match v {
         Value::Object(m) => {
-            let mut entries: Vec<(String, Value)> = m.into_iter().map(|(k, v)| (k, sort_value(v))).collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            Value::Object(entries.into_iter().collect())
+            m.sort_keys();
+            for val in m.values_mut() {
+                sort_value(val);
+            }
         }
-        Value::Array(a) => Value::Array(a.into_iter().map(sort_value).collect()),
-        other => other,
+        Value::Array(a) => a.iter_mut().for_each(sort_value),
+        _ => {}
     }
 }
 
@@ -393,52 +406,39 @@ fn is_json(content_type: Option<&str>) -> bool {
 
 /// Pretty-prints JSON (4-space indent, sorted keys). Returns `None` if invalid.
 fn pretty_json(body: &[u8]) -> Option<Vec<u8>> {
-    let v: Value = serde_json::from_slice(body).ok()?;
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    sort_value(&mut v);
     let mut out = Vec::new();
     let fmt = serde_json::ser::PrettyFormatter::with_indent(b"    ");
     let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
-    serde::Serialize::serialize(&sort_value(v), &mut ser).ok()?;
+    serde::Serialize::serialize(&v, &mut ser).ok()?;
     Some(out)
 }
 
 fn decode_body(resp: &HttpResponse) -> Vec<u8> {
-    let enc = resp.headers.get("content-encoding").map(|s| s.trim().to_ascii_lowercase());
+    resp.headers
+        .get("content-encoding")
+        .and_then(|enc| decode_gzip_deflate(&resp.body, enc))
+        .and_then(Result::ok)
+        .unwrap_or_else(|| resp.body.clone())
+}
+
+fn request_head(req: &HttpRequest) -> Vec<u8> {
     let mut out = Vec::new();
-    let ok = match enc.as_deref() {
-        Some("gzip") | Some("x-gzip") => flate2::read::GzDecoder::new(&resp.body[..]).read_to_end(&mut out).is_ok(),
-        Some("deflate") => {
-            flate2::read::ZlibDecoder::new(&resp.body[..]).read_to_end(&mut out).is_ok() || {
-                out.clear();
-                flate2::read::DeflateDecoder::new(&resp.body[..]).read_to_end(&mut out).is_ok()
-            }
-        }
-        _ => return resp.body.clone(),
-    };
-    if ok { out } else { resp.body.clone() }
+    let _ = req.write_head(&mut out, "", "\n", false);
+    if out.ends_with(b"\n") {
+        out.pop();
+    }
+    out
 }
 
-fn request_head(req: &HttpRequest) -> String {
-    let mut s = format!("{} {} HTTP/1.1\n", req.method, req.url.wire_target());
-    if !req.headers.contains("host") {
-        s += &format!("Host: {}\n", req.url.host_header());
+fn response_head(resp: &HttpResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = resp.write_head(&mut out, "", "\n");
+    if out.ends_with(b"\n") {
+        out.pop();
     }
-    for (k, v) in req.headers.iter() {
-        s += &format!("{k}: {v}\n");
-    }
-    if !req.body.is_empty() && !req.headers.contains("content-length") {
-        s += &format!("Content-Length: {}\n", req.body.len());
-    }
-    s.pop();
-    s
-}
-
-fn response_head(resp: &HttpResponse) -> String {
-    let mut s = format!("{} {} {}\n", if resp.http_version.starts_with("HTTP/") { resp.http_version.clone() } else { format!("HTTP/{}", resp.http_version) }, resp.status, resp.reason);
-    for (k, v) in resp.headers.iter() {
-        s += &format!("{k}: {v}\n");
-    }
-    s.pop();
-    s
+    out
 }
 
 fn finish(mut v: Vec<u8>) -> Vec<u8> {
@@ -448,18 +448,15 @@ fn finish(mut v: Vec<u8>) -> Vec<u8> {
     v
 }
 
-fn render_part(head: Option<String>, body: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    if let Some(h) = head {
-        out.extend_from_slice(h.as_bytes());
-    }
+fn render_part(head: Option<Vec<u8>>, body: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut out = head.unwrap_or_default();
     if let Some(b) = body.filter(|b| !b.is_empty()) {
         if !out.is_empty() {
             out.extend_from_slice(b"\n\n");
         }
         out.extend_from_slice(&b);
     }
-    if out.is_empty() { None } else { Some(out) }
+    (!out.is_empty()).then_some(out)
 }
 
 fn download_name(url: &Url, resp: &HttpResponse) -> String {
@@ -472,15 +469,7 @@ fn download_name(url: &Url, resp: &HttpResponse) -> String {
             }
         }
     }
-    let last = url.path().rsplit('/').next().unwrap_or("");
-    if last.is_empty() { "index.html".into() } else { last.to_string() }
-}
-
-fn unique_path(base: &str) -> String {
-    if !std::path::Path::new(base).exists() {
-        return base.to_string();
-    }
-    (1..).map(|n| format!("{base}-{n}")).find(|p| !std::path::Path::new(p).exists()).unwrap()
+    remote_name_or(url, "index.html")
 }
 
 const USAGE: &str = "\
@@ -494,6 +483,20 @@ Options: -j/--json -f/--form --multipart -b/--body -h/--headers -v/--verbose
         --check-status -d/--download -o/--output FILE --offline --pretty all|format|none
         --raw BODY -q/--quiet --default-scheme S --verify yes
 ";
+
+/// Shared CLI entrypoint for host (`xh`) and WASI (`xh-wasi`) binaries.
+pub fn cli_main(transport: &dyn Transport) -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    let mut stdin = io::stdin();
+    let mut env = Env {
+        prog: args.first().cloned().unwrap_or_default(),
+        stdin_tty: io::stdin().is_terminal(),
+        stdout_tty: io::stdout().is_terminal(),
+        stdin: &mut stdin,
+    };
+    let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
+    run(&args[1..], &mut env, transport, &mut out, &mut err)
+}
 
 /// Runs the CLI and returns the process exit code.
 pub fn run(
@@ -658,30 +661,27 @@ fn run_inner(
     let mut hops = 0u32;
     let resp = loop {
         let resp = transport.send(req.clone())?;
-        let redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
-        let location = resp.headers.get("location").map(str::to_string);
-        match (o.follow && redirect, location) {
-            (true, Some(loc)) => {
-                hops += 1;
-                if hops > max {
-                    return Err(CurlError::TooManyRedirects(max).into());
-                }
-                let next = req.url.resolve(&loc)?;
-                if next.host() != req.url.host() || next.port() != req.url.port() {
-                    req.headers.remove("authorization");
-                }
-                let to_get = resp.status == 303 && req.method != "HEAD"
-                    || matches!(resp.status, 301 | 302) && req.method == "POST";
-                if to_get {
-                    req.method = "GET".into();
-                    req.body.clear();
-                    req.headers.remove("content-type");
-                    req.headers.remove("content-length");
-                }
-                req.url = next;
-            }
-            _ => break resp,
+        let downgrade =
+            resp.status == 303 || matches!(resp.status, 301 | 302) && req.method == "POST";
+        if o.follow
+            && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+            && follow_redirect(
+                &mut req.url,
+                &mut req.method,
+                &mut req.headers,
+                &mut req.body,
+                &resp,
+                hops,
+                max,
+                downgrade,
+                false,
+                false,
+            )?
+        {
+            hops += 1;
+            continue;
         }
+        break resp;
     };
 
     let body = decode_body(&resp);
@@ -698,9 +698,18 @@ fn run_inner(
     if !o.quiet {
         if o.download {
             emit(&parts, err)?;
-            let path = unique_path(&o.output.clone().unwrap_or_else(|| download_name(&req.url, &resp)));
-            std::fs::write(&path, &body).map_err(|e| Fail::new(format!("cannot write '{path}': {e}")))?;
-            writeln!(err, "Downloading to \"{path}\"\nDone. {} bytes in {:.5}s", body.len(), start.elapsed().as_secs_f64()).ok();
+            let base = o.output.clone().unwrap_or_else(|| download_name(&req.url, &resp));
+            let path = unique_path(Path::new(&base), '-');
+            std::fs::write(&path, &body)
+                .map_err(|e| Fail::new(format!("cannot write '{}': {e}", path.display())))?;
+            writeln!(
+                err,
+                "Downloading to \"{}\"\nDone. {} bytes in {:.5}s",
+                path.display(),
+                body.len(),
+                start.elapsed().as_secs_f64()
+            )
+            .ok();
         } else if let Some(path) = &o.output {
             let mut buf = Vec::new();
             emit(&parts, &mut buf)?;

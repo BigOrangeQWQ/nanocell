@@ -4,23 +4,10 @@
 
 #[cfg(all(target_os = "wasi", feature = "wasi"))]
 fn main() {
-    use std::io::{self, IsTerminal};
-
     nanocell_wasi_init_cwd::init_cwd();
-
-    use nanocell_curl::wasi_transport::WasiTransport;
-    use nanocell_xh::{run, Env};
-
-    let args: Vec<String> = std::env::args().collect();
-    let mut stdin = io::stdin();
-    let mut env = Env {
-        prog: args.first().cloned().unwrap_or_default(),
-        stdin_tty: io::stdin().is_terminal(),
-        stdout_tty: io::stdout().is_terminal(),
-        stdin: &mut stdin,
-    };
-    let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
-    std::process::exit(run(&args[1..], &mut env, &WasiTransport, &mut out, &mut err));
+    std::process::exit(nanocell_xh::cli_main(
+        &nanocell_curl::wasi_transport::WasiTransport,
+    ));
 }
 
 #[cfg(not(all(target_os = "wasi", feature = "wasi")))]

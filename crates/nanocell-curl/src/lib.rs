@@ -32,7 +32,7 @@ pub mod writeout;
 #[cfg(all(target_os = "wasi", feature = "wasi"))]
 pub mod wasi_transport;
 
-pub use client::{run_with_io, Client, TransferOutcome};
+pub use client::{run_with_io, Client};
 pub use error::{CurlError, Result};
 pub use options::{parse_args, Config};
 pub use transport::{HttpRequest, HttpResponse, Transport};

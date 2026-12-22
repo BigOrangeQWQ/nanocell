@@ -1,7 +1,7 @@
+use std::io::Write;
 use std::time::Duration;
 
 use crate::error::{CurlError, Result};
-use crate::util::format_seconds;
 
 /// Values exposed to `--write-out` templates.
 #[derive(Debug, Clone, Default)]
@@ -23,7 +23,6 @@ pub struct WriteOutContext {
     pub num_redirects: u32,
     pub num_connects: u32,
     pub num_headers: u32,
-    pub num_retries: u32,
     pub remote_ip: String,
     pub remote_port: u16,
     pub local_ip: String,
@@ -36,32 +35,34 @@ pub struct WriteOutContext {
     pub errormsg: String,
     pub urlnum: usize,
     pub referer: String,
-    pub stderr: String,
-    pub stdout: String,
     pub header_json: String,
-    pub json: String,
 }
 
-/// Expands a `--write-out` template.
-///
-/// Unknown variables are rejected, matching curl's behaviour of failing with
-/// exit code 2 rather than silently producing confusing output.
-pub fn render(template: &str, ctx: &WriteOutContext) -> Result<String> {
-    let mut out = String::with_capacity(template.len() + 32);
+/// Expands a `--write-out` template directly to `stdout`/`stderr`, honoring
+/// `%{onerror}`, `%{stdout}`, and `%{stderr}` stream directives in one pass.
+pub fn render_to(
+    template: &str,
+    ctx: &WriteOutContext,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<()> {
+    if template.contains("%{onerror}") && ctx.exitcode == 0 {
+        return Ok(());
+    }
     let bytes = template.as_bytes();
     let mut i = 0;
+    let mut to_stderr = false;
+    let write_err = |e: std::io::Error| CurlError::Write(e.to_string());
     while i < bytes.len() {
+        let sink: &mut dyn Write = if to_stderr { stderr } else { stdout };
         if bytes[i] == b'\\' {
-            if let Some(next) = bytes.get(i + 1) {
+            if let Some(&next) = bytes.get(i + 1) {
                 match next {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'\\' => out.push('\\'),
-                    other => {
-                        out.push('\\');
-                        out.push(*other as char);
-                    }
+                    b'n' => sink.write_all(b"\n").map_err(write_err)?,
+                    b'r' => sink.write_all(b"\r").map_err(write_err)?,
+                    b't' => sink.write_all(b"\t").map_err(write_err)?,
+                    b'\\' => sink.write_all(b"\\").map_err(write_err)?,
+                    other => sink.write_all(&[b'\\', other]).map_err(write_err)?,
                 }
                 i += 2;
                 continue;
@@ -70,56 +71,77 @@ pub fn render(template: &str, ctx: &WriteOutContext) -> Result<String> {
         if bytes[i] == b'%' && bytes.get(i + 1) == Some(&b'{') {
             if let Some(close) = template[i + 2..].find('}') {
                 let name = &template[i + 2..i + 2 + close];
-                out.push_str(&lookup(name, ctx)?);
+                match name {
+                    "onerror" => {}
+                    "stderr" => to_stderr = true,
+                    "stdout" => to_stderr = false,
+                    _ => write_var(name, ctx, sink)?,
+                }
                 i += 2 + close + 1;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        let start = i;
         i += 1;
+        while i < bytes.len() && bytes[i] != b'\\' && bytes[i] != b'%' {
+            i += 1;
+        }
+        sink.write_all(&bytes[start..i]).map_err(write_err)?;
     }
-    Ok(out)
+    Ok(())
 }
 
-fn lookup(name: &str, ctx: &WriteOutContext) -> Result<String> {
-    let value = match name {
-        "http_code" | "response_code" => ctx.http_code.to_string(),
-        "url_effective" => ctx.url_effective.clone(),
-        "url" => ctx.url.clone(),
-        "method" => ctx.method.clone(),
-        "scheme" => ctx.scheme.clone(),
-        "size_download" => ctx.size_download.to_string(),
-        "size_upload" => ctx.size_upload.to_string(),
-        "size_header" => ctx.size_header.to_string(),
-        "size_delivered" => ctx.size_delivered.to_string(),
-        "time_total" => format_seconds(ctx.time_total),
-        "time_connect" => format_seconds(ctx.time_connect),
-        "time_pretransfer" => format_seconds(ctx.time_pretransfer),
-        "time_starttransfer" => format_seconds(ctx.time_starttransfer),
-        "time_posttransfer" => format_seconds(ctx.time_posttransfer),
-        "num_redirects" => ctx.num_redirects.to_string(),
-        "num_connects" => ctx.num_connects.to_string(),
-        "num_headers" => ctx.num_headers.to_string(),
-        "remote_ip" => ctx.remote_ip.clone(),
-        "remote_port" => ctx.remote_port.to_string(),
-        "local_ip" => ctx.local_ip.clone(),
-        "local_port" => ctx.local_port.to_string(),
-        "content_type" => ctx.content_type.clone(),
-        "filename_effective" => ctx.filename_effective.clone(),
-        "redirect_url" => ctx.redirect_url.clone(),
-        "http_version" => ctx.http_version.clone(),
-        "exitcode" => ctx.exitcode.to_string(),
-        "errormsg" => ctx.errormsg.clone(),
-        "urlnum" => ctx.urlnum.to_string(),
-        "referer" => ctx.referer.clone(),
-        "header_json" => ctx.header_json.clone(),
+/// Expands a `--write-out` template into a `String`.
+///
+/// Unknown variables are rejected, matching curl's behaviour of failing with
+/// exit code 2 rather than silently producing confusing output.
+pub fn render(template: &str, ctx: &WriteOutContext) -> Result<String> {
+    let mut out = Vec::with_capacity(template.len() + 32);
+    let mut err = Vec::new();
+    render_to(template, ctx, &mut out, &mut err)?;
+    out.extend_from_slice(&err);
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn write_var(name: &str, ctx: &WriteOutContext, out: &mut dyn Write) -> Result<()> {
+    let res = match name {
+        "http_code" | "response_code" => write!(out, "{}", ctx.http_code),
+        "url_effective" => out.write_all(ctx.url_effective.as_bytes()),
+        "url" => out.write_all(ctx.url.as_bytes()),
+        "method" => out.write_all(ctx.method.as_bytes()),
+        "scheme" => out.write_all(ctx.scheme.as_bytes()),
+        "size_download" => write!(out, "{}", ctx.size_download),
+        "size_upload" => write!(out, "{}", ctx.size_upload),
+        "size_header" => write!(out, "{}", ctx.size_header),
+        "size_delivered" => write!(out, "{}", ctx.size_delivered),
+        "time_total" => write!(out, "{:.6}", ctx.time_total.as_secs_f64()),
+        "time_connect" => write!(out, "{:.6}", ctx.time_connect.as_secs_f64()),
+        "time_pretransfer" => write!(out, "{:.6}", ctx.time_pretransfer.as_secs_f64()),
+        "time_starttransfer" => write!(out, "{:.6}", ctx.time_starttransfer.as_secs_f64()),
+        "time_posttransfer" => write!(out, "{:.6}", ctx.time_posttransfer.as_secs_f64()),
+        "num_redirects" => write!(out, "{}", ctx.num_redirects),
+        "num_connects" => write!(out, "{}", ctx.num_connects),
+        "num_headers" => write!(out, "{}", ctx.num_headers),
+        "remote_ip" => out.write_all(ctx.remote_ip.as_bytes()),
+        "remote_port" => write!(out, "{}", ctx.remote_port),
+        "local_ip" => out.write_all(ctx.local_ip.as_bytes()),
+        "local_port" => write!(out, "{}", ctx.local_port),
+        "content_type" => out.write_all(ctx.content_type.as_bytes()),
+        "filename_effective" => out.write_all(ctx.filename_effective.as_bytes()),
+        "redirect_url" => out.write_all(ctx.redirect_url.as_bytes()),
+        "http_version" => out.write_all(ctx.http_version.as_bytes()),
+        "exitcode" => write!(out, "{}", ctx.exitcode),
+        "errormsg" => out.write_all(ctx.errormsg.as_bytes()),
+        "urlnum" => write!(out, "{}", ctx.urlnum),
+        "referer" => out.write_all(ctx.referer.as_bytes()),
+        "header_json" => out.write_all(ctx.header_json.as_bytes()),
         other => {
             return Err(CurlError::Usage(format!(
                 "unknown --write-out variable: '{other}'"
             )));
         }
     };
-    Ok(value)
+    res.map_err(|e| CurlError::Write(e.to_string()))
 }
 
 #[cfg(test)]
