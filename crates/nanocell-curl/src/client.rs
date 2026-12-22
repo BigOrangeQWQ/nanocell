@@ -111,7 +111,7 @@ impl<T: Transport> Client<T> {
                     self.reported_error = true;
                 }
                 if self.config.fail_early {
-                    return Err(first_error.unwrap());
+                    return Err(first_error.unwrap_or_else(|| err.clone()));
                 }
             }
         }
@@ -295,7 +295,7 @@ impl<T: Transport> Client<T> {
             if self.config.location
                 && resp.status >= 300
                 && resp.status < 400
-                && location.is_some()
+                && let Some(loc) = location.as_deref()
             {
                 if redirects >= self.config.max_redirs {
                     let limit = if self.config.max_redirs_given {
@@ -305,7 +305,7 @@ impl<T: Transport> Client<T> {
                     };
                     return Err(CurlError::TooManyRedirects(limit));
                 }
-                let next = url.resolve(location.as_deref().unwrap())?;
+                let next = url.resolve(loc)?;
                 redirect_url = next.effective();
                 if self.config.verbose {
                     let _ = writeln!(

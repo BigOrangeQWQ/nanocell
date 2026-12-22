@@ -816,7 +816,9 @@ fn parse_for_each_ref_format(fmt: &str) -> Result<Vec<FmtToken>, String> {
                 }
             }
         }
-        let ch = fmt[i..].chars().next().unwrap();
+        let Some(ch) = fmt[i..].chars().next() else {
+            break;
+        };
         lit.push(ch);
         i += ch.len_utf8();
     }
@@ -872,11 +874,20 @@ fn parse_atom(atom: &str) -> Result<RefAtom, String> {
         ("refname", None) => Ok(RefAtom::RefName),
         ("refname", Some("short")) => Ok(RefAtom::RefNameShort),
         ("refname", Some(m)) if m.starts_with("strip=") || m.starts_with("lstrip=") => {
-            let num = m.split_once('=').unwrap().1.parse::<usize>().map_err(|_| format!("for-each-ref atom '{atom}'"))?;
+            let raw = m
+                .strip_prefix("strip=")
+                .or_else(|| m.strip_prefix("lstrip="))
+                .unwrap_or("");
+            let num = raw
+                .parse::<usize>()
+                .map_err(|_| format!("for-each-ref atom '{atom}'"))?;
             Ok(RefAtom::RefNameStrip(num, false))
         }
         ("refname", Some(m)) if m.starts_with("rstrip=") => {
-            let num = m.split_once('=').unwrap().1.parse::<usize>().map_err(|_| format!("for-each-ref atom '{atom}'"))?;
+            let raw = m.strip_prefix("rstrip=").unwrap_or("");
+            let num = raw
+                .parse::<usize>()
+                .map_err(|_| format!("for-each-ref atom '{atom}'"))?;
             Ok(RefAtom::RefNameStrip(num, true))
         }
         ("objectname", None) => Ok(RefAtom::ObjectName),

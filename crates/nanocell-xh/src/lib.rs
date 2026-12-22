@@ -205,16 +205,14 @@ fn parse_args(args: &[String]) -> Res<Opts> {
     let first = pos.next().ok_or_else(|| Fail::new("missing URL (usage: xh [METHOD] URL [ITEM...])"))?;
     let rest: Vec<String> = pos.collect();
     let is_method = !first.is_empty() && first.chars().all(|c| c.is_ascii_alphabetic());
-    let rest = if is_method && !rest.is_empty() {
+    let mut rest_iter = rest.into_iter();
+    if is_method && let Some(next_url) = rest_iter.next() {
         o.method = Some(first.to_ascii_uppercase());
-        let mut r = rest.into_iter();
-        o.url = r.next().unwrap();
-        r.collect()
+        o.url = next_url;
     } else {
         o.url = first;
-        rest
-    };
-    for r in rest {
+    }
+    for r in rest_iter {
         o.items.push(parse_item(&r)?);
     }
     Ok(o)
@@ -496,7 +494,13 @@ fn unique_path(base: &str) -> String {
     if !std::path::Path::new(base).exists() {
         return base.to_string();
     }
-    (1..).map(|n| format!("{base}-{n}")).find(|p| !std::path::Path::new(p).exists()).unwrap()
+    for n in 1u64.. {
+        let candidate = format!("{base}-{n}");
+        if !std::path::Path::new(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{base}-overflow")
 }
 
 const USAGE: &str = "\

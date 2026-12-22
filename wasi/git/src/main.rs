@@ -236,8 +236,10 @@ pub(crate) fn unified_diff_bytes(
 
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (idx, h) in raw_hunks.iter().enumerate() {
-        if let Some(group) = groups.last_mut() {
-            let prev = &raw_hunks[*group.last().unwrap()];
+        if let Some(group) = groups.last_mut()
+            && let Some(&prev_idx) = group.last()
+        {
+            let prev = &raw_hunks[prev_idx];
             if (h.before.start as usize) <= (prev.before.end as usize) + ctx * 2 {
                 group.push(idx);
                 continue;
@@ -247,8 +249,11 @@ pub(crate) fn unified_diff_bytes(
     }
 
     for group in groups {
-        let first = &raw_hunks[group[0]];
-        let last = &raw_hunks[*group.last().unwrap()];
+        let (Some(&first_idx), Some(&last_idx)) = (group.first(), group.last()) else {
+            continue;
+        };
+        let first = &raw_hunks[first_idx];
+        let last = &raw_hunks[last_idx];
         let b_start = (first.before.start as usize).saturating_sub(ctx);
         let b_end = ((last.before.end as usize) + ctx).min(old_lines.len());
         let a_start = (first.after.start as usize).saturating_sub(ctx);
