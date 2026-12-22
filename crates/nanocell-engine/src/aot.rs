@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -287,20 +288,41 @@ impl AotCache {
         (Some(fp), None)
     }
 
-    fn atomic_write_private(dest: &Path, tmp_prefix: &str, bytes: &[u8]) -> std::io::Result<()> {
+    fn atomic_write_private(
+        dest: &Path,
+        tmp_prefix: &str,
+        bytes: &[u8],
+        allow_existing: bool,
+    ) -> std::io::Result<()> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let tmp_path = dest
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!("{tmp_prefix}.tmp.{}.{nanos}", std::process::id()));
+        let tmp_path = dest.parent().unwrap_or_else(|| Path::new(".")).join(format!(
+            "{tmp_prefix}.tmp.{}.{seq}.{nanos}",
+            std::process::id()
+        ));
         fs::write(&tmp_path, bytes)?;
         #[cfg(unix)]
         {
             let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
         }
-        fs::rename(&tmp_path, dest)
+        match fs::rename(&tmp_path, dest) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                // On Windows, replacing a file that another thread/process already mapped
+                // (`Component::deserialize_file`) fails with `PermissionDenied`/`AlreadyExists`.
+                // For immutable SHA-256 content-addressed `.cwasm` files, an existing trusted
+                // file has identical contents and is safe to reuse.
+                if allow_existing && Self::is_trusted_cache_file(dest) {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn write_stat_index(
@@ -321,7 +343,7 @@ impl AotCache {
             key: key.to_string(),
         };
         if let Ok(json) = serde_json::to_vec(&entry) {
-            let _ = Self::atomic_write_private(&idx_path, "idx", &json);
+            let _ = Self::atomic_write_private(&idx_path, "idx", &json, false);
         }
     }
 
@@ -366,14 +388,14 @@ impl AotCache {
             let compiled = engine
                 .precompile_component(&wasm_bytes)
                 .with_context(|| format!("precompile component {name}"))?;
-            Self::atomic_write_private(&cwasm_path, &format!("{key}.cwasm"), &compiled)?;
+            Self::atomic_write_private(&cwasm_path, &format!("{key}.cwasm"), &compiled, true)?;
             (false, Some(t0.elapsed().as_secs_f64() * 1000.0))
         };
 
         let cwasm_bytes = fs::metadata(&cwasm_path)?.len() as usize;
         let t_load = Instant::now();
-        // Safety: cwasm_path is inside our 0700 private cache dir, owned by current uid,
-        // and keyed by SHA-256 of wasm bytes + wasmtime version + target + config_tag.
+        // SAFETY: `cwasm_path` resides in our 0700 private cache dir owned by the current UID,
+        // and is keyed by SHA-256 of wasm bytes + wasmtime version + target + config_tag.
         let component = unsafe { Component::deserialize_file(engine, &cwasm_path) }
             .with_context(|| format!("deserialize_file {cwasm_path:?}"))?;
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;

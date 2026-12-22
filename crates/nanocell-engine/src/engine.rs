@@ -686,7 +686,7 @@ impl NanocellEngine {
     }
 
     /// Load, link, and reflect a WASI 0.3 `.wasm` component file exposing custom WIT
-    /// interfaces for L1 PTC (including dual-export CLI+WIT components).
+    /// interfaces for Core Sandbox PTC (including dual-export CLI+WIT components).
     pub fn load_wit_ptc_file(
         &self,
         wasm_path: &Path,
@@ -698,7 +698,7 @@ impl NanocellEngine {
     }
 
     /// Load, link, and reflect an in-memory WASI 0.3 `.wasm` component exposing custom WIT
-    /// interfaces for L1 PTC.
+    /// interfaces for Core Sandbox PTC.
     pub fn load_wit_ptc_bytes(
         &self,
         wasm_bytes: &[u8],
@@ -732,7 +732,7 @@ impl NanocellEngine {
         .await
     }
 
-    /// Zero-JSON raw [`wasmtime::component::Val`] invocation fast path for direct L1 integration.
+    /// Zero-JSON raw [`wasmtime::component::Val`] invocation fast path for direct Core Sandbox integration.
     pub async fn invoke_wit_ptc_vals(
         &self,
         comp: &crate::wit_ptc::WitPtcComponent,

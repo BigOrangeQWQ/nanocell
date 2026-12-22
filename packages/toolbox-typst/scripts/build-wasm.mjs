@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findWasmOpt, optimizeWasmFile } from '../../../scripts/optimize-l2-wasm.mjs';
+import { findWasmOpt, optimizeWasmFile } from '../../../scripts/optimize-toolbox-wasm.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');

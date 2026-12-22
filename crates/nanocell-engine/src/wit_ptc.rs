@@ -1,8 +1,8 @@
 //! Generic WASI 0.3 WIT Component reflection and dynamic invocation engine for Nanocell PTC.
 //!
 //! Any WASI 0.3 (`wasm32-wasip3`) Component exporting non-`wasi:*` WIT interfaces — including
-//! dual-export components that simultaneously export `wasi:cli/run` for L2 Bash and typed WIT
-//! interfaces for L1 PTC — can be loaded, introspected via Wasmtime 51's [`ComponentType`],
+//! dual-export components that simultaneously export `wasi:cli/run` for Core Sandbox Bash and typed WIT
+//! interfaces for Core Sandbox PTC — can be loaded, introspected via Wasmtime 51's [`ComponentType`],
 //! and invoked dynamically via [`Val`] / [`StreamReader`] with full Nanocell VFS, `PolicyVfs`,
 //! `NetworkPolicy`, memory limits, and epoch preemption.
 //!
@@ -11,7 +11,7 @@
 //!   recursive WIT [`Type`] trees, JSON Schemas, and optional `///` docstrings from either an
 //!   embedded `nanocell:wit-source` custom section or caller-supplied `.wit` text.
 //! - **Zero-JSON guest boundary**: converts arguments directly to Wasmtime [`Val`] (or exposes
-//!   a raw [`Val`]-in / [`Val`]-out fast path for direct L1 QuickJS/Monty integration).
+//!   a raw [`Val`]-in / [`Val`]-out fast path for direct Core Sandbox QuickJS/Monty integration).
 //! - **Zero-boxing WASI 0.3 streams**: natively supports `stream<u8>` (1:1 bulk byte chunks
 //!   via `StreamReader<u8>`) and `stream<string>` (chunked string items) on both inputs and
 //!   outputs inside `store.run_concurrent(...)`.
@@ -651,7 +651,7 @@ impl WitPtcComponent {
         })
     }
 
-    /// Zero-JSON raw [`Val`]-in / [`Val`]-out invocation fast path for direct L1 QuickJS/Monty
+    /// Zero-JSON raw [`Val`]-in / [`Val`]-out invocation fast path for direct Core Sandbox QuickJS/Monty
     /// integration (bypasses `serde_json::Value` completely).
     pub async fn invoke_raw_vals(
         &self,

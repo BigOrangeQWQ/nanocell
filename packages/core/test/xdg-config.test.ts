@@ -126,6 +126,9 @@ access = "deny"
     expect(parsed.runtime).toBe('bash');
     expect(parsed.policy?.rules).toEqual([{ prefix: '/secret', access: 'deny' }]);
     expect(loadNanocellConfig(explicitCfg).sandbox).toBe('explicit');
+
+    expect(() => parseNanocellConfigToml('tier = "l2"\n')).toThrow(/Legacy 'tier'/);
+    expect(() => parseNanocellConfigToml('[l3]\nenabled = false\n')).toThrow(/Legacy 'l3'/);
   });
 
   it(

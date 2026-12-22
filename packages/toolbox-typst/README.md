@@ -1,6 +1,6 @@
 # `@nanocell/toolbox-typst`
 
-Optional WASI 0.3 (`wasm32-wasip3`) dual-export (L2 CLI + L1 WIT PTC) **Typst 0.15** typesetting engine for Nanocell.
+Optional WASI 0.3 (`wasm32-wasip3`) dual-export (Bash CLI + WIT PTC) **Typst 0.15** typesetting engine for Nanocell.
 
 Compiles `.typ` markup (reports, contracts, invoices, resumes, mathematical equations, multi-page tables) into publication-grade **PDF** and **SVG** inside the sandbox with bundled Libertinus Serif / New Computer Modern / DejaVu Sans Mono fonts and support for custom VFS fonts (`--font-path /work/fonts`) including CJK fonts.
 

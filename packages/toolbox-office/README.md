@@ -1,6 +1,6 @@
 # `@nanocell/toolbox-office`
 
-Optional WASI 0.3 (`wasm32-wasip3`) dual-export (L2 CLI + L1 WIT PTC) Office, PDF, Email, Calendar, Chart & Image toolbox for Nanocell, packaged as 9 independent per-domain `.wasm` components:
+Optional WASI 0.3 (`wasm32-wasip3`) dual-export (Bash CLI + WIT PTC) Office, PDF, Email, Calendar, Chart & Image toolbox for Nanocell, packaged as 9 independent per-domain `.wasm` components:
 
 | Component | Commands & Aliases | WIT PTC Interface | Capabilities |
 | :--- | :--- | :--- | :--- |

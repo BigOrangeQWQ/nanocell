@@ -67,8 +67,8 @@ function buildRawFilenameZip(rawNameBytes: Uint8Array, contentBytes: Uint8Array)
   return buf;
 }
 
-describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => {
-  it('registers archive.wasm commands and keeps bzip2/xz/7z/zstd/ouch/unar on L2', () => {
+describe('Universal Core Sandbox archive.wasm toolbox & upgraded zip/unzip', () => {
+  it('registers archive.wasm commands and keeps bzip2/xz/7z/zstd/ouch/unar on Core Sandbox', () => {
     const meta = getToolboxMetadata();
     expect(meta.wasmFiles).toContain('archive.wasm');
     expect(meta.wasmFiles).not.toContain('tar.wasm');

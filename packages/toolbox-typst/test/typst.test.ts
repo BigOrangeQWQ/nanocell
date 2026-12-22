@@ -18,7 +18,7 @@ describe('@nanocell/toolbox-typst', () => {
   });
 
   it(
-    'compiles Typst markup to PDF and SVG inside Nanocell L2 and lists bundled fonts',
+    'compiles Typst markup to PDF and SVG inside Nanocell Core Sandbox and lists bundled fonts',
     { timeout: 120_000 },
     async () => {
       await using cell = createNanocell({ os: false });

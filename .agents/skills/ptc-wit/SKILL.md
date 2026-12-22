@@ -9,15 +9,15 @@ description: >-
 
 # Authoring Nanocell PTC WIT Interfaces (`ptc-wit`)
 
-Nanocell's `nanocell-engine` (`crates/nanocell-engine/src/wit_ptc.rs`) reflects any non-`wasi:*` WIT interface exported by a WASI 0.3 (`wasm32-wasip3`) component via Wasmtime 51 `ComponentType` + `Val` + `StreamReader`, turning it directly into typed L1 PTC tools for QuickJS (TS/JS) and Monty (Python) with full `PolicyVfs`, `NetworkPolicy`, memory limits, and epoch timeout enforcement.
+Nanocell's `nanocell-engine` (`crates/nanocell-engine/src/wit_ptc.rs`) reflects any non-`wasi:*` WIT interface exported by a WASI 0.3 (`wasm32-wasip3`) component via Wasmtime 51 `ComponentType` + `Val` + `StreamReader`, turning it directly into typed Core Sandbox PTC tools for QuickJS (TS/JS) and Monty (Python) with full `PolicyVfs`, `NetworkPolicy`, memory limits, and epoch timeout enforcement.
 
 ## When to Expose `.wit` (and When Not To)
 
 - **DO expose `.wit` PTC interfaces** for specialized domain ToolPacks (e.g. `@nanocell/toolbox-office`: `pdf`, `excel`, `docx`, `pptx`, `office`; future media/chart/email/compliance packs) where:
   - No universal POSIX CLI syntax exists in LLM pretraining, and
-  - L1 Python/TS scripts benefit from strongly-typed structured inputs/outputs, `.d.ts`/`.pyi` stubs, and zero-copy VFS/stream payloads.
+  - Core Sandbox Python/TS scripts benefit from strongly-typed structured inputs/outputs, `.d.ts`/`.pyi` stubs, and zero-copy VFS/stream payloads.
 - **DO NOT add `.wit` PTC interfaces** to standard Unix / developer base CLI tools (`coreutils`, `git`, `tar`, `find`, `rg`, `sed`, `awk`, `diff`, `jq`, `curl`, `wget`, `xh`):
-  - LLMs already have strong Bash muscle memory for these commands, L1 already has native JSON/HTTP/fs APIs, and wrapping them as PTC tools adds unnecessary `ptc.all()` catalog noise.
+  - LLMs already have strong Bash muscle memory for these commands, Core Sandbox interpreters already have native JSON/HTTP/fs APIs, and wrapping them as PTC tools adds unnecessary `ptc.all()` catalog noise.
 
 ## Core Design Rules
 
@@ -32,8 +32,8 @@ Nanocell's `nanocell-engine` (`crates/nanocell-engine/src/wit_ptc.rs`) reflects 
      - Narrow specialized interfaces only for genuinely distinct operations (e.g. `interface spreadsheet`, `interface pages`).
    - Do not invent an unrelated one-off `.wit` schema for every `.wasm` file.
 
-3. **Dual-Export One `.wasm` for Both L2 CLI and L1 PTC**
-   - Keep `fn main()` in the `[[bin]]` crate so `wasm32-wasip3` exports `wasi:cli/run@0.3.0` for L2 Bash.
+3. **Dual-Export One `.wasm` for Both Core Sandbox CLI and WIT PTC**
+   - Keep `fn main()` in the `[[bin]]` crate so `wasm32-wasip3` exports `wasi:cli/run@0.3.0` for Core Sandbox Bash.
    - Export the WIT world in the same binary via `wit_bindgen::generate!` + `export!(...)`. Both exports coexist in one `.wasm` (~+20 KB overhead, single `.cwasm` AOT cache entry).
 
 4. **Always Use `async func` for Any WASI 0.3 I/O**
@@ -42,7 +42,7 @@ Nanocell's `nanocell-engine` (`crates/nanocell-engine/src/wit_ptc.rs`) reflects 
    - Call `nanocell_wasi_init_cwd::init_cwd()` at the start of any guest function that accepts relative VFS paths.
 
 5. **Zero-Copy & Streaming Rules**
-   - **Files on VFS (preferred for large documents)**: accept/return VFS `path: string`. The guest reads/writes directly through Nanocell's `fs_p3` VFS streams with 0 bytes copied across L1.
+   - **Files on VFS (preferred for large documents)**: accept/return VFS `path: string`. The guest reads/writes directly through Nanocell's `fs_p3` VFS streams with 0 bytes copied across the Core Sandbox interpreter boundary.
    - **In-memory binary payloads**: prefer `stream<u8>` over `list<u8>` for payloads larger than a few tens of KiB. `nanocell-engine` converts `stream<u8>` via `StreamAny::try_into_stream_reader::<u8>()` with 1:1 bulk byte chunks (avoiding `Val::U8` per-byte boxing).
    - **Large text/page sequences**: use `stream<string>` (natively drained by `wit_ptc`).
    - **Dynamic reflection boundary (v1)**: avoid `resource` (`own`/`borrow`), `future<T>`, `error-context`, and `stream<custom-record>` in dynamically reflected PTC exports — `wit_ptc` skips functions containing those types.
@@ -145,7 +145,7 @@ my_crate::wit_example::bindings::export!(ExampleWit with_types_in my_crate::wit_
 
 fn main() {
     nanocell_wasi_init_cwd::init_cwd();
-    // Existing L2 CLI entrypoint (exported as wasi:cli/run@0.3.0)
+    // Existing Core Sandbox CLI entrypoint (exported as wasi:cli/run@0.3.0)
 }
 ```
 
@@ -160,7 +160,7 @@ fn main() {
    - `engine.load_wit_ptc_file(&wasm_path, WitPtcLoadOptions::default())` discovers every exported function, parameter schema, `returns_binary` / `returns_stream` flag, and embedded `///` docstring.
    - `engine.invoke_wit_ptc(...)` passes relative VFS paths, optional params, `stream<u8>` / `stream<string>`, and propagates `Result::Err`.
    - `PolicyVfs` `deny` / `ro` rules block unauthorized reads/writes inside WIT calls.
-3. **Verify L2 CLI regression**: confirm `wasi:cli/run@0.3.0` still runs normally through `BrushRuntime` / `Nanocell`.
+3. **Verify Core Sandbox CLI regression**: confirm `wasi:cli/run@0.3.0` still runs normally through `BrushRuntime` / `Nanocell`.
 
 Reference implementation:
 - Engine reflection & invocation: `crates/nanocell-engine/src/wit_ptc.rs`

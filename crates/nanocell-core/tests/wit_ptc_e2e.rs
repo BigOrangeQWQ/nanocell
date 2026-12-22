@@ -1,4 +1,4 @@
-//! End-to-end integration tests proving L1 QuickJS (TS/JS) and L1 Monty (Python) can
+//! End-to-end integration tests proving Core Sandbox QuickJS (TS/JS) and Monty (Python) can
 //! directly invoke dual-export WASI 0.3 `.wasm` components (`pdf.wasm`) via typed WIT
 //! interfaces through `NanocellSession::register_wasip3_ptc_file`, with auto-generated
 //! `~/nanocell/tools/*.{d.ts,pyi}` stubs, `ptc.all()` / `ptc.list()`, zero-boxing
@@ -60,7 +60,7 @@ fn quickjs_ts_invokes_wit_pdf_tools_streams_and_reads_generated_dts() {
 
         // 1. Generate a PDF via zero-boxing `stream<u8>` -> returns { ok: true, binary: Uint8Array }
         const r1 = await ptc.pdf.create_pdf_stream({
-            markdown: "# QuickJS Report\n\nGenerated directly from L1 TS via WIT stream.",
+            markdown: "# QuickJS Report\n\nGenerated directly from Core Sandbox TS via WIT stream.",
             title: "TS Stream PDF",
         });
         if (!r1.ok || !(r1.binary instanceof Uint8Array) || r1.binary.length < 100) {
@@ -98,7 +98,7 @@ fn quickjs_ts_invokes_wit_pdf_tools_streams_and_reads_generated_dts() {
             totalPages: rMerge.data,
             mergedPages: rInfo.data.pages,
             streamedCount: rPageStream.data.length,
-            page1HasText: rPageStream.data[0].includes("Generated directly from L1 TS"),
+            page1HasText: rPageStream.data[0].includes("Generated directly from Core Sandbox TS"),
             page2Text: rPage2.data[0].text,
             allHasPdf: ptc.all().includes("pdf"),
         }));

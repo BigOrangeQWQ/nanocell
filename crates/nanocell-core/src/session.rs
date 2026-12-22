@@ -789,7 +789,7 @@ impl NanocellSession {
     }
 
     /// Load, reflect, and register a WASI 0.3 (`.wasm`) component exporting typed WIT
-    /// interfaces as native L1 PTC tools on this session (automatically refreshes `~/nanocell/tools`).
+    /// interfaces as native Core Sandbox PTC tools on this session (automatically refreshes `~/nanocell/tools`).
     pub fn register_wasip3_ptc_file(
         &self,
         wasm_path: &std::path::Path,
@@ -808,7 +808,7 @@ impl NanocellSession {
     }
 
     /// Load, reflect, and register an in-memory WASI 0.3 (`.wasm`) component exporting typed WIT
-    /// interfaces as native L1 PTC tools on this session (automatically refreshes `~/nanocell/tools`).
+    /// interfaces as native Core Sandbox PTC tools on this session (automatically refreshes `~/nanocell/tools`).
     pub fn register_wasip3_ptc_bytes(
         &self,
         wasm_bytes: &[u8],

@@ -73,7 +73,7 @@ describe('@nanocell/toolbox-office', () => {
   });
 
   it(
-    'runs Excel write, read (csv/jsonl/md), edit, formulas, and jq piping inside Nanocell L2',
+    'runs Excel write, read (csv/jsonl/md), edit, formulas, and jq piping inside Nanocell Core Sandbox',
     { timeout: 60_000 },
     async () => {
       const cell = createNanocell({ os: false });

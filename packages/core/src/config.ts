@@ -129,6 +129,15 @@ export function parseNanocellConfigToml(
   const configDir =
     opts.configDir ?? (opts.configPath ? path.dirname(opts.configPath) : process.cwd());
 
+  if (raw.tier !== undefined) {
+    throw new Error("Legacy 'tier' in config.toml is no longer supported; use 'runtime' instead");
+  }
+  if (raw.l3 !== undefined) {
+    throw new Error(
+      "Legacy 'l3' in config.toml is no longer supported; use '[os]' (or 'os = false') instead"
+    );
+  }
+
   const runtimeRaw = optStr(raw.runtime);
   let runtime: RequestedRuntime | undefined;
   if (runtimeRaw) {
