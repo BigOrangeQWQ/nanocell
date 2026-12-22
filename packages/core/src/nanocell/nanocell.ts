@@ -37,6 +37,11 @@ import {
   type VirtualDeviceSpec,
 } from '@nanocell/wasi-host';
 import {
+  configToNanocellOptions,
+  loadNanocellConfig,
+  type NanocellConfigFile,
+} from '../config.js';
+import {
   loadToolbox as loadToolboxManifestIntoTarget,
   type LoadToolboxOptions,
   type LoadedToolboxResult,
@@ -744,4 +749,17 @@ export class Nanocell {
 
 export function createNanocell(opts: NanocellOptions = {}): Nanocell {
   return new Nanocell(opts);
+}
+
+/**
+ * Create a {@link Nanocell} instance from a `nanocell.toml` / `config.toml` file path
+ * or an already-parsed {@link NanocellConfigFile}, with optional programmatic overrides.
+ */
+export function createNanocellFromConfig(
+  configPathOrObj: string | NanocellConfigFile,
+  overrides: Partial<NanocellOptions> = {}
+): Nanocell {
+  const cfg =
+    typeof configPathOrObj === 'string' ? loadNanocellConfig(configPathOrObj) : configPathOrObj;
+  return new Nanocell(configToNanocellOptions(cfg, overrides));
 }

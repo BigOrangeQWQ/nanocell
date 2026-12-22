@@ -1,3 +1,4 @@
+export * from './config.js';
 export * from './l3-loader.js';
 export * from './l3/os-sandbox-runtime.js';
 export * from './l3/docker-runtime.js';

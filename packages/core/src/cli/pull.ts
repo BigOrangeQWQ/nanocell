@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { isHostNamespacePath, joinPath, normalizePath } from '@nanocell/vfs';
-import type { Nanocell, PersistedMount } from '../index.js';
+import type { Nanocell, NanocellConfigFile, PersistedMount } from '../index.js';
 import type { ParsedCli } from './args.js';
 import { isBrokenPipeError, openPersistedSandbox } from './helpers.js';
 
@@ -114,13 +114,17 @@ function selectCowMounts(
 
 export async function handlePullSubcommand(
   parsed: ParsedCli,
-  sandboxName: string
+  sandboxName: string,
+  config?: NanocellConfigFile
 ): Promise<void> {
   if (parsed.diff && parsed.commit) {
     throw new Error('Conflicting flags: cannot pass both --diff and --commit');
   }
 
-  const { cell, mounts } = openPersistedSandbox(sandboxName, { noL3: true });
+  const { cell, mounts } = openPersistedSandbox(sandboxName, {
+    noL3: true,
+    config: config ? { ...config, toolboxes: {} } : undefined,
+  });
 
   try {
     if (parsed.diff) {

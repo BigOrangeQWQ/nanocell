@@ -1,4 +1,4 @@
-export { Nanocell, createNanocell } from './nanocell.js';
+export { Nanocell, createNanocell, createNanocellFromConfig } from './nanocell.js';
 export type {
   MountDecision,
   MountDecisionResult,
