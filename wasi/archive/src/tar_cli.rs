@@ -1,13 +1,14 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use lexopt::prelude::*;
 
 use crate::common::{
-    ArchiveFormat, ExtractOptions, StreamKind, collect_input_paths, compress_stream,
-    create_tar_bytes, decompress_stream, detect_archive_format, detect_format_by_extension,
-    detect_stream_magic, extract_archive, extract_tar, list_archive, list_tar, next_str,
+    ArchiveFormat, ExtractOptions, ListStyle, StreamKind, collect_input_paths,
+    detect_archive_format, detect_format_by_extension, detect_stream_magic, extract_archive,
+    extract_tar_stream, list_archive, list_tar_stream, next_str, print_listing,
+    write_output_file_or_stdout, write_tar_stream,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,13 +46,12 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
 
     // Legacy bundled first argument without leading `-` (e.g. `tar czf archive.tar.gz dir`)
     let mut normalized: Vec<String> = args.to_vec();
-    if let Some(first) = normalized.first_mut() {
-        if !first.starts_with('-')
-            && first.chars().all(|c| "cxtzjJafvpOk".contains(c))
-            && first.chars().any(|c| "cxt".contains(c))
-        {
-            first.insert(0, '-');
-        }
+    if let Some(first) = normalized.first_mut()
+        && !first.starts_with('-')
+        && first.chars().all(|c| "cxtzjJafvpOk".contains(c))
+        && first.chars().any(|c| "cxt".contains(c))
+    {
+        first.insert(0, '-');
     }
 
     let mut parser = lexopt::Parser::from_args(normalized);
@@ -70,12 +70,8 @@ fn parse_args(args: &[String]) -> Result<TarOptions, String> {
             Short('v') | Long("verbose") => verbose = true,
             Short('O') | Long("to-stdout") => to_stdout = true,
             Short('p') | Short('k') | Long("preserve-permissions") | Long("same-permissions") => {}
-            Long("exclude") => {
-                excludes.push(next_str(&mut parser, None)?);
-            }
-            Short('f') | Long("file") => {
-                file = Some(next_str(&mut parser, None)?);
-            }
+            Long("exclude") => excludes.push(next_str(&mut parser, None)?),
+            Short('f') | Long("file") => file = Some(next_str(&mut parser, None)?),
             Short('C') | Long("directory") => {
                 let d = PathBuf::from(next_str(&mut parser, None)?);
                 if initial_dir.is_none() {
@@ -135,36 +131,6 @@ fn infer_create_stream_kind(opts: &TarOptions) -> StreamKind {
     })
 }
 
-fn do_create(opts: &TarOptions) -> Result<i32, String> {
-    if opts.items.is_empty() {
-        return Err("cowardly refusing to create an empty archive".to_string());
-    }
-    let collected = collect_input_paths(&opts.items, &opts.excludes)?;
-    let raw_tar = create_tar_bytes(&collected, opts.verbose)?;
-    let kind = infer_create_stream_kind(opts);
-    let final_bytes = compress_stream(&raw_tar, kind, None)?;
-
-    match opts.file.as_deref() {
-        None | Some("-") => {
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&final_bytes).map_err(|e| e.to_string())?;
-            stdout.flush().map_err(|e| e.to_string())?;
-        }
-        Some(out_path) => {
-            if let Some(parent) = Path::new(out_path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("{}: {e}", parent.display()))?;
-                }
-            }
-            let mut f =
-                File::create(out_path).map_err(|e| format!("{out_path}: Cannot open: {e}"))?;
-            f.write_all(&final_bytes).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(0)
-}
-
 fn read_raw_input(opts: &TarOptions) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     match opts.file.as_deref() {
@@ -181,24 +147,33 @@ fn read_raw_input(opts: &TarOptions) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
+fn do_create(opts: &TarOptions) -> Result<i32, String> {
+    if opts.items.is_empty() {
+        return Err("cowardly refusing to create an empty archive".to_string());
+    }
+    let collected = collect_input_paths(&opts.items, &opts.excludes)?;
+    let kind = infer_create_stream_kind(opts);
+    let final_bytes = write_tar_stream(&collected, kind, None, opts.verbose)?;
+    write_output_file_or_stdout(opts.file.as_deref(), &final_bytes)?;
+    Ok(0)
+}
+
 fn do_list(opts: &TarOptions) -> Result<i32, String> {
     let raw = read_raw_input(opts)?;
     let fmt = detect_archive_format(&raw, opts.file.as_deref());
     // bsdtar-style support: allow `tar -tf foo.zip` / `foo.7z` in addition to tar.*
-    let entries = if matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
-        list_archive(&raw, opts.file.as_deref(), None, None)?.1
+    let (resolved_fmt, entries) = if matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
+        list_archive(&raw, opts.file.as_deref(), None, None)?
     } else {
         let kind = opts
             .compression
             .unwrap_or_else(|| detect_stream_magic(&raw));
-        let tar_bytes = decompress_stream(&raw, kind)?;
-        list_tar(&tar_bytes, None)?
+        (
+            ArchiveFormat::from_stream(kind, true),
+            list_tar_stream(&raw, kind, None)?,
+        )
     };
-    let mut stdout = io::stdout().lock();
-    for ent in entries {
-        writeln!(stdout, "{}", ent.name).map_err(|e| e.to_string())?;
-    }
-    stdout.flush().map_err(|e| e.to_string())?;
+    print_listing(opts.file.as_deref(), resolved_fmt, &entries, ListStyle::Plain)?;
     Ok(0)
 }
 
@@ -223,8 +198,7 @@ fn do_extract(opts: &TarOptions) -> Result<i32, String> {
         let kind = opts
             .compression
             .unwrap_or_else(|| detect_stream_magic(&raw));
-        let tar_bytes = decompress_stream(&raw, kind)?;
-        extract_tar(&tar_bytes, &ex_opts)?;
+        extract_tar_stream(&raw, kind, &ex_opts)?;
     }
     Ok(0)
 }

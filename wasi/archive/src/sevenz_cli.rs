@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use lexopt::prelude::*;
 
 use crate::common::{
-    ArgNorm, ExtractOptions, create_archive, extract_archive, list_archive, next_str,
-    normalize_args, write_listing_json,
+    ArgNorm, ExtractOptions, ListStyle, create_archive, extract_archive, list_archive, next_str,
+    normalize_args, print_listing,
 };
 
 fn print_help(prog: &str) {
@@ -73,19 +73,12 @@ pub fn run(prog: &str, args: &[String]) -> Result<i32, String> {
             Short('e') => {
                 encoding = Some(next_str(&mut parser, Some("-e requires an encoding"))?);
             }
-            Long("exclude") => {
-                excludes.push(next_str(&mut parser, None)?);
-            }
+            Long("exclude") => excludes.push(next_str(&mut parser, None)?),
             Long("method") | Long("type") => {
-                // Accept common 7z switches like -mhe=on, -mx=9, -tzip, -t7z
                 let _ = parser.value().map_err(|e| e.to_string())?;
             }
-            Short('r') => {
-                // Accept common 7z recursive switch
-            }
-            Value(val) => {
-                positional.push(val.string().map_err(|e| e.to_string())?);
-            }
+            Short('r') => {}
+            Value(val) => positional.push(val.string().map_err(|e| e.to_string())?),
             other => return Err(other.unexpected().to_string()),
         }
     }
@@ -107,8 +100,7 @@ pub fn run(prog: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "x" | "e" => {
-            let bytes =
-                fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
+            let bytes = fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
             let opts = ExtractOptions {
                 dest_dir,
                 password,
@@ -124,42 +116,24 @@ pub fn run(prog: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "l" => {
-            let bytes =
-                fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
+            let bytes = fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
             let (fmt, entries) =
                 list_archive(&bytes, Some(archive_path), password.as_deref(), encoding.as_deref())?;
-            let mut stdout = io::stdout().lock();
-            if json {
-                write_listing_json(&mut stdout, None, fmt, &entries)?;
-            } else {
-                writeln!(stdout, "Archive: {archive_path} ({})", fmt.as_str())
-                    .map_err(|e| e.to_string())?;
-                writeln!(stdout, "{:>12}  {:>5}  Name", "Size", "Attr")
-                    .map_err(|e| e.to_string())?;
-                writeln!(stdout, "{}", "-".repeat(48)).map_err(|e| e.to_string())?;
-                for e in &entries {
-                    let attr = match (e.is_dir, e.encrypted) {
-                        (true, _) => "D....",
-                        (false, true) => "....E",
-                        (false, false) => "....A",
-                    };
-                    writeln!(stdout, "{:>12}  {attr}  {}", e.size, e.name)
-                        .map_err(|err| err.to_string())?;
+            let style = if json {
+                ListStyle::Json {
+                    include_archive: false,
                 }
-            }
-            stdout.flush().map_err(|e| e.to_string())?;
+            } else {
+                ListStyle::SevenZTable
+            };
+            print_listing(Some(archive_path), fmt, &entries, style)?;
             Ok(0)
         }
         "t" => {
-            let bytes =
-                fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
+            let bytes = fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
             let (_, entries) =
                 list_archive(&bytes, Some(archive_path), password.as_deref(), encoding.as_deref())?;
-            let _ = writeln!(
-                io::stdout(),
-                "Everything is Ok ({} entries)",
-                entries.len()
-            );
+            let _ = writeln!(io::stdout(), "Everything is Ok ({} entries)", entries.len());
             Ok(0)
         }
         other => Err(format!("unsupported command '{other}' (expected a, x, e, l, t)")),

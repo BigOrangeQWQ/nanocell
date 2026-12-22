@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use lexopt::prelude::*;
 
 use crate::common::{
-    ExtractOptions, cat_member, create_archive, extract_archive, list_archive, next_str,
-    write_listing_json,
+    ExtractOptions, ListStyle, cat_member, create_archive, extract_archive, list_archive, next_str,
+    print_listing, write_to_stdout,
 };
 
 fn print_help() {
@@ -28,14 +28,11 @@ pub fn run(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
 
-    let sub = args[0].as_str();
-    let rest = &args[1..];
-
-    match sub {
-        "d" | "decompress" | "x" | "extract" => run_decompress(rest),
-        "c" | "compress" | "create" => run_compress(rest),
-        "l" | "list" | "ls" => run_list(rest),
-        "cat" => run_cat(rest),
+    match args[0].as_str() {
+        "d" | "decompress" | "x" | "extract" => run_decompress(&args[1..]),
+        "c" | "compress" | "create" => run_compress(&args[1..]),
+        "l" | "list" | "ls" => run_list(&args[1..]),
+        "cat" => run_cat(&args[1..]),
         other => Err(format!(
             "unknown subcommand '{other}' (expected decompress/d, compress/c, list/l, cat)"
         )),
@@ -188,15 +185,14 @@ fn run_list(args: &[String]) -> Result<i32, String> {
     let path = archive_path.ok_or_else(|| "missing archive path".to_string())?;
     let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let (fmt, entries) = list_archive(&bytes, Some(&path), password.as_deref(), encoding.as_deref())?;
-    let mut stdout = io::stdout().lock();
-    if json {
-        write_listing_json(&mut stdout, Some(&path), fmt, &entries)?;
-    } else {
-        for ent in &entries {
-            writeln!(stdout, "{}", ent.name).map_err(|e| e.to_string())?;
+    let style = if json {
+        ListStyle::Json {
+            include_archive: true,
         }
-    }
-    stdout.flush().map_err(|e| e.to_string())?;
+    } else {
+        ListStyle::Plain
+    };
+    print_listing(Some(&path), fmt, &entries, style)?;
     Ok(0)
 }
 
@@ -230,8 +226,6 @@ fn run_cat(args: &[String]) -> Result<i32, String> {
         password.as_deref(),
         encoding.as_deref(),
     )?;
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(&data).map_err(|e| e.to_string())?;
-    stdout.flush().map_err(|e| e.to_string())?;
+    write_to_stdout(&data)?;
     Ok(0)
 }
