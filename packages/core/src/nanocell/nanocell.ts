@@ -48,20 +48,20 @@ import {
   type ToolPackManifest,
 } from '../toolbox-loader.js';
 import {
-  DEFAULT_L3_BACKEND,
-  DEFAULT_L3_MODULE,
-  L3UnavailableError,
-  isL3RuntimeInstance,
-  loadL3Runtime,
-  resolveL3Backend,
-  type L3ExecOptions,
-  type L3RuntimeFactory,
-  type L3RuntimeLike,
-  type L3RuntimeOptions,
-} from '../l3-loader.js';
+  DEFAULT_OS_SANDBOX_BACKEND,
+  DEFAULT_OS_SANDBOX_MODULE,
+  OsSandboxUnavailableError,
+  isOsSandboxRuntimeInstance,
+  loadOsSandboxRuntime,
+  resolveOsSandboxBackend,
+  type OsSandboxExecOptions,
+  type OsSandboxRuntimeFactory,
+  type OsSandboxRuntimeLike,
+  type OsSandboxRuntimeOptions,
+} from '../os-sandbox-loader.js';
 import {
   createPolicyView,
-  execTiered,
+  execRouted,
   type ExecOrchestratorContext,
 } from './exec-orchestrator.js';
 import { createNanocellFs, seedVfsFiles } from './fs-facade.js';
@@ -76,8 +76,8 @@ import type {
   NanocellExecResult,
   NanocellFs,
   NanocellJsExecResult,
-  NanocellL3Config,
-  NanocellL3RuntimeOpts,
+  NanocellOsConfig,
+  NanocellOsRuntimeOpts,
   NanocellMountConfig,
   NanocellOptions,
   NanocellPlugin,
@@ -96,54 +96,54 @@ import {
   syncVirtualStdlib,
 } from './virtual-layers.js';
 
-interface ParsedL3State {
+interface ParsedOsState {
   disabled: boolean;
   available: boolean;
   moduleSpecifier: string;
-  factory?: L3RuntimeFactory;
-  runtimeOpts: NanocellL3RuntimeOpts;
+  factory?: OsSandboxRuntimeFactory;
+  runtimeOpts: NanocellOsRuntimeOpts;
   ownsInstance: boolean;
-  initialInstance: L3RuntimeLike | null;
+  initialInstance: OsSandboxRuntimeLike | null;
 }
 
-function parseL3Config(l3Cfg: NanocellL3Config | undefined): ParsedL3State {
-  if (l3Cfg === false) {
+function parseOsConfig(osCfg: NanocellOsConfig | undefined): ParsedOsState {
+  if (osCfg === false) {
     return {
       disabled: true,
       available: false,
-      moduleSpecifier: DEFAULT_L3_MODULE,
+      moduleSpecifier: DEFAULT_OS_SANDBOX_MODULE,
       runtimeOpts: {},
       ownsInstance: false,
       initialInstance: null,
     };
   }
-  if (isL3RuntimeInstance(l3Cfg)) {
+  if (isOsSandboxRuntimeInstance(osCfg)) {
     return {
       disabled: false,
       available: true,
-      moduleSpecifier: DEFAULT_L3_MODULE,
+      moduleSpecifier: DEFAULT_OS_SANDBOX_MODULE,
       runtimeOpts: {},
       ownsInstance: false,
-      initialInstance: l3Cfg,
+      initialInstance: osCfg,
     };
   }
-  const disabled = l3Cfg?.enabled === false;
-  const moduleSpecifier = l3Cfg?.moduleSpecifier ?? DEFAULT_L3_MODULE;
-  const factory = l3Cfg?.factory;
-  const runtimeOpts: NanocellL3RuntimeOpts = {
-    backend: l3Cfg?.backend ?? DEFAULT_L3_BACKEND,
-    native: l3Cfg?.native,
-    memoryMiB: l3Cfg?.memoryMiB,
-    distro: l3Cfg?.distro,
-    network: l3Cfg?.network,
-    persist: l3Cfg?.persist,
-    jit: l3Cfg?.jit,
-    kernelOptions: l3Cfg?.kernelOptions,
+  const disabled = osCfg?.enabled === false;
+  const moduleSpecifier = osCfg?.moduleSpecifier ?? DEFAULT_OS_SANDBOX_MODULE;
+  const factory = osCfg?.factory;
+  const runtimeOpts: NanocellOsRuntimeOpts = {
+    backend: osCfg?.backend ?? DEFAULT_OS_SANDBOX_BACKEND,
+    native: osCfg?.native,
+    memoryMiB: osCfg?.memoryMiB,
+    distro: osCfg?.distro,
+    network: osCfg?.network,
+    persist: osCfg?.persist,
+    jit: osCfg?.jit,
+    kernelOptions: osCfg?.kernelOptions,
   };
   const available =
     !disabled &&
     (Boolean(factory) ||
-      resolveL3Backend(runtimeOpts.backend, {
+      resolveOsSandboxBackend(runtimeOpts.backend, {
         moduleSpecifier,
         native: runtimeOpts.native,
       }) !== null);
@@ -163,9 +163,9 @@ function parseL3Config(l3Cfg: NanocellL3Config | undefined): ParsedL3State {
  * Unified Nanocell Sandbox Orchestrator bridging:
  * - Authority state: Rust `NativeVfsAdapter` (SQLite / CoW Overlay / MountVfs / virtual layers)
  * - Capability & microkernel layer: `@nanocell/wasi-host` (`PolicyVfs`, `HostCommandBus`, `PtcToolBus`, `AuditLog`)
- * - L1: Rust QuickJS-NG + Oxc (`QuickJsRuntime`) & Monty Python 3 (`MontyRuntime`)
- * - L2: Wasmtime 51 Brush Bash 5 + `@nanocell/toolbox` WASI 0.3 base tools (`BrushRuntime`) + direct Rust L2->L1 bridges
- * - L3 (optional fallback): `@nanocell/runtime-wasm-os` / `OsSandboxRuntime` / `DockerRuntime`
+ * - Core Sandbox: Rust QuickJS-NG + Oxc (`QuickJsRuntime`), Monty Python 3 (`MontyRuntime`), and
+ *   Wasmtime 51 Brush Bash 5 + `@nanocell/toolbox` WASI 0.3 base tools (`BrushRuntime`) with direct Rust shell-to-interpreter bridges
+ * - OS Sandbox (optional fallback): `@nanocell/runtime-wasm-os` / `NativeOsSandboxRuntime` / `DockerRuntime`
  */
 export class Nanocell {
   /** Raw host-privileged VFS backing this sandbox (bypasses `PolicyVfs`). Prefer `cell.fs` for normal operations. */
@@ -173,11 +173,11 @@ export class Nanocell {
   /** Ergonomic sandbox filesystem facade (`privileged: false` by default; pass `{ privileged: true }` to bypass `PolicyVfs`). */
   readonly fs: NanocellFs;
   readonly host: WasiHost;
-  /** L2/L3 Shell CLI command bus (`nanocell-mount`, custom shell commands). */
+  /** Bash / OS Sandbox Shell CLI command bus (`nanocell-mount`, custom shell commands). */
   readonly commandBus: HostCommandBus;
-  /** L1 QuickJS & Monty structured binary-safe PTC tool bus. */
+  /** Core Sandbox QuickJS & Monty structured binary-safe PTC tool bus. */
   readonly ptcBus: PtcToolBus;
-  /** Style-1 ergonomic L1 PTC tool registration & `.d.ts`/`.pyi` stub namespace. */
+  /** Style-1 ergonomic Core Sandbox PTC tool registration & `.d.ts`/`.pyi` stub namespace. */
   readonly ptc: NanocellPtc;
   readonly devices: VirtualDeviceRegistry;
   readonly audit: MemoryAuditLog;
@@ -186,10 +186,10 @@ export class Nanocell {
   readonly timezone?: string;
   readonly ptcToolsDir: string;
   /**
-   * True when L3 fallback is enabled AND either an explicit L3 runtime/factory was provided
-   * or the selected L3 backend is available.
+   * True when OS Sandbox fallback is enabled AND either an explicit OS Sandbox runtime/factory was provided
+   * or the selected OS Sandbox backend is available.
    */
-  readonly l3Available: boolean;
+  readonly osAvailable: boolean;
 
   private readonly storage: NanocellVfsStorage;
   private readonly nativeExecVfs: NativeVfsAdapter | null;
@@ -203,14 +203,14 @@ export class Nanocell {
   private readonly registerShellInterpreters: boolean;
   private readonly userRegisteredTools = new Set<string>();
   private readonly auditSink: AuditSink;
-  private readonly l3State: ParsedL3State;
+  private readonly osState: ParsedOsState;
   private cachedCommands: string[] = [];
 
-  private _l1: QuickJsRuntime | null = null;
+  private _js: QuickJsRuntime | null = null;
   private _py: MontyRuntime | null = null;
-  private _l2: BrushRuntime | null = null;
-  private _l3: L3RuntimeLike | null = null;
-  private _l3Loading: Promise<L3RuntimeLike> | null = null;
+  private _bash: BrushRuntime | null = null;
+  private _os: OsSandboxRuntimeLike | null = null;
+  private _osLoading: Promise<OsSandboxRuntimeLike> | null = null;
   private closed = false;
 
   constructor(opts: NanocellOptions = {}) {
@@ -225,9 +225,9 @@ export class Nanocell {
       opts.onAudit?.(event);
     };
 
-    this.l3State = parseL3Config(opts.l3);
-    this.l3Available = this.l3State.available;
-    this._l3 = this.l3State.initialInstance;
+    this.osState = parseOsConfig(opts.os);
+    this.osAvailable = this.osState.available;
+    this._os = this.osState.initialInstance;
 
     this.customNativeEngine = opts.nativeEngine;
     this.onMountRequest = opts.onMountRequest;
@@ -337,8 +337,8 @@ export class Nanocell {
       commandBus: this.commandBus,
       registerShellInterpreters: this.registerShellInterpreters,
       userRegisteredTools: this.userRegisteredTools,
-      l3Available: this.l3Available,
-      l3Distro: this.l3State.runtimeOpts.distro,
+      osAvailable: this.osAvailable,
+      osDistro: this.osState.runtimeOpts.distro,
       hasNativeEngine: Boolean(
         this.storage.nativeVfs || this.customNativeEngine || this.isolatedNativeEngine
       ),
@@ -363,8 +363,8 @@ export class Nanocell {
       timezone: this.timezone,
       defaultEnv: this.defaultEnv,
       ptcToolsDir: this.ptcToolsDir,
-      l3Available: this.l3Available,
-      defaultNetwork: this.l3State.runtimeOpts.network,
+      osAvailable: this.osAvailable,
+      defaultNetwork: this.osState.runtimeOpts.network,
       maxOpenHandles: this.maxOpenHandles,
       maxOutputBytes: this.maxOutputBytes,
       registerShellInterpreters: this.registerShellInterpreters,
@@ -373,7 +373,7 @@ export class Nanocell {
       nativeExecVfs: this.nativeExecVfs,
       nativeDevices: this.nativeDevices,
       getNativeEngine: () => this.getNativeEngine(),
-      getL2: () => this.l2,
+      getBash: () => this.bash,
       execJs: (code, opts) => this.execJs(code, opts),
       execPy: (code, opts) => this.execPy(code, opts),
       execLinux: (cmd, opts) => this.execLinux(cmd, opts),
@@ -383,20 +383,20 @@ export class Nanocell {
     };
   }
 
-  // --- Lazy Tier Runtime Accessors ---
+  // --- Lazy Runtime Accessors ---
 
-  /** Lazily instantiated L1 QuickJS runtime (JS/TS). */
-  get l1(): QuickJsRuntime {
-    if (!this._l1) {
-      this._l1 = new QuickJsRuntime(this.host, {
+  /** Lazily instantiated Core Sandbox QuickJS runtime (JS/TS). */
+  get js(): QuickJsRuntime {
+    if (!this._js) {
+      this._js = new QuickJsRuntime(this.host, {
         onAudit: this.auditSink,
         nativeVfs: this.nativeExecVfs ?? undefined,
       });
     }
-    return this._l1;
+    return this._js;
   }
 
-  /** Lazily instantiated L1 Monty runtime (minimal Python sandbox). */
+  /** Lazily instantiated Core Sandbox Monty runtime (minimal Python sandbox). */
   get py(): MontyRuntime {
     if (!this._py) {
       this._py = new MontyRuntime(this.host, {
@@ -407,49 +407,49 @@ export class Nanocell {
     return this._py;
   }
 
-  /** Lazily instantiated L2 Brush + RIIR toolbox runtime. */
-  get l2(): BrushRuntime {
-    if (!this._l2) {
-      this._l2 = new BrushRuntime(this.host);
+  /** Lazily instantiated Core Sandbox Brush + WASI toolbox runtime. */
+  get bash(): BrushRuntime {
+    if (!this._bash) {
+      this._bash = new BrushRuntime(this.host);
     }
-    return this._l2;
+    return this._bash;
   }
 
-  /** True if the L3 Wasm-Linux VM has been booted. */
-  get l3Booted(): boolean {
-    return this._l3?.booted ?? false;
+  /** True if the OS Sandbox runtime has been booted. */
+  get osBooted(): boolean {
+    return this._os?.booted ?? false;
   }
 
   /**
-   * Lazily resolve and instantiate the selected L3 backend (Wasm-Linux by default,
-   * native OS sandbox when configured). Throws `L3UnavailableError` if L3 is
-   * disabled (`l3: false`) or the selected backend is unavailable.
+   * Lazily resolve and instantiate the selected OS Sandbox backend (Wasm-Linux by default,
+   * native OS sandbox when configured). Throws `OsSandboxUnavailableError` if OS Sandbox is
+   * disabled (`os: false`) or the selected backend is unavailable.
    */
-  async getL3(): Promise<L3RuntimeLike> {
-    if (this.l3State.disabled) {
-      throw new L3UnavailableError('disabled', this.l3State.moduleSpecifier);
+  async getOsSandbox(): Promise<OsSandboxRuntimeLike> {
+    if (this.osState.disabled) {
+      throw new OsSandboxUnavailableError('disabled', this.osState.moduleSpecifier);
     }
-    if (this._l3) {
-      return this._l3;
+    if (this._os) {
+      return this._os;
     }
-    if (!this._l3Loading) {
-      const runtimeOpts: L3RuntimeOptions = {
+    if (!this._osLoading) {
+      const runtimeOpts: OsSandboxRuntimeOptions = {
         mountPath: this.workDir,
         vfsBasePrefix: this.workDir,
         onAudit: this.auditSink,
-        ...this.l3State.runtimeOpts,
+        ...this.osState.runtimeOpts,
       };
-      this._l3Loading = (async () => {
-        const instance = this.l3State.factory
-          ? await this.l3State.factory(this.host, runtimeOpts)
-          : await loadL3Runtime(this.host, runtimeOpts, this.l3State.moduleSpecifier);
-        this._l3 = instance;
+      this._osLoading = (async () => {
+        const instance = this.osState.factory
+          ? await this.osState.factory(this.host, runtimeOpts)
+          : await loadOsSandboxRuntime(this.host, runtimeOpts, this.osState.moduleSpecifier);
+        this._os = instance;
         return instance;
       })().finally(() => {
-        this._l3Loading = null;
+        this._osLoading = null;
       });
     }
-    return this._l3Loading;
+    return this._osLoading;
   }
 
   // --- Execution APIs ---
@@ -457,9 +457,9 @@ export class Nanocell {
   /** Execute TypeScript/JavaScript code directly via unified Rust `nanocell-core` (QuickJS-NG + Oxc). */
   async execJs(code: string, opts: QuickJsExecOptions = {}): Promise<NanocellJsExecResult> {
     const runOpts = {
-      cwd: this.workDir,
-      allowNetwork: this.l3State.runtimeOpts.network,
       ...opts,
+      cwd: opts.cwd ?? this.workDir,
+      allowNetwork: opts.allowNetwork ?? this.osState.runtimeOpts.network,
       env: {
         ...(this.defaultEnv ?? {}),
         HOME: this.homeDir,
@@ -474,15 +474,15 @@ export class Nanocell {
       this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
         ? await this.getNativeEngine().execJs(this.host, code, runOpts)
         : await execNativeQuickJs(this.host, code, runOpts);
-    return { tier: 'l1', ...res };
+    return { runtime: opts.language === 'js' ? 'js' : 'ts', ...res };
   }
 
   /** Execute Python code directly via unified Rust `nanocell-core` (Monty). */
   async execPy(code: string, opts: MontyExecOptions = {}): Promise<NanocellPyExecResult> {
     const runOpts = {
-      cwd: this.workDir,
-      allowNetwork: this.l3State.runtimeOpts.network,
       ...opts,
+      cwd: opts.cwd ?? this.workDir,
+      allowNetwork: opts.allowNetwork ?? this.osState.runtimeOpts.network,
       env: {
         ...(this.defaultEnv ?? {}),
         HOME: this.homeDir,
@@ -497,18 +497,18 @@ export class Nanocell {
       this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
         ? await this.getNativeEngine().execPy(this.host, code, runOpts)
         : await execNativeMonty(this.host, code, runOpts);
-    return { tier: 'py', ...res };
+    return { runtime: 'py', ...res };
   }
 
   /**
-   * Run a shell command or argv directly on L3 (optional `@nanocell/runtime-wasm-os` / OS sandbox).
-   * Throws `L3UnavailableError` in minimal deployments without L3.
+   * Run a shell command or argv directly in the OS Sandbox (optional `@nanocell/runtime-wasm-os` / native OS sandbox).
+   * Throws `OsSandboxUnavailableError` in Core Sandbox only deployments.
    */
   async execLinux(
     commandOrArgv: string | readonly [string, ...string[]],
-    opts: L3ExecOptions = {}
+    opts: OsSandboxExecOptions = {}
   ): Promise<NanocellExecResult> {
-    const l3 = await this.getL3();
+    const osSandbox = await this.getOsSandbox();
     const mergedEnv =
       this.defaultEnv || this.timezone || opts.env
         ? {
@@ -517,13 +517,13 @@ export class Nanocell {
             ...(opts.env ?? {}),
           }
         : undefined;
-    const res = await l3.exec(commandOrArgv, {
-      cwd: this.workDir,
+    const res = await osSandbox.exec(commandOrArgv, {
       ...opts,
+      cwd: opts.cwd ?? this.workDir,
       ...(mergedEnv ? { env: mergedEnv } : {}),
     });
     return {
-      tier: 'l3',
+      runtime: 'os',
       exitCode: res.exitCode,
       stdout: res.stdout,
       stderr: res.stderr,
@@ -531,9 +531,9 @@ export class Nanocell {
     };
   }
 
-  /** Unified tiered execution entry point (`auto`, `l1`, `py`, `l2`, `l3`). */
+  /** Unified execution entry point (`auto`, `ts`, `js`, `py`, `bash`, `os`). */
   async exec(scriptOrCode: string, opts: NanocellExecOptions = {}): Promise<NanocellExecResult> {
-    return execTiered(this.getExecContext(), scriptOrCode, opts);
+    return execRouted(this.getExecContext(), scriptOrCode, opts);
   }
 
   /**
@@ -560,7 +560,7 @@ export class Nanocell {
     return this;
   }
 
-  /** Register a Shell CLI command on `HostCommandBus` callable from L2 (`brush`) and L3 (`unkernel` / OS sandbox). */
+  /** Register a Shell CLI command on `HostCommandBus` callable from Core Sandbox (`brush`) and OS Sandbox (`unkernel` / native OS sandbox). */
   registerTool(name: string, handler: HostCommandHandler): this {
     this.userRegisteredTools.add(name);
     this.commandBus.register(name, handler);
@@ -577,7 +577,7 @@ export class Nanocell {
 
   /**
    * Dynamically register any WASI 0.3 (`wasm32-wasip3`) CLI Component file exporting `wasi:cli/run`
-   * into the L2 Wasmtime 51 engine (with VFS, `PolicyVfs`, and `NetworkPolicy`-enforced `wasi:http/client`).
+   * into the Core Sandbox Wasmtime 51 engine (with VFS, `PolicyVfs`, and `NetworkPolicy`-enforced `wasi:http/client`).
    */
   registerWasip3File(
     cmdName: string,
@@ -628,8 +628,8 @@ export class Nanocell {
   }
 
   /**
-   * Return the sorted list of all CLI command names currently available across L1, L2,
-   * and (when enabled) L3 — matching the entries mounted in the read-only virtual `/usr/bin` directory.
+   * Return the sorted list of all CLI command names currently available across the Core Sandbox
+   * and (when enabled) the OS Sandbox — matching the entries mounted in the read-only virtual `/usr/bin` directory.
    */
   listCommands(): string[] {
     return [...this.cachedCommands];
@@ -736,8 +736,8 @@ export class Nanocell {
     if (this._py) {
       await this._py.close();
     }
-    if (this._l3 && this.l3State.ownsInstance) {
-      await this._l3.stop();
+    if (this._os && this.osState.ownsInstance) {
+      await this._os.stop();
     }
     this.storage.close();
   }

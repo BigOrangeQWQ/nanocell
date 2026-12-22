@@ -59,7 +59,7 @@ export const OFFICE_TOOLBOX_PRESETS: Readonly<
 });
 
 /**
- * Declarative manifest describing each independent dual-export (L2 CLI + L1 WIT PTC)
+ * Declarative manifest describing each independent dual-export (Bash CLI + WIT PTC)
  * WASI 0.3 `.wasm` component and its commands / classic CLI aliases.
  */
 export const OFFICE_TOOLBOX_MANIFEST: OfficeToolboxManifest = Object.freeze({

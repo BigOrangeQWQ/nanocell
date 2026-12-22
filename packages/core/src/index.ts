@@ -1,9 +1,103 @@
 export * from './config.js';
-export * from './l3-loader.js';
-export * from './l3/os-sandbox-runtime.js';
-export * from './l3/docker-runtime.js';
+export * from './os-sandbox-loader.js';
+export * from './os-sandbox/native-os-sandbox-runtime.js';
+export * from './os-sandbox/docker-runtime.js';
 export * from './nanocell/index.js';
 export * from './sandbox-store.js';
-export * from './shared-exports.js';
+export * from './router.js';
 export * from './toml-parser.js';
 export * from './toolbox-loader.js';
+export {
+  MemoryVfs,
+  MountVfs,
+  OverlayVfs,
+  SqliteVfs,
+  VfsError,
+  isHostNamespacePath,
+  joinPath,
+  normalizePath,
+  toHostGuestPath,
+  validateWindowsPath,
+  type CommitResult,
+  type DiffEntry,
+  type MkdirOptions,
+  type RmOptions,
+  type SnapshotInfo,
+  type Vfs,
+  type VfsDirent,
+  type VfsQuota,
+  type VfsStat,
+  type WriteFileOptions,
+} from '@nanocell/vfs';
+export {
+  DEFAULT_PTC_NAMESPACE,
+  HostAbortedError,
+  HostCommandBus,
+  HostTimeoutError,
+  MemoryAuditLog,
+  PRESET_PTC_NAMESPACE,
+  PTC_ALL_MAX_TOOLS,
+  PTC_ALL_MAX_TOOLS_PER_NAMESPACE,
+  PTC_PROGRESSIVE_THRESHOLD,
+  PTC_RECENCY_DECAY,
+  PolicyVfs,
+  PtcReply,
+  PtcToolBus,
+  VirtualDeviceRegistry,
+  WasiHost,
+  isPtcToolResponse,
+  parsePtcToolsInput,
+  resolveEffectivePtcNamespace,
+  sanitizePtcNamespaceAlias,
+  type AuditEvent,
+  type AuditSink,
+  type DefaultDevicesOptions,
+  type HostCommandHandler,
+  type PolicyVfsOptions,
+  type PtcJsonParseOptions,
+  type PtcJsonSchema,
+  type PtcMcpServerDefinition,
+  type PtcMcpToolDefinition,
+  type PtcToolBusOptions,
+  type PtcToolDefinition,
+  type PtcToolHandler,
+  type PtcToolRequest,
+  type PtcToolResponse,
+  type PtcToolSpec,
+  type PtcToolUsageEntry,
+  type PtcUsageSnapshot,
+  type VirtualDeviceInstance,
+  type VirtualDeviceIoContext,
+  type VirtualDeviceSpec,
+} from '@nanocell/wasi-host';
+export {
+  QuickJsRuntime,
+  MontyRuntime,
+  BrushRuntime,
+  type QuickJsExecOptions,
+  type QuickJsExecResult,
+  type QuickJsRuntimeOptions,
+  type MontyExecOptions,
+  type MontyExecResult,
+  type MontyRuntimeOptions,
+  type BrushExecOptions,
+  type BrushExecResult,
+  type BrushIsolatedExecOptions,
+} from './runtimes/index.js';
+export {
+  NativeDeviceRegistryAdapter,
+  NativeVfsAdapter,
+  NativeWasmEngine,
+  configureSharedNativeEngine,
+  getSharedNativeEngine,
+  getToolboxMetadata,
+  isNativeVfsAdapter,
+  resetSharedNativeEngine,
+  type HostMountInfo,
+  type HostMountMode,
+  type MountHostDirOptions,
+  type NativeBashExecOptions,
+  type NativeBashExecResult,
+  type ToolboxMetadata,
+} from '@nanocell/native';
+export { WASM_DIR, resolveToolboxWasmPath } from '@nanocell/toolbox';

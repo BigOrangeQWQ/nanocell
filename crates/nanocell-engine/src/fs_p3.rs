@@ -439,7 +439,7 @@ fn vfs_by_ino<R>(
     by_ino: impl FnOnce(&mut Box<dyn Vfs>, i64) -> Result<R, VfsError>,
     by_path: impl FnOnce(&mut Box<dyn Vfs>, &str) -> Result<R, VfsError>,
 ) -> Result<R, VfsError> {
-    let mut g = vfs.lock().unwrap();
+    let mut g = crate::lock_vfs(vfs)?;
     match ino {
         Some(i) => by_ino(&mut g, i),
         None => by_path(&mut g, path),
@@ -449,13 +449,19 @@ fn vfs_by_ino<R>(
 macro_rules! vfs_path_op {
     ($store:expr, $fd:expr, $path:expr, |$g:ident, $target:ident| $body:expr) => {
         with_resolved_at($store, $fd, $path, |view, $target| {
-            let mut $g = view.state.vfs.lock().unwrap();
+            let mut $g = match crate::lock_vfs(&view.state.vfs) {
+                Ok(g) => g,
+                Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+            };
             Ok(($body).map_err(vfs_err_to_wasi))
         })
     };
     ($store:expr, $fd1:expr, $p1:expr, $fd2:expr, $p2:expr, |$g:ident, $t1:ident, $t2:ident| $body:expr) => {
         with_resolved_pair($store, $fd1, $p1, $fd2, $p2, |view, $t1, $t2| {
-            let mut $g = view.state.vfs.lock().unwrap();
+            let mut $g = match crate::lock_vfs(&view.state.vfs) {
+                Ok(g) => g,
+                Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+            };
             Ok(($body).map_err(vfs_err_to_wasi))
         })
     };
@@ -572,13 +578,10 @@ impl<D> StreamProducer<D> for ByteReadProducer {
             } => {
                 let read_len = target_slice.len().min(STREAM_CHUNK_SIZE);
                 let buf = &mut target_slice[..read_len];
-                let res = {
-                    let mut g = vfs.lock().unwrap();
-                    match *ino {
-                        Some(i) => g.read_inode_at_into(i, *offset, buf),
-                        None => g.read_at_into(path, *offset, buf),
-                    }
-                };
+                let res = crate::lock_vfs(vfs).and_then(|mut g| match *ino {
+                    Some(i) => g.read_inode_at_into(i, *offset, buf),
+                    None => g.read_at_into(path, *offset, buf),
+                });
                 match res {
                     Ok(0) => {
                         *done = true;
@@ -598,8 +601,10 @@ impl<D> StreamProducer<D> for ByteReadProducer {
             ReadSource::Device { instance, offset } => {
                 let res = instance
                     .lock()
-                    .unwrap()
-                    .read_chunk(*offset, target_slice.len().min(STREAM_CHUNK_SIZE));
+                    .map_err(|_| VfsError::new(VfsErrorCode::Eio, "device instance lock poisoned"))
+                    .and_then(|mut inst| {
+                        inst.read_chunk(*offset, target_slice.len().min(STREAM_CHUNK_SIZE))
+                    });
                 match res {
                     Ok(bytes) if bytes.is_empty() => me.result.finish(Ok(())),
                     Ok(bytes) => {
@@ -667,27 +672,24 @@ impl<D> StreamConsumer<D> for ByteWriteConsumer {
                 path,
                 offset,
             } => {
-                let res = {
-                    let mut g = vfs.lock().unwrap();
-                    match (*ino, *offset) {
-                        (Some(i), Some(off)) => {
-                            let r = g.write_inode_at(i, off, bytes);
-                            if r.is_ok() {
-                                *offset = Some(off + n as u64);
-                            }
-                            r.map(|_| ())
+                let res = crate::lock_vfs(vfs).and_then(|mut g| match (*ino, *offset) {
+                    (Some(i), Some(off)) => {
+                        let r = g.write_inode_at(i, off, bytes);
+                        if r.is_ok() {
+                            *offset = Some(off + n as u64);
                         }
-                        (Some(i), None) => g.append_inode(i, bytes).map(|_| ()),
-                        (None, Some(off)) => {
-                            let r = g.write_at(path, off, bytes);
-                            if r.is_ok() {
-                                *offset = Some(off + n as u64);
-                            }
-                            r.map(|_| ())
-                        }
-                        (None, None) => g.append_file(path, bytes),
+                        r.map(|_| ())
                     }
-                };
+                    (Some(i), None) => g.append_inode(i, bytes).map(|_| ()),
+                    (None, Some(off)) => {
+                        let r = g.write_at(path, off, bytes);
+                        if r.is_ok() {
+                            *offset = Some(off + n as u64);
+                        }
+                        r.map(|_| ())
+                    }
+                    (None, None) => g.append_file(path, bytes),
+                });
                 match res {
                     Ok(()) => {
                         src.mark_read(n);
@@ -696,13 +698,19 @@ impl<D> StreamConsumer<D> for ByteWriteConsumer {
                     Err(e) => me.result.finish(Err(vfs_err_to_wasi(e))),
                 }
             }
-            WriteSink::Device(instance) => match instance.lock().unwrap().write_chunk(bytes) {
-                Ok(()) => {
-                    src.mark_read(n);
-                    Poll::Ready(Ok(StreamResult::Completed))
+            WriteSink::Device(instance) => {
+                let res = instance
+                    .lock()
+                    .map_err(|_| VfsError::new(VfsErrorCode::Eio, "device instance lock poisoned"))
+                    .and_then(|mut inst| inst.write_chunk(bytes));
+                match res {
+                    Ok(()) => {
+                        src.mark_read(n);
+                        Poll::Ready(Ok(StreamResult::Completed))
+                    }
+                    Err(e) => me.result.finish(Err(vfs_err_to_wasi(e))),
                 }
-                Err(e) => me.result.finish(Err(vfs_err_to_wasi(e))),
-            },
+            }
             WriteSink::Pipe(pipe) => match pipe.poll_write_slice(cx, bytes) {
                 Poll::Ready(Ok(w)) => {
                     src.mark_read(w);
@@ -785,7 +793,9 @@ impl NanocellFsView<'_> {
         guest_path: String,
         flags: DescriptorFlags,
     ) -> wasmtime::Result<Result<(), ErrorCode>> {
-        let ino = self.state.vfs.lock().unwrap().open_inode(&vfs_path, true).ok();
+        let ino = crate::lock_vfs(&self.state.vfs)
+            .ok()
+            .and_then(|mut g| g.open_inode(&vfs_path, true).ok());
         self.push_preopen(out, vfs_path, guest_path, flags, DescriptorBacking::Vfs { ino })
     }
 }
@@ -812,14 +822,12 @@ impl preopens::Host for NanocellFsView<'_> {
             .map_err(|e| wasmtime::format_err!("preopen cwd: {e:?}"))?;
 
         let mut added = BTreeSet::new();
-        let top_entries: Vec<String> = {
-            let mut g = self.state.vfs.lock().unwrap();
-            g.readdir("/")
-                .unwrap_or_default()
-                .into_iter()
-                .map(|e| format!("/{}", e.name))
-                .collect()
-        };
+        let top_entries: Vec<String> = crate::lock_vfs(&self.state.vfs)
+            .and_then(|mut g| g.readdir("/"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| format!("/{}", e.name))
+            .collect();
         for abs in top_entries {
             if added.insert(abs.clone()) {
                 let _ = self.push_vfs_preopen(&mut out, abs.clone(), abs, dir_flags)?;
@@ -1196,7 +1204,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             let desc = view.table.get(&fd)?;
             match &desc.backing {
                 DescriptorBacking::Vfs { .. } => {
-                    let mut g = view.state.vfs.lock().unwrap();
+                    let mut g = match crate::lock_vfs(&view.state.vfs) {
+                        Ok(g) => g,
+                        Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+                    };
                     let st = match g.stat(&desc.path) {
                         Ok(st) => st,
                         Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
@@ -1267,7 +1278,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
         with_resolved_at(store, &fd, &path, |view, target| {
             match classify_target(view.state, &target) {
                 TargetKind::Vfs => {
-                    let mut g = view.state.vfs.lock().unwrap();
+                    let mut g = match crate::lock_vfs(&view.state.vfs) {
+                        Ok(g) => g,
+                        Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+                    };
                     Ok(vfs_stat_flags(&mut g, &target, path_flags)
                         .map(|s| vfs_stat_to_wasi(&s))
                         .map_err(vfs_err_to_wasi))
@@ -1305,7 +1319,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             if !matches!(classify_target(view.state, &target), TargetKind::Vfs) {
                 return Ok(Ok(()));
             }
-            let mut g = view.state.vfs.lock().unwrap();
+            let mut g = match crate::lock_vfs(&view.state.vfs) {
+                Ok(g) => g,
+                Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+            };
             let st = match vfs_stat_flags(&mut g, &target, path_flags) {
                 Ok(st) => st,
                 Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
@@ -1400,7 +1417,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     if let Err(ec) = view.state.check_device_policy(&target, false) {
                         return Ok(Err(ec));
                     }
-                    if !view.state.vfs.lock().unwrap().exists(&target) {
+                    if !crate::lock_vfs(&view.state.vfs).is_ok_and(|mut g| g.exists(&target)) {
                         return alloc_push(view, target, DescriptorBacking::VirtualDir);
                     }
                 }
@@ -1410,7 +1427,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             // 3. Real VFS entry
             let follow = path_flags.contains(PathFlags::SYMLINK_FOLLOW);
             let ino = {
-                let mut g = view.state.vfs.lock().unwrap();
+                let mut g = match crate::lock_vfs(&view.state.vfs) {
+                    Ok(g) => g,
+                    Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+                };
                 match vfs_stat_flags(&mut g, &target, path_flags) {
                     Ok(st) => {
                         if open_flags.contains(OpenFlags::CREATE)
@@ -1475,7 +1495,9 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             if res.is_err()
                 && let Some(i) = ino
             {
-                view.state.vfs.lock().unwrap().close_inode(i);
+                if let Ok(mut g) = crate::lock_vfs(&view.state.vfs) {
+                    g.close_inode(i);
+                }
             }
             Ok(res)
         })
@@ -1556,7 +1578,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     upper: 1,
                 })),
                 DescriptorBacking::Vfs { ino: None } => {
-                    let mut g = view.state.vfs.lock().unwrap();
+                    let mut g = match crate::lock_vfs(&view.state.vfs) {
+                        Ok(g) => g,
+                        Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+                    };
                     match g.stat(&desc.path) {
                         Ok(st) => Ok(Ok(MetadataHashValue {
                             lower: st.ino as u64,
@@ -1586,7 +1611,10 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     upper: 2,
                 }));
             }
-            let mut g = view.state.vfs.lock().unwrap();
+            let mut g = match crate::lock_vfs(&view.state.vfs) {
+                Ok(g) => g,
+                Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+            };
             match vfs_stat_flags(&mut g, &target, path_flags) {
                 Ok(st) => Ok(Ok(MetadataHashValue {
                     lower: st.ino as u64,
@@ -1631,7 +1659,11 @@ fn write_stream_impl<U>(
             DescriptorBacking::VirtualDir => Err(ErrorCode::IsDirectory),
             DescriptorBacking::Device { instance, .. } => {
                 // Run `on_write_start` immediately BEFORE pulling any bytes (critical for `/dev/full`)
-                if let Err(e) = instance.lock().unwrap().on_write_start() {
+                let start_res = instance
+                    .lock()
+                    .map_err(|_| VfsError::new(VfsErrorCode::Eio, "device instance lock poisoned"))
+                    .and_then(|mut inst| inst.on_write_start());
+                if let Err(e) = start_res {
                     Err(vfs_err_to_wasi(e))
                 } else {
                     Ok(WriteSink::Device(Arc::clone(instance)))

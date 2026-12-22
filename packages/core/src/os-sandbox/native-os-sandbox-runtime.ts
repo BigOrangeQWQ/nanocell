@@ -9,14 +9,18 @@ import {
   type AuditSink,
   type WasiHostOptions,
 } from '@nanocell/wasi-host';
-import type { L3ExecOptions, L3ExecResult, L3RuntimeLike } from '../l3-loader.js';
+import type {
+  OsSandboxExecOptions,
+  OsSandboxExecResult,
+  OsSandboxRuntimeLike,
+} from '../os-sandbox-loader.js';
 import { HostCommandBridge } from './command-bridge.js';
-import { runL3Subprocess } from './subprocess-runner.js';
+import { runOsSandboxSubprocess } from './subprocess-runner.js';
 import { VfsStageMirror, deriveHostPolicyPaths } from './vfs-sync.js';
 
 export type OsSandboxDriver = 'bwrap' | 'seatbelt';
 
-export interface OsSandboxRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
+export interface NativeOsSandboxRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
   /** Select `'bwrap'` (Linux), `'seatbelt'` (macOS), or `'auto'` (detect for current OS). */
   driver?: 'auto' | OsSandboxDriver;
   /** Guest mount point corresponding to `vfsBasePrefix` (default `'/work'`). */
@@ -337,14 +341,14 @@ export function detectOsSandboxDriver(
 }
 
 /**
- * Native OS-sandboxed L3 Runtime supporting Linux `bwrap` (`bubblewrap`) and
+ * Native OS Sandbox runtime supporting Linux `bwrap` (`bubblewrap`) and
  * macOS `seatbelt` (`sandbox-exec`).
  *
  * - ~10ms startup, native host CPU speed, direct access to host toolchains (`git`, `curl`, `uv`, `cargo`, `node`, `make`).
  * - Enforces filesystem isolation, `PolicyVfs` read-only/deny masking, network gating, and hard timeout/abort SIGKILL.
  * - Syncs `@nanocell/vfs` transparently via `VfsStageMirror` (or binds a direct host workspace directory) and bridges `HostCommandBus` over a local Unix socket.
  */
-export class OsSandboxRuntime implements L3RuntimeLike {
+export class NativeOsSandboxRuntime implements OsSandboxRuntimeLike {
   readonly host: WasiHost;
   readonly driver: OsSandboxDriver;
   readonly mountPath: string;
@@ -365,7 +369,7 @@ export class OsSandboxRuntime implements L3RuntimeLike {
   private initialized = false;
   private stopped = false;
 
-  constructor(vfsOrHost: Vfs | WasiHost, opts: OsSandboxRuntimeOptions = {}) {
+  constructor(vfsOrHost: Vfs | WasiHost, opts: NativeOsSandboxRuntimeOptions = {}) {
     const {
       driver = 'auto',
       mountPath = '/work',
@@ -412,7 +416,7 @@ export class OsSandboxRuntime implements L3RuntimeLike {
   private async ensureInitialized(): Promise<{ hostWorkDir: string; tmpDir: string }> {
     this.stopped = false;
     if (!this.sandboxTmpDir) {
-      const raw = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-l3-tmp-'));
+      const raw = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-os-tmp-'));
       this.sandboxTmpDir = fs.realpathSync(raw);
     }
     if (!this.directHostWorkDir && !this.stageMirror) {
@@ -453,8 +457,8 @@ export class OsSandboxRuntime implements L3RuntimeLike {
 
   async exec(
     commandOrArgv: string | readonly [string, ...string[]],
-    opts: L3ExecOptions = {}
-  ): Promise<L3ExecResult> {
+    opts: OsSandboxExecOptions = {}
+  ): Promise<OsSandboxExecResult> {
     if (opts.signal?.aborted) {
       throw new HostAbortedError(opts.signal.reason);
     }
@@ -528,7 +532,7 @@ export class OsSandboxRuntime implements L3RuntimeLike {
       spawnCwd = hostWorkDir;
     }
 
-    return runL3Subprocess({
+    return runOsSandboxSubprocess({
       componentName: `os-sandbox:${this.driver}`,
       auditArgs: commandArgv,
       snapshotLabel: '__os_sandbox_atomic',

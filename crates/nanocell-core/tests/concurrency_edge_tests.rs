@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nanocell_core::{
-    ExecTier, NanocellRuntime, RuntimeConfig, SessionConfig, SessionExecRequest,
+    ExecRuntime, NanocellRuntime, RuntimeConfig, SessionConfig, SessionExecRequest,
 };
 
 fn toolbox_wasm_dir() -> Option<PathBuf> {
@@ -13,7 +13,7 @@ fn toolbox_wasm_dir() -> Option<PathBuf> {
 }
 
 #[tokio::test]
-async fn concurrent_mixed_tier_sessions_share_runtime_with_full_isolation() {
+async fn concurrent_mixed_runtime_sessions_share_runtime_with_full_isolation() {
     let Some(wasm_dir) = toolbox_wasm_dir() else {
         return;
     };
@@ -46,7 +46,7 @@ async fn concurrent_mixed_tier_sessions_share_runtime_with_full_isolation() {
                         code: format!(
                             "echo 'bash-{idx}' > /work/b.txt && cat /work/b.txt"
                         ),
-                        tier: ExecTier::Bash,
+                        runtime: ExecRuntime::Bash,
                         ..SessionExecRequest::default()
                     },
                     Vec::new(),
@@ -57,7 +57,7 @@ async fn concurrent_mixed_tier_sessions_share_runtime_with_full_isolation() {
                         code: format!(
                             "fs.writeFile('/work/j.txt', 'js-{idx}'); return fs.readFile('/work/j.txt');"
                         ),
-                        tier: ExecTier::Ts,
+                        runtime: ExecRuntime::Ts,
                         ..SessionExecRequest::default()
                     },
                     Vec::new(),
@@ -68,7 +68,7 @@ async fn concurrent_mixed_tier_sessions_share_runtime_with_full_isolation() {
                         code: format!(
                             "from pathlib import Path\nPath('/work/p.txt').write_text('py-{idx}')\nPath('/work/p.txt').read_text()"
                         ),
-                        tier: ExecTier::Py,
+                        runtime: ExecRuntime::Py,
                         ..SessionExecRequest::default()
                     },
                     Vec::new(),
@@ -113,7 +113,7 @@ async fn inline_crlf_shebang_preserves_stdin_args_and_creates_real_tmp() {
             SessionExecRequest {
                 code: "#!/usr/bin/env python3\r\nimport json\r\nprint(json.dumps({'in': stdin_text.strip(), 'args': argv[1:]}))\r\n".to_string(),
                 args: vec!["one".to_string(), "two three".to_string(), "it's".to_string()],
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 ..SessionExecRequest::default()
             },
             b"piped-body\n".to_vec(),
@@ -171,7 +171,7 @@ async fn abort_handle_cancels_only_target_execution_and_emits_interpreter_escala
         session.exec(
             SessionExecRequest {
                 code: "while (true) {}".to_string(),
-                tier: ExecTier::Js,
+                runtime: ExecRuntime::Js,
                 env: BTreeMap::new(),
                 ..SessionExecRequest::default()
             },
@@ -181,7 +181,7 @@ async fn abort_handle_cancels_only_target_execution_and_emits_interpreter_escala
         session.exec(
             SessionExecRequest {
                 code: "python3 -c 'import sqlite3'".to_string(),
-                tier: ExecTier::Bash,
+                runtime: ExecRuntime::Bash,
                 ..SessionExecRequest::default()
             },
             Vec::new(),

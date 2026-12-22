@@ -4,7 +4,7 @@
  *
  * Usage:
  *   pnpm bench
- *   node scripts/bench.mjs [--no-l3] [--json]
+ *   node scripts/bench.mjs [--no-os] [--json]
  */
 import { execSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 const SELF = fileURLToPath(import.meta.url);
 const args = process.argv.slice(2);
 const memProbeArg = args.find((a) => a.startsWith('--mem-probe='));
-const disableL3 = args.includes('--no-l3') || process.env.NANOCELL_NO_L3 === '1';
+const disableOs = args.includes('--no-os') || process.env.NANOCELL_NO_OS === '1';
 const jsonOut = args.includes('--json');
 
 function mb(bytes) {
@@ -77,8 +77,8 @@ async function runMemProbe(mode) {
 
   const { createNanocell } = await import('../packages/core/dist/index.js');
 
-  if (mode === 'l2-only') {
-    const cell = createNanocell({ l3: false });
+  if (mode === 'core-bash') {
+    const cell = createNanocell({ os: false });
     cell.vfs.writeFile('/work/words.txt', 'banana\napple\ncherry\napple\nbanana\napple\n');
     for (let i = 0; i < 50; i++) {
       await cell.exec(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
@@ -89,8 +89,8 @@ async function runMemProbe(mode) {
     return;
   }
 
-  if (mode === 'l1-l2') {
-    const cell = createNanocell({ l3: false });
+  if (mode === 'core-full') {
+    const cell = createNanocell({ os: false });
     cell.vfs.writeFile('/work/words.txt', 'banana\napple\ncherry\napple\nbanana\napple\n');
     await cell.execJs(`const x: number = 21 * 2; fs.writeFile('/work/js.txt', String(x)); return x;`);
     await cell.execPy(`sum(x * x for x in range(10))`);
@@ -103,7 +103,7 @@ async function runMemProbe(mode) {
     return;
   }
 
-  if (mode === 'l1-l2-l3') {
+  if (mode === 'core-and-os') {
     const cell = createNanocell();
     await cell.execLinux('uname -s');
     const mem = captureMem();
@@ -128,7 +128,7 @@ function spawnMemProbe(mode, extraNodeArgs = []) {
 async function runSpeedBenchmarks() {
   const { createNanocell, NativeVfsAdapter } = await import('../packages/core/dist/index.js');
 
-  const cell = createNanocell({ l3: false });
+  const cell = createNanocell({ os: false });
   cell.vfs.writeFile('/work/words.txt', 'banana\napple\ncherry\napple\nbanana\napple\n');
   cell.vfs.writeFile(
     '/work/data.json',
@@ -141,71 +141,71 @@ async function runSpeedBenchmarks() {
     })
   );
 
-  // Warmup L1 JS, L1 Py, L2
+  // Warmup Core Sandbox (QuickJS, Monty, Brush + WASI)
   await cell.execJs(`const n: number = 6 * 7; return n;`);
   await cell.execPy(`sum(range(10))`);
   await cell.exec('echo warmup');
   await cell.exec(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
   await cell.exec(`jq -r '.items[] | select(.active) | .name' /work/data.json | rg 'item-2'`);
 
-  // 1. L1 QuickJS (TS)
-  const l1JsSamples = [];
+  // 1. Core Sandbox QuickJS (TS)
+  const jsSamples = [];
   for (let i = 0; i < 50; i++) {
     const t0 = performance.now();
     const r = await cell.execJs(`const x: number = ${i} * 2; return x;`);
-    if (r.exitCode !== 0) throw new Error(r.error ?? 'L1 JS failed');
-    l1JsSamples.push(performance.now() - t0);
+    if (r.exitCode !== 0) throw new Error(r.error ?? 'QuickJS failed');
+    jsSamples.push(performance.now() - t0);
   }
 
-  // 2. L1 Monty (Python 3)
-  const l1PySamples = [];
+  // 2. Core Sandbox Monty (Python 3)
+  const pySamples = [];
   for (let i = 0; i < 50; i++) {
     const t0 = performance.now();
     const r = await cell.execPy(`sum(x * x for x in range(20))`);
-    if (r.exitCode !== 0) throw new Error(r.error ?? 'L1 Py failed');
-    l1PySamples.push(performance.now() - t0);
+    if (r.exitCode !== 0) throw new Error(r.error ?? 'Monty failed');
+    pySamples.push(performance.now() - t0);
   }
 
-  // 3. L2 simple echo
-  const l2EchoSamples = [];
+  // 3. Core Sandbox Brush simple echo
+  const echoSamples = [];
   for (let i = 0; i < 100; i++) {
     const t0 = performance.now();
     const r = await cell.exec('echo hello');
     if (r.exitCode !== 0) throw new Error(r.stderr);
-    l2EchoSamples.push(performance.now() - t0);
+    echoSamples.push(performance.now() - t0);
   }
 
-  // 4. L2 4-stage Unix pipeline
-  const l2PipeSamples = [];
+  // 4. Core Sandbox Brush 4-stage Unix pipeline
+  const pipeSamples = [];
   for (let i = 0; i < 50; i++) {
     const t0 = performance.now();
     const r = await cell.exec(`cat /work/words.txt | sort | uniq -c | awk '{print $2 ":" $1}'`);
     if (r.exitCode !== 0) throw new Error(r.stderr);
-    l2PipeSamples.push(performance.now() - t0);
+    pipeSamples.push(performance.now() - t0);
   }
 
-  // 5. L2 jq + rg pipeline
-  const l2JqRgSamples = [];
+  // 5. Core Sandbox Brush jq + rg pipeline
+  const jqRgSamples = [];
   for (let i = 0; i < 50; i++) {
     const t0 = performance.now();
     const r = await cell.exec(
       `jq -r '.items[] | select(.active) | .name' /work/data.json | rg 'item-2'`
     );
     if (r.exitCode !== 0) throw new Error(r.stderr);
-    l2JqRgSamples.push(performance.now() - t0);
+    jqRgSamples.push(performance.now() - t0);
   }
 
-  // 6. L2 2 MiB zero-copy stdin -> wc -c
+  // 6. Core Sandbox 2 MiB zero-copy stdin -> wc -c
   const payload = Buffer.alloc(2 * 1024 * 1024, 0x61);
   await cell.exec('wc -c', { stdin: payload }); // warmup
-  const l2ZeroCopySamples = [];
+  const zeroCopySamples = [];
   for (let i = 0; i < 20; i++) {
     const t0 = performance.now();
     const r = await cell.exec('wc -c', { stdin: payload });
     if (r.exitCode !== 0) throw new Error(r.stderr);
-    l2ZeroCopySamples.push(performance.now() - t0);
+    zeroCopySamples.push(performance.now() - t0);
   }
-  const zeroCopyStats = stats(l2ZeroCopySamples);
+  const zeroCopyStats = stats(zeroCopySamples);
   const zeroCopyMiBPerSec = Number(((2 * 1000) / zeroCopyStats.avg).toFixed(0));
 
   // 7. Native Rust SQLite VFS operations
@@ -242,12 +242,12 @@ async function runSpeedBenchmarks() {
   vfs.close();
   await cell.close();
 
-  // 8. Optional L3 unkernel benchmark (if Node 24+ and not disabled)
-  let l3Bench = null;
+  // 8. Optional OS Sandbox (unkernel) benchmark (if Node 24+ and not disabled)
+  let osBench = null;
   const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10);
-  if (!disableL3 && nodeMajor >= 24) {
+  if (!disableOs && nodeMajor >= 24) {
     const jspiFlag = 'Suspending' in WebAssembly ? [] : ['--experimental-wasm-jspi'];
-    const l3Probe = spawnSync(
+    const osProbe = spawnSync(
       process.execPath,
       [
         ...jspiFlag,
@@ -256,7 +256,7 @@ async function runSpeedBenchmarks() {
         import { performance } from 'node:perf_hooks';
         import { createNanocell } from './packages/core/dist/index.js';
         const cell = createNanocell();
-        if (!cell.l3Available) { console.log('null'); process.exit(0); }
+        if (!cell.osAvailable) { console.log('null'); process.exit(0); }
         const tBoot = performance.now();
         await cell.execLinux('uname -s');
         const coldBootMs = Number((performance.now() - tBoot).toFixed(1));
@@ -275,28 +275,28 @@ async function runSpeedBenchmarks() {
       ],
       { encoding: 'utf8', timeout: 60_000 }
     );
-    if (l3Probe.status === 0) {
-      const last = l3Probe.stdout.trim().split('\n').pop();
+    if (osProbe.status === 0) {
+      const last = osProbe.stdout.trim().split('\n').pop();
       if (last && last !== 'null') {
-        l3Bench = JSON.parse(last);
+        osBench = JSON.parse(last);
       }
     }
   }
 
   return {
-    l1QuickJsTs: stats(l1JsSamples),
-    l1MontyPy: stats(l1PySamples),
-    l2Echo: stats(l2EchoSamples),
-    l2Pipeline4Stage: stats(l2PipeSamples),
-    l2JqRg: stats(l2JqRgSamples),
-    l2ZeroCopy2MiB: { ...zeroCopyStats, mibPerSec: zeroCopyMiBPerSec },
+    quickJsTs: stats(jsSamples),
+    montyPy: stats(pySamples),
+    bashEcho: stats(echoSamples),
+    bashPipeline4Stage: stats(pipeSamples),
+    bashJqRg: stats(jqRgSamples),
+    bashZeroCopy2MiB: { ...zeroCopyStats, mibPerSec: zeroCopyMiBPerSec },
     vfsNativeSqlite: {
       write500x1KiBMs: vfsWriteMs,
       read500x1KiBMs: vfsReadMs,
       snapshot500Ms: vfsSnapMs,
       rollback500Ms: vfsRollbackMs,
     },
-    l3Unkernel: l3Bench,
+    osUnkernel: osBench,
   };
 }
 
@@ -311,9 +311,9 @@ const jspiFlag = 'Suspending' in WebAssembly ? [] : ['--experimental-wasm-jspi']
 const speed = await runSpeedBenchmarks();
 const memory = {
   baselineNode: spawnMemProbe('baseline'),
-  l2Only: spawnMemProbe('l2-only'),
-  l1AndL2: spawnMemProbe('l1-l2'),
-  l1L2L3: !disableL3 && nodeMajor >= 24 ? spawnMemProbe('l1-l2-l3', jspiFlag) : null,
+  coreBashOnly: spawnMemProbe('core-bash'),
+  coreFull: spawnMemProbe('core-full'),
+  coreAndOs: !disableOs && nodeMajor >= 24 ? spawnMemProbe('core-and-os', jspiFlag) : null,
 };
 
 const env = {
@@ -330,29 +330,29 @@ if (jsonOut) {
 console.log(`\n=== Nanocell Benchmarks (${env.cpu} · ${env.platform} · Node ${env.node}) ===\n`);
 console.log('Execution Speed:');
 console.log(
-  `  L1 QuickJS (TS compute)            avg=${speed.l1QuickJsTs.avg}ms  p50=${speed.l1QuickJsTs.p50}ms  p95=${speed.l1QuickJsTs.p95}ms`
+  `  Core QuickJS (TS compute)            avg=${speed.quickJsTs.avg}ms  p50=${speed.quickJsTs.p50}ms  p95=${speed.quickJsTs.p95}ms`
 );
 console.log(
-  `  L1 Monty (Python 3)                avg=${speed.l1MontyPy.avg}ms  p50=${speed.l1MontyPy.p50}ms  p95=${speed.l1MontyPy.p95}ms`
+  `  Core Monty (Python 3)                avg=${speed.montyPy.avg}ms  p50=${speed.montyPy.p50}ms  p95=${speed.montyPy.p95}ms`
 );
 console.log(
-  `  L2 Brush (echo hello)              avg=${speed.l2Echo.avg}ms  p50=${speed.l2Echo.p50}ms  p95=${speed.l2Echo.p95}ms`
+  `  Core Brush (echo hello)              avg=${speed.bashEcho.avg}ms  p50=${speed.bashEcho.p50}ms  p95=${speed.bashEcho.p95}ms`
 );
 console.log(
-  `  L2 Brush (4-stage Unix pipeline)   avg=${speed.l2Pipeline4Stage.avg}ms  p50=${speed.l2Pipeline4Stage.p50}ms  p95=${speed.l2Pipeline4Stage.p95}ms`
+  `  Core Brush (4-stage Unix pipeline)   avg=${speed.bashPipeline4Stage.avg}ms  p50=${speed.bashPipeline4Stage.p50}ms  p95=${speed.bashPipeline4Stage.p95}ms`
 );
 console.log(
-  `  L2 Brush (jq + rg pipeline)        avg=${speed.l2JqRg.avg}ms  p50=${speed.l2JqRg.p50}ms  p95=${speed.l2JqRg.p95}ms`
+  `  Core Brush (jq + rg pipeline)        avg=${speed.bashJqRg.avg}ms  p50=${speed.bashJqRg.p50}ms  p95=${speed.bashJqRg.p95}ms`
 );
 console.log(
-  `  L2 Zero-copy 2 MiB stdin -> wc -c  avg=${speed.l2ZeroCopy2MiB.avg}ms  (~${speed.l2ZeroCopy2MiB.mibPerSec} MiB/s)`
+  `  Core Zero-copy 2 MiB stdin -> wc -c  avg=${speed.bashZeroCopy2MiB.avg}ms  (~${speed.bashZeroCopy2MiB.mibPerSec} MiB/s)`
 );
 console.log(
-  `  Native SQLite VFS (500 x 1 KiB)    write=${speed.vfsNativeSqlite.write500x1KiBMs}ms  read=${speed.vfsNativeSqlite.read500x1KiBMs}ms  snapshot=${speed.vfsNativeSqlite.snapshot500Ms}ms  rollback=${speed.vfsNativeSqlite.rollback500Ms}ms`
+  `  Native SQLite VFS (500 x 1 KiB)      write=${speed.vfsNativeSqlite.write500x1KiBMs}ms  read=${speed.vfsNativeSqlite.read500x1KiBMs}ms  snapshot=${speed.vfsNativeSqlite.snapshot500Ms}ms  rollback=${speed.vfsNativeSqlite.rollback500Ms}ms`
 );
-if (speed.l3Unkernel) {
+if (speed.osUnkernel) {
   console.log(
-    `  L3 unkernel (Wasm-Linux, optional) coldBoot=${speed.l3Unkernel.coldBootMs}ms  warmExec=${speed.l3Unkernel.warmAvgMs}ms (p50=${speed.l3Unkernel.warmP50Ms}ms)`
+    `  OS Sandbox (unkernel Wasm-Linux)     coldBoot=${speed.osUnkernel.coldBootMs}ms  warmExec=${speed.osUnkernel.warmAvgMs}ms (p50=${speed.osUnkernel.warmP50Ms}ms)`
   );
 }
 
@@ -363,15 +363,15 @@ const fmtMem = (m) => {
 
 console.log('\nMemory Footprint (isolated processes):');
 if (memory.baselineNode) {
-  console.log(`  Node.js baseline                   ${fmtMem(memory.baselineNode)}`);
+  console.log(`  Node.js baseline                     ${fmtMem(memory.baselineNode)}`);
 }
-if (memory.l2Only) {
-  console.log(`  L2 Wasmtime 51 (after 50 pipes)    ${fmtMem(memory.l2Only)}`);
+if (memory.coreBashOnly) {
+  console.log(`  Core Wasmtime 51 (after 50 pipes)    ${fmtMem(memory.coreBashOnly)}`);
 }
-if (memory.l1AndL2) {
-  console.log(`  L1 + L2 (QuickJS + Monty + Brush)  ${fmtMem(memory.l1AndL2)}`);
+if (memory.coreFull) {
+  console.log(`  Core Sandbox (QuickJS+Monty+Brush)   ${fmtMem(memory.coreFull)}`);
 }
-if (memory.l1L2L3) {
-  console.log(`  Full L1 + L2 + L3 (unkernel Debian)  ${fmtMem(memory.l1L2L3)}`);
+if (memory.coreAndOs) {
+  console.log(`  Core + OS Sandbox (unkernel Debian)  ${fmtMem(memory.coreAndOs)}`);
 }
 console.log('');

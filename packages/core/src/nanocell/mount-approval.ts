@@ -184,7 +184,7 @@ function parseMountCommandArgs(args: string[]): ParsedMountArgs {
   };
 }
 
-/** Create the `nanocell-mount` HostCommandBus CLI handler for L2/L3 shells. */
+/** Create the `nanocell-mount` HostCommandBus CLI handler for Core Sandbox and OS Sandbox shells. */
 export function createMountCommandHandler(
   requestMount: (req: MountRequestOptions) => Promise<MountRequestOutcome>,
   listMounts: () => HostMountInfo[],

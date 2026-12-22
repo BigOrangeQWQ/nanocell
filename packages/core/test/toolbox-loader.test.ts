@@ -105,7 +105,7 @@ commands = ["pdf"]
 `
     );
 
-    const cell = createNanocell({ l3: false });
+    const cell = createNanocell({ os: false });
     expect(() => cell.loadToolbox(badDir)).toThrow(/SHA-256 mismatch/);
 
     // Attempting to override protected core shell commands must be rejected by default
@@ -150,13 +150,13 @@ commands = ["escape"]
       };
 
       const presetCell = createNanocell({
-        l3: false,
+        os: false,
         timezone: 'Asia/Shanghai',
         env: { APP_STAGE: 'office-test' },
         use: [toolbox(OFFICE_PKG_DIR, { preset: 'docs' })],
       });
       const composedCell = createNanocell({
-        l3: false,
+        os: false,
         use: [
           toolbox(OFFICE_PKG_DIR, { include: ['pdf'] }),
           enableTypst && toolbox(TYPST_PKG_DIR),
@@ -164,32 +164,32 @@ commands = ["escape"]
           undefined,
         ],
       }).use(customPlugin);
-      const plainCell = createNanocell({ l3: false });
+      const plainCell = createNanocell({ os: false });
 
       try {
         // 1. Preset-loaded cell (`office` preset=docs) works and inherits env + timezone
         const resOk = await presetCell.exec(
           'pdf --help >/dev/null && echo "PDF=OK APP=$APP_STAGE TZ=$TZ"',
-          { tier: 'l2' }
+          { runtime: 'bash' }
         );
         expect(resOk.exitCode).toBe(0);
         expect(resOk.stdout.trim()).toBe('PDF=OK APP=office-test TZ=Asia/Shanghai');
 
         // Excluded from preset='docs' (`chart`) is NOT loaded
-        const resChart = await presetCell.exec('chart --help', { tier: 'l2' });
+        const resChart = await presetCell.exec('chart --help', { runtime: 'bash' });
         expect(resChart.exitCode).toBe(127);
 
         // 2. Functionally composed cell runs `pdf`, skips falsy `enableTypst && ...`, and runs custom plugin
         const resComposed = await composedCell.exec(
           'pdf --help >/dev/null && cat /work/plugin-marker.txt',
-          { tier: 'l2' }
+          { runtime: 'bash' }
         );
         expect(resComposed.exitCode).toBe(0);
         expect(resComposed.stdout.trim()).toBe('from-plugin');
-        expect((await composedCell.exec('typst --help', { tier: 'l2' })).exitCode).toBe(127);
+        expect((await composedCell.exec('typst --help', { runtime: 'bash' })).exitCode).toBe(127);
 
         // 3. Sibling cell without plugins stays isolated and does NOT see `pdf`
-        const resPlain = await plainCell.exec('pdf --help', { tier: 'l2' });
+        const resPlain = await plainCell.exec('pdf --help', { runtime: 'bash' });
         expect(resPlain.exitCode).toBe(127);
       } finally {
         await presetCell.close();

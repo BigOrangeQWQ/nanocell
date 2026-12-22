@@ -6,30 +6,32 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   HostTimeoutError,
-  L3UnavailableError,
+  MemoryVfs,
+  OsSandboxUnavailableError,
   createNanocell,
-  selectShellTier,
+  resolveOsSandboxBackend,
+  selectShellRuntime,
 } from '../src/index.js';
 
-// Keep the suite hermetic and fast: L3 tests run on unkernel's bundled base shell instead of
+// Keep the suite hermetic and fast: OS Sandbox tests run on unkernel's bundled base shell instead of
 // downloading the default ~74 MiB Debian image. The Debian default is covered by
-// `NANOCELL_TEST_L3_IMAGE=1` (see @nanocell/runtime-wasm-os tests).
-process.env.NANOCELL_L3_DISTRO = 'busybox';
+// `NANOCELL_TEST_OS_IMAGE=1` (see @nanocell/runtime-wasm-os tests).
+process.env.NANOCELL_OS_DISTRO = 'busybox';
 
-const supportsL3 =
+const supportsOsSandbox =
   Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24 &&
   'Suspending' in WebAssembly;
 
-describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)', () => {
-  it.runIf(supportsL3)(
-    'collaborates seamlessly across L1 (PTC) -> L2 -> L3 (HostCommandBus) on identical /work/* paths',
+describe('@nanocell/core End-to-End (Core Sandbox + OS Sandbox)', () => {
+  it.runIf(supportsOsSandbox)(
+    'collaborates seamlessly across Core Sandbox (PTC + Bash/WASI) -> OS Sandbox (HostCommandBus) on identical /work/* paths',
     async () => {
       await using cell = createNanocell();
 
-      // Structured L1 PTC tool for QuickJS/Monty + Shell CLI tool on HostCommandBus for L2/L3!
+      // Structured Core Sandbox PTC tool for QuickJS/Monty + Shell CLI tool on HostCommandBus for Bash/OS!
       cell.ptc.register({
         name: 'sign_tag',
-        description: 'Sign a tier tag structurally',
+        description: 'Sign a runtime tag structurally',
         parameters: {
           type: 'object',
           properties: { tag: { type: 'string' } },
@@ -42,8 +44,8 @@ describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)',
         stdout: `SIG[${req.args.join('-')}]\n`,
       }));
 
-      // 1. L1 (QuickJS TS): generate structured data + invoke PTC
-      const l1 = await cell.exec(
+      // 1. Core Sandbox QuickJS TS: generate structured data + invoke PTC
+      const tsRes = await cell.exec(
         `
         interface Record { item: string; score: number }
         const rows: Record[] = [
@@ -52,58 +54,58 @@ describe('@nanocell/core End-to-End (L1 QuickJS + L2 Brush/RIIR + L3 unkernel)',
           { item: 'alpha', score: 88 },
           { item: 'beta', score: 70 },
         ];
-        const sig = await ptc.sign_tag({ tag: 'L1' });
+        const sig = await ptc.sign_tag({ tag: 'TS' });
         fs.writeFile('/work/raw.json', JSON.stringify({ sig: (sig.data as { sig: string }).sig, rows }));
         return rows.length;
         `,
-        { tier: 'l1' }
+        { runtime: 'ts' }
       );
-      expect(l1.tier).toBe('l1');
-      expect(l1.exitCode).toBe(0);
-      expect(l1.value).toBe(4);
-      // L3 VM must STILL be dormant after L1
-      expect(cell.l3Booted).toBe(false);
+      expect(tsRes.runtime).toBe('ts');
+      expect(tsRes.exitCode).toBe(0);
+      expect(tsRes.value).toBe(4);
+      // OS Sandbox VM must STILL be dormant after QuickJS
+      expect(cell.osBooted).toBe(false);
 
-      // 2. L2 (Brush + RIIR jq/sort/uniq/awk + HostCommandBus): stays on L2 (`tier: 'auto'`)
-      const l2 = await cell.exec(`
+      // 2. Core Sandbox Bash + WASI toolbox + HostCommandBus: stays in Core Sandbox (`runtime: 'auto'`)
+      const bashRes = await cell.exec(`
         jq -r '.rows[] | select(.score >= 70) | .item' /work/raw.json | sort | uniq -c | awk '{print $1 ":" $2}' > /work/top.txt
-        sign-tag L2 >> /work/top.txt
+        sign-tag BASH >> /work/top.txt
         cat /work/top.txt
       `);
-      expect(l2.tier).toBe('l2');
-      expect(l2.exitCode).toBe(0);
-      expect(l2.stdout).toBe('2:alpha\n1:beta\nSIG[L2]\n');
-      // Still zero L3 VM boot for fast L2 RIIR commands!
-      expect(cell.l3Booted).toBe(false);
+      expect(bashRes.runtime).toBe('bash');
+      expect(bashRes.exitCode).toBe(0);
+      expect(bashRes.stdout).toBe('2:alpha\n1:beta\nSIG[BASH]\n');
+      // Still zero OS Sandbox VM boot for fast Core Sandbox commands!
+      expect(cell.osBooted).toBe(false);
 
-      // 3. L3 (unkernel real Wasm-Linux): auto-routed because of `tar`!
+      // 3. OS Sandbox (unkernel real Wasm-Linux): auto-routed because of `uname`!
       // Reads /work/top.txt, archives it with real Linux tar+gzip, extracts it, and invokes `sign-tag`!
-      const l3 = await cell.exec(`
+      const osRes = await cell.exec(`
         uname -s
         tar -czf /work/bundle.tar.gz -C /work top.txt
         mkdir -p /work/extracted
         tar -xzf /work/bundle.tar.gz -C /work/extracted
         cat /work/extracted/top.txt
-        sign-tag L3
+        sign-tag OS
       `);
-      expect(l3.tier).toBe('l3');
-      expect(cell.l3Booted).toBe(true);
-      expect(l3.exitCode).toBe(0);
-      expect(l3.stdout).toContain('Linux\n');
-      expect(l3.stdout).toContain('2:alpha\n1:beta\nSIG[L2]\n');
-      expect(l3.stdout).toContain('SIG[L3]\n');
+      expect(osRes.runtime).toBe('os');
+      expect(cell.osBooted).toBe(true);
+      expect(osRes.exitCode).toBe(0);
+      expect(osRes.stdout).toContain('Linux\n');
+      expect(osRes.stdout).toContain('2:alpha\n1:beta\nSIG[BASH]\n');
+      expect(osRes.stdout).toContain('SIG[OS]\n');
 
       // 4. Back in VFS / cell.fs: artifacts created inside Linux are immediately visible in SQLite VFS
       expect(cell.fs.exists('bundle.tar.gz')).toBe(true);
       expect(cell.fs.stat('bundle.tar.gz').size).toBeGreaterThan(20);
-      expect(cell.fs.readTextFile('extracted/top.txt')).toBe('2:alpha\n1:beta\nSIG[L2]\n');
+      expect(cell.fs.readTextFile('extracted/top.txt')).toBe('2:alpha\n1:beta\nSIG[BASH]\n');
       expect(cell.audit.byKind('ptc.call')).toHaveLength(1);
       expect(cell.audit.byKind('tool.call')).toHaveLength(2);
     },
     30_000
   );
 
-  it('triggers L1 QuickJS (`node`/`qjs`) and L1 Monty (`python3`) directly inside bash pipelines without booting L3', async () => {
+  it('triggers Core Sandbox QuickJS (`node`/`qjs`) and Monty (`python3`) directly inside bash pipelines without booting OS Sandbox', async () => {
     await using cell = createNanocell({
       policy: {
         rules: [{ prefix: '/work/secrets', access: 'deny' }],
@@ -143,8 +145,8 @@ print(f'py_sum={sum(nums)}')
       python3 -c 'from pathlib import Path; Path("/work/secrets/key.txt").read_text()' 2>/dev/null || echo "PY_DENY_OK"
     `);
 
-    expect(res.tier).toBe('l2');
-    expect(cell.l3Booted).toBe(false);
+    expect(res.runtime).toBe('bash');
+    expect(cell.osBooted).toBe(false);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain('===NODE_E===\n42\n');
     expect(res.stdout).toContain('===NODE_P===\n3\n');
@@ -159,22 +161,22 @@ print(f'py_sum={sum(nums)}')
     expect(cell.fs.readTextFile('py_sum.txt')).toBe('60');
   });
 
-  it.runIf(supportsL3)(
-    'escalates unknown L2 commands automatically to L3 when tier is auto',
+  it.runIf(supportsOsSandbox)(
+    'escalates unknown Core Sandbox commands automatically to OS Sandbox when runtime is auto',
     async () => {
       await using cell = createNanocell();
-      // `busybox` is not registered in L2 RIIR toolbox and not in static regex -> L2 returns 127 -> auto-escalates to L3!
+      // `busybox` is not registered in the Core Sandbox toolbox and not in static regex -> bash returns 127 -> auto-escalates to OS Sandbox!
       const res = await cell.exec('busybox echo escalated-ok');
       expect(res.exitCode).toBe(0);
-      expect(res.tier).toBe('l3');
-      expect(res.escalatedFrom).toBe('l2');
+      expect(res.runtime).toBe('os');
+      expect(res.escalatedFrom).toBe('bash');
       expect(res.stdout.trim()).toBe('escalated-ok');
     },
     30_000
   );
 
-  it.runIf(supportsL3)(
-    'enforces identical PolicyVfs rules and atomic timeout rollback across L1, L2, and L3',
+  it.runIf(supportsOsSandbox)(
+    'enforces identical PolicyVfs rules and atomic timeout rollback across QuickJS, Bash, and OS Sandbox',
     async () => {
       await using cell = createNanocell({
         policy: {
@@ -190,46 +192,46 @@ print(f'py_sum={sum(nums)}')
         },
       });
 
-      // Policy blocked identically in L1
-      const l1Pol = await cell.exec(
+      // Policy blocked identically in QuickJS
+      const tsPol = await cell.exec(
         `
         let deny = false, ro = false;
         try { fs.readFile('/work/secrets/key.txt'); } catch { deny = true; }
         try { fs.writeFile('/work/ro/spec.txt', 'x'); } catch { ro = true; }
         return { deny, ro };
         `,
-        { tier: 'l1' }
+        { runtime: 'ts' }
       );
-      expect(l1Pol.value).toEqual({ deny: true, ro: true });
+      expect(tsPol.value).toEqual({ deny: true, ro: true });
 
-      // Policy blocked identically in L2
-      const l2Pol = await cell.exec(
+      // Policy blocked identically in Bash
+      const bashPol = await cell.exec(
         `
-        cat /work/secrets/key.txt 2>/dev/null || echo "L2_DENY"
-        echo bad > /work/ro/spec.txt 2>/dev/null || echo "L2_RO"
+        cat /work/secrets/key.txt 2>/dev/null || echo "BASH_DENY"
+        echo bad > /work/ro/spec.txt 2>/dev/null || echo "BASH_RO"
         `,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
-      expect(l2Pol.stdout).toContain('L2_DENY');
-      expect(l2Pol.stdout).toContain('L2_RO');
-      expect(l2Pol.stdout).not.toContain('SUPER_SECRET');
+      expect(bashPol.stdout).toContain('BASH_DENY');
+      expect(bashPol.stdout).toContain('BASH_RO');
+      expect(bashPol.stdout).not.toContain('SUPER_SECRET');
 
-      // Policy blocked identically in L3
-      const l3Pol = await cell.exec(
+      // Policy blocked identically in OS Sandbox
+      const osPol = await cell.exec(
         `
-        cat /work/secrets/key.txt 2>/dev/null || echo "L3_DENY"
-        echo bad > /work/ro/spec.txt 2>/dev/null || echo "L3_RO"
+        cat /work/secrets/key.txt 2>/dev/null || echo "OS_DENY"
+        echo bad > /work/ro/spec.txt 2>/dev/null || echo "OS_RO"
         `,
-        { tier: 'l3' }
+        { runtime: 'os' }
       );
-      expect(l3Pol.stdout).toContain('L3_DENY');
-      expect(l3Pol.stdout).toContain('L3_RO');
-      expect(l3Pol.stdout).not.toContain('SUPER_SECRET');
+      expect(osPol.stdout).toContain('OS_DENY');
+      expect(osPol.stdout).toContain('OS_RO');
+      expect(osPol.stdout).not.toContain('SUPER_SECRET');
 
-      // Atomic rollback on timeout in L1, L2, and L3
+      // Atomic rollback on timeout in QuickJS, Bash, and OS Sandbox
       await expect(
-        cell.exec(`fs.writeFile('/work/state.txt', 'l1-dirty'); while (true) {}`, {
-          tier: 'l1',
+        cell.exec(`fs.writeFile('/work/state.txt', 'ts-dirty'); while (true) {}`, {
+          runtime: 'ts',
           timeoutMs: 60,
           atomic: true,
         })
@@ -237,8 +239,8 @@ print(f'py_sum={sum(nums)}')
       expect(cell.fs.readTextFile('state.txt')).toBe('clean\n');
 
       await expect(
-        cell.exec('echo l2-dirty > /work/state.txt; sleep 3600', {
-          tier: 'l2',
+        cell.exec('echo bash-dirty > /work/state.txt; sleep 3600', {
+          runtime: 'bash',
           timeoutMs: 80,
           atomic: true,
         })
@@ -246,8 +248,8 @@ print(f'py_sum={sum(nums)}')
       expect(cell.fs.readTextFile('state.txt')).toBe('clean\n');
 
       await expect(
-        cell.exec('echo l3-dirty > /work/state.txt; sleep 30', {
-          tier: 'l3',
+        cell.exec('echo os-dirty > /work/state.txt; sleep 30', {
+          runtime: 'os',
           timeoutMs: 300,
           atomic: true,
         })
@@ -267,19 +269,19 @@ print(f'py_sum={sum(nums)}')
 
       await using cell = createNanocell({ hostDir });
 
-      // Edit with L1 QuickJS, then mutate with L2 Brush
+      // Edit with QuickJS, then mutate with Brush
       await cell.execJs(`
         const cfg = JSON.parse(fs.readFile('/work/config.json'));
         cfg.env = 'prod';
         fs.writeFile('/work/config.json', JSON.stringify(cfg) + '\\n');
       `);
-      const l2 = await cell.exec(`
+      const bashRes = await cell.exec(`
         rm /work/obsolete.txt
         echo "generated" > /work/out.txt
         jq -r .env /work/config.json
       `);
-      expect(l2.exitCode).toBe(0);
-      expect(l2.stdout.trim()).toBe('prod');
+      expect(bashRes.exitCode).toBe(0);
+      expect(bashRes.stdout.trim()).toBe('prod');
 
       // Real host directory is still completely untouched
       expect(fs.readFileSync(path.join(hostDir, 'config.json'), 'utf8')).toBe('{"env":"dev"}\n');
@@ -300,25 +302,25 @@ print(f'py_sum={sum(nums)}')
     }
   });
 
-  it('supports minimal deployment without L3 (`l3: false` or uninstalled `@nanocell/runtime-wasm-os`)', async () => {
-    // 1. Explicit runtime opt-out: `l3: false`
-    await using minimal = createNanocell({ l3: false });
-    expect(minimal.l3Available).toBe(false);
-    expect(minimal.l3Booted).toBe(false);
+  it('supports Core Sandbox only mode (`os: false` or uninstalled `@nanocell/runtime-wasm-os`)', async () => {
+    // 1. Explicit runtime opt-out: `os: false`
+    await using minimal = createNanocell({ os: false });
+    expect(minimal.osAvailable).toBe(false);
+    expect(minimal.osBooted).toBe(false);
 
-    // L1 JS/TS, L1 Python, and L2 Bash + RIIR all work normally
+    // Core Sandbox JS/TS, Python, and Bash + WASI toolbox all work normally
     const jsRes = await minimal.execJs('return 6 * 7;');
     expect(jsRes.value).toBe(42);
     const pyRes = await minimal.execPy('sum([10, 20, 12])');
     expect(pyRes.value).toBe(42);
 
-    // Heuristic L3 commands (like `uname`) stay on L2 instead of trying to boot unkernel
-    const autoUname = await minimal.exec('uname -s; echo still-l2');
-    expect(autoUname.tier).toBe('l2');
-    expect(autoUname.stdout).toContain('still-l2\n');
-    expect(minimal.l3Booted).toBe(false);
+    // Heuristic OS Sandbox commands (like `uname`) stay on Bash instead of trying to boot unkernel
+    const autoUname = await minimal.exec('uname -s; echo still-core');
+    expect(autoUname.runtime).toBe('bash');
+    expect(autoUname.stdout).toContain('still-core\n');
+    expect(minimal.osBooted).toBe(false);
 
-    // Pure-Rust WASI `find`, `tar -czf/-xzf`, and `strings` run natively on L2 without L3!
+    // Pure-Rust WASI `find`, `tar -czf/-xzf`, and `strings` run natively in Core Sandbox without OS Sandbox!
     minimal.vfs.mkdir('/work/sub', { recursive: true });
     minimal.vfs.writeFile('/work/sub/hello.txt', 'hello-tar-find\n');
     minimal.vfs.writeFile(
@@ -333,43 +335,43 @@ print(f'py_sum={sum(nums)}')
       tar -xzf /work/sub.tar.gz -C /work
       cat /work/sub/hello.txt
     `);
-    expect(findTar.tier).toBe('l2');
+    expect(findTar.runtime).toBe('bash');
     expect(findTar.exitCode).toBe(0);
     expect(findTar.stdout).toBe('/work/sub/hello.txt\nwasm-strings-ok\nhello-tar-find\n');
-    expect(minimal.l3Booted).toBe(false);
+    expect(minimal.osBooted).toBe(false);
 
-    // Unknown commands return L2's exit 127 directly without attempting L3 escalation
+    // Unknown commands return Bash exit 127 directly without attempting OS Sandbox escalation
     const missingCmd = await minimal.exec('busybox echo nope');
-    expect(missingCmd.tier).toBe('l2');
+    expect(missingCmd.runtime).toBe('bash');
     expect(missingCmd.exitCode).toBe(127);
     expect(missingCmd.escalatedFrom).toBeUndefined();
-    expect(minimal.l3Booted).toBe(false);
+    expect(minimal.osBooted).toBe(false);
 
-    // Explicit L3 requests fail fast with typed `L3UnavailableError` (`disabled`)
-    await expect(minimal.exec('uname -s', { tier: 'l3' })).rejects.toMatchObject({
-      name: 'L3UnavailableError',
+    // Explicit OS Sandbox requests fail fast with typed `OsSandboxUnavailableError` (`disabled`)
+    await expect(minimal.exec('uname -s', { runtime: 'os' })).rejects.toMatchObject({
+      name: 'OsSandboxUnavailableError',
       reason: 'disabled',
     });
-    await expect(minimal.execLinux('uname -s')).rejects.toBeInstanceOf(L3UnavailableError);
+    await expect(minimal.execLinux('uname -s')).rejects.toBeInstanceOf(OsSandboxUnavailableError);
 
-    // 2. Simulating a minimal npm install where `@nanocell/runtime-wasm-os` is not installed
+    // 2. Simulating an npm install where `@nanocell/runtime-wasm-os` is not installed
     await using noPkg = createNanocell({
-      l3: { moduleSpecifier: '@nanocell/not-installed-runtime-wasm-os' },
+      os: { moduleSpecifier: '@nanocell/not-installed-runtime-wasm-os' },
     });
-    expect(noPkg.l3Available).toBe(false);
-    const l2Only = await noPkg.exec('printf "b\\na\\n" | sort');
-    expect(l2Only.tier).toBe('l2');
-    expect(l2Only.stdout).toBe('a\nb\n');
+    expect(noPkg.osAvailable).toBe(false);
+    const coreOnly = await noPkg.exec('printf "b\\na\\n" | sort');
+    expect(coreOnly.runtime).toBe('bash');
+    expect(coreOnly.stdout).toBe('a\nb\n');
 
     await expect(noPkg.execLinux('uname -s')).rejects.toMatchObject({
-      name: 'L3UnavailableError',
+      name: 'OsSandboxUnavailableError',
       reason: 'not-installed',
     });
   });
 
-  it('provides virtual /dev/* devices, custom host devices, and streaming <(...)/(>(...)) process substitution on L2 without L3', async () => {
+  it('provides virtual /dev/* devices, custom host devices, and streaming <(...)/(>(...)) process substitution in Core Sandbox', async () => {
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       deviceOptions: { randomSeed: 42 },
     });
 
@@ -400,8 +402,8 @@ print(f'py_sum={sum(nums)}')
       cat <(echo in) > >(sed 's/in/OUT/')
     `);
 
-    expect(res.tier).toBe('l2');
-    expect(cell.l3Booted).toBe(false);
+    expect(res.runtime).toBe('bash');
+    expect(cell.osBooted).toBe(false);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain('0\n');
     expect(res.stdout).toContain('16\n');
@@ -416,8 +418,8 @@ print(f'py_sum={sum(nums)}')
     expect(res.stdout).toContain('OUT\n');
   });
 
-  it('supports advanced L2 Bash pipes (coproc, exec 3> >(), builtin loop SIGPIPE, xargs, gzip/gunzip/zcat) without L3', async () => {
-    await using cell = createNanocell({ l3: false });
+  it('supports advanced Core Sandbox Bash pipes (coproc, exec 3> >(), builtin loop SIGPIPE, xargs, gzip/gunzip/zcat)', async () => {
+    await using cell = createNanocell({ os: false });
     cell.registerTool('tag', (req) => ({
       exitCode: 0,
       stdout: `TAG(${req.args.join(',')})\n`,
@@ -458,8 +460,8 @@ print(f'py_sum={sum(nums)}')
       cat /work/g.txt
     `);
 
-    expect(res.tier).toBe('l2');
-    expect(cell.l3Booted).toBe(false);
+    expect(res.runtime).toBe('bash');
+    expect(cell.osBooted).toBe(false);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain('===SIGPIPE===\nloop-x\nloop-x\nloop-x\nPS=141 0\n');
     expect(res.stdout).toContain('===COPROC===\nHELLO-COPROC\n');
@@ -469,13 +471,13 @@ print(f'py_sum={sum(nums)}')
     expect(res.stdout).toContain('===GZIP===\ncompressed-pipe-ok\nfile-gz-ok\nfile-gz-ok\n');
   });
 
-  it('runs a full agent workflow using seedFiles, cell.fs, cell.mount({ ro }), cell.atomic(), L1 JS/Py, and L2 pipes', async () => {
+  it('runs a full agent workflow using seedFiles, cell.fs, cell.mount({ ro }), cell.atomic(), JS/Py, and Bash pipes', async () => {
     const refDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-e2e-ref-'));
     try {
       fs.writeFileSync(path.join(refDir, 'weights.json'), '{"alpha":3,"beta":5}\n');
 
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         policy: {
           rules: [
             { prefix: '/work/ro', access: 'ro' },
@@ -499,7 +501,7 @@ print(f'py_sum={sum(nums)}')
         'events.ndjson': '{"k":"alpha","n":2}\n{"k":"beta","n":4}\n{"k":"alpha","n":1}\n',
       });
 
-      // Successful multi-step atomic workflow combining L1 Py + L1 JS + L2 Bash + gzip
+      // Successful multi-step atomic workflow combining Python + JS + Bash + gzip
       const summary = await cell.atomic(async (tx) => {
         const py = await tx.execPy(`
 import json
@@ -536,7 +538,7 @@ totals
       expect(summary).toBe('v=1,sum=29');
       expect(cell.fs.exists('report.json.gz')).toBe(true);
 
-      // Failed atomic transaction rolls back changes across L1 + L2 cleanly
+      // Failed atomic transaction rolls back changes across JS + Bash cleanly
       await expect(
         cell.atomic(async (tx) => {
           tx.fs.writeFile('report.json', '{"corrupted":true}\n');
@@ -555,13 +557,13 @@ totals
     }
   });
 
-  it('provides du/df/chmod/tree/file/xxd/zip/unzip/which/sh/bash on L2 and mounts all L1/L2/L3 CLIs in read-only /usr/bin', async () => {
-    // 1. Router keeps zip/unzip on L2 even when L3 is available
-    expect(selectShellTier('zip -r out.zip dir && unzip -l out.zip', 'auto', { l3Available: true })).toBe('l2');
+  it('provides du/df/chmod/tree/file/xxd/zip/unzip/which/sh/bash in Core Sandbox and mounts all Core/OS CLIs in read-only /usr/bin', async () => {
+    // 1. Router keeps zip/unzip in Core Sandbox even when OS Sandbox is available
+    expect(selectShellRuntime('zip -r out.zip dir && unzip -l out.zip', 'auto', { osAvailable: true })).toBe('bash');
 
-    // 2. L1 + L2 sandbox (l3: false) mounts L1 & L2 CLIs in /usr/bin and omits L3-only CLIs
+    // 2. Core Sandbox only (`os: false`) mounts Core CLIs in /usr/bin and omits OS-only CLIs
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       files: {
         'notes.txt': 'hello nanocell\n',
         'sub/data.json': '{"ok":true}\n',
@@ -603,13 +605,13 @@ totals
     expect(binNames).not.toContain('apt');
     expect(binNames).not.toContain('ps');
 
-    // Stub metadata identifies backing tier(s)
-    expect(cell.fs.readTextFile('/usr/bin/node')).toContain('# tier: l1');
-    expect(cell.fs.readTextFile('/usr/bin/jq')).toContain('# tier: l2');
-    expect(cell.fs.readTextFile('/usr/bin/curl')).toContain('# tier: l2');
-    expect(cell.fs.readTextFile('/usr/bin/git')).toContain('# tier: l2');
-    expect(cell.fs.readTextFile('/usr/bin/python3')).toContain('# tier: l1, l2');
-    expect(cell.fs.readTextFile('/usr/bin/my-custom-cli')).toContain('# tier: l2');
+    // Stub metadata identifies backing runtime(s)
+    expect(cell.fs.readTextFile('/usr/bin/node')).toContain('# runtime: core');
+    expect(cell.fs.readTextFile('/usr/bin/jq')).toContain('# runtime: core');
+    expect(cell.fs.readTextFile('/usr/bin/curl')).toContain('# runtime: core');
+    expect(cell.fs.readTextFile('/usr/bin/git')).toContain('# runtime: core');
+    expect(cell.fs.readTextFile('/usr/bin/python3')).toContain('# runtime: core');
+    expect(cell.fs.readTextFile('/usr/bin/my-custom-cli')).toContain('# runtime: core');
 
     // /usr/bin is strictly read-only and does not pollute snapshot diffs
     expect(() => cell.fs.writeFile('/usr/bin/evil', 'nope')).toThrow();
@@ -634,7 +636,7 @@ totals
       my-custom-cli a b
       if touch /usr/bin/nope 2>/dev/null; then echo "WRITABLE_BUG"; exit 1; else echo "RO_OK"; fi
     `);
-    expect(res.tier).toBe('l2');
+    expect(res.runtime).toBe('bash');
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain('/usr/bin/node\n/usr/bin/jq\n/usr/bin/unzip\n/usr/bin/bash\n/usr/bin/my-custom-cli\n');
     expect(res.stdout).toContain('application/json\n');
@@ -647,59 +649,59 @@ totals
     const diffs = cell.diff(snap.id);
     expect(diffs.some((d) => d.path.startsWith('/usr/bin'))).toBe(false);
 
-    // 3. L3-enabled sandbox advertises L3 distro CLIs in /usr/bin lazily without booting L3
-    const mockL3Factory = async () => ({
+    // 3. OS Sandbox enabled sandbox advertises OS distro CLIs in /usr/bin lazily without booting OS Sandbox
+    const mockOsFactory = async () => ({
       booted: false,
       exec: async () => ({ exitCode: 0, signal: null, stdout: '', stderr: '', durationMs: 1 }),
       stop: async () => {},
     });
     await using debianCell = createNanocell({
-      l3: { distro: 'debian', factory: mockL3Factory },
+      os: { distro: 'debian', factory: mockOsFactory },
     });
-    expect(debianCell.l3Booted).toBe(false);
+    expect(debianCell.osBooted).toBe(false);
     const debianBins = debianCell.fs.listDir('/usr/bin').map((e) => e.name);
     expect(debianBins).toContain('apt');
     expect(debianBins).toContain('curl');
     expect(debianBins).toContain('git');
     expect(debianBins).toContain('node');
     expect(debianBins).toContain('unzip');
-    expect(debianCell.fs.readTextFile('/usr/bin/git')).toContain('# tier: l2, l3');
-    expect(debianCell.fs.readTextFile('/usr/bin/curl')).toContain('# tier: l2, l3');
-    expect(debianCell.fs.readTextFile('/usr/bin/apt')).toContain('# tier: l3');
-    expect(debianCell.l3Booted).toBe(false);
+    expect(debianCell.fs.readTextFile('/usr/bin/git')).toContain('# runtime: core, os');
+    expect(debianCell.fs.readTextFile('/usr/bin/curl')).toContain('# runtime: core, os');
+    expect(debianCell.fs.readTextFile('/usr/bin/apt')).toContain('# runtime: os');
+    expect(debianCell.osBooted).toBe(false);
 
     await using alpineCell = createNanocell({
-      l3: { distro: 'alpine', factory: mockL3Factory },
+      os: { distro: 'alpine', factory: mockOsFactory },
     });
     const alpineBins = alpineCell.fs.listDir('/usr/bin').map((e) => e.name);
     expect(alpineBins).toContain('apk');
     expect(alpineBins).toContain('git');
     expect(alpineBins).not.toContain('apt');
-    expect(alpineCell.l3Booted).toBe(false);
+    expect(alpineCell.osBooted).toBe(false);
   });
 
-  it('runs curl and read-only git in L2 and automatically escalates unsupported invocations to L3 with snapshot rollback', async () => {
-    // 1. Router keeps curl and read-only git on L2, while routing write/network git directly to L3
-    expect(selectShellTier('curl -s https://example.com', 'auto', { l3Available: true })).toBe('l2');
-    expect(selectShellTier('git status -s && git log --oneline', 'auto', { l3Available: true })).toBe('l2');
-    expect(selectShellTier('git diff HEAD~1', 'auto', { l3Available: true })).toBe('l2');
-    expect(selectShellTier('git grep -n foo && git show-ref --heads && git for-each-ref', 'auto', { l3Available: true })).toBe('l2');
-    expect(selectShellTier('git symbolic-ref --short HEAD && git describe --tags --always', 'auto', { l3Available: true })).toBe('l2');
-    expect(selectShellTier('git shortlog -sn && git diff-tree --name-only -r HEAD && git merge-base main feat', 'auto', { l3Available: true })).toBe('l2');
-    expect(selectShellTier('git merge feat', 'auto', { l3Available: true })).toBe('l3');
-    expect(selectShellTier('git commit -m "hi"', 'auto', { l3Available: true })).toBe('l3');
-    expect(selectShellTier('git push origin main', 'auto', { l3Available: true })).toBe('l3');
+  it('runs curl and read-only git in Core Sandbox and automatically escalates unsupported invocations to OS Sandbox with snapshot rollback', async () => {
+    // 1. Router keeps curl and read-only git in Core Sandbox, while routing write/network git directly to OS Sandbox
+    expect(selectShellRuntime('curl -s https://example.com', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('git status -s && git log --oneline', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('git diff HEAD~1', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('git grep -n foo && git show-ref --heads && git for-each-ref', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('git symbolic-ref --short HEAD && git describe --tags --always', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('git shortlog -sn && git diff-tree --name-only -r HEAD && git merge-base main feat', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('git merge feat', 'auto', { osAvailable: true })).toBe('os');
+    expect(selectShellRuntime('git commit -m "hi"', 'auto', { osAvailable: true })).toBe('os');
+    expect(selectShellRuntime('git push origin main', 'auto', { osAvailable: true })).toBe('os');
 
-    // 2. Start a local HTTP server for L2 curl verification
+    // 2. Start a local HTTP server for Core Sandbox curl verification
     const server = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end(`HELLO_L2_CURL:${req.method}:${req.url}\n`);
+      res.end(`HELLO_CORE_CURL:${req.method}:${req.url}\n`);
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
 
-    // 3. Create a real temporary git repo so L2 gitoxide can inspect it and trigger L3 fallback
+    // 3. Create a real temporary git repo so Core Sandbox gitoxide can inspect it and trigger OS fallback
     const gitRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-core-git-'));
     const gitEnv = {
       ...process.env,
@@ -713,17 +715,17 @@ totals
     execFileSync('git', ['add', 'checkpoint.txt'], { cwd: gitRepoDir, env: gitEnv });
     execFileSync('git', ['commit', '-m', 'init repo'], { cwd: gitRepoDir, env: gitEnv });
 
-    // 4. Create a mock L3 runtime to verify seamless L2 -> L3 escalation + VFS rollback
-    const l3Calls: string[] = [];
-    const mockL3Factory = async () => ({
+    // 4. Create a mock OS Sandbox runtime to verify seamless Core -> OS escalation + VFS rollback
+    const osCalls: string[] = [];
+    const mockOsFactory = async () => ({
       booted: true,
       exec: async (cmd: string | readonly [string, ...string[]]) => {
         const text = Array.isArray(cmd) ? cmd.join(' ') : String(cmd);
-        l3Calls.push(text);
+        osCalls.push(text);
         return {
           exitCode: 0,
           signal: null,
-          stdout: `L3_HANDLED:${text}\n`,
+          stdout: `OS_HANDLED:${text}\n`,
           stderr: '',
           durationMs: 1,
         };
@@ -734,43 +736,43 @@ totals
     try {
       await using cell = createNanocell({
         hostDir: gitRepoDir,
-        l3: { factory: mockL3Factory },
+        os: { factory: mockOsFactory },
       });
 
-      // Normal HTTP GET stays completely in L2 (0 L3 calls!)
+      // Normal HTTP GET stays completely in Core Sandbox (0 OS calls!)
       const okCurl = await cell.exec(`curl -s http://127.0.0.1:${port}/ping`);
-      expect(okCurl.tier).toBe('l2');
+      expect(okCurl.runtime).toBe('bash');
       expect(okCurl.exitCode).toBe(0);
-      expect(okCurl.stdout).toBe('HELLO_L2_CURL:GET:/ping\n');
-      expect(l3Calls).toHaveLength(0);
+      expect(okCurl.stdout).toBe('HELLO_CORE_CURL:GET:/ping\n');
+      expect(osCalls).toHaveLength(0);
 
-      // Unsupported curl option (--proxy) mutates file first, fails in L2, rolls back VFS, and escalates to L3!
+      // Unsupported curl option (--proxy) mutates file first, fails in Core Sandbox, rolls back VFS, and escalates to OS Sandbox!
       const fallbackCurl = await cell.exec(
         `echo dirty > checkpoint.txt && curl --proxy http://127.0.0.1:9999 http://127.0.0.1:${port}/ping`
       );
-      expect(fallbackCurl.tier).toBe('l3');
-      expect(fallbackCurl.escalatedFrom).toBe('l2');
+      expect(fallbackCurl.runtime).toBe('os');
+      expect(fallbackCurl.escalatedFrom).toBe('bash');
       expect(fallbackCurl.exitCode).toBe(0);
-      expect(fallbackCurl.stdout).toContain('L3_HANDLED:');
+      expect(fallbackCurl.stdout).toContain('OS_HANDLED:');
       expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
 
-      // Read-only git commands stay in L2 (gitoxide WASI 0.3)
+      // Read-only git commands stay in Core Sandbox (gitoxide WASI 0.3)
       const gitRead = await cell.exec('git --version && git log --oneline -n 1 && git branch');
-      expect(gitRead.tier).toBe('l2');
+      expect(gitRead.runtime).toBe('bash');
       expect(gitRead.exitCode).toBe(0);
       expect(gitRead.stdout).toContain('nanocell-gitoxide');
       expect(gitRead.stdout).toContain('init repo');
       expect(gitRead.stdout).toContain('* main');
 
-      // Unsupported git write-flag (`git branch -d foo` starts in L2 because `branch` can be read-only)
-      // hits L2 sentinel -> rolls back VFS -> automatically escalates to L3!
+      // Unsupported git write-flag (`git branch -d foo` starts in Core Sandbox because `branch` can be read-only)
+      // hits sentinel -> rolls back VFS -> automatically escalates to OS Sandbox!
       const fallbackGit = await cell.exec(
         `echo dirty > checkpoint.txt && git branch -d feature-x`
       );
-      expect(fallbackGit.tier).toBe('l3');
-      expect(fallbackGit.escalatedFrom).toBe('l2');
+      expect(fallbackGit.runtime).toBe('os');
+      expect(fallbackGit.escalatedFrom).toBe('bash');
       expect(fallbackGit.exitCode).toBe(0);
-      expect(fallbackGit.stdout).toContain('L3_HANDLED:');
+      expect(fallbackGit.stdout).toContain('OS_HANDLED:');
       expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -778,27 +780,27 @@ totals
     }
   });
 
-  it.runIf(supportsL3)(
-    'rolls back partial VFS writes on L1 Monty/QuickJS unsupported features and handles real L3 fallback gracefully',
+  it.runIf(supportsOsSandbox)(
+    'rolls back partial VFS writes on Monty/QuickJS unsupported features and handles real OS Sandbox fallback gracefully',
     async () => {
       await using cell = createNanocell({
         files: { 'checkpoint.txt': 'clean\n' },
       });
 
       // Monty hits ModuleNotFoundError on `import sqlite3` after mutating /work/checkpoint.txt.
-      // Nanocell rolls back the partial write before escalating to L3 (and if the minimal L3 image
+      // Nanocell rolls back the partial write before escalating to OS Sandbox (and if the minimal OS image
       // has no python3 binary, cleanly preserves the original Monty error without leaving dirty VFS state).
       const pyRes = await cell.exec(
         `from pathlib import Path\nPath('/work/checkpoint.txt').write_text('dirty')\nimport sqlite3\n`,
-        { tier: 'py' }
+        { runtime: 'py' }
       );
       expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
-      expect(cell.l3Booted).toBe(true);
-      if (pyRes.tier === 'l3') {
+      expect(cell.osBooted).toBe(true);
+      if (pyRes.runtime === 'os') {
         expect(pyRes.escalatedFrom).toBe('py');
         expect(pyRes.exitCode).toBe(0);
       } else {
-        expect(pyRes.tier).toBe('py');
+        expect(pyRes.runtime).toBe('py');
         expect(pyRes.exitCode).toBe(1);
         expect(pyRes.error).toContain('ModuleNotFoundError');
       }
@@ -806,18 +808,57 @@ totals
       // QuickJS hits unsupported Node built-in `node:os` after mutating /work/checkpoint.txt -> rolled back cleanly.
       const jsRes = await cell.exec(
         `fs.writeFile('/work/checkpoint.txt', 'dirty'); return require('node:os').platform();`,
-        { tier: 'l1' }
+        { runtime: 'ts' }
       );
       expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
-      if (jsRes.tier === 'l3') {
-        expect(jsRes.escalatedFrom).toBe('l1');
+      if (jsRes.runtime === 'os') {
+        expect(jsRes.escalatedFrom).toBe('ts');
         expect(jsRes.exitCode).toBe(0);
       } else {
-        expect(jsRes.tier).toBe('l1');
+        expect(jsRes.runtime).toBe('ts');
         expect(jsRes.exitCode).toBe(1);
         expect(jsRes.error).toContain('node:os');
       }
     },
     30_000
   );
+
+  it('validates runtime/os.backend, enforces directive word boundaries, supports runtime js, and preserves defaults on JS VFS fallback', async () => {
+    // 1. Router word-boundary checks & invalid runtime/backend rejection
+    expect(selectShellRuntime('#!osascript\necho hi', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('#!coreutils\necho hi', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('# @runtime osascript\necho hi', 'auto', { osAvailable: true })).toBe('bash');
+    expect(selectShellRuntime('#!os\necho hi', 'auto', { osAvailable: true })).toBe('os');
+    expect(selectShellRuntime('# @runtime os\necho hi', 'auto', { osAvailable: true })).toBe('os');
+    expect(() => selectShellRuntime('echo hi', 'l3' as never)).toThrow(/Invalid runtime/);
+    expect(() => resolveOsSandboxBackend('l3' as never)).toThrow(/Invalid OS Sandbox backend/);
+
+    // 2. Explicit `runtime: 'js'` and invalid runtime rejection on `cell.exec`
+    await using cell = createNanocell({ os: false });
+    const jsRes = await cell.exec('return 20 + 22;', { runtime: 'js' });
+    expect(jsRes.runtime).toBe('js');
+    expect(jsRes.exitCode).toBe(0);
+    expect(jsRes.value).toBe(42);
+    await expect(cell.exec('echo hi', { runtime: 'l1' as never })).rejects.toThrow(/Invalid runtime/);
+
+    // 3. Pure-JS VFS fallback forwards `args` and does not let `allowNetwork: undefined` override `os: { network: false }`
+    const jsVfs = new MemoryVfs();
+    await using jsVfsCell = createNanocell({
+      vfs: jsVfs,
+      os: { network: false },
+    });
+    const argsRes = await jsVfsCell.exec('printf "%s:%s" "$1" "$2"', {
+      runtime: 'bash',
+      args: ['alpha', 'beta'],
+    });
+    expect(argsRes.exitCode).toBe(0);
+    expect(argsRes.stdout).toBe('alpha:beta');
+
+    const netRes = await jsVfsCell.exec('curl -sS http://127.0.0.1:1/', {
+      runtime: 'bash',
+      allowNetwork: undefined,
+    });
+    expect(netRes.exitCode).not.toBe(0);
+    expect(netRes.stderr.toLowerCase()).toMatch(/network|blocked|denied|disabled|connect/);
+  });
 });

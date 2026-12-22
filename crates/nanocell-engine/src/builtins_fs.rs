@@ -27,7 +27,7 @@ pub(crate) fn stat_vfs_path(
     vfs_path: &str,
     follow_symlinks: bool,
 ) -> Result<VfsStat, VfsError> {
-    let mut vfs = ctx.vfs.lock().unwrap();
+    let mut vfs = crate::lock_vfs(&ctx.vfs)?;
     if follow_symlinks {
         vfs.stat(vfs_path)
     } else {
@@ -40,7 +40,7 @@ pub(crate) fn read_sorted_dir(
     ctx: &ChildRunContext,
     vfs_path: &str,
 ) -> Result<Vec<VfsDirent>, VfsError> {
-    let mut entries = ctx.vfs.lock().unwrap().readdir(vfs_path)?;
+    let mut entries = crate::lock_vfs(&ctx.vfs)?.readdir(vfs_path)?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
 }
@@ -434,7 +434,7 @@ fn sum_vfs_tree(ctx: &ChildRunContext, root: &str, max_nodes: usize) -> (u64, u6
             if cur == "/host" && root == "/" {
                 continue;
             }
-            if let Ok(entries) = ctx.vfs.lock().unwrap().readdir(&cur) {
+            if let Ok(entries) = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| vfs.readdir(&cur)) {
                 for ent in entries {
                     stack.push(join_child_path(&cur, &ent.name));
                 }
@@ -532,13 +532,14 @@ pub(crate) async fn run_df(
 
     if targets.is_empty() {
         push_df_row(ctx, &mut rows, "/", 8192, false, "/");
-        if ctx.vfs.lock().unwrap().exists("/tmp") {
+        if crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists("/tmp")) {
             push_df_row(ctx, &mut rows, "/tmp", 4096, true, "/tmp");
         }
     } else {
         for t in &targets {
             let full = resolve_path(&ctx.cwd, t);
-            if !ctx.vfs.lock().unwrap().exists(&full) {
+            let exists = crate::lock_vfs(&ctx.vfs).is_ok_and(|mut g| g.exists(&full));
+            if !exists {
                 had_err = true;
                 let _ = stderr_pipe
                     .write_all_async(format!("df: {t}: No such file or directory\n").as_bytes())
@@ -807,10 +808,7 @@ fn chmod_apply_path(
     out: &mut String,
     err: &mut String,
 ) -> bool {
-    let st = {
-        let mut vfs = ctx.vfs.lock().unwrap();
-        vfs.stat(vfs_path)
-    };
+    let st = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| vfs.stat(vfs_path));
     let st = match st {
         Ok(s) => s,
         Err(e) => {
@@ -825,7 +823,7 @@ fn chmod_apply_path(
     };
     let old_mode = st.mode & 0o7777;
     let new_mode = apply_chmod_spec(spec, old_mode, st.file_type == FileType::Dir);
-    let chmod_res = ctx.vfs.lock().unwrap().chmod(vfs_path, new_mode);
+    let chmod_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.chmod(vfs_path, new_mode));
     if let Err(e) = chmod_res {
         if !silent {
             err.push_str(&format!(
@@ -951,12 +949,14 @@ pub(crate) async fn run_chmod(
 
     let (spec, files) = if let Some(ref_path) = reference_file {
         let full = resolve_path(&ctx.cwd, &ref_path);
-        let st = ctx.vfs.lock().unwrap().stat(&full).map_err(|e| {
-            BuiltinErr::msg(format!(
-                "failed to get attributes of '{ref_path}': {}",
-                e.message
-            ))
-        })?;
+        let st = crate::lock_vfs(&ctx.vfs)
+            .and_then(|mut g| g.stat(&full))
+            .map_err(|e| {
+                BuiltinErr::msg(format!(
+                    "failed to get attributes of '{ref_path}': {}",
+                    e.message
+                ))
+            })?;
         (ChmodSpec::Octal(st.mode & 0o7777), &positional[..])
     } else {
         if positional.len() < 2 {
@@ -1020,7 +1020,9 @@ fn tree_decorate(
 ) -> String {
     let mut meta_parts: Vec<String> = Vec::new();
     let st = if opts.show_perms || opts.show_size || opts.human || opts.classify {
-        ctx.vfs.lock().unwrap().lstat(vfs_path).ok()
+        crate::lock_vfs(&ctx.vfs)
+            .ok()
+            .and_then(|mut g| g.lstat(vfs_path).ok())
     } else {
         None
     };
@@ -1047,7 +1049,7 @@ fn tree_decorate(
     }
     label.push_str(name);
     if ft == FileType::Symlink {
-        if let Ok(target) = ctx.vfs.lock().unwrap().readlink(vfs_path) {
+        if let Ok(target) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readlink(vfs_path)) {
             label.push_str(&format!(" -> {target}"));
         }
     } else if opts.classify {
@@ -1070,7 +1072,9 @@ fn read_filtered_tree_entries(
     opts: &TreeOpts,
     apply_sort_opts: bool,
 ) -> Option<Vec<VfsDirent>> {
-    let mut entries = ctx.vfs.lock().unwrap().readdir(vfs_path).ok()?;
+    let mut entries = crate::lock_vfs(&ctx.vfs)
+        .and_then(|mut g| g.readdir(vfs_path))
+        .ok()?;
     entries.retain(|e| {
         if !opts.show_all && e.name.starts_with('.') {
             return false;
@@ -1280,7 +1284,7 @@ pub(crate) async fn run_tree(
         let mut arr = Vec::new();
         for t in &targets {
             let full = resolve_path(&ctx.cwd, t);
-            let st = ctx.vfs.lock().unwrap().stat(&full);
+            let st = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
             if st.is_ok_and(|s| s.file_type == FileType::Dir) {
                 arr.push(tree_walk_json(
                     ctx,
@@ -1313,7 +1317,7 @@ pub(crate) async fn run_tree(
     let mut out = String::new();
     for t in &targets {
         let full = resolve_path(&ctx.cwd, t);
-        let st = ctx.vfs.lock().unwrap().stat(&full);
+        let st = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
         match st {
             Ok(s) if s.file_type == FileType::Dir => {
                 out.push_str(&format!("{t}\n"));

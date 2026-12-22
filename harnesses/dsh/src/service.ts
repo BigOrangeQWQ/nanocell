@@ -467,7 +467,7 @@ export class NanocellService extends Service {
   }
 
   /**
-   * Non-blocking record of a Permission Denied event (e.g. from L2 Bash `EACCES`)
+   * Non-blocking record of a Permission Denied event (e.g. from Bash `EACCES`)
    * so the directory appears in the Access Panel's Permission Denied Queue immediately.
    */
   recordDeniedHostAccess(input: {

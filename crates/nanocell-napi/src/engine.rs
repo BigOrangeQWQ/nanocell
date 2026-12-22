@@ -6,17 +6,17 @@ use std::time::{Duration, Instant};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use nanocell_core::{CoreExecutor, L1BridgeConfig};
+use nanocell_core::{CoreExecutor, ShellBridgeConfig};
 use nanocell_engine::{
     AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, EngineAuditEvent, EngineOptions, ExecAbortHandle,
     ExecOptions, ExecStats, HostCommandHandler, HostCommandRequest, HostCommandResponse,
-    L2_NATIVE_BUILTIN_COMMANDS, L2_WASM_TOOLBOX_COMMANDS, NanocellEngine, OutputChunkCallback,
-    RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS, default_toolbox_commands,
+    NATIVE_BUILTIN_COMMANDS, NanocellEngine, OutputChunkCallback, RegisterWasmOptions,
+    UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS, default_toolbox_commands,
 };
 
 use crate::devices::NativeDeviceRegistry;
-use crate::l1_common::{
-    JsPtcTsfn, NativeL1AbortHandle, make_ptc_handler, parse_network_policy_json,
+use crate::in_process::{
+    JsPtcTsfn, NativeScriptAbortHandle, make_ptc_handler, parse_network_policy_json,
     resolve_ptc_exec_inputs,
 };
 use crate::monty::{JsMontyExecOptions, JsMontyExecResult, run_monty_exec};
@@ -175,7 +175,7 @@ pub(crate) type JsHostCmdTsfn = ThreadsafeFunction<
 
 #[napi(object)]
 #[derive(Clone)]
-pub struct JsL2ToolboxMetadata {
+pub struct JsToolboxMetadata {
     pub wasm_files: Vec<String>,
     pub coreutils_commands: Vec<String>,
     pub native_builtin_commands: Vec<String>,
@@ -183,11 +183,11 @@ pub struct JsL2ToolboxMetadata {
     pub default_commands: Vec<String>,
 }
 
-/// Return the authoritative L2 WASI 0.3 toolbox component filenames and command catalogs
+/// Return the authoritative WASI 0.3 toolbox component filenames and command catalogs
 /// directly from Rust `nanocell-engine`.
 #[napi]
-pub fn get_l2_toolbox_metadata() -> JsL2ToolboxMetadata {
-    JsL2ToolboxMetadata {
+pub fn get_toolbox_metadata() -> JsToolboxMetadata {
+    JsToolboxMetadata {
         wasm_files: DEFAULT_TOOLBOX_WASM_FILES
             .iter()
             .map(|s| (*s).to_string())
@@ -196,11 +196,11 @@ pub fn get_l2_toolbox_metadata() -> JsL2ToolboxMetadata {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        native_builtin_commands: L2_NATIVE_BUILTIN_COMMANDS
+        native_builtin_commands: NATIVE_BUILTIN_COMMANDS
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        wasm_toolbox_commands: L2_WASM_TOOLBOX_COMMANDS
+        wasm_toolbox_commands: WASM_TOOLBOX_COMMANDS
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
@@ -323,7 +323,9 @@ pub(crate) fn make_batched_chunk_callback(
             let batcher = Arc::new(Mutex::new(MicroBatcher::new(f)));
             let batcher_cb = Arc::clone(&batcher);
             let cb: OutputChunkCallback = Arc::new(move |chunk: &[u8]| {
-                batcher_cb.lock().unwrap().push(chunk);
+                if let Ok(mut guard) = batcher_cb.lock() {
+                    guard.push(chunk);
+                }
             });
             (Some(cb), Some(batcher))
         }
@@ -411,6 +413,10 @@ impl NativeEngine {
         self.inner.engine()
     }
 
+    pub(crate) fn executor(&self) -> &Arc<CoreExecutor> {
+        &self.inner
+    }
+
     #[napi]
     pub fn list_commands(&self) -> Vec<String> {
         self.inner.engine().registry().list_commands()
@@ -487,28 +493,6 @@ impl NativeEngine {
             )
         })?;
         Ok(stats.into())
-    }
-
-    /// Backwards-compatible alias for [`Self::register_wasip3_file`].
-    #[napi]
-    pub fn register_wasm_file(
-        &self,
-        cmd_name: String,
-        wasm_path: String,
-        opts: Option<JsRegisterWasmOptions>,
-    ) -> Result<JsAotLoadStats> {
-        self.register_wasip3_file(cmd_name, wasm_path, opts)
-    }
-
-    /// Backwards-compatible alias for [`Self::register_wasip3_bytes`].
-    #[napi]
-    pub async fn register_wasm_bytes(
-        &self,
-        cmd_name: String,
-        wasm_bytes: Buffer,
-        opts: Option<JsRegisterWasmOptions>,
-    ) -> Result<JsAotLoadStats> {
-        self.register_wasip3_bytes(cmd_name, wasm_bytes, opts).await
     }
 
     /// Execute a bash script through `nanocell-core::CoreExecutor` over a Rust-resident `NativeVfs`.
@@ -617,7 +601,9 @@ impl NativeEngine {
             if audit_tsfn_opt.is_some() {
                 let events_cb = Arc::clone(&audit_events);
                 exec_opts.on_audit = Some(Arc::new(move |ev: EngineAuditEvent| {
-                    events_cb.lock().unwrap().push(ev.into());
+                    if let Ok(mut guard) = events_cb.lock() {
+                        guard.push(ev.into());
+                    }
                 }));
             }
             exec_opts.host_handler = make_host_handler(o.host_handler);
@@ -628,7 +614,7 @@ impl NativeEngine {
 
         let bridge_cfg = if native_ptc.is_some() || ptc_handler_opt.is_some() {
             let ptc = resolve_ptc_exec_inputs(native_ptc, None, None, None)?;
-            Some(L1BridgeConfig {
+            Some(ShellBridgeConfig {
                 ptc_tool_names: ptc.tool_names,
                 ptc_specs: ptc.specs,
                 ptc_usage: ptc.usage,
@@ -651,20 +637,22 @@ impl NativeEngine {
         // Await delivery of final micro-batched chunks and audit events on V8's main thread
         // BEFORE resolving the `execBash` Promise so callers always see complete streaming & audit state.
         if let Some(b) = stdout_batcher {
-            let pending = b.lock().unwrap().take_flush();
+            let pending = b.lock().ok().and_then(|mut g| g.take_flush());
             if let Some((tsfn, batch)) = pending {
                 let _ = tsfn.call_async(Buffer::from(batch)).await;
             }
         }
         if let Some(b) = stderr_batcher {
-            let pending = b.lock().unwrap().take_flush();
+            let pending = b.lock().ok().and_then(|mut g| g.take_flush());
             if let Some((tsfn, batch)) = pending {
                 let _ = tsfn.call_async(Buffer::from(batch)).await;
             }
         }
         if let Some((audit_tsfn, events)) = pending_audit {
-            let drained: Vec<JsEngineAuditEvent> =
-                std::mem::take(&mut *events.lock().unwrap());
+            let drained: Vec<JsEngineAuditEvent> = events
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
             for ev in drained {
                 let _ = audit_tsfn.call_async(ev).await;
             }
@@ -691,7 +679,7 @@ impl NativeEngine {
         code: String,
         opts: Option<JsQuickJsExecOptions>,
         native_vfs: Option<&NativeVfs>,
-        abort_handle: Option<&NativeL1AbortHandle>,
+        abort_handle: Option<&NativeScriptAbortHandle>,
         native_ptc: Option<&NativePtcRegistry>,
     ) -> Result<JsQuickJsExecResult> {
         run_quickjs_exec(
@@ -712,7 +700,7 @@ impl NativeEngine {
         code: String,
         opts: Option<JsMontyExecOptions>,
         native_vfs: Option<&NativeVfs>,
-        abort_handle: Option<&NativeL1AbortHandle>,
+        abort_handle: Option<&NativeScriptAbortHandle>,
         native_ptc: Option<&NativePtcRegistry>,
     ) -> Result<JsMontyExecResult> {
         run_monty_exec(

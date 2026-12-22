@@ -7,12 +7,12 @@ import {
   type AuditSink,
   type WasiHost,
 } from '@nanocell/wasi-host';
-import type { L3ExecOptions, L3ExecResult } from '../l3-loader.js';
+import type { OsSandboxExecOptions, OsSandboxExecResult } from '../os-sandbox-loader.js';
 import type { VfsStageMirror } from './vfs-sync.js';
 
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 
-export interface L3SubprocessExecParams {
+export interface OsSandboxSubprocessExecParams {
   componentName: string;
   auditArgs: readonly string[];
   snapshotLabel: string;
@@ -24,18 +24,18 @@ export interface L3SubprocessExecParams {
   spawnCwd?: string;
   spawnEnv?: NodeJS.ProcessEnv;
   detached?: boolean;
-  execOpts: L3ExecOptions;
+  execOpts: OsSandboxExecOptions;
 }
 
 /**
- * Shared L3 subprocess execution harness for host-backed L3 runtimes (`OsSandboxRuntime`
+ * Shared OS Sandbox subprocess execution harness for host-backed runtimes (`NativeOsSandboxRuntime`
  * and `DockerRuntime`): handles atomic VFS snapshots & stage-mirror rollback/sync, bounded
  * stdout/stderr capture, timeout/abort termination (including detached process groups),
  * and exec audit lifecycle events.
  */
-export async function runL3Subprocess(
-  params: L3SubprocessExecParams
-): Promise<L3ExecResult> {
+export async function runOsSandboxSubprocess(
+  params: OsSandboxSubprocessExecParams
+): Promise<OsSandboxExecResult> {
   const {
     componentName,
     auditArgs,

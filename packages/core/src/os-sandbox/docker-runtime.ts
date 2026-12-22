@@ -9,9 +9,13 @@ import {
   type AuditSink,
   type WasiHostOptions,
 } from '@nanocell/wasi-host';
-import type { L3ExecOptions, L3ExecResult, L3RuntimeLike } from '../l3-loader.js';
+import type {
+  OsSandboxExecOptions,
+  OsSandboxExecResult,
+  OsSandboxRuntimeLike,
+} from '../os-sandbox-loader.js';
 import { HostCommandBridge } from './command-bridge.js';
-import { runL3Subprocess } from './subprocess-runner.js';
+import { runOsSandboxSubprocess } from './subprocess-runner.js';
 import { VfsStageMirror, deriveHostPolicyPaths } from './vfs-sync.js';
 
 const DEFAULT_DOCKER_IMAGE = 'debian:bookworm-slim';
@@ -206,7 +210,7 @@ function runDockerCommand(
 }
 
 /**
- * Long-lived sidecar Docker container L3 Runtime implementing {@link L3RuntimeLike}.
+ * Long-lived sidecar Docker container OS Sandbox runtime implementing {@link OsSandboxRuntimeLike}.
  *
  * - **Lazy boot**: zero containers created until the first `exec()` or explicit `boot()`.
  * - **Fast exec (~20-40ms)**: creates ONE hardened sleeping container (`--cap-drop=ALL`,
@@ -216,7 +220,7 @@ function runDockerCommand(
  *   host workspace), masks denied paths, supports atomic VFS rollback, and bridges
  *   `HostCommandBus` over a mounted Unix domain socket.
  */
-export class DockerRuntime implements L3RuntimeLike {
+export class DockerRuntime implements OsSandboxRuntimeLike {
   readonly host: WasiHost;
   readonly image: string;
   readonly mountPath: string;
@@ -396,8 +400,8 @@ export class DockerRuntime implements L3RuntimeLike {
 
   async exec(
     commandOrArgv: string | readonly [string, ...string[]],
-    opts: L3ExecOptions = {}
-  ): Promise<L3ExecResult> {
+    opts: OsSandboxExecOptions = {}
+  ): Promise<OsSandboxExecResult> {
     if (opts.signal?.aborted) {
       throw new HostAbortedError(opts.signal.reason);
     }
@@ -425,7 +429,7 @@ export class DockerRuntime implements L3RuntimeLike {
       commandArgv,
     });
 
-    return runL3Subprocess({
+    return runOsSandboxSubprocess({
       componentName: 'docker',
       auditArgs: commandArgv,
       snapshotLabel: '__docker_atomic',

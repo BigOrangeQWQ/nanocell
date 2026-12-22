@@ -4,12 +4,12 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createNanocell } from '../src/index.js';
 
-describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2', () => {
+describe('Directories, relative paths, symlinks, and cwd semantics across Core Sandbox', () => {
   it(
     'prevents top-level preopen shadowing and supports root absolute paths from nested cwd',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       await cell.seedFiles({
         '/root_file.txt': 'AT_ROOT\n',
         '/work/foo.txt': 'TOP_WORK\n',
@@ -28,7 +28,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
          mkdir tmp && echo SUB_TMP > tmp/t.txt && echo "C4=$(cat tmp/t.txt)"
          echo "RG=$(rg SUB_WORK work)"
          echo "FIND=$(find work -type f | tr '\\n' ',')"`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(relShadow.exitCode, relShadow.stderr).toBe(0);
       expect(relShadow.stdout).toContain('C1=SUB_WORK\n');
@@ -43,7 +43,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
       // 2. Creating a brand-new `work` subdir inside `/work/sub/deep` succeeds (not EEXIST on `/work`)
       const mkWork = await cell.exec(
         `cd /work/sub/deep && mkdir work && echo OK > work/nested.txt && cat work/nested.txt`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(mkWork.exitCode, mkWork.stderr).toBe(0);
       expect(mkWork.stdout.trim()).toBe('OK');
@@ -55,7 +55,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
          echo "RF=$(cat /root_file.txt)"
          mkdir -p /absdir/nested && echo ABS_OK > /absdir/nested/f.txt && echo "AD=$(cat /absdir/nested/f.txt)"
          touch /created_at_root.txt && test -f /created_at_root.txt && test ! -e /work/sub/deep/created_at_root.txt && rm /created_at_root.txt && echo "TOUCH_RM=ok"`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(rootOps.exitCode, rootOps.stderr).toBe(0);
       expect(rootOps.stdout).toContain('RF=AT_ROOT\n');
@@ -65,13 +65,13 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
       expect(cell.fs.exists('/work/sub/deep/absdir')).toBe(false);
 
       // 4. `ls /`, `find / -maxdepth 1`, and `stat /` from nested cwd inspect REAL `/`
-      const lsRoot = await cell.exec(`cd /work/sub/deep && ls /`, { tier: 'l2' });
+      const lsRoot = await cell.exec(`cd /work/sub/deep && ls /`, { runtime: 'bash' });
       expect(lsRoot.exitCode, lsRoot.stderr).toBe(0);
       expect(lsRoot.stdout).toContain('work\n');
       expect(lsRoot.stdout).toContain('root_file.txt\n');
       expect(lsRoot.stdout).not.toContain('leaf.txt');
 
-      const findRoot = await cell.exec(`cd /work/sub/deep && find / -maxdepth 1`, { tier: 'l2' });
+      const findRoot = await cell.exec(`cd /work/sub/deep && find / -maxdepth 1`, { runtime: 'bash' });
       expect(findRoot.exitCode, findRoot.stderr).toBe(0);
       expect(findRoot.stdout).toContain('/work\n');
       expect(findRoot.stdout).toContain('/root_file.txt\n');
@@ -85,7 +85,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
          echo "COPIED=$(cat /work/copied_from_sub.txt)"
          diff -u work/foo.txt /work/foo.txt; echo "DIFF_RC=$?"
          ls / .`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(sameCmdMixed.exitCode, sameCmdMixed.stderr).toBe(0);
       expect(sameCmdMixed.stdout).toContain('COPIED=SUB_WORK\n');
@@ -96,10 +96,10 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
       expect(sameCmdMixed.stdout).toContain('root_file.txt');
       expect(sameCmdMixed.stdout).toContain('a.txt');
 
-      // 6. Standard POSIX ENV defaults: `/tmp` exists and `TMPDIR=/tmp` across L2, L1 JS, and L1 Py
+      // 6. Standard POSIX ENV defaults: `/tmp` exists and `TMPDIR=/tmp` across Bash, QuickJS, and Monty
       expect(cell.fs.exists('/tmp')).toBe(true);
       const envDefaults = await cell.exec(`echo "B=$TMPDIR" && test -d /tmp && echo "TMP_OK=1"`, {
-        tier: 'l2',
+        runtime: 'bash',
       });
       expect(envDefaults.exitCode).toBe(0);
       expect(envDefaults.stdout).toBe('B=/tmp\nTMP_OK=1\n');
@@ -114,7 +114,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
     'resolves realpath, readlink, external pwd, and POSIX physical cwd through symlinked directories',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       await cell.seedFiles({
         '/work/top.txt': 'TOP\n',
         '/work/sub/mid.txt': 'MID\n',
@@ -136,7 +136,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
          echo "RPM=$(realpath -m ../missing/dir/../leaf)"
          echo "RPR=$(realpath --relative-to=/work/other ../mid.txt)"
          echo "ENV_PWD=$(env pwd)"`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(rp.exitCode, rp.stderr).toBe(0);
       expect(rp.stdout).toBe(
@@ -165,7 +165,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
          echo "PARENT=$(cat ../top.txt)"
          echo "PY=$(python3 -c 'import os; print(os.getcwd(), open("../top.txt").read().strip())')"
          echo "JS=$(node -e 'const fs = require("fs"); console.log(process.cwd(), fs.readFileSync("../top.txt","utf8").trim())')"`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(symCd.exitCode, symCd.stderr).toBe(0);
       expect(symCd.stdout).toBe(
@@ -188,7 +188,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
     'handles multi-tool parent traversal, root clamping, symlink loops, special dir names, and deleted cwd',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       await cell.seedFiles({
         '/work/top.txt': 'TOP\n',
         '/work/sub/mid.txt': 'MID\n',
@@ -210,7 +210,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
          echo "TAR=$(cat /tmp/unpack/leaf.txt)"
          cd ../.. && echo "CD1=$PWD" && cd - >/dev/null && echo "CD2=$PWD"
          cd / && cd ../../.. && echo "ROOT=$PWD"`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(multiTool.exitCode, multiTool.stderr).toBe(0);
       expect(multiTool.stdout).toBe(
@@ -242,7 +242,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
          echo "SPACED" > "./-dash dir/sub dir/f.txt"
          echo "DASH=$(cat -- "-dash dir/sub dir/f.txt")"
          mkdir tmp_cwd && cd tmp_cwd && rmdir /work/tmp_cwd && echo "DEL_PWD=$(pwd)"`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(edgeDirs.exitCode, edgeDirs.stderr).toBe(0);
       expect(edgeDirs.stdout).toContain('LOOP_RC=1\n');
@@ -254,7 +254,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
   );
 
   it(
-    'enforces cross-mount relative traversal, PolicyVfs directory boundaries, L1 cwd/chdir, and relative shebangs',
+    'enforces cross-mount relative traversal, PolicyVfs directory boundaries, interpreter cwd/chdir, and relative shebangs',
     { timeout: 60_000 },
     async () => {
       const roHostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-ro-rel-'));
@@ -262,7 +262,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
         fs.writeFileSync(path.join(roHostDir, 'host.txt'), 'FROM_RO_MOUNT\n');
 
         await using cell = createNanocell({
-          l3: false,
+          os: false,
           mounts: [{ hostDir: roHostDir, guestPath: '/ro', mode: 'ro' }],
         });
         await cell.seedFiles({
@@ -285,7 +285,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
           `cd /work/sub && echo "TO_RO=$(cat ../../ro/host.txt)"
            cd /ro && echo "TO_WORK=$(cat ../work/top.txt)"
            touch /ro/nope.txt 2>/dev/null; echo "RO_WR_RC=$?"`,
-          { tier: 'l2' }
+          { runtime: 'bash' }
         );
         expect(crossMount.exitCode, crossMount.stderr).toBe(0);
         expect(crossMount.stdout).toBe('TO_RO=FROM_RO_MOUNT\nTO_WORK=TOP\nRO_WR_RC=1\n');
@@ -296,21 +296,21 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
           rules: [{ prefix: '/work/allowed', access: 'rw' }],
         });
         const okRead = await restricted.exec(`cat ./ok.txt`, {
-          tier: 'l2',
+          runtime: 'bash',
           cwd: '/work/allowed',
         });
         expect(okRead.exitCode).toBe(0);
         expect(okRead.stdout.trim()).toBe('ALLOWED');
 
         const escapeRead = await restricted.exec(`cat ../secret.txt`, {
-          tier: 'l2',
+          runtime: 'bash',
           cwd: '/work/allowed',
         });
         expect(escapeRead.exitCode).not.toBe(0);
         expect(escapeRead.stdout).toBe('');
 
         const escapeRp = await restricted.exec(`realpath -e ../secret.txt`, {
-          tier: 'l2',
+          runtime: 'bash',
           cwd: '/work/allowed',
         });
         expect(escapeRp.exitCode).not.toBe(0);
@@ -321,15 +321,15 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
            ../bin/run.py
            ../bin/run.ts
            cd /work/proj/src && node ./main.js`,
-          { tier: 'l2' }
+          { runtime: 'bash' }
         );
         expect(shebangs.exitCode, shebangs.stderr).toBe(0);
         expect(shebangs.stdout).toBe(
           'PY_SB /work/sub TOP\nTS_SB /work/sub TOP\n42:/work/proj/src\n'
         );
 
-        // 4. L1 QuickJS & Monty direct `cwd` + `chdir` + relative/parent/absolute reads
-        const l1Js = await cell.execJs(
+        // 4. QuickJS & Monty direct `cwd` + `chdir` + relative/parent/absolute reads
+        const jsRes = await cell.execJs(
           `const fs = require('node:fs');
            const before = process.cwd();
            const r1 = fs.readFileSync('../mid.txt', 'utf8').trim();
@@ -340,8 +340,8 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
            return { before, after, r1, r2, r3 };`,
           { cwd: '/work/sub/deep' }
         );
-        expect(l1Js.exitCode, l1Js.error ?? l1Js.stderr).toBe(0);
-        expect(l1Js.value).toEqual({
+        expect(jsRes.exitCode, jsRes.error ?? jsRes.stderr).toBe(0);
+        expect(jsRes.value).toEqual({
           before: '/work/sub/deep',
           after: '/work/sub',
           r1: 'MID',
@@ -349,7 +349,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across L1/L2'
           r3: 'MID',
         });
 
-        const l1Py = await cell.execPy(
+        const pyRes = await cell.execPy(
           `import os
 from pathlib import Path
 before = os.getcwd()
@@ -361,8 +361,8 @@ r3 = open('./mid.txt').read().strip()
 (before, after, r1, r2, r3)`,
           { cwd: '/work/sub/deep' }
         );
-        expect(l1Py.exitCode, l1Py.error ?? l1Py.stderr).toBe(0);
-        expect(l1Py.value).toEqual(['/work/sub/deep', '/work/sub', 'MID', 'TOP', 'MID']);
+        expect(pyRes.exitCode, pyRes.error ?? pyRes.stderr).toBe(0);
+        expect(pyRes.value).toEqual(['/work/sub/deep', '/work/sub', 'MID', 'TOP', 'MID']);
       } finally {
         fs.rmSync(roHostDir, { recursive: true, force: true });
       }

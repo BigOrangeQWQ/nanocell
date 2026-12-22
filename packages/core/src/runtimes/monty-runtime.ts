@@ -66,7 +66,7 @@ export interface MontyExecResult {
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
   durationMs: number;
-  /** Optional structured L1 -> L3 escalation hint emitted by Rust Monty. */
+  /** Optional structured Core Sandbox -> OS Sandbox escalation hint emitted by Rust Monty. */
   escalationHint?: string;
 }
 

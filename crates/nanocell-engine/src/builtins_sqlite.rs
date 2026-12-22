@@ -442,11 +442,8 @@ fn run_dot_command(
             let file_arg = parts[1];
             let table_name = parts[2];
             let full = resolve_path(&ctx.cwd, file_arg);
-            let raw = ctx
-                .vfs
-                .lock()
-                .unwrap()
-                .read_file(&full)
+            let raw = crate::lock_vfs(&ctx.vfs)
+                .and_then(|mut g| g.read_file(&full))
                 .map_err(|e| format!("{file_arg}: {}", e.message))?;
             let text = String::from_utf8_lossy(&raw);
             let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
@@ -519,11 +516,8 @@ fn run_dot_command(
                 return Err("Usage: .read <FILE>".to_string());
             }
             let full = resolve_path(&ctx.cwd, parts[1]);
-            let raw = ctx
-                .vfs
-                .lock()
-                .unwrap()
-                .read_file(&full)
+            let raw = crate::lock_vfs(&ctx.vfs)
+                .and_then(|mut g| g.read_file(&full))
                 .map_err(|e| format!("{}: {}", parts[1], e.message))?;
             let text = String::from_utf8_lossy(&raw).into_owned();
             execute_script_lines(ctx, conn, &text, opts, out, modified)?;
@@ -663,7 +657,8 @@ pub(crate) async fn run_sqlite3(
 
     let conn = if let Some(ref vfs_path) = vfs_db_path {
         let existing_bytes = {
-            let mut vfs = ctx.vfs.lock().unwrap();
+            let mut vfs = crate::lock_vfs(&ctx.vfs)
+                .map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
             if vfs.exists(vfs_path) {
                 db_existed = true;
                 Some(vfs.read_file(vfs_path))
@@ -738,7 +733,8 @@ pub(crate) async fn run_sqlite3(
             let final_bytes = std::fs::read(&guard.path)
                 .map_err(|e| BuiltinErr::msg(format!("temp db read failed: {e}")))?;
             let parent = dirname(&vfs_path).unwrap_or_else(|_| "/".to_string());
-            let mut vfs = ctx.vfs.lock().unwrap();
+            let mut vfs = crate::lock_vfs(&ctx.vfs)
+                .map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
             if parent != "/" {
                 let _ = vfs.mkdir(
                     &parent,

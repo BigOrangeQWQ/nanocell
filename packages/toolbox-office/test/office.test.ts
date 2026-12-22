@@ -73,10 +73,10 @@ describe('@nanocell/toolbox-office', () => {
   });
 
   it(
-    'runs Excel write, read (csv/jsonl/md), edit, formulas, and jq piping inside Nanocell L2',
+    'runs Excel write, read (csv/jsonl/md), edit, formulas, and jq piping inside Nanocell Core Sandbox',
     { timeout: 60_000 },
     async () => {
-      const cell = createNanocell({ l3: false });
+      const cell = createNanocell({ os: false });
       try {
         const reg = registerOfficeToolbox(cell);
         expect(reg.commands).toContain('xlsx');
@@ -116,7 +116,7 @@ describe('@nanocell/toolbox-office', () => {
     'runs DOCX create, info, read, template replacement, docx2txt, and office2md',
     { timeout: 60_000 },
     async () => {
-      const cell = createNanocell({ l3: false });
+      const cell = createNanocell({ os: false });
       try {
         registerOfficeToolbox(cell);
 
@@ -159,7 +159,7 @@ describe('@nanocell/toolbox-office', () => {
     'runs PPTX create, info, notes extraction, template + keep-slides, and pptx2txt',
     { timeout: 60_000 },
     async () => {
-      const cell = createNanocell({ l3: false });
+      const cell = createNanocell({ os: false });
       try {
         registerOfficeToolbox(cell);
 
@@ -205,7 +205,7 @@ describe('@nanocell/toolbox-office', () => {
     'runs PDF create, info/pdfinfo, pdftotext, merge, split, rotate, delete, meta, and office2md',
     { timeout: 60_000 },
     async () => {
-      const cell = createNanocell({ l3: false });
+      const cell = createNanocell({ os: false });
       try {
         registerOfficeToolbox(cell);
 
@@ -257,7 +257,7 @@ describe('@nanocell/toolbox-office', () => {
     { timeout: 60_000 },
     async () => {
       const cell = createNanocell({
-        l3: false,
+        os: false,
         policy: {
           rules: [
             { prefix: '/work/secret', access: 'deny' },
@@ -296,7 +296,7 @@ describe('@nanocell/toolbox-office', () => {
     'supports PDF watermark & transparent PNG stamp, Excel merge & split, and office2md for HTML/RTF/ODT',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       registerOfficeToolbox(cell);
 
       cell.seedFiles({
@@ -363,7 +363,7 @@ describe('@nanocell/toolbox-office', () => {
     'runs email (.eml), ical/vcf, chart (SVG), and image (resize/convert/img2pdf/qr)',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       registerOfficeToolbox(cell);
 
       cell.seedFiles({
@@ -443,8 +443,8 @@ describe('@nanocell/toolbox-office', () => {
   );
 
   it('composes cleanly via functional office() plugin with createNanocell({ use })', async () => {
-    await using cell = createNanocell({ l3: false, use: [office({ include: ['pdf'] })] });
-    const res = await cell.exec('pdf --help >/dev/null && echo OK', { tier: 'l2' });
+    await using cell = createNanocell({ os: false, use: [office({ include: ['pdf'] })] });
+    const res = await cell.exec('pdf --help >/dev/null && echo OK', { runtime: 'bash' });
     expect(res.exitCode, res.stderr).toBe(0);
     expect(res.stdout.trim()).toBe('OK');
   });

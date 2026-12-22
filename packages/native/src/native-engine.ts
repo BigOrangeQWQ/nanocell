@@ -1,6 +1,4 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { WASM_DIR } from '@nanocell/toolbox';
 import { VfsError } from '@nanocell/vfs';
 import {
   HostAbortedError,
@@ -23,8 +21,8 @@ import {
   type JsExecStats,
   type JsHostCommandRequest,
   type JsHostCommandResponse,
-  type JsL2ToolboxMetadata,
   type JsRegisterWasmOptions,
+  type JsToolboxMetadata,
   type NativeDeviceRegistryHandle,
   type NativeEngineHandle,
   type NativePtcRegistryHandle,
@@ -33,10 +31,10 @@ import {
   createNativePtcHandler,
   execNativeMonty,
   execNativeQuickJs,
-  type NativeL1ExecResult,
   type NativeMontyRunOptions,
   type NativeQuickJsRunOptions,
-} from './l1-bridge.js';
+  type NativeScriptExecResult,
+} from './in-process-bridge.js';
 import type { NativeVfsAdapter } from './native-vfs.js';
 
 const textDecoder = new TextDecoder();
@@ -229,16 +227,7 @@ export class NativeDeviceRegistryAdapter {
   }
 }
 
-function defaultWasmDir(): string {
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const bundledWasm = path.resolve(__dirname, '../wasm');
-  if (fs.existsSync(bundledWasm)) {
-    return bundledWasm;
-  }
-  return path.resolve(__dirname, '../../toolbox/wasm');
-}
-
-export type L2ToolboxMetadata = Readonly<{
+export type ToolboxMetadata = Readonly<{
   wasmFiles: readonly string[];
   coreutilsCommands: readonly string[];
   nativeBuiltinCommands: readonly string[];
@@ -246,15 +235,15 @@ export type L2ToolboxMetadata = Readonly<{
   defaultCommands: readonly string[];
 }>;
 
-let cachedToolboxMetadata: L2ToolboxMetadata | null = null;
+let cachedToolboxMetadata: ToolboxMetadata | null = null;
 
 /**
- * Return the authoritative L2 WASI 0.3 toolbox component filenames and command lists
+ * Return the authoritative WASI 0.3 toolbox component filenames and command lists
  * directly from Rust `nanocell-engine` (cached after first lookup, zero static TS duplication).
  */
-export function getL2ToolboxMetadata(): L2ToolboxMetadata {
+export function getToolboxMetadata(): ToolboxMetadata {
   if (!cachedToolboxMetadata) {
-    const raw: JsL2ToolboxMetadata = loadNativeBinding().getL2ToolboxMetadata();
+    const raw: JsToolboxMetadata = loadNativeBinding().getToolboxMetadata();
     cachedToolboxMetadata = Object.freeze({
       wasmFiles: Object.freeze([...raw.wasmFiles]),
       coreutilsCommands: Object.freeze([...raw.coreutilsCommands]),
@@ -273,7 +262,7 @@ function toZeroCopyBuffer(data: Uint8Array | string): Buffer | string {
 }
 
 /**
- * High-performance Wasmtime 51 L2 engine exposed to Node.js via N-API v3.
+ * High-performance Wasmtime 51 Core Sandbox engine exposed to Node.js via N-API v3.
  * Share one instance across `Nanocell` sessions to reuse `mmap`'d `.cwasm` AOT code and pooling slots.
  */
 export class NativeWasmEngine {
@@ -282,7 +271,7 @@ export class NativeWasmEngine {
   constructor(opts: JsEngineOptions = {}) {
     const binding = loadNativeBinding();
     this.native = new binding.NativeEngine({
-      wasmDir: opts.wasmDir ?? defaultWasmDir(),
+      wasmDir: opts.wasmDir ?? WASM_DIR,
       aotCache: opts.aotCache ?? true,
       aotCacheDir: opts.aotCacheDir,
       epochTickMs: opts.epochTickMs ?? 10,
@@ -474,7 +463,7 @@ export class NativeWasmEngine {
     host: WasiHost,
     code: string,
     opts: Omit<NativeQuickJsRunOptions, 'engine'> = {}
-  ): Promise<NativeL1ExecResult> {
+  ): Promise<NativeScriptExecResult> {
     return execNativeQuickJs(host, code, { ...opts, engine: this.native });
   }
 
@@ -483,7 +472,7 @@ export class NativeWasmEngine {
     host: WasiHost,
     code: string,
     opts: Omit<NativeMontyRunOptions, 'engine'> = {}
-  ): Promise<NativeL1ExecResult> {
+  ): Promise<NativeScriptExecResult> {
     return execNativeMonty(host, code, { ...opts, engine: this.native });
   }
 }

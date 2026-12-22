@@ -107,7 +107,7 @@ impl HostPipeTable {
         id: u32,
         is_write: bool,
     ) -> Option<(BytePipe, PipeEndGuard)> {
-        let mut t = table.lock().unwrap();
+        let mut t = crate::lock_or_recover(table);
         let entry = t.pipes.get_mut(&id)?;
         if is_write {
             entry.child_writers += 1;
@@ -590,7 +590,9 @@ impl ProcessDispatcher {
                 } else {
                     join_path(&[&ctx.cwd, cmd]).unwrap_or_else(|_| cmd.clone())
                 };
-                let ok = ctx.vfs.lock().unwrap().stat(&full).is_ok_and(|st| {
+                let ok = crate::lock_vfs(&ctx.vfs)
+                    .and_then(|mut g| g.stat(&full))
+                    .is_ok_and(|st| {
                     st.file_type == FileType::File
                         && (st.mode & 0o111 != 0
                             || full.starts_with("/usr/bin/")
@@ -613,7 +615,9 @@ impl ProcessDispatcher {
                     };
                     let cand_vfs =
                         join_path(&[&dir_vfs, cmd]).unwrap_or_else(|_| format!("{dir_vfs}/{cmd}"));
-                    let ok = ctx.vfs.lock().unwrap().stat(&cand_vfs).is_ok_and(|st| {
+                    let ok = crate::lock_vfs(&ctx.vfs)
+                        .and_then(|mut g| g.stat(&cand_vfs))
+                        .is_ok_and(|st| {
                         st.file_type == FileType::File
                             && (st.mode & 0o111 != 0
                                 || cand_vfs.starts_with("/usr/bin/")
@@ -791,7 +795,7 @@ impl ProcessDispatcher {
             } else {
                 join_path(&[&ctx.cwd, script_path]).unwrap_or_else(|_| script_path.clone())
             };
-            let read_res = ctx.vfs.lock().unwrap().read_file(&full);
+            let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&full));
             let bytes = match read_res {
                 Ok(b) => b,
                 Err(e) => {
@@ -1342,7 +1346,9 @@ impl ProcessDispatcher {
         let sem = Arc::new(tokio::sync::Semaphore::new(max_procs));
         let mut join_set = tokio::task::JoinSet::new();
         for inv_args in invocations {
-            let permit = sem.clone().acquire_owned().await.unwrap();
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
             let disp = self.clone();
             let c = ctx.clone();
             let cmd = cmd_name.clone();
@@ -1655,7 +1661,7 @@ impl process::Host for BrushState {
                     code
                 };
                 drop(close_guards);
-                *exit_code_task.lock().unwrap() = Some(code);
+                *crate::lock_or_recover(&exit_code_task) = Some(code);
                 notifier.bump();
             })
         } else {
@@ -1681,7 +1687,7 @@ impl process::Host for BrushState {
                     )
                     .await;
                 drop(close_guards);
-                *exit_code_task.lock().unwrap() = Some(code);
+                *crate::lock_or_recover(&exit_code_task) = Some(code);
                 notifier.bump();
             })
         };
@@ -1703,17 +1709,13 @@ impl process::Host for BrushState {
     }
 
     fn create_pipe(&mut self) -> wasmtime::Result<u32> {
-        let id = self
-            .host_pipes
-            .lock()
-            .unwrap()
-            .create(self.notifier.clone());
+        let id = crate::lock_or_recover(&self.host_pipes).create(self.notifier.clone());
         Ok(id)
     }
 
     fn pipe_write(&mut self, id: u32, chunk: Vec<u8>) -> wasmtime::Result<Result<(), String>> {
         let pipe = {
-            let t = self.host_pipes.lock().unwrap();
+            let t = crate::lock_or_recover(&self.host_pipes);
             t.pipes.get(&id).map(|e| e.pipe.clone())
         };
         let Some(pipe) = pipe else {
@@ -1724,7 +1726,7 @@ impl process::Host for BrushState {
 
     fn pipe_try_read(&mut self, id: u32, max_bytes: u32) -> wasmtime::Result<ReadResult> {
         let pipe = {
-            let t = self.host_pipes.lock().unwrap();
+            let t = crate::lock_or_recover(&self.host_pipes);
             t.pipes.get(&id).map(|e| e.pipe.clone())
         };
         Ok(pipe.map_or(ReadResult::Eof, |p| {
@@ -1733,7 +1735,7 @@ impl process::Host for BrushState {
     }
 
     fn pipe_close_read(&mut self, id: u32) -> wasmtime::Result<()> {
-        let mut t = self.host_pipes.lock().unwrap();
+        let mut t = crate::lock_or_recover(&self.host_pipes);
         if let Some(entry) = t.pipes.get_mut(&id) {
             entry.guest_read_open = false;
             entry.sync_close_state();
@@ -1745,7 +1747,7 @@ impl process::Host for BrushState {
     }
 
     fn pipe_close_write(&mut self, id: u32) -> wasmtime::Result<()> {
-        let mut t = self.host_pipes.lock().unwrap();
+        let mut t = crate::lock_or_recover(&self.host_pipes);
         if let Some(entry) = t.pipes.get_mut(&id) {
             entry.guest_write_open = false;
             entry.sync_close_state();
@@ -1859,7 +1861,7 @@ impl process::HostChild for BrushState {
 
     fn try_wait(&mut self, self_: Resource<HostChild>) -> wasmtime::Result<Option<i32>> {
         let child = self.table.get(&self_)?;
-        let code = *child.exit_code.lock().unwrap();
+        let code = *crate::lock_or_recover(&child.exit_code);
         Ok(code)
     }
 

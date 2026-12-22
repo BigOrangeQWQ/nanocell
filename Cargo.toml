@@ -47,13 +47,7 @@ csv = "1"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-
-[profile.release-min]
-inherits = "release"
-opt-level = "z"
 lto = true
 codegen-units = 1
 strip = "symbols"
+# Keep default `panic = "unwind"` so `nanocell-ffi` `catch_unwind` remains panic-safe.

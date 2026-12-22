@@ -233,10 +233,13 @@ fn parse_buf_json(buf: NanocellBuffer) -> serde_json::Value {
 }
 
 #[test]
-fn c_abi_v2_capabilities_errors_full_vfs_and_ptc_reentrancy() {
-    assert_eq!(nanocell_ffi_abi_version(), 2);
+fn c_abi_v3_capabilities_errors_full_vfs_and_ptc_reentrancy() {
+    assert_eq!(nanocell_ffi_abi_version(), 3);
     let caps = parse_buf_json(nanocell_ffi_capabilities_json());
-    assert_eq!(caps["abiVersion"], 2);
+    assert_eq!(caps["abiVersion"], 3);
+    assert_eq!(caps["runtimes"], serde_json::json!(["ts", "js", "py", "bash"]));
+    assert!(caps.get("l3Available").is_none());
+    assert!(caps.get("tiers").is_none());
     assert_eq!(caps["hostMounts"], true);
     assert_eq!(caps["overlayCow"], true);
     assert_eq!(caps["snapshots"], true);
@@ -519,7 +522,7 @@ fn c_abi_v2_capabilities_errors_full_vfs_and_ptc_reentrancy() {
         ));
         assert!(dir_entries.as_array().unwrap().len() >= 3);
 
-        // PTC set_tools, inspect, remove_tools, reentrant mount + streaming exec + L3 not_supported
+        // PTC set_tools, inspect, remove_tools, reentrant mount + streaming exec + invalid runtime
         let ptc_req = br#"{
             "mode":"replace",
             "parseOptions":{"defaultNamespace":"demo"},
@@ -606,7 +609,7 @@ fn c_abi_v2_capabilities_errors_full_vfs_and_ptc_reentrancy() {
                 console.error('STREAM_ERR');
                 return { mime: b.mediaType, sum: j.data.sum, txt: t.data, note };
             "#,
-            "tier": "ts"
+            "runtime": "ts"
         })
         .to_string();
         let mut out = NanocellExecOutput::empty();
@@ -660,7 +663,7 @@ fn c_abi_v2_capabilities_errors_full_vfs_and_ptc_reentrancy() {
 
         // captureOutput: false delivers chunks without buffering stdout_bytes
         stream.stdout.lock().unwrap().clear();
-        let py_req = br#"{"code":"print('STREAM_ONLY_PY')","tier":"py","captureOutput":false}"#;
+        let py_req = br#"{"code":"print('STREAM_ONLY_PY')","runtime":"py","captureOutput":false}"#;
         let mut py_out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
@@ -684,28 +687,28 @@ fn c_abi_v2_capabilities_errors_full_vfs_and_ptc_reentrancy() {
         );
         nanocell_exec_output_free(py_out);
 
-        // L3 tier returns NANOCELL_ERR_NOT_SUPPORTED
-        let l3_req = br#"{"code":"echo hi","tier":"l3"}"#;
-        let mut l3_out = NanocellExecOutput::empty();
+        // Unknown runtime returns NANOCELL_ERR_INVALID_ARG
+        let bad_rt_req = br#"{"code":"echo hi","runtime":"unknown"}"#;
+        let mut bad_rt_out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
                 rt,
                 sess,
-                l3_req.as_ptr(),
-                l3_req.len(),
+                bad_rt_req.as_ptr(),
+                bad_rt_req.len(),
                 std::ptr::null(),
                 0,
                 std::ptr::null(),
                 None,
                 std::ptr::null_mut(),
-                &mut l3_out,
+                &mut bad_rt_out,
                 &mut err
             ),
-            NANOCELL_ERR_NOT_SUPPORTED
+            NANOCELL_ERR_INVALID_ARG
         );
-        let l3_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
-        assert_eq!(l3_err["kind"], "not_supported");
-        nanocell_exec_output_free(l3_out);
+        let bad_rt_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(bad_rt_err["kind"], "invalid_arg");
+        nanocell_exec_output_free(bad_rt_out);
 
         // Audit events captured fs.denied, ptc.call, mount.mounted, exec.start, exec.end
         assert_eq!(
@@ -733,7 +736,7 @@ fn c_abi_v2_capabilities_errors_full_vfs_and_ptc_reentrancy() {
 }
 
 #[test]
-fn c_abi_v2_mounts_overlays_snapshots_tx_rev_changes_and_gc() {
+fn c_abi_v3_mounts_overlays_snapshots_tx_rev_changes_and_gc() {
     let host_cow = tempfile::tempdir().unwrap();
     std::fs::write(host_cow.path().join("base.txt"), "base\n").unwrap();
     let host_ro = tempfile::tempdir().unwrap();
@@ -930,7 +933,7 @@ fn c_abi_v2_mounts_overlays_snapshots_tx_rev_changes_and_gc() {
 }
 
 #[test]
-fn c_abi_v2_teardown_drain_and_cancel_propagation() {
+fn c_abi_v3_teardown_drain_and_cancel_propagation() {
     unsafe {
         assert_eq!(nanocell_cancel_is_requested(std::ptr::null()), 0);
         let mut err = NanocellBuffer::empty();
@@ -950,7 +953,7 @@ fn c_abi_v2_teardown_drain_and_cancel_propagation() {
             nanocell_session_ptc_set_handler(sess1, Some(slow_user_data_cb), ud_ptr),
             NANOCELL_OK
         );
-        let req = br#"{"code":"return await ptc.slow_cb({});","tier":"ts","timeoutMs":20}"#;
+        let req = br#"{"code":"return await ptc.slow_cb({});","runtime":"ts","timeoutMs":20}"#;
         let mut out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
@@ -997,7 +1000,7 @@ fn c_abi_v2_teardown_drain_and_cancel_propagation() {
                 NANOCELL_OK
             );
         });
-        let hang_req = br#"{"code":"return await ptc.hang_ptc({});","tier":"ts","timeoutMs":5000}"#;
+        let hang_req = br#"{"code":"return await ptc.hang_ptc({});","runtime":"ts","timeoutMs":5000}"#;
         let mut hang_out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
@@ -1049,7 +1052,7 @@ fn c_abi_v2_teardown_drain_and_cancel_propagation() {
             NANOCELL_OK
         );
         let staged_req =
-            br#"{"code":"return await ptc.hang_staged({});","tier":"ts","timeoutMs":5000}"#;
+            br#"{"code":"return await ptc.hang_staged({});","runtime":"ts","timeoutMs":5000}"#;
         let mut staged_out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
@@ -1098,7 +1101,7 @@ fn c_abi_v2_teardown_drain_and_cancel_propagation() {
 }
 
 #[test]
-fn c_abi_v2_l2_wasip3_cli_reentrancy_devices_and_binary_stdout() {
+fn c_abi_v3_wasip3_cli_reentrancy_devices_and_binary_stdout() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/toolbox/wasm");
     let strings_path = wasm_dir.join("strings.wasm");
@@ -1152,7 +1155,7 @@ fn c_abi_v2_l2_wasip3_cli_reentrancy_devices_and_binary_stdout() {
         let s_a = nanocell_session_create(rt, seed_cfg.as_ptr(), seed_cfg.len(), &mut err);
         let s_b = nanocell_session_create(rt, seed_cfg.as_ptr(), seed_cfg.len(), &mut err);
         assert!(!s_a.is_null() && !s_b.is_null());
-        let rand_req = br#"{"code":"head -c 16 /dev/urandom","tier":"bash"}"#;
+        let rand_req = br#"{"code":"head -c 16 /dev/urandom","runtime":"bash"}"#;
         let mut r_a = NanocellExecOutput::empty();
         let mut r_b = NanocellExecOutput::empty();
         assert_eq!(
@@ -1227,7 +1230,7 @@ fn c_abi_v2_l2_wasip3_cli_reentrancy_devices_and_binary_stdout() {
         let bash_req = serde_json::json!({
             "code": "printf 'hi' | cli-echo; echo ''; cli-mount; cat /cli_mounted/hi.txt; echo ''; printf '\\x00hello-ffi\\x00' | ffi-str-alias; echo \"$1\"",
             "args": ["POS_ARG_1"],
-            "tier": "bash"
+            "runtime": "bash"
         })
         .to_string();
         let mut bash_out = NanocellExecOutput::empty();
@@ -1258,7 +1261,7 @@ fn c_abi_v2_l2_wasip3_cli_reentrancy_devices_and_binary_stdout() {
         nanocell_exec_output_free(bash_out);
 
         // CLI callback cancellation via timeout
-        let hang_cli_req = br#"{"code":"cli-hang","tier":"bash","timeoutMs":80}"#;
+        let hang_cli_req = br#"{"code":"cli-hang","runtime":"bash","timeoutMs":80}"#;
         let mut hang_cli_out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
@@ -1306,7 +1309,7 @@ fn c_abi_v2_l2_wasip3_cli_reentrancy_devices_and_binary_stdout() {
 }
 
 #[test]
-fn c_abi_v2_abort_all_cancels_inflight_cli_callback() {
+fn c_abi_v3_abort_all_cancels_inflight_cli_callback() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/toolbox/wasm");
     if !wasm_dir.join("brush.wasm").exists() {
@@ -1322,7 +1325,7 @@ fn c_abi_v2_abort_all_cancels_inflight_cli_callback() {
         assert!(!sess.is_null());
 
         // Warm up brush.wasm AOT cache before timed abort test.
-        let warm_req = br#"{"code":"true","tier":"bash"}"#;
+        let warm_req = br#"{"code":"true","runtime":"bash"}"#;
         let mut warm_out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
@@ -1369,7 +1372,7 @@ fn c_abi_v2_abort_all_cancels_inflight_cli_callback() {
             );
         });
 
-        let req = br#"{"code":"cli-hang","tier":"bash","timeoutMs":5000}"#;
+        let req = br#"{"code":"cli-hang","runtime":"bash","timeoutMs":5000}"#;
         let mut out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
@@ -1413,7 +1416,7 @@ fn c_abi_v2_abort_all_cancels_inflight_cli_callback() {
 }
 
 #[test]
-fn c_abi_v2_default_deny_reentrant_mount_alias_dedup_and_seed_atomicity() {
+fn c_abi_v3_default_deny_reentrant_mount_alias_dedup_and_seed_atomicity() {
     let host_dir = tempfile::tempdir().unwrap();
     std::fs::write(host_dir.path().join("base.txt"), "base").unwrap();
 
@@ -1478,7 +1481,7 @@ fn c_abi_v2_default_deny_reentrant_mount_alias_dedup_and_seed_atomicity() {
         let exec_req = br#"{
             "code": "await ptc.reentrant_mount({}); return [fs.readFile('/reentrant/ok.txt'), argv];",
             "args": ["arg1"],
-            "tier": "ts"
+            "runtime": "ts"
         }"#;
         let mut out = NanocellExecOutput::empty();
         assert_eq!(
@@ -1596,9 +1599,9 @@ fn c_abi_v2_default_deny_reentrant_mount_alias_dedup_and_seed_atomicity() {
 }
 
 #[test]
-fn c_abi_v2_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
+fn c_abi_v3_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
     unsafe {
-        // Capabilities JSON exposes authoritative L2 toolbox metadata.
+        // Capabilities JSON exposes authoritative WASI 0.3 toolbox metadata.
         let caps = parse_buf_json(nanocell_ffi_capabilities_json());
         let wasm_files = caps["toolbox"]["wasmFiles"].as_array().unwrap();
         assert!(wasm_files.iter().any(|v| v == "brush.wasm"));
@@ -1639,7 +1642,7 @@ fn c_abi_v2_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
             NANOCELL_OK
         );
 
-        let exec_req = br#"{"code":"return await ptc.kb.json_echo({});","tier":"ts"}"#;
+        let exec_req = br#"{"code":"return await ptc.kb.json_echo({});","runtime":"ts"}"#;
         let mut out = NanocellExecOutput::empty();
         assert_eq!(
             nanocell_session_exec(
@@ -1757,6 +1760,184 @@ fn c_abi_v2_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
 
         nanocell_session_destroy(s2);
         nanocell_session_destroy(s1);
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn c_abi_v3_runtime_validation_audit_schema_and_streaming_escalation_hint() {
+    let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/toolbox/wasm");
+    if !wasm_dir.join("brush.wasm").exists() {
+        return;
+    }
+
+    unsafe {
+        assert_eq!(nanocell_ffi_abi_version(), 3);
+        let caps = parse_buf_json(nanocell_ffi_capabilities_json());
+        assert_eq!(caps["abiVersion"], 3);
+        assert_eq!(caps["runtimes"], serde_json::json!(["ts", "js", "py", "bash"]));
+        assert!(caps.get("tiers").is_none());
+        assert!(caps.get("l3Available").is_none());
+
+        let mut err = NanocellBuffer::empty();
+        let cfg = serde_json::json!({ "wasmDir": wasm_dir }).to_string();
+        let rt = nanocell_runtime_create(cfg.as_ptr(), cfg.len(), &mut err);
+        assert!(!rt.is_null());
+        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!sess.is_null());
+
+        let audits: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+        let audit_ud = (&audits as *const Mutex<Vec<serde_json::Value>>).cast_mut().cast::<c_void>();
+        assert_eq!(
+            nanocell_session_set_audit_handler(sess, Some(audit_collect_cb), audit_ud),
+            NANOCELL_OK
+        );
+
+        // 1. Legacy `"tier"` field is strictly rejected (deny_unknown_fields), as are invalid runtimes.
+        for bad_req in [
+            r#"{"code":"return 1","tier":"ts"}"#,
+            r#"{"code":"echo hi","runtime":"os"}"#,
+            r#"{"code":"echo hi","runtime":""}"#,
+        ] {
+            let mut out = NanocellExecOutput::empty();
+            assert_eq!(
+                nanocell_session_exec(
+                    rt,
+                    sess,
+                    bad_req.as_ptr(),
+                    bad_req.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut out,
+                    &mut err
+                ),
+                NANOCELL_ERR_INVALID_ARG,
+                "expected INVALID_ARG for {bad_req}"
+            );
+            nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            nanocell_exec_output_free(out);
+        }
+
+        // 2. Explicit `"runtime": null` defaults cleanly to Auto (`"bash"`), and `"runtime": "js"` works.
+        let null_rt_req = br#"{"code":"echo null-rt-ok","runtime":null}"#;
+        let mut null_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                null_rt_req.as_ptr(),
+                null_rt_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut null_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let null_meta = parse_buf_json(std::mem::replace(
+            &mut null_out.meta_json,
+            NanocellBuffer::empty(),
+        ));
+        assert_eq!(null_meta["runtime"], "bash");
+        assert!(null_meta.get("tier").is_none());
+        assert_eq!(
+            str_from_raw(null_out.stdout_bytes.ptr, null_out.stdout_bytes.len)
+                .unwrap()
+                .trim(),
+            "null-rt-ok"
+        );
+        nanocell_exec_output_free(null_out);
+
+        let js_req = br#"{"code":"return 20 + 22;","runtime":"js"}"#;
+        let mut js_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                js_req.as_ptr(),
+                js_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut js_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let js_meta = parse_buf_json(std::mem::replace(
+            &mut js_out.meta_json,
+            NanocellBuffer::empty(),
+        ));
+        assert_eq!(js_meta["runtime"], "js");
+        assert_eq!(js_meta["valueJson"], "42");
+        assert!(js_meta.get("tier").is_none());
+        nanocell_exec_output_free(js_out);
+
+        // 3. `captureOutput: false` streaming-only Bash execution still computes `escalationHint`
+        //    while leaving returned stdout_bytes/stderr_bytes empty and streaming chunks to callback.
+        let collector = StreamCollector {
+            stdout: Mutex::new(Vec::new()),
+            stderr: Mutex::new(Vec::new()),
+            chunks: AtomicUsize::new(0),
+        };
+        let col_ud = (&collector as *const StreamCollector).cast_mut().cast::<c_void>();
+        let stream_req = br#"{"code":"definitely_missing_cmd_ffi_v3","runtime":"bash","captureOutput":false}"#;
+        let mut stream_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                stream_req.as_ptr(),
+                stream_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                Some(stream_collect_cb),
+                col_ud,
+                &mut stream_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let stream_meta = parse_buf_json(std::mem::replace(
+            &mut stream_out.meta_json,
+            NanocellBuffer::empty(),
+        ));
+        assert_eq!(stream_meta["exitCode"], 127);
+        assert_eq!(stream_meta["escalationHint"], "command-not-found");
+        assert_eq!(stream_out.stdout_bytes.len, 0);
+        assert_eq!(stream_out.stderr_bytes.len, 0);
+        assert!(collector.chunks.load(Ordering::SeqCst) > 0);
+        let streamed_stderr = String::from_utf8_lossy(&collector.stderr.lock().unwrap()).to_string();
+        assert!(streamed_stderr.contains("command not found"), "stderr={streamed_stderr}");
+        nanocell_exec_output_free(stream_out);
+
+        // 4. Audit events carry `"runtime"` and never legacy `"tier"`.
+        assert_eq!(
+            nanocell_session_set_audit_handler(sess, None, std::ptr::null_mut()),
+            NANOCELL_OK
+        );
+        let events = audits.lock().unwrap();
+        let exec_events: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["kind"].as_str().is_some_and(|k| k.starts_with("exec.")))
+            .collect();
+        assert!(!exec_events.is_empty());
+        for ev in exec_events {
+            assert!(ev["runtime"].is_string(), "missing runtime in audit event: {ev}");
+            assert!(ev.get("tier").is_none(), "unexpected legacy tier field: {ev}");
+        }
+
+        nanocell_session_destroy(sess);
         nanocell_runtime_destroy(rt);
     }
 }

@@ -1,8 +1,8 @@
 //! Binary-safe Programmatic Tool Calling (PTC) protocol, multi-format JSON/MCP tool parser,
 //! recency + frequency usage tracker, and progressive-disclosure `.d.ts` / `.pyi` catalog.
 //!
-//! PTC is dedicated to L1 code runtimes (QuickJS TS/JS and Monty Python), strictly
-//! separated from `HostCommandBus` (which serves L2/L3 Shell CLI commands).
+//! PTC is dedicated to in-process code runtimes (QuickJS TS/JS and Monty Python), strictly
+//! separated from `HostCommandBus` (which serves shell CLI commands).
 //!
 //! Tools are organized in two tiers: `namespace` -> `tools`:
 //! - **Pre-registered initial tools (`preset: true`)**: default to namespace `"preset"`,
@@ -43,7 +43,7 @@ pub const PTC_ALL_MAX_TOOLS_PER_NAMESPACE: usize = 5;
 /// Per-call exponential decay factor for recent call density (`half-life ≈ 6.6` calls).
 pub const PTC_RECENCY_DECAY: f64 = 0.90;
 
-/// Declarative metadata describing a host or MCP tool exposed to L1 PTC sandboxes.
+/// Declarative metadata describing a host or MCP tool exposed to PTC code runtimes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PtcToolSpec {

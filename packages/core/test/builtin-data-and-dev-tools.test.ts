@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { createNanocell, getL2ToolboxMetadata, selectShellTier } from '../src/index.js';
+import { createNanocell, getToolboxMetadata, selectShellRuntime } from '../src/index.js';
 
 describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML ergonomics', () => {
   it('registers iconv/dos2unix/unix2dos/jo/gron/patch/sqlite3 as native builtins and bc/yq/tomlq/xq on wasm toolbox', () => {
-    const meta = getL2ToolboxMetadata();
+    const meta = getToolboxMetadata();
     expect(meta.wasmFiles).toContain('bc.wasm');
     for (const cmd of [
       'iconv',
@@ -15,11 +15,11 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
       'sqlite3',
     ]) {
       expect(meta.nativeBuiltinCommands).toContain(cmd);
-      expect(selectShellTier(`${cmd} --help`, 'auto', { l3Available: true })).toBe('l2');
+      expect(selectShellRuntime(`${cmd} --help`, 'auto', { osAvailable: true })).toBe('bash');
     }
     for (const cmd of ['bc', 'jq', 'jaq', 'yq', 'tomlq', 'xq']) {
       expect(meta.wasmToolboxCommands).toContain(cmd);
-      expect(selectShellTier(`${cmd} --help`, 'auto', { l3Available: true })).toBe('l2');
+      expect(selectShellRuntime(`${cmd} --help`, 'auto', { osAvailable: true })).toBe('bash');
     }
   });
 
@@ -27,7 +27,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
     'converts GBK/UTF-16/UTF-8 encodings with iconv and cleans CRLF+BOM with dos2unix/unix2dos',
     { timeout: 30_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       // Raw GBK bytes for "姓名,金额\r\n张三,100\r\n"
       const gbkCsv = Uint8Array.from([
@@ -42,7 +42,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
           'dos2unix -q /work/utf8.csv',
           'cat /work/utf8.csv',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(conv.exitCode, conv.stderr).toBe(0);
       expect(conv.stdout).toBe('姓名,金额\n张三,100\n');
@@ -51,7 +51,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
       const bomBytes = Uint8Array.from([0xef, 0xbb, 0xbf, 0x61, 0x0d, 0x0a, 0x62, 0x0d, 0x0a]);
       cell.fs.writeFile('/work/bom.txt', bomBytes);
       const cleanBom = await cell.exec('dos2unix -q /work/bom.txt && unix2dos /work/bom.txt -q', {
-        tier: 'l2',
+        runtime: 'bash',
       });
       expect(cleanBom.exitCode, cleanBom.stderr).toBe(0);
       expect(new TextDecoder().decode(cell.fs.readFile('/work/bom.txt'))).toBe('a\r\nb\r\n');
@@ -62,7 +62,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
     'applies unified diffs (including reverse & multi-file) with native patch and computes exact decimals with bc',
     { timeout: 30_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       await cell.seedFiles({
         '/work/hello.txt': 'line1\nline2\nline3\n',
         '/work/hello_new.txt': 'line1\nline2-edited\nline3\nline4\n',
@@ -77,7 +77,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
           'echo "---"',
           'cat /work/hello.txt',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(patchRes.exitCode, patchRes.stderr).toBe(0);
       expect(patchRes.stdout).toBe('line1\nline2-edited\nline3\nline4\n---\nline1\nline2\nline3\n');
@@ -91,7 +91,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
           'echo "s=0; for (i=1; i<=10; i++) s+=i; s" | bc',
           'echo "obase=16; 255" | bc',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(bcRes.exitCode, bcRes.stderr).toBe(0);
       expect(bcRes.stdout.trim().split('\n')).toEqual(['.3', '59.97', '3.3333', '55', 'FF']);
@@ -102,7 +102,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
     'runs sqlite3 queries, persists VFS .db files, and imports CSV for SQL analytics',
     { timeout: 30_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       await cell.seedFiles({
         '/work/sales.csv': 'dept,amount\neng,120\nsales,80\neng,30\n',
       });
@@ -113,7 +113,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
           'sqlite3 -json /work/app.db "SELECT k, v FROM kv ORDER BY k"',
           'sqlite3 :memory: -cmd ".mode csv" -cmd ".import /work/sales.csv sales" -cmd ".mode json" "SELECT dept, SUM(CAST(amount AS INT)) AS total FROM sales GROUP BY dept ORDER BY dept"',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(res.exitCode, res.stderr).toBe(0);
       const lines = res.stdout.trim().split('\n');
@@ -133,7 +133,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
     'makes JSON & YAML/TOML/XML ergonomic via jq -i, yq, tomlq, xq, jo, and gron',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       await cell.seedFiles({
         '/work/pkg.json': '{"name":"demo","version":"1.0.0","nested":{"users":[{"name":"Alice","role":"admin"},{"name":"Bob","role":"dev"}]}}\n',
         '/work/config.yaml': 'service:\n  name: billing\n  replicas: 2\n',
@@ -144,7 +144,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
       // 1. jq -i in-place edit without tmp file dance
       const jqInplace = await cell.exec(
         'jq -i \'.version = "2.0.0"\' /work/pkg.json && jq -r .version /work/pkg.json',
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(jqInplace.exitCode, jqInplace.stderr).toBe(0);
       expect(jqInplace.stdout.trim()).toBe('2.0.0');
@@ -157,7 +157,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
           'tomlq -r \'.package.name + "@" + .package.version\' /work/Cargo.toml',
           'xq -r \'.c[0].c[0]\' /work/note.xml',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(yqRes.exitCode, yqRes.stderr).toBe(0);
       expect(yqRes.stdout).toContain('"replicas": 5');
@@ -170,7 +170,7 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
           'jo name="张三" count=3 active=true tags=$(jo -a dev ops)',
           'gron /work/pkg.json | rg "role" | gron --ungron | jq -c .',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(joGronRes.exitCode, joGronRes.stderr).toBe(0);
       const outLines = joGronRes.stdout.trim().split('\n');

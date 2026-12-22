@@ -50,8 +50,8 @@ export interface WasiRunResult {
 }
 
 /**
- * Capability & microkernel host context shared across L1 (QuickJS / Monty),
- * L2 (Wasmtime 51 Brush + RIIR toolbox), and L3 (Wasm-Linux / OS sandbox / Docker):
+ * Capability & microkernel host context shared across the Core Sandbox (QuickJS / Monty /
+ * Wasmtime 51 Brush + WASI toolbox) and OS Sandbox (Wasm-Linux / native OS sandbox / Docker):
  * unifies `PolicyVfs`, `HostCommandBus`, `PtcToolBus`, `VirtualDeviceRegistry`,
  * audit logging, and resource limits.
  */

@@ -100,7 +100,7 @@ export function deriveHostPolicyPaths(
 /**
  * Bidirectional incremental staging directory mirror between a Nanocell `Vfs` subtree
  * (`vfsBasePrefix`, e.g. `'/work'`) and a real host directory (`stageDir`) used by
- * host-process L3 runtimes (`bwrap`, `seatbelt`, `docker`) when no direct host workspace
+ * host-process OS Sandbox runtimes (`bwrap`, `seatbelt`, `docker`) when no direct host workspace
  * is bound or when pure-VFS / CoW edits must be reflected seamlessly.
  */
 export class VfsStageMirror {
@@ -117,7 +117,7 @@ export class VfsStageMirror {
       fs.mkdirSync(stageDir, { recursive: true });
       this.stageDir = fs.realpathSync(stageDir);
     } else {
-      const created = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-l3-stage-'));
+      const created = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-os-stage-'));
       this.stageDir = fs.realpathSync(created);
     }
   }
@@ -262,7 +262,7 @@ export class VfsStageMirror {
     const before = this.lastStageSnapshot;
     const vfs: Vfs = this.host.vfs;
 
-    // 1. Delete entries removed during L3 execution (deepest first)
+    // 1. Delete entries removed during OS Sandbox execution (deepest first)
     const deleted = Array.from(before.keys())
       .filter((rel) => !after.has(rel))
       .sort((a, b) => b.length - a.length);

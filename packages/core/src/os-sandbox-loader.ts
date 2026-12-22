@@ -3,28 +3,28 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AuditSink, WasiHost } from '@nanocell/wasi-host';
 import {
-  OsSandboxRuntime,
+  NativeOsSandboxRuntime,
   detectOsSandboxDriver,
-  type OsSandboxRuntimeOptions,
-} from './l3/os-sandbox-runtime.js';
+  type NativeOsSandboxRuntimeOptions,
+} from './os-sandbox/native-os-sandbox-runtime.js';
 
-export const DEFAULT_L3_MODULE = '@nanocell/runtime-wasm-os';
-/** Default L3 backend preserves the historical Debian/Alpine Wasm-Linux behaviour. */
-export const DEFAULT_L3_BACKEND: L3Backend = 'wasm-os';
+export const DEFAULT_OS_SANDBOX_MODULE = '@nanocell/runtime-wasm-os';
+/** Default OS Sandbox backend preserves the Debian/Alpine Wasm-Linux behavior. */
+export const DEFAULT_OS_SANDBOX_BACKEND: OsSandboxBackend = 'wasm-os';
 
 /**
- * L3 backend selector.
+ * OS Sandbox backend selector.
  *
  * - `'wasm-os'`: the Wasm-Linux (unkernel) runtime from `@nanocell/runtime-wasm-os`.
  * - `'native'`: the host OS sandbox — Seatbelt on macOS, bubblewrap on Linux.
  * - `'auto'`: prefer the native sandbox when its driver is installed, otherwise
  *   fall back to `wasm-os`.
  */
-export type L3Backend = 'wasm-os' | 'native' | 'auto';
+export type OsSandboxBackend = 'wasm-os' | 'native' | 'auto';
 
-/** Native OS sandbox options used when the selected L3 backend is `'native'`. */
-export type L3NativeOptions = Pick<
-  OsSandboxRuntimeOptions,
+/** Native host OS sandbox options used when the selected OS Sandbox backend is `'native'`. */
+export type OsSandboxNativeOptions = Pick<
+  NativeOsSandboxRuntimeOptions,
   | 'driver'
   | 'hostWorkDir'
   | 'extraReadOnlyPaths'
@@ -34,8 +34,8 @@ export type L3NativeOptions = Pick<
   | 'seatbeltBinary'
 >;
 
-export interface L3ExecOptions {
-  /** Working directory inside the Linux guest. Default: `mountPath` (`'/work'`). */
+export interface OsSandboxExecOptions {
+  /** Working directory inside the Linux/OS guest. Default: `mountPath` (`'/work'`). */
   cwd?: string;
   /** Extra environment variables for the guest process. */
   env?: Record<string, string>;
@@ -53,7 +53,7 @@ export interface L3ExecOptions {
   rollbackOnNonZeroExit?: boolean;
 }
 
-export interface L3ExecResult {
+export interface OsSandboxExecResult {
   exitCode: number;
   signal: number | null;
   stdout: string;
@@ -61,11 +61,11 @@ export interface L3ExecResult {
   durationMs: number;
 }
 
-export interface L3RuntimeOptions {
-  /** Which L3 backend to use. Default: `'wasm-os'`. */
-  backend?: L3Backend;
+export interface OsSandboxRuntimeOptions {
+  /** Which OS Sandbox backend to use. Default: `'wasm-os'`. */
+  backend?: OsSandboxBackend;
   /** Options for the native OS sandbox backend (`'native'`, or `'auto'` when it selects native). */
-  native?: L3NativeOptions;
+  native?: OsSandboxNativeOptions;
   /** Guest mount point inside Linux where `@nanocell/vfs` is mounted via 9p. Default: `'/work'`. */
   mountPath?: string;
   /** VFS subtree prefix exposed at `mountPath`. Default: `'/'`. */
@@ -73,14 +73,14 @@ export interface L3RuntimeOptions {
   /** Guest Linux RAM in MiB. Default: `256` for Debian/Alpine images, `128` for `'busybox'`. */
   memoryMiB?: number;
   /**
-   * Linux userland for L3: `'debian'` (default, carries `curl`/`apt`), `'alpine'`, `'busybox'`
+   * Linux userland for Wasm-Linux: `'debian'` (default, carries `curl`/`apt`), `'alpine'`, `'busybox'`
    * (unkernel's bundled base shell, no download), or a custom erofs/ext4 image path or URL.
-   * `NANOCELL_L3_DISTRO` overrides the default when this option is omitted.
+   * `NANOCELL_OS_DISTRO` overrides the default when this option is omitted.
    */
   distro?: string;
-  /** Give the L3 guest network access over host sockets (default `true`; `false` keeps it offline). */
+  /** Give the OS Sandbox guest network access over host sockets (default `true`; `false` keeps it offline). */
   network?: boolean;
-  /** Keep L3 userland changes across boots via unkernel's persistent data disk (default `true` for Debian/Alpine; a path or `false`). */
+  /** Keep OS Sandbox userland changes across boots via unkernel's persistent data disk (default `true` for Debian/Alpine; a path or `false`). */
   persist?: boolean | string;
   /** Enable kwemu runtime JIT (default `true`). */
   jit?: boolean;
@@ -91,56 +91,57 @@ export interface L3RuntimeOptions {
 }
 
 /**
- * Structural interface satisfied by `@nanocell/runtime-wasm-os`'s `WasmOsRuntime`
- * (or any custom L3 backend injected by the caller) without requiring a hard dependency.
+ * Structural interface satisfied by `@nanocell/runtime-wasm-os`'s `WasmOsRuntime`,
+ * `NativeOsSandboxRuntime`, `DockerRuntime`, or any custom OS Sandbox backend injected
+ * by the caller without requiring a hard dependency.
  */
-export interface L3RuntimeLike {
+export interface OsSandboxRuntimeLike {
   readonly booted: boolean;
   exec(
     commandOrArgv: string | readonly [string, ...string[]],
-    opts?: L3ExecOptions
-  ): Promise<L3ExecResult>;
+    opts?: OsSandboxExecOptions
+  ): Promise<OsSandboxExecResult>;
   stop(): Promise<void>;
 }
 
-export type L3RuntimeFactory = (
+export type OsSandboxRuntimeFactory = (
   host: WasiHost,
-  opts: L3RuntimeOptions
-) => L3RuntimeLike | Promise<L3RuntimeLike>;
+  opts: OsSandboxRuntimeOptions
+) => OsSandboxRuntimeLike | Promise<OsSandboxRuntimeLike>;
 
-export function isL3RuntimeInstance(value: unknown): value is L3RuntimeLike {
+export function isOsSandboxRuntimeInstance(value: unknown): value is OsSandboxRuntimeLike {
   return (
     typeof value === 'object' &&
     value !== null &&
-    typeof (value as L3RuntimeLike).exec === 'function' &&
-    typeof (value as L3RuntimeLike).stop === 'function' &&
-    typeof (value as L3RuntimeLike).booted === 'boolean'
+    typeof (value as OsSandboxRuntimeLike).exec === 'function' &&
+    typeof (value as OsSandboxRuntimeLike).stop === 'function' &&
+    typeof (value as OsSandboxRuntimeLike).booted === 'boolean'
   );
 }
 
-export type L3UnavailableReason = 'disabled' | 'not-installed' | 'backend-unavailable';
+export type OsSandboxUnavailableReason = 'disabled' | 'not-installed' | 'backend-unavailable';
 
-export class L3UnavailableError extends Error {
-  readonly reason: L3UnavailableReason;
+export class OsSandboxUnavailableError extends Error {
+  readonly reason: OsSandboxUnavailableReason;
   readonly moduleSpecifier: string;
 
   constructor(
-    reason: L3UnavailableReason,
-    moduleSpecifier = DEFAULT_L3_MODULE,
+    reason: OsSandboxUnavailableReason,
+    moduleSpecifier = DEFAULT_OS_SANDBOX_MODULE,
     cause?: unknown,
-    requestedBackend?: L3Backend
+    requestedBackend?: OsSandboxBackend
   ) {
     const message =
       reason === 'disabled'
-        ? 'L3 Wasm-Linux runtime is disabled (minimal mode). Remove `l3: false` / `--no-l3` to enable L3 fallback.'
+        ? 'OS Sandbox runtime is disabled (Core Sandbox only mode). Remove `os: false` / `--no-os` to enable OS Sandbox fallback.'
         : reason === 'backend-unavailable'
-          ? `L3 backend '${requestedBackend ?? DEFAULT_L3_BACKEND}' is unavailable on this platform. ` +
-            'Native L3 needs `/usr/bin/sandbox-exec` on macOS or `bwrap` on Linux; ' +
+          ? `OS Sandbox backend '${requestedBackend ?? DEFAULT_OS_SANDBOX_BACKEND}' is unavailable on this platform. ` +
+            'Native OS Sandbox needs `/usr/bin/sandbox-exec` on macOS or `bwrap` on Linux; ' +
             `the Wasm-Linux backend needs \`${moduleSpecifier}\` plus Node.js 24+ JSPI.`
-          : `Optional L3 Wasm-Linux runtime (\`${moduleSpecifier}\`) is not installed. ` +
-            `Install \`${moduleSpecifier}\` to enable L3 fallback, or stay in minimal L1+L2 mode.`;
+          : `Optional OS Sandbox Wasm-Linux runtime (\`${moduleSpecifier}\`) is not installed. ` +
+            `Install \`${moduleSpecifier}\` to enable OS Sandbox fallback, or stay in Core Sandbox mode.`;
     super(message, cause !== undefined ? { cause } : undefined);
-    this.name = 'L3UnavailableError';
+    this.name = 'OsSandboxUnavailableError';
     this.reason = reason;
     this.moduleSpecifier = moduleSpecifier;
   }
@@ -164,9 +165,11 @@ function walkNodeModulesForPackage(startDir: string, moduleSpecifier: string): b
 
 /**
  * Check synchronously (without importing or executing `unkernel`) whether the optional
- * L3 ESM package (`@nanocell/runtime-wasm-os`) is resolvable in the current deployment.
+ * OS Sandbox ESM package (`@nanocell/runtime-wasm-os`) is resolvable in the current deployment.
  */
-export function isL3PackageAvailable(moduleSpecifier = DEFAULT_L3_MODULE): boolean {
+export function isOsSandboxPackageAvailable(
+  moduleSpecifier = DEFAULT_OS_SANDBOX_MODULE
+): boolean {
   if (typeof import.meta.resolve === 'function') {
     try {
       import.meta.resolve(moduleSpecifier);
@@ -175,7 +178,6 @@ export function isL3PackageAvailable(moduleSpecifier = DEFAULT_L3_MODULE): boole
       return false;
     }
   }
-  // Fallback for test runners / bundlers (e.g. Vitest) that omit `import.meta.resolve`
   const here = path.dirname(fileURLToPath(import.meta.url));
   return (
     walkNodeModulesForPackage(here, moduleSpecifier) ||
@@ -184,23 +186,23 @@ export function isL3PackageAvailable(moduleSpecifier = DEFAULT_L3_MODULE): boole
 }
 
 /**
- * Resolve an L3 backend selection to an actually usable backend.
+ * Resolve an OS Sandbox backend selection to an actually usable backend.
  *
- * `'auto'` prefers the native OS sandbox when its driver is installed and falls
- * back to the Wasm-Linux runtime. The historical default is `'wasm-os'`, so an
- * omitted `backend` never changes existing Debian/Alpine behaviour.
- *
- * @param backend - Requested backend selector.
- * @param opts - Wasm module override and native sandbox options.
- * @returns `'native'` or `'wasm-os'` when available; `null` when nothing usable was found.
+ * `'auto'` prefers the native host OS sandbox when its driver is installed and falls
+ * back to the Wasm-Linux runtime. The default is `'wasm-os'`.
  */
-export function resolveL3Backend(
-  backend: L3Backend = DEFAULT_L3_BACKEND,
-  opts: { moduleSpecifier?: string; native?: L3NativeOptions } = {}
+export function resolveOsSandboxBackend(
+  backend: OsSandboxBackend = DEFAULT_OS_SANDBOX_BACKEND,
+  opts: { moduleSpecifier?: string; native?: OsSandboxNativeOptions } = {}
 ): 'wasm-os' | 'native' | null {
+  if (backend !== 'wasm-os' && backend !== 'native' && backend !== 'auto') {
+    throw new Error(
+      `Invalid OS Sandbox backend: ${JSON.stringify(backend)} (expected 'wasm-os' | 'native' | 'auto')`
+    );
+  }
   const nativeAvailable = (): boolean =>
     detectOsSandboxDriver(opts.native?.driver ?? 'auto', opts.native) !== null;
-  const wasmAvailable = (): boolean => isL3PackageAvailable(opts.moduleSpecifier);
+  const wasmAvailable = (): boolean => isOsSandboxPackageAvailable(opts.moduleSpecifier);
 
   if (backend === 'native') return nativeAvailable() ? 'native' : null;
   if (backend === 'auto') {
@@ -211,7 +213,7 @@ export function resolveL3Backend(
 }
 
 interface DynamicWasmOsModule {
-  WasmOsRuntime?: new (host: WasiHost, opts?: L3RuntimeOptions) => L3RuntimeLike;
+  WasmOsRuntime?: new (host: WasiHost, opts?: OsSandboxRuntimeOptions) => OsSandboxRuntimeLike;
 }
 
 function isModuleNotFoundError(err: unknown, moduleSpecifier: string): boolean {
@@ -225,25 +227,25 @@ function isModuleNotFoundError(err: unknown, moduleSpecifier: string): boolean {
 
 /**
  * Lazily dynamically import `@nanocell/runtime-wasm-os` and construct `WasmOsRuntime`.
- * Never executes until an L3 workload is actually requested.
+ * Never executes until an OS Sandbox workload is actually requested.
  */
-export async function loadDefaultL3Runtime(
+export async function loadDefaultOsSandboxRuntime(
   host: WasiHost,
-  opts: L3RuntimeOptions,
-  moduleSpecifier = DEFAULT_L3_MODULE
-): Promise<L3RuntimeLike> {
+  opts: OsSandboxRuntimeOptions,
+  moduleSpecifier = DEFAULT_OS_SANDBOX_MODULE
+): Promise<OsSandboxRuntimeLike> {
   let mod: DynamicWasmOsModule;
   try {
     mod = (await import(moduleSpecifier)) as DynamicWasmOsModule;
   } catch (err) {
     if (isModuleNotFoundError(err, moduleSpecifier)) {
-      throw new L3UnavailableError('not-installed', moduleSpecifier, err);
+      throw new OsSandboxUnavailableError('not-installed', moduleSpecifier, err);
     }
     throw err;
   }
   if (typeof mod.WasmOsRuntime !== 'function') {
     throw new Error(
-      `Optional L3 module \`${moduleSpecifier}\` does not export a \`WasmOsRuntime\` constructor.`
+      `Optional OS Sandbox module \`${moduleSpecifier}\` does not export a \`WasmOsRuntime\` constructor.`
     );
   }
   const { backend: _backend, native: _native, ...wasmOptions } = opts;
@@ -251,28 +253,28 @@ export async function loadDefaultL3Runtime(
 }
 
 /**
- * Load the L3 runtime selected by `opts.backend` (default `'wasm-os'`).
+ * Load the OS Sandbox runtime selected by `opts.backend` (default `'wasm-os'`).
  *
- * `'native'` constructs {@link OsSandboxRuntime} without importing `unkernel`;
+ * `'native'` constructs {@link NativeOsSandboxRuntime} without importing `unkernel`;
  * `'auto'` prefers it when Seatbelt/bwrap is available; otherwise the lazy
- * Wasm-Linux loader is used. Throws the typed {@link L3UnavailableError} when
+ * Wasm-Linux loader is used. Throws the typed {@link OsSandboxUnavailableError} when
  * the chosen backend cannot run in this deployment.
  */
-export async function loadL3Runtime(
+export async function loadOsSandboxRuntime(
   host: WasiHost,
-  opts: L3RuntimeOptions,
-  moduleSpecifier = DEFAULT_L3_MODULE
-): Promise<L3RuntimeLike> {
-  const backend = opts.backend ?? DEFAULT_L3_BACKEND;
-  const selected = resolveL3Backend(backend, {
+  opts: OsSandboxRuntimeOptions,
+  moduleSpecifier = DEFAULT_OS_SANDBOX_MODULE
+): Promise<OsSandboxRuntimeLike> {
+  const backend = opts.backend ?? DEFAULT_OS_SANDBOX_BACKEND;
+  const selected = resolveOsSandboxBackend(backend, {
     moduleSpecifier,
     native: opts.native,
   });
   if (selected === null) {
     if (backend === 'wasm-os') {
-      throw new L3UnavailableError('not-installed', moduleSpecifier);
+      throw new OsSandboxUnavailableError('not-installed', moduleSpecifier);
     }
-    throw new L3UnavailableError(
+    throw new OsSandboxUnavailableError(
       'backend-unavailable',
       moduleSpecifier,
       undefined,
@@ -280,7 +282,7 @@ export async function loadL3Runtime(
     );
   }
   if (selected === 'native') {
-    return new OsSandboxRuntime(host, {
+    return new NativeOsSandboxRuntime(host, {
       ...(opts.native ?? {}),
       mountPath: opts.mountPath,
       vfsBasePrefix: opts.vfsBasePrefix,
@@ -288,5 +290,5 @@ export async function loadL3Runtime(
       onAudit: opts.onAudit,
     });
   }
-  return loadDefaultL3Runtime(host, opts, moduleSpecifier);
+  return loadDefaultOsSandboxRuntime(host, opts, moduleSpecifier);
 }

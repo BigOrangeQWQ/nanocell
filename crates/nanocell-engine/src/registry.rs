@@ -26,7 +26,7 @@ use crate::pipes::BytePipe;
 
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
-/// Default WASI 0.3 `.wasm` component filenames bundled in the L2 toolbox.
+/// Default WASI 0.3 `.wasm` component filenames bundled in the toolbox.
 pub const DEFAULT_TOOLBOX_WASM_FILES: &[&str] = &[
     "brush.wasm",
     "coreutils.wasm",
@@ -58,26 +58,26 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
 ];
 
 /// Engine-native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity).
-pub const L2_NATIVE_BUILTIN_COMMANDS: &[&str] = &[
+pub const NATIVE_BUILTIN_COMMANDS: &[&str] = &[
     "bash", "brush", "cal", "chmod", "column", "dadd", "date", "ddiff", "df", "dos2unix", "du",
     "env", "file", "grep", "gron", "iconv", "jo", "mktemp", "nl", "patch", "pwd", "readlink",
     "realpath", "rev", "sh", "sqlite3", "stat", "tree", "unix2dos", "wc", "which", "xargs", "xxd",
 ];
 
 /// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
-pub const L2_WASM_TOOLBOX_COMMANDS: &[&str] = &[
+pub const WASM_TOOLBOX_COMMANDS: &[&str] = &[
     "7z", "7za", "awk", "bc", "bunzip2", "bzcat", "bzip2", "cmp", "curl", "diff", "find", "git",
     "gunzip", "gzip", "http", "https", "jaq", "jq", "lsar", "ouch", "rg", "sed", "strings", "tar",
     "tomlq", "unar", "unxz", "unzip", "unzstd", "wget", "xh", "xq", "xz", "xzcat", "yq", "zcat",
     "zip", "zstd", "zstdcat",
 ];
 
-/// Sorted deduplicated union of all default L2 toolbox commands.
+/// Sorted deduplicated union of all default toolbox commands.
 pub fn default_toolbox_commands() -> Vec<String> {
     let mut all: Vec<String> = UUTILS_COREUTILS_COMMANDS
         .iter()
-        .chain(L2_NATIVE_BUILTIN_COMMANDS.iter())
-        .chain(L2_WASM_TOOLBOX_COMMANDS.iter())
+        .chain(NATIVE_BUILTIN_COMMANDS.iter())
+        .chain(WASM_TOOLBOX_COMMANDS.iter())
         .map(|s| (*s).to_string())
         .collect();
     all.sort();
@@ -273,7 +273,7 @@ impl LazyCommandPre {
         if let Some(resolved) = self.loaded.get() {
             return Ok(resolved.clone());
         }
-        let _guard = self.init_lock.lock().unwrap();
+        let _guard = crate::lock_or_recover(&self.init_lock);
         if let Some(resolved) = self.loaded.get() {
             return Ok(resolved.clone());
         }
@@ -592,14 +592,14 @@ impl EngineRegistry {
     }
 
     /// Register an in-process Rust async native command under `cmd_name`, overriding any
-    /// previously registered Wasm component (e.g. routing `python3`/`node` directly to L1).
+    /// previously registered Wasm component (e.g. routing `python3`/`node` directly in-process).
     pub fn register_native_command(
         &self,
         cmd_name: &str,
         name: impl Into<String>,
         handler: NativeCommandHandler,
     ) {
-        self.entries.write().unwrap().insert(
+        crate::write_or_recover(&self.entries).insert(
             cmd_name.to_string(),
             BinarySpec::NativeCommand {
                 handler,
@@ -610,7 +610,9 @@ impl EngineRegistry {
 
     /// Remove a command from the registry. Returns `true` if an entry existed.
     pub fn unregister(&self, cmd_name: &str) -> bool {
-        self.entries.write().unwrap().remove(cmd_name).is_some()
+        crate::write_or_recover(&self.entries)
+            .remove(cmd_name)
+            .is_some()
     }
 
     fn insert_wasip3_entries(
@@ -622,7 +624,7 @@ impl EngineRegistry {
         aliases: Vec<String>,
     ) {
         let lazy = self.wrap_loaded_pre(&comp_name, pre);
-        let mut g = self.entries.write().unwrap();
+        let mut g = crate::write_or_recover(&self.entries);
         let names = std::iter::once(cmd_name.to_string())
             .chain(aliases.into_iter().filter(|a| !a.is_empty() && a != cmd_name));
         for name in names {
@@ -692,9 +694,9 @@ impl EngineRegistry {
         self.register_wasip3_bytes(cmd_name, wasm_bytes, opts)
     }
 
-    /// Lazily register all 10 pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg` + GNU `grep`,
-    /// `sed`, `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `monty`) from `wasm_dir`.
-    /// Components are only mapped and linked on first command invocation.
+    /// Lazily register the pure-Rust WASI 0.3 toolbox components (`coreutils`, `rg`, `sed`,
+    /// `diffutils`, `awk-rs`, `jaq`, `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`) plus
+    /// native Rust builtins from `wasm_dir`. Components are only mapped and linked on first use.
     pub fn register_default_toolbox(&self, wasm_dir: &Path) -> Result<Vec<AotLoadStats>> {
         self.register_default_toolbox_filtered(wasm_dir, &[])
     }
@@ -708,8 +710,7 @@ impl EngineRegistry {
         disabled: &[String],
     ) -> Result<Vec<AotLoadStats>> {
         let off = |file: &str| is_wasm_disabled(disabled, file);
-        let all_stats = Vec::new();
-        let mut g = self.entries.write().unwrap();
+        let mut g = crate::write_or_recover(&self.entries);
 
         // 0. Fast native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity)
         for &(name, kind) in ALL_NATIVE_BUILTIN_SPECS {
@@ -754,19 +755,22 @@ impl EngineRegistry {
             }
         }
 
-        Ok(all_stats)
+        Ok(Vec::new())
     }
 
     pub fn get(&self, cmd_name: &str) -> Option<BinarySpec> {
-        self.entries.read().unwrap().get(cmd_name).cloned()
+        crate::read_or_recover(&self.entries).get(cmd_name).cloned()
     }
 
     pub fn has(&self, cmd_name: &str) -> bool {
-        self.entries.read().unwrap().contains_key(cmd_name)
+        crate::read_or_recover(&self.entries).contains_key(cmd_name)
     }
 
     pub fn list_commands(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.entries.read().unwrap().keys().cloned().collect();
+        let mut names: Vec<String> = crate::read_or_recover(&self.entries)
+            .keys()
+            .cloned()
+            .collect();
         names.sort();
         names
     }
@@ -907,7 +911,7 @@ mod tests {
             .chain(["bash", "brush", "env", "grep", "sh", "which", "xargs"])
             .collect();
         expected_native.sort_unstable();
-        assert_eq!(L2_NATIVE_BUILTIN_COMMANDS, expected_native.as_slice());
+        assert_eq!(NATIVE_BUILTIN_COMMANDS, expected_native.as_slice());
 
         let mut expected_wasm: Vec<&str> = TOOLBOX_SPECS
             .iter()
@@ -915,6 +919,6 @@ mod tests {
             .flat_map(|s| s.commands.iter().copied())
             .collect();
         expected_wasm.sort_unstable();
-        assert_eq!(L2_WASM_TOOLBOX_COMMANDS, expected_wasm.as_slice());
+        assert_eq!(WASM_TOOLBOX_COMMANDS, expected_wasm.as_slice());
     }
 }

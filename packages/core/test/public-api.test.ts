@@ -9,7 +9,7 @@ import {
   isMontyUnsupportedError,
   isQuickJsUnsupportedError,
   resetSharedNativeEngine,
-  type L3RuntimeLike,
+  type OsSandboxRuntimeLike,
   type MountRequest,
 } from '../src/index.js';
 
@@ -19,7 +19,7 @@ function makeTempDir(prefix: string): string {
 
 describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount ro)', () => {
   it('unifies execution methods under exec* and removes legacy runJs/runPy', async () => {
-    await using cell = createNanocell({ l3: false });
+    await using cell = createNanocell({ os: false });
 
     expect('runJs' in cell).toBe(false);
     expect('runPy' in cell).toBe(false);
@@ -30,33 +30,33 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(typeof cell.execLinux).toBe('function');
 
     const js = await cell.execJs('const n: number = 6 * 7; return n;');
-    expect(js.tier).toBe('l1');
+    expect(js.runtime).toBe('ts');
     expect(js.exitCode).toBe(0);
     expect(js.value).toBe(42);
 
     const jsErr = await cell.execJs('throw new Error("boom-js")');
-    expect(jsErr.tier).toBe('l1');
+    expect(jsErr.runtime).toBe('ts');
     expect(jsErr.exitCode).toBe(1);
     expect(jsErr.error).toContain('boom-js');
 
     const py = await cell.execPy('sum([1, 2, 3, 4])');
-    expect(py.tier).toBe('py');
+    expect(py.runtime).toBe('py');
     expect(py.exitCode).toBe(0);
     expect(py.value).toBe(10);
 
     const pyErr = await cell.execPy('1 / 0');
-    expect(pyErr.tier).toBe('py');
+    expect(pyErr.runtime).toBe('py');
     expect(pyErr.exitCode).toBe(1);
     expect(pyErr.error).toBeTruthy();
 
     const sh = await cell.exec('echo hello-exec');
-    expect(sh.tier).toBe('l2');
+    expect(sh.runtime).toBe('bash');
     expect(sh.exitCode).toBe(0);
     expect(sh.stdout).toBe('hello-exec\n');
   });
 
   it('recreates the shared native engine without invalidating existing cells', async () => {
-    await using cell = createNanocell({ l3: false });
+    await using cell = createNanocell({ os: false });
 
     const before = await cell.exec('echo before-reset');
     expect(before.exitCode).toBe(0);
@@ -71,7 +71,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
 
   it('supports cell.fs.* with relative/absolute paths and privileged option toggling PolicyVfs', async () => {
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       policy: {
         rules: [
           { prefix: '/work/ro', access: 'ro' },
@@ -128,7 +128,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
 
   it('supports cell.seedFiles and cell.fs.seedFiles with privileged default true and opt-in policy enforcement', async () => {
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       policy: {
         rules: [
           { prefix: '/work/ro', access: 'ro' },
@@ -188,7 +188,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
 
       const seen: MountRequest[] = [];
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         mounts: [{ hostDir: dirInit, guestPath: '/mnt/init', ro: true }],
         onMountRequest: (req) => {
           seen.push(req);
@@ -256,9 +256,9 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
         cell.requestMount({ hostDir: dirRo, guestPath: '/mnt/bad', mode: 'ro', ro: false })
       ).rejects.toThrow(/Conflicting mount options/);
 
-      // Structured L1 `ptc.requestMount` tool also supports `ro` and rejects conflicts
+      // Structured Core Sandbox `ptc.requestMount` tool also supports `ro` and rejects conflicts
       cell.unmount('/mnt/req-cow');
-      const l1Tool = await cell.execJs(`
+      const ptcTool = await cell.execJs(`
         const ok = await ptc.requestMount({
           hostDir: ${JSON.stringify(dirCow)},
           guestPath: "/mnt/tool-cow",
@@ -277,13 +277,13 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
           conflictErr: conflict.error ?? ""
         };
       `);
-      expect(l1Tool.exitCode).toBe(0);
-      expect(l1Tool.value).toMatchObject({
+      expect(ptcTool.exitCode).toBe(0);
+      expect(ptcTool.value).toMatchObject({
         okFlag: true,
         okPayload: { granted: true, mode: 'cow', guestPath: '/mnt/tool-cow' },
         conflictOk: false,
       });
-      expect((l1Tool.value as { conflictErr: string }).conflictErr).toContain(
+      expect((ptcTool.value as { conflictErr: string }).conflictErr).toContain(
         'Conflicting mount options'
       );
     } finally {
@@ -295,7 +295,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
 
   it('supports createNanocell({ files }) with mode, cell.fs.privileged view, and POSIX meta/symlink ops', async () => {
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       policy: {
         rules: [
           { prefix: '/work/ro', access: 'ro' },
@@ -349,7 +349,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
 
   it('supports multi-step cell.atomic() transactions with rollback and nested checkpoints', async () => {
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       files: { 'state.txt': 'v0\n' },
     });
 
@@ -364,7 +364,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(cell.fs.readTextFile('extra.txt')).toBe('extra\n');
     expect(cell.listSnapshots()).toHaveLength(0);
 
-    // Failed multi-step workflow rolls back every mutation across L1 + L2 + fs
+    // Failed multi-step workflow rolls back every mutation across JS + Bash + fs
     await expect(
       cell.atomic(async (c) => {
         c.fs.writeFile('state.txt', 'dirty\n');
@@ -399,7 +399,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       fs.writeFileSync(path.join(dir, 'doc.txt'), 'immutable-host\n');
 
       // Native mode with hostDirRo: true
-      await using nativeRo = createNanocell({ hostDir: dir, hostDirRo: true, l3: false });
+      await using nativeRo = createNanocell({ hostDir: dir, hostDirRo: true, os: false });
       expect(nativeRo.listMounts()).toEqual([
         { guestPath: '/work', hostDir: dir, mode: 'ro' },
       ]);
@@ -413,14 +413,14 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
 
       // Conflicting hostDirMode + hostDirRo throws
       expect(() =>
-        createNanocell({ hostDir: dir, hostDirMode: 'cow', hostDirRo: true, l3: false })
+        createNanocell({ hostDir: dir, hostDirMode: 'cow', hostDirRo: true, os: false })
       ).toThrow(/Conflicting mount options/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it('escalates Monty ModuleNotFoundError / NotImplementedError and QuickJS Node/ESM errors to L3 with pre-snapshot rollback', async () => {
+  it('escalates Monty ModuleNotFoundError / NotImplementedError and QuickJS Node/ESM errors to OS Sandbox with pre-snapshot rollback', async () => {
     expect(isMontyUnsupportedError("ModuleNotFoundError: No module named 'sqlite3'")).toBe(true);
     expect(isMontyUnsupportedError('NotImplementedError: yield not supported')).toBe(true);
     expect(isMontyUnsupportedError('ZeroDivisionError: division by zero')).toBe(false);
@@ -432,19 +432,20 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(isQuickJsUnsupportedError("ReferenceError: 'process' is not defined")).toBe(true);
     expect(isQuickJsUnsupportedError("ReferenceError: 'myTypo' is not defined")).toBe(false);
 
-    // 1. Mock L3 runtime with real `python3` and `node` available
-    const l3Calls: Array<{
+    // 1. Mock OS Sandbox runtime with real `python3` and `node` available
+    const osCalls: Array<{
       cmd: string | readonly [string, ...string[]];
       pathEnv?: string;
     }> = [];
-    const mockL3: L3RuntimeLike = {
+    const mockOs: OsSandboxRuntimeLike = {
       booted: true,
       async exec(cmd, opts) {
-        l3Calls.push({ cmd, pathEnv: opts?.env?.PATH });
+        osCalls.push({ cmd, pathEnv: opts?.env?.PATH });
         const argv = Array.isArray(cmd) ? cmd : ['/bin/sh', '-c', cmd];
         return {
           exitCode: 0,
-          stdout: `L3_OK:${argv[0]}:${argv.slice(1).join('|')}\n`,
+          signal: null,
+          stdout: `OS_OK:${argv[0]}:${argv.slice(1).join('|')}\n`,
           stderr: '',
           durationMs: 1,
         };
@@ -453,92 +454,92 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     };
 
     await using cell = createNanocell({
-      l3: mockL3,
+      os: mockOs,
       files: { 'marker.txt': 'clean\n' },
     });
 
-    // 1a. L1 Monty ModuleNotFoundError (`import sqlite3`) -> rolls back partial VFS writes & escalates to L3
+    // 1a. Monty ModuleNotFoundError (`import sqlite3`) -> rolls back partial VFS writes & escalates to OS Sandbox
     const pyNoMod = await cell.exec(
       `from pathlib import Path\nPath('/work/marker.txt').write_text('dirty')\nimport sqlite3\n`,
-      { tier: 'py' }
+      { runtime: 'py' }
     );
-    expect(pyNoMod.tier).toBe('l3');
+    expect(pyNoMod.runtime).toBe('os');
     expect(pyNoMod.escalatedFrom).toBe('py');
     expect(pyNoMod.exitCode).toBe(0);
-    expect(pyNoMod.stdout).toContain('L3_OK:python3:-c|');
+    expect(pyNoMod.stdout).toContain('OS_OK:python3:-c|');
     expect(cell.fs.readTextFile('marker.txt')).toBe('clean\n');
-    expect(l3Calls.at(-1)?.pathEnv).not.toContain('/run/kw/bin');
+    expect(osCalls.at(-1)?.pathEnv).not.toContain('/run/kw/bin');
 
-    // 1b. L1 Monty NotImplementedError (`yield`) -> escalates to L3
-    const pyNotImpl = await cell.exec(`def g():\n    yield 1\n`, { tier: 'py' });
-    expect(pyNotImpl.tier).toBe('l3');
+    // 1b. Monty NotImplementedError (`yield`) -> escalates to OS Sandbox
+    const pyNotImpl = await cell.exec(`def g():\n    yield 1\n`, { runtime: 'py' });
+    expect(pyNotImpl.runtime).toBe('os');
     expect(pyNotImpl.escalatedFrom).toBe('py');
     expect(pyNotImpl.exitCode).toBe(0);
 
-    // 1c. Normal Python error (ZeroDivisionError) does NOT escalate to L3
-    const callsBeforeZeroDiv = l3Calls.length;
-    const pyZeroDiv = await cell.exec('1 / 0', { tier: 'py' });
-    expect(pyZeroDiv.tier).toBe('py');
+    // 1c. Normal Python error (ZeroDivisionError) does NOT escalate to OS Sandbox
+    const callsBeforeZeroDiv = osCalls.length;
+    const pyZeroDiv = await cell.exec('1 / 0', { runtime: 'py' });
+    expect(pyZeroDiv.runtime).toBe('py');
     expect(pyZeroDiv.exitCode).toBe(1);
     expect(pyZeroDiv.escalatedFrom).toBeUndefined();
-    expect(l3Calls.length).toBe(callsBeforeZeroDiv);
+    expect(osCalls.length).toBe(callsBeforeZeroDiv);
 
-    // 1d. fallbackToL3: false keeps Monty error on L1 without calling L3
-    const pyNoFb = await cell.exec('import sqlite3', { tier: 'py', fallbackToL3: false });
-    expect(pyNoFb.tier).toBe('py');
+    // 1d. fallbackToOs: false keeps Monty error in Core Sandbox without calling OS Sandbox
+    const pyNoFb = await cell.exec('import sqlite3', { runtime: 'py', fallbackToOs: false });
+    expect(pyNoFb.runtime).toBe('py');
     expect(pyNoFb.exitCode).toBe(1);
     expect(pyNoFb.error).toContain('ModuleNotFoundError');
-    expect(l3Calls.length).toBe(callsBeforeZeroDiv);
+    expect(osCalls.length).toBe(callsBeforeZeroDiv);
 
-    // 1e. L2 Bash running `python3 -c 'import sqlite3'` -> escalates to L3 (`escalatedFrom: 'l2'`)
-    const l2PyEsc = await cell.exec(`python3 -c "import sqlite3"`);
-    expect(l2PyEsc.tier).toBe('l3');
-    expect(l2PyEsc.escalatedFrom).toBe('l2');
-    expect(l2PyEsc.exitCode).toBe(0);
+    // 1e. Bash running `python3 -c 'import sqlite3'` -> escalates to OS Sandbox (`escalatedFrom: 'bash'`)
+    const bashPyEsc = await cell.exec(`python3 -c "import sqlite3"`);
+    expect(bashPyEsc.runtime).toBe('os');
+    expect(bashPyEsc.escalatedFrom).toBe('bash');
+    expect(bashPyEsc.exitCode).toBe(0);
 
-    // 1f. L1 QuickJS ESM import & Node.js globals -> escalate to L3 `node`
+    // 1f. QuickJS ESM import & Node.js globals -> escalate to OS Sandbox `node`
     const jsEsm = await cell.exec(`import os from 'node:os'; console.log(os.platform());`, {
-      tier: 'l1',
+      runtime: 'ts',
     });
-    expect(jsEsm.tier).toBe('l3');
-    expect(jsEsm.escalatedFrom).toBe('l1');
-    expect(jsEsm.stdout).toContain('L3_OK:node:--input-type=module|-e|');
+    expect(jsEsm.runtime).toBe('os');
+    expect(jsEsm.escalatedFrom).toBe('ts');
+    expect(jsEsm.stdout).toContain('OS_OK:node:--input-type=module|-e|');
 
     const jsReq = await cell.exec(`const os = require('node:os'); console.log(os.platform());`, {
-      tier: 'l1',
+      runtime: 'ts',
     });
-    expect(jsReq.tier).toBe('l3');
-    expect(jsReq.escalatedFrom).toBe('l1');
-    expect(jsReq.stdout).toContain('L3_OK:node:-e|');
+    expect(jsReq.runtime).toBe('os');
+    expect(jsReq.escalatedFrom).toBe('ts');
+    expect(jsReq.stdout).toContain('OS_OK:node:-e|');
 
-    // 1g. Normal JS error does NOT escalate to L3
-    const callsBeforeJsErr = l3Calls.length;
-    const jsBug = await cell.exec(`return myNonExistentVar + 1;`, { tier: 'l1' });
-    expect(jsBug.tier).toBe('l1');
+    // 1g. Normal JS error does NOT escalate to OS Sandbox
+    const callsBeforeJsErr = osCalls.length;
+    const jsBug = await cell.exec(`return myNonExistentVar + 1;`, { runtime: 'ts' });
+    expect(jsBug.runtime).toBe('ts');
     expect(jsBug.exitCode).toBe(1);
     expect(jsBug.escalatedFrom).toBeUndefined();
-    expect(l3Calls.length).toBe(callsBeforeJsErr);
+    expect(osCalls.length).toBe(callsBeforeJsErr);
 
-    // 2. Graceful fallback when L3 image lacks python3/node (returns exit 127):
+    // 2. Graceful fallback when OS Sandbox image lacks python3/node (returns exit 127):
     //    preserves the original Monty / QuickJS error cleanly instead of returning 127.
-    const minimalL3: L3RuntimeLike = {
+    const minimalOs: OsSandboxRuntimeLike = {
       booted: true,
       async exec() {
-        return { exitCode: 127, stdout: '', stderr: 'sh: python3: not found\n', durationMs: 1 };
+        return { exitCode: 127, signal: null, stdout: '', stderr: 'sh: python3: not found\n', durationMs: 1 };
       },
       async stop() {},
     };
-    await using minimalCell = createNanocell({ l3: minimalL3 });
-    const pyOrig = await minimalCell.exec('import sqlite3', { tier: 'py' });
-    expect(pyOrig.tier).toBe('py');
+    await using minimalCell = createNanocell({ os: minimalOs });
+    const pyOrig = await minimalCell.exec('import sqlite3', { runtime: 'py' });
+    expect(pyOrig.runtime).toBe('py');
     expect(pyOrig.exitCode).toBe(1);
     expect(pyOrig.escalatedFrom).toBeUndefined();
     expect(pyOrig.error).toContain('ModuleNotFoundError');
 
     const jsOrig = await minimalCell.exec("import os from 'node:os'; console.log(os.platform());", {
-      tier: 'l1',
+      runtime: 'ts',
     });
-    expect(jsOrig.tier).toBe('l1');
+    expect(jsOrig.runtime).toBe('ts');
     expect(jsOrig.exitCode).toBe(1);
     expect(jsOrig.escalatedFrom).toBeUndefined();
     expect(jsOrig.error).toContain('node:os');
@@ -561,7 +562,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
 
     try {
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         stdlib: { jsDir: extJsDir, pyDir: extPyDir },
       });
 
@@ -602,11 +603,11 @@ describe('inline shebang scripts', () => {
   it('runs non-shell shebangs with their interpreter and keeps shell shebangs', async () => {
     const cell = createNanocell();
     try {
-      const py = await cell.exec('#!/usr/bin/env python3\nprint("py-shebang", 1 + 2)\n', { tier: 'l2' });
+      const py = await cell.exec('#!/usr/bin/env python3\nprint("py-shebang", 1 + 2)\n', { runtime: 'bash' });
       expect(py.stdout).toContain('py-shebang 3');
-      const sh = await cell.exec('#!/bin/bash\necho sh-shebang', { tier: 'l2' });
+      const sh = await cell.exec('#!/bin/bash\necho sh-shebang', { runtime: 'bash' });
       expect(sh.stdout).toContain('sh-shebang');
-      expect((await cell.exec('#!/usr/bin/env python3\nraise ValueError("boom")\n', { tier: 'l2' })).exitCode).not.toBe(0);
+      expect((await cell.exec('#!/usr/bin/env python3\nraise ValueError("boom")\n', { runtime: 'bash' })).exitCode).not.toBe(0);
     } finally {
       await cell.dispose?.();
     }
@@ -617,7 +618,7 @@ describe('exec args and shebang edge cases', () => {
   const run = async (script: string, args?: string[]) => {
     const cell = createNanocell();
     try {
-      return await cell.exec(script, { tier: 'l2', args });
+      return await cell.exec(script, { runtime: 'bash', args });
     } finally {
       await cell.dispose?.();
     }
@@ -657,9 +658,9 @@ describe('exec args and shebang edge cases', () => {
     expect(r.stdout).toBe(`['x', 'y z', "q'uote"]\n`);
   });
 
-  it('ignores #!l2 tier directives and supports env -S flags on inline shebangs in Rust engine', async () => {
-    const l2Res = await run('#!l2\necho tier-directive-ok');
-    expect(l2Res.stdout).toBe('tier-directive-ok\n');
+  it('ignores #!core runtime directives and supports env -S flags on inline shebangs in Rust engine', async () => {
+    const coreRes = await run('#!core\necho runtime-directive-ok');
+    expect(coreRes.stdout).toBe('runtime-directive-ok\n');
     const envFlagsRes = await run('#!/usr/bin/env -S python3 -u\nprint("env-s-ok")');
     expect(envFlagsRes.stdout).toBe('env-s-ok\n');
     const bashRes = await run('#!/usr/bin/env bash\necho bash-ok');
@@ -667,7 +668,7 @@ describe('exec args and shebang edge cases', () => {
   });
 });
 
-describe('L2 wget', () => {
+describe('Core Sandbox wget', () => {
   it('downloads, avoids clobbering, prints to stdout, and maps HTTP errors to exit 8', async () => {
     const http = await import('node:http');
     const server = http.createServer((req, res) => {
@@ -688,19 +689,19 @@ describe('L2 wget', () => {
     const base = `http://127.0.0.1:${port}`;
     const cell = createNanocell();
     try {
-      const first = await cell.exec(`cd /work && wget -q ${base}/a/file.txt?x=1 && cat file.txt`, { tier: 'l2' });
+      const first = await cell.exec(`cd /work && wget -q ${base}/a/file.txt?x=1 && cat file.txt`, { runtime: 'bash' });
       expect(first.stdout).toBe('GET:/a/file.txt?x=1\n');
-      const again = await cell.exec(`cd /work && wget -q ${base}/a/file.txt && cat file.txt.1`, { tier: 'l2' });
+      const again = await cell.exec(`cd /work && wget -q ${base}/a/file.txt && cat file.txt.1`, { runtime: 'bash' });
       expect(again.stdout).toBe('GET:/a/file.txt\n');
-      const nc = await cell.exec(`cd /work && wget -nc ${base}/a/file.txt`, { tier: 'l2' });
+      const nc = await cell.exec(`cd /work && wget -nc ${base}/a/file.txt`, { runtime: 'bash' });
       expect(nc.stderr).toContain('already there');
-      expect((await cell.exec(`wget -qO- ${base}/root`, { tier: 'l2' })).stdout).toBe('GET:/root\n');
-      const post = await cell.exec(`wget -qO- --header='X-T: 1' --post-data='a=b' ${base}/p`, { tier: 'l2' });
+      expect((await cell.exec(`wget -qO- ${base}/root`, { runtime: 'bash' })).stdout).toBe('GET:/root\n');
+      const post = await cell.exec(`wget -qO- --header='X-T: 1' --post-data='a=b' ${base}/p`, { runtime: 'bash' });
       expect(post.stdout).toBe('POST:a=b:1');
-      const missing = await cell.exec(`cd /work && wget ${base}/missing; echo "rc=$?"; ls missing 2>&1`, { tier: 'l2' });
+      const missing = await cell.exec(`cd /work && wget ${base}/missing; echo "rc=$?"; ls missing 2>&1`, { runtime: 'bash' });
       expect(missing.stdout).toContain('rc=8');
       expect(missing.stderr).toContain('404: Not Found');
-      const dir = await cell.exec(`wget -q -P /work/dl ${base}/x/y.bin && cat /work/dl/y.bin`, { tier: 'l2' });
+      const dir = await cell.exec(`wget -q -P /work/dl ${base}/x/y.bin && cat /work/dl/y.bin`, { runtime: 'bash' });
       expect(dir.stdout).toBe('GET:/x/y.bin\n');
     } finally {
       await cell.dispose?.();
@@ -709,10 +710,10 @@ describe('L2 wget', () => {
   });
 });
 
-describe('L1 PTC decoupling and ~/nanocell/tools virtual stub mount', () => {
-  it('isolates HostCommandBus to L2/L3 CLI, mounts .d.ts + .pyi under <homeDir>/nanocell/tools, and runs across QuickJS & Monty', async () => {
+describe('Core Sandbox PTC decoupling and ~/nanocell/tools virtual stub mount', () => {
+  it('isolates HostCommandBus to Bash/OS CLI, mounts .d.ts + .pyi under <homeDir>/nanocell/tools, and runs across QuickJS & Monty', async () => {
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       homeDir: '/home/agent',
       policy: {
         defaultAccess: 'deny',
@@ -750,7 +751,7 @@ describe('L1 PTC decoupling and ~/nanocell/tools virtual stub mount', () => {
       ],
     });
 
-    // CLI-only tool on HostCommandBus must NOT appear in L1, while PTC tools must NOT execute in L2 Bash
+    // CLI-only tool on HostCommandBus must NOT appear in PTC, while PTC tools must NOT execute in Bash
     cell.registerTool('only-shell-cli', (req) => ({
       exitCode: 0,
       stdout: `CLI:${req.args.join(',')}\n`,
@@ -779,17 +780,17 @@ describe('L1 PTC decoupling and ~/nanocell/tools virtual stub mount', () => {
       cell.fs.writeFile('/home/agent/nanocell/tools/tamper.d.ts', 'nope')
     ).toThrow(VfsError);
 
-    // 2. L2 Bash sees ~/nanocell/tools via `~`, runs `only-shell-cli`, and gets exit 127 on `search_docs`
+    // 2. Bash sees ~/nanocell/tools via `~`, runs `only-shell-cli`, and gets exit 127 on `search_docs`
     const bash = await cell.exec(
       `only-shell-cli ok; search_docs 2>/dev/null; echo "PTC_IN_BASH:$?"; ls ~/nanocell/tools | sort`,
-      { tier: 'l2' }
+      { runtime: 'bash' }
     );
     expect(bash.exitCode).toBe(0);
     expect(bash.stdout).toContain('CLI:ok\n');
     expect(bash.stdout).toContain('PTC_IN_BASH:127\n');
     expect(bash.stdout).toContain('preset.d.ts\npreset.pyi\n');
 
-    // 3. L1 QuickJS calls `ptc.preset.search_docs` & flat `ptc.render_badge`, uses `ptc.all()` + `ptc.list('preset')`, and has no `tools`
+    // 3. QuickJS calls `ptc.preset.search_docs` & flat `ptc.render_badge`, uses `ptc.all()` + `ptc.list('preset')`, and has no `tools`
     const js = await cell.execJs(`
       import * as ptcMod from 'ptc';
       const docs = await ptcMod.preset.search_docs({ query: 'nanocell', limit: 2 });
@@ -816,7 +817,7 @@ describe('L1 PTC decoupling and ~/nanocell/tools virtual stub mount', () => {
       hasPresetDts: true,
     });
 
-    // 4. L1 Monty calls `import ptc`, `await ptc.preset.search_docs(...)` & `await ptc.render_badge(...)` and reads `~/nanocell/tools/preset.pyi`
+    // 4. Monty calls `import ptc`, `await ptc.preset.search_docs(...)` & `await ptc.render_badge(...)` and reads `~/nanocell/tools/preset.pyi`
     const py = await cell.execPy(`
 import os
 import ptc
@@ -855,7 +856,7 @@ pyi = open(os.getenv("HOME") + "/nanocell/tools/preset.pyi").read()
 
   it('supports MCP servers, JSON tool definitions, and progressive-disclosure ptc.all() across <=50 and >50 tools', async () => {
     await using cell = createNanocell({
-      l3: false,
+      os: false,
       ptcTools: [
         {
           name: 'read_context',
@@ -1124,7 +1125,7 @@ ptc.all()
   });
 
   it(
-    'supports L2 js/ts/tsx shortcuts, shebangs, fetch/axios, and allowNetwork enforcement',
+    'supports Core Sandbox js/ts/tsx shortcuts, shebangs, fetch/axios, and allowNetwork enforcement',
     { timeout: 30_000 },
     async () => {
       const server = http.createServer((req, res) => {
@@ -1149,7 +1150,7 @@ ptc.all()
 
       try {
         await using cell = createNanocell({
-          l3: false,
+          os: false,
           files: {
             'ro/locked.txt': 'immutable\n',
             'scripts/hello.ts': {
@@ -1169,7 +1170,7 @@ ptc.all()
         // Quick inline js/ts/tsx evaluation & executable shebang script
         const quick = await cell.exec(
           `js -p '20 + 22' && ts -e 'const x: number = 7; console.log(x * 3);' && ./scripts/hello.ts a b`,
-          { tier: 'l2' }
+          { runtime: 'bash' }
         );
         expect(quick.exitCode).toBe(0);
         expect(quick.stdout.trim().split('\n')).toEqual(['42', '21', 'hello:a,b']);
@@ -1177,38 +1178,38 @@ ptc.all()
         // Inline shebang script with #!/usr/bin/env tsx
         const inlineSb = await cell.exec(
           `#!/usr/bin/env tsx\nconst items: number[] = [1, 2, 3];\nconsole.log(items.reduce((a, b) => a + b, 0));\n`,
-          { tier: 'l2' }
+          { runtime: 'bash' }
         );
         expect(inlineSb.exitCode).toBe(0);
         expect(inlineSb.stdout.trim()).toBe('6');
 
-        // Built-in fetch & axios inside L2 js/tsx
+        // Built-in fetch & axios inside Bash js/tsx
         const httpOk = await cell.exec(
           `tsx -e "import axios from 'axios';
-const f = await fetch('${baseUrl}/f', { headers: { 'x-from': 'l2-fetch' } }).then(r => r.json());
-const a = await axios.post('${baseUrl}/a', { ok: true }, { headers: { 'x-from': 'l2-axios' } });
+const f = await fetch('${baseUrl}/f', { headers: { 'x-from': 'core-fetch' } }).then(r => r.json());
+const a = await axios.post('${baseUrl}/a', { ok: true }, { headers: { 'x-from': 'core-axios' } });
 console.log(JSON.stringify({ f: f.header, a: a.data.header, body: JSON.parse(a.data.body) }));"`,
-          { tier: 'l2', allowNetwork: true }
+          { runtime: 'bash', allowNetwork: true }
         );
         expect(httpOk.exitCode).toBe(0);
         expect(JSON.parse(httpOk.stdout.trim())).toEqual({
-          f: 'l2-fetch',
-          a: 'l2-axios',
+          f: 'core-fetch',
+          a: 'core-axios',
           body: { ok: true },
         });
 
-        // Per-call allowNetwork: false blocks fetch & axios inside L2 js/tsx
+        // Per-call allowNetwork: false blocks fetch & axios inside Bash js/tsx
         const httpDenied = await cell.exec(
           `js -e "let fErr = false, aErr = false;
 try { await fetch('${baseUrl}/f'); } catch { fErr = true; }
 try { await axios.get('${baseUrl}/a'); } catch { aErr = true; }
 console.log(JSON.stringify({ fErr, aErr }));"`,
-          { tier: 'l2', allowNetwork: false }
+          { runtime: 'bash', allowNetwork: false }
         );
         expect(httpDenied.exitCode).toBe(0);
         expect(JSON.parse(httpDenied.stdout.trim())).toEqual({ fErr: true, aErr: true });
 
-        // Scoped PolicyVfs enforced inside L2 js/ts/tsx via withPolicy()
+        // Scoped PolicyVfs enforced inside Bash js/ts/tsx via withPolicy()
         const roView = cell.withPolicy({
           rules: [{ prefix: '/work/ro', access: 'ro' }],
         });
@@ -1225,7 +1226,7 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
   );
 
   it(
-    'supports L2 python3 (L1 Monty bridge) requests, urllib3, and urllib.request with allowNetwork enforcement',
+    'supports Core Sandbox python3 (Monty bridge) requests, urllib3, and urllib.request with allowNetwork enforcement',
     { timeout: 30_000 },
     async () => {
       const server = http.createServer((req, res) => {
@@ -1249,7 +1250,7 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
       const baseUrl = `http://127.0.0.1:${addr.port}`;
 
       try {
-        await using cell = createNanocell({ l3: false });
+        await using cell = createNanocell({ os: false });
 
         const pyScript = [
           'import json',
@@ -1266,7 +1267,7 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
         cell.fs.writeFile('http_check.py', pyScript);
 
         const okRes = await cell.exec('python3 /work/http_check.py', {
-          tier: 'l2',
+          runtime: 'bash',
           allowNetwork: true,
         });
         expect(okRes.stderr).toBe('');
@@ -1286,7 +1287,7 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
 
         const blockedRes = await cell.exec(
           `python3 -c 'import requests\ntry:\n    requests.get("${baseUrl}/blocked")\n    print("ALLOWED")\nexcept Exception:\n    print("DENIED")'`,
-          { tier: 'l2', allowNetwork: false }
+          { runtime: 'bash', allowNetwork: false }
         );
         expect(blockedRes.exitCode).toBe(0);
         expect(blockedRes.stdout.trim()).toBe('DENIED');
@@ -1297,14 +1298,14 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
   );
 
   it(
-    'guarantees L1/L2 parity for P0 Python & JS stdlib modules via direct Rust L2->L1 bridge and respects policy & overrides',
+    'guarantees parity for P0 Python & JS stdlib modules between direct exec and shell bridges and respects policy & overrides',
     { timeout: 30_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       cell.fs.writeFile('/work/config.yaml', 'service:\n  name: nanocell\n  ports:\n    - 80\n    - 443\n');
       cell.fs.writeFile('/work/.env', 'API_TOKEN="tok-42"\n');
 
-      // 1. L1 Python vs L2 bash `python3`: identical P0 module results (yaml, toml, dotenv, uuid, dateutil)
+      // 1. Direct Python vs Bash `python3`: identical P0 module results (yaml, toml, dotenv, uuid, dateutil)
       const pyCheck = [
         'import json, yaml, toml, dotenv, uuid, dateutil.parser, shlex',
         'from pathlib import Path',
@@ -1317,13 +1318,13 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
       ].join('\n');
 
       cell.fs.writeFile('/work/check_p0.py', pyCheck);
-      const l1Py = await cell.execPy(pyCheck);
-      const l2Py = await cell.exec('python3 /work/check_p0.py', { tier: 'l2' });
-      expect(l1Py.exitCode).toBe(0);
-      expect(l2Py.exitCode).toBe(0);
-      expect(JSON.parse(l2Py.stdout.trim())).toEqual(JSON.parse(l1Py.stdout.trim()));
+      const directPy = await cell.execPy(pyCheck);
+      const bashPy = await cell.exec('python3 /work/check_p0.py', { runtime: 'bash' });
+      expect(directPy.exitCode).toBe(0);
+      expect(bashPy.exitCode).toBe(0);
+      expect(JSON.parse(bashPy.stdout.trim())).toEqual(JSON.parse(directPy.stdout.trim()));
 
-      // 2. L1 TS vs L2 bash `ts`: identical P0 vendored library results (zod, dayjs, yaml, toml, csv-parse/sync, dotenv, uuid, nanoid)
+      // 2. Direct TS vs Bash `ts`: identical P0 vendored library results (zod, dayjs, yaml, toml, csv-parse/sync, dotenv, uuid, nanoid)
       const jsCheck = [
         'import { z } from "zod";',
         'import dayjs from "dayjs";',
@@ -1343,13 +1344,13 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
       ].join('\n');
 
       cell.fs.writeFile('/work/check_p0.ts', jsCheck);
-      const l1Js = await cell.execJs(jsCheck);
-      const l2Js = await cell.exec('ts /work/check_p0.ts', { tier: 'l2' });
-      expect(l1Js.exitCode).toBe(0);
-      expect(l2Js.exitCode).toBe(0);
-      expect(JSON.parse(l2Js.stdout.trim())).toEqual(JSON.parse(l1Js.stdout.trim()));
+      const directJs = await cell.execJs(jsCheck);
+      const bashJs = await cell.exec('ts /work/check_p0.ts', { runtime: 'bash' });
+      expect(directJs.exitCode).toBe(0);
+      expect(bashJs.exitCode).toBe(0);
+      expect(JSON.parse(bashJs.stdout.trim())).toEqual(JSON.parse(directJs.stdout.trim()));
 
-      // 3. `withPolicy` scoped view is enforced identically for L2 `python3` and `node`
+      // 3. `withPolicy` scoped view is enforced identically for Bash `python3` and `node`
       cell.fs.writeFile('/work/secret/key.txt', 'classified', { recursive: true });
       const scoped = cell.withPolicy({
         rules: [{ prefix: '/work/secret', access: 'deny' }],
@@ -1364,19 +1365,19 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
       expect(pyDenied.exitCode).not.toBe(0);
       expect(jsDenied.exitCode).not.toBe(0);
 
-      // 4. User `registerTool` overrides native L1 bridge cleanly
+      // 4. User `registerTool` overrides native interpreter bridge cleanly
       cell.registerTool('python3', async (req) => ({
         exitCode: 0,
         stdout: `CUSTOM_PY:${req.args.join(',')}\n`,
       }));
-      const customPy = await cell.exec('python3 -c "print(1)"', { tier: 'l2' });
+      const customPy = await cell.exec('python3 -c "print(1)"', { runtime: 'bash' });
       expect(customPy.exitCode).toBe(0);
       expect(customPy.stdout.trim()).toBe('CUSTOM_PY:-c,print(1)');
 
-      // 5. `registerShellInterpreters: false` masks native L1 interpreters in L2
-      await using noInterp = createNanocell({ l3: false, registerShellInterpreters: false });
-      const maskedPy = await noInterp.exec('python3 -V', { tier: 'l2' });
-      const maskedNode = await noInterp.exec('node -v', { tier: 'l2' });
+      // 5. `registerShellInterpreters: false` masks native interpreters in Bash
+      await using noInterp = createNanocell({ os: false, registerShellInterpreters: false });
+      const maskedPy = await noInterp.exec('python3 -V', { runtime: 'bash' });
+      const maskedNode = await noInterp.exec('node -v', { runtime: 'bash' });
       expect(maskedPy.exitCode).toBe(127);
       expect(maskedNode.exitCode).toBe(127);
     }
@@ -1387,7 +1388,7 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
     { timeout: 60_000 },
     async () => {
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         ptcTools: [
           {
             name: 'double_value',
@@ -1404,14 +1405,14 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
 
       const pyBash = await cell.exec(
         `python3 -c 'import ptc; r = await ptc.double_value(n=21); print(r["data"]["doubled"])'`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(pyBash.exitCode).toBe(0);
       expect(pyBash.stdout.trim()).toBe('42');
 
       const jsBash = await cell.exec(
         `node -e 'const r = await ptc.double_value({ n: 15 }); console.log(r.data.doubled);'`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(jsBash.exitCode).toBe(0);
       expect(jsBash.stdout.trim()).toBe('30');

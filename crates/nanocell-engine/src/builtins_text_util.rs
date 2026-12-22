@@ -271,11 +271,10 @@ pub(crate) async fn run_line_ending_conv(
     let mut exit_code = 0;
     for f in &files {
         let full = resolve_path(&ctx.cwd, f);
-        let read_res = {
-            let mut vfs = ctx.vfs.lock().unwrap();
+        let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| {
             let mode = vfs.stat(&full).ok().map(|s| s.mode);
             vfs.read_file(&full).map(|b| (b, mode))
-        };
+        });
         let (raw, mode) = match read_res {
             Ok(v) => v,
             Err(e) => {
@@ -287,14 +286,16 @@ pub(crate) async fn run_line_ending_conv(
             }
         };
         let converted = transform(&raw);
-        let write_res = ctx.vfs.lock().unwrap().write_file(
-            &full,
-            &converted,
-            WriteFileOptions {
-                recursive: false,
-                mode,
-            },
-        );
+        let write_res = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| {
+            vfs.write_file(
+                &full,
+                &converted,
+                WriteFileOptions {
+                    recursive: false,
+                    mode,
+                },
+            )
+        });
         if let Err(e) = write_res {
             exit_code = 1;
             let _ = stderr_pipe

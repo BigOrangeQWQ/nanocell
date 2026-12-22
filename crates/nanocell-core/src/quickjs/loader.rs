@@ -12,7 +12,7 @@ use crate::js_module::{
     is_typescript_path, read_resolved_module_source, resolve_js_module, source_uses_esm_syntax,
     strip_typescript_oxc,
 };
-use crate::l1_common::L1VfsOps;
+use crate::in_process::InProcessVfsOps;
 use crate::ptc::is_valid_js_property_name;
 use crate::stdlib::{JS_STDLIB_DIR, lookup_builtin_stdlib_file};
 
@@ -21,7 +21,7 @@ use super::helpers::{throw_module_not_found, throw_type_error, throw_vfs_error};
 // ==================== Native QuickJS ESM VFS Resolver & Loader ====================
 
 pub(super) struct VfsModuleResolver {
-    pub(super) vfs: Arc<dyn L1VfsOps>,
+    pub(super) vfs: Arc<dyn InProcessVfsOps>,
     pub(super) cwd: Arc<Mutex<String>>,
     pub(super) env: Arc<BTreeMap<String, String>>,
 }
@@ -100,7 +100,7 @@ pub(super) fn declare_esm_module_cached<'js>(
 }
 
 pub(super) struct VfsModuleLoader {
-    pub(super) vfs: Arc<dyn L1VfsOps>,
+    pub(super) vfs: Arc<dyn InProcessVfsOps>,
     pub(super) ptc_export_names: Arc<Vec<String>>,
 }
 
@@ -190,7 +190,7 @@ impl Loader for VfsModuleLoader {
 
 #[derive(Clone)]
 pub(super) struct CjsRequireState {
-    pub(super) vfs: Arc<dyn L1VfsOps>,
+    pub(super) vfs: Arc<dyn InProcessVfsOps>,
     pub(super) cwd: Arc<Mutex<String>>,
     pub(super) env: Arc<BTreeMap<String, String>>,
 }

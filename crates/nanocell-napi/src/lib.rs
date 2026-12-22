@@ -2,7 +2,7 @@
 
 pub mod devices;
 pub mod engine;
-pub mod l1_common;
+pub mod in_process;
 pub mod monty;
 pub mod ptc;
 pub mod quickjs;
@@ -33,13 +33,13 @@ fn init_tokio_runtime() {
 pub use devices::{JsDeviceCallRequest, JsDeviceCallResponse, NativeDeviceRegistry};
 pub use engine::{
     JsAotLoadStats, JsEngineAuditEvent, JsEngineOptions, JsExecOptions, JsExecResult,
-    JsExecStats, JsHostCommandRequest, JsHostCommandResponse, JsL2ToolboxMetadata,
-    JsRegisterWasmOptions, NativeAbortHandle, NativeEngine, get_l2_toolbox_metadata,
+    JsExecStats, JsHostCommandRequest, JsHostCommandResponse, JsRegisterWasmOptions,
+    JsToolboxMetadata, NativeAbortHandle, NativeEngine, get_toolbox_metadata,
 };
-pub use l1_common::{
-    JsL1VfsRequest, JsL1VfsResponse, JsPtcToolRequest, JsPtcToolResponse, JsPtcToolSpec,
-    NativeL1AbortHandle, generate_ptc_stubs, generate_ptc_tool_files, get_builtin_stdlib_files,
-    parse_ptc_tools_json, render_ptc_all, render_ptc_namespace,
+pub use in_process::{
+    JsInProcessVfsRequest, JsInProcessVfsResponse, JsPtcToolRequest, JsPtcToolResponse,
+    JsPtcToolSpec, NativeScriptAbortHandle, generate_ptc_stubs, generate_ptc_tool_files,
+    get_builtin_stdlib_files, parse_ptc_tools_json, render_ptc_all, render_ptc_namespace,
 };
 pub use monty::{JsMontyExecOptions, JsMontyExecResult, exec_monty};
 pub use ptc::{JsResolvedPtcSpec, NativePtcRegistry};

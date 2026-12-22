@@ -1,10 +1,10 @@
 use super::*;
-use crate::l1_common::SharedVfsL1Adapter;
+use crate::in_process::SharedVfsInProcessAdapter;
 use nanocell_vfs::{MkdirOptions, MountVfs, SqliteVfs, Vfs, WriteFileOptions};
 
 type TestVfs = Arc<Mutex<Box<dyn Vfs>>>;
 
-fn make_l1_vfs() -> (TestVfs, Arc<dyn L1VfsOps>) {
+fn make_script_vfs() -> (TestVfs, Arc<dyn InProcessVfsOps>) {
     let mut sqlite = SqliteVfs::in_memory().unwrap();
     sqlite
         .mkdir(
@@ -21,13 +21,13 @@ fn make_l1_vfs() -> (TestVfs, Arc<dyn L1VfsOps>) {
     let mut mount = MountVfs::new(Box::new(sqlite));
     crate::stdlib::mount_builtin_stdlib(&mut mount).unwrap();
     let shared: Arc<Mutex<Box<dyn Vfs>>> = Arc::new(Mutex::new(Box::new(mount)));
-    let ops: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&shared)));
+    let ops: Arc<dyn InProcessVfsOps> = Arc::new(SharedVfsInProcessAdapter(Arc::clone(&shared)));
     (shared, ops)
 }
 
 #[tokio::test]
 async fn quickjs_blocks_tojson_oom_and_top_promise_hijack() {
-    let (_, vfs) = make_l1_vfs();
+    let (_, vfs) = make_script_vfs();
 
     // 1. `toJSON()` cannot escape `memory_limit_bytes`
     let oom = exec_quickjs(
@@ -70,7 +70,7 @@ async fn quickjs_blocks_tojson_oom_and_top_promise_hijack() {
 
 #[tokio::test]
 async fn quickjs_rejects_sparse_arrays_invalid_paths_and_supports_sync_eval() {
-    let (shared, vfs) = make_l1_vfs();
+    let (shared, vfs) = make_script_vfs();
 
     // 1. Sparse array cannot trigger 4 GiB host allocation, and legacy CLI `tools` is absent
     let sparse = exec_quickjs(
@@ -134,7 +134,7 @@ async fn quickjs_rejects_sparse_arrays_invalid_paths_and_supports_sync_eval() {
 
 #[tokio::test]
 async fn quickjs_supports_vfs_esm_cjs_node_globals_timers_and_stdlib() {
-    let (shared, vfs) = make_l1_vfs();
+    let (shared, vfs) = make_script_vfs();
     {
         let mut v = shared.lock().unwrap();
         v.write_file(
@@ -303,7 +303,7 @@ return {
 
 #[tokio::test]
 async fn quickjs_supports_all_p0_vendored_and_builtin_stdlib_modules() {
-    let (shared, vfs) = make_l1_vfs();
+    let (shared, vfs) = make_script_vfs();
     {
         let mut v = shared.lock().unwrap();
         v.write_file(
@@ -514,7 +514,7 @@ async fn spawn_test_http_server() -> (String, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 async fn quickjs_supports_fetch_url_axios_and_enforces_network_policy() {
-    let (_, vfs) = make_l1_vfs();
+    let (_, vfs) = make_script_vfs();
     let (base_url, server_handle) = spawn_test_http_server().await;
 
     // 1. `fetch` + `URL` + `URLSearchParams` + `Headers` + `axios` (both global & `import axios from 'axios'`)

@@ -275,43 +275,49 @@ fn parse_relative_words(base: ZonedDateTime, expr: &str) -> Option<Result<ZonedD
         "yesterday" => return Some(base.checked_sub(1.day()).map_err(|e| e.to_string())),
         "tomorrow" => return Some(base.checked_add(1.day()).map_err(|e| e.to_string())),
         "start of month" | "month start" => {
-            return Some(date_midnight(
-                Date::new(base.year(), base.month(), 1).unwrap(),
-                base.time_zone(),
-            ));
+            return Some(
+                Date::new(base.year(), base.month(), 1)
+                    .map_err(|e| e.to_string())
+                    .and_then(|d| date_midnight(d, base.time_zone())),
+            );
         }
         "end of month" | "month end" => {
-            return Some(date_midnight(
-                Date::new(base.year(), base.month(), base.days_in_month()).unwrap(),
-                base.time_zone(),
-            ));
+            return Some(
+                Date::new(base.year(), base.month(), base.days_in_month())
+                    .map_err(|e| e.to_string())
+                    .and_then(|d| date_midnight(d, base.time_zone())),
+            );
         }
         "start of quarter" | "quarter start" => {
             let qm = ((base.month() - 1) / 3) * 3 + 1;
-            return Some(date_midnight(
-                Date::new(base.year(), qm, 1).unwrap(),
-                base.time_zone(),
-            ));
+            return Some(
+                Date::new(base.year(), qm, 1)
+                    .map_err(|e| e.to_string())
+                    .and_then(|d| date_midnight(d, base.time_zone())),
+            );
         }
         "end of quarter" | "quarter end" => {
             let qm = ((base.month() - 1) / 3) * 3 + 3;
-            let tmp = Date::new(base.year(), qm, 1).unwrap();
-            return Some(date_midnight(
-                Date::new(base.year(), qm, tmp.days_in_month()).unwrap(),
-                base.time_zone(),
-            ));
+            return Some(
+                Date::new(base.year(), qm, 1)
+                    .and_then(|tmp| Date::new(base.year(), qm, tmp.days_in_month()))
+                    .map_err(|e| e.to_string())
+                    .and_then(|d| date_midnight(d, base.time_zone())),
+            );
         }
         "start of year" | "year start" => {
-            return Some(date_midnight(
-                Date::new(base.year(), 1, 1).unwrap(),
-                base.time_zone(),
-            ));
+            return Some(
+                Date::new(base.year(), 1, 1)
+                    .map_err(|e| e.to_string())
+                    .and_then(|d| date_midnight(d, base.time_zone())),
+            );
         }
         "end of year" | "year end" => {
-            return Some(date_midnight(
-                Date::new(base.year(), 12, 31).unwrap(),
-                base.time_zone(),
-            ));
+            return Some(
+                Date::new(base.year(), 12, 31)
+                    .map_err(|e| e.to_string())
+                    .and_then(|d| date_midnight(d, base.time_zone())),
+            );
         }
         _ => {}
     }
@@ -590,11 +596,8 @@ pub(crate) async fn run_date(
 
     let zdt = if let Some(ref f) = ref_file {
         let full = resolve_path(&ctx.cwd, f);
-        let st = ctx
-            .vfs
-            .lock()
-            .unwrap()
-            .stat(&full)
+        let st = crate::lock_vfs(&ctx.vfs)
+            .and_then(|mut g| g.stat(&full))
             .map_err(|e| BuiltinErr::msg(format!("{f}: {}", e.message)))?;
         let ts = Timestamp::from_millisecond(st.mtime_ms as i64)
             .map_err(|e| BuiltinErr::msg(format!("invalid mtime: {e}")))?;
@@ -687,7 +690,9 @@ fn render_month_lines(
     show_weeks: bool,
     include_year_in_title: bool,
 ) -> Vec<String> {
-    let first = Date::new(year, month, 1).unwrap();
+    let Ok(first) = Date::new(year, month, 1) else {
+        return Vec::new();
+    };
     let days = first.days_in_month();
     let title = if include_year_in_title {
         format!("{} {}", MONTH_NAMES[(month - 1) as usize], year)
@@ -722,9 +727,10 @@ fn render_month_lines(
             continue;
         }
         if show_weeks {
-            let row_date = Date::new(year, month, day).unwrap();
-            let wk = row_date.iso_week_date().week();
-            let _ = write!(line, "{wk:>2} ");
+            if let Ok(row_date) = Date::new(year, month, day) {
+                let wk = row_date.iso_week_date().week();
+                let _ = write!(line, "{wk:>2} ");
+            }
         }
         for col in 0..7 {
             if col > 0 {
@@ -788,7 +794,7 @@ struct CalMonthJson {
 }
 
 fn build_cal_month_json(year: i16, month: i8, monday_first: bool) -> CalMonthJson {
-    let first = Date::new(year, month, 1).unwrap();
+    let first = Date::new(year, month, 1).unwrap_or_else(|_| Date::constant(1970, 1, 1));
     let days = first.days_in_month();
     let first_col = if monday_first {
         first.weekday().to_monday_zero_offset() as usize
@@ -930,7 +936,7 @@ pub(crate) async fn run_cal(
                 months_list[0].1,
                 monday_first,
             ))
-            .unwrap()
+            .unwrap_or(serde_json::Value::Null)
         } else {
             serde_json::json!({
                 "timezone": timezone_label(&now),

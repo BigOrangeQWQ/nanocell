@@ -46,7 +46,7 @@ export function buildNanocellPromptSection(svc: NanocellService): string {
   const lines = [
     '## Nanocell Sandbox',
     `- Isolated WASI Bash 5 environment. Relative paths, \`~/workspace\`, \`${workspaceGuest}\`, and the host workspace path all refer to the same live workspace.`,
-    '- Check available CLI tools via `ls /usr/bin` or `which <cmd>` (read `/usr/bin/<cmd>` for its tier).',
+    '- Check available CLI tools via `ls /usr/bin` or `which <cmd>` (read `/usr/bin/<cmd>` for its runtime).',
   ];
 
   if (cfg.browseHostRoot) {

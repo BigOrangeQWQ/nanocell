@@ -137,7 +137,7 @@ impl<T: Transport> Client<T> {
                     self.reported_error = true;
                 }
                 if self.config.fail_early {
-                    return Err(first_error.unwrap());
+                    return Err(first_error.unwrap_or_else(|| err.clone()));
                 }
             }
         }
@@ -398,7 +398,9 @@ impl<T: Transport> Client<T> {
                 }
                 OutputTarget::Null => {}
                 OutputTarget::File(_) | OutputTarget::RemoteName => {
-                    let mut path = self.resolve_output_path(&target, index, &url).unwrap();
+                    let Some(mut path) = self.resolve_output_path(&target, index, &url) else {
+                        return Err(CurlError::Write("missing output path".to_string()));
+                    };
                     if self.config.no_clobber {
                         path = unique_path(&path, '.');
                     }

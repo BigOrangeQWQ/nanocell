@@ -1,23 +1,24 @@
 #!/usr/bin/env node
 /**
- * Cross-compile in-repo L2 WASI 0.3 (`wasm32-wasip3`) toolbox components.
+ * Cross-compile in-repo WASI 0.3 (`wasm32-wasip3`) toolbox components using the
+ * single canonical release profile (`opt-level="s"`, fat LTO, `codegen-units=1`,
+ * `strip=true`, `panic="abort"`) followed by Binaryen `wasm-opt -Os` when available.
  *
  * Designed for both local rebuilds and per-component parallel CI matrix jobs
- * in `.github/workflows/l2-toolbox.yml`.
+ * in `.github/workflows/toolbox.yml`.
  *
  * Usage:
- *   node scripts/build-l2-wasm.mjs --list
- *   node scripts/build-l2-wasm.mjs --component find
- *   node scripts/build-l2-wasm.mjs --component curl --minify
- *   node scripts/build-l2-wasm.mjs --component curl --toolchain nightly-2026-10-01
- *   node scripts/build-l2-wasm.mjs --all --out-dir dist/l2-components
- *   node scripts/build-l2-wasm.mjs --component brush --brush-dir ../brush
+ *   node scripts/build-toolbox-wasm.mjs --list
+ *   node scripts/build-toolbox-wasm.mjs --component find
+ *   node scripts/build-toolbox-wasm.mjs --component curl --toolchain nightly-2026-10-01
+ *   node scripts/build-toolbox-wasm.mjs --all --out-dir dist/toolbox-overrides
+ *   node scripts/build-toolbox-wasm.mjs --component brush --brush-dir ../brush
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { repoRoot, runCommand } from './_lib.mjs';
-import { findWasmOpt, optimizeWasmFile } from './optimize-l2-wasm.mjs';
+import { findWasmOpt, optimizeWasmFile } from './optimize-toolbox-wasm.mjs';
 
 const WASM_TARGET = 'wasm32-wasip3';
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
@@ -122,11 +123,11 @@ function verifyWasmFile(filePath) {
   }
 }
 
-async function buildComponent(name, { toolchain, outDir, brushDir, minify, wasmOptTool }) {
+async function buildComponent(name, { toolchain, outDir, brushDir, wasmOptTool }) {
   const spec = COMPONENTS[name];
   if (!spec) {
     throw new Error(
-      `Unknown L2 component '${name}'. Available: ${Object.keys(COMPONENTS).join(', ')}`
+      `Unknown toolbox component '${name}'. Available: ${Object.keys(COMPONENTS).join(', ')}`
     );
   }
 
@@ -167,20 +168,16 @@ async function buildComponent(name, { toolchain, outDir, brushDir, minify, wasmO
       '--target',
       WASM_TARGET,
       '--release',
-      ...(minify
-        ? [
-            '--config',
-            'profile.release.opt-level="z"',
-            '--config',
-            'profile.release.lto=true',
-            '--config',
-            'profile.release.codegen-units=1',
-            '--config',
-            'profile.release.strip=true',
-            '--config',
-            'profile.release.panic="abort"',
-          ]
-        : []),
+      '--config',
+      'profile.release.opt-level="s"',
+      '--config',
+      'profile.release.lto=true',
+      '--config',
+      'profile.release.codegen-units=1',
+      '--config',
+      'profile.release.strip=true',
+      '--config',
+      'profile.release.panic="abort"',
       ...spec.extraCargoArgs
     );
 
@@ -189,7 +186,7 @@ async function buildComponent(name, { toolchain, outDir, brushDir, minify, wasmO
       env.RUSTFLAGS = env.RUSTFLAGS ? `${env.RUSTFLAGS} ${spec.rustflags}` : spec.rustflags;
     }
 
-    console.log(`[build-l2-wasm] (${name}) cargo ${cargoArgs.join(' ')}`);
+    console.log(`[build-toolbox-wasm] (${name}) cargo ${cargoArgs.join(' ')}`);
     runCommand('cargo', cargoArgs, { cwd: repoRoot, env });
   } finally {
     if (originalBrushManifest !== null) {
@@ -206,20 +203,20 @@ async function buildComponent(name, { toolchain, outDir, brushDir, minify, wasmO
   fs.mkdirSync(outDir, { recursive: true });
   const destAbs = path.join(outDir, spec.outputName);
   fs.copyFileSync(builtAbs, destAbs);
-  if (minify && wasmOptTool) {
+  if (wasmOptTool) {
     const r = await optimizeWasmFile(destAbs, destAbs, {
       wasmOptBin: wasmOptTool.bin,
-      level: 'Oz',
+      level: 'Os',
       stripCustom: true,
     });
     const pct = (((r.beforeBytes - r.afterBytes) / r.beforeBytes) * 100).toFixed(1);
     console.log(
-      `[build-l2-wasm] wasm-opt -Oz ${spec.outputName}: ${(r.beforeBytes / 1024 / 1024).toFixed(2)} MB -> ${(r.afterBytes / 1024 / 1024).toFixed(2)} MB (-${pct}%)`
+      `[build-toolbox-wasm] wasm-opt -Os ${spec.outputName}: ${(r.beforeBytes / 1024 / 1024).toFixed(2)} MB -> ${(r.afterBytes / 1024 / 1024).toFixed(2)} MB (-${pct}%)`
     );
   }
   const sizeMb = (fs.statSync(destAbs).size / (1024 * 1024)).toFixed(2);
   console.log(
-    `[build-l2-wasm] staged ${spec.outputName} (${sizeMb} MB) -> ${path.relative(repoRoot, destAbs)}`
+    `[build-toolbox-wasm] staged ${spec.outputName} (${sizeMb} MB) -> ${path.relative(repoRoot, destAbs)}`
   );
 }
 
@@ -227,10 +224,10 @@ const argv = process.argv.slice(2);
 const requested = [];
 let buildAll = false;
 let listOnly = false;
+let noOpt = false;
 let toolchain = 'nightly';
 let outDir = path.join(repoRoot, 'packages/toolbox/wasm');
 let brushDir = null;
-let minify = false;
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -238,8 +235,8 @@ for (let i = 0; i < argv.length; i++) {
     requested.push(argv[++i]);
   } else if (arg === '--all') {
     buildAll = true;
-  } else if (arg === '--minify') {
-    minify = true;
+  } else if (arg === '--no-opt') {
+    noOpt = true;
   } else if (arg === '--list') {
     listOnly = true;
   } else if (arg === '--toolchain' && i + 1 < argv.length) {
@@ -250,7 +247,7 @@ for (let i = 0; i < argv.length; i++) {
     brushDir = argv[++i];
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/build-l2-wasm.mjs (--component <name> | --all | --list) [--minify] [--toolchain <nightly>] [--out-dir <dir>] [--brush-dir <dir>]'
+      'Usage: node scripts/build-toolbox-wasm.mjs (--component <name> | --all | --list) [--no-opt] [--toolchain <nightly>] [--out-dir <dir>] [--brush-dir <dir>]'
     );
     process.exit(0);
   } else {
@@ -279,13 +276,13 @@ if (targets.length === 0) {
   throw new Error('Specify --component <name> or --all (or --list to view components).');
 }
 
-const wasmOptTool = minify ? findWasmOpt() : null;
-if (minify && !wasmOptTool) {
+const wasmOptTool = noOpt ? null : findWasmOpt();
+if (!noOpt && !wasmOptTool) {
   console.warn(
-    '[build-l2-wasm] WARN: wasm-opt not found on PATH; skipping post-link wasm-opt -Oz pass (install Binaryen to enable).'
+    '[build-toolbox-wasm] WARN: wasm-opt not found on PATH; skipping post-link wasm-opt -Os pass (install Binaryen to enable).'
   );
 }
 
 for (const name of targets) {
-  await buildComponent(name, { toolchain, outDir, brushDir, minify, wasmOptTool });
+  await buildComponent(name, { toolchain, outDir, brushDir, wasmOptTool });
 }

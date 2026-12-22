@@ -1,4 +1,4 @@
-//! C-ABI v2 dynamic library bindings for `nanocell-core`.
+//! C-ABI v3 dynamic library bindings for `nanocell-core`.
 //!
 //! Designed for zero-Node.js embedding via C# P/Invoke (`LibraryImport`), C/C++, Go cgo,
 //! or Python ctypes/cffi. Every exported `extern "C"` function catches panics via
@@ -18,8 +18,8 @@ mod tests;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use nanocell_core::{
-    DEFAULT_TOOLBOX_WASM_FILES, L2_NATIVE_BUILTIN_COMMANDS, L2_WASM_TOOLBOX_COMMANDS,
-    MontyTrackingAllocator, UUTILS_COREUTILS_COMMANDS, default_toolbox_commands,
+    DEFAULT_TOOLBOX_WASM_FILES, MontyTrackingAllocator, NATIVE_BUILTIN_COMMANDS,
+    UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS, default_toolbox_commands,
 };
 
 pub use buffer::{
@@ -68,7 +68,7 @@ pub use vfs::{
 #[global_allocator]
 static GLOBAL_ALLOCATOR: MontyTrackingAllocator = MontyTrackingAllocator;
 
-pub const NANOCELL_FFI_ABI_VERSION: u32 = 2;
+pub const NANOCELL_FFI_ABI_VERSION: u32 = 3;
 
 pub const NANOCELL_OK: i32 = 0;
 pub const NANOCELL_ERR: i32 = -1;
@@ -95,13 +95,13 @@ pub const NANOCELL_TX_ROLLBACK: u32 = 3;
 pub const NANOCELL_STREAM_STDOUT: u8 = 1;
 pub const NANOCELL_STREAM_STDERR: u8 = 2;
 
-/// Returns the C-ABI contract version implemented by this shared library (`2`).
+/// Returns the C-ABI contract version implemented by this shared library (`3`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nanocell_ffi_abi_version() -> u32 {
     NANOCELL_FFI_ABI_VERSION
 }
 
-/// Returns a UTF-8 JSON object describing supported ABI v2 capabilities and build metadata.
+/// Returns a UTF-8 JSON object describing supported ABI v3 capabilities and build metadata.
 #[unsafe(no_mangle)]
 pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
     catch_unwind(AssertUnwindSafe(|| {
@@ -110,8 +110,7 @@ pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
             "crateVersion": env!("CARGO_PKG_VERSION"),
             "targetTriple": option_env!("NANOCELL_BUILD_TARGET").unwrap_or("unknown"),
             "buildProfile": option_env!("NANOCELL_BUILD_PROFILE").unwrap_or("unknown"),
-            "tiers": ["ts", "js", "py", "bash"],
-            "l3Available": false,
+            "runtimes": ["ts", "js", "py", "bash"],
             "ptc": true,
             "binarySafePtc": true,
             "stagedExternalTools": true,
@@ -129,8 +128,8 @@ pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
             "toolbox": {
                 "wasmFiles": DEFAULT_TOOLBOX_WASM_FILES,
                 "coreutilsCommands": UUTILS_COREUTILS_COMMANDS,
-                "nativeBuiltinCommands": L2_NATIVE_BUILTIN_COMMANDS,
-                "wasmToolboxCommands": L2_WASM_TOOLBOX_COMMANDS,
+                "nativeBuiltinCommands": NATIVE_BUILTIN_COMMANDS,
+                "wasmToolboxCommands": WASM_TOOLBOX_COMMANDS,
                 "defaultCommands": default_toolbox_commands()
             }
         });

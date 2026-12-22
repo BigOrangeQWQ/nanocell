@@ -1,13 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { L3Backend, L3RuntimeOptions } from './l3-loader.js';
+import type { OsSandboxBackend, OsSandboxRuntimeOptions } from './os-sandbox-loader.js';
 import type { NanocellOptions, NanocellPluginInput } from './nanocell/types.js';
-import type { RequestedTier } from './router.js';
+import type { RequestedRuntime } from './router.js';
 import { getNanocellConfigDir } from './sandbox-store.js';
 import { parseToml, type TomlTable } from './toml-parser.js';
 import { toolbox } from './toolbox-loader.js';
 
-export type NanocellConfigL3Distro = NonNullable<L3RuntimeOptions['distro']>;
+export type NanocellConfigOsDistro = NonNullable<OsSandboxRuntimeOptions['distro']>;
 
 export interface ToolboxConfigEntry {
   /** Explicit enablement gate: installed toolboxes are NEVER loaded unless `enabled: true`. */
@@ -42,13 +42,13 @@ export interface NanocellConfigFile {
   workDir?: string;
   homeDir?: string;
   timezone?: string;
-  tier?: RequestedTier;
+  runtime?: RequestedRuntime;
   timeoutMs?: number;
   memMiB?: number;
-  l3?: {
+  os?: {
     enabled?: boolean;
-    backend?: L3Backend;
-    distro?: NanocellConfigL3Distro;
+    backend?: OsSandboxBackend;
+    distro?: NanocellConfigOsDistro;
     network?: boolean;
     persist?: boolean;
     memoryMiB?: number;
@@ -129,38 +129,48 @@ export function parseNanocellConfigToml(
   const configDir =
     opts.configDir ?? (opts.configPath ? path.dirname(opts.configPath) : process.cwd());
 
-  const tierRaw = optStr(raw.tier);
-  let tier: RequestedTier | undefined;
-  if (tierRaw) {
-    if (
-      tierRaw !== 'auto' &&
-      tierRaw !== 'l1' &&
-      tierRaw !== 'py' &&
-      tierRaw !== 'l2' &&
-      tierRaw !== 'l3'
-    ) {
-      throw new Error(`Invalid tier '${tierRaw}' in config.toml`);
-    }
-    tier = tierRaw;
+  if (raw.tier !== undefined) {
+    throw new Error("Legacy 'tier' in config.toml is no longer supported; use 'runtime' instead");
+  }
+  if (raw.l3 !== undefined) {
+    throw new Error(
+      "Legacy 'l3' in config.toml is no longer supported; use '[os]' (or 'os = false') instead"
+    );
   }
 
-  let l3: NanocellConfigFile['l3'];
-  if (typeof raw.l3 === 'boolean') {
-    l3 = { enabled: raw.l3 };
-  } else if (raw.l3 && typeof raw.l3 === 'object' && !Array.isArray(raw.l3)) {
-    const t = raw.l3 as TomlTable;
+  const runtimeRaw = optStr(raw.runtime);
+  let runtime: RequestedRuntime | undefined;
+  if (runtimeRaw) {
+    if (
+      runtimeRaw !== 'auto' &&
+      runtimeRaw !== 'ts' &&
+      runtimeRaw !== 'js' &&
+      runtimeRaw !== 'py' &&
+      runtimeRaw !== 'bash' &&
+      runtimeRaw !== 'os'
+    ) {
+      throw new Error(`Invalid runtime '${runtimeRaw}' in config.toml`);
+    }
+    runtime = runtimeRaw;
+  }
+
+  let os: NanocellConfigFile['os'];
+  if (typeof raw.os === 'boolean') {
+    os = { enabled: raw.os };
+  } else if (raw.os && typeof raw.os === 'object' && !Array.isArray(raw.os)) {
+    const t = raw.os as TomlTable;
     const backendRaw = optStr(t.backend);
     if (backendRaw && backendRaw !== 'wasm-os' && backendRaw !== 'native' && backendRaw !== 'auto') {
-      throw new Error(`Invalid l3.backend '${backendRaw}' in config.toml`);
+      throw new Error(`Invalid os.backend '${backendRaw}' in config.toml`);
     }
     const distroRaw = optStr(t.distro);
     if (distroRaw && distroRaw !== 'debian' && distroRaw !== 'alpine' && distroRaw !== 'busybox') {
-      throw new Error(`Invalid l3.distro '${distroRaw}' in config.toml`);
+      throw new Error(`Invalid os.distro '${distroRaw}' in config.toml`);
     }
-    l3 = {
+    os = {
       enabled: optBool(t.enabled),
-      backend: backendRaw as L3Backend | undefined,
-      distro: distroRaw as NanocellConfigL3Distro | undefined,
+      backend: backendRaw as OsSandboxBackend | undefined,
+      distro: distroRaw as NanocellConfigOsDistro | undefined,
       network: optBool(t.network),
       persist: optBool(t.persist),
       memoryMiB: optNum(t.memory_mib ?? t.memoryMiB),
@@ -234,10 +244,10 @@ export function parseNanocellConfigToml(
     workDir: optStr(raw.work_dir ?? raw.workDir),
     homeDir: optStr(raw.home_dir ?? raw.homeDir),
     timezone: optStr(raw.timezone),
-    tier,
+    runtime,
     timeoutMs: optNum(raw.timeout_ms ?? raw.timeoutMs),
     memMiB: optNum(raw.mem_mib ?? raw.memMiB),
-    l3,
+    os,
     policy,
     env,
     toolboxes,
@@ -259,19 +269,19 @@ export function configToNanocellOptions(
   cfg: NanocellConfigFile,
   overrides: Partial<NanocellOptions> = {}
 ): NanocellOptions {
-  const l3Cfg =
-    overrides.l3 !== undefined
-      ? overrides.l3
-      : cfg.l3
-        ? cfg.l3.enabled === false
+  const osCfg =
+    overrides.os !== undefined
+      ? overrides.os
+      : cfg.os
+        ? cfg.os.enabled === false
           ? false
           : {
-              ...(cfg.l3.enabled !== undefined ? { enabled: cfg.l3.enabled } : {}),
-              ...(cfg.l3.backend !== undefined ? { backend: cfg.l3.backend } : {}),
-              ...(cfg.l3.distro !== undefined ? { distro: cfg.l3.distro } : {}),
-              ...(cfg.l3.network !== undefined ? { network: cfg.l3.network } : {}),
-              ...(cfg.l3.persist !== undefined ? { persist: cfg.l3.persist } : {}),
-              ...(cfg.l3.memoryMiB !== undefined ? { memoryMiB: cfg.l3.memoryMiB } : {}),
+              ...(cfg.os.enabled !== undefined ? { enabled: cfg.os.enabled } : {}),
+              ...(cfg.os.backend !== undefined ? { backend: cfg.os.backend } : {}),
+              ...(cfg.os.distro !== undefined ? { distro: cfg.os.distro } : {}),
+              ...(cfg.os.network !== undefined ? { network: cfg.os.network } : {}),
+              ...(cfg.os.persist !== undefined ? { persist: cfg.os.persist } : {}),
+              ...(cfg.os.memoryMiB !== undefined ? { memoryMiB: cfg.os.memoryMiB } : {}),
             }
         : undefined;
 
@@ -303,7 +313,7 @@ export function configToNanocellOptions(
     ...(cfg.timezone !== undefined ? { timezone: cfg.timezone } : {}),
     ...(cfg.policy !== undefined ? { policy: cfg.policy } : {}),
     ...overrides,
-    ...(l3Cfg !== undefined ? { l3: l3Cfg } : {}),
+    ...(osCfg !== undefined ? { os: osCfg } : {}),
     ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
     ...(mergedUse !== undefined ? { use: mergedUse } : {}),
   };

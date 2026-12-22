@@ -1,9 +1,9 @@
 /**
  * @file nanocell_ffi.h
- * @brief Panic-safe C-ABI v2 bindings for the pure-Rust Nanocell sandbox runtime.
+ * @brief Panic-safe C-ABI v3 bindings for the pure-Rust Nanocell Core Sandbox runtime.
  *
- * This header defines the complete C11-compatible ABI v2 contract
- * (`NANOCELL_FFI_ABI_VERSION == 2`) for zero-Node.js host embeddings (C/C++,
+ * This header defines the complete C11-compatible ABI v3 contract
+ * (`NANOCELL_FFI_ABI_VERSION == 3`) for zero-Node.js host embeddings (C/C++,
  * C# `LibraryImport`, Go cgo, Python ctypes/cffi).
  *
  * General ABI invariants:
@@ -59,7 +59,7 @@ extern "C" {
  * Hosts should verify `nanocell_ffi_abi_version() == NANOCELL_FFI_ABI_VERSION`
  * immediately after loading the shared library.
  */
-#define NANOCELL_FFI_ABI_VERSION 2u
+#define NANOCELL_FFI_ABI_VERSION 3u
 
 /** @brief Operation succeeded. */
 #define NANOCELL_OK 0
@@ -76,10 +76,16 @@ extern "C" {
 /** @brief POSIX virtual filesystem error (inspect `out_error.code`, e.g. `"ENOENT"`, `"ENOSPC"`). */
 #define NANOCELL_ERR_VFS (-4)
 
-/** @brief Operation denied by filesystem capability policy (`PolicyVfs`) or `NetworkPolicy`. */
+/**
+ * @brief Operation denied by filesystem capability policy (`PolicyVfs`).
+ *
+ * Outbound `NetworkPolicy` denials during `nanocell_session_exec` complete with
+ * `NANOCELL_OK` and report `networkBlockedCount` / `networkBlockedTargets` in
+ * `meta_json` plus `network.blocked` audit events.
+ */
 #define NANOCELL_ERR_POLICY (-5)
 
-/** @brief Operation or execution tier is unsupported (e.g. overlay commit on `ro` mount, L3). */
+/** @brief Operation is unsupported for the target handle or mount mode (e.g. overlay commit on `ro` mount). */
 #define NANOCELL_ERR_NOT_SUPPORTED (-6)
 
 /**
@@ -198,7 +204,7 @@ typedef struct NanocellBuffer {
  */
 typedef struct NanocellExecOutput {
     /**
-     * UTF-8 JSON object containing execution metadata (`tier`, `exitCode`,
+     * UTF-8 JSON object containing execution metadata (`runtime`, `exitCode`,
      * `valueJson`, `error`, `stdoutTruncated`, `stderrTruncated`, `timedOut`,
      * `aborted`, `durationMs`, optional `peakOpenHandles`,
      * `leakedHandlesAfterTeardown`, `networkBlockedCount`,
@@ -229,8 +235,8 @@ typedef struct NanocellRuntimeHandle NanocellRuntimeHandle;
 typedef struct NanocellSessionHandle NanocellSessionHandle;
 
 /**
- * @brief Opaque combined cancellation handle capable of interrupting both L1
- *        (QuickJS/Monty) and L2 (Wasmtime epoch) executions.
+ * @brief Opaque combined cancellation handle capable of interrupting both
+ *        in-process script (QuickJS/Monty) and WASI (Wasmtime epoch) executions.
  *
  * Created by `nanocell_abort_create`; triggered by `nanocell_abort_trigger`;
  * destroyed by `nanocell_abort_destroy`.
@@ -297,15 +303,15 @@ typedef void (*NanocellOutputCallback)(
  * Invoked synchronously on the thread emitting the event. Every payload is a
  * UTF-8 camelCase JSON object tagged by `"kind"` with Unix-epoch milliseconds `"ts"`:
  * - `"fs.denied"`: `{ "kind", "ts", "path", "op", "reason" }`
- * - `"exec.start"`: `{ "kind", "ts", "tier", "cwd" }`
- * - `"exec.end"`: `{ "kind", "ts", "tier", "exitCode", "durationMs" }`
- * - `"exec.timeout"`: `{ "kind", "ts", "tier", "timeoutMs", "durationMs" }`
- * - `"exec.abort"`: `{ "kind", "ts", "tier", "durationMs" }`
+ * - `"exec.start"`: `{ "kind", "ts", "runtime", "cwd" }`
+ * - `"exec.end"`: `{ "kind", "ts", "runtime", "exitCode", "durationMs" }`
+ * - `"exec.timeout"`: `{ "kind", "ts", "runtime", "timeoutMs", "durationMs" }`
+ * - `"exec.abort"`: `{ "kind", "ts", "runtime", "durationMs" }`
  * - `"tool.call"`: `{ "kind", "ts", "command", "args", "exitCode", "durationMs" }`
  * - `"ptc.call"`: `{ "kind", "ts", "tool", "ok", "durationMs" }`
  * - `"mount.mounted"`: `{ "kind", "ts", "mountKind", "guestPath", "hostDir"?, "mode"? }`
  * - `"mount.unmounted"`: `{ "kind", "ts", "guestPath" }`
- * - `"network.blocked"`: `{ "kind", "ts", "tier", "count", "targets" }`
+ * - `"network.blocked"`: `{ "kind", "ts", "runtime", "count", "targets" }`
  *
  * Keep implementations fast and non-blocking; do NOT call
  * `nanocell_session_set_audit_handler`, `nanocell_session_destroy`, or trigger
@@ -323,7 +329,7 @@ typedef void (*NanocellAuditCallback)(
 
 /**
  * @brief Canonical callback for Programmatic Tool Calling (PTC) invocations from
- *        L1 QuickJS/Monty or embedded L2 shell interpreters.
+ *        in-process QuickJS/Monty runtimes or embedded shell interpreters.
  *
  * Runs on a blocking worker thread. `meta_json_ptr`, `binary_ptr`, `cancel_token`,
  * and `reply_sink` are borrowed and valid ONLY until this function returns.
@@ -371,7 +377,7 @@ typedef void (*NanocellStagedCallback)(
 );
 
 /**
- * @brief Canonical callback for host-backed L2 Bash Shell Commands registered via
+ * @brief Canonical callback for host-backed Bash Shell Commands registered via
  *        `nanocell_session_cli_set_handler`.
  *
  * Runs on a blocking worker thread. Populate `reply_sink` via
@@ -402,22 +408,22 @@ typedef void (*NanocellCliCallback)(
 /* ========================================================================= */
 
 /**
- * @brief Returns the C-ABI version implemented by this library (`2`).
+ * @brief Returns the C-ABI version implemented by this library (`3`).
  *
  * Thread-safe and infallible.
  */
 uint32_t nanocell_ffi_abi_version(void);
 
 /**
- * @brief Returns a UTF-8 JSON object advertising build metadata and ABI v2 features.
+ * @brief Returns a UTF-8 JSON object advertising build metadata and ABI v3 features.
  *
  * Includes `abiVersion`, `crateVersion`, `targetTriple`, `buildProfile`, optional
- * `gitSha`, `tiers`, `l3Available`, `ptc`, `binarySafePtc`, `stagedExternalTools`,
- * `networkPolicy`, `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`,
- * `snapshots`, `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`,
- * `customDevices` (`false` in ABI v2), and `toolbox` (`wasmFiles`,
- * `coreutilsCommands`, `nativeBuiltinCommands`, `wasmToolboxCommands`,
- * `defaultCommands`).
+ * `gitSha`, `runtimes` (`["ts","js","py","bash"]`), `ptc`, `binarySafePtc`,
+ * `stagedExternalTools`, `networkPolicy`, `wasip3Plugins`, `wasip3Http`,
+ * `hostMounts`, `overlayCow`, `snapshots`, `streamingOutput`, `shellCommands`,
+ * `shellInterpreters`, `audit`, `customDevices` (`false` in ABI v3), and `toolbox`
+ * (`wasmFiles`, `coreutilsCommands`, `nativeBuiltinCommands`,
+ * `wasmToolboxCommands`, `defaultCommands`).
  *
  * @return Owned `NanocellBuffer` that MUST be freed via `nanocell_buffer_free`.
  */
@@ -483,7 +489,7 @@ void nanocell_runtime_destroy(NanocellRuntimeHandle* runtime);
  * modules are rejected with an error.
  *
  * @param runtime        Live runtime handle.
- * @param cmd_name_ptr   Primary command name exposed in L2 Bash (non-empty UTF-8).
+ * @param cmd_name_ptr   Primary command name exposed in Bash (non-empty UTF-8).
  * @param cmd_name_len   Byte length of `cmd_name_ptr`.
  * @param wasm_path_ptr  Host filesystem path to the `.wasm` component file (UTF-8).
  * @param wasm_path_len  Byte length of `wasm_path_ptr`.
@@ -510,7 +516,7 @@ NanocellBuffer nanocell_runtime_register_wasip3_file(
  *        bytes exporting `wasi:cli/run` across all sessions created from `runtime`.
  *
  * @param runtime         Live runtime handle.
- * @param cmd_name_ptr    Primary command name exposed in L2 Bash (non-empty UTF-8).
+ * @param cmd_name_ptr    Primary command name exposed in Bash (non-empty UTF-8).
  * @param cmd_name_len    Byte length of `cmd_name_ptr`.
  * @param wasm_bytes_ptr  Raw `.wasm` component binary bytes.
  * @param wasm_bytes_len  Byte length of `wasm_bytes_ptr`.
@@ -532,7 +538,7 @@ NanocellBuffer nanocell_runtime_register_wasip3_bytes(
 );
 
 /**
- * @brief Creates a combined L1 + L2 cancellation handle bound to `runtime`.
+ * @brief Creates a combined Core Sandbox cancellation handle bound to `runtime`.
  *
  * @param runtime  Live runtime handle.
  * @return Owned `NanocellAbortHandle*`, or `NULL` if `runtime == NULL`.
@@ -541,7 +547,7 @@ NanocellBuffer nanocell_runtime_register_wasip3_bytes(
 NanocellAbortHandle* nanocell_abort_create(const NanocellRuntimeHandle* runtime);
 
 /**
- * @brief Signals immediate cancellation on `abort` (interrupts L1 flag and Wasmtime epoch).
+ * @brief Signals immediate cancellation on `abort` (interrupts in-process scripts and Wasmtime epoch).
  *
  * Thread-safe; safe to call concurrently from another thread while
  * `nanocell_session_exec` is running. Safe no-op when `abort == NULL`.
@@ -638,7 +644,7 @@ int32_t nanocell_session_abort_all(const NanocellSessionHandle* session);
  * - `"list"`: browse-only (`stat`/`lstat`/`exists`/`list_dir`/`readlink`/`realpath` allowed;
  *   content reads and all writes fail with `NANOCELL_ERR_POLICY` / `EACCES` / `EROFS`).
  * - `"deny"`: hidden and inaccessible (`exists` returns `0`; other calls fail with `NANOCELL_ERR_POLICY`).
- * - Explicit rules targeting `/dev` paths also govern L2 virtual device access.
+ * - Explicit rules targeting `/dev` paths also govern virtual device access.
  * - Passing an empty slice (`policy_json_len == 0`) resets to unrestricted `{ "defaultAccess": "rw", "rules": [] }`.
  *
  * @param session          Live session handle.
@@ -669,6 +675,7 @@ int32_t nanocell_session_set_fs_policy(
  *
  * Domain patterns accept exact hosts (`"example.com"`) or wildcard suffixes (`"*.example.com"` / `".example.com"`).
  * CIDR entries accept IPv4/IPv6 CIDR notation (`"192.0.2.0/24"`, `"2001:db8::/32"`) or bare IPs (`"10.0.0.1"` -> `/32`).
+ * `proxyUrl` accepts an `http://` proxy URL (HTTPS proxy URLs are not supported).
  * Unlike `nanocell_session_set_fs_policy`, an empty slice (`policy_json_len == 0`) is rejected with
  * `NANOCELL_ERR_INVALID_ARG`; pass `"{}"` to reset to defaults.
  *
@@ -704,8 +711,8 @@ int32_t nanocell_session_set_audit_handler(
 
 /**
  * @brief Synchronizes and returns a sorted JSON string array of all commands
- *        currently visible in `/usr/bin` (L2 toolbox, dynamic WASI 0.3 plugins,
- *        native L1 shell interpreters, and registered Shell Commands).
+ *        currently visible in `/usr/bin` (WASI toolbox, dynamic WASI 0.3 plugins,
+ *        embedded shell interpreters, and registered Shell Commands).
  *
  * @param session    Live session handle.
  * @param out_error  Optional structured error output.
@@ -723,7 +730,7 @@ NanocellBuffer nanocell_session_list_commands(
 
 /**
  * @brief Executes code or a Bash script in `session` synchronously (blocking the
- *        calling thread) across `auto`, `ts`, `js`, `py`, and `bash` tiers.
+ *        calling thread) across `auto`, `ts`, `js`, `py`, and `bash` runtimes.
  *
  * Populates `out_result` with binary-safe `meta_json`, `stdout_bytes`, and
  * `stderr_bytes`. When `on_output != NULL`, stdout/stderr chunks are streamed
@@ -734,11 +741,11 @@ NanocellBuffer nanocell_session_list_commands(
  * previous result before reusing the struct, and MUST call
  * `nanocell_exec_output_free(*out_result)` after a successful call.
  *
- * Requesting `tier: "l3"` returns `NANOCELL_ERR_NOT_SUPPORTED`.
+ * Passing an unrecognized `runtime` value returns `NANOCELL_ERR_INVALID_ARG`.
  *
  * @param runtime           Live runtime handle.
  * @param session           Live session handle.
- * @param req_json_ptr      UTF-8 JSON `SessionExecRequest` (`code`, `tier`, `args`,
+ * @param req_json_ptr      UTF-8 JSON `SessionExecRequest` (`code`, `runtime`, `args`,
  *                          `cwd`, `env`, `filename`, `timeoutMs`, `memoryLimitBytes`,
  *                          `maxOutputBytes`, `maxOpenHandles`, `atomic`,
  *                          `rollbackOnNonZeroExit`, `captureOutput`,
@@ -906,7 +913,7 @@ int32_t nanocell_session_overlay_discard(
 
 /**
  * @brief Creates a Composite Snapshot spanning the session's root VFS and all
- *        tracked writable mounts (excluding Virtual Mounts and `/host`).
+ *        tracked writable mounts (excluding Virtual Mounts and Alias Mounts).
  *
  * @param session    Live session handle.
  * @param label_ptr  Optional UTF-8 human-readable snapshot label (`NULL` when `label_len == 0`).
@@ -953,7 +960,8 @@ int32_t nanocell_session_snapshot_rollback(
 
 /**
  * @brief Computes file-level differences between two snapshots or between a
- *        snapshot and the current live workspace state.
+ *        snapshot and the current live workspace state (excluding Virtual
+ *        Mounts, Alias Mounts, `excludeFromDiff` tmpfs mounts, and `/host`).
  *
  * @param session      Live session handle.
  * @param from_id_ptr  UTF-8 base snapshot ID.
@@ -1713,7 +1721,7 @@ int32_t nanocell_session_staged_set_handler(
  *
  * When `callback == NULL`, drains in-flight invocations and removes previously
  * declared Shell Command stubs from `/usr/bin`. Declared Shell Commands take
- * precedence over built-in L1 shell interpreters of the same name.
+ * precedence over built-in embedded shell interpreters of the same name.
  *
  * @param session            Live session handle.
  * @param commands_json_ptr  Optional UTF-8 JSON `string[]` of command names to expose

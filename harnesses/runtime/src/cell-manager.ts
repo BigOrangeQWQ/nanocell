@@ -113,11 +113,11 @@ export class HarnessCell {
     const { canonical: canonicalWorkspace } = resolveExistingHostDir(opts.workspaceDir);
     this.workspaceHostDir = canonicalWorkspace;
 
-    // L3 is intentionally disabled here (minimal L1+L2 footprint, no SharedL3Pool yet).
+    // OS Sandbox is intentionally disabled here (Core Sandbox only footprint).
     this.cell = createNanocell({
       workDir: this.workspaceGuestPath,
       homeDir: this.agentHome,
-      l3: false,
+      os: false,
       maxOutputBytes: opts.maxOutputBytes,
     });
 

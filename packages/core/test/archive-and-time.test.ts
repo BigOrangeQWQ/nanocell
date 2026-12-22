@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createNanocell, getL2ToolboxMetadata, selectShellTier } from '../src/index.js';
+import { createNanocell, getToolboxMetadata, selectShellRuntime } from '../src/index.js';
 
 /**
  * Build a minimal valid uncompressed ZIP archive whose single entry uses raw (non-UTF-8)
@@ -67,9 +67,9 @@ function buildRawFilenameZip(rawNameBytes: Uint8Array, contentBytes: Uint8Array)
   return buf;
 }
 
-describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => {
-  it('registers archive.wasm commands and keeps bzip2/xz/7z/zstd/ouch/unar on L2', () => {
-    const meta = getL2ToolboxMetadata();
+describe('Universal Core Sandbox archive.wasm toolbox & upgraded zip/unzip', () => {
+  it('registers archive.wasm commands and keeps bzip2/xz/7z/zstd/ouch/unar on Core Sandbox', () => {
+    const meta = getToolboxMetadata();
     expect(meta.wasmFiles).toContain('archive.wasm');
     expect(meta.wasmFiles).not.toContain('tar.wasm');
     for (const cmd of [
@@ -95,7 +95,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
       'lsar',
     ]) {
       expect(meta.wasmToolboxCommands).toContain(cmd);
-      expect(selectShellTier(`${cmd} --help`, 'auto', { l3Available: true })).toBe('l2');
+      expect(selectShellRuntime(`${cmd} --help`, 'auto', { osAvailable: true })).toBe('bash');
     }
   });
 
@@ -103,7 +103,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
     'handles tar (gz/bz2/xz/zst/bsdtar), 7z (with AES-256 password), zstd/xz/bzip2 streams, and ouch',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       await cell.seedFiles({
         '/work/src/hello.txt': 'hello archive world\n',
         '/work/src/sub/data.json': '{"ok":true,"n":42}\n',
@@ -124,7 +124,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
           'cat /work/ex_xz/src/sub/data.json',
           'cat /work/ex_zst/src/hello.txt',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(tarAll.exitCode, tarAll.stderr).toBe(0);
       expect(tarAll.stdout).toBe(
@@ -142,13 +142,13 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
           'mkdir -p /work/ex_bsdtar && tar -xf /work/plain.7z -C /work/ex_bsdtar',
           'cat /work/ex_bsdtar/work/src/sub/data.json',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(sevenZ.exitCode, sevenZ.stderr).toBe(0);
       expect(sevenZ.stdout).toBe('7z\nhello archive world\n{"ok":true,"n":42}\n');
 
       const bad7z = await cell.exec('7z x -pWrongPwd -o/work/bad7z /work/secret.7z', {
-        tier: 'l2',
+        runtime: 'bash',
       });
       expect(bad7z.exitCode).not.toBe(0);
 
@@ -161,7 +161,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
           'echo ""',
           'printf "bz2-stream-ok" | bzip2 -c | bzcat',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(streams.exitCode, streams.stderr).toBe(0);
       expect(streams.stdout).toBe('zstd-stream-ok\nxz-stream-ok\nbz2-stream-ok');
@@ -175,7 +175,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
           'ouch d /work/mystery.bin -d /work/ex_ouch',
           'cat /work/ex_ouch/src/hello.txt',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(ouchRes.exitCode, ouchRes.stderr).toBe(0);
       expect(ouchRes.stdout).toBe('tar.zst\n{"ok":true,"n":42}\nhello archive world\n');
@@ -186,7 +186,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
     'repairs GBK Chinese ZIP filenames automatically in both native unzip and unar/lsar, and supports zip/unzip -P encryption',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       // GBK bytes for "测试报告.txt": 测(B2 E2) 试(CA D4) 报(B1 A8) 告(B8 E6) .txt
       const gbkName = Uint8Array.from([
@@ -205,7 +205,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
           'unzip -q -O gbk /work/win_gbk.zip -d /work/u2',
           'cat /work/u2/测试报告.txt',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(nativeUnzip.exitCode, nativeUnzip.stderr).toBe(0);
       expect(nativeUnzip.stdout).toContain('测试报告.txt');
@@ -218,7 +218,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
           'unar -q -o /work/u3 /work/win_gbk.zip',
           'cat /work/u3/测试报告.txt',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(unarRes.exitCode, unarRes.stderr).toBe(0);
       expect(unarRes.stdout).toBe('GB18030:测试报告.txt\n中文内容 OK\n');
@@ -232,13 +232,13 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
           'unzip -q -P MyPass123 /work/enc.zip -d /work/u_enc',
           'cat /work/u_enc/secret.txt',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(encZip.exitCode, encZip.stderr).toBe(0);
       expect(encZip.stdout).toContain('secret.txt');
       expect(encZip.stdout).toContain('classified-payload');
 
-      const noPwd = await cell.exec('unzip -q /work/enc.zip -d /work/u_fail', { tier: 'l2' });
+      const noPwd = await cell.exec('unzip -q /work/enc.zip -d /work/u_fail', { runtime: 'bash' });
       expect(noPwd.exitCode).not.toBe(0);
       expect(noPwd.stderr).toContain('-P');
     }
@@ -247,7 +247,7 @@ describe('Universal L2 archive.wasm toolbox & upgraded native zip/unzip', () => 
 
 describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session timezone', () => {
   it('registers date, cal, dadd, ddiff as native engine builtins', () => {
-    const meta = getL2ToolboxMetadata();
+    const meta = getToolboxMetadata();
     for (const cmd of ['date', 'cal', 'dadd', 'ddiff']) {
       expect(meta.nativeBuiltinCommands).toContain(cmd);
     }
@@ -257,7 +257,7 @@ describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session ti
     'supports full IANA TZ, GNU -d parsing, Excel serial dates, --json snapshot, and session timezone',
     { timeout: 30_000 },
     async () => {
-      await using cell = createNanocell({ l3: false, timezone: 'Asia/Tokyo' });
+      await using cell = createNanocell({ os: false, timezone: 'Asia/Tokyo' });
       await cell.seedFiles({ '/work/stamp.txt': 'hi\n' });
 
       // 1. Session timezone default (`Asia/Tokyo` +09:00) and per-command `TZ=` override
@@ -269,7 +269,7 @@ describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session ti
           'TZ=America/New_York date -d "@1766392200" +%Y-%m-%dT%H:%M:%S%:z',
           'date -u -d "@1766392200" -Iseconds',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(tzRes.exitCode, tzRes.stderr).toBe(0);
       expect(tzRes.stdout.trim().split('\n')).toEqual([
@@ -281,14 +281,14 @@ describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session ti
 
       // 2. Per-exec env.TZ overrides session timezone
       const overrideRes = await cell.exec('date -d "@1766392200" +%Z', {
-        tier: 'l2',
+        runtime: 'bash',
         env: { TZ: 'UTC' },
       });
       expect(overrideRes.exitCode, overrideRes.stderr).toBe(0);
       expect(overrideRes.stdout.trim()).toBe('UTC');
 
       // 3. Excel serial date & structured --json snapshot & -r VFS file mtime
-      const jsonRes = await cell.exec('date -u -d "excel:46013.5" --json', { tier: 'l2' });
+      const jsonRes = await cell.exec('date -u -d "excel:46013.5" --json', { runtime: 'bash' });
       expect(jsonRes.exitCode, jsonRes.stderr).toBe(0);
       const snap = JSON.parse(jsonRes.stdout);
       expect(snap.date).toBe('2025-12-22');
@@ -298,7 +298,7 @@ describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session ti
       expect(snap.isWorkday).toBe(true);
       expect(snap.excelSerial).toBe(46013.5);
 
-      const refRes = await cell.exec('date -u -r /work/stamp.txt +%Y', { tier: 'l2' });
+      const refRes = await cell.exec('date -u -r /work/stamp.txt +%Y', { runtime: 'bash' });
       expect(refRes.exitCode, refRes.stderr).toBe(0);
       expect(Number(refRes.stdout.trim())).toBeGreaterThanOrEqual(2025);
     }
@@ -308,16 +308,16 @@ describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session ti
     'supports cal, dadd (with business days & month alignment), and ddiff',
     { timeout: 30_000 },
     async () => {
-      await using cell = createNanocell({ l3: false, timezone: 'Asia/Shanghai' });
+      await using cell = createNanocell({ os: false, timezone: 'Asia/Shanghai' });
 
       // 1. cal text + monday/week flags + JSON
-      const calRes = await cell.exec('cal -m -w 12 2026', { tier: 'l2' });
+      const calRes = await cell.exec('cal -m -w 12 2026', { runtime: 'bash' });
       expect(calRes.exitCode, calRes.stderr).toBe(0);
       expect(calRes.stdout).toContain('December 2026');
       expect(calRes.stdout).toContain('Wk Mo Tu We Th Fr Sa Su');
       expect(calRes.stdout).toContain('31');
 
-      const calJsonRes = await cell.exec('cal 12 2026 --json', { tier: 'l2' });
+      const calJsonRes = await cell.exec('cal 12 2026 --json', { runtime: 'bash' });
       expect(calJsonRes.exitCode, calJsonRes.stderr).toBe(0);
       const calJson = JSON.parse(calJsonRes.stdout);
       expect(calJson.year).toBe(2026);
@@ -332,7 +332,7 @@ describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session ti
           'dadd 2026-01-31 +1m',
           'echo 2026-12-22 | dadd - +2w',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(daddRes.exitCode, daddRes.stderr).toBe(0);
       expect(daddRes.stdout.trim().split('\n')).toEqual([
@@ -348,7 +348,7 @@ describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session ti
           'ddiff -f %b 2026-12-22 2026-12-29',
           'ddiff --json 2026-12-22 2026-12-29 | jq -r ".days,.businessDays,.weeks"',
         ].join(' && '),
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(ddiffRes.exitCode, ddiffRes.stderr).toBe(0);
       expect(ddiffRes.stdout.trim().split('\n')).toEqual(['7', '5', '7', '5', '1']);

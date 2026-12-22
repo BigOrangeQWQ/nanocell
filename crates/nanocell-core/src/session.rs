@@ -28,7 +28,9 @@ use nanocell_vfs::{
 use crate::audit::{SessionAuditEvent, SessionAuditSink, SharedAuditSink};
 use crate::error::{CoreError, CoreResult};
 use crate::executor::CoreExecutor;
-use crate::l1_common::{CancelToken, L1AbortHandle, L1VfsOps, SharedVfsL1Adapter, resolve_vfs_path};
+use crate::in_process::{
+    CancelToken, InProcessVfsOps, ScriptAbortHandle, SharedVfsInProcessAdapter, resolve_vfs_path,
+};
 use crate::monty::{
     DEFAULT_MONTY_MAX_RECURSION_DEPTH, DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions,
 };
@@ -44,10 +46,10 @@ use crate::quickjs::{
     DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions,
 };
 use crate::session_types::{
-    ExecTier, FsPolicyConfig, RuntimeConfig, SeedFilesRequest, SessionConfig, SessionExecMeta,
+    ExecRuntime, FsPolicyConfig, RuntimeConfig, SeedFilesRequest, SessionConfig, SessionExecMeta,
     SessionExecRawResult, SessionExecRequest, SessionExecResult, VfsBackend,
 };
-use crate::shell_bridge::{L1_PYTHON_COMMANDS, L1_QUICKJS_COMMANDS, L1BridgeConfig};
+use crate::shell_bridge::{PYTHON_BRIDGE_COMMANDS, QUICKJS_BRIDGE_COMMANDS, ShellBridgeConfig};
 use crate::staging::{
     StagedToolHandler, StagedToolRegistry, StagedToolSpec, clean_stale_staging_dirs,
 };
@@ -56,21 +58,22 @@ use crate::stdlib::{
 };
 use crate::virtual_bin::VirtualBinConfig;
 
-/// Combined cancellation handle able to abort both L1 (QuickJS/Monty) and L2 (Wasmtime epoch).
+/// Combined cancellation handle able to abort both in-process scripts (QuickJS/Monty)
+/// and WASI executions (Wasmtime epoch).
 #[derive(Clone)]
 pub struct CombinedAbortHandle {
-    l1: L1AbortHandle,
-    l2: ExecAbortHandle,
+    script: ScriptAbortHandle,
+    engine: ExecAbortHandle,
 }
 
 impl CombinedAbortHandle {
     pub fn abort(&self) {
-        self.l1.abort();
-        self.l2.abort();
+        self.script.abort();
+        self.engine.abort();
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.l1.is_aborted() || self.l2.is_aborted()
+        self.script.is_aborted() || self.engine.is_aborted()
     }
 }
 
@@ -157,8 +160,8 @@ impl NanocellRuntime {
 
     pub fn create_abort_handle(&self) -> CombinedAbortHandle {
         CombinedAbortHandle {
-            l1: L1AbortHandle::new(),
-            l2: self.engine().create_abort_handle(),
+            script: ScriptAbortHandle::new(),
+            engine: self.engine().create_abort_handle(),
         }
     }
 
@@ -552,43 +555,17 @@ impl NanocellSession {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let mut l2_commands = self.executor.engine().registry().list_commands();
-        // Remove disabled embedded interpreters from L2 catalog unless host overrides them.
-        if !self.executor.enable_python() {
-            l2_commands.retain(|c| {
-                !L1_PYTHON_COMMANDS.contains(&c.as_str()) || cli_cmds.iter().any(|h| h == c)
-            });
-        }
-        if !self.executor.enable_js() {
-            l2_commands.retain(|c| {
-                !L1_QUICKJS_COMMANDS.contains(&c.as_str()) || cli_cmds.iter().any(|h| h == c)
-            });
-        }
         let cfg = VirtualBinConfig {
-            l2_commands,
+            engine_commands: self.executor.engine().registry().list_commands(),
             host_commands: cli_cmds.clone(),
-            user_registered_tools: cli_cmds.clone(),
-            register_shell_interpreters: self.register_shell_interpreters
-                && (self.executor.enable_python() || self.executor.enable_js()),
-            l3_available: false,
-            l3_distro: None,
+            user_registered_tools: cli_cmds,
+            register_shell_interpreters: self.register_shell_interpreters,
+            enable_python: self.executor.enable_python(),
+            enable_js: self.executor.enable_js(),
+            os_available: false,
+            os_distro: None,
         };
-        let mut files = crate::virtual_bin::build_virtual_bin_files(&cfg);
-        // Strip specific interpreter stubs if individually disabled at the runtime level.
-        if self.register_shell_interpreters && !self.executor.enable_python() {
-            for &cmd in L1_PYTHON_COMMANDS {
-                if !cli_cmds.iter().any(|h| h == cmd) {
-                    files.remove(cmd);
-                }
-            }
-        }
-        if self.register_shell_interpreters && !self.executor.enable_js() {
-            for &cmd in L1_QUICKJS_COMMANDS {
-                if !cli_cmds.iter().any(|h| h == cmd) {
-                    files.remove(cmd);
-                }
-            }
-        }
+        let files = crate::virtual_bin::build_virtual_bin_files(&cfg);
         let commands: Vec<String> = files.keys().cloned().collect();
         if let Ok(mut mount) = self.mount_root.lock() {
             let _ = mount.mount_virtual_files("/usr/bin", files, 0o755);
@@ -812,7 +789,7 @@ impl NanocellSession {
     }
 
     /// Load, reflect, and register a WASI 0.3 (`.wasm`) component exporting typed WIT
-    /// interfaces as native L1 PTC tools on this session (automatically refreshes `~/nanocell/tools`).
+    /// interfaces as native Core Sandbox PTC tools on this session (automatically refreshes `~/nanocell/tools`).
     pub fn register_wasip3_ptc_file(
         &self,
         wasm_path: &std::path::Path,
@@ -831,7 +808,7 @@ impl NanocellSession {
     }
 
     /// Load, reflect, and register an in-memory WASI 0.3 (`.wasm`) component exporting typed WIT
-    /// interfaces as native L1 PTC tools on this session (automatically refreshes `~/nanocell/tools`).
+    /// interfaces as native Core Sandbox PTC tools on this session (automatically refreshes `~/nanocell/tools`).
     pub fn register_wasip3_ptc_bytes(
         &self,
         wasm_bytes: &[u8],
@@ -1172,7 +1149,7 @@ impl NanocellSession {
         } else {
             0
         };
-        // Normalize `timeout_ms`: `Some(0)` disables timeout uniformly across L1 and L2;
+        // Normalize `timeout_ms`: `Some(0)` disables timeout uniformly across runtimes;
         // `None` applies the 60s default.
         let effective_timeout_ms = match req.timeout_ms {
             Some(0) => None,
@@ -1194,10 +1171,10 @@ impl NanocellSession {
         let ptc_names: Vec<String> = all_specs.iter().map(|s| s.name.clone()).collect();
         let ptc_usage = self.ptc_registry.usage_tracker();
         let effective_abort = abort.unwrap_or_else(|| CombinedAbortHandle {
-            l1: L1AbortHandle::new(),
-            l2: self.executor.engine().create_abort_handle(),
+            script: ScriptAbortHandle::new(),
+            engine: self.executor.engine().create_abort_handle(),
         });
-        let exec_cancel = CancelToken::new().with_parent_flag(effective_abort.l1.flag());
+        let exec_cancel = CancelToken::new().with_parent_flag(effective_abort.script.flag());
         let exec_id = self.next_exec_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.active_execs.lock() {
             g.insert(
@@ -1233,34 +1210,38 @@ impl NanocellSession {
                 .or_insert_with(|| tz.clone());
         }
 
-        let tier_label = match req.tier {
-            ExecTier::Ts => "ts",
-            ExecTier::Js => "js",
-            ExecTier::Py => "py",
-            ExecTier::Auto | ExecTier::Bash => "bash",
-            ExecTier::L3 => "l3",
+        let runtime_label = match req.runtime {
+            ExecRuntime::Ts => "ts",
+            ExecRuntime::Js => "js",
+            ExecRuntime::Py => "py",
+            ExecRuntime::Auto | ExecRuntime::Bash => "bash",
         };
         self.audit_sink.emit(SessionAuditEvent::ExecStart {
             ts: now_ms(),
-            tier: tier_label.to_string(),
+            runtime: runtime_label.to_string(),
             cwd: cwd.clone(),
         });
 
-        match req.tier {
-            ExecTier::Ts | ExecTier::Js => {
-                let lang = if req.tier == ExecTier::Ts { "ts" } else { "js" };
+        match req.runtime {
+            ExecRuntime::Ts | ExecRuntime::Js => {
+                let lang = if req.runtime == ExecRuntime::Ts {
+                    "ts"
+                } else {
+                    "js"
+                };
                 let filename = req.filename.unwrap_or_else(|| format!("main.{lang}"));
                 let mut argv = Vec::with_capacity(1 + req.args.len());
                 argv.push(filename.clone());
                 argv.extend(req.args);
                 let mut snap_guard = AtomicSnapshotGuard::enter(&exec_vfs, req.atomic)?;
-                let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&exec_vfs)));
+                let script_vfs: Arc<dyn InProcessVfsOps> =
+                    Arc::new(SharedVfsInProcessAdapter(Arc::clone(&exec_vfs)));
                 let qjs_opts = req.quickjs.unwrap_or_default();
                 let res = self
                     .executor
                     .exec_js(
                         req.code,
-                        l1_vfs,
+                        script_vfs,
                         QuickJsExecOptions {
                             language: lang.to_string(),
                             cwd,
@@ -1285,7 +1266,7 @@ impl NanocellSession {
                             on_stdout_chunk,
                             on_stderr_chunk,
                             ptc_handler: Some(unified_ptc),
-                            abort_handle: Some(effective_abort.l1.clone()),
+                            abort_handle: Some(effective_abort.script.clone()),
                             allow_network: net_policy.allow_network,
                             network_policy: Some(net_policy),
                             network_blocks: None,
@@ -1307,7 +1288,7 @@ impl NanocellSession {
                         return Err(CoreError::runtime(e));
                     }
                 };
-                self.emit_l1_exec_audit(
+                self.emit_script_exec_audit(
                     lang,
                     res.exit_code,
                     res.timed_out,
@@ -1330,7 +1311,7 @@ impl NanocellSession {
                     };
                 Ok(SessionExecRawResult {
                     meta: SessionExecMeta {
-                        tier: lang.to_string(),
+                        runtime: lang.to_string(),
                         exit_code: res.exit_code,
                         value_json: res.value_json,
                         error: res.error,
@@ -1349,19 +1330,20 @@ impl NanocellSession {
                     stderr_bytes,
                 })
             }
-            ExecTier::Py => {
+            ExecRuntime::Py => {
                 let script_name = req.filename.unwrap_or_else(|| "main.py".to_string());
                 let mut argv = Vec::with_capacity(1 + req.args.len());
                 argv.push(script_name.clone());
                 argv.extend(req.args);
                 let mut snap_guard = AtomicSnapshotGuard::enter(&exec_vfs, req.atomic)?;
-                let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&exec_vfs)));
+                let script_vfs: Arc<dyn InProcessVfsOps> =
+                    Arc::new(SharedVfsInProcessAdapter(Arc::clone(&exec_vfs)));
                 let monty_opts = req.monty.unwrap_or_default();
                 let res = self
                     .executor
                     .exec_py(
                         req.code,
-                        l1_vfs,
+                        script_vfs,
                         MontyExecOptions {
                             cwd,
                             script_name,
@@ -1386,7 +1368,7 @@ impl NanocellSession {
                             on_stdout_chunk,
                             on_stderr_chunk,
                             ptc_handler: Some(unified_ptc),
-                            abort_handle: Some(effective_abort.l1.clone()),
+                            abort_handle: Some(effective_abort.script.clone()),
                             allow_network: net_policy.allow_network,
                             network_policy: Some(net_policy),
                             network_blocks: None,
@@ -1407,7 +1389,7 @@ impl NanocellSession {
                         return Err(CoreError::runtime(e));
                     }
                 };
-                self.emit_l1_exec_audit(
+                self.emit_script_exec_audit(
                     "py",
                     res.exit_code,
                     res.timed_out,
@@ -1430,7 +1412,7 @@ impl NanocellSession {
                     };
                 Ok(SessionExecRawResult {
                     meta: SessionExecMeta {
-                        tier: "py".to_string(),
+                        runtime: "py".to_string(),
                         exit_code: res.exit_code,
                         value_json: res.value_json,
                         error: res.error,
@@ -1449,8 +1431,8 @@ impl NanocellSession {
                     stderr_bytes,
                 })
             }
-            ExecTier::Auto | ExecTier::Bash => {
-                let l1_bridge_cfg = L1BridgeConfig {
+            ExecRuntime::Auto | ExecRuntime::Bash => {
+                let bridge_cfg = ShellBridgeConfig {
                     ptc_tool_names: ptc_names,
                     ptc_specs: all_specs,
                     ptc_usage: Some(ptc_usage),
@@ -1467,28 +1449,39 @@ impl NanocellSession {
 
                 let mut native_commands = HashMap::new();
                 if !self.register_shell_interpreters {
-                    for &cmd in L1_PYTHON_COMMANDS.iter().chain(L1_QUICKJS_COMMANDS.iter()) {
+                    for &cmd in PYTHON_BRIDGE_COMMANDS
+                        .iter()
+                        .chain(QUICKJS_BRIDGE_COMMANDS.iter())
+                    {
                         native_commands.insert(cmd.to_string(), None);
                     }
                 } else if let Ok(cli_cmds) = self.cli_commands.read() {
-                    // Host-registered Shell Commands override built-in L1 interpreter names.
+                    // Host-registered Shell Commands override built-in interpreter names.
                     for cmd in cli_cmds.iter() {
-                        if L1_PYTHON_COMMANDS.contains(&cmd.as_str())
-                            || L1_QUICKJS_COMMANDS.contains(&cmd.as_str())
+                        if PYTHON_BRIDGE_COMMANDS.contains(&cmd.as_str())
+                            || QUICKJS_BRIDGE_COMMANDS.contains(&cmd.as_str())
                         {
                             native_commands.insert(cmd.clone(), None);
                         }
                     }
                 }
 
+                // Keep a tiny diagnostic stderr buffer even when `capture_output` is `false` so
+                // structured Core -> OS Sandbox escalation hints still work for streaming callers
+                // (captured bytes are discarded below before returning).
+                const ESCALATION_DIAGNOSTIC_CAPTURE_BYTES: usize = 4096;
                 let exec_opts = ExecOptions {
                     args: req.args,
                     cwd,
                     env: exec_env,
                     stdin: stdin_bytes,
                     timeout_ms: effective_timeout_ms,
-                    abort_handle: Some(effective_abort.l2.clone()),
-                    max_output_bytes: max_output,
+                    abort_handle: Some(effective_abort.engine.clone()),
+                    max_output_bytes: if capture_output {
+                        max_output
+                    } else {
+                        ESCALATION_DIAGNOSTIC_CAPTURE_BYTES
+                    },
                     max_open_handles: req
                         .max_open_handles
                         .unwrap_or(self.default_max_open_handles),
@@ -1510,15 +1503,15 @@ impl NanocellSession {
                 };
                 let res = self
                     .executor
-                    .exec_bash_raw(exec_vfs, &req.code, exec_opts, Some(l1_bridge_cfg))
+                    .exec_bash_raw(exec_vfs, &req.code, exec_opts, Some(bridge_cfg))
                     .await
-                    .map_err(|e| CoreError::runtime(format!("L2 bash execution failed: {e}")))?;
+                    .map_err(|e| CoreError::runtime(format!("bash execution failed: {e}")))?;
                 exec_cancel.cancel();
 
                 if res.network_blocked_count > 0 {
                     self.audit_sink.emit(SessionAuditEvent::NetworkBlocked {
                         ts: now_ms(),
-                        tier: "bash".to_string(),
+                        runtime: "bash".to_string(),
                         count: res.network_blocked_count,
                         targets: res.network_blocked_targets.clone(),
                     });
@@ -1538,7 +1531,7 @@ impl NanocellSession {
 
                 Ok(SessionExecRawResult {
                     meta: SessionExecMeta {
-                        tier: "bash".to_string(),
+                        runtime: "bash".to_string(),
                         exit_code: res.exit_code,
                         value_json: None,
                         error: None,
@@ -1557,16 +1550,13 @@ impl NanocellSession {
                     stderr_bytes,
                 })
             }
-            ExecTier::L3 => Err(CoreError::not_supported(
-                "L3 runtime is not enabled in pure-Rust builds",
-            )),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_l1_exec_audit(
+    fn emit_script_exec_audit(
         &self,
-        tier: &str,
+        runtime: &str,
         exit_code: i32,
         timed_out: bool,
         aborted: bool,
@@ -1579,20 +1569,20 @@ impl NanocellSession {
         if timed_out {
             self.audit_sink.emit(SessionAuditEvent::ExecTimeout {
                 ts,
-                tier: tier.to_string(),
+                runtime: runtime.to_string(),
                 timeout_ms: timeout_ms.unwrap_or(0),
                 duration_ms,
             });
         } else if aborted {
             self.audit_sink.emit(SessionAuditEvent::ExecAbort {
                 ts,
-                tier: tier.to_string(),
+                runtime: runtime.to_string(),
                 duration_ms,
             });
         } else {
             self.audit_sink.emit(SessionAuditEvent::ExecEnd {
                 ts,
-                tier: tier.to_string(),
+                runtime: runtime.to_string(),
                 exit_code,
                 duration_ms,
             });
@@ -1600,7 +1590,7 @@ impl NanocellSession {
         if net_blocked_count > 0 {
             self.audit_sink.emit(SessionAuditEvent::NetworkBlocked {
                 ts,
-                tier: tier.to_string(),
+                runtime: runtime.to_string(),
                 count: net_blocked_count,
                 targets: net_blocked_targets.to_vec(),
             });
@@ -1616,7 +1606,7 @@ impl NanocellSession {
     ) -> CoreResult<SessionExecResult> {
         let raw = self.exec_raw(req, stdin_bytes, abort, None, None).await?;
         Ok(SessionExecResult {
-            tier: raw.meta.tier,
+            runtime: raw.meta.runtime,
             exit_code: raw.meta.exit_code,
             stdout: String::from_utf8_lossy(&raw.stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&raw.stderr_bytes).into_owned(),
@@ -2028,7 +2018,7 @@ impl AtomicSnapshotGuard {
         let mut g = vfs
             .lock()
             .map_err(|_| CoreError::runtime("VFS lock poisoned"))?;
-        let snap = g.snapshot(Some("__nanocell_l1_atomic"))?;
+        let snap = g.snapshot(Some("__nanocell_script_atomic"))?;
         Ok(Self {
             vfs: Arc::clone(vfs),
             snap_id: Some(snap.id),

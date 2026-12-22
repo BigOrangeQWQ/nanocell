@@ -31,23 +31,28 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// Execution tier / language requested for a sandbox run.
+fn deserialize_exec_runtime<'de, D>(deserializer: D) -> Result<ExecRuntime, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<ExecRuntime>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Target runtime requested for a Core Sandbox execution.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ExecTier {
-    /// Automatic selection (defaults to L2 Bash).
+pub enum ExecRuntime {
+    /// Automatic selection (defaults to WASI Bash).
     #[default]
     Auto,
-    /// L1 QuickJS-NG with Oxc TypeScript type stripping.
+    /// QuickJS-NG with Oxc TypeScript type stripping.
     Ts,
-    /// L1 QuickJS-NG plain JavaScript.
+    /// QuickJS-NG plain JavaScript.
     Js,
-    /// L1 Monty Python 3 micro-VM.
+    /// Monty Python 3 micro-VM.
     Py,
-    /// L2 Wasmtime WASI 0.3 Brush Bash + Rust toolbox.
+    /// Wasmtime WASI 0.3 Brush Bash + Rust CLI toolbox.
     Bash,
-    /// L3 Wasm-Linux micro-VM (not enabled in pure-Rust builds).
-    L3,
 }
 
 /// Backing store for a session's root VFS.
@@ -166,7 +171,7 @@ pub struct RuntimeConfig {
     /// Epoch ticker interval in milliseconds for hard timeouts. Default: `10`.
     #[serde(default)]
     pub epoch_tick_ms: Option<u64>,
-    /// Default Wasm linear memory limit in bytes per L2 store.
+    /// Default Wasm linear memory limit in bytes per WASI store.
     pub default_memory_limit_bytes: Option<usize>,
     /// Enable Wasmtime's pooling allocator for sub-millisecond instance reuse. Default: `false`.
     #[serde(default)]
@@ -238,15 +243,15 @@ pub struct SessionConfig {
     /// Virtual device configuration (`/dev/*`), including optional deterministic `randomSeed`.
     #[serde(default)]
     pub devices: SessionDevicesConfig,
-    /// Whether embedded L1 interpreters (`python3`/`python`, `node`/`qjs`/`js`/`ts`/`tsx`)
-    /// are active in L2 Bash pipelines. Default: `true`.
+    /// Whether embedded interpreters (`python3`/`python`, `node`/`qjs`/`js`/`ts`/`tsx`)
+    /// are active in Bash pipelines. Default: `true`.
     #[serde(default = "default_true")]
     pub register_shell_interpreters: bool,
-    /// L1/L2 memory limit in bytes (default 32 MiB for L1, 128 MiB for L2).
+    /// Execution memory limit in bytes (default 32 MiB for QuickJS/Monty, 128 MiB for WASI).
     pub memory_limit_bytes: Option<usize>,
     /// Default stdout/stderr output capture limit in bytes. Default: 256 KiB.
     pub max_output_bytes: Option<usize>,
-    /// Maximum open WASI filesystem descriptors per L2 execution.
+    /// Maximum open WASI filesystem descriptors per shell execution.
     #[serde(default)]
     pub max_open_handles: Option<usize>,
     /// Maximum concurrent in-flight PTC host tool calls per session. Default: 8.
@@ -261,11 +266,11 @@ pub struct SessionConfig {
     /// [`crate::parse_ptc_tools_value`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_ptc_tools: Option<serde_json::Value>,
-    /// Optional host directory mounted read-only at `/usr/lib/nanocell/ext/js` for L1 QuickJS
+    /// Optional host directory mounted read-only at `/usr/lib/nanocell/ext/js` for QuickJS
     /// module extensions/overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_js_stdlib_dir: Option<PathBuf>,
-    /// Optional host directory mounted read-only at `/usr/lib/nanocell/ext/py` for L1 Monty
+    /// Optional host directory mounted read-only at `/usr/lib/nanocell/ext/py` for Monty
     /// module extensions/overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_py_stdlib_dir: Option<PathBuf>,
@@ -327,13 +332,13 @@ pub struct SessionMontyOptions {
 
 /// Request payload for [`crate::NanocellSession::exec`] and [`crate::NanocellSession::exec_raw`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionExecRequest {
     pub code: String,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
-    pub tier: ExecTier,
+    #[serde(default, deserialize_with = "deserialize_exec_runtime")]
+    pub runtime: ExecRuntime,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -373,7 +378,7 @@ impl Default for SessionExecRequest {
         Self {
             code: String::new(),
             args: Vec::new(),
-            tier: ExecTier::Auto,
+            runtime: ExecRuntime::Auto,
             cwd: None,
             env: BTreeMap::new(),
             timeout_ms: None,
@@ -396,7 +401,7 @@ impl Default for SessionExecRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionExecMeta {
-    pub tier: String,
+    pub runtime: String,
     pub exit_code: i32,
     pub value_json: Option<String>,
     pub error: Option<String>,
@@ -425,11 +430,11 @@ pub struct SessionExecRawResult {
     pub stderr_bytes: Vec<u8>,
 }
 
-/// Unified UTF-8 execution result across L1 (TS/JS/Py) and L2 (Bash).
+/// Unified UTF-8 execution result across Core Sandbox runtimes (`ts`, `js`, `py`, `bash`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionExecResult {
-    pub tier: String,
+    pub runtime: String,
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -446,8 +451,8 @@ pub struct SessionExecResult {
     /// Deduplicated summary (capped at 32 entries) of destinations blocked by [`NetworkPolicy`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_blocked_targets: Vec<String>,
-    /// Optional structured L1/L2 -> L3 escalation hint when execution failed due to an
-    /// unsupported command, flag, protocol, or language feature.
+    /// Optional structured Core Sandbox -> OS Sandbox escalation hint when execution failed
+    /// due to an unsupported command, flag, protocol, or language feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_hint: Option<String>,
 }

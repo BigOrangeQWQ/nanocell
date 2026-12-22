@@ -1,4 +1,4 @@
-// Nanocell L1 QuickJS VFS stdlib bootstrap (/usr/lib/nanocell/js/bootstrap.js)
+// Nanocell Core Sandbox QuickJS VFS stdlib bootstrap (/usr/lib/nanocell/js/bootstrap.js)
 import {
   TextEncoder,
   TextDecoder,

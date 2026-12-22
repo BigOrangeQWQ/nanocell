@@ -35,14 +35,14 @@ pub(crate) fn exit_with_code(code: i32) -> ExitCode {
 
 mod readonly_ext;
 
-const L3_FALLBACK_PREFIX: &str = "nanocell-git: unsupported in L2 read-only mode (requires L3):";
+const OS_FALLBACK_PREFIX: &str = "nanocell-git: unsupported in read-only mode (requires OS Sandbox):";
 
 pub(crate) enum GitErr {
     Fatal(String),
     Usage(&'static str),
     Code(i32),
     CodeMsg(i32, String),
-    FallbackL3(String),
+    FallbackOs(String),
 }
 
 impl GitErr {
@@ -57,7 +57,7 @@ impl GitErr {
             Long(s) => format!("--{s}"),
             Value(v) => v.to_string_lossy().into_owned(),
         };
-        Self::FallbackL3(format!("{cmd} option '{desc}'"))
+        Self::FallbackOs(format!("{cmd} option '{desc}'"))
     }
 }
 
@@ -94,7 +94,7 @@ pub(crate) fn next_arg<'a>(
     cmd: &str,
     parser: &'a mut lexopt::Parser,
 ) -> Result<Option<lexopt::Arg<'a>>, GitErr> {
-    parser.next().map_err(|e| GitErr::FallbackL3(format!("{cmd} option '{e}'")))
+    parser.next().map_err(|e| GitErr::FallbackOs(format!("{cmd} option '{e}'")))
 }
 
 pub(crate) fn opt_val_str(parser: &mut lexopt::Parser) -> Result<String, String> {
@@ -116,9 +116,9 @@ pub(crate) fn parse_opt_usize_arg(parser: &mut lexopt::Parser, default: usize) -
 pub(crate) fn check_color_never(cmd: &str, parser: &mut lexopt::Parser) -> Result<(), GitErr> {
     match opt_maybe_val_str(parser) {
         Ok(Some(v)) if v == "never" => Ok(()),
-        Ok(Some(v)) => Err(GitErr::FallbackL3(format!("{cmd} option '--color={v}'"))),
-        Ok(None) => Err(GitErr::FallbackL3(format!("{cmd} option '--color'"))),
-        Err(e) => Err(GitErr::FallbackL3(format!("{cmd} option '{e}'"))),
+        Ok(Some(v)) => Err(GitErr::FallbackOs(format!("{cmd} option '--color={v}'"))),
+        Ok(None) => Err(GitErr::FallbackOs(format!("{cmd} option '--color'"))),
+        Err(e) => Err(GitErr::FallbackOs(format!("{cmd} option '{e}'"))),
     }
 }
 
@@ -676,8 +676,8 @@ fn cmd_status(repo: &gix::Repository, args: &[String]) -> GitResult {
             Long("porcelain") => match opt_maybe_val_str(&mut parser) {
                 Ok(None) => short = true,
                 Ok(Some(v)) if v == "v1" => short = true,
-                Ok(Some(v)) => return Err(GitErr::FallbackL3(format!("status option '--porcelain={v}'"))),
-                Err(e) => return Err(GitErr::FallbackL3(format!("status option '{e}'"))),
+                Ok(Some(v)) => return Err(GitErr::FallbackOs(format!("status option '--porcelain={v}'"))),
+                Err(e) => return Err(GitErr::FallbackOs(format!("status option '{e}'"))),
             },
             Short('b') | Long("branch") => show_branch = true,
             Long("untracked-files") => match opt_maybe_val_str(&mut parser) {
@@ -686,11 +686,11 @@ fn cmd_status(repo: &gix::Repository, args: &[String]) -> GitResult {
                     "no" => gix::status::UntrackedFiles::None,
                     "all" => gix::status::UntrackedFiles::Files,
                     "normal" => gix::status::UntrackedFiles::Collapsed,
-                    _ => return Err(GitErr::FallbackL3(format!("status option '--untracked-files={v}'"))),
+                    _ => return Err(GitErr::FallbackOs(format!("status option '--untracked-files={v}'"))),
                 },
-                Err(e) => return Err(GitErr::FallbackL3(format!("status option '{e}'"))),
+                Err(e) => return Err(GitErr::FallbackOs(format!("status option '{e}'"))),
             },
-            Long("ignored") => return Err(GitErr::FallbackL3("status --ignored".to_string())),
+            Long("ignored") => return Err(GitErr::FallbackOs("status --ignored".to_string())),
             Value(v) => pathspecs.push(v.to_string_lossy().into_owned()),
             other => return Err(GitErr::fallback_arg("status", other)),
         }
@@ -1262,7 +1262,7 @@ fn cmd_remote(repo: &gix::Repository, args: &[String]) -> GitResult {
     let get_url = match positional.as_slice() {
         [] => None,
         [sub, target] if sub == "get-url" => Some(target.as_str()),
-        [first, ..] => return Err(GitErr::FallbackL3(format!("remote '{first}'"))),
+        [first, ..] => return Err(GitErr::FallbackOs(format!("remote '{first}'"))),
     };
     if let Some(target) = get_url {
         if let Some(url) = repo.find_remote(target).ok().and_then(|r| r.url(gix::remote::Direction::Fetch).cloned()) {
@@ -1303,7 +1303,7 @@ fn cmd_config(repo: &gix::Repository, args: &[String]) -> GitResult {
         }
     }
     if !list && positional.len() >= 2 {
-        return Err(GitErr::FallbackL3("config write".to_string()));
+        return Err(GitErr::FallbackOs("config write".to_string()));
     }
     let snap = repo.config_snapshot();
     if list {
@@ -1329,7 +1329,7 @@ fn cmd_config(repo: &gix::Repository, args: &[String]) -> GitResult {
             None => Err(GitErr::Code(1)),
         };
     }
-    Err(GitErr::FallbackL3("config".to_string()))
+    Err(GitErr::FallbackOs("config".to_string()))
 }
 
 fn cmd_rev_list(repo: &gix::Repository, args: &[String]) -> GitResult {
@@ -1370,8 +1370,8 @@ fn dispatch() -> GitResult {
             Long("help") | Short('h') => {
                 println!(
                     "usage: git [-C <path>] <command> [<args>]\n\
-                     Read-only L2 commands (gitoxide): status, diff, diff-tree, log, shortlog, show, grep, rev-parse, rev-list, merge-base, describe, branch, tag, show-ref, for-each-ref, symbolic-ref, ls-files, ls-tree, cat-file, blame, remote, config\n\
-                     Write/network commands escalate automatically to L3 when available."
+                     Read-only Core Sandbox commands (gitoxide): status, diff, diff-tree, log, shortlog, show, grep, rev-parse, rev-list, merge-base, describe, branch, tag, show-ref, for-each-ref, symbolic-ref, ls-files, ls-tree, cat-file, blame, remote, config\n\
+                     Write/network commands escalate automatically to OS Sandbox when available."
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1400,14 +1400,14 @@ fn dispatch() -> GitResult {
         return Err(GitErr::CodeMsg(1, "usage: git [--version] [--help] [-C <path>] <command> [<args>]".to_string()));
     };
 
-    // Fast-path write/network subcommands straight to L3 fallback sentinel without touching disk
+    // Fast-path write/network subcommands straight to OS Sandbox fallback sentinel without touching disk
     if matches!(
         sub.as_str(),
         "add" | "am" | "apply" | "bisect" | "checkout" | "cherry-pick" | "clean" | "clone"
             | "commit" | "fetch" | "gc" | "init" | "merge" | "mv" | "pull" | "push" | "rebase"
             | "reset" | "restore" | "revert" | "rm" | "stash" | "submodule" | "switch" | "worktree"
     ) {
-        return Err(GitErr::FallbackL3(format!("subcommand '{sub}'")));
+        return Err(GitErr::FallbackOs(format!("subcommand '{sub}'")));
     }
 
     let repo = open_repo(git_dir.as_deref(), work_tree.as_deref())?;
@@ -1434,7 +1434,7 @@ fn dispatch() -> GitResult {
         "shortlog" => readonly_ext::cmd_shortlog(&repo, &sub_args),
         "diff-tree" => readonly_ext::cmd_diff_tree(&repo, &sub_args),
         "merge-base" => readonly_ext::cmd_merge_base(&repo, &sub_args),
-        other => Err(GitErr::FallbackL3(format!("subcommand '{other}'"))),
+        other => Err(GitErr::FallbackOs(format!("subcommand '{other}'"))),
     }
 }
 
@@ -1446,6 +1446,6 @@ fn main() -> ExitCode {
         Err(GitErr::Usage(msg)) => { eprintln!("{msg}"); exit_with_code(129) }
         Err(GitErr::Code(code)) => exit_with_code(code),
         Err(GitErr::CodeMsg(code, msg)) => { eprintln!("{msg}"); exit_with_code(code) }
-        Err(GitErr::FallbackL3(detail)) => { eprintln!("{L3_FALLBACK_PREFIX} {detail}"); exit_with_code(1) }
+        Err(GitErr::FallbackOs(detail)) => { eprintln!("{OS_FALLBACK_PREFIX} {detail}"); exit_with_code(1) }
     }
 }

@@ -262,7 +262,7 @@ export class AccessGrantStore {
   }
 
   /**
-   * Non-blocking enqueue for a Permission Denied event (e.g. from L2 Bash `EACCES`).
+   * Non-blocking enqueue for a Permission Denied event (e.g. from Bash `EACCES`).
    * Appears in the pending approval queue so the user can approve RO/RW or dismiss
    * without blocking an already-finished command. Deduplicates per `(sessionId, grantDir)`.
    */

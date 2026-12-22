@@ -60,7 +60,7 @@ export interface NanocellBashToolSandboxOptions extends NanocellOptions {
  *
  * Pass directly to `createBashTool({ sandbox })` from `bash-tool` as a drop-in
  * local upgrade to `just-bash`, with full access to the underlying {@link Nanocell}
- * instance (`sandbox.cell`) for CoW snapshots, rollback, diffs, L1 JS/TS/Python,
+ * instance (`sandbox.cell`) for CoW snapshots, rollback, diffs, JS/TS/Python execution,
  * and host tool registration.
  */
 export interface NanocellBashToolSandbox {
@@ -150,7 +150,7 @@ export function createBashToolSandboxFromCell(
  * import { createBashTool } from 'bash-tool';
  * import { createBashToolSandbox } from '@nanocell/ai-sdk';
  *
- * await using sandbox = createBashToolSandbox({ l3: false });
+ * await using sandbox = createBashToolSandbox({ os: false });
  * const { tools } = await createBashTool({
  *   sandbox,
  *   files: { 'src/index.ts': 'export const answer = 42;\n' },

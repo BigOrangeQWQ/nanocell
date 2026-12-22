@@ -1,4 +1,4 @@
-//! Pure-Rust Nanocell core runtime: unified feature-layer execution (`CoreExecutor` for
+//! Pure-Rust Nanocell Core Sandbox: unified feature-layer execution (`CoreExecutor` for
 //! QuickJS TS/JS, Monty Python, and Brush Bash bridging over `nanocell-engine`),
 //! binary-safe PTC, extensible staged external tool bridge, mounts, overlays, and virtual layers.
 
@@ -6,8 +6,8 @@ pub mod audit;
 pub mod error;
 pub mod escalation;
 pub mod executor;
+pub mod in_process;
 pub mod js_module;
-pub mod l1_common;
 pub mod monty;
 pub mod mount;
 pub mod ptc;
@@ -29,9 +29,10 @@ pub use escalation::{
 };
 pub use executor::CoreExecutor;
 
-pub use l1_common::{
-    CancelToken, L1AbortHandle, L1OutputCapture, L1VfsOps, MontyAllocGuard, MontyTrackingAllocator,
-    SharedVfsL1Adapter, is_monty_allocator_installed, resolve_vfs_path, without_monty_tracking,
+pub use in_process::{
+    CancelToken, InProcessVfsOps, MontyAllocGuard, MontyTrackingAllocator, ScriptAbortHandle,
+    ScriptOutputCapture, SharedVfsInProcessAdapter, is_monty_allocator_installed,
+    resolve_vfs_path, without_monty_tracking,
 };
 pub use monty::{
     DEFAULT_MONTY_MAX_OUTPUT_BYTES, DEFAULT_MONTY_MAX_RECURSION_DEPTH,
@@ -40,10 +41,10 @@ pub use monty::{
 pub use mount::{HostMountMode, MountInfo, MountSpec, OverlayCommitOptions, SessionMounts};
 pub use nanocell_engine::{
     AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, DomainPattern, EscalationHint, HostCommandHandler,
-    HostCommandRequest, HostCommandResponse, IpCidr, L2_NATIVE_BUILTIN_COMMANDS,
-    L2_WASM_TOOLBOX_COMMANDS, NetworkDeniedReason, NetworkPolicy, OutputChunkCallback,
-    RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS, WitPtcComponent, WitPtcFuncSpec,
-    WitPtcInvokeOptions, WitPtcInvokeOutput, WitPtcLoadOptions, WitPtcParamSpec, WitPtcValue,
+    HostCommandRequest, HostCommandResponse, IpCidr, NATIVE_BUILTIN_COMMANDS, NetworkDeniedReason,
+    NetworkPolicy, OutputChunkCallback, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
+    WASM_TOOLBOX_COMMANDS, WitPtcComponent, WitPtcFuncSpec, WitPtcInvokeOptions,
+    WitPtcInvokeOutput, WitPtcLoadOptions, WitPtcParamSpec, WitPtcValue,
     default_toolbox_commands,
 };
 pub use nanocell_vfs::{
@@ -68,14 +69,14 @@ pub use quickjs::{
 };
 pub use session::{CombinedAbortHandle, NanocellRuntime, NanocellSession};
 pub use session_types::{
-    ExecTier, FsPolicyConfig, RuntimeConfig, SeedEncoding, SeedFileInput, SeedFilesRequest,
+    ExecRuntime, FsPolicyConfig, RuntimeConfig, SeedEncoding, SeedFileInput, SeedFilesRequest,
     SessionConfig, SessionDevicesConfig, SessionExecMeta, SessionExecRawResult, SessionExecRequest,
     SessionExecResult, SessionMontyOptions, SessionQuickJsOptions, VfsBackend, decode_base64,
 };
 pub use shell_bridge::{
-    L1_PYTHON_COMMANDS, L1_QUICKJS_COMMANDS, L1BridgeConfig, build_l1_native_command_overrides,
-    create_l1_monty_native_command, create_l1_quickjs_native_command,
-    register_l1_shell_interpreters,
+    PYTHON_BRIDGE_COMMANDS, QUICKJS_BRIDGE_COMMANDS, ShellBridgeConfig,
+    build_shell_interpreter_overrides, create_monty_native_command, create_quickjs_native_command,
+    register_shell_interpreters,
 };
 pub use staging::{
     StagedInvocation, StagedPathField, StagedPathRole, StagedToolFuture, StagedToolHandler,
@@ -87,6 +88,6 @@ pub use stdlib::{
     mount_external_stdlib_dir,
 };
 pub use virtual_bin::{
-    VirtualBinConfig, build_virtual_bin_catalog, build_virtual_bin_files, l3_distro_commands,
-    mount_virtual_bin,
+    VirtualBinConfig, build_virtual_bin_catalog, build_virtual_bin_files, mount_virtual_bin,
+    os_distro_commands,
 };

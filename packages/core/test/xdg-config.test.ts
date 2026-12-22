@@ -115,7 +115,7 @@ describe('XDG Base Directory layout & config.toml CLI startup', () => {
 
     const parsed = parseNanocellConfigToml(`
 sandbox = "demo"
-tier = "l2"
+runtime = "bash"
 [policy]
 default_access = "rw"
 [[policy.rules]]
@@ -123,9 +123,12 @@ prefix = "/secret"
 access = "deny"
 `);
     expect(parsed.sandbox).toBe('demo');
-    expect(parsed.tier).toBe('l2');
+    expect(parsed.runtime).toBe('bash');
     expect(parsed.policy?.rules).toEqual([{ prefix: '/secret', access: 'deny' }]);
     expect(loadNanocellConfig(explicitCfg).sandbox).toBe('explicit');
+
+    expect(() => parseNanocellConfigToml('tier = "l2"\n')).toThrow(/Legacy 'tier'/);
+    expect(() => parseNanocellConfigToml('[l3]\nenabled = false\n')).toThrow(/Legacy 'l3'/);
   });
 
   it(
@@ -139,7 +142,7 @@ access = "deny"
         `
 timezone = "Asia/Shanghai"
 
-[l3]
+[os]
 enabled = false
 
 [env]
@@ -160,17 +163,17 @@ source = ${JSON.stringify(path.relative(cfgDir, TYPST_PKG_DIR))}
       try {
         const resOk = await enabledCell.exec(
           'pdf --help >/dev/null && echo "PDF=OK APP=$APP_STAGE TZ=$TZ"',
-          { tier: 'l2' }
+          { runtime: 'bash' }
         );
         expect(resOk.exitCode).toBe(0);
         expect(resOk.stdout.trim()).toBe('PDF=OK APP=office-test TZ=Asia/Shanghai');
 
         // Disabled toolbox (`typst` enabled=false) is NOT loaded
-        const resTypst = await enabledCell.exec('typst --help', { tier: 'l2' });
+        const resTypst = await enabledCell.exec('typst --help', { runtime: 'bash' });
         expect(resTypst.exitCode).toBe(127);
 
         // Excluded from preset='docs' (`chart`) is NOT loaded
-        const resChart = await enabledCell.exec('chart --help', { tier: 'l2' });
+        const resChart = await enabledCell.exec('chart --help', { runtime: 'bash' });
         expect(resChart.exitCode).toBe(127);
       } finally {
         await enabledCell.close();
@@ -195,7 +198,7 @@ source = ${JSON.stringify(path.relative(cfgDir, TYPST_PKG_DIR))}
 sandbox = "cfg-box"
 timezone = "Asia/Shanghai"
 
-[l3]
+[os]
 enabled = false
 
 [env]
@@ -234,7 +237,7 @@ include = ["pdf"]
       // 2. --no-config ignores XDG config.toml (no FROM_USER_CFG, no pdf)
       const outNoCfg = execFileSync(
         process.execPath,
-        [CLI_PATH, '--no-config', 'exec', '--no-l3', 'echo "AUTO=${FROM_USER_CFG:-none}"'],
+        [CLI_PATH, '--no-config', 'exec', '--no-os', 'echo "AUTO=${FROM_USER_CFG:-none}"'],
         { cwd: runCwd, env: baseEnv, encoding: 'utf8' }
       );
       expect(outNoCfg.trim()).toBe('AUTO=none');
@@ -244,7 +247,7 @@ include = ["pdf"]
       fs.writeFileSync(
         customCfg,
         `
-[l3]
+[os]
 enabled = false
 
 [env]

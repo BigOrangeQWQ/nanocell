@@ -6,16 +6,16 @@
  * Core WebAssembly Module in Section ID 1. `wasm-opt` operates on core modules directly,
  * so this tool:
  *   1. Parses the Component binary sections (ULEB128-framed).
- *   2. Runs `wasm-opt -Oz` on each embedded Core Module (Section ID 1 >= 4 KiB), preserving
- *      all core module imports/exports by name so Component canonical ABI bindings remain intact.
+ *   2. Runs `wasm-opt -Os` (default) on each embedded Core Module (Section ID 1 >= 4 KiB),
+ *      preserving all core module imports/exports by name so Component canonical ABI bindings remain intact.
  *   3. Strips non-essential Component custom sections (`component-name`, `producers`, `name`, `.debug_*`).
- *   4. Re-assembles the Component binary and verifies size reduction.
+ *   4. Re-assembles the Component binary and keeps the optimized output only when smaller.
  *
  * Usage:
- *   node scripts/optimize-l2-wasm.mjs                                   # optimize packages/toolbox/wasm in-place
- *   node scripts/optimize-l2-wasm.mjs --out-dir dist/wasm-min           # write optimized copies without touching source
- *   node scripts/optimize-l2-wasm.mjs --file path/to/foo.wasm
- *   node scripts/optimize-l2-wasm.mjs --level Os --no-strip-custom
+ *   node scripts/optimize-toolbox-wasm.mjs                                # optimize packages/toolbox/wasm in-place (-Os)
+ *   node scripts/optimize-toolbox-wasm.mjs --out-dir dist/wasm-opt        # write optimized copies without touching source
+ *   node scripts/optimize-toolbox-wasm.mjs --file path/to/foo.wasm
+ *   node scripts/optimize-toolbox-wasm.mjs --level Os --no-strip-custom
  */
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -135,7 +135,7 @@ function runWasmOptAsync(wasmOptBin, inputBytes, level) {
  */
 export async function optimizeWasmBytes(
   input,
-  { wasmOptBin = 'wasm-opt', level = 'Oz', stripCustom = true } = {}
+  { wasmOptBin = 'wasm-opt', level = 'Os', stripCustom = true } = {}
 ) {
   if (input.length < 8 || !input.subarray(0, 4).equals(COMPONENT_MAGIC_PREFIX)) {
     throw new Error('Not a WebAssembly binary');
@@ -214,7 +214,7 @@ async function runCli() {
   let dir = path.join(repoRoot, 'packages/toolbox/wasm');
   let outDir = null;
   const files = [];
-  let level = 'Oz';
+  let level = 'Os';
   let stripCustom = true;
   let concurrency = Math.max(1, Math.min(os.cpus().length, 6));
 
@@ -234,7 +234,7 @@ async function runCli() {
       stripCustom = false;
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node scripts/optimize-l2-wasm.mjs [--dir <dir>] [--out-dir <dir>] [--file <path>] [--level Oz|Os|O3] [--concurrency N] [--no-strip-custom]'
+        'Usage: node scripts/optimize-toolbox-wasm.mjs [--dir <dir>] [--out-dir <dir>] [--file <path>] [--level Os|Oz|O3] [--concurrency N] [--no-strip-custom]'
       );
       process.exit(0);
     } else {
@@ -248,7 +248,9 @@ async function runCli() {
       'wasm-opt not found on PATH. Install Binaryen (e.g. `brew install binaryen` or `apt install binaryen`).'
     );
   }
-  console.log(`[optimize-l2-wasm] using ${tool.version} (level=-${level}, concurrency=${concurrency})`);
+  console.log(
+    `[optimize-toolbox-wasm] using ${tool.version} (level=-${level}, concurrency=${concurrency})`
+  );
 
   const targets =
     files.length > 0
@@ -286,14 +288,14 @@ async function runCli() {
   const totPct = totBefore > 0 ? (((totBefore - totAfter) / totBefore) * 100).toFixed(1) : '0.0';
   const gzPct = gzBefore > 0 ? (((gzBefore - gzAfter) / gzBefore) * 100).toFixed(1) : '0.0';
   console.log(
-    `[optimize-l2-wasm] TOTAL (${results.length} files): ${(totBefore / 1024 / 1024).toFixed(2)} MB -> ${(totAfter / 1024 / 1024).toFixed(2)} MB (-${totPct}%) | gzip ${(gzBefore / 1024 / 1024).toFixed(2)} MB -> ${(gzAfter / 1024 / 1024).toFixed(2)} MB (-${gzPct}%)`
+    `[optimize-toolbox-wasm] TOTAL (${results.length} files): ${(totBefore / 1024 / 1024).toFixed(2)} MB -> ${(totAfter / 1024 / 1024).toFixed(2)} MB (-${totPct}%) | gzip ${(gzBefore / 1024 / 1024).toFixed(2)} MB -> ${(gzAfter / 1024 / 1024).toFixed(2)} MB (-${gzPct}%)`
   );
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   runCli().catch((err) => {
-    console.error(`[optimize-l2-wasm] ERROR: ${err.message}`);
+    console.error(`[optimize-toolbox-wasm] ERROR: ${err.message}`);
     process.exit(1);
   });
 }

@@ -1,4 +1,4 @@
-//! End-to-end integration tests proving L1 QuickJS (TS/JS) and L1 Monty (Python) can
+//! End-to-end integration tests proving Core Sandbox QuickJS (TS/JS) and Monty (Python) can
 //! directly invoke dual-export WASI 0.3 `.wasm` components (`pdf.wasm`) via typed WIT
 //! interfaces through `NanocellSession::register_wasip3_ptc_file`, with auto-generated
 //! `~/nanocell/tools/*.{d.ts,pyi}` stubs, `ptc.all()` / `ptc.list()`, zero-boxing
@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use nanocell_core::{
-    ExecTier, FsPolicyConfig, NanocellRuntime, RuntimeConfig, SessionConfig, SessionExecRequest,
+    ExecRuntime, FsPolicyConfig, NanocellRuntime, RuntimeConfig, SessionConfig, SessionExecRequest,
     WitPtcRegisterOptions,
 };
 use nanocell_vfs::{FsAccessLevel, FsPolicyRule};
@@ -60,7 +60,7 @@ fn quickjs_ts_invokes_wit_pdf_tools_streams_and_reads_generated_dts() {
 
         // 1. Generate a PDF via zero-boxing `stream<u8>` -> returns { ok: true, binary: Uint8Array }
         const r1 = await ptc.pdf.create_pdf_stream({
-            markdown: "# QuickJS Report\n\nGenerated directly from L1 TS via WIT stream.",
+            markdown: "# QuickJS Report\n\nGenerated directly from Core Sandbox TS via WIT stream.",
             title: "TS Stream PDF",
         });
         if (!r1.ok || !(r1.binary instanceof Uint8Array) || r1.binary.length < 100) {
@@ -98,7 +98,7 @@ fn quickjs_ts_invokes_wit_pdf_tools_streams_and_reads_generated_dts() {
             totalPages: rMerge.data,
             mergedPages: rInfo.data.pages,
             streamedCount: rPageStream.data.length,
-            page1HasText: rPageStream.data[0].includes("Generated directly from L1 TS"),
+            page1HasText: rPageStream.data[0].includes("Generated directly from Core Sandbox TS"),
             page2Text: rPage2.data[0].text,
             allHasPdf: ptc.all().includes("pdf"),
         }));
@@ -108,7 +108,7 @@ fn quickjs_ts_invokes_wit_pdf_tools_streams_and_reads_generated_dts() {
         .block_on(session.exec(
             SessionExecRequest {
                 code: code.to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 ..Default::default()
             },
             Vec::new(),
@@ -195,7 +195,7 @@ print(f"STREAM_LEN={len(streamed)}")
         .block_on(session.exec(
             SessionExecRequest {
                 code: py_code.to_string(),
-                tier: ExecTier::Py,
+                runtime: ExecRuntime::Py,
                 ..Default::default()
             },
             Vec::new(),
@@ -238,7 +238,7 @@ fn wit_ptc_enforces_session_policy_vfs_and_unregister() {
                     console.log(JSON.stringify({ ok: res.ok, hasError: Boolean(res.error) }));
                 "#
                 .to_string(),
-                tier: ExecTier::Ts,
+                runtime: ExecRuntime::Ts,
                 ..Default::default()
             },
             Vec::new(),

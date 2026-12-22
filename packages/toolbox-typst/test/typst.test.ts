@@ -18,10 +18,10 @@ describe('@nanocell/toolbox-typst', () => {
   });
 
   it(
-    'compiles Typst markup to PDF and SVG inside Nanocell L2 and lists bundled fonts',
+    'compiles Typst markup to PDF and SVG inside Nanocell Core Sandbox and lists bundled fonts',
     { timeout: 120_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       const reg = registerTypstToolbox(cell);
       expect(reg.commands).toEqual(['typst']);
 
@@ -57,8 +57,8 @@ describe('@nanocell/toolbox-typst', () => {
   );
 
   it('composes cleanly via functional typst() plugin with createNanocell({ use })', async () => {
-    await using cell = createNanocell({ l3: false, use: [typst()] });
-    const res = await cell.exec('typst --version', { tier: 'l2' });
+    await using cell = createNanocell({ os: false, use: [typst()] });
+    const res = await cell.exec('typst --version', { runtime: 'bash' });
     expect(res.exitCode, res.stderr).toBe(0);
     expect(res.stdout).toContain('typst 0.15.1');
   });

@@ -185,13 +185,13 @@ pub(crate) fn cmd_symbolic_ref(repo: &gix::Repository, args: &[String]) -> GitRe
         match arg {
             Long("short") => short = true,
             Short('q') | Long("quiet") => quiet = true,
-            Short('d') | Long("delete") | Short('m') => return Err(GitErr::FallbackL3("symbolic-ref write".to_string())),
+            Short('d') | Long("delete") | Short('m') => return Err(GitErr::FallbackOs("symbolic-ref write".to_string())),
             Value(v) => positional.push(v.to_string_lossy().into_owned()),
             other => return Err(GitErr::fallback_arg("symbolic-ref", other)),
         }
     }
     positional.extend(post.iter().cloned());
-    if positional.len() >= 2 { return Err(GitErr::FallbackL3("symbolic-ref write".to_string())); }
+    if positional.len() >= 2 { return Err(GitErr::FallbackOs("symbolic-ref write".to_string())); }
     let name = positional.first().ok_or(GitErr::Usage("usage: git symbolic-ref [-q] [--short] <name>"))?;
 
     if let Ok(Some(r)) = repo.try_find_reference(name.as_str()) {
@@ -391,7 +391,7 @@ fn parse_for_each_ref_format(fmt: &str) -> Result<Vec<FmtToken>, GitErr> {
             if bytes.get(i + 1) == Some(&b'%') { lit.push('%'); i += 2; continue; }
             if bytes.get(i + 1) == Some(&b'(') {
                 if !lit.is_empty() { tokens.push(FmtToken::Literal(std::mem::take(&mut lit))); }
-                let close = fmt[i + 2..].find(')').ok_or_else(|| GitErr::FallbackL3(format!("for-each-ref unclosed atom in '{fmt}'")))?;
+                let close = fmt[i + 2..].find(')').ok_or_else(|| GitErr::FallbackOs(format!("for-each-ref unclosed atom in '{fmt}'")))?;
                 tokens.push(FmtToken::Atom(parse_atom(&fmt[i + 2..i + 2 + close])?));
                 i = i + 2 + close + 1;
                 continue;
@@ -400,7 +400,7 @@ fn parse_for_each_ref_format(fmt: &str) -> Result<Vec<FmtToken>, GitErr> {
                 if let Ok(byte) = u8::from_str_radix(&fmt[i + 1..i + 3], 16) { lit.push(byte as char); i += 3; continue; }
             }
         }
-        let ch = fmt[i..].chars().next().unwrap();
+        let Some(ch) = fmt[i..].chars().next() else { break; };
         lit.push(ch);
         i += ch.len_utf8();
     }
@@ -410,7 +410,7 @@ fn parse_for_each_ref_format(fmt: &str) -> Result<Vec<FmtToken>, GitErr> {
 
 fn parse_atom(atom: &str) -> Result<RefAtom, GitErr> {
     let (base, mod_str) = atom.split_once(':').map_or((atom, None), |(b, m)| (b, Some(m)));
-    let bad = || GitErr::FallbackL3(format!("for-each-ref atom '%({atom})'"));
+    let bad = || GitErr::FallbackOs(format!("for-each-ref atom '%({atom})'"));
     let parse_num = |m: &str| m.split_once('=').and_then(|(_, v)| v.parse::<usize>().ok()).ok_or_else(bad);
     let date_mod = |m: Option<&str>| -> Result<Option<String>, GitErr> {
         if let Some(mode) = m {
@@ -522,7 +522,7 @@ fn parse_sort_spec(raw: &str) -> Result<SortSpec, GitErr> {
         "subject" | "contents:subject" => SortKey::Subject,
         "authorname" => SortKey::ActorName(ActorKind::Author),
         "committername" => SortKey::ActorName(ActorKind::Committer),
-        other => return Err(GitErr::FallbackL3(format!("for-each-ref sort key '{other}'"))),
+        other => return Err(GitErr::FallbackOs(format!("for-each-ref sort key '{other}'"))),
     };
     Ok(SortSpec { desc, key })
 }

@@ -16,11 +16,11 @@ use nanocell_engine::{
 };
 
 use crate::escalation::detect_interpreter_escalation_hint;
-use crate::l1_common::L1VfsOps;
+use crate::in_process::InProcessVfsOps;
 use crate::monty::{MontyExecOptions, MontyExecResult, exec_monty};
 use crate::quickjs::{QuickJsExecOptions, QuickJsExecResult, exec_quickjs};
 use crate::shell_bridge::{
-    L1BridgeConfig, build_l1_native_command_overrides, register_l1_shell_interpreters,
+    ShellBridgeConfig, build_shell_interpreter_overrides, register_shell_interpreters,
 };
 
 fn is_component_disabled(disabled_wasm: &[String], target: &str) -> bool {
@@ -49,9 +49,9 @@ impl CoreExecutor {
         let enable_js = !is_component_disabled(&opts.disabled_wasm, "quickjs");
         let engine = NanocellEngine::new(opts)
             .map_err(|e| format!("failed to initialize NanocellEngine: {e:#}"))?;
-        register_l1_shell_interpreters(
+        register_shell_interpreters(
             engine.registry(),
-            L1BridgeConfig::default(),
+            ShellBridgeConfig::default(),
             enable_python,
             enable_js,
         );
@@ -102,11 +102,11 @@ impl CoreExecutor {
         vfs: SharedVfs,
         script: &str,
         mut opts: ExecOptions,
-        bridge_cfg: Option<L1BridgeConfig>,
+        bridge_cfg: Option<ShellBridgeConfig>,
     ) -> Result<RawExecResult, String> {
         if let Some(cfg) = bridge_cfg {
             let overrides =
-                build_l1_native_command_overrides(cfg, self.enable_python, self.enable_js);
+                build_shell_interpreter_overrides(cfg, self.enable_python, self.enable_js);
             for (cmd, handler) in overrides {
                 opts.native_commands.entry(cmd).or_insert(handler);
             }
@@ -133,7 +133,7 @@ impl CoreExecutor {
         vfs: SharedVfs,
         script: &str,
         opts: ExecOptions,
-        bridge_cfg: Option<L1BridgeConfig>,
+        bridge_cfg: Option<ShellBridgeConfig>,
     ) -> Result<ExecResult, String> {
         let raw = self.exec_bash_raw(vfs, script, opts, bridge_cfg).await?;
         let stdout = String::from_utf8_lossy(&raw.stdout_bytes).into_owned();
@@ -160,7 +160,7 @@ impl CoreExecutor {
     pub async fn exec_js(
         &self,
         code: String,
-        vfs: Arc<dyn L1VfsOps>,
+        vfs: Arc<dyn InProcessVfsOps>,
         opts: QuickJsExecOptions,
     ) -> Result<QuickJsExecResult, String> {
         exec_quickjs(code, vfs, opts).await
@@ -171,7 +171,7 @@ impl CoreExecutor {
     pub async fn exec_py(
         &self,
         code: String,
-        vfs: Arc<dyn L1VfsOps>,
+        vfs: Arc<dyn InProcessVfsOps>,
         opts: MontyExecOptions,
     ) -> Result<MontyExecResult, String> {
         exec_monty(code, vfs, opts).await
@@ -181,7 +181,7 @@ impl CoreExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l1_common::SharedVfsL1Adapter;
+    use crate::in_process::SharedVfsInProcessAdapter;
     use nanocell_vfs::MemoryVfs;
     use std::sync::Mutex;
 
@@ -193,12 +193,13 @@ mod tests {
         })
         .expect("CoreExecutor::new");
         let shared_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
-        let l1_vfs: Arc<dyn L1VfsOps> = Arc::new(SharedVfsL1Adapter(Arc::clone(&shared_vfs)));
+        let script_vfs: Arc<dyn InProcessVfsOps> =
+            Arc::new(SharedVfsInProcessAdapter(Arc::clone(&shared_vfs)));
 
         let js_res = executor
             .exec_js(
                 "fs.writeFile('/hello.txt', 'from-js'); return 21 * 2;".to_string(),
-                Arc::clone(&l1_vfs),
+                Arc::clone(&script_vfs),
                 QuickJsExecOptions::default(),
             )
             .await
@@ -209,7 +210,7 @@ mod tests {
         let py_res = executor
             .exec_py(
                 "from pathlib import Path\nPath('/hello.txt').read_text() + '-to-py'".to_string(),
-                l1_vfs,
+                script_vfs,
                 MontyExecOptions::default(),
             )
             .await

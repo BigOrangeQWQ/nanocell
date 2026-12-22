@@ -19,13 +19,15 @@ import {
   type PtcToolBus,
   type VirtualDeviceRegistry,
 } from '@nanocell/wasi-host';
-import type { L3ExecOptions } from '../l3-loader.js';
+import type { OsSandboxExecOptions } from '../os-sandbox-loader.js';
 import {
+  assertValidRequestedRuntime,
   isCurlUnsupportedError,
   isGitUnsupportedError,
   isMontyUnsupportedError,
   isQuickJsUnsupportedError,
-  selectShellTier,
+  selectShellRuntime,
+  type ExecutionRuntime,
 } from '../router.js';
 import { buildFsOps } from './fs-facade.js';
 import type {
@@ -39,7 +41,7 @@ import type {
 } from './types.js';
 import { PYTHON_SHELL_COMMANDS, QUICKJS_SHELL_COMMANDS } from './virtual-layers.js';
 
-const L3_NATIVE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+const OS_NATIVE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
 export interface ExecOrchestratorContext {
   readonly vfs: Vfs;
@@ -53,7 +55,7 @@ export interface ExecOrchestratorContext {
   readonly timezone?: string;
   readonly defaultEnv?: Readonly<Record<string, string>>;
   readonly ptcToolsDir: string;
-  readonly l3Available: boolean;
+  readonly osAvailable: boolean;
   readonly defaultNetwork?: boolean;
   readonly maxOpenHandles?: number;
   readonly maxOutputBytes?: number;
@@ -63,21 +65,21 @@ export interface ExecOrchestratorContext {
   readonly nativeExecVfs: NativeVfsAdapter | null;
   readonly nativeDevices: NativeDeviceRegistryAdapter | null;
   getNativeEngine(): NativeWasmEngine;
-  getL2(): BrushRuntime;
+  getBash(): BrushRuntime;
   execJs(code: string, opts?: QuickJsExecOptions): Promise<NanocellJsExecResult>;
   execPy(code: string, opts?: MontyExecOptions): Promise<NanocellPyExecResult>;
   execLinux(
     commandOrArgv: string | readonly [string, ...string[]],
-    opts?: L3ExecOptions
+    opts?: OsSandboxExecOptions
   ): Promise<NanocellExecResult>;
   seedFiles(files: SeedFilesMap, opts?: NanocellSeedFilesOptions): void;
 }
 
-function l3NativeEnv(extra?: Record<string, string>): Record<string, string> {
-  return { PATH: L3_NATIVE_PATH, ...(extra ?? {}) };
+function osNativeEnv(extra?: Record<string, string>): Record<string, string> {
+  return { PATH: OS_NATIVE_PATH, ...(extra ?? {}) };
 }
 
-function isMissingInL3(res: NanocellExecResult): boolean {
+function isMissingInOsSandbox(res: NanocellExecResult): boolean {
   return (
     res.exitCode === 127 ||
     (res.exitCode !== 0 &&
@@ -95,7 +97,7 @@ export function getDisabledNativeCommands(ctx: ExecOrchestratorContext): string[
   return disabled.size > 0 ? Array.from(disabled) : undefined;
 }
 
-export async function execL2Script(
+export async function execBashScript(
   ctx: ExecOrchestratorContext,
   script: string,
   opts: BrushExecOptions = {}
@@ -133,7 +135,7 @@ export async function execL2Script(
     });
 
     return {
-      tier: 'l2',
+      runtime: 'bash',
       exitCode: res.exitCode,
       get stdout() {
         return res.stdout;
@@ -150,14 +152,14 @@ export async function execL2Script(
     };
   }
 
-  const res = await ctx.getL2().exec(script, {
-    cwd: ctx.workDir,
-    allowNetwork: effectiveAllowNetwork,
+  const res = await ctx.getBash().exec(script, {
     ...opts,
+    cwd: opts.cwd ?? ctx.workDir,
+    allowNetwork: effectiveAllowNetwork,
     env: mergedEnv,
   });
   return {
-    tier: 'l2',
+    runtime: 'bash',
     exitCode: res.exitCode,
     stdout: res.stdout,
     stderr: res.stderr,
@@ -168,23 +170,23 @@ export async function execL2Script(
 }
 
 /**
- * Run a primary tier execution inside an optional snapshot checkpoint, rolling back
- * and escalating to L3 Linux when `planEscalation` returns an escalation descriptor.
+ * Run a primary Core Sandbox execution inside an optional snapshot checkpoint, rolling back
+ * and escalating to the OS Sandbox when `planEscalation` returns an escalation descriptor.
  */
-async function runWithL3Fallback<TPrimary extends NanocellExecResult>(
+async function runWithOsFallback<TPrimary extends NanocellExecResult>(
   vfs: Vfs,
   params: {
     allowFallback: boolean;
     snapshotLabel: string;
-    escalatedFrom: 'l1' | 'py' | 'l2';
+    escalatedFrom: ExecutionRuntime;
     runPrimary: () => Promise<TPrimary>;
     planEscalation: (primary: TPrimary) => {
       commandOrArgv: string | readonly [string, ...string[]];
       env?: Record<string, string>;
-      fallbackOnMissingInL3: boolean;
+      fallbackOnMissingInOs: boolean;
       ignoreSpawnNotFoundError: boolean;
     } | null;
-    runL3: (
+    runOs: (
       commandOrArgv: string | readonly [string, ...string[]],
       env?: Record<string, string>
     ) => Promise<NanocellExecResult>;
@@ -206,12 +208,12 @@ async function runWithL3Fallback<TPrimary extends NanocellExecResult>(
     }
 
     try {
-      const l3Res = await params.runL3(plan.commandOrArgv, plan.env);
-      if (plan.fallbackOnMissingInL3 && isMissingInL3(l3Res)) {
+      const osRes = await params.runOs(plan.commandOrArgv, plan.env);
+      if (plan.fallbackOnMissingInOs && isMissingInOsSandbox(osRes)) {
         return primary;
       }
       return {
-        ...l3Res,
+        ...osRes,
         escalatedFrom: params.escalatedFrom,
       };
     } catch (err) {
@@ -234,14 +236,15 @@ async function runWithL3Fallback<TPrimary extends NanocellExecResult>(
   }
 }
 
-export async function execTiered(
+export async function execRouted(
   ctx: ExecOrchestratorContext,
   scriptOrCode: string,
   opts: NanocellExecOptions = {}
 ): Promise<NanocellExecResult> {
-  const requested = opts.tier ?? 'auto';
+  const requested = opts.runtime ?? 'auto';
+  assertValidRequestedRuntime(requested);
   const cwd = opts.cwd ?? ctx.workDir;
-  const runL3 = (
+  const runOs = (
     commandOrArgv: string | readonly [string, ...string[]],
     env?: Record<string, string>
   ) =>
@@ -256,13 +259,14 @@ export async function execTiered(
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
     });
 
-  if (requested === 'l1') {
-    const allowFallback = opts.fallbackToL3 !== false && ctx.l3Available;
+  if (requested === 'ts' || requested === 'js') {
+    const allowFallback = opts.fallbackToOs !== false && ctx.osAvailable;
     const usesEsm = /^\s*(?:import|export)\s/m.test(scriptOrCode);
-    return runWithL3Fallback(ctx.vfs, {
+    const language = opts.quickjs?.language ?? requested;
+    return runWithOsFallback(ctx.vfs, {
       allowFallback,
-      snapshotLabel: '__nanocell_l1_escalate',
-      escalatedFrom: 'l1',
+      snapshotLabel: '__nanocell_js_escalate',
+      escalatedFrom: language,
       runPrimary: () =>
         ctx.execJs(scriptOrCode, {
           cwd,
@@ -277,6 +281,7 @@ export async function execTiered(
           rollbackOnError: opts.rollbackOnNonZeroExit ?? true,
           allowNetwork: opts.allowNetwork ?? ctx.defaultNetwork,
           ...(opts.quickjs ?? {}),
+          language,
         }),
       planEscalation: (res) => {
         const shouldEscalate =
@@ -289,20 +294,20 @@ export async function execTiered(
             commandOrArgv: usesEsm
               ? (['node', '--input-type=module', '-e', scriptOrCode] as const)
               : (['node', '-e', scriptOrCode] as const),
-            env: l3NativeEnv(opts.env),
-            fallbackOnMissingInL3: true,
+            env: osNativeEnv(opts.env),
+            fallbackOnMissingInOs: true,
             ignoreSpawnNotFoundError: true,
           };
         }
         return null;
       },
-      runL3,
+      runOs,
     });
   }
 
   if (requested === 'py') {
-    const allowFallback = opts.fallbackToL3 !== false && ctx.l3Available;
-    return runWithL3Fallback(ctx.vfs, {
+    const allowFallback = opts.fallbackToOs !== false && ctx.osAvailable;
+    return runWithOsFallback(ctx.vfs, {
       allowFallback,
       snapshotLabel: '__nanocell_py_escalate',
       escalatedFrom: 'py',
@@ -330,32 +335,32 @@ export async function execTiered(
         if (shouldEscalate) {
           return {
             commandOrArgv: ['python3', '-c', scriptOrCode] as const,
-            env: l3NativeEnv(opts.env),
-            fallbackOnMissingInL3: true,
+            env: osNativeEnv(opts.env),
+            fallbackOnMissingInOs: true,
             ignoreSpawnNotFoundError: true,
           };
         }
         return null;
       },
-      runL3,
+      runOs,
     });
   }
 
-  const chosen = selectShellTier(scriptOrCode, requested, {
-    l3Available: ctx.l3Available,
+  const chosen = selectShellRuntime(scriptOrCode, requested, {
+    osAvailable: ctx.osAvailable,
   });
-  if (chosen === 'l3') {
-    return runL3(scriptOrCode, opts.env);
+  if (chosen === 'os') {
+    return runOs(scriptOrCode, opts.env);
   }
 
   const allowFallback =
-    requested === 'auto' && opts.fallbackToL3 !== false && ctx.l3Available;
-  return runWithL3Fallback(ctx.vfs, {
+    requested === 'auto' && opts.fallbackToOs !== false && ctx.osAvailable;
+  return runWithOsFallback(ctx.vfs, {
     allowFallback,
-    snapshotLabel: '__nanocell_l2_escalate',
-    escalatedFrom: 'l2',
+    snapshotLabel: '__nanocell_bash_escalate',
+    escalatedFrom: 'bash',
     runPrimary: () =>
-      execL2Script(ctx, scriptOrCode, {
+      execBashScript(ctx, scriptOrCode, {
         args: opts.args,
         cwd,
         env: opts.env,
@@ -369,34 +374,34 @@ export async function execTiered(
         rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
         allowNetwork: opts.allowNetwork,
       }),
-    planEscalation: (l2Res) => {
+    planEscalation: (bashRes) => {
       const isCmdNotFound =
-        l2Res.escalationHint === 'command-not-found' ||
-        (l2Res.escalationHint === undefined &&
-          l2Res.exitCode === 127 &&
-          /command not found/i.test(l2Res.stderr));
+        bashRes.escalationHint === 'command-not-found' ||
+        (bashRes.escalationHint === undefined &&
+          bashRes.exitCode === 127 &&
+          /command not found/i.test(bashRes.stderr));
       const isInterpreterUnsupported =
-        l2Res.escalationHint === 'interpreter-unsupported' ||
-        (l2Res.escalationHint === undefined &&
-          l2Res.exitCode !== 0 &&
-          (isMontyUnsupportedError(l2Res.stderr) || isQuickJsUnsupportedError(l2Res.stderr)));
-      const isL2ToolUnsupported =
-        l2Res.escalationHint === 'tool-unsupported' ||
-        (l2Res.escalationHint === undefined &&
-          l2Res.exitCode !== 0 &&
-          (isCurlUnsupportedError(l2Res.stderr) || isGitUnsupportedError(l2Res.stderr)));
+        bashRes.escalationHint === 'interpreter-unsupported' ||
+        (bashRes.escalationHint === undefined &&
+          bashRes.exitCode !== 0 &&
+          (isMontyUnsupportedError(bashRes.stderr) || isQuickJsUnsupportedError(bashRes.stderr)));
+      const isToolUnsupported =
+        bashRes.escalationHint === 'tool-unsupported' ||
+        (bashRes.escalationHint === undefined &&
+          bashRes.exitCode !== 0 &&
+          (isCurlUnsupportedError(bashRes.stderr) || isGitUnsupportedError(bashRes.stderr)));
 
-      if (!isCmdNotFound && !isInterpreterUnsupported && !isL2ToolUnsupported) {
+      if (!isCmdNotFound && !isInterpreterUnsupported && !isToolUnsupported) {
         return null;
       }
       return {
         commandOrArgv: scriptOrCode,
-        env: isInterpreterUnsupported ? l3NativeEnv(opts.env) : opts.env,
-        fallbackOnMissingInL3: isInterpreterUnsupported || isL2ToolUnsupported,
+        env: isInterpreterUnsupported ? osNativeEnv(opts.env) : opts.env,
+        fallbackOnMissingInOs: isInterpreterUnsupported || isToolUnsupported,
         ignoreSpawnNotFoundError: false,
       };
     },
-    runL3,
+    runOs,
   });
 }
 
@@ -458,7 +463,7 @@ export function createPolicyView(
           devices: ctx.nativeDevices ?? undefined,
         });
         return {
-          tier: 'l2',
+          runtime: 'bash',
           exitCode: res.exitCode,
           get stdout() {
             return res.stdout;
@@ -486,12 +491,12 @@ export function createPolicyView(
       });
       const brush = new BrushRuntime(scopedHost);
       const res = await brush.exec(script, {
-        cwd: ctx.workDir,
-        allowNetwork: effectiveAllowNetwork,
         ...opts,
+        cwd: opts.cwd ?? ctx.workDir,
+        allowNetwork: effectiveAllowNetwork,
       });
       return {
-        tier: 'l2',
+        runtime: 'bash',
         exitCode: res.exitCode,
         stdout: res.stdout,
         stderr: res.stderr,

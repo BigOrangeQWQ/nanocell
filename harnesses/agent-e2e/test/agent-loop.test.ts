@@ -15,23 +15,23 @@ const seed = {
   'proj/test_calc.py': 'from calc import add\nassert add(2, 3) == 5, "add is broken"\nprint("ok")\n',
 };
 
-describe('simulated agent loop (L1 + L2, no L3)', () => {
+describe('simulated agent loop (Core Sandbox only)', () => {
   it('runs a read → edit → failing test → passing test cycle in one cell', async () => {
-    await using cell = createNanocell({ workDir: '/work', files: seed, l3: false });
+    await using cell = createNanocell({ workDir: '/work', files: seed, os: false });
     const sandbox = new AgentSandbox(cell, { cwd: '/work/proj' });
 
     const script: AgentScript = async function* (tools: AgentToolkit) {
-      const first = yield tools.exec('python3 test_calc.py', { tier: 'l2' });
+      const first = yield tools.exec('python3 test_calc.py', { runtime: 'bash' });
       if (first.exitCode === 0) return 'nothing to fix';
 
       const file = yield tools.read('calc.py');
       yield tools.write('calc.py', file.stdout.replace('a - b', 'a + b'));
 
-      const second = yield tools.exec('python3 test_calc.py', { tier: 'l2' });
+      const second = yield tools.exec('python3 test_calc.py', { runtime: 'bash' });
       if (second.exitCode !== 0) return 'still failing';
 
-      // L1 Python (Monty) in the same cell, same VFS.
-      yield tools.exec('print(2 + 3)', { tier: 'py' });
+      // Core Sandbox Python (Monty) in the same cell, same VFS.
+      yield tools.exec('print(2 + 3)', { runtime: 'py' });
 
       return 'fixed add()';
     };
@@ -41,31 +41,31 @@ describe('simulated agent loop (L1 + L2, no L3)', () => {
     expect(run.finished).toBe(true);
     expect(run.finishSummary).toBe('fixed add()');
     expect(run.steps).toBe(5);
-    expect(sandbox.tiersUsed()).toEqual(['l2', 'py']);
+    expect(sandbox.runtimesUsed()).toEqual(['bash', 'py']);
     expect(run.records.map((record) => record.action)).toEqual(['exec', 'read', 'write', 'exec', 'exec']);
 
-    // The failing run came first, the fixed run passed, and the L1 snippet ran in the same cell.
-    const [firstTest, , , secondTest, l1] = run.records;
+    // The failing run came first, the fixed run passed, and the Python snippet ran in the same cell.
+    const [firstTest, , , secondTest, pyStep] = run.records;
     expect(firstTest?.exitCode).toBe(1);
     expect(secondTest?.exitCode).toBe(0);
     expect(secondTest?.stdout).toBe('ok\n');
-    expect(l1?.tier).toBe('py');
-    expect(l1?.stdout).toBe('5\n');
+    expect(pyStep?.runtime).toBe('py');
+    expect(pyStep?.stdout).toBe('5\n');
     expect(sandbox.cell.fs.readTextFile('/work/proj/calc.py')).toContain('a + b');
 
     const report = buildAgentReport({ scenario: 'unit', run, wallMilliseconds: 1, checks: [] });
     expect(report.commands).toBe(3);
-    expect(report.tiers.l2?.count).toBe(2);
-    expect(report.tiers.py?.count).toBe(1);
+    expect(report.runtimes.bash?.count).toBe(2);
+    expect(report.runtimes.py?.count).toBe(1);
     expect(formatAgentReport(report)).toContain('Simulated agent E2E: unit');
   });
 
   it('stops at maxSteps without hanging', async () => {
-    await using cell = createNanocell({ workDir: '/work', l3: false });
+    await using cell = createNanocell({ workDir: '/work', os: false });
     const sandbox = new AgentSandbox(cell);
     const script: AgentScript = async function* (tools) {
       while (true) {
-        yield tools.exec('echo tick', { tier: 'l2' });
+        yield tools.exec('echo tick', { runtime: 'bash' });
       }
     };
 
@@ -78,7 +78,7 @@ describe('simulated agent loop (L1 + L2, no L3)', () => {
   });
 
   it('turns a policy exception into an error stop instead of rejecting', async () => {
-    await using cell = createNanocell({ workDir: '/work', l3: false });
+    await using cell = createNanocell({ workDir: '/work', os: false });
     const sandbox = new AgentSandbox(cell);
 
     const run = await runAgentLoop(

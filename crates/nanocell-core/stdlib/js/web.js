@@ -1,4 +1,4 @@
-// Web & Fetch API primitives for Nanocell L1 QuickJS (/usr/lib/nanocell/js/web.js)
+// Web & Fetch API primitives for Nanocell Core Sandbox QuickJS (/usr/lib/nanocell/js/web.js)
 const __nativeHttp = globalThis.__nanocell_http_request;
 
 export class TextEncoder {

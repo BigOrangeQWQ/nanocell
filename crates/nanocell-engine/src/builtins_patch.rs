@@ -168,11 +168,8 @@ pub(crate) async fn run_patch(
         } else {
             let candidate_old = strip_path_prefix(eff_src, strip);
             let candidate_new = strip_path_prefix(eff_dst, strip);
-            if ctx
-                .vfs
-                .lock()
-                .unwrap()
-                .exists(&resolve_path(&base_cwd, &candidate_old))
+            if crate::lock_vfs(&ctx.vfs)
+                .is_ok_and(|mut g| g.exists(&resolve_path(&base_cwd, &candidate_old)))
             {
                 candidate_old
             } else {
@@ -184,7 +181,7 @@ pub(crate) async fn run_patch(
         let original = if is_create {
             String::new()
         } else {
-            let read_res = ctx.vfs.lock().unwrap().read_file(&target_vfs);
+            let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&target_vfs));
             match read_res {
                 Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                 Err(e) => {
@@ -224,7 +221,7 @@ pub(crate) async fn run_patch(
         };
 
         if is_delete && patched.is_empty() && output_file.is_none() {
-            if let Err(e) = ctx.vfs.lock().unwrap().unlink(&write_target) {
+            if let Err(e) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.unlink(&write_target)) {
                 failed = true;
                 let _ = writeln!(
                     err_log,
@@ -235,22 +232,26 @@ pub(crate) async fn run_patch(
         } else {
             let parent = dirname(&write_target).unwrap_or_else(|_| "/".to_string());
             if parent != "/" {
-                let _ = ctx.vfs.lock().unwrap().mkdir(
-                    &parent,
-                    MkdirOptions {
+                let _ = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+                    g.mkdir(
+                        &parent,
+                        MkdirOptions {
+                            recursive: true,
+                            mode: None,
+                        },
+                    )
+                });
+            }
+            if let Err(e) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+                g.write_file(
+                    &write_target,
+                    patched.as_bytes(),
+                    WriteFileOptions {
                         recursive: true,
                         mode: None,
                     },
-                );
-            }
-            if let Err(e) = ctx.vfs.lock().unwrap().write_file(
-                &write_target,
-                patched.as_bytes(),
-                WriteFileOptions {
-                    recursive: true,
-                    mode: None,
-                },
-            ) {
+                )
+            }) {
                 failed = true;
                 let _ = writeln!(err_log, "patch: {target_rel}: {}", e.message);
             }

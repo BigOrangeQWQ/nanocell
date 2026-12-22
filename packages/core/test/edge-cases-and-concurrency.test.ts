@@ -12,13 +12,13 @@ describe('Shebang edge cases (inline, VFS executables, CRLF, stdin, args, concur
     'executes inline shebangs for python3, node, tsx, and bash with CRLF, stdin, and special args',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       // 1. CRLF (\r\n) inline python3 shebang with stdin + tricky positional args
       const crlfPy = await cell.exec(
         '#!/usr/bin/env python3\r\nimport json\r\nprint(json.dumps({"stdin": stdin_text.strip(), "args": argv[1:]}))\r\n',
         {
-          tier: 'l2',
+          runtime: 'bash',
           stdin: 'hello-from-stdin\n',
           args: ['simple', 'with spaces', "quote's", '$HOME', 'line1\nline2'],
         }
@@ -33,7 +33,7 @@ describe('Shebang edge cases (inline, VFS executables, CRLF, stdin, args, concur
       // Note: Node/tsx argv follows Node.js convention (`[prog, scriptPath, ...args]`)
       const tsxRes = await cell.exec(
         '#!/usr/bin/env tsx\nconst items: string[] = argv.slice(2);\nconsole.log(JSON.stringify({ stdin: stdin.trim(), items }));\n',
-        { tier: 'l2', stdin: 'ts-in\n', args: ['a', 'b c'] }
+        { runtime: 'bash', stdin: 'ts-in\n', args: ['a', 'b c'] }
       );
       expect(tsxRes.exitCode).toBe(0);
       expect(JSON.parse(tsxRes.stdout.trim())).toEqual({
@@ -43,7 +43,7 @@ describe('Shebang edge cases (inline, VFS executables, CRLF, stdin, args, concur
 
       const nodeRes = await cell.exec(
         '#!/usr/bin/env node\nconsole.log(argv.slice(2).join("|"));\n',
-        { tier: 'l2', args: ['x', 'y'] }
+        { runtime: 'bash', args: ['x', 'y'] }
       );
       expect(nodeRes.exitCode).toBe(0);
       expect(nodeRes.stdout.trim()).toBe('x|y');
@@ -61,7 +61,7 @@ describe('Shebang edge cases (inline, VFS executables, CRLF, stdin, args, concur
       );
       const piped = await cell.exec(
         `printf "alpha\\nbeta\\n" | /work/step1.py | /work/step2.ts "OUT:"`,
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(piped.exitCode).toBe(0);
       expect(piped.stdout).toBe('OUT:ALPHA\nOUT:BETA\n');
@@ -73,7 +73,7 @@ describe('Shebang edge cases (inline, VFS executables, CRLF, stdin, args, concur
       // 5. Unknown interpreter shebang fails with exit 127 and cleans up its temp wrapper file
       const unknownInterp = await cell.exec(
         '#!/usr/bin/env no_such_interpreter_xyz\nprint(1)\n',
-        { tier: 'l2' }
+        { runtime: 'bash' }
       );
       expect(unknownInterp.exitCode).toBe(127);
 
@@ -88,7 +88,7 @@ describe('Shebang edge cases (inline, VFS executables, CRLF, stdin, args, concur
     'runs 8 concurrent inline shebang scripts on the same cell without temp-file collisions or leaks',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       const results = await Promise.all(
         Array.from({ length: 8 }, (_, idx) =>
@@ -96,7 +96,7 @@ describe('Shebang edge cases (inline, VFS executables, CRLF, stdin, args, concur
             idx % 2 === 0
               ? `#!/usr/bin/env python3\nprint(f"py:{argv[1]}")\n`
               : `#!/usr/bin/env tsx\nconst id: string = argv[2];\nconsole.log("ts:" + id);\n`,
-            { tier: 'l2', args: [String(idx)] }
+            { runtime: 'bash', args: [String(idx)] }
           )
         )
       );
@@ -117,16 +117,16 @@ describe('Shebang edge cases (inline, VFS executables, CRLF, stdin, args, concur
 
 describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped PolicyVfs', () => {
   it(
-    'handles concurrent mixed-tier (Bash + QuickJS + Monty) executions on the same cell cleanly',
+    'handles concurrent mixed-runtime (Bash + QuickJS + Monty) executions on the same cell cleanly',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       const tasks = [
         ...Array.from({ length: 4 }, (_, i) =>
           cell
             .exec(`echo "bash-${i}" > /work/bash_${i}.txt && cat /work/bash_${i}.txt`, {
-              tier: 'l2',
+              runtime: 'bash',
             })
             .then((r) => ({ kind: 'bash', i, exitCode: r.exitCode, out: r.stdout.trim() }))
         ),
@@ -169,7 +169,7 @@ describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped Policy
       let peakInFlight = 0;
 
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         maxConcurrentPtc: 2,
         ptcTools: [
           {
@@ -197,10 +197,10 @@ describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped Policy
         cell.execPy(`(await ptc.slow_echo(id="py-0"))["data"]["echoed"]`),
         cell.execPy(`(await ptc.slow_echo(id="py-1"))["data"]["echoed"]`),
         cell.exec(`python3 -c 'import ptc; print((await ptc.slow_echo(id="bpy-0"))["data"]["echoed"])'`, {
-          tier: 'l2',
+          runtime: 'bash',
         }),
         cell.exec(`node -e 'console.log((await ptc.slow_echo({ id: "bjs-0" })).data.echoed)'`, {
-          tier: 'l2',
+          runtime: 'bash',
         }),
       ]);
 
@@ -224,7 +224,7 @@ describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped Policy
     async () => {
       const cells = Array.from({ length: 6 }, (_, i) =>
         createNanocell({
-          l3: false,
+          os: false,
           files: {
             'id.txt': `cell-${i}\n`,
             'secret/token.txt': `secret-${i}\n`,
@@ -248,7 +248,7 @@ describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped Policy
             const [bash, js, py] = await Promise.all([
               cell.exec(
                 `ID=$(cat /work/id.txt); SEC=$(cat /work/secret/token.txt 2>/dev/null || echo DENIED); echo "$ID|$SEC|$TAG"`,
-                { tier: 'l2', env: { TAG: `env-${i}` } }
+                { runtime: 'bash', env: { TAG: `env-${i}` } }
               ),
               cell.execJs(
                 `const me = (await ptc.whoami()).data.cellId; return { me, id: fs.readFile('/work/id.txt').trim() };`
@@ -281,7 +281,7 @@ describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped Policy
     { timeout: 60_000 },
     async () => {
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         files: {
           'public/info.txt': 'open\n',
           'private/key.txt': 'top-secret\n',
@@ -324,12 +324,12 @@ describe('AbortSignal, timeouts, atomic rollback, and VM fault recovery', () => 
     'rejects pre-aborted AbortSignal before executing or mutating VFS across Bash, QuickJS, and Monty',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       const ac = new AbortController();
       ac.abort('already-cancelled');
 
       await expect(
-        cell.exec('echo nope > /work/should-not-exist.txt', { tier: 'l2', signal: ac.signal })
+        cell.exec('echo nope > /work/should-not-exist.txt', { runtime: 'bash', signal: ac.signal })
       ).rejects.toThrow(HostAbortedError);
       await expect(
         cell.execJs(`fs.writeFile('/work/should-not-exist.txt', 'no');`, { signal: ac.signal })
@@ -348,9 +348,9 @@ describe('AbortSignal, timeouts, atomic rollback, and VM fault recovery', () => 
     'aborts one in-flight execution via AbortSignal without disturbing a concurrent sibling execution',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       // Warm up engine AOT so timing is deterministic
-      await cell.exec('true', { tier: 'l2' });
+      await cell.exec('true', { runtime: 'bash' });
 
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort('cancel-spinner'), 120);
@@ -358,7 +358,7 @@ describe('AbortSignal, timeouts, atomic rollback, and VM fault recovery', () => 
       try {
         const [spinnerOutcome, siblingOutcome] = await Promise.allSettled([
           cell.execJs(`while (true) {}`, { signal: ac.signal }),
-          cell.exec(`echo sibling-ok`, { tier: 'l2' }),
+          cell.exec(`echo sibling-ok`, { runtime: 'bash' }),
         ]);
 
         expect(spinnerOutcome.status).toBe('rejected');
@@ -381,15 +381,15 @@ describe('AbortSignal, timeouts, atomic rollback, and VM fault recovery', () => 
     { timeout: 60_000 },
     async () => {
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         files: { 'state.txt': 'initial\n' },
       });
-      await cell.exec('true', { tier: 'l2' });
+      await cell.exec('true', { runtime: 'bash' });
 
       // 1. Bash timeout + atomic rollback
       await expect(
         cell.exec(`echo corrupted > /work/state.txt; while true; do :; done`, {
-          tier: 'l2',
+          runtime: 'bash',
           timeoutMs: 250,
           atomic: true,
         })
@@ -427,10 +427,10 @@ describe('AbortSignal, timeouts, atomic rollback, and VM fault recovery', () => 
       expect(pyRec.exitCode).toBe(1);
       expect(pyRec.error).toMatch(/RecursionError|recursion/i);
 
-      // Cell still executes cleanly across all tiers afterwards
+      // Cell still executes cleanly across all runtimes afterwards
       expect((await cell.execJs('return 1 + 1;')).value).toBe(2);
       expect((await cell.execPy('2 + 2')).value).toBe(4);
-      expect((await cell.exec('echo alive', { tier: 'l2' })).stdout.trim()).toBe('alive');
+      expect((await cell.exec('echo alive', { runtime: 'bash' })).stdout.trim()).toBe('alive');
     }
   );
 });
@@ -440,14 +440,14 @@ describe('Binary payloads, large streaming, UTF-8 truncation, Unicode paths, and
     'preserves large (>8 KiB) binary stdin/stdout with NUL bytes and matches micro-batched streaming chunks byte-for-byte',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       // 1. 12 KiB binary payload (> 4 KiB N-API zero-copy pinned threshold) with NULs & 0x80..0xff
       const bin = new Uint8Array(12 * 1024);
       for (let i = 0; i < bin.length; i++) {
         bin[i] = i % 256;
       }
-      const echoBin = await cell.exec('cat', { tier: 'l2', stdin: bin });
+      const echoBin = await cell.exec('cat', { runtime: 'bash', stdin: bin });
       expect(echoBin.exitCode).toBe(0);
       expect(echoBin.stdoutBytes).toBeDefined();
       expect(Buffer.compare(Buffer.from(echoBin.stdoutBytes!), Buffer.from(bin))).toBe(0);
@@ -457,7 +457,7 @@ describe('Binary payloads, large streaming, UTF-8 truncation, Unicode paths, and
       const bigStream = await cell.exec(
         `python3 -c 'print("0123456789abcdef" * 4096, end="")'`,
         {
-          tier: 'l2',
+          runtime: 'bash',
           maxOutputBytes: 128 * 1024,
           onStdoutChunk: (chunk) => streamed.push(Uint8Array.from(chunk)),
         }
@@ -474,11 +474,11 @@ describe('Binary payloads, large streaming, UTF-8 truncation, Unicode paths, and
     'truncates multi-byte UTF-8 (CJK + 4-byte emoji) cleanly on character boundaries across Bash, QuickJS, and Monty',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
       const limit = 25; // Intentionally not divisible by 3 (CJK) or 4 (emoji)
 
       const bash = await cell.exec(`printf '🚀你好世界🔥测试🎉数据%.0s' 1 2 3 4`, {
-        tier: 'l2',
+        runtime: 'bash',
         maxOutputBytes: limit,
       });
       expect(bash.stdoutTruncated).toBe(true);
@@ -506,7 +506,7 @@ describe('Binary payloads, large streaming, UTF-8 truncation, Unicode paths, and
     { timeout: 60_000 },
     async () => {
       await using cell = createNanocell({
-        l3: false,
+        os: false,
         files: {
           'secret/pw.txt': 'hunter2\n',
         },
@@ -543,7 +543,7 @@ describe('Binary payloads, large streaming, UTF-8 truncation, Unicode paths, and
       cell.fs.writeFile(specialName, 'unicode-ok\n', { recursive: true });
 
       const bashRead = await cell.exec(`cat "$1"`, {
-        tier: 'l2',
+        runtime: 'bash',
         cwd: '/work/open',
         args: [specialName],
       });
@@ -563,7 +563,7 @@ describe('Binary payloads, large streaming, UTF-8 truncation, Unicode paths, and
       // 2. Symlink escape to denied `/work/secret/pw.txt` is blocked across Bash, QuickJS, and Monty
       cell.fs.symlink('/work/secret/pw.txt', '/work/open/escape.txt', { privileged: true });
       const bashEsc = await cell.exec(`cat /work/open/escape.txt`, {
-        tier: 'l2',
+        runtime: 'bash',
         cwd: '/work/open',
       });
       expect(bashEsc.exitCode).not.toBe(0);

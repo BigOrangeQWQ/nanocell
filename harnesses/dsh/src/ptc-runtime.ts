@@ -385,7 +385,7 @@ return __ptcResult;
 /**
  * Nanocell-backed PTC provider.
  *
- * Programs execute in the in-process QuickJS L1 runtime against a PolicyVfs
+ * Programs execute in the in-process Core Sandbox QuickJS runtime against a PolicyVfs
  * view of the session's shared HarnessCell. Host bindings are bridged through
  * a temporary HostCommandBus entry on that runtime, so their results cross as
  * lossless JSON (with inspectable/image envelopes) without granting host Node

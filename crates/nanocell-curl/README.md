@@ -1,12 +1,13 @@
 # nanocell-curl
 
 A deliberately small, curl-compatible HTTP client intended as a drop-in command
-for nanocell's **L2 WASI 0.3 toolbox**. It is the moral equivalent of
+for nanocell's **Core Sandbox WASI 0.3 toolbox**. It is the moral equivalent of
 `busybox wget` pretending to be `curl`: the common flags scripts actually use, a
 tiny surface area, and no attempt to reimplement libcurl.
 
-The crate is self-contained. Wiring it into `crates/nanocell-engine` /
-`@nanocell/toolbox` is a separate integration step.
+The crate ships `curl.wasm` and `wget.wasm` in `@nanocell/toolbox`
+(`packages/toolbox/wasm/`), wired into `crates/nanocell-engine` with
+`NetworkPolicy`-enforced `wasi:http/client` transport.
 
 ```sh
 curl -sS -L -H 'Authorization: Bearer …' -o out.json https://example.com/api
@@ -14,12 +15,12 @@ curl -sS -d 'a=1&b=2' https://example.com/form
 curl -sS -i http://127.0.0.1:8080/health
 ```
 
-## Two frontends, one client
+## Frontends, one client
 
 | Target | Transport | Used by |
 | --- | --- | --- |
-| native `curl` binary | `std::net` HTTP/1.1 (plain HTTP) | host smoke tests, curl test-suite harness |
-| `curl-wasi` component (`wasm32-wasip3`) | [`wasi:http/client`](https://github.com/WebAssembly/wasi-http) | ready to register as an L2 command |
+| native `curl` / `wget` binaries | `std::net` HTTP/1.1 (plain HTTP) | host smoke tests, curl test-suite harness |
+| `curl-wasi` / `wget-wasi` components (`wasm32-wasip3`) | [`wasi:http/client`](https://github.com/WebAssembly/wasi-http) | bundled in `@nanocell/toolbox` (`curl.wasm`, `wget.wasm`) as Core Sandbox WASI commands |
 
 The CLI parser, URL handling, redirects, headers, auth, cookies, output
 formatting, and exit codes live in the library and are shared by both

@@ -7,7 +7,7 @@ describe('Python (Monty) built-in stdlib conformance & edge cases (/usr/lib/nano
     'tests yaml, toml, dotenv, and configparser with nested structures, escaping, and error cases',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       const res = await cell.execPy(`
 import yaml, toml, dotenv, configparser
@@ -130,7 +130,7 @@ assert no_sec
     'tests difflib, textwrap, shlex, pprint, and string.Template edge cases',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       const res = await cell.execPy(`
 import difflib, textwrap, shlex, pprint, string
@@ -206,7 +206,7 @@ assert string.capwords("  foo   bar\\tbaz ") == "Foo Bar Baz"
     'tests heapq, io (StringIO/BytesIO), operator, uuid, dateutil.parser, and urllib.parse edge cases',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({ l3: false });
+      await using cell = createNanocell({ os: false });
 
       const res = await cell.execPy(`
 import heapq, io, operator, uuid
@@ -396,7 +396,7 @@ assert ba_str_no_enc
       const base = `http://127.0.0.1:${port}`;
 
       try {
-        await using cell = createNanocell({ l3: false });
+        await using cell = createNanocell({ os: false });
 
         const pyHttp = await cell.execPy(`
 import json, requests, urllib3
@@ -457,7 +457,7 @@ with urllib.request.urlopen(base + "/ur") as resp:
 
         const blockedBashPy = await cell.exec(
           `python3 -c 'import requests; requests.get(${JSON.stringify(base + '/blocked')})'`,
-          { tier: 'l2', allowNetwork: false }
+          { runtime: 'bash', allowNetwork: false }
         );
         expect(blockedBashPy.exitCode).not.toBe(0);
       } finally {

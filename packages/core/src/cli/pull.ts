@@ -122,7 +122,7 @@ export async function handlePullSubcommand(
   }
 
   const { cell, mounts } = openPersistedSandbox(sandboxName, {
-    noL3: true,
+    noOs: true,
     config: config ? { ...config, toolboxes: {} } : undefined,
   });
 

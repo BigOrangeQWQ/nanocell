@@ -3,7 +3,7 @@ import { SqliteVfs } from '@nanocell/vfs';
 import { HostTimeoutError, MemoryAuditLog, createWasiHost } from '@nanocell/wasi-host';
 import { QuickJsRuntime } from '../src/index.js';
 
-describe('@nanocell/runtime-quickjs (L1 Sandbox)', () => {
+describe('QuickJsRuntime (Core Sandbox JS/TS)', () => {
   it('executes TypeScript code via native Oxc type stripping with return value, console, env & cwd', async () => {
     using vfs = new SqliteVfs();
     const qjs = new QuickJsRuntime(vfs);

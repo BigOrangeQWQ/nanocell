@@ -173,15 +173,9 @@ pub struct SqliteVfs {
 
 impl SqliteVfs {
     pub fn new(opts: SqliteVfsOptions) -> VfsResult<Self> {
-        let is_memory = opts
-            .filename
-            .as_deref()
-            .is_none_or(|p| p.as_os_str() == ":memory:");
-
-        let conn = if is_memory {
-            Connection::open_in_memory()?
-        } else {
-            Connection::open(opts.filename.as_ref().unwrap())?
+        let (is_memory, conn) = match opts.filename.as_deref() {
+            Some(p) if p.as_os_str() != ":memory:" => (false, Connection::open(p)?),
+            _ => (true, Connection::open_in_memory()?),
         };
 
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")?;

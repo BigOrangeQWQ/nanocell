@@ -19,7 +19,7 @@ pub struct NanocellRuntimeHandle {
     pub(crate) inner: NanocellRuntime,
 }
 
-/// Opaque combined abort handle able to cancel both L1 and L2 executions.
+/// Opaque combined abort handle able to cancel both in-process scripts and WASI executions.
 pub struct NanocellAbortHandle {
     pub(crate) inner: CombinedAbortHandle,
 }

@@ -304,18 +304,21 @@ mod std_transport {
             }
             if let Some((end, ref head)) = parsed_head {
                 if is_head {
-                    return Ok(parsed_head.unwrap().1.into_response(Vec::new(), informational));
-                }
-                if head.chunked {
+                    if let Some((_, head)) = parsed_head.take() {
+                        return Ok(head.into_response(Vec::new(), informational));
+                    }
+                } else if head.chunked {
                     let mut decoded = Vec::new();
-                    if parse_chunked(&buf[end..], Some(&mut decoded), false)?.is_some() {
-                        return Ok(parsed_head.unwrap().1.into_response(decoded, informational));
+                    if parse_chunked(&buf[end..], Some(&mut decoded), false)?.is_some()
+                        && let Some((_, head)) = parsed_head.take()
+                    {
+                        return Ok(head.into_response(decoded, informational));
                     }
-                } else if let Some(length) = head.content_length {
-                    if buf.len() >= end + length {
-                        let (_, head) = parsed_head.unwrap();
-                        return Ok(head.into_response(buf[end..end + length].to_vec(), informational));
-                    }
+                } else if let Some(length) = head.content_length
+                    && buf.len() >= end + length
+                    && let Some((_, head)) = parsed_head.take()
+                {
+                    return Ok(head.into_response(buf[end..end + length].to_vec(), informational));
                 }
             }
             if buf.len() > 64 * 1024 * 1024 {

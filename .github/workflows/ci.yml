@@ -15,10 +15,14 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # PR CI uses Thin LTO + parallel codegen to keep check latency fast;
+  # official Release workflows use Cargo.toml's canonical Fat LTO [profile.release].
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
   toolbox-and-abi-check:
-    name: FFI Header & L2 Toolbox Check
+    name: FFI Header & WASI Toolbox Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -31,10 +35,10 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Verify C-ABI header matches Rust exports
+      - name: Verify C-ABI v3 header matches Rust exports
         run: node scripts/verify-ffi-header.mjs
 
-      - name: Verify L2 WASI 0.3 toolbox integrity
+      - name: Verify WASI 0.3 toolbox integrity
         run: node scripts/package-toolbox.mjs --verify-only
 
   rust-test:
@@ -71,7 +75,9 @@ jobs:
           pnpm --filter @nanocell/vfs build
 
       - name: Run cargo clippy
-        run: cargo clippy -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
+        run: |
+          cargo clippy -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
+          cargo clippy --workspace --lib --bins --no-deps -- -A clippy::all -D clippy::unwrap_used
 
       - name: Run cargo test
         run: cargo test --workspace --release
@@ -112,14 +118,14 @@ jobs:
       - name: Run Rust FFI unit tests
         run: cargo test -p nanocell-ffi --lib --release
 
-      - name: Package L2 WASI 0.3 toolbox
+      - name: Package WASI 0.3 toolbox
         run: node scripts/package-toolbox.mjs
 
-      - name: Verify L2 toolbox ZIP archive integrity (Linux)
+      - name: Verify WASI toolbox ZIP archive integrity (Linux)
         if: ${{ runner.os == 'Linux' }}
-        run: unzip -t dist/toolbox/nanocell-l2-toolbox-*.zip
+        run: unzip -t dist/toolbox/nanocell-toolbox-*.zip
 
-      - name: Run standalone C11 FFI smoke test (L1 + L2)
+      - name: Run standalone C11 FFI smoke test
         run: node scripts/test-ffi-smoke.mjs --from-dist
 
   conformance:
@@ -211,6 +217,9 @@ jobs:
 
       - name: Build native N-API addon
         run: pnpm --filter @nanocell/native build:native
+
+      - name: Run Node N-API smoke test
+        run: node scripts/test-napi-smoke.mjs
 
       - name: Build packages
         run: pnpm build

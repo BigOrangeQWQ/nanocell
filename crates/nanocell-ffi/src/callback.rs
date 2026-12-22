@@ -140,7 +140,7 @@ pub type NanocellStagedCallback = extern "C" fn(
     reply_sink: *mut NanocellReplySink,
 );
 
-/// Canonical C callback signature for L2 Bash Shell Command invocations.
+/// Canonical C callback signature for Bash Shell Command invocations.
 pub type NanocellCliCallback = extern "C" fn(
     user_data: *mut c_void,
     req_json_ptr: *const u8,
@@ -556,7 +556,7 @@ pub unsafe extern "C" fn nanocell_session_staged_set_handler(
     res.unwrap_or(NANOCELL_ERR_PANIC)
 }
 
-/// Registers or clears the L2 Bash Shell Command handler and synchronizes the declared
+/// Registers or clears the Bash Shell Command handler and synchronizes the declared
 /// command names into read-only `/usr/bin`. Passing `callback == NULL` drains in-flight
 /// invocations and removes those `/usr/bin` stubs.
 ///

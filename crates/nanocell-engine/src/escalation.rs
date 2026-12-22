@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Structured execution -> L3 escalation hint emitted directly by the Rust execution layers
-/// so host orchestrators (TypeScript, Rust, C-ABI FFI) do not need fragile `stderr` regexes.
+/// Structured Core Sandbox -> OS Sandbox escalation hint emitted directly by Rust execution
+/// layers so host orchestrators (TypeScript, Rust, C-ABI FFI) do not need fragile `stderr` regexes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EscalationHint {
@@ -29,7 +29,8 @@ impl EscalationHint {
     }
 }
 
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+/// ASCII case-insensitive substring check without allocating lowercased copies.
+pub fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -41,8 +42,8 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-/// Returns `true` when an L2 `nanocell-curl` error indicates an unsupported protocol or CLI option
-/// that can automatically escalate to full `curl` on L3.
+/// Returns `true` when a WASI `nanocell-curl` error indicates an unsupported protocol or CLI
+/// option that can automatically escalate to full `curl` in the OS Sandbox.
 pub fn is_curl_unsupported_error(text: &str) -> bool {
     if text.is_empty() || !text.contains("curl:") {
         return false;
@@ -70,17 +71,20 @@ pub fn is_curl_unsupported_error(text: &str) -> bool {
     false
 }
 
-/// Returns `true` when an L2 `gitoxide` (`nanocell-git`) error indicates a write, network,
-/// or unsupported read-only subcommand/flag that requires full `git` on L3.
+/// Returns `true` when a WASI `gitoxide` (`nanocell-git`) error indicates a write, network,
+/// or unsupported read-only subcommand/flag that requires full `git` in the OS Sandbox.
 pub fn is_git_unsupported_error(text: &str) -> bool {
-    contains_ascii_ci(text, "nanocell-git: unsupported in l2 read-only mode (requires l3):")
+    contains_ascii_ci(
+        text,
+        "nanocell-git: unsupported in read-only mode (requires os sandbox):",
+    )
 }
 
-/// Detect whether a WASI shell / toolbox execution failure warrants automatic L3 escalation.
+/// Detect whether a WASI shell / toolbox execution failure warrants automatic OS Sandbox escalation.
 ///
 /// Embedded interpreter escalation (`InterpreterUnsupported` for Monty/QuickJS) is layered
 /// on top by `nanocell-core::CoreExecutor` so `nanocell-engine` stays purely WASI/Wasmtime.
-pub fn detect_l2_escalation_hint(exit_code: i32, stderr: &str) -> Option<EscalationHint> {
+pub fn detect_shell_escalation_hint(exit_code: i32, stderr: &str) -> Option<EscalationHint> {
     if exit_code == 0 {
         return None;
     }
@@ -100,20 +104,20 @@ mod tests {
     #[test]
     fn detects_wasi_escalation_hints() {
         assert_eq!(
-            detect_l2_escalation_hint(127, "brush: foo: command not found\n"),
+            detect_shell_escalation_hint(127, "brush: foo: command not found\n"),
             Some(EscalationHint::CommandNotFound)
         );
         assert_eq!(
-            detect_l2_escalation_hint(
+            detect_shell_escalation_hint(
                 1,
-                "nanocell-git: unsupported in L2 read-only mode (requires L3): commit\n"
+                "nanocell-git: unsupported in read-only mode (requires OS Sandbox): commit\n"
             ),
             Some(EscalationHint::ToolUnsupported)
         );
         assert_eq!(
-            detect_l2_escalation_hint(2, "curl: (2) option --resolve: is unknown\n"),
+            detect_shell_escalation_hint(2, "curl: (2) option --resolve: is unknown\n"),
             Some(EscalationHint::ToolUnsupported)
         );
-        assert_eq!(detect_l2_escalation_hint(0, ""), None);
+        assert_eq!(detect_shell_escalation_hint(0, ""), None);
     }
 }

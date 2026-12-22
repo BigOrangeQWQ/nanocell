@@ -1,8 +1,8 @@
-# Nanocell C-ABI FFI v2 Contract
+# Nanocell C-ABI FFI v3 Contract
 
-> English | [简体中文](./ffi-abi-v2.zh-CN.md)
+> English | [简体中文](./ffi-abi-v3.zh-CN.md)
 
-This document specifies the cross-language C-ABI v2 contract (`NANOCELL_FFI_ABI_VERSION = 2`) for `crates/nanocell-ffi` and `crates/nanocell-ffi/include/nanocell_ffi.h`. It is designed for zero-Node.js host embeddings (C# `LibraryImport`, C/C++, Go cgo, Python ctypes/cffi) with full parity across core Rust sandbox capabilities.
+This document specifies the cross-language C-ABI v3 contract (`NANOCELL_FFI_ABI_VERSION = 3`) for `crates/nanocell-ffi` and `crates/nanocell-ffi/include/nanocell_ffi.h`. It is designed for zero-Node.js host embeddings (C# `LibraryImport`, C/C++, Go cgo, Python ctypes/cffi) exposing the full pure-Rust **Core Sandbox** runtime.
 
 All domain terms follow [GLOSSARY.md](../GLOSSARY.md). Architectural rationales are recorded in [docs/adr/](./adr/).
 
@@ -11,9 +11,9 @@ All domain terms follow [GLOSSARY.md](../GLOSSARY.md). Architectural rationales 
 ## 1. Design Principles & Handle Topology
 
 - **Flat handle graph**: Only three opaque owned handles exist across the C-ABI boundary: `NanocellRuntimeHandle`, `NanocellSessionHandle`, and `NanocellAbortHandle`. `NanocellSessionHandle` is the sole aggregate root for VFS state, mounts, overlays, snapshots, policies, and tools (see [ADR 0001](./adr/0001-session-centric-ffi-aggregate.md)).
-- **Zero-copy binary hot paths + structured JSON control plane**: Binary payloads (`read`, `write`, `read_range`, `write_range`, `exec` stdin/stdout/stderr, raw WASI 0.3 `.wasm` bytes) pass as raw `(const uint8_t* ptr, size_t len)` slices and `NanocellBuffer` values. Structured configs, metadata, and discriminated operations use UTF-8 camelCase JSON (see [ADR 0002](./adr/0002-ffi-v2-abi-design-and-merge-rules.md)).
+- **Zero-copy binary hot paths + structured JSON control plane**: Binary payloads (`read`, `write`, `read_range`, `write_range`, `exec` stdin/stdout/stderr, raw WASI 0.3 `.wasm` bytes) pass as raw `(const uint8_t* ptr, size_t len)` slices and `NanocellBuffer` values. Structured configs, metadata, and discriminated operations use UTF-8 camelCase JSON (see [ADR 0002](./adr/0002-ffi-v2-abi-design-and-merge-rules.md) and [ADR 0004](./adr/0004-core-os-sandbox-model-and-ffi-v3.md)).
 - **Complete header documentation**: Every macro, bitmask flag, struct, callback typedef, and exported function in `nanocell_ffi.h` MUST carry full API documentation covering contract, buffer ownership, thread/reentrancy safety, and error semantics.
-- **Panic safety**: Every `extern "C"` export wraps execution in `catch_unwind` so Rust panics never unwind across FFI.
+- **Panic safety**: Every `extern "C"` export wraps execution in `catch_unwind` so Rust panics never unwind across FFI. Release builds keep `panic = "unwind"` to guarantee this invariant.
 
 ---
 
@@ -26,10 +26,10 @@ All domain terms follow [GLOSSARY.md](../GLOSSARY.md). Architectural rationales 
 | `NANOCELL_OK` | `0` | Success |
 | `NANOCELL_ERR` | `-1` | General runtime or internal failure |
 | `NANOCELL_ERR_PANIC` | `-2` | Rust panic caught at FFI boundary |
-| `NANOCELL_ERR_INVALID_ARG` | `-3` | Null pointer, invalid UTF-8, malformed JSON, or invalid flag/argument |
+| `NANOCELL_ERR_INVALID_ARG` | `-3` | Null pointer, invalid UTF-8, malformed JSON, unknown `runtime`, or invalid flag/argument |
 | `NANOCELL_ERR_VFS` | `-4` | POSIX filesystem error (see `out_error.code`, e.g., `ENOENT`, `EROFS`, `ENOSPC`) |
-| `NANOCELL_ERR_POLICY` | `-5` | Denied by capability policy (`PolicyVfs`) or `NetworkPolicy` |
-| `NANOCELL_ERR_NOT_SUPPORTED` | `-6` | Unsupported operation/tier (e.g., overlay commit on a `ro` mount, unavailable L3) |
+| `NANOCELL_ERR_POLICY` | `-5` | Denied by filesystem capability policy (`PolicyVfs`); outbound `NetworkPolicy` denials during `exec` return `NANOCELL_OK` and report `networkBlockedCount` / `networkBlockedTargets` + `network.blocked` audit events |
+| `NANOCELL_ERR_NOT_SUPPORTED` | `-6` | Unsupported operation (e.g., overlay commit on a `ro` mount) |
 
 ### 2.2 Structured Error Payload (`out_error`)
 
@@ -178,8 +178,8 @@ typedef void (*NanocellCliCallback)(
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
-| `nanocell_ffi_abi_version` | `() -> uint32_t` | Returns `2` |
-| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | Capability & build metadata JSON (`abiVersion`, `crateVersion`, `targetTriple`, `buildProfile`, `gitSha`, `tiers`, `l3Available`, `ptc`, `binarySafePtc`, `stagedExternalTools`, `networkPolicy`, `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`, `snapshots`, `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`, `customDevices: false`, and authoritative L2 `toolbox`: `{ wasmFiles, coreutilsCommands, nativeBuiltinCommands, wasmToolboxCommands, defaultCommands }`) |
+| `nanocell_ffi_abi_version` | `() -> uint32_t` | Returns `3` |
+| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | Capability & build metadata JSON (`abiVersion`, `crateVersion`, `targetTriple`, `buildProfile`, `gitSha`, `runtimes`: `["ts","js","py","bash"]`, `ptc`, `binarySafePtc`, `stagedExternalTools`, `networkPolicy`, `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`, `snapshots`, `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`, `customDevices: false`, and authoritative WASI `toolbox`: `{ wasmFiles, coreutilsCommands, nativeBuiltinCommands, wasmToolboxCommands, defaultCommands }`) |
 | `nanocell_buffer_free` | `(NanocellBuffer buf) -> void` | Idempotent for empty buffers |
 | `nanocell_exec_output_free` | `(NanocellExecOutput out) -> void` | Frees all three `NanocellExecOutput` buffers |
 
@@ -191,8 +191,8 @@ typedef void (*NanocellCliCallback)(
 | `nanocell_runtime_destroy` | `(runtime) -> void` | Caller must destroy all sessions first |
 | `nanocell_runtime_register_wasip3_file` | `(runtime, cmd_name, wasm_path, opts_json, out_error) -> NanocellBuffer` | Registers a WASI 0.3 CLI component (`wasi:cli/run` + `wasi:http/client`); `opts_json` supports `argvPrefix`, `componentName`, `aliases`; returns `AotLoadStats` JSON |
 | `nanocell_runtime_register_wasip3_bytes` | `(runtime, cmd_name, wasm_bytes, opts_json, out_error) -> NanocellBuffer` | Same as above from raw bytes; returns `AotLoadStats` JSON |
-| `nanocell_abort_create` | `(runtime) -> NanocellAbortHandle*` | Combined L1 + L2 cancellation handle |
-| `nanocell_abort_trigger` | `(abort) -> void` | Thread-safe; triggers L1 flag + Wasmtime epoch interrupt |
+| `nanocell_abort_create` | `(runtime) -> NanocellAbortHandle*` | Unified cancellation handle covering in-process scripts (QuickJS/Monty) and Wasmtime Bash/WASI |
+| `nanocell_abort_trigger` | `(abort) -> void` | Thread-safe; triggers in-process abort flag + Wasmtime epoch interrupt |
 | `nanocell_abort_destroy` | `(abort) -> void` | Releases abort handle |
 | `nanocell_cancel_is_requested` | `(token) -> uint8_t` | Returns `1` if cancelled, `0` otherwise |
 
@@ -206,13 +206,13 @@ typedef void (*NanocellCliCallback)(
 | `nanocell_session_set_fs_policy` | `(session, policy_json, out_error) -> int32_t` | Hot-updates `FsPolicyConfig` (§4.3) + `/dev` device policy checker while preserving automatic `ro` rules on built-in virtual directories; empty slice resets to unrestricted `rw` |
 | `nanocell_session_set_network_policy` | `(session, policy_json, out_error) -> int32_t` | Hot-updates outbound `NetworkPolicy` (§4.4); non-empty JSON required (pass `"{}"` to reset to defaults) |
 | `nanocell_session_set_audit_handler` | `(session, callback, user_data) -> int32_t` | Installs/clears real-time JSON audit sink (see §4.8 `SessionAuditEvent`) |
-| `nanocell_session_list_commands` | `(session, out_error) -> NanocellBuffer` | Sorted JSON array of all commands visible in `/usr/bin` (L2 toolbox + dynamic WASI 0.3 plugins + native L1 shell interpreters + registered **Shell Commands**) |
+| `nanocell_session_list_commands` | `(session, out_error) -> NanocellBuffer` | Sorted JSON array of all commands visible in `/usr/bin` (WASI toolbox + dynamic WASI 0.3 plugins + native shell interpreters + registered **Shell Commands**) |
 
 ### 3.4 Execution (1)
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
-| `nanocell_session_exec` | `(runtime, session, req_json, stdin_ptr, stdin_len, abort_handle, on_output, output_user_data, out_result, out_error) -> int32_t` | Blocking execution across `auto`, `ts`, `js`, `py`, `bash`; populates `NanocellExecOutput`; optional real-time `on_output` stream callback. See §4.5 |
+| `nanocell_session_exec` | `(runtime, session, req_json, stdin_ptr, stdin_len, abort_handle, on_output, output_user_data, out_result, out_error) -> int32_t` | Blocking Core Sandbox execution across `auto`, `ts`, `js`, `py`, `bash`; populates `NanocellExecOutput`; optional real-time `on_output` stream callback. See §4.5 |
 
 ### 3.5 Mounts & Copy-on-Write Overlays (6)
 
@@ -229,10 +229,10 @@ typedef void (*NanocellCliCallback)(
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
-| `nanocell_session_snapshot_create` | `(session, label_ptr, label_len, out_error) -> NanocellBuffer` | Creates a **Composite Snapshot** (excludes **Virtual Mounts** and `/host`); returns `SnapshotInfo` JSON |
+| `nanocell_session_snapshot_create` | `(session, label_ptr, label_len, out_error) -> NanocellBuffer` | Creates a **Composite Snapshot** (excludes **Virtual Mounts** and **Alias Mounts**); returns `SnapshotInfo` JSON |
 | `nanocell_session_snapshot_list` | `(session, out_error) -> NanocellBuffer` | Returns `SnapshotInfo[]` JSON |
 | `nanocell_session_snapshot_rollback` | `(session, snapshot_id, out_error) -> int32_t` | Atomically restores tracked mounts to `snapshot_id` |
-| `nanocell_session_snapshot_diff` | `(session, from_id, to_id_or_null, out_error) -> NanocellBuffer` | Diffs `from_id` against `to_id` (or current state when `to_id_len == 0`); returns `DiffEntry[]` JSON |
+| `nanocell_session_snapshot_diff` | `(session, from_id, to_id_or_null, out_error) -> NanocellBuffer` | Diffs `from_id` against `to_id` (or current state when `to_id_len == 0`), excluding **Virtual Mounts**, **Alias Mounts**, `excludeFromDiff` `tmpfs` mounts, and `/host`; returns `DiffEntry[]` JSON |
 | `nanocell_session_snapshot_delete` | `(session, snapshot_id, out_error) -> int32_t` | Removes snapshot metadata |
 | `nanocell_session_vfs_tx` | `(session, op, out_error) -> int32_t` | Explicit VFS transaction (`NANOCELL_TX_BEGIN / COMMIT / ROLLBACK`) |
 | `nanocell_session_vfs_rev` | `(session, out_rev, out_error) -> int32_t` | Writes current monotonic revision (`int64_t`) |
@@ -275,7 +275,7 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 - `nanocell_cli_reply_set(reply_sink, exit_code, stdout_ptr, stdout_len, stderr_ptr, stderr_len) -> void` (leaving `reply_sink` unset signals unhandled → Bash POSIX `127`)
 
 **PTC Tools (5)**:
-- `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t` (`{ mode: "upsert"|"replace", parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools: <any supported JSON/MCP/OpenAI/Anthropic/Nanocell payload> }`)
+- `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t` (`{ mode?: "upsert"|"replace" (default "upsert"), parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools?: <any supported JSON/MCP/OpenAI/Anthropic/Nanocell payload> }`)
 - `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t` (`{ names?: string[], namespaces?: string[], clearAll?: bool, resetUsage?: bool }`)
 - `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer` (`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot", namespace?: string, language?: "ts"|"py" }`)
 - `nanocell_session_ptc_restore_usage(session, snapshot_json, out_error) -> int32_t` (restores a `PtcUsageSnapshot` JSON previously exported by `ptc_inspect` `action: "usageSnapshot"`)
@@ -311,7 +311,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults.
 }
 ```
 
-- `disabledWasm`: toolbox component names (e.g. `"curl"`, `"git"`) or embedded L1 interpreters (`"monty"`, `"quickjs"`) to disable process-wide.
+- `disabledWasm`: toolbox component names (e.g. `"curl"`, `"git"`) or embedded interpreters (`"monty"`, `"quickjs"`) to disable process-wide.
 - `workerThreads`: Tokio worker thread count (defaults to `max(cpus / 2, 1)`).
 - `cleanStagingRootOnStart`: when `true` and `stagingRoot` is set, removes stale `nanocell-stage-*` subdirectories on startup.
 
@@ -366,8 +366,8 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 ```
 
 - **Default `/tmp` tmpfs**: Whenever `workDir != "/tmp"` and `homeDir != "/tmp"`, sessions automatically mount an ephemeral in-memory `/tmp` tmpfs (honoring `quota`, excluded from `snapshot_diff`, participating in `snapshot_rollback`, paired with default `TMPDIR=/tmp`). Declaring a mount at `"/tmp"` in `mounts` overrides it.
-- **Native L2 shell interpreters**: When `registerShellInterpreters` is `true` (default), `python3`/`python` execute via in-process Rust Monty and `node`/`qjs`/`js`/`ts`/`tsx` execute via in-process Rust QuickJS-NG directly through `CoreExecutor` / `nanocell-engine` native command dispatch (with live `BytePipe` streaming, shared `/usr/lib/nanocell` virtual stdlib, `NetworkPolicy`, PTC, and cancellation). To disable either interpreter process-wide across all sessions, include `"monty"` or `"quickjs"` in `RuntimeConfig.disabledWasm`.
-- **DevFS forward compatibility**: `NanocellSession` internally owns an independent `VirtualDeviceRegistry` seeded from `devices.randomSeed`. Standard POSIX devices (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/urandom`, `/dev/random`, `/dev/tty`, `/dev/stdin|stdout|stderr`, `/dev/fd/*`) and Bash `<(...)`/`>(...)` pipes work out of the box and respect explicit `/dev/*` rules in `fsPolicy`. Future custom device APIs can be added to `devices` or exported additively without breaking ABI v2.
+- **Native shell interpreters**: When `registerShellInterpreters` is `true` (default), `python3`/`python` execute via in-process Rust Monty and `node`/`qjs`/`js`/`ts`/`tsx` execute via in-process Rust QuickJS-NG directly through `CoreExecutor` / `nanocell-engine` native command dispatch (with live `BytePipe` streaming, shared `/usr/lib/nanocell` virtual stdlib, `NetworkPolicy`, PTC, and cancellation). To disable either interpreter process-wide across all sessions, include `"monty"` or `"quickjs"` in `RuntimeConfig.disabledWasm`.
+- **DevFS forward compatibility**: `NanocellSession` internally owns an independent `VirtualDeviceRegistry` seeded from `devices.randomSeed`. Standard POSIX devices (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/urandom`, `/dev/random`, `/dev/tty`, `/dev/stdin|stdout|stderr`, `/dev/fd/*`) and Bash `<(...)`/`>(...)` pipes work out of the box and respect explicit `/dev/*` rules in `fsPolicy`. Future custom device APIs can be added to `devices` or exported additively without breaking ABI v3.
 
 ### 4.3 `FsPolicyConfig` (`policy_json` in `nanocell_session_set_fs_policy`, `SessionConfig.fsPolicy`, `SessionExecRequest.fsPolicyOverride`)
 
@@ -397,7 +397,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 
 **Special Rules**:
 - **Auto read-only virtual layers**: Whenever `defaultAccess != "rw"` or `rules` is non-empty, `/usr/bin`, `/usr/lib/nanocell`, `<homeDir>/nanocell/tools`, and active user `virtualFiles` / `virtualHostDir` mounts are automatically granted `"ro"` unless an explicit rule targets that exact prefix.
-- **`/dev/*` policy rules**: Explicit rules whose prefix matches `/dev/...` are also enforced by L2's virtual device policy checker.
+- **`/dev/*` policy rules**: Explicit rules whose prefix matches `/dev/...` are also enforced by the virtual device policy checker.
 - **Empty slice reset**: Passing `policy_json_len == 0` to `nanocell_session_set_fs_policy` resets to unrestricted `{ "defaultAccess": "rw", "rules": [] }`.
 
 ### 4.4 `NetworkPolicy` (`policy_json` in `nanocell_session_set_network_policy`, `SessionConfig.networkPolicy`, `SessionExecRequest.networkPolicyOverride`)
@@ -424,7 +424,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 | `allowDomains` | `string[]` | `[]` | Allowed domain patterns (overrides `blockPrivateNetworks` & `defaultDeny`, never overrides `denyDomains`/`denyCidrs`) |
 | `denyCidrs` | `string[]` | `[]` | Denied IPv4/IPv6 CIDR blocks or bare IPs (highest priority) |
 | `allowCidrs` | `string[]` | `[]` | Allowed IPv4/IPv6 CIDR blocks or bare IPs (overrides `blockPrivateNetworks` & `defaultDeny`, never overrides `denyCidrs`) |
-| `proxyUrl` | `string \| null` | `null` | Optional outbound HTTP/HTTPS proxy URL |
+| `proxyUrl` | `string \| null` | `null` | Optional outbound `http://` proxy URL (HTTPS proxy scheme is not supported) |
 
 **Pattern Syntax & Precedence**:
 - **Domain patterns**: Case-insensitive, trailing `.` ignored. Exact host (`"example.com"`) matches only that host; leading `*.` or `.` (`"*.example.com"` or `".example.com"`) matches both the apex domain and any subdomain.
@@ -435,7 +435,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 ### 4.5 `SessionExecRequest` & `NanocellExecOutput.meta_json`
 
 **Request (`req_json`)**:
-- `code`, `tier` (`"auto" | "ts" | "js" | "py" | "bash" | "l3"`), `args` (`string[]` forwarded to Bash `$1..$N` and L1 `argv`), `cwd`, `env`, `filename`
+- `code`, `runtime` (`"auto" | "ts" | "js" | "py" | "bash"`, omitting or passing `null` defaults to `"auto"`; unknown values or unknown request fields such as legacy `"tier"` return `NANOCELL_ERR_INVALID_ARG`), `args` (`string[]` forwarded to Bash `$1..$N` and QuickJS/Monty `argv`), `cwd`, `env`, `filename`
 - `timeoutMs` (`0` disables timeout, `null`/omitted defaults to `60000`), `memoryLimitBytes`, `maxOutputBytes`, `maxOpenHandles`
 - `atomic`, `rollbackOnNonZeroExit`, `captureOutput` (default `true`; set `false` when consuming purely via `on_output` stream callback)
 - `fsPolicyOverride` (optional `FsPolicyConfig` per §4.3, applied zero-copy to this execution only)
@@ -444,11 +444,11 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 - `monty`: `{ maxRecursionDepth?, inputsJson? }`
 
 **Metadata Result (`out_result.meta_json`)**:
-- `tier`, `exitCode`, `valueJson`, `error`
+- `runtime` (`"ts" | "js" | "py" | "bash"`), `exitCode`, `valueJson`, `error`
 - `stdoutTruncated`, `stderrTruncated`, `timedOut`, `aborted`, `durationMs`
 - `peakOpenHandles`, `leakedHandlesAfterTeardown`
 - `networkBlockedCount`, `networkBlockedTargets`
-- `escalationHint` (optional structured L1/L2 → L3 escalation diagnostic string)
+- `escalationHint` (optional structured **Core Sandbox** → **OS Sandbox** escalation diagnostic string, e.g. `"command-not-found"`, `"interpreter-unsupported"`, `"tool-unsupported"`, `"quickjs-unsupported"`, `"monty-unsupported"`)
 
 ### 4.6 `MountSpec` (`nanocell_session_mount` & `SessionConfig.mounts[]`)
 
@@ -499,15 +499,15 @@ Every audit callback payload is a tagged UTF-8 camelCase JSON object (`"kind"` +
 | `kind` | Fields |
 | :--- | :--- |
 | `"fs.denied"` | `ts`, `path`, `op`, `reason` |
-| `"exec.start"` | `ts`, `tier`, `cwd` |
-| `"exec.end"` | `ts`, `tier`, `exitCode`, `durationMs` |
-| `"exec.timeout"` | `ts`, `tier`, `timeoutMs`, `durationMs` |
-| `"exec.abort"` | `ts`, `tier`, `durationMs` |
+| `"exec.start"` | `ts`, `runtime`, `cwd` |
+| `"exec.end"` | `ts`, `runtime`, `exitCode`, `durationMs` |
+| `"exec.timeout"` | `ts`, `runtime`, `timeoutMs`, `durationMs` |
+| `"exec.abort"` | `ts`, `runtime`, `durationMs` |
 | `"tool.call"` | `ts`, `command`, `args`, `exitCode`, `durationMs` |
 | `"ptc.call"` | `ts`, `tool`, `ok`, `durationMs` |
 | `"mount.mounted"` | `ts`, `mountKind`, `guestPath`, `hostDir?`, `mode?` |
 | `"mount.unmounted"` | `ts`, `guestPath` |
-| `"network.blocked"` | `ts`, `tier`, `count`, `targets` |
+| `"network.blocked"` | `ts`, `runtime`, `count`, `targets` |
 
 ### 4.9 VFS, Snapshot & Overlay Return JSON Schemas
 
@@ -529,21 +529,22 @@ Every audit callback payload is a tagged UTF-8 camelCase JSON object (`"kind"` +
 
 - **Concurrent sessions**: Multiple `NanocellSessionHandle` instances share one `NanocellRuntimeHandle` safely across threads.
 - **Callback reentrancy**: During `nanocell_session_exec`, the engine acquires the VFS lock only for individual filesystem calls and **never holds `vfs` or `mount_root` locks while invoking host PTC, Staged, or Shell Command callbacks**. Hosts may safely call `nanocell_session_mount`, `nanocell_session_unmount`, `nanocell_session_list_mounts`, or `nanocell_session_vfs_*` directly from inside a host callback with zero deadlock risk.
-- **Recommended dynamic mount approval pattern**: Rather than hardcoding a fixed guest protocol, hosts that want agent-initiated host directory access register a **PTC Tool** (for L1) and/or a **Shell Command** (for L2) with their own schema (for instance, logical workspace identifiers instead of raw host paths). After host-side approval, the callback calls `nanocell_session_mount` (and `nanocell_session_set_fs_policy` when widening a default-deny policy) directly; subsequent statements in the same execution immediately observe both the newly mounted directory and live policy update.
+- **Recommended dynamic mount approval pattern**: Rather than hardcoding a fixed guest protocol, hosts that want agent-initiated host directory access register a **PTC Tool** (for QuickJS/Monty) and/or a **Shell Command** (for Bash) with their own schema (for instance, logical workspace identifiers instead of raw host paths). After host-side approval, the callback calls `nanocell_session_mount` (and `nanocell_session_set_fs_policy` when widening a default-deny policy) directly; subsequent statements in the same execution immediately observe both the newly mounted directory and live policy update.
 
 ---
 
 ## 6. Intentional Differences from the TypeScript SDK
 
-Hosts porting patterns from `@nanocell/core` should note these deliberate C-ABI v2 differences:
+Hosts porting patterns from `@nanocell/core` should note these deliberate C-ABI v3 differences:
 
-| Capability | TypeScript SDK (`@nanocell/core`) | C-ABI FFI v2 (`nanocell-ffi`) | Rationale |
+| Capability | TypeScript SDK (`@nanocell/core`) | C-ABI FFI v3 (`nanocell-ffi`) | Rationale |
 | :--- | :--- | :--- | :--- |
+| **OS Sandbox** outer layer | Built-in `os` routing to `@nanocell/runtime-wasm-os`, `NativeOsSandboxRuntime`, or `DockerRuntime` | Pure-Rust **Core Sandbox** only (`ts`, `js`, `py`, `bash`) + structured `escalationHint` | Non-Node hosts compose their own outer OS/container sandbox using `escalationHint` ([ADR 0004](./adr/0004-core-os-sandbox-model-and-ffi-v3.md)) |
 | Standalone VFS handles | Exports standalone `NativeVfs`, `OverlayVfs`, `MountVfs` | Session-centric only (`NanocellSessionHandle`) | Avoids cross-FFI dangling borrows & foreign-GC ordering bugs ([ADR 0001](./adr/0001-session-centric-ffi-aggregate.md)) |
 | Scoped policy views | `cell.withPolicy(policy)` returns a `NanocellPolicyView` | `nanocell_session_set_fs_policy` + `SessionExecRequest.fsPolicyOverride` | Flat handle graph; concurrent zero-copy per-exec policy isolation ([ADR 0003](./adr/0003-policy-override-over-view-handles.md)) |
 | Overlay target selection | Optional `guestPath` falls back to implicit `primary_mount` | Explicit `guest_path` required; rejects non-`cow` mounts | Prevents silent empty commits or wrong-mount writes when multiple overlays exist |
 | Agent mount approval | Built-in `onMountRequest`, `nanocell-mount`, `ptc.requestMount` | Composed by host via `session_mount` + PTC / Shell Command callbacks | Decouples mechanism from host approval UX and avoids exposing raw host paths to guests |
-| Custom `/dev/*` devices | `cell.registerDevice(path, spec)` callback bridge | Standard POSIX `/dev/*` + `devices.randomSeed` + `/dev/*` policy rules (`customDevices: false`) | Avoids stateful cross-FFI device descriptor tables in v2 while preserving additive extension points |
+| Custom `/dev/*` devices | `cell.registerDevice(path, spec)` callback bridge | Standard POSIX `/dev/*` + `devices.randomSeed` + `/dev/*` policy rules (`customDevices: false`) | Avoids stateful cross-FFI device descriptor tables in v3 while preserving additive extension points |
 | Low-level Inode handles | Exposed on `@nanocell/native` (`openInode`, etc.) | Excluded | Only needed by internal WASI/9p drivers; path-based range I/O covers host needs |
 | Named sandbox directory store | `sandbox-store.ts` (`~/.local/share/nanocell/sandboxes`) | Left to host / upper-layer SDK | Application-level directory layout policy rather than sandbox kernel primitive |
 | Staged External Tools | Not currently exposed on TS SDK | Built-in (`nanocell_session_staged_*`) | First-class Rust staging bridge for heavy external host binaries |

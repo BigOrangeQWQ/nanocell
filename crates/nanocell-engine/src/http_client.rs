@@ -1,8 +1,8 @@
-//! Shared policy-enforced HTTP/HTTPS client for Nanocell L1 runtimes (QuickJS & Monty).
+//! Shared policy-enforced HTTP/HTTPS client for Nanocell in-process runtimes (QuickJS & Monty).
 //!
 //! Reuses [`crate::net_policy::send_request_with_policy_tracked`] so every outbound hop
 //! (including redirects) is subject to the exact same `NetworkPolicy`, DNS pinning,
-//! IPv6 SSRF protection, proxy tunneling, and [`NetworkBlockTracker`] telemetry as L2 WASI HTTP.
+//! IPv6 SSRF protection, proxy tunneling, and [`NetworkBlockTracker`] telemetry as WASI HTTP.
 
 use std::fmt;
 use std::io::Read;
@@ -26,7 +26,7 @@ pub const MAX_HTTP_RESPONSE_BYTES_CAP: usize = 64 * 1024 * 1024;
 pub const DEFAULT_HTTP_MAX_REDIRECTS: u32 = 20;
 pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 30_000;
 
-/// Outbound HTTP request descriptor passed from L1 JS/Python runtimes.
+/// Outbound HTTP request descriptor passed from in-process JS/Python runtimes.
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub method: String,
@@ -56,7 +56,7 @@ impl Default for HttpRequest {
     }
 }
 
-/// Completed HTTP response returned to L1 runtimes.
+/// Completed HTTP response returned to in-process runtimes.
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,

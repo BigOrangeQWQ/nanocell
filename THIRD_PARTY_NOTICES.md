@@ -12,7 +12,7 @@ This repository bundles precompiled WebAssembly (WASI 0.3) components under `pac
 | --- | --- | --- | --- |
 | `brush.wasm` | [reubeno/brush](https://github.com/reubeno/brush) (`brush-core`, `brush-builtins`) | MIT | Built from a modified fork of `brush-core` with WASI 0.3 host-pipe splicing and Bash 5 fixes. Copyright (c) 2024 Reuben Olinsky. |
 | `coreutils.wasm` | [uutils/coreutils](https://github.com/uutils/coreutils) | MIT | 78-in-1 Rust GNU coreutils multicall binary. Copyright (c) uutils developers. |
-| `rg.wasm` | [BurntSushi/ripgrep](https://github.com/BurntSushi/ripgrep) | Unlicense OR MIT | Fast regex search tool (also backing the GNU `grep` adapter). Copyright (c) Andrew Gallant. |
+| `rg.wasm` | [BurntSushi/ripgrep](https://github.com/BurntSushi/ripgrep) | Unlicense OR MIT | Fast regex search tool. Copyright (c) Andrew Gallant. |
 | `sed.wasm` | [uutils/sed](https://github.com/uutils/sed) | MIT | Rust stream editor. Copyright (c) uutils developers. |
 | `diffutils.wasm` | [uutils/diffutils](https://github.com/uutils/diffutils) | MIT OR Apache-2.0 | Rust `diff` and `cmp` utilities. Copyright (c) uutils developers. |
 | `awk-rs.wasm` | Rust AWK (`awk-rs` / `uutils/awk`) | MIT OR Apache-2.0 | Rust AWK implementation compiled to WASI 0.3. |
@@ -20,6 +20,10 @@ This repository bundles precompiled WebAssembly (WASI 0.3) components under `pac
 | `find.wasm` | `nanocell-find` (uses [BurntSushi/ripgrep `globset`](https://github.com/BurntSushi/ripgrep) & [BurntSushi/walkdir](https://github.com/BurntSushi/walkdir)) | MIT (deps: Unlicense OR MIT) | Pure-Rust WASI 0.3 `find` utility. |
 | `tar.wasm` | `nanocell-tar` (uses [alexcrichton/tar-rs](https://github.com/alexcrichton/tar-rs) & [rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs)) | MIT (deps: MIT OR Apache-2.0) | Pure-Rust WASI 0.3 `tar` utility. |
 | `strings.wasm` | `nanocell-strings` | MIT | Pure-Rust WASI 0.3 `strings` utility. |
+| `curl.wasm` | `nanocell-curl` (`curl-wasi`, uses [rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs), [dropbox/rust-brotli](https://github.com/dropbox/rust-brotli), [KillingSpark/zstd-rs](https://github.com/KillingSpark/zstd-rs)) | MIT (deps: MIT / Apache-2.0 / BSD-3-Clause) | Pure-Rust WASI 0.3 `curl`-compatible HTTP client over `wasi:http/client`. |
+| `wget.wasm` | `nanocell-curl` (`wget-wasi` frontend) | MIT (deps: MIT / Apache-2.0 / BSD-3-Clause) | Pure-Rust WASI 0.3 `wget`-compatible HTTP client sharing `nanocell-curl`. |
+| `xh.wasm` | `nanocell-xh` (`xh-wasi`) | MIT (deps: MIT / Apache-2.0 / BSD-3-Clause) | Pure-Rust WASI 0.3 HTTPie-style (`xh`/`http`/`https`) HTTP client reusing `nanocell-curl`. |
+| `git.wasm` | `nanocell-git` (uses [GitoxideLabs/gitoxide](https://github.com/GitoxideLabs/gitoxide) `gix`) | MIT (deps: MIT OR Apache-2.0) | Pure-Rust WASI 0.3 read-only Git client (`status`, `log`, `diff`, `show`, `blame`, `grep`, etc.). |
 
 ---
 
@@ -27,14 +31,14 @@ This repository bundles precompiled WebAssembly (WASI 0.3) components under `pac
 
 | Project | License | Usage in `nanocell` |
 | --- | --- | --- |
-| [bytecodealliance/wasmtime](https://github.com/bytecodealliance/wasmtime) (`wasmtime`, `wasmtime-wasi`) | Apache-2.0 WITH LLVM-exception | L2 WASI 0.3 WebAssembly runtime, Cranelift AOT compiler, PoolingAllocator, epoch preemption. |
+| [bytecodealliance/wasmtime](https://github.com/bytecodealliance/wasmtime) (`wasmtime`, `wasmtime-wasi`) | Apache-2.0 WITH LLVM-exception | Core Sandbox WASI 0.3 WebAssembly runtime, Cranelift AOT compiler, PoolingAllocator, epoch preemption. |
 | [napi-rs/napi-rs](https://github.com/napi-rs/napi-rs) (`napi`, `napi-derive`, `napi-build`) | MIT | Zero-copy Node.js N-API v3 bindings (`crates/nanocell-napi`). |
 | [rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) & [SQLite](https://www.sqlite.org/copyright.html) | MIT (SQLite: Public Domain) | Embedded SQLite VFS with CAS deduplication, snapshots, and CoW overlay. |
 | [tokio-rs/tokio](https://github.com/tokio-rs/tokio) | MIT | Async runtime driving concurrent WASI 0.3 pipelines and host pipes. |
-| [DelSkayn/rquickjs](https://github.com/DelSkayn/rquickjs) & [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) | MIT | Native in-process L1 JavaScript/TypeScript sandbox inside `crates/nanocell-core` / `crates/nanocell-napi`. |
-| [oxc-project/oxc](https://github.com/oxc-project/oxc) (`oxc_parser`, `oxc_semantic`, `oxc_transformer`, `oxc_codegen`) | MIT | Native Rust TypeScript type stripping inside `crates/nanocell-napi`. |
-| [pydantic/monty](https://github.com/pydantic/monty) (`monty`, `monty-types`) | MIT AND Python-2.0.1 | Native in-process L1 Python 3 sandbox inside `crates/nanocell-core` / `crates/nanocell-napi`. |
-| [astral-sh/ruff](https://github.com/astral-sh/ruff) (`ruff_python_parser`, `ruff_python_ast`, `ruff_python_codegen`) | MIT | Transitive parser dependency of `monty`. |
+| [DelSkayn/rquickjs](https://github.com/DelSkayn/rquickjs) & [QuickJS-NG](https://quickjs-ng.github.io/quickjs/) | MIT | Native in-process Core Sandbox JavaScript/TypeScript engine inside `crates/nanocell-core` / `crates/nanocell-napi`. |
+| [oxc-project/oxc](https://github.com/oxc-project/oxc) (`oxc_parser`, `oxc_semantic`, `oxc_transformer`, `oxc_codegen`) | MIT | Native Rust TypeScript type stripping and ESM detection inside `crates/nanocell-core`. |
+| [pydantic/monty](https://github.com/pydantic/monty) (`monty`, `monty-types`) | MIT AND Python-2.0.1 | Native in-process Core Sandbox Python 3 engine inside `crates/nanocell-core` / `crates/nanocell-napi`. |
+| [astral-sh/ruff](https://github.com/astral-sh/ruff) (`ruff_python_parser`, `ruff_python_ast`, `ruff_python_codegen`) | MIT | Direct Python AST parser dependency of `crates/nanocell-core` (and transitive dependency of `monty`). |
 
 ### Weak Copyleft / Dual-Licensed Transitive Rust Crates
 - `option-ext` (`MPL-2.0`): Used unmodified as a transitive Cargo dependency.
@@ -47,7 +51,7 @@ This repository bundles precompiled WebAssembly (WASI 0.3) components under `pac
 
 | Package | License | Notes |
 | --- | --- | --- |
-| `unkernel` (optional L3 via `@nanocell/runtime-wasm-os`) | MIT AND GPL-2.0-only | **Not bundled** in this repository. Installed separately by users who opt in to L3 Wasm-Linux execution. Its Linux kernel image is subject to `GPL-2.0-only`. |
+| `unkernel` (optional OS Sandbox via `@nanocell/runtime-wasm-os`) | MIT AND GPL-2.0-only | **Not bundled** in this repository. Installed separately by users who opt in to OS Sandbox Wasm-Linux execution. Its Linux kernel image is subject to `GPL-2.0-only`. |
 
 ---
 

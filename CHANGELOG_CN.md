@@ -8,6 +8,29 @@
 
 ### BREAKINGCHANGE:
 
+- **BREAKINGCHANGE: 全仓库统一迁移至两层沙箱架构命名（`Core Sandbox` / `OS Sandbox`），彻底移除历史 `L1` / `L2` / `L3` 与 `tier` 标识**：
+  - **两层架构语义**：原进程内 JS/TS（QuickJS-NG + Oxc）、Python 3（Monty）与 Wasmtime WASI 0.3 Shell/工具箱统一为 **Core Sandbox (`core`)**；原可选外层 Linux/宿主机 OS 沙箱统一为 **OS Sandbox (`os`)**（见 `GLOSSARY.md` 与 `docs/adr/0004-core-os-sandbox-model-and-ffi-v3.md`）。
+  - **TypeScript SDK (`@nanocell/core`) 迁移**：
+    - `createNanocell({ l3 })` → `createNanocell({ os })`；`cell.l3Available` → `cell.osAvailable`；`cell.l3Booted` → `cell.osBooted`；`cell.getL3()` → `cell.getOsSandbox()`；`cell.l1` / `cell.l2` → `cell.js` / `cell.bash`。
+    - `cell.exec(code, { tier, fallbackToL3 })` → `cell.exec(code, { runtime, fallbackToOs })`（`runtime` 取值 `'auto' | 'ts' | 'js' | 'py' | 'bash' | 'os'`）；返回值 `res.tier` → `res.runtime`。
+    - 路由与加载器导出：`selectShellTier` → `selectShellRuntime`，`L3UnavailableError` → `OsSandboxUnavailableError`，`loadL3Runtime` / `resolveL3Backend` / `isL3PackageAvailable` / `isL3RuntimeInstance` → `loadOsSandboxRuntime` / `resolveOsSandboxBackend` / `isOsSandboxPackageAvailable` / `isOsSandboxRuntimeInstance`，`OsSandboxRuntime` → `NativeOsSandboxRuntime`（`NativeOsSandboxRuntimeOptions`）；内联路由指令 `#!l2` / `#!l3` → `#!core` / `#!os`。
+    - 虚拟 `/usr/bin/<cmd>` 存根头注释更新为 `# runtime: core` / `# runtime: os` / `# runtime: core, os`；只读 `git.wasm` 升级前缀更新为 `nanocell-git: unsupported in read-only mode (requires OS Sandbox):`。
+  - **CLI (`nanocell`)、`config.toml` 与环境变量迁移**：
+    - `--tier <auto|l1|py|l2|l3>` → `--runtime <auto|ts|js|py|bash|os>`；`--no-l3` → `--no-os`；`--l3-backend` → `--os-backend`。
+    - `config.toml` / `nanocell.toml` 统一迁移为 `runtime` 与 `[os]`（移除 `tier` 与 `[l3]`）。
+    - `NANOCELL_NO_L3` → `NANOCELL_NO_OS`；`NANOCELL_L3_DISTRO` → `NANOCELL_OS_DISTRO`；`@nanocell/runtime-wasm-os` 缓存前缀 `~/.cache/nanocell/l3/` 迁至 `~/.cache/nanocell/os/`。
+  - **Rust / N-API 导出迁移**：`nanocell_core::ExecTier` → `ExecRuntime`（`Auto | Ts | Js | Py | Bash`）；`nanocell_engine::L2_NATIVE_BUILTIN_COMMANDS` / `L2_WASM_TOOLBOX_COMMANDS` → `NATIVE_BUILTIN_COMMANDS` / `WASM_TOOLBOX_COMMANDS`；`@nanocell/native` 的 `getL2ToolboxMetadata()` → `getToolboxMetadata()`。
+
+- **BREAKINGCHANGE: `crates/nanocell-ffi` C-ABI 升级至 v3（`NANOCELL_FFI_ABI_VERSION = 3`，66 个导出函数签名不变，详见 `docs/ffi-abi-v3.zh-CN.md`）**：
+  - `nanocell_ffi_abi_version()` 返回值由 `2` 升级为 `3`。
+  - `nanocell_ffi_capabilities_json()` 移除 `"l3Available"` 字段，将 `"tiers"` 重命名为 `"runtimes"`（`["ts", "js", "py", "bash"]`）。
+  - `SessionExecRequest`、`NanocellExecOutput.meta_json` 与 `SessionAuditEvent` 中 `"tier"` 统一重命名为 `"runtime"`；`SessionExecRequest` 启用 `#[serde(deny_unknown_fields)]` 严格拒绝遗留 `"tier"` 及非法值并返回 `NANOCELL_ERR_INVALID_ARG`（`"runtime": null` 默认回落 `"auto"`）。
+  - 发布压缩包 `nanocell-ffi-<ver>-<platform>.{tar.gz,zip}` 内置 `include/nanocell_ffi.h` 与中英双语 `docs/ffi-abi-v3{,.zh-CN}.md`，GitHub Release 顶层附带独立 `nanocell_ffi.h`。
+
+- **BREAKINGCHANGE: 单一主线发布构建与 Release 产物矩阵收敛（详见 `docs/adr/0005-single-profile-release-architecture.md`）**：
+  - `[profile.release]` 统一升级为 `opt-level = 3` + Fat LTO（`lto = true`）+ `codegen-units = 1` + `strip = "symbols"`（保留 `panic = "unwind"` 以确保 FFI `catch_unwind` 安全），移除 `[profile.release-min]`、`--minify` 与 `@nanocell/lite-core` / `@nanocell/native-min-*`；全部 15 个基础 `.wasm` 组件在提交前统一经 `wasm-opt -Os` 优化。
+  - GitHub Release 产物收敛为精确 10 文件矩阵（4 平台 FFI 归档 + Windows `.pdb` 符号包 + 独立 `nanocell_ffi.h` + 3 个平台无关 `nanocell-toolbox-<ver>` 文件 + `SHA256SUMS.txt`）；`.github/workflows/l2-toolbox.yml` 升级为 `.github/workflows/toolbox.yml`。
+
 - **BREAKINGCHANGE: 遵循 XDG Base Directory 规范拆分 CLI 配置、持久化沙箱数据、运行状态与 AOT 缓存目录**：
   - CLI 持久化沙箱目录由 `~/.nanocell/sandboxes/<name>/` 迁至 `$XDG_DATA_HOME/nanocell/sandboxes/<name>/`（默认 `~/.local/share/nanocell/sandboxes/<name>/`）；`active-sandbox` 状态文件迁至 `$XDG_STATE_HOME/nanocell/active-sandbox`（默认 `~/.local/state/nanocell/active-sandbox`）。
   - 用户级配置位于 `$XDG_CONFIG_HOME/nanocell/config.toml`（默认 `~/.config/nanocell/config.toml`）；Wasmtime 默认 AOT 缓存目录由 `/tmp/nanocell-<uid>/aot-cache` 迁至 `$XDG_CACHE_HOME/nanocell/aot`（默认 `~/.cache/nanocell/aot`，与 `~/.cache/nanocell/l3/` 统一归入缓存目录）。
@@ -169,6 +192,11 @@
     - `crates/nanocell-engine`：将 `bc` 拆为独立 `wasi/bc`（`bc.wasm`，247 KiB），将 `zip`/`unzip`/`gzip`/`gunzip`/`zcat` 并入 `wasi/archive`（`archive.wasm`），宿主二进制彻底卸载 `zip` 与 `bigdecimal` 依赖；统一 `BuiltinErr`/`Result`、`BuiltinIo`、`define_native_builtins!`、`normalize_cli_args` 与 VFS 遍历/路径/编码共享辅助；用 `wasmtime_wasi_http::io::TokioIo` 替换 `HyperTokioIo`（删 2 处 `unsafe`）、`url::Url` 替手写重定向解析、`wasmparser` 替手写 custom section 解析、`jiff` 原生 `%N` 与 `O(1)` 工作日算法、`memchr` 加速 `grep`；收拢 `fs_p3.rs` 流适配器与目标路由，统一 `BrushState`/`ChildState` 构建（顺带修复 `run_shell_builtin` 漏设 `single_root_preopen`），并将 `xargs`/`env`/`which`/`chmod`/`rev` 迁至 `lexopt`。
     - `crates/nanocell-curl` 与 `crates/nanocell-xh`：`wget` CLI 迁至 `lexopt` 并直接内嵌 `options::Config`；`options.rs` 与 `xh` 宏驱动 `lexopt`；宿主专用 `transport.rs` 改用零依赖 `httparse`（对 `.wasm` 零字节增量）；用 `httpdate` 替代 `time` 解析特性并移除未用的 `mime`/`serde_json`；统一流式 HTTP 头、单趟 URL glob、`cli_main` 入口与共享 multipart/Basic auth；去除 `wasi_transport.rs` 请求体拷贝与多余 `HashSet`；优化 `xh` 参数切分（`O(n)`）与原地 JSON 键排序。
     - `wasi/*` Guest 组件：`wasi/git`（总计精简 41.7%）切换为原生 `gix-diff`（`diff_tree_to_tree`）、`gix-status`（stat-cache）、`rev_parse`/`prefix`/`branch_remote_tracking_ref_name`/`commit.message()`、`RegexSet`、22 子命令 `lexopt` 与惰性 `for-each-ref`；`wasi/archive` 统一 entry visitor、流式 `.tar.*`、吸收 `zip`/`unzip`/`gzip`/`gunzip`/`zcat` 并消除双份 `lzma-rust2`/`miniz_oxide` 编解码器；`wasi/find` 用轻量 `wildmatch` 替换 `globset`（`find.wasm` 530 KiB → 122 KiB）；`wasi/jaq` 收拢单态化与 `ExecCtx`；`wasi/office` 引入声明式 `parse_cli!`、复用 `lopdf 0.48` 内置 API / `mail-builder` / `calcard` / `png` 与 OOXML/WIT 公共层并拆分 `html` 特性解耦 `email`；统一 release 体积配置并重编压缩全部 `.wasm` 产物与清单摘要。
+
+  - **零非测试 `.unwrap()` 门禁与边界加固**：
+    - 全面消除工作区全部第一方 Rust crate（`nanocell-vfs`、`nanocell-engine`、`nanocell-core`、`nanocell-ffi`、`nanocell-napi`、`nanocell-curl`、`nanocell-xh`）与 `wasi/git` 中的非测试 `.unwrap()` 调用，统一改用类型化错误传播（`lock_vfs`、`node`/`node_mut`）与中毒恢复锁辅助（`lock_or_recover` / `read_or_recover` / `write_or_recover`），并在 `.github/workflows/ci.yml` 新增 `cargo clippy --workspace --lib --bins --no-deps -- -A clippy::all -D clippy::unwrap_used` 强制门禁。
+    - 加固 SDK/CLI/N-API 边界校验：`@nanocell/native` 正式声明 `@nanocell/toolbox` 依赖并直接解析 `WASM_DIR`，N-API VFS 锁去重复用 `SharedVfsHandle`，修复纯流式 Bash（`captureOutput: false`）保留 `escalationHint`、`parse_inline_shebang` 正确处理 `#!/usr/bin/env os` 与 `#!/usr/bin/core`、`#!os`/`#!core` 词边界、CLI 参数校验（未知参数、`--cwd`/`--timeout`/`--mem`、`runtime`/`os.backend`）、`-f` `.tsx` 推断、显式 `--runtime` 优先级及 `ts`/`js`/`py` 的 JSPI 引导。
+    - 新增零 pnpm N-API 冒烟脚本 `scripts/test-napi-smoke.mjs` 及架构决策文档 `docs/adr/0004-core-os-sandbox-model-and-ffi-v3.md`、`docs/adr/0005-single-profile-release-architecture.md`。
 
 ### Fixed
 

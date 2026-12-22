@@ -617,7 +617,7 @@ fn search_vfs_file(
     out_buf: &mut Vec<u8>,
     err_buf: &mut Vec<u8>,
 ) -> bool {
-    let read_res = ctx.vfs.lock().unwrap().read_file(vfs_path);
+    let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(vfs_path));
     match read_res {
         Ok(data) => search_buffer(&data, display_name, re, opts, show_filename, state, out_buf),
         Err(e) => {
@@ -701,13 +701,15 @@ async fn run_grep_inner(
             b
         } else {
             let full = resolve_path(&ctx.cwd, &pf);
-            ctx.vfs.lock().unwrap().read_file(&full).map_err(|e| {
-                if opts.no_messages {
-                    BuiltinErr::raw(2, "")
-                } else {
-                    BuiltinErr::code(2, format!("{pf}: {}", e.message))
-                }
-            })?
+            crate::lock_vfs(&ctx.vfs)
+                .and_then(|mut g| g.read_file(&full))
+                .map_err(|e| {
+                    if opts.no_messages {
+                        BuiltinErr::raw(2, "")
+                    } else {
+                        BuiltinErr::code(2, format!("{pf}: {}", e.message))
+                    }
+                })?
         };
         let text = String::from_utf8_lossy(&bytes);
         let trimmed = text.strip_suffix('\n').unwrap_or(&text);
@@ -795,7 +797,7 @@ async fn run_grep_inner(
         }
 
         let full = resolve_path(&ctx.cwd, op);
-        let stat_res = ctx.vfs.lock().unwrap().stat(&full);
+        let stat_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
         match stat_res {
             Err(e) => {
                 state.had_error = true;
@@ -822,10 +824,8 @@ async fn run_grep_inner(
                             return Ok(124);
                         }
                         let visit_key = if opts.dereference_recursive {
-                            ctx.vfs
-                                .lock()
-                                .unwrap()
-                                .realpath(&dir_vfs)
+                            crate::lock_vfs(&ctx.vfs)
+                                .and_then(|mut g| g.realpath(&dir_vfs))
                                 .unwrap_or_else(|_| dir_vfs.clone())
                         } else {
                             dir_vfs.clone()
@@ -853,15 +853,15 @@ async fn run_grep_inner(
                             let child_disp = join_child_path(&dir_disp, &entry.name);
                             let ftype = if entry.file_type == FileType::Symlink {
                                 if opts.dereference_recursive {
-                                    ctx.vfs
-                                        .lock()
-                                        .unwrap()
-                                        .stat(&child_vfs)
+                                    crate::lock_vfs(&ctx.vfs)
+                                        .and_then(|mut g| g.stat(&child_vfs))
                                         .map(|s| s.file_type)
                                         .unwrap_or(FileType::Symlink)
                                 } else {
                                     // `-r` does not follow symlinked directories, but follows symlinked files.
-                                    match ctx.vfs.lock().unwrap().stat(&child_vfs) {
+                                    match crate::lock_vfs(&ctx.vfs)
+                                        .and_then(|mut g| g.stat(&child_vfs))
+                                    {
                                         Ok(s) if s.file_type == FileType::File => FileType::File,
                                         _ => continue,
                                     }

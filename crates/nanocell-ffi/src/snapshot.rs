@@ -9,7 +9,7 @@ use crate::session::NanocellSessionHandle;
 use crate::{NANOCELL_TX_BEGIN, NANOCELL_TX_COMMIT, NANOCELL_TX_ROLLBACK};
 
 /// Creates a composite snapshot across the session's root VFS and tracked writable mounts
-/// (excluding virtual mounts and `/host`), returning `SnapshotInfo` JSON.
+/// (excluding virtual mounts and alias mounts), returning `SnapshotInfo` JSON.
 ///
 /// # Safety
 /// `session` must be a live handle; `(label_ptr, label_len)` readable when `label_len > 0`;

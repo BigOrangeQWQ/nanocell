@@ -307,14 +307,13 @@ pub(crate) async fn run_file(
             detect_bytes(&bytes)
         } else {
             let full = resolve_path(&ctx.cwd, f);
-            let st_res = {
-                let mut vfs = ctx.vfs.lock().unwrap();
+            let st_res = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| {
                 if dereference {
                     vfs.stat(&full)
                 } else {
                     vfs.lstat(&full)
                 }
-            };
+            });
             match st_res {
                 Err(e) => {
                     had_err = true;
@@ -324,15 +323,14 @@ pub(crate) async fn run_file(
                 Ok(st) => match st.file_type {
                     FileType::Dir => FileDetection::binary("directory", "inode/directory"),
                     FileType::Symlink => {
-                        let target = ctx
-                            .vfs
-                            .lock()
-                            .unwrap()
-                            .readlink(&full)
+                        let target = crate::lock_vfs(&ctx.vfs)
+                            .and_then(|mut g| g.readlink(&full))
                             .unwrap_or_else(|_| "?".to_string());
                         FileDetection::binary(format!("symbolic link to {target}"), "inode/symlink")
                     }
-                    FileType::File => match ctx.vfs.lock().unwrap().read_file(&full) {
+                    FileType::File => match crate::lock_vfs(&ctx.vfs)
+                        .and_then(|mut g| g.read_file(&full))
+                    {
                         Ok(bytes) => detect_bytes(&bytes),
                         Err(e) => {
                             had_err = true;

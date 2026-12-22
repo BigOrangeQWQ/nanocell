@@ -1,5 +1,5 @@
 //! Bridge connecting `nanocell_engine::WitPtcComponent` into `nanocell_core`'s PTC registry,
-//! virtual `~/nanocell/tools/*.{d.ts,pyi}` catalog, and L1 QuickJS / Monty execution loop.
+//! virtual `~/nanocell/tools/*.{d.ts,pyi}` catalog, and Core Sandbox QuickJS / Monty execution loop.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};

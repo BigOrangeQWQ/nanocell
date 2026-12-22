@@ -181,7 +181,8 @@ pub struct ExecOptions {
     /// Optional per-execution native command overrides (`Some(handler)` overrides `EngineRegistry`;
     /// `None` masks the registry entry so dispatch falls through to `host_handler` or `ENOENT`).
     pub native_commands: HashMap<String, Option<NativeCommandHandler>>,
-    /// Allow L2 HTTP components (`curl.wasm`) to send outgoing `wasi:http` requests. Default: `true`.
+    /// Allow WASI HTTP components (`curl.wasm`, `wget.wasm`, `xh.wasm`) to send outgoing
+    /// `wasi:http` requests. Default: `true`.
     pub allow_network: bool,
     /// Optional granular network access control policy (CIDR/domain allow & deny + proxy).
     /// When `Some`, supersedes `allow_network`.
@@ -379,8 +380,8 @@ impl NanocellEngine {
     ) -> Result<Vec<AotLoadStats>> {
         let brush_path = wasm_dir.join("brush.wasm");
         if brush_path.exists() {
-            *self.brush_wasm_path.write().unwrap() = Some(brush_path);
-            *self.brush_pre.write().unwrap() = None;
+            *crate::write_or_recover(&self.brush_wasm_path) = Some(brush_path);
+            *crate::write_or_recover(&self.brush_pre) = None;
         }
         self.registry.register_default_toolbox_filtered(wasm_dir, disabled)
     }
@@ -390,28 +391,25 @@ impl NanocellEngine {
             self.cache
                 .load_from_file(&self.engine, "brush", brush_wasm_path)?;
         let pre = Arc::new(CommandPre::new(self.brush_linker.instantiate_pre(&comp)?)?);
-        *self.brush_wasm_path.write().unwrap() = Some(brush_wasm_path.to_path_buf());
-        *self.brush_pre.write().unwrap() = Some(pre);
+        *crate::write_or_recover(&self.brush_wasm_path) = Some(brush_wasm_path.to_path_buf());
+        *crate::write_or_recover(&self.brush_pre) = Some(pre);
         Ok(stats)
     }
 
     fn get_or_load_brush(&self) -> Result<Arc<CommandPre<BrushState>>> {
-        if let Some(pre) = self.brush_pre.read().unwrap().clone() {
+        if let Some(pre) = crate::read_or_recover(&self.brush_pre).clone() {
             return Ok(pre);
         }
-        let _guard = self.brush_init_lock.lock().unwrap();
-        if let Some(pre) = self.brush_pre.read().unwrap().clone() {
+        let _guard = crate::lock_or_recover(&self.brush_init_lock);
+        if let Some(pre) = crate::read_or_recover(&self.brush_pre).clone() {
             return Ok(pre);
         }
-        let path = self
-            .brush_wasm_path
-            .read()
-            .unwrap()
+        let path = crate::read_or_recover(&self.brush_wasm_path)
             .clone()
             .ok_or_else(|| wasmtime::format_err!("brush.wasm not loaded in NanocellEngine"))?;
         let (comp, _stats) = self.cache.load_from_file(&self.engine, "brush", &path)?;
         let pre = Arc::new(CommandPre::new(self.brush_linker.instantiate_pre(&comp)?)?);
-        *self.brush_pre.write().unwrap() = Some(Arc::clone(&pre));
+        *crate::write_or_recover(&self.brush_pre) = Some(Arc::clone(&pre));
         Ok(pre)
     }
 
@@ -491,7 +489,8 @@ impl NanocellEngine {
 
         // Optional atomic snapshot before execution
         let snap_id = if opts.atomic {
-            let mut g = vfs.lock().unwrap();
+            let mut g = crate::lock_vfs(&vfs)
+                .map_err(|e| wasmtime::format_err!("atomic snapshot failed: {e}"))?;
             Some(
                 g.snapshot(Some("__nanocell_atomic_exec"))
                     .map_err(|e| wasmtime::format_err!("atomic snapshot failed: {e}"))?
@@ -623,11 +622,12 @@ impl NanocellEngine {
                 || aborted
                 || run_err.is_some()
                 || (opts.rollback_on_non_zero_exit && exit_code != 0);
-            let mut g = vfs.lock().unwrap();
-            if should_rollback {
-                let _ = g.rollback(&sid);
+            if let Ok(mut g) = crate::lock_vfs(&vfs) {
+                if should_rollback {
+                    let _ = g.rollback(&sid);
+                }
+                let _ = g.delete_snapshot(&sid);
             }
-            let _ = g.delete_snapshot(&sid);
         }
 
         let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -661,7 +661,7 @@ impl NanocellEngine {
         let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
         let escalation_hint = if exit_code != 0 && !timed_out && !aborted {
             let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
-            crate::escalation::detect_l2_escalation_hint(exit_code, &stderr_lossy)
+            crate::escalation::detect_shell_escalation_hint(exit_code, &stderr_lossy)
         } else {
             None
         };
@@ -686,7 +686,7 @@ impl NanocellEngine {
     }
 
     /// Load, link, and reflect a WASI 0.3 `.wasm` component file exposing custom WIT
-    /// interfaces for L1 PTC (including dual-export CLI+WIT components).
+    /// interfaces for Core Sandbox PTC (including dual-export CLI+WIT components).
     pub fn load_wit_ptc_file(
         &self,
         wasm_path: &Path,
@@ -698,7 +698,7 @@ impl NanocellEngine {
     }
 
     /// Load, link, and reflect an in-memory WASI 0.3 `.wasm` component exposing custom WIT
-    /// interfaces for L1 PTC.
+    /// interfaces for Core Sandbox PTC.
     pub fn load_wit_ptc_bytes(
         &self,
         wasm_bytes: &[u8],
@@ -732,7 +732,7 @@ impl NanocellEngine {
         .await
     }
 
-    /// Zero-JSON raw [`wasmtime::component::Val`] invocation fast path for direct L1 integration.
+    /// Zero-JSON raw [`wasmtime::component::Val`] invocation fast path for direct Core Sandbox integration.
     pub async fn invoke_wit_ptc_vals(
         &self,
         comp: &crate::wit_ptc::WitPtcComponent,
@@ -788,18 +788,18 @@ const SHELL_INTERPRETERS: &[&str] = &[
 ];
 
 /// Parse the first-line `#!` interpreter of an inline script (resolving `/usr/bin/env [-S] cmd`).
-/// Returns `None` when there is no shebang, or for Nanocell's tier directives (`#!l2`, `#!l3`).
+/// Returns `None` when there is no shebang, or for Nanocell's exact runtime directives (`#!core`, `#!os`).
 pub fn parse_inline_shebang(script: &str) -> Option<(String, Vec<String>)> {
     let rest = script.strip_prefix("#!")?;
     let first_line = match rest.find('\n') {
         Some(idx) => &rest[..idx],
         None => rest,
     };
-    let (command, args) = crate::process::parse_shebang_line(first_line.trim())?;
-    if command == "l2" || command == "l3" {
+    let trimmed = first_line.trim();
+    if matches!(trimmed, "core" | "os") {
         return None;
     }
-    Some((command, args))
+    crate::process::parse_shebang_line(trimmed)
 }
 
 /// If `script` starts with a shebang for a non-shell interpreter (e.g. `#!/usr/bin/env python3`),
@@ -837,9 +837,21 @@ mod shebang_tests {
     use super::*;
 
     #[test]
-    fn parses_inline_shebang_and_ignores_tier_directives_and_shells() {
-        assert_eq!(parse_inline_shebang("#!l3\nls"), None);
-        assert_eq!(parse_inline_shebang("#!l2\nls"), None);
+    fn parses_inline_shebang_and_ignores_runtime_directives_and_shells() {
+        assert_eq!(parse_inline_shebang("#!os\nls"), None);
+        assert_eq!(parse_inline_shebang("#!core\nls"), None);
+        assert_eq!(
+            parse_inline_shebang("#!/usr/bin/env os\nx"),
+            Some(("os".to_string(), Vec::new()))
+        );
+        assert_eq!(
+            parse_inline_shebang("#!/usr/bin/core\nx"),
+            Some(("core".to_string(), Vec::new()))
+        );
+        assert_eq!(
+            parse_inline_shebang("#!osascript\nx"),
+            Some(("osascript".to_string(), Vec::new()))
+        );
         assert_eq!(parse_inline_shebang("echo #!/bin/sh"), None);
         assert_eq!(
             parse_inline_shebang("#!/usr/bin/env -S python3 -u\nx"),
