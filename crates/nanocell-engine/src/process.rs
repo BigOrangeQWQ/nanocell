@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use lexopt::prelude::*;
 use nanocell_vfs::{FileType, VirtualDeviceRegistry, join_path, normalize_path};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -10,7 +11,7 @@ use wasmtime::{Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-use crate::builtins::run_native_builtin;
+use crate::builtins::{lexopt_next_str, lexopt_val_str, run_native_builtin};
 use crate::builtins_grep::run_grep_builtin;
 use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo, SharedVfs};
 use crate::grep_adapter::run_rg_wrapper;
@@ -37,6 +38,16 @@ pub mod bindings {
 }
 
 use bindings::nanocell::host::process::{self, FdMode, ReadResult, SpawnRequest};
+
+impl From<PipeReadState> for ReadResult {
+    fn from(state: PipeReadState) -> Self {
+        match state {
+            PipeReadState::Data(d) => Self::Data(d),
+            PipeReadState::Pending => Self::Pending,
+            PipeReadState::Eof => Self::Eof,
+        }
+    }
+}
 
 pub struct HostPipeEntry {
     pub pipe: BytePipe,
@@ -355,713 +366,1072 @@ fn resolve_shebang_program(
 
 const MAX_SHELL_DEPTH: usize = 16;
 
-fn shell_single_quote(value: &str) -> String {
+pub(crate) fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn resolve_binary_spec(
-    registry: &EngineRegistry,
-    native_commands: &HashMap<String, Option<NativeCommandHandler>>,
-    cmd_name: &str,
-) -> Option<BinarySpec> {
-    if let Some(override_spec) = native_commands.get(cmd_name) {
-        return override_spec.as_ref().map(|handler| BinarySpec::NativeCommand {
-            handler: Arc::clone(handler),
-            name: cmd_name.to_string(),
-        });
-    }
-    registry.get(cmd_name)
+fn drain_raw_args(parser: &mut lexopt::Parser) -> Vec<String> {
+    parser
+        .raw_args()
+        .map(|raw| raw.filter_map(|v| lexopt_val_str(v).ok()).collect())
+        .unwrap_or_default()
 }
 
-async fn run_which_builtin(
-    registry: &EngineRegistry,
-    native_commands: &HashMap<String, Option<NativeCommandHandler>>,
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
-    let mut show_all = false;
-    let mut silent = false;
-    let mut targets: Vec<String> = Vec::new();
-    let mut end_opts = false;
+struct SpawnIo {
+    stdin: BytePipe,
+    stdout: BytePipe,
+    stderr: BytePipe,
+    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
+    has_stdin: bool,
+    stdin_was_spliced: bool,
+}
 
-    for a in args {
-        if !end_opts && a == "--" {
-            end_opts = true;
-            continue;
+#[derive(Clone)]
+struct ProcessDispatcher {
+    registry: Arc<EngineRegistry>,
+    brush_pre: Arc<CommandPre<BrushState>>,
+    host_handler: Option<HostCommandHandler>,
+    native_commands: Arc<HashMap<String, Option<NativeCommandHandler>>>,
+    shell_depth: usize,
+}
+
+impl ProcessDispatcher {
+    fn from_brush_state(state: &BrushState) -> Self {
+        Self {
+            registry: Arc::clone(&state.registry),
+            brush_pre: Arc::clone(&state.brush_pre),
+            host_handler: state.host_handler.clone(),
+            native_commands: Arc::clone(&state.native_commands),
+            shell_depth: state.shell_depth,
         }
-        if !end_opts && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'a' => show_all = true,
-                    's' => silent = true,
-                    other => {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("which: illegal option -- {other}\n").as_bytes(),
-                            )
-                            .await;
-                        return 2;
+    }
+
+    fn resolve(&self, cmd_name: &str) -> Option<BinarySpec> {
+        if let Some(override_spec) = self.native_commands.get(cmd_name) {
+            return override_spec.as_ref().map(|handler| BinarySpec::NativeCommand {
+                handler: Arc::clone(handler),
+                name: cmd_name.to_string(),
+            });
+        }
+        self.registry.get(cmd_name)
+    }
+
+    async fn run_host_fallback(
+        &self,
+        req: HostCommandRequest,
+        stdout_pipe: &BytePipe,
+        stderr_pipe: &BytePipe,
+        not_found_msg: &str,
+    ) -> i32 {
+        if let Some(handler) = &self.host_handler
+            && let Some(resp) = handler(req).await
+        {
+            if !resp.stdout.is_empty() {
+                let _ = stdout_pipe.write_all_async(&resp.stdout).await;
+            }
+            if !resp.stderr.is_empty() {
+                let _ = stderr_pipe.write_all_async(&resp.stderr).await;
+            }
+            return resp.exit_code;
+        }
+        let _ = stderr_pipe.write_all_async(not_found_msg.as_bytes()).await;
+        127
+    }
+
+    async fn run_which_builtin(
+        &self,
+        ctx: &ChildRunContext,
+        args: &[String],
+        stdout_pipe: &BytePipe,
+        stderr_pipe: &BytePipe,
+    ) -> i32 {
+        let mut show_all = false;
+        let mut silent = false;
+        let mut targets: Vec<String> = Vec::new();
+        let mut parser = lexopt::Parser::from_args(args);
+
+        loop {
+            match parser.next() {
+                Ok(None) => break,
+                Ok(Some(Short('a'))) => show_all = true,
+                Ok(Some(Short('s'))) => silent = true,
+                Ok(Some(Value(val))) => {
+                    if let Ok(s) = lexopt_val_str(val) {
+                        targets.push(s);
                     }
                 }
+                Ok(Some(Short(other))) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("which: illegal option -- {other}\n").as_bytes())
+                        .await;
+                    return 2;
+                }
+                Ok(Some(Long(other))) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("which: illegal option -- {other}\n").as_bytes())
+                        .await;
+                    return 2;
+                }
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("which: {e}\n").as_bytes())
+                        .await;
+                    return 2;
+                }
             }
-            continue;
         }
-        targets.push(a.clone());
-    }
 
-    if targets.is_empty() {
-        return 1;
-    }
-
-    let path_env = ctx
-        .env
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("/bin:/usr/bin");
-
-    let mut out = String::new();
-    let mut all_found = true;
-
-    for cmd in &targets {
-        if cmd.is_empty() {
-            all_found = false;
-            continue;
+        if targets.is_empty() {
+            return 1;
         }
-        let mut matches: Vec<String> = Vec::new();
-        if cmd.contains('/') {
-            let full = if cmd.starts_with('/') {
-                normalize_path(cmd).unwrap_or_else(|_| cmd.clone())
-            } else {
-                join_path(&[&ctx.cwd, cmd]).unwrap_or_else(|_| cmd.clone())
-            };
-            let ok = ctx
-                .vfs
-                .lock()
-                .unwrap()
-                .stat(&full)
-                .is_ok_and(|st| {
+
+        let path_env = ctx
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("/bin:/usr/bin");
+
+        let mut out = String::new();
+        let mut all_found = true;
+
+        for cmd in &targets {
+            if cmd.is_empty() {
+                all_found = false;
+                continue;
+            }
+            let mut matches: Vec<String> = Vec::new();
+            if cmd.contains('/') {
+                let full = if cmd.starts_with('/') {
+                    normalize_path(cmd).unwrap_or_else(|_| cmd.clone())
+                } else {
+                    join_path(&[&ctx.cwd, cmd]).unwrap_or_else(|_| cmd.clone())
+                };
+                let ok = ctx.vfs.lock().unwrap().stat(&full).is_ok_and(|st| {
                     st.file_type == FileType::File
                         && (st.mode & 0o111 != 0
                             || full.starts_with("/usr/bin/")
                             || full.starts_with("/bin/"))
                 });
-            if ok {
-                matches.push(cmd.clone());
-            }
-        } else {
-            for dir in path_env.split(':') {
-                let (dir_vfs, display_prefix) = if dir.is_empty() || dir == "." {
-                    (ctx.cwd.clone(), ".".to_string())
-                } else if dir.starts_with('/') {
-                    let norm = normalize_path(dir).unwrap_or_else(|_| dir.to_string());
-                    (norm.clone(), dir.trim_end_matches('/').to_string())
-                } else {
-                    let joined = join_path(&[&ctx.cwd, dir]).unwrap_or_else(|_| dir.to_string());
-                    (joined, dir.trim_end_matches('/').to_string())
-                };
-                let cand_vfs = join_path(&[&dir_vfs, cmd]).unwrap_or_else(|_| format!("{dir_vfs}/{cmd}"));
-                let ok = ctx
-                    .vfs
-                    .lock()
-                    .unwrap()
-                    .stat(&cand_vfs)
-                    .is_ok_and(|st| {
+                if ok {
+                    matches.push(cmd.clone());
+                }
+            } else {
+                for dir in path_env.split(':') {
+                    let (dir_vfs, display_prefix) = if dir.is_empty() || dir == "." {
+                        (ctx.cwd.clone(), ".".to_string())
+                    } else if dir.starts_with('/') {
+                        let norm = normalize_path(dir).unwrap_or_else(|_| dir.to_string());
+                        (norm, dir.trim_end_matches('/').to_string())
+                    } else {
+                        let joined =
+                            join_path(&[&ctx.cwd, dir]).unwrap_or_else(|_| dir.to_string());
+                        (joined, dir.trim_end_matches('/').to_string())
+                    };
+                    let cand_vfs =
+                        join_path(&[&dir_vfs, cmd]).unwrap_or_else(|_| format!("{dir_vfs}/{cmd}"));
+                    let ok = ctx.vfs.lock().unwrap().stat(&cand_vfs).is_ok_and(|st| {
                         st.file_type == FileType::File
                             && (st.mode & 0o111 != 0
                                 || cand_vfs.starts_with("/usr/bin/")
                                 || cand_vfs.starts_with("/bin/"))
                     });
-                if ok {
-                    let disp = if display_prefix.is_empty() {
-                        format!("/{cmd}")
-                    } else {
-                        format!("{display_prefix}/{cmd}")
-                    };
-                    if !matches.contains(&disp) {
-                        matches.push(disp);
-                    }
-                    if !show_all {
-                        break;
+                    if ok {
+                        let disp = if display_prefix.is_empty() {
+                            format!("/{cmd}")
+                        } else {
+                            format!("{display_prefix}/{cmd}")
+                        };
+                        if !matches.contains(&disp) {
+                            matches.push(disp);
+                        }
+                        if !show_all {
+                            break;
+                        }
                     }
                 }
+                if matches.is_empty() && self.resolve(cmd).is_some() {
+                    matches.push(format!("/usr/bin/{cmd}"));
+                }
             }
-            if matches.is_empty() && resolve_binary_spec(registry, native_commands, cmd).is_some() {
-                matches.push(format!("/usr/bin/{cmd}"));
+
+            if matches.is_empty() {
+                all_found = false;
+            } else if !silent {
+                for m in matches {
+                    out.push_str(&m);
+                    out.push('\n');
+                }
             }
         }
 
-        if matches.is_empty() {
-            all_found = false;
-        } else if !silent {
-            for m in matches {
-                out.push_str(&m);
-                out.push('\n');
-            }
+        if !out.is_empty() {
+            let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
         }
+        if all_found { 0 } else { 1 }
     }
 
-    if !out.is_empty() {
-        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
-    }
-    if all_found { 0 } else { 1 }
-}
+    async fn run_shell_builtin(
+        &self,
+        ctx: &ChildRunContext,
+        cmd_name: &str,
+        args: &[String],
+        io: SpawnIo,
+    ) -> i32 {
+        let SpawnIo {
+            stdin: stdin_pipe,
+            stdout: stdout_pipe,
+            stderr: stderr_pipe,
+            extra_fds,
+            ..
+        } = io;
 
-#[allow(clippy::too_many_arguments)]
-async fn run_shell_builtin(
-    registry: &Arc<EngineRegistry>,
-    brush_pre: &Arc<CommandPre<BrushState>>,
-    host_handler: &Option<HostCommandHandler>,
-    native_commands: &Arc<HashMap<String, Option<NativeCommandHandler>>>,
-    depth: usize,
-    ctx: &ChildRunContext,
-    cmd_name: &str,
-    args: &[String],
-    stdin_pipe: BytePipe,
-    stdout_pipe: BytePipe,
-    stderr_pipe: BytePipe,
-    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
-    if depth >= MAX_SHELL_DEPTH {
-        let _ = stderr_pipe
-            .write_all_async(format!("{cmd_name}: maximum shell nesting depth exceeded\n").as_bytes())
-            .await;
-        return 126;
-    }
-
-    let mut dash_c = false;
-    let mut dash_s = false;
-    let mut set_lines: Vec<String> = Vec::new();
-    let mut i = 0usize;
-
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--" {
-            i += 1;
-            break;
-        }
-        if a == "--version" {
-            let _ = stdout_pipe
-                .write_all_async(b"GNU bash, version 5.2.0(1)-release (nanocell-brush)\n")
+        if self.shell_depth >= MAX_SHELL_DEPTH {
+            let _ = stderr_pipe
+                .write_all_async(
+                    format!("{cmd_name}: maximum shell nesting depth exceeded\n").as_bytes(),
+                )
                 .await;
-            return 0;
+            return 126;
         }
-        if a == "--norc" || a == "--noprofile" || a == "--login" || a == "--posix" {
-            i += 1;
-            continue;
-        }
-        if a == "--verbose" {
-            set_lines.push("set -v".to_string());
-            i += 1;
-            continue;
-        }
-        if a == "--rcfile" || a == "--init-file" {
-            i += 2;
-            continue;
-        }
-        if a == "-" {
-            i += 1;
-            break;
-        }
-        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
-            let sign = a.as_bytes()[0] as char;
-            let chars: Vec<char> = a[1..].chars().collect();
-            let mut j = 0;
-            while j < chars.len() {
-                let ch = chars[j];
-                match ch {
-                    'c' if sign == '-' => dash_c = true,
-                    's' if sign == '-' => dash_s = true,
-                    'e' | 'u' | 'x' | 'f' | 'a' | 'v' | 'n' => {
-                        set_lines.push(format!("set {sign}{ch}"));
-                    }
-                    'l' | 'p' | 'i' => {}
-                    'o' => {
-                        let rest: String = chars[j + 1..].iter().collect();
-                        let opt_name = if !rest.is_empty() {
-                            rest
-                        } else if i + 1 < args.len() {
-                            i += 1;
-                            args[i].clone()
-                        } else {
+
+        let mut dash_c = false;
+        let mut dash_s = false;
+        let mut set_lines: Vec<String> = Vec::new();
+        let mut i = 0usize;
+
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--" {
+                i += 1;
+                break;
+            }
+            if a == "--version" {
+                let _ = stdout_pipe
+                    .write_all_async(b"GNU bash, version 5.2.0(1)-release (nanocell-brush)\n")
+                    .await;
+                return 0;
+            }
+            if a == "--norc" || a == "--noprofile" || a == "--login" || a == "--posix" {
+                i += 1;
+                continue;
+            }
+            if a == "--verbose" {
+                set_lines.push("set -v".to_string());
+                i += 1;
+                continue;
+            }
+            if a == "--rcfile" || a == "--init-file" {
+                i += 2;
+                continue;
+            }
+            if a == "-" {
+                i += 1;
+                break;
+            }
+            if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+                let sign = a.as_bytes()[0] as char;
+                let chars: Vec<char> = a[1..].chars().collect();
+                let mut j = 0;
+                while j < chars.len() {
+                    let ch = chars[j];
+                    match ch {
+                        'c' if sign == '-' => dash_c = true,
+                        's' if sign == '-' => dash_s = true,
+                        'e' | 'u' | 'x' | 'f' | 'a' | 'v' | 'n' => {
+                            set_lines.push(format!("set {sign}{ch}"));
+                        }
+                        'l' | 'p' | 'i' => {}
+                        'o' => {
+                            let rest: String = chars[j + 1..].iter().collect();
+                            let opt_name = if !rest.is_empty() {
+                                rest
+                            } else if i + 1 < args.len() {
+                                i += 1;
+                                args[i].clone()
+                            } else {
+                                let _ = stderr_pipe
+                                    .write_all_async(
+                                        format!("{cmd_name}: {sign}o: option requires an argument\n")
+                                            .as_bytes(),
+                                    )
+                                    .await;
+                                return 2;
+                            };
+                            if opt_name
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                            {
+                                set_lines.push(format!("set {sign}o {opt_name}"));
+                            }
+                            break;
+                        }
+                        other => {
                             let _ = stderr_pipe
                                 .write_all_async(
-                                    format!("{cmd_name}: {sign}o: option requires an argument\n")
+                                    format!("{cmd_name}: {sign}{other}: invalid option\n")
                                         .as_bytes(),
                                 )
                                 .await;
                             return 2;
-                        };
-                        if opt_name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                        {
-                            set_lines.push(format!("set {sign}o {opt_name}"));
                         }
-                        break;
                     }
-                    other => {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("{cmd_name}: {sign}{other}: invalid option\n").as_bytes(),
-                            )
-                            .await;
-                        return 2;
-                    }
+                    j += 1;
                 }
-                j += 1;
-            }
-            i += 1;
-            continue;
-        }
-        break;
-    }
-
-    let remaining = &args[i..];
-    let (raw_script, pos_args, child_stdin): (String, Vec<String>, BytePipe) = if dash_c {
-        let Some(cmd_str) = remaining.first() else {
-            let _ = stderr_pipe
-                .write_all_async(format!("{cmd_name}: -c: option requires an argument\n").as_bytes())
-                .await;
-            return 2;
-        };
-        // Per POSIX/Bash: `sh -c cmd [arg0 [arg1 ...]]`
-        let pos = if remaining.len() > 2 {
-            remaining[2..].to_vec()
-        } else {
-            Vec::new()
-        };
-        (cmd_str.clone(), pos, stdin_pipe)
-    } else if !dash_s && !remaining.is_empty() {
-        let script_path = &remaining[0];
-        let full = if script_path.starts_with('/') {
-            normalize_path(script_path).unwrap_or_else(|_| script_path.clone())
-        } else {
-            join_path(&[&ctx.cwd, script_path]).unwrap_or_else(|_| script_path.clone())
-        };
-        let read_res = ctx.vfs.lock().unwrap().read_file(&full);
-        let bytes = match read_res {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("{cmd_name}: cannot open '{script_path}': {}\n", e.message)
-                            .as_bytes(),
-                    )
-                    .await;
-                return 127;
-            }
-        };
-        let script_str = String::from_utf8_lossy(&bytes).into_owned();
-        (script_str, remaining[1..].to_vec(), stdin_pipe)
-    } else {
-        let bytes = stdin_pipe.drain_all_async().await;
-        let script_str = String::from_utf8_lossy(&bytes).into_owned();
-        (script_str, remaining.to_vec(), BytePipe::from_bytes(&[]))
-    };
-
-    let clean_script = raw_script.strip_prefix('\u{FEFF}').unwrap_or(&raw_script);
-    let cwd = normalize_path(&ctx.cwd).unwrap_or_else(|_| "/".to_string());
-    let mut effective_script = String::new();
-    if cwd != "/" {
-        effective_script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(&cwd)));
-    }
-    for sl in &set_lines {
-        effective_script.push_str(sl);
-        effective_script.push('\n');
-    }
-    if !pos_args.is_empty() {
-        effective_script.push_str("set --");
-        for p in &pos_args {
-            effective_script.push(' ');
-            effective_script.push_str(&shell_single_quote(p));
-        }
-        effective_script.push('\n');
-    }
-    effective_script.push_str(clean_script);
-
-    let mut builder = WasiCtx::builder();
-    builder
-        .args(&["brush", "-c", &effective_script])
-        .envs(&ctx.env)
-        .stdin(child_stdin.clone())
-        .stdout(stdout_pipe.clone())
-        .stderr(stderr_pipe.clone());
-
-    let dev_io = ProcessDevIo {
-        stdin_pipe: Some(child_stdin),
-        stdout_pipe: Some(stdout_pipe.clone()),
-        stderr_pipe: Some(stderr_pipe.clone()),
-        stdout_capture: None,
-        stderr_capture: None,
-        extra_fds,
-    };
-
-    let fs_state = NanocellFsState::new(
-        Arc::clone(&ctx.vfs),
-        Arc::clone(&ctx.devices),
-        dev_io,
-        ctx.device_policy.clone(),
-        "/".to_string(),
-        ctx.env.clone(),
-        ctx.max_open_handles,
-    );
-
-    let (notifier, progress_rx) = ProgressNotifier::new();
-    let state = BrushState {
-        wasi: builder.build(),
-        table: ResourceTable::new(),
-        fs: fs_state,
-        limits: StoreLimitsBuilder::new()
-            .memory_size(ctx.memory_limit_bytes)
-            .instances(64)
-            .tables(64)
-            .build(),
-        registry: Arc::clone(registry),
-        brush_pre: Arc::clone(brush_pre),
-        shell_depth: depth + 1,
-        host_handler: host_handler.clone(),
-        native_commands: Arc::clone(native_commands),
-        network_policy: Arc::clone(&ctx.network_policy),
-        network_blocks: Arc::clone(&ctx.network_blocks),
-        max_output_bytes: ctx.max_output_bytes,
-        memory_limit_bytes: ctx.memory_limit_bytes,
-        deadline: ctx.deadline,
-        notifier,
-        progress_rx,
-        child_abort_handles: Vec::new(),
-        host_pipes: Arc::new(Mutex::new(HostPipeTable::default())),
-    };
-
-    let mut store = Store::new(&ctx.engine, state);
-    store.limiter(|s| &mut s.limits);
-    store.epoch_deadline_async_yield_and_update(1);
-
-    match brush_pre.instantiate_async(&mut store).await {
-        Ok(cmd) => {
-            let res = store
-                .run_concurrent(async move |s| cmd.wasi_cli_run().call_run(s).await)
-                .await;
-            extract_exit_code(res)
-        }
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("{cmd_name}: instantiate error: {e}\n").as_bytes())
-                .await;
-            126
-        }
-    }
-}
-
-/// Unified `BinarySpec` dispatcher shared by direct child `spawn`, `env`, and `xargs`,
-/// guaranteeing identical WASI/native/builtin command semantics across all entry points.
-#[allow(clippy::too_many_arguments)]
-fn dispatch_binary_spec<'a>(
-    spec: BinarySpec,
-    registry: &'a Arc<EngineRegistry>,
-    brush_pre: &'a Arc<CommandPre<BrushState>>,
-    host_handler: &'a Option<HostCommandHandler>,
-    native_commands: &'a Arc<HashMap<String, Option<NativeCommandHandler>>>,
-    shell_depth: usize,
-    ctx: ChildRunContext,
-    cmd_name: &'a str,
-    args: &'a [String],
-    has_stdin: bool,
-    stdin_was_spliced: bool,
-    stdin_pipe: BytePipe,
-    stdout_pipe: BytePipe,
-    stderr_pipe: BytePipe,
-    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
-    err_prefix: &'a str,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send + 'a>> {
-    Box::pin(async move {
-        match spec {
-            BinarySpec::Direct {
-                pre, argv_prefix, ..
-            } => match pre.resolve().await {
-                Ok(resolved) => {
-                    let mut full_args = Vec::with_capacity(argv_prefix.len() + args.len());
-                    full_args.extend(argv_prefix);
-                    full_args.extend(args.iter().cloned());
-                    run_child_component(
-                        &resolved,
-                        &ctx,
-                        &full_args,
-                        stdin_pipe,
-                        stdout_pipe,
-                        stderr_pipe,
-                        extra_fds,
-                    )
-                    .await
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(
-                            format!("{err_prefix}: load component error: {e}\n").as_bytes(),
-                        )
-                        .await;
-                    126
-                }
-            },
-            BinarySpec::GrepBuiltin => {
-                run_grep_builtin(
-                    &ctx,
-                    args,
-                    has_stdin,
-                    stdin_was_spliced,
-                    stdin_pipe,
-                    stdout_pipe,
-                    stderr_pipe,
-                    extra_fds,
-                )
-                .await
-            }
-            BinarySpec::RgWrapper { rg_pre } => match rg_pre.resolve().await {
-                Ok(resolved) => {
-                    run_rg_wrapper(
-                        &resolved,
-                        &ctx,
-                        args,
-                        has_stdin,
-                        stdin_was_spliced,
-                        stdin_pipe,
-                        stdout_pipe,
-                        stderr_pipe,
-                        extra_fds,
-                    )
-                    .await
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(
-                            format!("{err_prefix}: load component error: {e}\n").as_bytes(),
-                        )
-                        .await;
-                    126
-                }
-            },
-            BinarySpec::EnvBuiltin => {
-                run_env_builtin(
-                    registry,
-                    brush_pre,
-                    host_handler,
-                    native_commands,
-                    shell_depth,
-                    ctx,
-                    args,
-                    has_stdin,
-                    stdin_was_spliced,
-                    stdin_pipe,
-                    stdout_pipe,
-                    stderr_pipe,
-                    extra_fds,
-                )
-                .await
-            }
-            BinarySpec::XargsBuiltin => {
-                run_xargs_builtin(
-                    registry,
-                    brush_pre,
-                    host_handler,
-                    native_commands,
-                    shell_depth,
-                    &ctx,
-                    args,
-                    stdin_pipe,
-                    stdout_pipe,
-                    stderr_pipe,
-                )
-                .await
-            }
-            BinarySpec::WhichBuiltin => {
-                run_which_builtin(
-                    registry,
-                    native_commands,
-                    &ctx,
-                    args,
-                    &stdout_pipe,
-                    &stderr_pipe,
-                )
-                .await
-            }
-            BinarySpec::ShellBuiltin => {
-                run_shell_builtin(
-                    registry,
-                    brush_pre,
-                    host_handler,
-                    native_commands,
-                    shell_depth,
-                    &ctx,
-                    cmd_name,
-                    args,
-                    stdin_pipe,
-                    stdout_pipe,
-                    stderr_pipe,
-                    extra_fds,
-                )
-                .await
-            }
-            BinarySpec::NativeBuiltin(kind) => {
-                run_native_builtin(
-                    kind,
-                    &ctx,
-                    args,
-                    stdin_pipe,
-                    stdout_pipe,
-                    stderr_pipe,
-                    extra_fds,
-                )
-                .await
-            }
-            BinarySpec::NativeCommand { handler, .. } => {
-                handler(NativeCommandInvocation {
-                    command: cmd_name.to_string(),
-                    args: args.to_vec(),
-                    ctx,
-                    stdin: stdin_pipe,
-                    stdout: stdout_pipe,
-                    stderr: stderr_pipe,
-                    extra_fds,
-                })
-                .await
-            }
-        }
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_env_builtin(
-    registry: &Arc<EngineRegistry>,
-    brush_pre: &Arc<CommandPre<BrushState>>,
-    host_handler: &Option<HostCommandHandler>,
-    native_commands: &Arc<HashMap<String, Option<NativeCommandHandler>>>,
-    shell_depth: usize,
-    mut ctx: ChildRunContext,
-    args: &[String],
-    has_stdin: bool,
-    stdin_was_spliced: bool,
-    stdin_pipe: BytePipe,
-    stdout_pipe: BytePipe,
-    stderr_pipe: BytePipe,
-    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
-    let mut env_map: BTreeMap<String, String> = ctx.env.iter().cloned().collect();
-    let mut i = 0;
-    let mut end_opts = false;
-    while i < args.len() {
-        let a = &args[i];
-        if !end_opts && a == "--" {
-            end_opts = true;
-            i += 1;
-            continue;
-        }
-        if !end_opts && (a == "-" || a == "-i" || a == "--ignore-environment") {
-            env_map.clear();
-            i += 1;
-            continue;
-        }
-        if !end_opts && (a == "-u" || a == "--unset") && i + 1 < args.len() {
-            i += 1;
-            env_map.remove(&args[i]);
-            i += 1;
-            continue;
-        }
-        if !end_opts && let Some(name) = a.strip_prefix("--unset=") {
-            env_map.remove(name);
-            i += 1;
-            continue;
-        }
-        if !end_opts && let Some(name) = a.strip_prefix("-u") && !name.is_empty() {
-            env_map.remove(name);
-            i += 1;
-            continue;
-        }
-        if let Some((k, v)) = a.split_once('=') {
-            if !k.is_empty() {
-                env_map.insert(k.to_string(), v.to_string());
                 i += 1;
                 continue;
             }
+            break;
         }
-        break;
-    }
 
-    if i >= args.len() {
-        let mut out = String::new();
-        for (k, v) in &env_map {
-            out.push_str(k);
-            out.push('=');
-            out.push_str(v);
-            out.push('\n');
+        let remaining = &args[i..];
+        let (raw_script, pos_args, child_stdin): (String, Vec<String>, BytePipe) = if dash_c {
+            let Some(cmd_str) = remaining.first() else {
+                let _ = stderr_pipe
+                    .write_all_async(
+                        format!("{cmd_name}: -c: option requires an argument\n").as_bytes(),
+                    )
+                    .await;
+                return 2;
+            };
+            // Per POSIX/Bash: `sh -c cmd [arg0 [arg1 ...]]`
+            let pos = if remaining.len() > 2 {
+                remaining[2..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (cmd_str.clone(), pos, stdin_pipe)
+        } else if !dash_s && !remaining.is_empty() {
+            let script_path = &remaining[0];
+            let full = if script_path.starts_with('/') {
+                normalize_path(script_path).unwrap_or_else(|_| script_path.clone())
+            } else {
+                join_path(&[&ctx.cwd, script_path]).unwrap_or_else(|_| script_path.clone())
+            };
+            let read_res = ctx.vfs.lock().unwrap().read_file(&full);
+            let bytes = match read_res {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{cmd_name}: cannot open '{script_path}': {}\n", e.message)
+                                .as_bytes(),
+                        )
+                        .await;
+                    return 127;
+                }
+            };
+            let script_str = String::from_utf8_lossy(&bytes).into_owned();
+            (script_str, remaining[1..].to_vec(), stdin_pipe)
+        } else {
+            let bytes = stdin_pipe.drain_all_async().await;
+            let script_str = String::from_utf8_lossy(&bytes).into_owned();
+            (script_str, remaining.to_vec(), BytePipe::from_bytes(&[]))
+        };
+
+        let clean_script = raw_script.strip_prefix('\u{FEFF}').unwrap_or(&raw_script);
+        let cwd = normalize_path(&ctx.cwd).unwrap_or_else(|_| "/".to_string());
+        let mut effective_script = String::new();
+        if cwd != "/" {
+            effective_script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(&cwd)));
         }
-        if !out.is_empty() {
-            let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+        for sl in &set_lines {
+            effective_script.push_str(sl);
+            effective_script.push('\n');
         }
-        return 0;
-    }
+        if !pos_args.is_empty() {
+            effective_script.push_str("set --");
+            for p in &pos_args {
+                effective_script.push(' ');
+                effective_script.push_str(&shell_single_quote(p));
+            }
+            effective_script.push('\n');
+        }
+        effective_script.push_str(clean_script);
 
-    let sub_cmd = args[i].rsplit('/').next().unwrap_or(&args[i]);
-    let sub_args = &args[i + 1..];
-    ctx.env = env_map.into_iter().collect();
+        let mut builder = WasiCtx::builder();
+        builder
+            .args(&["brush", "-c", &effective_script])
+            .envs(&ctx.env)
+            .stdin(child_stdin.clone())
+            .stdout(stdout_pipe.clone())
+            .stderr(stderr_pipe.clone());
 
-    if let Some(spec) = resolve_binary_spec(registry, native_commands, sub_cmd) {
-        return dispatch_binary_spec(
-            spec,
-            registry,
-            brush_pre,
-            host_handler,
-            native_commands,
-            shell_depth,
-            ctx,
-            sub_cmd,
-            sub_args,
-            has_stdin,
-            stdin_was_spliced,
-            stdin_pipe,
-            stdout_pipe,
-            stderr_pipe,
+        let dev_io = ProcessDevIo {
+            stdin_pipe: Some(child_stdin),
+            stdout_pipe: Some(stdout_pipe.clone()),
+            stderr_pipe: Some(stderr_pipe.clone()),
+            stdout_capture: None,
+            stderr_capture: None,
             extra_fds,
-            "nanocell",
-        )
-        .await;
+        };
+
+        let fs_state = NanocellFsState::new(
+            Arc::clone(&ctx.vfs),
+            Arc::clone(&ctx.devices),
+            dev_io,
+            ctx.device_policy.clone(),
+            "/".to_string(),
+            ctx.env.clone(),
+            ctx.max_open_handles,
+        );
+
+        let (notifier, progress_rx) = ProgressNotifier::new();
+        let state = BrushState {
+            wasi: builder.build(),
+            table: ResourceTable::new(),
+            fs: fs_state,
+            limits: StoreLimitsBuilder::new()
+                .memory_size(ctx.memory_limit_bytes)
+                .instances(64)
+                .tables(64)
+                .build(),
+            registry: Arc::clone(&self.registry),
+            brush_pre: Arc::clone(&self.brush_pre),
+            shell_depth: self.shell_depth + 1,
+            host_handler: self.host_handler.clone(),
+            native_commands: Arc::clone(&self.native_commands),
+            network_policy: Arc::clone(&ctx.network_policy),
+            network_blocks: Arc::clone(&ctx.network_blocks),
+            max_output_bytes: ctx.max_output_bytes,
+            memory_limit_bytes: ctx.memory_limit_bytes,
+            deadline: ctx.deadline,
+            notifier,
+            progress_rx,
+            child_abort_handles: Vec::new(),
+            host_pipes: Arc::new(Mutex::new(HostPipeTable::default())),
+        };
+
+        let mut store = Store::new(&ctx.engine, state);
+        store.limiter(|s| &mut s.limits);
+        store.epoch_deadline_async_yield_and_update(1);
+
+        match self.brush_pre.instantiate_async(&mut store).await {
+            Ok(cmd) => {
+                let res = store
+                    .run_concurrent(async move |s| cmd.wasi_cli_run().call_run(s).await)
+                    .await;
+                extract_exit_code(res)
+            }
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("{cmd_name}: instantiate error: {e}\n").as_bytes())
+                    .await;
+                126
+            }
+        }
     }
 
-    if let Some(handler) = host_handler {
-        let stdin_bytes = stdin_pipe.drain_all_async().await;
+    /// Unified `BinarySpec` dispatcher shared by direct child `spawn`, `env`, and `xargs`,
+    /// guaranteeing identical WASI/native/builtin command semantics across all entry points.
+    fn dispatch<'a>(
+        &'a self,
+        spec: BinarySpec,
+        ctx: ChildRunContext,
+        cmd_name: &'a str,
+        args: &'a [String],
+        io: SpawnIo,
+        err_prefix: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send + 'a>> {
+        Box::pin(async move {
+            match spec {
+                BinarySpec::Direct {
+                    pre, argv_prefix, ..
+                } => match pre.resolve().await {
+                    Ok(resolved) => {
+                        let mut full_args = Vec::with_capacity(argv_prefix.len() + args.len());
+                        full_args.extend(argv_prefix);
+                        full_args.extend(args.iter().cloned());
+                        run_child_component(
+                            &resolved,
+                            &ctx,
+                            &full_args,
+                            io.stdin,
+                            io.stdout,
+                            io.stderr,
+                            io.extra_fds,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        let _ = io
+                            .stderr
+                            .write_all_async(
+                                format!("{err_prefix}: load component error: {e}\n").as_bytes(),
+                            )
+                            .await;
+                        126
+                    }
+                },
+                BinarySpec::GrepBuiltin => {
+                    run_grep_builtin(
+                        &ctx,
+                        args,
+                        io.has_stdin,
+                        io.stdin_was_spliced,
+                        io.stdin,
+                        io.stdout,
+                        io.stderr,
+                        io.extra_fds,
+                    )
+                    .await
+                }
+                BinarySpec::RgWrapper { rg_pre } => match rg_pre.resolve().await {
+                    Ok(resolved) => {
+                        run_rg_wrapper(
+                            &resolved,
+                            &ctx,
+                            args,
+                            io.has_stdin,
+                            io.stdin_was_spliced,
+                            io.stdin,
+                            io.stdout,
+                            io.stderr,
+                            io.extra_fds,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        let _ = io
+                            .stderr
+                            .write_all_async(
+                                format!("{err_prefix}: load component error: {e}\n").as_bytes(),
+                            )
+                            .await;
+                        126
+                    }
+                },
+                BinarySpec::EnvBuiltin => self.run_env_builtin(ctx, args, io).await,
+                BinarySpec::XargsBuiltin => {
+                    self.run_xargs_builtin(&ctx, args, io.stdin, io.stdout, io.stderr)
+                        .await
+                }
+                BinarySpec::WhichBuiltin => {
+                    self.run_which_builtin(&ctx, args, &io.stdout, &io.stderr)
+                        .await
+                }
+                BinarySpec::ShellBuiltin => self.run_shell_builtin(&ctx, cmd_name, args, io).await,
+                BinarySpec::NativeBuiltin(kind) => {
+                    run_native_builtin(
+                        kind,
+                        &ctx,
+                        args,
+                        io.stdin,
+                        io.stdout,
+                        io.stderr,
+                        io.extra_fds,
+                    )
+                    .await
+                }
+                BinarySpec::NativeCommand { handler, .. } => {
+                    handler(NativeCommandInvocation {
+                        command: cmd_name.to_string(),
+                        args: args.to_vec(),
+                        ctx,
+                        stdin: io.stdin,
+                        stdout: io.stdout,
+                        stderr: io.stderr,
+                        extra_fds: io.extra_fds,
+                    })
+                    .await
+                }
+            }
+        })
+    }
+
+    async fn run_env_builtin(&self, mut ctx: ChildRunContext, args: &[String], io: SpawnIo) -> i32 {
+        let mut env_map: BTreeMap<String, String> = ctx.env.iter().cloned().collect();
+
+        // Normalize bare `-` (legacy POSIX synonym for `-i`) before `--` or the command operand.
+        let mut norm_args: Vec<String> = Vec::with_capacity(args.len());
+        let mut expect_val = false;
+        let mut past_opts = false;
+        for a in args {
+            if past_opts {
+                norm_args.push(a.clone());
+            } else if expect_val {
+                expect_val = false;
+                norm_args.push(a.clone());
+            } else if a == "--" {
+                past_opts = true;
+                norm_args.push(a.clone());
+            } else if a == "-" {
+                norm_args.push("-i".to_string());
+            } else if a == "-u" || a == "--unset" {
+                expect_val = true;
+                norm_args.push(a.clone());
+            } else {
+                norm_args.push(a.clone());
+                if !a.starts_with('-') && !a.split_once('=').is_some_and(|(k, _)| !k.is_empty()) {
+                    past_opts = true;
+                }
+            }
+        }
+
+        let mut parser = lexopt::Parser::from_args(&norm_args);
+        let mut sub_cmd_and_args: Option<(String, Vec<String>)> = None;
+
+        loop {
+            match parser.next() {
+                Ok(None) => break,
+                Ok(Some(Short('i') | Long("ignore-environment"))) => env_map.clear(),
+                Ok(Some(Short('u') | Long("unset"))) => {
+                    if let Ok(name) = lexopt_next_str(&mut parser) {
+                        env_map.remove(&name);
+                    }
+                }
+                Ok(Some(Value(val))) => {
+                    let s = lexopt_val_str(val).unwrap_or_default();
+                    if let Some((k, v)) = s.split_once('=')
+                        && !k.is_empty()
+                    {
+                        env_map.insert(k.to_string(), v.to_string());
+                        continue;
+                    }
+                    let cmd = s.rsplit('/').next().unwrap_or(&s).to_string();
+                    sub_cmd_and_args = Some((cmd, drain_raw_args(&mut parser)));
+                    break;
+                }
+                Ok(Some(Short(c))) => {
+                    let _ = io
+                        .stderr
+                        .write_all_async(format!("env: invalid option -- '{c}'\n").as_bytes())
+                        .await;
+                    return 125;
+                }
+                Ok(Some(Long(l))) => {
+                    let _ = io
+                        .stderr
+                        .write_all_async(format!("env: unrecognized option '--{l}'\n").as_bytes())
+                        .await;
+                    return 125;
+                }
+                Err(e) => {
+                    let _ = io
+                        .stderr
+                        .write_all_async(format!("env: {e}\n").as_bytes())
+                        .await;
+                    return 125;
+                }
+            }
+        }
+
+        let Some((sub_cmd, sub_args)) = sub_cmd_and_args else {
+            let mut out = String::new();
+            for (k, v) in &env_map {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(v);
+                out.push('\n');
+            }
+            if !out.is_empty() {
+                let _ = io.stdout.write_all_async(out.as_bytes()).await;
+            }
+            return 0;
+        };
+
+        ctx.env = env_map.into_iter().collect();
+
+        if let Some(spec) = self.resolve(&sub_cmd) {
+            return self
+                .dispatch(spec, ctx, &sub_cmd, &sub_args, io, "nanocell")
+                .await;
+        }
+
+        let stdin_bytes = io.stdin.drain_all_async().await;
         let host_req = HostCommandRequest {
-            command: sub_cmd.to_string(),
+            command: sub_cmd.clone(),
+            args: sub_args,
+            env: ctx.env,
+            cwd: ctx.cwd,
+            stdin: stdin_bytes,
+        };
+        self.run_host_fallback(
+            host_req,
+            &io.stdout,
+            &io.stderr,
+            &format!("env: '{sub_cmd}': No such file or directory\n"),
+        )
+        .await
+    }
+
+    async fn run_xargs_invocation(
+        &self,
+        ctx: &ChildRunContext,
+        cmd_name: &str,
+        sub_args: &[String],
+        stdout_pipe: BytePipe,
+        stderr_pipe: BytePipe,
+    ) -> i32 {
+        if let Some(spec) = self.resolve(cmd_name) {
+            let io = SpawnIo {
+                stdin: BytePipe::from_bytes(&[]),
+                stdout: stdout_pipe,
+                stderr: stderr_pipe,
+                extra_fds: BTreeMap::new(),
+                has_stdin: false,
+                stdin_was_spliced: false,
+            };
+            return self
+                .dispatch(spec, ctx.clone(), cmd_name, sub_args, io, "xargs")
+                .await;
+        }
+
+        let host_req = HostCommandRequest {
+            command: cmd_name.to_string(),
             args: sub_args.to_vec(),
             env: ctx.env.clone(),
             cwd: ctx.cwd.clone(),
-            stdin: stdin_bytes,
+            stdin: Vec::new(),
         };
-        match handler(host_req).await {
-            Some(resp) => {
-                if !resp.stdout.is_empty() {
-                    let _ = stdout_pipe.write_all_async(&resp.stdout).await;
+        self.run_host_fallback(
+            host_req,
+            &stdout_pipe,
+            &stderr_pipe,
+            &format!("xargs: {cmd_name}: No such file or directory\n"),
+        )
+        .await
+    }
+
+    async fn run_xargs_builtin(
+        &self,
+        ctx: &ChildRunContext,
+        args: &[String],
+        stdin_pipe: BytePipe,
+        stdout_pipe: BytePipe,
+        stderr_pipe: BytePipe,
+    ) -> i32 {
+        let mut null_delim = false;
+        let mut custom_delim: Option<u8> = None;
+        let mut replace_str: Option<String> = None;
+        let mut max_args: Option<usize> = None;
+        let mut max_lines: Option<usize> = None;
+        let mut max_procs: usize = 1;
+        let mut no_run_if_empty = false;
+        let mut verbose = false;
+        let mut eof_str: Option<String> = None;
+
+        let mut parser = lexopt::Parser::from_args(args);
+        let mut cmd_and_args: Option<(String, Vec<String>)> = None;
+
+        loop {
+            match parser.next() {
+                Ok(None) => break,
+                Ok(Some(Short('0') | Long("null"))) => null_delim = true,
+                Ok(Some(Short('r') | Long("no-run-if-empty"))) => no_run_if_empty = true,
+                Ok(Some(Short('t') | Long("verbose"))) => verbose = true,
+                Ok(Some(Short('d') | Long("delimiter"))) => match lexopt_next_str(&mut parser) {
+                    Ok(val) => custom_delim = unescape_xargs_delim(&val),
+                    Err(_) => {
+                        let _ = stderr_pipe
+                            .write_all_async(b"xargs: option requires an argument -- 'd'\n")
+                            .await;
+                        return 1;
+                    }
+                },
+                Ok(Some(Short('I'))) => match lexopt_next_str(&mut parser) {
+                    Ok(val) => replace_str = Some(val),
+                    Err(_) => {
+                        let _ = stderr_pipe
+                            .write_all_async(b"xargs: option requires an argument -- 'I'\n")
+                            .await;
+                        return 1;
+                    }
+                },
+                Ok(Some(Long("replace"))) => {
+                    let val = parser
+                        .optional_value()
+                        .and_then(|v| lexopt_val_str(v).ok())
+                        .unwrap_or_default();
+                    replace_str = Some(if val.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        val
+                    });
                 }
-                if !resp.stderr.is_empty() {
-                    let _ = stderr_pipe.write_all_async(&resp.stderr).await;
+                Ok(Some(Short('n') | Long("max-args"))) => match lexopt_next_str(&mut parser) {
+                    Ok(val) => match val.parse::<usize>() {
+                        Ok(n) if n > 0 => max_args = Some(n),
+                        _ => {
+                            let _ = stderr_pipe
+                                .write_all_async(
+                                    format!("xargs: invalid number for -n: '{val}'\n").as_bytes(),
+                                )
+                                .await;
+                            return 1;
+                        }
+                    },
+                    Err(_) => {
+                        let _ = stderr_pipe
+                            .write_all_async(b"xargs: option requires an argument -- 'n'\n")
+                            .await;
+                        return 1;
+                    }
+                },
+                Ok(Some(Short('L') | Long("max-lines"))) => match lexopt_next_str(&mut parser) {
+                    Ok(val) => match val.parse::<usize>() {
+                        Ok(n) if n > 0 => max_lines = Some(n),
+                        _ => {
+                            let _ = stderr_pipe
+                                .write_all_async(
+                                    format!("xargs: invalid number for -L: '{val}'\n").as_bytes(),
+                                )
+                                .await;
+                            return 1;
+                        }
+                    },
+                    Err(_) => {
+                        let _ = stderr_pipe
+                            .write_all_async(b"xargs: option requires an argument -- 'L'\n")
+                            .await;
+                        return 1;
+                    }
+                },
+                Ok(Some(Short('P') | Long("max-procs"))) => match lexopt_next_str(&mut parser) {
+                    Ok(val) => match val.parse::<usize>() {
+                        Ok(0) => max_procs = 16,
+                        Ok(n) => max_procs = n.min(64),
+                        Err(_) => {
+                            let _ = stderr_pipe
+                                .write_all_async(
+                                    format!("xargs: invalid number for -P: '{val}'\n").as_bytes(),
+                                )
+                                .await;
+                            return 1;
+                        }
+                    },
+                    Err(_) => {
+                        let _ = stderr_pipe
+                            .write_all_async(b"xargs: option requires an argument -- 'P'\n")
+                            .await;
+                        return 1;
+                    }
+                },
+                Ok(Some(Short('E') | Long("eof"))) => {
+                    if let Ok(val) = lexopt_next_str(&mut parser) {
+                        eof_str = Some(val);
+                    }
                 }
-                resp.exit_code
-            }
-            None => {
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("env: '{sub_cmd}': No such file or directory\n").as_bytes(),
-                    )
-                    .await;
-                127
+                Ok(Some(Value(val))) => {
+                    let first = lexopt_val_str(val).unwrap_or_default();
+                    let name = first.rsplit('/').next().unwrap_or(&first).to_string();
+                    cmd_and_args = Some((name, drain_raw_args(&mut parser)));
+                    break;
+                }
+                Ok(Some(Short(c))) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: invalid option '-{c}'\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+                Ok(Some(Long(l))) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: invalid option '--{l}'\n").as_bytes())
+                        .await;
+                    return 1;
+                }
+                Err(e) => {
+                    let _ = stderr_pipe
+                        .write_all_async(format!("xargs: {e}\n").as_bytes())
+                        .await;
+                    return 1;
+                }
             }
         }
-    } else {
-        let _ = stderr_pipe
-            .write_all_async(format!("env: '{sub_cmd}': No such file or directory\n").as_bytes())
-            .await;
-        127
+
+        let (cmd_name, base_args) = cmd_and_args.unwrap_or_else(|| ("echo".to_string(), Vec::new()));
+
+        let stdin_bytes = stdin_pipe.drain_all_async().await;
+
+        let mut invocations: Vec<Vec<String>> = Vec::new();
+        if let Some(repl) = replace_str {
+            let items = if null_delim {
+                parse_xargs_delim_items(&stdin_bytes, 0)
+            } else if let Some(d) = custom_delim {
+                parse_xargs_delim_items(&stdin_bytes, d)
+            } else {
+                parse_xargs_line_items(&stdin_bytes)
+            };
+            for item in items {
+                if let Some(eof) = &eof_str
+                    && &item == eof
+                {
+                    break;
+                }
+                let replaced: Vec<String> = base_args
+                    .iter()
+                    .map(|arg| arg.replace(&repl, &item))
+                    .collect();
+                invocations.push(replaced);
+            }
+        } else if let Some(lines_per) = max_lines {
+            let lines = parse_xargs_line_items(&stdin_bytes);
+            let mut batch_args: Vec<String> = Vec::new();
+            let mut line_count = 0;
+            for line in lines {
+                if let Some(eof) = &eof_str
+                    && &line == eof
+                {
+                    break;
+                }
+                match parse_xargs_default_items(line.as_bytes()) {
+                    Ok(mut toks) => batch_args.append(&mut toks),
+                    Err(msg) => {
+                        let _ = stderr_pipe
+                            .write_all_async(format!("{msg}\n").as_bytes())
+                            .await;
+                        return 1;
+                    }
+                }
+                line_count += 1;
+                if line_count >= lines_per {
+                    let mut full = base_args.clone();
+                    full.append(&mut batch_args);
+                    invocations.push(full);
+                    line_count = 0;
+                }
+            }
+            if !batch_args.is_empty() {
+                let mut full = base_args.clone();
+                full.append(&mut batch_args);
+                invocations.push(full);
+            }
+        } else {
+            let raw_items = if null_delim {
+                parse_xargs_delim_items(&stdin_bytes, 0)
+            } else if let Some(d) = custom_delim {
+                parse_xargs_delim_items(&stdin_bytes, d)
+            } else {
+                match parse_xargs_default_items(&stdin_bytes) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let _ = stderr_pipe
+                            .write_all_async(format!("{msg}\n").as_bytes())
+                            .await;
+                        return 1;
+                    }
+                }
+            };
+
+            let mut items = Vec::with_capacity(raw_items.len());
+            for item in raw_items {
+                if let Some(eof) = &eof_str
+                    && &item == eof
+                {
+                    break;
+                }
+                items.push(item);
+            }
+
+            if items.is_empty() {
+                if !no_run_if_empty {
+                    invocations.push(base_args.clone());
+                }
+            } else {
+                let chunk_size = max_args.unwrap_or(4096);
+                for chunk in items.chunks(chunk_size) {
+                    let mut full = Vec::with_capacity(base_args.len() + chunk.len());
+                    full.extend(base_args.iter().cloned());
+                    full.extend(chunk.iter().cloned());
+                    invocations.push(full);
+                }
+            }
+        }
+
+        if invocations.is_empty() {
+            return 0;
+        }
+
+        if max_procs <= 1 || invocations.len() == 1 {
+            let mut final_code = 0;
+            for inv_args in invocations {
+                if verbose {
+                    let line = if inv_args.is_empty() {
+                        format!("{cmd_name}\n")
+                    } else {
+                        format!("{cmd_name} {}\n", inv_args.join(" "))
+                    };
+                    let _ = stderr_pipe.write_all_async(line.as_bytes()).await;
+                }
+                let code = self
+                    .run_xargs_invocation(
+                        ctx,
+                        &cmd_name,
+                        &inv_args,
+                        stdout_pipe.clone(),
+                        stderr_pipe.clone(),
+                    )
+                    .await;
+                if code == 127 || code == 126 {
+                    return code;
+                }
+                if code == 255 {
+                    return 124;
+                }
+                if code != 0 {
+                    final_code = 123;
+                }
+            }
+            return final_code;
+        }
+
+        // Parallel execution (`-P N`): bound concurrency with Semaphore and flush outputs atomically
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_procs));
+        let mut join_set = tokio::task::JoinSet::new();
+        for inv_args in invocations {
+            let permit = sem.clone().acquire_owned().await.unwrap();
+            let disp = self.clone();
+            let c = ctx.clone();
+            let cmd = cmd_name.clone();
+            let out_pipe = stdout_pipe.clone();
+            let err_pipe = stderr_pipe.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                if verbose {
+                    let line = if inv_args.is_empty() {
+                        format!("{cmd}\n")
+                    } else {
+                        format!("{cmd} {}\n", inv_args.join(" "))
+                    };
+                    let _ = err_pipe.write_all_async(line.as_bytes()).await;
+                }
+                let cap_out = BytePipe::new(None);
+                let cap_err = BytePipe::new(None);
+                let cap_out_r = cap_out.clone();
+                let cap_err_r = cap_err.clone();
+                let out_drain = tokio::spawn(async move { cap_out_r.drain_all_async().await });
+                let err_drain = tokio::spawn(async move { cap_err_r.drain_all_async().await });
+                let code = disp
+                    .run_xargs_invocation(&c, &cmd, &inv_args, cap_out.clone(), cap_err.clone())
+                    .await;
+                cap_out.close_write();
+                cap_err.close_write();
+                let ob = out_drain.await.unwrap_or_default();
+                let eb = err_drain.await.unwrap_or_default();
+                if !ob.is_empty() {
+                    let _ = out_pipe.write_all_async(&ob).await;
+                }
+                if !eb.is_empty() {
+                    let _ = err_pipe.write_all_async(&eb).await;
+                }
+                code
+            });
+        }
+
+        let mut final_code = 0;
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(127) => final_code = 127,
+                Ok(126) if final_code != 127 => final_code = 126,
+                Ok(255) if final_code < 124 => final_code = 124,
+                Ok(c) if c != 0 && final_code == 0 => final_code = 123,
+                Ok(_) => {}
+                Err(_) if final_code == 0 => final_code = 123,
+                Err(_) => {}
+            }
+        }
+        final_code
     }
 }
 
@@ -1166,535 +1536,90 @@ fn parse_xargs_line_items(input: &[u8]) -> Vec<String> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_xargs_invocation(
-    registry: &Arc<EngineRegistry>,
-    brush_pre: &Arc<CommandPre<BrushState>>,
-    host_handler: &Option<HostCommandHandler>,
-    native_commands: &Arc<HashMap<String, Option<NativeCommandHandler>>>,
-    shell_depth: usize,
-    ctx: &ChildRunContext,
-    cmd_name: &str,
-    sub_args: &[String],
-    stdout_pipe: BytePipe,
-    stderr_pipe: BytePipe,
-) -> i32 {
-    let empty_stdin = BytePipe::from_bytes(&[]);
-    let extra_fds = BTreeMap::new();
-
-    if let Some(spec) = resolve_binary_spec(registry, native_commands, cmd_name) {
-        return dispatch_binary_spec(
-            spec,
-            registry,
-            brush_pre,
-            host_handler,
-            native_commands,
-            shell_depth,
-            ctx.clone(),
-            cmd_name,
-            sub_args,
-            false,
-            false,
-            empty_stdin,
-            stdout_pipe,
-            stderr_pipe,
-            extra_fds,
-            "xargs",
-        )
-        .await;
-    }
-
-    if let Some(handler) = host_handler {
-        let host_req = HostCommandRequest {
-            command: cmd_name.to_string(),
-            args: sub_args.to_vec(),
-            env: ctx.env.clone(),
-            cwd: ctx.cwd.clone(),
-            stdin: Vec::new(),
+fn attach_or_create_stdio_pipe(
+    host_pipes: &Arc<Mutex<HostPipeTable>>,
+    notifier: &ProgressNotifier,
+    close_guards: &mut Vec<ChildPipeClose>,
+    pipe_id: Option<u32>,
+    is_write: bool,
+    close_direct_write: bool,
+    label: &str,
+) -> Result<(BytePipe, Option<BytePipe>), String> {
+    if let Some(pid) = pipe_id {
+        let Some((pipe, guard)) = HostPipeTable::attach_child_end(host_pipes, pid, is_write) else {
+            return Err(format!("EBADF: invalid host {label} pipe {pid}"));
         };
-        match handler(host_req).await {
-            Some(resp) => {
-                if !resp.stdout.is_empty() {
-                    let _ = stdout_pipe.write_all_async(&resp.stdout).await;
-                }
-                if !resp.stderr.is_empty() {
-                    let _ = stderr_pipe.write_all_async(&resp.stderr).await;
-                }
-                resp.exit_code
-            }
-            None => {
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("xargs: {cmd_name}: No such file or directory\n").as_bytes(),
-                    )
-                    .await;
-                127
-            }
-        }
+        close_guards.push(ChildPipeClose::Spliced(guard));
+        Ok((pipe, None))
     } else {
-        let _ = stderr_pipe
-            .write_all_async(format!("xargs: {cmd_name}: No such file or directory\n").as_bytes())
-            .await;
-        127
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_xargs_builtin(
-    registry: &Arc<EngineRegistry>,
-    brush_pre: &Arc<CommandPre<BrushState>>,
-    host_handler: &Option<HostCommandHandler>,
-    native_commands: &Arc<HashMap<String, Option<NativeCommandHandler>>>,
-    shell_depth: usize,
-    ctx: &ChildRunContext,
-    args: &[String],
-    stdin_pipe: BytePipe,
-    stdout_pipe: BytePipe,
-    stderr_pipe: BytePipe,
-) -> i32 {
-    let mut null_delim = false;
-    let mut custom_delim: Option<u8> = None;
-    let mut replace_str: Option<String> = None;
-    let mut max_args: Option<usize> = None;
-    let mut max_lines: Option<usize> = None;
-    let mut max_procs: usize = 1;
-    let mut no_run_if_empty = false;
-    let mut verbose = false;
-    let mut eof_str: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--" {
-            i += 1;
-            break;
+        let pipe = BytePipe::new(Some(notifier.clone()));
+        if close_direct_write {
+            pipe.close_write();
         }
-        if !a.starts_with('-') || a == "-" {
-            break;
-        }
-        if a == "-0" || a == "--null" {
-            null_delim = true;
-            i += 1;
-        } else if a == "-r" || a == "--no-run-if-empty" {
-            no_run_if_empty = true;
-            i += 1;
-        } else if a == "-t" || a == "--verbose" {
-            verbose = true;
-            i += 1;
-        } else if a == "-d" || a == "--delimiter" {
-            if i + 1 >= args.len() {
-                let _ = stderr_pipe
-                    .write_all_async(b"xargs: option requires an argument -- 'd'\n")
-                    .await;
-                return 1;
-            }
-            i += 1;
-            custom_delim = unescape_xargs_delim(&args[i]);
-            i += 1;
-        } else if let Some(val) = a.strip_prefix("--delimiter=").or_else(|| a.strip_prefix("-d")) {
-            custom_delim = unescape_xargs_delim(val);
-            i += 1;
-        } else if a == "-I" {
-            if i + 1 >= args.len() {
-                let _ = stderr_pipe
-                    .write_all_async(b"xargs: option requires an argument -- 'I'\n")
-                    .await;
-                return 1;
-            }
-            i += 1;
-            replace_str = Some(args[i].clone());
-            i += 1;
-        } else if let Some(val) = a.strip_prefix("-I") {
-            replace_str = Some(val.to_string());
-            i += 1;
-        } else if a == "--replace" {
-            replace_str = Some("{}".to_string());
-            i += 1;
-        } else if let Some(val) = a.strip_prefix("--replace=") {
-            replace_str = Some(if val.is_empty() { "{}".to_string() } else { val.to_string() });
-            i += 1;
-        } else if a == "-n" || a == "--max-args" {
-            if i + 1 >= args.len() {
-                let _ = stderr_pipe
-                    .write_all_async(b"xargs: option requires an argument -- 'n'\n")
-                    .await;
-                return 1;
-            }
-            i += 1;
-            match args[i].parse::<usize>() {
-                Ok(n) if n > 0 => max_args = Some(n),
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: invalid number for -n: '{}'\n", args[i]).as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-            i += 1;
-        } else if let Some(val) = a.strip_prefix("--max-args=").or_else(|| a.strip_prefix("-n")) {
-            match val.parse::<usize>() {
-                Ok(n) if n > 0 => max_args = Some(n),
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: invalid number for -n: '{val}'\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-            i += 1;
-        } else if a == "-L" || a == "--max-lines" {
-            if i + 1 >= args.len() {
-                let _ = stderr_pipe
-                    .write_all_async(b"xargs: option requires an argument -- 'L'\n")
-                    .await;
-                return 1;
-            }
-            i += 1;
-            match args[i].parse::<usize>() {
-                Ok(n) if n > 0 => max_lines = Some(n),
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: invalid number for -L: '{}'\n", args[i]).as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-            i += 1;
-        } else if let Some(val) = a.strip_prefix("--max-lines=").or_else(|| a.strip_prefix("-L")) {
-            match val.parse::<usize>() {
-                Ok(n) if n > 0 => max_lines = Some(n),
-                _ => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: invalid number for -L: '{val}'\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-            i += 1;
-        } else if a == "-P" || a == "--max-procs" {
-            if i + 1 >= args.len() {
-                let _ = stderr_pipe
-                    .write_all_async(b"xargs: option requires an argument -- 'P'\n")
-                    .await;
-                return 1;
-            }
-            i += 1;
-            match args[i].parse::<usize>() {
-                Ok(0) => max_procs = 16,
-                Ok(n) => max_procs = n.min(64),
-                Err(_) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: invalid number for -P: '{}'\n", args[i]).as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-            i += 1;
-        } else if let Some(val) = a.strip_prefix("--max-procs=").or_else(|| a.strip_prefix("-P")) {
-            match val.parse::<usize>() {
-                Ok(0) => max_procs = 16,
-                Ok(n) => max_procs = n.min(64),
-                Err(_) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xargs: invalid number for -P: '{val}'\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-            i += 1;
-        } else if a == "-E" || a == "--eof" {
-            if i + 1 < args.len() {
-                i += 1;
-                eof_str = Some(args[i].clone());
-            }
-            i += 1;
-        } else if let Some(val) = a.strip_prefix("-E").or_else(|| a.strip_prefix("--eof=")) {
-            eof_str = Some(val.to_string());
-            i += 1;
-        } else {
-            let _ = stderr_pipe
-                .write_all_async(format!("xargs: invalid option '{a}'\n").as_bytes())
-                .await;
-            return 1;
-        }
-    }
-
-    let (cmd_name, base_args): (String, Vec<String>) = if i < args.len() {
-        let name = args[i].rsplit('/').next().unwrap_or(&args[i]).to_string();
-        (name, args[i + 1..].to_vec())
-    } else {
-        ("echo".to_string(), Vec::new())
-    };
-
-    let stdin_bytes = stdin_pipe.drain_all_async().await;
-
-    let mut invocations: Vec<Vec<String>> = Vec::new();
-    if let Some(repl) = replace_str {
-        let items = if null_delim {
-            parse_xargs_delim_items(&stdin_bytes, 0)
-        } else if let Some(d) = custom_delim {
-            parse_xargs_delim_items(&stdin_bytes, d)
-        } else {
-            parse_xargs_line_items(&stdin_bytes)
-        };
-        for item in items {
-            if let Some(eof) = &eof_str && &item == eof {
-                break;
-            }
-            let replaced: Vec<String> = base_args
-                .iter()
-                .map(|arg| arg.replace(&repl, &item))
-                .collect();
-            invocations.push(replaced);
-        }
-    } else if let Some(lines_per) = max_lines {
-        let lines = parse_xargs_line_items(&stdin_bytes);
-        let mut batch_args: Vec<String> = Vec::new();
-        let mut line_count = 0;
-        for line in lines {
-            if let Some(eof) = &eof_str && &line == eof {
-                break;
-            }
-            match parse_xargs_default_items(line.as_bytes()) {
-                Ok(mut toks) => batch_args.append(&mut toks),
-                Err(msg) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("{msg}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-            line_count += 1;
-            if line_count >= lines_per {
-                let mut full = base_args.clone();
-                full.append(&mut batch_args);
-                invocations.push(full);
-                line_count = 0;
-            }
-        }
-        if !batch_args.is_empty() {
-            let mut full = base_args.clone();
-            full.append(&mut batch_args);
-            invocations.push(full);
-        }
-    } else {
-        let raw_items = if null_delim {
-            parse_xargs_delim_items(&stdin_bytes, 0)
-        } else if let Some(d) = custom_delim {
-            parse_xargs_delim_items(&stdin_bytes, d)
-        } else {
-            match parse_xargs_default_items(&stdin_bytes) {
-                Ok(v) => v,
-                Err(msg) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("{msg}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
-        };
-
-        let mut items = Vec::with_capacity(raw_items.len());
-        for item in raw_items {
-            if let Some(eof) = &eof_str && &item == eof {
-                break;
-            }
-            items.push(item);
-        }
-
-        if items.is_empty() {
-            if !no_run_if_empty {
-                invocations.push(base_args.clone());
-            }
-        } else {
-            let chunk_size = max_args.unwrap_or(4096);
-            for chunk in items.chunks(chunk_size) {
-                let mut full = Vec::with_capacity(base_args.len() + chunk.len());
-                full.extend(base_args.iter().cloned());
-                full.extend(chunk.iter().cloned());
-                invocations.push(full);
-            }
-        }
-    }
-
-    if invocations.is_empty() {
-        return 0;
-    }
-
-    if max_procs <= 1 || invocations.len() == 1 {
-        let mut final_code = 0;
-        for inv_args in invocations {
-            if verbose {
-                let line = if inv_args.is_empty() {
-                    format!("{cmd_name}\n")
-                } else {
-                    format!("{cmd_name} {}\n", inv_args.join(" "))
-                };
-                let _ = stderr_pipe.write_all_async(line.as_bytes()).await;
-            }
-            let code = run_xargs_invocation(
-                registry,
-                brush_pre,
-                host_handler,
-                native_commands,
-                shell_depth,
-                ctx,
-                &cmd_name,
-                &inv_args,
-                stdout_pipe.clone(),
-                stderr_pipe.clone(),
-            )
-            .await;
-            if code == 127 || code == 126 {
-                return code;
-            }
-            if code == 255 {
-                return 124;
-            }
-            if code != 0 {
-                final_code = 123;
-            }
-        }
-        return final_code;
-    }
-
-    // Parallel execution (`-P N`): bound concurrency with Semaphore and flush outputs atomically
-    let sem = Arc::new(tokio::sync::Semaphore::new(max_procs));
-    let mut join_set = tokio::task::JoinSet::new();
-    for inv_args in invocations {
-        let permit = sem.clone().acquire_owned().await.unwrap();
-        let reg = Arc::clone(registry);
-        let bp = Arc::clone(brush_pre);
-        let hh = host_handler.clone();
-        let nc = Arc::clone(native_commands);
-        let c = ctx.clone();
-        let cmd = cmd_name.clone();
-        let out_pipe = stdout_pipe.clone();
-        let err_pipe = stderr_pipe.clone();
-        join_set.spawn(async move {
-            let _permit = permit;
-            if verbose {
-                let line = if inv_args.is_empty() {
-                    format!("{cmd}\n")
-                } else {
-                    format!("{cmd} {}\n", inv_args.join(" "))
-                };
-                let _ = err_pipe.write_all_async(line.as_bytes()).await;
-            }
-            let cap_out = BytePipe::new(None);
-            let cap_err = BytePipe::new(None);
-            let cap_out_r = cap_out.clone();
-            let cap_err_r = cap_err.clone();
-            let out_drain = tokio::spawn(async move { cap_out_r.drain_all_async().await });
-            let err_drain = tokio::spawn(async move { cap_err_r.drain_all_async().await });
-            let code = run_xargs_invocation(
-                &reg,
-                &bp,
-                &hh,
-                &nc,
-                shell_depth,
-                &c,
-                &cmd,
-                &inv_args,
-                cap_out.clone(),
-                cap_err.clone(),
-            )
-            .await;
-            cap_out.close_write();
-            cap_err.close_write();
-            let ob = out_drain.await.unwrap_or_default();
-            let eb = err_drain.await.unwrap_or_default();
-            if !ob.is_empty() {
-                let _ = out_pipe.write_all_async(&ob).await;
-            }
-            if !eb.is_empty() {
-                let _ = err_pipe.write_all_async(&eb).await;
-            }
-            code
+        close_guards.push(ChildPipeClose::Direct {
+            pipe: pipe.clone(),
+            is_write,
         });
+        Ok((pipe.clone(), Some(pipe)))
     }
-
-    let mut final_code = 0;
-    while let Some(res) = join_set.join_next().await {
-        match res {
-            Ok(127) => final_code = 127,
-            Ok(126) if final_code != 127 => final_code = 126,
-            Ok(255) if final_code < 124 => final_code = 124,
-            Ok(c) if c != 0 && final_code == 0 => final_code = 123,
-            Ok(_) => {}
-            Err(_) if final_code == 0 => final_code = 123,
-            Err(_) => {}
-        }
-    }
-    final_code
 }
 
 impl process::Host for BrushState {
     fn spawn(&mut self, mut req: SpawnRequest) -> wasmtime::Result<Result<Resource<HostChild>, String>> {
+        let dispatcher = ProcessDispatcher::from_brush_state(self);
         let mut cmd_name = resolve_command_name(&req).to_string();
-        let binary_spec;
         if let Some((interpreter, args)) = resolve_shebang_program(&self.fs.vfs, &req) {
             cmd_name = interpreter;
             req.args = args;
-            binary_spec = resolve_binary_spec(&self.registry, &self.native_commands, &cmd_name);
-        } else {
-            binary_spec = resolve_binary_spec(&self.registry, &self.native_commands, &cmd_name);
         }
+        let binary_spec = dispatcher.resolve(&cmd_name);
 
         if binary_spec.is_none() && self.host_handler.is_none() {
             return Ok(Err(format!("ENOENT: command not found: {cmd_name}")));
         }
 
-        let mut close_guards: Vec<ChildPipeClose> = Vec::with_capacity(4 + req.extra_fds.len() + req.extra_fd_pipes.len());
+        let mut close_guards: Vec<ChildPipeClose> =
+            Vec::with_capacity(4 + req.extra_fds.len() + req.extra_fd_pipes.len());
 
         let stdin_was_spliced = req.stdin_pipe.is_some();
-        let (stdin_for_task, stdin_parent) = if let Some(pid) = req.stdin_pipe {
-            let Some((pipe, guard)) = HostPipeTable::attach_child_end(&self.host_pipes, pid, false) else {
-                return Ok(Err(format!("EBADF: invalid host stdin pipe {pid}")));
-            };
-            close_guards.push(ChildPipeClose::Spliced(guard));
-            (pipe, None)
-        } else {
-            let pipe = BytePipe::new(Some(self.notifier.clone()));
-            if !req.has_stdin {
-                pipe.close_write();
-            }
-            close_guards.push(ChildPipeClose::Direct {
-                pipe: pipe.clone(),
-                is_write: false,
-            });
-            (pipe.clone(), Some(pipe))
+        let (stdin_for_task, stdin_parent) = match attach_or_create_stdio_pipe(
+            &self.host_pipes,
+            &self.notifier,
+            &mut close_guards,
+            req.stdin_pipe,
+            false,
+            !req.has_stdin,
+            "stdin",
+        ) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
         };
 
         let stdout_was_spliced = req.stdout_pipe.is_some();
-        let (stdout_for_task, stdout_parent) = if let Some(pid) = req.stdout_pipe {
-            let Some((pipe, guard)) = HostPipeTable::attach_child_end(&self.host_pipes, pid, true) else {
-                return Ok(Err(format!("EBADF: invalid host stdout pipe {pid}")));
-            };
-            close_guards.push(ChildPipeClose::Spliced(guard));
-            (pipe, None)
-        } else {
-            let pipe = BytePipe::new(Some(self.notifier.clone()));
-            close_guards.push(ChildPipeClose::Direct {
-                pipe: pipe.clone(),
-                is_write: true,
-            });
-            (pipe.clone(), Some(pipe))
+        let (stdout_for_task, stdout_parent) = match attach_or_create_stdio_pipe(
+            &self.host_pipes,
+            &self.notifier,
+            &mut close_guards,
+            req.stdout_pipe,
+            true,
+            false,
+            "stdout",
+        ) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
         };
 
-        let (stderr_for_task, stderr_parent) = if let Some(pid) = req.stderr_pipe {
-            let Some((pipe, guard)) = HostPipeTable::attach_child_end(&self.host_pipes, pid, true) else {
-                return Ok(Err(format!("EBADF: invalid host stderr pipe {pid}")));
-            };
-            close_guards.push(ChildPipeClose::Spliced(guard));
-            (pipe, None)
-        } else {
-            let pipe = BytePipe::new(Some(self.notifier.clone()));
-            close_guards.push(ChildPipeClose::Direct {
-                pipe: pipe.clone(),
-                is_write: true,
-            });
-            (pipe.clone(), Some(pipe))
+        let (stderr_for_task, stderr_parent) = match attach_or_create_stdio_pipe(
+            &self.host_pipes,
+            &self.notifier,
+            &mut close_guards,
+            req.stderr_pipe,
+            true,
+            false,
+            "stderr",
+        ) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
         };
 
         let mut extra_fds_parent = BTreeMap::new();
@@ -1725,7 +1650,6 @@ impl process::Host for BrushState {
         let exit_code = Arc::new(Mutex::new(None));
         let exit_code_task = Arc::clone(&exit_code);
         let notifier = self.notifier.clone();
-
         let cwd = resolve_physical_cwd(&self.fs.vfs, &req.cwd);
 
         let task = if let Some(spec) = binary_spec {
@@ -1750,35 +1674,19 @@ impl process::Host for BrushState {
                 network_blocks: Arc::clone(&self.network_blocks),
             };
             let req_args = req.args.clone();
-            let has_stdin = req.has_stdin;
-            let registry_for_task = Arc::clone(&self.registry);
-            let brush_pre_for_task = Arc::clone(&self.brush_pre);
-            let shell_depth = self.shell_depth;
-            let host_handler_for_task = self.host_handler.clone();
-            let native_commands_for_task = Arc::clone(&self.native_commands);
-            let cmd_name_for_task = cmd_name.clone();
+            let io = SpawnIo {
+                stdin: stdin_for_task,
+                stdout: stdout_for_task.clone(),
+                stderr: stderr_for_task,
+                extra_fds: extra_fds_child,
+                has_stdin: req.has_stdin,
+                stdin_was_spliced,
+            };
 
             tokio::spawn(async move {
-                let code = dispatch_binary_spec(
-                    spec,
-                    &registry_for_task,
-                    &brush_pre_for_task,
-                    &host_handler_for_task,
-                    &native_commands_for_task,
-                    shell_depth,
-                    child_ctx,
-                    &cmd_name_for_task,
-                    &req_args,
-                    has_stdin,
-                    stdin_was_spliced,
-                    stdin_for_task.clone(),
-                    stdout_for_task.clone(),
-                    stderr_for_task.clone(),
-                    extra_fds_child,
-                    "nanocell",
-                )
-                .await;
-
+                let code = dispatcher
+                    .dispatch(spec, child_ctx, &cmd_name, &req_args, io, "nanocell")
+                    .await;
                 let code = if stdout_was_spliced && code != 0 && stdout_for_task.had_broken_pipe() {
                     141
                 } else {
@@ -1790,38 +1698,26 @@ impl process::Host for BrushState {
             })
         } else {
             // Fallback to host command bus callback (e.g. JS `node`, `qjs`, custom tools)
-            let handler = self.host_handler.clone().unwrap();
             let req_args = req.args.clone();
             let req_env = req.env.clone();
-            let cmd = cmd_name.clone();
 
             tokio::spawn(async move {
                 let stdin_bytes = stdin_for_task.drain_all_async().await;
                 let host_req = HostCommandRequest {
-                    command: cmd.clone(),
+                    command: cmd_name.clone(),
                     args: req_args,
                     env: req_env,
                     cwd,
                     stdin: stdin_bytes,
                 };
-                let code = match handler(host_req).await {
-                    Some(resp) => {
-                        if !resp.stdout.is_empty() {
-                            let _ = stdout_for_task.write_all_async(&resp.stdout).await;
-                        }
-                        if !resp.stderr.is_empty() {
-                            let _ = stderr_for_task.write_all_async(&resp.stderr).await;
-                        }
-                        resp.exit_code
-                    }
-                    None => {
-                        let _ = stderr_for_task
-                            .write_all_async(format!("{cmd}: command not found\n").as_bytes())
-                            .await;
-                        127
-                    }
-                };
-
+                let code = dispatcher
+                    .run_host_fallback(
+                        host_req,
+                        &stdout_for_task,
+                        &stderr_for_task,
+                        &format!("{cmd_name}: command not found\n"),
+                    )
+                    .await;
                 drop(close_guards);
                 *exit_code_task.lock().unwrap() = Some(code);
                 notifier.bump();
@@ -1869,14 +1765,9 @@ impl process::Host for BrushState {
             let t = self.host_pipes.lock().unwrap();
             t.pipes.get(&id).map(|e| e.pipe.clone())
         };
-        let Some(pipe) = pipe else {
-            return Ok(ReadResult::Eof);
-        };
-        Ok(match pipe.try_read_chunk(max_bytes as usize) {
-            PipeReadState::Data(d) => ReadResult::Data(d),
-            PipeReadState::Pending => ReadResult::Pending,
-            PipeReadState::Eof => ReadResult::Eof,
-        })
+        Ok(pipe.map_or(ReadResult::Eof, |p| {
+            p.try_read_chunk(max_bytes as usize).into()
+        }))
     }
 
     fn pipe_close_read(&mut self, id: u32) -> wasmtime::Result<()> {
@@ -1975,14 +1866,9 @@ impl process::HostChild for BrushState {
         max_bytes: u32,
     ) -> wasmtime::Result<ReadResult> {
         let child = self.table.get(&self_)?;
-        let Some(p) = &child.stdout else {
-            return Ok(ReadResult::Eof);
-        };
-        Ok(match p.try_read_chunk(max_bytes as usize) {
-            PipeReadState::Data(d) => ReadResult::Data(d),
-            PipeReadState::Pending => ReadResult::Pending,
-            PipeReadState::Eof => ReadResult::Eof,
-        })
+        Ok(child.stdout.as_ref().map_or(ReadResult::Eof, |p| {
+            p.try_read_chunk(max_bytes as usize).into()
+        }))
     }
 
     fn try_read_stderr(
@@ -1991,14 +1877,9 @@ impl process::HostChild for BrushState {
         max_bytes: u32,
     ) -> wasmtime::Result<ReadResult> {
         let child = self.table.get(&self_)?;
-        let Some(p) = &child.stderr else {
-            return Ok(ReadResult::Eof);
-        };
-        Ok(match p.try_read_chunk(max_bytes as usize) {
-            PipeReadState::Data(d) => ReadResult::Data(d),
-            PipeReadState::Pending => ReadResult::Pending,
-            PipeReadState::Eof => ReadResult::Eof,
-        })
+        Ok(child.stderr.as_ref().map_or(ReadResult::Eof, |p| {
+            p.try_read_chunk(max_bytes as usize).into()
+        }))
     }
 
     fn try_read_fd(
@@ -2008,16 +1889,10 @@ impl process::HostChild for BrushState {
         max_bytes: u32,
     ) -> wasmtime::Result<ReadResult> {
         let child = self.table.get(&self_)?;
-        match child.extra_fds.get(&fd) {
-            Some((pipe, FdMode::Write)) => {
-                Ok(match pipe.try_read_chunk(max_bytes as usize) {
-                    PipeReadState::Data(d) => ReadResult::Data(d),
-                    PipeReadState::Pending => ReadResult::Pending,
-                    PipeReadState::Eof => ReadResult::Eof,
-                })
-            }
-            _ => Ok(ReadResult::Eof),
-        }
+        Ok(match child.extra_fds.get(&fd) {
+            Some((pipe, FdMode::Write)) => pipe.try_read_chunk(max_bytes as usize).into(),
+            _ => ReadResult::Eof,
+        })
     }
 
     fn try_wait(&mut self, self_: Resource<HostChild>) -> wasmtime::Result<Option<i32>> {

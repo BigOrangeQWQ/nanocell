@@ -1,19 +1,14 @@
 use std::collections::BTreeMap;
 
 use lexopt::prelude::*;
-use nanocell_vfs::{FileType, join_path, normalize_path};
+use nanocell_vfs::FileType;
 
-use crate::builtins::{lexopt_next_str, lexopt_val_str};
+use crate::builtins::{
+    BuiltinErr, BuiltinResult, lexopt_str, lexopt_val_str, resolve_path, try_read_pipe_source,
+    vfs_read_bytes, vfs_write_bytes,
+};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
-
-fn resolve_path(cwd: &str, p: &str) -> String {
-    if p.starts_with('/') {
-        normalize_path(p).unwrap_or_else(|_| p.to_string())
-    } else {
-        join_path(&[cwd, p]).unwrap_or_else(|_| p.to_string())
-    }
-}
 
 // ==================== `file` ====================
 
@@ -23,238 +18,142 @@ struct FileDetection {
     mime_encoding: &'static str,
 }
 
+impl FileDetection {
+    fn binary(description: impl Into<String>, mime_type: &'static str) -> Self {
+        Self {
+            description: description.into(),
+            mime_type,
+            mime_encoding: "binary",
+        }
+    }
+
+    fn text(
+        description: impl Into<String>,
+        mime_type: &'static str,
+        mime_encoding: &'static str,
+    ) -> Self {
+        Self {
+            description: description.into(),
+            mime_type,
+            mime_encoding,
+        }
+    }
+}
+
+type MagicEntry = (usize, &'static [u8], usize, &'static str, &'static str);
+
+const MAGIC_PRE_ELF: &[MagicEntry] = &[
+    (0, b"\x89PNG\r\n\x1a\n", 8, "PNG image data", "image/png"),
+    (0, &[0xFF, 0xD8, 0xFF], 3, "JPEG image data", "image/jpeg"),
+    (0, b"GIF87a", 6, "GIF image data", "image/gif"),
+    (0, b"GIF89a", 6, "GIF image data", "image/gif"),
+    (0, b"%PDF-", 5, "PDF document", "application/pdf"),
+    (0, &[0x1F, 0x8B], 2, "gzip compressed data", "application/gzip"),
+    (0, b"PK\x03\x04", 4, "Zip archive data", "application/zip"),
+    (0, b"PK\x05\x06", 4, "Zip archive data", "application/zip"),
+    (0, b"PK\x07\x08", 4, "Zip archive data", "application/zip"),
+    (0, b"BZh", 3, "bzip2 compressed data", "application/x-bzip2"),
+    (0, &[0xFD, b'7', b'z', b'X', b'Z', 0x00], 6, "XZ compressed data", "application/x-xz"),
+    (0, &[0x28, 0xB5, 0x2F, 0xFD], 4, "Zstandard compressed data", "application/zstd"),
+    (0, &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C], 6, "7-zip archive data", "application/x-7z-compressed"),
+    (257, b"ustar", 262, "POSIX tar archive", "application/x-tar"),
+    (0, b"\0asm", 4, "WebAssembly (wasm) binary module", "application/wasm"),
+];
+
+const MAGIC_POST_ELF: &[MagicEntry] = &[
+    (0, &[0xCF, 0xFA, 0xED, 0xFE], 4, "Mach-O 64-bit binary", "application/x-mach-binary"),
+    (0, &[0xFE, 0xED, 0xFA, 0xCF], 4, "Mach-O 64-bit binary", "application/x-mach-binary"),
+    (0, &[0xCE, 0xFA, 0xED, 0xFE], 4, "Mach-O 64-bit binary", "application/x-mach-binary"),
+    (0, &[0xCA, 0xFE, 0xBA, 0xBE], 4, "Mach-O 64-bit binary", "application/x-mach-binary"),
+    (0, b"SQLite format 3\0", 16, "SQLite 3.x database", "application/vnd.sqlite3"),
+    (0, b"MZ", 64, "PE32 executable (MS Windows)", "application/vnd.microsoft.portable-executable"),
+    (0, b"ID3", 3, "Audio file with ID3", "audio/mpeg"),
+    (4, b"ftyp", 12, "ISO Media, MP4", "video/mp4"),
+    (0, b"OggS", 4, "Ogg data", "application/ogg"),
+    (0, b"BM", 26, "PC bitmap", "image/bmp"),
+];
+
+const SHEBANG_SIGNATURES: &[(&str, &str, &str)] = &[
+    ("python", "Python script", "text/x-script.python"),
+    ("bash", "Bourne-Again shell script", "text/x-shellscript"),
+    ("sh", "POSIX shell script", "text/x-shellscript"),
+    ("node", "Node.js script", "text/javascript"),
+];
+
+fn match_magic(data: &[u8], table: &[MagicEntry]) -> Option<FileDetection> {
+    table.iter().find_map(|&(off, sig, min_len, desc, mime)| {
+        (data.len() >= min_len && data.get(off..off + sig.len()) == Some(sig))
+            .then(|| FileDetection::binary(desc, mime))
+    })
+}
+
 fn detect_bytes(data: &[u8]) -> FileDetection {
     if data.is_empty() {
-        return FileDetection {
-            description: "empty".to_string(),
-            mime_type: "inode/x-empty",
-            mime_encoding: "binary",
-        };
+        return FileDetection::binary("empty", "inode/x-empty");
     }
 
     // 1. Magic byte signatures
-    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return FileDetection {
-            description: "PNG image data".to_string(),
-            mime_type: "image/png",
-            mime_encoding: "binary",
-        };
+    if data.len() >= 12 && &data[0..4] == b"RIFF" {
+        if &data[8..12] == b"WEBP" {
+            return FileDetection::binary("RIFF (little-endian) data, Web/P image", "image/webp");
+        }
+        if &data[8..12] == b"WAVE" {
+            return FileDetection::binary("RIFF (little-endian) data, WAVE audio", "audio/x-wav");
+        }
     }
-    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return FileDetection {
-            description: "JPEG image data".to_string(),
-            mime_type: "image/jpeg",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        return FileDetection {
-            description: "GIF image data".to_string(),
-            mime_type: "image/gif",
-            mime_encoding: "binary",
-        };
-    }
-    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        return FileDetection {
-            description: "RIFF (little-endian) data, Web/P image".to_string(),
-            mime_type: "image/webp",
-            mime_encoding: "binary",
-        };
-    }
-    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
-        return FileDetection {
-            description: "RIFF (little-endian) data, WAVE audio".to_string(),
-            mime_type: "audio/x-wav",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"%PDF-") {
-        return FileDetection {
-            description: "PDF document".to_string(),
-            mime_type: "application/pdf",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(&[0x1F, 0x8B]) {
-        return FileDetection {
-            description: "gzip compressed data".to_string(),
-            mime_type: "application/gzip",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") || data.starts_with(b"PK\x07\x08") {
-        return FileDetection {
-            description: "Zip archive data".to_string(),
-            mime_type: "application/zip",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"BZh") {
-        return FileDetection {
-            description: "bzip2 compressed data".to_string(),
-            mime_type: "application/x-bzip2",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
-        return FileDetection {
-            description: "XZ compressed data".to_string(),
-            mime_type: "application/x-xz",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        return FileDetection {
-            description: "Zstandard compressed data".to_string(),
-            mime_type: "application/zstd",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
-        return FileDetection {
-            description: "7-zip archive data".to_string(),
-            mime_type: "application/x-7z-compressed",
-            mime_encoding: "binary",
-        };
-    }
-    if data.len() >= 262 && &data[257..262] == b"ustar" {
-        return FileDetection {
-            description: "POSIX tar archive".to_string(),
-            mime_type: "application/x-tar",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"\0asm") {
-        return FileDetection {
-            description: "WebAssembly (wasm) binary module".to_string(),
-            mime_type: "application/wasm",
-            mime_encoding: "binary",
-        };
+    if let Some(det) = match_magic(data, MAGIC_PRE_ELF) {
+        return det;
     }
     if data.starts_with(b"\x7fELF") {
-        let bits = match data.get(4) {
-            Some(1) => "32-bit",
-            Some(2) => "64-bit",
-            _ => "",
+        let desc = match data.get(4) {
+            Some(1) => "ELF 32-bit executable",
+            Some(2) => "ELF 64-bit executable",
+            _ => "ELF executable",
         };
-        let desc = if bits.is_empty() {
-            "ELF executable".to_string()
-        } else {
-            format!("ELF {bits} executable")
-        };
-        return FileDetection {
-            description: desc,
-            mime_type: "application/x-executable",
-            mime_encoding: "binary",
-        };
+        return FileDetection::binary(desc, "application/x-executable");
     }
-    if data.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
-        || data.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
-        || data.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
-        || data.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
-    {
-        return FileDetection {
-            description: "Mach-O 64-bit binary".to_string(),
-            mime_type: "application/x-mach-binary",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"SQLite format 3\0") {
-        return FileDetection {
-            description: "SQLite 3.x database".to_string(),
-            mime_type: "application/vnd.sqlite3",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"MZ") && data.len() >= 64 {
-        return FileDetection {
-            description: "PE32 executable (MS Windows)".to_string(),
-            mime_type: "application/vnd.microsoft.portable-executable",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"ID3") {
-        return FileDetection {
-            description: "Audio file with ID3".to_string(),
-            mime_type: "audio/mpeg",
-            mime_encoding: "binary",
-        };
-    }
-    if data.len() >= 12 && &data[4..8] == b"ftyp" {
-        return FileDetection {
-            description: "ISO Media, MP4".to_string(),
-            mime_type: "video/mp4",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"OggS") {
-        return FileDetection {
-            description: "Ogg data".to_string(),
-            mime_type: "application/ogg",
-            mime_encoding: "binary",
-        };
-    }
-    if data.starts_with(b"BM") && data.len() >= 26 {
-        return FileDetection {
-            description: "PC bitmap".to_string(),
-            mime_type: "image/bmp",
-            mime_encoding: "binary",
-        };
+    if let Some(det) = match_magic(data, MAGIC_POST_ELF) {
+        return det;
     }
 
     // UTF-16 BOM
     if data.starts_with(&[0xFF, 0xFE]) {
-        return FileDetection {
-            description: "Unicode text, UTF-16, little-endian text".to_string(),
-            mime_type: "text/plain",
-            mime_encoding: "utf-16le",
-        };
+        return FileDetection::text(
+            "Unicode text, UTF-16, little-endian text",
+            "text/plain",
+            "utf-16le",
+        );
     }
     if data.starts_with(&[0xFE, 0xFF]) {
-        return FileDetection {
-            description: "Unicode text, UTF-16, big-endian text".to_string(),
-            mime_type: "text/plain",
-            mime_encoding: "utf-16be",
-        };
+        return FileDetection::text(
+            "Unicode text, UTF-16, big-endian text",
+            "text/plain",
+            "utf-16be",
+        );
     }
 
     // 2. Text vs binary heuristic (inspect up to first 64 KiB)
     let sample = &data[..data.len().min(65536)];
+    let binary_fallback = || FileDetection::binary("data", "application/octet-stream");
     if sample.contains(&0) {
-        return FileDetection {
-            description: "data".to_string(),
-            mime_type: "application/octet-stream",
-            mime_encoding: "binary",
-        };
+        return binary_fallback();
     }
 
     let text = match std::str::from_utf8(sample) {
         Ok(s) => s,
-        Err(_) => {
-            // Check if truncated multi-byte UTF-8 at sample boundary
-            if sample.len() == 65536 {
-                let mut valid_len = sample.len();
-                while valid_len > sample.len().saturating_sub(4) && std::str::from_utf8(&sample[..valid_len]).is_err() {
-                    valid_len -= 1;
-                }
-                match std::str::from_utf8(&sample[..valid_len]) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        return FileDetection {
-                            description: "data".to_string(),
-                            mime_type: "application/octet-stream",
-                            mime_encoding: "binary",
-                        };
-                    }
-                }
-            } else {
-                return FileDetection {
-                    description: "data".to_string(),
-                    mime_type: "application/octet-stream",
-                    mime_encoding: "binary",
-                };
+        Err(_) if sample.len() == 65536 => {
+            let mut valid_len = sample.len();
+            while valid_len > sample.len().saturating_sub(4)
+                && std::str::from_utf8(&sample[..valid_len]).is_err()
+            {
+                valid_len -= 1;
+            }
+            match std::str::from_utf8(&sample[..valid_len]) {
+                Ok(s) => s,
+                Err(_) => return binary_fallback(),
             }
         }
+        Err(_) => return binary_fallback(),
     };
 
     // Reject text with excessive control bytes (excluding \t, \n, \r, \x0c, \x1b)
@@ -263,11 +162,7 @@ fn detect_bytes(data: &[u8]) -> FileDetection {
         .filter(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C | 0x1B))
         .count();
     if ctrl_count * 20 > text.len().max(1) {
-        return FileDetection {
-            description: "data".to_string(),
-            mime_type: "application/octet-stream",
-            mime_encoding: "binary",
-        };
+        return binary_fallback();
     }
 
     let has_utf8_bom = text.starts_with('\u{FEFF}');
@@ -292,88 +187,62 @@ fn detect_bytes(data: &[u8]) -> FileDetection {
     };
 
     // Shebang scripts
-    if let Some(first_line) = clean.lines().next() {
-        if let Some(shebang) = first_line.strip_prefix("#!") {
-            let sb = shebang.trim();
-            if sb.contains("python") {
-                return FileDetection {
-                    description: format!("Python script, {enc_label}{crlf_suffix}"),
-                    mime_type: "text/x-script.python",
-                    mime_encoding: enc,
-                };
-            }
-            if sb.contains("bash") {
-                return FileDetection {
-                    description: format!("Bourne-Again shell script, {enc_label}{crlf_suffix}"),
-                    mime_type: "text/x-shellscript",
-                    mime_encoding: enc,
-                };
-            }
-            if sb.contains("sh") {
-                return FileDetection {
-                    description: format!("POSIX shell script, {enc_label}{crlf_suffix}"),
-                    mime_type: "text/x-shellscript",
-                    mime_encoding: enc,
-                };
-            }
-            if sb.contains("node") {
-                return FileDetection {
-                    description: format!("Node.js script, {enc_label}{crlf_suffix}"),
-                    mime_type: "text/javascript",
-                    mime_encoding: enc,
-                };
+    if let Some(sb) = clean
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("#!"))
+        .map(str::trim)
+    {
+        for &(needle, label, mime) in SHEBANG_SIGNATURES {
+            if sb.contains(needle) {
+                return FileDetection::text(format!("{label}, {enc_label}{crlf_suffix}"), mime, enc);
             }
         }
     }
 
     let trimmed = clean.trim_start();
     if trimmed.starts_with("<?xml") {
-        return FileDetection {
-            description: format!("XML 1.0 document, {enc_label}{crlf_suffix}"),
-            mime_type: "text/xml",
-            mime_encoding: enc,
-        };
+        return FileDetection::text(
+            format!("XML 1.0 document, {enc_label}{crlf_suffix}"),
+            "text/xml",
+            enc,
+        );
     }
-    let lower_head: String = trimmed.chars().take(64).collect::<String>().to_ascii_lowercase();
+    let lower_head: String = trimmed
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
     if lower_head.starts_with("<!doctype html") || lower_head.starts_with("<html") {
-        return FileDetection {
-            description: format!("HTML document, {enc_label}{crlf_suffix}"),
-            mime_type: "text/html",
-            mime_encoding: enc,
-        };
+        return FileDetection::text(
+            format!("HTML document, {enc_label}{crlf_suffix}"),
+            "text/html",
+            enc,
+        );
     }
     if lower_head.starts_with("<svg") {
-        return FileDetection {
-            description: format!("SVG Scalable Vector Graphics image, {enc_label}{crlf_suffix}"),
-            mime_type: "image/svg+xml",
-            mime_encoding: enc,
-        };
+        return FileDetection::text(
+            format!("SVG Scalable Vector Graphics image, {enc_label}{crlf_suffix}"),
+            "image/svg+xml",
+            enc,
+        );
     }
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && data.len() <= 256 * 1024
         && serde_json::from_slice::<serde_json::Value>(clean.as_bytes()).is_ok()
     {
-        return FileDetection {
-            description: "JSON data".to_string(),
-            mime_type: "application/json",
-            mime_encoding: enc,
-        };
+        return FileDetection::text("JSON data", "application/json", enc);
     }
 
-    FileDetection {
-        description: format!("{enc_label}{crlf_suffix}"),
-        mime_type: "text/plain",
-        mime_encoding: enc,
-    }
+    FileDetection::text(format!("{enc_label}{crlf_suffix}"), "text/plain", enc)
 }
 
-pub async fn run_file(
+pub(crate) async fn run_file(
     ctx: &ChildRunContext,
     args: &[String],
     stdin_pipe: &BytePipe,
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut brief = false;
     let mut mime = false;
     let mut mime_type_only = false;
@@ -382,41 +251,29 @@ pub async fn run_file(
     let mut files: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('b') | Long("brief"))) => brief = true,
-            Ok(Some(Short('i' | 'I') | Long("mime"))) => mime = true,
-            Ok(Some(Long("mime-type"))) => mime_type_only = true,
-            Ok(Some(Long("mime-encoding"))) => mime_enc_only = true,
-            Ok(Some(Short('L') | Long("dereference"))) => dereference = true,
-            Ok(Some(Short('h') | Long("no-dereference"))) => dereference = false,
-            Ok(Some(Short('s' | 'N' | 'p'))) => {}
-            Ok(Some(Value(val))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('b') | Long("brief") => brief = true,
+            Short('i' | 'I') | Long("mime") => mime = true,
+            Long("mime-type") => mime_type_only = true,
+            Long("mime-encoding") => mime_enc_only = true,
+            Short('L') | Long("dereference") => dereference = true,
+            Short('h') | Long("no-dereference") => dereference = false,
+            Short('s' | 'N' | 'p') => {}
+            Value(val) => {
                 if let Ok(s) = lexopt_val_str(val) {
                     files.push(s);
                 }
             }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("file: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("file: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
     if files.is_empty() {
-        let _ = stderr_pipe
-            .write_all_async(b"Usage: file [-biL] [--mime-type] [--mime-encoding] FILE...\n")
-            .await;
-        return 1;
+        return Err(BuiltinErr::raw(
+            1,
+            "Usage: file [-biL] [--mime-type] [--mime-encoding] FILE...",
+        ));
     }
 
     let format_det = |det: &FileDetection| -> String {
@@ -431,6 +288,14 @@ pub async fn run_file(
         }
     };
 
+    let push_entry = |out: &mut String, label: &str, text: &str| {
+        if brief {
+            out.push_str(&format!("{text}\n"));
+        } else {
+            out.push_str(&format!("{label}: {text}\n"));
+        }
+    };
+
     let mut out = String::new();
     let mut had_err = false;
     let mut stdin_used = false;
@@ -438,12 +303,7 @@ pub async fn run_file(
     for f in &files {
         let label = if f == "-" { "/dev/stdin" } else { f.as_str() };
         let det = if f == "-" {
-            let bytes = if !stdin_used {
-                stdin_used = true;
-                stdin_pipe.drain_all_async().await
-            } else {
-                Vec::new()
-            };
+            let bytes = crate::builtins::drain_stdin_once(stdin_pipe, &mut stdin_used).await;
             detect_bytes(&bytes)
         } else {
             let full = resolve_path(&ctx.cwd, f);
@@ -458,20 +318,11 @@ pub async fn run_file(
             match st_res {
                 Err(e) => {
                     had_err = true;
-                    let msg = format!("cannot open `{f}' ({})", e.message);
-                    if brief {
-                        out.push_str(&format!("{msg}\n"));
-                    } else {
-                        out.push_str(&format!("{label}: {msg}\n"));
-                    }
+                    push_entry(&mut out, label, &format!("cannot open `{f}' ({})", e.message));
                     continue;
                 }
                 Ok(st) => match st.file_type {
-                    FileType::Dir => FileDetection {
-                        description: "directory".to_string(),
-                        mime_type: "inode/directory",
-                        mime_encoding: "binary",
-                    },
+                    FileType::Dir => FileDetection::binary("directory", "inode/directory"),
                     FileType::Symlink => {
                         let target = ctx
                             .vfs
@@ -479,22 +330,17 @@ pub async fn run_file(
                             .unwrap()
                             .readlink(&full)
                             .unwrap_or_else(|_| "?".to_string());
-                        FileDetection {
-                            description: format!("symbolic link to {target}"),
-                            mime_type: "inode/symlink",
-                            mime_encoding: "binary",
-                        }
+                        FileDetection::binary(format!("symbolic link to {target}"), "inode/symlink")
                     }
                     FileType::File => match ctx.vfs.lock().unwrap().read_file(&full) {
                         Ok(bytes) => detect_bytes(&bytes),
                         Err(e) => {
                             had_err = true;
-                            let msg = format!("cannot open `{f}' ({})", e.message);
-                            if brief {
-                                out.push_str(&format!("{msg}\n"));
-                            } else {
-                                out.push_str(&format!("{label}: {msg}\n"));
-                            }
+                            push_entry(
+                                &mut out,
+                                label,
+                                &format!("cannot open `{f}' ({})", e.message),
+                            );
                             continue;
                         }
                     },
@@ -502,23 +348,18 @@ pub async fn run_file(
             }
         };
 
-        let rendered = format_det(&det);
-        if brief {
-            out.push_str(&format!("{rendered}\n"));
-        } else {
-            out.push_str(&format!("{label}: {rendered}\n"));
-        }
+        push_entry(&mut out, label, &format_det(&det));
     }
 
     if !out.is_empty() {
         let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
     }
-    if had_err { 1 } else { 0 }
+    Ok(if had_err { 1 } else { 0 })
 }
 
 // ==================== `xxd` ====================
 
-fn parse_xxd_num(s: &str) -> Result<i64, String> {
+fn parse_xxd_num(s: &str) -> Result<i64, BuiltinErr> {
     let trimmed = s.trim();
     let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
         (true, r)
@@ -528,11 +369,11 @@ fn parse_xxd_num(s: &str) -> Result<i64, String> {
         (false, trimmed)
     };
     let val = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-        i64::from_str_radix(hex, 16).map_err(|_| format!("xxd: invalid number '{s}'"))?
+        i64::from_str_radix(hex, 16)
     } else {
         rest.parse::<i64>()
-            .map_err(|_| format!("xxd: invalid number '{s}'"))?
-    };
+    }
+    .map_err(|_| BuiltinErr::msg(format!("invalid number '{s}'")))?;
     Ok(if neg { -val } else { val })
 }
 
@@ -574,12 +415,7 @@ fn xxd_reverse_dump(input: &[u8]) -> Vec<u8> {
         let Ok(offset) = usize::from_str_radix(addr_part.trim(), 16) else {
             continue;
         };
-        // Hex section ends at double space before ASCII column (or end of line)
-        let hex_section = if let Some(idx) = rest.find("  ") {
-            &rest[..idx]
-        } else {
-            rest
-        };
+        let hex_section = rest.find("  ").map_or(rest, |idx| &rest[..idx]);
         let bytes = xxd_reverse_plain(hex_section.as_bytes());
         if offset > out.len() {
             out.resize(offset, 0);
@@ -596,14 +432,13 @@ fn xxd_reverse_dump(input: &[u8]) -> Vec<u8> {
     out
 }
 
-pub async fn run_xxd(
+pub(crate) async fn run_xxd(
     ctx: &ChildRunContext,
     args: &[String],
     stdin_pipe: &BytePipe,
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
     extra_fds: &BTreeMap<u32, (BytePipe, bool)>,
-) -> i32 {
+) -> BuiltinResult {
     let mut reverse = false;
     let mut plain = false;
     let mut uppercase = false;
@@ -631,95 +466,61 @@ pub async fn run_xxd(
     }
 
     let mut parser = lexopt::Parser::from_args(normalized);
-    loop {
-        match parser.next() {
-            Ok(Some(Short('r'))) => reverse = true,
-            Ok(Some(Short('p') | Long("plain"))) => plain = true,
-            Ok(Some(Short('u'))) => uppercase = true,
-            Ok(Some(Short('i'))) => c_include = true,
-            Ok(Some(Short('b'))) => bits_mode = true,
-            Ok(Some(Short('a'))) => {}
-            Ok(Some(Short(flag @ ('c' | 'g' | 'l' | 's' | 'o')))) => {
-                let val_str = match lexopt_next_str(&mut parser) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("xxd: {e}\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                };
-                match parse_xxd_num(&val_str) {
-                    Ok(n) => match flag {
-                        'c' => cols = Some(n.max(1) as usize),
-                        'g' => group = Some(n.max(0) as usize),
-                        'l' => max_len = Some(n.max(0) as usize),
-                        's' => seek = n,
-                        'o' => display_offset = n.max(0) as u64,
-                        _ => {}
-                    },
-                    Err(msg) => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("{msg}\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('r') => reverse = true,
+            Short('p') | Long("plain") => plain = true,
+            Short('u') => uppercase = true,
+            Short('i') => c_include = true,
+            Short('b') => bits_mode = true,
+            Short('a') => {}
+            Short(flag @ ('c' | 'g' | 'l' | 's' | 'o')) => {
+                let n = parse_xxd_num(&lexopt_str(&mut parser)?)?;
+                match flag {
+                    'c' => cols = Some(n.max(1) as usize),
+                    'g' => group = Some(n.max(0) as usize),
+                    'l' => max_len = Some(n.max(0) as usize),
+                    's' => seek = n,
+                    'o' => display_offset = n.max(0) as u64,
+                    _ => {}
                 }
             }
-            Ok(Some(Value(val))) => {
+            Value(val) => {
                 if let Ok(s) = lexopt_val_str(val) {
                     positional.push(s);
                 }
             }
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("xxd: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("xxd: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
     // Read input bytes
     let input_name = positional.first().map(|s| s.as_str()).unwrap_or("-");
-    let raw_data = if input_name == "-" {
-        stdin_pipe.drain_all_async().await
+    let mut stdin_used = false;
+    let raw_data = if let Some(b) = try_read_pipe_source(
+        &ctx.cwd,
+        input_name,
+        stdin_pipe,
+        &mut stdin_used,
+        Some(extra_fds),
+    )
+    .await
+    {
+        b
+    } else if let Some(rest) = resolve_path(&ctx.cwd, input_name).strip_prefix("/dev/fd/") {
+        if rest.parse::<u32>().is_ok() {
+            return Err(format!("{input_name}: Bad file descriptor").into());
+        }
+        return Err(format!("{input_name}: No such file or directory").into());
     } else {
-        let full = resolve_path(&ctx.cwd, input_name);
-        if let Some(rest) = full.strip_prefix("/dev/fd/") {
-            if let Ok(fd) = rest.parse::<u32>() {
-                if let Some((pipe, _)) = extra_fds.get(&fd) {
-                    pipe.drain_all_async().await
-                } else {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xxd: {input_name}: Bad file descriptor\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            } else {
-                let _ = stderr_pipe
-                    .write_all_async(format!("xxd: {input_name}: No such file or directory\n").as_bytes())
-                    .await;
-                return 1;
-            }
+        vfs_read_bytes(ctx, input_name)?
+    };
+
+    let fmt_byte = |b: u8| {
+        if uppercase {
+            format!("{b:02X}")
         } else {
-            let read_res = ctx.vfs.lock().unwrap().read_file(&full);
-            match read_res {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("xxd: {input_name}: {}\n", e.message).as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
+            format!("{b:02x}")
         }
     };
 
@@ -745,11 +546,7 @@ pub async fn run_xxd(
         if plain {
             let line_cols = cols.unwrap_or(30);
             for (idx, &b) in slice.iter().enumerate() {
-                if uppercase {
-                    s.push_str(&format!("{b:02X}"));
-                } else {
-                    s.push_str(&format!("{b:02x}"));
-                }
+                s.push_str(&fmt_byte(b));
                 if line_cols > 0 && (idx + 1) % line_cols == 0 {
                     s.push('\n');
                 }
@@ -774,18 +571,18 @@ pub async fn run_xxd(
                     if bi > 0 {
                         s.push_str(", ");
                     }
-                    if uppercase {
-                        s.push_str(&format!("0x{b:02X}"));
-                    } else {
-                        s.push_str(&format!("0x{b:02x}"));
-                    }
+                    s.push_str("0x");
+                    s.push_str(&fmt_byte(b));
                 }
                 if (ci + 1) * line_cols < slice.len() {
                     s.push(',');
                 }
                 s.push('\n');
             }
-            s.push_str(&format!("}};\nunsigned int {var_name}_len = {};\n", slice.len()));
+            s.push_str(&format!(
+                "}};\nunsigned int {var_name}_len = {};\n",
+                slice.len()
+            ));
         } else if bits_mode {
             let line_cols = cols.unwrap_or(6);
             for (ci, chunk) in slice.chunks(line_cols).enumerate() {
@@ -815,11 +612,7 @@ pub async fn run_xxd(
                 s.push_str(&format!("{addr:08x}: "));
                 for j in 0..line_cols {
                     if j < chunk.len() {
-                        if uppercase {
-                            s.push_str(&format!("{:02X}", chunk[j]));
-                        } else {
-                            s.push_str(&format!("{:02x}", chunk[j]));
-                        }
+                        s.push_str(&fmt_byte(chunk[j]));
                     } else {
                         s.push_str("  ");
                     }
@@ -838,21 +631,10 @@ pub async fn run_xxd(
     };
 
     if let Some(out_file) = positional.get(1) {
-        let full_out = resolve_path(&ctx.cwd, out_file);
-        let write_res = ctx
-            .vfs
-            .lock()
-            .unwrap()
-            .write_file(&full_out, &output_bytes, nanocell_vfs::WriteFileOptions::default());
-        if let Err(e) = write_res {
-            let _ = stderr_pipe
-                .write_all_async(format!("xxd: {out_file}: {}\n", e.message).as_bytes())
-                .await;
-            return 1;
-        }
+        vfs_write_bytes(ctx, out_file, &output_bytes, Default::default())?;
     } else if !output_bytes.is_empty() {
         let _ = stdout_pipe.write_all_async(&output_bytes).await;
     }
 
-    0
+    Ok(0)
 }

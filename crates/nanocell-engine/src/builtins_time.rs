@@ -5,19 +5,16 @@ use jiff::fmt::rfc2822;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime};
 use lexopt::prelude::*;
-use nanocell_vfs::{join_path, normalize_path};
 use serde::Serialize;
 
-use crate::builtins::{lexopt_next_str, lexopt_val_str};
+use crate::builtins::{BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, resolve_path};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
-fn resolve_path(cwd: &str, p: &str) -> String {
-    if p.starts_with('/') {
-        normalize_path(p).unwrap_or_else(|_| p.to_string())
-    } else {
-        join_path(&[cwd, p]).unwrap_or_else(|_| p.to_string())
-    }
+fn date_midnight(d: Date, tz: &TimeZone) -> Result<ZonedDateTime, String> {
+    d.to_datetime(Time::midnight())
+        .to_zoned_datetime(tz.clone())
+        .map_err(|e| format!("timezone conversion failed: {e}"))
 }
 
 fn env_get<'a>(ctx: &'a ChildRunContext, key: &str) -> Option<&'a str> {
@@ -277,66 +274,47 @@ fn parse_relative_words(base: ZonedDateTime, expr: &str) -> Option<Result<ZonedD
 
     match lower.as_str() {
         "now" => return Some(Ok(base)),
-        "today" => {
-            return Some(
-                base.date()
-                    .to_datetime(Time::midnight())
-                    .to_zoned_datetime(base.time_zone().clone())
-                    .map_err(|e| e.to_string()),
-            );
-        }
+        "today" => return Some(date_midnight(base.date(), base.time_zone())),
         "yesterday" => return Some(base.checked_sub(1.day()).map_err(|e| e.to_string())),
         "tomorrow" => return Some(base.checked_add(1.day()).map_err(|e| e.to_string())),
         "start of month" | "month start" => {
-            let d = Date::new(base.year(), base.month(), 1).unwrap();
-            return Some(
-                d.to_datetime(Time::midnight())
-                    .to_zoned_datetime(base.time_zone().clone())
-                    .map_err(|e| e.to_string()),
-            );
+            return Some(date_midnight(
+                Date::new(base.year(), base.month(), 1).unwrap(),
+                base.time_zone(),
+            ));
         }
         "end of month" | "month end" => {
-            let d = Date::new(base.year(), base.month(), base.days_in_month()).unwrap();
-            return Some(
-                d.to_datetime(Time::midnight())
-                    .to_zoned_datetime(base.time_zone().clone())
-                    .map_err(|e| e.to_string()),
-            );
+            return Some(date_midnight(
+                Date::new(base.year(), base.month(), base.days_in_month()).unwrap(),
+                base.time_zone(),
+            ));
         }
         "start of quarter" | "quarter start" => {
             let qm = ((base.month() - 1) / 3) * 3 + 1;
-            let d = Date::new(base.year(), qm, 1).unwrap();
-            return Some(
-                d.to_datetime(Time::midnight())
-                    .to_zoned_datetime(base.time_zone().clone())
-                    .map_err(|e| e.to_string()),
-            );
+            return Some(date_midnight(
+                Date::new(base.year(), qm, 1).unwrap(),
+                base.time_zone(),
+            ));
         }
         "end of quarter" | "quarter end" => {
             let qm = ((base.month() - 1) / 3) * 3 + 3;
             let tmp = Date::new(base.year(), qm, 1).unwrap();
-            let d = Date::new(base.year(), qm, tmp.days_in_month()).unwrap();
-            return Some(
-                d.to_datetime(Time::midnight())
-                    .to_zoned_datetime(base.time_zone().clone())
-                    .map_err(|e| e.to_string()),
-            );
+            return Some(date_midnight(
+                Date::new(base.year(), qm, tmp.days_in_month()).unwrap(),
+                base.time_zone(),
+            ));
         }
         "start of year" | "year start" => {
-            let d = Date::new(base.year(), 1, 1).unwrap();
-            return Some(
-                d.to_datetime(Time::midnight())
-                    .to_zoned_datetime(base.time_zone().clone())
-                    .map_err(|e| e.to_string()),
-            );
+            return Some(date_midnight(
+                Date::new(base.year(), 1, 1).unwrap(),
+                base.time_zone(),
+            ));
         }
         "end of year" | "year end" => {
-            let d = Date::new(base.year(), 12, 31).unwrap();
-            return Some(
-                d.to_datetime(Time::midnight())
-                    .to_zoned_datetime(base.time_zone().clone())
-                    .map_err(|e| e.to_string()),
-            );
+            return Some(date_midnight(
+                Date::new(base.year(), 12, 31).unwrap(),
+                base.time_zone(),
+            ));
         }
         _ => {}
     }
@@ -466,10 +444,7 @@ pub fn parse_date_input(input: &str, tz: &TimeZone) -> Result<ZonedDateTime, Str
     }
     // Civil Date (`2026-12-22`)
     if let Ok(d) = s.parse::<Date>() {
-        return d
-            .to_datetime(Time::midnight())
-            .to_zoned_datetime(tz.clone())
-            .map_err(|e| format!("timezone conversion failed: {e}"));
+        return date_midnight(d, tz);
     }
     // Slash date `YYYY/MM/DD` or `YYYY/MM/DD HH:MM:SS`
     if s.len() >= 8 && s.contains('/') {
@@ -480,23 +455,17 @@ pub fn parse_date_input(input: &str, tz: &TimeZone) -> Result<ZonedDateTime, Str
                 .map_err(|e| format!("timezone conversion failed: {e}"));
         }
         if let Ok(d) = dashed.parse::<Date>() {
-            return d
-                .to_datetime(Time::midnight())
-                .to_zoned_datetime(tz.clone())
-                .map_err(|e| format!("timezone conversion failed: {e}"));
+            return date_midnight(d, tz);
         }
     }
 
     // Compound `<date> <relative>` e.g. `2026-01-31 +1 month` or `2026-12-22 +5 days`
-    if let Some((head, tail)) = s.split_once(' ') {
-        if let Ok(base_d) = head.parse::<Date>() {
-            let base_z = base_d
-                .to_datetime(Time::midnight())
-                .to_zoned_datetime(tz.clone())
-                .map_err(|e| e.to_string())?;
-            if let Some(res) = parse_relative_words(base_z, tail) {
-                return res;
-            }
+    if let Some((head, tail)) = s.split_once(' ')
+        && let Ok(base_d) = head.parse::<Date>()
+    {
+        let base_z = date_midnight(base_d, tz)?;
+        if let Some(res) = parse_relative_words(base_z, tail) {
+            return res;
         }
     }
 
@@ -599,12 +568,11 @@ fn build_date_json(zdt: &ZonedDateTime) -> DateJsonSnapshot {
 
 // ==================== `date` ====================
 
-pub async fn run_date(
+pub(crate) async fn run_date(
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut force_utc = false;
     let mut explicit_tz: Option<String> = None;
     let mut date_expr: Option<String> = None;
@@ -616,9 +584,9 @@ pub async fn run_date(
     let mut format_str: Option<String> = None;
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('h') | Long("help"))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => {
                 let help = "Usage: date [OPTION]... [+FORMAT]\n\n\
                     Options:\n\
                     \x20 -d, --date=STRING      display time described by STRING (ISO, @epoch, excel:<n>, relative)\n\
@@ -630,158 +598,57 @@ pub async fn run_date(
                     \x20 --tz=ZONE              override timezone (e.g. Asia/Shanghai, America/New_York, +08:00)\n\
                     \x20 --json                 output structured JSON time snapshot\n";
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
-                return 0;
+                return Ok(0);
             }
-            Ok(Some(Short('u') | Long("utc") | Long("universal"))) => force_utc = true,
-            Ok(Some(Short('R') | Long("rfc-email") | Long("rfc-2822"))) => rfc2822_mode = true,
-            Ok(Some(Long("json"))) => json_mode = true,
-            Ok(Some(Short('I') | Long("iso-8601"))) => {
+            Short('u') | Long("utc") | Long("universal") => force_utc = true,
+            Short('R') | Long("rfc-email") | Long("rfc-2822") => rfc2822_mode = true,
+            Long("json") => json_mode = true,
+            Short('I') | Long("iso-8601") => {
                 let spec = match parser.optional_value() {
-                    Some(v) => match lexopt_val_str(v) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = stderr_pipe
-                                .write_all_async(format!("date: {e}\n").as_bytes())
-                                .await;
-                            return 1;
-                        }
-                    },
+                    Some(v) => lexopt_os(v)?,
                     None => "date".to_string(),
                 };
                 iso_spec = Some(spec);
             }
-            Ok(Some(Long("rfc-3339"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => rfc3339_spec = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("date: {e}\n").as_bytes())
-                        .await;
-                    return 1;
+            Long("rfc-3339") => rfc3339_spec = Some(lexopt_str(&mut parser)?),
+            Short('d') | Long("date") => date_expr = Some(lexopt_str(&mut parser)?),
+            Short('r') | Long("reference") => ref_file = Some(lexopt_str(&mut parser)?),
+            Long("tz") => explicit_tz = Some(lexopt_str(&mut parser)?),
+            Value(val) => {
+                let s = lexopt_os(val)?;
+                if let Some(fmt) = s.strip_prefix('+') {
+                    format_str = Some(fmt.to_string());
+                } else {
+                    return Err(format!("unrecognized operand '{s}'").into());
                 }
-            },
-            Ok(Some(Short('d') | Long("date"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => date_expr = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("date: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Short('r') | Long("reference"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => ref_file = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("date: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Long("tz"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => explicit_tz = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("date: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Value(val))) => match lexopt_val_str(val) {
-                Ok(s) => {
-                    if let Some(fmt) = s.strip_prefix('+') {
-                        format_str = Some(fmt.to_string());
-                    } else {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("date: unrecognized operand '{s}'\n").as_bytes(),
-                            )
-                            .await;
-                        return 1;
-                    }
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("date: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("date: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
             }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("date: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
-    let tz = match resolve_timezone(ctx, force_utc, explicit_tz.as_deref()) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("date: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
-    };
+    let tz = resolve_timezone(ctx, force_utc, explicit_tz.as_deref())?;
 
     let zdt = if let Some(ref f) = ref_file {
         let full = resolve_path(&ctx.cwd, f);
-        let stat_res = ctx.vfs.lock().unwrap().stat(&full);
-        match stat_res {
-            Ok(st) => {
-                let ms = st.mtime_ms as i64;
-                match Timestamp::from_millisecond(ms) {
-                    Ok(ts) => ts.to_zoned_datetime(tz),
-                    Err(e) => {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("date: invalid mtime: {e}\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("date: {f}: {}\n", e.message).as_bytes())
-                    .await;
-                return 1;
-            }
-        }
+        let st = ctx
+            .vfs
+            .lock()
+            .unwrap()
+            .stat(&full)
+            .map_err(|e| BuiltinErr::msg(format!("{f}: {}", e.message)))?;
+        let ts = Timestamp::from_millisecond(st.mtime_ms as i64)
+            .map_err(|e| BuiltinErr::msg(format!("invalid mtime: {e}")))?;
+        ts.to_zoned_datetime(tz)
     } else if let Some(ref expr) = date_expr {
-        match parse_date_input(expr, &tz) {
-            Ok(z) => z,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("date: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
-        }
+        parse_date_input(expr, &tz)?
     } else {
         current_zdt(&tz)
     };
 
     let output = if json_mode {
-        let snap = build_date_json(&zdt);
-        serde_json::to_string_pretty(&snap).unwrap_or_default()
+        serde_json::to_string_pretty(&build_date_json(&zdt)).unwrap_or_default()
     } else if let Some(ref fmt) = format_str {
-        match format_zdt_strftime(&zdt, fmt) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("date: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
-        }
+        format_zdt_strftime(&zdt, fmt)?
     } else if let Some(ref spec) = iso_spec {
         match spec.as_str() {
             "" | "date" => zdt.strftime("%Y-%m-%d").to_string(),
@@ -794,14 +661,7 @@ pub async fn run_date(
                 zdt.subsec_nanosecond(),
                 zdt.strftime("%:z")
             ),
-            other => {
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("date: invalid --iso-8601 specifier '{other}'\n").as_bytes(),
-                    )
-                    .await;
-                return 1;
-            }
+            other => return Err(format!("invalid --iso-8601 specifier '{other}'").into()),
         }
     } else if let Some(ref spec) = rfc3339_spec {
         match spec.as_str() {
@@ -813,14 +673,7 @@ pub async fn run_date(
                 zdt.subsec_nanosecond(),
                 zdt.strftime("%:z")
             ),
-            other => {
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("date: invalid --rfc-3339 specifier '{other}'\n").as_bytes(),
-                    )
-                    .await;
-                return 1;
-            }
+            other => return Err(format!("invalid --rfc-3339 specifier '{other}'").into()),
         }
     } else if rfc2822_mode {
         rfc2822::to_string(&zdt).unwrap_or_else(|_| zdt.to_string())
@@ -831,7 +684,7 @@ pub async fn run_date(
     let _ = stdout_pipe
         .write_all_async(format!("{output}\n").as_bytes())
         .await;
-    0
+    Ok(0)
 }
 
 // ==================== `cal` ====================
@@ -1009,12 +862,25 @@ fn build_cal_month_json(year: i16, month: i8, monday_first: bool) -> CalMonthJso
     }
 }
 
-pub async fn run_cal(
+fn adjacent_months(year: i16, month: i8) -> [(i16, i8); 3] {
+    let prev = if month == 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    };
+    let next = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    [prev, (year, month), next]
+}
+
+pub(crate) async fn run_cal(
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut monday_first = false;
     let mut show_weeks = false;
     let mut three_months = false;
@@ -1024,9 +890,9 @@ pub async fn run_cal(
     let mut positional: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('h') | Long("help"))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => {
                 let help = "Usage: cal [OPTION]... [[MONTH] YEAR]\n\n\
                     Options:\n\
                     \x20 -1            show single month (default)\n\
@@ -1038,58 +904,22 @@ pub async fn run_cal(
                     \x20 --tz=ZONE     override timezone\n\
                     \x20 --json        output structured JSON calendar\n";
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
-                return 0;
+                return Ok(0);
             }
-            Ok(Some(Short('1'))) => three_months = false,
-            Ok(Some(Short('3'))) => three_months = true,
-            Ok(Some(Short('y') | Long("year"))) => full_year = true,
-            Ok(Some(Short('m') | Long("monday"))) => monday_first = true,
-            Ok(Some(Short('s') | Long("sunday"))) => monday_first = false,
-            Ok(Some(Short('w') | Long("week"))) => show_weeks = true,
-            Ok(Some(Long("json"))) => json_mode = true,
-            Ok(Some(Long("tz"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => explicit_tz = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("cal: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Value(val))) => match lexopt_val_str(val) {
-                Ok(s) => positional.push(s),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("cal: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("cal: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("cal: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            Short('1') => three_months = false,
+            Short('3') => three_months = true,
+            Short('y') | Long("year") => full_year = true,
+            Short('m') | Long("monday") => monday_first = true,
+            Short('s') | Long("sunday") => monday_first = false,
+            Short('w') | Long("week") => show_weeks = true,
+            Long("json") => json_mode = true,
+            Long("tz") => explicit_tz = Some(lexopt_str(&mut parser)?),
+            Value(val) => positional.push(lexopt_os(val)?),
+            other => return Err(other.unexpected().into()),
         }
     }
 
-    let tz = match resolve_timezone(ctx, false, explicit_tz.as_deref()) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("cal: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
-    };
+    let tz = resolve_timezone(ctx, false, explicit_tz.as_deref())?;
     let now = current_zdt(&tz);
     let mut year = now.year();
     let mut month = now.month();
@@ -1102,68 +932,45 @@ pub async fn run_cal(
                     year = y;
                     full_year = true;
                 } else {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("cal: invalid year '{}'\n", positional[0]).as_bytes())
-                        .await;
-                    return 1;
+                    return Err(format!("invalid year '{}'", positional[0]).into());
                 }
             } else if let Some(m) = parse_month_arg(&positional[0]) {
                 month = m;
             } else {
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("cal: invalid argument '{}'\n", positional[0]).as_bytes(),
-                    )
-                    .await;
-                return 1;
+                return Err(format!("invalid argument '{}'", positional[0]).into());
             }
         }
         2 => {
-            let Some(m) = parse_month_arg(&positional[0]) else {
-                let _ = stderr_pipe
-                    .write_all_async(
-                        format!("cal: invalid month '{}'\n", positional[0]).as_bytes(),
-                    )
-                    .await;
-                return 1;
-            };
-            let Ok(y) = positional[1].parse::<i16>() else {
-                let _ = stderr_pipe
-                    .write_all_async(format!("cal: invalid year '{}'\n", positional[1]).as_bytes())
-                    .await;
-                return 1;
-            };
+            let m = parse_month_arg(&positional[0])
+                .ok_or_else(|| BuiltinErr::msg(format!("invalid month '{}'", positional[0])))?;
+            let y = positional[1]
+                .parse::<i16>()
+                .map_err(|_| BuiltinErr::msg(format!("invalid year '{}'", positional[1])))?;
             if !(1..=9999).contains(&y) {
-                let _ = stderr_pipe
-                    .write_all_async(format!("cal: year {y} out of range\n").as_bytes())
-                    .await;
-                return 1;
+                return Err(format!("year {y} out of range").into());
             }
             month = m;
             year = y;
             full_year = false;
         }
-        _ => {
-            let _ = stderr_pipe
-                .write_all_async(b"cal: too many arguments\n")
-                .await;
-            return 1;
-        }
+        _ => return Err("too many arguments".into()),
     }
 
     if json_mode {
         let months_list: Vec<(i16, i8)> = if full_year {
             (1..=12).map(|m| (year, m)).collect()
         } else if three_months {
-            let prev = if month == 1 { (year - 1, 12) } else { (year, month - 1) };
-            let next = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
-            vec![prev, (year, month), next]
+            adjacent_months(year, month).to_vec()
         } else {
             vec![(year, month)]
         };
         let payload = if months_list.len() == 1 {
-            serde_json::to_value(build_cal_month_json(months_list[0].0, months_list[0].1, monday_first))
-                .unwrap()
+            serde_json::to_value(build_cal_month_json(
+                months_list[0].0,
+                months_list[0].1,
+                monday_first,
+            ))
+            .unwrap()
         } else {
             serde_json::json!({
                 "timezone": timezone_label(&now),
@@ -1178,7 +985,7 @@ pub async fn run_cal(
         let _ = stdout_pipe
             .write_all_async(format!("{s}\n").as_bytes())
             .await;
-        return 0;
+        return Ok(0);
     }
 
     let mut out = String::new();
@@ -1193,10 +1000,8 @@ pub async fn run_cal(
             }
         }
     } else if three_months {
-        let prev = if month == 1 { (year - 1, 12) } else { (year, month - 1) };
-        let next = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
         out.push_str(&render_three_months_row(
-            &[prev, (year, month), next],
+            &adjacent_months(year, month),
             monday_first,
             show_weeks,
             true,
@@ -1209,18 +1014,17 @@ pub async fn run_cal(
     }
 
     let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
-    0
+    Ok(0)
 }
 
 // ==================== `dadd` ====================
 
-pub async fn run_dadd(
+pub(crate) async fn run_dadd(
     ctx: &ChildRunContext,
     args: &[String],
     stdin_pipe: &BytePipe,
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut format_str: Option<String> = None;
     let mut explicit_tz: Option<String> = None;
     let mut json_mode = false;
@@ -1255,9 +1059,9 @@ pub async fn run_dadd(
     }
 
     let mut parser = lexopt::Parser::from_args(normalized.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('h') | Long("help"))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => {
                 let help = "Usage: dadd [OPTION]... <DATE|now|today> <DURATION>...\n\n\
                     Duration units: y (years), m/mo (months), w (weeks), d (days),\n\
                     \x20               b/bd (business days, Mon-Fri), h (hours), M/min (minutes), s (seconds)\n\n\
@@ -1266,67 +1070,26 @@ pub async fn run_dadd(
                     \x20 --tz=ZONE         override timezone\n\
                     \x20 --json            output structured JSON snapshot\n";
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
-                return 0;
+                return Ok(0);
             }
-            Ok(Some(Short('f') | Long("format"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => format_str = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("dadd: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Long("tz"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => explicit_tz = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("dadd: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Long("json"))) => json_mode = true,
-            Ok(Some(Value(val))) => match lexopt_val_str(val) {
-                Ok(s) => positional.push(s.strip_prefix('\0').unwrap_or(&s).to_string()),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("dadd: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("dadd: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
+            Short('f') | Long("format") => format_str = Some(lexopt_str(&mut parser)?),
+            Long("tz") => explicit_tz = Some(lexopt_str(&mut parser)?),
+            Long("json") => json_mode = true,
+            Value(val) => {
+                let s = lexopt_os(val)?;
+                positional.push(s.strip_prefix('\0').unwrap_or(&s).to_string());
             }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("dadd: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            other => return Err(other.unexpected().into()),
         }
     }
 
-    let tz = match resolve_timezone(ctx, false, explicit_tz.as_deref()) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("dadd: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
-    };
+    let tz = resolve_timezone(ctx, false, explicit_tz.as_deref())?;
 
     let (base_raw, dur_tokens): (String, &[String]) = if positional.is_empty() {
-        let _ = stderr_pipe
-            .write_all_async(b"Usage: dadd <DATE|now|today> <DURATION>...\n")
-            .await;
-        return 1;
+        return Err(BuiltinErr::raw(
+            1,
+            "Usage: dadd <DATE|now|today> <DURATION>...",
+        ));
     } else if positional[0] == "-" {
         let raw_in = String::from_utf8_lossy(&stdin_pipe.drain_all_async().await)
             .trim()
@@ -1337,10 +1100,7 @@ pub async fn run_dadd(
     };
 
     if dur_tokens.is_empty() {
-        let _ = stderr_pipe
-            .write_all_async(b"dadd: missing duration operand (e.g. +5d, +5b, -1m)\n")
-            .await;
-        return 1;
+        return Err("missing duration operand (e.g. +5d, +5b, -1m)".into());
     }
 
     let has_time_component = base_raw.contains(':')
@@ -1354,40 +1114,15 @@ pub async fn run_dadd(
                 || t.ends_with("sec")
         });
 
-    let mut zdt = match parse_date_input(&base_raw, &tz) {
-        Ok(z) => z,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("dadd: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
-    };
-
+    let mut zdt = parse_date_input(&base_raw, &tz)?;
     for tok in dur_tokens {
-        zdt = match apply_duration_token(zdt, tok) {
-            Ok(next) => next,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("dadd: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
-        };
+        zdt = apply_duration_token(zdt, tok)?;
     }
 
     let out = if json_mode {
         serde_json::to_string_pretty(&build_date_json(&zdt)).unwrap_or_default()
     } else if let Some(ref fmt) = format_str {
-        match format_zdt_strftime(&zdt, fmt) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("dadd: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
-        }
+        format_zdt_strftime(&zdt, fmt)?
     } else if has_time_component {
         zdt.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
     } else {
@@ -1397,7 +1132,7 @@ pub async fn run_dadd(
     let _ = stdout_pipe
         .write_all_async(format!("{out}\n").as_bytes())
         .await;
-    0
+    Ok(0)
 }
 
 // ==================== `ddiff` ====================
@@ -1415,21 +1150,20 @@ struct DateDiffJson {
     seconds: i64,
 }
 
-pub async fn run_ddiff(
+pub(crate) async fn run_ddiff(
     ctx: &ChildRunContext,
     args: &[String],
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut format_str: Option<String> = None;
     let mut explicit_tz: Option<String> = None;
     let mut json_mode = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('h') | Long("help"))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => {
                 let help = "Usage: ddiff [OPTION]... <DATE1> <DATE2>\n\n\
                     Options:\n\
                     \x20 -f, --format=FMT  output specifier: %d (days, default), %b (business days),\n\
@@ -1437,87 +1171,26 @@ pub async fn run_ddiff(
                     \x20 --tz=ZONE         override timezone\n\
                     \x20 --json            output full structured JSON breakdown\n";
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
-                return 0;
+                return Ok(0);
             }
-            Ok(Some(Short('f') | Long("format"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => format_str = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("ddiff: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Long("tz"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => explicit_tz = Some(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("ddiff: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Long("json"))) => json_mode = true,
-            Ok(Some(Value(val))) => match lexopt_val_str(val) {
-                Ok(s) => positional.push(s),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("ddiff: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("ddiff: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("ddiff: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            Short('f') | Long("format") => format_str = Some(lexopt_str(&mut parser)?),
+            Long("tz") => explicit_tz = Some(lexopt_str(&mut parser)?),
+            Long("json") => json_mode = true,
+            Value(val) => positional.push(lexopt_os(val)?),
+            other => return Err(other.unexpected().into()),
         }
     }
 
     if positional.len() != 2 {
-        let _ = stderr_pipe
-            .write_all_async(b"Usage: ddiff [-f FMT] [--json] <DATE1> <DATE2>\n")
-            .await;
-        return 1;
+        return Err(BuiltinErr::raw(
+            1,
+            "Usage: ddiff [-f FMT] [--json] <DATE1> <DATE2>",
+        ));
     }
 
-    let tz = match resolve_timezone(ctx, false, explicit_tz.as_deref()) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("ddiff: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
-    };
-
-    let z1 = match parse_date_input(&positional[0], &tz) {
-        Ok(z) => z,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("ddiff: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
-    };
-    let z2 = match parse_date_input(&positional[1], &tz) {
-        Ok(z) => z,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("ddiff: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
-    };
+    let tz = resolve_timezone(ctx, false, explicit_tz.as_deref())?;
+    let z1 = parse_date_input(&positional[0], &tz)?;
+    let z2 = parse_date_input(&positional[1], &tz)?;
 
     let dur: SignedDuration = z2.timestamp() - z1.timestamp();
     let total_secs = dur.as_secs();
@@ -1552,5 +1225,5 @@ pub async fn run_ddiff(
     let _ = stdout_pipe
         .write_all_async(format!("{out}\n").as_bytes())
         .await;
-    0
+    Ok(0)
 }

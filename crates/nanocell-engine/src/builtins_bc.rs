@@ -5,19 +5,9 @@ use std::str::FromStr;
 use bigdecimal::num_bigint::BigInt;
 use bigdecimal::{BigDecimal, Context, One, RoundingMode, Signed, ToPrimitive, Zero};
 use lexopt::prelude::*;
-use nanocell_vfs::{join_path, normalize_path};
-
-use crate::builtins::lexopt_val_str;
+use crate::builtins::{BuiltinResult, lexopt_os, vfs_read_bytes};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
-
-fn resolve_path(cwd: &str, p: &str) -> String {
-    if p.starts_with('/') {
-        normalize_path(p).unwrap_or_else(|_| p.to_string())
-    } else {
-        join_path(&[cwd, p]).unwrap_or_else(|_| p.to_string())
-    }
-}
 
 // ==================== `bigdecimal`-backed POSIX `bc` arithmetic ====================
 
@@ -1015,101 +1005,49 @@ impl BcEval {
     }
 }
 
-pub async fn run_bc(
+pub(crate) async fn run_bc(
     ctx: &ChildRunContext,
     args: &[String],
     stdin_pipe: &BytePipe,
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut mathlib = false;
     let mut files: Vec<String> = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    loop {
-        match parser.next() {
-            Ok(Some(Short('h') | Long("help"))) => {
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => {
                 let help = "Usage: bc [-l] [-q] [FILE...]\n\n\
                     Arbitrary-precision decimal calculator.\n\
                     \x20 -l, --mathlib   define standard math library (scale=20; s, c, a, l, e, sqrt)\n\
                     \x20 -q, --quiet     do not print banner (default)\n";
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
-                return 0;
+                return Ok(0);
             }
-            Ok(Some(Short('l') | Long("mathlib"))) => mathlib = true,
-            Ok(Some(
-                Short('q')
-                | Long("quiet")
-                | Short('s')
-                | Long("standard")
-                | Short('w')
-                | Long("warn"),
-            )) => {}
-            Ok(Some(Value(val))) => match lexopt_val_str(val) {
-                Ok(s) => files.push(s),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("bc: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("bc: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("bc: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            Short('l') | Long("mathlib") => mathlib = true,
+            Short('q' | 's' | 'w') | Long("quiet" | "standard" | "warn") => {}
+            Value(val) => files.push(lexopt_os(val)?),
+            other => return Err(other.unexpected().into()),
         }
     }
 
     let mut script = String::new();
     for f in &files {
-        let full = resolve_path(&ctx.cwd, f);
-        let read_res = ctx.vfs.lock().unwrap().read_file(&full);
-        match read_res {
-            Ok(b) => {
-                script.push_str(&String::from_utf8_lossy(&b));
-                script.push('\n');
-            }
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("bc: {f}: {}\n", e.message).as_bytes())
-                    .await;
-                return 1;
-            }
-        }
+        let b = vfs_read_bytes(ctx, f)?;
+        script.push_str(&String::from_utf8_lossy(&b));
+        script.push('\n');
     }
     if files.is_empty() {
         let raw = stdin_pipe.drain_all_async().await;
         script.push_str(&String::from_utf8_lossy(&raw));
     }
 
-    let toks = match tokenize(&script) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = stderr_pipe
-                .write_all_async(format!("bc: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
-    };
+    let toks = tokenize(&script)?;
     let mut eval = BcEval::new(toks, mathlib);
-    if let Err(e) = eval.run() {
-        let _ = stderr_pipe
-            .write_all_async(format!("bc: {e}\n").as_bytes())
-            .await;
-        return 1;
-    }
+    eval.run()?;
     if !eval.out.is_empty() {
         let _ = stdout_pipe.write_all_async(eval.out.as_bytes()).await;
     }
-    0
+    Ok(0)
 }

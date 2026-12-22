@@ -3,29 +3,20 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lexopt::prelude::*;
-use nanocell_vfs::{MkdirOptions, WriteFileOptions, dirname, join_path, normalize_path};
+use nanocell_vfs::{MkdirOptions, WriteFileOptions, dirname};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
-use crate::builtins::{lexopt_next_str, lexopt_val_str};
+use crate::builtins::{BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, resolve_path};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
 static TEMP_DB_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn resolve_path(cwd: &str, p: &str) -> String {
-    if p.starts_with('/') {
-        normalize_path(p).unwrap_or_else(|_| p.to_string())
-    } else {
-        join_path(&[cwd, p]).unwrap_or_else(|_| p.to_string())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
     List,
     Csv,
-    Tabs,
     Json,
     Line,
     Column,
@@ -38,7 +29,6 @@ struct SqliteOptions {
     separator: String,
     null_value: String,
     readonly: bool,
-    bail: bool,
 }
 
 impl Default for SqliteOptions {
@@ -49,7 +39,6 @@ impl Default for SqliteOptions {
             separator: "|".to_string(),
             null_value: String::new(),
             readonly: false,
-            bail: false,
         }
     }
 }
@@ -154,18 +143,6 @@ fn format_query_rows(
             }
             for r in rows_str {
                 out.push_str(&r.join(&opts.separator));
-                out.push('\n');
-            }
-            out
-        }
-        OutputMode::Tabs => {
-            let mut out = String::new();
-            if opts.headers && !col_names.is_empty() {
-                out.push_str(&col_names.join("\t"));
-                out.push('\n');
-            }
-            for r in rows_str {
-                out.push_str(&r.join("\t"));
                 out.push('\n');
             }
             out
@@ -421,7 +398,10 @@ fn run_dot_command(
                 match m.to_ascii_lowercase().as_str() {
                     "list" => opts.mode = OutputMode::List,
                     "csv" => opts.mode = OutputMode::Csv,
-                    "tabs" => opts.mode = OutputMode::Tabs,
+                    "tabs" => {
+                        opts.mode = OutputMode::List;
+                        opts.separator = "\t".to_string();
+                    }
                     "json" => opts.mode = OutputMode::Json,
                     "line" => opts.mode = OutputMode::Line,
                     "column" => {
@@ -463,7 +443,6 @@ fn run_dot_command(
             let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
             let delim = match opts.mode {
                 OutputMode::Csv => ',',
-                OutputMode::Tabs => '\t',
                 _ => opts.separator.chars().next().unwrap_or(','),
             };
             let rows = parse_csv_rows(clean, delim);
@@ -585,71 +564,67 @@ fn sql_looks_mutating(sql: &str) -> bool {
     .any(|kw| up.contains(kw))
 }
 
-pub async fn run_sqlite3(
+const SQLITE_BOOL_FLAGS: &[&str] = &[
+    "help",
+    "json",
+    "csv",
+    "list",
+    "tabs",
+    "line",
+    "column",
+    "markdown",
+    "header",
+    "noheader",
+    "readonly",
+    "bail",
+    "batch",
+    "interactive",
+    "noinit",
+];
+const SQLITE_VAL_FLAGS: &[&str] = &["separator", "nullvalue", "cmd"];
+
+pub(crate) async fn run_sqlite3(
     ctx: &ChildRunContext,
     args: &[String],
     stdin_pipe: &BytePipe,
     stdout_pipe: &BytePipe,
-    stderr_pipe: &BytePipe,
-) -> i32 {
+) -> BuiltinResult {
     let mut opts = SqliteOptions::default();
     let mut init_cmds: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
 
     // Normalize sqlite3's traditional single-dash long flags (`-json`, `-csv`, `-cmd`, ...)
     // to `--<flag>` before `--` so `lexopt` parses both `-flag` and `--flag` forms uniformly.
-    let mut normalized: Vec<&str> = Vec::with_capacity(args.len());
+    let mut normalized: Vec<String> = Vec::with_capacity(args.len());
     let mut past_dd = false;
     let mut expect_val = false;
     for a in args {
         if expect_val {
             expect_val = false;
-            normalized.push(a.as_str());
-            continue;
-        }
-        if !past_dd && a == "--" {
+            normalized.push(a.clone());
+        } else if !past_dd && a == "--" {
             past_dd = true;
-            normalized.push(a.as_str());
-        } else if !past_dd {
-            match a.as_str() {
-                "-help" => normalized.push("--help"),
-                "-json" => normalized.push("--json"),
-                "-csv" => normalized.push("--csv"),
-                "-list" => normalized.push("--list"),
-                "-tabs" => normalized.push("--tabs"),
-                "-line" => normalized.push("--line"),
-                "-column" => normalized.push("--column"),
-                "-markdown" => normalized.push("--markdown"),
-                "-header" => normalized.push("--header"),
-                "-noheader" => normalized.push("--noheader"),
-                "-readonly" => normalized.push("--readonly"),
-                "-bail" => normalized.push("--bail"),
-                "-batch" => normalized.push("--batch"),
-                "-interactive" => normalized.push("--interactive"),
-                "-noinit" => normalized.push("--noinit"),
-                "-separator" | "--separator" => {
-                    expect_val = true;
-                    normalized.push("--separator");
-                }
-                "-nullvalue" | "--nullvalue" => {
-                    expect_val = true;
-                    normalized.push("--nullvalue");
-                }
-                "-cmd" | "--cmd" => {
-                    expect_val = true;
-                    normalized.push("--cmd");
-                }
-                other => normalized.push(other),
+            normalized.push(a.clone());
+        } else if !past_dd
+            && let Some(name) = a.strip_prefix("--").or_else(|| a.strip_prefix('-'))
+        {
+            if SQLITE_VAL_FLAGS.contains(&name) {
+                expect_val = true;
+                normalized.push(format!("--{name}"));
+            } else if !a.starts_with("--") && SQLITE_BOOL_FLAGS.contains(&name) {
+                normalized.push(format!("--{name}"));
+            } else {
+                normalized.push(a.clone());
             }
         } else {
-            normalized.push(a.as_str());
+            normalized.push(a.clone());
         }
     }
 
-    let mut parser = lexopt::Parser::from_args(normalized);
-    loop {
-        match parser.next() {
-            Ok(Some(Short('h') | Long("help"))) => {
+    let mut parser = lexopt::Parser::from_args(normalized.iter());
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => {
                 let help = "Usage: sqlite3 [OPTIONS] [FILENAME [SQL...]]\n\n\
                     Options:\n\
                     \x20 -json             set output mode to JSON\n\
@@ -667,85 +642,39 @@ pub async fn run_sqlite3(
                     \x20 -readonly         open database read-only\n\
                     \x20 -bail             stop after hitting an error\n";
                 let _ = stdout_pipe.write_all_async(help.as_bytes()).await;
-                return 0;
+                return Ok(0);
             }
-            Ok(Some(Long("json"))) => opts.mode = OutputMode::Json,
-            Ok(Some(Long("csv"))) => opts.mode = OutputMode::Csv,
-            Ok(Some(Long("list"))) => opts.mode = OutputMode::List,
-            Ok(Some(Long("tabs"))) => opts.mode = OutputMode::Tabs,
-            Ok(Some(Long("line"))) => opts.mode = OutputMode::Line,
-            Ok(Some(Long("column"))) => {
+            Long("json") => opts.mode = OutputMode::Json,
+            Long("csv") => opts.mode = OutputMode::Csv,
+            Long("list") => opts.mode = OutputMode::List,
+            Long("tabs") => {
+                opts.mode = OutputMode::List;
+                opts.separator = "\t".to_string();
+            }
+            Long("line") => opts.mode = OutputMode::Line,
+            Long("column") => {
                 opts.mode = OutputMode::Column;
                 opts.headers = true;
             }
-            Ok(Some(Long("markdown"))) => {
+            Long("markdown") => {
                 opts.mode = OutputMode::Markdown;
                 opts.headers = true;
             }
-            Ok(Some(Long("header"))) => opts.headers = true,
-            Ok(Some(Long("noheader"))) => opts.headers = false,
-            Ok(Some(Long("readonly"))) => opts.readonly = true,
-            Ok(Some(Long("bail"))) => opts.bail = true,
-            Ok(Some(Long("batch") | Long("interactive") | Long("noinit"))) => {}
-            Ok(Some(Long("separator"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => opts.separator = v,
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("sqlite3: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Long("nullvalue"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => opts.null_value = v,
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("sqlite3: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Long("cmd"))) => match lexopt_next_str(&mut parser) {
-                Ok(v) => init_cmds.push(v),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("sqlite3: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(Value(val))) => match lexopt_val_str(val) {
-                Ok(s) => positional.push(s),
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("sqlite3: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
-            },
-            Ok(Some(other)) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("sqlite3: {}\n", other.unexpected()).as_bytes())
-                    .await;
-                return 1;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("sqlite3: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
+            Long("header") => opts.headers = true,
+            Long("noheader") => opts.headers = false,
+            Long("readonly") => opts.readonly = true,
+            Long("bail" | "batch" | "interactive" | "noinit") => {}
+            Long("separator") => opts.separator = lexopt_str(&mut parser)?,
+            Long("nullvalue") => opts.null_value = lexopt_str(&mut parser)?,
+            Long("cmd") => init_cmds.push(lexopt_str(&mut parser)?),
+            Value(val) => positional.push(lexopt_os(val)?),
+            other => return Err(other.unexpected().into()),
         }
     }
 
     let db_arg = positional.first().map(|s| s.as_str()).unwrap_or(":memory:");
     let is_memory = db_arg == ":memory:" || db_arg.is_empty();
-    let vfs_db_path = if is_memory {
-        None
-    } else {
-        Some(resolve_path(&ctx.cwd, db_arg))
-    };
+    let vfs_db_path = (!is_memory).then(|| resolve_path(&ctx.cwd, db_arg));
 
     let mut temp_guard: Option<TempDbGuard> = None;
     let mut db_existed = false;
@@ -767,27 +696,12 @@ pub async fn run_sqlite3(
             std::process::id()
         ));
         if let Some(read_res) = existing_bytes {
-            match read_res {
-                Ok(bytes) => {
-                    if let Err(e) = std::fs::write(&tmp_path, &bytes) {
-                        let _ = stderr_pipe
-                            .write_all_async(format!("sqlite3: temp db write failed: {e}\n").as_bytes())
-                            .await;
-                        return 1;
-                    }
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("sqlite3: {db_arg}: {}\n", e.message).as_bytes())
-                        .await;
-                    return 1;
-                }
-            }
+            let bytes =
+                read_res.map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
+            std::fs::write(&tmp_path, &bytes)
+                .map_err(|e| BuiltinErr::msg(format!("temp db write failed: {e}")))?;
         } else if opts.readonly {
-            let _ = stderr_pipe
-                .write_all_async(format!("sqlite3: {db_arg}: No such file or directory\n").as_bytes())
-                .await;
-            return 1;
+            return Err(format!("{db_arg}: No such file or directory").into());
         }
         temp_guard = Some(TempDbGuard {
             path: tmp_path.clone(),
@@ -799,25 +713,11 @@ pub async fn run_sqlite3(
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
-        match Connection::open_with_flags(&tmp_path, flags) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("sqlite3: failed to open '{db_arg}': {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
-        }
+        Connection::open_with_flags(&tmp_path, flags)
+            .map_err(|e| BuiltinErr::msg(format!("failed to open '{db_arg}': {e}")))?
     } else {
-        match Connection::open_in_memory() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = stderr_pipe
-                    .write_all_async(format!("sqlite3: failed to open memory db: {e}\n").as_bytes())
-                    .await;
-                return 1;
-            }
-        }
+        Connection::open_in_memory()
+            .map_err(|e| BuiltinErr::msg(format!("failed to open memory db: {e}")))?
     };
 
     // Keep journal in DELETE mode so all changes flush cleanly into the single `.db` file.
@@ -825,33 +725,21 @@ pub async fn run_sqlite3(
         let _ = conn.execute_batch("PRAGMA journal_mode=DELETE;");
     }
 
-    let sql_args = if positional.len() > 1 {
-        Some(positional[1..].join("\n"))
+    let main_script = if positional.len() > 1 {
+        positional[1..].join("\n")
     } else {
-        None
-    };
-
-    let stdin_script = if sql_args.is_none() {
-        let raw = stdin_pipe.drain_all_async().await;
-        Some(String::from_utf8_lossy(&raw).into_owned())
-    } else {
-        None
+        String::from_utf8_lossy(&stdin_pipe.drain_all_async().await).into_owned()
     };
 
     let mut out = String::new();
     let mut modified = false;
 
     for cmd in &init_cmds {
-        if let Err(e) = execute_script_lines(ctx, &conn, cmd, &mut opts, &mut out, &mut modified) {
-            let _ = stderr_pipe
-                .write_all_async(format!("sqlite3: {e}\n").as_bytes())
-                .await;
-            return 1;
-        }
+        execute_script_lines(ctx, &conn, cmd, &mut opts, &mut out, &mut modified)?;
     }
 
-    let main_script = sql_args.or(stdin_script).unwrap_or_default();
-    let exec_err = execute_script_lines(ctx, &conn, &main_script, &mut opts, &mut out, &mut modified);
+    let exec_err =
+        execute_script_lines(ctx, &conn, &main_script, &mut opts, &mut out, &mut modified);
 
     // Close connection explicitly before reading temp file back into VFS
     drop(conn);
@@ -860,54 +748,33 @@ pub async fn run_sqlite3(
         if !out.is_empty() {
             let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
         }
-        let _ = stderr_pipe
-            .write_all_async(format!("sqlite3: {e}\n").as_bytes())
-            .await;
-        return 1;
+        return Err(e.into());
     }
 
     if let (Some(vfs_path), Some(guard)) = (vfs_db_path, temp_guard) {
         if !opts.readonly && (modified || !db_existed) && guard.path.exists() {
-            match std::fs::read(&guard.path) {
-                Ok(final_bytes) => {
-                    let parent = dirname(&vfs_path).unwrap_or_else(|_| "/".to_string());
-                    let write_res = {
-                        let mut vfs = ctx.vfs.lock().unwrap();
-                        if parent != "/" {
-                            let _ = vfs.mkdir(
-                                &parent,
-                                MkdirOptions {
-                                    recursive: true,
-                                    mode: None,
-                                },
-                            );
-                        }
-                        vfs.write_file(
-                            &vfs_path,
-                            &final_bytes,
-                            WriteFileOptions {
-                                recursive: true,
-                                mode: None,
-                            },
-                        )
-                    };
-                    if let Err(e) = write_res {
-                        let _ = stderr_pipe
-                            .write_all_async(
-                                format!("sqlite3: failed to save '{db_arg}': {}\n", e.message)
-                                    .as_bytes(),
-                            )
-                            .await;
-                        return 1;
-                    }
-                }
-                Err(e) => {
-                    let _ = stderr_pipe
-                        .write_all_async(format!("sqlite3: temp db read failed: {e}\n").as_bytes())
-                        .await;
-                    return 1;
-                }
+            let final_bytes = std::fs::read(&guard.path)
+                .map_err(|e| BuiltinErr::msg(format!("temp db read failed: {e}")))?;
+            let parent = dirname(&vfs_path).unwrap_or_else(|_| "/".to_string());
+            let mut vfs = ctx.vfs.lock().unwrap();
+            if parent != "/" {
+                let _ = vfs.mkdir(
+                    &parent,
+                    MkdirOptions {
+                        recursive: true,
+                        mode: None,
+                    },
+                );
             }
+            vfs.write_file(
+                &vfs_path,
+                &final_bytes,
+                WriteFileOptions {
+                    recursive: true,
+                    mode: None,
+                },
+            )
+            .map_err(|e| BuiltinErr::msg(format!("failed to save '{db_arg}': {}", e.message)))?;
         }
         drop(guard);
     }
@@ -915,5 +782,5 @@ pub async fn run_sqlite3(
     if !out.is_empty() {
         let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
     }
-    0
+    Ok(0)
 }
