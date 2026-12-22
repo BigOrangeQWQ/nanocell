@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
+use lexopt::prelude::*;
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use serde::{Deserialize, Serialize};
@@ -9,8 +10,9 @@ use crate::ooxml_common::{
     OoxmlMetadata as DocxMetadata, parse_core_properties, replace_placeholders_in_xml_paragraphs,
 };
 use crate::util::{
-    extract_zip_media, format_md_table, load_template_vars, next_arg, read_input_bytes,
-    write_bytes_output, write_text_output, xml_attr_str, xml_escape, xml_general_ref_str,
+    extract_zip_media, format_md_table, lexopt_next_str, lexopt_val_str, load_template_vars,
+    read_input_bytes, write_bytes_output, write_text_output, xml_attr_str, xml_escape,
+    xml_general_ref_str,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -774,18 +776,17 @@ pub fn run_docx(args: &[String]) -> Result<i32, String> {
 pub fn run_docx2txt(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("docx2txt: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: docx2txt <file> [-o <out.txt>]\n")?;
                 return Ok(0);
             }
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("docx2txt: unknown option '{other}'")),
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("docx2txt: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "docx2txt: missing input file".to_string())?;
     let bytes = read_input_bytes(&path)?;
@@ -797,15 +798,16 @@ pub fn run_docx2txt(args: &[String]) -> Result<i32, String> {
 fn run_info(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut json = false;
-    for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("docx info: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: docx info <file> [--json]\n")?;
                 return Ok(0);
             }
-            "--json" => json = true,
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("docx info: unknown option '{other}'")),
+            Long("json") => json = true,
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("docx info: {}", other.unexpected())),
         }
     }
     let path = file.ok_or_else(|| "docx info: missing input file".to_string())?;
@@ -846,24 +848,23 @@ fn run_read(args: &[String]) -> Result<i32, String> {
     let mut revisions = false;
     let mut extract_images: Option<String> = None;
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("docx read: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-f" | "--format" => format = next_arg(args, &mut i)?.to_ascii_lowercase(),
-            "--comments" => comments = true,
-            "--revisions" => revisions = true,
-            "--extract-images" => {
-                extract_images = Some(next_arg(args, &mut i)?.to_string())
+            Short('f') | Long("format") => {
+                format = lexopt_next_str(&mut parser)?.to_ascii_lowercase()
             }
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("docx read: unknown option '{other}'")),
+            Long("comments") => comments = true,
+            Long("revisions") => revisions = true,
+            Long("extract-images") => extract_images = Some(lexopt_next_str(&mut parser)?),
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("docx read: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "docx read: missing input file".to_string())?;
     let bytes = read_input_bytes(&path)?;
@@ -888,20 +889,19 @@ fn run_create(args: &[String]) -> Result<i32, String> {
     let mut out_path: Option<String> = None;
     let mut from_path: Option<String> = None;
     let mut title: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("docx create: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "--from" | "-i" => from_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--title" => title = Some(next_arg(args, &mut i)?.to_string()),
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => out_path = Some(a.to_string()),
-            other => return Err(format!("docx create: unknown option '{other}'")),
+            Long("from") | Short('i') => from_path = Some(lexopt_next_str(&mut parser)?),
+            Long("title") => title = Some(lexopt_next_str(&mut parser)?),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => out_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("docx create: {}", other.unexpected())),
         }
-        i += 1;
     }
     let dest = out_path.ok_or_else(|| "docx create: missing output .docx path".to_string())?;
     let src = from_path.as_deref().unwrap_or("-");
@@ -916,26 +916,28 @@ fn run_template(args: &[String]) -> Result<i32, String> {
     let mut out_path: Option<String> = None;
     let mut vars_file: Option<String> = None;
     let mut inline_vars: Vec<(String, String)> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| format!("docx template: {e}"))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--vars" => vars_file = Some(next_arg(args, &mut i)?.to_string()),
-            "--var" => {
-                let raw = next_arg(args, &mut i)?;
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("vars") => vars_file = Some(lexopt_next_str(&mut parser)?),
+            Long("var") => {
+                let raw = lexopt_next_str(&mut parser)?;
                 let (k, v) = raw
                     .split_once('=')
                     .ok_or_else(|| format!("--var expects key=value, got '{raw}'"))?;
                 inline_vars.push((k.to_string(), v.to_string()));
             }
-            a if !a.starts_with('-') => in_path = Some(a.to_string()),
-            other => return Err(format!("docx template: unknown option '{other}'")),
+            Value(val) => in_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("docx template: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = in_path.ok_or_else(|| "docx template: missing input .docx path".to_string())?;
     let dest = out_path.ok_or_else(|| "docx template: missing -o <out.docx>".to_string())?;

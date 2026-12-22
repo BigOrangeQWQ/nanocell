@@ -292,13 +292,19 @@ pub fn apply_template_vars(
     out
 }
 
-/// Helper to read a flag's required value from `args[i + 1]` (using `args[*i]` as flag label).
-pub fn next_arg<'a>(args: &'a [String], i: &mut usize) -> Result<&'a str, String> {
-    let flag = args.get(*i).map(String::as_str).unwrap_or("");
-    *i += 1;
-    args.get(*i)
-        .map(String::as_str)
-        .ok_or_else(|| format!("option '{flag}' requires an argument"))
+/// Read the required value of the current `lexopt` option as a UTF-8 `String`.
+pub fn lexopt_next_str(parser: &mut lexopt::Parser) -> Result<String, String> {
+    parser
+        .value()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|_| "invalid UTF-8 argument".to_string())
+}
+
+/// Convert a `lexopt` positional `OsString` value into a UTF-8 `String`.
+pub fn lexopt_val_str(val: std::ffi::OsString) -> Result<String, String> {
+    val.into_string()
+        .map_err(|_| "invalid UTF-8 argument".to_string())
 }
 
 /// Decode a `quick_xml` attribute value to a UTF-8 `String` with XML entities unescaped.

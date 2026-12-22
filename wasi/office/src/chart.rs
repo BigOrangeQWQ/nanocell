@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 
-use crate::util::{next_arg, read_input_bytes, write_text_output, xml_escape};
+use lexopt::prelude::*;
+
+use crate::util::{lexopt_next_str, lexopt_val_str, read_input_bytes, write_text_output, xml_escape};
 
 const PALETTE: [&str; 8] = [
     "#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#06B6D4", "#EC4899", "#64748B",
@@ -552,32 +554,31 @@ pub fn run_chart(args: &[String]) -> Result<i32, String> {
     let mut y_cols: Option<String> = None;
     let mut width: u32 = 720;
     let mut height: u32 = 420;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(&args[1..]);
+    while let Some(arg) = parser.next().map_err(|e| format!("chart: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "--from" | "-i" => from_path = next_arg(args, &mut i)?.to_string(),
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--title" => title = Some(next_arg(args, &mut i)?.to_string()),
-            "--x" => x_col = Some(next_arg(args, &mut i)?.to_string()),
-            "--y" => y_cols = Some(next_arg(args, &mut i)?.to_string()),
-            "--width" => {
-                width = next_arg(args, &mut i)?
+            Long("from") | Short('i') => from_path = lexopt_next_str(&mut parser)?,
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("title") => title = Some(lexopt_next_str(&mut parser)?),
+            Long("x") => x_col = Some(lexopt_next_str(&mut parser)?),
+            Long("y") => y_cols = Some(lexopt_next_str(&mut parser)?),
+            Long("width") => {
+                width = lexopt_next_str(&mut parser)?
                     .parse()
                     .map_err(|_| "invalid --width")?;
             }
-            "--height" => {
-                height = next_arg(args, &mut i)?
+            Long("height") => {
+                height = lexopt_next_str(&mut parser)?
                     .parse()
                     .map_err(|_| "invalid --height")?;
             }
-            a if !a.starts_with('-') => from_path = a.to_string(),
-            other => return Err(format!("chart: unknown option '{other}'")),
+            Value(val) => from_path = lexopt_val_str(val)?,
+            other => return Err(format!("chart: {}", other.unexpected())),
         }
-        i += 1;
     }
     let bytes = read_input_bytes(&from_path)?;
     let svg = render_chart_from_bytes(

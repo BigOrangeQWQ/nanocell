@@ -5,12 +5,14 @@ use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+use lexopt::prelude::*;
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use serde::Serialize;
 
 use crate::util::{
-    next_arg, parse_range_spec, read_input_bytes, write_bytes_output, write_text_output,
+    lexopt_next_str, lexopt_val_str, parse_range_spec, read_input_bytes, write_bytes_output,
+    write_text_output,
 };
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -983,40 +985,50 @@ pub fn run_pdftotext(args: &[String]) -> Result<i32, String> {
     let mut first: Option<usize> = None;
     let mut last: Option<usize> = None;
     let mut positional: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    // Normalize Poppler single-dash long flags before handing tokens to lexopt.
+    let normalized: Vec<String> = args
+        .iter()
+        .map(|a| match a.as_str() {
+            "-layout" => "--layout".to_string(),
+            "-raw" => "--raw".to_string(),
+            "-nopgbrk" => "--nopgbrk".to_string(),
+            "-enc" => "--enc".to_string(),
+            _ => a.clone(),
+        })
+        .collect();
+    let mut parser = lexopt::Parser::from_args(&normalized);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdftotext: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdftotext [-f <first-page>] [-l <last-page>] <PDF-file> [text-file|-]\n",
                 )?;
                 return Ok(0);
             }
-            "-f" => {
+            Short('f') => {
                 first = Some(
-                    next_arg(args, &mut i)?
+                    lexopt_next_str(&mut parser)?
                         .parse()
                         .map_err(|_| "pdftotext: invalid -f page number".to_string())?,
                 );
             }
-            "-l" => {
+            Short('l') => {
                 last = Some(
-                    next_arg(args, &mut i)?
+                    lexopt_next_str(&mut parser)?
                         .parse()
                         .map_err(|_| "pdftotext: invalid -l page number".to_string())?,
                 );
             }
-            "-layout" | "-raw" | "-nopgbrk" | "-q" => {
+            Long("layout") | Long("raw") | Long("nopgbrk") | Short('q') => {
                 // Accepted Poppler compatibility flags
             }
-            "-enc" => {
-                let _ = next_arg(args, &mut i)?;
+            Long("enc") => {
+                let _ = lexopt_next_str(&mut parser)?;
             }
-            a if !a.starts_with('-') || a == "-" => positional.push(a.to_string()),
-            other => return Err(format!("pdftotext: unknown option '{other}'")),
+            Value(val) => positional.push(lexopt_val_str(val)?),
+            other => return Err(format!("pdftotext: {}", other.unexpected())),
         }
-        i += 1;
     }
     let in_path = positional
         .first()
@@ -1061,15 +1073,16 @@ pub fn run_pdfsplit(args: &[String]) -> Result<i32, String> {
 fn run_info(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut json = false;
-    for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf info: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: pdfinfo <file.pdf> [--json]\n")?;
                 return Ok(0);
             }
-            "--json" => json = true,
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("pdf info: unknown option '{other}'")),
+            Long("json") => json = true,
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf info: {}", other.unexpected())),
         }
     }
     let path = file.ok_or_else(|| "pdf info: missing input PDF file".to_string())?;
@@ -1118,20 +1131,21 @@ fn run_text(args: &[String]) -> Result<i32, String> {
     let mut pages: Option<String> = None;
     let mut format = "text".to_string();
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf text: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "--pages" | "-p" => pages = Some(next_arg(args, &mut i)?.to_string()),
-            "-f" | "--format" => format = next_arg(args, &mut i)?.to_ascii_lowercase(),
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("pdf text: unknown option '{other}'")),
+            Long("pages") | Short('p') => pages = Some(lexopt_next_str(&mut parser)?),
+            Short('f') | Long("format") => {
+                format = lexopt_next_str(&mut parser)?.to_ascii_lowercase()
+            }
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf text: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "pdf text: missing input PDF file".to_string())?;
     let bytes = read_input_bytes(&path)?;
@@ -1167,18 +1181,17 @@ fn run_text(args: &[String]) -> Result<i32, String> {
 fn run_merge(args: &[String]) -> Result<i32, String> {
     let mut files: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf merge: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: pdf merge <a.pdf> <b.pdf> ... -o <out.pdf>\n")?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => files.push(a.to_string()),
-            other => return Err(format!("pdf merge: unknown option '{other}'")),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => files.push(lexopt_val_str(val)?),
+            other => return Err(format!("pdf merge: {}", other.unexpected())),
         }
-        i += 1;
     }
     let dest = out_path.ok_or_else(|| "pdf merge: missing -o <out.pdf>".to_string())?;
     if files.is_empty() {
@@ -1198,20 +1211,20 @@ fn run_split(args: &[String]) -> Result<i32, String> {
     let mut out_dir: Option<String> = None;
     let mut pages_groups: Option<String> = None;
     let mut every: Option<usize> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf split: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdf split <in.pdf> -o <out_dir> [--pages 1-3,4-6 | --every N]\n",
                 )?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_dir = Some(next_arg(args, &mut i)?.to_string()),
-            "--pages" => pages_groups = Some(next_arg(args, &mut i)?.to_string()),
-            "--every" => {
-                let raw = next_arg(args, &mut i)?;
+            Short('o') | Long("output") => out_dir = Some(lexopt_next_str(&mut parser)?),
+            Long("pages") => pages_groups = Some(lexopt_next_str(&mut parser)?),
+            Long("every") => {
+                let raw = lexopt_next_str(&mut parser)?;
                 every = Some(
                     raw.parse::<usize>()
                         .ok()
@@ -1219,10 +1232,9 @@ fn run_split(args: &[String]) -> Result<i32, String> {
                         .ok_or_else(|| format!("pdf split: invalid --every '{raw}'"))?,
                 );
             }
-            a if !a.starts_with('-') => file = Some(a.to_string()),
-            other => return Err(format!("pdf split: unknown option '{other}'")),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf split: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = file.ok_or_else(|| "pdf split: missing input PDF".to_string())?;
     let dir = out_dir.ok_or_else(|| "pdf split: missing -o <out_dir>".to_string())?;
@@ -1273,29 +1285,28 @@ fn run_rotate(args: &[String]) -> Result<i32, String> {
     let mut out_path: Option<String> = None;
     let mut pages: Option<String> = None;
     let mut angle: Option<i64> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf rotate: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdf rotate <in.pdf> -o <out.pdf> [--pages 1,3] --angle <90|180|270>\n",
                 )?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--pages" => pages = Some(next_arg(args, &mut i)?.to_string()),
-            "--angle" => {
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("pages") => pages = Some(lexopt_next_str(&mut parser)?),
+            Long("angle") => {
                 angle = Some(
-                    next_arg(args, &mut i)?
+                    lexopt_next_str(&mut parser)?
                         .parse()
                         .map_err(|_| "pdf rotate: invalid --angle".to_string())?,
                 );
             }
-            a if !a.starts_with('-') => file = Some(a.to_string()),
-            other => return Err(format!("pdf rotate: unknown option '{other}'")),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf rotate: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = file.ok_or_else(|| "pdf rotate: missing input PDF".to_string())?;
     let dest = out_path.unwrap_or_else(|| src.clone());
@@ -1310,19 +1321,18 @@ fn run_delete(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut pages: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf delete: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: pdf delete <in.pdf> -o <out.pdf> --pages 2,4\n")?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--pages" => pages = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => file = Some(a.to_string()),
-            other => return Err(format!("pdf delete: unknown option '{other}'")),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("pages") => pages = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf delete: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = file.ok_or_else(|| "pdf delete: missing input PDF".to_string())?;
     let dest = out_path.unwrap_or_else(|| src.clone());
@@ -1338,29 +1348,28 @@ fn run_meta(args: &[String]) -> Result<i32, String> {
     let mut out_path: Option<String> = None;
     let mut json = false;
     let mut sets: Vec<(String, String)> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf meta: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdf meta <in.pdf> [--json | --set title=... author=... -o <out.pdf>]\n",
                 )?;
                 return Ok(0);
             }
-            "--json" => json = true,
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--set" => {
-                let raw = next_arg(args, &mut i)?;
+            Long("json") => json = true,
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("set") => {
+                let raw = lexopt_next_str(&mut parser)?;
                 let (k, v) = raw
                     .split_once('=')
                     .ok_or_else(|| format!("pdf meta: --set expects key=val, got '{raw}'"))?;
                 sets.push((k.to_string(), v.to_string()));
             }
-            a if !a.starts_with('-') => file = Some(a.to_string()),
-            other => return Err(format!("pdf meta: unknown option '{other}'")),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf meta: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = file.ok_or_else(|| "pdf meta: missing input PDF".to_string())?;
     let bytes = read_input_bytes(&src)?;
@@ -1399,24 +1408,23 @@ fn run_form(args: &[String]) -> Result<i32, String> {
     let mut out_path: Option<String> = None;
     let mut fill_path: Option<String> = None;
     let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf form: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdf form <in.pdf> [--list [--json] | --fill <fields.json> -o <out.pdf>]\n",
                 )?;
                 return Ok(0);
             }
-            "--list" => {}
-            "--json" => json = true,
-            "--fill" => fill_path = Some(next_arg(args, &mut i)?.to_string()),
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => file = Some(a.to_string()),
-            other => return Err(format!("pdf form: unknown option '{other}'")),
+            Long("list") => {}
+            Long("json") => json = true,
+            Long("fill") => fill_path = Some(lexopt_next_str(&mut parser)?),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf form: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = file.ok_or_else(|| "pdf form: missing input PDF".to_string())?;
     let bytes = read_input_bytes(&src)?;
@@ -1495,22 +1503,21 @@ fn run_images(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut out_dir: Option<String> = None;
     let mut pages: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf images: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdf images <in.pdf> -o <out_dir> [--pages 1-5]\n",
                 )?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_dir = Some(next_arg(args, &mut i)?.to_string()),
-            "--pages" => pages = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => file = Some(a.to_string()),
-            other => return Err(format!("pdf images: unknown option '{other}'")),
+            Short('o') | Long("output") => out_dir = Some(lexopt_next_str(&mut parser)?),
+            Long("pages") => pages = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf images: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = file.ok_or_else(|| "pdf images: missing input PDF".to_string())?;
     let dir = out_dir.ok_or_else(|| "pdf images: missing -o <out_dir>".to_string())?;
@@ -1530,24 +1537,23 @@ fn run_create(args: &[String]) -> Result<i32, String> {
     let mut from_path: Option<String> = None;
     let mut title: Option<String> = None;
     let mut _font_path: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf create: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdf create <out.pdf> --from <in.md|in.txt|-> [--title \"...\"]\n",
                 )?;
                 return Ok(0);
             }
-            "--from" | "-i" => from_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--title" => title = Some(next_arg(args, &mut i)?.to_string()),
-            "--font" => _font_path = Some(next_arg(args, &mut i)?.to_string()),
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => out_path = Some(a.to_string()),
-            other => return Err(format!("pdf create: unknown option '{other}'")),
+            Long("from") | Short('i') => from_path = Some(lexopt_next_str(&mut parser)?),
+            Long("title") => title = Some(lexopt_next_str(&mut parser)?),
+            Long("font") => _font_path = Some(lexopt_next_str(&mut parser)?),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => out_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf create: {}", other.unexpected())),
         }
-        i += 1;
     }
     let dest = out_path.ok_or_else(|| "pdf create: missing output .pdf path".to_string())?;
     let src = from_path.as_deref().unwrap_or("-");
@@ -1960,39 +1966,41 @@ fn run_watermark(args: &[String]) -> Result<i32, String> {
     let mut angle: f32 = 45.0;
     let mut size: f32 = 48.0;
     let mut color = "#888888".to_string();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| format!("pdf watermark: {e}"))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdf watermark <in.pdf> -o <out.pdf> --text \"...\" [--pages 1-5] [--opacity 0.25] [--angle 45] [--size 48] [--color \"#888888\"]\n",
                 )?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--text" | "-t" => text = Some(next_arg(args, &mut i)?.to_string()),
-            "--pages" => pages = Some(next_arg(args, &mut i)?.to_string()),
-            "--opacity" => {
-                opacity = next_arg(args, &mut i)?
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("text") | Short('t') => text = Some(lexopt_next_str(&mut parser)?),
+            Long("pages") => pages = Some(lexopt_next_str(&mut parser)?),
+            Long("opacity") => {
+                opacity = lexopt_next_str(&mut parser)?
                     .parse()
                     .map_err(|_| "invalid --opacity")?;
             }
-            "--angle" => {
-                angle = next_arg(args, &mut i)?
+            Long("angle") => {
+                angle = lexopt_next_str(&mut parser)?
                     .parse()
                     .map_err(|_| "invalid --angle")?;
             }
-            "--size" => {
-                size = next_arg(args, &mut i)?
+            Long("size") => {
+                size = lexopt_next_str(&mut parser)?
                     .parse()
                     .map_err(|_| "invalid --size")?;
             }
-            "--color" => color = next_arg(args, &mut i)?.to_string(),
-            a if !a.starts_with('-') => in_path = Some(a.to_string()),
-            other => return Err(format!("pdf watermark: unknown option '{other}'")),
+            Long("color") => color = lexopt_next_str(&mut parser)?,
+            Value(val) => in_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf watermark: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = in_path.ok_or_else(|| "pdf watermark: missing input PDF".to_string())?;
     let dest = out_path.ok_or_else(|| "pdf watermark: missing -o <out.pdf>".to_string())?;
@@ -2013,28 +2021,51 @@ fn run_stamp(args: &[String]) -> Result<i32, String> {
     let mut width: Option<f32> = None;
     let mut height: Option<f32> = None;
     let mut opacity: f32 = 0.95;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("pdf stamp: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: pdf stamp <in.pdf> -o <out.pdf> --image <img.png|jpg> [--pages 1] [--x 400] [--y 80] [--width 120] [--height 120] [--opacity 0.95]\n",
                 )?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--image" | "--stamp" => img_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--pages" | "--page" => pages = Some(next_arg(args, &mut i)?.to_string()),
-            "--x" => x = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --x")?,
-            "--y" => y = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --y")?,
-            "--width" => width = Some(next_arg(args, &mut i)?.parse().map_err(|_| "invalid --width")?),
-            "--height" => height = Some(next_arg(args, &mut i)?.parse().map_err(|_| "invalid --height")?),
-            "--opacity" => opacity = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --opacity")?,
-            a if !a.starts_with('-') => in_path = Some(a.to_string()),
-            other => return Err(format!("pdf stamp: unknown option '{other}'")),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("image") | Long("stamp") => img_path = Some(lexopt_next_str(&mut parser)?),
+            Long("pages") | Long("page") => pages = Some(lexopt_next_str(&mut parser)?),
+            Long("x") => {
+                x = lexopt_next_str(&mut parser)?
+                    .parse()
+                    .map_err(|_| "invalid --x")?;
+            }
+            Long("y") => {
+                y = lexopt_next_str(&mut parser)?
+                    .parse()
+                    .map_err(|_| "invalid --y")?;
+            }
+            Long("width") => {
+                width = Some(
+                    lexopt_next_str(&mut parser)?
+                        .parse()
+                        .map_err(|_| "invalid --width")?,
+                );
+            }
+            Long("height") => {
+                height = Some(
+                    lexopt_next_str(&mut parser)?
+                        .parse()
+                        .map_err(|_| "invalid --height")?,
+                );
+            }
+            Long("opacity") => {
+                opacity = lexopt_next_str(&mut parser)?
+                    .parse()
+                    .map_err(|_| "invalid --opacity")?;
+            }
+            Value(val) => in_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("pdf stamp: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = in_path.ok_or_else(|| "pdf stamp: missing input PDF".to_string())?;
     let dest = out_path.ok_or_else(|| "pdf stamp: missing -o <out.pdf>".to_string())?;

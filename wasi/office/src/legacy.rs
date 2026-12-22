@@ -1,8 +1,11 @@
 use std::io::{Cursor, Read};
 
+use lexopt::prelude::*;
 use serde::Serialize;
 
-use crate::util::{next_arg, parse_range_spec, read_input_bytes, write_text_output};
+use crate::util::{
+    lexopt_next_str, lexopt_val_str, parse_range_spec, read_input_bytes, write_text_output,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -501,18 +504,17 @@ pub fn ppt_to_text(bytes: &[u8]) -> Result<String, String> {
 pub fn run_doc2txt(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("doc2txt: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: doc2txt <file.doc> [-o <out.txt>]\n")?;
                 return Ok(0);
             }
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("doc2txt: unknown option '{other}'")),
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("doc2txt: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "doc2txt: missing input .doc file".to_string())?;
     let bytes = read_input_bytes(&path)?;
@@ -531,18 +533,17 @@ pub fn run_doc2txt(args: &[String]) -> Result<i32, String> {
 pub fn run_ppt2txt(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("ppt2txt: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: ppt2txt <file.ppt> [-o <out.txt>]\n")?;
                 return Ok(0);
             }
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("ppt2txt: unknown option '{other}'")),
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("ppt2txt: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "ppt2txt: missing input .ppt file".to_string())?;
     let bytes = read_input_bytes(&path)?;

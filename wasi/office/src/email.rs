@@ -1,11 +1,14 @@
-use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
 use base64::Engine as _;
+use lexopt::prelude::*;
+use mail_parser::{AddressList, MessageParser, PartKind};
 use serde::Serialize;
 
 use crate::docconv::html_to_markdown;
-use crate::util::{next_arg, read_input_bytes, write_bytes_output, write_text_output};
+use crate::util::{
+    lexopt_next_str, lexopt_val_str, read_input_bytes, write_bytes_output, write_text_output,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,241 +35,55 @@ pub struct ParsedEmail {
     pub attachments: Vec<EmailAttachment>,
 }
 
-fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
-    if let Some(cs) = charset {
-        let lower = cs.trim().trim_matches('"').to_ascii_lowercase();
-        if let Some(enc) = match lower.as_str() {
-            "utf-8" | "utf8" => Some(encoding_rs::UTF_8),
-            "gbk" | "gb2312" | "gb18030" => Some(encoding_rs::GB18030),
-            "big5" => Some(encoding_rs::BIG5),
-            "shift_jis" | "shift-jis" | "sjis" => Some(encoding_rs::SHIFT_JIS),
-            "iso-8859-1" | "latin1" | "windows-1252" => Some(encoding_rs::WINDOWS_1252),
-            _ => encoding_rs::Encoding::for_label(lower.as_bytes()),
-        } {
-            return enc.decode(bytes).0.into_owned();
-        }
-    }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        s.to_string()
-    } else {
-        encoding_rs::GB18030.decode(bytes).0.into_owned()
-    }
-}
-
-fn decode_quoted_printable(input: &[u8], header_mode: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if header_mode && input[i] == b'_' {
-            out.push(b' ');
-            i += 1;
-        } else if input[i] == b'=' {
-            if !header_mode && i + 1 < input.len() && input[i + 1] == b'\n' {
-                i += 2;
-            } else if !header_mode && i + 2 < input.len() && input[i + 1] == b'\r' && input[i + 2] == b'\n' {
-                i += 3;
-            } else if i + 2 < input.len() {
-                let h = std::str::from_utf8(&input[i + 1..i + 3]).unwrap_or("");
-                if let Ok(b) = u8::from_str_radix(h, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'=');
-                i += 1;
-            } else {
-                out.push(b'=');
-                i += 1;
+fn format_address_list(list: Option<AddressList<'_>>) -> String {
+    let Some(list) = list else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for mb in list.mailboxes() {
+        match (mb.name(), mb.address()) {
+            (Some(name), Some(addr)) if !name.is_empty() && !addr.is_empty() => {
+                parts.push(format!("{name} <{addr}>"));
             }
-        } else {
-            out.push(input[i]);
-            i += 1;
+            (Some(name), _) if !name.is_empty() => parts.push(name.to_string()),
+            (_, Some(addr)) if !addr.is_empty() => parts.push(addr.to_string()),
+            _ => {}
         }
     }
-    out
-}
-
-/// Decode RFC 2047 encoded words (`=?UTF-8?B?...?=` / `=?GBK?Q?...?=`).
-fn decode_rfc2047(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(start) = rest.find("=?") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("?=") else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let token = &after[..end];
-        let parts: Vec<&str> = token.splitn(3, '?').collect();
-        if parts.len() == 3 {
-            let charset = parts[0];
-            let enc = parts[1].to_ascii_uppercase();
-            let payload = parts[2];
-            let decoded_bytes = match enc.as_str() {
-                "B" => base64::engine::general_purpose::STANDARD
-                    .decode(payload.as_bytes())
-                    .unwrap_or_else(|_| payload.as_bytes().to_vec()),
-                "Q" => decode_quoted_printable(payload.as_bytes(), true),
-                _ => payload.as_bytes().to_vec(),
-            };
-            out.push_str(&decode_charset(&decoded_bytes, Some(charset)));
-        } else {
-            out.push_str(&rest[start..start + 2 + end + 2]);
-        }
-        rest = &after[end + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn split_headers_body(raw: &[u8]) -> (&[u8], &[u8]) {
-    for i in 0..raw.len() {
-        if i + 3 < raw.len() && &raw[i..i + 4] == b"\r\n\r\n" {
-            return (&raw[..i], &raw[i + 4..]);
-        }
-        if i + 1 < raw.len() && &raw[i..i + 2] == b"\n\n" {
-            return (&raw[..i], &raw[i + 2..]);
-        }
-    }
-    (raw, &[])
-}
-
-fn parse_headers(raw_hdr: &[u8]) -> BTreeMap<String, String> {
-    let text = String::from_utf8_lossy(raw_hdr);
-    let mut map = BTreeMap::new();
-    let mut cur_key: Option<String> = None;
-    let mut cur_val = String::new();
-
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        if (line.starts_with(' ') || line.starts_with('\t')) && cur_key.is_some() {
-            cur_val.push(' ');
-            cur_val.push_str(line.trim());
-        } else if let Some((k, v)) = line.split_once(':') {
-            if let Some(prev_k) = cur_key.take() {
-                map.entry(prev_k).or_insert_with(|| decode_rfc2047(cur_val.trim()));
-            }
-            cur_key = Some(k.trim().to_ascii_lowercase());
-            cur_val = v.trim().to_string();
-        }
-    }
-    if let Some(prev_k) = cur_key {
-        map.entry(prev_k).or_insert_with(|| decode_rfc2047(cur_val.trim()));
-    }
-    map
-}
-
-fn extract_header_param(header_val: &str, param: &str) -> Option<String> {
-    let target = format!("{}=", param.to_ascii_lowercase());
-    for seg in header_val.split(';').skip(1) {
-        let trimmed = seg.trim();
-        if trimmed.to_ascii_lowercase().starts_with(&target) {
-            let val = trimmed[target.len()..].trim().trim_matches('"');
-            return Some(decode_rfc2047(val));
-        }
-    }
-    None
-}
-
-fn decode_transfer_body(raw: &[u8], encoding: Option<&str>) -> Vec<u8> {
-    match encoding.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("base64") => {
-            let cleaned: Vec<u8> = raw
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(&cleaned)
-                .unwrap_or_else(|_| raw.to_vec())
-        }
-        Some("quoted-printable") => decode_quoted_printable(raw, false),
-        _ => raw.to_vec(),
-    }
-}
-
-fn parse_mime_entity(
-    raw: &[u8],
-    text_out: &mut String,
-    html_out: &mut Option<String>,
-    attachments: &mut Vec<EmailAttachment>,
-) {
-    let (hdr_bytes, body_bytes) = split_headers_body(raw);
-    let headers = parse_headers(hdr_bytes);
-    let ct_full = headers
-        .get("content-type")
-        .map(|s| s.as_str())
-        .unwrap_or("text/plain; charset=utf-8");
-    let ct_main = ct_full
-        .split(';')
-        .next()
-        .unwrap_or("text/plain")
-        .trim()
-        .to_ascii_lowercase();
-    let charset = extract_header_param(ct_full, "charset");
-    let cte = headers.get("content-transfer-encoding").map(|s| s.as_str());
-    let disp = headers.get("content-disposition").map(|s| s.as_str());
-
-    if ct_main.starts_with("multipart/") {
-        if let Some(boundary) = extract_header_param(ct_full, "boundary") {
-            let marker = format!("--{boundary}");
-            let body_str = String::from_utf8_lossy(body_bytes);
-            for part in body_str.split(&marker).skip(1) {
-                let p = part.trim_start_matches('\r').trim_start_matches('\n');
-                if p.starts_with("--") || p.trim().is_empty() {
-                    continue;
-                }
-                parse_mime_entity(p.as_bytes(), text_out, html_out, attachments);
-            }
-            return;
-        }
-    }
-
-    let decoded = decode_transfer_body(body_bytes, cte);
-    let filename = disp
-        .and_then(|d| extract_header_param(d, "filename"))
-        .or_else(|| extract_header_param(ct_full, "name"));
-    let is_attachment = disp
-        .map(|d| d.to_ascii_lowercase().starts_with("attachment"))
-        .unwrap_or(false)
-        || (filename.is_some() && !ct_main.starts_with("text/"));
-
-    if is_attachment {
-        let name = filename.unwrap_or_else(|| format!("attachment_{}", attachments.len() + 1));
-        attachments.push(EmailAttachment {
-            filename: name,
-            content_type: ct_main,
-            size: decoded.len(),
-            data: decoded,
-        });
-    } else if ct_main == "text/html" {
-        let html = decode_charset(&decoded, charset.as_deref());
-        *html_out = Some(html);
-    } else if ct_main.starts_with("text/") {
-        let txt = decode_charset(&decoded, charset.as_deref());
-        if !text_out.is_empty() {
-            text_out.push('\n');
-        }
-        text_out.push_str(&txt);
-    } else if !decoded.is_empty() {
-        let name = filename.unwrap_or_else(|| format!("part_{}.bin", attachments.len() + 1));
-        attachments.push(EmailAttachment {
-            filename: name,
-            content_type: ct_main,
-            size: decoded.len(),
-            data: decoded,
-        });
-    }
+    parts.join(", ")
 }
 
 fn parse_eml(bytes: &[u8]) -> Result<ParsedEmail, String> {
-    let (hdr_bytes, _) = split_headers_body(bytes);
-    let headers = parse_headers(hdr_bytes);
+    let msg = MessageParser::default()
+        .parse(bytes)
+        .ok_or_else(|| "failed to parse .eml message".to_string())?;
+
     let mut text_body = String::new();
-    let mut html_body = None;
-    let mut attachments = Vec::new();
-    parse_mime_entity(bytes, &mut text_body, &mut html_body, &mut attachments);
+    for part in msg.text_body() {
+        if matches!(part.kind(), PartKind::Text)
+            && let Some(txt) = part.text()
+        {
+            if !text_body.is_empty() {
+                text_body.push('\n');
+            }
+            text_body.push_str(&txt);
+        }
+    }
+
+    let mut html_body: Option<String> = None;
+    for part in msg.html_body() {
+        if matches!(part.kind(), PartKind::Html)
+            && let Some(html) = part.text()
+        {
+            match html_body.as_mut() {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(&html);
+                }
+                None => html_body = Some(html.into_owned()),
+            }
+        }
+    }
 
     if text_body.trim().is_empty()
         && let Some(ref html) = html_body
@@ -274,18 +91,51 @@ fn parse_eml(bytes: &[u8]) -> Result<ParsedEmail, String> {
         text_body = html_to_markdown(html.as_bytes()).unwrap_or_default();
     }
 
+    let mut attachments = Vec::new();
+    for part in msg.attachments() {
+        let data = part.decoded().into_owned();
+        let content_type = part
+            .content_type()
+            .map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{sub}", ct.ctype()),
+                None => ct.ctype().to_string(),
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let filename = part
+            .attachment_name()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("attachment_{}", attachments.len() + 1));
+        attachments.push(EmailAttachment {
+            filename,
+            content_type,
+            size: data.len(),
+            data,
+        });
+    }
+
+    let cc_str = format_address_list(msg.cc());
+    let cc = (!cc_str.is_empty()).then_some(cc_str);
+
     Ok(ParsedEmail {
         format: "eml".to_string(),
-        from: headers.get("from").cloned().unwrap_or_default(),
-        to: headers.get("to").cloned().unwrap_or_default(),
-        cc: headers.get("cc").cloned(),
-        subject: headers.get("subject").cloned().unwrap_or_default(),
-        date: headers.get("date").cloned(),
-        message_id: headers.get("message-id").cloned(),
+        from: format_address_list(msg.from()),
+        to: format_address_list(msg.to()),
+        cc,
+        subject: msg.subject().unwrap_or_default().to_string(),
+        date: msg.date().map(|d| d.to_rfc822()),
+        message_id: msg.message_id().map(|s| s.to_string()),
         text_body: text_body.trim().to_string(),
         html_body,
         attachments,
     })
+}
+
+fn decode_charset(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        s.to_string()
+    } else {
+        encoding_rs::GB18030.decode(bytes).0.into_owned()
+    }
 }
 
 fn decode_utf16le(bytes: &[u8]) -> String {
@@ -310,7 +160,7 @@ fn read_cfb_prop_str(comp: &mut cfb::CompoundFile<Cursor<&[u8]>>, prop_hex: &str
     if let Ok(mut s) = comp.open_stream(&ansi_name) {
         let mut buf = Vec::new();
         if s.read_to_end(&mut buf).is_ok() {
-            return Some(decode_charset(&buf, None).trim_end_matches('\0').to_string());
+            return Some(decode_charset(&buf).trim_end_matches('\0').to_string());
         }
     }
     None
@@ -512,22 +362,28 @@ pub fn run_email(args: &[String]) -> Result<i32, String> {
         "read" => run_read(&args[1..]),
         "attachments" | "extract" => run_attachments(&args[1..]),
         "create" => run_create(&args[1..]),
-        other => Err(format!("email: unknown subcommand '{other}' (try 'email --help')")),
+        other => Err(format!(
+            "email: unknown subcommand '{other}' (try 'email --help')"
+        )),
     }
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut json = false;
-    for a in args {
-        match a.as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| format!("email info: {e}"))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "--json" => json = true,
-            s if !s.starts_with('-') || s == "-" => file = Some(s.to_string()),
-            other => return Err(format!("email info: unknown option '{other}'")),
+            Long("json") => json = true,
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("email info: {}", other.unexpected())),
         }
     }
     let path = file.ok_or_else(|| "email info: missing input file".to_string())?;
@@ -556,19 +412,21 @@ fn run_read(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut fmt = "md".to_string();
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| format!("email read: {e}"))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-f" | "--format" => fmt = next_arg(args, &mut i)?.to_ascii_lowercase(),
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            s if !s.starts_with('-') || s == "-" => file = Some(s.to_string()),
-            other => return Err(format!("email read: unknown option '{other}'")),
+            Short('f') | Long("format") => fmt = lexopt_next_str(&mut parser)?.to_ascii_lowercase(),
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("email read: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "email read: missing input file".to_string())?;
     let bytes = read_input_bytes(&path)?;
@@ -589,18 +447,20 @@ fn run_read(args: &[String]) -> Result<i32, String> {
 fn run_attachments(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut out_dir: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| format!("email attachments: {e}"))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-o" | "--output" => out_dir = Some(next_arg(args, &mut i)?.to_string()),
-            s if !s.starts_with('-') => file = Some(s.to_string()),
-            other => return Err(format!("email attachments: unknown option '{other}'")),
+            Short('o') | Long("output") => out_dir = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("email attachments: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "email attachments: missing input file".to_string())?;
     let dir = out_dir.ok_or_else(|| "email attachments: missing -o <out_dir>".to_string())?;
@@ -631,25 +491,27 @@ fn run_create(args: &[String]) -> Result<i32, String> {
     let mut body = String::new();
     let mut body_file: Option<String> = None;
     let mut attach_paths: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| format!("email create: {e}"))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "--from" => from = next_arg(args, &mut i)?.to_string(),
-            "--to" => to = next_arg(args, &mut i)?.to_string(),
-            "--cc" => cc = Some(next_arg(args, &mut i)?.to_string()),
-            "--subject" => subject = next_arg(args, &mut i)?.to_string(),
-            "--body" => body = next_arg(args, &mut i)?.to_string(),
-            "--body-file" => body_file = Some(next_arg(args, &mut i)?.to_string()),
-            "--attach" => attach_paths.push(next_arg(args, &mut i)?.to_string()),
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            s if !s.starts_with('-') => out_path = Some(s.to_string()),
-            other => return Err(format!("email create: unknown option '{other}'")),
+            Long("from") => from = lexopt_next_str(&mut parser)?,
+            Long("to") => to = lexopt_next_str(&mut parser)?,
+            Long("cc") => cc = Some(lexopt_next_str(&mut parser)?),
+            Long("subject") => subject = lexopt_next_str(&mut parser)?,
+            Long("body") => body = lexopt_next_str(&mut parser)?,
+            Long("body-file") => body_file = Some(lexopt_next_str(&mut parser)?),
+            Long("attach") => attach_paths.push(lexopt_next_str(&mut parser)?),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => out_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("email create: {}", other.unexpected())),
         }
-        i += 1;
     }
     let dest = out_path.ok_or_else(|| "email create: missing output .eml path".to_string())?;
     if let Some(bf) = body_file {

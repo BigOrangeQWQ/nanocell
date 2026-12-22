@@ -4,12 +4,15 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat};
+use lexopt::prelude::*;
 use lopdf::{Dictionary, Document, Object, Stream};
 use qrcode::QrCode;
 use qrcode::render::svg as qr_svg;
 use serde::Serialize;
 
-use crate::util::{next_arg, read_input_bytes, write_bytes_output, write_text_output};
+use crate::util::{
+    lexopt_next_str, lexopt_val_str, read_input_bytes, write_bytes_output, write_text_output,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -294,11 +297,16 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
         "info" => {
             let mut file = None;
             let mut json = false;
-            for a in &args[1..] {
-                match a.as_str() {
-                    "--json" => json = true,
-                    s if !s.starts_with('-') => file = Some(s.to_string()),
-                    other => return Err(format!("img info: unknown option '{other}'")),
+            let mut parser = lexopt::Parser::from_args(&args[1..]);
+            while let Some(arg) = parser.next().map_err(|e| format!("img info: {e}"))? {
+                match arg {
+                    Short('h') | Long("help") => {
+                        print_help();
+                        return Ok(0);
+                    }
+                    Long("json") => json = true,
+                    Value(val) => file = Some(lexopt_val_str(val)?),
+                    other => return Err(format!("img info: {}", other.unexpected())),
                 }
             }
             let path = file.ok_or_else(|| "img info: missing input file".to_string())?;
@@ -327,18 +335,37 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
             let mut h = None;
             let mut exact = false;
             let mut quality = 85u8;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "-o" | "--output" => dst = Some(next_arg(args, &mut i)?.to_string()),
-                    "--width" | "-w" => w = Some(next_arg(args, &mut i)?.parse().map_err(|_| "invalid --width")?),
-                    "--height" | "-h" => h = Some(next_arg(args, &mut i)?.parse().map_err(|_| "invalid --height")?),
-                    "--exact" => exact = true,
-                    "--quality" | "-q" => quality = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --quality")?,
-                    s if !s.starts_with('-') => src = Some(s.to_string()),
-                    other => return Err(format!("img resize: unknown option '{other}'")),
+            let mut parser = lexopt::Parser::from_args(&args[1..]);
+            while let Some(arg) = parser.next().map_err(|e| format!("img resize: {e}"))? {
+                match arg {
+                    Long("help") => {
+                        print_help();
+                        return Ok(0);
+                    }
+                    Short('o') | Long("output") => dst = Some(lexopt_next_str(&mut parser)?),
+                    Long("width") | Short('w') => {
+                        w = Some(
+                            lexopt_next_str(&mut parser)?
+                                .parse()
+                                .map_err(|_| "invalid --width")?,
+                        );
+                    }
+                    Long("height") | Short('h') => {
+                        h = Some(
+                            lexopt_next_str(&mut parser)?
+                                .parse()
+                                .map_err(|_| "invalid --height")?,
+                        );
+                    }
+                    Long("exact") => exact = true,
+                    Long("quality") | Short('q') => {
+                        quality = lexopt_next_str(&mut parser)?
+                            .parse()
+                            .map_err(|_| "invalid --quality")?;
+                    }
+                    Value(val) => src = Some(lexopt_val_str(val)?),
+                    other => return Err(format!("img resize: {}", other.unexpected())),
                 }
-                i += 1;
             }
             let src = src.ok_or_else(|| "img resize: missing input file".to_string())?;
             let dst = dst.ok_or_else(|| "img resize: missing -o <out>".to_string())?;
@@ -355,19 +382,46 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
             let mut w = None;
             let mut h = None;
             let mut quality = 85u8;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "-o" | "--output" => dst = Some(next_arg(args, &mut i)?.to_string()),
-                    "--x" => x = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --x")?,
-                    "--y" => y = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --y")?,
-                    "--width" | "-w" => w = Some(next_arg(args, &mut i)?.parse().map_err(|_| "invalid --width")?),
-                    "--height" | "-h" => h = Some(next_arg(args, &mut i)?.parse().map_err(|_| "invalid --height")?),
-                    "--quality" | "-q" => quality = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --quality")?,
-                    s if !s.starts_with('-') => src = Some(s.to_string()),
-                    other => return Err(format!("img crop: unknown option '{other}'")),
+            let mut parser = lexopt::Parser::from_args(&args[1..]);
+            while let Some(arg) = parser.next().map_err(|e| format!("img crop: {e}"))? {
+                match arg {
+                    Long("help") => {
+                        print_help();
+                        return Ok(0);
+                    }
+                    Short('o') | Long("output") => dst = Some(lexopt_next_str(&mut parser)?),
+                    Long("x") => {
+                        x = lexopt_next_str(&mut parser)?
+                            .parse()
+                            .map_err(|_| "invalid --x")?;
+                    }
+                    Long("y") => {
+                        y = lexopt_next_str(&mut parser)?
+                            .parse()
+                            .map_err(|_| "invalid --y")?;
+                    }
+                    Long("width") | Short('w') => {
+                        w = Some(
+                            lexopt_next_str(&mut parser)?
+                                .parse()
+                                .map_err(|_| "invalid --width")?,
+                        );
+                    }
+                    Long("height") | Short('h') => {
+                        h = Some(
+                            lexopt_next_str(&mut parser)?
+                                .parse()
+                                .map_err(|_| "invalid --height")?,
+                        );
+                    }
+                    Long("quality") | Short('q') => {
+                        quality = lexopt_next_str(&mut parser)?
+                            .parse()
+                            .map_err(|_| "invalid --quality")?;
+                    }
+                    Value(val) => src = Some(lexopt_val_str(val)?),
+                    other => return Err(format!("img crop: {}", other.unexpected())),
                 }
-                i += 1;
             }
             let src = src.ok_or_else(|| "img crop: missing input file".to_string())?;
             let dst = dst.ok_or_else(|| "img crop: missing -o <out>".to_string())?;
@@ -382,15 +436,22 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
             let mut src = None;
             let mut dst = None;
             let mut quality = 85u8;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "-o" | "--output" => dst = Some(next_arg(args, &mut i)?.to_string()),
-                    "--quality" | "-q" => quality = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --quality")?,
-                    s if !s.starts_with('-') => src = Some(s.to_string()),
-                    other => return Err(format!("img convert: unknown option '{other}'")),
+            let mut parser = lexopt::Parser::from_args(&args[1..]);
+            while let Some(arg) = parser.next().map_err(|e| format!("img convert: {e}"))? {
+                match arg {
+                    Short('h') | Long("help") => {
+                        print_help();
+                        return Ok(0);
+                    }
+                    Short('o') | Long("output") => dst = Some(lexopt_next_str(&mut parser)?),
+                    Long("quality") | Short('q') => {
+                        quality = lexopt_next_str(&mut parser)?
+                            .parse()
+                            .map_err(|_| "invalid --quality")?;
+                    }
+                    Value(val) => src = Some(lexopt_val_str(val)?),
+                    other => return Err(format!("img convert: {}", other.unexpected())),
                 }
-                i += 1;
             }
             let src = src.ok_or_else(|| "img convert: missing input file".to_string())?;
             let dst = dst.ok_or_else(|| "img convert: missing -o <out>".to_string())?;
@@ -404,16 +465,27 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
             let mut dst = None;
             let mut angle = 90u32;
             let mut quality = 85u8;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "-o" | "--output" => dst = Some(next_arg(args, &mut i)?.to_string()),
-                    "--angle" => angle = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --angle")?,
-                    "--quality" | "-q" => quality = next_arg(args, &mut i)?.parse().map_err(|_| "invalid --quality")?,
-                    s if !s.starts_with('-') => src = Some(s.to_string()),
-                    other => return Err(format!("img rotate: unknown option '{other}'")),
+            let mut parser = lexopt::Parser::from_args(&args[1..]);
+            while let Some(arg) = parser.next().map_err(|e| format!("img rotate: {e}"))? {
+                match arg {
+                    Short('h') | Long("help") => {
+                        print_help();
+                        return Ok(0);
+                    }
+                    Short('o') | Long("output") => dst = Some(lexopt_next_str(&mut parser)?),
+                    Long("angle") => {
+                        angle = lexopt_next_str(&mut parser)?
+                            .parse()
+                            .map_err(|_| "invalid --angle")?;
+                    }
+                    Long("quality") | Short('q') => {
+                        quality = lexopt_next_str(&mut parser)?
+                            .parse()
+                            .map_err(|_| "invalid --quality")?;
+                    }
+                    Value(val) => src = Some(lexopt_val_str(val)?),
+                    other => return Err(format!("img rotate: {}", other.unexpected())),
                 }
-                i += 1;
             }
             let src = src.ok_or_else(|| "img rotate: missing input file".to_string())?;
             let dst = dst.ok_or_else(|| "img rotate: missing -o <out>".to_string())?;
@@ -431,18 +503,17 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
 pub fn run_img2pdf(args: &[String]) -> Result<i32, String> {
     let mut inputs = Vec::new();
     let mut out_path = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("img2pdf: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: img2pdf <img1> <img2>... -o <out.pdf>\n")?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            s if !s.starts_with('-') => inputs.push(s.to_string()),
-            other => return Err(format!("img2pdf: unknown option '{other}'")),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => inputs.push(lexopt_val_str(val)?),
+            other => return Err(format!("img2pdf: {}", other.unexpected())),
         }
-        i += 1;
     }
     let dst = out_path.ok_or_else(|| "img2pdf: missing -o <out.pdf>".to_string())?;
     let mut raw = Vec::with_capacity(inputs.len());
@@ -463,19 +534,22 @@ pub fn run_qr(args: &[String]) -> Result<i32, String> {
     let mut text: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut size: u32 = 256;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(rest);
+    while let Some(arg) = parser.next().map_err(|e| format!("qr: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: qr <text> [-o <out.svg|out.png>] [--size 256]\n")?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(rest, &mut i)?.to_string()),
-            "--size" => size = next_arg(rest, &mut i)?.parse().map_err(|_| "invalid --size")?,
-            s if !s.starts_with('-') => text = Some(s.to_string()),
-            other => return Err(format!("qr: unknown option '{other}'")),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("size") => {
+                size = lexopt_next_str(&mut parser)?
+                    .parse()
+                    .map_err(|_| "invalid --size")?;
+            }
+            Value(val) => text = Some(lexopt_val_str(val)?),
+            other => return Err(format!("qr: {}", other.unexpected())),
         }
-        i += 1;
     }
     let payload = text.ok_or_else(|| "qr: missing text payload to encode".to_string())?;
     match out_path.as_deref() {

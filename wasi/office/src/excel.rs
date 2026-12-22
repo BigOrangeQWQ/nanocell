@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Write};
 
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
+use lexopt::prelude::*;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader as XmlReader, Writer as XmlWriter};
 use rust_xlsxwriter::{Format, Formula, Workbook};
 use serde::Serialize;
 
 use crate::util::{
-    col_to_letters, format_md_table, next_arg, parse_a1_range, parse_a1_ref, read_input_bytes,
-    write_bytes_output, write_text_output, xml_attr_str,
+    col_to_letters, format_md_table, lexopt_next_str, lexopt_val_str, parse_a1_range, parse_a1_ref,
+    read_input_bytes, write_bytes_output, write_text_output, xml_attr_str,
 };
 
 #[derive(Debug, Serialize)]
@@ -1108,19 +1109,21 @@ pub fn run_xlsx2csv(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut sheet: Option<String> = None;
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                write_text_output(None, "Usage: xlsx2csv [-s|--sheet <name|idx>] [-o <out.csv>] <file>\n")?;
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("xlsx2csv: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
+                write_text_output(
+                    None,
+                    "Usage: xlsx2csv [-s|--sheet <name|idx>] [-o <out.csv>] <file>\n",
+                )?;
                 return Ok(0);
             }
-            "-s" | "--sheet" => sheet = Some(next_arg(args, &mut i)?.to_string()),
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            arg if !arg.starts_with('-') || arg == "-" => file = Some(arg.to_string()),
-            other => return Err(format!("xlsx2csv: unknown option '{other}'")),
+            Short('s') | Long("sheet") => sheet = Some(lexopt_next_str(&mut parser)?),
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("xlsx2csv: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "xlsx2csv: missing input file".to_string())?;
     let bytes = read_input_bytes(&path)?;
@@ -1133,15 +1136,16 @@ pub fn run_xlsx2csv(args: &[String]) -> Result<i32, String> {
 fn run_info(args: &[String]) -> Result<i32, String> {
     let mut file: Option<String> = None;
     let mut json = false;
-    for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("xlsx info: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(None, "Usage: xlsx info <file> [--json]\n")?;
                 return Ok(0);
             }
-            "--json" => json = true,
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("xlsx info: unknown option '{other}'")),
+            Long("json") => json = true,
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("xlsx info: {}", other.unexpected())),
         }
     }
     let path = file.ok_or_else(|| "xlsx info: missing input file".to_string())?;
@@ -1178,29 +1182,30 @@ fn run_read(args: &[String]) -> Result<i32, String> {
     let mut no_header = false;
     let mut limit: Option<usize> = None;
     let mut out: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("xlsx read: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-s" | "--sheet" => sheet = Some(next_arg(args, &mut i)?.to_string()),
-            "-r" | "--range" => range = Some(next_arg(args, &mut i)?.to_string()),
-            "-f" | "--format" => format = next_arg(args, &mut i)?.to_ascii_lowercase(),
-            "--no-header" => no_header = true,
-            "--limit" => {
-                let raw = next_arg(args, &mut i)?;
+            Short('s') | Long("sheet") => sheet = Some(lexopt_next_str(&mut parser)?),
+            Short('r') | Long("range") => range = Some(lexopt_next_str(&mut parser)?),
+            Short('f') | Long("format") => {
+                format = lexopt_next_str(&mut parser)?.to_ascii_lowercase()
+            }
+            Long("no-header") => no_header = true,
+            Long("limit") => {
+                let raw = lexopt_next_str(&mut parser)?;
                 limit = Some(
                     raw.parse::<usize>()
                         .map_err(|_| format!("invalid --limit '{raw}'"))?,
                 );
             }
-            "-o" | "--output" => out = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') || a == "-" => file = Some(a.to_string()),
-            other => return Err(format!("xlsx read: unknown option '{other}'")),
+            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => file = Some(lexopt_val_str(val)?),
+            other => return Err(format!("xlsx read: {}", other.unexpected())),
         }
-        i += 1;
     }
     let path = file.ok_or_else(|| "xlsx read: missing input file".to_string())?;
     let bytes = read_input_bytes(&path)?;
@@ -1229,22 +1234,21 @@ fn run_write(args: &[String]) -> Result<i32, String> {
     let mut sheet = "Sheet1".to_string();
     let mut header_bold = false;
     let mut autofit = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("xlsx write: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "--from" | "-i" => from_path = Some(next_arg(args, &mut i)?.to_string()),
-            "-s" | "--sheet" => sheet = next_arg(args, &mut i)?.to_string(),
-            "--header-bold" => header_bold = true,
-            "--autofit" => autofit = true,
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => out_path = Some(a.to_string()),
-            other => return Err(format!("xlsx write: unknown option '{other}'")),
+            Long("from") | Short('i') => from_path = Some(lexopt_next_str(&mut parser)?),
+            Short('s') | Long("sheet") => sheet = lexopt_next_str(&mut parser)?,
+            Long("header-bold") => header_bold = true,
+            Long("autofit") => autofit = true,
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => out_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("xlsx write: {}", other.unexpected())),
         }
-        i += 1;
     }
     let dest = out_path.ok_or_else(|| "xlsx write: missing output .xlsx path".to_string())?;
     let src = from_path.as_deref().unwrap_or("-");
@@ -1260,28 +1264,27 @@ fn run_edit(args: &[String]) -> Result<i32, String> {
     let mut sets: Vec<(Option<String>, String, CellPatch)> = Vec::new();
     let mut add_sheets: Vec<String> = Vec::new();
     let mut del_sheets: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("xlsx edit: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 print_help();
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--set" => {
-                let raw = next_arg(args, &mut i)?;
-                sets.push(parse_cell_assignment(raw, false)?);
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("set") => {
+                let raw = lexopt_next_str(&mut parser)?;
+                sets.push(parse_cell_assignment(&raw, false)?);
             }
-            "--formula" => {
-                let raw = next_arg(args, &mut i)?;
-                sets.push(parse_cell_assignment(raw, true)?);
+            Long("formula") => {
+                let raw = lexopt_next_str(&mut parser)?;
+                sets.push(parse_cell_assignment(&raw, true)?);
             }
-            "--add-sheet" => add_sheets.push(next_arg(args, &mut i)?.to_string()),
-            "--del-sheet" => del_sheets.push(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => in_path = Some(a.to_string()),
-            other => return Err(format!("xlsx edit: unknown option '{other}'")),
+            Long("add-sheet") => add_sheets.push(lexopt_next_str(&mut parser)?),
+            Long("del-sheet") => del_sheets.push(lexopt_next_str(&mut parser)?),
+            Value(val) => in_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("xlsx edit: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = in_path.ok_or_else(|| "xlsx edit: missing input .xlsx path".to_string())?;
     let dest = out_path.unwrap_or_else(|| src.clone());
@@ -1523,23 +1526,22 @@ fn run_merge(args: &[String]) -> Result<i32, String> {
     let mut out_path: Option<String> = None;
     let mut mode = "sheets".to_string();
     let mut sheet: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("xlsx merge: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: xlsx merge <a.xlsx> <b.xlsx> ... -o <out.xlsx> [--mode sheets|rows] [--sheet Name]\n",
                 )?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_path = Some(next_arg(args, &mut i)?.to_string()),
-            "--mode" => mode = next_arg(args, &mut i)?.to_ascii_lowercase(),
-            "-s" | "--sheet" => sheet = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => inputs.push(a.to_string()),
-            other => return Err(format!("xlsx merge: unknown option '{other}'")),
+            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
+            Long("mode") => mode = lexopt_next_str(&mut parser)?.to_ascii_lowercase(),
+            Short('s') | Long("sheet") => sheet = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => inputs.push(lexopt_val_str(val)?),
+            other => return Err(format!("xlsx merge: {}", other.unexpected())),
         }
-        i += 1;
     }
     if inputs.is_empty() {
         return Err("xlsx merge: missing input files".to_string());
@@ -1559,29 +1561,28 @@ fn run_split(args: &[String]) -> Result<i32, String> {
     let mut out_dir: Option<String> = None;
     let mut by_col: Option<String> = None;
     let mut sheet: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next().map_err(|e| format!("xlsx split: {e}"))? {
+        match arg {
+            Short('h') | Long("help") => {
                 write_text_output(
                     None,
                     "Usage: xlsx split <in.xlsx> -o <out_dir> [--by sheets | --by-col <name|idx>] [--sheet Name]\n",
                 )?;
                 return Ok(0);
             }
-            "-o" | "--output" => out_dir = Some(next_arg(args, &mut i)?.to_string()),
-            "--by" => {
-                let v = next_arg(args, &mut i)?;
+            Short('o') | Long("output") => out_dir = Some(lexopt_next_str(&mut parser)?),
+            Long("by") => {
+                let v = lexopt_next_str(&mut parser)?;
                 if !v.eq_ignore_ascii_case("sheets") {
-                    by_col = Some(v.to_string());
+                    by_col = Some(v);
                 }
             }
-            "--by-col" => by_col = Some(next_arg(args, &mut i)?.to_string()),
-            "-s" | "--sheet" => sheet = Some(next_arg(args, &mut i)?.to_string()),
-            a if !a.starts_with('-') => in_path = Some(a.to_string()),
-            other => return Err(format!("xlsx split: unknown option '{other}'")),
+            Long("by-col") => by_col = Some(lexopt_next_str(&mut parser)?),
+            Short('s') | Long("sheet") => sheet = Some(lexopt_next_str(&mut parser)?),
+            Value(val) => in_path = Some(lexopt_val_str(val)?),
+            other => return Err(format!("xlsx split: {}", other.unexpected())),
         }
-        i += 1;
     }
     let src = in_path.ok_or_else(|| "xlsx split: missing input .xlsx path".to_string())?;
     let dir = out_dir.ok_or_else(|| "xlsx split: missing -o <out_dir>".to_string())?;
