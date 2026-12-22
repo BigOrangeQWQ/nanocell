@@ -355,7 +355,10 @@ impl VirtualDeviceInstance for RandomDevice {
     fn read_chunk(&mut self, _offset: u64, max_bytes: usize) -> VfsResult<Vec<u8>> {
         let mut buf = vec![0u8; max_bytes.min(64 * 1024)];
         match &self.src {
-            RandomSource::Seeded(prng) => prng.lock().unwrap().fill_bytes(&mut buf),
+            RandomSource::Seeded(prng) => prng
+                .lock()
+                .map_err(|_| VfsError::new(VfsErrorCode::Eio, "PRNG lock poisoned"))?
+                .fill_bytes(&mut buf),
             RandomSource::OsRandom => {
                 getrandom::fill(&mut buf)
                     .map_err(|e| VfsError::new(VfsErrorCode::Eio, format!("getrandom: {e}")))?;

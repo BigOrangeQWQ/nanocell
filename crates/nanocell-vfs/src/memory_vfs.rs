@@ -212,6 +212,20 @@ impl MemoryVfs {
         Ok((cur_ino, cur_path))
     }
 
+    fn node(&self, ino: i64) -> VfsResult<&MemNode> {
+        self.state
+            .nodes
+            .get(&ino)
+            .ok_or_else(|| VfsError::new(VfsErrorCode::Eio, format!("missing inode {ino}")))
+    }
+
+    fn node_mut(&mut self, ino: i64) -> VfsResult<&mut MemNode> {
+        self.state
+            .nodes
+            .get_mut(&ino)
+            .ok_or_else(|| VfsError::new(VfsErrorCode::Eio, format!("missing inode {ino}")))
+    }
+
     fn resolve_parent(&self, input_path: &str) -> VfsResult<(i64, String, String)> {
         let norm = normalize_path(input_path)?;
         if norm == "/" {
@@ -223,7 +237,7 @@ impl MemoryVfs {
         let parent_path = dirname(&norm)?;
         let name = basename(&norm)?;
         let (parent_ino, canonical_parent) = self.resolve_ino(&parent_path, true, 0)?;
-        let parent = self.state.nodes.get(&parent_ino).unwrap();
+        let parent = self.node(parent_ino)?;
         if parent.file_type != FileType::Dir {
             return Err(
                 VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(&parent_path),
@@ -332,7 +346,7 @@ impl MemoryVfs {
                 children: BTreeMap::new(),
             },
         );
-        let p = self.state.nodes.get_mut(&parent_ino).unwrap();
+        let p = self.node_mut(parent_ino)?;
         p.children.insert(name, ino);
         p.nlink += 1;
         p.mtime_ms = now;
@@ -397,7 +411,7 @@ impl Vfs for MemoryVfs {
                 );
             }
             let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
-            let node = self.state.nodes.get_mut(&existing_ino).unwrap();
+            let node = self.node_mut(existing_ino)?;
             node.data = data.to_vec();
             if let Some(m) = opts.mode {
                 node.mode = m;
@@ -428,7 +442,7 @@ impl Vfs for MemoryVfs {
                 children: BTreeMap::new(),
             },
         );
-        let p = self.state.nodes.get_mut(&parent_ino).unwrap();
+        let p = self.node_mut(parent_ino)?;
         p.children.insert(name, ino);
         p.mtime_ms = now;
         p.ctime_ms = now;
@@ -463,7 +477,7 @@ impl Vfs for MemoryVfs {
         }
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
-        let node = self.state.nodes.get_mut(&ino).unwrap();
+        let node = self.node_mut(ino)?;
         node.data.resize(length as usize, 0);
         node.mtime_ms = now;
         node.ctime_ms = now;
@@ -490,7 +504,7 @@ impl Vfs for MemoryVfs {
         }
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
-        let node = self.state.nodes.get_mut(&ino).unwrap();
+        let node = self.node_mut(ino)?;
         let off = offset as usize;
         let end = off + data.len();
         if end > node.data.len() {
@@ -578,7 +592,7 @@ impl Vfs for MemoryVfs {
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Delete, FileType::Dir, now);
         {
-            let p = self.state.nodes.get_mut(&parent_ino).unwrap();
+            let p = self.node_mut(parent_ino)?;
             p.children.remove(&name);
             p.nlink = p.nlink.saturating_sub(1).max(2);
             p.mtime_ms = now;
@@ -633,7 +647,7 @@ impl Vfs for MemoryVfs {
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Delete, ft, now);
         {
-            let p = self.state.nodes.get_mut(&parent_ino).unwrap();
+            let p = self.node_mut(parent_ino)?;
             p.children.remove(&name);
             p.mtime_ms = now;
             p.ctime_ms = now;
@@ -755,29 +769,14 @@ impl Vfs for MemoryVfs {
                 .with_path(new_path)
                 .with_syscall("rename"));
             }
-            self.state
-                .nodes
-                .get_mut(&dst_parent)
-                .unwrap()
-                .children
-                .remove(&dst_name);
+            self.node_mut(dst_parent)?.children.remove(&dst_name);
             self.decrement_and_maybe_delete(existing_dst_ino);
         }
 
         let now = now_ms();
         let rev = self.next_rev(&dst_canonical, VfsChangeOp::Rename, src_ft, now);
-        self.state
-            .nodes
-            .get_mut(&src_parent)
-            .unwrap()
-            .children
-            .remove(&src_name);
-        self.state
-            .nodes
-            .get_mut(&dst_parent)
-            .unwrap()
-            .children
-            .insert(dst_name, src_ino);
+        self.node_mut(src_parent)?.children.remove(&src_name);
+        self.node_mut(dst_parent)?.children.insert(dst_name, src_ino);
         if let Some(n) = self.state.nodes.get_mut(&src_ino) {
             n.ctime_ms = now;
             n.rev = rev;
@@ -803,7 +802,7 @@ impl Vfs for MemoryVfs {
         let ft = self.state.nodes[&ino].file_type;
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Chmod, ft, now);
-        let n = self.state.nodes.get_mut(&ino).unwrap();
+        let n = self.node_mut(ino)?;
         n.mode = mode & 0o7777;
         n.ctime_ms = now;
         n.rev = rev;
@@ -812,7 +811,7 @@ impl Vfs for MemoryVfs {
 
     fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
         let (ino, _) = self.resolve_ino(path, true, 0)?;
-        let n = self.state.nodes.get_mut(&ino).unwrap();
+        let n = self.node_mut(ino)?;
         n.atime_ms = atime_ms;
         n.mtime_ms = mtime_ms;
         Ok(())
@@ -853,12 +852,7 @@ impl Vfs for MemoryVfs {
                 children: BTreeMap::new(),
             },
         );
-        self.state
-            .nodes
-            .get_mut(&parent_ino)
-            .unwrap()
-            .children
-            .insert(name, ino);
+        self.node_mut(parent_ino)?.children.insert(name, ino);
         Ok(())
     }
 
@@ -899,13 +893,8 @@ impl Vfs for MemoryVfs {
         }
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Create, ft, now);
-        self.state
-            .nodes
-            .get_mut(&parent_ino)
-            .unwrap()
-            .children
-            .insert(name, ino);
-        let n = self.state.nodes.get_mut(&ino).unwrap();
+        self.node_mut(parent_ino)?.children.insert(name, ino);
+        let n = self.node_mut(ino)?;
         n.nlink += 1;
         n.ctime_ms = now;
         n.rev = rev;
@@ -992,7 +981,13 @@ impl Vfs for MemoryVfs {
 
         for p in paths {
             let e = &snap.tree[p];
-            let parent_ino = path_to_ino[&dirname(p)?];
+            let parent_dir = dirname(p)?;
+            let parent_ino = path_to_ino.get(&parent_dir).copied().ok_or_else(|| {
+                VfsError::new(
+                    VfsErrorCode::Eio,
+                    format!("snapshot missing parent directory '{parent_dir}'"),
+                )
+            })?;
             let ino = self.state.next_ino;
             self.state.next_ino += 1;
             self.state.nodes.insert(
@@ -1014,12 +1009,7 @@ impl Vfs for MemoryVfs {
                 },
             );
             path_to_ino.insert(p.clone(), ino);
-            self.state
-                .nodes
-                .get_mut(&parent_ino)
-                .unwrap()
-                .children
-                .insert(basename(p)?, ino);
+            self.node_mut(parent_ino)?.children.insert(basename(p)?, ino);
         }
         Ok(())
     }
