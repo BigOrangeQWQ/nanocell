@@ -7,13 +7,12 @@ use quick_xml::Reader as XmlReader;
 use serde::{Deserialize, Serialize};
 
 use crate::ooxml_common::{
-    OoxmlMetadata as DocxMetadata, list_zip_media, load_core_metadata, read_zip_entry,
-    replace_placeholders_in_xml_paragraphs, transform_zip, write_zip_entries,
+    OoxmlMetadata as DocxMetadata, build_ooxml_package, list_zip_media, load_core_metadata,
+    read_zip_entry, replace_placeholders_in_xml_paragraphs, transform_zip,
 };
 use crate::util::{
-    extract_zip_media, format_md_table, lexopt_next_str, lexopt_val_str, parse_file_and_json,
-    parse_file_and_out, parse_template_args, read_input_bytes, write_bytes_output,
-    write_json_output, write_text_output, xml_attr_str, xml_escape, xml_general_ref_str,
+    extract_zip_media, format_md_table, load_template_vars, read_input_bytes, write_bytes_output,
+    write_json_output, write_text_output, xml_attr, xml_escape, xml_event_text,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,16 +90,9 @@ fn parse_comments_xml(xml: &[u8]) -> Vec<DocxComment> {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 "comment" => {
                     in_comment = true;
-                    cur_id.clear();
-                    cur_author.clear();
+                    cur_id = xml_attr(&e, "id").unwrap_or_default();
+                    cur_author = xml_attr(&e, "author").unwrap_or_default();
                     cur_text.clear();
-                    for a in e.attributes().flatten() {
-                        match a.key.local_name().as_ref() {
-                            "id" => cur_id = xml_attr_str(&a).unwrap_or_default(),
-                            "author" => cur_author = xml_attr_str(&a).unwrap_or_default(),
-                            _ => {}
-                        }
-                    }
                 }
                 "t" if in_comment => in_text = true,
                 _ => {}
@@ -123,11 +115,8 @@ fn parse_comments_xml(xml: &[u8]) -> Vec<DocxComment> {
                 }
                 _ => {}
             },
-            Ok(Event::Text(t)) if in_comment && in_text => {
-                cur_text.push_str(&t.xml10_content());
-            }
-            Ok(Event::GeneralRef(r)) if in_comment && in_text => {
-                if let Some(s) = xml_general_ref_str(&r) {
+            Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_comment && in_text => {
+                if let Some(s) = xml_event_text(&ev) {
                     cur_text.push_str(&s);
                 }
             }
@@ -194,23 +183,15 @@ fn parse_document_xml(xml: &[u8], include_revisions: bool) -> Result<Vec<DocxBlo
                 match e.local_name().as_ref() {
                     "numPr" => p_is_list = true,
                     "pStyle" => {
-                        for a in e.attributes().flatten() {
-                            if a.key.local_name().as_ref() == "val"
-                                && let Some(v) = xml_attr_str(&a)
-                            {
-                                p_heading = p_heading.or_else(|| heading_level_from_style(&v));
-                            }
+                        if let Some(v) = xml_attr(&e, "val") {
+                            p_heading = p_heading.or_else(|| heading_level_from_style(&v));
                         }
                     }
                     "outlineLvl" => {
-                        for a in e.attributes().flatten() {
-                            if a.key.local_name().as_ref() == "val"
-                                && let Some(v) = xml_attr_str(&a)
-                                && let Ok(lvl) = v.parse::<u8>()
-                                && lvl < 6
-                            {
-                                p_heading = p_heading.or(Some(lvl + 1));
-                            }
+                        if let Some(lvl) = xml_attr(&e, "val").and_then(|v| v.parse::<u8>().ok())
+                            && lvl < 6
+                        {
+                            p_heading = p_heading.or(Some(lvl + 1));
                         }
                     }
                     _ => {}
@@ -243,21 +224,16 @@ fn parse_document_xml(xml: &[u8], include_revisions: bool) -> Result<Vec<DocxBlo
                     _ => {}
                 }
             }
-            Ok(Event::Text(t)) if in_p => {
-                if in_t && !in_del {
-                    p_text.push_str(&t.xml10_content());
-                } else if in_del_text && include_revisions {
-                    p_text.push_str("~~");
-                    p_text.push_str(&t.xml10_content());
-                    p_text.push_str("~~");
-                }
-            }
-            Ok(Event::GeneralRef(r)) if in_p => {
-                if let Some(s) = xml_general_ref_str(&r) {
+            Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_p => {
+                if let Some(s) = xml_event_text(&ev) {
                     if in_t && !in_del {
                         p_text.push_str(&s);
                     } else if in_del_text && include_revisions {
-                        p_text.push_str(&s);
+                        if matches!(ev, Event::Text(_)) {
+                            p_text.push_str(&format!("~~{s}~~"));
+                        } else {
+                            p_text.push_str(&s);
+                        }
                     }
                 }
             }
@@ -616,30 +592,6 @@ pub fn create_docx_from_input(
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body_xml}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
     );
 
-    let title_xml = title
-        .as_deref()
-        .map(|t| format!("<dc:title>{}</dc:title>", xml_escape(t)))
-        .unwrap_or_default();
-    let core_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">{title_xml}<dc:creator>nanocell-office</dc:creator></cp:coreProperties>"#
-    );
-
-    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
-</Types>"#;
-
-    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
-</Relationships>"#;
-
     let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
@@ -654,14 +606,23 @@ pub fn create_docx_from_input(
   <w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/></w:style>
 </w:styles>"#;
 
-    write_zip_entries([
-        ("[Content_Types].xml", content_types.as_bytes()),
-        ("_rels/.rels", root_rels.as_bytes()),
-        ("docProps/core.xml", core_xml.as_bytes()),
-        ("word/document.xml", document_xml.as_bytes()),
-        ("word/styles.xml", styles_xml.as_bytes()),
-        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
-    ])
+    build_ooxml_package(
+        "word/document.xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+        title.as_deref(),
+        &[(
+            "/word/styles.xml".to_string(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+        )],
+        vec![
+            ("word/document.xml".to_string(), document_xml.into_bytes()),
+            ("word/styles.xml".to_string(), styles_xml.as_bytes().to_vec()),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                doc_rels.as_bytes().to_vec(),
+            ),
+        ],
+    )
 }
 
 const HELP_TEXT: &str = "Usage: docx <subcommand> [options]\n\n\
@@ -691,22 +652,20 @@ pub fn run_docx(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_docx2txt(args: &[String]) -> Result<i32, String> {
-    let Some((path, out)) =
-        parse_file_and_out(args, "docx2txt", "Usage: docx2txt <file> [-o <out.txt>]\n", false)?
-    else {
-        return Ok(0);
-    };
+    crate::parse_cli!(args, "docx2txt", help: "Usage: docx2txt <file> [-o <out.txt>]\n",
+        pos path: req("missing input file"),
+        opt Short('o') | Long("output") => out: opt,
+    );
     let doc = parse_docx(&read_input_bytes(&path)?, false)?;
     write_text_output(out.as_deref(), &render_docx_text(&doc, false))?;
     Ok(0)
 }
 
 fn run_info(args: &[String]) -> Result<i32, String> {
-    let Some((path, json)) =
-        parse_file_and_json(args, "docx info", "Usage: docx info <file> [--json]\n")?
-    else {
-        return Ok(0);
-    };
+    crate::parse_cli!(args, "docx info", help: "Usage: docx info <file> [--json]\n",
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
     let info = inspect_docx(&read_input_bytes(&path)?)?;
     if json {
         write_json_output(None, &info)?;
@@ -736,31 +695,14 @@ fn run_info(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_read(args: &[String]) -> Result<i32, String> {
-    let mut file: Option<String> = None;
-    let mut format = "md".to_string();
-    let mut comments = false;
-    let mut revisions = false;
-    let mut extract_images: Option<String> = None;
-    let mut out: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("docx read: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Short('f') | Long("format") => {
-                format = lexopt_next_str(&mut parser)?.to_ascii_lowercase()
-            }
-            Long("comments") => comments = true,
-            Long("revisions") => revisions = true,
-            Long("extract-images") => extract_images = Some(lexopt_next_str(&mut parser)?),
-            Short('o') | Long("output") => out = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => file = Some(lexopt_val_str(val)?),
-            other => return Err(format!("docx read: {}", other.unexpected())),
-        }
-    }
-    let path = file.ok_or_else(|| "docx read: missing input file".to_string())?;
+    crate::parse_cli!(args, "docx read", help: HELP_TEXT,
+        pos path: req("missing input file"),
+        opt Short('f') | Long("format") => format: lower = "md",
+        flag Long("comments") => comments,
+        flag Long("revisions") => revisions,
+        opt Long("extract-images") => extract_images: opt,
+        opt Short('o') | Long("output") => out: opt,
+    );
     let bytes = read_input_bytes(&path)?;
     if let Some(dir) = extract_images.as_deref() {
         let _ = extract_zip_media(&bytes, "word/media/", dir)?;
@@ -780,24 +722,11 @@ fn run_read(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_create(args: &[String]) -> Result<i32, String> {
-    let mut out_path: Option<String> = None;
-    let mut from_path: Option<String> = None;
-    let mut title: Option<String> = None;
-    let mut parser = lexopt::Parser::from_args(args);
-    while let Some(arg) = parser.next().map_err(|e| format!("docx create: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Long("from") | Short('i') => from_path = Some(lexopt_next_str(&mut parser)?),
-            Long("title") => title = Some(lexopt_next_str(&mut parser)?),
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Value(val) => out_path = Some(lexopt_val_str(val)?),
-            other => return Err(format!("docx create: {}", other.unexpected())),
-        }
-    }
-    let dest = out_path.ok_or_else(|| "docx create: missing output .docx path".to_string())?;
+    crate::parse_cli!(args, "docx create", help: HELP_TEXT,
+        pos_or Short('o') | Long("output") => dest: req("missing output .docx path"),
+        opt Long("from") | Short('i') => from_path: opt,
+        opt Long("title") => title: opt,
+    );
     let src = from_path.as_deref().unwrap_or("-");
     let input_bytes = read_input_bytes(src)?;
     let docx_bytes = create_docx_from_input(&input_bytes, src, title.as_deref())?;
@@ -806,10 +735,14 @@ fn run_create(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_template(args: &[String]) -> Result<i32, String> {
-    let Some(t) = parse_template_args(args, "docx template", HELP_TEXT, false)? else {
-        return Ok(0);
-    };
-    let rendered = apply_docx_template(&read_input_bytes(&t.input)?, &t.vars)?;
-    write_bytes_output(Some(&t.output), &rendered)?;
+    crate::parse_cli!(args, "docx template", help: HELP_TEXT,
+        pos input: req("missing input path"),
+        opt Short('o') | Long("output") => output: req("missing -o <output>"),
+        opt Long("vars") => vars_file: opt,
+        opt Long("var") => raw_vars: multi,
+    );
+    let vars = load_template_vars(vars_file.as_deref(), &raw_vars)?;
+    let rendered = apply_docx_template(&read_input_bytes(&input)?, &vars)?;
+    write_bytes_output(Some(&output), &rendered)?;
     Ok(0)
 }

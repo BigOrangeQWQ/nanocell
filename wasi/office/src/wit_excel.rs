@@ -7,28 +7,25 @@ crate::define_wit_component!(
 
 #[cfg(target_os = "wasi")]
 use bindings::exports::nanocell::office::excel as wit;
+#[cfg(target_os = "wasi")]
+use crate::util::{wit_read, wit_read_all, wit_write_len};
+
+crate::impl_wit_from!(crate::excel::SheetInfo => wit::SheetInfo | s {
+    name, rows: s.rows as u32, cols: s.cols as u32, headers,
+});
+
+crate::impl_wit_from!(crate::excel::WorkbookInfo => wit::WorkbookInfo | w {
+    format,
+    sheet_count: w.sheet_count as u32,
+    sheets: w.sheets.into_iter().map(Into::into).collect(),
+});
 
 #[cfg(target_os = "wasi")]
 impl wit::Guest for ExcelWitComponent {
     async fn info(path: String) -> Result<wit::WorkbookInfo, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&path)?;
+        let bytes = wit_read(&path)?;
         let fmt = crate::detect::detect_format(&bytes, Some(&path));
-        let info = crate::excel::inspect_workbook(&bytes, fmt.as_str())?;
-        Ok(wit::WorkbookInfo {
-            format: info.format,
-            sheet_count: info.sheet_count as u32,
-            sheets: info
-                .sheets
-                .into_iter()
-                .map(|s| wit::SheetInfo {
-                    name: s.name,
-                    rows: s.rows as u32,
-                    cols: s.cols as u32,
-                    headers: s.headers,
-                })
-                .collect(),
-        })
+        Ok(crate::excel::inspect_workbook(&bytes, fmt.as_str())?.into())
     }
 
     async fn read_rows(
@@ -37,28 +34,23 @@ impl wit::Guest for ExcelWitComponent {
         range: Option<String>,
         limit: Option<u32>,
     ) -> Result<wit::SheetRows, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&path)?;
         let (sname, rows) = crate::excel::extract_sheet_rows(
-            &bytes,
+            &wit_read(&path)?,
             sheet.as_deref(),
             range.as_deref(),
             limit.map(|n| n as usize),
         )?;
-        let str_rows = rows
-            .iter()
-            .map(|r| r.iter().map(crate::excel::data_to_string).collect())
-            .collect();
         Ok(wit::SheetRows {
             sheet: sname,
-            rows: str_rows,
+            rows: rows
+                .iter()
+                .map(|r| r.iter().map(crate::excel::data_to_string).collect())
+                .collect(),
         })
     }
 
     async fn to_markdown(path: String, sheet: Option<String>) -> Result<String, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&path)?;
-        crate::excel::to_markdown(&bytes, sheet.as_deref())
+        crate::excel::to_markdown(&wit_read(&path)?, sheet.as_deref())
     }
 
     async fn create_from_csv(
@@ -67,7 +59,6 @@ impl wit::Guest for ExcelWitComponent {
         sheet_name: Option<String>,
         header_bold: bool,
     ) -> Result<u64, String> {
-        nanocell_wasi_init_cwd::init_cwd();
         let xlsx = crate::excel::create_xlsx_from_input(
             csv_text.as_bytes(),
             "input.csv",
@@ -75,8 +66,7 @@ impl wit::Guest for ExcelWitComponent {
             header_bold,
             true,
         )?;
-        crate::util::write_bytes_output(Some(&output), &xlsx)?;
-        Ok(xlsx.len() as u64)
+        wit_write_len(&output, &xlsx)
     }
 
     async fn merge(
@@ -85,14 +75,12 @@ impl wit::Guest for ExcelWitComponent {
         mode: Option<String>,
         sheet: Option<String>,
     ) -> Result<u32, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let raw_inputs = crate::util::read_all_inputs(&inputs)?;
         let (merged, count) = crate::excel::merge_workbooks(
-            &raw_inputs,
+            &wit_read_all(&inputs)?,
             mode.as_deref().unwrap_or("sheets"),
             sheet.as_deref(),
         )?;
-        crate::util::write_bytes_output(Some(&output), &merged)?;
+        wit_write_len(&output, &merged)?;
         Ok(count as u32)
     }
 
@@ -102,8 +90,6 @@ impl wit::Guest for ExcelWitComponent {
         by_col: Option<String>,
         sheet: Option<String>,
     ) -> Result<Vec<String>, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&path)?;
-        crate::excel::split_workbook(&bytes, &out_dir, by_col.as_deref(), sheet.as_deref())
+        crate::excel::split_workbook(&wit_read(&path)?, &out_dir, by_col.as_deref(), sheet.as_deref())
     }
 }

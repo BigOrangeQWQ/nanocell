@@ -1,9 +1,10 @@
 use std::io::{Cursor, Read};
 
+use lexopt::prelude::*;
 use serde::Serialize;
 
 use crate::util::{
-    decode_utf16le, parse_file_and_out, parse_range_spec, read_input_bytes, write_text_output,
+    collapse_blank_lines, decode_utf16le, parse_range_spec, read_input_bytes, write_text_output,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,29 +107,7 @@ fn clean_ms_doc_text(raw: &str) -> String {
         }
     }
 
-    // Normalize excessive blank lines
-    let mut lines = Vec::new();
-    let mut blank_run = 0usize;
-    for line in out.lines() {
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 && !lines.is_empty() {
-                lines.push(String::new());
-            }
-        } else {
-            blank_run = 0;
-            lines.push(trimmed.to_string());
-        }
-    }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    let mut result = lines.join("\n");
-    if !result.is_empty() {
-        result.push('\n');
-    }
-    result
+    collapse_blank_lines(&out)
 }
 
 /// Extract plain text from a legacy Word 97–2003 `.doc` (OLE2 / MS-DOC) binary file.
@@ -294,25 +273,56 @@ fn clean_ppt_text(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn collect_ppt_text_atoms(buf: &[u8], out: &mut Vec<String>) {
+struct PptRecord<'a> {
+    ver_inst: u16,
+    rec_type: u16,
+    payload: &'a [u8],
+}
+
+impl PptRecord<'_> {
+    fn is_container(&self) -> bool {
+        (self.ver_inst & 0x0F) == 0x0F
+    }
+    fn inst(&self) -> u16 {
+        self.ver_inst >> 4
+    }
+}
+
+fn iter_ppt_records(buf: &[u8]) -> impl Iterator<Item = PptRecord<'_>> {
     let mut pos = 0usize;
-    while pos + 8 <= buf.len() {
+    std::iter::from_fn(move || {
+        if pos + 8 > buf.len() {
+            return None;
+        }
         let ver_inst = read_u16_le(buf, pos).unwrap_or(0);
         let rec_type = read_u16_le(buf, pos + 2).unwrap_or(0);
         let rec_len = read_u32_le(buf, pos + 4).unwrap_or(0) as usize;
         pos += 8;
         let end = pos.saturating_add(rec_len).min(buf.len());
         let payload = &buf[pos..end];
-        let is_container = (ver_inst & 0x0F) == 0x0F;
-        if is_container {
-            collect_ppt_text_atoms(payload, out);
-        } else if rec_type == RT_TEXT_CHARS_ATOM {
-            out.extend(clean_ppt_text(&decode_utf16le(payload)));
-        } else if rec_type == RT_TEXT_BYTES_ATOM {
-            let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(payload);
-            out.extend(clean_ppt_text(&decoded));
-        }
         pos = end;
+        Some(PptRecord {
+            ver_inst,
+            rec_type,
+            payload,
+        })
+    })
+}
+
+fn collect_ppt_record_text(rec: PptRecord<'_>, out: &mut Vec<String>) {
+    if rec.is_container() {
+        collect_ppt_text_atoms(rec.payload, out);
+    } else if rec.rec_type == RT_TEXT_CHARS_ATOM {
+        out.extend(clean_ppt_text(&decode_utf16le(rec.payload)));
+    } else if rec.rec_type == RT_TEXT_BYTES_ATOM {
+        let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(rec.payload);
+        out.extend(clean_ppt_text(&decoded));
+    }
+}
+
+fn collect_ppt_text_atoms(buf: &[u8], out: &mut Vec<String>) {
+    for rec in iter_ppt_records(buf) {
+        collect_ppt_record_text(rec, out);
     }
 }
 
@@ -323,75 +333,54 @@ fn walk_ppt_records(
     direct_slides: &mut Vec<Vec<String>>,
     direct_notes: &mut Vec<Vec<String>>,
 ) {
-    let mut pos = 0usize;
-    while pos + 8 <= buf.len() {
-        let ver_inst = read_u16_le(buf, pos).unwrap_or(0);
-        let rec_type = read_u16_le(buf, pos + 2).unwrap_or(0);
-        let rec_len = read_u32_le(buf, pos + 4).unwrap_or(0) as usize;
-        pos += 8;
-        let end = pos.saturating_add(rec_len).min(buf.len());
-        let payload = &buf[pos..end];
-        let is_container = (ver_inst & 0x0F) == 0x0F;
-        let inst = ver_inst >> 4;
-
-        if is_container {
-            if rec_type == RT_SLIDE_LIST_WITH_TEXT {
-                // inst == 0: main slides, inst == 2: notes slides
-                let target = if inst == 0 {
-                    Some(&mut *slwt_slides)
-                } else if inst == 2 {
-                    Some(&mut *slwt_notes)
-                } else {
-                    None
+    for rec in iter_ppt_records(buf) {
+        if !rec.is_container() {
+            continue;
+        }
+        match rec.rec_type {
+            RT_SLIDE_LIST_WITH_TEXT => {
+                let target = match rec.inst() {
+                    0 => Some(&mut *slwt_slides),
+                    2 => Some(&mut *slwt_notes),
+                    _ => None,
                 };
                 if let Some(bucket) = target {
-                    let mut sub = 0usize;
                     let mut current: Option<Vec<String>> = None;
-                    while sub + 8 <= payload.len() {
-                        let s_vi = read_u16_le(payload, sub).unwrap_or(0);
-                        let s_rt = read_u16_le(payload, sub + 2).unwrap_or(0);
-                        let s_len = read_u32_le(payload, sub + 4).unwrap_or(0) as usize;
-                        sub += 8;
-                        let s_end = sub.saturating_add(s_len).min(payload.len());
-                        let s_pay = &payload[sub..s_end];
-                        if s_rt == RT_SLIDE_PERSIST_ATOM {
+                    for sub in iter_ppt_records(rec.payload) {
+                        if sub.rec_type == RT_SLIDE_PERSIST_ATOM {
                             if let Some(prev) = current.take() {
                                 bucket.push(prev);
                             }
                             current = Some(Vec::new());
                         } else if let Some(cur) = current.as_mut() {
-                            if (s_vi & 0x0F) == 0x0F {
-                                collect_ppt_text_atoms(s_pay, cur);
-                            } else if s_rt == RT_TEXT_CHARS_ATOM {
-                                cur.extend(clean_ppt_text(&decode_utf16le(s_pay)));
-                            } else if s_rt == RT_TEXT_BYTES_ATOM {
-                                let (dec, _, _) = encoding_rs::WINDOWS_1252.decode(s_pay);
-                                cur.extend(clean_ppt_text(&dec));
-                            }
+                            collect_ppt_record_text(sub, cur);
                         }
-                        sub = s_end;
                     }
                     if let Some(last) = current.take() {
                         bucket.push(last);
                     }
                 }
-            } else if rec_type == RT_SLIDE {
-                let mut texts = Vec::new();
-                collect_ppt_text_atoms(payload, &mut texts);
-                if !texts.is_empty() {
-                    direct_slides.push(texts);
-                }
-            } else if rec_type == RT_NOTES {
-                let mut texts = Vec::new();
-                collect_ppt_text_atoms(payload, &mut texts);
-                if !texts.is_empty() {
-                    direct_notes.push(texts);
-                }
-            } else {
-                walk_ppt_records(payload, slwt_slides, slwt_notes, direct_slides, direct_notes);
             }
+            RT_SLIDE | RT_NOTES => {
+                let mut texts = Vec::new();
+                collect_ppt_text_atoms(rec.payload, &mut texts);
+                if !texts.is_empty() {
+                    let dst = if rec.rec_type == RT_SLIDE {
+                        &mut *direct_slides
+                    } else {
+                        &mut *direct_notes
+                    };
+                    dst.push(texts);
+                }
+            }
+            _ => walk_ppt_records(
+                rec.payload,
+                slwt_slides,
+                slwt_notes,
+                direct_slides,
+                direct_notes,
+            ),
         }
-        pos = end;
     }
 }
 
@@ -498,9 +487,10 @@ fn run_legacy_to_txt(
     usage: &str,
     extract: impl FnOnce(&[u8], &str) -> Result<String, String>,
 ) -> Result<i32, String> {
-    let Some((path, out)) = parse_file_and_out(args, cmd, usage, false)? else {
-        return Ok(0);
-    };
+    crate::parse_cli!(args, cmd, help: usage,
+        pos path: req("missing input file"),
+        opt Short('o') | Long("output") => out: opt,
+    );
     let bytes = read_input_bytes(&path)?;
     let text = extract(&bytes, &path)?;
     write_text_output(out.as_deref(), &text)?;

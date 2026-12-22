@@ -7,6 +7,10 @@ crate::define_wit_component!(
 
 #[cfg(target_os = "wasi")]
 use bindings::exports::nanocell::office::chart as wit;
+#[cfg(target_os = "wasi")]
+use crate::util::{wit_read, wit_write_len};
+
+crate::impl_wit_from!(wit::DataSeries => crate::chart::ChartSeries | s { name, values });
 
 #[cfg(target_os = "wasi")]
 impl wit::Guest for ChartWitComponent {
@@ -20,13 +24,7 @@ impl wit::Guest for ChartWitComponent {
     ) -> Result<String, String> {
         let data = crate::chart::ChartData {
             labels,
-            series: series
-                .into_iter()
-                .map(|s| crate::chart::ChartSeries {
-                    name: s.name,
-                    values: s.values,
-                })
-                .collect(),
+            series: series.into_iter().map(Into::into).collect(),
         };
         crate::chart::render_svg_chart(
             &kind,
@@ -47,18 +45,15 @@ impl wit::Guest for ChartWitComponent {
         width: Option<u32>,
         height: Option<u32>,
     ) -> Result<u64, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&input_path)?;
         let svg = crate::chart::render_chart_from_bytes(
             &kind,
-            &bytes,
+            &wit_read(&input_path)?,
             x_col.as_deref(),
             y_cols.as_deref(),
             title.as_deref(),
             width.unwrap_or(720),
             height.unwrap_or(420),
         )?;
-        crate::util::write_text_output(Some(&output_path), &svg)?;
-        Ok(svg.len() as u64)
+        wit_write_len(&output_path, svg.as_bytes())
     }
 }

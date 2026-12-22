@@ -7,65 +7,55 @@ crate::define_wit_component!(
 
 #[cfg(target_os = "wasi")]
 use bindings::exports::nanocell::office::pdf as wit;
-
 #[cfg(target_os = "wasi")]
-fn to_wit_info(info: crate::pdf::PdfInfo) -> wit::PdfInfo {
-    wit::PdfInfo {
-        version: info.version,
-        pages: info.pages as u32,
-        encrypted: info.encrypted,
-        title: info.metadata.title,
-        author: info.metadata.author,
-        outlines: info.outlines,
-        form_field_count: info.form_field_count as u32,
-    }
-}
+use crate::util::{wit_read, wit_read_all, wit_write_len};
+
+crate::impl_wit_from!(crate::pdf::PdfInfo => wit::PdfInfo | i {
+    version,
+    pages: i.pages as u32,
+    encrypted,
+    title: i.metadata.title,
+    author: i.metadata.author,
+    outlines,
+    form_field_count: i.form_field_count as u32,
+});
+
+crate::impl_wit_from!(crate::pdf::PdfPageText => wit::PageText | p { page, text });
 
 #[cfg(target_os = "wasi")]
 impl wit::Guest for PdfWitComponent {
     async fn info(path: String) -> Result<wit::PdfInfo, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&path)?;
-        Ok(to_wit_info(crate::pdf::inspect_pdf(&bytes)?))
+        Ok(crate::pdf::inspect_pdf(&wit_read(&path)?)?.into())
     }
 
     async fn info_from_stream(data: wit_bindgen::StreamReader<u8>) -> Result<wit::PdfInfo, String> {
         let bytes = crate::util::maybe_decompress(data.collect().await)?;
-        Ok(to_wit_info(crate::pdf::inspect_pdf(&bytes)?))
+        Ok(crate::pdf::inspect_pdf(&bytes)?.into())
     }
 
     async fn extract_text(
         path: String,
         pages: Option<String>,
     ) -> Result<Vec<wit::PageText>, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&path)?;
-        Ok(crate::pdf::extract_pdf_pages(&bytes, pages.as_deref())?
+        Ok(crate::pdf::extract_pdf_pages(&wit_read(&path)?, pages.as_deref())?
             .into_iter()
-            .map(|p| wit::PageText {
-                page: p.page,
-                text: p.text,
-            })
+            .map(Into::into)
             .collect())
     }
 
     async fn stream_pages(path: String) -> Result<wit_bindgen::StreamReader<String>, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&path)?;
-        let page_texts: Vec<String> = crate::pdf::extract_pdf_pages(&bytes, None)?
+        let texts: Vec<String> = crate::pdf::extract_pdf_pages(&wit_read(&path)?, None)?
             .into_iter()
             .map(|p| p.text)
             .collect();
-        Ok(crate::spawn_wit_stream!(bindings, page_texts))
+        Ok(crate::spawn_wit_stream!(bindings, texts))
     }
 
     async fn merge(inputs: Vec<String>, output: String) -> Result<u32, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let raw_inputs = crate::util::read_all_inputs(&inputs)?;
-        let merged = crate::pdf::merge_pdfs(&raw_inputs)?;
-        let info = crate::pdf::inspect_pdf(&merged)?;
-        crate::util::write_bytes_output(Some(&output), &merged)?;
-        Ok(info.pages as u32)
+        let merged = crate::pdf::merge_pdfs(&wit_read_all(&inputs)?)?;
+        let pages = crate::pdf::inspect_pdf(&merged)?.pages as u32;
+        wit_write_len(&output, &merged)?;
+        Ok(pages)
     }
 
     async fn create_bytes(markdown: String, title: Option<String>) -> Result<Vec<u8>, String> {
@@ -90,10 +80,8 @@ impl wit::Guest for PdfWitComponent {
         font_size: Option<f32>,
         color: Option<String>,
     ) -> Result<u64, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let bytes = crate::util::read_input_bytes(&path)?;
         let out = crate::pdf::watermark_pdf(
-            &bytes,
+            &wit_read(&path)?,
             &text,
             pages.as_deref(),
             opacity.unwrap_or(0.25),
@@ -101,8 +89,7 @@ impl wit::Guest for PdfWitComponent {
             font_size.unwrap_or(48.0),
             color.as_deref().unwrap_or("#888888"),
         )?;
-        crate::util::write_bytes_output(Some(&output), &out)?;
-        Ok(out.len() as u64)
+        wit_write_len(&output, &out)
     }
 
     async fn stamp(
@@ -116,12 +103,9 @@ impl wit::Guest for PdfWitComponent {
         height: Option<f32>,
         opacity: Option<f32>,
     ) -> Result<u64, String> {
-        nanocell_wasi_init_cwd::init_cwd();
-        let pdf_bytes = crate::util::read_input_bytes(&path)?;
-        let img_bytes = crate::util::read_input_bytes(&image_path)?;
         let out = crate::pdf::stamp_pdf(
-            &pdf_bytes,
-            &img_bytes,
+            &wit_read(&path)?,
+            &wit_read(&image_path)?,
             pages.as_deref(),
             x,
             y,
@@ -129,7 +113,6 @@ impl wit::Guest for PdfWitComponent {
             height,
             opacity.unwrap_or(0.95),
         )?;
-        crate::util::write_bytes_output(Some(&output), &out)?;
-        Ok(out.len() as u64)
+        wit_write_len(&output, &out)
     }
 }

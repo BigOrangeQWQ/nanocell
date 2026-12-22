@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Write};
 
-use quick_xml::Reader as XmlReader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::{Reader as XmlReader, Writer as XmlWriter};
 use serde::Serialize;
 
-use crate::util::{apply_template_vars, xml_attr_str, xml_escape};
+use crate::util::{apply_template_vars, xml_attr, xml_escape};
 
 #[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,19 +28,8 @@ pub fn parse_rels(xml: &[u8]) -> Result<HashMap<String, (String, String)>, Strin
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if e.local_name().as_ref() == "Relationship" =>
             {
-                let mut id = None;
-                let mut rel_type = String::new();
-                let mut target = None;
-                for a in e.attributes().flatten() {
-                    match a.key.local_name().as_ref() {
-                        "Id" => id = xml_attr_str(&a),
-                        "Type" => rel_type = xml_attr_str(&a).unwrap_or_default(),
-                        "Target" => target = xml_attr_str(&a),
-                        _ => {}
-                    }
-                }
-                if let (Some(i), Some(t)) = (id, target) {
-                    map.insert(i, (rel_type, t));
+                if let (Some(i), Some(t)) = (xml_attr(&e, "Id"), xml_attr(&e, "Target")) {
+                    map.insert(i, (xml_attr(&e, "Type").unwrap_or_default(), t));
                 }
             }
             Ok(Event::Eof) => break,
@@ -115,6 +104,24 @@ pub fn transform_zip(
     Ok(out_cursor.into_inner())
 }
 
+/// Read all non-directory entries of a ZIP archive into a `BTreeMap`.
+pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("failed to open archive: {e}"))?;
+    let mut entries = BTreeMap::new();
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
+        if f.is_dir() {
+            continue;
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        let name = f.name().map(|c| c.into_owned()).unwrap_or_default();
+        entries.insert(name, buf);
+    }
+    Ok(entries)
+}
+
 /// Package an iterator of `(entry_name, data)` pairs into a Deflate-compressed ZIP buffer.
 pub fn write_zip_entries<S, B>(entries: impl IntoIterator<Item = (S, B)>) -> Result<Vec<u8>, String>
 where
@@ -134,6 +141,111 @@ where
         zw.finish().map_err(|e| e.to_string())?;
     }
     Ok(out_cursor.into_inner())
+}
+
+/// Build an OOXML package with shared `[Content_Types].xml`, `_rels/.rels`, and `docProps/core.xml`.
+pub fn build_ooxml_package(
+    main_part: &str,
+    main_content_type: &str,
+    title: Option<&str>,
+    extra_overrides: &[(String, &str)],
+    mut entries: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<u8>, String> {
+    let mut overrides = format!(
+        "  <Override PartName=\"/{main_part}\" ContentType=\"{main_content_type}\"/>\n\
+         \x20 <Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\n"
+    );
+    for (part, ctype) in extra_overrides {
+        overrides.push_str(&format!(
+            "  <Override PartName=\"{part}\" ContentType=\"{ctype}\"/>\n"
+        ));
+    }
+    let content_types = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n\
+         \x20 <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
+         \x20 <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n\
+         {overrides}</Types>"
+    );
+    let root_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
+         \x20 <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"{main_part}\"/>\n\
+         \x20 <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\n\
+         </Relationships>"
+    );
+    let title_xml = title
+        .map(|t| format!("<dc:title>{}</dc:title>", xml_escape(t)))
+        .unwrap_or_default();
+    let core_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">{title_xml}<dc:creator>nanocell-office</dc:creator></cp:coreProperties>"
+    );
+    entries.push(("[Content_Types].xml".to_string(), content_types.into_bytes()));
+    entries.push(("_rels/.rels".to_string(), root_rels.into_bytes()));
+    entries.push(("docProps/core.xml".to_string(), core_xml.into_bytes()));
+    write_zip_entries(entries)
+}
+
+/// Write a self-closing XML element with attributes to `wtr`.
+pub fn write_empty_xml_el(
+    wtr: &mut XmlWriter<Cursor<Vec<u8>>>,
+    tag: &str,
+    attrs: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut el = BytesStart::new(tag);
+    for &(k, v) in attrs {
+        el.push_attribute((k, v));
+    }
+    wtr.write_event(Event::Empty(el)).map_err(|e| e.to_string())
+}
+
+/// Rewrite an XML container element by either replacing all of its children (`replace = true`)
+/// or appending elements just before its closing tag (`replace = false`).
+pub fn rewrite_xml_section(
+    xml: &[u8],
+    container_tag: &str,
+    replace: bool,
+    mut emit: impl FnMut(&mut XmlWriter<Cursor<Vec<u8>>>) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    let mut rdr = XmlReader::from_reader(xml);
+    let mut wtr = XmlWriter::new(Cursor::new(Vec::new()));
+    let mut buf = Vec::new();
+    let mut skipping = false;
+    loop {
+        match rdr.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if replace && e.local_name().as_ref() == container_tag => {
+                wtr.write_event(Event::Start(e.into_owned()))
+                    .map_err(|e| e.to_string())?;
+                emit(&mut wtr)?;
+                skipping = true;
+            }
+            Ok(Event::Empty(e)) if e.local_name().as_ref() == container_tag => {
+                let end_name = e.name().as_ref().to_string();
+                wtr.write_event(Event::Start(e.into_owned()))
+                    .map_err(|e| e.to_string())?;
+                emit(&mut wtr)?;
+                wtr.write_event(Event::End(BytesEnd::new(end_name)))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Event::End(e)) if e.local_name().as_ref() == container_tag => {
+                if !replace {
+                    emit(&mut wtr)?;
+                }
+                skipping = false;
+                wtr.write_event(Event::End(e.into_owned()))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Event::Eof) => break,
+            Ok(ev) if !skipping => {
+                wtr.write_event(ev.into_owned()).map_err(|e| e.to_string())?;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("{container_tag} xml rewrite error: {e}")),
+        }
+        buf.clear();
+    }
+    Ok(wtr.into_inner().into_inner())
 }
 
 pub fn parse_core_properties(xml: &[u8]) -> OoxmlMetadata {

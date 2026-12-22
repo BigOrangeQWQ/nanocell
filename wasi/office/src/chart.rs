@@ -2,10 +2,7 @@ use std::fmt::Write as _;
 
 use lexopt::prelude::*;
 
-use crate::util::{
-    lexopt_next_parse, lexopt_next_str, lexopt_val_str, read_input_bytes, write_text_output,
-    xml_escape,
-};
+use crate::util::{read_input_bytes, write_text_output, xml_escape};
 
 const PALETTE: [&str; 8] = [
     "#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#06B6D4", "#EC4899", "#64748B",
@@ -519,11 +516,10 @@ pub fn render_chart_from_bytes(
     render_svg_chart(kind, &data, title, width, height)
 }
 
+const HELP_TEXT: &str = "Usage: chart <bar|hbar|line|pie|donut|gantt> --from <data.csv|data.json|-> [-o <out.svg>] [--title \"...\"] [--x <col>] [--y <c1,c2>] [--width 720] [--height 420]\n";
+
 pub fn print_help() {
-    let _ = write_text_output(
-        None,
-        "Usage: chart <bar|hbar|line|pie|donut|gantt> --from <data.csv|data.json|-> [-o <out.svg>] [--title \"...\"] [--x <col>] [--y <c1,c2>] [--width 720] [--height 420]\n",
-    );
+    let _ = write_text_output(None, HELP_TEXT);
 }
 
 pub fn run_chart(args: &[String]) -> Result<i32, String> {
@@ -532,31 +528,15 @@ pub fn run_chart(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     let kind = args[0].as_str();
-    let mut from_path = "-".to_string();
-    let mut out_path: Option<String> = None;
-    let mut title: Option<String> = None;
-    let mut x_col: Option<String> = None;
-    let mut y_cols: Option<String> = None;
-    let mut width: u32 = 720;
-    let mut height: u32 = 420;
-    let mut parser = lexopt::Parser::from_args(&args[1..]);
-    while let Some(arg) = parser.next().map_err(|e| format!("chart: {e}"))? {
-        match arg {
-            Short('h') | Long("help") => {
-                print_help();
-                return Ok(0);
-            }
-            Long("from") | Short('i') => from_path = lexopt_next_str(&mut parser)?,
-            Short('o') | Long("output") => out_path = Some(lexopt_next_str(&mut parser)?),
-            Long("title") => title = Some(lexopt_next_str(&mut parser)?),
-            Long("x") => x_col = Some(lexopt_next_str(&mut parser)?),
-            Long("y") => y_cols = Some(lexopt_next_str(&mut parser)?),
-            Long("width") => width = lexopt_next_parse(&mut parser, "invalid --width")?,
-            Long("height") => height = lexopt_next_parse(&mut parser, "invalid --height")?,
-            Value(val) => from_path = lexopt_val_str(val)?,
-            other => return Err(format!("chart: {}", other.unexpected())),
-        }
-    }
+    crate::parse_cli!(&args[1..], "chart", help: HELP_TEXT,
+        pos_or Long("from") | Short('i') => from_path: str = "-",
+        opt Short('o') | Long("output") => out_path: opt,
+        opt Long("title") => title: opt,
+        opt Long("x") => x_col: opt,
+        opt Long("y") => y_cols: opt,
+        opt Long("width") => width: parse(u32) = 720,
+        opt Long("height") => height: parse(u32) = 420,
+    );
     let bytes = read_input_bytes(&from_path)?;
     let svg = render_chart_from_bytes(
         kind,

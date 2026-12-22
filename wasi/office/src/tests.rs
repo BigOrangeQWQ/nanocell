@@ -438,3 +438,53 @@ fn ical_and_vcf_calcard_parsing() {
     assert!(!csv.contains("Alice Duplicate"));
     assert!(csv.contains("Bob Li"));
 }
+
+#[cfg(feature = "img")]
+#[test]
+fn pdf_watermark_stamp_and_image_transforms() {
+    // Generate a small PNG via QR encoder and exercise resize/crop/rotate/convert + img2pdf
+    let png = crate::img::generate_qr_png("https://nanocell.dev", 64).unwrap();
+    let info = crate::img::inspect_image(&png).unwrap();
+    assert_eq!(info.format, "png");
+    assert!(info.width >= 32 && info.height >= 32);
+
+    let resized = crate::img::resize_image_bytes(&png, "out.png", Some(32), Some(32), true, 85).unwrap();
+    assert_eq!(crate::img::inspect_image(&resized).unwrap().width, 32);
+    let cropped = crate::img::crop_image_bytes(&resized, "c.png", 2, 2, 16, 16, 85).unwrap();
+    assert_eq!(crate::img::inspect_image(&cropped).unwrap().width, 16);
+    let rotated = crate::img::rotate_image_bytes(&cropped, "r.jpg", 90, 85).unwrap();
+    assert_eq!(crate::img::inspect_image(&rotated).unwrap().format, "jpeg");
+
+    // img2pdf -> inspect + watermark + stamp (both PNG & JPEG)
+    let img_pdf = crate::img::images_to_pdf_bytes(&[resized.clone()]).unwrap();
+    assert_eq!(inspect_pdf(&img_pdf).unwrap().pages, 1);
+
+    let base_pdf = create_pdf_from_text("# Contract\n\nBody text.", Some("Contract")).unwrap();
+    let wm_pdf = crate::pdf::watermark_pdf(&base_pdf, "CONFIDENTIAL", None, 0.25, 45.0, 36.0, "#888888").unwrap();
+    assert_eq!(inspect_pdf(&wm_pdf).unwrap().pages, 1);
+    let pages = extract_pdf_pages(&wm_pdf, None).unwrap();
+    assert!(pages[0].text.contains("Body text."));
+    assert!(pages[0].text.contains("CONFIDENTIAL"));
+
+    let stamped = crate::pdf::stamp_pdf(&wm_pdf, &resized, None, 100.0, 100.0, Some(64.0), None, 0.9).unwrap();
+    let doc = Document::load_mem(&stamped).unwrap();
+    let first_page = *doc.get_pages().values().next().unwrap();
+    let page_imgs = doc.get_page_images(first_page).unwrap();
+    assert_eq!(page_imgs.len(), 1);
+    assert_eq!(page_imgs[0].width, 32);
+}
+
+#[test]
+fn excel_merge_rows_and_sheets() {
+    let a = create_xlsx_from_input(b"Name,Score\nAlice,95\n", "a.csv", "S1", true, false).unwrap();
+    let b = create_xlsx_from_input(b"Name,Score\nBob,88\n", "b.csv", "S1", true, false).unwrap();
+
+    let (merged_rows, row_cnt) = crate::excel::merge_workbooks(&[a.clone(), b.clone()], "rows", None).unwrap();
+    assert_eq!(row_cnt, 3); // header + Alice + Bob
+    let (_, rows) = extract_sheet_rows(&merged_rows, None, None, None).unwrap();
+    assert_eq!(rows.len(), 3);
+
+    let (merged_sheets, sheet_cnt) = crate::excel::merge_workbooks(&[a, b], "sheets", None).unwrap();
+    assert_eq!(sheet_cnt, 2);
+    assert_eq!(inspect_workbook(&merged_sheets, "xlsx").unwrap().sheet_count, 2);
+}

@@ -10,12 +10,13 @@ description = "Pure-Rust WASI 0.3 Office, PDF, Email, Calendar, Chart & Image to
 [features]
 default = ["all"]
 all = ["excel", "docx", "pptx", "pdf", "docconv"]
-docconv = ["dep:zip", "dep:quick-xml", "dep:htmd", "dep:rtf-parser"]
+html = ["dep:htmd"]
+docconv = ["dep:zip", "dep:quick-xml", "html", "dep:rtf-parser"]
 excel = ["dep:calamine", "dep:rust_xlsxwriter", "dep:zip", "dep:quick-xml", "dep:csv", "dep:cfb"]
 docx = ["dep:zip", "dep:quick-xml", "dep:cfb"]
 pptx = ["dep:zip", "dep:quick-xml", "dep:cfb"]
 pdf = ["dep:lopdf", "dep:png"]
-email = ["dep:cfb", "dep:base64", "dep:mail-parser", "docconv"]
+email = ["dep:cfb", "dep:mail-parser", "dep:mail-builder", "html"]
 ical = ["dep:csv", "dep:calcard"]
 chart = ["dep:csv"]
 img = ["dep:image", "dep:qrcode", "dep:lopdf"]
@@ -85,8 +86,8 @@ cfb = { version = "0.17", optional = true }
 lopdf = { version = "0.48", default-features = false, optional = true }
 png = { version = "0.18", optional = true }
 csv = { version = "1", optional = true }
-base64 = { version = "0.22", optional = true }
 mail-parser = { version = "1.0", default-features = false, features = ["full_encoding"], optional = true }
+mail-builder = { version = "1", default-features = false, optional = true }
 calcard = { version = "0.3", default-features = false, features = ["wasm"], optional = true }
 htmd = { version = "0.8", optional = true }
 rtf-parser = { version = "0.5", default-features = false, optional = true }
