@@ -343,6 +343,8 @@ jobs:
       - name: Build nanocell-ffi and smoke-test assembled toolbox
         env:
           TOOLBOX_VERSION: ${{ steps.ver.outputs.version }}
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           node scripts/build-ffi.mjs --version "$TOOLBOX_VERSION" --archive
           node scripts/test-ffi-smoke.mjs --from-dist

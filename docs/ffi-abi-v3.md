@@ -28,7 +28,7 @@ All domain terms follow [GLOSSARY.md](../GLOSSARY.md). Architectural rationales 
 | `NANOCELL_ERR_PANIC` | `-2` | Rust panic caught at FFI boundary |
 | `NANOCELL_ERR_INVALID_ARG` | `-3` | Null pointer, invalid UTF-8, malformed JSON, unknown `runtime`, or invalid flag/argument |
 | `NANOCELL_ERR_VFS` | `-4` | POSIX filesystem error (see `out_error.code`, e.g., `ENOENT`, `EROFS`, `ENOSPC`) |
-| `NANOCELL_ERR_POLICY` | `-5` | Denied by capability policy (`PolicyVfs`) or `NetworkPolicy` |
+| `NANOCELL_ERR_POLICY` | `-5` | Denied by filesystem capability policy (`PolicyVfs`); outbound `NetworkPolicy` denials during `exec` return `NANOCELL_OK` and report `networkBlockedCount` / `networkBlockedTargets` + `network.blocked` audit events |
 | `NANOCELL_ERR_NOT_SUPPORTED` | `-6` | Unsupported operation (e.g., overlay commit on a `ro` mount) |
 
 ### 2.2 Structured Error Payload (`out_error`)
@@ -229,10 +229,10 @@ typedef void (*NanocellCliCallback)(
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
-| `nanocell_session_snapshot_create` | `(session, label_ptr, label_len, out_error) -> NanocellBuffer` | Creates a **Composite Snapshot** (excludes **Virtual Mounts** and `/host`); returns `SnapshotInfo` JSON |
+| `nanocell_session_snapshot_create` | `(session, label_ptr, label_len, out_error) -> NanocellBuffer` | Creates a **Composite Snapshot** (excludes **Virtual Mounts** and **Alias Mounts**); returns `SnapshotInfo` JSON |
 | `nanocell_session_snapshot_list` | `(session, out_error) -> NanocellBuffer` | Returns `SnapshotInfo[]` JSON |
 | `nanocell_session_snapshot_rollback` | `(session, snapshot_id, out_error) -> int32_t` | Atomically restores tracked mounts to `snapshot_id` |
-| `nanocell_session_snapshot_diff` | `(session, from_id, to_id_or_null, out_error) -> NanocellBuffer` | Diffs `from_id` against `to_id` (or current state when `to_id_len == 0`); returns `DiffEntry[]` JSON |
+| `nanocell_session_snapshot_diff` | `(session, from_id, to_id_or_null, out_error) -> NanocellBuffer` | Diffs `from_id` against `to_id` (or current state when `to_id_len == 0`), excluding **Virtual Mounts**, **Alias Mounts**, `excludeFromDiff` `tmpfs` mounts, and `/host`; returns `DiffEntry[]` JSON |
 | `nanocell_session_snapshot_delete` | `(session, snapshot_id, out_error) -> int32_t` | Removes snapshot metadata |
 | `nanocell_session_vfs_tx` | `(session, op, out_error) -> int32_t` | Explicit VFS transaction (`NANOCELL_TX_BEGIN / COMMIT / ROLLBACK`) |
 | `nanocell_session_vfs_rev` | `(session, out_rev, out_error) -> int32_t` | Writes current monotonic revision (`int64_t`) |
@@ -275,7 +275,7 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 - `nanocell_cli_reply_set(reply_sink, exit_code, stdout_ptr, stdout_len, stderr_ptr, stderr_len) -> void` (leaving `reply_sink` unset signals unhandled → Bash POSIX `127`)
 
 **PTC Tools (5)**:
-- `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t` (`{ mode: "upsert"|"replace", parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools: <any supported JSON/MCP/OpenAI/Anthropic/Nanocell payload> }`)
+- `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t` (`{ mode?: "upsert"|"replace" (default "upsert"), parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools?: <any supported JSON/MCP/OpenAI/Anthropic/Nanocell payload> }`)
 - `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t` (`{ names?: string[], namespaces?: string[], clearAll?: bool, resetUsage?: bool }`)
 - `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer` (`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot", namespace?: string, language?: "ts"|"py" }`)
 - `nanocell_session_ptc_restore_usage(session, snapshot_json, out_error) -> int32_t` (restores a `PtcUsageSnapshot` JSON previously exported by `ptc_inspect` `action: "usageSnapshot"`)
@@ -424,7 +424,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 | `allowDomains` | `string[]` | `[]` | Allowed domain patterns (overrides `blockPrivateNetworks` & `defaultDeny`, never overrides `denyDomains`/`denyCidrs`) |
 | `denyCidrs` | `string[]` | `[]` | Denied IPv4/IPv6 CIDR blocks or bare IPs (highest priority) |
 | `allowCidrs` | `string[]` | `[]` | Allowed IPv4/IPv6 CIDR blocks or bare IPs (overrides `blockPrivateNetworks` & `defaultDeny`, never overrides `denyCidrs`) |
-| `proxyUrl` | `string \| null` | `null` | Optional outbound HTTP/HTTPS proxy URL |
+| `proxyUrl` | `string \| null` | `null` | Optional outbound `http://` proxy URL (HTTPS proxy scheme is not supported) |
 
 **Pattern Syntax & Precedence**:
 - **Domain patterns**: Case-insensitive, trailing `.` ignored. Exact host (`"example.com"`) matches only that host; leading `*.` or `.` (`"*.example.com"` or `".example.com"`) matches both the apex domain and any subdomain.
@@ -435,7 +435,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 ### 4.5 `SessionExecRequest` & `NanocellExecOutput.meta_json`
 
 **Request (`req_json`)**:
-- `code`, `runtime` (`"auto" | "ts" | "js" | "py" | "bash"`; passing an unknown value returns `NANOCELL_ERR_INVALID_ARG`), `args` (`string[]` forwarded to Bash `$1..$N` and QuickJS/Monty `argv`), `cwd`, `env`, `filename`
+- `code`, `runtime` (`"auto" | "ts" | "js" | "py" | "bash"`, omitting or passing `null` defaults to `"auto"`; unknown values or unknown request fields such as legacy `"tier"` return `NANOCELL_ERR_INVALID_ARG`), `args` (`string[]` forwarded to Bash `$1..$N` and QuickJS/Monty `argv`), `cwd`, `env`, `filename`
 - `timeoutMs` (`0` disables timeout, `null`/omitted defaults to `60000`), `memoryLimitBytes`, `maxOutputBytes`, `maxOpenHandles`
 - `atomic`, `rollbackOnNonZeroExit`, `captureOutput` (default `true`; set `false` when consuming purely via `on_output` stream callback)
 - `fsPolicyOverride` (optional `FsPolicyConfig` per §4.3, applied zero-copy to this execution only)

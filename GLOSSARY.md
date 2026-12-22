@@ -1,6 +1,6 @@
 # Nanocell
 
-A local-first, containerless tiered sandbox for AI agents built over a transactional virtual filesystem and uniform capability policies.
+A local-first, containerless two-layer sandbox for AI agents built over a transactional virtual filesystem and uniform capability policies.
 
 ## Language
 
@@ -49,7 +49,7 @@ A read-only directory attached inside a **Session** (such as synthesized command
 _Avoid_: Synthetic dir, pseudo fs, stub mount
 
 **Composite Snapshot**:
-A point-in-time checkpoint spanning a **Session** root filesystem and its tracked writable mounts while excluding **Virtual Mounts** and the `/host` discovery namespace.
+A point-in-time checkpoint spanning a **Session** root filesystem and its tracked writable mounts while excluding **Virtual Mounts** and **Alias Mounts** (with snapshot diffs additionally excluding `tmpfs` and the `/host` discovery namespace).
 _Avoid_: Full backup, global snapshot, checkpoint
 
 ### Access Control

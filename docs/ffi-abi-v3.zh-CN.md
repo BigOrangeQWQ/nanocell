@@ -28,7 +28,7 @@
 | `NANOCELL_ERR_PANIC` | `-2` | FFI 边界捕获到 Rust panic |
 | `NANOCELL_ERR_INVALID_ARG` | `-3` | 空指针、非法 UTF-8、非法 JSON、未知 `runtime` 或非法标志位/参数 |
 | `NANOCELL_ERR_VFS` | `-4` | POSIX 文件系统错误（具体错误码见 `out_error.code`，如 `ENOENT`、`EROFS`、`ENOSPC`） |
-| `NANOCELL_ERR_POLICY` | `-5` | 被文件系统能力策略（`PolicyVfs`）或网络策略（`NetworkPolicy`）拒绝 |
+| `NANOCELL_ERR_POLICY` | `-5` | 被文件系统能力策略（`PolicyVfs`）拒绝；执行期出站 `NetworkPolicy` 拦截仍返回 `NANOCELL_OK`，并在 `meta_json` 中上报 `networkBlockedCount` / `networkBlockedTargets` 及 `network.blocked` 审计事件 |
 | `NANOCELL_ERR_NOT_SUPPORTED` | `-6` | 不支持的操作（如对 `ro` 挂载执行 `overlay_commit`） |
 
 ### 2.2 结构化错误载荷（`out_error`）
@@ -228,10 +228,10 @@ typedef void (*NanocellCliCallback)(
 
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
-| `nanocell_session_snapshot_create` | `(session, label_ptr, label_len, out_error) -> NanocellBuffer` | 创建 **Composite Snapshot**（自动排除 **Virtual Mounts** 与 `/host` 命名空间）；返回 `SnapshotInfo` JSON |
+| `nanocell_session_snapshot_create` | `(session, label_ptr, label_len, out_error) -> NanocellBuffer` | 创建 **Composite Snapshot**（排除 **Virtual Mounts** 与 **Alias Mounts**）；返回 `SnapshotInfo` JSON |
 | `nanocell_session_snapshot_list` | `(session, out_error) -> NanocellBuffer` | 返回 `SnapshotInfo[]` JSON |
 | `nanocell_session_snapshot_rollback` | `(session, snapshot_id, out_error) -> int32_t` | 将全部受追踪挂载原子回滚至 `snapshot_id` |
-| `nanocell_session_snapshot_diff` | `(session, from_id, to_id_or_null, out_error) -> NanocellBuffer` | 比对 `from_id` 与 `to_id`（`to_id_len == 0` 时比对当前状态）；返回 `DiffEntry[]` JSON |
+| `nanocell_session_snapshot_diff` | `(session, from_id, to_id_or_null, out_error) -> NanocellBuffer` | 比对 `from_id` 与 `to_id`（`to_id_len == 0` 时比对当前状态），自动排除 **Virtual Mounts**、**Alias Mounts**、`excludeFromDiff` `tmpfs` 与 `/host`；返回 `DiffEntry[]` JSON |
 | `nanocell_session_snapshot_delete` | `(session, snapshot_id, out_error) -> int32_t` | 删除指定快照元数据 |
 | `nanocell_session_vfs_tx` | `(session, op, out_error) -> int32_t` | 显式 VFS 事务控制（`NANOCELL_TX_BEGIN / COMMIT / ROLLBACK`） |
 | `nanocell_session_vfs_rev` | `(session, out_rev, out_error) -> int32_t` | 读取当前单调递增修订号（`int64_t`） |
@@ -274,7 +274,7 @@ typedef void (*NanocellCliCallback)(
 - `nanocell_cli_reply_set(reply_sink, exit_code, stdout_ptr, stdout_len, stderr_ptr, stderr_len) -> void`（回调中未设置即视作未处理，由 Bash 返回 POSIX `127`）
 
 **PTC 工具（5）**：
-- `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t`（`{ mode: "upsert"|"replace", parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools: <任意受支持的 JSON/MCP/OpenAI/Anthropic/Nanocell 定义> }`）
+- `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t`（`{ mode?: "upsert"|"replace"（默认 "upsert"）, parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools?: <任意受支持的 JSON/MCP/OpenAI/Anthropic/Nanocell 定义> }`）
 - `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t`（`{ names?: string[], namespaces?: string[], clearAll?: bool, resetUsage?: bool }`）
 - `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer`（`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot", namespace?: string, language?: "ts"|"py" }`）
 - `nanocell_session_ptc_restore_usage(session, snapshot_json, out_error) -> int32_t`（从先前由 `ptc_inspect` `action: "usageSnapshot"` 导出的 `PtcUsageSnapshot` JSON 恢复用量与衰减权重）
@@ -423,7 +423,7 @@ typedef void (*NanocellCliCallback)(
 | `allowDomains` | `string[]` | `[]` | 域名白名单（可覆盖 `blockPrivateNetworks` 与 `defaultDeny`，不可覆盖 `denyDomains`/`denyCidrs`） |
 | `denyCidrs` | `string[]` | `[]` | IPv4/IPv6 CIDR 或单 IP 黑名单（最高优先级） |
 | `allowCidrs` | `string[]` | `[]` | IPv4/IPv6 CIDR 或单 IP 白名单（可覆盖 `blockPrivateNetworks` 与 `defaultDeny`，不可覆盖 `denyCidrs`） |
-| `proxyUrl` | `string \| null` | `null` | 可选出站 HTTP/HTTPS 代理地址 |
+| `proxyUrl` | `string \| null` | `null` | 可选出站 `http://` 代理地址（暂不支持 `https://` 代理协议） |
 
 **匹配语法与优先级**：
 - **域名模式**：大小写不敏感，忽略末尾 `.`。精确域名（`"example.com"`）仅匹配该主机；以 `*.` 或 `.` 开头（`"*.example.com"` / `".example.com"`）同时匹配根域名及其任意子域名。
@@ -434,7 +434,7 @@ typedef void (*NanocellCliCallback)(
 ### 4.5 `SessionExecRequest` 与 `NanocellExecOutput.meta_json`
 
 **请求载荷（`req_json`）**：
-- `code`、`runtime`（`"auto" | "ts" | "js" | "py" | "bash"`；传入未知值返回 `NANOCELL_ERR_INVALID_ARG`）、`args`（透传至 Bash 位置参数 `$1..$N` 及 QuickJS/Monty `argv`）、`cwd`、`env`、`filename`
+- `code`、`runtime`（`"auto" | "ts" | "js" | "py" | "bash"`，省略或传 `null` 默认为 `"auto"`；传入未知取值或未知字段如旧 `"tier"` 返回 `NANOCELL_ERR_INVALID_ARG`）、`args`（透传至 Bash 位置参数 `$1..$N` 及 QuickJS/Monty `argv`）、`cwd`、`env`、`filename`
 - `timeoutMs`（`0` 表示禁用超时，缺省默认 `60000`）、`memoryLimitBytes`、`maxOutputBytes`、`maxOpenHandles`
 - `atomic`、`rollbackOnNonZeroExit`、`captureOutput`（默认 `true`；纯流式消费时可设 `false` 避免双重缓冲）
 - `fsPolicyOverride`（可选 `FsPolicyConfig`，格式见 §4.3，仅对本次执行生效的零拷贝策略覆盖）

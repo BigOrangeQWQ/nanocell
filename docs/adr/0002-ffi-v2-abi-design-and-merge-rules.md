@@ -1,6 +1,6 @@
 # C-ABI v2 Interface Reset and Function Merge Rules
 
-Status: accepted
+Status: superseded by [ADR 0004](./0004-core-os-sandbox-model-and-ffi-v3.md) (function merge rules retained in ABI v3)
 
 Before releasing `v0.3.0`, we bump `NANOCELL_FFI_ABI_VERSION` from `1` to `2` to eliminate legacy v1 callback overloads, make execution output binary-safe and streamable, return structured error payloads, and establish strict rules governing when C-ABI functions are merged versus kept separate.
 
@@ -34,4 +34,4 @@ Every exported `extern "C"` symbol in `crates/nanocell-ffi` follows five rules:
 ## Consequences
 
 - Existing v1 FFI consumers must update bindings once for ABI v2 before `v0.3.0` stabilizes.
-- The entire A–F feature set fits in 66 clean, symmetrical C exports with zero legacy overloads and complete header documentation in `nanocell_ffi.h`.
+- The complete Core Sandbox surface fits in 66 clean, symmetrical C exports with zero legacy overloads and complete header documentation in `nanocell_ffi.h`.

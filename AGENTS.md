@@ -45,7 +45,7 @@ pnpm typecheck                 # Typecheck all workspace packages
 
 # Cross-language C-ABI v3 FFI SDK & WASI toolbox bundles
 pnpm verify:ffi                # Verify crates/nanocell-ffi exports match include/nanocell_ffi.h
-pnpm verify:toolbox            # Verify all 14 WASI .wasm components match TS and Rust registries
+pnpm verify:toolbox            # Verify all 14 WASI .wasm components match Rust registries
 pnpm verify:changelog          # Verify CHANGELOG.md release notes format
 pnpm build:ffi                 # Build and archive nanocell-ffi SDK bundle into dist/ffi/
 pnpm package:toolbox           # Package platform-independent WASI toolbox into dist/toolbox/

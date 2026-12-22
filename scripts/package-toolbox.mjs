@@ -181,7 +181,7 @@ if (overrideDir && overrideMatches === 0) {
 if (verifyOnly) {
   const totalMb = (totalBytes / (1024 * 1024)).toFixed(2);
   console.log(
-    `[package-toolbox] OK: verified ${resolvedComponents.length} WASI 0.3 components (${totalMb} MB) in sync with TS and Rust registries.`
+    `[package-toolbox] OK: verified ${resolvedComponents.length} WASI 0.3 components (${totalMb} MB) in sync with Rust registries.`
   );
   process.exit(0);
 }

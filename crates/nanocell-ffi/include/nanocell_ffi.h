@@ -76,7 +76,13 @@ extern "C" {
 /** @brief POSIX virtual filesystem error (inspect `out_error.code`, e.g. `"ENOENT"`, `"ENOSPC"`). */
 #define NANOCELL_ERR_VFS (-4)
 
-/** @brief Operation denied by filesystem capability policy (`PolicyVfs`) or `NetworkPolicy`. */
+/**
+ * @brief Operation denied by filesystem capability policy (`PolicyVfs`).
+ *
+ * Outbound `NetworkPolicy` denials during `nanocell_session_exec` complete with
+ * `NANOCELL_OK` and report `networkBlockedCount` / `networkBlockedTargets` in
+ * `meta_json` plus `network.blocked` audit events.
+ */
 #define NANOCELL_ERR_POLICY (-5)
 
 /** @brief Operation is unsupported for the target handle or mount mode (e.g. overlay commit on `ro` mount). */
@@ -669,6 +675,7 @@ int32_t nanocell_session_set_fs_policy(
  *
  * Domain patterns accept exact hosts (`"example.com"`) or wildcard suffixes (`"*.example.com"` / `".example.com"`).
  * CIDR entries accept IPv4/IPv6 CIDR notation (`"192.0.2.0/24"`, `"2001:db8::/32"`) or bare IPs (`"10.0.0.1"` -> `/32`).
+ * `proxyUrl` accepts an `http://` proxy URL (HTTPS proxy URLs are not supported).
  * Unlike `nanocell_session_set_fs_policy`, an empty slice (`policy_json_len == 0`) is rejected with
  * `NANOCELL_ERR_INVALID_ARG`; pass `"{}"` to reset to defaults.
  *
@@ -906,7 +913,7 @@ int32_t nanocell_session_overlay_discard(
 
 /**
  * @brief Creates a Composite Snapshot spanning the session's root VFS and all
- *        tracked writable mounts (excluding Virtual Mounts and `/host`).
+ *        tracked writable mounts (excluding Virtual Mounts and Alias Mounts).
  *
  * @param session    Live session handle.
  * @param label_ptr  Optional UTF-8 human-readable snapshot label (`NULL` when `label_len == 0`).
@@ -953,7 +960,8 @@ int32_t nanocell_session_snapshot_rollback(
 
 /**
  * @brief Computes file-level differences between two snapshots or between a
- *        snapshot and the current live workspace state.
+ *        snapshot and the current live workspace state (excluding Virtual
+ *        Mounts, Alias Mounts, `excludeFromDiff` tmpfs mounts, and `/host`).
  *
  * @param session      Live session handle.
  * @param from_id_ptr  UTF-8 base snapshot ID.

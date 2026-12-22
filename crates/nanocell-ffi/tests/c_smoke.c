@@ -328,7 +328,7 @@ int main(int argc, char** argv) {
 
     const char* path = "/work/input.txt";
     const char* part1 = "hello ";
-    const char* part2 = "nanocell v2\n";
+    const char* part2 = "nanocell v3\n";
     if (nanocell_session_vfs_write(
             sess,
             (const uint8_t*)path,
@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
     nanocell_buffer_free(err);
 
     size_t written = 0;
-    const char* patch = "V2";
+    const char* patch = "V3";
     if (nanocell_session_vfs_write_range(
             sess,
             (const uint8_t*)path,
@@ -382,7 +382,7 @@ int main(int argc, char** argv) {
         NANOCELL_VFS_FLAG_NONE,
         &err
     );
-    if (err.ptr != NULL || range_buf.len != 11 || memcmp(range_buf.ptr, "nanocell V2", 11) != 0) {
+    if (err.ptr != NULL || range_buf.len != 11 || memcmp(range_buf.ptr, "nanocell V3", 11) != 0) {
         nanocell_buffer_free(range_buf);
         fail_with_buf("vfs_read_range", err);
     }
