@@ -24,31 +24,33 @@ const DEFAULT_TRIES: u32 = 1;
 /// Parsed wget command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Opts {
+    pub config: Config,
     pub urls: Vec<String>,
     pub output_document: Option<String>,
     pub prefix: Option<String>,
     pub quiet: bool,
     pub no_clobber: bool,
     pub continue_download: bool,
-    pub spider: bool,
-    pub server_response: bool,
     pub tries: Option<u32>,
-    pub headers: Vec<String>,
-    pub user_agent: Option<String>,
-    pub referer: Option<String>,
-    pub post_data: Option<String>,
-    pub post_file: Option<String>,
-    pub method: Option<String>,
-    pub user: Option<String>,
     pub password: Option<String>,
-    pub timeout: Option<String>,
-    pub connect_timeout: Option<String>,
-    pub max_redirect: Option<String>,
-    pub insecure: bool,
-    pub compressed: bool,
-    pub load_cookies: Option<String>,
-    pub save_cookies: Option<String>,
     pub input_file: Option<String>,
+}
+
+impl Opts {
+    fn new() -> Self {
+        Self {
+            config: Config {
+                silent: true,
+                show_error: true,
+                location: true,
+                fail: FailMode::Fail,
+                max_redirs: Some(20),
+                user_agent: Some(format!("Wget/{WGET_VERSION}")),
+                ..Config::default()
+            },
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,47 +61,21 @@ pub enum Parsed {
 }
 
 const IGNORED_LONG_FLAGS: &[&str] = &[
-    "no-verbose",
-    "verbose",
-    "no-cookies",
-    "no-cache",
-    "no-hsts",
-    "no-proxy",
-    "inet4-only",
-    "inet6-only",
-    "content-disposition",
-    "trust-server-names",
-    "no-host-directories",
-    "no-directories",
-    "show-progress",
-    "no-http-keep-alive",
-    "keep-session-cookies",
-    "adjust-extension",
-    "restrict-file-names",
-    "timestamping",
-    "no-dns-cache",
+    "no-verbose", "verbose", "no-cookies", "no-cache", "no-hsts", "no-proxy",
+    "inet4-only", "inet6-only", "content-disposition", "trust-server-names",
+    "no-host-directories", "no-directories", "show-progress", "no-http-keep-alive",
+    "keep-session-cookies", "adjust-extension", "restrict-file-names",
+    "timestamping", "no-dns-cache",
 ];
 
 const IGNORED_LONG_VALUES: &[&str] = &[
-    "output-file",
-    "execute",
-    "wait",
-    "waitretry",
-    "limit-rate",
-    "bind-address",
-    "progress",
-    "retry-connrefused",
+    "output-file", "execute", "wait", "waitretry", "limit-rate",
+    "bind-address", "progress", "retry-connrefused",
 ];
 
 const UNSUPPORTED_LONG_FLAGS: &[&str] = &[
-    "recursive",
-    "mirror",
-    "page-requisites",
-    "convert-links",
-    "span-hosts",
-    "no-parent",
-    "background",
-    "random-wait",
+    "recursive", "mirror", "page-requisites", "convert-links",
+    "span-hosts", "no-parent", "background", "random-wait",
 ];
 
 fn next_val(parser: &mut lexopt::Parser) -> Result<String, String> {
@@ -137,7 +113,9 @@ where
     }
 
     let mut parser = lexopt::Parser::from_args(normalized);
-    let mut opts = Opts::default();
+    let mut opts = Opts::new();
+    let (mut post_data, mut post_file, mut method) = (None, None, None);
+    let mut has_connect_timeout = false;
 
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
@@ -145,62 +123,68 @@ where
             Short('V') | Long("version") => return Ok(Parsed::Version),
             Short('O') | Long("output-document") => opts.output_document = Some(next_val(&mut parser)?),
             Short('P') | Long("directory-prefix") => opts.prefix = Some(next_val(&mut parser)?),
+            Short('i') | Long("input-file") => opts.input_file = Some(next_val(&mut parser)?),
+            Long("password" | "http-password") => opts.password = Some(next_val(&mut parser)?),
+            Short('U') | Long("user-agent") => opts.config.user_agent = Some(next_val(&mut parser)?),
+            Long("referer") => opts.config.referer = Some(next_val(&mut parser)?),
+            Long("user" | "http-user") => opts.config.user = Some(next_val(&mut parser)?),
+            Long("save-cookies") => opts.config.cookie_jar = Some(PathBuf::from(next_val(&mut parser)?)),
+            Long("post-data" | "body-data") => post_data = Some(next_val(&mut parser)?),
+            Long("post-file" | "body-file") => post_file = Some(next_val(&mut parser)?),
+            Long("method") => method = Some(next_val(&mut parser)?),
             Short('T') | Long("timeout" | "read-timeout" | "dns-timeout") => {
-                opts.timeout = Some(next_val(&mut parser)?);
+                let v = next_val(&mut parser)?;
+                let t = parse_seconds(&v).ok_or_else(|| format!("invalid timeout value: {v}"))?;
+                if !has_connect_timeout { opts.config.connect_timeout = Some(t); }
             }
-            Long("connect-timeout") => opts.connect_timeout = Some(next_val(&mut parser)?),
+            Long("connect-timeout") => {
+                let v = next_val(&mut parser)?;
+                opts.config.connect_timeout = Some(parse_seconds(&v).ok_or_else(|| format!("invalid timeout value: {v}"))?);
+                has_connect_timeout = true;
+            }
             Short('t') | Long("tries") => {
                 let v = next_val(&mut parser)?;
-                let n: u32 = v
-                    .parse()
-                    .map_err(|_| format!("invalid number '{v}' for --tries"))?;
+                let n: u32 = v.parse().map_err(|_| format!("invalid number '{v}' for --tries"))?;
                 opts.tries = Some(if n == 0 { 20 } else { n });
             }
-            Long("header") => opts.headers.push(next_val(&mut parser)?),
-            Short('U') | Long("user-agent") => opts.user_agent = Some(next_val(&mut parser)?),
-            Long("referer") => opts.referer = Some(next_val(&mut parser)?),
-            Long("post-data" | "body-data") => opts.post_data = Some(next_val(&mut parser)?),
-            Long("post-file" | "body-file") => opts.post_file = Some(next_val(&mut parser)?),
-            Long("method") => opts.method = Some(next_val(&mut parser)?),
-            Long("user" | "http-user") => opts.user = Some(next_val(&mut parser)?),
-            Long("password" | "http-password") => opts.password = Some(next_val(&mut parser)?),
-            Long("max-redirect") => opts.max_redirect = Some(next_val(&mut parser)?),
-            Short('i') | Long("input-file") => opts.input_file = Some(next_val(&mut parser)?),
-            Long("load-cookies") => opts.load_cookies = Some(next_val(&mut parser)?),
-            Long("save-cookies") => opts.save_cookies = Some(next_val(&mut parser)?),
-            Long("compression") => {
-                opts.compressed = matches!(next_val(&mut parser)?.as_str(), "auto" | "gzip");
+            Long("max-redirect") => {
+                let v = next_val(&mut parser)?;
+                opts.config.max_redirs = Some(v.parse().map_err(|_| format!("invalid --max-redirect value: {v}"))?);
             }
+            Long("header") => parse_header(&mut opts.config, &next_val(&mut parser)?).map_err(|e| e.to_string())?,
+            Long("load-cookies") => {
+                let c = next_val(&mut parser)?;
+                if c.contains('=') { push_cookie(&mut opts.config, &c); } else { opts.config.cookie_files.push(PathBuf::from(c)); }
+            }
+            Long("compression") => opts.config.compressed = matches!(next_val(&mut parser)?.as_str(), "auto" | "gzip"),
             Short('q') | Long("quiet") => opts.quiet = true,
             Long("no-clobber") => opts.no_clobber = true,
             Short('c') | Long("continue") => opts.continue_download = true,
-            Long("spider") => opts.spider = true,
-            Short('S') | Long("server-response") => opts.server_response = true,
-            Long("no-check-certificate") => opts.insecure = true,
-            Short('o' | 'e' | 'w' | 'Q' | 'B') => {
-                let _ = next_val(&mut parser)?;
-            }
-            Long(n) if IGNORED_LONG_VALUES.contains(&n) => {
-                let _ = next_val(&mut parser)?;
-            }
+            Long("spider") => { opts.config.head = true; opts.config.show_headers = true; }
+            Short('S') | Long("server-response") => opts.config.dump_headers = Some(PathBuf::from("/dev/stderr")),
+            Long("no-check-certificate") => opts.config.insecure = true,
+            Short('o' | 'e' | 'w' | 'Q' | 'B') => { let _ = next_val(&mut parser)?; }
+            Long(n) if IGNORED_LONG_VALUES.contains(&n) => { let _ = next_val(&mut parser)?; }
             Short('v' | 'N' | 'E' | 'F' | 'd' | 'L' | 'x') => {}
             Long(n) if IGNORED_LONG_FLAGS.contains(&n) => {}
             Short(c @ ('r' | 'm' | 'p' | 'K' | 'H' | 'l' | 'k' | 'b')) => {
-                return Err(format!(
-                    "-{c}: recursive/mirroring modes are not supported by nanocell wget"
-                ));
+                return Err(format!("-{c}: recursive/mirroring modes are not supported by nanocell wget"));
             }
             Long(n) if UNSUPPORTED_LONG_FLAGS.contains(&n) => {
-                return Err(format!(
-                    "--{n}: recursive/mirroring modes are not supported by nanocell wget"
-                ));
+                return Err(format!("--{n}: recursive/mirroring modes are not supported by nanocell wget"));
             }
             Long(other) => return Err(format!("unrecognized option '--{other}'")),
             Short(other) => return Err(format!("invalid option -- '{other}'")),
-            Value(v) => opts
-                .urls
-                .push(v.into_string().map_err(|_| "non-UTF-8 argument".to_string())?),
+            Value(v) => opts.urls.push(v.into_string().map_err(|_| "non-UTF-8 argument".to_string())?),
         }
+    }
+    if !opts.config.head {
+        if let Some(file) = post_file {
+            opts.config.data.push(DataPart::new(format!("@{file}"), true, false, true));
+        } else if let Some(data) = post_data {
+            opts.config.data.push(DataPart::new(data, true, false, true));
+        }
+        opts.config.method = method;
     }
     Ok(Parsed::Run(opts))
 }
@@ -250,73 +234,13 @@ pub fn file_name_for_url(url: &str) -> String {
 
 /// Build a curl [`Config`] directly for one URL without serializing/re-parsing argv.
 pub fn to_curl_config(opts: &Opts, url: &str, out: Option<&Path>) -> Result<Config, String> {
-    let max_redirs = match &opts.max_redirect {
-        Some(v) => v
-            .parse::<u32>()
-            .map_err(|_| format!("invalid --max-redirect value: {v}"))?,
-        None => 20,
-    };
-    let connect_timeout = match opts.connect_timeout.as_deref().or(opts.timeout.as_deref()) {
-        Some(t) => Some(
-            parse_seconds(t).ok_or_else(|| format!("invalid timeout value: {t}"))?,
-        ),
-        None => None,
-    };
-    let mut cfg = Config {
-        urls: vec![url.to_string()],
-        silent: true,
-        show_error: true,
-        location: true,
-        fail: FailMode::Fail,
-        max_redirs: Some(max_redirs),
-        user_agent: Some(
-            opts.user_agent
-                .clone()
-                .unwrap_or_else(|| format!("Wget/{WGET_VERSION}")),
-        ),
-        referer: opts.referer.clone(),
-        user: opts.user.as_ref().map(|u| match &opts.password {
-            Some(p) => format!("{u}:{p}"),
-            None => u.clone(),
-        }),
-        connect_timeout,
-        insecure: opts.insecure,
-        compressed: opts.compressed,
-        cookie_jar: opts.save_cookies.as_ref().map(PathBuf::from),
-        dump_headers: opts.server_response.then(|| PathBuf::from("/dev/stderr")),
-        continue_at: (opts.continue_download && out.is_some()).then(|| "-".to_string()),
-        ..Config::default()
-    };
-    for h in &opts.headers {
-        parse_header(&mut cfg, h).map_err(|e| e.to_string())?;
+    let mut cfg = opts.config.clone();
+    cfg.urls = vec![url.to_string()];
+    if let (Some(u), Some(p)) = (&cfg.user, &opts.password) {
+        cfg.user = Some(format!("{u}:{p}"));
     }
-    if let Some(c) = &opts.load_cookies {
-        if c.contains('=') {
-            push_cookie(&mut cfg, c);
-        } else {
-            cfg.cookie_files.push(PathBuf::from(c));
-        }
-    }
-    if opts.spider {
-        cfg.head = true;
-        cfg.show_headers = true;
-    } else {
-        if let Some(file) = &opts.post_file {
-            cfg.data.push(DataPart {
-                value: format!("@{file}"),
-                at_file: true,
-                urlencode: false,
-                binary: true,
-            });
-        } else if let Some(data) = &opts.post_data {
-            cfg.data.push(DataPart {
-                value: data.clone(),
-                at_file: true,
-                urlencode: false,
-                binary: true,
-            });
-        }
-        cfg.method = opts.method.clone();
+    if opts.continue_download && out.is_some() {
+        cfg.continue_at = Some("-".to_string());
     }
     if let Some(path) = out {
         cfg.create_dirs = true;
@@ -326,7 +250,7 @@ pub fn to_curl_config(opts: &Opts, url: &str, out: Option<&Path>) -> Result<Conf
             OutputTarget::File(path.to_path_buf())
         });
     }
-    if opts.spider {
+    if cfg.head {
         cfg.outputs.push(OutputTarget::Null);
     }
     Ok(cfg)
@@ -446,7 +370,7 @@ where
             }
         };
 
-        let target: Option<PathBuf> = if to_stdout || opts.spider {
+        let target: Option<PathBuf> = if to_stdout || opts.config.head {
             None
         } else if let Some(doc) = &opts.output_document {
             Some(PathBuf::from(doc))
@@ -535,7 +459,10 @@ mod tests {
         assert!(o.quiet);
         assert_eq!(o.output_document.as_deref(), Some("-"));
         assert_eq!(o.prefix.as_deref(), Some("dl"));
-        assert_eq!(o.timeout.as_deref(), Some("5"));
+        assert_eq!(
+            o.config.connect_timeout,
+            Some(std::time::Duration::from_secs(5))
+        );
         assert_eq!(o.urls, vec!["http://x/y"]);
     }
 
@@ -549,8 +476,14 @@ mod tests {
             "--no-clobber",
             "u",
         ]);
-        assert_eq!(o.headers, vec!["A: b", "C: d"]);
-        assert_eq!(o.post_data.as_deref(), Some("x=1"));
+        assert_eq!(
+            o.config.headers,
+            vec![
+                crate::options::HeaderAction::Set("A".into(), "b".into()),
+                crate::options::HeaderAction::Set("C".into(), "d".into()),
+            ]
+        );
+        assert_eq!(o.config.data, vec![DataPart::new("x=1".into(), true, false, true)]);
         assert!(o.no_clobber);
     }
 
