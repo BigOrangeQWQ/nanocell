@@ -74,21 +74,54 @@ typedef struct NanocellExecOutput {
 
 **VFS Flags (`uint32_t`)**:
 
-| Constant | Bit | Applies To | Meaning |
+All 17 flag-taking `nanocell_session_vfs_*` functions accept a bitwise-OR (`|`) mask of the constants below (`nanocell_session_vfs_seed` instead uses JSON `"privileged": boolean`). **Strict validation**: passing any unknown bit or any flag bit outside a function's allowed mask immediately fails with `NANOCELL_ERR_INVALID_ARG` (flags are never silently ignored).
+
+| Constant | Bit (Hex) | Applies To | Meaning & Interaction Rules |
 | :--- | :--- | :--- | :--- |
-| `NANOCELL_VFS_FLAG_NONE` | `0` | All VFS calls | Default **Policy-Enforced Access** |
-| `NANOCELL_VFS_FLAG_PRIVILEGED` | `1u << 0` | All VFS calls | **Privileged Access** (bypasses `PolicyVfs` and policy denial audit) |
-| `NANOCELL_VFS_FLAG_RECURSIVE` | `1u << 1` | `vfs_write`, `vfs_mkdir`, `vfs_remove` | Auto-create parent dirs or recursively remove directories |
-| `NANOCELL_VFS_FLAG_APPEND` | `1u << 2` | `vfs_write` | Append bytes instead of truncating/overwriting |
-| `NANOCELL_VFS_FLAG_FORCE` | `1u << 3` | `vfs_remove` | Ignore `ENOENT` if path does not exist |
-| `NANOCELL_VFS_FLAG_NOFOLLOW` | `1u << 4` | `vfs_stat` | Do not follow final symlink (`lstat` semantics) |
-| `NANOCELL_VFS_FLAG_DIR_ONLY` | `1u << 5` | `vfs_remove` | Remove directory only (`rmdir` semantics) |
-| `NANOCELL_VFS_FLAG_FILE_ONLY` | `1u << 6` | `vfs_remove` | Remove non-directory only (`unlink` semantics) |
-| `NANOCELL_VFS_FLAG_SYMLINK` | `1u << 7` | `vfs_link` | Create symbolic link; omit for hard link |
+| `NANOCELL_VFS_FLAG_NONE` | `0` (`0x00`) | All 17 flag-taking VFS calls | Default **Policy-Enforced Access** (`PolicyVfs` enforced, denials emit `fs.denied` audit events) |
+| `NANOCELL_VFS_FLAG_PRIVILEGED` | `1u << 0` (`0x01`) | All 17 flag-taking VFS calls | **Privileged Access** (bypasses `PolicyVfs` and policy denial audit logging) |
+| `NANOCELL_VFS_FLAG_RECURSIVE` | `1u << 1` (`0x02`) | `vfs_write`, `vfs_mkdir`, `vfs_remove` | Auto-create missing parent dirs (`vfs_write`, `mkdir -p` on `vfs_mkdir`), or delete directory trees recursively (`vfs_remove`, including with `DIR_ONLY`) |
+| `NANOCELL_VFS_FLAG_APPEND` | `1u << 2` (`0x04`) | `vfs_write` | Append to existing file in place (preserves existing mode); if target does not exist yet, creates it honoring `mode` and `RECURSIVE` |
+| `NANOCELL_VFS_FLAG_FORCE` | `1u << 3` (`0x08`) | `vfs_remove` | Ignore missing target (`ENOENT` → `NANOCELL_OK`); works with general `rm`, `DIR_ONLY`, and `FILE_ONLY` |
+| `NANOCELL_VFS_FLAG_NOFOLLOW` | `1u << 4` (`0x10`) | `vfs_stat` | Do not follow final symlink (`lstat` semantics instead of `stat`) |
+| `NANOCELL_VFS_FLAG_DIR_ONLY` | `1u << 5` (`0x20`) | `vfs_remove` | Remove directory targets only (`rmdir` semantics; fails with `ENOTDIR` on files, `ENOTEMPTY` on non-empty dirs unless `RECURSIVE` is set). **Mutually exclusive with `FILE_ONLY`** (`DIR_ONLY \| FILE_ONLY` → `NANOCELL_ERR_INVALID_ARG`) |
+| `NANOCELL_VFS_FLAG_FILE_ONLY` | `1u << 6` (`0x40`) | `vfs_remove` | Remove non-directory targets only (`unlink` semantics; fails with `EISDIR` on dirs; `RECURSIVE` has no effect). **Mutually exclusive with `DIR_ONLY`** |
+| `NANOCELL_VFS_FLAG_SYMLINK` | `1u << 7` (`0x80`) | `vfs_link` | Create symbolic link storing `target` verbatim (non-empty, no NUL; may be relative or non-existent). Omit for hard link (`target` must be an existing regular file, resolved against `workDir` if relative) |
 
-**Transaction Operations (`uint32_t`)**: `NANOCELL_TX_BEGIN = 1u`, `NANOCELL_TX_COMMIT = 2u`, `NANOCELL_TX_ROLLBACK = 3u`.
+**Per-Function Allowed VFS Flags Matrix**:
 
-**Execution Stream IDs (`uint8_t`)**: `NANOCELL_STREAM_STDOUT = 1u`, `NANOCELL_STREAM_STDERR = 2u`.
+| Functions | Allowed Bitmask |
+| :--- | :--- |
+| `vfs_read`, `vfs_read_range`, `vfs_write_range`, `vfs_truncate`, `vfs_exists`, `vfs_list_dir`, `vfs_rename`, `vfs_copy`, `vfs_chmod`, `vfs_utimes`, `vfs_readlink`, `vfs_realpath` | `NONE \| PRIVILEGED` |
+| `vfs_write` | `NONE \| PRIVILEGED \| RECURSIVE \| APPEND` |
+| `vfs_stat` | `NONE \| PRIVILEGED \| NOFOLLOW` |
+| `vfs_mkdir` | `NONE \| PRIVILEGED \| RECURSIVE` |
+| `vfs_remove` | `NONE \| PRIVILEGED \| RECURSIVE \| FORCE \| DIR_ONLY \| FILE_ONLY` (`DIR_ONLY` & `FILE_ONLY` mutually exclusive) |
+| `vfs_link` | `NONE \| PRIVILEGED \| SYMLINK` |
+| `vfs_seed` | *(no `flags` parameter; uses JSON `"privileged"`, default `true`)* |
+
+```c
+/* Example: privileged recursive write creating parent dirs with 0755 mode */
+uint32_t write_flags = NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_RECURSIVE;
+nanocell_session_vfs_write(sess, path, path_len, data, data_len, 0755u, write_flags, &err);
+
+/* Example: lstat (do not follow final symlink) under default Policy-Enforced Access */
+NanocellBuffer st = nanocell_session_vfs_stat(sess, link_path, link_len, NANOCELL_VFS_FLAG_NOFOLLOW, &err);
+
+/* Example: force-remove a directory tree (rm -rf equivalent) */
+uint32_t rm_flags = NANOCELL_VFS_FLAG_RECURSIVE | NANOCELL_VFS_FLAG_FORCE;
+nanocell_session_vfs_remove(sess, dir_path, dir_len, rm_flags, &err);
+```
+
+**Transaction Operations (`uint32_t` in `nanocell_session_vfs_tx`)**:
+- `NANOCELL_TX_BEGIN = 1u` — start an explicit VFS transaction
+- `NANOCELL_TX_COMMIT = 2u` — commit the active VFS transaction
+- `NANOCELL_TX_ROLLBACK = 3u` — roll back the active VFS transaction
+- Any other value returns `NANOCELL_ERR_INVALID_ARG`.
+
+**Execution Stream IDs (`uint8_t` in `NanocellOutputCallback`)**:
+- `NANOCELL_STREAM_STDOUT = 1u`
+- `NANOCELL_STREAM_STDERR = 2u`
 
 ### 2.5 Host Callbacks (Single Canonical Signature per Category)
 
@@ -154,7 +187,7 @@ typedef void (*NanocellCliCallback)(
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
-| `nanocell_runtime_create` | `(config_json, out_error) -> NanocellRuntimeHandle*` | `RuntimeConfig`: `wasmDir`, `aotCache`, `aotCacheDir`, `epochTickMs`, `defaultMemoryLimitBytes`, `poolingAllocator`, `disabledWasm`, `workerThreads`, `stagingRoot`, `cleanStagingRootOnStart` |
+| `nanocell_runtime_create` | `(config_json, out_error) -> NanocellRuntimeHandle*` | See §4.1 `RuntimeConfig` (`wasmDir`, `aotCache`, `aotCacheDir`, `epochTickMs`, `defaultMemoryLimitBytes`, `poolingAllocator`, `disabledWasm`, `workerThreads`, `stagingRoot`, `cleanStagingRootOnStart`) |
 | `nanocell_runtime_destroy` | `(runtime) -> void` | Caller must destroy all sessions first |
 | `nanocell_runtime_register_wasip3_file` | `(runtime, cmd_name, wasm_path, opts_json, out_error) -> NanocellBuffer` | Registers a WASI 0.3 CLI component (`wasi:cli/run` + `wasi:http/client`); `opts_json` supports `argvPrefix`, `componentName`, `aliases`; returns `AotLoadStats` JSON |
 | `nanocell_runtime_register_wasip3_bytes` | `(runtime, cmd_name, wasm_bytes, opts_json, out_error) -> NanocellBuffer` | Same as above from raw bytes; returns `AotLoadStats` JSON |
@@ -167,25 +200,25 @@ typedef void (*NanocellCliCallback)(
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
-| `nanocell_session_create` | `(runtime, config_json, out_error) -> NanocellSessionHandle*` | See §4.1 `SessionConfig` schema |
+| `nanocell_session_create` | `(runtime, config_json, out_error) -> NanocellSessionHandle*` | See §4.2 `SessionConfig` schema |
 | `nanocell_session_destroy` | `(session) -> void` | Aborts active executions and drains all callbacks before drop |
 | `nanocell_session_abort_all` | `(session) -> int32_t` | Cancels all active executions & in-flight callbacks on `session` |
-| `nanocell_session_set_fs_policy` | `(session, policy_json, out_error) -> int32_t` | Hot-updates `PolicyVfs` rules + device policy checker while preserving automatic read-only rules on built-in virtual directories (`/usr/bin`, `/usr/lib/nanocell`, `<homeDir>/nanocell/tools`, etc.) |
-| `nanocell_session_set_network_policy` | `(session, policy_json, out_error) -> int32_t` | Hot-updates outbound `NetworkPolicy` |
-| `nanocell_session_set_audit_handler` | `(session, callback, user_data) -> int32_t` | Installs/clears real-time JSON audit sink (`fs.denied`, `exec.*`, `tool.call`, `ptc.call`, `mount.*`, `network.blocked`) |
+| `nanocell_session_set_fs_policy` | `(session, policy_json, out_error) -> int32_t` | Hot-updates `FsPolicyConfig` (§4.3) + `/dev` device policy checker while preserving automatic `ro` rules on built-in virtual directories; empty slice resets to unrestricted `rw` |
+| `nanocell_session_set_network_policy` | `(session, policy_json, out_error) -> int32_t` | Hot-updates outbound `NetworkPolicy` (§4.4); non-empty JSON required (pass `"{}"` to reset to defaults) |
+| `nanocell_session_set_audit_handler` | `(session, callback, user_data) -> int32_t` | Installs/clears real-time JSON audit sink (see §4.8 `SessionAuditEvent`) |
 | `nanocell_session_list_commands` | `(session, out_error) -> NanocellBuffer` | Sorted JSON array of all commands visible in `/usr/bin` (L2 toolbox + dynamic WASI 0.3 plugins + native L1 shell interpreters + registered **Shell Commands**) |
 
 ### 3.4 Execution (1)
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
-| `nanocell_session_exec` | `(runtime, session, req_json, stdin_ptr, stdin_len, abort_handle, on_output, output_user_data, out_result, out_error) -> int32_t` | Blocking execution across `auto`, `ts`, `js`, `py`, `bash`; populates `NanocellExecOutput`; optional real-time `on_output` stream callback. See §4.2 |
+| `nanocell_session_exec` | `(runtime, session, req_json, stdin_ptr, stdin_len, abort_handle, on_output, output_user_data, out_result, out_error) -> int32_t` | Blocking execution across `auto`, `ts`, `js`, `py`, `bash`; populates `NanocellExecOutput`; optional real-time `on_output` stream callback. See §4.5 |
 
 ### 3.5 Mounts & Copy-on-Write Overlays (6)
 
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
-| `nanocell_session_mount` | `(session, spec_json, out_error) -> int32_t` | Polymorphic tagged JSON mount (`"kind": "host" \| "memory" \| "alias" \| "virtualFiles" \| "virtualHostDir"`). See §4.3 |
+| `nanocell_session_mount` | `(session, spec_json, out_error) -> int32_t` | Polymorphic tagged JSON mount (`"kind": "host" \| "memory" \| "alias" \| "virtualFiles" \| "virtualHostDir"`). See §4.6 |
 | `nanocell_session_unmount` | `(session, guest_path, out_error) -> int32_t` | Rejects `"/"` and targets still referenced by active aliases; refreshes virtual-mount policy rules and emits `mount.unmounted` audit event |
 | `nanocell_session_list_mounts` | `(session, out_error) -> NanocellBuffer` | JSON array of active non-root mounts (`kind`, `guestPath`, `hostDir?`, `mode?`, `targetGuestPath?`) |
 | `nanocell_session_overlay_diff` | `(session, guest_path, out_error) -> NanocellBuffer` | Returns `DiffEntry[]` JSON vs lower host directory; requires explicit `guest_path` and rejects non-`cow` mounts (`NANOCELL_ERR_NOT_SUPPORTED`) |
@@ -249,7 +282,7 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 - `nanocell_session_ptc_set_handler(session, callback, user_data) -> int32_t`
 
 **Staged Tools (2)**:
-- `nanocell_session_staged_set_tools(session, req_json, out_error) -> int32_t` (`{ mode: "upsert"|"replace"|"remove"|"clear", specs?: StagedToolSpec[], names?: string[] }`)
+- `nanocell_session_staged_set_tools(session, req_json, out_error) -> int32_t` (`{ mode: "upsert"|"replace"|"remove"|"clear", specs?: StagedToolSpec[], names?: string[] }`, see §4.7)
 - `nanocell_session_staged_set_handler(session, callback, user_data) -> int32_t`
 
 **Shell Commands (1)**:
@@ -259,7 +292,32 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 
 ## 4. Key JSON Schemas
 
-### 4.1 `SessionConfig` (`nanocell_session_create`)
+### 4.1 `RuntimeConfig` (`nanocell_runtime_create`)
+
+All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults.
+
+```json
+{
+  "wasmDir": "/path/to/toolbox/wasm",
+  "aotCache": true,
+  "aotCacheDir": null,
+  "epochTickMs": 10,
+  "defaultMemoryLimitBytes": 134217728,
+  "poolingAllocator": false,
+  "disabledWasm": [],
+  "workerThreads": null,
+  "stagingRoot": null,
+  "cleanStagingRootOnStart": false
+}
+```
+
+- `disabledWasm`: toolbox component names (e.g. `"curl"`, `"git"`) or embedded L1 interpreters (`"monty"`, `"quickjs"`) to disable process-wide.
+- `workerThreads`: Tokio worker thread count (defaults to `max(cpus / 2, 1)`).
+- `cleanStagingRootOnStart`: when `true` and `stagingRoot` is set, removes stale `nanocell-stage-*` subdirectories on startup.
+
+### 4.2 `SessionConfig` (`nanocell_session_create`)
+
+All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4.3 (`fsPolicy`), §4.4 (`networkPolicy`), and §4.6 (`mounts`) for full nested schemas.
 
 ```json
 {
@@ -270,20 +328,30 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
   "quota": { "maxFileSize": null, "maxTotalSize": null, "maxNodes": null },
   "mounts": [
     { "kind": "host", "hostDir": "/path/to/repo", "guestPath": "/work", "mode": "cow", "upperDbFilename": ":memory:", "validateWindowsFilenames": false },
-    { "kind": "memory", "guestPath": "/tmp", "quota": { "maxTotalSize": 67108864 } }
+    { "kind": "memory", "guestPath": "/scratch", "quota": { "maxTotalSize": 67108864 }, "excludeFromDiff": true }
   ],
   "files": {
     "config.json": "{\"env\":\"prod\"}\n",
-    "bin/run.sh": { "content": "#!/bin/sh\necho hi\n", "mode": 493 }
+    "bin/run.sh": { "content": "#!/bin/sh\necho hi\n", "encoding": "utf8", "mode": 493 }
   },
   "fsPolicy": {
     "defaultAccess": "rw",
     "rules": [
       { "prefix": "/work/secrets", "access": "deny" },
-      { "prefix": "/work/ro", "access": "ro" }
+      { "prefix": "/work/ro", "access": "ro" },
+      { "prefix": "/work/meta-only", "access": "list" }
     ]
   },
-  "networkPolicy": { "allowNetwork": true, "blockPrivateNetworks": true },
+  "networkPolicy": {
+    "allowNetwork": true,
+    "blockPrivateNetworks": true,
+    "defaultDeny": false,
+    "allowDomains": [],
+    "denyDomains": [],
+    "allowCidrs": [],
+    "denyCidrs": [],
+    "proxyUrl": null
+  },
   "devices": { "randomSeed": null },
   "registerShellInterpreters": true,
   "extraJsStdlibDir": null,
@@ -297,17 +365,81 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 }
 ```
 
+- **Default `/tmp` tmpfs**: Whenever `workDir != "/tmp"` and `homeDir != "/tmp"`, sessions automatically mount an ephemeral in-memory `/tmp` tmpfs (honoring `quota`, excluded from `snapshot_diff`, participating in `snapshot_rollback`, paired with default `TMPDIR=/tmp`). Declaring a mount at `"/tmp"` in `mounts` overrides it.
 - **Native L2 shell interpreters**: When `registerShellInterpreters` is `true` (default), `python3`/`python` execute via in-process Rust Monty and `node`/`qjs`/`js`/`ts`/`tsx` execute via in-process Rust QuickJS-NG directly through `CoreExecutor` / `nanocell-engine` native command dispatch (with live `BytePipe` streaming, shared `/usr/lib/nanocell` virtual stdlib, `NetworkPolicy`, PTC, and cancellation). To disable either interpreter process-wide across all sessions, include `"monty"` or `"quickjs"` in `RuntimeConfig.disabledWasm`.
 - **DevFS forward compatibility**: `NanocellSession` internally owns an independent `VirtualDeviceRegistry` seeded from `devices.randomSeed`. Standard POSIX devices (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/urandom`, `/dev/random`, `/dev/tty`, `/dev/stdin|stdout|stderr`, `/dev/fd/*`) and Bash `<(...)`/`>(...)` pipes work out of the box and respect explicit `/dev/*` rules in `fsPolicy`. Future custom device APIs can be added to `devices` or exported additively without breaking ABI v2.
 
-### 4.2 `SessionExecRequest` & `NanocellExecOutput.meta_json`
+### 4.3 `FsPolicyConfig` (`policy_json` in `nanocell_session_set_fs_policy`, `SessionConfig.fsPolicy`, `SessionExecRequest.fsPolicyOverride`)
+
+```json
+{
+  "defaultAccess": "deny",
+  "rules": [
+    { "prefix": "/work", "access": "rw" },
+    { "prefix": "/work/readonly", "access": "ro" },
+    { "prefix": "/work/browse", "access": "list" },
+    { "prefix": "/work/secrets", "access": "deny" },
+    { "prefix": "/dev/urandom", "access": "deny" }
+  ]
+}
+```
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `defaultAccess` | `"rw" \| "ro" \| "list" \| "deny"` | `"rw"` | Fallback access level when no rule prefix matches |
+| `rules` | `Array<{ prefix: string, access: "rw" \| "ro" \| "list" \| "deny" }>` | `[]` | Normalized path-prefix rules; **longest matching prefix wins** (exact match or child subpath) |
+
+**Access Level Semantics**:
+- `"rw"`: Full read, write, create, delete, and metadata access.
+- `"ro"`: Read file contents, list directories, and inspect metadata; all mutating operations fail with `NANOCELL_ERR_POLICY` (`EROFS`).
+- `"list"`: Browse-only — `stat`, `lstat`, `exists`, `list_dir`, `readlink`, and `realpath` are allowed; file content reads (`read`, `read_range`) and all mutations fail with `NANOCELL_ERR_POLICY` (`EACCES` / `EROFS`).
+- `"deny"`: Completely hidden and blocked (`exists` returns `0`; all other operations fail with `NANOCELL_ERR_POLICY` / `EACCES`).
+
+**Special Rules**:
+- **Auto read-only virtual layers**: Whenever `defaultAccess != "rw"` or `rules` is non-empty, `/usr/bin`, `/usr/lib/nanocell`, `<homeDir>/nanocell/tools`, and active user `virtualFiles` / `virtualHostDir` mounts are automatically granted `"ro"` unless an explicit rule targets that exact prefix.
+- **`/dev/*` policy rules**: Explicit rules whose prefix matches `/dev/...` are also enforced by L2's virtual device policy checker.
+- **Empty slice reset**: Passing `policy_json_len == 0` to `nanocell_session_set_fs_policy` resets to unrestricted `{ "defaultAccess": "rw", "rules": [] }`.
+
+### 4.4 `NetworkPolicy` (`policy_json` in `nanocell_session_set_network_policy`, `SessionConfig.networkPolicy`, `SessionExecRequest.networkPolicyOverride`)
+
+```json
+{
+  "allowNetwork": true,
+  "blockPrivateNetworks": true,
+  "defaultDeny": true,
+  "allowDomains": ["api.example.com", "*.github.com"],
+  "denyDomains": ["internal.github.com"],
+  "allowCidrs": ["203.0.113.0/24"],
+  "denyCidrs": ["203.0.113.42/32"],
+  "proxyUrl": "http://127.0.0.1:7890"
+}
+```
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `allowNetwork` | `boolean` | `true` | Master outbound HTTP/HTTPS switch (when `false`, all requests are blocked) |
+| `blockPrivateNetworks` | `boolean` | `true` | Blocks loopback, link-local, RFC 1918, ULA, CGNAT, and reserved IPv4/IPv6 ranges (including IPv4-mapped IPv6) |
+| `defaultDeny` | `boolean` | `false` | When `true`, blocks any destination not explicitly matched by `allowDomains` or `allowCidrs` |
+| `denyDomains` | `string[]` | `[]` | Denied domain patterns (highest priority) |
+| `allowDomains` | `string[]` | `[]` | Allowed domain patterns (overrides `blockPrivateNetworks` & `defaultDeny`, never overrides `denyDomains`/`denyCidrs`) |
+| `denyCidrs` | `string[]` | `[]` | Denied IPv4/IPv6 CIDR blocks or bare IPs (highest priority) |
+| `allowCidrs` | `string[]` | `[]` | Allowed IPv4/IPv6 CIDR blocks or bare IPs (overrides `blockPrivateNetworks` & `defaultDeny`, never overrides `denyCidrs`) |
+| `proxyUrl` | `string \| null` | `null` | Optional outbound HTTP/HTTPS proxy URL |
+
+**Pattern Syntax & Precedence**:
+- **Domain patterns**: Case-insensitive, trailing `.` ignored. Exact host (`"example.com"`) matches only that host; leading `*.` or `.` (`"*.example.com"` or `".example.com"`) matches both the apex domain and any subdomain.
+- **CIDR entries**: IPv4/IPv6 CIDR (`"192.0.2.0/24"`, `"2001:db8::/32"`) or bare IP (`"10.0.0.1"` → `/32`, `"2001:db8::1"` → `/128`).
+- **Evaluation order (highest to lowest)**: `allowNetwork == false` (deny) → `denyDomains` / `denyCidrs` (deny) → `allowDomains` / `allowCidrs` (allow) → `blockPrivateNetworks` (deny private/reserved IPs) → `defaultDeny` (deny if not allowlisted).
+- **Empty slice note**: Unlike `nanocell_session_set_fs_policy`, passing `policy_json_len == 0` to `nanocell_session_set_network_policy` returns `NANOCELL_ERR_INVALID_ARG`; pass `"{}"` to reset to defaults.
+
+### 4.5 `SessionExecRequest` & `NanocellExecOutput.meta_json`
 
 **Request (`req_json`)**:
 - `code`, `tier` (`"auto" | "ts" | "js" | "py" | "bash" | "l3"`), `args` (`string[]` forwarded to Bash `$1..$N` and L1 `argv`), `cwd`, `env`, `filename`
 - `timeoutMs` (`0` disables timeout, `null`/omitted defaults to `60000`), `memoryLimitBytes`, `maxOutputBytes`, `maxOpenHandles`
 - `atomic`, `rollbackOnNonZeroExit`, `captureOutput` (default `true`; set `false` when consuming purely via `on_output` stream callback)
-- `fsPolicyOverride` (optional `{ defaultAccess, rules }` applied zero-copy to this execution only)
-- `networkPolicyOverride` (optional `NetworkPolicy` applied to this execution only)
+- `fsPolicyOverride` (optional `FsPolicyConfig` per §4.3, applied zero-copy to this execution only)
+- `networkPolicyOverride` (optional `NetworkPolicy` per §4.4, applied to this execution only)
 - `quickjs`: `{ maxStackSizeBytes?, wrapAsyncIife? }`
 - `monty`: `{ maxRecursionDepth?, inputsJson? }`
 
@@ -318,7 +450,7 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 - `networkBlockedCount`, `networkBlockedTargets`
 - `escalationHint` (optional structured L1/L2 → L3 escalation diagnostic string)
 
-### 4.3 `MountSpec` (`nanocell_session_mount` & `SessionConfig.mounts[]`)
+### 4.6 `MountSpec` (`nanocell_session_mount` & `SessionConfig.mounts[]`)
 
 | `kind` | Required Fields | Optional Fields | Behavior |
 | :--- | :--- | :--- | :--- |
@@ -329,6 +461,67 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 | `"virtualHostDir"` | `guestPath`, `hostDir` | — | Attaches a read-only host directory as a **Virtual Mount** (e.g. external stdlib extensions under `/usr/lib/nanocell/ext/*`), excluded from snapshots, diffs, revisions, and GC |
 
 Reserved mount targets (`"/"`, `"/dev"`, `"/dev/*"`) are unconditionally rejected with `NANOCELL_ERR_INVALID_ARG`.
+
+### 4.7 `StagedToolSpec` & `StagedInvocation` (`nanocell_session_staged_*`)
+
+**`StagedToolSpec`** (elements of `specs` in `nanocell_session_staged_set_tools`):
+
+```json
+{
+  "name": "convert_media",
+  "namespace": "media",
+  "description": "Transcode an input media file into a target output path",
+  "parametersSchema": { "type": "object", "properties": { "src": { "type": "string" }, "dst": { "type": "string" } } },
+  "pathFields": [
+    { "field": "src", "role": "inputFile", "required": true },
+    { "field": "dst", "role": "outputFile", "required": true }
+  ],
+  "limits": {
+    "maxInputFileBytes": 52428800,
+    "maxTotalInputBytes": 104857600,
+    "maxOutputFileBytes": 52428800,
+    "maxTotalOutputBytes": 104857600,
+    "maxOutputFiles": 64,
+    "timeoutMs": 120000,
+    "maxConcurrent": 4
+  }
+}
+```
+
+- `pathFields[].role`: `"inputFile" | "inputDir" | "inputFileArray" | "outputFile" | "outputDir"` (`field` supports dot-notation for nested objects).
+- `StagedInvocation` passed to `NanocellStagedCallback`:
+  `{ "tool": string, "stagingDir": string, "stagedArgs": object, "inputMappings": Record<vfsPath, hostPath>, "outputMappings": Record<vfsPath, hostPath>, "timeoutMs": uint64 }`.
+
+### 4.8 `SessionAuditEvent` (`NanocellAuditCallback`)
+
+Every audit callback payload is a tagged UTF-8 camelCase JSON object (`"kind"` + Unix-epoch milliseconds `"ts"`):
+
+| `kind` | Fields |
+| :--- | :--- |
+| `"fs.denied"` | `ts`, `path`, `op`, `reason` |
+| `"exec.start"` | `ts`, `tier`, `cwd` |
+| `"exec.end"` | `ts`, `tier`, `exitCode`, `durationMs` |
+| `"exec.timeout"` | `ts`, `tier`, `timeoutMs`, `durationMs` |
+| `"exec.abort"` | `ts`, `tier`, `durationMs` |
+| `"tool.call"` | `ts`, `command`, `args`, `exitCode`, `durationMs` |
+| `"ptc.call"` | `ts`, `tool`, `ok`, `durationMs` |
+| `"mount.mounted"` | `ts`, `mountKind`, `guestPath`, `hostDir?`, `mode?` |
+| `"mount.unmounted"` | `ts`, `guestPath` |
+| `"network.blocked"` | `ts`, `tier`, `count`, `targets` |
+
+### 4.9 VFS, Snapshot & Overlay Return JSON Schemas
+
+| Type | Returned By | Exact JSON Fields |
+| :--- | :--- | :--- |
+| `VfsStat` | `vfs_stat` | `{ "ino", "type": "file"\|"dir"\|"symlink", "mode", "size", "uid", "gid", "nlink", "atimeMs", "mtimeMs", "ctimeMs", "rev" }` |
+| `VfsDirent` | `vfs_list_dir` | `{ "name", "type": "file"\|"dir"\|"symlink", "ino" }` |
+| `VfsChange` | `vfs_changes_since` | `{ "rev", "path", "op": "create"\|"modify"\|"delete"\|"chmod"\|"rename", "type": "file"\|"dir"\|"symlink", "mtimeMs" }` |
+| `SnapshotInfo` | `snapshot_create`, `snapshot_list` | `{ "id", "name": string\|null, "rev", "createdAt", "nodeCount" }` |
+| `DiffEntry` | `snapshot_diff`, `overlay_diff` | `{ "path", "kind": "added"\|"modified"\|"deleted", "type": "file"\|"dir"\|"symlink", "oldSize"?, "newSize"?, "oldHash"?, "newHash"? }` |
+| `CommitResult` | `overlay_commit` | `{ "added", "modified", "deleted" }` |
+| `GcResult` | `vfs_gc` | `{ "removedBlobs", "freedBytes" }` |
+| `AotLoadStats` | `runtime_register_wasip3_{file,bytes}` | `{ "name", "wasmBytes", "cwasmBytes", "cacheHit", "compileMs", "loadMs" }` |
+| `PtcUsageSnapshot` | `ptc_inspect` (`usageSnapshot`), `ptc_restore_usage` | `{ "seq", "entries": Record<catalogKey, { "totalCalls", "recentEma", "lastSeq" }> }` |
 
 ---
 

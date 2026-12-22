@@ -82,52 +82,76 @@ extern "C" {
 /** @brief Operation or execution tier is unsupported (e.g. overlay commit on `ro` mount, L3). */
 #define NANOCELL_ERR_NOT_SUPPORTED (-6)
 
-/** @brief Default VFS flag mask: Policy-Enforced Access with default behavior. */
+/**
+ * @brief Default VFS flag mask (`0x00`): Policy-Enforced Access with default behavior.
+ *
+ * VFS flags are combined via bitwise OR (`|`) and passed to the 17 flag-taking
+ * `nanocell_session_vfs_*` functions (`nanocell_session_vfs_seed` instead uses
+ * JSON `"privileged"`). Passing any unknown bit or any bit not listed in a
+ * function's allowed mask is strictly rejected with `NANOCELL_ERR_INVALID_ARG`.
+ */
 #define NANOCELL_VFS_FLAG_NONE 0u
 
 /**
- * @brief Bypass session `PolicyVfs` rules and policy denial auditing (Privileged Access).
+ * @brief Bit `0x01`: Bypass session `PolicyVfs` rules and policy denial auditing
+ *        (Privileged Access).
  *
- * Valid on all `nanocell_session_vfs_*` calls that accept `uint32_t flags`.
+ * Valid on all 17 `nanocell_session_vfs_*` functions that accept `uint32_t flags`.
  */
 #define NANOCELL_VFS_FLAG_PRIVILEGED (1u << 0)
 
 /**
- * @brief Auto-create parent directories (`vfs_write`, `vfs_mkdir`) or remove recursively (`vfs_remove`).
+ * @brief Bit `0x02`: Auto-create missing parent directories (`vfs_write`, `vfs_mkdir`,
+ *        `mkdir -p` semantics) or remove directories and their contents recursively
+ *        (`vfs_remove`, including with `NANOCELL_VFS_FLAG_DIR_ONLY`).
  */
 #define NANOCELL_VFS_FLAG_RECURSIVE (1u << 1)
 
 /**
- * @brief Append bytes to the end of the file instead of truncating (`vfs_write`).
+ * @brief Bit `0x04`: Append bytes to an existing file instead of truncating (`vfs_write`).
+ *
+ * If the target file does not yet exist, creates it (honoring `mode` and
+ * `NANOCELL_VFS_FLAG_RECURSIVE`). If the target file exists, appends in place
+ * without changing its existing mode.
  */
 #define NANOCELL_VFS_FLAG_APPEND (1u << 2)
 
 /**
- * @brief Ignore missing paths (`ENOENT`) instead of failing (`vfs_remove`).
+ * @brief Bit `0x08`: Ignore missing paths (`ENOENT`) and return `NANOCELL_OK` (`vfs_remove`).
+ *
+ * Works for general `rm`, `NANOCELL_VFS_FLAG_DIR_ONLY`, and `NANOCELL_VFS_FLAG_FILE_ONLY`.
  */
 #define NANOCELL_VFS_FLAG_FORCE (1u << 3)
 
 /**
- * @brief Do not follow the final symbolic link (`lstat` semantics on `vfs_stat`).
+ * @brief Bit `0x10`: Do not follow the final symbolic link (`lstat` semantics on `vfs_stat`).
  */
 #define NANOCELL_VFS_FLAG_NOFOLLOW (1u << 4)
 
 /**
- * @brief Remove directory targets only (`rmdir` semantics on `vfs_remove`).
+ * @brief Bit `0x20`: Remove directory targets only (`rmdir` semantics on `vfs_remove`).
  *
- * Mutually exclusive with `NANOCELL_VFS_FLAG_FILE_ONLY`.
+ * Fails with `ENOTDIR` on non-directories and `ENOTEMPTY` on non-empty directories
+ * unless combined with `NANOCELL_VFS_FLAG_RECURSIVE`. Mutually exclusive with
+ * `NANOCELL_VFS_FLAG_FILE_ONLY` (combining both returns `NANOCELL_ERR_INVALID_ARG`).
  */
 #define NANOCELL_VFS_FLAG_DIR_ONLY (1u << 5)
 
 /**
- * @brief Remove non-directory targets only (`unlink` semantics on `vfs_remove`).
+ * @brief Bit `0x40`: Remove non-directory targets only (`unlink` semantics on `vfs_remove`).
  *
- * Mutually exclusive with `NANOCELL_VFS_FLAG_DIR_ONLY`.
+ * Fails with `EISDIR` on directories. `NANOCELL_VFS_FLAG_RECURSIVE` has no effect.
+ * Mutually exclusive with `NANOCELL_VFS_FLAG_DIR_ONLY` (combining both returns
+ * `NANOCELL_ERR_INVALID_ARG`).
  */
 #define NANOCELL_VFS_FLAG_FILE_ONLY (1u << 6)
 
 /**
- * @brief Create a symbolic link instead of a hard link (`vfs_link`).
+ * @brief Bit `0x80`: Create a symbolic link instead of a hard link (`vfs_link`).
+ *
+ * With this flag, `target_ptr` is stored verbatim (non-empty, no NUL; may be
+ * relative or non-existent). Without this flag, `target_ptr` must refer to an
+ * existing regular file (relative paths resolve against `session.workDir`).
  */
 #define NANOCELL_VFS_FLAG_SYMLINK (1u << 7)
 
@@ -270,9 +294,19 @@ typedef void (*NanocellOutputCallback)(
  * @brief Real-time structured audit event callback registered via
  *        `nanocell_session_set_audit_handler`.
  *
- * Invoked synchronously on the thread emitting the event (`fs.denied`,
- * `exec.start`, `exec.end`, `exec.timeout`, `exec.abort`, `tool.call`,
- * `ptc.call`, `mount.mounted`, `mount.unmounted`, `network.blocked`).
+ * Invoked synchronously on the thread emitting the event. Every payload is a
+ * UTF-8 camelCase JSON object tagged by `"kind"` with Unix-epoch milliseconds `"ts"`:
+ * - `"fs.denied"`: `{ "kind", "ts", "path", "op", "reason" }`
+ * - `"exec.start"`: `{ "kind", "ts", "tier", "cwd" }`
+ * - `"exec.end"`: `{ "kind", "ts", "tier", "exitCode", "durationMs" }`
+ * - `"exec.timeout"`: `{ "kind", "ts", "tier", "timeoutMs", "durationMs" }`
+ * - `"exec.abort"`: `{ "kind", "ts", "tier", "durationMs" }`
+ * - `"tool.call"`: `{ "kind", "ts", "command", "args", "exitCode", "durationMs" }`
+ * - `"ptc.call"`: `{ "kind", "ts", "tool", "ok", "durationMs" }`
+ * - `"mount.mounted"`: `{ "kind", "ts", "mountKind", "guestPath", "hostDir"?, "mode"? }`
+ * - `"mount.unmounted"`: `{ "kind", "ts", "guestPath" }`
+ * - `"network.blocked"`: `{ "kind", "ts", "tier", "count", "targets" }`
+ *
  * Keep implementations fast and non-blocking; do NOT call
  * `nanocell_session_set_audit_handler`, `nanocell_session_destroy`, or trigger
  * recursive policy denials from inside this callback.
@@ -322,7 +356,8 @@ typedef void (*NanocellPtcCallback)(
  * `nanocell_reply_set_*`; leaving `reply_sink` unset produces a tool error.
  *
  * @param user_data            Opaque thread-safe caller context.
- * @param invocation_json_ptr  UTF-8 JSON serialized `StagedInvocation` (tool name, staged paths, limits, args).
+ * @param invocation_json_ptr  UTF-8 JSON `StagedInvocation`:
+ *                             `{ "tool": string, "stagingDir": string, "stagedArgs": object, "inputMappings": Record<vfsPath, hostPath>, "outputMappings": Record<vfsPath, hostPath>, "timeoutMs": uint64 }`.
  * @param invocation_json_len  Byte length of `invocation_json_ptr`.
  * @param cancel_token         Read-only cooperative cancellation token.
  * @param reply_sink           Reply sink populated via `nanocell_reply_set_*`.
@@ -593,9 +628,21 @@ int32_t nanocell_session_abort_all(const NanocellSessionHandle* session);
  *        rules on built-in virtual directories (`/usr/bin`, `/usr/lib/nanocell`,
  *        `<homeDir>/nanocell/tools`, and user virtual mounts).
  *
+ * JSON schema (`FsPolicyConfig`, camelCase):
+ * `{ "defaultAccess"?: "rw"|"ro"|"list"|"deny" (default "rw"), "rules"?: [{ "prefix": string, "access": "rw"|"ro"|"list"|"deny" }] }`.
+ *
+ * Evaluation rules:
+ * - Longest normalized path prefix wins (exact match or child subpath).
+ * - `"rw"`: full read/write/metadata access.
+ * - `"ro"`: read content, stat, and list allowed; writes fail with `NANOCELL_ERR_POLICY` (`EROFS`).
+ * - `"list"`: browse-only (`stat`/`lstat`/`exists`/`list_dir`/`readlink`/`realpath` allowed;
+ *   content reads and all writes fail with `NANOCELL_ERR_POLICY` / `EACCES` / `EROFS`).
+ * - `"deny"`: hidden and inaccessible (`exists` returns `0`; other calls fail with `NANOCELL_ERR_POLICY`).
+ * - Explicit rules targeting `/dev` paths also govern L2 virtual device access.
+ * - Passing an empty slice (`policy_json_len == 0`) resets to unrestricted `{ "defaultAccess": "rw", "rules": [] }`.
+ *
  * @param session          Live session handle.
- * @param policy_json_ptr  UTF-8 JSON `{ "defaultAccess": "rw"|"ro"|"list"|"deny", "rules": [{ "prefix": string, "access": "rw"|"ro"|"list"|"deny" }] }`.
- *                         Passing empty slice (`policy_json_len == 0`) resets to default unrestricted `rw`.
+ * @param policy_json_ptr  UTF-8 JSON `FsPolicyConfig` (`NULL` allowed when `policy_json_len == 0`).
  * @param policy_json_len  Byte length of `policy_json_ptr`.
  * @param out_error        Optional structured error output.
  * @return `NANOCELL_OK` on success, or negative `NANOCELL_ERR_*` status code.
@@ -610,8 +657,23 @@ int32_t nanocell_session_set_fs_policy(
 /**
  * @brief Hot-updates the session's outbound `NetworkPolicy` for subsequent executions.
  *
+ * JSON schema (`NetworkPolicy`, camelCase, all fields optional):
+ * `{ "allowNetwork"?: bool (default true), "blockPrivateNetworks"?: bool (default true), "defaultDeny"?: bool (default false), "denyCidrs"?: string[], "allowCidrs"?: string[], "denyDomains"?: string[], "allowDomains"?: string[], "proxyUrl"?: string|null }`.
+ *
+ * Rule syntax & precedence (highest to lowest):
+ * 1. `allowNetwork == false` blocks all outbound HTTP/HTTPS requests.
+ * 2. `denyDomains` / `denyCidrs` unconditionally block matching hosts/IPs.
+ * 3. `allowDomains` / `allowCidrs` allow matching hosts/IPs (overrides `blockPrivateNetworks` and `defaultDeny`, never overrides `deny*`).
+ * 4. `blockPrivateNetworks == true` blocks loopback, link-local, RFC 1918, ULA, CGNAT, and reserved IPv4/IPv6 ranges.
+ * 5. `defaultDeny == true` blocks any destination not matched by `allowDomains` or `allowCidrs`.
+ *
+ * Domain patterns accept exact hosts (`"example.com"`) or wildcard suffixes (`"*.example.com"` / `".example.com"`).
+ * CIDR entries accept IPv4/IPv6 CIDR notation (`"192.0.2.0/24"`, `"2001:db8::/32"`) or bare IPs (`"10.0.0.1"` -> `/32`).
+ * Unlike `nanocell_session_set_fs_policy`, an empty slice (`policy_json_len == 0`) is rejected with
+ * `NANOCELL_ERR_INVALID_ARG`; pass `"{}"` to reset to defaults.
+ *
  * @param session          Live session handle.
- * @param policy_json_ptr  UTF-8 JSON `NetworkPolicy`.
+ * @param policy_json_ptr  Non-empty UTF-8 JSON `NetworkPolicy`.
  * @param policy_json_len  Byte length of `policy_json_ptr`.
  * @param out_error        Optional structured error output.
  * @return `NANOCELL_OK` on success, or negative `NANOCELL_ERR_*` status code.
@@ -1048,13 +1110,18 @@ NanocellBuffer nanocell_session_vfs_read_range(
 /**
  * @brief Writes or appends raw bytes to a VFS file.
  *
+ * When `NANOCELL_VFS_FLAG_APPEND` is set: appends in place if the file exists
+ * (preserving its existing mode), or creates the file (honoring `mode` and
+ * `NANOCELL_VFS_FLAG_RECURSIVE`) if it does not exist. Disallowed flag bits
+ * return `NANOCELL_ERR_INVALID_ARG`.
+ *
  * @param session    Live session handle.
  * @param path_ptr   UTF-8 VFS file path.
  * @param path_len   Byte length of `path_ptr`.
  * @param data_ptr   Raw bytes to write (`NULL` allowed only when `data_len == 0`).
  * @param data_len   Byte length of `data_ptr`.
  * @param mode       POSIX permission bits (e.g. `0644`, `0755`), or `0` for default `0644`.
- * @param flags      Allowed: `PRIVILEGED | RECURSIVE | APPEND`.
+ * @param flags      Allowed: `NANOCELL_VFS_FLAG_NONE | NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_RECURSIVE | NANOCELL_VFS_FLAG_APPEND`.
  * @param out_error  Optional structured error output.
  * @return `NANOCELL_OK` on success, or negative `NANOCELL_ERR_*` status code.
  */
@@ -1124,7 +1191,7 @@ int32_t nanocell_session_vfs_truncate(
  * @param session    Live session handle.
  * @param path_ptr   UTF-8 VFS path.
  * @param path_len   Byte length of `path_ptr`.
- * @param flags      Allowed: `PRIVILEGED | NOFOLLOW`.
+ * @param flags      Allowed: `NANOCELL_VFS_FLAG_NONE | NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_NOFOLLOW`.
  * @param out_error  Optional structured error output.
  * @return Owned UTF-8 JSON `VfsStat` (`ino`, `type`, `mode`, `size`, `uid`, `gid`,
  *         `nlink`, `atimeMs`, `mtimeMs`, `ctimeMs`, `rev`) on success, or empty
@@ -1186,7 +1253,7 @@ NanocellBuffer nanocell_session_vfs_list_dir(
  * @param path_ptr   UTF-8 VFS directory path.
  * @param path_len   Byte length of `path_ptr`.
  * @param mode       POSIX permission bits (e.g. `0755`), or `0` for default `0755`.
- * @param flags      Allowed: `PRIVILEGED | RECURSIVE`.
+ * @param flags      Allowed: `NANOCELL_VFS_FLAG_NONE | NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_RECURSIVE`.
  * @param out_error  Optional structured error output.
  * @return `NANOCELL_OK` on success, or negative `NANOCELL_ERR_*` status code.
  */
@@ -1202,13 +1269,16 @@ int32_t nanocell_session_vfs_mkdir(
 /**
  * @brief Removes a file, symlink, or directory from the VFS.
  *
- * Combine `DIR_ONLY` for `rmdir` semantics or `FILE_ONLY` for `unlink` semantics
- * (mutually exclusive); omit both for general `rm` semantics.
+ * Combine `NANOCELL_VFS_FLAG_DIR_ONLY` for `rmdir` semantics (supports `RECURSIVE`
+ * and `FORCE`) or `NANOCELL_VFS_FLAG_FILE_ONLY` for `unlink` semantics (supports
+ * `FORCE`; `RECURSIVE` has no effect). Combining `DIR_ONLY | FILE_ONLY` or any
+ * disallowed flag bit returns `NANOCELL_ERR_INVALID_ARG`. Omit both for general
+ * `rm` semantics.
  *
  * @param session    Live session handle.
  * @param path_ptr   UTF-8 VFS path.
  * @param path_len   Byte length of `path_ptr`.
- * @param flags      Allowed: `PRIVILEGED | RECURSIVE | FORCE | DIR_ONLY | FILE_ONLY`.
+ * @param flags      Allowed: `NANOCELL_VFS_FLAG_NONE | NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_RECURSIVE | NANOCELL_VFS_FLAG_FORCE | NANOCELL_VFS_FLAG_DIR_ONLY | NANOCELL_VFS_FLAG_FILE_ONLY`.
  * @param out_error  Optional structured error output.
  * @return `NANOCELL_OK` on success, or negative `NANOCELL_ERR_*` status code.
  */
@@ -1311,11 +1381,12 @@ int32_t nanocell_session_vfs_utimes(
  * @brief Creates a hard link (default) or symbolic link (`NANOCELL_VFS_FLAG_SYMLINK`).
  *
  * @param session        Live session handle.
- * @param target_ptr     Existing file path (hard link) or raw symlink target string (symlink).
+ * @param target_ptr     Existing regular file path resolved against `session.workDir` (hard link)
+ *                       or raw non-empty symlink target string stored verbatim (`NANOCELL_VFS_FLAG_SYMLINK`).
  * @param target_len     Byte length of `target_ptr`.
  * @param link_path_ptr  UTF-8 path of the new link entry to create.
  * @param link_path_len  Byte length of `link_path_ptr`.
- * @param flags          Allowed: `PRIVILEGED | SYMLINK`.
+ * @param flags          Allowed: `NANOCELL_VFS_FLAG_NONE | NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_SYMLINK`.
  * @param out_error      Optional structured error output.
  * @return `NANOCELL_OK` on success, or negative `NANOCELL_ERR_*` status code.
  */
@@ -1602,6 +1673,9 @@ int32_t nanocell_session_ptc_set_handler(
  *
  * Request schema:
  * `{ "mode": "upsert"|"replace"|"remove"|"clear", "specs"?: StagedToolSpec[], "names"?: string[] }`.
+ *
+ * `StagedToolSpec` schema (camelCase):
+ * `{ "name": string, "namespace"?: string, "description"?: string, "parametersSchema"?: object, "pathFields"?: [{ "field": string, "role": "inputFile"|"inputDir"|"inputFileArray"|"outputFile"|"outputDir", "required"?: bool }], "limits"?: { "maxInputFileBytes"?: uint64, "maxTotalInputBytes"?: uint64, "maxOutputFileBytes"?: uint64, "maxTotalOutputBytes"?: uint64, "maxOutputFiles"?: usize, "timeoutMs"?: uint64, "maxConcurrent"?: usize } }`.
  *
  * @param session       Live session handle.
  * @param req_json_ptr  UTF-8 JSON request payload.
