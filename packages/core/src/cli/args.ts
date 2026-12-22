@@ -3,6 +3,8 @@ import type { HostMountMode, L3Backend, RequestedTier } from '../index.js';
 export interface ParsedCli {
   subcommand: string;
   sandbox?: string;
+  configPath?: string;
+  noConfig: boolean;
   file?: string;
   tier: RequestedTier;
   tierExplicit: boolean;
@@ -57,6 +59,8 @@ Mount / Pull / Swap Options:
   --rm <name>                              Delete a named sandbox (\`swap --rm <name>\`)
 
 Global Options:
+  -c, --config <path>                      Load config TOML (default: ./nanocell.toml or ~/.config/nanocell/config.toml)
+  --no-config                              Ignore auto-discovered config files
   --sandbox <name>                         Use a specific sandbox for this command (default: active)
   --json                                   Print structured JSON output
   -h, --help                               Show this help
@@ -72,17 +76,61 @@ Pipe Examples:
 
 export function parseArgs(argv: string[], version: string): ParsedCli {
   const args = argv.slice(2);
-  if (args.length === 0 || args[0] === '-h' || args[0] === '--help') {
+  if (args.length === 0) {
     printHelp(version);
     process.exit(0);
   }
-  if (args[0] === '-v' || args[0] === '--version') {
-    console.log(version);
+
+  let sandbox: string | undefined;
+  let configPath: string | undefined;
+  let noConfig = false;
+  let json = false;
+
+  // Support leading global flags before the subcommand (e.g. `nanocell -c my.toml exec ...`)
+  let subIdx = 0;
+  while (subIdx < args.length) {
+    const a = args[subIdx]!;
+    if (a === '-h' || a === '--help') {
+      printHelp(version);
+      process.exit(0);
+    }
+    if (a === '-v' || a === '--version') {
+      console.log(version);
+      process.exit(0);
+    }
+    if (a === '-c' || a === '--config') {
+      const v = args[++subIdx];
+      if (!v) throw new Error(`Missing path for ${a}`);
+      configPath = v;
+      subIdx++;
+      continue;
+    }
+    if (a === '--no-config') {
+      noConfig = true;
+      subIdx++;
+      continue;
+    }
+    if (a === '--sandbox') {
+      const v = args[++subIdx];
+      if (!v) throw new Error('Missing value for --sandbox');
+      sandbox = v;
+      subIdx++;
+      continue;
+    }
+    if (a === '--json') {
+      json = true;
+      subIdx++;
+      continue;
+    }
+    break;
+  }
+
+  if (subIdx >= args.length) {
+    printHelp(version);
     process.exit(0);
   }
 
-  const subcommand = args[0]!;
-  let sandbox: string | undefined;
+  const subcommand = args[subIdx]!;
   let file: string | undefined;
   let tier: RequestedTier = 'auto';
   let tierExplicit = false;
@@ -99,18 +147,23 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
   let timeoutMs: number | undefined;
   let memMiB: number | undefined;
   let atomic = false;
-  let json = false;
   let noL3 = process.env.NANOCELL_NO_L3 === '1';
   let l3Backend: L3Backend | undefined;
   const positional: string[] = [];
 
-  for (let i = 1; i < args.length; i++) {
+  for (let i = subIdx + 1; i < args.length; i++) {
     const a = args[i]!;
     if (a === '--') {
       positional.push(...args.slice(i + 1));
       break;
     }
-    if (a === '--sandbox') {
+    if (a === '-c' || a === '--config') {
+      const v = args[++i];
+      if (!v) throw new Error(`Missing path for ${a}`);
+      configPath = v;
+    } else if (a === '--no-config') {
+      noConfig = true;
+    } else if (a === '--sandbox') {
       const v = args[++i];
       if (!v) throw new Error('Missing value for --sandbox');
       sandbox = v;
@@ -178,6 +231,8 @@ export function parseArgs(argv: string[], version: string): ParsedCli {
   return {
     subcommand,
     sandbox,
+    configPath,
+    noConfig,
     file,
     tier,
     tierExplicit,
