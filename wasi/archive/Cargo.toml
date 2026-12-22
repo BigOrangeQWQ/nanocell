@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "nanocell-archive"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust WASI 0.3 universal multicall archive CLI (tar, 7z, zstd, xz, bzip2, ouch, unar, lsar) for Nanocell"
+
+[dependencies]
+nanocell-wasi-init-cwd = { path = "../init-cwd" }
+tar = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+bzip2 = "0.6"
+ruzstd = "0.9"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "encoder", "xz"] }
+sevenz-rust2 = { version = "0.29", default-features = false, features = ["aes256", "bzip2", "compress", "deflate", "ppmd", "util"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "bzip2", "aes-crypto", "lzma", "xz"] }
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

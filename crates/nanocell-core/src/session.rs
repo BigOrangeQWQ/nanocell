@@ -308,6 +308,7 @@ impl NanocellRuntime {
             audit_sink,
             work_dir,
             home_dir,
+            timezone: config.timezone,
             ptc_tools_dir,
             register_shell_interpreters: config.register_shell_interpreters,
             network_policy: RwLock::new(Arc::new(config.network_policy)),
@@ -383,6 +384,7 @@ pub struct NanocellSession {
     audit_sink: SharedAuditSink,
     work_dir: String,
     home_dir: String,
+    timezone: Option<String>,
     ptc_tools_dir: String,
     register_shell_interpreters: bool,
     network_policy: RwLock<Arc<NetworkPolicy>>,
@@ -1225,6 +1227,11 @@ impl NanocellSession {
         exec_env
             .entry("TMPDIR".to_string())
             .or_insert_with(|| "/tmp".to_string());
+        if let Some(ref tz) = self.timezone {
+            exec_env
+                .entry("TZ".to_string())
+                .or_insert_with(|| tz.clone());
+        }
 
         let tier_label = match req.tier {
             ExecTier::Ts => "ts",

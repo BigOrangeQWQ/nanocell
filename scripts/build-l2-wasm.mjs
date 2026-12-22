@@ -39,12 +39,12 @@ const COMPONENTS = {
     builtPath: 'wasi/jaq/target/wasm32-wasip3/release/nanocell-jaq.wasm',
     inRepoDefault: true,
   },
-  tar: {
-    outputName: 'tar.wasm',
-    manifestPath: 'wasi/tar/Cargo.toml',
+  archive: {
+    outputName: 'archive.wasm',
+    manifestPath: 'wasi/archive/Cargo.toml',
     extraCargoArgs: [],
     rustflags: null,
-    builtPath: 'wasi/tar/target/wasm32-wasip3/release/nanocell-tar.wasm',
+    builtPath: 'wasi/archive/target/wasm32-wasip3/release/nanocell-archive.wasm',
     inRepoDefault: true,
   },
   strings: {

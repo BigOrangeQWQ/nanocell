@@ -35,7 +35,7 @@ pub const DEFAULT_TOOLBOX_WASM_FILES: &[&str] = &[
     "awk-rs.wasm",
     "jaq.wasm",
     "find.wasm",
-    "tar.wasm",
+    "archive.wasm",
     "strings.wasm",
     "curl.wasm",
     "git.wasm",
@@ -57,15 +57,17 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
 
 /// Engine-native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity).
 pub const L2_NATIVE_BUILTIN_COMMANDS: &[&str] = &[
-    "bash", "brush", "chmod", "column", "df", "du", "env", "file", "grep", "gunzip", "gzip",
-    "mktemp", "nl", "pwd", "readlink", "realpath", "rev", "sh", "stat", "tree", "unzip", "wc",
-    "which", "xargs", "xxd", "zcat", "zip",
+    "bash", "bc", "brush", "cal", "chmod", "column", "dadd", "date", "ddiff", "df", "dos2unix",
+    "du", "env", "file", "grep", "gron", "gunzip", "gzip", "iconv", "jo", "mktemp", "nl", "patch",
+    "pwd", "readlink", "realpath", "rev", "sh", "sqlite3", "stat", "tree", "unix2dos", "unzip",
+    "wc", "which", "xargs", "xxd", "zcat", "zip",
 ];
 
 /// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
 pub const L2_WASM_TOOLBOX_COMMANDS: &[&str] = &[
-    "awk", "cmp", "curl", "diff", "find", "git", "jaq", "jq", "rg", "sed", "strings", "tar",
-    "wget", "xh", "http", "https",
+    "7z", "7za", "awk", "bunzip2", "bzcat", "bzip2", "cmp", "curl", "diff", "find", "git", "http",
+    "https", "jaq", "jq", "lsar", "ouch", "rg", "sed", "strings", "tar", "tomlq", "unar", "unxz",
+    "unzstd", "wget", "xh", "xq", "xz", "xzcat", "yq", "zstd", "zstdcat",
 ];
 
 /// Sorted deduplicated union of all default L2 toolbox commands.
@@ -722,6 +724,18 @@ impl EngineRegistry {
             ("xxd", NativeBuiltinKind::Xxd),
             ("zip", NativeBuiltinKind::Zip),
             ("unzip", NativeBuiltinKind::Unzip),
+            ("date", NativeBuiltinKind::Date),
+            ("cal", NativeBuiltinKind::Cal),
+            ("dadd", NativeBuiltinKind::Dadd),
+            ("ddiff", NativeBuiltinKind::Ddiff),
+            ("iconv", NativeBuiltinKind::Iconv),
+            ("dos2unix", NativeBuiltinKind::Dos2Unix),
+            ("unix2dos", NativeBuiltinKind::Unix2Dos),
+            ("jo", NativeBuiltinKind::Jo),
+            ("gron", NativeBuiltinKind::Gron),
+            ("patch", NativeBuiltinKind::Patch),
+            ("bc", NativeBuiltinKind::Bc),
+            ("sqlite3", NativeBuiltinKind::Sqlite3),
             ("pwd", NativeBuiltinKind::Pwd),
             ("readlink", NativeBuiltinKind::Readlink),
             ("realpath", NativeBuiltinKind::Realpath),
@@ -795,11 +809,11 @@ impl EngineRegistry {
             });
         }
 
-        // 6. jaq (`jq` + `jaq`)
+        // 6. jaq (`jq` + `jaq` + `yq` + `tomlq` + `xq`)
         let jaq_path = wasm_dir.join("jaq.wasm");
         if !off("jaq.wasm") && jaq_path.exists() {
             let pre = self.make_lazy_child_pre("jaq", jaq_path);
-            for cmd in ["jq", "jaq"] {
+            for cmd in ["jq", "jaq", "yq", "tomlq", "xq"] {
                 g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
                     pre: Arc::clone(&pre),
                     argv_prefix: vec![cmd.to_string()],
@@ -819,15 +833,20 @@ impl EngineRegistry {
             });
         }
 
-        // 8. nanocell-tar
-        let tar_path = wasm_dir.join("tar.wasm");
-        if !off("tar.wasm") && tar_path.exists() {
-            let pre = self.make_lazy_child_pre("nanocell-tar", tar_path);
-            g.entry("tar".to_string()).or_insert(BinarySpec::Direct {
-                pre,
-                argv_prefix: vec!["tar".to_string()],
-                component_name: "nanocell-tar".to_string(),
-            });
+        // 8. nanocell-archive (multicall: tar, 7z/7za, zstd/unzstd/zstdcat, xz/unxz/xzcat, bzip2/bunzip2/bzcat, ouch, unar, lsar)
+        let archive_path = wasm_dir.join("archive.wasm");
+        if !off("archive.wasm") && archive_path.exists() {
+            let pre = self.make_lazy_child_pre("nanocell-archive", archive_path);
+            for cmd in [
+                "tar", "7z", "7za", "zstd", "unzstd", "zstdcat", "xz", "unxz", "xzcat", "bzip2",
+                "bunzip2", "bzcat", "ouch", "unar", "lsar",
+            ] {
+                g.entry(cmd.to_string()).or_insert_with(|| BinarySpec::Direct {
+                    pre: Arc::clone(&pre),
+                    argv_prefix: vec![cmd.to_string()],
+                    component_name: "nanocell-archive".to_string(),
+                });
+            }
         }
 
         // 9. nanocell-strings

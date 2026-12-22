@@ -41,6 +41,18 @@ pub enum NativeBuiltinKind {
     Xxd,
     Zip,
     Unzip,
+    Date,
+    Cal,
+    Dadd,
+    Ddiff,
+    Iconv,
+    Dos2Unix,
+    Unix2Dos,
+    Jo,
+    Gron,
+    Patch,
+    Bc,
+    Sqlite3,
     Pwd,
     Readlink,
     Realpath,
@@ -165,6 +177,64 @@ pub async fn run_native_builtin(
         }
         NativeBuiltinKind::Unzip => {
             crate::builtins_zip::run_unzip(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Date => {
+            crate::builtins_time::run_date(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Cal => {
+            crate::builtins_time::run_cal(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Dadd => {
+            crate::builtins_time::run_dadd(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Ddiff => {
+            crate::builtins_time::run_ddiff(ctx, args, &stdout_pipe, &stderr_pipe).await
+        }
+        NativeBuiltinKind::Iconv => {
+            crate::builtins_text_util::run_iconv(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
+                .await
+        }
+        NativeBuiltinKind::Dos2Unix => {
+            crate::builtins_text_util::run_line_ending_conv(
+                false,
+                ctx,
+                args,
+                &stdin_pipe,
+                &stdout_pipe,
+                &stderr_pipe,
+            )
+            .await
+        }
+        NativeBuiltinKind::Unix2Dos => {
+            crate::builtins_text_util::run_line_ending_conv(
+                true,
+                ctx,
+                args,
+                &stdin_pipe,
+                &stdout_pipe,
+                &stderr_pipe,
+            )
+            .await
+        }
+        NativeBuiltinKind::Jo => {
+            crate::builtins_text_util::run_jo(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
+                .await
+        }
+        NativeBuiltinKind::Gron => {
+            crate::builtins_text_util::run_gron(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
+                .await
+        }
+        NativeBuiltinKind::Patch => {
+            crate::builtins_patch_bc::run_patch(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
+                .await
+        }
+        NativeBuiltinKind::Bc => {
+            crate::builtins_patch_bc::run_bc(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
+                .await
+        }
+        NativeBuiltinKind::Sqlite3 => {
+            crate::builtins_sqlite::run_sqlite3(ctx, args, &stdin_pipe, &stdout_pipe, &stderr_pipe)
+                .await
         }
         NativeBuiltinKind::Pwd => run_pwd(ctx, args, &stdout_pipe, &stderr_pipe).await,
         NativeBuiltinKind::Readlink => run_readlink(ctx, args, &stdout_pipe, &stderr_pipe).await,
