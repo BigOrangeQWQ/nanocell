@@ -111,10 +111,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/BigOrangeQWQ/nanocell.git",
+    "url": "https://github.com/nanocell-labs/nanocell.git",
     "directory": "harnesses/dsh"
   },
-  "homepage": "https://github.com/BigOrangeQWQ/nanocell#readme",
+  "homepage": "https://github.com/nanocell-labs/nanocell#readme",
   "publishConfig": {
     "access": "public"
   }
