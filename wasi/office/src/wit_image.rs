@@ -14,6 +14,10 @@ crate::impl_wit_from!(crate::img::ImageInfo => wit::ImageInfo | i {
     format, width, height, color_type, bytes: i.bytes as u64,
 });
 
+crate::impl_wit_from!(crate::img::BarcodeResult => wit::BarcodeResult | b {
+    format, text,
+});
+
 #[cfg(target_os = "wasi")]
 impl wit::Guest for ImageWitComponent {
     async fn info(path: String) -> Result<wit::ImageInfo, String> {
@@ -58,5 +62,10 @@ impl wit::Guest for ImageWitComponent {
             crate::img::generate_qr_svg(&text, dim)?.into_bytes()
         };
         wit_write_len(&output, &bytes)
+    }
+
+    async fn decode_barcodes(path: String) -> Result<Vec<wit::BarcodeResult>, String> {
+        let results = crate::img::decode_barcodes_from_bytes(&wit_read(&path)?)?;
+        Ok(results.into_iter().map(Into::into).collect())
     }
 }

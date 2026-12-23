@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat};
@@ -6,6 +6,11 @@ use lexopt::prelude::*;
 use lopdf::{Document, Object, dictionary};
 use qrcode::QrCode;
 use qrcode::render::svg as qr_svg;
+use rxing::common::HybridBinarizer;
+use rxing::multi::{GenericMultipleBarcodeReader, MultipleBarcodeReader};
+use rxing::{
+    BarcodeFormat, BinaryBitmap, DecodeHints, MultiFormatReader, RGBLuminanceSource, Reader,
+};
 use serde::Serialize;
 
 use crate::util::{
@@ -21,6 +26,93 @@ pub struct ImageInfo {
     pub height: u32,
     pub color_type: String,
     pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarcodeResult {
+    pub format: String,
+    pub text: String,
+}
+
+fn zbar_format_name(fmt: BarcodeFormat) -> String {
+    match fmt {
+        BarcodeFormat::QR_CODE => "QR-Code".to_string(),
+        BarcodeFormat::CODE_128 => "CODE-128".to_string(),
+        BarcodeFormat::CODE_39 => "CODE-39".to_string(),
+        BarcodeFormat::CODE_93 => "CODE-93".to_string(),
+        BarcodeFormat::EAN_13 => "EAN-13".to_string(),
+        BarcodeFormat::EAN_8 => "EAN-8".to_string(),
+        BarcodeFormat::UPC_A => "UPC-A".to_string(),
+        BarcodeFormat::UPC_E => "UPC-E".to_string(),
+        BarcodeFormat::ITF => "I2/5".to_string(),
+        BarcodeFormat::CODABAR => "CODABAR".to_string(),
+        BarcodeFormat::DATA_MATRIX => "DATA-MATRIX".to_string(),
+        BarcodeFormat::PDF_417 => "PDF-417".to_string(),
+        BarcodeFormat::AZTEC => "AZTEC".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+pub fn decode_barcodes_from_bytes(bytes: &[u8]) -> Result<Vec<BarcodeResult>, String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("failed to decode image for barcode scan: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut pixels = Vec::with_capacity((w as usize).saturating_mul(h as usize));
+    for px in rgba.pixels() {
+        let [r, g, b, a] = px.0;
+        // Alpha-composite onto white so transparent PNG QR codes decode cleanly.
+        let alpha = a as u32;
+        let inv = 255 - alpha;
+        let rr = (r as u32 * alpha + 255 * inv) / 255;
+        let gg = (g as u32 * alpha + 255 * inv) / 255;
+        let bb = (b as u32 * alpha + 255 * inv) / 255;
+        pixels.push((rr << 16) | (gg << 8) | bb);
+    }
+
+    let hints = DecodeHints {
+        TryHarder: Some(true),
+        AlsoInverted: Some(true),
+        ..Default::default()
+    };
+
+    let mut found: Vec<BarcodeResult> = Vec::new();
+    let push_unique = |out: &mut Vec<BarcodeResult>, fmt: BarcodeFormat, text: String| {
+        let item = BarcodeResult {
+            format: zbar_format_name(fmt),
+            text,
+        };
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    };
+
+    if let Ok(src) =
+        RGBLuminanceSource::new_with_width_height_pixels(w as usize, h as usize, &pixels)
+    {
+        let mut bitmap = BinaryBitmap::new(HybridBinarizer::new(src));
+        let mut multi = GenericMultipleBarcodeReader::new(MultiFormatReader::default());
+        if let Ok(results) = multi.decode_multiple_with_hints(&mut bitmap, &hints) {
+            for r in results {
+                push_unique(&mut found, *r.getBarcodeFormat(), r.getText().to_string());
+            }
+        }
+    }
+
+    if found.is_empty() {
+        if let Ok(src) =
+            RGBLuminanceSource::new_with_width_height_pixels(w as usize, h as usize, &pixels)
+        {
+            let mut bitmap = BinaryBitmap::new(HybridBinarizer::new(src));
+            let mut single = MultiFormatReader::default();
+            if let Ok(r) = single.decode_with_hints(&mut bitmap, &hints) {
+                push_unique(&mut found, *r.getBarcodeFormat(), r.getText().to_string());
+            }
+        }
+    }
+
+    Ok(found)
 }
 
 fn format_name(fmt: ImageFormat) -> &'static str {
@@ -242,8 +334,9 @@ const HELP_TEXT: &str = "Usage: img <subcommand> [options]\n\n\
          \x20 convert <in> -o <out.png|jpg|webp|bmp> [--quality 85]\n\
          \x20 rotate  <in> -o <out> --angle <90|180|270> [--quality 85]\n\
          \x20 to-pdf  <img1> <img2>... -o <out.pdf>\n\
-         \x20 qr      <text> -o <out.svg|out.png> [--size 256]\n\n\
-         Aliases: img2pdf <img1>... -o <out.pdf>, qr <text> -o <out.svg|out.png>\n";
+         \x20 qr      [encode|decode] <text|file> [-o <out.svg|out.png>] [--size 256] [--raw] [--json]\n\
+         \x20 scan    <img1> [<img2>...] [--raw] [--json]\n\n\
+         Aliases: img2pdf, qr, qrcode, qrencode, zbarimg\n";
 
 pub fn print_help() {
     let _ = write_text_output(None, HELP_TEXT);
@@ -324,6 +417,7 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
         }
         "to-pdf" | "img2pdf" => run_img2pdf(&args[1..]),
         "qr" => run_qr(&args[1..]),
+        "scan" | "zbarimg" => run_zbarimg(&args[1..]),
         other => Err(format!("img: unknown subcommand '{other}'")),
     }
 }
@@ -339,12 +433,15 @@ pub fn run_img2pdf(args: &[String]) -> Result<i32, String> {
 }
 
 pub fn run_qr(args: &[String]) -> Result<i32, String> {
+    if args.first().map(|s| s.as_str()) == Some("decode") {
+        return run_zbarimg(&args[1..]);
+    }
     let rest = if args.first().map(|s| s.as_str()) == Some("encode") {
         &args[1..]
     } else {
         args
     };
-    crate::parse_cli!(rest, "qr", help: "Usage: qr <text> [-o <out.svg|out.png>] [--size 256]\n",
+    crate::parse_cli!(rest, "qr", help: "Usage: qr [encode] <text> [-o <out.svg|out.png>] [--size 256]\n       qr decode <img_file> [--raw] [--json]\n",
         pos payload: req("missing text payload to encode"),
         opt Short('o') | Long("output") => out_path: opt,
         opt Long("size") => size: parse(u32) = 256,
@@ -357,5 +454,83 @@ pub fn run_qr(args: &[String]) -> Result<i32, String> {
             write_text_output(other, &generate_qr_svg(&payload, size)?)?;
         }
     }
+    Ok(0)
+}
+
+pub fn run_qrencode(args: &[String]) -> Result<i32, String> {
+    crate::parse_cli!(args, "qrencode", help: "Usage: qrencode -o <out.png|out.svg> [-t PNG|SVG] [-s <module_size>] [<text>]\n",
+        pos payload: opt,
+        opt Short('o') | Long("output") => out_path: opt,
+        opt Short('t') | Long("type") => fmt: lower = "png",
+        opt Short('s') | Long("size") => module_size: parse(u32) = 6,
+        opt Short('m') | Long("margin") => _margin: opt,
+        opt Short('l') | Long("level") => _level: opt,
+        opt Short('d') | Long("dpi") => _dpi: opt,
+    );
+    let text = match payload {
+        Some(t) => t,
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("qrencode: read stdin: {e}"))?;
+            buf.trim_end_matches(['\r', '\n']).to_string()
+        }
+    };
+    if text.is_empty() {
+        return Err("qrencode: missing text payload".to_string());
+    }
+    let dim = module_size.saturating_mul(40).clamp(128, 2048);
+    let want_svg = fmt == "svg"
+        || out_path
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().ends_with(".svg"));
+    if want_svg {
+        write_text_output(out_path.as_deref(), &generate_qr_svg(&text, dim)?)?;
+    } else {
+        write_bytes_output(out_path.as_deref(), &generate_qr_png(&text, dim)?)?;
+    }
+    Ok(0)
+}
+
+pub fn run_zbarimg(args: &[String]) -> Result<i32, String> {
+    crate::parse_cli!(args, "zbarimg", help: "Usage: zbarimg [-q|--quiet] [--raw] [--json] <image>...\n",
+        pos inputs: multi("missing input image file(s)"),
+        flag Short('q') | Long("quiet") => quiet,
+        flag Long("raw") => raw,
+        flag Long("json") => json,
+        flag Long("nodisplay") | Short('d') | Long("display") | Short('1') | Long("oneshot") => _ignored,
+        opt Short('S') | Long("set") => _set: multi,
+    );
+    let _ = quiet;
+    let mut all_results: Vec<BarcodeResult> = Vec::new();
+    for path in &inputs {
+        let bytes = read_input_bytes(path)?;
+        let decoded = decode_barcodes_from_bytes(&bytes)?;
+        all_results.extend(decoded);
+    }
+
+    if json {
+        write_json_output(None, &all_results)?;
+        return Ok(if all_results.is_empty() { 4 } else { 0 });
+    }
+
+    if all_results.is_empty() {
+        return Ok(4);
+    }
+
+    let mut out = String::new();
+    for item in &all_results {
+        if raw {
+            out.push_str(&item.text);
+            out.push('\n');
+        } else {
+            out.push_str(&item.format);
+            out.push(':');
+            out.push_str(&item.text);
+            out.push('\n');
+        }
+    }
+    write_text_output(None, &out)?;
     Ok(0)
 }

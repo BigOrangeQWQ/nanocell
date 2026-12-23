@@ -76,8 +76,8 @@ commands = ["xlsx"]
     const officeManifest = loadToolboxManifest(OFFICE_PKG_DIR);
     expect(officeManifest.id).toBe('office');
     expect(officeManifest.abi).toBe('wasip3');
-    expect(officeManifest.components).toHaveLength(9);
-    expect(officeManifest.presets.docs).toEqual(['docx', 'pptx', 'pdf', 'office']);
+    expect(officeManifest.components).toHaveLength(11);
+    expect(officeManifest.presets.docs).toEqual(['docx', 'pptx', 'pdf', 'office', 'render']);
 
     const typstManifest = loadToolboxManifest(TYPST_PKG_DIR);
     expect(typstManifest.id).toBe('typst');

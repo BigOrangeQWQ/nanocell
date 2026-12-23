@@ -40,6 +40,8 @@ const COMPONENTS = [
   { id: 'ical', bin: 'ical', features: 'ical', outputFile: 'ical.wasm' },
   { id: 'chart', bin: 'chart', features: 'chart', outputFile: 'chart.wasm' },
   { id: 'image', bin: 'image', features: 'img', outputFile: 'image.wasm' },
+  { id: 'render', bin: 'render', features: 'render', outputFile: 'render.wasm' },
+  { id: 'diagram', bin: 'diagram', features: 'diagram', outputFile: 'diagram.wasm' },
 ];
 
 function verifyWasmBinary(filePath) {
@@ -93,7 +95,7 @@ for (let i = 0; i < argv.length; i++) {
     destDir = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/build-wasm.mjs [--component <excel|docx|pptx|pdf|office|email|ical|chart|image>] [--minify] [--verify-only] [--toolchain <nightly>] [--out-dir <dir>]'
+      'Usage: node scripts/build-wasm.mjs [--component <excel|docx|pptx|pdf|office|email|ical|chart|image|render|diagram>] [--minify] [--verify-only] [--toolchain <nightly>] [--out-dir <dir>]'
     );
     process.exit(0);
   } else {

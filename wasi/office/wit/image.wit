@@ -1,6 +1,6 @@
 package nanocell:office@0.1.0;
 
-/// Office image utilities (inspect, resize, crop, format conversion with EXIF stripping, images-to-PDF, and QR generation).
+/// Office image utilities (inspect, resize, crop, format conversion with EXIF stripping, images-to-PDF, QR generation, and 1D/2D barcode decoding).
 interface image {
     record image-info {
         format: string,
@@ -8,6 +8,11 @@ interface image {
         height: u32,
         color-type: string,
         bytes: u64,
+    }
+
+    record barcode-result {
+        format: string,
+        text: string,
     }
 
     /// Inspect format, dimensions, color type, and size of a PNG/JPEG/WebP/GIF/BMP file in VFS.
@@ -31,6 +36,9 @@ interface image {
 
     /// Generate a QR code in SVG (or PNG if output ends with .png) and write to output path in VFS.
     generate-qr: async func(text: string, output: string, size: option<u32>) -> result<u64, string>;
+
+    /// Decode all 1D/2D barcodes and QR codes (QR, Code128, Code39, EAN-13/8, UPC, DataMatrix, PDF417, Aztec) from an image file in VFS.
+    decode-barcodes: async func(path: string) -> result<list<barcode-result>, string>;
 }
 
 world image-exports {

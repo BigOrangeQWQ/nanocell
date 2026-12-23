@@ -36,6 +36,11 @@
   - 新增 `BinarySpec::TimeoutBuiltin`（`timeout`），基于 `lexopt` 解析 GNU coreutils 选项（`-s`/`--signal`、`-k`/`--kill-after`、`--preserve-status`、`--foreground`、`-v`/`--verbose`），支持 `0`/`inf` 禁用超时、VFS shebang 脚本调用，向嵌套子 Shell 及内置 QuickJS/Monty 桥接传递收紧后的截止时间并精确对齐 GNU 退出码（超时 `124`、`--preserve-status` 返回 `128+信号`、参数错误 `125`、命令不存在 `127`）。
   - 将 `sleep` 从 `coreutils.wasm` 升格为引擎原生异步 Rust 内建命令（`crates/nanocell-engine/src/builtins_time.rs`），与 `timeout` 复用同一套 GNU 时长解析器（支持 `s`/`m`/`h`/`d`、小数、多参数累加与 `inf`/`infinity`），实现零 Wasm 实例化开销并可在 `timeout` / `AbortSignal` 取消时瞬时释放。
 
+- **在 `@nanocell/toolbox-office` 新增纯 Rust PDF/SVG 光栅化、Mermaid/Graphviz 架构图渲染与 1D/2D 条码解码（`render.wasm`、`diagram.wasm`、`image.wasm`）**：
+  - 新增双导出组件 `render.wasm`（`nanocell:office/render@0.1.0`），提供主流 CLI **`pdftoppm`**（基于纯 Rust `hayro` 将 PDF 渲染为 PNG/JPEG，支持 `-png`/`-jpeg`/`-r`/`-f`/`-l`/`-singlefile`/`-scale-to`/`-transp` 与 `--font-path`）及 **`rsvg-convert`** / **`resvg`**（基于 `resvg` + 内置 DejaVu 字体与 VFS `--font-path`），零浏览器即可形成多模态排版视觉自检闭环。
+  - 新增双导出组件 `diagram.wasm`（`nanocell:office/diagram@0.1.0`），提供 **`mmdc`**（`mmdr`/`mermaid`，基于 `mermaid-rs-renderer` 支持 23 类 Mermaid 图表）与 **`dot`**（`neato`/`fdp`/`sfdp`/`twopi`/`circo`，基于纯 Rust Graphviz 16 移植 `graphviz-pure`），支持直接输出 SVG、JSON 或光栅 PNG。
+  - 扩展 `image.wasm`（`nanocell:office/image@0.1.0`），基于 `rxing` 新增 1D/2D 条形码与二维码解码（`zbarimg`、`qr decode`、`img scan` 及 WIT PTC `decode-barcodes`）并兼容 `qrencode` 别名；更新预设组合（`docs` 纳入 `render`，`media` 纳入 `render` 与 `diagram`）。
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:

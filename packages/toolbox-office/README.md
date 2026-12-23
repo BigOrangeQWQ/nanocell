@@ -1,6 +1,6 @@
 # `@nanocell/toolbox-office`
 
-Optional WASI 0.3 (`wasm32-wasip3`) dual-export (Bash CLI + WIT PTC) Office, PDF, Email, Calendar, Chart & Image toolbox for Nanocell, packaged as 9 independent per-domain `.wasm` components:
+Optional WASI 0.3 (`wasm32-wasip3`) dual-export (Bash CLI + WIT PTC) Office, PDF, Email, Calendar, Chart, Image, Rasterizer & Diagram toolbox for Nanocell, packaged as 11 independent per-domain `.wasm` components:
 
 | Component | Commands & Aliases | WIT PTC Interface | Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -12,7 +12,9 @@ Optional WASI 0.3 (`wasm32-wasip3`) dual-export (Bash CLI + WIT PTC) Office, PDF
 | **`email.wasm`** | `email`, `eml2md`, `msg2md` | `nanocell:office/email@0.1.0` | Parse RFC 5322 `.eml` (MIME/Base64/QP/RFC 2047) & Outlook `.msg` (CFB); extract attachments; convert to Markdown; create `.eml` drafts |
 | **`ical.wasm`** | `ical`, `vcf`, `vcard` | `nanocell:office/ical@0.1.0` | Parse/create `.ics` calendar events & detect overlapping conflicts; parse/deduplicate `.vcf` contacts & export CSV/JSON |
 | **`chart.wasm`** | `chart` | `nanocell:office/chart@0.1.0` | Generate crisp SVG charts (`bar`, `hbar`, `line`, `pie`, `donut`, `gantt`) from CSV/JSON or typed series |
-| **`image.wasm`** | `img`, `img2pdf`, `qr`, `qrcode` | `nanocell:office/image@0.1.0` | Inspect, resize, crop, rotate, convert PNG/JPEG/WebP/GIF/BMP (stripping EXIF); combine images to PDF (`img2pdf`); generate SVG/PNG QR codes (`qr`) |
+| **`image.wasm`** | `img`, `img2pdf`, `qr`, `qrcode`, `qrencode`, `zbarimg` | `nanocell:office/image@0.1.0` | Inspect, resize, crop, rotate, convert PNG/JPEG/WebP/GIF/BMP (stripping EXIF); combine images to PDF (`img2pdf`); generate SVG/PNG QR codes (`qr`/`qrencode`); decode 1D/2D barcodes & QR codes (`zbarimg`/`qr decode`) |
+| **`render.wasm`** | `pdftoppm`, `rsvg-convert`, `resvg` | `nanocell:office/render@0.1.0` | Pure-Rust PDF page rasterization (`hayro` -> PNG/JPEG via `pdftoppm`) and SVG rasterization (`resvg` -> PNG via `rsvg-convert`/`resvg`) with bundled DejaVu fonts & custom VFS `--font-path` |
+| **`diagram.wasm`** | `mmdc`, `mmdr`, `mermaid`, `dot`, `neato`, `fdp`, `sfdp`, `twopi`, `circo` | `nanocell:office/diagram@0.1.0` | Pure-Rust Mermaid (`mmdc`, 23 diagram types) & Graphviz 16 (`dot`/`neato`/`fdp`/`sfdp`/`twopi`/`circo`) rendering to SVG, JSON, or raster PNG |
 
 For publication-grade PDF/SVG typesetting with Typst, see the companion optional package `@nanocell/toolbox-typst`.
 

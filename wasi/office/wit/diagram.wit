@@ -1,0 +1,44 @@
+package nanocell:office@0.1.0;
+
+/// Pure-Rust Mermaid (mmdc/mmdr) and Graphviz DOT (dot/neato/fdp/sfdp/twopi/circo) diagram rendering to SVG and PNG.
+interface diagram {
+    /// Render Mermaid markup (flowchart, sequenceDiagram, classDiagram, stateDiagram-v2, erDiagram, gantt, mindmap, etc.) directly to SVG text.
+    render-mermaid-svg: async func(
+        source: string,
+        theme: option<string>,
+        background: option<string>,
+    ) -> result<string, string>;
+
+    /// Render a Mermaid file (or inline markup if input-path is a file in VFS) to an SVG or PNG file in VFS.
+    render-mermaid-file: async func(
+        input-path: string,
+        output-path: string,
+        theme: option<string>,
+        background: option<string>,
+        width: option<u32>,
+        height: option<u32>,
+        scale: option<f32>,
+        font-paths: option<list<string>>,
+    ) -> result<u64, string>;
+
+    /// Render Graphviz DOT markup using any of the 8 engines (dot, neato, fdp, sfdp, twopi, circo, osage, patchwork) to SVG (or json/dot/plain).
+    render-dot-svg: async func(
+        source: string,
+        engine: option<string>,
+        format: option<string>,
+    ) -> result<string, string>;
+
+    /// Render a Graphviz DOT file in VFS to an SVG, PNG, JSON, or DOT file in VFS.
+    render-dot-file: async func(
+        input-path: string,
+        output-path: string,
+        engine: option<string>,
+        format: option<string>,
+        dpi: option<f32>,
+        font-paths: option<list<string>>,
+    ) -> result<u64, string>;
+}
+
+world diagram-exports {
+    export diagram;
+}
