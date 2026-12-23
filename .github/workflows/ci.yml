@@ -19,6 +19,7 @@ env:
   # official Release workflows use Cargo.toml's canonical Fat LTO [profile.release].
   CARGO_PROFILE_RELEASE_LTO: thin
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  NANOCELL_TOOLBOX_REPO: ${{ github.repository }}
 
 jobs:
   toolbox-and-abi-check:
@@ -30,16 +31,24 @@ jobs:
         env:
           GIT_DEFAULT_HASH: sha256
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
 
+      - name: Fetch prebuilt WASI 0.3 toolboxes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite all
+
       - name: Verify C-ABI v3 header matches Rust exports
         run: node scripts/verify-ffi-header.mjs
 
-      - name: Verify WASI 0.3 toolbox integrity
-        run: node scripts/package-toolbox.mjs --verify-only
+      - name: Verify WASI 0.3 toolbox integrity (base, office, typst)
+        run: |
+          node scripts/package-toolbox.mjs --verify-only
+          node packages/toolbox-office/scripts/build-wasm.mjs --verify-only
+          node packages/toolbox-typst/scripts/build-wasm.mjs --verify-only
 
   rust-test:
     name: Rust Workspace Tests
@@ -68,6 +77,11 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
+
+      - name: Fetch prebuilt base WASI 0.3 toolbox
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite base
 
       - name: Build @nanocell/vfs for Rust-TS interop test
         run: |
@@ -103,7 +117,7 @@ jobs:
         with:
           key: ci-ffi-smoke-${{ matrix.os }}
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -111,6 +125,11 @@ jobs:
       - name: Setup MSVC developer environment
         if: ${{ runner.os == 'Windows' }}
         uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Fetch prebuilt base WASI 0.3 toolbox
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite base
 
       - name: Build and package nanocell-ffi SDK
         run: node scripts/build-ffi.mjs --archive
@@ -144,6 +163,16 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ci-conformance
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Fetch prebuilt base WASI 0.3 toolbox
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite base
 
       - name: Fetch vercel-labs/just-bash fixtures
         run: |
@@ -179,16 +208,8 @@ jobs:
           if-no-files-found: ignore
 
   node-test:
-    name: Node ${{ matrix.node }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            node: "22"
-          - os: ubuntu-latest
-            node: "24"
+    name: Node 24 (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -206,17 +227,29 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
-      - name: Setup Node.js ${{ matrix.node }}
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: "24"
           cache: pnpm
+
+      - name: Fetch prebuilt WASI 0.3 toolboxes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite all
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build native N-API addon
         run: pnpm --filter @nanocell/native build:native
+
+      - name: Upload N-API addon for Node 22 compatibility test
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-napi-linux-x64
+          path: packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node
+          if-no-files-found: error
 
       - name: Run Node N-API smoke test
         run: node scripts/test-napi-smoke.mjs
@@ -226,6 +259,53 @@ jobs:
 
       - name: Typecheck
         run: pnpm typecheck
+
+      - name: Run test suite
+        run: pnpm test
+
+  node-22-compat:
+    name: Node 22 Compat (ubuntu-latest)
+    needs: [node-test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Download N-API addon built by Node 24 job
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-napi-linux-x64
+          path: packages/native/npm/linux-x64-gnu
+
+      - name: Stage N-API addon for local workspace loader
+        run: |
+          mkdir -p packages/native/native
+          cp packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node packages/native/native/
+
+      - name: Fetch prebuilt WASI 0.3 toolboxes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite all
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Node N-API smoke test
+        run: node scripts/test-napi-smoke.mjs
+
+      - name: Build packages
+        run: pnpm build
 
       - name: Run test suite
         run: pnpm test

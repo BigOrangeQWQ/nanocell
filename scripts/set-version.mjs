@@ -22,10 +22,12 @@ if (!rawArg || rawArg.startsWith('-')) {
 }
 
 const version = rawArg.startsWith('v') ? rawArg.slice(1) : rawArg;
-if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+const versionMatch = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+if (!versionMatch) {
   console.error(`Invalid semver version: ${rawArg}`);
   process.exit(2);
 }
+const wasiMinorVersion = `${versionMatch[1]}.${versionMatch[2]}.0`;
 
 const packageJsonPaths = [
   'package.json',
@@ -34,6 +36,8 @@ const packageJsonPaths = [
   'packages/vfs/package.json',
   'packages/wasi-host/package.json',
   'packages/toolbox/package.json',
+  'packages/toolbox-office/package.json',
+  'packages/toolbox-typst/package.json',
   'packages/runtime-wasm-os/package.json',
   'packages/native/npm/darwin-arm64/package.json',
   'packages/native/npm/linux-x64-gnu/package.json',
@@ -49,6 +53,20 @@ for (const rel of packageJsonPaths) {
   const pkg = JSON.parse(fs.readFileSync(full, 'utf8'));
   pkg.version = version;
   fs.writeFileSync(full, JSON.stringify(pkg, null, 2) + '\n');
+}
+
+for (const rel of [
+  'packages/toolbox-office/nanocell-toolbox.toml',
+  'packages/toolbox-typst/nanocell-toolbox.toml',
+]) {
+  const full = path.join(repoRoot, rel);
+  if (fs.existsSync(full)) {
+    const src = fs.readFileSync(full, 'utf8');
+    const updated = src.replace(/^version\s*=\s*"[^"]+"/m, `version = "${version}"`);
+    if (updated !== src) {
+      fs.writeFileSync(full, updated, 'utf8');
+    }
+  }
 }
 
 const cliPath = path.join(repoRoot, 'packages/core/src/cli.ts');
@@ -70,6 +88,32 @@ if (updatedCargo === cargoSrc && !cargoSrc.includes(`version = "${version}"`)) {
 }
 if (updatedCargo !== cargoSrc) {
   fs.writeFileSync(cargoTomlPath, updatedCargo);
+}
+
+// Sync standalone WASI 0.3 guest crates (`wasi/*/Cargo.toml`) only on major.minor changes
+// (patch `z` bumps keep `x.y.0` so patch releases don't needlessly trigger WASI rebuilds).
+const wasiRoot = path.join(repoRoot, 'wasi');
+let updatedWasiCount = 0;
+if (fs.existsSync(wasiRoot)) {
+  for (const entry of fs.readdirSync(wasiRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = path.join(wasiRoot, entry.name, 'Cargo.toml');
+    if (!fs.existsSync(manifestPath)) continue;
+    const src = fs.readFileSync(manifestPath, 'utf8');
+    const pkgVerMatch = /(\[package\]\r?\n(?:(?!\[)[^\r\n]*\r?\n)*?version\s*=\s*")([^"]+)(")/.exec(
+      src
+    );
+    if (!pkgVerMatch) continue;
+    const currentMajorMinor = pkgVerMatch[2].split('.').slice(0, 2).join('.');
+    const targetMajorMinor = `${versionMatch[1]}.${versionMatch[2]}`;
+    if (currentMajorMinor === targetMajorMinor) continue;
+    const updated =
+      src.slice(0, pkgVerMatch.index) +
+      `${pkgVerMatch[1]}${wasiMinorVersion}${pkgVerMatch[3]}` +
+      src.slice(pkgVerMatch.index + pkgVerMatch[0].length);
+    fs.writeFileSync(manifestPath, updated, 'utf8');
+    updatedWasiCount++;
+  }
 }
 
 function promoteChangelog(fileName) {
@@ -96,5 +140,5 @@ const changelogStatus = promoteChangelog('CHANGELOG.md');
 const changelogCnStatus = promoteChangelog('CHANGELOG_CN.md');
 
 console.log(
-  `Updated ${packageJsonPaths.length} package.json files, CLI version, and Cargo.toml workspace version to ${version} (CHANGELOG.md: ${changelogStatus}, CHANGELOG_CN.md: ${changelogCnStatus})`,
+  `Updated ${packageJsonPaths.length} package.json files, CLI version, Cargo.toml workspace version to ${version}, and ${updatedWasiCount} wasi/* crate(s) to ${wasiMinorVersion} (CHANGELOG.md: ${changelogStatus}, CHANGELOG_CN.md: ${changelogCnStatus})`,
 );

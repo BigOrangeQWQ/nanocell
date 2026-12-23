@@ -16,16 +16,22 @@ on:
         required: false
         type: string
         default: ''
+      toolbox_tag:
+        description: 'Optional exact GitHub Release tag (e.g. toolbox-v0.3.2); defaults to latest toolbox-v<x>.<y>.* for this release'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  NANOCELL_TOOLBOX_REPO: ${{ github.repository }}
 
 jobs:
   prepare:
-    name: Resolve Release Version & Verify ABI
+    name: Resolve Version, Lock Toolbox & Verify ABI
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -35,15 +41,10 @@ jobs:
         env:
           GIT_DEFAULT_HASH: sha256
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
-
-      - name: Verify C-ABI v3 header and WASI toolbox
-        run: |
-          node scripts/verify-ffi-header.mjs
-          node scripts/package-toolbox.mjs --verify-only
 
       - name: Resolve release version
         id: meta
@@ -66,10 +67,59 @@ jobs:
           echo "Resolved release version: $VER"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Verify CHANGELOG.md release notes
+      - name: Fetch prebuilt WASI 0.3 toolboxes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TOOLBOX_TAG: ${{ inputs.toolbox_tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if [[ -n "$INPUT_TOOLBOX_TAG" ]]; then
+            echo "Fetching prebuilt WASI 0.3 toolboxes from explicit tag: $INPUT_TOOLBOX_TAG"
+            node scripts/fetch-toolbox.mjs --suite all --tag "$INPUT_TOOLBOX_TAG"
+          else
+            MINOR_TRACK=$(node -p "const m = /^(\d+\.\d+)/.exec(process.env.RELEASE_VERSION); if (!m) process.exit(1); m[1]")
+            echo "Fetching latest prebuilt WASI 0.3 toolboxes in track v${MINOR_TRACK}.x (with fallback)"
+            node scripts/fetch-toolbox.mjs --suite all --track "$MINOR_TRACK" --fallback-previous
+          fi
+
+      - name: Verify C-ABI v3 header, all WASI toolboxes & CHANGELOG (EN/CN)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-        run: node scripts/extract-changelog.mjs --version "$RELEASE_VERSION" --allow-unreleased --verify-only
+        run: |
+          node scripts/verify-ffi-header.mjs
+          node scripts/package-toolbox.mjs --verify-only
+          node packages/toolbox-office/scripts/build-wasm.mjs --verify-only
+          node packages/toolbox-typst/scripts/build-wasm.mjs --verify-only
+          node scripts/extract-changelog.mjs --version "$RELEASE_VERSION" --allow-unreleased --verify-only
+
+      - name: Package locked WASI toolbox release bundles
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node scripts/package-toolbox.mjs \
+            --version "$RELEASE_VERSION" \
+            --include-optional \
+            --out-dir dist/toolbox
+          unzip -t "dist/toolbox/nanocell-toolbox-${RELEASE_VERSION}.zip"
+
+      - name: Upload locked base WASI toolbox artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolbox
+          path: |
+            dist/toolbox/nanocell-toolbox-${{ steps.meta.outputs.version }}.tar.gz
+            dist/toolbox/nanocell-toolbox-${{ steps.meta.outputs.version }}.zip
+            dist/toolbox/toolbox-manifest.json
+          if-no-files-found: error
+
+      - name: Upload locked optional WASI toolbox artifacts (office, typst)
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolbox-optional
+          path: |
+            dist/toolbox/nanocell-toolbox-office-${{ steps.meta.outputs.version }}.tar.gz
+            dist/toolbox/nanocell-toolbox-typst-${{ steps.meta.outputs.version }}.tar.gz
+          if-no-files-found: error
 
   build-native-linux:
     name: Build Linux (${{ matrix.platform_tag }}, glibc 2.28)
@@ -103,10 +153,19 @@ jobs:
         with:
           key: release-${{ matrix.platform_tag }}-manylinux228
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+
+      - name: Download locked WASI toolbox bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: toolbox
+          path: dist/toolbox
+
+      - name: Extract base WASI toolbox for smoke tests
+        run: node scripts/fetch-toolbox.mjs --from-dir dist/toolbox --suite base --no-verify-checksums
 
       - name: Sync Cargo workspace version
         env:
@@ -200,7 +259,7 @@ jobs:
         with:
           key: release-${{ matrix.platform_tag }}
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -208,6 +267,15 @@ jobs:
       - name: Setup MSVC developer environment
         if: ${{ runner.os == 'Windows' }}
         uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Download locked WASI toolbox bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: toolbox
+          path: dist/toolbox
+
+      - name: Extract base WASI toolbox for smoke tests
+        run: node scripts/fetch-toolbox.mjs --from-dir dist/toolbox --suite base --no-verify-checksums
 
       - name: Sync Cargo workspace version
         env:
@@ -249,44 +317,12 @@ jobs:
             dist/ffi/*.zip
           if-no-files-found: error
 
-  package-toolbox:
-    name: Package WASI 0.3 Toolbox
-    needs: [prepare]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        env:
-          GIT_DEFAULT_HASH: sha256
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: Package platform-independent WASI toolbox
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          node scripts/package-toolbox.mjs --version "$RELEASE_VERSION"
-          unzip -t "dist/toolbox/nanocell-toolbox-${RELEASE_VERSION}.zip"
-
-      - name: Upload WASI toolbox artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: toolbox
-          path: |
-            dist/toolbox/nanocell-toolbox-*.tar.gz
-            dist/toolbox/nanocell-toolbox-*.zip
-            dist/toolbox/toolbox-manifest.json
-          if-no-files-found: error
-
   publish:
     name: Publish npm & GitHub Release
     permissions:
       contents: write
       id-token: write
-    needs: [prepare, build-native-linux, build-native-desktop, package-toolbox]
+    needs: [prepare, build-native-linux, build-native-desktop]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -297,7 +333,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -334,11 +370,22 @@ jobs:
           merge-multiple: true
           path: dist/release-assets
 
-      - name: Download WASI toolbox bundle
+      - name: Download locked base WASI toolbox bundle
         uses: actions/download-artifact@v4
         with:
           name: toolbox
           path: dist/release-assets
+
+      - name: Download locked optional WASI toolbox bundles (office, typst)
+        uses: actions/download-artifact@v4
+        with:
+          name: toolbox-optional
+          path: dist/toolbox-optional
+
+      - name: Restore locked WASI .wasm components & stamp ToolPack manifests
+        run: |
+          node scripts/fetch-toolbox.mjs --from-dir dist/release-assets --suite base --no-verify-checksums
+          node scripts/fetch-toolbox.mjs --from-dir dist/toolbox-optional --suite office,typst --no-verify-checksums --sync-manifests
 
       - name: Stage standalone header, verify 10-file release matrix & compute SHA256SUMS.txt
         env:
@@ -394,7 +441,7 @@ jobs:
           cp README.md packages/core/README.md
           cp CHANGELOG.md packages/core/CHANGELOG.md
 
-      - name: Extract release notes from CHANGELOG.md
+      - name: Extract bilingual release notes from CHANGELOG.md & CHANGELOG_CN.md
         id: changelog
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
