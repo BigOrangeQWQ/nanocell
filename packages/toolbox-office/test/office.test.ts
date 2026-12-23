@@ -41,6 +41,18 @@ describe('@nanocell/toolbox-office', () => {
         'pdfinfo',
         'pdfmerge',
         'pdfsplit',
+        'img',
+        'img2pdf',
+        'qr',
+        'qrcode',
+        'qrencode',
+        'zbarimg',
+        'pdftoppm',
+        'rsvg-convert',
+        'resvg',
+        'mmdc',
+        'dot',
+        'neato',
       ])
     );
 
@@ -456,4 +468,72 @@ describe('@nanocell/toolbox-office', () => {
     expect(res.exitCode, res.stderr).toBe(0);
     expect(res.stdout.trim()).toBe('OK');
   });
+
+  it(
+    'runs barcode/QR decode (zbarimg, qr decode, qrencode), PDF/SVG rasterization (pdftoppm, rsvg-convert, resvg), and diagrams (mmdc, dot, neato)',
+    { timeout: 60_000 },
+    async () => {
+      await using cell = createNanocell({ os: false });
+      registerOfficeToolbox(cell, { preset: 'media' });
+
+      cell.seedFiles({
+        'flow.mmd': 'flowchart LR\n  A[Start] --> B{Ready?}\n  B -->|Yes| C[Ship]\n  B -->|No| D[Fix]\n',
+        'arch.dot': 'digraph G { rankdir=LR; Client -> Gateway -> Sandbox; }\n',
+        'doc.md': '# Visual Check\n\nRendered via pure-Rust hayro inside Nanocell.\n',
+      });
+
+      const res = await cell.exec(`
+        set -e
+        # 1. QR / Barcode encode & decode (qrencode + qr + zbarimg + qr decode)
+        qrencode -o /work/q1.png "https://nanocell.dev/test-qr"
+        zbarimg --raw -q /work/q1.png
+        zbarimg --json /work/q1.png
+        qr decode --raw /work/q1.png
+
+        # 2. Mermaid -> SVG & PNG (mmdc)
+        mmdc -i /work/flow.mmd -o /work/flow.svg -t dark
+        mmdc -i /work/flow.mmd -o /work/flow.png -w 640
+        img info /work/flow.png --json
+
+        # 3. Graphviz DOT -> SVG, PNG & neato
+        dot -Tsvg /work/arch.dot -o /work/arch.svg
+        dot -Tpng -Gdpi=120 /work/arch.dot -o /work/arch.png
+        neato -Tsvg /work/arch.dot -o /work/arch_neato.svg
+        img info /work/arch.png --json
+
+        # 4. SVG -> PNG rasterization (rsvg-convert & resvg)
+        rsvg-convert -w 500 -b white -o /work/rsvg.png /work/arch.svg
+        resvg -w 400 --background white /work/flow.svg /work/resvg.png
+        img info /work/rsvg.png --json
+        img info /work/resvg.png --json
+
+        # 5. PDF -> PNG & JPEG rasterization (pdftoppm via hayro)
+        pdf create /work/doc.md -o /work/doc.pdf --title "Visual Check"
+        pdftoppm -png -r 100 -singlefile /work/doc.pdf /work/page_single
+        pdftoppm -jpeg -r 72 -f 1 -l 1 /work/doc.pdf /work/page_jpg
+        img info /work/page_single.png --json
+        img info /work/page_jpg-1.jpg --json
+      `);
+
+      expect(res.exitCode, res.stderr).toBe(0);
+      expect(res.stdout).toContain('https://nanocell.dev/test-qr');
+      expect(res.stdout).toContain('"format": "QR-Code"');
+      expect(res.stdout).toContain('"width": 640');
+      expect(res.stdout).toContain('"width": 500');
+      expect(res.stdout).toContain('"width": 400');
+      expect(res.stdout).toContain('"format": "jpeg"');
+
+      const flowSvg = new TextDecoder().decode(cell.fs.readFile('/work/flow.svg'));
+      expect(flowSvg).toContain('<svg');
+      expect(flowSvg).toContain('Ship');
+
+      const archSvg = new TextDecoder().decode(cell.fs.readFile('/work/arch.svg'));
+      expect(archSvg).toContain('<svg');
+      expect(archSvg).toContain('Gateway');
+
+      const pdfPng = cell.fs.readFile('/work/page_single.png');
+      // PNG magic bytes: 89 50 4E 47
+      expect(Array.from(pdfPng.subarray(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    }
+  );
 });

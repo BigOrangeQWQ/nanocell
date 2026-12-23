@@ -19,7 +19,10 @@ pdf = ["dep:lopdf", "dep:png"]
 email = ["dep:cfb", "dep:mail-parser", "dep:mail-builder", "html"]
 ical = ["dep:csv", "dep:calcard"]
 chart = ["dep:csv"]
-img = ["dep:image", "dep:qrcode", "dep:lopdf"]
+img = ["dep:image", "dep:qrcode", "dep:lopdf", "dep:rxing"]
+svg-raster = ["dep:resvg", "dep:dejavu"]
+render = ["dep:hayro", "dep:image", "svg-raster"]
+diagram = ["dep:mermaid-rs-renderer", "dep:graphviz-pure", "svg-raster"]
 
 [[bin]]
 name = "office"
@@ -66,6 +69,16 @@ name = "image"
 path = "src/bin/image.rs"
 required-features = ["img"]
 
+[[bin]]
+name = "render"
+path = "src/bin/render.rs"
+required-features = ["render"]
+
+[[bin]]
+name = "diagram"
+path = "src/bin/diagram.rs"
+required-features = ["diagram"]
+
 [dependencies]
 nanocell-wasi-init-cwd = { path = "../init-cwd" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -93,6 +106,12 @@ htmd = { version = "0.8", optional = true }
 rtf-parser = { version = "0.5", default-features = false, optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"], optional = true }
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"], optional = true }
+rxing = { version = "0.9", default-features = false, features = ["decoders", "full_barcode_format_support", "multi_barcode_readers", "encoding_rs"], optional = true }
+hayro = { version = "0.10", optional = true }
+resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "svgz", "raster-images"], optional = true }
+dejavu = { version = "2.37", optional = true }
+mermaid-rs-renderer = { version = "0.3", default-features = false, optional = true }
+graphviz-pure = { version = "1.2", default-features = false, optional = true }
 
 [profile.release]
 opt-level = "z"

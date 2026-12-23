@@ -24,6 +24,7 @@ const OPTIONAL_SUITES = [
     defaultWasmDir: path.join(repoRoot, 'packages/toolbox-office/wasm'),
     files: [
       'chart.wasm',
+      'diagram.wasm',
       'docx.wasm',
       'email.wasm',
       'excel.wasm',
@@ -32,6 +33,7 @@ const OPTIONAL_SUITES = [
       'office.wasm',
       'pdf.wasm',
       'pptx.wasm',
+      'render.wasm',
     ],
   },
   {

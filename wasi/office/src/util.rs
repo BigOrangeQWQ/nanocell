@@ -122,6 +122,9 @@ macro_rules! parse_cli {
     (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} pos $v:ident : req($msg:expr), $($r:tt)*) => {
         $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Option<String> = None;} {$($m)* lexopt::Arg::Value(__v) => $v = Some($crate::util::lexopt_val_str(__v)?),} {$($o)* let $v = $v.ok_or_else(|| format!("{}: {}", $c, $msg))?;} $($r)*);
     };
+    (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} pos $v:ident : opt, $($r:tt)*) => {
+        $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Option<String> = None;} {$($m)* lexopt::Arg::Value(__v) => $v = Some($crate::util::lexopt_val_str(__v)?),} {$($o)*} $($r)*);
+    };
     (@step ($p:ident, $a:expr, $c:expr, $hp:tt, $h:expr) {$($i:tt)*} {$($m:tt)*} {$($o:tt)*} pos $v:ident : multi($msg:expr), $($r:tt)*) => {
         $crate::parse_cli!(@step ($p, $a, $c, $hp, $h) {$($i)* let mut $v: Vec<String> = Vec::new();} {$($m)* lexopt::Arg::Value(__v) => $v.push($crate::util::lexopt_val_str(__v)?),} {$($o)* if $v.is_empty() { return Err(format!("{}: {}", $c, $msg)); }} $($r)*);
     };

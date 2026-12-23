@@ -36,6 +36,11 @@ All notable changes to this project will be documented in this file.
   - Added `BinarySpec::TimeoutBuiltin` (`timeout`) with `lexopt`-parsed GNU coreutils flags (`-s`/`--signal`, `-k`/`--kill-after`, `--preserve-status`, `--foreground`, `-v`/`--verbose`), `0`/`inf` disable semantics, VFS shebang dispatch, deadline tightening across nested shells & embedded QuickJS/Monty bridges, and GNU exit codes (`124` timeout, `128+sig` with `--preserve-status`, `125` usage error, `127` not found).
   - Promoted `sleep` from `coreutils.wasm` to an engine-native async Rust builtin (`crates/nanocell-engine/src/builtins_time.rs`) sharing the GNU duration parser (`s`/`m`/`h`/`d`, decimals, multi-operand summation, `inf`/`infinity`) for zero Wasm instantiation overhead and instant cancellation under `timeout` / `AbortSignal`.
 
+- **Pure-Rust PDF/SVG Rasterization, Mermaid/Graphviz Diagram Rendering & 1D/2D Barcode Decoding in `@nanocell/toolbox-office` (`render.wasm`, `diagram.wasm`, `image.wasm`)**:
+  - Added dual-export `render.wasm` (`nanocell:office/render@0.1.0`) exposing familiar CLI commands **`pdftoppm`** (powered by pure-Rust `hayro` for PDF -> PNG/JPEG with `-png`/`-jpeg`/`-r`/`-f`/`-l`/`-singlefile`/`-scale-to`/`-transp` & custom `--font-path`) and **`rsvg-convert`** / **`resvg`** (powered by `resvg` with bundled DejaVu fonts & custom VFS `--font-path`), enabling browserless multimodal visual verification loops.
+  - Added dual-export `diagram.wasm` (`nanocell:office/diagram@0.1.0`) exposing **`mmdc`** (`mmdr`/`mermaid`, powered by `mermaid-rs-renderer` across 23 Mermaid diagram types) and **`dot`** (`neato`/`fdp`/`sfdp`/`twopi`/`circo`, powered by pure-Rust Graphviz 16 port `graphviz-pure`), supporting direct SVG, JSON, and raster PNG output.
+  - Extended `image.wasm` (`nanocell:office/image@0.1.0`) with `rxing`-backed 1D/2D barcode & QR decoding (`zbarimg`, `qr decode`, `img scan`, WIT PTC `decode-barcodes`) and `qrencode` CLI compatibility; expanded `@nanocell/toolbox-office` presets (`docs` now includes `render`; `media` now includes `render` and `diagram`).
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:
