@@ -229,7 +229,7 @@ jobs:
           EOF
 
   build-base:
-    name: Build Base WASI 0.3 (${{ needs.detect.outputs.base_components }})
+    name: Build Base WASI 0.3
     needs: [detect]
     if: ${{ needs.detect.outputs.base_components != '' }}
     runs-on: ubuntu-latest
@@ -341,7 +341,7 @@ jobs:
           if-no-files-found: error
 
   build-upstream:
-    name: Build Upstream WASI 0.3 (${{ needs.detect.outputs.upstream_components }})
+    name: Build Upstream WASI 0.3
     needs: [detect]
     if: ${{ needs.detect.outputs.upstream_components != '' }}
     runs-on: ubuntu-latest
@@ -480,8 +480,18 @@ jobs:
             VER="${INPUT_TOOLBOX_VERSION#toolbox-}"
             VER="${VER#v}"
           else
-            MAX_PATCH=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              --jq "[.[] | select(.draft == false) | .tag_name | select(startswith(\"toolbox-v${TRACK}.\")) | sub(\"^toolbox-v${TRACK}\\\\.\"; \"\") | select(test(\"^[0-9]+$\")) | tonumber] | if length == 0 then -1 else max end")
+            MAX_PATCH=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | node -e '
+              const fs = require("node:fs");
+              const pages = JSON.parse(fs.readFileSync(0, "utf8"));
+              const prefix = `toolbox-v${process.argv[1]}.`;
+              let max = -1;
+              for (const r of pages.flat()) {
+                if (r?.draft || typeof r?.tag_name !== "string" || !r.tag_name.startsWith(prefix)) continue;
+                const tail = r.tag_name.slice(prefix.length);
+                if (/^[0-9]+$/.test(tail)) max = Math.max(max, Number(tail));
+              }
+              process.stdout.write(String(max));
+            ' "$TRACK")
             NEXT_PATCH=$((MAX_PATCH + 1))
             VER="${TRACK}.${NEXT_PATCH}"
           fi

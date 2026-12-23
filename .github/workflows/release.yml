@@ -168,6 +168,7 @@ jobs:
         run: node scripts/fetch-toolbox.mjs --from-dir dist/toolbox --suite base --no-verify-checksums
 
       - name: Sync Cargo workspace version
+        shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: node scripts/set-version.mjs "$RELEASE_VERSION" --skip-changelog
@@ -278,6 +279,7 @@ jobs:
         run: node scripts/fetch-toolbox.mjs --from-dir dist/toolbox --suite base --no-verify-checksums
 
       - name: Sync Cargo workspace version
+        shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: node scripts/set-version.mjs "$RELEASE_VERSION" --skip-changelog

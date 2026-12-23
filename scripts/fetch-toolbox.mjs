@@ -37,7 +37,7 @@ function resolveDefaultTrack() {
   return m ? `${m[1]}.${m[2]}` : '0.0';
 }
 
-const DEFAULT_REPO = process.env.NANOCELL_TOOLBOX_REPO || 'BigOrangeQWQ/nanocell';
+const DEFAULT_REPO = process.env.NANOCELL_TOOLBOX_REPO || 'nanocell-labs/nanocell';
 const DEFAULT_TRACK = resolveDefaultTrack();
 const STAMP_FILE = '.toolbox-sha256';
 
@@ -126,7 +126,7 @@ function parseArgs(argv) {
           '',
           'Options:',
           '  --suite <base|office|typst|all>  Toolbox suites to fetch (default: all)',
-          '  --repo <owner/name>              GitHub repository (default: BigOrangeQWQ/nanocell)',
+          '  --repo <owner/name>              GitHub repository (default: nanocell-labs/nanocell)',
           `  --track <x.y>                    Minor track to resolve latest toolbox-v<x>.<y>.<z> (default: ${DEFAULT_TRACK})`,
           '  --tag <release-tag>              Explicit GitHub Release tag (e.g. toolbox-v0.3.2); skips track resolution',
           '  --fallback-previous              Fall back to highest toolbox-v* release if track has no release yet',
