@@ -310,6 +310,49 @@ fn resolve_physical_cwd(vfs: &SharedVfs, raw_cwd: &str) -> String {
         .unwrap_or(norm)
 }
 
+fn resolve_shebang_path(
+    vfs: &SharedVfs,
+    cwd: &str,
+    raw: &str,
+    orig_args: &[String],
+) -> Option<(String, Vec<String>)> {
+    if raw.is_empty() || !raw.contains('/') {
+        return None;
+    }
+    let full = if raw.starts_with('/') {
+        normalize_path(raw).unwrap_or_else(|_| raw.to_string())
+    } else {
+        join_path(&[cwd, raw]).unwrap_or_else(|_| raw.to_string())
+    };
+    // `/usr/bin` holds Nanocell's virtual command shims, not user scripts:
+    // every entry there starts with `#!/usr/bin/env nanocell`. Treating those as
+    // shebang scripts would rewrite `cat` into a `nanocell` lookup and break every
+    // PATH-resolved toolbox command. Keep the shim basename as the command name.
+    if full == "/usr/bin" || full.starts_with("/usr/bin/") {
+        return None;
+    }
+    let mut guard = vfs.lock().ok()?;
+    let stat = guard.stat(&full).ok()?;
+    if stat.file_type != FileType::File || stat.mode & 0o111 == 0 {
+        return None;
+    }
+    let bytes = guard.read_file(&full).ok()?;
+    if bytes.len() < 2 || &bytes[..2] != b"#!" {
+        return None;
+    }
+    let line_end = bytes[2..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|index| index + 2)
+        .unwrap_or(bytes.len());
+    let line = String::from_utf8_lossy(&bytes[2..line_end]);
+    let (interpreter, interpreter_args) = parse_shebang_line(line.trim())?;
+    let mut args = interpreter_args;
+    args.push(raw.to_string());
+    args.extend(orig_args.iter().cloned());
+    Some((interpreter, args))
+}
+
 /// Detect an executable VFS script invoked by path and rewrite it into an invocation of
 /// its `#!` interpreter (e.g. `./run.sh` -> `sh ./run.sh`).
 fn resolve_shebang_program(
@@ -325,44 +368,9 @@ fn resolve_shebang_program(
     }
 
     for raw in candidates {
-        let full = if raw.starts_with('/') {
-            normalize_path(raw).unwrap_or_else(|_| raw.to_string())
-        } else {
-            join_path(&[&cwd, raw]).unwrap_or_else(|_| raw.to_string())
-        };
-        // `/usr/bin` holds Nanocell's virtual command shims, not user scripts:
-        // every entry there starts with `#!/usr/bin/env nanocell`. Treating those as
-        // shebang scripts would rewrite `cat` into a `nanocell` lookup and break every
-        // PATH-resolved toolbox command. Keep the shim basename as the command name.
-        if full == "/usr/bin" || full.starts_with("/usr/bin/") {
-            continue;
+        if let Some(resolved) = resolve_shebang_path(vfs, &cwd, raw, &req.args) {
+            return Some(resolved);
         }
-        let mut guard = vfs.lock().ok()?;
-        let Ok(stat) = guard.stat(&full) else {
-            continue;
-        };
-        if stat.file_type != FileType::File || stat.mode & 0o111 == 0 {
-            continue;
-        }
-        let Ok(bytes) = guard.read_file(&full) else {
-            continue;
-        };
-        if bytes.len() < 2 || &bytes[..2] != b"#!" {
-            continue;
-        }
-        let line_end = bytes[2..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map(|index| index + 2)
-            .unwrap_or(bytes.len());
-        let line = String::from_utf8_lossy(&bytes[2..line_end]);
-        let Some((interpreter, interpreter_args)) = parse_shebang_line(line.trim()) else {
-            continue;
-        };
-        let mut args = interpreter_args;
-        args.push(raw.to_string());
-        args.extend(req.args.iter().cloned());
-        return Some((interpreter, args));
     }
 
     None
@@ -962,6 +970,15 @@ impl ProcessDispatcher {
                     finish_builtin_result("env", self.run_env_builtin(ctx, args, io).await, &stderr)
                         .await
                 }
+                BinarySpec::TimeoutBuiltin => {
+                    let stderr = io.stderr.clone();
+                    finish_builtin_result(
+                        "timeout",
+                        self.run_timeout_builtin(ctx, args, io).await,
+                        &stderr,
+                    )
+                    .await
+                }
                 BinarySpec::XargsBuiltin => {
                     let stderr = io.stderr.clone();
                     let res = self
@@ -1094,6 +1111,164 @@ impl ProcessDispatcher {
                 &format!("env: '{sub_cmd}': No such file or directory\n"),
             )
             .await)
+    }
+
+    async fn run_timeout_builtin(
+        &self,
+        mut ctx: ChildRunContext,
+        args: &[String],
+        io: SpawnIo,
+    ) -> BuiltinResult {
+        let mut preserve_status = false;
+        let mut verbose = false;
+        let mut sig_num: i32 = 15;
+        let mut sig_name = "TERM".to_string();
+
+        // Stop option parsing at the first positional argument (`DURATION`) so flags belonging
+        // to the wrapped `COMMAND` (e.g. `timeout 2s ls -la`) are never interpreted by `timeout`.
+        let norm_args = normalize_cli_args(args, |a| {
+            if takes_timeout_flag_value(a) {
+                ArgAction::TakeValue
+            } else if a.starts_with('-') {
+                ArgAction::Pass
+            } else {
+                ArgAction::EndOptionsAndPass
+            }
+        });
+
+        let mut parser = lexopt::Parser::from_args(&norm_args);
+        let mut duration_str: Option<String> = None;
+        let mut raw_cmd_and_args: Option<(String, Vec<String>)> = None;
+
+        while let Some(arg) = parser.next().map_err(|e| BuiltinErr::code(125, e.to_string()))? {
+            match arg {
+                Long("help") => {
+                    let _ = io
+                        .stdout
+                        .write_all_async(
+                            b"Usage: timeout [OPTION] DURATION COMMAND [ARG]...\nStart COMMAND, and terminate it if still running after DURATION.\n",
+                        )
+                        .await;
+                    return Ok(0);
+                }
+                Long("version") => {
+                    let _ = io.stdout.write_all_async(b"timeout (nanocell) 1.0\n").await;
+                    return Ok(0);
+                }
+                Long("preserve-status") => preserve_status = true,
+                Long("foreground") => {}
+                Short('v') | Long("verbose") => verbose = true,
+                Short('s') | Long("signal") => {
+                    let raw_sig = lexopt_next_str(&mut parser)
+                        .map_err(|e| BuiltinErr::code(125, e))?;
+                    let (num, name) = parse_timeout_signal(&raw_sig)
+                        .map_err(|e| BuiltinErr::code(125, e))?;
+                    sig_num = num;
+                    sig_name = name;
+                }
+                Short('k') | Long("kill-after") => {
+                    let raw_k = lexopt_next_str(&mut parser)
+                        .map_err(|e| BuiltinErr::code(125, e))?;
+                    crate::builtins_time::parse_gnu_duration(&raw_k)
+                        .map_err(|e| BuiltinErr::code(125, e))?;
+                }
+                Value(val) => {
+                    let s = lexopt_val_str(val).map_err(|e| BuiltinErr::code(125, e))?;
+                    if duration_str.is_none() {
+                        duration_str = Some(s);
+                    } else {
+                        raw_cmd_and_args = Some((s, drain_raw_args(&mut parser)));
+                        break;
+                    }
+                }
+                Short(c) => {
+                    return Err(BuiltinErr::code(125, format!("invalid option -- '{c}'")));
+                }
+                Long(l) => {
+                    return Err(BuiltinErr::code(125, format!("unrecognized option '--{l}'")));
+                }
+            }
+        }
+
+        let Some(dur_raw) = duration_str else {
+            return Err(BuiltinErr::code(125, "missing operand"));
+        };
+        let duration = crate::builtins_time::parse_gnu_duration(&dur_raw)
+            .map_err(|e| BuiltinErr::code(125, e))?;
+        let Some((raw_cmd, sub_args)) = raw_cmd_and_args else {
+            return Err(BuiltinErr::code(125, "missing operand"));
+        };
+
+        let (cmd_name, cmd_args) =
+            if let Some(resolved) = resolve_shebang_path(&ctx.vfs, &ctx.cwd, &raw_cmd, &sub_args) {
+                resolved
+            } else {
+                let base = raw_cmd.rsplit('/').next().unwrap_or(&raw_cmd).to_string();
+                (base, sub_args)
+            };
+
+        let effective_dur = match duration {
+            crate::builtins_time::GnuDuration::Infinite => None,
+            crate::builtins_time::GnuDuration::Finite(d) if d.is_zero() => None,
+            crate::builtins_time::GnuDuration::Finite(d) => Some(d),
+        };
+
+        if let Some(dur) = effective_dur
+            && let Some(new_dl) = Instant::now().checked_add(dur)
+        {
+            ctx.deadline = Some(match ctx.deadline {
+                Some(prev) => prev.min(new_dl),
+                None => new_dl,
+            });
+        }
+
+        let stderr_for_timeout = io.stderr.clone();
+        let raw_cmd_for_log = raw_cmd.clone();
+        let run_fut = async move {
+            if let Some(spec) = self.resolve(&cmd_name) {
+                self.dispatch(spec, ctx, &cmd_name, &cmd_args, io, "timeout")
+                    .await
+            } else {
+                let not_found_msg = format!(
+                    "timeout: failed to run command '{raw_cmd}': No such file or directory\n"
+                );
+                if self.host_handler.is_none() {
+                    let _ = io.stderr.write_all_async(not_found_msg.as_bytes()).await;
+                    return 127;
+                }
+                let stdin_bytes = io.stdin.drain_all_async().await;
+                let host_req = HostCommandRequest {
+                    command: cmd_name,
+                    args: cmd_args,
+                    env: ctx.env,
+                    cwd: ctx.cwd,
+                    stdin: stdin_bytes,
+                };
+                self.run_host_fallback(host_req, &io.stdout, &io.stderr, &not_found_msg)
+                    .await
+            }
+        };
+
+        let Some(dur) = effective_dur else {
+            return Ok(run_fut.await);
+        };
+
+        match tokio::time::timeout(dur, run_fut).await {
+            Ok(code) => Ok(code),
+            Err(_) => {
+                if verbose {
+                    let _ = stderr_for_timeout
+                        .write_all_async(
+                            format!(
+                                "timeout: sending signal {sig_name} to command '{raw_cmd_for_log}'\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+                Ok(if preserve_status { 128 + sig_num } else { 124 })
+            }
+        }
     }
 
     async fn run_xargs_invocation(
@@ -1868,5 +2043,106 @@ impl process::HostChild for BrushState {
     fn drop(&mut self, rep: Resource<HostChild>) -> wasmtime::Result<()> {
         let _ = self.table.delete(rep)?;
         Ok(())
+    }
+}
+
+fn takes_timeout_flag_value(token: &str) -> bool {
+    if token == "--signal" || token == "--kill-after" {
+        return true;
+    }
+    if let Some(rest) = token.strip_prefix('-')
+        && !rest.starts_with('-')
+        && !rest.is_empty()
+    {
+        let bytes = rest.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b's' || b == b'k' {
+                return i + 1 == bytes.len();
+            }
+        }
+    }
+    false
+}
+
+fn parse_timeout_signal(raw: &str) -> Result<(i32, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("'{raw}': invalid signal"));
+    }
+    if let Ok(num) = trimmed.parse::<i32>() {
+        if (0..=64).contains(&num) {
+            let name = match num {
+                1 => "HUP",
+                2 => "INT",
+                3 => "QUIT",
+                4 => "ILL",
+                5 => "TRAP",
+                6 => "ABRT",
+                7 => "BUS",
+                8 => "FPE",
+                9 => "KILL",
+                10 => "USR1",
+                11 => "SEGV",
+                12 => "USR2",
+                13 => "PIPE",
+                14 => "ALRM",
+                15 => "TERM",
+                _ => return Ok((num, num.to_string())),
+            };
+            return Ok((num, name.to_string()));
+        }
+        return Err(format!("'{raw}': invalid signal"));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let stripped = upper.strip_prefix("SIG").unwrap_or(&upper);
+    let mapped = match stripped {
+        "HUP" => (1, "HUP"),
+        "INT" => (2, "INT"),
+        "QUIT" => (3, "QUIT"),
+        "ILL" => (4, "ILL"),
+        "TRAP" => (5, "TRAP"),
+        "ABRT" | "IOT" => (6, "ABRT"),
+        "BUS" => (7, "BUS"),
+        "FPE" => (8, "FPE"),
+        "KILL" => (9, "KILL"),
+        "USR1" => (10, "USR1"),
+        "SEGV" => (11, "SEGV"),
+        "USR2" => (12, "USR2"),
+        "PIPE" => (13, "PIPE"),
+        "ALRM" => (14, "ALRM"),
+        "TERM" => (15, "TERM"),
+        _ => return Err(format!("'{raw}': invalid signal")),
+    };
+    Ok((mapped.0, mapped.1.to_string()))
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn parses_timeout_signals() {
+        assert_eq!(parse_timeout_signal("TERM").unwrap(), (15, "TERM".to_string()));
+        assert_eq!(parse_timeout_signal("sigkill").unwrap(), (9, "KILL".to_string()));
+        assert_eq!(parse_timeout_signal("2").unwrap(), (2, "INT".to_string()));
+        assert_eq!(parse_timeout_signal("9").unwrap(), (9, "KILL".to_string()));
+        assert_eq!(parse_timeout_signal("0").unwrap(), (0, "0".to_string()));
+        assert!(parse_timeout_signal("NOPE").is_err());
+        assert!(parse_timeout_signal("999").is_err());
+        assert!(parse_timeout_signal("-1").is_err());
+    }
+
+    #[test]
+    fn recognizes_timeout_value_taking_flags() {
+        assert!(takes_timeout_flag_value("-s"));
+        assert!(takes_timeout_flag_value("--signal"));
+        assert!(takes_timeout_flag_value("-k"));
+        assert!(takes_timeout_flag_value("--kill-after"));
+        assert!(takes_timeout_flag_value("-vs"));
+        assert!(!takes_timeout_flag_value("-sKILL"));
+        assert!(!takes_timeout_flag_value("-k5s"));
+        assert!(!takes_timeout_flag_value("--signal=KILL"));
+        assert!(!takes_timeout_flag_value("-v"));
+        assert!(!takes_timeout_flag_value("2s"));
     }
 }

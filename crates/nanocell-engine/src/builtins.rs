@@ -329,6 +329,7 @@ define_native_builtins! {
     Cal      => "cal"      : |ctx, args, io| crate::builtins_time::run_cal(ctx, args, io.stdout).await,
     Dadd     => "dadd"     : |ctx, args, io| crate::builtins_time::run_dadd(ctx, args, io.stdin, io.stdout).await,
     Ddiff    => "ddiff"    : |ctx, args, io| crate::builtins_time::run_ddiff(ctx, args, io.stdout).await,
+    Sleep    => "sleep"    : |_ctx, args, io| crate::builtins_time::run_sleep(args, io.stdout).await,
     Iconv    => "iconv"    : |ctx, args, io| crate::builtins_text_util::run_iconv(ctx, args, io.stdin, io.stdout).await,
     Dos2Unix => "dos2unix" : |ctx, args, io| crate::builtins_text_util::run_line_ending_conv(false, ctx, args, io.stdin, io.stdout, io.stderr).await,
     Unix2Dos => "unix2dos" : |ctx, args, io| crate::builtins_text_util::run_line_ending_conv(true, ctx, args, io.stdin, io.stdout, io.stderr).await,

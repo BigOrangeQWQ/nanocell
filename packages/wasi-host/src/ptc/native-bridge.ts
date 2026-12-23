@@ -1,4 +1,12 @@
-import type { PtcToolSpec, PtcUsageSnapshot } from './types.js';
+import type {
+  PtcRenderSearchOptions,
+  PtcSchemaExportOptions,
+  PtcSearchMatch,
+  PtcSearchOptions,
+  PtcToolSchemaEntry,
+  PtcToolSpec,
+  PtcUsageSnapshot,
+} from './types.js';
 
 export interface ResolvedPtcSpecInfo {
   readonly catalogKey: string;
@@ -35,6 +43,10 @@ export interface NativePtcRegistryLike {
   renderNamespace(namespace: string, language: 'ts' | 'py', displayToolsDir?: string): string;
   generateStubs(language: 'ts' | 'py'): string;
   generateFiles(): Record<string, string>;
+  searchTools(query: string, opts?: PtcSearchOptions): PtcSearchMatch[];
+  renderSearch(query: string, opts?: PtcRenderSearchOptions): string;
+  exportSchemas(opts?: PtcSchemaExportOptions): PtcToolSchemaEntry[];
+  searchToolSchema(strict?: boolean): PtcToolSchemaEntry;
 }
 
 export type NativePtcRegistryFactory = (

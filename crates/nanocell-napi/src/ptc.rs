@@ -4,8 +4,9 @@ use std::sync::Arc;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use nanocell_core::{
-    DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcRegistry,
-    PtcRenderedCatalog, PtcUsageSnapshot, generate_ptc_tool_files, generate_python_stubs,
+    DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_SEARCH_LIMIT,
+    PtcRegistry, PtcRenderedCatalog, PtcSchemaExportOptions, PtcSearchOptions, PtcUsageSnapshot,
+    build_search_tool_schema, generate_ptc_tool_files, generate_python_stubs,
     generate_typescript_stubs,
 };
 
@@ -201,5 +202,62 @@ impl NativePtcRegistry {
     pub fn generate_files(&self) -> HashMap<String, String> {
         let specs = self.inner.list_specs();
         generate_ptc_tool_files(&specs).into_iter().collect()
+    }
+
+    #[napi]
+    pub fn search_tools_json(
+        &self,
+        query: String,
+        limit: Option<u32>,
+        namespace: Option<String>,
+        include_preset: Option<bool>,
+    ) -> String {
+        let opts = PtcSearchOptions {
+            limit: limit.map(|v| v as usize).unwrap_or(DEFAULT_PTC_SEARCH_LIMIT),
+            namespace,
+            include_preset: include_preset.unwrap_or(true),
+        };
+        let hits = self.inner.search_tools(&query, &opts);
+        serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    #[napi]
+    pub fn render_search(
+        &self,
+        query: String,
+        format: Option<String>,
+        limit: Option<u32>,
+        namespace: Option<String>,
+        include_preset: Option<bool>,
+    ) -> String {
+        let opts = PtcSearchOptions {
+            limit: limit.map(|v| v as usize).unwrap_or(DEFAULT_PTC_SEARCH_LIMIT),
+            namespace,
+            include_preset: include_preset.unwrap_or(true),
+        };
+        self.inner
+            .render_search(&query, &opts, format.as_deref().unwrap_or("agent"))
+    }
+
+    #[napi]
+    pub fn export_schemas_json(
+        &self,
+        strict: Option<bool>,
+        include_search_tool: Option<bool>,
+        namespace: Option<String>,
+    ) -> String {
+        let opts = PtcSchemaExportOptions {
+            namespace,
+            strict: strict.unwrap_or(false),
+            include_search_tool: include_search_tool.unwrap_or(false),
+        };
+        let schemas = self.inner.export_tool_schemas(&opts);
+        serde_json::to_string(&schemas).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    #[napi]
+    pub fn search_tool_schema_json(&self, strict: Option<bool>) -> String {
+        let entry = build_search_tool_schema(strict.unwrap_or(false));
+        serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string())
     }
 }

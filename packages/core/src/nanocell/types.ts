@@ -14,8 +14,13 @@ import type {
   PolicyVfsOptions,
   PtcJsonParseOptions,
   PtcMcpServerDefinition,
+  PtcRenderSearchOptions,
+  PtcSchemaExportOptions,
+  PtcSearchMatch,
+  PtcSearchOptions,
   PtcToolDefinition,
   PtcToolHandler,
+  PtcToolSchemaEntry,
   PtcToolSpec,
   PtcUsageSnapshot,
   VirtualDeviceRegistry,
@@ -322,6 +327,14 @@ export interface NanocellPtc {
   generateStubs(language: 'ts' | 'py'): string;
   /** Generate the full `<homeDir>/nanocell/tools` file map (`index.d.ts`, `__init__.pyi`, `<namespace>.d.ts`, `<namespace>.pyi`). */
   generateFiles(): Record<string, string>;
+  /** Search registered PTC tools via BM25 over `<namespace>__<name>`, descriptions, and params (returns at most 8 hits). */
+  search(query: string, opts?: PtcSearchOptions): PtcSearchMatch[];
+  /** Render BM25 search hits in Agent-Native (`'agent'`), QuickJS (`'ts'`), or Monty (`'py'`) format (max 8 hits). */
+  renderSearch(query: string, opts?: PtcRenderSearchOptions): string;
+  /** Export registered PTC tools as standard tool schemas (`{ name, description, input_schema, ... }`). */
+  schemas(opts?: PtcSchemaExportOptions): PtcToolSchemaEntry[];
+  /** Return the built-in `search_tool` definition (max 8 results). */
+  searchToolSchema(strict?: boolean): PtcToolSchemaEntry;
 }
 
 /**

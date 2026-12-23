@@ -53,15 +53,18 @@ pub use nanocell_vfs::{
 };
 pub use ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_GROUP,
-    DEFAULT_PTC_NAMESPACE, PRESET_PTC_NAMESPACE, PTC_ALL_MAX_TOOLS,
-    PTC_ALL_MAX_TOOLS_PER_NAMESPACE, PTC_PROGRESSIVE_THRESHOLD, PTC_RECENCY_DECAY,
-    PtcJsonParseOptions, PtcPayload, PtcRegistry, PtcRenderedCatalog, PtcToolFuture,
-    PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec, PtcToolUsageEntry,
-    PtcUsageSnapshot, PtcUsageTracker, WitPtcRegisterOptions, WitPtcRegistry,
+    DEFAULT_PTC_NAMESPACE, DEFAULT_PTC_SEARCH_LIMIT, MAX_PTC_SEARCH_LIMIT,
+    PRESET_PTC_NAMESPACE, PTC_ALL_MAX_TOOLS, PTC_ALL_MAX_TOOLS_PER_NAMESPACE,
+    PTC_PROGRESSIVE_THRESHOLD, PTC_RECENCY_DECAY, PtcJsonParseOptions, PtcPayload, PtcRegistry,
+    PtcRenderedCatalog, PtcSchemaExportOptions, PtcSearchMatch, PtcSearchOptions, PtcToolFuture,
+    PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSchemaEntry, PtcToolSpec,
+    PtcToolUsageEntry, PtcUsageSnapshot, PtcUsageTracker, WitPtcRegisterOptions, WitPtcRegistry,
+    build_prefixed_tool_name, build_search_tool_schema, export_ptc_tool_schemas,
     generate_ptc_tool_files, generate_python_stubs, generate_typescript_stubs, is_valid_identifier,
     is_valid_js_property_name, is_valid_python_identifier, parse_ptc_tools_json,
-    parse_ptc_tools_value, resolve_ptc_spec, sanitize_identifier_alias, select_tools_for_all,
-    wit_func_spec_to_ptc_spec,
+    parse_ptc_tools_value, ptc_call_expr, render_ptc_search_results, resolve_ptc_spec,
+    sanitize_identifier_alias, search_ptc_tools, search_ptc_tools_with_total,
+    select_tools_for_all, tokenize_for_bm25, wit_func_spec_to_ptc_spec,
 };
 pub use quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,

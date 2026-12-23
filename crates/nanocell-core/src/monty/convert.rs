@@ -444,6 +444,13 @@ pub(super) fn build_ptc_module(
             ),
         ),
         (
+            MontyObject::string("search"),
+            MontyObject::function(
+                "ptc_search",
+                Some("Search PTC tools via BM25 (`ptc.search(query, limit=8, namespace=None)`).".to_string()),
+            ),
+        ),
+        (
             MontyObject::string("call"),
             MontyObject::function(
                 "ptc_call",
@@ -452,7 +459,7 @@ pub(super) fn build_ptc_module(
         ),
     ];
 
-    const RESERVED_MOD_ATTRS: &[&str] = &["__doc__", "all", "list", "call"];
+    const RESERVED_MOD_ATTRS: &[&str] = &["__doc__", "all", "list", "search", "call"];
 
     for ns in &catalog.namespaces {
         let submod = build_ptc_namespace_submodule(ns, specs, catalog);

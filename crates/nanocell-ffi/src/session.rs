@@ -489,6 +489,16 @@ struct PtcInspectRequest {
     namespace: Option<String>,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    strict: Option<bool>,
+    #[serde(default)]
+    include_search_tool: Option<bool>,
 }
 
 /// Queries PTC tool metadata, usage statistics, rendered catalogs, and generated type stubs.
@@ -565,6 +575,43 @@ pub unsafe extern "C" fn nanocell_session_ptc_inspect(
                 let snap = sess.inner.ptc_usage_snapshot();
                 let json = serde_json::to_string(&snap).map_err(|e| {
                     CoreError::runtime(format!("serialize ptc usage snapshot failed: {e}"))
+                })?;
+                Ok(NanocellBuffer::from_string(json))
+            }
+            "search" => {
+                let query = req.query.as_deref().unwrap_or("");
+                let opts = nanocell_core::PtcSearchOptions {
+                    limit: req.limit.unwrap_or(nanocell_core::DEFAULT_PTC_SEARCH_LIMIT),
+                    namespace: req.namespace.clone(),
+                    ..Default::default()
+                };
+                let hits = sess.inner.ptc_search_tools(query, &opts);
+                let json = serde_json::to_string(&hits).map_err(|e| {
+                    CoreError::runtime(format!("serialize ptc search results failed: {e}"))
+                })?;
+                Ok(NanocellBuffer::from_string(json))
+            }
+            "renderSearch" => {
+                let query = req.query.as_deref().unwrap_or("");
+                let opts = nanocell_core::PtcSearchOptions {
+                    limit: req.limit.unwrap_or(nanocell_core::DEFAULT_PTC_SEARCH_LIMIT),
+                    namespace: req.namespace.clone(),
+                    ..Default::default()
+                };
+                let fmt = req.format.as_deref().unwrap_or("agent");
+                Ok(NanocellBuffer::from_string(
+                    sess.inner.ptc_render_search(query, &opts, fmt),
+                ))
+            }
+            "schemas" => {
+                let opts = nanocell_core::PtcSchemaExportOptions {
+                    namespace: req.namespace.clone(),
+                    strict: req.strict.unwrap_or(false),
+                    include_search_tool: req.include_search_tool.unwrap_or(false),
+                };
+                let schemas = sess.inner.ptc_export_tool_schemas(&opts);
+                let json = serde_json::to_string(&schemas).map_err(|e| {
+                    CoreError::runtime(format!("serialize ptc tool schemas failed: {e}"))
                 })?;
                 Ok(NanocellBuffer::from_string(json))
             }

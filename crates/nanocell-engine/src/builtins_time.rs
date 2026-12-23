@@ -1181,6 +1181,105 @@ pub(crate) async fn run_ddiff(
     Ok(0)
 }
 
+// ==================== GNU duration parsing & `sleep` ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GnuDuration {
+    Finite(std::time::Duration),
+    Infinite,
+}
+
+/// Parse a GNU coreutils floating-point duration (`NUMBER[s|m|h|d]` or `inf`/`infinity`).
+/// Shared by the native `sleep` and `timeout` builtins.
+pub(crate) fn parse_gnu_duration(raw: &str) -> Result<GnuDuration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("invalid time interval '{raw}'"));
+    }
+    let (num_str, mult) = match s.as_bytes().last().copied() {
+        Some(b's') => (&s[..s.len() - 1], 1.0_f64),
+        Some(b'm') => (&s[..s.len() - 1], 60.0_f64),
+        Some(b'h') => (&s[..s.len() - 1], 3600.0_f64),
+        Some(b'd') => (&s[..s.len() - 1], 86_400.0_f64),
+        _ => (s, 1.0_f64),
+    };
+    if num_str.is_empty()
+        || num_str.starts_with('-')
+        || num_str.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(format!("invalid time interval '{raw}'"));
+    }
+    let val: f64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid time interval '{raw}'"))?;
+    if val.is_nan() || val.is_sign_negative() {
+        return Err(format!("invalid time interval '{raw}'"));
+    }
+    if val == 0.0 {
+        return Ok(GnuDuration::Finite(std::time::Duration::ZERO));
+    }
+    let secs = val * mult;
+    if secs.is_infinite() {
+        return Ok(GnuDuration::Infinite);
+    }
+    match std::time::Duration::try_from_secs_f64(secs) {
+        Ok(d) => Ok(GnuDuration::Finite(d)),
+        Err(_) => Ok(GnuDuration::Infinite),
+    }
+}
+
+pub(crate) async fn run_sleep(args: &[String], stdout_pipe: &BytePipe) -> BuiltinResult {
+    let mut operands: Vec<String> = Vec::new();
+    let mut parser = lexopt::Parser::from_args(args);
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Long("help") => {
+                let _ = stdout_pipe
+                    .write_all_async(
+                        b"Usage: sleep NUMBER[SUFFIX]...\nPause for NUMBER seconds (SUFFIX: s, m, h, d; or inf/infinity).\n",
+                    )
+                    .await;
+                return Ok(0);
+            }
+            Long("version") => {
+                let _ = stdout_pipe.write_all_async(b"sleep (nanocell) 1.0\n").await;
+                return Ok(0);
+            }
+            Value(val) => operands.push(lexopt_os(val)?),
+            Short(c) => return Err(BuiltinErr::code(1, format!("invalid option -- '{c}'"))),
+            Long(l) => return Err(BuiltinErr::code(1, format!("unrecognized option '--{l}'"))),
+        }
+    }
+
+    if operands.is_empty() {
+        return Err(BuiltinErr::code(1, "missing operand"));
+    }
+
+    let mut total = std::time::Duration::ZERO;
+    let mut infinite = false;
+    for raw in &operands {
+        match parse_gnu_duration(raw).map_err(|m| BuiltinErr::code(1, m))? {
+            GnuDuration::Finite(d) => {
+                if let Some(sum) = total.checked_add(d) {
+                    total = sum;
+                } else {
+                    infinite = true;
+                }
+            }
+            GnuDuration::Infinite => {
+                infinite = true;
+            }
+        }
+    }
+
+    if infinite {
+        std::future::pending::<()>().await;
+    } else if !total.is_zero() {
+        tokio::time::sleep(total).await;
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,5 +1349,26 @@ mod tests {
             jiff::fmt::strtime::format("%6N/%N/%%N", &zdt).unwrap(),
             "123456/123456789/%N"
         );
+    }
+
+    #[test]
+    fn parses_gnu_durations() {
+        use std::time::Duration;
+        assert_eq!(parse_gnu_duration("0").unwrap(), GnuDuration::Finite(Duration::ZERO));
+        assert_eq!(parse_gnu_duration("0s").unwrap(), GnuDuration::Finite(Duration::ZERO));
+        assert_eq!(parse_gnu_duration(".5").unwrap(), GnuDuration::Finite(Duration::from_millis(500)));
+        assert_eq!(parse_gnu_duration("+1.5s").unwrap(), GnuDuration::Finite(Duration::from_millis(1500)));
+        assert_eq!(parse_gnu_duration("2m").unwrap(), GnuDuration::Finite(Duration::from_secs(120)));
+        assert_eq!(parse_gnu_duration("1.5h").unwrap(), GnuDuration::Finite(Duration::from_secs(5400)));
+        assert_eq!(parse_gnu_duration("0.5d").unwrap(), GnuDuration::Finite(Duration::from_secs(43_200)));
+        assert_eq!(parse_gnu_duration("1e-2").unwrap(), GnuDuration::Finite(Duration::from_millis(10)));
+        assert_eq!(parse_gnu_duration("inf").unwrap(), GnuDuration::Infinite);
+        assert_eq!(parse_gnu_duration("infinity").unwrap(), GnuDuration::Infinite);
+        assert_eq!(parse_gnu_duration("INF").unwrap(), GnuDuration::Infinite);
+        assert_eq!(parse_gnu_duration("infs").unwrap(), GnuDuration::Infinite);
+        assert_eq!(parse_gnu_duration("1e300").unwrap(), GnuDuration::Infinite);
+        for bad in ["", " ", "s", "-1", "-0.5", "-inf", "nan", "NaN", "1ms", "1S", "abc", "1 2"] {
+            assert!(parse_gnu_duration(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }

@@ -322,6 +322,26 @@ fn run_quickjs_in_ctx<'js>(
     }
     {
         let cat = Arc::clone(&ptc_catalog);
+        let specs = Arc::clone(&ptc_specs);
+        if let Ok(f) = Function::new(
+            ctx.clone(),
+            move |query: String, limit: Opt<u32>, ns: Opt<String>| -> String {
+                let opts = crate::ptc::PtcSearchOptions {
+                    limit: limit
+                        .0
+                        .map(|n| n as usize)
+                        .unwrap_or(crate::ptc::DEFAULT_PTC_SEARCH_LIMIT),
+                    namespace: ns.0,
+                    ..Default::default()
+                };
+                crate::ptc::render_ptc_search_results(&specs, Some(&cat), &query, &opts, "ts")
+            },
+        ) {
+            let _ = ptc_obj.set("search", f);
+        }
+    }
+    {
+        let cat = Arc::clone(&ptc_catalog);
         let usage = Arc::clone(&ptc_usage);
         if let Ok(f) = Function::new(ctx.clone(), move || -> String {
             cat.render_ts_all(&usage.snapshot())

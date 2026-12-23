@@ -67,6 +67,10 @@ export function createPtcFacade(ptcBus: PtcToolBus, toolsDir: string): NanocellP
     },
     generateStubs: (language) => ptcBus.generateStubs(language),
     generateFiles: () => ptcBus.generateFiles(),
+    search: (query, opts) => ptcBus.search(query, opts),
+    renderSearch: (query, opts) => ptcBus.renderSearch(query, opts),
+    schemas: (opts) => ptcBus.schemas(opts),
+    searchToolSchema: (strict) => ptcBus.searchToolSchema(strict),
   };
 
   return facade;
