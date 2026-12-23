@@ -12,14 +12,17 @@
 //!   when uncategorized.
 //!
 //! Inside QuickJS and Monty, sandbox code imports or accesses `ptc`:
-//! - `ptc.all()` — progressive-disclosure overview across all namespaces:
-//!   - When total tools `<= 50`: expands every namespace in full (same detail as `list(ns)`).
-//!   - When total tools `> 50`: shows every namespace (description + file path), expands at
-//!     most `50` tools total (all `preset` tools first, then dynamic/MCP tools ranked by a
-//!     balanced recency-EMA + historical-frequency score, capped at `0..=5` tools per
-//!     dynamic/MCP namespace; cold namespaces show 0 tools with description & path only).
+//! - `ptc.all()` — lightweight progressive-disclosure overview across all namespaces:
+//!   - When total tools `<= 16`: expands every namespace with concise signatures.
+//!   - When total tools `> 16`: always expands all `preset` tools plus a small hot working set
+//!     of recently/frequently used dynamic & MCP tools (up to `12` hot tools total, at most `4`
+//!     per namespace, fairly distributed across active namespaces and rendered in stable
+//!     registration order for prompt-cache stability). Unexpanded tools and cold namespaces are
+//!     rendered as a compact 1-line-per-namespace directory with tool-name previews, stub paths,
+//!     and pointers to `ptc.search(query)` / `ptc.list(ns)`.
 //! - `ptc.list(ns)` — full concrete `.pyi` (Monty) or `.d.ts` (QuickJS) declarations and
-//!   docstrings for all tools in `ns`.
+//!   parameter docstrings for all tools in `ns`.
+//! - `ptc.search(query, limit?, ns?)` — BM25 keyword search returning up to 8 matching tools.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,13 +37,16 @@ pub const PRESET_PTC_NAMESPACE: &str = "preset";
 pub const DEFAULT_PTC_NAMESPACE: &str = "default";
 /// Backwards-compatible alias for [`DEFAULT_PTC_NAMESPACE`].
 pub const DEFAULT_PTC_GROUP: &str = DEFAULT_PTC_NAMESPACE;
-/// Tool-count threshold above which `ptc.all()` switches to progressive disclosure.
-pub const PTC_PROGRESSIVE_THRESHOLD: usize = 50;
-/// Maximum total tools expanded in `ptc.all()` when total registered tools exceed [`PTC_PROGRESSIVE_THRESHOLD`].
-pub const PTC_ALL_MAX_TOOLS: usize = 50;
-/// Maximum tools expanded per non-preset namespace in `ptc.all()` under progressive disclosure.
-pub const PTC_ALL_MAX_TOOLS_PER_NAMESPACE: usize = 5;
-/// Per-call exponential decay factor for recent call density (`half-life ≈ 6.6` calls).
+/// Tool-count threshold above which `ptc.all()` switches to lightweight directory + small hot set.
+pub const PTC_PROGRESSIVE_THRESHOLD: usize = 16;
+/// Maximum hot (non-preset) tools expanded in `ptc.all()` when total tools exceed
+/// [`PTC_PROGRESSIVE_THRESHOLD`]. `preset: true` tools are always expanded independently.
+pub const PTC_ALL_MAX_TOOLS: usize = 12;
+/// Maximum hot (non-preset) tools expanded per namespace in `ptc.all()` under progressive disclosure.
+pub const PTC_ALL_MAX_TOOLS_PER_NAMESPACE: usize = 4;
+/// Maximum tool names listed inline per cold or truncated namespace in `ptc.all()`'s compact directory.
+pub const PTC_ALL_DIRECTORY_PREVIEW_TOOLS: usize = 6;
+/// Per-switch exponential decay factor for recency scoring (`half-life ≈ 6.6` distinct tool switches).
 pub const PTC_RECENCY_DECAY: f64 = 0.90;
 
 /// Declarative metadata describing a host or MCP tool exposed to PTC code runtimes.

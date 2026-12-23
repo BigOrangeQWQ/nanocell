@@ -426,14 +426,14 @@ pub(super) fn build_ptc_module(
         (
             MontyObject::string("__doc__"),
             MontyObject::string(
-                "Nanocell Programmatic Tool Calling (PTC) module.\n\nUse `ptc.all()` to view namespaces & hot/preset tools, and `ptc.list(ns)` to view full `.pyi` signatures for a namespace.",
+                "Nanocell Programmatic Tool Calling (PTC) module.\n\nUse `ptc.all()` for a lightweight directory + hot/preset signatures, `ptc.search(query)` for BM25 tool lookup, and `ptc.list(ns)` for full `.pyi` signatures in a namespace.",
             ),
         ),
         (
             MontyObject::string("all"),
             MontyObject::function(
                 "ptc_all",
-                Some("Return progressive-disclosure .pyi overview of all namespaces and hot/preset tools.".to_string()),
+                Some("Return lightweight progressive-disclosure .pyi directory plus preset/hot tool signatures.".to_string()),
             ),
         ),
         (

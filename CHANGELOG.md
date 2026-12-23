@@ -41,6 +41,13 @@ All notable changes to this project will be documented in this file.
   - Added dual-export `diagram.wasm` (`nanocell:office/diagram@0.1.0`) exposing **`mmdc`** (`mmdr`/`mermaid`, powered by `mermaid-rs-renderer` across 23 Mermaid diagram types) and **`dot`** (`neato`/`fdp`/`sfdp`/`twopi`/`circo`, powered by pure-Rust Graphviz 16 port `graphviz-pure`), supporting direct SVG, JSON, and raster PNG output.
   - Extended `image.wasm` (`nanocell:office/image@0.1.0`) with `rxing`-backed 1D/2D barcode & QR decoding (`zbarimg`, `qr decode`, `img scan`, WIT PTC `decode-barcodes`) and `qrencode` CLI compatibility; expanded `@nanocell/toolbox-office` presets (`docs` now includes `render`; `media` now includes `render` and `diagram`).
 
+### Changed
+
+- **Lightweight Directory + Small Hot Working Set Strategy for `ptc.all()` (`crates/nanocell-core`, `@nanocell/wasi-host`, `@nanocell/core`)**:
+  - Lowered progressive-disclosure threshold from `50` to `16` tools (`PTC_PROGRESSIVE_THRESHOLD = 16`) and tightened the dynamic hot working set to at most `12` tools total (`PTC_ALL_MAX_TOOLS = 12`) and `4` per namespace (`PTC_ALL_MAX_TOOLS_PER_NAMESPACE = 4`), while always expanding `preset: true` tools independently without starving dynamic hot tools.
+  - Replaced verbose empty namespace shells for cold namespaces with a compact 1-line-per-namespace directory showing tool counts, descriptions, inline tool-name previews (`PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6`), stub file paths, and pointers to `ptc.search(query)` / `ptc.list(ns)`; also added `ptc.search(...)` declarations to `index.d.ts` and `__init__.pyi`.
+  - Made usage tracking loop-resilient (consecutive repeat calls in PTC loops still increment `totalCalls` without advancing `seq` or wiping out recency of other tools), switched scoring to freshness + log-compressed EMA + log frequency with fair two-pass namespace allocation, and sorted expanded tools in stable registration order per namespace for LLM prompt-cache stability.
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:

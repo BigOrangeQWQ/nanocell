@@ -451,9 +451,16 @@ export class PtcToolBus {
     const info = this.resolveInfo(nameOrCatalogKey);
     if (info?.preset) return;
     const key = info ? info.catalogKey : nameOrCatalogKey;
+    const prev = this.fallbackUsage.get(key);
+    if (this.fallbackUsageSeq > 0 && prev && prev.lastSeq === this.fallbackUsageSeq) {
+      this.fallbackUsage.set(key, {
+        ...prev,
+        totalCalls: prev.totalCalls + 1,
+      });
+      return;
+    }
     this.fallbackUsageSeq += 1;
     const now = this.fallbackUsageSeq;
-    const prev = this.fallbackUsage.get(key);
     const decayed =
       prev && prev.lastSeq > 0
         ? prev.recentEma * Math.pow(PTC_RECENCY_DECAY, Math.min(10_000, now - prev.lastSeq))

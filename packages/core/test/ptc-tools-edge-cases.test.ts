@@ -343,11 +343,13 @@ all_doc = ptc.all()
         }
       }
 
-      // 1. Progressive disclosure (> 50 tools): uncalled namespaces are summarized, preset is expanded
+      // 1. Progressive disclosure (> 16 tools): uncalled namespaces appear in compact directory, preset is expanded
       const coldAll = cell.ptc.all('ts');
       expect(coldAll).toContain('binary_xor');
       expect(coldAll).toContain('flaky_op');
+      expect(coldAll).toContain('// - zeta (10 tools):');
       expect(coldAll).toContain('~/nanocell/tools/zeta.d.ts');
+      expect(coldAll).not.toContain('function op_9(');
       expect(coldAll).not.toContain('op_9');
 
       // 2. Calling tools in `zeta` promotes `zeta` into expanded section of `ptc.all()`

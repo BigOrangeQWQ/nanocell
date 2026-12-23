@@ -261,7 +261,7 @@ export interface PtcRenderAllOptions {
   language?: 'ts' | 'py';
   /**
    * When `true`, expands ALL namespaces and ALL tools without progressive-disclosure truncation.
-   * Default: `false` (progressive disclosure when total tools `> 50`).
+   * Default: `false` (lightweight directory + small hot working set when total tools `> 16`).
    */
   full?: boolean;
   /** Display tools directory shown in header comments. Default: `'~/nanocell/tools'`. */

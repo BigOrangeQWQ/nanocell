@@ -32,10 +32,18 @@ pub struct PtcUsageSnapshot {
 
 impl PtcUsageSnapshot {
     /// Record an invocation of a non-preset tool identified by `catalog_key`.
+    ///
+    /// Consecutive repeat invocations of the exact same tool (common in PTC `for` loops)
+    /// increment `total_calls` without advancing `self.seq` or inflating `recent_ema`, so
+    /// a batch loop cannot wipe out the recency of other tools in the working set.
     pub fn record_call(&mut self, catalog_key: &str) {
+        let entry = self.entries.entry(catalog_key.to_string()).or_default();
+        if self.seq > 0 && entry.last_seq == self.seq {
+            entry.total_calls = entry.total_calls.saturating_add(1);
+            return;
+        }
         self.seq = self.seq.saturating_add(1);
         let now = self.seq;
-        let entry = self.entries.entry(catalog_key.to_string()).or_default();
         let decayed = if entry.last_seq == 0 {
             0.0
         } else {
@@ -106,14 +114,18 @@ impl PtcUsageTracker {
 /// Select which tool indices per namespace should be expanded in `ptc.all()`.
 ///
 /// Rules:
-/// - Total tools `<= 50` ([`PTC_PROGRESSIVE_THRESHOLD`]): every namespace expands all its tools.
-/// - Total tools `> 50`:
-///   1. Pre-registered tools (`spec.preset == true`) do not participate in frequency counting and
-///      are expanded first (consuming from the `50`-tool global cap).
-///   2. Remaining budget (`50 - preset_shown`) is allocated to dynamic & MCP tools with
-///      `total_calls > 0`, ranked by `0.5 * (recent / max_recent) + 0.5 * (ln(1 + total) / max_ln_total)`.
-///   3. Each non-preset namespace expands at most `5` tools (`MAX = 5`) and at least `0` tools
-///      (`MIN = 0`, showing only namespace docstring and definition file path when uncalled).
+/// - Total tools `<= 16` ([`PTC_PROGRESSIVE_THRESHOLD`]): every namespace expands all its tools.
+/// - Total tools `> 16` (lightweight directory + small hot working set):
+///   1. Pre-registered tools (`spec.preset == true`) are always expanded in full without
+///      consuming the dynamic hot-tool budget.
+///   2. Up to `12` ([`PTC_ALL_MAX_TOOLS`]) dynamic & MCP tools with `total_calls > 0` are
+///      expanded, ranked by loop-resilient recency freshness + log-compressed EMA + log frequency:
+///      `0.45 * decay^(seq - last_seq) + 0.25 * (ln(1 + recent) / max_ln_recent) + 0.30 * (ln(1 + total) / max_ln_total)`.
+///   3. Fair two-pass allocation: every active namespace gets its top tool first, then remaining
+///      budget fills in score order up to `4` ([`PTC_ALL_MAX_TOOLS_PER_NAMESPACE`]) hot tools per
+///      namespace. Cold namespaces select `0` tools and appear in the compact directory.
+///   4. Selected indices within each namespace are sorted by registration order (`idx`) so
+///      `ptc.all()` stays deterministic and prompt-cache-friendly.
 pub fn select_tools_for_all(
     specs: &[PtcToolSpec],
     usage: &PtcUsageSnapshot,
@@ -135,22 +147,17 @@ pub fn select_tools_for_all(
         return by_ns;
     }
 
-    let mut remaining = PTC_ALL_MAX_TOOLS;
-
-    // 1. Expand pre-registered (`preset`) tools first without call-count gating.
+    // 1. Always expand pre-registered (`preset`) tools without starving dynamic hot tools.
     for (idx, spec) in specs.iter().enumerate() {
-        if remaining == 0 {
-            break;
-        }
         if spec.preset {
             by_ns
                 .entry(spec.effective_namespace().to_string())
                 .or_default()
                 .push(idx);
-            remaining -= 1;
         }
     }
 
+    let mut remaining = PTC_ALL_MAX_TOOLS;
     if remaining == 0 {
         return by_ns;
     }
@@ -158,7 +165,9 @@ pub fn select_tools_for_all(
     // 2. Score dynamic & MCP tools that have been called (`total_calls > 0`) by recency + history.
     struct Candidate {
         idx: usize,
-        recent: f64,
+        ns: String,
+        freshness: f64,
+        recent_ln: f64,
         hist_ln: f64,
         score: f64,
         last_seq: u64,
@@ -166,7 +175,7 @@ pub fn select_tools_for_all(
     }
 
     let mut candidates = Vec::new();
-    let mut max_recent = 0.0_f64;
+    let mut max_recent_ln = 0.0_f64;
     let mut max_hist_ln = 0.0_f64;
 
     for (idx, spec) in specs.iter().enumerate() {
@@ -180,13 +189,21 @@ pub fn select_tools_for_all(
         if entry.total_calls == 0 {
             continue;
         }
-        let recent = usage.decayed_recent(&key);
+        let delta = usage.seq.saturating_sub(entry.last_seq).min(10_000) as i32;
+        let freshness = if entry.last_seq > 0 {
+            PTC_RECENCY_DECAY.powi(delta)
+        } else {
+            0.0
+        };
+        let recent_ln = (1.0 + usage.decayed_recent(&key)).ln();
         let hist_ln = (1.0 + entry.total_calls as f64).ln();
-        max_recent = max_recent.max(recent);
+        max_recent_ln = max_recent_ln.max(recent_ln);
         max_hist_ln = max_hist_ln.max(hist_ln);
         candidates.push(Candidate {
             idx,
-            recent,
+            ns: spec.effective_namespace().to_string(),
+            freshness,
+            recent_ln,
             hist_ln,
             score: 0.0,
             last_seq: entry.last_seq,
@@ -195,17 +212,17 @@ pub fn select_tools_for_all(
     }
 
     for c in &mut candidates {
-        let r_norm = if max_recent > 1e-12 {
-            c.recent / max_recent
+        let ema_norm = if max_recent_ln > 1e-12 {
+            c.recent_ln / max_recent_ln
         } else {
             0.0
         };
-        let h_norm = if max_hist_ln > 1e-12 {
+        let hist_norm = if max_hist_ln > 1e-12 {
             c.hist_ln / max_hist_ln
         } else {
             0.0
         };
-        c.score = 0.5 * r_norm + 0.5 * h_norm;
+        c.score = 0.45 * c.freshness + 0.25 * ema_norm + 0.30 * hist_norm;
     }
 
     candidates.sort_by(|a, b| {
@@ -217,19 +234,44 @@ pub fn select_tools_for_all(
             .then_with(|| a.idx.cmp(&b.idx))
     });
 
+    // 3. Fair two-pass selection: give each active namespace its top tool first, then fill up to
+    //    `PTC_ALL_MAX_TOOLS` while capping each namespace at `PTC_ALL_MAX_TOOLS_PER_NAMESPACE`.
     let mut dynamic_counts_per_ns: BTreeMap<String, usize> = BTreeMap::new();
-    for c in candidates {
+    let mut picked = vec![false; candidates.len()];
+
+    for (pos, c) in candidates.iter().enumerate() {
         if remaining == 0 {
             break;
         }
-        let ns = specs[c.idx].effective_namespace().to_string();
-        let count = dynamic_counts_per_ns.entry(ns.clone()).or_insert(0);
+        let count = dynamic_counts_per_ns.entry(c.ns.clone()).or_insert(0);
+        if *count > 0 || *count >= PTC_ALL_MAX_TOOLS_PER_NAMESPACE {
+            continue;
+        }
+        *count += 1;
+        remaining -= 1;
+        picked[pos] = true;
+        by_ns.entry(c.ns.clone()).or_default().push(c.idx);
+    }
+
+    for (pos, c) in candidates.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        if picked[pos] {
+            continue;
+        }
+        let count = dynamic_counts_per_ns.entry(c.ns.clone()).or_insert(0);
         if *count >= PTC_ALL_MAX_TOOLS_PER_NAMESPACE {
             continue;
         }
         *count += 1;
         remaining -= 1;
-        by_ns.entry(ns).or_default().push(c.idx);
+        by_ns.entry(c.ns.clone()).or_default().push(c.idx);
+    }
+
+    // 4. Restore stable registration order inside every namespace for prompt-cache stability.
+    for indices in by_ns.values_mut() {
+        indices.sort_unstable();
     }
 
     by_ns

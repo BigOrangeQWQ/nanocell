@@ -41,6 +41,13 @@
   - 新增双导出组件 `diagram.wasm`（`nanocell:office/diagram@0.1.0`），提供 **`mmdc`**（`mmdr`/`mermaid`，基于 `mermaid-rs-renderer` 支持 23 类 Mermaid 图表）与 **`dot`**（`neato`/`fdp`/`sfdp`/`twopi`/`circo`，基于纯 Rust Graphviz 16 移植 `graphviz-pure`），支持直接输出 SVG、JSON 或光栅 PNG。
   - 扩展 `image.wasm`（`nanocell:office/image@0.1.0`），基于 `rxing` 新增 1D/2D 条形码与二维码解码（`zbarimg`、`qr decode`、`img scan` 及 WIT PTC `decode-barcodes`）并兼容 `qrencode` 别名；更新预设组合（`docs` 纳入 `render`，`media` 纳入 `render` 与 `diagram`）。
 
+### Changed
+
+- **重构 `ptc.all()` 为“轻量目录 + 小热集”渐进式披露策略（`crates/nanocell-core`、`@nanocell/wasi-host`、`@nanocell/core`）**：
+  - 将渐进式披露阈值从 `50` 降至 `16`（`PTC_PROGRESSIVE_THRESHOLD = 16`），动态热工具上限收紧至全局 `12` 个（`PTC_ALL_MAX_TOOLS = 12`）、单命名空间 `4` 个（`PTC_ALL_MAX_TOOLS_PER_NAMESPACE = 4`），`preset: true` 工具改为独立全量展开，不再挤压动态热工具配额。
+  - 冷命名空间不再输出冗长空壳代码块，改为每命名空间 1 行的紧凑目录（包含工具数、描述、前 6 个工具名预览 `PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6`、桩文件路径及 `ptc.search()` / `ptc.list()` 引导提示），并在 `index.d.ts` / `__init__.pyi` 补齐 `ptc.search(...)` 声明。
+  - 改进调用热度算法：PTC 循环内连续重复调用同一工具不再推进 `seq` 或洗掉其他工具的新近度；评分改为新鲜度 + 对数压缩 EMA + 对数频次并采用两轮公平分配（每个活跃命名空间先保底 1 个）；同一命名空间内按注册顺序稳定输出以保护 LLM Prompt Cache。
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:
