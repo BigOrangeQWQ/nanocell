@@ -8,6 +8,7 @@
  *   node scripts/package-toolbox.mjs
  *   node scripts/package-toolbox.mjs --version 0.3.0 --out-dir dist/toolbox
  *   node scripts/package-toolbox.mjs --override-dir dist/toolbox-overrides --version toolbox-dev
+ *   node scripts/package-toolbox.mjs --version latest --include-optional --no-zip --out-dir dist/toolbox-rolling
  */
 
 import * as fs from 'node:fs';
@@ -15,6 +16,31 @@ import * as path from 'node:path';
 import { createArchive, readGitSha, repoRoot, sha256File } from './_lib.mjs';
 
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
+
+const OPTIONAL_SUITES = [
+  {
+    id: 'office',
+    archivePrefix: 'nanocell-toolbox-office',
+    defaultWasmDir: path.join(repoRoot, 'packages/toolbox-office/wasm'),
+    files: [
+      'chart.wasm',
+      'docx.wasm',
+      'email.wasm',
+      'excel.wasm',
+      'ical.wasm',
+      'image.wasm',
+      'office.wasm',
+      'pdf.wasm',
+      'pptx.wasm',
+    ],
+  },
+  {
+    id: 'typst',
+    archivePrefix: 'nanocell-toolbox-typst',
+    defaultWasmDir: path.join(repoRoot, 'packages/toolbox-typst/wasm'),
+    files: ['typst.wasm'],
+  },
+];
 
 const REQUIRED_COMPONENTS = [
   { file: 'brush.wasm', source: 'external-fork', commands: ['sh', 'bash', 'brush'] },
@@ -142,26 +168,38 @@ function validateWasmBinary(filePath) {
 
 const argv = process.argv.slice(2);
 let verifyOnly = false;
+let includeOptional = false;
+let noZip = false;
 let versionOverride = null;
 let wasmDir = path.join(repoRoot, 'packages/toolbox/wasm');
 let overrideDir = null;
+let officeOverrideDir = null;
+let typstOverrideDir = null;
 let outDir = path.join(repoRoot, 'dist/toolbox');
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
   if (arg === '--verify-only') {
     verifyOnly = true;
+  } else if (arg === '--include-optional') {
+    includeOptional = true;
+  } else if (arg === '--no-zip') {
+    noZip = true;
   } else if (arg === '--version' && i + 1 < argv.length) {
     versionOverride = argv[++i].replace(/^v/, '');
   } else if (arg === '--wasm-dir' && i + 1 < argv.length) {
     wasmDir = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--override-dir' && i + 1 < argv.length) {
     overrideDir = path.resolve(repoRoot, argv[++i]);
+  } else if (arg === '--office-override-dir' && i + 1 < argv.length) {
+    officeOverrideDir = path.resolve(repoRoot, argv[++i]);
+  } else if (arg === '--typst-override-dir' && i + 1 < argv.length) {
+    typstOverrideDir = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--out-dir' && i + 1 < argv.length) {
     outDir = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/package-toolbox.mjs [--verify-only] [--version <semver>] [--wasm-dir <dir>] [--override-dir <dir>] [--out-dir <dir>]'
+      'Usage: node scripts/package-toolbox.mjs [--verify-only] [--include-optional] [--no-zip] [--version <semver|latest>] [--wasm-dir <dir>] [--override-dir <dir>] [--office-override-dir <dir>] [--typst-override-dir <dir>] [--out-dir <dir>]'
     );
     process.exit(0);
   } else {
@@ -272,18 +310,58 @@ createArchive({
   entryName: bundleName,
   format: 'tar.gz',
 });
-createArchive({
-  archivePath: zipPath,
-  parentDir: outDir,
-  entryName: bundleName,
-  format: 'zip',
-});
+if (!noZip) {
+  createArchive({
+    archivePath: zipPath,
+    parentDir: outDir,
+    entryName: bundleName,
+    format: 'zip',
+  });
+}
 
 console.log(`[package-toolbox] packaged ${bundleName} (${resolvedComponents.length} components):`);
 console.log(
   `  - ${path.relative(repoRoot, tarGzPath)} (${(fs.statSync(tarGzPath).size / (1024 * 1024)).toFixed(2)} MB)`
 );
-console.log(
-  `  - ${path.relative(repoRoot, zipPath)} (${(fs.statSync(zipPath).size / (1024 * 1024)).toFixed(2)} MB)`
-);
+if (!noZip) {
+  console.log(
+    `  - ${path.relative(repoRoot, zipPath)} (${(fs.statSync(zipPath).size / (1024 * 1024)).toFixed(2)} MB)`
+  );
+}
 console.log(`  - ${path.relative(repoRoot, path.join(outDir, manifestName))}`);
+
+if (includeOptional) {
+  const overrideDirs = {
+    office: officeOverrideDir,
+    typst: typstOverrideDir,
+  };
+  for (const suite of OPTIONAL_SUITES) {
+    const suiteOverrideDir = overrideDirs[suite.id];
+    const suiteBundleName = `${suite.archivePrefix}-${releaseVersion}`;
+    const suiteBundleDir = path.join(outDir, suiteBundleName);
+    const suiteWasmDir = path.join(suiteBundleDir, 'wasm');
+    fs.rmSync(suiteBundleDir, { recursive: true, force: true });
+    fs.mkdirSync(suiteWasmDir, { recursive: true });
+
+    for (const file of suite.files) {
+      const overridePath = suiteOverrideDir ? path.join(suiteOverrideDir, file) : null;
+      const srcPath =
+        overridePath && fs.existsSync(overridePath)
+          ? overridePath
+          : path.join(suite.defaultWasmDir, file);
+      validateWasmBinary(srcPath);
+      fs.copyFileSync(srcPath, path.join(suiteWasmDir, file));
+    }
+
+    const suiteTarGz = path.join(outDir, `${suiteBundleName}.tar.gz`);
+    createArchive({
+      archivePath: suiteTarGz,
+      parentDir: outDir,
+      entryName: suiteBundleName,
+      format: 'tar.gz',
+    });
+    console.log(
+      `  - ${path.relative(repoRoot, suiteTarGz)} (${(fs.statSync(suiteTarGz).size / (1024 * 1024)).toFixed(2)} MB, ${suite.files.length} components)`
+    );
+  }
+}

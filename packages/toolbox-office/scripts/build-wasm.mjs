@@ -28,7 +28,7 @@ const WASM_TARGET = 'wasm32-wasip3';
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 const MANIFEST_PATH = path.join(repoRoot, 'wasi/office/Cargo.toml');
 const TARGET_RELEASE_DIR = path.join(repoRoot, 'wasi/office/target/wasm32-wasip3/release');
-const DEST_DIR = path.join(pkgRoot, 'wasm');
+const DEFAULT_DEST_DIR = path.join(pkgRoot, 'wasm');
 
 const COMPONENTS = [
   { id: 'excel', bin: 'excel', features: 'excel', outputFile: 'excel.wasm' },
@@ -73,6 +73,7 @@ const argv = process.argv.slice(2);
 let minify = false;
 let verifyOnly = false;
 let toolchain = 'nightly';
+let destDir = DEFAULT_DEST_DIR;
 const requested = [];
 
 for (let i = 0; i < argv.length; i++) {
@@ -82,12 +83,17 @@ for (let i = 0; i < argv.length; i++) {
   } else if (arg === '--verify-only') {
     verifyOnly = true;
   } else if (arg === '--component' && i + 1 < argv.length) {
-    requested.push(argv[++i]);
+    for (const part of argv[++i].split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) requested.push(trimmed);
+    }
   } else if (arg === '--toolchain' && i + 1 < argv.length) {
     toolchain = argv[++i];
+  } else if (arg === '--out-dir' && i + 1 < argv.length) {
+    destDir = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/build-wasm.mjs [--component <excel|docx|pptx|pdf|office>] [--minify] [--verify-only] [--toolchain <nightly>]'
+      'Usage: node scripts/build-wasm.mjs [--component <excel|docx|pptx|pdf|office|email|ical|chart|image>] [--minify] [--verify-only] [--toolchain <nightly>] [--out-dir <dir>]'
     );
     process.exit(0);
   } else {
@@ -111,7 +117,7 @@ const selected =
 if (verifyOnly) {
   let totalBytes = 0;
   for (const comp of selected) {
-    const p = path.join(DEST_DIR, comp.outputFile);
+    const p = path.join(destDir, comp.outputFile);
     const bytes = verifyWasmBinary(p);
     totalBytes += bytes;
     console.log(
@@ -129,7 +135,7 @@ if (minify && !wasmOptTool) {
   console.warn('[toolbox-office] WARN: wasm-opt not found; skipping post-link optimization.');
 }
 
-fs.mkdirSync(DEST_DIR, { recursive: true });
+fs.mkdirSync(destDir, { recursive: true });
 let totalFinal = 0;
 
 for (const comp of selected) {
@@ -161,7 +167,7 @@ for (const comp of selected) {
   const builtPath = path.join(TARGET_RELEASE_DIR, `${comp.bin}.wasm`);
   verifyWasmBinary(builtPath);
 
-  const destPath = path.join(DEST_DIR, comp.outputFile);
+  const destPath = path.join(destDir, comp.outputFile);
   fs.copyFileSync(builtPath, destPath);
 
   if (minify && wasmOptTool) {

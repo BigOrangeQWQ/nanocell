@@ -27,9 +27,9 @@
   - `SessionExecRequest`、`NanocellExecOutput.meta_json` 与 `SessionAuditEvent` 中 `"tier"` 统一重命名为 `"runtime"`；`SessionExecRequest` 启用 `#[serde(deny_unknown_fields)]` 严格拒绝遗留 `"tier"` 及非法值并返回 `NANOCELL_ERR_INVALID_ARG`（`"runtime": null` 默认回落 `"auto"`）。
   - 发布压缩包 `nanocell-ffi-<ver>-<platform>.{tar.gz,zip}` 内置 `include/nanocell_ffi.h` 与中英双语 `docs/ffi-abi-v3{,.zh-CN}.md`，GitHub Release 顶层附带独立 `nanocell_ffi.h`。
 
-- **BREAKINGCHANGE: 单一主线发布构建与 Release 产物矩阵收敛（详见 `docs/adr/0005-single-profile-release-architecture.md`）**：
-  - `[profile.release]` 统一升级为 `opt-level = 3` + Fat LTO（`lto = true`）+ `codegen-units = 1` + `strip = "symbols"`（保留 `panic = "unwind"` 以确保 FFI `catch_unwind` 安全），移除 `[profile.release-min]`、`--minify` 与 `@nanocell/lite-core` / `@nanocell/native-min-*`；全部 15 个基础 `.wasm` 组件在提交前统一经 `wasm-opt -Os` 优化。
-  - GitHub Release 产物收敛为精确 10 文件矩阵（4 平台 FFI 归档 + Windows `.pdb` 符号包 + 独立 `nanocell_ffi.h` + 3 个平台无关 `nanocell-toolbox-<ver>` 文件 + `SHA256SUMS.txt`）；`.github/workflows/l2-toolbox.yml` 升级为 `.github/workflows/toolbox.yml`。
+- **BREAKINGCHANGE: 单一主线发布构建、CI 版本化构建 WASI 工具箱与 Release 产物矩阵收敛（详见 `docs/adr/0005-single-profile-release-architecture.md`）**：
+  - `[profile.release]` 统一升级为 `opt-level = 3` + Fat LTO（`lto = true`）+ `codegen-units = 1` + `strip = "symbols"`（保留 `panic = "unwind"` 以确保 FFI `catch_unwind` 安全），移除 `[profile.release-min]`、`--minify` 与 `@nanocell/lite-core` / `@nanocell/native-min-*`；所有 `.wasm` 组件均经 Binaryen `wasm-opt` 优化。
+  - 仓库不再直接提交预编译 `.wasm` 二进制（`packages/toolbox*/wasm/*.wasm` 移出 Git 跟踪）：`.github/workflows/toolbox.yml` 改为基于路径变更检测的合并单任务增量构建（复用 `.github/actions/setup-wasi-toolchain`），并发布不可变的 `toolbox-v<x>.<y>.<z>` GitHub Pre-release（`x.y` 随 `pnpm version:set` 同步对齐主版本，`z` 每次 WASI 重建独立自动递增，如 `toolbox-v0.3.0` → `toolbox-v0.3.1` → `toolbox-v0.3.2`）。本地开发可通过 `pnpm toolbox:fetch`（`scripts/fetch-toolbox.mjs`，自动解析当前 `x.y` 轨最新 `z` 并在新轨未就绪时自动回退）一键拉取，`ci.yml` 自动拉取并复用 Node 24 编好的 Linux N-API 二进制跑 Node 22 兼容测试，`release.yml` 在 `prepare` 阶段锁定当次发布的不可变工具箱快照、在发布 npm 前自动写入 `nanocell-toolbox.toml` 的 `sha256` 校验值、抽取 `CHANGELOG.md` + `CHANGELOG_CN.md` 双语发布说明并输出精确 10 文件 GitHub Release 矩阵。
 
 - **BREAKINGCHANGE: 遵循 XDG Base Directory 规范拆分 CLI 配置、持久化沙箱数据、运行状态与 AOT 缓存目录**：
   - CLI 持久化沙箱目录由 `~/.nanocell/sandboxes/<name>/` 迁至 `$XDG_DATA_HOME/nanocell/sandboxes/<name>/`（默认 `~/.local/share/nanocell/sandboxes/<name>/`）；`active-sandbox` 状态文件迁至 `$XDG_STATE_HOME/nanocell/active-sandbox`（默认 `~/.local/state/nanocell/active-sandbox`）。

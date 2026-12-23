@@ -232,7 +232,10 @@ let brushDir = null;
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
   if (arg === '--component' && i + 1 < argv.length) {
-    requested.push(argv[++i]);
+    for (const part of argv[++i].split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) requested.push(trimmed);
+    }
   } else if (arg === '--all') {
     buildAll = true;
   } else if (arg === '--no-opt') {

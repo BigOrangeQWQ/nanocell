@@ -25,7 +25,7 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
 - `crates/nanocell-xh` — Lightweight xh-compatible HTTP client (`xh.wasm`).
 - `wasi/` — Standalone WASI 0.3 (`wasm32-wasip3`) guest Rust crates (`brush`, `find`, `git`, `jaq`, `strings`, `tar`).
 - `packages/native` — JS wrapper & platform optionalDependencies (`packages/native/npm/*`).
-- `packages/toolbox` — Base WASI 0.3 `.wasm` sandbox tools (`packages/toolbox/wasm/*.wasm`, pre-optimized with `wasm-opt -Os`).
+- `packages/toolbox` — Base WASI 0.3 `.wasm` sandbox tools (`packages/toolbox/wasm/*.wasm`, built by CI into versioned `toolbox-v<ver>` pre-releases and fetched via `pnpm toolbox:fetch`).
 - `packages/vfs`, `packages/wasi-host` — TS VFS, policy guard, audit log, and host command bus.
 - `packages/runtime-wasm-os` — Optional OS Sandbox Wasm-Linux (`unkernel`, Node.js 24+ JSPI) peer dependency.
 - `packages/core` — Unified `@nanocell/core` SDK (`createNanocell`, `QuickJsRuntime`, `MontyRuntime`, `BrushRuntime`, `NativeOsSandboxRuntime`, `DockerRuntime`), Core/OS router, and persistent-sandbox `nanocell` CLI.
@@ -39,13 +39,15 @@ Requires **Node.js 22.18+** (Node.js 24+ for Wasm-Linux OS Sandbox tests), **pnp
 ```bash
 # Install & build
 pnpm install
+pnpm toolbox:fetch             # Download prebuilt WASI 0.3 .wasm toolboxes from `toolbox-v<ver>` release
 pnpm --filter @nanocell/native build:native   # Rebuild Rust N-API addon after editing crates/*
 pnpm build                     # Build all workspace TS packages
 pnpm typecheck                 # Typecheck all workspace packages
 
 # Cross-language C-ABI v3 FFI SDK & WASI toolbox bundles
 pnpm verify:ffi                # Verify crates/nanocell-ffi exports match include/nanocell_ffi.h
-pnpm verify:toolbox            # Verify all 15 WASI .wasm components match Rust registries
+pnpm verify:toolbox            # Verify all 15 base WASI .wasm components match Rust registries
+pnpm verify:toolbox:all        # Verify base, office, and typst WASI .wasm components
 pnpm verify:changelog          # Verify CHANGELOG.md release notes format
 pnpm build:ffi                 # Build and archive nanocell-ffi SDK bundle into dist/ffi/
 pnpm package:toolbox           # Package platform-independent WASI toolbox into dist/toolbox/
@@ -69,7 +71,7 @@ pnpm version:set <semver>      # Sync all package.json files, Cargo.toml workspa
 - **Domain terminology**: Use **Core Sandbox** (`core`) and **OS Sandbox** (`os`) consistently across code, tests, CLI, FFI, and docs (see `GLOSSARY.md` and `docs/adr/0004-core-os-sandbox-model-and-ffi-v3.md`). Do not reintroduce retired `L1`/`L2`/`L3` or `tier` naming.
 - **Public SDK style**: Keep `@nanocell/core` organized under Style 1 namespaces (`cell.exec*`, `cell.fs.*` + `cell.fs.privileged.*`, `cell.seedFiles`, `cell.atomic`, `cell.snapshot`/`rollback`/`diff`, `cell.mount`/`unmount`/`listMounts`/`requestMount`, `cell.osAvailable`/`cell.osBooted`/`cell.getOsSandbox()`). Always enforce `PolicyVfs` by default on `cell.fs.*` and require explicit `{ privileged: true }` or `cell.fs.privileged.*` to bypass policy.
 - **CLI minimalism**: Keep the CLI focused on the 5 persistent-sandbox commands (`exec`, `mount`, `unmount`, `pull`, `swap`), supporting host `stdin`/`stdout` pipes, `exec -f/--file`, `-c/--config`, `--runtime`, `--no-os`, and `--os-backend`.
-- **Single-profile releases**: Release builds use `[profile.release]` (Fat LTO + `opt-level = 3` + `strip = "symbols"`, preserving `panic = "unwind"` for FFI panic safety) and pre-optimized (`wasm-opt -Os`) `.wasm` files committed under `packages/toolbox/wasm/` (see `docs/adr/0005-single-profile-release-architecture.md`).
+- **Single-profile releases & CI-built WASI toolboxes**: Release builds use `[profile.release]` (Fat LTO + `opt-level = 3` + `strip = "symbols"`, preserving `panic = "unwind"` for FFI panic safety). Pre-optimized (`wasm-opt -Os`/`-Oz`) `.wasm` components are **not** committed to Git; `.github/workflows/toolbox.yml` builds changed WASI components incrementally and publishes immutable `toolbox-v<x>.<y>.<z>` GitHub Pre-releases (`x.y` stays synced with Nanocell via `pnpm version:set`, while `z` auto-increments independently per WASI rebuild). Local dev (`pnpm toolbox:fetch`), `ci.yml`, and `release.yml` automatically resolve the highest `toolbox-v<x>.<y>.<z>` for the current `x.y` track (see `docs/adr/0005-single-profile-release-architecture.md`).
 - **Native / WASI changes**: Whenever editing `crates/*`, rebuild the local native addon (`pnpm --filter @nanocell/native build:native`) before running `pnpm test`. When editing `crates/nanocell-ffi`, keep `include/nanocell_ffi.h` and `docs/ffi-abi-v3{,.zh-CN}.md` in sync and run `pnpm verify:ffi` + `pnpm test:ffi:smoke`.
 - **Rust CLI argument parsing (`lexopt`)**: All native Rust builtins in `crates/nanocell-engine` (and new Rust CLI tools) MUST parse flags and positional arguments with `lexopt` (`lexopt::Parser::from_args(...)` and shared helpers `lexopt_str` / `lexopt_val_str` in `crates/nanocell-engine/src/builtins.rs`) instead of ad-hoc hand-rolled `while i < args.len()` / `for a in args` loops. When a tool requires non-POSIX single-dash long flags (e.g. `sqlite3 -json`, `xxd -ps`) or negative numeric/duration operands (e.g. `dadd 2026-01-01 -5d`), normalize those tokens cleanly before passing them to `lexopt::Parser::from_args(...)`.
 - **Reuse upstream tools & crates**: For WASI 0.3 `.wasm` tools and native Rust builtins, reuse upstream Rust binaries/projects whenever possible and prefer battle-tested crates (e.g. `diffy`, `bigdecimal`, `jiff`, `encoding_rs`, `rusqlite`, `lexopt`) over hand-rolling large parsers, diff engines, or big-number arithmetic.

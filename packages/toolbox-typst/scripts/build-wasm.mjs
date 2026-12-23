@@ -24,7 +24,7 @@ const BUILT_PATH = path.join(
   repoRoot,
   'wasi/typst/target/wasm32-wasip3/release/nanocell-typst.wasm'
 );
-const DEST_PATH = path.join(pkgRoot, 'wasm/typst.wasm');
+const DEFAULT_DEST_DIR = path.join(pkgRoot, 'wasm');
 
 function verifyWasmBinary(filePath) {
   if (!fs.existsSync(filePath)) {
@@ -52,11 +52,35 @@ function verifyWasmBinary(filePath) {
 }
 
 const argv = process.argv.slice(2);
-const minify = argv.includes('--minify');
-const verifyOnly = argv.includes('--verify-only');
+let minify = false;
+let verifyOnly = false;
+let toolchain = 'nightly';
+let destDir = DEFAULT_DEST_DIR;
+
+for (let i = 0; i < argv.length; i++) {
+  const arg = argv[i];
+  if (arg === '--minify') {
+    minify = true;
+  } else if (arg === '--verify-only') {
+    verifyOnly = true;
+  } else if (arg === '--toolchain' && i + 1 < argv.length) {
+    toolchain = argv[++i];
+  } else if (arg === '--out-dir' && i + 1 < argv.length) {
+    destDir = path.resolve(repoRoot, argv[++i]);
+  } else if (arg === '--help' || arg === '-h') {
+    console.log(
+      'Usage: node scripts/build-wasm.mjs [--minify] [--verify-only] [--toolchain <nightly>] [--out-dir <dir>]'
+    );
+    process.exit(0);
+  } else {
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+}
+
+const destPath = path.join(destDir, 'typst.wasm');
 
 if (verifyOnly) {
-  const bytes = verifyWasmBinary(DEST_PATH);
+  const bytes = verifyWasmBinary(destPath);
   console.log(
     `[toolbox-typst] OK: verified typst.wasm (${(bytes / 1024 / 1024).toFixed(2)} MB, WASI 0.3 Component)`
   );
@@ -66,7 +90,7 @@ if (verifyOnly) {
 const res = spawnSync(
   'cargo',
   [
-    '+nightly',
+    `+${toolchain}`,
     'build',
     '--manifest-path',
     MANIFEST_PATH,
@@ -81,13 +105,13 @@ if (res.status !== 0) {
 }
 
 verifyWasmBinary(BUILT_PATH);
-fs.mkdirSync(path.dirname(DEST_PATH), { recursive: true });
-fs.copyFileSync(BUILT_PATH, DEST_PATH);
+fs.mkdirSync(path.dirname(destPath), { recursive: true });
+fs.copyFileSync(BUILT_PATH, destPath);
 
 if (minify) {
   const wasmOptTool = findWasmOpt();
   if (wasmOptTool) {
-    const r = await optimizeWasmFile(DEST_PATH, DEST_PATH, {
+    const r = await optimizeWasmFile(destPath, destPath, {
       wasmOptBin: wasmOptTool.bin,
       level: 'Oz',
       stripCustom: true,
@@ -99,7 +123,7 @@ if (minify) {
   }
 }
 
-const finalBytes = verifyWasmBinary(DEST_PATH);
+const finalBytes = verifyWasmBinary(destPath);
 console.log(
-  `[toolbox-typst] staged typst.wasm (${(finalBytes / 1024 / 1024).toFixed(2)} MB) -> ${path.relative(repoRoot, DEST_PATH)}`
+  `[toolbox-typst] staged typst.wasm (${(finalBytes / 1024 / 1024).toFixed(2)} MB) -> ${path.relative(repoRoot, destPath)}`
 );

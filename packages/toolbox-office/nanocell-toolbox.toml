@@ -1,3 +1,5 @@
+# Component `sha256` digests are stamped automatically during release packaging
+# (`node scripts/fetch-toolbox.mjs --sync-manifests`).
 schema_version = 1
 id = "office"
 name = "@nanocell/toolbox-office"
@@ -15,7 +17,6 @@ all = ["excel", "docx", "pptx", "pdf", "office", "email", "ical", "chart", "imag
 id = "excel"
 wasm = "wasm/excel.wasm"
 component_name = "nanocell-office-excel"
-sha256 = "34b7f584a37330874b3f9ce4ec45a17e044916f9a60db9b721a67a2382ce8fa9"
 commands = ["xlsx"]
 aliases = ["xlsx2csv", "xls2csv"]
 ptc = { enabled = true, namespace = "nanocell:office/excel@0.1.0" }
@@ -25,7 +26,6 @@ capabilities = { network = false }
 id = "docx"
 wasm = "wasm/docx.wasm"
 component_name = "nanocell-office-docx"
-sha256 = "b6dfae2bd725e338ee66118fcf992dde11a79e40afc62a4966556dcb522f9a8b"
 commands = ["docx"]
 aliases = ["docx2txt", "doc2txt"]
 ptc = { enabled = true, namespace = "nanocell:office/docx@0.1.0" }
@@ -35,7 +35,6 @@ capabilities = { network = false }
 id = "pptx"
 wasm = "wasm/pptx.wasm"
 component_name = "nanocell-office-pptx"
-sha256 = "ea9aac57c61bbcbe68c1da9e1cace254d1a0eb711fe5457759b2c7b986907063"
 commands = ["pptx"]
 aliases = ["pptx2txt", "ppt2txt"]
 ptc = { enabled = true, namespace = "nanocell:office/pptx@0.1.0" }
@@ -45,7 +44,6 @@ capabilities = { network = false }
 id = "pdf"
 wasm = "wasm/pdf.wasm"
 component_name = "nanocell-office-pdf"
-sha256 = "d0ce6353984debf6563b4b342a64d0e928c9ac3d96902f7fbcd528832c398232"
 commands = ["pdf"]
 aliases = ["pdftotext", "pdfinfo", "pdfmerge", "pdfsplit"]
 ptc = { enabled = true, namespace = "nanocell:office/pdf@0.1.0" }
@@ -55,7 +53,6 @@ capabilities = { network = false }
 id = "office"
 wasm = "wasm/office.wasm"
 component_name = "nanocell-office"
-sha256 = "7f13c7492df9aae97e2ac14726250125ac492765397a024027ef18573d8792c5"
 commands = ["office", "office2md"]
 aliases = []
 ptc = { enabled = true, namespace = "nanocell:office/office@0.1.0" }
@@ -65,7 +62,6 @@ capabilities = { network = false }
 id = "email"
 wasm = "wasm/email.wasm"
 component_name = "nanocell-office-email"
-sha256 = "4aabccad78f759581d4f2ec9e8e181078614adb941a019f0e47195a7e29171be"
 commands = ["email"]
 aliases = ["eml2md", "msg2md"]
 ptc = { enabled = true, namespace = "nanocell:office/email@0.1.0" }
@@ -75,7 +71,6 @@ capabilities = { network = false }
 id = "ical"
 wasm = "wasm/ical.wasm"
 component_name = "nanocell-office-ical"
-sha256 = "6edda3ed2cb5032c9ee3f09f3e8abb35b8a9822c6343b98a16bca3f68404213a"
 commands = ["ical", "vcf"]
 aliases = ["vcard"]
 ptc = { enabled = true, namespace = "nanocell:office/ical@0.1.0" }
@@ -85,7 +80,6 @@ capabilities = { network = false }
 id = "chart"
 wasm = "wasm/chart.wasm"
 component_name = "nanocell-office-chart"
-sha256 = "74d2ede8169587cc68e5154be2dec5f39f087520dc11679e69a7c046af036fb7"
 commands = ["chart"]
 aliases = []
 ptc = { enabled = true, namespace = "nanocell:office/chart@0.1.0" }
@@ -95,7 +89,6 @@ capabilities = { network = false }
 id = "image"
 wasm = "wasm/image.wasm"
 component_name = "nanocell-office-image"
-sha256 = "ea78fafe28b38b628ff5b94560733564a5beb0a3d6e08dae974d9ec9ab0ad90e"
 commands = ["img"]
 aliases = ["img2pdf", "qr", "qrcode"]
 ptc = { enabled = true, namespace = "nanocell:office/image@0.1.0" }

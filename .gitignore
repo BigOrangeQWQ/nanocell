@@ -11,3 +11,7 @@ wasi/*/target/
 /target/
 .cache/
 .pnpm-store/
+packages/toolbox/wasm/*.wasm
+packages/toolbox-office/wasm/*.wasm
+packages/toolbox-typst/wasm/*.wasm
+packages/toolbox*/wasm/.toolbox-sha256
