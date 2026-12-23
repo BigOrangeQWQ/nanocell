@@ -44,8 +44,9 @@ jobs:
       - name: Verify C-ABI v3 header matches Rust exports
         run: node scripts/verify-ffi-header.mjs
 
-      - name: Verify WASI 0.3 toolbox integrity (base, office, typst)
+      - name: Verify WASI 0.3 toolbox integrity (base, office, typst) & crate track
         run: |
+          node scripts/set-wasi-version.mjs --check
           node scripts/package-toolbox.mjs --verify-only
           node packages/toolbox-office/scripts/build-wasm.mjs --verify-only
           node packages/toolbox-typst/scripts/build-wasm.mjs --verify-only

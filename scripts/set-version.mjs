@@ -10,6 +10,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { syncWasiCrateVersions } from './set-wasi-version.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -91,30 +92,10 @@ if (updatedCargo !== cargoSrc) {
 }
 
 // Sync standalone WASI 0.3 guest crates (`wasi/*/Cargo.toml`) only on major.minor changes
-// (patch `z` bumps keep `x.y.0` so patch releases don't needlessly trigger WASI rebuilds).
-const wasiRoot = path.join(repoRoot, 'wasi');
-let updatedWasiCount = 0;
-if (fs.existsSync(wasiRoot)) {
-  for (const entry of fs.readdirSync(wasiRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const manifestPath = path.join(wasiRoot, entry.name, 'Cargo.toml');
-    if (!fs.existsSync(manifestPath)) continue;
-    const src = fs.readFileSync(manifestPath, 'utf8');
-    const pkgVerMatch = /(\[package\]\r?\n(?:(?!\[)[^\r\n]*\r?\n)*?version\s*=\s*")([^"]+)(")/.exec(
-      src
-    );
-    if (!pkgVerMatch) continue;
-    const currentMajorMinor = pkgVerMatch[2].split('.').slice(0, 2).join('.');
-    const targetMajorMinor = `${versionMatch[1]}.${versionMatch[2]}`;
-    if (currentMajorMinor === targetMajorMinor) continue;
-    const updated =
-      src.slice(0, pkgVerMatch.index) +
-      `${pkgVerMatch[1]}${wasiMinorVersion}${pkgVerMatch[3]}` +
-      src.slice(pkgVerMatch.index + pkgVerMatch[0].length);
-    fs.writeFileSync(manifestPath, updated, 'utf8');
-    updatedWasiCount++;
-  }
-}
+// (patch `z` bumps keep `x.y.*` so host patch releases don't needlessly trigger WASI rebuilds).
+const updatedWasiCount = syncWasiCrateVersions(wasiMinorVersion, {
+  onlyIfMajorMinorDiffers: true,
+}).length;
 
 function promoteChangelog(fileName) {
   const filePath = path.join(repoRoot, fileName);
