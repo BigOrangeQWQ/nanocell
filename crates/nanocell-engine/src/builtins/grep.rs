@@ -8,7 +8,7 @@ use crate::builtins::{
     BuiltinErr, BuiltinResult, drain_stdin_once, finish_builtin_result, lexopt_os, lexopt_str,
     resolve_path, try_read_pipe_source,
 };
-use crate::builtins_fs::{glob_match_single as glob_match, join_child_path, read_sorted_dir};
+use super::fs::{glob_match_single as glob_match, join_child_path, read_sorted_dir};
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 

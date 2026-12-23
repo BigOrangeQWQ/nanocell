@@ -18,7 +18,7 @@ use wasmtime_wasi::p3::bindings::CommandPre;
 
 use crate::aot::{AotCache, AotLoadStats};
 use crate::fs_p3::{DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs};
-use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
+use crate::net::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback};
 use crate::process::{
     BrushState, BrushStoreParams, add_to_linker as add_process_to_linker, build_brush_store,

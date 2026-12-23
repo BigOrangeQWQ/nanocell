@@ -16,14 +16,13 @@ use crate::builtins::{
     ArgAction, BuiltinErr, BuiltinResult, finish_builtin_result, lexopt_next_str, lexopt_os,
     lexopt_str, lexopt_val_str, normalize_cli_args, run_native_builtin,
 };
-use crate::builtins_grep::run_grep_builtin;
+use crate::builtins::grep::run_grep_builtin;
 use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo, SharedVfs};
-use crate::grep_adapter::run_rg_wrapper;
-use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
+use crate::net::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{BytePipe, PipeReadState, ProgressNotifier};
 use crate::registry::{
     BinarySpec, ChildRunContext, EngineRegistry, HostCommandHandler, HostCommandRequest,
-    NativeCommandHandler, NativeCommandInvocation, extract_exit_code,
+    NativeCommandHandler, NativeCommandInvocation, ResolvedCommand, extract_exit_code,
     run_child_component,
 };
 
@@ -1169,7 +1168,7 @@ impl ProcessDispatcher {
                 Short('k') | Long("kill-after") => {
                     let raw_k = lexopt_next_str(&mut parser)
                         .map_err(|e| BuiltinErr::code(125, e))?;
-                    crate::builtins_time::parse_gnu_duration(&raw_k)
+                    crate::builtins::time::parse_gnu_duration(&raw_k)
                         .map_err(|e| BuiltinErr::code(125, e))?;
                 }
                 Value(val) => {
@@ -1193,7 +1192,7 @@ impl ProcessDispatcher {
         let Some(dur_raw) = duration_str else {
             return Err(BuiltinErr::code(125, "missing operand"));
         };
-        let duration = crate::builtins_time::parse_gnu_duration(&dur_raw)
+        let duration = crate::builtins::time::parse_gnu_duration(&dur_raw)
             .map_err(|e| BuiltinErr::code(125, e))?;
         let Some((raw_cmd, sub_args)) = raw_cmd_and_args else {
             return Err(BuiltinErr::code(125, "missing operand"));
@@ -1208,9 +1207,9 @@ impl ProcessDispatcher {
             };
 
         let effective_dur = match duration {
-            crate::builtins_time::GnuDuration::Infinite => None,
-            crate::builtins_time::GnuDuration::Finite(d) if d.is_zero() => None,
-            crate::builtins_time::GnuDuration::Finite(d) => Some(d),
+            crate::builtins::time::GnuDuration::Infinite => None,
+            crate::builtins::time::GnuDuration::Finite(d) if d.is_zero() => None,
+            crate::builtins::time::GnuDuration::Finite(d) => Some(d),
         };
 
         if let Some(dur) = effective_dur
@@ -2144,5 +2143,62 @@ mod timeout_tests {
         assert!(!takes_timeout_flag_value("--signal=KILL"));
         assert!(!takes_timeout_flag_value("-v"));
         assert!(!takes_timeout_flag_value("2s"));
+    }
+}
+
+/// Run `rg.wasm` with WASI-aware stdin detection (`NANOCELL_STDIN_READABLE`) and ripgrep
+/// error-exit normalization.
+///
+/// Upstream `ripgrep`'s `grep-cli::is_readable_stdin()` is patched in `build-upstream-toolbox-wasm.mjs`
+/// to inspect `NANOCELL_STDIN_READABLE=1` on `wasm32-wasip3`, so ripgrep's own CLI parser decides
+/// whether to search stdin or `./` without duplicating any ripgrep flag tables on the host.
+#[allow(clippy::too_many_arguments)]
+async fn run_rg_wrapper(
+    rg_pre: &ResolvedCommand,
+    ctx: &ChildRunContext,
+    args: &[String],
+    has_stdin: bool,
+    stdin_was_spliced: bool,
+    stdin_pipe: BytePipe,
+    stdout_pipe: BytePipe,
+    stderr_pipe: BytePipe,
+    extra_fds: BTreeMap<u32, (BytePipe, bool)>,
+) -> i32 {
+    let mut full_args = Vec::with_capacity(2 + args.len());
+    full_args.push("rg".to_string());
+    full_args.push("--no-config".to_string());
+    full_args.extend(args.iter().cloned());
+
+    let stdin_readable = stdin_was_spliced || (has_stdin && stdin_pipe.peek_has_data().await);
+    let mut rg_ctx = ctx.clone();
+    rg_ctx.env.retain(|(k, _)| k != "NANOCELL_STDIN_READABLE");
+    if stdin_readable {
+        rg_ctx
+            .env
+            .push(("NANOCELL_STDIN_READABLE".to_string(), "1".to_string()));
+    }
+
+    let cap_stderr = BytePipe::new(None);
+    let cap_stderr_drain = cap_stderr.clone();
+    let drain_handle = tokio::spawn(async move { cap_stderr_drain.drain_all_async().await });
+    let raw_code = run_child_component(
+        rg_pre,
+        &rg_ctx,
+        &full_args,
+        stdin_pipe,
+        stdout_pipe,
+        cap_stderr.clone(),
+        extra_fds,
+    )
+    .await;
+    cap_stderr.close_write();
+    let err_bytes = drain_handle.await.unwrap_or_default();
+    if !err_bytes.is_empty() {
+        let _ = stderr_pipe.write_all_async(&err_bytes).await;
+    }
+    if raw_code == 1 && !err_bytes.is_empty() {
+        2
+    } else {
+        raw_code
     }
 }

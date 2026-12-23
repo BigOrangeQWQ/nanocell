@@ -1,3 +1,11 @@
+pub mod fs;
+pub mod grep;
+pub mod inspect;
+pub mod patch;
+pub mod sqlite;
+pub mod text_util;
+pub mod time;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::AddAssign;
 
@@ -319,24 +327,24 @@ define_native_builtins! {
     Mktemp   => "mktemp"   : |ctx, args, io| run_mktemp(ctx, args, io.stdout, io.stderr).await,
     Nl       => "nl"       : |ctx, args, io| run_nl(ctx, args, io).await,
     Wc       => "wc"       : |ctx, args, io| run_wc(ctx, args, io).await,
-    Du       => "du"       : |ctx, args, io| crate::builtins_fs::run_du(ctx, args, io.stdout, io.stderr).await,
-    Df       => "df"       : |ctx, args, io| crate::builtins_fs::run_df(ctx, args, io.stdout, io.stderr).await,
-    Chmod    => "chmod"    : |ctx, args, io| crate::builtins_fs::run_chmod(ctx, args, io.stdout, io.stderr).await,
-    Tree     => "tree"     : |ctx, args, io| crate::builtins_fs::run_tree(ctx, args, io.stdout, io.stderr).await,
-    File     => "file"     : |ctx, args, io| crate::builtins_inspect::run_file(ctx, args, io.stdin, io.stdout).await,
-    Xxd      => "xxd"      : |ctx, args, io| crate::builtins_inspect::run_xxd(ctx, args, io.stdin, io.stdout, io.extra_fds).await,
-    Date     => "date"     : |ctx, args, io| crate::builtins_time::run_date(ctx, args, io.stdout).await,
-    Cal      => "cal"      : |ctx, args, io| crate::builtins_time::run_cal(ctx, args, io.stdout).await,
-    Dadd     => "dadd"     : |ctx, args, io| crate::builtins_time::run_dadd(ctx, args, io.stdin, io.stdout).await,
-    Ddiff    => "ddiff"    : |ctx, args, io| crate::builtins_time::run_ddiff(ctx, args, io.stdout).await,
-    Sleep    => "sleep"    : |_ctx, args, io| crate::builtins_time::run_sleep(args, io.stdout).await,
-    Iconv    => "iconv"    : |ctx, args, io| crate::builtins_text_util::run_iconv(ctx, args, io.stdin, io.stdout).await,
-    Dos2Unix => "dos2unix" : |ctx, args, io| crate::builtins_text_util::run_line_ending_conv(false, ctx, args, io.stdin, io.stdout, io.stderr).await,
-    Unix2Dos => "unix2dos" : |ctx, args, io| crate::builtins_text_util::run_line_ending_conv(true, ctx, args, io.stdin, io.stdout, io.stderr).await,
-    Jo       => "jo"       : |ctx, args, io| crate::builtins_text_util::run_jo(ctx, args, io.stdin, io.stdout).await,
-    Gron     => "gron"     : |ctx, args, io| crate::builtins_text_util::run_gron(ctx, args, io.stdin, io.stdout).await,
-    Patch    => "patch"    : |ctx, args, io| crate::builtins_patch::run_patch(ctx, args, io.stdin, io.stdout, io.stderr).await,
-    Sqlite3  => "sqlite3"  : |ctx, args, io| crate::builtins_sqlite::run_sqlite3(ctx, args, io.stdin, io.stdout).await,
+    Du       => "du"       : |ctx, args, io| fs::run_du(ctx, args, io.stdout, io.stderr).await,
+    Df       => "df"       : |ctx, args, io| fs::run_df(ctx, args, io.stdout, io.stderr).await,
+    Chmod    => "chmod"    : |ctx, args, io| fs::run_chmod(ctx, args, io.stdout, io.stderr).await,
+    Tree     => "tree"     : |ctx, args, io| fs::run_tree(ctx, args, io.stdout, io.stderr).await,
+    File     => "file"     : |ctx, args, io| inspect::run_file(ctx, args, io.stdin, io.stdout).await,
+    Xxd      => "xxd"      : |ctx, args, io| inspect::run_xxd(ctx, args, io.stdin, io.stdout, io.extra_fds).await,
+    Date     => "date"     : |ctx, args, io| time::run_date(ctx, args, io.stdout).await,
+    Cal      => "cal"      : |ctx, args, io| time::run_cal(ctx, args, io.stdout).await,
+    Dadd     => "dadd"     : |ctx, args, io| time::run_dadd(ctx, args, io.stdin, io.stdout).await,
+    Ddiff    => "ddiff"    : |ctx, args, io| time::run_ddiff(ctx, args, io.stdout).await,
+    Sleep    => "sleep"    : |_ctx, args, io| time::run_sleep(args, io.stdout).await,
+    Iconv    => "iconv"    : |ctx, args, io| text_util::run_iconv(ctx, args, io.stdin, io.stdout).await,
+    Dos2Unix => "dos2unix" : |ctx, args, io| text_util::run_line_ending_conv(false, ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Unix2Dos => "unix2dos" : |ctx, args, io| text_util::run_line_ending_conv(true, ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Jo       => "jo"       : |ctx, args, io| text_util::run_jo(ctx, args, io.stdin, io.stdout).await,
+    Gron     => "gron"     : |ctx, args, io| text_util::run_gron(ctx, args, io.stdin, io.stdout).await,
+    Patch    => "patch"    : |ctx, args, io| patch::run_patch(ctx, args, io.stdin, io.stdout, io.stderr).await,
+    Sqlite3  => "sqlite3"  : |ctx, args, io| sqlite::run_sqlite3(ctx, args, io.stdin, io.stdout).await,
     Pwd      => "pwd"      : |ctx, args, io| run_pwd(ctx, args, io.stdout).await,
     Readlink => "readlink" : |ctx, args, io| run_readlink(ctx, args, io.stdout, io.stderr).await,
     Realpath => "realpath" : |ctx, args, io| run_realpath(ctx, args, io.stdout, io.stderr).await,
