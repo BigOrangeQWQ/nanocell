@@ -6,6 +6,27 @@
 
 ## [Unreleased]
 
+### BREAKINGCHANGE:
+
+- **BREAKINGCHANGE: 精简 `@nanocell/core` 的 `NanocellOptions`（30 个平铺字段收敛至 12 个），统一核心链式方法与 `.load()` 插件加载**：
+  - **存储与工作区配置收敛**：`sqliteFilename` 重命名为 `sqlite`；`hostDir`、`hostDirMode`、`hostDirRo`、`overlayDbFilename` 合并为 `hostDir?: string | { dir, mode?, ro?, upperDb? }`。
+  - **资源上限、挂载审批与底层注入分组**：`quota`、`maxOpenHandles`、`maxOutputBytes`、`maxConcurrentPtc`、`maxPtcBinaryInputBytes` 归入 `limits?: { ... }`；`onMountRequest`、`registerMountCommand`、`registerMountPtc` 合并为 `mountApproval?: MountRequestHandler | { handler, cli?, ptc? }`；`vfs`、`nativeEngine`、`registerShellInterpreters`（现为 `shellInterpreters`）、`devices`、`deviceOptions`、`onAudit` 归入 `runtime?: { ... }`。
+  - **用链式实例方法替代重复构造项**：从 `NanocellOptions` 中移除 `files`、`mounts`、`ptcTools`、`mcpServers`、`stdlib`，统一使用链式调用：`cell.seedFiles(...)`、`cell.mount(...)`（改为返回 `this` 并新增位置参数 `(hostDir, guestPath, opts?)` 重载）、`cell.skills(...)`、`cell.mountStdlib(...)`、`cell.mountMemory(...)`、`cell.mountAlias(...)`、`cell.unmount(...)`，以及 `cell.ptc.registerPreset(...)` / `cell.ptc.registerMcp(...)`。
+  - **可选包/插件加载与 Style 1 `cell.os` 命名空间**：插件加载统一收敛至 `cell.load(office(...), typst(), toolbox(...))`、`createNanocell({ plugins: [...] })` 与 `cell.plugins.*`；将 `cell.osAvailable`、`cell.osBooted`、`cell.getOsSandbox()`、`cell.execLinux(...)` 统一收口至 `cell.os` 命名空间（`cell.os.available`、`cell.os.booted`、`cell.os.runtime()`、`cell.os.exec(...)`）。
+
+### Added
+
+- **可自省插件系统（`cell.plugins.*`）、插件描述对象与不可变 FP `plugin()` 构造器（`@nanocell/core`、`@nanocell/toolbox-office`、`@nanocell/toolbox-typst`、`@nanocell/harness-runtime`）**：
+  - 在 `Nanocell` 与 `HarnessCell` 上新增 Style 1 `cell.plugins` 命名空间（`cell.plugins.list()`、`cell.plugins.get(idOrName)`、`cell.plugins.has(idOrName)`、`cell.plugins.load(...)` 与逆序 `dispose()` 生命周期钩子），返回包含 `id`、`name`、`kind`、`version`、`description`、`config`、`commands`、`mounts`、`loadedAt` 的不可变 `LoadedPluginInfo` 快照。
+  - `cell.load(...)` 与 `plugins: [...]` 同时兼容三种形态：声明式插件描述对象 `NanocellPluginObject`（`{ name, id?, kind?, version?, config?, commands?, mounts?, setup, dispose? }`）、不可变函数式 `plugin(nameOrSource)` 链式构造器（`.id()` / `.kind()` / `.version()` / `.description()` / `.config()` / `.preset()` / `.include()` / `.exclude()` / `.commands()` / `.mounts()` / `.aliases()` / `.verifySha256()` / `.allowOverride()` / `.resolveFrom()` / `.setup()` / `.dispose()`）以及裸函数。
+  - 在 `loadToolbox()` 中新增按命令/别名/组件筛选的 `commands` 选项（如 `plugin('@nanocell/toolbox-office').commands('pdf', 'xlsx')`），并升级 `office()`、`typst()`、`toolbox()`、`skills()` 全部返回带完整元数据的 `NanocellPluginObject` 描述对象，加载后自动登记进 `cell.plugins.list()`。
+
+- **链式核心扩展方法（`.skills()`、`.load()`、`.mountStdlib()`、`.mountMemory()`、`.mountAlias()`、`.unmount()`）与通用跨 Agent `~/.agents/skills` 挂载（`@nanocell/core`、`config.toml`、`@nanocell/harness-runtime`）**：
+  - 在 `Nanocell` 实例上新增直接链式调用的 `cell.skills(...)`（同时保留独立可变参插件工厂 `skills(...)`，支持 `skills()`、`skills('~/.agents/skills', '~/.claude/skills', ...)`、数组写法及末尾共享 `{ mode, ro, strict, baseDir }` 选项），并导出 `DEFAULT_SKILLS_SUBPATH`（`'.agents/skills'`）、`resolveDefaultSkillsDir()`（优先 `$NANOCELL_SKILLS_DIR`，默认 `~/.agents/skills`）、`resolveSkillsMount()` 与 `expandHomePath()`。默认以只读（`ro`）挂载，`~/` 前缀路径自动一一镜像到沙箱对应的 `<homeDir>/...` 路径（如 `'~/.claude/skills'` → `<homeDir>/.claude/skills`，无需重复书写），目录不存在时默认静默跳过（设 `strict: true` 抛错），且同 `guestPath` 下已有挂载优先。
+  - 将可选包与第三方插件加载统一收敛至 `cell.load(...)` / `createNanocell({ plugins: [...] })`（替换 `.use()` / `use: [...]`），并让 `mountStdlib()`、`mountMemory()`、`mountAlias()`、`unmount()` 均返回 `this` 支持流畅链式调用。
+  - 在 `nanocell.toml` / `~/.config/nanocell/config.toml`（`packages/core/src/config.ts`）中支持 `skills = true | false | "<path>" | ["~/.agents/skills", "~/.claude/skills"]`、`[skills]` 及 `[[skills]]` 配置，自动编译为 `skills(...)` 插件合入 `plugins: [...]`，同时生效于 `createNanocellFromConfig()` 与 `nanocell` CLI。
+  - 在 `@nanocell/harness-runtime` 的 `HarnessCell` 与 `HarnessCellManager` 中新增直接链式 `.skills(...)`、`.load(...plugins)`、`plugins: [...]`、`mountSkillsLayer()` 与 `DEFAULT_SKILLS_MOUNT`（`'/home/agent/.agents/skills'`），自动具备双向符号链接镜像、`PolicyVfs` 规则镜像以及同路径/父目录挂载（如 `~/.agents`）自动去重。
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:

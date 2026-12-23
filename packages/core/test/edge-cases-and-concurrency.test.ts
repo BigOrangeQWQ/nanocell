@@ -170,26 +170,26 @@ describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped Policy
 
       await using cell = createNanocell({
         os: false,
-        maxConcurrentPtc: 2,
-        ptcTools: [
-          {
-            name: 'slow_echo',
-            description: 'Echoes id after a short delay',
-            parameters: {
-              type: 'object',
-              properties: { id: { type: 'string' } },
-              required: ['id'],
-            },
-            execute: async ({ id }: { id: string }) => {
-              inFlight += 1;
-              if (inFlight > peakInFlight) peakInFlight = inFlight;
-              await new Promise((r) => setTimeout(r, 35));
-              inFlight -= 1;
-              return { echoed: id };
-            },
-          },
-        ],
+        limits: { maxConcurrentPtc: 2 },
       });
+      cell.ptc.registerPreset([
+        {
+          name: 'slow_echo',
+          description: 'Echoes id after a short delay',
+          parameters: {
+            type: 'object',
+            properties: { id: { type: 'string' } },
+            required: ['id'],
+          },
+          execute: async ({ id }: { id: string }) => {
+            inFlight += 1;
+            if (inFlight > peakInFlight) peakInFlight = inFlight;
+            await new Promise((r) => setTimeout(r, 35));
+            inFlight -= 1;
+            return { echoed: id };
+          },
+        },
+      ]);
 
       const runs = await Promise.all([
         cell.execJs(`return (await ptc.slow_echo({ id: 'js-0' })).data.echoed;`),
@@ -222,25 +222,23 @@ describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped Policy
     'isolates multiple concurrent Nanocell cells sharing one NativeWasmEngine with zero VFS/env/policy leakage',
     { timeout: 60_000 },
     async () => {
-      const cells = Array.from({ length: 6 }, (_, i) =>
-        createNanocell({
+      const cells = Array.from({ length: 6 }, (_, i) => {
+        const cell = createNanocell({
           os: false,
-          files: {
-            'id.txt': `cell-${i}\n`,
-            'secret/token.txt': `secret-${i}\n`,
-          },
           policy: {
             defaultAccess: 'rw',
             rules: i % 2 === 0 ? [{ prefix: '/work/secret', access: 'deny' }] : [],
           },
-          ptcTools: [
-            {
-              name: 'whoami',
-              execute: () => ({ cellId: i }),
-            },
-          ],
-        })
-      );
+        }).seedFiles({
+          'id.txt': `cell-${i}\n`,
+          'secret/token.txt': `secret-${i}\n`,
+        });
+        cell.ptc.registerPreset({
+          name: 'whoami',
+          execute: () => ({ cellId: i }),
+        });
+        return cell;
+      });
 
       try {
         const results = await Promise.all(
@@ -280,12 +278,9 @@ describe('Concurrency, multi-cell isolation, PTC backpressure, and scoped Policy
     'isolates concurrent withPolicy() views on the same cell',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({
-        os: false,
-        files: {
-          'public/info.txt': 'open\n',
-          'private/key.txt': 'top-secret\n',
-        },
+      await using cell = createNanocell({ os: false }).seedFiles({
+        'public/info.txt': 'open\n',
+        'private/key.txt': 'top-secret\n',
       });
 
       const roPublic = cell.withPolicy({
@@ -380,9 +375,8 @@ describe('AbortSignal, timeouts, atomic rollback, and VM fault recovery', () => 
     'enforces hard timeouts with atomic VFS rollback and keeps the cell healthy after OOM/recursion faults',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({
-        os: false,
-        files: { 'state.txt': 'initial\n' },
+      await using cell = createNanocell({ os: false }).seedFiles({
+        'state.txt': 'initial\n',
       });
       await cell.exec('true', { runtime: 'bash' });
 
@@ -507,9 +501,6 @@ describe('Binary payloads, large streaming, UTF-8 truncation, Unicode paths, and
     async () => {
       await using cell = createNanocell({
         os: false,
-        files: {
-          'secret/pw.txt': 'hunter2\n',
-        },
         policy: {
           defaultAccess: 'deny',
           rules: [
@@ -518,25 +509,27 @@ describe('Binary payloads, large streaming, UTF-8 truncation, Unicode paths, and
             { prefix: '/usr/lib/nanocell/js/nanoid.js', access: 'deny' },
           ],
         },
-        ptcTools: [
-          {
-            name: 'no_bin',
-            maxBinaryInputBytes: 0,
-            execute: () => ({ ok: true }),
-          },
-          {
-            name: 'small_bin',
-            maxBinaryInputBytes: 4,
-            execute: (_args, req) => PtcReply.json({ len: req.binaryInput?.byteLength ?? 0 }),
-          },
-          {
-            name: 'boom',
-            execute: () => {
-              throw new Error('host-tool-failed');
-            },
-          },
-        ],
+      }).seedFiles({
+        'secret/pw.txt': 'hunter2\n',
       });
+      cell.ptc.registerPreset([
+        {
+          name: 'no_bin',
+          maxBinaryInputBytes: 0,
+          execute: () => ({ ok: true }),
+        },
+        {
+          name: 'small_bin',
+          maxBinaryInputBytes: 4,
+          execute: (_args, req) => PtcReply.json({ len: req.binaryInput?.byteLength ?? 0 }),
+        },
+        {
+          name: 'boom',
+          execute: () => {
+            throw new Error('host-tool-failed');
+          },
+        },
+      ]);
 
       // 1. Unicode & quote-heavy filenames across Bash, QuickJS, and Monty
       const specialName = `/work/open/你好 '世界' $1.txt`;

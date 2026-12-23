@@ -413,10 +413,7 @@ describe('NetworkPolicy SSRF / redirect blocking and CoW whiteout edge cases', (
         fs.writeFileSync(path.join(hostDir, 'orig.txt'), 'v0\n');
         fs.writeFileSync(path.join(hostDir, 'keep.txt'), 'stay\n');
 
-        await using cell = createNanocell({
-          os: false,
-          mounts: [{ hostDir, guestPath: '/work', mode: 'cow' }],
-        });
+        await using cell = createNanocell({ os: false }).mount(hostDir, '/work', { mode: 'cow' });
 
         // Delete lower file (whiteout), recreate it, snapshot, then delete again
         const r1 = await cell.exec(

@@ -18,6 +18,7 @@ export {
   DEFAULT_AGENT_HOME,
   DEFAULT_DSH_MOUNT,
   DEFAULT_HOST_MOUNT_PREFIX,
+  DEFAULT_SKILLS_MOUNT,
   DEFAULT_TMP_MOUNT,
   DEFAULT_WORKSPACE_MOUNT,
   MountLayout,
@@ -44,5 +45,7 @@ export {
   type ExtraHostMountSpec,
   type HarnessCellManagerOptions,
   type HarnessCellOptions,
+  type HarnessCellPlugin,
+  type HarnessCellPluginInput,
   type WorkspaceSyncMode,
 } from './cell-manager.js';

@@ -1,9 +1,15 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { HostMountMode } from '@nanocell/native';
 import type { OsSandboxBackend, OsSandboxRuntimeOptions } from './os-sandbox-loader.js';
-import type { NanocellOptions, NanocellPluginInput } from './nanocell/types.js';
+import {
+  resolveMountMode,
+  type NanocellOptions,
+  type NanocellPluginInput,
+} from './nanocell/types.js';
 import type { RequestedRuntime } from './router.js';
 import { getNanocellConfigDir } from './sandbox-store.js';
+import { skills as skillsPlugin, type SkillsPluginOptions } from './skills.js';
 import { parseToml, type TomlTable } from './toml-parser.js';
 import { toolbox } from './toolbox-loader.js';
 
@@ -58,6 +64,7 @@ export interface NanocellConfigFile {
     rules: NanocellConfigPolicyRule[];
   };
   env?: Record<string, string>;
+  skills: SkillsPluginOptions[];
   toolboxes: Record<string, ToolboxConfigEntry>;
 }
 
@@ -215,6 +222,74 @@ export function parseNanocellConfigToml(
     }
   }
 
+  const parseSkillsTable = (st: TomlTable, label: string): SkillsPluginOptions | null => {
+    if (optBool(st.enabled) === false) {
+      return null;
+    }
+    const rawHostDir = optStr(st.host_dir ?? st.hostDir);
+    const hostDir =
+      rawHostDir && !(rawHostDir === '~' || rawHostDir.startsWith('~/') || rawHostDir.startsWith('~\\'))
+        ? path.resolve(configDir, rawHostDir)
+        : rawHostDir;
+    const guestPath = optStr(st.guest_path ?? st.guestPath);
+    const modeRaw = optStr(st.mode);
+    if (modeRaw && modeRaw !== 'ro' && modeRaw !== 'cow') {
+      throw new Error(`Invalid ${label}.mode '${modeRaw}' in config.toml (expected 'ro' or 'cow')`);
+    }
+    const ro = optBool(st.ro);
+    const mode =
+      modeRaw !== undefined || ro !== undefined
+        ? resolveMountMode({ mode: modeRaw as HostMountMode | undefined, ro }, 'ro')
+        : undefined;
+    const strict = optBool(st.strict);
+    return {
+      ...(hostDir !== undefined ? { hostDir } : {}),
+      ...(guestPath !== undefined ? { guestPath } : {}),
+      ...(mode !== undefined ? { mode } : {}),
+      ...(strict !== undefined ? { strict } : {}),
+    };
+  };
+
+  const skillsEntries: SkillsPluginOptions[] = [];
+  if (raw.skills !== undefined) {
+    if (typeof raw.skills === 'boolean') {
+      if (raw.skills) {
+        skillsEntries.push({});
+      }
+    } else if (typeof raw.skills === 'string') {
+      const s = raw.skills.trim();
+      if (!s) {
+        throw new Error("Invalid empty 'skills' path in config.toml");
+      }
+      skillsEntries.push({
+        hostDir: s === '~' || s.startsWith('~/') || s.startsWith('~\\') ? s : path.resolve(configDir, s),
+      });
+    } else if (Array.isArray(raw.skills)) {
+      for (let i = 0; i < raw.skills.length; i++) {
+        const item = raw.skills[i];
+        if (typeof item === 'string') {
+          const s = item.trim();
+          if (!s) throw new Error(`Invalid empty skills[${i}] path in config.toml`);
+          skillsEntries.push({
+            hostDir: s === '~' || s.startsWith('~/') || s.startsWith('~\\') ? s : path.resolve(configDir, s),
+          });
+        } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const parsed = parseSkillsTable(item as TomlTable, `skills[${i}]`);
+          if (parsed) skillsEntries.push(parsed);
+        } else {
+          throw new Error(`Invalid skills[${i}] in config.toml (expected string path or table)`);
+        }
+      }
+    } else if (raw.skills && typeof raw.skills === 'object') {
+      const parsed = parseSkillsTable(raw.skills as TomlTable, 'skills');
+      if (parsed) skillsEntries.push(parsed);
+    } else {
+      throw new Error(
+        "Invalid 'skills' in config.toml (expected boolean, string path, [skills] table, or [[skills]] array)"
+      );
+    }
+  }
+
   const toolboxes: Record<string, ToolboxConfigEntry> = {};
   if (raw.toolboxes && typeof raw.toolboxes === 'object' && !Array.isArray(raw.toolboxes)) {
     for (const [key, entryVal] of Object.entries(raw.toolboxes as TomlTable)) {
@@ -250,6 +325,7 @@ export function parseNanocellConfigToml(
     os,
     policy,
     env,
+    skills: skillsEntries,
     toolboxes,
   };
 }
@@ -299,9 +375,13 @@ export function configToNanocellOptions(
       })
     );
 
-  const mergedUse: NanocellPluginInput[] | undefined =
-    toolboxPlugins.length > 0 || (overrides.use && overrides.use.length > 0)
-      ? [...toolboxPlugins, ...(overrides.use ?? [])]
+  const skillsPlugins: NanocellPluginInput[] = cfg.skills.map((entry) => skillsPlugin(entry));
+
+  const mergedPlugins: NanocellPluginInput[] | undefined =
+    skillsPlugins.length > 0 ||
+    toolboxPlugins.length > 0 ||
+    (overrides.plugins && overrides.plugins.length > 0)
+      ? [...skillsPlugins, ...toolboxPlugins, ...(overrides.plugins ?? [])]
       : undefined;
 
   const mergedEnv =
@@ -315,6 +395,6 @@ export function configToNanocellOptions(
     ...overrides,
     ...(osCfg !== undefined ? { os: osCfg } : {}),
     ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
-    ...(mergedUse !== undefined ? { use: mergedUse } : {}),
+    ...(mergedPlugins !== undefined ? { plugins: mergedPlugins } : {}),
   };
 }

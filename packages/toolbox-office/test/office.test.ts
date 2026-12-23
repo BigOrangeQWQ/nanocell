@@ -442,8 +442,16 @@ describe('@nanocell/toolbox-office', () => {
     }
   );
 
-  it('composes cleanly via functional office() plugin with createNanocell({ use })', async () => {
-    await using cell = createNanocell({ os: false, use: [office({ include: ['pdf'] })] });
+  it('composes cleanly via functional office() plugin with cell.load(...) and exposes cell.plugins metadata', async () => {
+    await using cell = createNanocell({ os: false }).load(office({ include: ['pdf'] }));
+    expect(cell.plugins.has('office')).toBe(true);
+    expect(cell.plugins.get('office')).toMatchObject({
+      id: 'office',
+      name: '@nanocell/toolbox-office',
+      kind: 'toolbox',
+      config: { include: ['pdf'] },
+    });
+    expect(cell.plugins.get('office')?.commands).toContain('pdf');
     const res = await cell.exec('pdf --help >/dev/null && echo OK', { runtime: 'bash' });
     expect(res.exitCode, res.stderr).toBe(0);
     expect(res.stdout.trim()).toBe('OK');

@@ -5,7 +5,6 @@ import {
 } from '@nanocell/native';
 import { normalizePath } from '@nanocell/vfs';
 import type { HostCommandBus, PtcToolBus } from '@nanocell/wasi-host';
-import type { NanocellStdlibOptions } from './types.js';
 import type { NanocellVfsStorage } from './vfs-storage.js';
 
 export const QUICKJS_SHELL_COMMANDS = ['node', 'qjs', 'js', 'ts', 'tsx'] as const;
@@ -84,23 +83,8 @@ export function mountStdlibLayer(
 
 /**
  * Mount the built-in read-only virtual `/usr/lib/nanocell` stdlib directly inside Rust
- * (zero JS string marshaling), plus any configured external stdlib host directories.
+ * (zero JS string marshaling). External stdlib directories are mounted via `cell.mountStdlib()`.
  */
-export function syncVirtualStdlib(
-  storage: NanocellVfsStorage,
-  stdlib?: NanocellStdlibOptions
-): void {
+export function syncVirtualStdlib(storage: NanocellVfsStorage): void {
   storage.mountBuiltinStdlib();
-
-  if (stdlib?.jsDir) {
-    mountStdlibLayer(storage, 'js', stdlib.jsDir);
-  }
-  if (stdlib?.pyDir) {
-    mountStdlibLayer(storage, 'py', stdlib.pyDir);
-  }
-  if (stdlib?.extraDirs) {
-    for (const [guestPath, hostDir] of Object.entries(stdlib.extraDirs)) {
-      mountStdlibLayer(storage, guestPath, hostDir);
-    }
-  }
 }

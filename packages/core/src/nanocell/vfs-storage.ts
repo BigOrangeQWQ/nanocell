@@ -46,36 +46,37 @@ export class NanocellVfsStorage {
     homeDir: string,
     auditSink: AuditSink
   ) {
-    this.quota = opts.quota;
+    this.quota = opts.limits?.quota;
     this.auditSink = auditSink;
-    const hostDirMode = resolveMountMode(
-      { mode: opts.hostDirMode, ro: opts.hostDirRo },
-      'cow'
-    );
+    const hostDirSpec =
+      typeof opts.hostDir === 'string' ? { dir: opts.hostDir } : opts.hostDir;
+    const hostDirMode = hostDirSpec
+      ? resolveMountMode({ mode: hostDirSpec.mode, ro: hostDirSpec.ro }, 'cow')
+      : 'cow';
 
-    if (opts.vfs) {
-      this.vfs = opts.vfs;
-      this.nativeVfs = isNativeVfsAdapter(opts.vfs) ? opts.vfs : null;
+    if (opts.runtime?.vfs) {
+      this.vfs = opts.runtime.vfs;
+      this.nativeVfs = isNativeVfsAdapter(opts.runtime.vfs) ? opts.runtime.vfs : null;
       this.ownsVfs = false;
-    } else if (opts.hostDir) {
+    } else if (hostDirSpec) {
       if (hostDirMode === 'ro' && workDir !== '/') {
         const nativeSqlite = NativeVfsAdapter.sqlite({
           filename: ':memory:',
-          quota: opts.quota,
+          quota: this.quota,
         });
         this.vfs = nativeSqlite;
         this.nativeVfs = nativeSqlite;
         this.mount({
-          hostDir: opts.hostDir,
+          hostDir: hostDirSpec.dir,
           guestPath: workDir,
           mode: 'ro',
-          upperDbFilename: opts.overlayDbFilename,
+          upperDbFilename: hostDirSpec.upperDb,
         });
       } else {
         const nativeOverlay = NativeVfsAdapter.overlay({
-          lowerDir: opts.hostDir,
-          upperFilename: opts.overlayDbFilename ?? ':memory:',
-          quota: opts.quota,
+          lowerDir: hostDirSpec.dir,
+          upperFilename: hostDirSpec.upperDb ?? ':memory:',
+          quota: this.quota,
           mountPoint: workDir,
         });
         const effectiveNative =
@@ -88,24 +89,18 @@ export class NanocellVfsStorage {
       this.ownsVfs = true;
     } else {
       const nativeSqlite = NativeVfsAdapter.sqlite({
-        filename: opts.sqliteFilename ?? ':memory:',
-        quota: opts.quota,
+        filename: opts.sqlite ?? ':memory:',
+        quota: this.quota,
       });
       this.vfs = nativeSqlite;
       this.nativeVfs = nativeSqlite;
       this.ownsVfs = true;
     }
 
-    if (opts.mounts && opts.mounts.length > 0) {
-      for (const m of opts.mounts) {
-        this.mount(m);
-      }
-    }
-
     if (workDir !== '/' && !this.vfs.exists(workDir)) {
       this.vfs.mkdir(workDir, { recursive: true });
     }
-    const isReadOnlyRoot = Boolean(opts.hostDir && hostDirMode === 'ro' && workDir === '/');
+    const isReadOnlyRoot = Boolean(hostDirSpec && hostDirMode === 'ro' && workDir === '/');
     if (homeDir !== '/' && !isReadOnlyRoot && !this.vfs.exists(homeDir)) {
       try {
         this.vfs.mkdir(homeDir, { recursive: true });
@@ -113,10 +108,7 @@ export class NanocellVfsStorage {
         // Ignore if custom caller-supplied VFS is read-only
       }
     }
-    const hasExplicitTmpMount =
-      workDir === '/tmp' ||
-      homeDir === '/tmp' ||
-      Boolean(opts.mounts?.some((m) => normalizePath(m.guestPath) === '/tmp'));
+    const hasExplicitTmpMount = workDir === '/tmp' || homeDir === '/tmp';
     if (!isReadOnlyRoot && !hasExplicitTmpMount) {
       if (this.nativeVfs) {
         this.nativeVfs.mountTmpfs('/tmp');

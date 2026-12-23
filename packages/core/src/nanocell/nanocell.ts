@@ -42,6 +42,16 @@ import {
   type NanocellConfigFile,
 } from '../config.js';
 import {
+  NanocellPluginRegistry,
+  createPluginsFacade,
+  type NanocellPlugins,
+} from '../plugin.js';
+import {
+  skills as createSkillsPlugin,
+  type SkillsMountOptions,
+  type SkillsSourceInput,
+} from '../skills.js';
+import {
   loadToolbox as loadToolboxManifestIntoTarget,
   type LoadToolboxOptions,
   type LoadedToolboxResult,
@@ -76,6 +86,7 @@ import type {
   NanocellExecResult,
   NanocellFs,
   NanocellJsExecResult,
+  NanocellOs,
   NanocellOsConfig,
   NanocellOsRuntimeOpts,
   NanocellMountConfig,
@@ -179,17 +190,16 @@ export class Nanocell {
   readonly ptcBus: PtcToolBus;
   /** Style-1 ergonomic Core Sandbox PTC tool registration & `.d.ts`/`.pyi` stub namespace. */
   readonly ptc: NanocellPtc;
+  /** Style-1 ergonomic plugin inspection & loading namespace (`list()`, `get()`, `has()`, `load()`). */
+  readonly plugins: NanocellPlugins<Nanocell>;
+  /** Style-1 ergonomic OS Sandbox namespace (`available`, `booted`, `runtime()`, `exec()`). */
+  readonly os: NanocellOs;
   readonly devices: VirtualDeviceRegistry;
   readonly audit: MemoryAuditLog;
   readonly workDir: string;
   readonly homeDir: string;
   readonly timezone?: string;
   readonly ptcToolsDir: string;
-  /**
-   * True when OS Sandbox fallback is enabled AND either an explicit OS Sandbox runtime/factory was provided
-   * or the selected OS Sandbox backend is available.
-   */
-  readonly osAvailable: boolean;
 
   private readonly storage: NanocellVfsStorage;
   private readonly nativeExecVfs: NativeVfsAdapter | null;
@@ -202,6 +212,7 @@ export class Nanocell {
   private readonly maxOutputBytes?: number;
   private readonly registerShellInterpreters: boolean;
   private readonly userRegisteredTools = new Set<string>();
+  private readonly pluginRegistry = new NanocellPluginRegistry<Nanocell>();
   private readonly auditSink: AuditSink;
   private readonly osState: ParsedOsState;
   private cachedCommands: string[] = [];
@@ -222,18 +233,38 @@ export class Nanocell {
     this.audit = new MemoryAuditLog();
     this.auditSink = (event) => {
       this.audit.sink(event);
-      opts.onAudit?.(event);
+      opts.runtime?.onAudit?.(event);
     };
 
     this.osState = parseOsConfig(opts.os);
-    this.osAvailable = this.osState.available;
     this._os = this.osState.initialInstance;
+    const getBooted = (): boolean => this._os?.booted ?? false;
+    this.os = {
+      available: this.osState.available,
+      get booted(): boolean {
+        return getBooted();
+      },
+      runtime: () => this.resolveOsRuntime(),
+      exec: (commandOrArgv, execOpts) => this.execInOs(commandOrArgv, execOpts),
+    };
 
-    this.customNativeEngine = opts.nativeEngine;
-    this.onMountRequest = opts.onMountRequest;
-    this.maxOpenHandles = opts.maxOpenHandles;
-    this.maxOutputBytes = opts.maxOutputBytes;
-    this.registerShellInterpreters = opts.registerShellInterpreters !== false;
+    const approvalHandler =
+      typeof opts.mountApproval === 'function'
+        ? opts.mountApproval
+        : opts.mountApproval?.handler;
+    const registerMountCmd =
+      (typeof opts.mountApproval === 'object' ? opts.mountApproval.cli : undefined) ??
+      opts.runtime?.mountCommand ??
+      true;
+    const registerMountPtc =
+      (typeof opts.mountApproval === 'object' ? opts.mountApproval.ptc : undefined) ??
+      Boolean(approvalHandler);
+
+    this.customNativeEngine = opts.runtime?.nativeEngine;
+    this.onMountRequest = approvalHandler;
+    this.maxOpenHandles = opts.limits?.maxOpenHandles;
+    this.maxOutputBytes = opts.limits?.maxOutputBytes;
+    this.registerShellInterpreters = opts.runtime?.shellInterpreters !== false;
 
     this.storage = new NanocellVfsStorage(opts, this.workDir, this.homeDir, this.auditSink);
     this.vfs = this.storage.vfs;
@@ -241,11 +272,11 @@ export class Nanocell {
     this.commandBus = new HostCommandBus({ onAudit: this.auditSink });
     this.ptcBus = new PtcToolBus({
       onAudit: this.auditSink,
-      maxConcurrent: opts.maxConcurrentPtc,
-      defaultMaxBinaryInputBytes: opts.maxPtcBinaryInputBytes,
+      maxConcurrent: opts.limits?.maxConcurrentPtc,
+      defaultMaxBinaryInputBytes: opts.limits?.maxPtcBinaryInputBytes,
     });
 
-    if (opts.registerMountCommand !== false) {
+    if (registerMountCmd) {
       this.commandBus.register(
         'nanocell-mount',
         createMountCommandHandler(
@@ -255,35 +286,25 @@ export class Nanocell {
       );
     }
 
-    if (opts.registerMountPtc ?? Boolean(opts.onMountRequest)) {
+    if (registerMountPtc) {
       registerMountPtcTool(this.ptcBus, (req) => this.requestMount(req));
-    }
-
-    if (opts.ptcTools && opts.ptcTools.length > 0) {
-      this.ptcBus.registerPreset(opts.ptcTools);
-    }
-
-    if (opts.mcpServers && opts.mcpServers.length > 0) {
-      for (const server of opts.mcpServers) {
-        this.ptcBus.registerMcp(server);
-      }
     }
 
     // Mount all read-only virtual layers directly in Rust BEFORE wrapping with PolicyVfs
     // so Rust `NativeVfs::with_policy` automatically allows every virtual mount point read-only.
     this.refreshVirtualBin();
     syncVirtualPtcTools(this.storage, this.ptcBus, this.ptcToolsDir);
-    syncVirtualStdlib(this.storage, opts.stdlib);
+    syncVirtualStdlib(this.storage);
 
     this.nativeExecVfs =
       this.storage.nativeVfs && opts.policy
         ? this.storage.nativeVfs.withPolicy(opts.policy, this.auditSink)
         : this.storage.nativeVfs;
     this.nativeDevices = this.storage.nativeVfs
-      ? new NativeDeviceRegistryAdapter({ randomSeed: opts.deviceOptions?.randomSeed })
+      ? new NativeDeviceRegistryAdapter({ randomSeed: opts.runtime?.deviceOptions?.randomSeed })
       : null;
-    if (this.nativeDevices && opts.devices) {
-      for (const [devPath, spec] of opts.devices.entries()) {
+    if (this.nativeDevices && opts.runtime?.devices) {
+      for (const [devPath, spec] of opts.runtime.devices.entries()) {
         this.nativeDevices.register(devPath, spec);
       }
     }
@@ -294,25 +315,22 @@ export class Nanocell {
       policyVfs: this.nativeExecVfs ?? undefined,
       commandBus: this.commandBus,
       ptcBus: this.ptcBus,
-      devices: opts.devices,
-      deviceOptions: opts.deviceOptions,
+      devices: opts.runtime?.devices,
+      deviceOptions: opts.runtime?.deviceOptions,
       onAudit: this.auditSink,
-      maxOpenHandles: opts.maxOpenHandles,
-      maxOutputBytes: opts.maxOutputBytes,
+      maxOpenHandles: opts.limits?.maxOpenHandles,
+      maxOutputBytes: opts.limits?.maxOutputBytes,
     });
     this.devices = this.host.devices;
 
     this.ptc = createPtcFacade(this.ptcBus, this.ptcToolsDir);
+    this.plugins = createPluginsFacade(this, this.pluginRegistry);
     this.fs = createNanocellFs(this.workDir, this.vfs, this.host.vfs, (files, seedOpts) => {
       this.seedFiles(files, seedOpts);
     });
 
-    if (opts.files) {
-      this.seedFiles(opts.files);
-    }
-
-    if (opts.use && opts.use.length > 0) {
-      this.use(...opts.use);
+    if (opts.plugins && opts.plugins.length > 0) {
+      this.load(...opts.plugins);
     }
 
     this.ptcBus.onChange(() => {
@@ -337,7 +355,7 @@ export class Nanocell {
       commandBus: this.commandBus,
       registerShellInterpreters: this.registerShellInterpreters,
       userRegisteredTools: this.userRegisteredTools,
-      osAvailable: this.osAvailable,
+      osAvailable: this.os.available,
       osDistro: this.osState.runtimeOpts.distro,
       hasNativeEngine: Boolean(
         this.storage.nativeVfs || this.customNativeEngine || this.isolatedNativeEngine
@@ -363,7 +381,7 @@ export class Nanocell {
       timezone: this.timezone,
       defaultEnv: this.defaultEnv,
       ptcToolsDir: this.ptcToolsDir,
-      osAvailable: this.osAvailable,
+      osAvailable: this.os.available,
       defaultNetwork: this.osState.runtimeOpts.network,
       maxOpenHandles: this.maxOpenHandles,
       maxOutputBytes: this.maxOutputBytes,
@@ -376,7 +394,7 @@ export class Nanocell {
       getBash: () => this.bash,
       execJs: (code, opts) => this.execJs(code, opts),
       execPy: (code, opts) => this.execPy(code, opts),
-      execLinux: (cmd, opts) => this.execLinux(cmd, opts),
+      execLinux: (cmd, opts) => this.execInOs(cmd, opts),
       seedFiles: (files, opts) => {
         this.seedFiles(files, opts);
       },
@@ -415,17 +433,7 @@ export class Nanocell {
     return this._bash;
   }
 
-  /** True if the OS Sandbox runtime has been booted. */
-  get osBooted(): boolean {
-    return this._os?.booted ?? false;
-  }
-
-  /**
-   * Lazily resolve and instantiate the selected OS Sandbox backend (Wasm-Linux by default,
-   * native OS sandbox when configured). Throws `OsSandboxUnavailableError` if OS Sandbox is
-   * disabled (`os: false`) or the selected backend is unavailable.
-   */
-  async getOsSandbox(): Promise<OsSandboxRuntimeLike> {
+  private async resolveOsRuntime(): Promise<OsSandboxRuntimeLike> {
     if (this.osState.disabled) {
       throw new OsSandboxUnavailableError('disabled', this.osState.moduleSpecifier);
     }
@@ -500,15 +508,11 @@ export class Nanocell {
     return { runtime: 'py', ...res };
   }
 
-  /**
-   * Run a shell command or argv directly in the OS Sandbox (optional `@nanocell/runtime-wasm-os` / native OS sandbox).
-   * Throws `OsSandboxUnavailableError` in Core Sandbox only deployments.
-   */
-  async execLinux(
+  private async execInOs(
     commandOrArgv: string | readonly [string, ...string[]],
     opts: OsSandboxExecOptions = {}
   ): Promise<NanocellExecResult> {
-    const osSandbox = await this.getOsSandbox();
+    const osSandbox = await this.resolveOsRuntime();
     const mergedEnv =
       this.defaultEnv || this.timezone || opts.env
         ? {
@@ -547,16 +551,34 @@ export class Nanocell {
   // --- Extensibility & Tool Registration ---
 
   /**
-   * Compose one or more functional plugins onto this sandbox (`(cell) => void`).
-   * Falsy values (`false | null | undefined`) are safely ignored for ergonomic conditional composition:
-   * `cell.use(office({ preset: 'data' }), needTypst && typst())`.
+   * Load one or more optional packages, plugin descriptors, `plugin(...)` FP builders, or bare functions.
+   * Falsy values (`false | null | undefined`) are safely ignored for ergonomic conditional chaining:
+   * `cell.load(office({ preset: 'data' }), needTypst && typst())`.
    */
-  use(...plugins: readonly NanocellPluginInput[]): this {
-    for (const plugin of plugins) {
-      if (typeof plugin === 'function') {
-        plugin(this);
-      }
-    }
+  load(...plugins: readonly NanocellPluginInput[]): this {
+    this.plugins.load(...plugins);
+    return this;
+  }
+
+  /**
+   * Mount one or more host skills directories onto this sandbox (defaults to `~/.agents/skills`
+   * read-only at `<homeDir>/.agents/skills`). `~/`-prefixed host paths automatically mirror to the
+   * matching `~/` path inside the sandbox (e.g. `cell.skills('~/.agents/skills', '~/.claude/skills')`).
+   */
+  skills(): this;
+  skills(sources: readonly SkillsSourceInput[], sharedOpts?: SkillsMountOptions): this;
+  skills(...sources: readonly SkillsSourceInput[]): this;
+  skills(...args: readonly (SkillsSourceInput | readonly SkillsSourceInput[])[]): this {
+    const plugin =
+      args.length === 0
+        ? createSkillsPlugin()
+        : Array.isArray(args[0])
+          ? createSkillsPlugin(
+              args[0] as readonly SkillsSourceInput[],
+              args[1] as SkillsMountOptions | undefined
+            )
+          : createSkillsPlugin(...(args as readonly SkillsSourceInput[]));
+    this.load(plugin);
     return this;
   }
 
@@ -623,8 +645,9 @@ export class Nanocell {
    * Dynamically mount an external read-only host directory as a virtual stdlib layer
    * (excluded from snapshots, diffs, and SQLite persistence).
    */
-  mountStdlib(target: 'js' | 'py' | string, hostDir: string): void {
+  mountStdlib(target: 'js' | 'py' | string, hostDir: string): this {
     mountStdlibLayer(this.storage, target, hostDir);
+    return this;
   }
 
   /**
@@ -699,20 +722,42 @@ export class Nanocell {
 
   // --- Dynamic Mounts & Approval Flow ---
 
-  mountMemory(guestPath: string, opts?: { quota?: VfsQuota }): void {
+  mountMemory(guestPath: string, opts?: { quota?: VfsQuota }): this {
     this.storage.mountMemory(guestPath, opts);
+    return this;
   }
 
-  mountAlias(aliasGuestPath: string, existingGuestPath: string): void {
+  mountAlias(aliasGuestPath: string, existingGuestPath: string): this {
     this.storage.mountAlias(aliasGuestPath, existingGuestPath);
+    return this;
   }
 
-  mount(cfg: NanocellMountConfig): HostMountInfo {
-    return this.storage.mount(cfg);
+  /**
+   * Mount a host directory into the sandbox (`'cow'` by default, or `'ro'`).
+   * Accepts either a {@link NanocellMountConfig} object or positional `(hostDir, guestPath, opts?)`.
+   */
+  mount(cfg: NanocellMountConfig): this;
+  mount(
+    hostDir: string,
+    guestPath: string,
+    opts?: Omit<NanocellMountConfig, 'hostDir' | 'guestPath'>
+  ): this;
+  mount(
+    cfgOrHostDir: NanocellMountConfig | string,
+    guestPath?: string,
+    opts?: Omit<NanocellMountConfig, 'hostDir' | 'guestPath'>
+  ): this {
+    const cfg: NanocellMountConfig =
+      typeof cfgOrHostDir === 'string'
+        ? { ...opts, hostDir: cfgOrHostDir, guestPath: guestPath! }
+        : cfgOrHostDir;
+    this.storage.mount(cfg);
+    return this;
   }
 
-  unmount(guestPath: string): void {
+  unmount(guestPath: string): this {
     this.storage.unmount(guestPath);
+    return this;
   }
 
   listMounts(): HostMountInfo[] {
@@ -723,7 +768,7 @@ export class Nanocell {
     return executeMountRequest(req, {
       auditSink: this.auditSink,
       onMountRequest: this.onMountRequest,
-      mount: (cfg) => this.mount(cfg),
+      mount: (cfg) => this.storage.mount(cfg),
       listMounts: () => this.listMounts(),
     });
   }
@@ -733,6 +778,7 @@ export class Nanocell {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    await this.pluginRegistry.disposeAll();
     if (this._py) {
       await this._py.close();
     }

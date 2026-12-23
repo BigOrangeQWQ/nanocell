@@ -261,10 +261,7 @@ describe('Directories, relative paths, symlinks, and cwd semantics across Core S
       try {
         fs.writeFileSync(path.join(roHostDir, 'host.txt'), 'FROM_RO_MOUNT\n');
 
-        await using cell = createNanocell({
-          os: false,
-          mounts: [{ hostDir: roHostDir, guestPath: '/ro', mode: 'ro' }],
-        });
+        await using cell = createNanocell({ os: false }).mount(roHostDir, '/ro', { mode: 'ro' });
         await cell.seedFiles({
           '/work/top.txt': 'TOP\n',
           '/work/secret.txt': 'SECRET\n',

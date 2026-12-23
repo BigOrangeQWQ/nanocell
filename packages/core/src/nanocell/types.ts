@@ -28,18 +28,16 @@ import type {
   QuickJsExecResult,
 } from '../runtimes/index.js';
 import type {
+  OsSandboxExecOptions,
   OsSandboxRuntimeFactory,
   OsSandboxRuntimeLike,
   OsSandboxRuntimeOptions,
 } from '../os-sandbox-loader.js';
 import type { ExecutionRuntime, RequestedRuntime } from '../router.js';
+import type { NanocellPlugin, NanocellPluginInput } from '../plugin.js';
 import type { Nanocell } from './nanocell.js';
 
-/** Functional plugin composed via `createNanocell({ use: [...] })` or `cell.use(...)`. */
-export type NanocellPlugin = (cell: Nanocell) => void;
-
-/** Accepted plugin entry; falsy values are skipped so `cond && typst()` works cleanly. */
-export type NanocellPluginInput = NanocellPlugin | false | null | undefined;
+export type { NanocellPlugin, NanocellPluginInput };
 
 export type NanocellOsRuntimeOpts = Pick<
   OsSandboxRuntimeOptions,
@@ -230,6 +228,29 @@ export interface NanocellFs extends NanocellFsOps {
   readonly privileged: NanocellFsOps;
 }
 
+/**
+ * Style-1 ergonomic OS Sandbox namespace exposed at `cell.os` (parallel to `cell.fs`, `cell.ptc`, `cell.plugins`).
+ */
+export interface NanocellOs {
+  /** True when OS Sandbox fallback is enabled AND the selected backend (or custom factory/instance) is available. */
+  readonly available: boolean;
+  /** True when the OS Sandbox runtime has been booted. */
+  readonly booted: boolean;
+  /**
+   * Lazily resolve and instantiate the selected OS Sandbox backend (Wasm-Linux by default,
+   * native OS sandbox when configured). Throws `OsSandboxUnavailableError` if disabled or unavailable.
+   */
+  runtime(): Promise<OsSandboxRuntimeLike>;
+  /**
+   * Run a shell command or argv directly in the OS Sandbox.
+   * Throws `OsSandboxUnavailableError` in Core Sandbox only deployments.
+   */
+  exec(
+    commandOrArgv: string | readonly [string, ...string[]],
+    opts?: OsSandboxExecOptions
+  ): Promise<NanocellExecResult>;
+}
+
 export interface PtcRenderAllOptions {
   /** Target declaration language (`'ts'` `.d.ts` or `'py'` `.pyi`). Default: `'ts'`. */
   language?: 'ts' | 'py';
@@ -317,41 +338,69 @@ export interface NanocellPolicyView {
   exec(script: string, opts?: BrushExecOptions): Promise<NanocellExecResult>;
 }
 
-export interface NanocellStdlibOptions {
-  /** Optional host directory mounted read-only at `/usr/lib/nanocell/ext/js` for QuickJS extensions/overrides. */
-  jsDir?: string;
-  /** Optional host directory mounted read-only at `/usr/lib/nanocell/ext/py` for Monty extensions/overrides. */
-  pyDir?: string;
-  /** Additional host directories mounted read-only as virtual stdlib directories (`guestPath -> hostDir`). */
-  extraDirs?: Record<string, string>;
+export interface NanocellHostDirConfig {
+  /** Host directory path to mount at `workDir`. */
+  dir: string;
+  /** Mount mode: `'cow'` (default) or `'ro'` (read-only). */
+  mode?: HostMountMode;
+  /**
+   * Shorthand for read-only mount (`true` => `'ro'`, `false` => `'cow'`).
+   * Coexists with `mode`; throws if both are specified with conflicting values.
+   */
+  ro?: boolean;
+  /** Optional SQLite file for the CoW overlay upper layer. Default: `':memory:'`. */
+  upperDb?: string;
+}
+
+export interface NanocellLimitsOptions {
+  /** VFS storage quota applied when Nanocell constructs the VFS. */
+  quota?: VfsQuota;
+  /** Max open handles per WASI execution. */
+  maxOpenHandles?: number;
+  /** Default max stdout/stderr capture bytes before UTF-8 safe truncation. */
+  maxOutputBytes?: number;
+  /** Max concurrent in-flight PTC tool calls. Default: `8`. */
+  maxConcurrentPtc?: number;
+  /** Default max `binaryInput` size in bytes per PTC tool call. Default: `16 MiB`. */
+  maxPtcBinaryInputBytes?: number;
+}
+
+export type NanocellMountApprovalConfig =
+  | MountRequestHandler
+  | {
+      handler: MountRequestHandler;
+      /** Register `nanocell-mount` CLI command on `HostCommandBus`. Default: `true`. */
+      cli?: boolean;
+      /** Register `requestMount` on `cell.ptc`. Default: `true`. */
+      ptc?: boolean;
+    };
+
+export interface NanocellRuntimeConfig {
+  /** Provide a custom VFS instance (caller retains ownership). */
+  vfs?: Vfs;
+  /** Optional custom shared `NativeWasmEngine` instance. */
+  nativeEngine?: NativeWasmEngine;
+  /** Automatically register `node`, `qjs`, `python`, and `python3` shell commands. Default: `true`. */
+  shellInterpreters?: boolean;
+  /** Register `nanocell-mount` CLI command on `HostCommandBus` even without `mountApproval`. Default: `true`. */
+  mountCommand?: boolean;
+  /** Optional custom `VirtualDeviceRegistry` (`devfs`). */
+  devices?: VirtualDeviceRegistry;
+  /** Optional default device options (e.g. `{ randomSeed }`). */
+  deviceOptions?: DefaultDevicesOptions;
+  /** Optional custom `AuditSink` (in addition to the built-in `MemoryAuditLog` at `cell.audit`). */
+  onAudit?: AuditSink;
 }
 
 export interface NanocellOptions {
-  /** Provide a custom VFS instance (caller retains ownership). */
-  vfs?: Vfs;
-  /** SQLite backing file path (WAL mode) or `':memory:'` (default). Ignored if `vfs` or `hostDir` is provided. */
-  sqliteFilename?: string;
-  /** Optional host directory to mount under `workDir` via `OverlayVfs` (Copy-on-Write by default). */
-  hostDir?: string;
-  /** Mount mode for `hostDir`: `'cow'` (default) or `'ro'` (read-only). */
-  hostDirMode?: HostMountMode;
+  /** SQLite backing file path (WAL mode) or `':memory:'` (default). Ignored if `hostDir` or `runtime.vfs` is set. */
+  sqlite?: string;
   /**
-   * Shorthand for mounting `hostDir` read-only (`true` => `'ro'`, `false` => `'cow'`).
-   * Coexists with `hostDirMode`; throws if both are specified with conflicting values.
+   * Optional host directory mounted at `workDir` via `OverlayVfs`:
+   * - `string`: mounts Copy-on-Write (`'cow'`) by default.
+   * - {@link NanocellHostDirConfig}: customize `dir`, `mode`/`ro`, and `upperDb`.
    */
-  hostDirRo?: boolean;
-  /** Optional SQLite file for OverlayVfs upper layer when `hostDir` is used. Default: `':memory:'`. */
-  overlayDbFilename?: string;
-  /** Optional additional host directories to mount at startup (`ro` or `cow`). */
-  mounts?: NanocellMountConfig[];
-  /**
-   * Optional initial files to pre-populate into the sandbox VFS on startup
-   * (equivalent to calling `cell.seedFiles(opts.files)` after initialization).
-   * Relative keys resolve against `workDir`; runs with host-privileged VFS access.
-   */
-  files?: SeedFilesMap;
-  /** VFS storage quota applied when Nanocell constructs the VFS. */
-  quota?: VfsQuota;
+  hostDir?: string | NanocellHostDirConfig;
   /** Shared working directory exposed identically across Core Sandbox and OS Sandbox. Default: `'/work'`. */
   workDir?: string;
   /**
@@ -368,43 +417,8 @@ export interface NanocellOptions {
   timezone?: string;
   /** Optional default environment variables merged into Core Sandbox and OS Sandbox executions (per-call `opts.env` overrides). */
   env?: Record<string, string>;
-  /**
-   * Functional plugins composed into this sandbox at startup, e.g. `office({ preset: 'data' })`,
-   * `typst()`, `toolbox('./packs/acme')`, or custom `(cell) => void` extensions.
-   * Falsy entries (`false | null | undefined`) are ignored for ergonomic conditional composition.
-   */
-  use?: readonly NanocellPluginInput[];
-  /** Initial pre-registered Core Sandbox PTC tools (`preset` namespace by default; excluded from call counting and always expanded in `ptc.all()`). */
-  ptcTools?: ReadonlyArray<PtcToolDefinition<any, any>>;
-  /** Optional MCP server definitions to register as PTC namespaces at startup. */
-  mcpServers?: ReadonlyArray<PtcMcpServerDefinition>;
-  /** Max concurrent in-flight PTC tool calls. Default: `8`. */
-  maxConcurrentPtc?: number;
-  /** Default max `binaryInput` size in bytes per PTC tool call. Default: `16 MiB`. */
-  maxPtcBinaryInputBytes?: number;
   /** Capability policy enforced uniformly across Core Sandbox and OS Sandbox. */
   policy?: PolicyVfsOptions;
-  /**
-   * Host-side approval callback invoked when sandbox code calls `nanocell-mount` (Bash/OS CLI),
-   * `ptc.requestMount` (PTC), or `cell.requestMount`. When omitted, dynamic mount requests fail closed (`'deny'`).
-   */
-  onMountRequest?: MountRequestHandler;
-  /** Register `nanocell-mount` CLI command on `HostCommandBus` for Bash/OS shells (default `true`). */
-  registerMountCommand?: boolean;
-  /**
-   * Register `requestMount` on `cell.ptc` (defaults to `true` when `onMountRequest` is provided,
-   * otherwise `false` so `ptc.list()` stays empty until tools are declared).
-   */
-  registerMountPtc?: boolean;
-  /** Optional custom `VirtualDeviceRegistry` (`devfs`) or default device options (e.g. `{ randomSeed }`). */
-  devices?: VirtualDeviceRegistry;
-  deviceOptions?: DefaultDevicesOptions;
-  /** Optional custom AuditSink (otherwise a built-in `MemoryAuditLog` is attached and exposed at `cell.audit`). */
-  onAudit?: AuditSink;
-  /** Max open handles per WASI execution. */
-  maxOpenHandles?: number;
-  /** Default max stdout/stderr capture bytes before UTF-8 safe truncation. */
-  maxOutputBytes?: number;
   /**
    * Optional OS Sandbox configuration. Backends:
    * - `'wasm-os'` (default): `@nanocell/runtime-wasm-os` / `unkernel` Debian or Alpine Linux.
@@ -416,15 +430,21 @@ export interface NanocellOptions {
    * - Pass an `OsSandboxRuntimeLike` instance or `{ factory }`: inject a custom OS Sandbox runtime.
    */
   os?: NanocellOsConfig;
-  /** Automatically register `node`, `qjs`, `python`, and `python3` shell commands (default `true`). */
-  registerShellInterpreters?: boolean;
-  /** Optional custom shared `NativeWasmEngine` instance. */
-  nativeEngine?: NativeWasmEngine;
   /**
-   * Optional external stdlib host directories mounted read-only as virtual layers
-   * alongside the built-in `/usr/lib/nanocell/{js,py}` stdlib (Option B extension).
+   * Host-side approval handler invoked when sandbox code calls `nanocell-mount` (Bash/OS CLI),
+   * `ptc.requestMount` (PTC), or `cell.requestMount`. When omitted, dynamic mount requests fail closed (`'deny'`).
    */
-  stdlib?: NanocellStdlibOptions;
+  mountApproval?: NanocellMountApprovalConfig;
+  /** Resource & output capture limits (`quota`, `maxOutputBytes`, `maxOpenHandles`, `maxConcurrentPtc`, `maxPtcBinaryInputBytes`). */
+  limits?: NanocellLimitsOptions;
+  /**
+   * Optional packages & functional plugins loaded into this sandbox at startup, e.g. `office({ preset: 'data' })`,
+   * `typst()`, `toolbox('./packs/acme')`, `skills(...)`, or custom `(cell) => void` extensions.
+   * Falsy entries (`false | null | undefined`) are ignored for ergonomic conditional composition.
+   */
+  plugins?: readonly NanocellPluginInput[];
+  /** Low-level runtime overrides (`vfs`, `nativeEngine`, `shellInterpreters`, `mountCommand`, `devices`, `deviceOptions`, `onAudit`). */
+  runtime?: NanocellRuntimeConfig;
 }
 
 export interface NanocellExecOptions {

@@ -17,7 +17,7 @@ const seed = {
 
 describe('simulated agent loop (Core Sandbox only)', () => {
   it('runs a read → edit → failing test → passing test cycle in one cell', async () => {
-    await using cell = createNanocell({ workDir: '/work', files: seed, os: false });
+    await using cell = createNanocell({ workDir: '/work', os: false }).seedFiles(seed);
     const sandbox = new AgentSandbox(cell, { cwd: '/work/proj' });
 
     const script: AgentScript = async function* (tools: AgentToolkit) {

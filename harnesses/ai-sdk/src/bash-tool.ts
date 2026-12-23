@@ -5,6 +5,7 @@ import {
   type Nanocell,
   type NanocellExecOptions,
   type NanocellOptions,
+  type SeedFilesMap,
 } from '@nanocell/core';
 
 /**
@@ -51,6 +52,8 @@ export interface NanocellBashToolSandboxOptions extends NanocellOptions {
    * Defaults to `true` when constructed internally, and `false` when `cell` is supplied.
    */
   ownCell?: boolean;
+  /** Optional initial files to seed into the sandbox after creation (privileged bootstrap). */
+  files?: SeedFilesMap;
   /** Default execution options forwarded to `cell.exec(...)` on every `executeCommand` call. */
   execOptions?: NanocellBashToolExecOptions;
 }
@@ -160,8 +163,9 @@ export function createBashToolSandboxFromCell(
 export function createBashToolSandbox(
   options: NanocellBashToolSandboxOptions = {}
 ): NanocellBashToolSandbox {
-  const { cell: existingCell, ownCell, execOptions, ...nanocellOptions } = options;
+  const { cell: existingCell, ownCell, files, execOptions, ...nanocellOptions } = options;
   if (existingCell) {
+    if (files) existingCell.seedFiles(files);
     return createBashToolSandboxFromCell(existingCell, {
       execOptions,
       ownCell: ownCell ?? false,
@@ -172,6 +176,9 @@ export function createBashToolSandbox(
     workDir: DEFAULT_BASH_TOOL_WORKDIR,
     ...nanocellOptions,
   });
+  if (files) {
+    cell.seedFiles(files);
+  }
 
   return createBashToolSandboxFromCell(cell, {
     execOptions,

@@ -117,10 +117,6 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
 
       try {
         await using cell = createNanocell({
-          files: {
-            'hello.txt': 'from-vfs\n',
-            'secret/token.txt': 'TOP_SECRET\n',
-          },
           policy: {
             defaultAccess: 'rw',
             rules: [{ prefix: '/work/secret', access: 'deny' }],
@@ -135,9 +131,12 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
                 onAudit: opts.onAudit,
               }),
           },
+        }).seedFiles({
+          'hello.txt': 'from-vfs\n',
+          'secret/token.txt': 'TOP_SECRET\n',
         });
 
-        expect(cell.osAvailable).toBe(true);
+        expect(cell.os.available).toBe(true);
         cell.registerTool('host-echo', (req) => ({
           exitCode: 0,
           stdout: `HOST_ECHO:${req.args.join('|')}\n`,
@@ -180,7 +179,7 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
         ).rejects.toThrow(HostTimeoutError);
 
         // 6. Direct NativeOsSandboxRuntime instance check
-        const osSandbox = await cell.getOsSandbox();
+        const osSandbox = await cell.os.runtime();
         expect(osSandbox).toBeInstanceOf(NativeOsSandboxRuntime);
         expect(osSandbox.booted).toBe(true);
       } finally {
@@ -207,13 +206,13 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     await using cell = createNanocell({
       os: { backend: 'native', native: unavailableNative },
     });
-    expect(cell.osAvailable).toBe(false);
-    await expect(cell.getOsSandbox()).rejects.toMatchObject({
+    expect(cell.os.available).toBe(false);
+    await expect(cell.os.runtime()).rejects.toMatchObject({
       name: 'OsSandboxUnavailableError',
       reason: 'backend-unavailable',
     });
     expect(
-      (await cell.getOsSandbox().catch((error: unknown) => error)) instanceof
+      (await cell.os.runtime().catch((error: unknown) => error)) instanceof
         OsSandboxUnavailableError
     ).toBe(true);
   });
@@ -227,8 +226,8 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
           native: { driver: 'seatbelt' },
         },
       });
-      expect(nativeCell.osAvailable).toBe(true);
-      expect(await nativeCell.getOsSandbox()).toBeInstanceOf(NativeOsSandboxRuntime);
+      expect(nativeCell.os.available).toBe(true);
+      expect(await nativeCell.os.runtime()).toBeInstanceOf(NativeOsSandboxRuntime);
 
       await using autoCell = createNanocell({
         os: {
@@ -236,8 +235,8 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
           native: { driver: 'seatbelt' },
         },
       });
-      expect(autoCell.osAvailable).toBe(true);
-      expect(await autoCell.getOsSandbox()).toBeInstanceOf(NativeOsSandboxRuntime);
+      expect(autoCell.os.available).toBe(true);
+      expect(await autoCell.os.runtime()).toBeInstanceOf(NativeOsSandboxRuntime);
     }
   );
 
@@ -245,15 +244,14 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     'selects NativeOsSandboxRuntime through os.backend native and auto',
     async () => {
       await using nativeCell = createNanocell({
-        files: { 'hello.txt': 'native-os\n' },
         os: {
           backend: 'native',
           network: false,
           native: { driver: 'seatbelt' },
         },
-      });
-      expect(nativeCell.osAvailable).toBe(true);
-      expect(await nativeCell.getOsSandbox()).toBeInstanceOf(NativeOsSandboxRuntime);
+      }).seedFiles({ 'hello.txt': 'native-os\n' });
+      expect(nativeCell.os.available).toBe(true);
+      expect(await nativeCell.os.runtime()).toBeInstanceOf(NativeOsSandboxRuntime);
       const res = await nativeCell.exec('cat hello.txt', { runtime: 'os' });
       expect(res.runtime).toBe('os');
       expect(res.exitCode).toBe(0);
@@ -266,7 +264,7 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
           native: { driver: 'seatbelt' },
         },
       });
-      expect(await autoCell.getOsSandbox()).toBeInstanceOf(NativeOsSandboxRuntime);
+      expect(await autoCell.os.runtime()).toBeInstanceOf(NativeOsSandboxRuntime);
     },
     20_000
   );

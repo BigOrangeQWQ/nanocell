@@ -1,14 +1,23 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  NanocellPluginRegistry,
   createNanocell,
+  createPluginsFacade,
   joinPath,
   normalizePath,
+  skills as createSkillsPlugin,
   type CommitResult,
   type DiffEntry,
   type HostMountMode,
   type Nanocell,
+  type NanocellMountConfig,
+  type NanocellPlugin,
+  type NanocellPluginInput,
+  type NanocellPlugins,
   type NanocellPolicyView,
+  type SkillsMountOptions,
+  type SkillsSourceInput,
   type VfsQuota,
 } from '@nanocell/core';
 import {
@@ -16,7 +25,9 @@ import {
   DEFAULT_HOST_MOUNT_PREFIX,
   DEFAULT_TMP_MOUNT,
   MountLayout,
+  isSubpathOrEqual,
   resolveExistingHostDir,
+  toPosixHostPath,
   type ManagedMountEntry,
 } from './mount-layout.js';
 import { PathMapper } from './path-mapper.js';
@@ -45,6 +56,12 @@ export interface ExtraHostMountSpec {
   denySubpaths?: readonly string[];
 }
 
+/** Plugin loaded onto a {@link HarnessCell} via `plugins: [...]` or `cell.load(...)` (descriptor object, `plugin()` builder, or bare function). */
+export type HarnessCellPlugin = NanocellPlugin<HarnessCell>;
+
+/** Accepted plugin entry; falsy values are skipped for ergonomic conditional composition. */
+export type HarnessCellPluginInput = NanocellPluginInput<HarnessCell>;
+
 export interface HarnessCellOptions {
   /** Host workspace root directory mounted at `~/workspace` (Layer 2). */
   workspaceDir: string;
@@ -56,6 +73,11 @@ export interface HarnessCellOptions {
   dshHomeDenySubpaths?: readonly string[];
   /** Optional additional host directories mounted at `/host/<path>` (Layer 3). */
   extraMounts?: readonly ExtraHostMountSpec[];
+  /**
+   * Functional plugins loaded onto this cell at startup (e.g. `skills('~/.agents/skills', '~/.claude/skills')`
+   * or custom `(cell) => void` extensions). Falsy entries (`false | null | undefined`) are ignored.
+   */
+  plugins?: readonly HarnessCellPluginInput[];
   /**
    * How mutations in `~/workspace` synchronize to the host directory:
    * - `'auto-commit'` (default): immediately commits CoW upper back to host after each successful write/exec.
@@ -98,8 +120,11 @@ export class HarnessCell {
   readonly dshHomeGuestPath: string | undefined;
   readonly tmpGuestPath: string;
   readonly workspaceSync: WorkspaceSyncMode;
+  /** Style-1 plugin inspection & loading namespace (`list()`, `get()`, `has()`, `load()`). */
+  readonly plugins: NanocellPlugins<HarnessCell>;
 
   private readonly mirrorSymlinks: boolean;
+  private readonly pluginRegistry = new NanocellPluginRegistry<HarnessCell>();
   private readonly disposers: Array<() => void> = [];
   private disposed = false;
 
@@ -118,7 +143,9 @@ export class HarnessCell {
       workDir: this.workspaceGuestPath,
       homeDir: this.agentHome,
       os: false,
-      maxOutputBytes: opts.maxOutputBytes,
+      ...(opts.maxOutputBytes !== undefined
+        ? { limits: { maxOutputBytes: opts.maxOutputBytes } }
+        : {}),
     });
 
     this.layout = new MountLayout(this.cell, {
@@ -188,6 +215,76 @@ export class HarnessCell {
     }
 
     this.paths = new PathMapper(this.layout, this.workspaceGuestPath);
+    this.plugins = createPluginsFacade(this, this.pluginRegistry, () => this.assertActive());
+
+    if (opts.plugins && opts.plugins.length > 0) {
+      try {
+        this.load(...opts.plugins);
+      } catch (err) {
+        this.layout.disposeAll();
+        void this.cell.close();
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * Load one or more plugin descriptors, `plugin(...)` builders, or bare functions onto this cell.
+   * Falsy entries (`false | null | undefined`) are safely ignored for conditional chaining.
+   */
+  load(...plugins: readonly HarnessCellPluginInput[]): this {
+    this.plugins.load(...plugins);
+    return this;
+  }
+
+  /**
+   * Mount one or more host skills directories onto this cell's managed {@link MountLayout}
+   * (defaults to `~/.agents/skills` read-only at `<agentHome>/.agents/skills`).
+   * `~/`-prefixed paths automatically mirror to the matching `~/` path inside the sandbox.
+   */
+  skills(): this;
+  skills(sources: readonly SkillsSourceInput[], sharedOpts?: SkillsMountOptions): this;
+  skills(...sources: readonly SkillsSourceInput[]): this;
+  skills(...args: readonly (SkillsSourceInput | readonly SkillsSourceInput[])[]): this {
+    this.assertActive();
+    const plugin =
+      args.length === 0
+        ? createSkillsPlugin()
+        : Array.isArray(args[0])
+          ? createSkillsPlugin(
+              args[0] as readonly SkillsSourceInput[],
+              args[1] as SkillsMountOptions | undefined
+            )
+          : createSkillsPlugin(...(args as readonly SkillsSourceInput[]));
+    this.load(plugin);
+    return this;
+  }
+
+  /**
+   * Mount a skills directory layer onto this cell's managed {@link MountLayout} with
+   * bidirectional symlink mirrors and automatic deduplication against existing/ancestor mounts.
+   * Invoked automatically when composing `@nanocell/core`'s `skills(...)` plugin.
+   */
+  mountSkillsLayer(cfg: NanocellMountConfig): void {
+    this.assertActive();
+    const { canonical: canonicalSkillsHost } = resolveExistingHostDir(cfg.hostDir);
+    const skillsHostPosix = toPosixHostPath(canonicalSkillsHost);
+    const normGuest = normalizePath(cfg.guestPath);
+    const alreadyCovered = this.layout.list().some((entry) => {
+      if (entry.kind === 'host-root' || entry.kind === 'tmp') return false;
+      if (isSubpathOrEqual(normGuest, entry.canonicalGuestPath)) return true;
+      return entry.hostDir !== undefined && toPosixHostPath(entry.hostDir) === skillsHostPosix;
+    });
+    if (alreadyCovered) return;
+
+    const mounted = this.layout.mountHostLayer({
+      kind: 'extra-host',
+      hostDir: cfg.hostDir,
+      canonicalGuestPath: normGuest,
+      mode: cfg.mode ?? 'ro',
+      mirrorSymlinks: this.mirrorSymlinks,
+    });
+    this.disposers.push(mounted.dispose);
   }
 
   get isDisposed(): boolean {
@@ -362,6 +459,8 @@ export class HarnessCell {
     if (this.disposed) return;
     this.disposed = true;
 
+    await this.pluginRegistry.disposeAll();
+
     for (let i = this.disposers.length - 1; i >= 0; i--) {
       try {
         this.disposers[i]!();
@@ -396,6 +495,7 @@ export interface HarnessCellManagerOptions {
   dshHomeMode?: HostMountMode;
   dshHomeDenySubpaths?: readonly string[];
   extraMounts?: readonly ExtraHostMountSpec[];
+  plugins?: readonly HarnessCellPluginInput[];
   workspaceSync?: WorkspaceSyncMode;
   /**
    * Whether concurrent sessions on the same workspace get isolated cells:
@@ -471,6 +571,7 @@ export class HarnessCellManager {
         dshHomeMode: this.opts.dshHomeMode,
         dshHomeDenySubpaths: this.opts.dshHomeDenySubpaths,
         extraMounts: this.opts.extraMounts,
+        plugins: this.opts.plugins,
         workspaceSync: this.opts.workspaceSync,
         agentHome: this.opts.agentHome,
         hostPrefix: this.opts.hostPrefix,

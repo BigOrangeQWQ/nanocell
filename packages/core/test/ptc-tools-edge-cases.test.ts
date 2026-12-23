@@ -276,7 +276,7 @@ all_doc = ptc.all()
 
       await using cell = createNanocell({
         os: false,
-        maxConcurrentPtc: 3,
+        limits: { maxConcurrentPtc: 3 },
       });
 
       // Register 2 preset tools + 60 tools across 6 namespaces (10 per namespace => 62 total > 50 threshold!)

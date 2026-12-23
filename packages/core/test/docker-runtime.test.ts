@@ -123,8 +123,8 @@ describe('OS Sandbox Docker Sidecar Runtime', () => {
           }),
       },
     });
-    expect(dockerCell.osAvailable).toBe(true);
-    const osSandbox = await dockerCell.getOsSandbox();
+    expect(dockerCell.os.available).toBe(true);
+    const osSandbox = await dockerCell.os.runtime();
     expect(osSandbox).toBeInstanceOf(DockerRuntime);
     expect(osSandbox.booted).toBe(false);
   });
@@ -133,7 +133,6 @@ describe('OS Sandbox Docker Sidecar Runtime', () => {
     'executes commands inside a live Docker sidecar container with VFS sync and cleanup',
     async () => {
       await using cell = createNanocell({
-        files: { 'hello.txt': 'from-nanocell-docker\n' },
         os: {
           factory: (host, opts) =>
             new DockerRuntime(host, {
@@ -144,7 +143,7 @@ describe('OS Sandbox Docker Sidecar Runtime', () => {
               onAudit: opts.onAudit,
             }),
         },
-      });
+      }).seedFiles({ 'hello.txt': 'from-nanocell-docker\n' });
       const res = await cell.exec('cat hello.txt && echo created-in-docker > out.txt', {
         runtime: 'os',
         timeoutMs: 30_000,

@@ -1,4 +1,6 @@
 export * from './config.js';
+export * from './plugin.js';
+export * from './skills.js';
 export * from './os-sandbox-loader.js';
 export * from './os-sandbox/native-os-sandbox-runtime.js';
 export * from './os-sandbox/docker-runtime.js';

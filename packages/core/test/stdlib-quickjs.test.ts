@@ -295,23 +295,20 @@ return 'ok';
       const base = `http://127.0.0.1:${port}`;
 
       try {
-        await using cell = createNanocell({
-          os: false,
-          files: {
-            // Circular CJS modules
-            'circ-a.cjs': `exports.done = false; const b = require('./circ-b.cjs'); exports.bDone = b.done; exports.done = true;`,
-            'circ-b.cjs': `exports.done = false; const a = require('./circ-a.cjs'); exports.aDoneAtLoad = a.done; exports.done = true;`,
-            // TypeScript ESM helper + JSON module
-            'math.ts': `export function mul(a: number, b: number): number { return a * b; }\n`,
-            'data.json': `{"version": 3, "tags": ["a", "b"]}\n`,
-            // node_modules package with package.json exports
-            'node_modules/my-pkg/package.json': JSON.stringify({
-              name: 'my-pkg',
-              exports: { '.': './lib/entry.mjs', './sub': './lib/sub.js' },
-            }),
-            'node_modules/my-pkg/lib/entry.mjs': `export const rootVal = 'pkg-root';\n`,
-            'node_modules/my-pkg/lib/sub.js': `export const subVal = 'pkg-sub';\n`,
-          },
+        await using cell = createNanocell({ os: false }).seedFiles({
+          // Circular CJS modules
+          'circ-a.cjs': `exports.done = false; const b = require('./circ-b.cjs'); exports.bDone = b.done; exports.done = true;`,
+          'circ-b.cjs': `exports.done = false; const a = require('./circ-a.cjs'); exports.aDoneAtLoad = a.done; exports.done = true;`,
+          // TypeScript ESM helper + JSON module
+          'math.ts': `export function mul(a: number, b: number): number { return a * b; }\n`,
+          'data.json': `{"version": 3, "tags": ["a", "b"]}\n`,
+          // node_modules package with package.json exports
+          'node_modules/my-pkg/package.json': JSON.stringify({
+            name: 'my-pkg',
+            exports: { '.': './lib/entry.mjs', './sub': './lib/sub.js' },
+          }),
+          'node_modules/my-pkg/lib/entry.mjs': `export const rootVal = 'pkg-root';\n`,
+          'node_modules/my-pkg/lib/sub.js': `export const subVal = 'pkg-sub';\n`,
         });
 
         const res = await cell.execJs(`

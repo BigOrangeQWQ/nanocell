@@ -44,9 +44,8 @@ async function main(): Promise<void> {
   const started = performance.now();
   const cell = createNanocell({
     workDir: '/work',
-    files: pythonProjectFiles,
     os: { network: true },
-  });
+  }).seedFiles(pythonProjectFiles);
   const sandbox = new AgentSandbox(cell, { cwd: PYTHON_PROJECT_DIR, timeoutMs: 600_000 });
 
   try {

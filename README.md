@@ -55,11 +55,13 @@ await using cell = createNanocell({
       { prefix: '/work/ro', access: 'ro' },
     ],
   },
+})
   // Pre-seed initial files into the sandbox VFS (privileged bootstrap; works for ro paths)
-  files: {
+  .seedFiles({
     'ro/config.json': '{"env":"prod"}\n',
-  },
-});
+  })
+  // Mount universal ~/.agents/skills (and any harness-specific ~/... skills) read-only
+  .skills('~/.agents/skills');
 
 // 1. Register structured PTC tools (also supports `cell.ptc.registerMcp()` & `registerJson()`)
 cell.ptc.register({
@@ -90,12 +92,12 @@ const sh = await cell.exec(`jq -r '.items[]' /work/data.json | sort -n`);
 const config = cell.fs.readTextFile('ro/config.json');
 ```
 
-Add pluggable WASI 0.3 toolboxes (or load any custom `wasm32-wasip3` component with `cell.registerWasip3File()`):
+Add pluggable WASI 0.3 toolboxes via `cell.load(...)` (or load any custom `wasm32-wasip3` component with `cell.registerWasip3File()`):
 
 ```ts
-import { registerOfficeToolbox } from '@nanocell/toolbox-office';
+import { office } from '@nanocell/toolbox-office';
 
-registerOfficeToolbox(cell); // adds pdf, pdftotext, xlsx, docx, pptx, office2md
+cell.load(office({ preset: 'docs' })); // adds pdf, pdftotext, xlsx, docx, pptx, office2md, pdftoppm
 const md = await cell.exec('office2md /work/report.pdf');
 const rows = await cell.exec('xlsx read /work/sales.xlsx --format jsonl | jq -c "select(.Qty > 5)"');
 ```

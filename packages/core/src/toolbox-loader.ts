@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { parseToml, type TomlTable } from './toml-parser.js';
+import type { NanocellPluginObject } from './plugin.js';
 
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 
@@ -60,6 +61,11 @@ export interface LoadToolboxOptions {
   preset?: string;
   /** Explicit component IDs to include (overrides `preset`). */
   include?: readonly string[];
+  /**
+   * Explicit command, alias, or component names to select (e.g. `['pdf', 'xlsx']`).
+   * Selects every component providing any listed command, alias, or component ID.
+   */
+  commands?: readonly string[];
   /** Component IDs to exclude. */
   exclude?: readonly string[];
   /** Register classic CLI aliases declared by each component. Default: `true`. */
@@ -320,6 +326,26 @@ export function loadToolbox(
   let selectedIds: string[];
   if (opts.include && opts.include.length > 0) {
     selectedIds = [...new Set(opts.include)];
+  } else if (opts.commands && opts.commands.length > 0) {
+    const matchedIds = new Set<string>();
+    for (const reqCmd of opts.commands) {
+      const matched = manifest.components.filter(
+        (c) => c.id === reqCmd || c.commands.includes(reqCmd) || c.aliases.includes(reqCmd)
+      );
+      if (matched.length === 0) {
+        const available = manifest.components
+          .flatMap((c) => [c.id, ...c.commands, ...c.aliases])
+          .filter((v, idx, arr) => arr.indexOf(v) === idx)
+          .sort();
+        throw new Error(
+          `Unknown command '${reqCmd}' in toolbox '${manifest.id}' (available: ${available.join(', ') || 'none'})`
+        );
+      }
+      for (const comp of matched) {
+        matchedIds.add(comp.id);
+      }
+    }
+    selectedIds = Array.from(matchedIds);
   } else if (opts.preset) {
     const presetList = manifest.presets[opts.preset];
     if (!presetList) {
@@ -406,22 +432,42 @@ export function loadToolbox(
 
 /**
  * Functional plugin factory for loading an official or third-party WASI 0.3 ToolPack
- * (`nanocell-toolbox.toml` / `.json`) via `createNanocell({ use: [...] })` or `cell.use(...)`.
+ * (`nanocell-toolbox.toml` / `.json`) via `cell.load(...)` or `createNanocell({ plugins: [...] })`.
  *
  * ```ts
- * const cell = createNanocell({
- *   use: [
- *     toolbox('@nanocell/toolbox-office', { preset: 'data' }),
- *     toolbox('./packs/acme-finance'),
- *   ],
- * });
+ * const cell = createNanocell().load(
+ *   toolbox('@nanocell/toolbox-office', { preset: 'data' }),
+ *   toolbox('./packs/acme-finance'),
+ * );
  * ```
  */
 export function toolbox(
   source: string | ToolPackManifest,
   opts: LoadToolboxOptions = {}
-): (target: ToolboxRegisterTarget) => void {
-  return (target) => {
-    loadToolbox(target, source, opts);
+): NanocellPluginObject<ToolboxRegisterTarget> {
+  const name = typeof source === 'string' ? source : source.name || source.id;
+  const id = typeof source === 'string' ? undefined : source.id;
+  const config: Record<string, unknown> = {};
+  if (opts.preset !== undefined) config.preset = opts.preset;
+  if (opts.include?.length) config.include = [...opts.include];
+  if (opts.commands?.length) config.commands = [...opts.commands];
+  if (opts.exclude?.length) config.exclude = [...opts.exclude];
+  if (opts.aliases !== undefined) config.aliases = opts.aliases;
+  if (opts.verifySha256 !== undefined) config.verifySha256 = opts.verifySha256;
+  if (opts.allowOverride !== undefined) config.allowOverride = opts.allowOverride;
+
+  return {
+    name,
+    ...(id !== undefined ? { id } : {}),
+    kind: 'toolbox',
+    ...(typeof source === 'object' ? { version: source.version } : {}),
+    ...(Object.keys(config).length > 0 ? { config: Object.freeze(config) } : {}),
+    setup(target) {
+      const res = loadToolbox(target, source, opts);
+      return {
+        commands: res.commands,
+        version: res.manifest.version,
+      };
+    },
   };
 }

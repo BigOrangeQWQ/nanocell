@@ -8,6 +8,7 @@ import {
   type Nanocell,
   type NanocellExecOptions,
   type NanocellOptions,
+  type SeedFilesMap,
   type VfsDirent,
   type VfsStat,
 } from '@nanocell/core';
@@ -162,6 +163,8 @@ export interface NanocellNetworkSandboxSessionFromCellOptions
 export interface NanocellSandboxSessionCreateOptions extends NanocellOptions {
   /** Manually assign the ID of the newly created sandbox session. */
   readonly sandboxId?: string;
+  /** Optional initial files to seed into the sandbox after creation (privileged bootstrap). */
+  readonly files?: SeedFilesMap;
   /** Optional template prepared against `session.restricted()` after creation. */
   readonly template?: NanocellSandboxTemplate;
   /** Signal to abort creation or template preparation. */
@@ -339,7 +342,7 @@ export class NanocellSandboxSession implements NanocellSandboxSessionLike {
   }
 
   get description(): string {
-    const capabilities = this.#cell.osAvailable
+    const capabilities = this.#cell.os.available
       ? 'Core Sandbox (in-process JS/TS via QuickJS, Python via Monty, Brush Bash 5 + 90+ Rust WASI CLI tools: rg, jq, sed, awk, find, tar, diff, gzip, curl, read-only git) and optional OS Sandbox (on-demand Wasm-Linux or native OS sandbox).'
       : 'Core Sandbox (in-process JS/TS via QuickJS, Python via Monty, Brush Bash 5 + 90+ Rust WASI CLI tools: rg, jq, sed, awk, find, tar, diff, gzip, curl, read-only git).';
     return [
@@ -772,10 +775,13 @@ export function createNanocellNetworkSandboxSessionFromCell(
 export async function createNanocellSandboxSession(
   options: NanocellSandboxSessionCreateOptions = {}
 ): Promise<NanocellNetworkSandboxSession> {
-  const { sandboxId, template, abortSignal, execOptions, ...nanocellOptions } = options;
+  const { sandboxId, files, template, abortSignal, execOptions, ...nanocellOptions } = options;
   abortSignal?.throwIfAborted();
 
   const cell = createNanocell(nanocellOptions);
+  if (files) {
+    cell.seedFiles(files);
+  }
   const session = new NanocellNetworkSandboxSession(cell, {
     sandboxId,
     execOptions,
