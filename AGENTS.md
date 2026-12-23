@@ -63,7 +63,8 @@ pnpm nanocell -- --help        # Run local CLI build
 pnpm bench                     # Run execution speed & memory benchmarks
 
 # Versioning
-pnpm version:set <semver>      # Sync all package.json files, Cargo.toml workspace version, and CLI VERSION constant
+pnpm version:set <semver>      # Sync all package.json files, Cargo.toml workspace version, CLI VERSION, and wasi/* on x.y changes
+pnpm version:wasi [patch|<ver>|--list|--check]  # Inspect or bump standalone wasi/*/Cargo.toml patch versions independently
 ```
 
 ## Engineering Conventions
