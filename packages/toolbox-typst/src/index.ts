@@ -92,21 +92,32 @@ export function registerTypstToolbox(
   };
 }
 
+export interface TypstPluginDescriptor {
+  readonly name: '@nanocell/toolbox-typst';
+  readonly id: 'typst';
+  readonly kind: 'toolbox';
+  setup(target: TypstToolboxTarget): { readonly commands: readonly string[] };
+}
+
 /**
- * Functional plugin factory for composing `@nanocell/toolbox-typst` into a `Nanocell` sandbox:
+ * Plugin descriptor factory for loading `@nanocell/toolbox-typst` into a `Nanocell` sandbox:
  *
  * ```ts
  * import { createNanocell } from '@nanocell/core';
  * import { typst } from '@nanocell/toolbox-typst';
  *
- * const cell = createNanocell({ use: [typst()] });
- * // or: const cell = createNanocell().use(typst());
+ * const cell = createNanocell().load(typst());
+ * // Inspect loaded plugins: cell.plugins.list()
  * ```
  */
-export function typst(
-  opts: RegisterTypstToolboxOptions = {}
-): (target: TypstToolboxTarget) => void {
-  return (target) => {
-    registerTypstToolbox(target, opts);
+export function typst(opts: RegisterTypstToolboxOptions = {}): TypstPluginDescriptor {
+  return {
+    name: TYPST_TOOLBOX_MANIFEST.packageName,
+    id: TYPST_TOOLBOX_MANIFEST.id,
+    kind: 'toolbox',
+    setup(target) {
+      const res = registerTypstToolbox(target, opts);
+      return { commands: res.commands };
+    },
   };
 }

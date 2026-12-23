@@ -305,21 +305,39 @@ export function registerOfficeToolbox(
   };
 }
 
+export interface OfficePluginDescriptor {
+  readonly name: '@nanocell/toolbox-office';
+  readonly id: 'office';
+  readonly kind: 'toolbox';
+  readonly config?: Readonly<Record<string, unknown>>;
+  setup(target: OfficeToolboxTarget): { readonly commands: readonly string[] };
+}
+
 /**
- * Functional plugin factory for composing `@nanocell/toolbox-office` into a `Nanocell` sandbox:
+ * Plugin descriptor factory for loading `@nanocell/toolbox-office` into a `Nanocell` sandbox:
  *
  * ```ts
  * import { createNanocell } from '@nanocell/core';
  * import { office } from '@nanocell/toolbox-office';
  *
- * const cell = createNanocell({ use: [office({ preset: 'data' })] });
- * // or: const cell = createNanocell().use(office({ preset: 'docs' }));
+ * const cell = createNanocell().load(office({ preset: 'data' }));
+ * // Inspect loaded plugins: cell.plugins.list()
  * ```
  */
-export function office(
-  opts: RegisterOfficeToolboxOptions = {}
-): (target: OfficeToolboxTarget) => void {
-  return (target) => {
-    registerOfficeToolbox(target, opts);
+export function office(opts: RegisterOfficeToolboxOptions = {}): OfficePluginDescriptor {
+  const cfg: Record<string, unknown> = {};
+  if (opts.preset !== undefined) cfg.preset = opts.preset;
+  if (opts.include?.length) cfg.include = [...opts.include];
+  if (opts.exclude?.length) cfg.exclude = [...opts.exclude];
+  if (opts.aliases !== undefined) cfg.aliases = opts.aliases;
+  return {
+    name: OFFICE_TOOLBOX_MANIFEST.packageName,
+    id: OFFICE_TOOLBOX_MANIFEST.id,
+    kind: 'toolbox',
+    ...(Object.keys(cfg).length > 0 ? { config: Object.freeze(cfg) } : {}),
+    setup(target) {
+      const res = registerOfficeToolbox(target, opts);
+      return { commands: res.commands };
+    },
   };
 }

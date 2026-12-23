@@ -2,8 +2,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { skills } from '@nanocell/core';
 import {
   AccessGrantStore,
+  DEFAULT_SKILLS_MOUNT,
   HarnessCell,
   HarnessCellManager,
   promoteToGrantDirectory,
@@ -426,5 +428,100 @@ describe('@nanocell/harness-runtime', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('composes generic ~/.agents/skills and harness-specific skills via .skills(...) / plugins and deduplicates ancestor mounts', async () => {
+    const base = makeTempDir('nc-rt-skills-');
+    const workspaceDir = path.join(base, 'repo');
+    const agentsHome = path.join(base, '.agents');
+    const genericSkillsDir = path.join(agentsHome, 'skills');
+    const harnessSkillsDir = path.join(base, '.my-harness', 'skills');
+
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(path.join(genericSkillsDir, 'shared-skill'), { recursive: true });
+    fs.mkdirSync(path.join(harnessSkillsDir, 'harness-only'), { recursive: true });
+    fs.writeFileSync(
+      path.join(genericSkillsDir, 'shared-skill', 'SKILL.md'),
+      '# shared-skill\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(harnessSkillsDir, 'harness-only', 'SKILL.md'),
+      '# harness-only\n',
+      'utf8'
+    );
+
+    const mgr = new HarnessCellManager({
+      plugins: [
+        skills(genericSkillsDir, { hostDir: harnessSkillsDir, guestPath: '~/.my-harness/skills' }),
+      ],
+    });
+
+    try {
+      const hc = mgr.getOrCreate({ workspaceDir });
+      expect(hc.plugins.has('skills')).toBe(true);
+      expect(hc.plugins.get('skills')).toMatchObject({
+        id: 'skills',
+        name: 'skills',
+        kind: 'skills',
+        mounts: [DEFAULT_SKILLS_MOUNT, '/home/agent/.my-harness/skills'],
+      });
+      expect(hc.layout.getByGuestPath(DEFAULT_SKILLS_MOUNT)?.mountMode).toBe('ro');
+      expect(hc.layout.getByGuestPath('/home/agent/.my-harness/skills')?.mountMode).toBe('ro');
+
+      const posixGeneric = toPosixHostPath(fs.realpathSync(genericSkillsDir));
+      const view = hc.scopedView({
+        defaultAccess: 'ro',
+        mountAccess: {
+          '/home/agent/workspace': 'rw',
+          '/tmp': 'rw',
+          [DEFAULT_SKILLS_MOUNT]: 'ro',
+          '/home/agent/.my-harness/skills': 'ro',
+        },
+      });
+
+      const res = await view.exec(
+        [
+          'cat ~/.agents/skills/shared-skill/SKILL.md',
+          `cat "${posixGeneric}/shared-skill/SKILL.md"`,
+          'cat ~/.my-harness/skills/harness-only/SKILL.md',
+        ].join(' && '),
+        { env: hc.defaultEnv() }
+      );
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toBe('# shared-skill\n# shared-skill\n# harness-only\n');
+
+      // Read-only enforcement across both canonical guest path and symlink alias
+      expect(() =>
+        view.fs.writeFile('/home/agent/.agents/skills/shared-skill/bad.md', 'nope')
+      ).toThrow();
+      expect(() =>
+        view.fs.writeFile(`${posixGeneric}/shared-skill/bad.md`, 'nope')
+      ).toThrow();
+    } finally {
+      await mgr.disposeAll();
+    }
+
+    // Direct chained .skills(...) on HarnessCell deduplicates cleanly when ancestor `~/.agents` is already mounted
+    await using withParent = new HarnessCell({
+      workspaceDir,
+      extraMounts: [
+        {
+          hostDir: agentsHome,
+          mode: 'ro',
+          guestPath: '/home/agent/.agents',
+        },
+      ],
+    }).skills(genericSkillsDir, { hostDir: harnessSkillsDir, guestPath: '~/.my-harness/skills' });
+
+    expect(withParent.layout.getByGuestPath('/home/agent/.agents')?.mountMode).toBe('ro');
+    expect(withParent.layout.getByGuestPath(DEFAULT_SKILLS_MOUNT)).toBeUndefined();
+    expect(withParent.layout.getByGuestPath('/home/agent/.my-harness/skills')?.mountMode).toBe('ro');
+    expect(
+      withParent.cell.fs.readTextFile('/home/agent/.agents/skills/shared-skill/SKILL.md')
+    ).toBe('# shared-skill\n');
+    expect(
+      withParent.cell.fs.readTextFile('/home/agent/.my-harness/skills/harness-only/SKILL.md')
+    ).toBe('# harness-only\n');
   });
 });

@@ -27,7 +27,10 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect((cell as unknown as Record<string, unknown>).execBash).toBeUndefined();
     expect(typeof cell.execJs).toBe('function');
     expect(typeof cell.execPy).toBe('function');
-    expect(typeof cell.execLinux).toBe('function');
+    expect(typeof cell.os.exec).toBe('function');
+    expect(typeof cell.os.runtime).toBe('function');
+    expect(typeof cell.os.available).toBe('boolean');
+    expect(typeof cell.os.booted).toBe('boolean');
 
     const js = await cell.execJs('const n: number = 6 * 7; return n;');
     expect(js.runtime).toBe('ts');
@@ -189,12 +192,11 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       const seen: MountRequest[] = [];
       await using cell = createNanocell({
         os: false,
-        mounts: [{ hostDir: dirInit, guestPath: '/mnt/init', ro: true }],
-        onMountRequest: (req) => {
+        mountApproval: (req) => {
           seen.push(req);
           return { decision: req.mode };
         },
-      });
+      }).mount(dirInit, '/mnt/init', { ro: true });
 
       // Startup mount with `ro: true`
       expect(cell.listMounts()).toEqual([
@@ -203,11 +205,17 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       expect(cell.fs.readTextFile('/mnt/init/init.txt')).toBe('startup-ro\n');
       expect(() => cell.fs.writeFile('/mnt/init/init.txt', 'nope')).toThrow(VfsError);
 
-      // Dynamic mount with `ro: true` and `ro: false`
-      const mRo = cell.mount({ hostDir: dirRo, guestPath: '/mnt/ro', ro: true });
-      const mCow = cell.mount({ hostDir: dirCow, guestPath: '/mnt/cow', ro: false });
-      expect(mRo.mode).toBe('ro');
-      expect(mCow.mode).toBe('cow');
+      // Dynamic chainable mount with `ro: true` and `ro: false`
+      expect(
+        cell
+          .mount({ hostDir: dirRo, guestPath: '/mnt/ro', ro: true })
+          .mount(dirCow, '/mnt/cow', { ro: false })
+      ).toBe(cell);
+      expect(cell.listMounts()).toEqual([
+        { guestPath: '/mnt/cow', hostDir: dirCow, mode: 'cow' },
+        { guestPath: '/mnt/init', hostDir: dirInit, mode: 'ro' },
+        { guestPath: '/mnt/ro', hostDir: dirRo, mode: 'ro' },
+      ]);
 
       expect(() => cell.fs.writeFile('/mnt/ro/ro.txt', 'nope')).toThrow(VfsError);
       cell.fs.writeFile('/mnt/cow/cow.txt', 'edited-in-cow\n');
@@ -215,14 +223,13 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       expect(fs.readFileSync(path.join(dirCow, 'cow.txt'), 'utf8')).toBe('editable\n');
 
       // Consistent mode + ro combination is allowed
-      cell.unmount('/mnt/ro');
-      const mConsistent = cell.mount({
+      cell.unmount('/mnt/ro').mount({
         hostDir: dirRo,
         guestPath: '/mnt/ro',
         mode: 'ro',
         ro: true,
       });
-      expect(mConsistent.mode).toBe('ro');
+      expect(cell.listMounts().find((m) => m.guestPath === '/mnt/ro')?.mode).toBe('ro');
 
       // Conflicting mode + ro throws
       expect(() =>
@@ -302,13 +309,12 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
           { prefix: '/work/secret', access: 'deny' },
         ],
       },
-      files: {
-        'ro/config.json': '{"v":1}\n',
-        'secret/api.key': 'KEY_XYZ\n',
-        'bin/hello.sh': {
-          content: '#!/bin/sh\necho seeded-exec-ok\n',
-          mode: 0o755,
-        },
+    }).seedFiles({
+      'ro/config.json': '{"v":1}\n',
+      'secret/api.key': 'KEY_XYZ\n',
+      'bin/hello.sh': {
+        content: '#!/bin/sh\necho seeded-exec-ok\n',
+        mode: 0o755,
       },
     });
 
@@ -348,10 +354,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
   });
 
   it('supports multi-step cell.atomic() transactions with rollback and nested checkpoints', async () => {
-    await using cell = createNanocell({
-      os: false,
-      files: { 'state.txt': 'v0\n' },
-    });
+    await using cell = createNanocell({ os: false }).seedFiles({ 'state.txt': 'v0\n' });
 
     // Successful atomic workflow commits all changes and cleans up temporary snapshot
     const out = await cell.atomic(async (c) => {
@@ -393,13 +396,13 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     expect(cell.listSnapshots()).toHaveLength(0);
   });
 
-  it('supports hostDirRo and hostDirMode on createNanocell() in native and JS modes', async () => {
+  it('supports hostDir object { dir, mode, ro } on createNanocell()', async () => {
     const dir = makeTempDir('nanocell-hostdir-ro-');
     try {
       fs.writeFileSync(path.join(dir, 'doc.txt'), 'immutable-host\n');
 
-      // Native mode with hostDirRo: true
-      await using nativeRo = createNanocell({ hostDir: dir, hostDirRo: true, os: false });
+      // Native mode with hostDir: { dir, ro: true }
+      await using nativeRo = createNanocell({ hostDir: { dir, ro: true }, os: false });
       expect(nativeRo.listMounts()).toEqual([
         { guestPath: '/work', hostDir: dir, mode: 'ro' },
       ]);
@@ -411,9 +414,9 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       expect(bashRes.stdout).toContain('immutable-host');
       expect(bashRes.stdout).toContain('RC=1');
 
-      // Conflicting hostDirMode + hostDirRo throws
+      // Conflicting mode + ro throws
       expect(() =>
-        createNanocell({ hostDir: dir, hostDirMode: 'cow', hostDirRo: true, os: false })
+        createNanocell({ hostDir: { dir, mode: 'cow', ro: true }, os: false })
       ).toThrow(/Conflicting mount options/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -453,10 +456,7 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
       async stop() {},
     };
 
-    await using cell = createNanocell({
-      os: mockOs,
-      files: { 'marker.txt': 'clean\n' },
-    });
+    await using cell = createNanocell({ os: mockOs }).seedFiles({ 'marker.txt': 'clean\n' });
 
     // 1a. Monty ModuleNotFoundError (`import sqlite3`) -> rolls back partial VFS writes & escalates to OS Sandbox
     const pyNoMod = await cell.exec(
@@ -561,10 +561,9 @@ describe('Nanocell Public API (Style 1 namespaces, exec*, fs, seedFiles, mount r
     );
 
     try {
-      await using cell = createNanocell({
-        os: false,
-        stdlib: { jsDir: extJsDir, pyDir: extPyDir },
-      });
+      await using cell = createNanocell({ os: false })
+        .mountStdlib('js', extJsDir)
+        .mountStdlib('py', extPyDir);
 
       const snap = cell.snapshot('base');
 
@@ -719,37 +718,37 @@ describe('Core Sandbox PTC decoupling and ~/nanocell/tools virtual stub mount', 
         defaultAccess: 'deny',
         rules: [{ prefix: '/work', access: 'rw' }],
       },
-      ptcTools: [
-        {
-          name: 'search_docs',
-          description: 'Search indexed knowledge base documents',
-          parameters: {
-            type: 'object',
-            properties: {
-              query: { type: 'string', description: 'Search query keywords' },
-              limit: { type: 'integer', description: 'Maximum hits to return' },
-            },
-            required: ['query'],
-          },
-          execute: async ({ query, limit }: { query: string; limit?: number }) => ({
-            hits: [`hit:${query}`],
-            limit: limit ?? 5,
-          }),
-        },
-        {
-          name: 'render_badge',
-          description: 'Render a binary PNG badge',
-          returnsBinary: true,
-          parameters: {
-            type: 'object',
-            properties: { label: { type: 'string' } },
-            required: ['label'],
-          },
-          execute: ({ label }: { label: string }) =>
-            new Uint8Array([0x89, 0x50, 0x4e, 0x47, label.length]),
-        },
-      ],
     });
+    cell.ptc.registerPreset([
+      {
+        name: 'search_docs',
+        description: 'Search indexed knowledge base documents',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Search query keywords' },
+            limit: { type: 'integer', description: 'Maximum hits to return' },
+          },
+          required: ['query'],
+        },
+        execute: async ({ query, limit }: { query: string; limit?: number }) => ({
+          hits: [`hit:${query}`],
+          limit: limit ?? 5,
+        }),
+      },
+      {
+        name: 'render_badge',
+        description: 'Render a binary PNG badge',
+        returnsBinary: true,
+        parameters: {
+          type: 'object',
+          properties: { label: { type: 'string' } },
+          required: ['label'],
+        },
+        execute: ({ label }: { label: string }) =>
+          new Uint8Array([0x89, 0x50, 0x4e, 0x47, label.length]),
+      },
+    ]);
 
     // CLI-only tool on HostCommandBus must NOT appear in PTC, while PTC tools must NOT execute in Bash
     cell.registerTool('only-shell-cli', (req) => ({
@@ -855,9 +854,9 @@ pyi = open(os.getenv("HOME") + "/nanocell/tools/preset.pyi").read()
   });
 
   it('supports MCP servers, JSON tool definitions, and progressive-disclosure ptc.all() across <=50 and >50 tools', async () => {
-    await using cell = createNanocell({
-      os: false,
-      ptcTools: [
+    await using cell = createNanocell({ os: false });
+    cell.ptc
+      .registerPreset([
         {
           name: 'read_context',
           description: 'Read initial conversation context',
@@ -873,37 +872,34 @@ pyi = open(os.getenv("HOME") + "/nanocell/tools/preset.pyi").read()
           description: 'Health check pre-registered tool',
           execute: () => ({ alive: true }),
         },
-      ],
-      mcpServers: [
-        {
-          serverName: 'github',
-          description: 'GitHub MCP server for issues and pull requests',
-          tools: [
-            {
-              name: 'create_issue',
-              description: 'Create a GitHub issue',
-              inputSchema: {
-                type: 'object',
-                properties: {
-                  title: { type: 'string', description: 'Issue title' },
-                  labels: { type: 'array', items: { type: 'integer' } },
-                },
-                required: ['title', 'labels'],
+      ])
+      .registerMcp({
+        serverName: 'github',
+        description: 'GitHub MCP server for issues and pull requests',
+        tools: [
+          {
+            name: 'create_issue',
+            description: 'Create a GitHub issue',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                title: { type: 'string', description: 'Issue title' },
+                labels: { type: 'array', items: { type: 'integer' } },
               },
-              outputSchema: {
-                type: 'object',
-                additionalProperties: { type: 'string' },
-              },
+              required: ['title', 'labels'],
             },
-          ],
-          execute: (req) => ({
-            server: req.namespace,
-            tool: req.name,
-            args: req.args,
-          }),
-        },
-      ],
-    });
+            outputSchema: {
+              type: 'object',
+              additionalProperties: { type: 'string' },
+            },
+          },
+        ],
+        execute: (req) => ({
+          server: req.namespace,
+          tool: req.name,
+          args: req.args,
+        }),
+      });
 
     // Dynamic JSON registrations: OpenAI function format (uncategorized -> `default`) + Anthropic format (explicit namespace) + hyphenated MCP server JSON
     cell.ptc.registerJson(
@@ -1149,15 +1145,12 @@ ptc.all()
       const baseUrl = `http://127.0.0.1:${addr.port}`;
 
       try {
-        await using cell = createNanocell({
-          os: false,
-          files: {
-            'ro/locked.txt': 'immutable\n',
-            'scripts/hello.ts': {
-              content:
-                '#!/usr/bin/env tsx\nconst msg: string = `hello:${argv.slice(2).join(",")}`;\nconsole.log(msg);\n',
-              mode: 0o755,
-            },
+        await using cell = createNanocell({ os: false }).seedFiles({
+          'ro/locked.txt': 'immutable\n',
+          'scripts/hello.ts': {
+            content:
+              '#!/usr/bin/env tsx\nconst msg: string = `hello:${argv.slice(2).join(",")}`;\nconsole.log(msg);\n',
+            mode: 0o755,
           },
         });
 
@@ -1374,8 +1367,11 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
       expect(customPy.exitCode).toBe(0);
       expect(customPy.stdout.trim()).toBe('CUSTOM_PY:-c,print(1)');
 
-      // 5. `registerShellInterpreters: false` masks native interpreters in Bash
-      await using noInterp = createNanocell({ os: false, registerShellInterpreters: false });
+      // 5. `runtime.shellInterpreters: false` masks native interpreters in Bash
+      await using noInterp = createNanocell({
+        os: false,
+        runtime: { shellInterpreters: false },
+      });
       const maskedPy = await noInterp.exec('python3 -V', { runtime: 'bash' });
       const maskedNode = await noInterp.exec('node -v', { runtime: 'bash' });
       expect(maskedPy.exitCode).toBe(127);
@@ -1387,20 +1383,16 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
     'bridges session PTC tools into bash python3 and node invocations via unified CoreExecutor',
     { timeout: 60_000 },
     async () => {
-      await using cell = createNanocell({
-        os: false,
-        ptcTools: [
-          {
-            name: 'double_value',
-            description: 'Double a numeric value',
-            parameters: {
-              type: 'object',
-              properties: { n: { type: 'number' } },
-              required: ['n'],
-            },
-            execute: async ({ n }: { n: number }) => ({ doubled: n * 2 }),
-          },
-        ],
+      await using cell = createNanocell({ os: false });
+      cell.ptc.registerPreset({
+        name: 'double_value',
+        description: 'Double a numeric value',
+        parameters: {
+          type: 'object',
+          properties: { n: { type: 'number' } },
+          required: ['n'],
+        },
+        execute: async ({ n }: { n: number }) => ({ doubled: n * 2 }),
       });
 
       const pyBash = await cell.exec(

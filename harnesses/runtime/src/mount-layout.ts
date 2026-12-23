@@ -11,6 +11,7 @@ import {
 export const DEFAULT_AGENT_HOME = '/home/agent';
 export const DEFAULT_WORKSPACE_MOUNT = '/home/agent/workspace';
 export const DEFAULT_DSH_MOUNT = '/home/agent/.dsh';
+export const DEFAULT_SKILLS_MOUNT = '/home/agent/.agents/skills';
 export const DEFAULT_HOST_MOUNT_PREFIX = '/host';
 export const DEFAULT_TMP_MOUNT = '/tmp';
 

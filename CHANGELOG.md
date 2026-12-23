@@ -6,6 +6,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### BREAKINGCHANGE:
+
+- **BREAKINGCHANGE: Streamline `NanocellOptions` (30 → 12 fields) and standardize chainable core methods + `.load()` plugin loading in `@nanocell/core`**:
+  - **Storage & workspace config**: Renamed `sqliteFilename` → `sqlite`; consolidated `hostDir` + `hostDirMode` + `hostDirRo` + `overlayDbFilename` into `hostDir?: string | { dir, mode?, ro?, upperDb? }`.
+  - **Grouped resource limits, mount approval & low-level runtime overrides**: Moved `quota`, `maxOpenHandles`, `maxOutputBytes`, `maxConcurrentPtc`, and `maxPtcBinaryInputBytes` into `limits?: { ... }`; consolidated `onMountRequest`, `registerMountCommand`, and `registerMountPtc` into `mountApproval?: MountRequestHandler | { handler, cli?, ptc? }`; moved `vfs`, `nativeEngine`, `registerShellInterpreters` (`shellInterpreters`), `devices`, `deviceOptions`, and `onAudit` into `runtime?: { ... }`.
+  - **Chainable core setup replaces duplicate startup fields**: Removed `files`, `mounts`, `ptcTools`, `mcpServers`, and `stdlib` from `NanocellOptions` in favor of chainable methods on `Nanocell`: `cell.seedFiles(...)`, `cell.mount(...)` (now returns `this` and also accepts positional `(hostDir, guestPath, opts?)`), `cell.skills(...)`, `cell.mountStdlib(...)`, `cell.mountMemory(...)`, `cell.mountAlias(...)`, `cell.unmount(...)`, `cell.ptc.registerPreset(...)`, and `cell.ptc.registerMcp(...)`.
+  - **Optional package & plugin loading + Style-1 `cell.os` namespace**: Standardized plugin loading onto `cell.load(office(...), typst(), toolbox(...))`, `createNanocell({ plugins: [...] })`, and `cell.plugins.*`; consolidated `cell.osAvailable`, `cell.osBooted`, `cell.getOsSandbox()`, and `cell.execLinux(...)` under `cell.os` (`cell.os.available`, `cell.os.booted`, `cell.os.runtime()`, `cell.os.exec(...)`).
+
+### Added
+
+- **Introspectable Plugin System (`cell.plugins.*`), Descriptor Objects & Immutable FP `plugin()` Builder (`@nanocell/core`, `@nanocell/toolbox-office`, `@nanocell/toolbox-typst`, `@nanocell/harness-runtime`)**:
+  - Added Style-1 `cell.plugins` namespace (`cell.plugins.list()`, `cell.plugins.get(idOrName)`, `cell.plugins.has(idOrName)`, `cell.plugins.load(...)`, plus reverse-order `dispose()` teardown on `cell.close()` / `HarnessCell.dispose()`) returning immutable `LoadedPluginInfo` snapshots (`id`, `name`, `kind`, `version`, `description`, `config`, `commands`, `mounts`, `loadedAt`).
+  - `cell.load(...)` and `plugins: [...]` now support three forms seamlessly: plain `NanocellPluginObject` descriptors (`{ name, id?, kind?, version?, config?, commands?, mounts?, setup, dispose? }`), the immutable FP `plugin(nameOrSource)` builder (`.id()`, `.kind()`, `.version()`, `.description()`, `.config()`, `.preset()`, `.include()`, `.exclude()`, `.commands()`, `.mounts()`, `.aliases()`, `.verifySha256()`, `.allowOverride()`, `.resolveFrom()`, `.setup()`, `.dispose()`), and bare functions.
+  - Added `commands?: readonly string[]` component filtering to `loadToolbox()` (`plugin('@nanocell/toolbox-office').commands('pdf', 'xlsx')`), and upgraded `office()`, `typst()`, `toolbox()`, and `skills()` to emit rich `NanocellPluginObject` descriptors automatically tracked by `cell.plugins.list()`.
+
+- **Chainable Core Extensions (`.skills()`, `.load()`, `.mountStdlib()`, `.mountMemory()`, `.mountAlias()`, `.unmount()`) & Generic `~/.agents/skills` Mounting (`@nanocell/core`, `config.toml`, `@nanocell/harness-runtime`)**:
+  - Added direct chainable `cell.skills(...)` (and standalone variadic `skills(...)` plugin factory supporting `skills()`, `skills('~/.agents/skills', '~/.claude/skills', ...)`, array form, and trailing shared `{ mode, ro, strict, baseDir }` options), plus `DEFAULT_SKILLS_SUBPATH` (`'.agents/skills'`), `resolveDefaultSkillsDir()` (honoring `$NANOCELL_SKILLS_DIR` with `~/.agents/skills` fallback), `resolveSkillsMount()`, and `expandHomePath()`. Defaults to read-only (`ro`), automatically mirrors `~`-prefixed paths to their matching `<homeDir>/...` guest path (e.g. `'~/.claude/skills'` → `<homeDir>/.claude/skills`), skips absent directories unless `strict: true`, and defers to explicit mounts on the same `guestPath`.
+  - Standardized optional package & third-party plugin loading onto `cell.load(...)` / `createNanocell({ plugins: [...] })` (replacing `.use()` / `use: [...]`), and made `mountStdlib()`, `mountMemory()`, `mountAlias()`, and `unmount()` return `this` for fluent chaining.
+  - Added `skills = true | false | "<path>" | ["~/.agents/skills", "~/.claude/skills"]`, `[skills]`, and `[[skills]]` support in `nanocell.toml` / `~/.config/nanocell/config.toml` (`packages/core/src/config.ts`), compiling directly into `skills(...)` plugins inside `plugins: [...]` for both `createNanocellFromConfig()` and the `nanocell` CLI.
+  - Added chainable `.skills(...)`, `.load(...plugins)`, `plugins: [...]`, `mountSkillsLayer()`, and `DEFAULT_SKILLS_MOUNT` (`'/home/agent/.agents/skills'`) to `HarnessCell` and `HarnessCellManager` (`@nanocell/harness-runtime`), with bidirectional symlink mirroring, mirrored `PolicyVfs` rules, and automatic deduplication against existing/ancestor mounts (e.g. `~/.agents`).
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:

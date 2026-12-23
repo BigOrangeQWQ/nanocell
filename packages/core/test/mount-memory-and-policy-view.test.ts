@@ -60,7 +60,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     const dbPath = path.join(dbDir, 'sandbox.db');
 
     {
-      await using cell = createNanocell({ sqliteFilename: dbPath, os: false });
+      await using cell = createNanocell({ sqlite: dbPath, os: false });
       expect(cell.fs.exists('/tmp')).toBe(true);
 
       const snap = cell.snapshot('before-tmp');
@@ -92,7 +92,7 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     }
 
     // Reopening persistent SQLite DB preserves `/work/keep.txt` while `/tmp` is fresh and empty
-    await using reopened = createNanocell({ sqliteFilename: dbPath, os: false });
+    await using reopened = createNanocell({ sqlite: dbPath, os: false });
     expect(reopened.fs.readTextFile('/work/keep.txt')).toBe('persist-work\n');
     expect(reopened.fs.exists('/tmp')).toBe(true);
     expect(reopened.fs.exists('/tmp/ephemeral.txt')).toBe(false);
@@ -203,18 +203,14 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     fs.writeFileSync(path.join(workspaceDir, 'app.ts'), 'export const v = 1;\n');
     fs.writeFileSync(path.join(hostDriveDir, 'system.ini'), 'host-data\n');
 
-    await using cell = createNanocell({
-      os: false,
-      mounts: [
-        { hostDir: hostDriveDir, guestPath: '/host/mnt/c', mode: 'cow' },
-        {
-          hostDir: workspaceDir,
-          guestPath: '/work',
-          mode: 'cow',
-          validateWindowsFilenames: true,
-        },
-      ],
-    });
+    await using cell = createNanocell({ os: false })
+      .mount(hostDriveDir, '/host/mnt/c', { mode: 'cow' })
+      .mount({
+        hostDir: workspaceDir,
+        guestPath: '/work',
+        mode: 'cow',
+        validateWindowsFilenames: true,
+      });
 
     // Alias `/host/mnt/c/repo` to live `/work` overlay (zero duplication)
     cell.mountAlias('/host/mnt/c/repo', '/work');

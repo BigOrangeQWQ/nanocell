@@ -142,7 +142,7 @@ commands = ["escape"]
   });
 
   it(
-    'supports functional use() plugin composition, preset filtering, default env/timezone, and per-cell isolation',
+    'supports functional load() plugin composition, preset filtering, default env/timezone, and per-cell isolation',
     async () => {
       const enableTypst = false;
       const customPlugin: NanocellPlugin = (cell) => {
@@ -153,17 +153,17 @@ commands = ["escape"]
         os: false,
         timezone: 'Asia/Shanghai',
         env: { APP_STAGE: 'office-test' },
-        use: [toolbox(OFFICE_PKG_DIR, { preset: 'docs' })],
+        plugins: [toolbox(OFFICE_PKG_DIR, { preset: 'docs' })],
       });
       const composedCell = createNanocell({
         os: false,
-        use: [
+        plugins: [
           toolbox(OFFICE_PKG_DIR, { include: ['pdf'] }),
           enableTypst && toolbox(TYPST_PKG_DIR),
           null,
           undefined,
         ],
-      }).use(customPlugin);
+      }).load(customPlugin);
       const plainCell = createNanocell({ os: false });
 
       try {

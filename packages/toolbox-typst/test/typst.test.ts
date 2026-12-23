@@ -56,8 +56,15 @@ describe('@nanocell/toolbox-typst', () => {
     }
   );
 
-  it('composes cleanly via functional typst() plugin with createNanocell({ use })', async () => {
-    await using cell = createNanocell({ os: false, use: [typst()] });
+  it('composes cleanly via functional typst() plugin with cell.load(...) and exposes cell.plugins metadata', async () => {
+    await using cell = createNanocell({ os: false }).load(typst());
+    expect(cell.plugins.has('typst')).toBe(true);
+    expect(cell.plugins.get('typst')).toMatchObject({
+      id: 'typst',
+      name: '@nanocell/toolbox-typst',
+      kind: 'toolbox',
+      commands: ['typst'],
+    });
     const res = await cell.exec('typst --version', { runtime: 'bash' });
     expect(res.exitCode, res.stderr).toBe(0);
     expect(res.stdout).toContain('typst 0.15.1');

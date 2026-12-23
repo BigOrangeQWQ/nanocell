@@ -94,11 +94,11 @@ describe('Dynamic host mounts & in-sandbox mount requests', () => {
         await closedCell.close();
       }
 
-      // 2. With onMountRequest handler -> approves dirA as ro, denies dirB
+      // 2. With mountApproval handler -> approves dirA as ro, denies dirB
       const seenRequests: MountRequest[] = [];
       const approvedCell = createNanocell({
         os: false,
-        onMountRequest: (req) => {
+        mountApproval: (req) => {
           seenRequests.push(req);
           if (req.hostDir === dirA) {
             return { decision: 'ro' };

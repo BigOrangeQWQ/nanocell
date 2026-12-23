@@ -237,7 +237,7 @@ export function verifyPythonProject(
 
   const gitLog = run.records.find((record) => record.command.includes('git log --oneline'));
   push('git commit exists', Boolean(gitLog && gitLog.exitCode === 0 && /[0-9a-f]{7}/.test(gitLog.stdout)), gitLog?.stdout.split('\n')[0]?.trim());
-  push('OS Sandbox was booted exactly once and stayed up', sandbox.cell.osBooted);
+  push('OS Sandbox was booted exactly once and stayed up', sandbox.cell.os.booted);
   push(
     'a transient failure was not fatal',
     run.finished && run.records.some((record) => record.command.includes('pytest') && record.exitCode !== 0)

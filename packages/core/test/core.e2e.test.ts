@@ -64,7 +64,7 @@ describe('@nanocell/core End-to-End (Core Sandbox + OS Sandbox)', () => {
       expect(tsRes.exitCode).toBe(0);
       expect(tsRes.value).toBe(4);
       // OS Sandbox VM must STILL be dormant after QuickJS
-      expect(cell.osBooted).toBe(false);
+      expect(cell.os.booted).toBe(false);
 
       // 2. Core Sandbox Bash + WASI toolbox + HostCommandBus: stays in Core Sandbox (`runtime: 'auto'`)
       const bashRes = await cell.exec(`
@@ -76,7 +76,7 @@ describe('@nanocell/core End-to-End (Core Sandbox + OS Sandbox)', () => {
       expect(bashRes.exitCode).toBe(0);
       expect(bashRes.stdout).toBe('2:alpha\n1:beta\nSIG[BASH]\n');
       // Still zero OS Sandbox VM boot for fast Core Sandbox commands!
-      expect(cell.osBooted).toBe(false);
+      expect(cell.os.booted).toBe(false);
 
       // 3. OS Sandbox (unkernel real Wasm-Linux): auto-routed because of `uname`!
       // Reads /work/top.txt, archives it with real Linux tar+gzip, extracts it, and invokes `sign-tag`!
@@ -89,7 +89,7 @@ describe('@nanocell/core End-to-End (Core Sandbox + OS Sandbox)', () => {
         sign-tag OS
       `);
       expect(osRes.runtime).toBe('os');
-      expect(cell.osBooted).toBe(true);
+      expect(cell.os.booted).toBe(true);
       expect(osRes.exitCode).toBe(0);
       expect(osRes.stdout).toContain('Linux\n');
       expect(osRes.stdout).toContain('2:alpha\n1:beta\nSIG[BASH]\n');
@@ -110,19 +110,18 @@ describe('@nanocell/core End-to-End (Core Sandbox + OS Sandbox)', () => {
       policy: {
         rules: [{ prefix: '/work/secrets', access: 'deny' }],
       },
-      files: {
-        'secrets/key.txt': 'NO_LEAK\n',
-        'nums.json': '[30, 10, 20]\n',
-        'double.ts': `const nums: number[] = JSON.parse(fs.readFile('/work/nums.json'));
+    }).seedFiles({
+      'secrets/key.txt': 'NO_LEAK\n',
+      'nums.json': '[30, 10, 20]\n',
+      'double.ts': `const nums: number[] = JSON.parse(fs.readFile('/work/nums.json'));
 for (const n of nums) console.log(n * 2);
 `,
-        'sum_py.py': `import json
+      'sum_py.py': `import json
 from pathlib import Path
 nums = json.loads(Path('/work/nums.json').read_text())
 Path('/work/py_sum.txt').write_text(str(sum(nums)))
 print(f'py_sum={sum(nums)}')
 `,
-      },
     });
 
     const res = await cell.exec(`
@@ -146,7 +145,7 @@ print(f'py_sum={sum(nums)}')
     `);
 
     expect(res.runtime).toBe('bash');
-    expect(cell.osBooted).toBe(false);
+    expect(cell.os.booted).toBe(false);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain('===NODE_E===\n42\n');
     expect(res.stdout).toContain('===NODE_P===\n3\n');
@@ -185,11 +184,10 @@ print(f'py_sum={sum(nums)}')
             { prefix: '/work/ro', access: 'ro' },
           ],
         },
-        files: {
-          'secrets/key.txt': 'SUPER_SECRET\n',
-          'ro/spec.txt': 'v1\n',
-          'state.txt': 'clean\n',
-        },
+      }).seedFiles({
+        'secrets/key.txt': 'SUPER_SECRET\n',
+        'ro/spec.txt': 'v1\n',
+        'state.txt': 'clean\n',
       });
 
       // Policy blocked identically in QuickJS
@@ -305,8 +303,8 @@ print(f'py_sum={sum(nums)}')
   it('supports Core Sandbox only mode (`os: false` or uninstalled `@nanocell/runtime-wasm-os`)', async () => {
     // 1. Explicit runtime opt-out: `os: false`
     await using minimal = createNanocell({ os: false });
-    expect(minimal.osAvailable).toBe(false);
-    expect(minimal.osBooted).toBe(false);
+    expect(minimal.os.available).toBe(false);
+    expect(minimal.os.booted).toBe(false);
 
     // Core Sandbox JS/TS, Python, and Bash + WASI toolbox all work normally
     const jsRes = await minimal.execJs('return 6 * 7;');
@@ -318,7 +316,7 @@ print(f'py_sum={sum(nums)}')
     const autoUname = await minimal.exec('uname -s; echo still-core');
     expect(autoUname.runtime).toBe('bash');
     expect(autoUname.stdout).toContain('still-core\n');
-    expect(minimal.osBooted).toBe(false);
+    expect(minimal.os.booted).toBe(false);
 
     // Pure-Rust WASI `find`, `tar -czf/-xzf`, and `strings` run natively in Core Sandbox without OS Sandbox!
     minimal.vfs.mkdir('/work/sub', { recursive: true });
@@ -338,32 +336,32 @@ print(f'py_sum={sum(nums)}')
     expect(findTar.runtime).toBe('bash');
     expect(findTar.exitCode).toBe(0);
     expect(findTar.stdout).toBe('/work/sub/hello.txt\nwasm-strings-ok\nhello-tar-find\n');
-    expect(minimal.osBooted).toBe(false);
+    expect(minimal.os.booted).toBe(false);
 
     // Unknown commands return Bash exit 127 directly without attempting OS Sandbox escalation
     const missingCmd = await minimal.exec('busybox echo nope');
     expect(missingCmd.runtime).toBe('bash');
     expect(missingCmd.exitCode).toBe(127);
     expect(missingCmd.escalatedFrom).toBeUndefined();
-    expect(minimal.osBooted).toBe(false);
+    expect(minimal.os.booted).toBe(false);
 
     // Explicit OS Sandbox requests fail fast with typed `OsSandboxUnavailableError` (`disabled`)
     await expect(minimal.exec('uname -s', { runtime: 'os' })).rejects.toMatchObject({
       name: 'OsSandboxUnavailableError',
       reason: 'disabled',
     });
-    await expect(minimal.execLinux('uname -s')).rejects.toBeInstanceOf(OsSandboxUnavailableError);
+    await expect(minimal.os.exec('uname -s')).rejects.toBeInstanceOf(OsSandboxUnavailableError);
 
     // 2. Simulating an npm install where `@nanocell/runtime-wasm-os` is not installed
     await using noPkg = createNanocell({
       os: { moduleSpecifier: '@nanocell/not-installed-runtime-wasm-os' },
     });
-    expect(noPkg.osAvailable).toBe(false);
+    expect(noPkg.os.available).toBe(false);
     const coreOnly = await noPkg.exec('printf "b\\na\\n" | sort');
     expect(coreOnly.runtime).toBe('bash');
     expect(coreOnly.stdout).toBe('a\nb\n');
 
-    await expect(noPkg.execLinux('uname -s')).rejects.toMatchObject({
+    await expect(noPkg.os.exec('uname -s')).rejects.toMatchObject({
       name: 'OsSandboxUnavailableError',
       reason: 'not-installed',
     });
@@ -372,7 +370,7 @@ print(f'py_sum={sum(nums)}')
   it('provides virtual /dev/* devices, custom host devices, and streaming <(...)/(>(...)) process substitution in Core Sandbox', async () => {
     await using cell = createNanocell({
       os: false,
-      deviceOptions: { randomSeed: 42 },
+      runtime: { deviceOptions: { randomSeed: 42 } },
     });
 
     cell.registerDevice('/dev/greeting', {
@@ -403,7 +401,7 @@ print(f'py_sum={sum(nums)}')
     `);
 
     expect(res.runtime).toBe('bash');
-    expect(cell.osBooted).toBe(false);
+    expect(cell.os.booted).toBe(false);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain('0\n');
     expect(res.stdout).toContain('16\n');
@@ -461,7 +459,7 @@ print(f'py_sum={sum(nums)}')
     `);
 
     expect(res.runtime).toBe('bash');
-    expect(cell.osBooted).toBe(false);
+    expect(cell.os.booted).toBe(false);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toContain('===SIGPIPE===\nloop-x\nloop-x\nloop-x\nPS=141 0\n');
     expect(res.stdout).toContain('===COPROC===\nHELLO-COPROC\n');
@@ -484,10 +482,9 @@ print(f'py_sum={sum(nums)}')
             { prefix: '/work/private', access: 'deny' },
           ],
         },
-        files: {
-          'ro/schema.json': '{"version":1}\n',
-          'private/token.txt': 'HOST_ONLY_TOKEN\n',
-        },
+      }).seedFiles({
+        'ro/schema.json': '{"version":1}\n',
+        'private/token.txt': 'HOST_ONLY_TOKEN\n',
       });
 
       // Dynamically mount reference data read-only and verify writes are rejected
@@ -562,13 +559,10 @@ totals
     expect(selectShellRuntime('zip -r out.zip dir && unzip -l out.zip', 'auto', { osAvailable: true })).toBe('bash');
 
     // 2. Core Sandbox only (`os: false`) mounts Core CLIs in /usr/bin and omits OS-only CLIs
-    await using cell = createNanocell({
-      os: false,
-      files: {
-        'notes.txt': 'hello nanocell\n',
-        'sub/data.json': '{"ok":true}\n',
-        'run.sh': '#!/bin/sh\necho "FROM_SH:$1"\n',
-      },
+    await using cell = createNanocell({ os: false }).seedFiles({
+      'notes.txt': 'hello nanocell\n',
+      'sub/data.json': '{"ok":true}\n',
+      'run.sh': '#!/bin/sh\necho "FROM_SH:$1"\n',
     });
     cell.registerTool('my-custom-cli', (req) => ({
       exitCode: 0,
@@ -658,7 +652,7 @@ totals
     await using debianCell = createNanocell({
       os: { distro: 'debian', factory: mockOsFactory },
     });
-    expect(debianCell.osBooted).toBe(false);
+    expect(debianCell.os.booted).toBe(false);
     const debianBins = debianCell.fs.listDir('/usr/bin').map((e) => e.name);
     expect(debianBins).toContain('apt');
     expect(debianBins).toContain('curl');
@@ -668,7 +662,7 @@ totals
     expect(debianCell.fs.readTextFile('/usr/bin/git')).toContain('# runtime: core, os');
     expect(debianCell.fs.readTextFile('/usr/bin/curl')).toContain('# runtime: core, os');
     expect(debianCell.fs.readTextFile('/usr/bin/apt')).toContain('# runtime: os');
-    expect(debianCell.osBooted).toBe(false);
+    expect(debianCell.os.booted).toBe(false);
 
     await using alpineCell = createNanocell({
       os: { distro: 'alpine', factory: mockOsFactory },
@@ -677,7 +671,7 @@ totals
     expect(alpineBins).toContain('apk');
     expect(alpineBins).toContain('git');
     expect(alpineBins).not.toContain('apt');
-    expect(alpineCell.osBooted).toBe(false);
+    expect(alpineCell.os.booted).toBe(false);
   });
 
   it('runs curl and read-only git in Core Sandbox and automatically escalates unsupported invocations to OS Sandbox with snapshot rollback', async () => {
@@ -783,9 +777,7 @@ totals
   it.runIf(supportsOsSandbox)(
     'rolls back partial VFS writes on Monty/QuickJS unsupported features and handles real OS Sandbox fallback gracefully',
     async () => {
-      await using cell = createNanocell({
-        files: { 'checkpoint.txt': 'clean\n' },
-      });
+      await using cell = createNanocell().seedFiles({ 'checkpoint.txt': 'clean\n' });
 
       // Monty hits ModuleNotFoundError on `import sqlite3` after mutating /work/checkpoint.txt.
       // Nanocell rolls back the partial write before escalating to OS Sandbox (and if the minimal OS image
@@ -795,7 +787,7 @@ totals
         { runtime: 'py' }
       );
       expect(cell.fs.readTextFile('checkpoint.txt')).toBe('clean\n');
-      expect(cell.osBooted).toBe(true);
+      expect(cell.os.booted).toBe(true);
       if (pyRes.runtime === 'os') {
         expect(pyRes.escalatedFrom).toBe('py');
         expect(pyRes.exitCode).toBe(0);
@@ -844,7 +836,7 @@ totals
     // 3. Pure-JS VFS fallback forwards `args` and does not let `allowNetwork: undefined` override `os: { network: false }`
     const jsVfs = new MemoryVfs();
     await using jsVfsCell = createNanocell({
-      vfs: jsVfs,
+      runtime: { vfs: jsVfs },
       os: { network: false },
     });
     const argsRes = await jsVfsCell.exec('printf "%s:%s" "$1" "$2"', {

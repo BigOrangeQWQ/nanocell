@@ -102,10 +102,12 @@ export function openPersistedSandbox(
 
   const cell = createNanocell({
     ...baseFromCfg,
-    sqliteFilename: paths.vfsPath,
-    mounts: mountConfigs.length > 0 ? mountConfigs : undefined,
+    sqlite: paths.vfsPath,
     ...(osConfig !== undefined ? { os: osConfig } : {}),
   });
+  for (const m of mountConfigs) {
+    cell.mount(m);
+  }
 
   return { cell, mounts: state.mounts };
 }
