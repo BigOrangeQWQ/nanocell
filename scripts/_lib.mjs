@@ -133,12 +133,32 @@ export function readGitSha() {
   return res.status === 0 ? res.stdout.trim() : null;
 }
 
+let cachedTarBin = null;
+function resolveTarBin() {
+  if (cachedTarBin !== null) {
+    return cachedTarBin;
+  }
+  // On Windows under Git Bash / MSYS2, bare `tar` resolves to GNU tar which treats
+  // drive-letter paths (`C:\...`) as remote `host:path` specs. Prefer Windows' native
+  // BSD `tar.exe` when present.
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const sysTar = path.join(systemRoot, 'System32', 'tar.exe');
+    if (fs.existsSync(sysTar)) {
+      cachedTarBin = sysTar;
+      return cachedTarBin;
+    }
+  }
+  cachedTarBin = 'tar';
+  return cachedTarBin;
+}
+
 let cachedIsBsdtar = null;
 function isBsdtar() {
   if (cachedIsBsdtar !== null) {
     return cachedIsBsdtar;
   }
-  const probe = spawnSync('tar', ['--version'], { encoding: 'utf8', stdio: 'pipe' });
+  const probe = spawnSync(resolveTarBin(), ['--version'], { encoding: 'utf8', stdio: 'pipe' });
   cachedIsBsdtar = probe.status === 0 && /bsdtar/i.test(`${probe.stdout}${probe.stderr}`);
   return cachedIsBsdtar;
 }
@@ -163,17 +183,21 @@ export function assertZipMagic(filePath) {
 export function createArchive({ archivePath, parentDir, entryName, format }) {
   fs.rmSync(archivePath, { force: true });
   if (format === 'tar.gz') {
-    runCommand('tar', ['-czf', archivePath, '-C', parentDir, entryName]);
+    runCommand(resolveTarBin(), ['-czf', archivePath, '-C', parentDir, entryName]);
     return;
   }
   if (format === 'zip') {
     // Only invoke `tar -a` when `tar` is genuinely bsdtar: GNU tar silently writes an
     // uncompressed POSIX tar archive with exit code 0 for `.zip` outputs.
     if (isBsdtar()) {
-      const bsdtar = spawnSync('tar', ['-a', '-cf', archivePath, '-C', parentDir, entryName], {
-        cwd: repoRoot,
-        stdio: 'pipe',
-      });
+      const bsdtar = spawnSync(
+        resolveTarBin(),
+        ['-a', '-cf', archivePath, '-C', parentDir, entryName],
+        {
+          cwd: repoRoot,
+          stdio: 'pipe',
+        }
+      );
       if (bsdtar.status === 0 && fs.existsSync(archivePath)) {
         assertZipMagic(archivePath);
         return;
@@ -200,11 +224,11 @@ export function createArchive({ archivePath, parentDir, entryName, format }) {
 export function extractArchive(archivePath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   if (archivePath.endsWith('.tar.gz') || archivePath.endsWith('.tgz')) {
-    runCommand('tar', ['-xzf', archivePath, '-C', destDir]);
+    runCommand(resolveTarBin(), ['-xzf', archivePath, '-C', destDir]);
   } else if (archivePath.endsWith('.zip')) {
     assertZipMagic(archivePath);
     if (isBsdtar()) {
-      runCommand('tar', ['-xf', archivePath, '-C', destDir]);
+      runCommand(resolveTarBin(), ['-xf', archivePath, '-C', destDir]);
     } else if (process.platform === 'win32') {
       runCommand(resolveWindowsShell(), [
         '-NoProfile',
