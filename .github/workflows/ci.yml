@@ -54,7 +54,7 @@ jobs:
         run: node scripts/plan-toolbox-build.mjs --mode ci --github-output "$GITHUB_OUTPUT"
 
   build-wasi-base:
-    name: Build WASI Base Overrides (${{ needs.detect-wasi.outputs.base_components }})
+    name: Build WASI Base Overrides
     needs: [detect-wasi]
     if: ${{ needs.detect-wasi.outputs.base_components != '' }}
     runs-on: ubuntu-latest
@@ -461,6 +461,12 @@ jobs:
   node-22-compat:
     name: Node 22 Compat (ubuntu-latest)
     needs: [detect-wasi, node-test]
+    if: >-
+      ${{
+        !failure() && !cancelled() &&
+        needs.detect-wasi.result == 'success' &&
+        needs.node-test.result == 'success'
+      }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
