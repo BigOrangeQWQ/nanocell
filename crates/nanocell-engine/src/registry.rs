@@ -61,7 +61,8 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
 pub const NATIVE_BUILTIN_COMMANDS: &[&str] = &[
     "bash", "brush", "cal", "chmod", "column", "dadd", "date", "ddiff", "df", "dos2unix", "du",
     "env", "file", "grep", "gron", "iconv", "jo", "mktemp", "nl", "patch", "pwd", "readlink",
-    "realpath", "rev", "sh", "sqlite3", "stat", "tree", "unix2dos", "wc", "which", "xargs", "xxd",
+    "realpath", "rev", "sh", "sleep", "sqlite3", "stat", "timeout", "tree", "unix2dos", "wc",
+    "which", "xargs", "xxd",
 ];
 
 /// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
@@ -316,6 +317,7 @@ pub enum BinarySpec {
     },
     GrepBuiltin,
     EnvBuiltin,
+    TimeoutBuiltin,
     XargsBuiltin,
     WhichBuiltin,
     ShellBuiltin,
@@ -720,6 +722,8 @@ impl EngineRegistry {
         g.entry("grep".to_string())
             .or_insert(BinarySpec::GrepBuiltin);
         g.entry("env".to_string()).or_insert(BinarySpec::EnvBuiltin);
+        g.entry("timeout".to_string())
+            .or_insert(BinarySpec::TimeoutBuiltin);
         g.entry("xargs".to_string()).or_insert(BinarySpec::XargsBuiltin);
         g.entry("which".to_string()).or_insert(BinarySpec::WhichBuiltin);
         for shell_name in ["sh", "bash", "brush"] {
@@ -908,7 +912,9 @@ mod tests {
         let mut expected_native: Vec<&str> = ALL_NATIVE_BUILTIN_SPECS
             .iter()
             .map(|(name, _)| *name)
-            .chain(["bash", "brush", "env", "grep", "sh", "which", "xargs"])
+            .chain([
+                "bash", "brush", "env", "grep", "sh", "timeout", "which", "xargs",
+            ])
             .collect();
         expected_native.sort_unstable();
         assert_eq!(NATIVE_BUILTIN_COMMANDS, expected_native.as_slice());

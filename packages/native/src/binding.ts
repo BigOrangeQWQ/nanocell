@@ -256,6 +256,25 @@ export interface NativePtcRegistryHandle {
   renderNamespace(namespace: string, language: string, displayToolsDir?: string): string;
   generateStubs(language: string): string;
   generateFiles(): Record<string, string>;
+  searchToolsJson(
+    query: string,
+    limit?: number,
+    namespace?: string,
+    includePreset?: boolean
+  ): string;
+  renderSearch(
+    query: string,
+    format?: string,
+    limit?: number,
+    namespace?: string,
+    includePreset?: boolean
+  ): string;
+  exportSchemasJson(
+    strict?: boolean,
+    includeSearchTool?: boolean,
+    namespace?: string
+  ): string;
+  searchToolSchemaJson(strict?: boolean): string;
 }
 
 export interface NativeVfsHandle {

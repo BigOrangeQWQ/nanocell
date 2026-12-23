@@ -154,6 +154,12 @@ impl PtcToolSpec {
         format!("{}.{}", self.effective_namespace(), self.name)
     }
 
+    /// Canonical Claude Code / BM25 tool identifier prefixed with its effective namespace
+    /// (`"<effective_namespace>__<name>"`, sanitized to `^[a-zA-Z0-9_-]{1,64}$`).
+    pub fn schema_name(&self) -> String {
+        search::build_prefixed_tool_name(self.effective_namespace(), &self.name)
+    }
+
     /// Host callback dispatch name: `"<namespace>.<name>"` when an explicit namespace was declared,
     /// or flat `"<name>"` when unnamespaced (preserving backwards compatibility with flat handlers).
     pub fn dispatch_name(&self) -> String {
@@ -240,6 +246,7 @@ pub fn default_object_schema() -> Value {
 mod parser;
 mod registry;
 mod render;
+mod search;
 mod usage;
 mod wit_bridge;
 
@@ -251,6 +258,12 @@ pub use registry::{
 };
 pub use render::{
     PtcRenderedCatalog, generate_ptc_tool_files, generate_python_stubs, generate_typescript_stubs,
+};
+pub use search::{
+    DEFAULT_PTC_SEARCH_LIMIT, MAX_PTC_SEARCH_LIMIT, PtcSchemaExportOptions, PtcSearchMatch,
+    PtcSearchOptions, PtcToolSchemaEntry, build_prefixed_tool_name, build_search_tool_schema,
+    export_ptc_tool_schemas, ptc_call_expr, render_ptc_search_results, search_ptc_tools,
+    search_ptc_tools_with_total, tokenize_for_bm25,
 };
 pub use usage::{PtcToolUsageEntry, PtcUsageSnapshot, PtcUsageTracker, select_tools_for_all};
 pub use wit_bridge::{WitPtcRegisterOptions, WitPtcRegistry, wit_func_spec_to_ptc_spec};

@@ -184,3 +184,57 @@ export interface PtcToolBusOptions {
   maxConcurrent?: number;
   defaultMaxBinaryInputBytes?: number;
 }
+
+export interface PtcSearchOptions {
+  /** Maximum number of matches returned (default: 8, clamped to 1..=8). */
+  limit?: number;
+  /** Optional namespace filter (e.g. `"pdf"`, `"github"`). */
+  namespace?: string;
+  /** Include `preset: true` tools in search results. Default: `true`. */
+  includePreset?: boolean;
+}
+
+export interface PtcRenderSearchOptions extends PtcSearchOptions {
+  /** Output format: `'agent'` (compact Agent-Native text, default), `'ts'` (`.d.ts`), or `'py'` (`.pyi`). */
+  format?: 'agent' | 'ts' | 'py';
+}
+
+export interface PtcSchemaExportOptions {
+  /** Optional namespace filter. */
+  namespace?: string;
+  /** When `true`, emit strict tool schema objects `{ name, description, input_schema }`. */
+  strict?: boolean;
+  /** When `true`, prepend the built-in `search_tool` definition. */
+  includeSearchTool?: boolean;
+}
+
+export interface PtcToolSchemaEntry {
+  /** Prefixed identifier (`<namespace>__<name>`, matching `^[a-zA-Z0-9_-]{1,64}$`). */
+  name: string;
+  /** Description prefixed with `[PTC: ptc.<ns>.<tool>]` so callers expose exact PTC call syntax. */
+  description: string;
+  /** JSON Schema (`type: "object"`) describing tool arguments (`input_schema`). */
+  input_schema: PtcJsonSchema;
+  output_schema?: PtcJsonSchema;
+  namespace?: string;
+  tool_name?: string;
+  catalog_key?: string;
+  dispatch_name?: string;
+  preset?: boolean;
+}
+
+export interface PtcSearchMatch {
+  /** Prefixed identifier (`<namespace>__<name>`, used by BM25 & flat tool schemas). */
+  name: string;
+  /** Agent-facing PTC invocation expression (`ptc.<namespace>.<tool>`). */
+  ptc_call: string;
+  description: string;
+  input_schema: PtcJsonSchema;
+  output_schema?: PtcJsonSchema;
+  namespace: string;
+  tool_name: string;
+  catalog_key: string;
+  dispatch_name: string;
+  preset: boolean;
+  score: number;
+}

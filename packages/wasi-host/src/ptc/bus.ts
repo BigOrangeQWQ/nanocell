@@ -20,11 +20,16 @@ import {
   isPtcToolResponse,
   type PtcJsonParseOptions,
   type PtcMcpServerDefinition,
+  type PtcRenderSearchOptions,
+  type PtcSchemaExportOptions,
+  type PtcSearchMatch,
+  type PtcSearchOptions,
   type PtcToolBusOptions,
   type PtcToolDefinition,
   type PtcToolHandler,
   type PtcToolRequest,
   type PtcToolResponse,
+  type PtcToolSchemaEntry,
   type PtcToolSpec,
   type PtcToolUsageEntry,
   type PtcUsageSnapshot,
@@ -535,6 +540,38 @@ export class PtcToolBus {
       throw new Error('generateFiles() requires `@nanocell/native`');
     }
     return this.nativeRegistry.generateFiles();
+  }
+
+  /** Search registered PTC tools via BM25 over `<namespace>__<name>`, descriptions, and params (max 8 results). */
+  search(query: string, opts?: PtcSearchOptions): PtcSearchMatch[] {
+    if (!this.nativeRegistry) {
+      throw new Error('search() requires `@nanocell/native`');
+    }
+    return this.nativeRegistry.searchTools(query, opts);
+  }
+
+  /** Render BM25 search hits in Agent-Native (`'agent'`), QuickJS (`'ts'`), or Monty (`'py'`) format (max 8 results). */
+  renderSearch(query: string, opts?: PtcRenderSearchOptions): string {
+    if (!this.nativeRegistry) {
+      throw new Error('renderSearch() requires `@nanocell/native`');
+    }
+    return this.nativeRegistry.renderSearch(query, opts);
+  }
+
+  /** Export registered PTC tools as standard tool schemas (`{ name, description, input_schema, ... }`). */
+  schemas(opts?: PtcSchemaExportOptions): PtcToolSchemaEntry[] {
+    if (!this.nativeRegistry) {
+      throw new Error('schemas() requires `@nanocell/native`');
+    }
+    return this.nativeRegistry.exportSchemas(opts);
+  }
+
+  /** Return the built-in `search_tool` definition (max 8 results). */
+  searchToolSchema(strict = false): PtcToolSchemaEntry {
+    if (!this.nativeRegistry) {
+      throw new Error('searchToolSchema() requires `@nanocell/native`');
+    }
+    return this.nativeRegistry.searchToolSchema(strict);
   }
 
   private async acquirePermit(): Promise<void> {

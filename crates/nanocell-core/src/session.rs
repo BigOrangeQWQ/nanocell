@@ -993,6 +993,33 @@ impl NanocellSession {
         generate_ptc_tool_files(&self.all_tool_specs())
     }
 
+    /// Search all registered PTC, WIT-backed, and staged tools via BM25 (returns at most 8 hits).
+    pub fn ptc_search_tools(
+        &self,
+        query: &str,
+        opts: &crate::ptc::PtcSearchOptions,
+    ) -> Vec<crate::ptc::PtcSearchMatch> {
+        crate::ptc::search_ptc_tools(&self.all_tool_specs(), query, opts)
+    }
+
+    /// Render BM25 search hits in Agent-Native (`"agent"`), TypeScript (`"ts"`), or Python (`"py"`) format.
+    pub fn ptc_render_search(
+        &self,
+        query: &str,
+        opts: &crate::ptc::PtcSearchOptions,
+        format: &str,
+    ) -> String {
+        crate::ptc::render_ptc_search_results(&self.all_tool_specs(), None, query, opts, format)
+    }
+
+    /// Export all registered PTC, WIT-backed, and staged tools as Claude Code `defer_loading` schemas.
+    pub fn ptc_export_tool_schemas(
+        &self,
+        opts: &crate::ptc::PtcSchemaExportOptions,
+    ) -> Vec<crate::ptc::PtcToolSchemaEntry> {
+        crate::ptc::export_ptc_tool_schemas(&self.all_tool_specs(), opts)
+    }
+
     /// Signal cancellation to all active executions and in-flight host tool callbacks
     /// in this session. Subsequent executions on the same session start with a fresh state.
     pub fn abort_all(&self) {

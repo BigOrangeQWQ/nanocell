@@ -104,14 +104,24 @@ impl PtcToolResponse {
 pub type PtcToolFuture = Pin<Box<dyn Future<Output = Option<PtcToolResponse>> + Send>>;
 pub type PtcToolHandler = Arc<dyn Fn(PtcToolRequest) -> PtcToolFuture + Send + Sync>;
 
-/// Resolve a requested tool key (e.g. `"github.search"`, `"preset.search_docs"`, `"default.echo"`,
-/// or flat `"echo"`) against a slice of [`PtcToolSpec`]s.
+/// Resolve a requested tool key (e.g. `"github.search"`, `"github__search"`,
+/// `"preset.search_docs"`, `"default.echo"`, or flat `"echo"`) against a slice of [`PtcToolSpec`]s.
 pub fn resolve_ptc_spec<'a>(specs: &'a [PtcToolSpec], requested: &str) -> Option<&'a PtcToolSpec> {
-    if let Some(exact) = specs
-        .iter()
-        .find(|s| s.catalog_key() == requested || s.dispatch_name() == requested)
-    {
+    if let Some(exact) = specs.iter().find(|s| {
+        s.catalog_key() == requested
+            || s.dispatch_name() == requested
+            || s.schema_name() == requested
+    }) {
         return Some(exact);
+    }
+    if let Some((ns_part, tool_part)) = requested.split_once("__")
+        && let Some(found) = specs.iter().find(|s| {
+            s.name == tool_part
+                && (s.effective_namespace() == ns_part
+                    || sanitize_identifier_alias(s.effective_namespace()) == ns_part)
+        })
+    {
+        return Some(found);
     }
     if !requested.contains('.') {
         // Prefer `preset.<name>`, then `default.<name>`.
@@ -343,6 +353,36 @@ impl PtcRegistry {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Search registered PTC tools using BM25 over `<namespace>__<name>`, descriptions, and params.
+    pub fn search_tools(
+        &self,
+        query: &str,
+        opts: &super::PtcSearchOptions,
+    ) -> Vec<super::PtcSearchMatch> {
+        let specs = self.list_specs();
+        super::search_ptc_tools(&specs, query, opts)
+    }
+
+    /// Render BM25 search hits in Agent-Native (`"agent"`), QuickJS (`"ts"`), or Monty (`"py"`) format.
+    pub fn render_search(
+        &self,
+        query: &str,
+        opts: &super::PtcSearchOptions,
+        format: &str,
+    ) -> String {
+        let specs = self.list_specs();
+        super::render_ptc_search_results(&specs, None, query, opts, format)
+    }
+
+    /// Export all (or namespace-filtered) registered PTC tool schemas for Claude Code `defer_loading`.
+    pub fn export_tool_schemas(
+        &self,
+        opts: &super::PtcSchemaExportOptions,
+    ) -> Vec<super::PtcToolSchemaEntry> {
+        let specs = self.list_specs();
+        super::export_ptc_tool_schemas(&specs, opts)
     }
 
     pub fn set_handler(&self, handler: Option<PtcToolHandler>) {

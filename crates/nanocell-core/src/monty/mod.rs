@@ -274,6 +274,7 @@ pub async fn exec_monty(
             "ptc",
             "ptc_all",
             "ptc_list",
+            "ptc_search",
             "ptc_call",
             "_nanocell_http_request",
         ];
@@ -499,6 +500,10 @@ pub async fn exec_monty(
                                 )),
                                 "ptc_list" => NameLookupResult::Value(MontyObject::function(
                                     "ptc_list",
+                                    None,
+                                )),
+                                "ptc_search" => NameLookupResult::Value(MontyObject::function(
+                                    "ptc_search",
                                     None,
                                 )),
                                 "ptc_call" => NameLookupResult::Value(MontyObject::function(
@@ -774,6 +779,78 @@ pub async fn exec_monty(
                                 let usage_snap = without_monty_tracking(|| ptc_usage.snapshot());
                                 let rendered =
                                     ptc_catalog.lookup_py_list(ns_opt.as_deref(), &usage_snap);
+                                let out_str = MontyObject::string(rendered);
+                                progress = match fn_call
+                                    .resume(out_str, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "ptc_search" => {
+                                let (query, limit_opt, ns_opt): (String, Option<usize>, Option<String>) =
+                                    without_monty_tracking(|| {
+                                        let q = fn_call
+                                            .args
+                                            .arg(0)
+                                            .or_else(|| {
+                                                find_kwarg(fn_call.args.kwargs(), &["query", "q"])
+                                            })
+                                            .map(monty_arg_to_string)
+                                            .unwrap_or_default();
+                                        let lim = fn_call
+                                            .args
+                                            .arg(1)
+                                            .or_else(|| {
+                                                find_kwarg(fn_call.args.kwargs(), &["limit", "top_k"])
+                                            })
+                                            .and_then(|v| {
+                                                if v.type_name() == "NoneType" {
+                                                    None
+                                                } else {
+                                                    monty_arg_to_string(v)
+                                                        .parse::<usize>()
+                                                        .ok()
+                                                        .filter(|&n| n > 0)
+                                                }
+                                            });
+                                        let ns = fn_call
+                                            .args
+                                            .arg(2)
+                                            .or_else(|| {
+                                                find_kwarg(fn_call.args.kwargs(), &["namespace", "ns"])
+                                            })
+                                            .and_then(|v| {
+                                                if v.type_name() == "NoneType" {
+                                                    None
+                                                } else {
+                                                    Some(monty_arg_to_string(v))
+                                                }
+                                            });
+                                        (q, lim, ns)
+                                    });
+                                let search_opts = crate::ptc::PtcSearchOptions {
+                                    limit: limit_opt
+                                        .unwrap_or(crate::ptc::DEFAULT_PTC_SEARCH_LIMIT),
+                                    namespace: ns_opt,
+                                    ..Default::default()
+                                };
+                                let rendered = crate::ptc::render_ptc_search_results(
+                                    &effective_specs,
+                                    Some(&ptc_catalog),
+                                    &query,
+                                    &search_opts,
+                                    "py",
+                                );
                                 let out_str = MontyObject::string(rendered);
                                 progress = match fn_call
                                     .resume(out_str, PrintWriter::Callback(&mut writer))

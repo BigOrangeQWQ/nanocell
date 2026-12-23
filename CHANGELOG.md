@@ -27,6 +27,15 @@ All notable changes to this project will be documented in this file.
   - Added `skills = true | false | "<path>" | ["~/.agents/skills", "~/.claude/skills"]`, `[skills]`, and `[[skills]]` support in `nanocell.toml` / `~/.config/nanocell/config.toml` (`packages/core/src/config.ts`), compiling directly into `skills(...)` plugins inside `plugins: [...]` for both `createNanocellFromConfig()` and the `nanocell` CLI.
   - Added chainable `.skills(...)`, `.load(...plugins)`, `plugins: [...]`, `mountSkillsLayer()`, and `DEFAULT_SKILLS_MOUNT` (`'/home/agent/.agents/skills'`) to `HarnessCell` and `HarnessCellManager` (`@nanocell/harness-runtime`), with bidirectional symlink mirroring, mirrored `PolicyVfs` rules, and automatic deduplication against existing/ancestor mounts (e.g. `~/.agents`).
 
+- **BM25 `search_tool` & PTC Tool Schema Export (`crates/nanocell-core`, `crates/nanocell-napi`, `crates/nanocell-ffi`, `@nanocell/core`)**:
+  - Added field-weighted Okapi BM25 tool search (`search_ptc_tools` / `render_ptc_search_results`, capped at max 8 results per query) indexing namespace-prefixed `<namespace>__<name>` identifiers with snake_case/camelCase/CJK tokenization alongside descriptions, namespace descriptions, and parameter schemas; Agent-Native rendered output displays clean `ptc.<ns>.<tool>(...)` signatures with expanded `enum` and `array` types (never leaking internal `__` names).
+  - Added PTC tool schema export (`export_ptc_tool_schemas` / `build_search_tool_schema` / `cell.ptc.schemas({ strict, includeSearchTool })` / `cell.ptc.searchToolSchema()`) emitting faithful `{ name, description, input_schema }` definitions with `<namespace>__<name>` names and `[PTC: ptc.<ns>.<tool>]` descriptions, while `resolve_ptc_spec` accepts both `<ns>.<tool>` and `<ns>__<tool>`.
+  - Exposed `ptc.search(query, limit?, namespace?)` inside both QuickJS (`.d.ts`) and Monty (`.pyi`), `cell.ptc.search()` / `cell.ptc.renderSearch()` on `@nanocell/core`, and `search` / `renderSearch` / `schemas` actions on C-ABI v3 `nanocell_session_ptc_inspect`.
+
+- **Engine-Native `timeout` & `sleep` Builtins (`crates/nanocell-engine`)**:
+  - Added `BinarySpec::TimeoutBuiltin` (`timeout`) with `lexopt`-parsed GNU coreutils flags (`-s`/`--signal`, `-k`/`--kill-after`, `--preserve-status`, `--foreground`, `-v`/`--verbose`), `0`/`inf` disable semantics, VFS shebang dispatch, deadline tightening across nested shells & embedded QuickJS/Monty bridges, and GNU exit codes (`124` timeout, `128+sig` with `--preserve-status`, `125` usage error, `127` not found).
+  - Promoted `sleep` from `coreutils.wasm` to an engine-native async Rust builtin (`crates/nanocell-engine/src/builtins_time.rs`) sharing the GNU duration parser (`s`/`m`/`h`/`d`, decimals, multi-operand summation, `inf`/`infinity`) for zero Wasm instantiation overhead and instant cancellation under `timeout` / `AbortSignal`.
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:

@@ -183,6 +183,32 @@ registerNativePtcRegistryFactory(
       renderNamespace: (ns, lang, dir) => native.renderNamespace(ns, lang, dir),
       generateStubs: (lang) => native.generateStubs(lang),
       generateFiles: () => native.generateFiles(),
+      searchTools: (query, opts) =>
+        JSON.parse(
+          native.searchToolsJson(
+            query,
+            opts?.limit,
+            opts?.namespace,
+            opts?.includePreset
+          )
+        ),
+      renderSearch: (query, opts) =>
+        native.renderSearch(
+          query,
+          opts?.format ?? 'agent',
+          opts?.limit,
+          opts?.namespace,
+          opts?.includePreset
+        ),
+      exportSchemas: (opts) =>
+        JSON.parse(
+          native.exportSchemasJson(
+            opts?.strict,
+            opts?.includeSearchTool,
+            opts?.namespace
+          )
+        ),
+      searchToolSchema: (strict) => JSON.parse(native.searchToolSchemaJson(strict)),
     };
   }
 );

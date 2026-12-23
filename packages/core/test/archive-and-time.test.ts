@@ -355,3 +355,133 @@ describe('Native time-awareness builtins (date, cal, dadd, ddiff) and session ti
     }
   );
 });
+
+describe('Native sleep and timeout builtins', () => {
+  it('registers sleep and timeout as native engine builtins', () => {
+    const meta = getToolboxMetadata();
+    expect(meta.nativeBuiltinCommands).toContain('sleep');
+    expect(meta.nativeBuiltinCommands).toContain('timeout');
+  });
+
+  it(
+    'supports native sleep (zero, fractional, multi-operand, and error validation)',
+    { timeout: 30_000 },
+    async () => {
+      await using cell = createNanocell({ os: false });
+      // Warm up brush before timing checks
+      await cell.exec('true', { runtime: 'bash' });
+
+      const t0 = Date.now();
+      const ok = await cell.exec('sleep 0 && sleep 0.03 0.02s && echo done', { runtime: 'bash' });
+      const elapsed = Date.now() - t0;
+      expect(ok.exitCode, ok.stderr).toBe(0);
+      expect(ok.stdout.trim()).toBe('done');
+      expect(elapsed).toBeGreaterThanOrEqual(40);
+
+      const missing = await cell.exec('sleep', { runtime: 'bash' });
+      expect(missing.exitCode).toBe(1);
+      expect(missing.stderr).toContain('missing operand');
+
+      const bad = await cell.exec('sleep 10 bogus', { runtime: 'bash' });
+      expect(bad.exitCode).toBe(1);
+      expect(bad.stderr).toContain('invalid time interval');
+    }
+  );
+
+  it(
+    'supports timeout normal completion, flag passthrough, pipes, shebangs, and 0/inf disable',
+    { timeout: 30_000 },
+    async () => {
+      await using cell = createNanocell({ os: false });
+      await cell.seedFiles({
+        '/work/greet.sh': '#!/bin/sh\necho "hello $1"\n',
+      });
+
+      // Normal completion + command flags (`-la` must not be parsed by timeout) + exit code preservation
+      const res = await cell.exec(
+        [
+          'timeout 5s echo -n ok && echo ""',
+          'echo "piped" | timeout 5s cat',
+          'timeout 0 sleep 0.02 && echo zero-ok',
+          'timeout inf sleep 0.02 && echo inf-ok',
+          'chmod +x /work/greet.sh && timeout 5s /work/greet.sh world',
+        ].join(' && '),
+        { runtime: 'bash' }
+      );
+      expect(res.exitCode, res.stderr).toBe(0);
+      expect(res.stdout.trim().split('\n')).toEqual([
+        'ok',
+        'piped',
+        'zero-ok',
+        'inf-ok',
+        'hello world',
+      ]);
+
+      // Non-zero child exit status is preserved when command finishes before timeout
+      const childErr = await cell.exec('timeout 5s sh -c "exit 42"', { runtime: 'bash' });
+      expect(childErr.exitCode).toBe(42);
+    }
+  );
+
+  it(
+    'terminates timed-out sleep, nested shells, and JS/Python loops with GNU exit codes',
+    { timeout: 30_000 },
+    async () => {
+      await using cell = createNanocell({ os: false });
+      // Warm up brush before timed assertions
+      await cell.exec('true', { runtime: 'bash' });
+
+      // 1. Standard timeout -> exit 124
+      const t0 = Date.now();
+      const timedOut = await cell.exec('timeout 0.1s sleep 10', { runtime: 'bash' });
+      expect(timedOut.exitCode).toBe(124);
+      expect(Date.now() - t0).toBeLessThan(3_000);
+
+      // 2. Nested subshell with child sleep is aborted cleanly on timeout
+      const nested = await cell.exec('timeout 0.1s bash -c "sleep 10; echo never"', {
+        runtime: 'bash',
+      });
+      expect(nested.exitCode).toBe(124);
+      expect(nested.stdout).toBe('');
+
+      // 3. --preserve-status, -s/--signal, -k/--kill-after, --foreground, -v/--verbose
+      const preserveDefault = await cell.exec('timeout --preserve-status 0.08s sleep 10', {
+        runtime: 'bash',
+      });
+      expect(preserveDefault.exitCode).toBe(143); // 128 + SIGTERM(15)
+
+      const preserveKill = await cell.exec(
+        'timeout --foreground -v -k 1s -s KILL --preserve-status 0.08s sleep 10',
+        { runtime: 'bash' }
+      );
+      expect(preserveKill.exitCode).toBe(137); // 128 + SIGKILL(9)
+      expect(preserveKill.stderr).toContain("sending signal KILL to command 'sleep'");
+
+      // 4. Embedded QuickJS & Monty infinite loops are preempted cleanly
+      const jsLoop = await cell.exec('timeout 0.15s node -e "while (true) {}"', {
+        runtime: 'bash',
+      });
+      expect(jsLoop.exitCode).toBe(124);
+
+      const pyLoop = await cell.exec('timeout 0.15s python3 -c "while True: pass"', {
+        runtime: 'bash',
+      });
+      expect(pyLoop.exitCode).toBe(124);
+
+      // 5. GNU error exit codes: 125 (usage/arg error) and 127 (command not found)
+      const missingArg = await cell.exec('timeout 1s', { runtime: 'bash' });
+      expect(missingArg.exitCode).toBe(125);
+
+      const badDur = await cell.exec('timeout -- -1s echo hi', { runtime: 'bash' });
+      expect(badDur.exitCode).toBe(125);
+
+      const badSig = await cell.exec('timeout -s NOTASIG 1s echo hi', { runtime: 'bash' });
+      expect(badSig.exitCode).toBe(125);
+
+      const notFound = await cell.exec('timeout 1s definitely_no_such_cmd_xyz', {
+        runtime: 'bash',
+      });
+      expect(notFound.exitCode).toBe(127);
+    }
+  );
+});
