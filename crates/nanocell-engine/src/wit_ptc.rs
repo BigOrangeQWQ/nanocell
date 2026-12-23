@@ -39,7 +39,7 @@ use wasmtime_wasi::WasiCtx;
 use crate::aot::{AotCache, AotLoadStats};
 use crate::engine::{ExecAbortHandle, TimedOutcome, run_with_timeout_and_abort};
 use crate::fs_p3::{DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs};
-use crate::net_policy::{NetworkBlockTracker, NetworkPolicy};
+use crate::net::{NetworkBlockTracker, NetworkPolicy};
 use crate::registry::{
     ChildState, ChildStoreParams, build_child_store, component_uses_initial_cwd, link_base_wasi,
 };

@@ -19,7 +19,7 @@ use crate::fs_p3::{
     DevicePolicyChecker, HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo, SharedVfs,
     add_to_linker as add_fs_to_linker,
 };
-use crate::net_policy::{
+use crate::net::{
     NetworkBlockTracker, NetworkPolicy, send_request_with_policy_tracked,
 };
 use crate::pipes::BytePipe;

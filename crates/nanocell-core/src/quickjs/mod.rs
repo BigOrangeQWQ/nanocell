@@ -5,6 +5,7 @@
 mod bindings;
 mod helpers;
 mod loader;
+pub mod module;
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +26,7 @@ use rquickjs::function::{Opt, Rest};
 use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Function, Module, Object, Promise, Runtime, Value};
 
-use crate::js_module::{PreparedEntry, prepare_entry_source, read_resolved_module_source};
+use module::{PreparedEntry, prepare_entry_source, read_resolved_module_source};
 use crate::in_process::{InProcessVfsOps, ScriptAbortHandle, ScriptOutputCapture, resolve_vfs_path};
 use crate::ptc::{
     PtcPayload, PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,

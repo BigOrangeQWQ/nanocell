@@ -1,18 +1,9 @@
 pub mod aot;
 pub mod builtins;
-pub mod builtins_fs;
-pub mod builtins_grep;
-pub mod builtins_inspect;
-pub mod builtins_patch;
-pub mod builtins_sqlite;
-pub mod builtins_text_util;
-pub mod builtins_time;
 pub mod engine;
 pub mod escalation;
 pub mod fs_p3;
-pub mod grep_adapter;
-pub mod http_client;
-pub mod net_policy;
+pub mod net;
 pub mod pipes;
 pub mod process;
 pub mod registry;
@@ -31,12 +22,10 @@ pub use fs_p3::{
     DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs,
     build_device_policy_checker,
 };
-pub use http_client::{
+pub use net::{
     DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_TIMEOUT_MS,
-    HttpClientError, HttpErrorKind, HttpRequest, HttpResponse, execute_http_request,
-};
-pub use net_policy::{
-    DomainPattern, IpCidr, NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy,
+    DomainPattern, HttpClientError, HttpErrorKind, HttpRequest, HttpResponse, IpCidr,
+    NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy, execute_http_request,
     is_private_or_reserved_ip, send_request_with_policy, send_request_with_policy_tracked,
     unwrap_mapped_ip,
 };

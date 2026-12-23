@@ -5,6 +5,14 @@
 //! composite snapshots, capability policies, audit sinks, virtual devices, PTC tools,
 //! staged external tools, and shell commands.
 
+pub mod types;
+
+pub use types::{
+    ExecRuntime, FsPolicyConfig, RuntimeConfig, SeedEncoding, SeedFileInput, SeedFilesRequest,
+    SessionConfig, SessionDevicesConfig, SessionExecMeta, SessionExecRawResult, SessionExecRequest,
+    SessionExecResult, SessionMontyOptions, SessionQuickJsOptions, VfsBackend, decode_base64,
+};
+
 use std::collections::{BTreeMap, HashMap};
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -44,10 +52,6 @@ use crate::ptc::{
 use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
     DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions,
-};
-use crate::session_types::{
-    ExecRuntime, FsPolicyConfig, RuntimeConfig, SeedFilesRequest, SessionConfig, SessionExecMeta,
-    SessionExecRawResult, SessionExecRequest, SessionExecResult, VfsBackend,
 };
 use crate::shell_bridge::{PYTHON_BRIDGE_COMMANDS, QUICKJS_BRIDGE_COMMANDS, ShellBridgeConfig};
 use crate::staging::{
@@ -2072,5 +2076,4 @@ impl Drop for AtomicSnapshotGuard {
 }
 
 #[cfg(test)]
-#[path = "session_tests.rs"]
 mod tests;

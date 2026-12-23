@@ -1,10 +1,12 @@
 //! Pure-Rust Monty Python 3 runtime with native binary-safe async PTC.
 
 mod convert;
+mod http;
 mod os_calls;
 mod polyfill;
 #[cfg(test)]
 mod tests;
+mod yaml;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,8 +32,8 @@ use crate::ptc::{
     PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
     PtcUsageTracker, is_valid_python_identifier, resolve_ptc_spec,
 };
-use crate::py_http::build_native_py_http_bridge_module;
-use crate::py_yaml::{
+use http::build_native_py_http_bridge_module;
+use yaml::{
     build_native_py_yaml_bridge_module, execute_py_yaml_dump, execute_py_yaml_parse_all,
 };
 

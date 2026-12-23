@@ -1,6 +1,6 @@
 //! Shared policy-enforced HTTP/HTTPS client for Nanocell in-process runtimes (QuickJS & Monty).
 //!
-//! Reuses [`crate::net_policy::send_request_with_policy_tracked`] so every outbound hop
+//! Reuses [`super::policy::send_request_with_policy_tracked`] so every outbound hop
 //! (including redirects) is subject to the exact same `NetworkPolicy`, DNS pinning,
 //! IPv6 SSRF protection, proxy tunneling, and [`NetworkBlockTracker`] telemetry as WASI HTTP.
 
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions};
 
-use crate::net_policy::{NetworkBlockTracker, NetworkPolicy, send_request_with_policy_tracked};
+use super::policy::{NetworkBlockTracker, NetworkPolicy, send_request_with_policy_tracked};
 
 pub const DEFAULT_HTTP_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HTTP_RESPONSE_BYTES_CAP: usize = 64 * 1024 * 1024;

@@ -7,7 +7,7 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{Ctx, Error as QjsError, Function, Module, Object, Value, WriteOptions};
 
-use crate::js_module::{
+use super::module::{
     ModuleResolveError, ResolvedJsModule, VIRTUAL_PTC_MODULE, extract_cjs_named_exports,
     is_typescript_path, read_resolved_module_source, resolve_js_module, source_uses_esm_syntax,
     strip_typescript_oxc,
