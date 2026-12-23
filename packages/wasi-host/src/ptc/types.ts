@@ -4,9 +4,10 @@ export const DEFAULT_MAX_PTC_BINARY_INPUT_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_MAX_CONCURRENT_PTC = 8;
 export const PRESET_PTC_NAMESPACE = 'preset';
 export const DEFAULT_PTC_NAMESPACE = 'default';
-export const PTC_PROGRESSIVE_THRESHOLD = 50;
-export const PTC_ALL_MAX_TOOLS = 50;
-export const PTC_ALL_MAX_TOOLS_PER_NAMESPACE = 5;
+export const PTC_PROGRESSIVE_THRESHOLD = 16;
+export const PTC_ALL_MAX_TOOLS = 12;
+export const PTC_ALL_MAX_TOOLS_PER_NAMESPACE = 4;
+export const PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6;
 export const PTC_RECENCY_DECAY = 0.9;
 
 const PTC_REPLY_BRAND = Symbol.for('nanocell.ptc.reply');

@@ -853,7 +853,7 @@ pyi = open(os.getenv("HOME") + "/nanocell/tools/preset.pyi").read()
     expect(cell.diff(snap.id)).toEqual([]);
   });
 
-  it('supports MCP servers, JSON tool definitions, and progressive-disclosure ptc.all() across <=50 and >50 tools', async () => {
+  it('supports MCP servers, JSON tool definitions, and progressive-disclosure ptc.all() across <=16 and >16 tools', async () => {
     await using cell = createNanocell({ os: false });
     cell.ptc
       .registerPreset([
@@ -1023,12 +1023,15 @@ df = await ptc.calc_hash("abc")
     }
     cell.ptc.resetUsage();
 
-    // Cold >50: preset tools are expanded; all dynamic/MCP namespaces show 0 tools (docstring + path only)
+    // Cold >16: preset tools are expanded; all dynamic/MCP namespaces appear in the compact
+    // 1-line directory with tool-name previews, stub paths, and ptc.search()/ptc.list() hints.
     const coldPyAll = cell.ptc.all('py');
     expect(coldPyAll).toContain('async def read_context(key: str)');
     expect(coldPyAll).toContain('async def ping_host()');
-    expect(coldPyAll).toContain('class mcp_0:');
-    expect(coldPyAll).toContain('path: ~/nanocell/tools/mcp_0.pyi');
+    expect(coldPyAll).toContain('# Other namespaces');
+    expect(coldPyAll).toContain('# - mcp_0 (10 tools): Dynamic MCP cluster 0');
+    expect(coldPyAll).toContain('~/nanocell/tools/mcp_0.pyi');
+    expect(coldPyAll).not.toContain('class mcp_0:');
     expect(coldPyAll).not.toContain('async def op_0_0');
     expect(coldPyAll).not.toContain('async def create_issue');
 
@@ -1064,15 +1067,15 @@ df = await ptc.calc_hash("abc")
     // - Preset tools present
     expect(wj.intraExecAll).toContain('function read_context(');
     expect(wj.intraExecAll).toContain('function ping_host(');
-    // - mcp_0 capped at MAX = 5 tools (top 5 historical: op_0_0..op_0_4 shown, op_0_5 & op_0_6 hidden)
+    // - mcp_0 capped at MAX = 4 tools (top 4 historical: op_0_0..op_0_3 shown, op_0_4..op_0_6 hidden in preview)
     expect(wj.intraExecAll).toContain('function op_0_0(');
-    expect(wj.intraExecAll).toContain('function op_0_4(');
-    expect(wj.intraExecAll).not.toContain('function op_0_5(');
+    expect(wj.intraExecAll).toContain('function op_0_3(');
+    expect(wj.intraExecAll).not.toContain('function op_0_4(');
     expect(wj.intraExecAll).not.toContain('function op_0_6(');
     // - mcp_5's recent hot tool op_5_9 is surfaced!
     expect(wj.intraExecAll).toContain('function op_5_9(');
-    // - Uncalled mcp_4 shows MIN = 0 tools in `all()`, while `ptc.list('mcp_4')` shows all 10 tools!
-    expect(wj.intraExecAll).toContain('declare namespace ptc.mcp_4');
+    // - Uncalled mcp_4 appears in the compact directory (0 expanded defs), while `ptc.list('mcp_4')` shows all 10 tools!
+    expect(wj.intraExecAll).toContain('// - mcp_4 (10 tools):');
     expect(wj.intraExecAll).not.toContain('function op_4_0(');
     expect(wj.mcp4List).toContain('function op_4_0(');
     expect(wj.mcp4List).toContain('function op_4_9(');
@@ -1085,13 +1088,15 @@ ptc.all()
     expect(warmPy.exitCode).toBe(0);
     const pyAllStr = warmPy.value as string;
     const expandedDefs = (pyAllStr.match(/async def /g) ?? []).length;
-    expect(expandedDefs).toBeLessThanOrEqual(50);
+    expect(expandedDefs).toBeLessThanOrEqual(2 + 12);
     expect(pyAllStr).toContain('async def read_context(');
     expect(pyAllStr).toContain('async def op_0_0(');
-    expect(pyAllStr).toContain('async def op_0_4(');
+    expect(pyAllStr).toContain('async def op_0_3(');
+    expect(pyAllStr).not.toContain('async def op_0_4(');
     expect(pyAllStr).not.toContain('async def op_0_6(');
     expect(pyAllStr).toContain('async def op_5_9(');
     expect(pyAllStr).not.toContain('async def op_4_0(');
+    expect(pyAllStr).toContain('# - mcp_4 (10 tools):');
 
     // External host `cell.ptc.all(..., true)` / `cell.ptc.all({ full: true })` and `cell.ptc.list(ns)`
     const hostFullTs = cell.ptc.all('ts', true);

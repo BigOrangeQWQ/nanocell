@@ -54,8 +54,8 @@ pub use nanocell_vfs::{
 pub use ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_GROUP,
     DEFAULT_PTC_NAMESPACE, DEFAULT_PTC_SEARCH_LIMIT, MAX_PTC_SEARCH_LIMIT,
-    PRESET_PTC_NAMESPACE, PTC_ALL_MAX_TOOLS, PTC_ALL_MAX_TOOLS_PER_NAMESPACE,
-    PTC_PROGRESSIVE_THRESHOLD, PTC_RECENCY_DECAY, PtcJsonParseOptions, PtcPayload, PtcRegistry,
+    PRESET_PTC_NAMESPACE, PTC_ALL_DIRECTORY_PREVIEW_TOOLS, PTC_ALL_MAX_TOOLS,
+    PTC_ALL_MAX_TOOLS_PER_NAMESPACE, PTC_PROGRESSIVE_THRESHOLD, PTC_RECENCY_DECAY, PtcJsonParseOptions, PtcPayload, PtcRegistry,
     PtcRenderedCatalog, PtcSchemaExportOptions, PtcSearchMatch, PtcSearchOptions, PtcToolFuture,
     PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSchemaEntry, PtcToolSpec,
     PtcToolUsageEntry, PtcUsageSnapshot, PtcUsageTracker, WitPtcRegisterOptions, WitPtcRegistry,
