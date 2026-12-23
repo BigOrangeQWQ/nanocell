@@ -79,10 +79,10 @@ jobs:
           node-version: "22"
           cache: pnpm
 
-      - name: Fetch prebuilt base WASI 0.3 toolbox
+      - name: Fetch prebuilt WASI 0.3 toolboxes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/fetch-toolbox.mjs --suite base
+        run: node scripts/fetch-toolbox.mjs --suite all
 
       - name: Build @nanocell/vfs for Rust-TS interop test
         run: |
