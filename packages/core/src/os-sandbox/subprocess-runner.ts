@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import * as os from 'node:os';
 import { performance } from 'node:perf_hooks';
+import type { Vfs } from '@nanocell/vfs';
 import {
   HostAbortedError,
   HostTimeoutError,
@@ -18,6 +19,7 @@ export interface OsSandboxSubprocessExecParams {
   snapshotLabel: string;
   host: WasiHost;
   stageMirror: VfsStageMirror | null;
+  vfsOverride?: Vfs;
   onAudit?: AuditSink;
   spawnBin: string;
   spawnArgs: readonly string[];
@@ -42,6 +44,7 @@ export async function runOsSandboxSubprocess(
     snapshotLabel,
     host,
     stageMirror,
+    vfsOverride,
     onAudit,
     spawnBin,
     spawnArgs,
@@ -54,7 +57,7 @@ export async function runOsSandboxSubprocess(
   const startMs = performance.now();
   const atomicSnapshot = execOpts.atomic ? host.rawVfs.snapshot(snapshotLabel) : null;
   if (stageMirror) {
-    stageMirror.syncOut();
+    stageMirror.syncOut(vfsOverride);
   }
 
   onAudit?.({
@@ -122,6 +125,7 @@ export async function runOsSandboxSubprocess(
       let errLen = 0;
 
       child.stdout.on('data', (chunk: Buffer) => {
+        execOpts.onStdoutChunk?.(chunk);
         if (outLen < maxBytes) {
           const slice =
             outLen + chunk.byteLength > maxBytes
@@ -132,6 +136,7 @@ export async function runOsSandboxSubprocess(
         }
       });
       child.stderr.on('data', (chunk: Buffer) => {
+        execOpts.onStderrChunk?.(chunk);
         if (errLen < maxBytes) {
           const slice =
             errLen + chunk.byteLength > maxBytes
@@ -193,7 +198,7 @@ export async function runOsSandboxSubprocess(
       Boolean(atomicSnapshot) && Boolean(execOpts.rollbackOnNonZeroExit) && exitCode !== 0;
 
     if (stageMirror && !shouldRollback) {
-      stageMirror.syncIn();
+      stageMirror.syncIn(vfsOverride);
     }
 
     const durationMs = performance.now() - startMs;
@@ -225,7 +230,7 @@ export async function runOsSandboxSubprocess(
       if (shouldRollback) {
         host.rawVfs.rollback(atomicSnapshot.id);
         if (stageMirror) {
-          stageMirror.syncOut();
+          stageMirror.syncOut(vfsOverride);
         }
       }
       try {

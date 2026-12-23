@@ -130,8 +130,8 @@ export class VfsStageMirror {
    * Sync the current `host.vfs` subtree (`vfsBasePrefix`) into `this.stageDir`,
    * updating only changed entries and pruning deleted ones.
    */
-  syncOut(): void {
-    const vfs = this.host.vfs;
+  syncOut(vfsOverride?: Vfs): void {
+    const vfs = vfsOverride ?? this.host.vfs;
     const desired = new Map<string, EntrySnapshot & { content?: Uint8Array }>();
 
     const walkVfs = (relDir: string) => {
@@ -257,10 +257,10 @@ export class VfsStageMirror {
    * Diff `this.stageDir` against the pre-exec snapshot and apply all additions,
    * modifications, and deletions back into `host.vfs` (respecting `PolicyVfs`).
    */
-  syncIn(): void {
+  syncIn(vfsOverride?: Vfs): void {
     const after = this.scanStageDir();
     const before = this.lastStageSnapshot;
-    const vfs: Vfs = this.host.vfs;
+    const vfs: Vfs = vfsOverride ?? this.host.vfs;
 
     // 1. Delete entries removed during OS Sandbox execution (deepest first)
     const deleted = Array.from(before.keys())

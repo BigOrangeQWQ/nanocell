@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AuditSink, WasiHost } from '@nanocell/wasi-host';
+import type { AuditSink, PolicyVfsOptions, WasiHost } from '@nanocell/wasi-host';
 import {
   NativeOsSandboxRuntime,
   detectOsSandboxDriver,
@@ -51,6 +51,14 @@ export interface OsSandboxExecOptions {
   atomic?: boolean;
   /** Rollback VFS on non-zero exit when `atomic: true`. */
   rollbackOnNonZeroExit?: boolean;
+  /** Optional per-call `PolicyVfsOptions` override (used by `NanocellPolicyView` for dynamic session policies). */
+  policyOverride?: PolicyVfsOptions;
+  /** Optional per-call network access override (used by native OS sandbox drivers). */
+  allowNetwork?: boolean;
+  /** Optional live streaming stdout callback. */
+  onStdoutChunk?: (chunk: Uint8Array) => void;
+  /** Optional live streaming stderr callback. */
+  onStderrChunk?: (chunk: Uint8Array) => void;
 }
 
 export interface OsSandboxExecResult {

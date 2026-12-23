@@ -238,11 +238,26 @@ export function resolveToolboxManifestPath(source: string, resolveFromDir = proc
   try {
     pkgJsonPath = req.resolve(`${source}/package.json`);
   } catch {
+    // Walk up node_modules/<source>/package.json for packages whose `exports` omit `./package.json`
+    const pkgParts = source.split('/');
+    let cursor = path.resolve(resolveFromDir);
+    while (true) {
+      const candidate = path.join(cursor, 'node_modules', ...pkgParts, 'package.json');
+      if (fs.existsSync(candidate)) {
+        pkgJsonPath = candidate;
+        break;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
     // Also check workspace sibling `packages/<shortName>` for monorepo convenience
-    const short = source.startsWith('@nanocell/') ? source.slice('@nanocell/'.length) : source;
-    const monoPkg = path.resolve(resolveFromDir, 'packages', short, 'package.json');
-    if (fs.existsSync(monoPkg)) {
-      pkgJsonPath = monoPkg;
+    if (!pkgJsonPath) {
+      const short = source.startsWith('@nanocell/') ? source.slice('@nanocell/'.length) : source;
+      const monoPkg = path.resolve(resolveFromDir, 'packages', short, 'package.json');
+      if (fs.existsSync(monoPkg)) {
+        pkgJsonPath = monoPkg;
+      }
     }
   }
 

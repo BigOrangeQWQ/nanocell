@@ -339,6 +339,18 @@ export interface NanocellPtc {
   searchToolSchema(strict?: boolean): PtcToolSchemaEntry;
 }
 
+export interface NanocellPolicyExecOptions extends BrushExecOptions {
+  /**
+   * Allow automatic escalation from Core Sandbox to OS Sandbox (`cell.os`) when `cell.os.available`
+   * is `true` and a command is unsupported in Core Sandbox (or explicitly selects `#!os`).
+   * Per-call `PolicyVfs` rules are forwarded to the OS Sandbox via `policyOverride`.
+   * Default: `false`.
+   */
+  fallbackToOs?: boolean;
+  /** Optional callback invoked right before rolling back and escalating a Core Sandbox execution to OS Sandbox. */
+  onEscalate?: () => void;
+}
+
 /**
  * Lightweight zero-copy policy-scoped view over an existing {@link Nanocell} instance.
  * Shares the parent cell's live mount table, VFS storage, command bus, and devices,
@@ -349,8 +361,8 @@ export interface NanocellPolicyView {
   readonly vfs: Vfs;
   /** Policy-enforced ergonomic filesystem facade. */
   readonly fs: NanocellFsOps;
-  /** Execute a (single- or multi-line) Bash script in the Core Sandbox under this scoped policy. */
-  exec(script: string, opts?: BrushExecOptions): Promise<NanocellExecResult>;
+  /** Execute a (single- or multi-line) Bash script in the Core Sandbox (with optional OS Sandbox fallback) under this scoped policy. */
+  exec(script: string, opts?: NanocellPolicyExecOptions): Promise<NanocellExecResult>;
 }
 
 export interface NanocellHostDirConfig {
@@ -526,6 +538,8 @@ export interface NanocellExecOptions {
   rollbackOnNonZeroExit?: boolean;
   /** Allow outbound HTTP/HTTPS requests from Core Sandbox scripts (`fetch`/`axios`/`requests`/`urllib3`/`urllib`) and toolbox (`curl`/`wget`/`xh`). Defaults to `os.network` or `true`. */
   allowNetwork?: boolean;
+  /** Optional granular `NetworkPolicy` (domain/CIDR allow & deny, private IP blocking, HTTP proxy). */
+  networkPolicy?: Record<string, unknown>;
   /** Core Sandbox QuickJS-specific options when `runtime: 'ts' | 'js'`. */
   quickjs?: Pick<
     QuickJsExecOptions,
