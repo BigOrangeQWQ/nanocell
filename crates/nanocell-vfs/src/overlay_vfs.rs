@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, Metadata};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt, PermissionsExt, symlink as unix_symlink};
 #[cfg(not(unix))]
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::path::{
@@ -14,7 +17,7 @@ use crate::path::{
     resolve_symlink_with_remaining, split_normalized_parent, validate_windows_path,
 };
 use crate::schema::ROOT_INO;
-use crate::sqlite_vfs::{NodeRow, SqliteVfs, SqliteVfsOptions, sha256_hex};
+use crate::sqlite_vfs::{NodeRow, SqliteVfs, SqliteVfsOptions};
 use crate::types::{
     CommitResult, DiffEntry, DiffKind, FileType, MkdirOptions, PathResolveOutcome, RmOptions, Vfs,
     VfsDirent, VfsStat, WhiteoutKind, WriteFileOptions, run_transaction,
@@ -313,33 +316,70 @@ impl OverlayVfs {
         }
     }
 
-    /// Verify that the deepest existing ancestor directory of `host_path` stays inside
-    /// `self.lower_dir_real` so an intermediate host symlink `<lower_dir>/escape -> /etc`
-    /// cannot be traversed by `lstat`, `readlink`, `open_inode(..., false)`, or `commit_to_host`.
+    /// Verify top-down in O(D) that every existing ancestor directory of `host_path`
+    /// stays inside `self.lower_dir_real` (checking `canonicalize` only when an ancestor
+    /// component is actually a symlink and returning immediately on the first missing segment).
     fn assert_lower_ancestors_inside_root(
         &self,
         host_path: &Path,
         vfs_path: &str,
     ) -> VfsResult<()> {
-        let mut cur = host_path.parent();
-        while let Some(dir) = cur {
-            if dir == self.lower_dir_real {
-                return Ok(());
-            }
-            match fs::canonicalize(dir) {
-                Ok(real) => {
-                    if !path_starts_with_root(&real, &self.lower_dir_real) {
-                        return Err(VfsError::new(
-                            VfsErrorCode::Eacces,
-                            "host symlink escapes lowerDir boundary",
-                        )
-                        .with_path(vfs_path));
-                    }
+        let Some(parent) = host_path.parent() else {
+            return Ok(());
+        };
+        if parent == self.lower_dir_real {
+            return Ok(());
+        }
+        let Ok(rel) = parent.strip_prefix(&self.lower_dir_real) else {
+            // Fallback for unexpected paths outside `lower_dir_real` lexical prefix.
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                if dir == self.lower_dir_real {
                     return Ok(());
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    cur = dir.parent();
+                match fs::canonicalize(dir) {
+                    Ok(real) => {
+                        if !path_starts_with_root(&real, &self.lower_dir_real) {
+                            return Err(VfsError::new(
+                                VfsErrorCode::Eacces,
+                                "host symlink escapes lowerDir boundary",
+                            )
+                            .with_path(vfs_path));
+                        }
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => cur = dir.parent(),
+                    Err(e) => return Err(e.into()),
                 }
+            }
+            return Ok(());
+        };
+
+        let mut cur = self.lower_dir_real.clone();
+        for comp in rel.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        match fs::canonicalize(&cur) {
+                            Ok(real) => {
+                                if !path_starts_with_root(&real, &self.lower_dir_real) {
+                                    return Err(VfsError::new(
+                                        VfsErrorCode::Eacces,
+                                        "host symlink escapes lowerDir boundary",
+                                    )
+                                    .with_path(vfs_path));
+                                }
+                                cur = real;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else if !meta.is_dir() {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -876,17 +916,96 @@ impl OverlayVfs {
             }
             FileType::File => {
                 self.assert_lower_target_inside_root(&host_path, norm_path)?;
-                let bytes = fs::read(&host_path)?;
-                self.upper.write_file_under_ino(
+                let file = fs::File::open(&host_path)?;
+                self.upper.write_file_from_reader_under_ino(
                     parent_ino,
                     name,
                     norm_path,
-                    &bytes,
                     host_mode(&lower_lst),
+                    file,
                 )?;
             }
         }
         Ok(())
+    }
+
+    /// Copy-up a lower file while reading at most `length` bytes (0 bytes when `length == 0`),
+    /// avoiding O(S) full-file reads and dead SQLite blobs when truncating large lower files.
+    fn copy_up_truncated(&mut self, norm_path: &str, length: u64) -> VfsResult<()> {
+        if norm_path == "/" || self.exists_in_upper(norm_path) {
+            return Ok(());
+        }
+        let lower_lst = self.lstat_lower(norm_path)?.ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, "no such file or directory").with_path(norm_path)
+        })?;
+        match host_meta_to_file_type(&lower_lst) {
+            FileType::File => {
+                let parent_ino = self.ensure_parent_dirs_in_upper(norm_path)?;
+                let (_, name) = split_normalized_parent(norm_path);
+                let host_path = self.to_lower_path(norm_path)?;
+                self.assert_lower_target_inside_root(&host_path, norm_path)?;
+                let mode = host_mode(&lower_lst);
+                let prefix_len = length.min(lower_lst.len());
+                if prefix_len == 0 {
+                    self.upper
+                        .write_file_under_ino(parent_ino, name, norm_path, &[], mode)?;
+                } else {
+                    let file = fs::File::open(&host_path)?;
+                    self.upper.write_file_from_reader_under_ino(
+                        parent_ino,
+                        name,
+                        norm_path,
+                        mode,
+                        file.take(prefix_len),
+                    )?;
+                }
+                Ok(())
+            }
+            _ => self.copy_up(norm_path),
+        }
+    }
+
+    /// O(1) early-exit emptiness check for `rmdir` and `rename` without materializing `readdir`.
+    fn is_dir_empty(&mut self, norm: &str) -> VfsResult<bool> {
+        if let Ok(u_node) = self.upper.lstat(norm)
+            && u_node.file_type == FileType::Dir
+            && self.upper.has_children_inode(u_node.ino)?
+        {
+            return Ok(false);
+        }
+        let has_whiteouts = self.upper.has_whiteouts()?;
+        let is_opaque = has_whiteouts
+            && self.upper.get_whiteout_kind(norm)? == Some(WhiteoutKind::Opaque);
+        if is_opaque || self.is_hidden_in_lower(norm)? {
+            return Ok(true);
+        }
+        let host_dir = self.to_lower_path(norm)?;
+        self.assert_lower_target_inside_root(&host_dir, norm)?;
+        if !host_dir.is_dir() {
+            return Ok(true);
+        }
+        let read_dir = fs::read_dir(&host_dir)?;
+        let mut empty = true;
+        self.upper
+            .with_child_whiteout_names(norm, |child_whiteouts| -> VfsResult<()> {
+                for entry in read_dir {
+                    let entry = entry?;
+                    let file_name = entry.file_name();
+                    let name = file_name.to_string_lossy();
+                    if child_whiteouts.is_some_and(|set| set.contains(name.as_ref())) {
+                        continue;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_file() || ft.is_dir() || ft.is_symlink() {
+                        empty = false;
+                        break;
+                    }
+                }
+                Ok(())
+            })??;
+        Ok(empty)
     }
 
     fn mkdir_single(&mut self, norm_path: &str, mode: Option<u32>) -> VfsResult<()> {
@@ -918,7 +1037,12 @@ impl OverlayVfs {
             None
         } else {
             let hp = self.to_lower_path(root_dir_path)?;
-            if hp.is_dir() { Some(hp) } else { None }
+            if hp.is_dir() {
+                self.assert_lower_target_inside_root(&hp, root_dir_path)?;
+                Some(hp)
+            } else {
+                None
+            }
         };
 
         let mut queue: VecDeque<(String, i64, Option<PathBuf>)> = VecDeque::new();
@@ -992,14 +1116,15 @@ impl OverlayVfs {
                             )?;
                         }
                         FileType::File => {
-                            self.assert_lower_target_inside_root(&host_child, &child_vfs)?;
-                            let bytes = fs::read(&host_child)?;
-                            self.upper.write_file_under_ino(
+                            // `host_dir` is already inside `lower_dir_real` and `lst` from
+                            // `symlink_metadata` proved `host_child` is a regular file (not a symlink).
+                            let file = fs::File::open(&host_child)?;
+                            self.upper.write_file_from_reader_under_ino(
                                 dir_uino,
                                 &name,
                                 &child_vfs,
-                                &bytes,
                                 host_mode(&lst),
+                                file,
                             )?;
                         }
                     }
@@ -1066,11 +1191,28 @@ impl OverlayVfs {
                 }))
             }
             FileType::File => {
-                let bytes = fs::read(host_path)?;
+                let mut file = fs::File::open(host_path)?;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut total = 0u64;
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    total += n as u64;
+                }
+                let digest = hasher.finalize();
+                let mut hex = String::with_capacity(digest.len() * 2);
+                for b in digest {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{b:02x}");
+                }
                 Ok(Some(TreeSummaryEntry {
                     file_type: FileType::File,
-                    size: bytes.len() as u64,
-                    hash: Some(sha256_hex(&bytes)),
+                    size: total,
+                    hash: Some(hex),
                 }))
             }
         }
@@ -1257,11 +1399,15 @@ impl OverlayVfs {
 
         for (parent, mut upper_children) in by_parent {
             upper_children.sort();
-            let mut by_lower: HashMap<String, String> = HashMap::new();
+            // Key by lowercased basename so checking lower `read_dir` entries requires O(E_lower)
+            // time with zero full-path allocations or sorting unless a collision is actually found.
+            let mut by_lower_name: HashMap<String, String> =
+                HashMap::with_capacity(upper_children.len());
 
             for child in &upper_children {
-                let key = child.to_lowercase();
-                if let Some(prev) = by_lower.get(&key) {
+                let (_, name) = split_normalized_parent(child);
+                let key = name.to_lowercase();
+                if let Some(prev) = by_lower_name.get(&key) {
                     if prev != child {
                         let pair = (prev.clone(), child.clone());
                         if seen_conflicts.insert(pair.clone()) {
@@ -1269,7 +1415,7 @@ impl OverlayVfs {
                         }
                     }
                 } else {
-                    by_lower.insert(key, child.clone());
+                    by_lower_name.insert(key, child.clone());
                 }
             }
 
@@ -1278,32 +1424,29 @@ impl OverlayVfs {
             if !parent_is_opaque && !self.is_hidden_in_lower(&parent)? {
                 let host_parent = self.to_lower_path(&parent)?;
                 if let Ok(entries) = fs::read_dir(&host_parent) {
-                    let mut lower_children: Vec<String> = Vec::new();
-                    self.upper.with_child_whiteout_names(&parent, |child_whiteouts| {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name().to_string_lossy().into_owned();
-                            if child_whiteouts.is_some_and(|set| set.contains(&name)) {
-                                continue;
-                            }
-                            lower_children.push(join_normalized_child(&parent, &name));
-                        }
-                    })?;
-                    lower_children.sort();
-                    for child in lower_children {
-                        let key = child.to_lowercase();
-                        if let Some(prev) = by_lower.get(&key) {
-                            if prev != &child {
-                                let pair = if prev < &child {
-                                    (prev.clone(), child.clone())
-                                } else {
-                                    (child.clone(), prev.clone())
-                                };
-                                if seen_conflicts.insert(pair.clone()) {
-                                    conflicts.push(pair);
+                    self.upper
+                        .with_child_whiteout_names(&parent, |child_whiteouts| {
+                            for entry in entries.flatten() {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                if child_whiteouts.is_some_and(|set| set.contains(&name)) {
+                                    continue;
+                                }
+                                let key = name.to_lowercase();
+                                if let Some(prev) = by_lower_name.get(&key) {
+                                    let child = join_normalized_child(&parent, &name);
+                                    if prev != &child {
+                                        let pair = if prev < &child {
+                                            (prev.clone(), child)
+                                        } else {
+                                            (child, prev.clone())
+                                        };
+                                        if seen_conflicts.insert(pair.clone()) {
+                                            conflicts.push(pair);
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
+                        })?;
                 }
             }
         }
@@ -1364,15 +1507,17 @@ impl OverlayVfs {
             }
         }
 
-        let mut upper_entries = self.list_upper_entries()?;
+        let upper_entries = self.upper.list_all_tree_commit_entries()?;
         let upper_types: HashMap<String, FileType> = upper_entries
             .iter()
-            .map(|(p, ft)| (p.clone(), *ft))
+            .map(|e| (e.path.clone(), e.file_type))
             .collect();
         let mut whiteouts = self.upper.list_whiteouts()?;
         let mut added = 0usize;
         let mut modified = 0usize;
         let mut deleted = 0usize;
+        let mut verified_parents: HashSet<PathBuf> = HashSet::new();
+        verified_parents.insert(self.lower_dir_real.clone());
 
         // 1. Apply whiteout and opaque tombstones (deepest first, no file reading/hashing)
         whiteouts.sort_by_cached_key(|w| {
@@ -1383,7 +1528,11 @@ impl OverlayVfs {
         });
         for w in &whiteouts {
             let host_path = self.to_lower_path(&w.path)?;
-            self.assert_lower_ancestors_inside_root(&host_path, &w.path)?;
+            if let Some(parent) = host_path.parent()
+                && !verified_parents.contains(parent)
+            {
+                self.assert_lower_ancestors_inside_root(&host_path, &w.path)?;
+            }
             match w.kind {
                 WhiteoutKind::Whiteout => {
                     if upper_types.contains_key(&w.path) {
@@ -1408,32 +1557,38 @@ impl OverlayVfs {
             }
         }
 
-        // 2. Apply upper additions and modifications (shallowest first)
-        upper_entries.sort_by_cached_key(|(p, _)| {
-            (p.bytes().filter(|&b| b == b'/').count(), p.clone())
-        });
-        for (vfs_path, file_type) in &upper_entries {
+        // 2. Apply upper additions and modifications (already BFS shallowest-first from SQLite,
+        //    zero sorting, zero per-file path re-resolution, and O(chunk_size) streaming writes).
+        for entry in &upper_entries {
+            let vfs_path = entry.path.as_str();
             let host_path = self.to_lower_path(vfs_path)?;
-            self.assert_lower_ancestors_inside_root(&host_path, vfs_path)?;
+            if let Some(parent) = host_path.parent()
+                && !verified_parents.contains(parent)
+            {
+                self.assert_lower_ancestors_inside_root(&host_path, vfs_path)?;
+                verified_parents.insert(parent.to_path_buf());
+            }
             let existing_meta = fs::symlink_metadata(&host_path).ok();
-            match file_type {
+            match entry.file_type {
                 FileType::Dir => match existing_meta {
                     Some(meta) if meta.is_dir() => {
-                        // Directory already existed on host (e.g. ancestor created by ensure_parent_dirs_in_upper)
+                        verified_parents.insert(host_path);
                     }
                     Some(_) => {
                         fs::remove_file(&host_path)?;
                         fs::create_dir_all(&host_path)?;
+                        verified_parents.insert(host_path);
                         modified += 1;
                     }
                     None => {
                         fs::create_dir_all(&host_path)?;
+                        verified_parents.insert(host_path);
                         added += 1;
                     }
                 },
                 FileType::Symlink => {
-                    let target = self.upper.readlink(vfs_path)?;
-                    self.validate_commit_symlink_target(vfs_path, &target)?;
+                    let target = entry.target.as_deref().unwrap_or("");
+                    self.validate_commit_symlink_target(vfs_path, target)?;
                     if let Some(meta) = &existing_meta {
                         if meta.file_type().is_symlink()
                             && fs::read_link(&host_path)
@@ -1451,7 +1606,7 @@ impl OverlayVfs {
                         fs::create_dir_all(parent)?;
                     }
                     #[cfg(unix)]
-                    unix_symlink(&target, &host_path)?;
+                    unix_symlink(target, &host_path)?;
                     #[cfg(not(unix))]
                     {
                         let _ = target;
@@ -1472,12 +1627,14 @@ impl OverlayVfs {
                     } else if let Some(parent) = host_path.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    let bytes = self.upper.read_file(vfs_path)?;
-                    fs::write(&host_path, &bytes)?;
+                    let file = fs::File::create(&host_path)?;
+                    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                    self.upper
+                        .stream_inode_to_writer(entry.ino, entry.size, &mut writer)?;
+                    writer.flush()?;
                     #[cfg(unix)]
                     {
-                        let st = self.upper.stat(vfs_path)?;
-                        let safe_mode = st.mode & 0o0777;
+                        let safe_mode = entry.mode & 0o0777;
                         let _ = fs::set_permissions(&host_path, fs::Permissions::from_mode(safe_mode));
                     }
                     if existing_meta.is_some() {
@@ -1636,7 +1793,7 @@ impl Vfs for OverlayVfs {
         let norm = self.resolve_overlay_path(path, true, 0)?;
         run_transaction(self, |this| {
             if !this.exists_in_upper(&norm) {
-                this.copy_up(&norm)?;
+                this.copy_up_truncated(&norm, length)?;
             }
             this.upper.truncate(&norm, length)
         })
@@ -1887,7 +2044,7 @@ impl Vfs for OverlayVfs {
             }
         };
 
-        let mut merged: BTreeMap<String, VfsDirent> = BTreeMap::new();
+        let mut lower_entries: Vec<VfsDirent> = Vec::new();
         let has_whiteouts = self.upper.has_whiteouts()?;
         let is_opaque = has_whiteouts
             && self.upper.get_whiteout_kind(&norm)? == Some(WhiteoutKind::Opaque);
@@ -1902,51 +2059,75 @@ impl Vfs for OverlayVfs {
             };
             if host_dir.is_dir() {
                 let read_dir = fs::read_dir(&host_dir)?;
-                self.upper.with_child_whiteout_names(&norm, |child_whiteouts| -> VfsResult<()> {
-                    for entry in read_dir {
-                        let entry = entry?;
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if child_whiteouts.is_some_and(|set| set.contains(&name)) {
-                            continue;
-                        }
-                        let Ok(ft) = entry.file_type() else {
-                            continue;
-                        };
-                        let vfs_ft = if ft.is_file() {
-                            FileType::File
-                        } else if ft.is_dir() {
-                            FileType::Dir
-                        } else if ft.is_symlink() {
-                            FileType::Symlink
-                        } else {
-                            // Skip unsupported host special files (FIFO/socket/device)
-                            continue;
-                        };
-                        #[cfg(unix)]
-                        let ino = entry.ino() as i64;
-                        #[cfg(not(unix))]
-                        let ino = 0i64;
-                        merged.insert(
-                            name.clone(),
-                            VfsDirent {
+                self.upper
+                    .with_child_whiteout_names(&norm, |child_whiteouts| -> VfsResult<()> {
+                        for entry in read_dir {
+                            let entry = entry?;
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if child_whiteouts.is_some_and(|set| set.contains(&name)) {
+                                continue;
+                            }
+                            let Ok(ft) = entry.file_type() else {
+                                continue;
+                            };
+                            let vfs_ft = if ft.is_file() {
+                                FileType::File
+                            } else if ft.is_dir() {
+                                FileType::Dir
+                            } else if ft.is_symlink() {
+                                FileType::Symlink
+                            } else {
+                                // Skip unsupported host special files (FIFO/socket/device)
+                                continue;
+                            };
+                            #[cfg(unix)]
+                            let ino = entry.ino() as i64;
+                            #[cfg(not(unix))]
+                            let ino = 0i64;
+                            lower_entries.push(VfsDirent {
                                 name,
                                 file_type: vfs_ft,
                                 ino,
-                            },
-                        );
-                    }
-                    Ok(())
-                })??;
+                            });
+                        }
+                        Ok(())
+                    })??;
             }
         }
 
-        if let Some(u_ino) = upper_ino_opt {
-            for entry in self.upper.readdir_inode(u_ino)? {
-                merged.insert(entry.name.clone(), entry);
-            }
+        if lower_entries.is_empty() {
+            return match upper_ino_opt {
+                Some(u_ino) => self.upper.readdir_inode(u_ino),
+                None => Ok(Vec::new()),
+            };
         }
 
-        Ok(merged.into_values().collect())
+        lower_entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let Some(u_ino) = upper_ino_opt else {
+            return Ok(lower_entries);
+        };
+        let upper_entries = self.upper.readdir_inode(u_ino)?;
+        if upper_entries.is_empty() {
+            return Ok(lower_entries);
+        }
+
+        // O(E_lower + E_upper) sorted merge where upper entries override lower entries.
+        let mut merged = Vec::with_capacity(lower_entries.len() + upper_entries.len());
+        let mut l_it = lower_entries.into_iter().peekable();
+        let mut u_it = upper_entries.into_iter().peekable();
+        while let (Some(l), Some(u)) = (l_it.peek(), u_it.peek()) {
+            match l.name.cmp(&u.name) {
+                std::cmp::Ordering::Less => merged.push(l_it.next().unwrap()),
+                std::cmp::Ordering::Greater => merged.push(u_it.next().unwrap()),
+                std::cmp::Ordering::Equal => {
+                    l_it.next();
+                    merged.push(u_it.next().unwrap());
+                }
+            }
+        }
+        merged.extend(l_it);
+        merged.extend(u_it);
+        Ok(merged)
     }
 
     fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
@@ -1973,7 +2154,7 @@ impl Vfs for OverlayVfs {
                 },
             );
         }
-        if !self.readdir(&norm)?.is_empty() {
+        if !self.is_dir_empty(&norm)? {
             return Err(
                 VfsError::new(VfsErrorCode::Enotempty, "directory not empty")
                     .with_path(path)
@@ -2139,7 +2320,7 @@ impl Vfs for OverlayVfs {
                             .with_path(new_path)
                             .with_syscall("rename"));
                         }
-                        if !this.readdir(&dst_norm)?.is_empty() {
+                        if !this.is_dir_empty(&dst_norm)? {
                             return Err(VfsError::new(
                                 VfsErrorCode::Enotempty,
                                 "target directory not empty",
@@ -2184,16 +2365,60 @@ impl Vfs for OverlayVfs {
     }
 
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        let bytes = self.read_file(src)?;
-        let st = self.stat(src)?;
-        self.write_file(
-            dst,
-            &bytes,
-            WriteFileOptions {
-                mode: Some(st.mode),
-                recursive: false,
-            },
-        )
+        let (src_norm, src_entry) = self.resolve_overlay_entry(src, true)?;
+        match src_entry {
+            ResolvedOverlayEntry::Upper(node) => {
+                if node.file_type == FileType::Dir {
+                    return Err(
+                        VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                            .with_path(src)
+                            .with_syscall("copyFile"),
+                    );
+                }
+                let dst_norm = self.resolve_overlay_path(dst, true, 0)?;
+                self.check_target_path(&dst_norm, "copyFile")?;
+                run_transaction(self, |this| {
+                    this.ensure_parent_dirs_in_upper(&dst_norm)?;
+                    if !this.exists_in_upper(&dst_norm)
+                        && let Some(lower_st) = this.stat_lower(&dst_norm)?
+                        && lower_st.is_dir()
+                    {
+                        return Err(VfsError::new(
+                            VfsErrorCode::Eisdir,
+                            "cannot overwrite directory with copyFile",
+                        )
+                        .with_path(dst)
+                        .with_syscall("copyFile"));
+                    }
+                    this.clear_exact_whiteout(&dst_norm)?;
+                    this.upper.copy_file(&src_norm, &dst_norm)
+                })
+            }
+            ResolvedOverlayEntry::Lower { host_path, meta } => {
+                if meta.is_dir() {
+                    return Err(
+                        VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                            .with_path(src)
+                            .with_syscall("copyFile"),
+                    );
+                }
+                let bytes = fs::read(&host_path)?;
+                self.write_file(
+                    dst,
+                    &bytes,
+                    WriteFileOptions {
+                        mode: Some(host_mode(&meta)),
+                        recursive: false,
+                    },
+                )
+            }
+            ResolvedOverlayEntry::Missing => Err(VfsError::new(
+                VfsErrorCode::Enoent,
+                "no such file or directory",
+            )
+            .with_path(src)
+            .with_syscall("copyFile")),
+        }
     }
 
     fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
