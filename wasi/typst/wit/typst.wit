@@ -22,6 +22,12 @@ interface typst {
         font-dirs: list<string>,
     ) -> result<list<string>, string>;
 
+    /// Compile Typst markup source and stream rendered SVG pages one by one as a WASI 0.3 `stream<string>`.
+    compile-svg-stream: async func(
+        source: string,
+        font-dirs: list<string>,
+    ) -> result<stream<string>, string>;
+
     /// Compile a .typ file in the sandbox VFS to a .pdf or .svg file, returning total pages.
     compile-file: async func(
         input-path: string,

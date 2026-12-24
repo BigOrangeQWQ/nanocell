@@ -25,6 +25,14 @@ impl wit::Guest for ImageWitComponent {
         Ok(crate::img::inspect_image_path(&path)?.into())
     }
 
+    async fn info_from_stream(data: wit_bindgen::StreamReader<u8>) -> Result<wit::ImageInfo, String> {
+        let raw =
+            crate::util::collect_stream_bounded(data, crate::util::MAX_WIT_STREAM_INPUT_BYTES)
+                .await?;
+        let bytes = crate::util::maybe_decompress(raw)?;
+        Ok(crate::img::inspect_image(&bytes)?.into())
+    }
+
     async fn resize(
         path: String,
         output: String,
@@ -62,6 +70,19 @@ impl wit::Guest for ImageWitComponent {
             crate::img::generate_qr_svg(&text, dim)?.into_bytes()
         };
         wit_write_len(&output, &bytes)
+    }
+
+    async fn generate_qr_stream(
+        text: String,
+        format: Option<String>,
+        size: Option<u32>,
+    ) -> Result<wit_bindgen::StreamReader<u8>, String> {
+        let dim = size.unwrap_or(256);
+        let bytes = match format.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("svg") => crate::img::generate_qr_svg(&text, dim)?.into_bytes(),
+            _ => crate::img::generate_qr_png(&text, dim)?,
+        };
+        Ok(crate::spawn_wit_byte_stream!(bindings, bytes))
     }
 
     async fn decode_barcodes(path: String) -> Result<Vec<wit::BarcodeResult>, String> {

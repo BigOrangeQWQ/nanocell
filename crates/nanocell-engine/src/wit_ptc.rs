@@ -777,35 +777,57 @@ impl<D> StreamConsumer<D> for CollectConsumer<u8> {
     }
 }
 
-impl<D> StreamConsumer<D> for CollectConsumer<String> {
-    type Item = String;
+macro_rules! impl_collect_consumer {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl<D> StreamConsumer<D> for CollectConsumer<$ty> {
+                type Item = $ty;
 
-    fn poll_consume(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        store: StoreContextMut<D>,
-        mut src: Source<Self::Item>,
-        _finish: bool,
-    ) -> Poll<Result<StreamResult>> {
-        let mut batch: Vec<String> = Vec::with_capacity(64);
-        src.read(store, &mut batch)?;
-        let mut exceeded = false;
-        if !batch.is_empty()
-            && let Ok(mut guard) = self.items.lock()
-        {
-            let avail = self.limit.saturating_sub(guard.len());
-            if batch.len() > avail {
-                exceeded = true;
+                fn poll_consume(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    store: StoreContextMut<D>,
+                    mut src: Source<Self::Item>,
+                    _finish: bool,
+                ) -> Poll<Result<StreamResult>> {
+                    let mut batch: Vec<$ty> = Vec::with_capacity(64);
+                    src.read(store, &mut batch)?;
+                    let mut exceeded = false;
+                    if !batch.is_empty()
+                        && let Ok(mut guard) = self.items.lock()
+                    {
+                        let avail = self.limit.saturating_sub(guard.len());
+                        if batch.len() > avail {
+                            exceeded = true;
+                        }
+                        guard.extend(batch.into_iter().take(avail));
+                    }
+                    Poll::Ready(Ok(if exceeded {
+                        StreamResult::Dropped
+                    } else {
+                        StreamResult::Completed
+                    }))
+                }
             }
-            guard.extend(batch.into_iter().take(avail));
-        }
-        Poll::Ready(Ok(if exceeded {
-            StreamResult::Dropped
-        } else {
-            StreamResult::Completed
-        }))
-    }
+        )+
+    };
 }
+
+impl_collect_consumer!(
+    String,
+    Vec<String>,
+    Vec<u8>,
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    u16,
+    u32,
+    u64,
+    f32,
+    f64,
+);
 
 async fn collect_stream<T>(
     accessor: &wasmtime::component::Accessor<ChildState>,
@@ -844,6 +866,90 @@ async fn drain_stream_any(
                 .await?
                 .into_iter()
                 .map(Value::String)
+                .collect(),
+        ))),
+        Some(Type::List(l)) if matches!(l.ty(), Type::String) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<Vec<String>>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(|row| Value::Array(row.into_iter().map(Value::String).collect()))
+                .collect(),
+        ))),
+        Some(Type::List(l)) if matches!(l.ty(), Type::U8) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<Vec<u8>>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(|chunk| Value::String(base64::engine::general_purpose::STANDARD.encode(chunk)))
+                .collect(),
+        ))),
+        Some(Type::Bool) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<bool>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::Bool)
+                .collect(),
+        ))),
+        Some(Type::S8) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<i8>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ))),
+        Some(Type::S16) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<i16>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ))),
+        Some(Type::S32) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<i32>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ))),
+        Some(Type::S64) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<i64>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ))),
+        Some(Type::U16) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<u16>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ))),
+        Some(Type::U32) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<u32>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ))),
+        Some(Type::U64) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<u64>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ))),
+        Some(Type::Float32) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<f32>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(|f| f64_to_json(f as f64))
+                .collect(),
+        ))),
+        Some(Type::Float64) => Ok(WitPtcValue::Json(Value::Array(
+            collect_stream::<f64>(accessor, stream_any, DEFAULT_MAX_STREAM_ITEMS)
+                .await?
+                .into_iter()
+                .map(f64_to_json)
                 .collect(),
         ))),
         other => Err(wasmtime::format_err!(
@@ -1077,6 +1183,100 @@ fn json_to_wit_val(
                     })
                     .collect::<Result<_, _>>()?;
                 wrap_stream(store, items, "stream<string>")
+            }
+            Some(Type::List(l)) if matches!(l.ty(), Type::String) => {
+                let arr = raw
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "expected array of string arrays for stream<list<string>>".to_string())?;
+                let items: Vec<Vec<String>> = arr
+                    .iter()
+                    .map(|row| {
+                        let row_arr = row.as_array().ok_or_else(|| {
+                            "expected string array item in stream<list<string>>".to_string()
+                        })?;
+                        row_arr
+                            .iter()
+                            .map(|cell| {
+                                cell.as_str().map(str::to_string).ok_or_else(|| {
+                                    "expected string cell in stream<list<string>>".to_string()
+                                })
+                            })
+                            .collect::<Result<Vec<String>, _>>()
+                    })
+                    .collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<list<string>>")
+            }
+            Some(Type::List(l)) if matches!(l.ty(), Type::U8) => {
+                let arr = raw
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "expected array of binary items for stream<list<u8>>".to_string())?;
+                let mut empty_slot = None;
+                let items: Vec<Vec<u8>> = arr
+                    .iter()
+                    .map(|v| extract_binary_from_json_or_slot(Some(v), &mut empty_slot))
+                    .collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<list<u8>>")
+            }
+            Some(Type::Bool) => {
+                let arr = raw
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "expected boolean array for stream<bool>".to_string())?;
+                let items: Vec<bool> = arr
+                    .iter()
+                    .map(|v| v.as_bool().ok_or_else(|| "expected bool item".to_string()))
+                    .collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<bool>")
+            }
+            Some(Type::S8) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected integer array".to_string())?;
+                let items: Vec<i8> = arr.iter().map(parse_int).collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<s8>")
+            }
+            Some(Type::S16) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected integer array".to_string())?;
+                let items: Vec<i16> = arr.iter().map(parse_int).collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<s16>")
+            }
+            Some(Type::S32) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected integer array".to_string())?;
+                let items: Vec<i32> = arr.iter().map(parse_int).collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<s32>")
+            }
+            Some(Type::S64) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected integer array".to_string())?;
+                let items: Vec<i64> = arr.iter().map(parse_int).collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<s64>")
+            }
+            Some(Type::U16) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected unsigned integer array".to_string())?;
+                let items: Vec<u16> = arr.iter().map(parse_uint).collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<u16>")
+            }
+            Some(Type::U32) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected unsigned integer array".to_string())?;
+                let items: Vec<u32> = arr.iter().map(parse_uint).collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<u32>")
+            }
+            Some(Type::U64) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected unsigned integer array".to_string())?;
+                let items: Vec<u64> = arr.iter().map(parse_uint).collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<u64>")
+            }
+            Some(Type::Float32) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected number array".to_string())?;
+                let items: Vec<f32> = arr
+                    .iter()
+                    .map(|v| v.as_f64().map(|f| f as f32).ok_or_else(|| "expected number".to_string()))
+                    .collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<f32>")
+            }
+            Some(Type::Float64) => {
+                let arr = raw.and_then(Value::as_array).ok_or_else(|| "expected number array".to_string())?;
+                let items: Vec<f64> = arr
+                    .iter()
+                    .map(|v| v.as_f64().ok_or_else(|| "expected number".to_string()))
+                    .collect::<Result<_, _>>()?;
+                wrap_stream(store, items, "stream<f64>")
             }
             other => Err(format!("unsupported stream parameter element type {other:?}")),
         };
@@ -1335,10 +1535,29 @@ fn is_supported_param_type(ty: &Type) -> bool {
             .cases()
             .all(|c| c.ty.as_ref().is_none_or(is_supported_param_type)),
         Type::Map(m) => is_supported_param_type(&m.key()) && is_supported_param_type(&m.value()),
-        Type::Stream(st) => matches!(st.ty(), Some(Type::U8 | Type::String)),
+        Type::Stream(st) => st.ty().as_ref().is_some_and(is_supported_stream_elem_type),
         Type::Result(_) | Type::Own(_) | Type::Borrow(_) | Type::Future(_) | Type::ErrorContext => {
             false
         }
+    }
+}
+
+fn is_supported_stream_elem_type(ty: &Type) -> bool {
+    match ty {
+        Type::Bool
+        | Type::S8
+        | Type::U8
+        | Type::S16
+        | Type::U16
+        | Type::S32
+        | Type::U32
+        | Type::S64
+        | Type::U64
+        | Type::Float32
+        | Type::Float64
+        | Type::String => true,
+        Type::List(l) => matches!(l.ty(), Type::U8 | Type::String),
+        _ => false,
     }
 }
 
@@ -1401,9 +1620,13 @@ pub fn wit_type_to_json_schema(ty: &Type) -> Value {
         Type::Stream(st) if matches!(st.ty(), Some(Type::U8)) => {
             serde_json::json!({ "type": "string", "contentEncoding": "base64", "description": "Binary stream bytes (pass via binaryInput or base64)" })
         }
-        Type::Stream(st) if matches!(st.ty(), Some(Type::String)) => {
-            serde_json::json!({ "type": "array", "items": { "type": "string" } })
-        }
+        Type::Stream(st) => match st.ty() {
+            Some(elem) => serde_json::json!({
+                "type": "array",
+                "items": wit_type_to_json_schema(&elem)
+            }),
+            None => serde_json::json!({ "type": "array" }),
+        },
         Type::List(l) => serde_json::json!({
             "type": "array",
             "items": wit_type_to_json_schema(&l.ty())

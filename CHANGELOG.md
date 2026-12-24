@@ -97,6 +97,15 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Generalized Typed WASI 0.3 `stream<T>` PTC Reflection, True Incremental Async Guest Streaming & `BytePipe` Concurrency Hardening (`crates/nanocell-engine`, `wasi/office`, `wasi/typst`)**:
+  - **Expanded `wit_ptc` stream reflection & backpressure (`crates/nanocell-engine/src/wit_ptc.rs`)**: Extended `CollectConsumer`, `drain_stream_any`, `json_to_wit_val`, and JSON Schema reflection beyond `stream<u8>` / `stream<string>` to support `stream<list<string>>`, `stream<list<u8>>`, and all primitive streams (`bool`, `s8..s64`, `u16..u64`, `f32`, `f64`), and fixed `CollectConsumer` to return `StreamResult::Dropped` immediately upon reaching `limit` so async guest producers stop promptly.
+  - **True incremental async guest streaming (`wasi/office`, `wasi/typst`)**:
+    - Refactored `pdf::stream-pages` and added `typst::compile-svg-stream` (`stream<string>`) to render/extract and emit **one page at a time** inside `wit_bindgen::spawn_local` with drop-aware early stop instead of materializing all pages upfront.
+    - Added `excel::stream-rows` (`stream<list<string>>`) streaming 64-row batches incrementally without materializing the entire sheet into a `Vec<Vec<String>>`.
+    - Added zero-VFS streaming endpoints `render::render-svg-from-stream` (`stream<u8> -> stream<u8>`), `image::info-from-stream`, `image::generate-qr-stream`, `diagram::render-mermaid-png-stream`, and `diagram::render-dot-png-stream`.
+    - Added bounded 64 KiB `collect_stream_bounded()` for incoming `stream<u8>` parameters (replacing unbounded `data.collect().await` OOM risks) and 64 KiB chunked `spawn_wit_byte_stream!` output streaming with drop-aware early stop.
+  - **`BytePipe` multi-waker deadlock fix & buffer reclamation (`crates/nanocell-engine/src/pipes.rs`)**: Replaced single `Option<Waker>` fields with deduped `Vec<Waker>` queues (woken after dropping the mutex) so concurrent writers/readers never lose wakeups, and reclaimed `VecDeque` capacity on `close_read()` / `abort()` and post-spike drains.
+
 - **Eliminated Super-Linear Algorithmic Bottlenecks Across Rust VFS & WASI FS Layers (`crates/nanocell-vfs`, `crates/nanocell-engine`)**:
   - **Single-pass $O(D)$ layered path resolution (`Vfs::probe_path` / `PathResolveOutcome`)**: Added non-recursive `probe_path` across `SqliteVfs`, `MemoryVfs`, `OverlayVfs`, `MountVfs`, and `PolicyVfs`, collapsing $O(D^3)\sim O(D^5)$ prefix-by-prefix `lstat` cascades across stacked VFS layers down to a single $O(D)$ pass (and skipping redundant symlink walks under uniform zero-rule `PolicyVfs` layers such as read-only mounts and virtual `/usr/bin` layers).
   - **$O(1)$ `MemoryVfs` undo-log transactions & cached content hashes**: Replaced `MemoryVfs::begin_tx`'s $O(N + H)$ full-state & history-log clone with an incremental per-inode/per-dirent undo log (supporting nested commits/rollbacks and snapshot rollbacks inside transactions) and cached per-file SHA-256 hashes across `snapshot()` / `diff()`.

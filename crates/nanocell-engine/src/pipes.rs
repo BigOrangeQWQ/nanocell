@@ -59,6 +59,13 @@ fn wake_all(wakers: Vec<Waker>) {
     }
 }
 
+#[inline]
+fn maybe_shrink_empty_buf(buf: &mut VecDeque<u8>, high_water: usize) {
+    if buf.is_empty() && buf.capacity() > high_water.saturating_mul(2) {
+        buf.shrink_to_fit();
+    }
+}
+
 /// Bounded in-memory async byte pipe shared between Wasmtime components,
 /// `nanocell:host/process`, and `/dev/fd/<n>` virtual pipe devices.
 #[derive(Clone)]
@@ -183,6 +190,8 @@ impl BytePipe {
     pub fn close_read(&self) {
         let mut g = crate::lock_or_recover(&self.inner);
         g.shared_read = None;
+        g.buf.clear();
+        g.buf.shrink_to_fit();
         if !g.closed_read {
             g.closed_read = true;
             let wakers = std::mem::take(&mut g.write_wakers);
@@ -195,6 +204,8 @@ impl BytePipe {
     pub fn abort(&self) {
         let mut g = crate::lock_or_recover(&self.inner);
         g.shared_read = None;
+        g.buf.clear();
+        g.buf.shrink_to_fit();
         g.closed_write = true;
         g.closed_read = true;
         let rw = std::mem::take(&mut g.read_wakers);
@@ -233,7 +244,9 @@ impl BytePipe {
                 out.extend_from_slice(&back[..rem]);
             }
             g.buf.drain(..n);
-            let wakers = if g.buf.len() < g.high_water {
+            let hw = g.high_water;
+            maybe_shrink_empty_buf(&mut g.buf, hw);
+            let wakers = if g.buf.len() < hw {
                 std::mem::take(&mut g.write_wakers)
             } else {
                 Vec::new()
@@ -278,7 +291,9 @@ impl BytePipe {
                 dst[n1..to_read].copy_from_slice(&back[..rem]);
             }
             g.buf.drain(..to_read);
-            let wakers = if g.buf.len() < g.high_water {
+            let hw = g.high_water;
+            maybe_shrink_empty_buf(&mut g.buf, hw);
+            let wakers = if g.buf.len() < hw {
                 std::mem::take(&mut g.write_wakers)
             } else {
                 Vec::new()
@@ -575,19 +590,18 @@ mod pipe_tests {
     }
 
     #[tokio::test]
-    async fn concurrent_writers_do_not_deadlock_under_backpressure() {
+    async fn concurrent_writers_never_deadlock_on_full_pipe() {
         let pipe = BytePipe::with_capacity(1024, None);
-        let reader_pipe = pipe.clone();
-        let reader = tokio::spawn(async move { reader_pipe.drain_all_async().await });
-
         let mut writers = Vec::new();
-        for id in 0u8..4 {
-            let wpipe = pipe.clone();
+        for i in 0..6u8 {
+            let p = pipe.clone();
             writers.push(tokio::spawn(async move {
-                let payload = vec![b'a' + id; 4096];
-                assert!(wpipe.write_all_async(&payload).await);
+                let payload = vec![b'a' + i; 4096];
+                assert!(p.write_all_async(&payload).await);
             }));
         }
+        let reader_pipe = pipe.clone();
+        let reader = tokio::spawn(async move { reader_pipe.drain_all_async().await });
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             for w in writers {
@@ -595,10 +609,35 @@ mod pipe_tests {
             }
             pipe.close_write();
             let all = reader.await.unwrap();
-            assert_eq!(all.len(), 4 * 4096);
+            assert_eq!(all.len(), 6 * 4096);
         })
         .await
         .expect("concurrent pipe writers must not deadlock");
+    }
+
+    #[tokio::test]
+    async fn close_read_and_abort_reclaim_buffer_and_wake_blocked_writers() {
+        let pipe = BytePipe::with_capacity(1024, None);
+        pipe.try_write_guest_pipe(&vec![b'z'; 512 * 1024]).unwrap();
+        let w1 = {
+            let p = pipe.clone();
+            tokio::spawn(async move { p.write_all_async(&vec![b'y'; 4096]).await })
+        };
+        let w2 = {
+            let p = pipe.clone();
+            tokio::spawn(async move { p.write_all_async(&vec![b'x'; 4096]).await })
+        };
+        tokio::task::yield_now().await;
+        pipe.close_read();
+        let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            (w1.await.unwrap(), w2.await.unwrap())
+        })
+        .await
+        .expect("blocked writers must wake immediately on close_read");
+        assert!(!r1 && !r2);
+        assert!(pipe.had_broken_pipe());
+        let cap = crate::lock_or_recover(&pipe.inner).buf.capacity();
+        assert_eq!(cap, 0, "close_read must release buffered memory immediately");
     }
 
     #[test]

@@ -57,6 +57,76 @@ macro_rules! define_wit_component {
     };
 }
 
+/// Default chunk size for async WASI 0.3 `stream<u8>` transfers (64 KiB).
+#[cfg(target_os = "wasi")]
+pub const WIT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum input bytes accepted from a WASI 0.3 `stream<u8>` parameter (128 MiB).
+#[cfg(target_os = "wasi")]
+pub const MAX_WIT_STREAM_INPUT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Read a WASI 0.3 `StreamReader<u8>` incrementally in 64 KiB chunks with a hard upper bound,
+/// preventing unbounded linear-memory OOM if a caller streams an oversized payload.
+#[cfg(target_os = "wasi")]
+pub async fn collect_stream_bounded(
+    mut reader: wit_bindgen::StreamReader<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk_buf = Vec::with_capacity(WIT_STREAM_CHUNK_BYTES);
+    loop {
+        chunk_buf.clear();
+        let remaining_allowed = max_bytes.saturating_add(1).saturating_sub(out.len());
+        let want = remaining_allowed.min(WIT_STREAM_CHUNK_BYTES);
+        if chunk_buf.capacity() < want {
+            chunk_buf.reserve(want - chunk_buf.capacity());
+        }
+        let (status, buf) = reader.read(chunk_buf).await;
+        chunk_buf = buf;
+        if !chunk_buf.is_empty() {
+            if out.len().saturating_add(chunk_buf.len()) > max_bytes {
+                return Err(format!(
+                    "input stream exceeds maximum allowed size ({max_bytes} bytes)"
+                ));
+            }
+            out.extend_from_slice(&chunk_buf);
+        }
+        match status {
+            wit_bindgen::StreamResult::Complete(_) => {}
+            wit_bindgen::StreamResult::Dropped => break,
+            wit_bindgen::StreamResult::Cancelled => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Spawn a local async task that streams `bytes` in 64 KiB chunks into a `wit_stream<u8>`,
+/// yielding between chunks and stopping immediately if the consumer drops the stream.
+#[macro_export]
+macro_rules! spawn_wit_byte_stream {
+    ($bindings:ident, $bytes:expr) => {{
+        let (mut tx, rx) = $bindings::wit_stream::new();
+        let bytes: Vec<u8> = $bytes;
+        wit_bindgen::spawn_local(async move {
+            let chunk_size = $crate::util::WIT_STREAM_CHUNK_BYTES;
+            if bytes.len() <= chunk_size {
+                let _ = tx.write_all(bytes).await;
+                return;
+            }
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let end = (offset + chunk_size).min(bytes.len());
+                let rem = tx.write_all(bytes[offset..end].to_vec()).await;
+                if !rem.is_empty() {
+                    break;
+                }
+                offset = end;
+            }
+        });
+        rx
+    }};
+}
+
 /// Spawn a local async task that writes `items` into a fresh `wit_stream` and returns its reader.
 #[macro_export]
 macro_rules! spawn_wit_stream {

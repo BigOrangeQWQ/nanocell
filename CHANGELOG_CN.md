@@ -97,6 +97,15 @@
 
 ### Changed
 
+- **扩展 WASI 0.3 类型化 `stream<T>` 反射、Guest 侧真增量异步流式输出与 `BytePipe` 并发加固（`crates/nanocell-engine`、`wasi/office`、`wasi/typst`）**：
+  - **扩展 `wit_ptc` 类型化流反射与背压早停（`crates/nanocell-engine/src/wit_ptc.rs`）**：将 `CollectConsumer`、`drain_stream_any`、`json_to_wit_val` 与 JSON Schema 反射从仅支持 `stream<u8>` / `stream<string>` 扩展至 `stream<list<string>>`、`stream<list<u8>>` 及全部基础标量流（`bool`、`s8..s64`、`u16..u64`、`f32`、`f64`），并在触及上限时立即返回 `StreamResult::Dropped` 触发背压早停。
+  - **Guest 侧真增量异步流式产出（`wasi/office`、`wasi/typst`）**：
+    - 重构 `pdf::stream-pages` 并新增 `typst::compile-svg-stream`（`stream<string>`），改为在 `wit_bindgen::spawn_local` 内**逐页提取/渲染并逐页推送**，消费端关闭即立刻早停，不再预先全量拼装。
+    - 新增 `excel::stream-rows`（`stream<list<string>>`），按 64 行分批异步流式推送表格行，避免大表格一次性全量实体化。
+    - 新增零 VFS 落盘流式接口：`render::render-svg-from-stream`（全双工 `stream<u8> -> stream<u8>`）、`image::info-from-stream`、`image::generate-qr-stream`、`diagram::render-mermaid-png-stream` 与 `diagram::render-dot-png-stream`。
+    - 为所有入参 `stream<u8>` 增加 64 KiB 分块有界读取 `collect_stream_bounded()`（消除 `data.collect().await` 无界 OOM 风险），并将输出字节流统一改为 64 KiB 分块异步推送 `spawn_wit_byte_stream!`（支持消费端 drop 早停）。
+  - **`BytePipe` 多唤醒防死锁与缓冲回收（`crates/nanocell-engine/src/pipes.rs`）**：将单 `Option<Waker>` 升级为去重 `Vec<Waker>`（释放锁后再唤醒）彻底消除多并发写者/读者唤醒丢失死锁，并在 `close_read()`、`abort()` 与大突发排空后即时释放 `VecDeque` 内存。
+
 - **全面消除 Rust VFS 与 WASI FS 层的超线性时间复杂度热点（`crates/nanocell-vfs`、`crates/nanocell-engine`）**：
   - **单趟 $O(D)$ 分层路径解析（`Vfs::probe_path` / `PathResolveOutcome`）**：为 `SqliteVfs`、`MemoryVfs`、`OverlayVfs`、`MountVfs` 与 `PolicyVfs` 统一实现非递归单趟 `probe_path`，将多层叠加 VFS（如 `PolicyVfs → MountVfs → PolicyVfs(Ro) → OverlayVfs → SqliteVfs`）单次路径访问的 $O(D^3)\sim O(D^5)$ 逐前缀 `lstat` 级联压降至单趟 $O(D)$；同时为无显式规则的统一策略（如只读宿主机挂载与 `/usr/bin` 虚拟层）提供 $O(1)$ 快速路径，跳过冗余符号链接遍历。
   - **$O(1)$ `MemoryVfs` 撤销日志事务与文件内容哈希缓存**：将 `MemoryVfs::begin_tx` 由 $O(N + H)$ 的全量节点与历史变更日志深拷贝重构为增量节点/目录项撤销日志（完整支持嵌套事务提交/回滚及事务内快照回滚），并在 `MemNode` 上缓存 SHA-256 哈希以避免 `snapshot()` / `diff()` 重复全量哈希未改动文件。

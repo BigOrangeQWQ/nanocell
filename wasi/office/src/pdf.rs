@@ -298,17 +298,28 @@ pub fn inspect_pdf(bytes: &[u8]) -> Result<PdfInfo, String> {
     })
 }
 
-pub fn extract_pdf_pages(bytes: &[u8], page_range: Option<&str>) -> Result<Vec<PdfPageText>, String> {
+pub fn prepare_pdf_page_extraction(
+    bytes: &[u8],
+    page_range: Option<&str>,
+) -> Result<(Document, Vec<u32>), String> {
     let doc = load_pdf(bytes)?;
     let selected = select_pages(&doc, page_range, false)?;
-    Ok(selected
+    Ok((doc, selected.into_iter().map(|(p, _)| p).collect()))
+}
+
+pub fn extract_single_pdf_page_text(doc: &Document, page: u32) -> String {
+    doc.extract_text(&[page])
+        .map(|t| clean_extracted_pdf_text(&t))
+        .unwrap_or_default()
+}
+
+pub fn extract_pdf_pages(bytes: &[u8], page_range: Option<&str>) -> Result<Vec<PdfPageText>, String> {
+    let (doc, pages) = prepare_pdf_page_extraction(bytes, page_range)?;
+    Ok(pages
         .into_iter()
-        .map(|(p, _)| {
-            let text = doc
-                .extract_text(&[p])
-                .map(|t| clean_extracted_pdf_text(&t))
-                .unwrap_or_default();
-            PdfPageText { page: p, text }
+        .map(|p| PdfPageText {
+            page: p,
+            text: extract_single_pdf_page_text(&doc, p),
         })
         .collect())
 }
