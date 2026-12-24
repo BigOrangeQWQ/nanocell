@@ -228,15 +228,16 @@ typedef struct NanocellRuntimeHandle NanocellRuntimeHandle;
 /**
  * @brief Opaque isolated sandbox session handle serving as the sole aggregate root
  *        for VFS storage, mounts, CoW overlays, composite snapshots, policies,
- *        virtual devices, audit sink, and PTC/staged/CLI tool registries.
+ *        virtual devices, audit sink, PTC/staged/CLI tool registries, and the
+ *        optional OS Sandbox.
  *
  * Created by `nanocell_session_create`; destroyed by `nanocell_session_destroy`.
  */
 typedef struct NanocellSessionHandle NanocellSessionHandle;
 
 /**
- * @brief Opaque combined cancellation handle capable of interrupting both
- *        in-process script (QuickJS/Monty) and WASI (Wasmtime epoch) executions.
+ * @brief Opaque combined cancellation handle capable of interrupting in-process
+ *        scripts (QuickJS/Monty), WASI (Wasmtime epoch), and OS Sandbox executions.
  *
  * Created by `nanocell_abort_create`; triggered by `nanocell_abort_trigger`;
  * destroyed by `nanocell_abort_destroy`.
@@ -503,12 +504,13 @@ NanocellBuffer nanocell_runtime_stats(
  *
  * Registered components automatically receive VFS access and
  * `NetworkPolicy`-enforced `wasi:http/client` support. Core (non-component) Wasm
- * modules are rejected with an error.
+ * modules are rejected with an error. Empty `cmd_name` or `wasm_path` returns
+ * `NANOCELL_ERR_INVALID_ARG` (empty buffer + `out_error`).
  *
  * @param runtime        Live runtime handle.
  * @param cmd_name_ptr   Primary command name exposed in Bash (non-empty UTF-8).
  * @param cmd_name_len   Byte length of `cmd_name_ptr`.
- * @param wasm_path_ptr  Host filesystem path to the `.wasm` component file (UTF-8).
+ * @param wasm_path_ptr  Non-empty host filesystem path to the `.wasm` component file (UTF-8).
  * @param wasm_path_len  Byte length of `wasm_path_ptr`.
  * @param opts_json_ptr  Optional UTF-8 JSON `{ "argvPrefix"?: string[], "componentName"?: string, "aliases"?: string[] }`.
  * @param opts_json_len  Byte length of `opts_json_ptr` (`0` for defaults).
@@ -532,10 +534,12 @@ NanocellBuffer nanocell_runtime_register_wasip3_file(
  * @brief Registers a WASI 0.3 (`wasm32-wasip3`) CLI component from raw in-memory
  *        bytes exporting `wasi:cli/run` across all sessions created from `runtime`.
  *
+ * Empty `cmd_name` or `wasm_bytes` returns `NANOCELL_ERR_INVALID_ARG` (empty buffer + `out_error`).
+ *
  * @param runtime         Live runtime handle.
  * @param cmd_name_ptr    Primary command name exposed in Bash (non-empty UTF-8).
  * @param cmd_name_len    Byte length of `cmd_name_ptr`.
- * @param wasm_bytes_ptr  Raw `.wasm` component binary bytes.
+ * @param wasm_bytes_ptr  Non-empty raw `.wasm` component binary bytes.
  * @param wasm_bytes_len  Byte length of `wasm_bytes_ptr`.
  * @param opts_json_ptr   Optional UTF-8 JSON `{ "argvPrefix"?: string[], "componentName"?: string, "aliases"?: string[] }`.
  * @param opts_json_len   Byte length of `opts_json_ptr` (`0` for defaults).
@@ -555,7 +559,7 @@ NanocellBuffer nanocell_runtime_register_wasip3_bytes(
 );
 
 /**
- * @brief Creates a combined Core Sandbox cancellation handle bound to `runtime`.
+ * @brief Creates a unified Core Sandbox and OS Sandbox cancellation handle bound to `runtime`.
  *
  * @param runtime  Live runtime handle.
  * @return Owned `NanocellAbortHandle*`, or `NULL` if `runtime == NULL`.
@@ -564,7 +568,8 @@ NanocellBuffer nanocell_runtime_register_wasip3_bytes(
 NanocellAbortHandle* nanocell_abort_create(const NanocellRuntimeHandle* runtime);
 
 /**
- * @brief Signals immediate cancellation on `abort` (interrupts in-process scripts and Wasmtime epoch).
+ * @brief Signals immediate cancellation on `abort` (interrupts in-process scripts,
+ *        Wasmtime epoch executions, and OS Sandbox child processes).
  *
  * Thread-safe; safe to call concurrently from another thread while
  * `nanocell_session_exec` is running. Safe no-op when `abort == NULL`.
@@ -623,9 +628,9 @@ NanocellSessionHandle* nanocell_session_create(
 );
 
 /**
- * @brief Destroys a `NanocellSessionHandle`, aborting active executions and
- *        synchronously waiting for all in-flight host callbacks (PTC, staged,
- *        CLI, and audit) to exit before freeing resources.
+ * @brief Destroys a `NanocellSessionHandle`, aborting active executions, stopping
+ *        any booted OS Sandbox, and synchronously waiting for all in-flight host
+ *        callbacks (PTC, staged, CLI, and audit) to exit before freeing resources.
  *
  * Safe no-op when `session == NULL`. Caller must ensure no concurrent
  * `nanocell_session_exec` or `nanocell_session_*` calls remain active.
@@ -679,17 +684,25 @@ int32_t nanocell_session_set_fs_policy(
 );
 
 /**
- * @brief Hot-updates the session's outbound `NetworkPolicy` for subsequent executions.
+ * @brief Hot-updates the session's outbound `NetworkPolicy` across Core Sandbox
+ *        and OS Sandbox for subsequent (and live Wasm-Linux) connections.
  *
  * JSON schema (`NetworkPolicy`, camelCase, all fields optional):
  * `{ "allowNetwork"?: bool (default true), "blockPrivateNetworks"?: bool (default true), "defaultDeny"?: bool (default false), "denyCidrs"?: string[], "allowCidrs"?: string[], "denyDomains"?: string[], "allowDomains"?: string[], "proxyUrl"?: string|null }`.
  *
  * Rule syntax & precedence (highest to lowest):
- * 1. `allowNetwork == false` blocks all outbound HTTP/HTTPS requests.
+ * 1. `allowNetwork == false` blocks all outbound network requests.
  * 2. `denyDomains` / `denyCidrs` unconditionally block matching hosts/IPs.
  * 3. `allowDomains` / `allowCidrs` allow matching hosts/IPs (overrides `blockPrivateNetworks` and `defaultDeny`, never overrides `deny*`).
  * 4. `blockPrivateNetworks == true` blocks loopback, link-local, RFC 1918, ULA, CGNAT, and reserved IPv4/IPv6 ranges.
  * 5. `defaultDeny == true` blocks any destination not matched by `allowDomains` or `allowCidrs`.
+ *
+ * Enforcement scope:
+ * - **Core Sandbox** and **Wasm-Linux OS Sandbox (`wasm-os`)**: Full domain/CIDR/SSRF/proxy enforcement;
+ *   updating the policy immediately resets any live Wasm-Linux TCP connections that violate the new policy.
+ * - **Native OS Sandbox (`native`)**: Coarse OS-level enforcement (`allowNetwork: false` disables OS networking;
+ *   `defaultDeny: true` with empty allowlists fails closed; Windows AppContainer omits
+ *   `privateNetworkClientServer` when `blockPrivateNetworks: true`).
  *
  * Domain patterns accept exact hosts (`"example.com"`) or wildcard suffixes (`"*.example.com"` / `".example.com"`).
  * CIDR entries accept IPv4/IPv6 CIDR notation (`"192.0.2.0/24"`, `"2001:db8::/32"`) or bare IPs (`"10.0.0.1"` -> `/32`).
@@ -731,7 +744,7 @@ int32_t nanocell_session_set_audit_handler(
  * @brief Synchronizes and returns a sorted JSON string array of all commands
  *        currently visible in `/usr/bin` (WASI toolbox, dynamic WASI 0.3 plugins,
  *        embedded shell interpreters, registered Shell Commands, and lazy Linux
- *        distro commands when a POSIX OS Sandbox is enabled).
+ *        distro commands when the `wasm-os` OS Sandbox backend is enabled).
  *
  * @param session    Live session handle.
  * @param out_error  Optional structured error output.
@@ -748,7 +761,8 @@ NanocellBuffer nanocell_session_list_commands(
  *
  * Request JSON (`OsControlRequest`):
  * `{ "action": "status" | "boot" | "stop" | "warmup" }`.
- * Passing an empty slice (`req_json_len == 0`) defaults to `{ "action": "status" }`.
+ * Passing an empty slice (`req_json_len == 0`) defaults to `{ "action": "status" }`,
+ * whereas passing `"{}"` (missing required `"action"`) fails with `NANOCELL_ERR_INVALID_ARG`.
  *
  * Response JSON (`OsSandboxStatus`):
  * `{ "enabled": bool, "available": bool, "backend"?: "wasm-os"|"native", "driver"?: "bwrap"|"seatbelt"|"appcontainer", "booted": bool, "distro"?: string, "jit"?: { "enabled": bool, "compiled": uint64, "live": uint64, "maxLive": uint64, "freed": uint64, "failed": uint64, "compileMs": double } }`.
@@ -1619,12 +1633,15 @@ void nanocell_cli_reply_set(
 );
 
 /**
- * @brief Upserts or atomically replaces PTC tool specifications on `session` and
- *        refreshes the read-only virtual `<homeDir>/nanocell/tools` stub files.
+ * @brief Upserts or atomically replaces host-callback PTC tool specifications on
+ *        `session` and refreshes the read-only virtual `<homeDir>/nanocell/tools`
+ *        stub files.
  *
  * Request schema:
  * `{ "mode"?: "upsert"|"replace" (default "upsert"), "parseOptions"?: { "defaultNamespace"?: string, "defaultNamespaceDescription"?: string, "preset"?: boolean }, "tools"?: <Nanocell/MCP/OpenAI/Anthropic JSON payload> }`.
- * Passing `mode: "replace"` with `tools: []` or omitted clears all PTC tools.
+ * Passing `mode: "replace"` with `tools: []` or omitted clears host-callback PTC
+ * tools without removing WIT-backed PTC tools (use `nanocell_session_ptc_remove_tools`
+ * to remove WIT-backed PTC tools).
  *
  * @param session       Live session handle.
  * @param req_json_ptr  UTF-8 JSON request payload.
@@ -1645,10 +1662,11 @@ int32_t nanocell_session_ptc_set_tools(
  *        `session`, refreshing `<homeDir>/nanocell/tools`.
  *
  * Optional `opts_json` schema (`WitPtcRegisterOptions`, camelCase):
- * `{ "componentName"?: string, "namespace"?: string, "interfaceFilter"?: string[], "witSource"?: string, "preset"?: bool, "maxBinaryInputBytes"?: usize }`.
+ * `{ "componentName"?: string (default "wit-component"), "namespace"?: string, "interfaceFilter"?: string[], "witSource"?: string, "preset"?: bool, "maxBinaryInputBytes"?: usize }`.
+ * Passing an empty `wasm_path` returns an empty buffer with `INVALID_ARG` in `out_error`.
  *
  * @param session        Live session handle.
- * @param wasm_path_ptr  Host filesystem path to the `.wasm` component file (UTF-8).
+ * @param wasm_path_ptr  Non-empty host filesystem path to the `.wasm` component file (UTF-8).
  * @param wasm_path_len  Byte length of `wasm_path_ptr`.
  * @param opts_json_ptr  Optional UTF-8 JSON options (`NULL` when `opts_json_len == 0`).
  * @param opts_json_len  Byte length of `opts_json_ptr`.
@@ -1671,9 +1689,10 @@ NanocellBuffer nanocell_session_ptc_register_wasip3_file(
  *        `session`, refreshing `<homeDir>/nanocell/tools`.
  *
  * Optional `opts_json` schema matches `nanocell_session_ptc_register_wasip3_file`.
+ * Passing empty `wasm_bytes` returns an empty buffer with `INVALID_ARG` in `out_error`.
  *
  * @param session         Live session handle.
- * @param wasm_bytes_ptr  Raw `.wasm` component binary bytes.
+ * @param wasm_bytes_ptr  Non-empty raw `.wasm` component binary bytes.
  * @param wasm_bytes_len  Byte length of `wasm_bytes_ptr`.
  * @param opts_json_ptr   Optional UTF-8 JSON options (`NULL` when `opts_json_len == 0`).
  * @param opts_json_len   Byte length of `opts_json_ptr`.
@@ -1722,15 +1741,15 @@ int32_t nanocell_session_ptc_remove_tools(
  * Return buffer encoding by `action`:
  * - `"list"`: UTF-8 JSON `string[]` of tool dispatch names.
  * - `"listNamespaces"`: UTF-8 JSON `string[]` of active namespaces.
- * - `"listSpecs"`: UTF-8 JSON `PtcToolSpec[]` (filtered by `namespace` if given).
+ * - `"listSpecs"`: UTF-8 JSON `PtcToolSpec[]` (camelCase: `{ "name", "namespace"?, "namespaceDescription"?, "description", "parametersSchema", "outputSchema"?, "returnsBinary", "maxBinaryInputBytes"?, "preset" }`; filtered by `namespace` if given).
  * - `"renderAll"`: Raw UTF-8 `ptc.all()` declarations (`full: true` disables truncation).
  * - `"renderNamespace"`: Raw UTF-8 declarations for required `namespace`.
  * - `"generateStubs"`: Raw UTF-8 ambient TypeScript (`"ts"`) or Python (`"py"`) stubs.
  * - `"generateFiles"`: UTF-8 JSON `Record<string, string>` map of virtual stub files.
  * - `"usageSnapshot"`: UTF-8 JSON `PtcUsageSnapshot` (`{ "seq", "entries" }`).
- * - `"search"`: UTF-8 JSON `PtcSearchMatch[]` BM25 search hits (`limit`, `namespace`, `includePreset`).
+ * - `"search"`: UTF-8 JSON `PtcSearchMatch[]` BM25 search hits (`limit`, `namespace`, `includePreset`; snake_case: `{ "name", "ptc_call", "description", "input_schema", "output_schema"?, "namespace", "tool_name", "catalog_key", "dispatch_name", "preset", "score" }`).
  * - `"renderSearch"`: Raw UTF-8 rendered BM25 search output (`format`: `"agent"|"ts"|"py"`).
- * - `"schemas"`: UTF-8 JSON `PtcToolSchemaEntry[]` (`namespace`, `strict`, `includeSearchTool`).
+ * - `"schemas"`: UTF-8 JSON `PtcToolSchemaEntry[]` (`namespace`, `strict`, `includeSearchTool`; snake_case Anthropic/Claude wire schema: `{ "name", "description", "input_schema", "output_schema"?, "namespace"?, "tool_name"?, "catalog_key"?, "dispatch_name"?, "preset"? }`, where optional fields are omitted when `strict: true`).
  * - `"searchToolSchema"`: UTF-8 JSON `PtcToolSchemaEntry` for standalone `search_tool` (`strict`).
  *
  * @param session       Live session handle.
@@ -1824,17 +1843,20 @@ int32_t nanocell_session_staged_set_handler(
 );
 
 /**
- * @brief Installs or clears the host Shell Command callback on `session` and
- *        synchronizes declared command names into the read-only virtual `/usr/bin`.
+ * @brief Installs or clears the host Shell Command callback on `session`,
+ *        synchronizes declared command names into the read-only virtual `/usr/bin`,
+ *        and bridges those allowlisted commands into the Wasm-Linux OS Sandbox
+ *        (`wasm-os`) via `kwbox cmd` over vsock.
  *
  * When `callback == NULL`, drains in-flight invocations and removes previously
- * declared Shell Command stubs from `/usr/bin`. Declared Shell Commands take
- * precedence over built-in embedded shell interpreters of the same name.
+ * declared Shell Command stubs from `/usr/bin` and the guest shim set. Declared
+ * Shell Commands take precedence over built-in embedded shell interpreters of the
+ * same name.
  *
  * @param session            Live session handle.
  * @param commands_json_ptr  Optional UTF-8 JSON `string[]` of command names to expose
- *                           in `/usr/bin` (may be `NULL` / `0` when clearing or when
- *                           registering a fallback-only handler).
+ *                           in `/usr/bin` and allow over `kwbox cmd` (may be `NULL` / `0`
+ *                           when clearing or when registering a Core-only fallback handler).
  * @param commands_json_len  Byte length of `commands_json_ptr`.
  * @param callback           Canonical `NanocellCliCallback`, or `NULL` to clear.
  * @param user_data          Opaque thread-safe caller context passed to `callback`.

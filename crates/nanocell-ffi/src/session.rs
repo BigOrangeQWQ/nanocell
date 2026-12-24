@@ -48,9 +48,8 @@ impl Drop for NanocellSessionHandle {
             &self.cli_gate,
             &self.audit_gate,
         ] {
-            if let Ok(mut g) = slot.lock()
-                && let Some(gate) = g.take()
-            {
+            let gate = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(gate) = gate {
                 gate.deactivate_and_wait();
             }
         }
@@ -322,9 +321,20 @@ pub unsafe extern "C" fn nanocell_session_exec(
             Some(unsafe { &*abort_handle }.inner.clone())
         };
 
-        let output_gate = on_output.map(|_| Arc::new(CallbackGate::new()));
+        // RAII guard ensures any active output callback gate is always deactivated and
+        // drained before returning, even if execution unwinds via panic.
+        struct OutputGateGuard(Option<Arc<CallbackGate>>);
+        impl Drop for OutputGateGuard {
+            fn drop(&mut self) {
+                if let Some(gate) = self.0.take() {
+                    gate.deactivate_and_wait();
+                }
+            }
+        }
+
+        let output_gate = OutputGateGuard(on_output.map(|_| Arc::new(CallbackGate::new())));
         let (on_stdout, on_stderr): (Option<OutputChunkCallback>, Option<OutputChunkCallback>) =
-            match (on_output, output_gate.as_ref()) {
+            match (on_output, output_gate.0.as_ref()) {
                 (Some(cb), Some(gate)) => {
                     let ud = SendPtr(output_user_data);
                     let gate_out = Arc::clone(gate);
@@ -362,9 +372,7 @@ pub unsafe extern "C" fn nanocell_session_exec(
 
         // Drain any lingering background stream callbacks before returning so stack-allocated
         // `output_user_data` in the caller can never be accessed after return.
-        if let Some(gate) = output_gate {
-            gate.deactivate_and_wait();
-        }
+        drop(output_gate);
 
         let raw = exec_res?;
         let meta_json = serde_json::to_string(&raw.meta)

@@ -25,7 +25,7 @@
   - 新增 `crates/nanocell-os`，默认启用两套纯 Rust OS Sandbox 后端（`wasm-os` 与 `native`）：
     - **Wasm-Linux 后端（`wasm-os`）**：基于仓库唯一 `wasmtime 51` 运行时直接承载 `unkernel` Linux 微虚拟机，默认开启 Cranelift Guest JIT（`jit: true`），零 Node.js / JSPI 依赖；通过 9P2000.L 直连 `SharedVfs`/`PolicyVfs`、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 4 KiB 稀疏数据盘持久化、vsock `kwbox cmd` 宿主命令桥接，并采用外部按需 SHA-256 加载机制（绝不将 GPL-2.0 `unkernel.wasm` 打包进 MIT 发布二进制）。
     - **Native OS 后端（`native`）**：支持 Linux `bwrap`、macOS `seatbelt` 及零驱动用户态 Windows `AppContainer` + `Job Object` + NTFS ACL 隔离（无需管理员权限或内核驱动签名），配合增量 VFS 暂存同步与 `atomic` 快照回滚。
-  - 将 `nanocell-os` 懒加载集成至 `crates/nanocell-core`（`SessionConfig.os`、`ExecRuntime::Os`、`SessionExecRequest.fallback_to_os`、`NanocellSession::os_status` / `os_control` / `os_control_async`、`SessionExecMeta.escalated_from` / `signal`、`CoreError::os_unavailable` -> `OS_SANDBOX_UNAVAILABLE`），实现 POSIX-only 自动路由与升级前快照回滚（确保 Windows `AppContainer` 不劫持 Linux 脚本）。
+  - 将 `nanocell-os` 懒加载集成至 `crates/nanocell-core`（`SessionConfig.os`、`ExecRuntime::Os`、`SessionExecRequest.fallback_to_os`、`NanocellSession::os_status` / `os_control`、`SessionExecMeta.escalated_from` / `signal`、`CoreError::os_unavailable` -> `OS_SANDBOX_UNAVAILABLE`），实现 POSIX-only 自动路由与升级前快照回滚（确保 Windows `AppContainer` 不劫持 Linux 脚本）。
   - 全面对齐纯 Rust `nanocell-core` 与 C-ABI v4 `nanocell-ffi`（70 个导出符号）：补齐 `RuntimeConfig.totalMemoryLimitBytes` 与 `nanocell_runtime_stats`、`SessionConfig.env` 与 `timezone`、`nanocell_session_os_control`（`status`/`boot`/`stop`/`warmup`）、`nanocell_session_ptc_register_wasip3_{file,bytes}`、`nanocell_session_ptc_remove_tools` 的 WIT PTC 卸载字段（`witComponents`/`witNamespaces`/`clearAll`）以及 `nanocell_session_ptc_inspect` 全部 12 种查询动作（含 `full`、`includePreset`、`searchToolSchema`）。
 
 - **统一跨平台宿主存储目录规范（`NanocellStoragePaths`）、`NANOCELL_CACHE_DIR` 修复与用户自定义配置（`crates/nanocell-engine`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`、`@nanocell/runtime-wasm-os`）**：
@@ -76,7 +76,7 @@
 - **BM25 `search_tool` 与全量 PTC Tool Schema 导出（`crates/nanocell-core`、`crates/nanocell-napi`、`crates/nanocell-ffi`、`@nanocell/core`）**：
   - 新增字段加权 Okapi BM25 工具检索（`search_ptc_tools` / `render_ptc_search_results`，单次最多返回 8 条），在索引侧拼接 `<namespace>__<name>` 并支持下划线/驼峰/中文分词以及描述与参数 Schema 检索；面向 Agent 的文本返回采用独立紧凑格式，直接展示 `ptc.<ns>.<tool>(...)` 签名并展开 `enum`/`array` 类型（不向 Agent 暴露内部 `__` 前缀）。
   - 新增全量 PTC Tool Schema 导出（`export_ptc_tool_schemas` / `build_search_tool_schema` / `cell.ptc.schemas({ strict, includeSearchTool })` / `cell.ptc.searchToolSchema()`），忠实返回 `{ name, description, input_schema }`（含 `<namespace>__<name>` 与 `[PTC: ptc.<ns>.<tool>]` 调用提示），并让 `resolve_ptc_spec` 同时兼容 `<ns>.<tool>` 与 `<ns>__<tool>`。
-  - 在沙盒内 QuickJS（`.d.ts`）与 Monty（`.pyi`）同步暴露 `ptc.search(query, limit?, namespace?)`，在 `@nanocell/core` 暴露 `cell.ptc.search()` / `cell.ptc.renderSearch()`，并在 C-ABI v3 `nanocell_session_ptc_inspect` 新增 `search` / `renderSearch` / `schemas` 动作。
+  - 在沙盒内 QuickJS（`.d.ts`）与 Monty（`.pyi`）同步暴露 `ptc.search(query, limit?, namespace?)`，在 `@nanocell/core` 暴露 `cell.ptc.search()` / `cell.ptc.renderSearch()`，并在 C-ABI v4 `nanocell_session_ptc_inspect` 新增 `search` / `renderSearch` / `schemas` / `searchToolSchema` 动作。
 
 - **引擎原生 `timeout` 与 `sleep` 内建命令（`crates/nanocell-engine`）**：
   - 新增 `BinarySpec::TimeoutBuiltin`（`timeout`），基于 `lexopt` 解析 GNU coreutils 选项（`-s`/`--signal`、`-k`/`--kill-after`、`--preserve-status`、`--foreground`、`-v`/`--verbose`），支持 `0`/`inf` 禁用超时、VFS shebang 脚本调用，向嵌套子 Shell 及内置 QuickJS/Monty 桥接传递收紧后的截止时间并精确对齐 GNU 退出码（超时 `124`、`--preserve-status` 返回 `128+信号`、参数错误 `125`、命令不存在 `127`）。

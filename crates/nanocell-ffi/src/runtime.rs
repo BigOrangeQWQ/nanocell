@@ -175,6 +175,9 @@ pub unsafe extern "C" fn nanocell_runtime_register_wasip3_file(
         let rt = unsafe { &*runtime };
         let cmd_name = unsafe { str_from_raw(cmd_name_ptr, cmd_name_len) }?;
         let wasm_path = unsafe { str_from_raw(wasm_path_ptr, wasm_path_len) }?;
+        if wasm_path.trim().is_empty() {
+            return Err(CoreError::invalid_arg("wasmPath cannot be empty"));
+        }
         let opts = parse_register_wasip3_opts(opts_json_ptr, opts_json_len)?;
         let stats = rt
             .inner
@@ -212,6 +215,9 @@ pub unsafe extern "C" fn nanocell_runtime_register_wasip3_bytes(
         let rt = unsafe { &*runtime };
         let cmd_name = unsafe { str_from_raw(cmd_name_ptr, cmd_name_len) }?;
         let wasm_bytes = unsafe { bytes_from_raw(wasm_bytes_ptr, wasm_bytes_len) }?;
+        if wasm_bytes.is_empty() {
+            return Err(CoreError::invalid_arg("wasmBytes cannot be empty"));
+        }
         let opts = parse_register_wasip3_opts(opts_json_ptr, opts_json_len)?;
         let stats = rt
             .inner

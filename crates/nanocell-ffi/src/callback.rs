@@ -369,9 +369,9 @@ pub unsafe extern "C" fn nanocell_session_set_audit_handler(
             }
             None => (None, None),
         };
-        sess.inner.set_audit_handler(sink);
         let prev_gate = {
             let mut slot = sess.audit_gate.lock().unwrap_or_else(|e| e.into_inner());
+            sess.inner.set_audit_handler(sink);
             std::mem::replace(&mut *slot, new_gate)
         };
         if let Some(old) = prev_gate {
@@ -459,9 +459,9 @@ pub unsafe extern "C" fn nanocell_session_ptc_set_handler(
             }
             None => (None, None),
         };
-        sess.inner.set_ptc_handler(handler);
         let prev_gate = {
             let mut slot = sess.ptc_gate.lock().unwrap_or_else(|e| e.into_inner());
+            sess.inner.set_ptc_handler(handler);
             std::mem::replace(&mut *slot, new_gate)
         };
         if let Some(old) = prev_gate {
@@ -543,9 +543,9 @@ pub unsafe extern "C" fn nanocell_session_staged_set_handler(
             }
             None => (None, None),
         };
-        sess.inner.set_staged_handler(handler);
         let prev_gate = {
             let mut slot = sess.staged_gate.lock().unwrap_or_else(|e| e.into_inner());
+            sess.inner.set_staged_handler(handler);
             std::mem::replace(&mut *slot, new_gate)
         };
         if let Some(old) = prev_gate {
@@ -672,9 +672,9 @@ pub unsafe extern "C" fn nanocell_session_cli_set_handler(
                 None => (None, None),
             };
 
-        sess.inner.set_cli_handler_with_commands(commands, handler);
         let prev_gate = {
             let mut slot = sess.cli_gate.lock().unwrap_or_else(|e| e.into_inner());
+            sess.inner.set_cli_handler_with_commands(commands, handler);
             std::mem::replace(&mut *slot, new_gate)
         };
         if let Some(old) = prev_gate {

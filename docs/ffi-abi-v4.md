@@ -11,7 +11,7 @@ All domain terms follow [GLOSSARY.md](../GLOSSARY.md). Architectural rationales 
 ## 1. Design Principles & Handle Topology
 
 - **Flat handle graph**: Only three opaque owned handles exist across the C-ABI boundary: `NanocellRuntimeHandle`, `NanocellSessionHandle`, and `NanocellAbortHandle`. `NanocellSessionHandle` is the sole aggregate root for VFS state, mounts, overlays, snapshots, policies, tools, and the optional **OS Sandbox** (see [ADR 0001](./adr/0001-session-centric-ffi-aggregate.md)).
-- **Zero-copy binary hot paths + structured JSON control plane**: Binary payloads (`read`, `write`, `read_range`, `write_range`, `exec` stdin/stdout/stderr, raw WASI 0.3 `.wasm` bytes) pass as raw `(const uint8_t* ptr, size_t len)` slices and `NanocellBuffer` values. Structured configs, metadata, and discriminated operations use UTF-8 camelCase JSON (see [ADR 0002](./adr/0002-ffi-v2-abi-design-and-merge-rules.md) and [ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)).
+- **Zero-copy binary hot paths + structured JSON control plane**: Binary payloads (`read`, `write`, `read_range`, `write_range`, `exec` stdin/stdout/stderr, raw WASI 0.3 `.wasm` bytes) pass as raw `(const uint8_t* ptr, size_t len)` slices and `NanocellBuffer` values. Structured configs, metadata, and discriminated operations use UTF-8 camelCase JSON (except Anthropic/Claude-compatible tool schema & BM25 search payloads — `PtcToolSchemaEntry` and `PtcSearchMatch` — which intentionally use `snake_case` fields such as `input_schema`, `output_schema`, `tool_name`, `catalog_key`, `dispatch_name`, and `ptc_call`; see [ADR 0002](./adr/0002-ffi-v2-abi-design-and-merge-rules.md) and [ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)).
 - **Complete header documentation**: Every macro, bitmask flag, struct, callback typedef, and exported function in `nanocell_ffi.h` MUST carry full API documentation covering contract, buffer ownership, thread/reentrancy safety, and error semantics.
 - **Panic safety**: Every `extern "C"` export wraps execution in `catch_unwind` so Rust panics never unwind across FFI. Release builds keep `panic = "unwind"` to guarantee this invariant.
 
@@ -45,7 +45,7 @@ All fallible functions accept `NanocellBuffer* out_error` (nullable). `out_error
 }
 ```
 
-- `code`: POSIX `VfsErrorCode` (e.g. `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EINVAL`, `EACCES`, `EROFS`, `ENOSPC`, `ELOOP`, `ENAMETOOLONG`, `EFBIG`, `EIO`) or domain error code (`INVALID_ARG`, `POLICY_DENIED`, `NOT_SUPPORTED`, `OS_SANDBOX_UNAVAILABLE`, `RUNTIME_ERR`, `PANIC`).
+- `code`: POSIX `VfsErrorCode` (e.g. `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EINVAL`, `EACCES`, `EROFS`, `ENOSPC`, `ELOOP`, `ENAMETOOLONG`, `EFBIG`, `EIO` — note that `kind: "policy"` denials emit POSIX `EACCES` or `EROFS`) or domain error code (`INVALID_ARG`, `NOT_SUPPORTED`, `OS_SANDBOX_UNAVAILABLE`, `RUNTIME_ERR`, `PANIC`).
 - `kind`: `"vfs" | "policy" | "invalid_arg" | "not_supported" | "runtime" | "panic"`.
 - `syscall` and `path`: Present when applicable.
 
@@ -166,7 +166,7 @@ typedef void (*NanocellCliCallback)(
 | Function | Signature Summary | Notes |
 | :--- | :--- | :--- |
 | `nanocell_ffi_abi_version` | `() -> uint32_t` | Returns `4` |
-| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | Capability & build metadata JSON (`abiVersion`: `4`, `crateVersion`, `targetTriple`, `buildProfile`, `gitSha`, `runtimes`: `["ts","js","py","bash","os"]`, `ptc`, `binarySafePtc`, `witPtc`, `stagedExternalTools`, `networkPolicy`, `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`, `snapshots`, `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`, `customDevices: false`, `osSandbox`: `{ backends, nativeDriver, jit, hostShellBridge }`, and authoritative WASI `toolbox`) |
+| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | Capability & build metadata JSON (`abiVersion`: `4`, `crateVersion`, `targetTriple`, `buildProfile`, `gitSha?`, `runtimes`: `["ts","js","py","bash","os"]`, `ptc`, `binarySafePtc`, `witPtc`, `stagedExternalTools`, `networkPolicy`, `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`, `snapshots`, `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`, `customDevices: false`, `osSandbox`: `{ backends, nativeDriver, jit, hostShellBridge }`, and authoritative WASI `toolbox`) |
 | `nanocell_buffer_free` | `(NanocellBuffer buf) -> void` | Idempotent for empty buffers |
 | `nanocell_exec_output_free` | `(NanocellExecOutput out) -> void` | Frees all three `NanocellExecOutput` buffers |
 
@@ -177,8 +177,8 @@ typedef void (*NanocellCliCallback)(
 | `nanocell_runtime_create` | `(config_json, out_error) -> NanocellRuntimeHandle*` | See §4.1 `RuntimeConfig` (`wasmDir`, `aotCache`, `aotCacheDir`, `epochTickMs`, `totalMemoryLimitBytes`, `defaultMemoryLimitBytes`, `poolingAllocator`, `disabledWasm`, `workerThreads`, `stagingRoot`, `cleanStagingRootOnStart`) |
 | `nanocell_runtime_destroy` | `(runtime) -> void` | Caller must destroy all sessions first |
 | `nanocell_runtime_stats` | `(runtime, out_error) -> NanocellBuffer` | Returns **Elastic Memory Pool** `RuntimeStats` JSON (`{ totalMemoryLimitBytes, defaultMemoryLimitBytes, memoryUsedBytes }`) |
-| `nanocell_runtime_register_wasip3_file` | `(runtime, cmd_name, wasm_path, opts_json, out_error) -> NanocellBuffer` | Registers a WASI 0.3 CLI component (`wasi:cli/run` + `wasi:http/client`); `opts_json` supports `argvPrefix`, `componentName`, `aliases`; returns `AotLoadStats` JSON |
-| `nanocell_runtime_register_wasip3_bytes` | `(runtime, cmd_name, wasm_bytes, opts_json, out_error) -> NanocellBuffer` | Same as above from raw bytes; returns `AotLoadStats` JSON |
+| `nanocell_runtime_register_wasip3_file` | `(runtime, cmd_name, wasm_path, opts_json, out_error) -> NanocellBuffer` | Registers a WASI 0.3 CLI component (`wasi:cli/run` + `wasi:http/client`); rejects empty `wasm_path` with `NANOCELL_ERR_INVALID_ARG`; `opts_json` supports `argvPrefix`, `componentName`, `aliases`; returns `AotLoadStats` JSON |
+| `nanocell_runtime_register_wasip3_bytes` | `(runtime, cmd_name, wasm_bytes, opts_json, out_error) -> NanocellBuffer` | Same as above from raw bytes; rejects empty `wasm_bytes` with `NANOCELL_ERR_INVALID_ARG`; returns `AotLoadStats` JSON |
 | `nanocell_abort_create` | `(runtime) -> NanocellAbortHandle*` | Unified cancellation handle covering in-process scripts (QuickJS/Monty), Wasmtime Bash/WASI, and **OS Sandbox** executions |
 | `nanocell_abort_trigger` | `(abort) -> void` | Thread-safe; triggers in-process abort flag, Wasmtime epoch interrupt, and OS Sandbox termination |
 | `nanocell_abort_destroy` | `(abort) -> void` | Releases abort handle |
@@ -194,8 +194,8 @@ typedef void (*NanocellCliCallback)(
 | `nanocell_session_set_fs_policy` | `(session, policy_json, out_error) -> int32_t` | Hot-updates `FsPolicyConfig` (§4.3) + `/dev` device policy checker while preserving automatic `ro` rules on built-in virtual directories; empty slice resets to unrestricted `rw` |
 | `nanocell_session_set_network_policy` | `(session, policy_json, out_error) -> int32_t` | Hot-updates outbound `NetworkPolicy` (§4.4) across both Core Sandbox and OS Sandbox; non-empty JSON required (pass `"{}"` to reset to defaults) |
 | `nanocell_session_set_audit_handler` | `(session, callback, user_data) -> int32_t` | Installs/clears real-time JSON audit sink (see §4.9 `SessionAuditEvent`) |
-| `nanocell_session_list_commands` | `(session, out_error) -> NanocellBuffer` | Sorted JSON array of all commands visible in `/usr/bin` (WASI toolbox + dynamic WASI 0.3 plugins + native shell interpreters + registered **Shell Commands** + lazy Linux distro commands when a POSIX OS Sandbox is enabled) |
-| `nanocell_session_os_control` | `(session, req_json, out_error) -> NanocellBuffer` | Controls or queries the session's **OS Sandbox** (`{ action: "status" \| "boot" \| "stop" \| "warmup" }`; empty slice defaults to `"status"`). Returns `OsSandboxStatus` JSON (§4.5) |
+| `nanocell_session_list_commands` | `(session, out_error) -> NanocellBuffer` | Sorted JSON array of all commands visible in `/usr/bin` (WASI toolbox + dynamic WASI 0.3 plugins + native shell interpreters + registered **Shell Commands** + lazy Linux distro commands when the **Wasm-Linux Backend** (`wasm-os`) is enabled) |
+| `nanocell_session_os_control` | `(session, req_json, out_error) -> NanocellBuffer` | Controls or queries the session's **OS Sandbox** (`{ action: "status" \| "boot" \| "stop" \| "warmup" }`; empty slice `req_json_len == 0` defaults to `"status"`, whereas `"{}"` missing `action` returns `NANOCELL_ERR_INVALID_ARG`). Returns `OsSandboxStatus` JSON (§4.5) |
 
 ### 3.4 Execution (1)
 
@@ -264,9 +264,9 @@ All VFS functions resolve relative paths against `session.workDir` and take `uin
 - `nanocell_cli_reply_set(reply_sink, exit_code, stdout_ptr, stdout_len, stderr_ptr, stderr_len) -> void` (leaving `reply_sink` unset signals unhandled → Bash POSIX `127`)
 
 **PTC Tools & WIT PTC Tools (7)**:
-- `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t` (`{ mode?: "upsert"|"replace" (default "upsert"), parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools?: <any supported JSON/MCP/OpenAI/Anthropic/Nanocell payload> }`)
-- `nanocell_session_ptc_register_wasip3_file(session, wasm_path, opts_json, out_error) -> NanocellBuffer` (loads and reflects a WASI 0.3 `.wasm` **WIT PTC Tool** component file; `opts_json`: `{ componentName?, namespace?, interfaceFilter?, witSource?, preset?, maxBinaryInputBytes? }`; returns `{ tools: PtcToolSpec[], stats: AotLoadStats }`)
-- `nanocell_session_ptc_register_wasip3_bytes(session, wasm_bytes, opts_json, out_error) -> NanocellBuffer` (same as above from raw bytes)
+- `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t` (`{ mode?: "upsert"|"replace" (default "upsert"), parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools?: <any supported JSON/MCP/OpenAI/Anthropic/Nanocell payload> }`; manages host-callback PTC specs only and leaves registered **WIT PTC Tools** intact)
+- `nanocell_session_ptc_register_wasip3_file(session, wasm_path, opts_json, out_error) -> NanocellBuffer` (loads and reflects a WASI 0.3 `.wasm` **WIT PTC Tool** component file; rejects empty `wasm_path` with `NANOCELL_ERR_INVALID_ARG`; `opts_json`: `{ componentName? (default "wit-component"), namespace?, interfaceFilter?, witSource?, preset?, maxBinaryInputBytes? }`; returns `{ tools: PtcToolSpec[], stats: AotLoadStats }`)
+- `nanocell_session_ptc_register_wasip3_bytes(session, wasm_bytes, opts_json, out_error) -> NanocellBuffer` (same as above from raw bytes; rejects empty `wasm_bytes` with `NANOCELL_ERR_INVALID_ARG`)
 - `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t` (`{ names?: string[], namespaces?: string[], witComponents?: string[], witNamespaces?: string[], clearAll?: bool, resetUsage?: bool }`; `clearAll: true` clears both host PTC tools and **WIT PTC Tools**)
 - `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer` (`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot"|"search"|"renderSearch"|"schemas"|"searchToolSchema", namespace?: string, language?: "ts"|"py", full?: bool, query?: string, limit?: usize, includePreset?: bool, format?: "agent"|"ts"|"py", strict?: bool, includeSearchTool?: bool }`)
 - `nanocell_session_ptc_restore_usage(session, snapshot_json, out_error) -> int32_t` (restores a `PtcUsageSnapshot` JSON previously exported by `ptc_inspect` `action: "usageSnapshot"`)
@@ -400,7 +400,8 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 }
 ```
 
-- Enforced across Core Sandbox (`fetch`, `curl`/`wget`/`xh`, Python `http.client`/`urllib`/`requests`, WASI 0.3 plugins) AND **Wasm-Linux Backend** guest IPv4 networking (SLiRP NAT); on the **Native OS Backend**, `allowNetwork: false` disables OS-level networking (`--unshare-net` on Linux, Seatbelt network deny on macOS, omitted `internetClient` capability on Windows AppContainer).
+- Enforced across Core Sandbox (`fetch`, `curl`/`wget`/`xh`, Python `http.client`/`urllib`/`requests`, WASI 0.3 plugins) AND **Wasm-Linux Backend** guest IPv4 networking (SLiRP NAT).
+- On the **Native OS Backend**, network enforcement is intentionally coarse-grained at OS isolation boundaries: `allowNetwork: false` (or `defaultDeny: true` with both `allowDomains` and `allowCidrs` empty) fails closed by disabling OS-level networking (`--unshare-net` on Linux, Seatbelt network deny on macOS, omitted `internetClient` capability on Windows AppContainer); on Windows AppContainer, `blockPrivateNetworks: true` also omits the `privateNetworkClientServer` capability. Fine-grained per-domain, per-CIDR, or HTTP proxy filtering requires **Core Sandbox** or the **Wasm-Linux Backend** (`wasm-os`).
 - Evaluation order (highest to lowest): `allowNetwork == false` → `denyDomains`/`denyCidrs` → `allowDomains`/`allowCidrs` → `blockPrivateNetworks` → `defaultDeny`.
 - Passing `policy_json_len == 0` to `nanocell_session_set_network_policy` returns `NANOCELL_ERR_INVALID_ARG`; pass `"{}"` to reset to defaults.
 
@@ -445,6 +446,12 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
   - `"wasm-os"` (default): Portable pure-Rust **Wasm-Linux Backend** running a real Linux micro-VM (`unkernel`) on Wasmtime 51 with Cranelift guest JIT enabled by default (`jit: true`), direct 9P2000.L over Nanocell's `SharedVfs`/`PolicyVfs`, SLiRP NAT over `NetworkPolicy`, compact SQLite sparse persistent disk (`persist`), and `kwbox cmd` host command bridge. External `unkernel.wasm` (GPL-2.0-only) and Linux rootfs images are never bundled into MIT release binaries; load from local `bundlePath`/`distroPath` (`offline: true`) or let Nanocell download on demand with SHA-256 verification into `<cacheDir>/os-images`.
   - `"native"`: Host-process **Native OS Backend** — Linux `bwrap`, macOS `seatbelt` (`/usr/bin/sandbox-exec`), or zero-driver user-mode Windows `AppContainer` + `Job Object` + NTFS ACL (no admin privileges or signed kernel driver required).
   - `"auto"`: Selects `native` on Linux/macOS (falling back to `wasm-os`), and selects `wasm-os` on Windows so POSIX/Linux workloads remain portable by default.
+- **Configuration validation & backend-specific fields**:
+  - `mountPath`: defaults to `"/work"`; `mountPath: "/"` is rejected eagerly at `nanocell_session_create` with `NANOCELL_ERR_INVALID_ARG`.
+  - `wasmOs.memoryMib`: guest RAM in MiB (`48..=2048`, default `256`), validated eagerly at `nanocell_session_create`.
+  - `wasmOs.cpus`: virtual CPU count (`1..=16`, default `1`), validated eagerly at `nanocell_session_create`.
+  - `wasmOs.persist`: `bool | string | null` (`true` / omitted enables default per-distro SQLite sparse disk under `<dataDir>/os`, `false` disables persistence, and a non-empty string opens that explicit disk path — returning an error if unusable instead of silently falling back).
+  - `native.maxProcesses` & `native.memoryLimitBytes`: enforced on Windows via Job Object limits; ignored on Unix (`bwrap` / `seatbelt`).
 - **POSIX auto-routing safety**: Automatic Core → OS routing and escalation ONLY engage when the resolved OS backend is POSIX-compatible (`wasm-os`, `bwrap`, or `seatbelt`). Windows `AppContainer` (`driver: "appcontainer"`) executes explicit `runtime: "os"` / `#!os` commands and never intercepts POSIX Bash/JS/Python scripts.
 - **`nanocell_session_os_control` response (`OsSandboxStatus`)**:
 
@@ -484,7 +491,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 - `stdoutTruncated`, `stderrTruncated`, `timedOut`, `aborted`, `durationMs`
 - `peakOpenHandles`, `leakedHandlesAfterTeardown`
 - `networkBlockedCount`, `networkBlockedTargets`
-- `escalationHint` (optional structured Core → OS diagnostic string)
+- `escalationHint` (optional structured Core → OS diagnostic string: `"command-not-found" | "interpreter-unsupported" | "tool-unsupported" | "quickjs-unsupported" | "monty-unsupported"`)
 - `escalatedFrom` (optional `"bash" | "ts" | "js" | "py"` present when execution automatically escalated to **OS Sandbox**)
 - `signal` (optional POSIX termination signal number from **OS Sandbox**)
 
@@ -492,7 +499,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 
 | `kind` | Required Fields | Optional Fields | Behavior |
 | :--- | :--- | :--- | :--- |
-| `"host"` | `hostDir`, `guestPath` | `mode` (`"cow"` default or `"ro"`), `upperDbFilename`, `quota`, `validateWindowsFilenames` | Attaches a **Host Mount**; `cow` supports **Overlay** diff/commit/discard |
+| `"host"` | `hostDir`, `guestPath` | `mode` (`"cow"` default or `"ro"`), `upperDbFilename`, `quota`, `validateWindowsFilenames` (defaults to `true` on Windows, `false` on Unix) | Attaches a **Host Mount**; `cow` supports **Overlay** diff/commit/discard |
 | `"memory"` | `guestPath` | `quota`, `excludeFromDiff` (default `false`) | Attaches an ephemeral **Memory Mount** (inherits session `quota`; set `excludeFromDiff: true` for `tmpfs` semantics) |
 | `"alias"` | `guestPath`, `targetGuestPath` | — | Attaches an **Alias Mount** sharing the exact underlying **Host Mount** instance |
 | `"virtualFiles"` | `guestPath`, `files` (`Record<relPath, string>`) | `mode` (default `0o644`) | Attaches a read-only **Virtual Mount** excluded from snapshots, diffs, revisions, and GC |
@@ -558,6 +565,9 @@ Reserved mount targets (`"/"`, `"/dev"`, `"/dev/*"`) are unconditionally rejecte
 | `GcResult` | `vfs_gc` | `{ "removedBlobs", "freedBytes" }` |
 | `AotLoadStats` | `runtime_register_wasip3_{file,bytes}` | `{ "name", "wasmBytes", "cwasmBytes", "cacheHit", "compileMs", "loadMs" }` |
 | `WitPtcRegisterResult` | `session_ptc_register_wasip3_{file,bytes}` | `{ "tools": PtcToolSpec[], "stats": AotLoadStats }` |
+| `PtcToolSpec` | `ptc_inspect` (`listSpecs`), `WitPtcRegisterResult.tools[]` | `{ "name", "namespace"?, "namespaceDescription"?, "description", "parametersSchema", "outputSchema"?, "returnsBinary", "maxBinaryInputBytes"?, "preset" }` *(camelCase)* |
+| `PtcSearchMatch` | `ptc_inspect` (`search`) | `{ "name", "ptc_call", "description", "input_schema", "output_schema"?, "namespace", "tool_name", "catalog_key", "dispatch_name", "preset", "score" }` *(snake_case)* |
+| `PtcToolSchemaEntry` | `ptc_inspect` (`schemas`, `searchToolSchema`) | `{ "name", "description", "input_schema", "output_schema"?, "namespace"?, "tool_name"?, "catalog_key"?, "dispatch_name"?, "preset"? }` *(snake_case; optional metadata omitted when `strict: true`)* |
 | `PtcUsageSnapshot` | `ptc_inspect` (`usageSnapshot`), `ptc_restore_usage` | `{ "seq", "entries": Record<catalogKey, { "totalCalls", "recentEma", "lastSeq" }> }` |
 
 ---
