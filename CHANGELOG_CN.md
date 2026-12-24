@@ -53,6 +53,13 @@
   - 冷命名空间不再输出冗长空壳代码块，改为每命名空间 1 行的紧凑目录（包含工具数、描述、前 6 个工具名预览 `PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6`、桩文件路径及 `ptc.search()` / `ptc.list()` 引导提示），并在 `index.d.ts` / `__init__.pyi` 补齐 `ptc.search(...)` 声明。
   - 改进调用热度算法：PTC 循环内连续重复调用同一工具不再推进 `seq` 或洗掉其他工具的新近度；评分改为新鲜度 + 对数压缩 EMA + 对数频次并采用两轮公平分配（每个活跃命名空间先保底 1 个）；同一命名空间内按注册顺序稳定输出以保护 LLM Prompt Cache。
 
+### Fixed
+
+- **为 OS Sandbox 持久化数据盘改用紧凑 SQLite 稀疏块存储，消除 4 GiB 原始镜像物理分配（`@nanocell/runtime-wasm-os`）**：
+  - 基于 Node.js 24 内置 `node:sqlite`（`DatabaseSync`）与 `unkernel` 原生 `CowDisk` + `ZeroBase`（支持 `F_FLUSH | F_DISCARD | F_WRITE_ZEROES`），新增 `SqliteOverlayStore`、`SqliteCowDisk`、`openCompactDataDisk()`、`seedCompactDataDisk()` 与 `isSqliteFile()`。
+  - 在 `WasmOsRuntime` 中替换原有的 `createImageFromKwsparse()` 4 GiB 原始镜像创建逻辑：新建持久化数据盘（`<distro>-data.img`）在 Windows NTFS / exFAT / FAT32、macOS 与 Linux 上仅占约 2.4 MiB 实际磁盘空间（不再触发 4 GiB 物理零填充或拷贝膨胀），支持 `DISCARD`/TRIM 通过 `PRAGMA incremental_vacuum` 回收空间，并在 `WasmOsRuntime.stop()` 时刷盘、checkpoint WAL 并关闭句柄。
+  - 通过检测 SQLite 文件头自动识别历史 4 GiB 原始 ext4 `*-data.img` 文件并平滑回退到 `unkernel` 的 `openDisk()`，完全兼容旧数据盘。
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:
