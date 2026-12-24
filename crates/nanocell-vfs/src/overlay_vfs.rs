@@ -123,6 +123,22 @@ fn lexical_resolve(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
+fn lexical_resolve_abs(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
 struct TreeSummaryEntry {
     file_type: FileType,
     size: u64,
@@ -262,8 +278,92 @@ impl OverlayVfs {
                 }
                 Ok(())
             }
-            Err(_) => Ok(()), // Ignore ENOENT for dangling symlinks
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
         }
+    }
+
+    /// Verify that the deepest existing ancestor directory of `host_path` stays inside
+    /// `self.lower_dir_real` so an intermediate host symlink cannot escape `lower_dir`.
+    fn assert_lower_ancestors_inside_root(
+        &self,
+        host_path: &Path,
+        vfs_path: &str,
+    ) -> VfsResult<()> {
+        let mut cur = host_path.parent();
+        while let Some(dir) = cur {
+            if dir == self.lower_dir_real {
+                return Ok(());
+            }
+            match fs::canonicalize(dir) {
+                Ok(real) => {
+                    if !path_starts_with_root(&real, &self.lower_dir_real) {
+                        return Err(VfsError::new(
+                            VfsErrorCode::Eacces,
+                            "host symlink escapes lowerDir boundary",
+                        )
+                        .with_path(vfs_path));
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    cur = dir.parent();
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate that a symlink target created in the upper layer stays strictly inside
+    /// `self.lower_dir_real` before materializing it onto the real host filesystem.
+    fn validate_commit_symlink_target(&self, vfs_path: &str, target: &str) -> VfsResult<()> {
+        let raw_target = Path::new(target);
+        if raw_target.is_absolute() {
+            let resolved = lexical_resolve_abs(raw_target);
+            if !path_starts_with_root(&resolved, &self.lower_dir_real) {
+                return Err(VfsError::new(
+                    VfsErrorCode::Eacces,
+                    format!("symlink target '{target}' escapes lowerDir boundary"),
+                )
+                .with_path(vfs_path)
+                .with_syscall("commitToHost"));
+            }
+            return Ok(());
+        }
+
+        let parent_vfs = dirname(vfs_path)?;
+        let mut depth: isize = if parent_vfs == "/" {
+            0
+        } else {
+            split_path(&parent_vfs)?.len() as isize
+        };
+        for comp in raw_target.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(VfsError::new(
+                            VfsErrorCode::Eacces,
+                            format!("symlink target '{target}' escapes lowerDir boundary"),
+                        )
+                        .with_path(vfs_path)
+                        .with_syscall("commitToHost"));
+                    }
+                }
+                Component::Normal(_) => depth += 1,
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(VfsError::new(
+                        VfsErrorCode::Eacces,
+                        format!("symlink target '{target}' escapes lowerDir boundary"),
+                    )
+                    .with_path(vfs_path)
+                    .with_syscall("commitToHost"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn is_hidden_in_lower(&self, norm_path: &str) -> VfsResult<bool> {
@@ -309,6 +409,7 @@ impl OverlayVfs {
             return Ok(None);
         }
         let host_path = self.to_lower_path(norm_path)?;
+        self.assert_lower_ancestors_inside_root(&host_path, norm_path)?;
         match fs::symlink_metadata(&host_path) {
             Ok(lst) => {
                 if !is_supported_host_meta(&lst) {
@@ -861,6 +962,7 @@ impl OverlayVfs {
         });
         for w in &whiteouts {
             let host_path = self.to_lower_path(&w.path)?;
+            self.assert_lower_ancestors_inside_root(&host_path, &w.path)?;
             match w.kind {
                 WhiteoutKind::Whiteout => {
                     if upper_set.contains(&w.path) {
@@ -916,6 +1018,7 @@ impl OverlayVfs {
         });
         for (vfs_path, file_type) in &upper_entries {
             let host_path = self.to_lower_path(vfs_path)?;
+            self.assert_lower_ancestors_inside_root(&host_path, vfs_path)?;
             let existing_meta = fs::symlink_metadata(&host_path).ok();
             match file_type {
                 FileType::Dir => match existing_meta {
@@ -934,6 +1037,7 @@ impl OverlayVfs {
                 },
                 FileType::Symlink => {
                     let target = self.upper.readlink(vfs_path)?;
+                    self.validate_commit_symlink_target(vfs_path, &target)?;
                     if let Some(meta) = &existing_meta {
                         if meta.file_type().is_symlink()
                             && fs::read_link(&host_path)
@@ -966,6 +1070,8 @@ impl OverlayVfs {
                     if let Some(meta) = &existing_meta {
                         if meta.is_dir() {
                             fs::remove_dir_all(&host_path)?;
+                        } else if meta.file_type().is_symlink() {
+                            fs::remove_file(&host_path)?;
                         }
                     } else if let Some(parent) = host_path.parent() {
                         fs::create_dir_all(parent)?;
@@ -975,7 +1081,8 @@ impl OverlayVfs {
                     #[cfg(unix)]
                     {
                         let st = self.upper.stat(vfs_path)?;
-                        let _ = fs::set_permissions(&host_path, fs::Permissions::from_mode(st.mode));
+                        let safe_mode = st.mode & 0o0777;
+                        let _ = fs::set_permissions(&host_path, fs::Permissions::from_mode(safe_mode));
                     }
                     if existing_meta.is_some() {
                         modified += 1;

@@ -103,12 +103,19 @@ describe('XDG Base Directory layout & config.toml CLI startup', () => {
       expect(resolveNanocellConfigPath(undefined, workDir)).toBe(envCfg);
       delete process.env.NANOCELL_CONFIG;
 
-      // 3. ./nanocell.toml wins over $XDG_CONFIG_HOME/nanocell/config.toml
-      expect(resolveNanocellConfigPath(undefined, workDir)).toBe(localCfg);
+      // 3. Untrusted ./nanocell.toml in cwd is NOT auto-loaded by default (falls through to user config)
+      expect(resolveNanocellConfigPath(undefined, workDir)).toBe(userCfg);
+
+      // 3b. Opting into local config (`allowLocalConfig: true`) resolves ./nanocell.toml ahead of user config
+      expect(resolveNanocellConfigPath(undefined, workDir, { allowLocalConfig: true })).toBe(
+        localCfg
+      );
 
       // 4. Removing ./nanocell.toml falls back to $XDG_CONFIG_HOME/nanocell/config.toml
       fs.rmSync(localCfg);
-      expect(resolveNanocellConfigPath(undefined, workDir)).toBe(userCfg);
+      expect(resolveNanocellConfigPath(undefined, workDir, { allowLocalConfig: true })).toBe(
+        userCfg
+      );
 
       // 5. Removing user config returns null
       fs.rmSync(userCfg);

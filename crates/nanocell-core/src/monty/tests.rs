@@ -375,6 +375,10 @@ except requests.HTTPError as e:
         Arc::clone(&vfs),
         MontyExecOptions {
             allow_network: true,
+            network_policy: Some(Arc::new(NetworkPolicy {
+                block_private_networks: false,
+                ..NetworkPolicy::default()
+            })),
             ..MontyExecOptions::default()
         },
     )
@@ -1023,6 +1027,10 @@ conn.close()
                 "hello".to_string(),
             ],
             allow_network: true,
+            network_policy: Some(Arc::new(NetworkPolicy {
+                block_private_networks: false,
+                ..NetworkPolicy::default()
+            })),
             ..MontyExecOptions::default()
         },
     )
@@ -1429,6 +1437,10 @@ conn.close()
         Arc::clone(&vfs),
         MontyExecOptions {
             allow_network: true,
+            network_policy: Some(Arc::new(NetworkPolicy {
+                block_private_networks: false,
+                ..NetworkPolicy::default()
+            })),
             ..MontyExecOptions::default()
         },
     )

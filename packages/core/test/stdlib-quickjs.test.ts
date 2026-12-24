@@ -374,7 +374,9 @@ try {
 assert.equal(caughtAxiosErr, true);
 
 return 'ok';
-`);
+`,
+          { networkPolicy: { blockPrivateNetworks: false } }
+        );
         expect(res.exitCode, res.error ?? res.stderr).toBe(0);
         expect(res.value).toBe('ok');
 

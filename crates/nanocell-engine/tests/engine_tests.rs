@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use nanocell_engine::{
     EngineOptions, ExecOptions, HostCommandHandler, HostCommandResponse, NanocellEngine,
-    RegisterWasmOptions, SharedVfs, align_utf8_boundary,
+    NetworkPolicy, RegisterWasmOptions, SharedVfs, align_utf8_boundary,
 };
 use nanocell_vfs::{
     DefaultDevicesOptions, FsAccessLevel, FsPolicyRule, PolicyVfs, PolicyVfsOptions, SqliteVfs,
@@ -1033,6 +1033,10 @@ async fn curl_wasm_http_and_network_policy_and_fallback_diagnostics() {
             &script,
             ExecOptions {
                 cwd: "/work".to_string(),
+                network_policy: Some(Arc::new(NetworkPolicy {
+                    block_private_networks: false,
+                    ..NetworkPolicy::default()
+                })),
                 timeout_ms: Some(15_000),
                 ..Default::default()
             },
@@ -1558,6 +1562,19 @@ async fn register_wasip3_supports_wasi_http_aliases_and_rejects_core_modules() {
                 argv_prefix: None,
                 component_name: Some("custom-http-cli".to_string()),
                 aliases: vec!["my-fetch-alias".to_string()],
+                allow_network: None,
+            },
+        )
+        .unwrap();
+    engine
+        .register_wasip3_file(
+            "my-fetch-offline",
+            &curl_path,
+            RegisterWasmOptions {
+                argv_prefix: Some(vec!["curl".to_string()]),
+                component_name: Some("custom-offline-cli".to_string()),
+                aliases: vec![],
+                allow_network: Some(false),
             },
         )
         .unwrap();
@@ -1587,6 +1604,10 @@ async fn register_wasip3_supports_wasi_http_aliases_and_rejects_core_modules() {
             &format!("my-fetch -s http://{addr}/a && my-fetch-alias -s http://{addr}/b"),
             ExecOptions {
                 allow_network: true,
+                network_policy: Some(Arc::new(NetworkPolicy {
+                    block_private_networks: false,
+                    ..NetworkPolicy::default()
+                })),
                 timeout_ms: Some(10_000),
                 ..Default::default()
             },
@@ -1611,6 +1632,26 @@ async fn register_wasip3_supports_wasi_http_aliases_and_rejects_core_modules() {
         .unwrap();
     assert_ne!(blocked.exit_code, 0);
     assert!(blocked.network_blocked_count >= 1);
+
+    // 4. Per-component `allow_network: Some(false)` blocks HTTP even when session allows loopback
+    let comp_blocked = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            &format!("my-fetch-offline -s http://{addr}/denied"),
+            ExecOptions {
+                allow_network: true,
+                network_policy: Some(Arc::new(NetworkPolicy {
+                    block_private_networks: false,
+                    ..NetworkPolicy::default()
+                })),
+                timeout_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(comp_blocked.exit_code, 0);
+    assert!(comp_blocked.network_blocked_count >= 1);
 
     server.abort();
 }

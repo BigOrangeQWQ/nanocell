@@ -734,7 +734,9 @@ totals
       });
 
       // Normal HTTP GET stays completely in Core Sandbox (0 OS calls!)
-      const okCurl = await cell.exec(`curl -s http://127.0.0.1:${port}/ping`);
+      const okCurl = await cell.exec(`curl -s http://127.0.0.1:${port}/ping`, {
+        networkPolicy: { blockPrivateNetworks: false },
+      });
       expect(okCurl.runtime).toBe('bash');
       expect(okCurl.exitCode).toBe(0);
       expect(okCurl.stdout).toBe('HELLO_CORE_CURL:GET:/ping\n');

@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -16,7 +15,7 @@ import type {
 } from '../os-sandbox-loader.js';
 import { HostCommandBridge } from './command-bridge.js';
 import { runOsSandboxSubprocess } from './subprocess-runner.js';
-import { VfsStageMirror, deriveHostPolicyPaths } from './vfs-sync.js';
+import { VfsStageMirror, deriveHostPolicyPaths, mapHostPathToGuest } from './vfs-sync.js';
 
 export type OsSandboxDriver = 'bwrap' | 'seatbelt';
 
@@ -108,6 +107,26 @@ function expandMacPathVariants(p: string): string[] {
   return Array.from(out);
 }
 
+const SEATBELT_BASE_MACH_SERVICES = [
+  'com.apple.system.logger',
+  'com.apple.system.opendirectoryd.libinfo',
+  'com.apple.system.notification_center',
+  'com.apple.cfprefsd.daemon',
+  'com.apple.cfprefsd.agent',
+  'com.apple.CoreServices.coreservicesd',
+  'com.apple.FSEvents',
+] as const;
+
+const SEATBELT_NETWORK_MACH_SERVICES = [
+  'com.apple.dnssd.service',
+  'com.apple.SystemConfiguration.DNSConfiguration',
+  'com.apple.SystemConfiguration.configd',
+  'com.apple.SecurityServer',
+  'com.apple.trustd.agent',
+  'com.apple.ocspd',
+  'com.apple.networkd',
+] as const;
+
 /**
  * Build a deny-by-default macOS Seatbelt SBPL (`sandbox-exec`) profile.
  *
@@ -122,8 +141,12 @@ export function buildSeatbeltProfile(spec: SeatbeltProfileSpec): string {
     '(allow process*)',
     '(allow signal (target self))',
     '(allow sysctl-read)',
-    '(allow mach-lookup)',
-    '(allow ipc-posix-shm*)',
+    '(allow mach-lookup',
+    ...SEATBELT_BASE_MACH_SERVICES.map((svc) => `  (global-name "${svc}")`),
+    ...(spec.network
+      ? SEATBELT_NETWORK_MACH_SERVICES.map((svc) => `  (global-name "${svc}")`)
+      : []),
+    ')',
     '(allow file-read-metadata)',
     '(allow file-map-executable)',
   ];
@@ -199,7 +222,7 @@ export function buildSeatbeltProfile(spec: SeatbeltProfileSpec): string {
 
   // Explicit deny paths placed LAST so they always override broader allow rules
   if (spec.denyPaths && spec.denyPaths.length > 0) {
-    lines.push('(deny file-read* file-write*');
+    lines.push('(deny file-read* file-read-metadata file-write*');
     for (const p of spec.denyPaths) {
       for (const v of expandMacPathVariants(p)) {
         lines.push(`  (subpath "${sbplEscape(v)}")`);
@@ -263,17 +286,19 @@ export function buildBwrapArgs(spec: BwrapArgsSpec): string[] {
   args.push(spec.workDirReadOnly ? '--ro-bind' : '--bind', spec.hostWorkDir, spec.mountPath);
 
   for (const p of spec.readOnlyPaths ?? []) {
-    args.push('--ro-bind-try', p, p);
+    const guestPath = mapHostPathToGuest(p, spec.hostWorkDir, spec.mountPath);
+    args.push('--ro-bind-try', p, guestPath);
   }
   for (const p of spec.writablePaths ?? []) {
-    args.push('--bind-try', p, p);
+    const guestPath = mapHostPathToGuest(p, spec.hostWorkDir, spec.mountPath);
+    args.push('--bind-try', p, guestPath);
   }
 
   if (spec.bridgeDir) {
     args.push('--ro-bind', spec.bridgeDir, spec.bridgeDir);
   }
 
-  // Mask denied paths (files -> /dev/null, directories -> empty tmpfs)
+  // Mask denied paths at their guest mount destination (files -> /dev/null, directories -> empty tmpfs)
   for (const denyPath of spec.denyPaths ?? []) {
     let isDir = false;
     try {
@@ -281,10 +306,11 @@ export function buildBwrapArgs(spec: BwrapArgsSpec): string[] {
     } catch {
       isDir = false;
     }
+    const guestDeny = mapHostPathToGuest(denyPath, spec.hostWorkDir, spec.mountPath);
     if (isDir) {
-      args.push('--tmpfs', denyPath);
+      args.push('--tmpfs', guestDeny);
     } else {
-      args.push('--ro-bind', '/dev/null', denyPath);
+      args.push('--ro-bind', '/dev/null', guestDeny);
     }
   }
 
@@ -300,6 +326,7 @@ export function buildBwrapArgs(spec: BwrapArgsSpec): string[] {
 }
 
 function isExecutableAvailable(cmd: string): boolean {
+  if (!cmd || cmd.includes('\0')) return false;
   if (cmd.includes('/')) {
     try {
       fs.accessSync(cmd, fs.constants.X_OK);
@@ -308,10 +335,20 @@ function isExecutableAvailable(cmd: string): boolean {
       return false;
     }
   }
-  const res = spawnSync('/bin/sh', ['-c', `command -v "${cmd}" >/dev/null 2>&1`], {
-    stdio: 'ignore',
-  });
-  return res.status === 0;
+  const pathEnv = process.env.PATH ?? '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    try {
+      const candidate = path.join(dir, cmd);
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        return true;
+      }
+    } catch {
+      // continue scanning PATH
+    }
+  }
+  return false;
 }
 
 /**

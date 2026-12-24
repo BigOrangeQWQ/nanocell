@@ -687,20 +687,24 @@ describe('Core Sandbox wget', () => {
     const port = (server.address() as { port: number }).port;
     const base = `http://127.0.0.1:${port}`;
     const cell = createNanocell();
+    const loopbackOpts = {
+      runtime: 'bash' as const,
+      networkPolicy: { blockPrivateNetworks: false },
+    };
     try {
-      const first = await cell.exec(`cd /work && wget -q ${base}/a/file.txt?x=1 && cat file.txt`, { runtime: 'bash' });
+      const first = await cell.exec(`cd /work && wget -q ${base}/a/file.txt?x=1 && cat file.txt`, loopbackOpts);
       expect(first.stdout).toBe('GET:/a/file.txt?x=1\n');
-      const again = await cell.exec(`cd /work && wget -q ${base}/a/file.txt && cat file.txt.1`, { runtime: 'bash' });
+      const again = await cell.exec(`cd /work && wget -q ${base}/a/file.txt && cat file.txt.1`, loopbackOpts);
       expect(again.stdout).toBe('GET:/a/file.txt\n');
-      const nc = await cell.exec(`cd /work && wget -nc ${base}/a/file.txt`, { runtime: 'bash' });
+      const nc = await cell.exec(`cd /work && wget -nc ${base}/a/file.txt`, loopbackOpts);
       expect(nc.stderr).toContain('already there');
-      expect((await cell.exec(`wget -qO- ${base}/root`, { runtime: 'bash' })).stdout).toBe('GET:/root\n');
-      const post = await cell.exec(`wget -qO- --header='X-T: 1' --post-data='a=b' ${base}/p`, { runtime: 'bash' });
+      expect((await cell.exec(`wget -qO- ${base}/root`, loopbackOpts)).stdout).toBe('GET:/root\n');
+      const post = await cell.exec(`wget -qO- --header='X-T: 1' --post-data='a=b' ${base}/p`, loopbackOpts);
       expect(post.stdout).toBe('POST:a=b:1');
-      const missing = await cell.exec(`cd /work && wget ${base}/missing; echo "rc=$?"; ls missing 2>&1`, { runtime: 'bash' });
+      const missing = await cell.exec(`cd /work && wget ${base}/missing; echo "rc=$?"; ls missing 2>&1`, loopbackOpts);
       expect(missing.stdout).toContain('rc=8');
       expect(missing.stderr).toContain('404: Not Found');
-      const dir = await cell.exec(`wget -q -P /work/dl ${base}/x/y.bin && cat /work/dl/y.bin`, { runtime: 'bash' });
+      const dir = await cell.exec(`wget -q -P /work/dl ${base}/x/y.bin && cat /work/dl/y.bin`, loopbackOpts);
       expect(dir.stdout).toBe('GET:/x/y.bin\n');
     } finally {
       await cell.dispose?.();
@@ -1187,7 +1191,7 @@ ptc.all()
 const f = await fetch('${baseUrl}/f', { headers: { 'x-from': 'core-fetch' } }).then(r => r.json());
 const a = await axios.post('${baseUrl}/a', { ok: true }, { headers: { 'x-from': 'core-axios' } });
 console.log(JSON.stringify({ f: f.header, a: a.data.header, body: JSON.parse(a.data.body) }));"`,
-          { runtime: 'bash', allowNetwork: true }
+          { runtime: 'bash', allowNetwork: true, networkPolicy: { blockPrivateNetworks: false } }
         );
         expect(httpOk.exitCode).toBe(0);
         expect(JSON.parse(httpOk.stdout.trim())).toEqual({
@@ -1267,6 +1271,7 @@ console.log(JSON.stringify({ fErr, aErr }));"`,
         const okRes = await cell.exec('python3 /work/http_check.py', {
           runtime: 'bash',
           allowNetwork: true,
+          networkPolicy: { blockPrivateNetworks: false },
         });
         expect(okRes.stderr).toBe('');
         expect(okRes.exitCode).toBe(0);

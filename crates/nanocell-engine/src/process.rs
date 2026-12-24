@@ -908,15 +908,23 @@ impl ProcessDispatcher {
         Box::pin(async move {
             match spec {
                 BinarySpec::Direct {
-                    pre, argv_prefix, ..
+                    pre,
+                    argv_prefix,
+                    allow_network,
+                    ..
                 } => match pre.resolve().await {
                     Ok(resolved) => {
                         let mut full_args = Vec::with_capacity(argv_prefix.len() + args.len());
                         full_args.extend(argv_prefix);
                         full_args.extend(args.iter().cloned());
+                        let mut child_ctx = ctx;
+                        if !allow_network {
+                            child_ctx.network_policy =
+                                Arc::new(NetworkPolicy::from_legacy_allow(false));
+                        }
                         run_child_component(
                             &resolved,
-                            &ctx,
+                            &child_ctx,
                             &full_args,
                             io.stdin,
                             io.stdout,

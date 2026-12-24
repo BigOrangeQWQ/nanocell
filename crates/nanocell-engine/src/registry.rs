@@ -499,6 +499,8 @@ pub enum BinarySpec {
         /// Prefix prepended before user args. If empty, defaults to `[cmd_name]`.
         argv_prefix: Vec<String>,
         component_name: String,
+        /// Per-component network capability gate (`false` denies all outbound HTTP regardless of session policy).
+        allow_network: bool,
     },
     RgWrapper {
         rg_pre: Arc<LazyCommandPre>,
@@ -686,6 +688,9 @@ pub struct RegisterWasmOptions {
     pub component_name: Option<String>,
     /// Additional command aliases that dispatch to the same WASI 0.3 component.
     pub aliases: Vec<String>,
+    /// Optional per-component network capability gate. `Some(false)` denies all outbound
+    /// network requests from this component even when the session enables networking.
+    pub allow_network: Option<bool>,
 }
 
 /// Dynamic registry of WASI 0.3 CLI components (both built-in RIIR toolbox and user-supplied `.wasm`).
@@ -821,6 +826,7 @@ impl EngineRegistry {
         pre: ResolvedCommand,
         custom_prefix: Option<Vec<String>>,
         aliases: Vec<String>,
+        allow_network: bool,
     ) {
         let lazy = self.wrap_loaded_pre(&comp_name, pre);
         let mut g = crate::write_or_recover(&self.entries);
@@ -834,6 +840,7 @@ impl EngineRegistry {
                     pre: Arc::clone(&lazy),
                     argv_prefix,
                     component_name: comp_name.clone(),
+                    allow_network,
                 },
             );
         }
@@ -852,7 +859,14 @@ impl EngineRegistry {
             .component_name
             .unwrap_or_else(|| cmd_name.to_string());
         let (pre, stats) = self.load_child_pre(&comp_name, wasm_path)?;
-        self.insert_wasip3_entries(cmd_name, comp_name, pre, opts.argv_prefix, opts.aliases);
+        self.insert_wasip3_entries(
+            cmd_name,
+            comp_name,
+            pre,
+            opts.argv_prefix,
+            opts.aliases,
+            opts.allow_network.unwrap_or(true),
+        );
         Ok(stats)
     }
 
@@ -869,7 +883,14 @@ impl EngineRegistry {
             .component_name
             .unwrap_or_else(|| cmd_name.to_string());
         let (pre, stats) = self.load_child_pre_bytes(&comp_name, wasm_bytes)?;
-        self.insert_wasip3_entries(cmd_name, comp_name, pre, opts.argv_prefix, opts.aliases);
+        self.insert_wasip3_entries(
+            cmd_name,
+            comp_name,
+            pre,
+            opts.argv_prefix,
+            opts.aliases,
+            opts.allow_network.unwrap_or(true),
+        );
         Ok(stats)
     }
 
@@ -952,6 +973,7 @@ impl EngineRegistry {
                     pre: Arc::clone(&pre),
                     argv_prefix,
                     component_name: spec.component_name.to_string(),
+                    allow_network: spec.needs_http,
                 });
             }
         }

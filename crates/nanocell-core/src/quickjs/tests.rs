@@ -584,6 +584,10 @@ return {{
         Arc::clone(&vfs),
         QuickJsExecOptions {
             allow_network: true,
+            network_policy: Some(Arc::new(NetworkPolicy {
+                block_private_networks: false,
+                ..NetworkPolicy::default()
+            })),
             ..QuickJsExecOptions::default()
         },
     )

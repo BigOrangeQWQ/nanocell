@@ -1,8 +1,10 @@
 import * as fs from 'node:fs';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
+import { HostCommandBus } from '@nanocell/wasi-host';
 import {
   HostTimeoutError,
   OsSandboxUnavailableError,
@@ -11,6 +13,7 @@ import {
   isWasmOsRuntimeSupported,
   resolveOsSandboxBackend,
 } from '../src/index.js';
+import { HostCommandBridge } from '../src/os-sandbox/command-bridge.js';
 import {
   NativeOsSandboxRuntime,
   buildBwrapArgs,
@@ -34,8 +37,10 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     try {
       const secretFile = path.join(tmpDir, 'secret.env');
       const secretDir = path.join(tmpDir, 'private');
+      const roSubdir = path.join(tmpDir, 'readonly');
       fs.writeFileSync(secretFile, 'TOKEN=123\n');
       fs.mkdirSync(secretDir);
+      fs.mkdirSync(roSubdir);
 
       const args = buildBwrapArgs({
         hostWorkDir: tmpDir,
@@ -43,7 +48,7 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
         guestCwd: '/work',
         workDirReadOnly: false,
         network: false,
-        readOnlyPaths: ['/opt/ref'],
+        readOnlyPaths: ['/opt/ref', roSubdir],
         writablePaths: ['/var/cache/custom'],
         denyPaths: [secretFile, secretDir],
         bridgeDir: '/tmp/nc-bus-123',
@@ -56,11 +61,17 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
       expect(args).toContain('--unshare-net');
       expect(args).toContain('--bind');
       expect(args).toContain('/work');
+      const roIdx = args.indexOf(roSubdir);
+      expect(roIdx).toBeGreaterThan(0);
+      expect(args[roIdx - 1]).toBe('--ro-bind-try');
+      expect(args[roIdx + 1]).toBe('/work/readonly');
       expect(args).toContain('--ro-bind');
       expect(args).toContain('/dev/null');
-      expect(args).toContain(secretFile);
+      expect(args).toContain('/work/secret.env');
+      expect(args).not.toContain(secretFile);
       expect(args).toContain('--tmpfs');
-      expect(args).toContain(secretDir);
+      expect(args).toContain('/work/private');
+      expect(args).not.toContain(secretDir);
       expect(args.slice(-4)).toEqual(['--', '/bin/sh', '-c', 'git status']);
 
       // When network is true, --unshare-net is omitted
@@ -92,8 +103,10 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     expect(offlineProfile).toContain('(deny default)');
     expect(offlineProfile).toContain('(deny network*)');
     expect(offlineProfile).toContain('remote unix-socket');
+    expect(offlineProfile).not.toContain('(allow mach-lookup)\n');
+    expect(offlineProfile).not.toContain('(allow ipc-posix-shm*)');
     // Deny rules must come AFTER allow file-read* / file-write* (last-match-wins in SBPL)
-    expect(offlineProfile.lastIndexOf('(deny file-read* file-write*')).toBeGreaterThan(
+    expect(offlineProfile.lastIndexOf('(deny file-read* file-read-metadata file-write*')).toBeGreaterThan(
       offlineProfile.indexOf('(allow file-write*')
     );
     expect(offlineProfile.lastIndexOf('(deny file-write*')).toBeGreaterThan(
@@ -106,7 +119,20 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
       network: true,
     });
     expect(onlineProfile).toContain('(allow network-outbound)');
+    expect(onlineProfile).toContain('com.apple.dnssd.service');
     expect(onlineProfile).not.toContain('(deny network*)');
+    expect(offlineProfile).not.toContain('com.apple.dnssd.service');
+  });
+
+  it('prevents shell command injection in detectOsSandboxDriver binary checks', () => {
+    const marker = path.join(os.tmpdir(), `nc-cmdi-${Date.now()}`);
+    expect(
+      detectOsSandboxDriver('bwrap', { bwrapBinary: `bwrap"; touch "${marker}"; #` })
+    ).toBeNull();
+    expect(
+      detectOsSandboxDriver('seatbelt', { seatbeltBinary: `sandbox-exec$(touch ${marker})` })
+    ).toBeNull();
+    expect(fs.existsSync(marker)).toBe(false);
   });
 
   it.runIf(hasSeatbelt)(
@@ -305,5 +331,86 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
       fs.rmSync(skillsDir, { recursive: true, force: true });
       fs.rmSync(nestedDir, { recursive: true, force: true });
     }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'enforces command allowlist and socket permissions on HostCommandBridge RPC server',
+    async () => {
+    const bus = new HostCommandBus();
+    bus.register('safe-tool', () => ({ exitCode: 0, stdout: 'ok\n' }));
+    bus.register('host.secret', () => ({ exitCode: 0, stdout: 'LEAKED\n' }));
+    bus.register('node', () => ({ exitCode: 0, stdout: 'INTERPRETER_LOOP\n' }));
+
+    const bridge = new HostCommandBridge(bus);
+    await bridge.start();
+    try {
+      const sendRpc = (command: string) =>
+        new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve, reject) => {
+          const sock = net.createConnection(bridge.socketPath);
+          const chunks: Buffer[] = [];
+          sock.on('connect', () => {
+            sock.write(`${JSON.stringify({ command, args: [], cwd: '/', env: {}, stdinBase64: '' })}\n`);
+          });
+          sock.on('data', (d) => chunks.push(d));
+          sock.on('end', () => {
+            const r = JSON.parse(Buffer.concat(chunks).toString('utf8').trim()) as {
+              exitCode: number;
+              stdoutBase64: string;
+              stderrBase64: string;
+            };
+            resolve({
+              exitCode: r.exitCode,
+              stdout: Buffer.from(r.stdoutBase64, 'base64').toString('utf8'),
+              stderr: Buffer.from(r.stderrBase64, 'base64').toString('utf8'),
+            });
+          });
+          sock.on('error', reject);
+        });
+
+      const okRes = await sendRpc('safe-tool');
+      expect(okRes.exitCode).toBe(0);
+      expect(okRes.stdout).toBe('ok\n');
+
+      const hostSecretRes = await sendRpc('host.secret');
+      expect(hostSecretRes.exitCode).toBe(127);
+      expect(hostSecretRes.stdout).toBe('');
+
+      const nodeRes = await sendRpc('node');
+      expect(nodeRes.exitCode).toBe(127);
+      expect(nodeRes.stdout).toBe('');
+
+      if (process.platform !== 'win32') {
+        const mode = fs.statSync(bridge.socketPath).mode & 0o777;
+        expect(mode).toBe(0o600);
+      }
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it('forwards allowNetwork: false and blocks fine-grained networkPolicy escalation to OS Sandbox', async () => {
+    const receivedOpts: Array<{ allowNetwork?: boolean }> = [];
+    await using cell = createNanocell({
+      os: {
+        factory: () => ({
+          booted: true,
+          exec: async (_cmd, opts) => {
+            receivedOpts.push({ allowNetwork: opts?.allowNetwork });
+            return { exitCode: 0, signal: null, stdout: 'os-ok\n', stderr: '', durationMs: 1 };
+          },
+          stop: async () => {},
+        }),
+      },
+    });
+
+    await cell.exec('echo hi', { runtime: 'os', allowNetwork: false });
+    expect(receivedOpts.at(-1)?.allowNetwork).toBe(false);
+
+    await expect(
+      cell.exec('echo hi', {
+        runtime: 'os',
+        networkPolicy: { allowDomains: ['example.com'], defaultDeny: true },
+      })
+    ).rejects.toThrow(/fine-grained networkPolicy/);
   });
 });

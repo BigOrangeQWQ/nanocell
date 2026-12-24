@@ -255,6 +255,24 @@ async function runWithOsFallback<TPrimary extends NanocellExecResult>(
   }
 }
 
+function hasNonEmptyList(v: unknown): boolean {
+  return Array.isArray(v) && v.length > 0;
+}
+
+function hasFineGrainedNetworkRules(
+  policy: Record<string, unknown> | undefined
+): boolean {
+  if (!policy || policy.allowNetwork === false) return false;
+  return Boolean(
+    policy.defaultDeny === true ||
+      (typeof policy.proxyUrl === 'string' && policy.proxyUrl.trim().length > 0) ||
+      hasNonEmptyList(policy.allowDomains) ||
+      hasNonEmptyList(policy.denyDomains) ||
+      hasNonEmptyList(policy.allowCidrs) ||
+      hasNonEmptyList(policy.denyCidrs)
+  );
+}
+
 export async function execRouted(
   ctx: ExecOrchestratorContext,
   scriptOrCode: string,
@@ -263,11 +281,30 @@ export async function execRouted(
   const requested = opts.runtime ?? 'auto';
   assertValidRequestedRuntime(requested);
   const cwd = opts.cwd ?? ctx.workDir;
+  const effectiveNetworkPolicy =
+    requested === 'ts' || requested === 'js'
+      ? (opts.quickjs?.networkPolicy ?? opts.networkPolicy)
+      : requested === 'py'
+        ? (opts.monty?.networkPolicy ?? opts.networkPolicy)
+        : opts.networkPolicy;
+  const effectiveOsAllowNetwork =
+    opts.allowNetwork !== undefined
+      ? opts.allowNetwork
+      : effectiveNetworkPolicy?.allowNetwork === false
+        ? false
+        : ctx.defaultNetwork;
+  const blocksOsNetworkEscalation =
+    effectiveOsAllowNetwork !== false && hasFineGrainedNetworkRules(effectiveNetworkPolicy);
   const runOs = (
     commandOrArgv: string | readonly [string, ...string[]],
     env?: Record<string, string>
-  ) =>
-    ctx.execLinux(commandOrArgv, {
+  ) => {
+    if (blocksOsNetworkEscalation) {
+      throw new Error(
+        'Cannot execute in OS Sandbox while fine-grained networkPolicy rules are active (OS Sandbox only supports allowNetwork: true/false).'
+      );
+    }
+    return ctx.execLinux(commandOrArgv, {
       cwd,
       env,
       stdin: opts.stdin,
@@ -276,10 +313,13 @@ export async function execRouted(
       maxOutputBytes: opts.maxOutputBytes,
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+      allowNetwork: effectiveOsAllowNetwork,
     });
+  };
 
   if (requested === 'ts' || requested === 'js') {
-    const allowFallback = opts.fallbackToOs !== false && ctx.osAvailable;
+    const allowFallback =
+      opts.fallbackToOs !== false && ctx.osAvailable && !blocksOsNetworkEscalation;
     const usesEsm = /^\s*(?:import|export)\s/m.test(scriptOrCode);
     const language = opts.quickjs?.language ?? requested;
     return runWithOsFallback(ctx.vfs, {
@@ -329,7 +369,8 @@ export async function execRouted(
   }
 
   if (requested === 'py') {
-    const allowFallback = opts.fallbackToOs !== false && ctx.osAvailable;
+    const allowFallback =
+      opts.fallbackToOs !== false && ctx.osAvailable && !blocksOsNetworkEscalation;
     return runWithOsFallback(ctx.vfs, {
       allowFallback,
       snapshotLabel: '__nanocell_py_escalate',
@@ -381,7 +422,10 @@ export async function execRouted(
   }
 
   const allowFallback =
-    requested === 'auto' && opts.fallbackToOs !== false && ctx.osAvailable;
+    requested === 'auto' &&
+    opts.fallbackToOs !== false &&
+    ctx.osAvailable &&
+    !blocksOsNetworkEscalation;
   return runWithOsFallback(ctx.vfs, {
     allowFallback,
     snapshotLabel: '__nanocell_bash_escalate',
@@ -467,7 +511,14 @@ export function createPolicyView(
       script: string,
       opts: NanocellPolicyExecOptions = {}
     ): Promise<NanocellExecResult> => {
-      const effectiveAllowNetwork = opts.allowNetwork ?? ctx.defaultNetwork;
+      const effectiveAllowNetwork =
+        opts.allowNetwork !== undefined
+          ? opts.allowNetwork
+          : opts.networkPolicy?.allowNetwork === false
+            ? false
+            : ctx.defaultNetwork;
+      const blocksOsNetworkEscalation =
+        effectiveAllowNetwork !== false && hasFineGrainedNetworkRules(opts.networkPolicy);
       const effectiveMemoryLimitBytes = clampMemoryLimitBytes(
         opts.memoryLimitBytes ?? ctx.memoryLimitBytes
       );
@@ -510,7 +561,8 @@ export function createPolicyView(
           onStderrChunk: opts.onStderrChunk,
         });
 
-      const allowFallback = opts.fallbackToOs === true && ctx.osAvailable;
+      const allowFallback =
+        opts.fallbackToOs === true && ctx.osAvailable && !blocksOsNetworkEscalation;
       if (allowFallback) {
         const chosen = selectShellRuntime(script, 'auto', { osAvailable: true });
         if (chosen === 'os') {

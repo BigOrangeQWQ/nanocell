@@ -324,9 +324,13 @@ describe('OverlayVfs (Host Read-Only Lower + SQLite CoW Upper)', () => {
 
   it('blocks host symlinks pointing outside lowerDir', () => {
     const hostDir = createTempDir('nanocell-jail-');
-    const outsideFile = path.join(os.tmpdir(), `nanocell-secret-${Date.now()}.txt`);
+    const outsideDir = createTempDir('nanocell-outside-');
+    const outsideFile = path.join(outsideDir, 'secret.txt');
+    const outsideTarget = path.join(outsideDir, 'pwned.txt');
     fs.writeFileSync(outsideFile, 'TOP_SECRET');
     fs.symlinkSync(outsideFile, path.join(hostDir, 'escape.txt'));
+    fs.symlinkSync(outsideDir, path.join(hostDir, 'escape-dir'));
+    fs.symlinkSync(outsideTarget, path.join(hostDir, 'dangling-escape.txt'));
 
     try {
       const overlay = new OverlayVfs({ lowerDir: hostDir });
@@ -338,12 +342,51 @@ describe('OverlayVfs (Host Read-Only Lower + SQLite CoW Upper)', () => {
           caught = err;
         }
         expect(isVfsError(caught, 'EACCES')).toBe(true);
+
+        let dirErr: unknown;
+        try {
+          overlay.lstat('/escape-dir/secret.txt');
+        } catch (err) {
+          dirErr = err;
+        }
+        expect(isVfsError(dirErr, 'EACCES')).toBe(true);
+
+        overlay.writeFile('/dangling-escape.txt', 'safe-local-file', { mode: 0o4755 });
+        overlay.commitToHost();
+        expect(fs.existsSync(outsideTarget)).toBe(false);
+        expect(fs.lstatSync(path.join(hostDir, 'dangling-escape.txt')).isFile()).toBe(true);
+        expect(fs.readFileSync(path.join(hostDir, 'dangling-escape.txt'), 'utf8')).toBe(
+          'safe-local-file'
+        );
+        if (process.platform !== 'win32') {
+          expect(fs.statSync(path.join(hostDir, 'dangling-escape.txt')).mode & 0o7000).toBe(0);
+        }
+
+        overlay.symlink(outsideFile, '/evil-link');
+        let commitErr: unknown;
+        try {
+          overlay.commitToHost();
+        } catch (err) {
+          commitErr = err;
+        }
+        expect(isVfsError(commitErr, 'EACCES')).toBe(true);
+        expect(fs.existsSync(path.join(hostDir, 'evil-link'))).toBe(false);
+        overlay.discardOverlay();
+
+        overlay.symlink('../../outside.txt', '/evil-rel');
+        let relErr: unknown;
+        try {
+          overlay.commitToHost();
+        } catch (err) {
+          relErr = err;
+        }
+        expect(isVfsError(relErr, 'EACCES')).toBe(true);
       } finally {
         overlay.close();
       }
     } finally {
       fs.rmSync(hostDir, { recursive: true, force: true });
-      fs.rmSync(outsideFile, { force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 

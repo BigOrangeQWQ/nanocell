@@ -90,6 +90,7 @@ export interface ToolboxRegisterTarget {
       argvPrefix?: string[];
       componentName?: string;
       aliases?: string[];
+      allowNetwork?: boolean;
     }
   ): unknown;
 }
@@ -220,6 +221,28 @@ function normalizeManifestObject(raw: TomlTable, manifestPath: string): ToolPack
   });
 }
 
+function assertPathInsideRoot(targetPath: string, rootDir: string, errorLabel: string): void {
+  const absRoot = path.resolve(rootDir);
+  const absTarget = path.resolve(targetPath);
+  const lexicalRel = path.relative(absRoot, absTarget);
+  if (lexicalRel.startsWith('..') || path.isAbsolute(lexicalRel)) {
+    throw new Error(`${errorLabel} escapes package root`);
+  }
+  if (fs.existsSync(absTarget) || (() => { try { fs.lstatSync(absTarget); return true; } catch { return false; } })()) {
+    const realRoot = fs.realpathSync(absRoot);
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(absTarget);
+    } catch {
+      throw new Error(`${errorLabel} escapes package root (dangling symlink)`);
+    }
+    const realRel = path.relative(realRoot, realTarget);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      throw new Error(`${errorLabel} escapes package root via symlink`);
+    }
+  }
+}
+
 /**
  * Resolve a toolbox source specifier (manifest file path, directory containing
  * `nanocell-toolbox.toml` or `nanocell-toolbox.json`, or an installed npm package name)
@@ -281,6 +304,11 @@ export function resolveToolboxManifestPath(source: string, resolveFromDir = proc
       };
       if (pkg.nanocell?.toolbox) {
         const declared = path.resolve(pkgDir, pkg.nanocell.toolbox);
+        assertPathInsideRoot(
+          declared,
+          pkgDir,
+          `Toolbox package '${source}' manifest path '${pkg.nanocell.toolbox}'`
+        );
         if (fs.existsSync(declared)) return declared;
         candidates.push(declared);
       }
@@ -411,13 +439,12 @@ export function loadToolbox(
 
   for (const comp of selected) {
     const wasmPath = path.resolve(manifest.baseDir, comp.wasm);
-    // Prevent manifest path traversal outside the package directory
-    const rel = path.relative(manifest.baseDir, wasmPath);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
-      throw new Error(
-        `Toolbox '${manifest.id}' component '${comp.id}' wasm path '${comp.wasm}' escapes package root`
-      );
-    }
+    // Prevent manifest path traversal (both lexical and via symlinks) outside the package directory
+    assertPathInsideRoot(
+      wasmPath,
+      manifest.baseDir,
+      `Toolbox '${manifest.id}' component '${comp.id}' wasm path '${comp.wasm}'`
+    );
 
     const sha256 = validateAndHashWasiComponent(wasmPath, comp.sha256, verifySha256);
     const cmds = includeAliases ? [...comp.commands, ...comp.aliases] : [...comp.commands];
@@ -436,6 +463,7 @@ export function loadToolbox(
     const stats = target.registerWasip3File(primaryCommand!, wasmPath, {
       componentName: comp.componentName,
       aliases,
+      allowNetwork: comp.capabilities?.network === true,
     });
 
     loaded.push({

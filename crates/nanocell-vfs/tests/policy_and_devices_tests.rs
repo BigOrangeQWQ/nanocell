@@ -433,3 +433,58 @@ fn policy_vfs_list_level_allows_metadata_but_blocks_content_reads_and_writes() {
     let audit = events.lock().unwrap();
     assert!(audit.iter().any(|e| e.reason == "list-only rule" && e.path == "/host/docs/secret.txt"));
 }
+
+#[test]
+fn overlay_commit_blocks_escaping_symlinks_and_strips_setuid_bits() {
+    use nanocell_vfs::{OverlayVfs, OverlayVfsOptions};
+    use std::fs;
+
+    let lower = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("secret.txt");
+    fs::write(&outside_file, b"TOP_SECRET").unwrap();
+
+    let mut overlay = OverlayVfs::new(OverlayVfsOptions::new(lower.path())).unwrap();
+
+    overlay
+        .symlink(&outside_file.to_string_lossy(), "/abs_escape")
+        .unwrap();
+    let err = overlay.commit_to_host(None).unwrap_err();
+    assert_eq!(err.code, VfsErrorCode::Eacces);
+    assert!(!lower.path().join("abs_escape").exists());
+    overlay.discard_overlay().unwrap();
+
+    overlay.symlink("../../etc/passwd", "/rel_escape").unwrap();
+    let err = overlay.commit_to_host(None).unwrap_err();
+    assert_eq!(err.code, VfsErrorCode::Eacces);
+    assert!(!lower.path().join("rel_escape").exists());
+    overlay.discard_overlay().unwrap();
+
+    overlay
+        .write_file(
+            "/bin.sh",
+            b"#!/bin/sh\necho ok\n",
+            WriteFileOptions {
+                recursive: false,
+                mode: Some(0o4755),
+            },
+        )
+        .unwrap();
+    overlay.symlink("bin.sh", "/safe_link").unwrap();
+    overlay.commit_to_host(None).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(lower.path().join("bin.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7000, 0, "setuid/setgid/sticky bits must be stripped");
+        assert_eq!(mode & 0o777, 0o755);
+        assert!(fs::symlink_metadata(lower.path().join("safe_link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+}

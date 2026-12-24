@@ -87,6 +87,7 @@ pub struct JsRegisterWasmOptions {
     pub argv_prefix: Option<Vec<String>>,
     pub component_name: Option<String>,
     pub aliases: Option<Vec<String>>,
+    pub allow_network: Option<bool>,
 }
 
 #[napi(object)]
@@ -471,6 +472,7 @@ impl NativeEngine {
                 .as_ref()
                 .and_then(|o| o.aliases.clone())
                 .unwrap_or_default(),
+            allow_network: opts.as_ref().and_then(|o| o.allow_network),
         };
         let stats = self
             .inner
@@ -503,6 +505,7 @@ impl NativeEngine {
                 .as_ref()
                 .and_then(|o| o.aliases.clone())
                 .unwrap_or_default(),
+            allow_network: opts.as_ref().and_then(|o| o.allow_network),
         };
         let stats = tokio::task::spawn_blocking(move || {
             engine.register_wasip3_bytes(&cmd_name, pinned.as_ref(), ropts)

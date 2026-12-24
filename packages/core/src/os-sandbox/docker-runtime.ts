@@ -16,7 +16,7 @@ import type {
 } from '../os-sandbox-loader.js';
 import { HostCommandBridge } from './command-bridge.js';
 import { runOsSandboxSubprocess } from './subprocess-runner.js';
-import { VfsStageMirror, deriveHostPolicyPaths } from './vfs-sync.js';
+import { VfsStageMirror, deriveHostPolicyPaths, mapHostPathToGuest } from './vfs-sync.js';
 
 const DEFAULT_DOCKER_IMAGE = 'debian:bookworm-slim';
 const DEFAULT_DOCKER_MEMORY = '512m';
@@ -67,6 +67,8 @@ export interface DockerCreateArgsSpec {
   readonly writablePaths?: readonly string[];
   readonly denyPaths?: readonly string[];
   readonly bridgeHostDir?: string;
+  readonly bridgeBinHostDir?: string;
+  readonly bridgeSocketHostDir?: string;
 }
 
 export interface DockerExecArgsSpec {
@@ -111,14 +113,24 @@ export function buildDockerCreateArgs(spec: DockerCreateArgsSpec): string[] {
   args.push('-v', `${spec.hostWorkDir}:${spec.mountPath}:${wsMode}`);
 
   for (const p of spec.readOnlyPaths ?? []) {
-    args.push('-v', `${p}:${p}:ro`);
+    const guestPath = mapHostPathToGuest(p, spec.hostWorkDir, spec.mountPath);
+    args.push('-v', `${p}:${guestPath}:ro`);
   }
   for (const p of spec.writablePaths ?? []) {
-    args.push('-v', `${p}:${p}:rw`);
+    const guestPath = mapHostPathToGuest(p, spec.hostWorkDir, spec.mountPath);
+    args.push('-v', `${p}:${guestPath}:rw`);
   }
 
-  if (spec.bridgeHostDir) {
-    args.push('-v', `${spec.bridgeHostDir}:${GUEST_BRIDGE_DIR}:rw`);
+  if (spec.bridgeBinHostDir || spec.bridgeSocketHostDir) {
+    if (spec.bridgeBinHostDir) {
+      args.push('-v', `${spec.bridgeBinHostDir}:${GUEST_BRIDGE_DIR}/bin:ro`);
+    }
+    if (spec.bridgeSocketHostDir) {
+      args.push('-v', `${spec.bridgeSocketHostDir}:${GUEST_BRIDGE_DIR}/sock:rw`);
+    }
+  } else if (spec.bridgeHostDir) {
+    args.push('-v', `${spec.bridgeHostDir}/bin:${GUEST_BRIDGE_DIR}/bin:ro`);
+    args.push('-v', `${spec.bridgeHostDir}/sock:${GUEST_BRIDGE_DIR}/sock:rw`);
   }
 
   // Mask denied paths inside the container
@@ -129,15 +141,7 @@ export function buildDockerCreateArgs(spec: DockerCreateArgsSpec): string[] {
     } catch {
       isDir = false;
     }
-    const guestDeny = denyPath.startsWith(spec.hostWorkDir)
-      ? normalizePath(
-          path
-            .posix.join(
-              spec.mountPath,
-              path.relative(spec.hostWorkDir, denyPath).replace(/\\/g, '/')
-            )
-        )
-      : denyPath;
+    const guestDeny = mapHostPathToGuest(denyPath, spec.hostWorkDir, spec.mountPath);
     if (isDir) {
       args.push('--mount', `type=tmpfs,destination=${guestDeny}`);
     } else {
@@ -337,8 +341,9 @@ export class DockerRuntime implements OsSandboxRuntimeLike {
 
       if (!this.bridge) {
         this.bridge = new HostCommandBridge(this.host.commandBus, {
-          guestSocketPath: `${GUEST_BRIDGE_DIR}/bus.sock`,
+          guestSocketPath: `${GUEST_BRIDGE_DIR}/sock/bus.sock`,
           nodeExecutable: 'node',
+          socketMode: 0o666,
         });
         await this.bridge.start();
       } else {
@@ -359,7 +364,8 @@ export class DockerRuntime implements OsSandboxRuntimeLike {
         readOnlyPaths: [...this.extraReadOnlyPaths, ...derived.readOnlyPaths],
         writablePaths: [...this.extraWritablePaths, ...derived.writablePaths],
         denyPaths: [...this.denyPaths, ...derived.denyPaths],
-        bridgeHostDir: this.bridge.baseDir,
+        bridgeBinHostDir: this.bridge.binDir,
+        bridgeSocketHostDir: this.bridge.socketDir,
       });
 
       const created = await runDockerCommand(this.dockerBinary, createArgs, 60_000);
@@ -404,6 +410,16 @@ export class DockerRuntime implements OsSandboxRuntimeLike {
   ): Promise<OsSandboxExecResult> {
     if (opts.signal?.aborted) {
       throw new HostAbortedError(opts.signal.reason);
+    }
+    if (opts.policyOverride) {
+      throw new Error(
+        'DockerRuntime does not support per-exec policyOverride on a running container; construct a scoped DockerRuntime instead.'
+      );
+    }
+    if (opts.allowNetwork === false && this.network) {
+      throw new Error(
+        'DockerRuntime cannot disable networking per-exec on an online container; construct DockerRuntime with { network: false }.'
+      );
     }
 
     const cid = await this.boot();

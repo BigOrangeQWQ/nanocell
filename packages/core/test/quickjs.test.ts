@@ -274,7 +274,7 @@ describe('QuickJsRuntime (Core Sandbox JS/TS)', () => {
         const a = await axios.post('${base}/echo', { msg: 'hi' }, { params: { from: 'axios' }, headers: { 'X-Test': 'a1' } });
         return { fData, aStatus: a.status, aData: a.data };
         `,
-        { allowNetwork: true }
+        { allowNetwork: true, networkPolicy: { blockPrivateNetworks: false } }
       );
       expect(okRes.exitCode).toBe(0);
       expect(okRes.value).toEqual({

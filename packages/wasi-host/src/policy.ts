@@ -1,5 +1,6 @@
 import {
   VfsError,
+  dirname,
   isInodeVfs,
   isSubpathOrEqual,
   joinPath,
@@ -92,13 +93,23 @@ export class PolicyVfs implements InodeVfs {
 
   /**
    * Resolve symlinks step-by-step even when the final target does not yet exist
-   * (preventing dangling-symlink write escapes into `ro` or `deny` directories).
+   * (preventing dangling-symlink write escapes, intermediate `deny` hop traversal,
+   * and `ENOTDIR` existence oracles into `deny` paths).
    */
-  private resolveEffectivePath(inputPath: string, followLast: boolean, depth = 0): string {
+  private resolveEffectivePath(
+    inputPath: string,
+    followLast: boolean,
+    depth = 0,
+    op = 'resolve'
+  ): string {
     if (depth > MAX_SYMLINK_DEPTH) {
       throw new VfsError('ELOOP', 'too many levels of symbolic links', { path: inputPath });
     }
     const norm = normalizePath(inputPath);
+    if (depth > 0 && this.resolveAccess(norm) === 'deny') {
+      this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: norm, op, reason: 'deny rule' });
+      throw new VfsError('EACCES', 'access denied by capability policy', { path: norm, syscall: op });
+    }
     if (norm === '/') return '/';
 
     const parts = splitPath(norm);
@@ -109,21 +120,86 @@ export class PolicyVfs implements InodeVfs {
       try {
         const lst = this.inner.lstat(acc);
         if (lst.type === 'symlink' && (!isLast || followLast)) {
+          if (this.resolveAccess(acc) === 'deny') {
+            this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: acc, op, reason: 'deny rule' });
+            throw new VfsError('EACCES', 'access denied by capability policy', {
+              path: acc,
+              syscall: op,
+            });
+          }
           const target = this.inner.readlink(acc);
           const resolvedTarget = resolveSymlinkTarget(acc, target);
           const remaining = parts.slice(i + 1);
           const next = remaining.length > 0 ? joinPath(resolvedTarget, ...remaining) : resolvedTarget;
-          return this.resolveEffectivePath(next, followLast, depth + 1);
+          return this.resolveEffectivePath(next, followLast, depth + 1, op);
         }
       } catch (err) {
         if (err instanceof VfsError && err.code === 'ENOENT') {
           const remaining = parts.slice(i + 1);
           return remaining.length > 0 ? joinPath(acc, ...remaining) : acc;
         }
+        if (err instanceof VfsError && err.code === 'ENOTDIR') {
+          const parent = dirname(acc);
+          if (this.resolveAccess(acc) === 'deny' || this.resolveAccess(parent) === 'deny') {
+            this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: acc, op, reason: 'deny rule' });
+            throw new VfsError('EACCES', 'access denied by capability policy', {
+              path: acc,
+              syscall: op,
+            });
+          }
+        }
         throw err;
       }
     }
     return acc;
+  }
+
+  private findRestrictedSubrule(normPrefix: string): FsPolicyRule | undefined {
+    for (const rule of this.rules) {
+      if (
+        rule.access !== 'rw' &&
+        rule.prefix !== normPrefix &&
+        isSubpathOrEqual(rule.prefix, normPrefix)
+      ) {
+        return rule;
+      }
+    }
+    return undefined;
+  }
+
+  private checkSubtreeWritable(effective: string, op: string): void {
+    const rule = this.findRestrictedSubrule(effective);
+    if (rule) {
+      this.onAudit?.({
+        ts: Date.now(),
+        kind: 'fs.denied',
+        path: rule.prefix,
+        op,
+        reason: 'restricted subtree rule',
+      });
+      throw new VfsError('EACCES', 'operation crosses restricted path under capability policy', {
+        path: rule.prefix,
+        syscall: op,
+      });
+    }
+  }
+
+  private checkMissingAncestorsWritable(effective: string, op: string): void {
+    if (effective === '/') return;
+    let cur = dirname(effective);
+    while (cur !== '/') {
+      try {
+        this.inner.lstat(cur);
+        break;
+      } catch (err) {
+        if (err instanceof VfsError && err.code === 'ENOENT') {
+          this.checkPathWrite(cur, op);
+          cur = dirname(cur);
+          continue;
+        }
+        break;
+      }
+    }
   }
 
   private checkPathMeta(normPath: string, op: string): void {
@@ -171,7 +247,7 @@ export class PolicyVfs implements InodeVfs {
   private assertMeta(path: string, op: string, followLast = true): string {
     const lexical = normalizePath(path);
     this.checkPathMeta(lexical, op);
-    const effective = this.resolveEffectivePath(lexical, followLast);
+    const effective = this.resolveEffectivePath(lexical, followLast, 0, op);
     if (effective !== lexical) {
       this.checkPathMeta(effective, op);
     }
@@ -181,7 +257,7 @@ export class PolicyVfs implements InodeVfs {
   private assertRead(path: string, op: string, followLast = true): string {
     const lexical = normalizePath(path);
     this.checkPathRead(lexical, op);
-    const effective = this.resolveEffectivePath(lexical, followLast);
+    const effective = this.resolveEffectivePath(lexical, followLast, 0, op);
     if (effective !== lexical) {
       this.checkPathRead(effective, op);
     }
@@ -191,7 +267,7 @@ export class PolicyVfs implements InodeVfs {
   private assertWrite(path: string, op: string, followLast = true): string {
     const lexical = normalizePath(path);
     this.checkPathWrite(lexical, op);
-    const effective = this.resolveEffectivePath(lexical, followLast);
+    const effective = this.resolveEffectivePath(lexical, followLast, 0, op);
     if (effective !== lexical) {
       this.checkPathWrite(effective, op);
     }
@@ -244,15 +320,27 @@ export class PolicyVfs implements InodeVfs {
     }
   }
 
+  private requireTrackedInode(
+    ino: number,
+    op: string
+  ): { path: string; readable: boolean; writable: boolean; refCount: number } {
+    const meta = this.inodeAccess.get(ino);
+    if (!meta) {
+      throw new VfsError('EBADF', `untracked or closed inode handle: ${ino}`, { syscall: op });
+    }
+    return meta;
+  }
+
   statInode(ino: number): VfsStat {
     if (!isInodeVfs(this.inner)) throw new VfsError('EINVAL', 'inner VFS does not support inode handles');
+    this.requireTrackedInode(ino, 'statInode');
     return this.inner.statInode(ino);
   }
 
   readInodeAt(ino: number, offset: number, length: number): Uint8Array {
     if (!isInodeVfs(this.inner)) throw new VfsError('EINVAL', 'inner VFS does not support inode handles');
-    const meta = this.inodeAccess.get(ino);
-    if (meta && !meta.readable) {
+    const meta = this.requireTrackedInode(ino, 'readInodeAt');
+    if (!meta.readable) {
       this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: meta.path, op: 'readInodeAt', reason: 'list-only rule' });
       throw new VfsError('EACCES', 'read access denied under list-only capability policy', {
         path: meta.path,
@@ -264,8 +352,8 @@ export class PolicyVfs implements InodeVfs {
 
   writeInodeAt(ino: number, offset: number, data: Uint8Array): number {
     if (!isInodeVfs(this.inner)) throw new VfsError('EINVAL', 'inner VFS does not support inode handles');
-    const meta = this.inodeAccess.get(ino);
-    if (meta && !meta.writable) {
+    const meta = this.requireTrackedInode(ino, 'writeInodeAt');
+    if (!meta.writable) {
       this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: meta.path, op: 'writeInodeAt', reason: 'read-only inode' });
       throw new VfsError('EROFS', 'read-only path under capability policy', { path: meta.path, syscall: 'writeInodeAt' });
     }
@@ -274,8 +362,8 @@ export class PolicyVfs implements InodeVfs {
 
   appendInode(ino: number, data: Uint8Array): number {
     if (!isInodeVfs(this.inner)) throw new VfsError('EINVAL', 'inner VFS does not support inode handles');
-    const meta = this.inodeAccess.get(ino);
-    if (meta && !meta.writable) {
+    const meta = this.requireTrackedInode(ino, 'appendInode');
+    if (!meta.writable) {
       this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: meta.path, op: 'appendInode', reason: 'read-only inode' });
       throw new VfsError('EROFS', 'read-only path under capability policy', { path: meta.path, syscall: 'appendInode' });
     }
@@ -284,8 +372,8 @@ export class PolicyVfs implements InodeVfs {
 
   truncateInode(ino: number, length?: number): void {
     if (!isInodeVfs(this.inner)) throw new VfsError('EINVAL', 'inner VFS does not support inode handles');
-    const meta = this.inodeAccess.get(ino);
-    if (meta && !meta.writable) {
+    const meta = this.requireTrackedInode(ino, 'truncateInode');
+    if (!meta.writable) {
       this.onAudit?.({ ts: Date.now(), kind: 'fs.denied', path: meta.path, op: 'truncateInode', reason: 'read-only inode' });
       throw new VfsError('EROFS', 'read-only path under capability policy', { path: meta.path, syscall: 'truncateInode' });
     }
@@ -294,9 +382,8 @@ export class PolicyVfs implements InodeVfs {
 
   readdirInode(ino: number): VfsDirent[] {
     if (!isInodeVfs(this.inner)) throw new VfsError('EINVAL', 'inner VFS does not support inode handles');
-    const meta = this.inodeAccess.get(ino);
+    const meta = this.requireTrackedInode(ino, 'readdirInode');
     const entries = this.inner.readdirInode(ino);
-    if (!meta) return entries;
     return entries.filter((entry) => this.resolveAccess(joinPath(meta.path, entry.name)) !== 'deny');
   }
 
@@ -313,8 +400,11 @@ export class PolicyVfs implements InodeVfs {
   }
 
   writeFile(path: string, data: Uint8Array | string, opts?: WriteFileOptions): void {
-    this.assertWrite(path, 'writeFile', true);
-    this.inner.writeFile(path, data, opts);
+    const eff = this.assertWrite(path, 'writeFile', true);
+    if (opts?.recursive) {
+      this.checkMissingAncestorsWritable(eff, 'writeFile');
+    }
+    this.inner.writeFile(eff, data, opts);
   }
 
   appendFile(path: string, data: Uint8Array | string): void {
@@ -338,21 +428,27 @@ export class PolicyVfs implements InodeVfs {
   }
 
   mkdir(path: string, opts?: MkdirOptions): void {
-    this.assertWrite(path, 'mkdir', false);
-    this.inner.mkdir(path, opts);
+    const eff = this.assertWrite(path, 'mkdir', false);
+    if (opts?.recursive) {
+      this.checkMissingAncestorsWritable(eff, 'mkdir');
+    }
+    this.inner.mkdir(eff, opts);
   }
 
   readdir(path: string): VfsDirent[] {
     const effective = this.assertMeta(path, 'readdir', true);
-    return this.inner.readdir(path).filter((entry) => {
+    return this.inner.readdir(effective).filter((entry) => {
       const child = joinPath(effective, entry.name);
       return this.resolveAccess(child) !== 'deny';
     });
   }
 
   rmdir(path: string, opts?: { recursive?: boolean }): void {
-    this.assertWrite(path, 'rmdir', false);
-    this.inner.rmdir(path, opts);
+    const eff = this.assertWrite(path, 'rmdir', false);
+    if (opts?.recursive) {
+      this.checkSubtreeWritable(eff, 'rmdir');
+    }
+    this.inner.rmdir(eff, opts);
   }
 
   stat(path: string): VfsStat {
@@ -383,14 +479,19 @@ export class PolicyVfs implements InodeVfs {
   }
 
   rm(path: string, opts?: RmOptions): void {
-    this.assertWrite(path, 'rm', false);
-    this.inner.rm(path, opts);
+    const eff = this.assertWrite(path, 'rm', false);
+    if (opts?.recursive) {
+      this.checkSubtreeWritable(eff, 'rm');
+    }
+    this.inner.rm(eff, opts);
   }
 
   rename(oldPath: string, newPath: string): void {
-    this.assertWrite(oldPath, 'rename', false);
-    this.assertWrite(newPath, 'rename', false);
-    this.inner.rename(oldPath, newPath);
+    const oldEff = this.assertWrite(oldPath, 'rename', false);
+    const newEff = this.assertWrite(newPath, 'rename', false);
+    this.checkSubtreeWritable(oldEff, 'rename');
+    this.checkSubtreeWritable(newEff, 'rename');
+    this.inner.rename(oldEff, newEff);
   }
 
   copyFile(src: string, dst: string): void {
@@ -427,9 +528,9 @@ export class PolicyVfs implements InodeVfs {
   }
 
   link(existingPath: string, newPath: string): void {
-    this.assertRead(existingPath, 'link', true);
-    this.assertWrite(newPath, 'link', false);
-    this.inner.link(existingPath, newPath);
+    const existingEff = this.assertWrite(existingPath, 'link', false);
+    const newEff = this.assertWrite(newPath, 'link', false);
+    this.inner.link(existingEff, newEff);
   }
 
   transaction<T>(fn: () => T): T {

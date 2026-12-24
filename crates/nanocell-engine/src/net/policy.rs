@@ -299,14 +299,15 @@ impl fmt::Display for NetworkDeniedReason {
 }
 
 impl NetworkPolicy {
-    /// Create a policy from a simple legacy `allow_network` boolean.
+    /// Create a policy from a simple `allow_network` boolean.
     ///
-    /// When constructed via the legacy boolean flag, private networks are NOT blocked so
-    /// existing local integration tests talking to loopback servers retain full backwards compatibility.
+    /// Preserves SSRF protection (`block_private_networks: true`) by default; callers that
+    /// intentionally need access to loopback/private networks must pass an explicit
+    /// `NetworkPolicy` with `block_private_networks: false` or `allow_cidrs`.
     pub fn from_legacy_allow(allow_network: bool) -> Self {
         Self {
             allow_network,
-            block_private_networks: false,
+            block_private_networks: true,
             ..Self::default()
         }
     }

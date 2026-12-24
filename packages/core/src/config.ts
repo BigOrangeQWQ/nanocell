@@ -80,13 +80,20 @@ export interface ResolveNanocellConfigPathOptions {
   storage?: NanocellStorageInput;
   /** Explicit user config directory override (takes precedence over `storage.configDir`). */
   configDir?: string;
+  /**
+   * Opt-in to auto-discover `./nanocell.toml` inside `cwd`.
+   * Default: `false` (unless `NANOCELL_TRUST_LOCAL_CONFIG=1`) to prevent untrusted
+   * repositories from injecting host mounts, toolboxes, or permissive sandbox policies.
+   */
+  allowLocalConfig?: boolean;
 }
 
 /**
  * Resolve the effective `nanocell.toml` / `config.toml` path:
  *   1. Explicit `--config <path>` (throws if missing)
  *   2. `NANOCELL_CONFIG` env var (throws if missing)
- *   3. `./nanocell.toml` in current working directory (optional)
+ *   3. `./nanocell.toml` in current working directory (ONLY when `opts.allowLocalConfig === true`
+ *      or `NANOCELL_TRUST_LOCAL_CONFIG=1`)
  *   4. `<configDir>/config.toml` (defaults to `$XDG_CONFIG_HOME/nanocell/config.toml` /
  *      `~/.config/nanocell/config.toml`, also respecting `NANOCELL_CONFIG_DIR` / `NANOCELL_HOME`, optional)
  */
@@ -112,9 +119,13 @@ export function resolveNanocellConfigPath(
     return resolved;
   }
 
-  const localToml = path.join(cwd, 'nanocell.toml');
-  if (fs.existsSync(localToml) && fs.statSync(localToml).isFile()) {
-    return localToml;
+  const allowLocal =
+    opts?.allowLocalConfig ?? process.env.NANOCELL_TRUST_LOCAL_CONFIG?.trim() === '1';
+  if (allowLocal) {
+    const localToml = path.join(cwd, 'nanocell.toml');
+    if (fs.existsSync(localToml) && fs.statSync(localToml).isFile()) {
+      return localToml;
+    }
   }
 
   const userConfigDir = opts?.configDir?.trim()

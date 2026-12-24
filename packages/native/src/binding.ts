@@ -144,6 +144,8 @@ export interface JsRegisterWasmOptions {
   componentName?: string;
   /** Additional command aliases backed by the same WASI 0.3 component. */
   aliases?: string[];
+  /** Per-component network capability gate (`false` denies all outbound network requests). */
+  allowNetwork?: boolean;
 }
 
 export interface JsEngineAuditEvent {

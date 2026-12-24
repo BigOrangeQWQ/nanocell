@@ -8,6 +8,10 @@
 
 ### BREAKINGCHANGE:
 
+- **BREAKINGCHANGE: 在 `allowNetwork: true` 模式下默认启用内网/回环 SSRF 防护，并将工作目录 `./nanocell.toml` 自动发现改为显式 opt-in（`crates/nanocell-engine`、`@nanocell/core`）**：
+  - **`NetworkPolicy::from_legacy_allow(true)`**：默认保留 `block_private_networks: true`，开启 `allowNetwork: true` 时自动拦截回环地址（`127.0.0.0/8`、`::1`）、RFC1918/ULA 内网段及云元数据地址（`169.254.169.254`）。需要访问本地或内网服务的调用方需显式配置 `networkPolicy: { blockPrivateNetworks: false }`（或 `allowCidrs` / `allowDomains`）。
+  - **`resolveNanocellConfigPath()`**：默认不再自动加载当前工作目录中不受信任的 `./nanocell.toml`（防止恶意仓库注入 `host_dir`、`env`、`toolboxes` 或 `skills`）。如需加载本地项目配置，请显式传入 `-c ./nanocell.toml`、`{ allowLocalConfig: true }` 或设置环境变量 `NANOCELL_TRUST_LOCAL_CONFIG=1`。
+
 - **BREAKINGCHANGE: 精简 `@nanocell/core` 的 `NanocellOptions`（30 个平铺字段收敛至 12 个），统一核心链式方法与 `.load()` 插件加载**：
   - **存储与工作区配置收敛**：`sqliteFilename` 重命名为 `sqlite`；`hostDir`、`hostDirMode`、`hostDirRo`、`overlayDbFilename` 合并为 `hostDir?: string | { dir, mode?, ro?, upperDb? }`。
   - **资源上限、挂载审批与底层注入分组**：`quota`、`maxOpenHandles`、`maxOutputBytes`、`maxConcurrentPtc`、`maxPtcBinaryInputBytes` 归入 `limits?: { ... }`；`onMountRequest`、`registerMountCommand`、`registerMountPtc` 合并为 `mountApproval?: MountRequestHandler | { handler, cli?, ptc? }`；`vfs`、`nativeEngine`、`registerShellInterpreters`（现为 `shellInterpreters`）、`devices`、`deviceOptions`、`onAudit` 归入 `runtime?: { ... }`。
@@ -88,6 +92,16 @@
   - 改进调用热度算法：PTC 循环内连续重复调用同一工具不再推进 `seq` 或洗掉其他工具的新近度；评分改为新鲜度 + 对数压缩 EMA + 对数频次并采用两轮公平分配（每个活跃命名空间先保底 1 个）；同一命名空间内按注册顺序稳定输出以保护 LLM Prompt Cache。
 
 ### Fixed
+
+- **全链路沙箱安全加固，覆盖 VFS、`PolicyVfs`、OS Sandbox、网络路由、ToolPack 加载器与 AOT 缓存（`crates/nanocell-vfs`、`crates/nanocell-engine`、`crates/nanocell-napi`、`crates/nanocell-ffi`、`@nanocell/vfs`、`@nanocell/wasi-host`、`@nanocell/native`、`@nanocell/core`）**：
+  - **Linux `bwrap` 与 `DockerRuntime` 策略路径映射修复**：通过基于 `path.relative` 的 `mapHostPathToGuest()` 将 `readOnlyPaths`、`writablePaths` 与 `denyPaths` 正确映射至 `spec.mountPath`，彻底消除宿主机路径与沙箱挂载路径不一致导致的权限绕过。
+  - **TypeScript `PolicyVfs` 安全语义对齐**：为 `link()` 源文件补齐写权限校验；为 `rename` 及递归 `rm`/`rmdir` 增加子树受限规则检查（`findRestrictedSubrule`）；为递归 `mkdir`/`writeFile` 增加缺失祖先目录写权限检查；在符号链接解析中途阻断 `deny` 路径并消除 `ENOTDIR` 存在性侧信道；对未追踪的 inode 句柄按 fail-closed 返回 `EBADF`。
+  - **Rust 与 TypeScript `OverlayVfs` 宿主机提交加固**：在 `commit_to_host` / `commitToHost` 中阻断逃逸 `hostRoot` 的符号链接提交、以 fail-closed 校验 lower 目录祖先路径不逃逸、写入常规文件前先解除宿主机既有或悬空符号链接，并剥离 SUID/SGID/sticky 权限位（`mode & 0o0777`）。
+  - **OS Sandbox 网络/策略路由与 `DockerRuntime` fail-closed 保护**：向 OS Sandbox 透传 `allowNetwork`，当配置了细粒度 `networkPolicy`（`defaultDeny`、`proxyUrl`、`allowDomains`/`denyDomains`、`allowCidrs`/`denyCidrs`）时阻断 OS Sandbox 执行与回退，并让 `DockerRuntime.exec()` 在不支持的 `policyOverride` 或单次 `allowNetwork: false` 时直接 fail-closed 拒绝执行。
+  - **宿主机命令注入与 `HostCommandBridge` 加固**：移除 `NativeOsSandboxRuntime` 驱动探测中的 `/bin/sh -c command -v`，改为纯 Node.js `PATH` 扫描（`fs.accessSync(..., X_OK)`）；拆分桥接目录为 `bin/`（Docker 内 `:ro` 只读挂载）与 `sock/`（`0700` 私有目录，默认 `0600` socket），在 RPC 入口校验已注册命令白名单与 16 MiB 负载上限，并对生成的 shim 脚本严格执行 shell 引号转义。
+  - **macOS Seatbelt 策略收紧**：移除宽泛的 `(allow mach-lookup)` 与 `(allow ipc-posix-shm*)`，改为最小化 Mach 服务白名单（按 `allowNetwork` 条件放行 DNS/网络配置服务），并为 `denyPaths` 补齐 `file-read-metadata` 拒绝规则。
+  - **ToolPack 路径收口与组件级 `capabilities.network` 强制执行**：使用词法路径 + `fs.realpathSync` 确保 `nanocell.toolbox` 清单及 `.wasm` 组件位于包根目录内，并在 `nanocell-engine` / N-API / FFI 中按组件强制执行 `capabilities.network`（`allow_network: Option<bool>`）。
+  - **Wasmtime AOT 缓存符号链接与权限加固**：将 `AotCache::is_trusted_cache_file` 切换为 `fs::symlink_metadata` + 严格仅属主可访问权限校验（`(mode & 0o077) == 0`），并将 `atomic_write_private` 改为原子 `create_new(true).mode(0o600)` 写入。
 
 - **为 OS Sandbox 持久化数据盘改用紧凑 SQLite 稀疏块存储，消除 4 GiB 原始镜像物理分配（`@nanocell/runtime-wasm-os`）**：
   - 基于 Node.js 24 内置 `node:sqlite`（`DatabaseSync`）与 `unkernel` 原生 `CowDisk` + `ZeroBase`（支持 `F_FLUSH | F_DISCARD | F_WRITE_ZEROES`），新增 `SqliteOverlayStore`、`SqliteCowDisk`、`openCompactDataDisk()`、`seedCompactDataDisk()` 与 `isSqliteFile()`。

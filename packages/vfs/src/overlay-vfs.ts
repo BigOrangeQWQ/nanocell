@@ -137,7 +137,74 @@ export class OverlayVfs implements Vfs {
       }
     } catch (err) {
       if (err instanceof VfsError) throw err;
-      // Ignore ENOENT for dangling symlinks
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        return; // Ignore ENOENT for dangling symlinks
+      }
+      throw new VfsError('EACCES', 'host symlink escapes lowerDir boundary', { path: vfsPath });
+    }
+  }
+
+  /**
+   * Verify that the deepest existing ancestor directory of `hostPath` stays inside
+   * `this.lowerDirReal` so intermediate host symlinks cannot escape `lowerDir`.
+   */
+  private assertLowerAncestorsInsideRoot(hostPath: string, vfsPath: string): void {
+    let cur = nodePath.dirname(hostPath);
+    while (true) {
+      if (cur === this.lowerDirReal) return;
+      try {
+        const real = fs.realpathSync(cur);
+        if (real !== this.lowerDirReal && !real.startsWith(this.lowerDirPrefix)) {
+          throw new VfsError('EACCES', 'host symlink escapes lowerDir boundary', { path: vfsPath });
+        }
+        return;
+      } catch (err) {
+        if (err instanceof VfsError) throw err;
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          const parent = nodePath.dirname(cur);
+          if (parent === cur) {
+            throw new VfsError('EACCES', 'host symlink escapes lowerDir boundary', { path: vfsPath });
+          }
+          cur = parent;
+          continue;
+        }
+        throw new VfsError('EACCES', 'host symlink escapes lowerDir boundary', { path: vfsPath });
+      }
+    }
+  }
+
+  /**
+   * Ensure an upper-layer symlink target stays strictly within `lowerDirReal` before
+   * materializing it on the real host filesystem during `commitToHost()`.
+   */
+  private validateCommitSymlinkTarget(vfsPath: string, target: string): void {
+    if (nodePath.isAbsolute(target) || target.startsWith('/') || target.startsWith('\\')) {
+      const resolved = nodePath.resolve(target);
+      if (resolved !== this.lowerDirReal && !resolved.startsWith(this.lowerDirPrefix)) {
+        throw new VfsError('EACCES', `symlink target '${target}' escapes lowerDir boundary`, {
+          path: vfsPath,
+          syscall: 'commitToHost',
+        });
+      }
+      return;
+    }
+    const parentVfs = dirname(vfsPath);
+    let depth = parentVfs === '/' ? 0 : splitPath(parentVfs).length;
+    for (const seg of target.split(/[\\/]+/)) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        depth -= 1;
+        if (depth < 0) {
+          throw new VfsError('EACCES', `symlink target '${target}' escapes lowerDir boundary`, {
+            path: vfsPath,
+            syscall: 'commitToHost',
+          });
+        }
+      } else {
+        depth += 1;
+      }
     }
   }
 
@@ -168,6 +235,7 @@ export class OverlayVfs implements Vfs {
   private lstatLower(normPath: string): fs.Stats | undefined {
     if (this.isHiddenInLower(normPath)) return undefined;
     const hostPath = this.toLowerPath(normPath);
+    this.assertLowerAncestorsInsideRoot(hostPath, normPath);
     try {
       const lst = fs.lstatSync(hostPath);
       if (!isSupportedHostStat(lst)) {
@@ -1006,7 +1074,14 @@ export class OverlayVfs implements Vfs {
       .sort((a, b) => b.path.split('/').length - a.path.split('/').length);
     for (const d of deletions) {
       const hostPath = this.toLowerPath(d.path);
-      if (fs.existsSync(hostPath)) {
+      this.assertLowerAncestorsInsideRoot(hostPath, d.path);
+      let existing: fs.Stats | undefined;
+      try {
+        existing = fs.lstatSync(hostPath);
+      } catch {
+        existing = undefined;
+      }
+      if (existing) {
         fs.rmSync(hostPath, { recursive: true, force: true });
       }
       deleted++;
@@ -1019,32 +1094,50 @@ export class OverlayVfs implements Vfs {
 
     for (const d of writes) {
       const hostPath = this.toLowerPath(d.path);
+      this.assertLowerAncestorsInsideRoot(hostPath, d.path);
+      let existing: fs.Stats | undefined;
+      try {
+        existing = fs.lstatSync(hostPath);
+      } catch {
+        existing = undefined;
+      }
       if (d.type === 'dir') {
-        try {
-          if (!fs.lstatSync(hostPath).isDirectory()) {
-            fs.rmSync(hostPath, { force: true });
-          }
-        } catch {
-          // does not exist
+        if (existing && !existing.isDirectory()) {
+          fs.rmSync(hostPath, { force: true });
         }
         fs.mkdirSync(hostPath, { recursive: true });
       } else if (d.type === 'symlink') {
-        if (fs.existsSync(hostPath)) fs.rmSync(hostPath, { recursive: true, force: true });
+        const target = this.readlink(d.path);
+        this.validateCommitSymlinkTarget(d.path, target);
+        if (existing) {
+          fs.rmSync(hostPath, { recursive: true, force: true });
+        } else {
+          fs.mkdirSync(nodePath.dirname(hostPath), { recursive: true });
+        }
         if (process.platform !== 'win32') {
-          fs.symlinkSync(this.readlink(d.path), hostPath);
+          fs.symlinkSync(target, hostPath);
         }
       } else {
-        try {
-          if (fs.lstatSync(hostPath).isDirectory()) {
+        if (existing) {
+          if (existing.isDirectory()) {
             fs.rmSync(hostPath, { recursive: true, force: true });
+          } else if (existing.isSymbolicLink()) {
+            // Unlink existing or dangling symlinks so writeFileSync never follows them outside lowerDir.
+            fs.unlinkSync(hostPath);
           }
-        } catch {
-          // does not exist
         }
         fs.mkdirSync(nodePath.dirname(hostPath), { recursive: true });
         const bytes = this.readFile(d.path);
         const st = this.stat(d.path);
-        fs.writeFileSync(hostPath, bytes, { mode: st.mode });
+        const safeMode = st.mode & 0o0777;
+        fs.writeFileSync(hostPath, bytes, { mode: safeMode });
+        if (process.platform !== 'win32') {
+          try {
+            fs.chmodSync(hostPath, safeMode);
+          } catch {
+            // ignore
+          }
+        }
       }
       if (d.kind === 'added') added++;
       else modified++;

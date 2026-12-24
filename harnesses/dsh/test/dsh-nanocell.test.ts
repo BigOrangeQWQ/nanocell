@@ -530,6 +530,7 @@ catch (error) { return 'denied'; }`,
       cwd: workspaceDir,
       dshHome: path.join(base, '.dsh'),
       mountDshHome: false,
+      networkPolicy: { blockPrivateNetworks: false },
     });
     await fiber;
 

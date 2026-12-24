@@ -59,6 +59,7 @@ const VALID_VFS_CODES = new Set<VfsErrorCode>([
   'EROFS',
   'ENAMETOOLONG',
   'EFBIG',
+  'EBADF',
 ]);
 
 export function rethrowVfsError(err: unknown): never {

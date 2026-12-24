@@ -139,6 +139,32 @@ commands = ["escape"]
 `
     );
     expect(() => cell.loadToolbox(badDir)).toThrow(/escapes package root/);
+
+    // Symlink inside package root pointing outside package root must also be rejected
+    if (process.platform !== 'win32') {
+      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanocell-tb-outside-'));
+      try {
+        const outsideWasm = path.join(outsideDir, 'outside.wasm');
+        fs.writeFileSync(outsideWasm, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+        fs.symlinkSync(outsideWasm, path.join(badDir, 'symlink-escape.wasm'));
+        fs.writeFileSync(
+          path.join(badDir, 'nanocell-toolbox.toml'),
+          `
+schema_version = 1
+id = "symlink-escape"
+abi = "wasip3"
+
+[[components]]
+id = "escape"
+wasm = "symlink-escape.wasm"
+commands = ["escape"]
+`
+        );
+        expect(() => cell.loadToolbox(badDir)).toThrow(/escapes package root via symlink/);
+      } finally {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    }
   });
 
   it(

@@ -10,7 +10,8 @@ export type VfsErrorCode =
   | 'ELOOP'
   | 'EROFS'
   | 'ENAMETOOLONG'
-  | 'EFBIG';
+  | 'EFBIG'
+  | 'EBADF';
 
 export class VfsError extends Error {
   readonly code: VfsErrorCode;

@@ -251,7 +251,7 @@ with urllib.request.urlopen('${base}/std') as r3:
     'r3': d3,
 }
 `,
-        { allowNetwork: true }
+        { allowNetwork: true, networkPolicy: { blockPrivateNetworks: false } }
       );
       expect(okRes.exitCode).toBe(0);
       expect(okRes.value).toEqual({

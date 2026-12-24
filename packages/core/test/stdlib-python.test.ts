@@ -445,7 +445,9 @@ with urllib.request.urlopen(base + "/ur") as resp:
     assert resp.read().decode("utf-8") == "OK:/ur"
 
 "ok"
-`);
+`,
+          { networkPolicy: { blockPrivateNetworks: false } }
+        );
         expect(pyHttp.exitCode, pyHttp.error ?? pyHttp.stderr).toBe(0);
         expect(pyHttp.value).toBe('ok');
 
@@ -603,7 +605,9 @@ assert redir.status == 302 and redir.getheader("Location") == "/target"
 conn.close()
 
 "ok"
-`);
+`,
+          { networkPolicy: { blockPrivateNetworks: false } }
+        );
         expect(pyRes.exitCode, pyRes.error ?? pyRes.stderr).toBe(0);
         expect(pyRes.value).toBe('ok');
 
@@ -776,7 +780,9 @@ with open("/work/up.txt", "rb") as inf:
 assert rfh.stdout == b"upload-bytes"
 
 "ok"
-`);
+`,
+          { networkPolicy: { blockPrivateNetworks: false } }
+        );
         expect(optRes.exitCode, optRes.error ?? optRes.stderr).toBe(0);
         expect(optRes.value).toBe('ok');
       } finally {

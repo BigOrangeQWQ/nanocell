@@ -86,6 +86,8 @@ struct RegisterWasip3OptsDto {
     component_name: Option<String>,
     #[serde(default)]
     aliases: Option<Vec<String>>,
+    #[serde(default)]
+    allow_network: Option<bool>,
 }
 
 fn parse_register_wasip3_opts(
@@ -103,6 +105,7 @@ fn parse_register_wasip3_opts(
         argv_prefix: dto.argv_prefix,
         component_name: dto.component_name,
         aliases: dto.aliases.unwrap_or_default(),
+        allow_network: dto.allow_network,
     })
 }
 

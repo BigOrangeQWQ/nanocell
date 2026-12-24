@@ -33,8 +33,10 @@ describe('OS Sandbox Docker Sidecar Runtime', () => {
     try {
       const secretFile = path.join(tmpDir, 'secret.env');
       const secretDir = path.join(tmpDir, 'private');
+      const roSubdir = path.join(tmpDir, 'readonly');
       fs.writeFileSync(secretFile, 'KEY=secret\n');
       fs.mkdirSync(secretDir);
+      fs.mkdirSync(roSubdir);
 
       const args = buildDockerCreateArgs({
         image: 'debian:bookworm-slim',
@@ -45,10 +47,11 @@ describe('OS Sandbox Docker Sidecar Runtime', () => {
         memory: '256m',
         cpus: '1.5',
         pidsLimit: 128,
-        readOnlyPaths: ['/opt/ref'],
+        readOnlyPaths: ['/opt/ref', roSubdir],
         writablePaths: ['/var/cache/work'],
         denyPaths: [secretFile, secretDir],
-        bridgeHostDir: '/tmp/nc-bus-456',
+        bridgeBinHostDir: '/tmp/nc-bus-456/bin',
+        bridgeSocketHostDir: '/tmp/nc-bus-456/sock',
       });
 
       expect(args[0]).toBe('create');
@@ -62,10 +65,12 @@ describe('OS Sandbox Docker Sidecar Runtime', () => {
       expect(args).toContain('nanocell.managed=1');
       expect(args).toContain('nanocell.cell=test-cell-1');
       expect(args).toContain(`${tmpDir}:/work:rw`);
+      expect(args).toContain(`${roSubdir}:/work/readonly:ro`);
       expect(args).toContain('/dev/null:/work/secret.env:ro');
       expect(args).toContain('--mount');
       expect(args).toContain('type=tmpfs,destination=/work/private');
-      expect(args).toContain('/tmp/nc-bus-456:/run/nanocell-bus:rw');
+      expect(args).toContain('/tmp/nc-bus-456/bin:/run/nanocell-bus/bin:ro');
+      expect(args).toContain('/tmp/nc-bus-456/sock:/run/nanocell-bus/sock:rw');
       expect(args.slice(-3)).toEqual(['debian:bookworm-slim', 'sleep', 'infinity']);
 
       // Online mode omits --network=none

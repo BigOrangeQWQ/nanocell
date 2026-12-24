@@ -44,6 +44,53 @@ describe('Security & PolicyVfs Symlink Escape Hardening', () => {
       // Attack 5: Hardlink from /secrets into /public
       expect(() => policy.link('/secrets/api.key', '/public/hard-escape')).toThrowError(/EACCES/);
 
+      // Attack 6: Hardlink from /readonly into /public must be rejected (prevents ro -> rw escalation)
+      expect(() => policy.link('/readonly/config.json', '/public/ro-hardlink')).toThrowError(/EROFS/);
+
+      // Attack 7: Intermediate deny symlink hop (/public/hop -> /secrets/link -> /public/ok)
+      vfs.writeFile('/public/ok.txt', 'ok');
+      vfs.symlink('/public/ok.txt', '/secrets/bounce');
+      policy.symlink('/secrets/bounce', '/public/hop');
+      expect(() => policy.readFile('/public/hop')).toThrowError(/EACCES/);
+
+      // Attack 8: Renaming/deleting a writable parent dir containing a denied/ro subpath must be blocked
+      vfs.mkdir('/public/box/hidden', { recursive: true });
+      vfs.writeFile('/public/box/hidden/key.txt', 'SECRET');
+      const subtreePolicy = new PolicyVfs(vfs, {
+        rules: [
+          { prefix: '/public/box/hidden', access: 'deny' },
+          { prefix: '/readonly', access: 'ro' },
+        ],
+        onAudit: audit.sink,
+      });
+      expect(() => subtreePolicy.rename('/public/box', '/public/moved')).toThrowError(/EACCES/);
+      expect(() => subtreePolicy.rm('/public/box', { recursive: true })).toThrowError(/EACCES/);
+      expect(() => subtreePolicy.rmdir('/public/box', { recursive: true })).toThrowError(/EACCES/);
+      expect(vfs.readTextFile('/public/box/hidden/key.txt')).toBe('SECRET');
+
+      // Attack 9: Recursive mkdir/writeFile creating missing ancestors inside an ro parent
+      const nestedRwPolicy = new PolicyVfs(vfs, {
+        rules: [
+          { prefix: '/readonly', access: 'ro' },
+          { prefix: '/readonly/missing/sub', access: 'rw' },
+        ],
+        onAudit: audit.sink,
+      });
+      expect(() => nestedRwPolicy.mkdir('/readonly/missing/sub', { recursive: true })).toThrowError(/EROFS/);
+      expect(() =>
+        nestedRwPolicy.writeFile('/readonly/missing/sub/file.txt', 'x', { recursive: true })
+      ).toThrowError(/EROFS/);
+
+      // Attack 10: Inode ref-counting & fail-closed untracked inode checks
+      const ino1 = policy.openInode('/readonly/config.json', true);
+      const ino2 = policy.openInode('/readonly/config.json', true);
+      expect(ino1).toBe(ino2);
+      policy.closeInode(ino1);
+      expect(() => policy.writeInodeAt(ino2, 0, new Uint8Array([65]))).toThrowError(/EROFS/);
+      policy.closeInode(ino2);
+      expect(() => policy.writeInodeAt(ino2, 0, new Uint8Array([65]))).toThrowError(/EBADF/);
+      expect(() => policy.readInodeAt(999999, 0, 10)).toThrowError(/EBADF/);
+
       expect(audit.byKind('fs.denied').length).toBeGreaterThanOrEqual(6);
     } finally {
       vfs.close();

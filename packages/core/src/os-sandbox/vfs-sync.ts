@@ -32,6 +32,29 @@ function toRelFromPrefix(guestPath: string, prefix: string): string | null {
 }
 
 /**
+ * Translate a host path that resides inside `hostWorkDir` into its corresponding
+ * guest mount path under `mountPath`. Paths outside `hostWorkDir` are returned unchanged.
+ * Uses `path.relative` to avoid prefix-collision bugs (e.g. `/tmp/ws` vs `/tmp/ws-other`).
+ */
+export function mapHostPathToGuest(
+  hostPath: string,
+  hostWorkDir: string,
+  mountPath: string
+): string {
+  const absHost = path.resolve(hostPath);
+  const absWork = path.resolve(hostWorkDir);
+  const rel = path.relative(absWork, absHost);
+  if (rel === '') {
+    return normalizePath(mountPath);
+  }
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+    const posixRel = rel.replace(/\\/g, '/');
+    return normalizePath(path.posix.join(mountPath, posixRel));
+  }
+  return hostPath;
+}
+
+/**
  * Derive host-side allow/deny path sets from a `WasiHost`'s `PolicyVfs` rules
  * mapped relative to `hostWorkDir` (corresponding to `vfsBasePrefix`).
  */

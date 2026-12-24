@@ -277,10 +277,10 @@ impl AotCache {
     }
 
     fn is_trusted_cache_file(path: &Path) -> bool {
-        let Ok(meta) = fs::metadata(path) else {
+        let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
-        if !meta.is_file() {
+        if !meta.file_type().is_file() {
             return false;
         }
         #[cfg(unix)]
@@ -288,6 +288,9 @@ impl AotCache {
             // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
             let current_uid = unsafe { libc::geteuid() };
             if meta.uid() != current_uid {
+                return false;
+            }
+            if (meta.mode() & 0o077) != 0 {
                 return false;
             }
         }
@@ -373,10 +376,18 @@ impl AotCache {
             "{tmp_prefix}.tmp.{}.{seq}.{nanos}",
             std::process::id()
         ));
-        fs::write(&tmp_path, bytes)?;
-        #[cfg(unix)]
         {
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            use std::io::Write as _;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(bytes)?;
+            f.flush()?;
         }
         match fs::rename(&tmp_path, dest) {
             Ok(()) => Ok(()),
@@ -717,5 +728,24 @@ mod tests {
         assert!(!s3.cache_hit);
         let (_, fast_after_recompile) = cache.try_fast_stat_key(&cache_dir, &wasm_copy);
         assert!(fast_after_recompile.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aot_cache_rejects_symlinks_and_group_writable_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let real_file = tmp.path().join("real.cwasm");
+        fs::write(&real_file, b"fake").unwrap();
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(AotCache::is_trusted_cache_file(&real_file));
+
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!AotCache::is_trusted_cache_file(&real_file));
+
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join("link.cwasm");
+        symlink(&real_file, &link).unwrap();
+        assert!(!AotCache::is_trusted_cache_file(&link));
     }
 }
