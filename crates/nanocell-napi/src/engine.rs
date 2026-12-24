@@ -56,6 +56,7 @@ pub struct JsEngineOptions {
     pub aot_cache_dir: Option<String>,
     pub epoch_tick_ms: Option<u32>,
     pub default_memory_limit_bytes: Option<u32>,
+    pub total_memory_limit_bytes: Option<u32>,
     pub pooling_allocator: Option<bool>,
     pub disabled_wasm: Option<Vec<String>>,
 }
@@ -384,15 +385,21 @@ impl NativeEngine {
     #[napi(constructor)]
     pub fn new(opts: Option<JsEngineOptions>) -> Result<Self> {
         let o = opts.unwrap_or_default();
+        let total_mem = o
+            .total_memory_limit_bytes
+            .map(|v| v as usize)
+            .unwrap_or(nanocell_engine::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES);
+        let default_mem = o
+            .default_memory_limit_bytes
+            .map(|v| v as usize)
+            .unwrap_or_else(|| nanocell_engine::derive_per_store_memory_limit(total_mem));
         let executor = CoreExecutor::new(EngineOptions {
             wasm_dir: o.wasm_dir.map(PathBuf::from),
             aot_cache: o.aot_cache.unwrap_or(true),
             aot_cache_dir: o.aot_cache_dir.map(PathBuf::from),
             epoch_tick_ms: o.epoch_tick_ms.map(u64::from).unwrap_or(10),
-            default_memory_limit_bytes: o
-                .default_memory_limit_bytes
-                .map(|v| v as usize)
-                .unwrap_or(nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES),
+            default_memory_limit_bytes: default_mem,
+            total_memory_limit_bytes: total_mem,
             pooling_allocator: o.pooling_allocator.unwrap_or(false),
             disabled_wasm: o.disabled_wasm.unwrap_or_default(),
         })
@@ -400,6 +407,22 @@ impl NativeEngine {
         Ok(Self {
             inner: Arc::new(executor),
         })
+    }
+
+    #[napi]
+    pub fn total_memory_limit_bytes(&self) -> u32 {
+        self.inner
+            .engine()
+            .total_memory_limit_bytes()
+            .min(u32::MAX as usize) as u32
+    }
+
+    #[napi]
+    pub fn memory_used_bytes(&self) -> u32 {
+        self.inner
+            .engine()
+            .memory_used_bytes()
+            .min(u32::MAX as usize) as u32
     }
 
     #[napi]
@@ -612,7 +635,10 @@ impl NativeEngine {
             pending_audit = audit_tsfn_opt.map(|tsfn| (tsfn, audit_events));
         }
 
-        let bridge_cfg = if native_ptc.is_some() || ptc_handler_opt.is_some() {
+        let bridge_cfg = if native_ptc.is_some()
+            || ptc_handler_opt.is_some()
+            || exec_opts.memory_limit_bytes.is_some()
+        {
             let ptc = resolve_ptc_exec_inputs(native_ptc, None, None, None)?;
             Some(ShellBridgeConfig {
                 ptc_tool_names: ptc.tool_names,
@@ -622,8 +648,8 @@ impl NativeEngine {
                 ptc_tools_display_dir: ptc_tools_display_dir
                     .unwrap_or_else(|| "~/nanocell/tools".to_string()),
                 ptc_handler: ptc_handler_opt,
-                monty_memory_limit_bytes: None,
-                quickjs_memory_limit_bytes: None,
+                monty_memory_limit_bytes: exec_opts.memory_limit_bytes,
+                quickjs_memory_limit_bytes: exec_opts.memory_limit_bytes,
                 ..ShellBridgeConfig::default()
             })
         } else {

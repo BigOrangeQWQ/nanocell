@@ -30,6 +30,8 @@ export interface BrushExecOptions {
   maxOutputBytes?: number;
   /** Maximum open WASI descriptors for this run. */
   maxOpenHandles?: number;
+  /** Per-execution memory limit in bytes for WASI components and embedded `node`/`python3` bridges. Default: `256 MiB`. */
+  memoryLimitBytes?: number;
   /** Optional live streaming stdout callback. */
   onStdoutChunk?: (chunk: Uint8Array) => void;
   /** Optional live streaming stderr callback. */
@@ -40,6 +42,8 @@ export interface BrushExecOptions {
   rollbackOnNonZeroExit?: boolean;
   /** Allow outbound HTTP/HTTPS requests from WASI HTTP tools (`curl`/`wget`/`xh`). Default: `true`. */
   allowNetwork?: boolean;
+  /** Optional granular `NetworkPolicy` (CIDR/domain allow & deny, private IP blocking, HTTP proxy). */
+  networkPolicy?: Record<string, unknown>;
 }
 
 export type BrushExecResult = WasiRunResult;
@@ -237,9 +241,11 @@ export class BrushRuntime {
         signal: opts.signal,
         maxOutputBytes: opts.maxOutputBytes ?? this.host.maxOutputBytes,
         maxOpenHandles: opts.maxOpenHandles ?? this.host.maxOpenHandles,
+        memoryLimitBytes: opts.memoryLimitBytes,
         atomic: opts.atomic,
         rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
         allowNetwork: opts.allowNetwork,
+        networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
         onStdoutChunk: opts.onStdoutChunk,
         onStderrChunk: opts.onStderrChunk,
         onAudit: this.host.auditSink,
@@ -269,6 +275,7 @@ export class BrushRuntime {
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
       allowNetwork: opts.allowNetwork,
+      networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
       onStdoutChunk: opts.onStdoutChunk,
       onStderrChunk: opts.onStderrChunk,
       onAudit: this.host.auditSink,

@@ -365,9 +365,38 @@ export interface NanocellHostDirConfig {
   upperDb?: string;
 }
 
+/** Default per-store Core Sandbox memory cap (256 MiB across WASI/Bash, QuickJS, and Monty). */
+export const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+
+/** Default shared elastic memory pool ceiling across concurrent Core Sandbox WASI tools (512 MiB). */
+export const DEFAULT_MEMORY_POOL_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Derive the default per-tool memory cap from a configured shared elastic memory pool ceiling:
+ * - `pool <= 256 MiB`: `pool` (single tool may use up to the entire small pool)
+ * - `pool > 256 MiB`: `max(256 MiB, floor(pool / 2))` (e.g. `512 MiB` pool -> `256 MiB` per tool;
+ *   `1024 MiB` pool -> `512 MiB` per tool)
+ */
+export function derivePerExecMemoryLimitBytes(poolBytes: number): number {
+  if (!Number.isFinite(poolBytes) || poolBytes <= 0) {
+    return DEFAULT_MEMORY_LIMIT_BYTES;
+  }
+  const rounded = Math.floor(poolBytes);
+  if (rounded <= DEFAULT_MEMORY_LIMIT_BYTES) {
+    return rounded;
+  }
+  return Math.max(DEFAULT_MEMORY_LIMIT_BYTES, Math.floor(rounded / 2));
+}
+
 export interface NanocellLimitsOptions {
   /** VFS storage quota applied when Nanocell constructs the VFS. */
   quota?: VfsQuota;
+  /**
+   * Shared elastic memory pool ceiling in bytes for Core Sandbox runtimes.
+   * Default: `512 MiB` (each single tool/store is capped at `256 MiB` by default, claims memory
+   * lazily on demand, and immediately returns it to the pool on exit).
+   */
+  memoryBytes?: number;
   /** Max open handles per WASI execution. */
   maxOpenHandles?: number;
   /** Default max stdout/stderr capture bytes before UTF-8 safe truncation. */
@@ -480,6 +509,8 @@ export interface NanocellExecOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   maxOutputBytes?: number;
+  /** Per-execution memory limit in bytes for Core Sandbox runtimes (overrides `limits.memoryBytes`). */
+  memoryLimitBytes?: number;
   onStdoutChunk?: (chunk: Uint8Array) => void;
   onStderrChunk?: (chunk: Uint8Array) => void;
   /** Snapshot VFS before execution and rollback on timeout/abort/error. */

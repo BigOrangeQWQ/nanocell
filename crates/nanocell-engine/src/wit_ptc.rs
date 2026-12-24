@@ -41,7 +41,8 @@ use crate::engine::{ExecAbortHandle, TimedOutcome, run_with_timeout_and_abort};
 use crate::fs_p3::{DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs};
 use crate::net::{NetworkBlockTracker, NetworkPolicy};
 use crate::registry::{
-    ChildState, ChildStoreParams, build_child_store, component_uses_initial_cwd, link_base_wasi,
+    ChildState, ChildStoreParams, SharedMemoryBudget, build_child_store,
+    component_uses_initial_cwd, link_base_wasi,
 };
 
 /// Custom WebAssembly Component section name that may carry raw `.wit` source text
@@ -460,6 +461,7 @@ impl WitPtcComponent {
         vfs: SharedVfs,
         default_devices: Arc<VirtualDeviceRegistry>,
         default_memory_limit_bytes: usize,
+        memory_budget: Option<Arc<SharedMemoryBudget>>,
         opts: &WitPtcInvokeOptions,
     ) -> (Store<ChildState>, Arc<NetworkBlockTracker>) {
         let network_blocks = Arc::new(NetworkBlockTracker::default());
@@ -488,6 +490,7 @@ impl WitPtcComponent {
                 memory_limit_bytes: opts
                     .memory_limit_bytes
                     .unwrap_or(default_memory_limit_bytes),
+                memory_budget,
             },
         );
         (store, network_blocks)
@@ -534,6 +537,7 @@ impl WitPtcComponent {
         vfs: SharedVfs,
         default_devices: Arc<VirtualDeviceRegistry>,
         default_memory_limit_bytes: usize,
+        memory_budget: Option<Arc<SharedMemoryBudget>>,
         interface_or_ns: &str,
         func_name: &str,
         opts: &WitPtcInvokeOptions,
@@ -545,8 +549,13 @@ impl WitPtcComponent {
     {
         let entry = self.require_entry(interface_or_ns, func_name)?;
         let started = Instant::now();
-        let (mut store, network_blocks) =
-            self.build_store(vfs, default_devices, default_memory_limit_bytes, opts);
+        let (mut store, network_blocks) = self.build_store(
+            vfs,
+            default_devices,
+            default_memory_limit_bytes,
+            memory_budget,
+            opts,
+        );
         let timeout_dur = opts.timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
         let exec_fut = async move {
             let func = self.resolve_export_func(&mut store, &entry).await?;
@@ -570,6 +579,7 @@ impl WitPtcComponent {
         vfs: SharedVfs,
         default_devices: Arc<VirtualDeviceRegistry>,
         default_memory_limit_bytes: usize,
+        memory_budget: Option<Arc<SharedMemoryBudget>>,
         interface_or_ns: &str,
         func_name: &str,
         args: &Value,
@@ -584,6 +594,7 @@ impl WitPtcComponent {
                 vfs,
                 default_devices,
                 default_memory_limit_bytes,
+                memory_budget,
                 interface_or_ns,
                 func_name,
                 &opts,
@@ -658,6 +669,7 @@ impl WitPtcComponent {
         vfs: SharedVfs,
         default_devices: Arc<VirtualDeviceRegistry>,
         default_memory_limit_bytes: usize,
+        memory_budget: Option<Arc<SharedMemoryBudget>>,
         interface_or_ns: &str,
         func_name: &str,
         params: Vec<Val>,
@@ -668,6 +680,7 @@ impl WitPtcComponent {
                 vfs,
                 default_devices,
                 default_memory_limit_bytes,
+                memory_budget,
                 interface_or_ns,
                 func_name,
                 &opts,

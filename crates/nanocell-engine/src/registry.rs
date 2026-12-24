@@ -3,13 +3,13 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use nanocell_vfs::VirtualDeviceRegistry;
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Engine, Result, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Engine, ResourceLimiter, Result, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
@@ -25,7 +25,194 @@ use crate::net::{
 };
 use crate::pipes::BytePipe;
 
-pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+/// Default per-store WASI linear memory limit (256 MiB).
+pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default shared elastic memory pool ceiling across concurrent WASI stores (512 MiB).
+pub const DEFAULT_TOTAL_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
+/// Derive the default per-store WASI memory limit from a configured shared pool ceiling:
+/// - `pool <= 256 MiB`: `pool` (single tool can use up to the entire small pool)
+/// - `pool > 256 MiB`: `max(256 MiB, pool / 2)` (e.g. `512 MiB` pool -> `256 MiB` per tool;
+///   `1024 MiB` pool -> `512 MiB` per tool)
+#[inline]
+pub fn derive_per_store_memory_limit(pool_bytes: usize) -> usize {
+    if pool_bytes <= DEFAULT_MEMORY_LIMIT_BYTES {
+        pool_bytes
+    } else {
+        (pool_bytes / 2).max(DEFAULT_MEMORY_LIMIT_BYTES)
+    }
+}
+
+/// Lock-free shared elastic memory pool ledger across concurrent WASI stores.
+///
+/// Each store starts at 0 bytes reserved, lazily claims bytes on `memory_growing`,
+/// and immediately returns all reserved bytes to the pool when the store drops.
+#[derive(Debug)]
+pub struct SharedMemoryBudget {
+    limit_bytes: AtomicUsize,
+    used_bytes: AtomicUsize,
+}
+
+impl SharedMemoryBudget {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes: AtomicUsize::new(limit_bytes),
+            used_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn limit_bytes(&self) -> usize {
+        self.limit_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_limit_bytes(&self, limit_bytes: usize) {
+        self.limit_bytes.store(limit_bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Atomically reserve `delta` bytes if `used + delta <= limit_bytes`.
+    pub fn try_reserve(&self, delta: usize) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        let cap = self.limit_bytes.load(Ordering::Relaxed);
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(delta) else {
+                return false;
+            };
+            if next > cap {
+                return false;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Return `bytes` back to the shared pool (saturating to prevent underflow).
+    pub fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Wasmtime [`ResourceLimiter`] enforcing both a per-store linear memory cap and
+/// an engine-wide [`SharedMemoryBudget`] elastic pool, automatically releasing all
+/// claimed bytes back to the pool when the store is dropped.
+pub struct BudgetedStoreLimits {
+    inner: StoreLimits,
+    budget: Option<Arc<SharedMemoryBudget>>,
+    reserved_bytes: usize,
+}
+
+impl BudgetedStoreLimits {
+    pub fn new(store_limit_bytes: usize, budget: Option<Arc<SharedMemoryBudget>>) -> Self {
+        let effective_store_limit = match &budget {
+            Some(b) => store_limit_bytes.min(b.limit_bytes()),
+            None => store_limit_bytes,
+        };
+        let inner = StoreLimitsBuilder::new()
+            .memory_size(effective_store_limit)
+            .instances(64)
+            .tables(64)
+            .build();
+        Self {
+            inner,
+            budget,
+            reserved_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+}
+
+impl ResourceLimiter for BudgetedStoreLimits {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool> {
+        if let Some(max) = maximum
+            && desired > max
+        {
+            return Ok(false);
+        }
+        if !self.inner.memory_growing(current, desired, maximum)? {
+            return Ok(false);
+        }
+        if desired > current
+            && let Some(budget) = &self.budget
+        {
+            let delta = desired - current;
+            if !budget.try_reserve(delta) {
+                return Ok(false);
+            }
+            self.reserved_bytes = self.reserved_bytes.saturating_add(delta);
+        }
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool> {
+        self.inner.table_growing(current, desired, maximum)
+    }
+
+    fn instances(&self) -> usize {
+        self.inner.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.inner.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.inner.memories()
+    }
+}
+
+impl Drop for BudgetedStoreLimits {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.release(self.reserved_bytes);
+        }
+    }
+}
 
 /// Default WASI 0.3 `.wasm` component filenames bundled in the toolbox.
 pub const DEFAULT_TOOLBOX_WASM_FILES: &[&str] = &[
@@ -130,7 +317,7 @@ pub struct ChildState {
     pub fs: NanocellFsState,
     pub http: WasiHttpCtx,
     pub http_hooks: NanocellHttpHooks,
-    pub limits: StoreLimits,
+    pub limits: BudgetedStoreLimits,
 }
 
 impl WasiView for ChildState {
@@ -374,6 +561,7 @@ pub struct ChildRunContext {
     pub max_open_handles: usize,
     pub max_output_bytes: usize,
     pub memory_limit_bytes: usize,
+    pub memory_budget: Option<Arc<SharedMemoryBudget>>,
     pub deadline: Option<Instant>,
     pub abort_flag: Arc<AtomicBool>,
     pub network_policy: Arc<NetworkPolicy>,
@@ -402,6 +590,7 @@ pub(crate) struct ChildStoreParams {
     pub network_policy: Arc<NetworkPolicy>,
     pub network_blocks: Arc<NetworkBlockTracker>,
     pub memory_limit_bytes: usize,
+    pub memory_budget: Option<Arc<SharedMemoryBudget>>,
 }
 
 pub(crate) fn build_child_store(engine: &Engine, params: ChildStoreParams) -> Store<ChildState> {
@@ -423,11 +612,7 @@ pub(crate) fn build_child_store(engine: &Engine, params: ChildStoreParams) -> St
             network_policy: params.network_policy,
             network_blocks: params.network_blocks,
         },
-        limits: StoreLimitsBuilder::new()
-            .memory_size(params.memory_limit_bytes)
-            .instances(64)
-            .tables(64)
-            .build(),
+        limits: BudgetedStoreLimits::new(params.memory_limit_bytes, params.memory_budget),
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.limits);
@@ -477,6 +662,7 @@ pub async fn run_child_component(
             network_policy: Arc::clone(&ctx.network_policy),
             network_blocks: Arc::clone(&ctx.network_blocks),
             memory_limit_bytes: ctx.memory_limit_bytes,
+            memory_budget: ctx.memory_budget.clone(),
         },
     );
 
@@ -937,5 +1123,53 @@ mod tests {
             .collect();
         expected_wasm.sort_unstable();
         assert_eq!(WASM_TOOLBOX_COMMANDS, expected_wasm.as_slice());
+    }
+
+    #[test]
+    fn shared_memory_budget_claims_lazily_caps_concurrent_stores_and_releases_on_drop() {
+        let mib = 1024 * 1024;
+        assert_eq!(DEFAULT_MEMORY_LIMIT_BYTES, 256 * mib);
+        assert_eq!(DEFAULT_TOTAL_MEMORY_LIMIT_BYTES, 512 * mib);
+        assert_eq!(derive_per_store_memory_limit(512 * mib), 256 * mib);
+        assert_eq!(derive_per_store_memory_limit(1024 * mib), 512 * mib);
+        assert_eq!(derive_per_store_memory_limit(128 * mib), 128 * mib);
+        assert_eq!(derive_per_store_memory_limit(4 * mib), 4 * mib);
+
+        let budget = Arc::new(SharedMemoryBudget::new(512 * mib));
+        assert_eq!(budget.used_bytes(), 0);
+
+        {
+            let mut s1 = BudgetedStoreLimits::new(256 * mib, Some(Arc::clone(&budget)));
+            let mut s2 = BudgetedStoreLimits::new(256 * mib, Some(Arc::clone(&budget)));
+            let mut s3 = BudgetedStoreLimits::new(256 * mib, Some(Arc::clone(&budget)));
+
+            // Store 1 grows to 200 MiB (under 256 MiB per-store and 512 MiB pool)
+            assert!(s1.memory_growing(0, 200 * mib, None).unwrap());
+            assert_eq!(budget.used_bytes(), 200 * mib);
+            // Store 1 cannot exceed its 256 MiB per-store cap
+            assert!(!s1.memory_growing(200 * mib, 300 * mib, None).unwrap());
+            assert_eq!(budget.used_bytes(), 200 * mib);
+
+            // Store 2 grows to 256 MiB -> pool now at 456 MiB
+            assert!(s2.memory_growing(0, 256 * mib, None).unwrap());
+            assert_eq!(budget.used_bytes(), 456 * mib);
+
+            // Store 3 tries to grow to 100 MiB -> rejected because 456 + 100 > 512 MiB pool!
+            assert!(!s3.memory_growing(0, 100 * mib, None).unwrap());
+            // Store 3 can still take the remaining 56 MiB
+            assert!(s3.memory_growing(0, 56 * mib, None).unwrap());
+            assert_eq!(budget.used_bytes(), 512 * mib);
+
+            // Drop store 1 -> 200 MiB immediately returned to the pool
+            drop(s1);
+            assert_eq!(budget.used_bytes(), 312 * mib);
+
+            // Store 3 can now elastically claim another 100 MiB from the freed pool
+            assert!(s3.memory_growing(56 * mib, 156 * mib, None).unwrap());
+            assert_eq!(budget.used_bytes(), 412 * mib);
+        }
+
+        // All stores dropped -> pool drops straight back to 0!
+        assert_eq!(budget.used_bytes(), 0);
     }
 }

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  DEFAULT_MEMORY_POOL_BYTES,
   NanocellPluginRegistry,
   createNanocell,
   createPluginsFacade,
@@ -11,6 +12,7 @@ import {
   type DiffEntry,
   type HostMountMode,
   type Nanocell,
+  type NanocellLimitsOptions,
   type NanocellMountConfig,
   type NanocellPlugin,
   type NanocellPluginInput,
@@ -102,6 +104,10 @@ export interface HarnessCellOptions {
   useNative?: boolean;
   /** Optional upper SQLite file path for the workspace CoW overlay. Default: `':memory:'`. */
   workspaceUpperDbFilename?: string;
+  /** Resource & output capture limits forwarded to `createNanocell({ limits })`. */
+  limits?: NanocellLimitsOptions;
+  /** Shared elastic memory pool ceiling in bytes for Core Sandbox runtimes (merged into `limits.memoryBytes`). Default: 512 MiB. */
+  memoryLimitBytes?: number;
   /** Default max stdout/stderr capture bytes. */
   maxOutputBytes?: number;
 }
@@ -138,14 +144,20 @@ export class HarnessCell {
     const { canonical: canonicalWorkspace } = resolveExistingHostDir(opts.workspaceDir);
     this.workspaceHostDir = canonicalWorkspace;
 
+    const resolvedMemoryBytes =
+      opts.limits?.memoryBytes ?? opts.memoryLimitBytes ?? DEFAULT_MEMORY_POOL_BYTES;
+    const mergedLimits: NanocellLimitsOptions = {
+      ...(opts.limits ?? {}),
+      memoryBytes: resolvedMemoryBytes,
+      ...(opts.maxOutputBytes !== undefined ? { maxOutputBytes: opts.maxOutputBytes } : {}),
+    };
+
     // OS Sandbox is intentionally disabled here (Core Sandbox only footprint).
     this.cell = createNanocell({
       workDir: this.workspaceGuestPath,
       homeDir: this.agentHome,
       os: false,
-      ...(opts.maxOutputBytes !== undefined
-        ? { limits: { maxOutputBytes: opts.maxOutputBytes } }
-        : {}),
+      limits: mergedLimits,
     });
 
     this.layout = new MountLayout(this.cell, {
@@ -511,6 +523,8 @@ export interface HarnessCellManagerOptions {
   hostRootDir?: string;
   mirrorSymlinks?: boolean;
   useNative?: boolean;
+  limits?: NanocellLimitsOptions;
+  memoryLimitBytes?: number;
   maxOutputBytes?: number;
 }
 
@@ -581,6 +595,8 @@ export class HarnessCellManager {
         hostRootDir: this.opts.hostRootDir,
         mirrorSymlinks: this.opts.mirrorSymlinks,
         useNative: this.opts.useNative,
+        limits: this.opts.limits,
+        memoryLimitBytes: this.opts.memoryLimitBytes,
         maxOutputBytes: this.opts.maxOutputBytes,
       });
       this.cells.set(key, cell);

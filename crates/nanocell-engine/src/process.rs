@@ -8,7 +8,7 @@ use nanocell_vfs::{FileType, VirtualDeviceRegistry, join_path, normalize_path};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle};
 use wasmtime::component::{Accessor, HasData, Linker, Resource, ResourceTable};
-use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Engine, Store};
 use wasmtime_wasi::p3::bindings::CommandPre;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
@@ -21,9 +21,9 @@ use crate::fs_p3::{HasNanocellFs, NanocellFsState, NanocellFsView, ProcessDevIo,
 use crate::net::{NetworkBlockTracker, NetworkPolicy};
 use crate::pipes::{BytePipe, PipeReadState, ProgressNotifier};
 use crate::registry::{
-    BinarySpec, ChildRunContext, EngineRegistry, HostCommandHandler, HostCommandRequest,
-    NativeCommandHandler, NativeCommandInvocation, ResolvedCommand, extract_exit_code,
-    run_child_component,
+    BinarySpec, BudgetedStoreLimits, ChildRunContext, EngineRegistry, HostCommandHandler,
+    HostCommandRequest, NativeCommandHandler, NativeCommandInvocation, ResolvedCommand,
+    SharedMemoryBudget, extract_exit_code, run_child_component,
 };
 
 pub mod bindings {
@@ -207,7 +207,7 @@ pub struct BrushState {
     pub wasi: WasiCtx,
     pub table: ResourceTable,
     pub fs: NanocellFsState,
-    pub limits: StoreLimits,
+    pub limits: BudgetedStoreLimits,
     pub registry: Arc<EngineRegistry>,
     pub brush_pre: Arc<CommandPre<BrushState>>,
     pub shell_depth: usize,
@@ -217,6 +217,7 @@ pub struct BrushState {
     pub network_blocks: Arc<NetworkBlockTracker>,
     pub max_output_bytes: usize,
     pub memory_limit_bytes: usize,
+    pub memory_budget: Option<Arc<SharedMemoryBudget>>,
     pub deadline: Option<Instant>,
     pub abort_flag: Arc<AtomicBool>,
     pub notifier: ProgressNotifier,
@@ -431,6 +432,7 @@ pub(crate) struct BrushStoreParams {
     pub network_blocks: Arc<NetworkBlockTracker>,
     pub max_output_bytes: usize,
     pub memory_limit_bytes: usize,
+    pub memory_budget: Option<Arc<SharedMemoryBudget>>,
     pub deadline: Option<Instant>,
     pub abort_flag: Arc<AtomicBool>,
 }
@@ -457,11 +459,7 @@ pub(crate) fn build_brush_store(
         wasi: params.wasi,
         table: ResourceTable::new(),
         fs: fs_state,
-        limits: StoreLimitsBuilder::new()
-            .memory_size(params.memory_limit_bytes)
-            .instances(64)
-            .tables(64)
-            .build(),
+        limits: BudgetedStoreLimits::new(params.memory_limit_bytes, params.memory_budget.clone()),
         registry: params.registry,
         brush_pre: params.brush_pre,
         shell_depth: params.shell_depth,
@@ -471,6 +469,7 @@ pub(crate) fn build_brush_store(
         network_blocks: params.network_blocks,
         max_output_bytes: params.max_output_bytes,
         memory_limit_bytes: params.memory_limit_bytes,
+        memory_budget: params.memory_budget,
         deadline: params.deadline,
         abort_flag: params.abort_flag,
         notifier,
@@ -873,6 +872,7 @@ impl ProcessDispatcher {
                 network_blocks: Arc::clone(&ctx.network_blocks),
                 max_output_bytes: ctx.max_output_bytes,
                 memory_limit_bytes: ctx.memory_limit_bytes,
+                memory_budget: ctx.memory_budget.clone(),
                 deadline: ctx.deadline,
                 abort_flag: Arc::clone(&ctx.abort_flag),
             },
@@ -1860,6 +1860,7 @@ impl process::Host for BrushState {
                 max_open_handles: self.fs.max_open_handles,
                 max_output_bytes: self.max_output_bytes,
                 memory_limit_bytes: self.memory_limit_bytes,
+                memory_budget: self.memory_budget.clone(),
                 deadline: self.deadline,
                 abort_flag: Arc::clone(&self.abort_flag),
                 network_policy: Arc::clone(&self.network_policy),

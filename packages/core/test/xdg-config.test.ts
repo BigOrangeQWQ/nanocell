@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  configToNanocellOptions,
   createNanocellFromConfig,
   getActiveSandboxPath,
   getNanocellCacheDir,
@@ -263,4 +264,29 @@ FROM_USER_CFG = "custom"
     },
     60_000
   );
+
+  it('parses [limits] memory_mb / memory_bytes and mem_mib into NanocellOptions.limits.memoryBytes', () => {
+    const fromTable = parseNanocellConfigToml(`
+[limits]
+memory_mb = 512
+`);
+    expect(fromTable.memMiB).toBe(512);
+    expect(configToNanocellOptions(fromTable).limits?.memoryBytes).toBe(512 * 1024 * 1024);
+
+    const fromTop = parseNanocellConfigToml(`mem_mib = 128\n`);
+    expect(fromTop.memMiB).toBe(128);
+    expect(configToNanocellOptions(fromTop).limits?.memoryBytes).toBe(128 * 1024 * 1024);
+
+    const fromBytes = parseNanocellConfigToml(`
+[limits]
+memory_bytes = 67108864
+`);
+    expect(fromBytes.memMiB).toBe(64);
+    expect(configToNanocellOptions(fromBytes).limits?.memoryBytes).toBe(64 * 1024 * 1024);
+
+    expect(
+      configToNanocellOptions(fromTable, { limits: { memoryBytes: 32 * 1024 * 1024 } }).limits
+        ?.memoryBytes
+    ).toBe(32 * 1024 * 1024);
+  });
 });

@@ -1,4 +1,9 @@
 export { Nanocell, createNanocell, createNanocellFromConfig } from './nanocell.js';
+export {
+  DEFAULT_MEMORY_LIMIT_BYTES,
+  DEFAULT_MEMORY_POOL_BYTES,
+  derivePerExecMemoryLimitBytes,
+} from './types.js';
 export type {
   MountDecision,
   MountDecisionResult,

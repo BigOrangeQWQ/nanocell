@@ -7,6 +7,7 @@ import {
   getSharedNativeEngine,
   type HostMountInfo,
   type JsAotLoadStats,
+  type JsEngineOptions,
   type JsRegisterWasmOptions,
 } from '@nanocell/native';
 import {
@@ -77,8 +78,9 @@ import {
 import { createNanocellFs, seedVfsFiles } from './fs-facade.js';
 import { createMountCommandHandler, executeMountRequest } from './mount-approval.js';
 import { createPtcFacade, registerMountPtcTool } from './ptc-facade.js';
-import type {
-  MountRequestHandler,
+import {
+  derivePerExecMemoryLimitBytes,
+  type MountRequestHandler,
   MountRequestOptions,
   MountRequestOutcome,
   NanocellAtomicOptions,
@@ -210,6 +212,8 @@ export class Nanocell {
   private readonly onMountRequest?: MountRequestHandler;
   private readonly maxOpenHandles?: number;
   private readonly maxOutputBytes?: number;
+  private readonly memoryPoolBytes?: number;
+  private readonly memoryLimitBytes?: number;
   private readonly registerShellInterpreters: boolean;
   private readonly userRegisteredTools = new Set<string>();
   private readonly pluginRegistry = new NanocellPluginRegistry<Nanocell>();
@@ -264,6 +268,11 @@ export class Nanocell {
     this.onMountRequest = approvalHandler;
     this.maxOpenHandles = opts.limits?.maxOpenHandles;
     this.maxOutputBytes = opts.limits?.maxOutputBytes;
+    this.memoryPoolBytes = opts.limits?.memoryBytes;
+    this.memoryLimitBytes =
+      this.memoryPoolBytes !== undefined
+        ? derivePerExecMemoryLimitBytes(this.memoryPoolBytes)
+        : undefined;
     this.registerShellInterpreters = opts.runtime?.shellInterpreters !== false;
 
     this.storage = new NanocellVfsStorage(opts, this.workDir, this.homeDir, this.auditSink);
@@ -338,6 +347,26 @@ export class Nanocell {
     });
   }
 
+  private resolveEngineOptions(): JsEngineOptions | undefined {
+    const poolBytes =
+      this.memoryPoolBytes !== undefined &&
+      Number.isFinite(this.memoryPoolBytes) &&
+      this.memoryPoolBytes > 0
+        ? Math.min(Math.floor(this.memoryPoolBytes), 0xffff_ffff)
+        : undefined;
+    const perExecBytes =
+      this.memoryLimitBytes !== undefined &&
+      Number.isFinite(this.memoryLimitBytes) &&
+      this.memoryLimitBytes > 0
+        ? Math.min(Math.floor(this.memoryLimitBytes), 0xffff_ffff)
+        : undefined;
+    if (poolBytes === undefined) return undefined;
+    return {
+      totalMemoryLimitBytes: poolBytes,
+      ...(perExecBytes !== undefined ? { defaultMemoryLimitBytes: perExecBytes } : {}),
+    };
+  }
+
   private getNativeEngine(): NativeWasmEngine {
     return this.customNativeEngine ?? this.isolatedNativeEngine ?? getSharedNativeEngine();
   }
@@ -345,7 +374,7 @@ export class Nanocell {
   private ensureMutableNativeEngine(): NativeWasmEngine {
     if (this.customNativeEngine) return this.customNativeEngine;
     if (!this.isolatedNativeEngine) {
-      this.isolatedNativeEngine = new NativeWasmEngine();
+      this.isolatedNativeEngine = new NativeWasmEngine(this.resolveEngineOptions());
     }
     return this.isolatedNativeEngine;
   }
@@ -385,6 +414,7 @@ export class Nanocell {
       defaultNetwork: this.osState.runtimeOpts.network,
       maxOpenHandles: this.maxOpenHandles,
       maxOutputBytes: this.maxOutputBytes,
+      memoryLimitBytes: this.memoryLimitBytes,
       registerShellInterpreters: this.registerShellInterpreters,
       userRegisteredTools: this.userRegisteredTools,
       nativeVfs: this.storage.nativeVfs,
@@ -464,8 +494,10 @@ export class Nanocell {
 
   /** Execute TypeScript/JavaScript code directly via unified Rust `nanocell-core` (QuickJS-NG + Oxc). */
   async execJs(code: string, opts: QuickJsExecOptions = {}): Promise<NanocellJsExecResult> {
+    const effectiveMem = opts.memoryLimitBytes ?? this.memoryLimitBytes;
     const runOpts = {
       ...opts,
+      ...(effectiveMem !== undefined ? { memoryLimitBytes: effectiveMem } : {}),
       cwd: opts.cwd ?? this.workDir,
       allowNetwork: opts.allowNetwork ?? this.osState.runtimeOpts.network,
       env: {
@@ -487,8 +519,10 @@ export class Nanocell {
 
   /** Execute Python code directly via unified Rust `nanocell-core` (Monty). */
   async execPy(code: string, opts: MontyExecOptions = {}): Promise<NanocellPyExecResult> {
+    const effectiveMem = opts.memoryLimitBytes ?? this.memoryLimitBytes;
     const runOpts = {
       ...opts,
+      ...(effectiveMem !== undefined ? { memoryLimitBytes: effectiveMem } : {}),
       cwd: opts.cwd ?? this.workDir,
       allowNetwork: opts.allowNetwork ?? this.osState.runtimeOpts.network,
       env: {

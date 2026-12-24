@@ -16,6 +16,11 @@
 
 ### Added
 
+- **全局共享弹性内存池（默认 `512 MiB` 池、`256 MiB` 单工具上限）（`crates/nanocell-engine`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`、`@nanocell/harness-runtime`）**：
+  - 在引擎中新增无锁 `SharedMemoryBudget` 账本与 Wasmtime `BudgetedStoreLimits`（`ResourceLimiter` + `Drop`），覆盖全部并发 WASI `Store`（`BrushState`、`ChildState`、WIT PTC）：默认全局共享池上限为 `DEFAULT_TOTAL_MEMORY_LIMIT_BYTES = 512 MiB`，单 Store 默认上限为 `DEFAULT_MEMORY_LIMIT_BYTES = 256 MiB`（通过 `derive_per_store_memory_limit` 随池子规模自动派生）。并发工具按需申请线性内存、退出 `Drop` 后立刻全额归还池子，并同步修复 `pooling_allocator` 的 `max_memory_size`。
+  - 通过 N-API `execBash` 将 `memoryLimitBytes` 透传至内置 `node`/`js`/`ts`/`python3` 解释器桥接（`ShellBridgeConfig`），并在 `NativeEngine` 暴露 `totalMemoryLimitBytes` 与 `memoryUsedBytes()`。
+  - 对外收敛为单一的共享弹性池配置项：`@nanocell/core` 的 `limits.memoryBytes`（及单次 `memoryLimitBytes`、`DEFAULT_MEMORY_POOL_BYTES`、`DEFAULT_MEMORY_LIMIT_BYTES`、`derivePerExecMemoryLimitBytes`）、`config.toml` 的 `[limits] memory_mb`/`memory_bytes`/`mem_mib`、CLI 的 `--mem`（同步作用于 Bash/WASI 与 JS/Python），以及 `@nanocell/harness-runtime` 的 `HarnessCellOptions.memoryLimitBytes`。
+
 - **引擎内建命令与 WASI 0.3 工具链安全加固、可靠中断与流式内存优化（`crates/nanocell-engine`、`crates/nanocell-napi`、`crates/nanocell-curl`、`crates/nanocell-xh`、`wasi/*`）**：
   - **可靠中断（`crates/nanocell-engine`、`crates/nanocell-napi`）**：将 `ExecAbortHandle` 底层由 `tokio::sync::Notify` 升级为 `tokio::sync::watch` 消除唤醒丢失竞态，将 `abort_flag` 经由 `BrushState`（仅顶层 `shell_depth == 0` 退出时置位）与 `ChildRunContext::is_cancelled()` 贯穿 `du`/`tree`/`grep`/`chmod -R`/`xargs`/`sqlite3` `progress_handler`，并在中止路径上改用 `NonBlocking` 刷新 TSFN 批次。
   - **原生 Rust 内建命令安全与流式优化（`crates/nanocell-engine`）**：启用 `rusqlite` `limits`+`hooks` 阻断 `ATTACH DATABASE`/`VACUUM INTO` 宿主机逃逸（`SQLITE_LIMIT_ATTACHED = 0` + authorizer）并限制 `.read` 递归深度（`<= 32`）；新增共享 64 KiB `VfsChunkReader`（`open_inode`/`read_inode_at_into` + `Drop` 释放）驱动 `wc`/`grep`/`rev`/`nl`/`xxd` 全流式执行；收口 `file`（文件及 stdin `-`）至 64 KiB、`xxd -r` 偏移上限（`<= 64 MiB`）、`du -L` 符号链接环、`grep -B`/`nl -w`/`gron -u`/`iconv` 采样与 `resolve_shebang_path`（256 B）；流式化 `dos2unix`/`unix2dos` stdin 与 `sqlite3` 查询行输出；将 `BytePipe::try_read_chunk` 改为切片拷贝 + `drain`、新增 `BytePipe::drain_bounded_async` 并定期回收 `BrushState::child_abort_handles`。
