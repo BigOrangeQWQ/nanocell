@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +24,111 @@ pub(super) struct ActiveTimer<'js> {
     pub(super) refed: bool,
 }
 
+/// O(log T) timer table ordered by `(fire_at, id)` with O(1) `refed_count` and next-wakeup lookup,
+/// eliminating O(T^2) per-tick linear scans across active JS timers.
+#[derive(Default)]
+pub(super) struct TimerTable<'js> {
+    entries: HashMap<u32, ActiveTimer<'js>>,
+    schedule: BTreeSet<(Instant, u32)>,
+    refed_count: usize,
+}
+
+impl<'js> TimerTable<'js> {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn has_refed(&self) -> bool {
+        self.refed_count > 0
+    }
+
+    #[inline]
+    pub(super) fn next_fire_at(&self) -> Option<Instant> {
+        self.schedule.first().map(|&(t, _)| t)
+    }
+
+    pub(super) fn insert(&mut self, id: u32, timer: ActiveTimer<'js>) {
+        if let Some(old) = self.entries.remove(&id) {
+            self.schedule.remove(&(old.fire_at, id));
+            if old.refed {
+                self.refed_count = self.refed_count.saturating_sub(1);
+            }
+        }
+        if timer.refed {
+            self.refed_count += 1;
+        }
+        self.schedule.insert((timer.fire_at, id));
+        self.entries.insert(id, timer);
+    }
+
+    pub(super) fn remove(&mut self, id: u32) -> Option<ActiveTimer<'js>> {
+        let old = self.entries.remove(&id)?;
+        self.schedule.remove(&(old.fire_at, id));
+        if old.refed {
+            self.refed_count = self.refed_count.saturating_sub(1);
+        }
+        Some(old)
+    }
+
+    pub(super) fn set_refed(&mut self, id: u32, refed: bool) {
+        if let Some(t) = self.entries.get_mut(&id)
+            && t.refed != refed
+        {
+            t.refed = refed;
+            if refed {
+                self.refed_count += 1;
+            } else {
+                self.refed_count = self.refed_count.saturating_sub(1);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_refed(&self, id: u32) -> bool {
+        self.entries.get(&id).is_some_and(|t| t.refed)
+    }
+
+    /// Pop all timer IDs scheduled at or before `now` (in fire-time order) in O(k log T).
+    pub(super) fn collect_due_ids(&self, now: Instant) -> Vec<u32> {
+        let mut due = Vec::new();
+        for &(fire_at, id) in &self.schedule {
+            if fire_at > now {
+                break;
+            }
+            due.push(id);
+        }
+        due
+    }
+
+    /// Trigger a due timer by ID: reschedules intervals or removes one-shot timers in O(log T).
+    pub(super) fn trigger_timer(&mut self, id: u32) -> Option<(Function<'js>, Vec<Value<'js>>)> {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            if let Some(interval) = entry.interval {
+                let old_at = entry.fire_at;
+                let new_at = Instant::now() + interval;
+                entry.fire_at = new_at;
+                self.schedule.remove(&(old_at, id));
+                self.schedule.insert((new_at, id));
+                return Some((entry.callback.clone(), entry.args.clone()));
+            }
+        }
+        self.remove(id).map(|e| (e.callback, e.args))
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.schedule.clear();
+        self.refed_count = 0;
+    }
+}
+
 fn extract_timer_id<'js>(val: &Value<'js>) -> Option<u32> {
     if let Some(i) = val.as_int() {
         return u32::try_from(i).ok();
@@ -45,7 +150,7 @@ fn extract_timer_id<'js>(val: &Value<'js>) -> Option<u32> {
 fn make_timer_handle<'js>(
     ctx: &Ctx<'js>,
     id: u32,
-    timers: &Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>>,
+    timers: &Rc<RefCell<TimerTable<'js>>>,
 ) -> rquickjs::Result<Object<'js>> {
     let handle = Object::new(ctx.clone())?;
     let _ = handle.set("_id", id);
@@ -53,9 +158,7 @@ fn make_timer_handle<'js>(
     {
         let timers_c = Rc::clone(timers);
         if let Ok(f) = Function::new(ctx.clone(), move |this: This<Object<'js>>| -> Object<'js> {
-            if let Some(t) = timers_c.borrow_mut().get_mut(&id) {
-                t.refed = true;
-            }
+            timers_c.borrow_mut().set_refed(id, true);
             this.0
         }) {
             let _ = handle.set("ref", f);
@@ -64,9 +167,7 @@ fn make_timer_handle<'js>(
     {
         let timers_c = Rc::clone(timers);
         if let Ok(f) = Function::new(ctx.clone(), move |this: This<Object<'js>>| -> Object<'js> {
-            if let Some(t) = timers_c.borrow_mut().get_mut(&id) {
-                t.refed = false;
-            }
+            timers_c.borrow_mut().set_refed(id, false);
             this.0
         }) {
             let _ = handle.set("unref", f);
@@ -75,11 +176,7 @@ fn make_timer_handle<'js>(
     {
         let timers_c = Rc::clone(timers);
         if let Ok(f) = Function::new(ctx.clone(), move || -> bool {
-            timers_c
-                .borrow()
-                .get(&id)
-                .map(|t| t.refed)
-                .unwrap_or(false)
+            timers_c.borrow().is_refed(id)
         }) {
             let _ = handle.set("hasRef", f);
         }
@@ -100,7 +197,7 @@ fn make_timer_handle<'js>(
 #[allow(clippy::too_many_arguments)]
 fn schedule_timer<'js>(
     ctx: &Ctx<'js>,
-    timers: &Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>>,
+    timers: &Rc<RefCell<TimerTable<'js>>>,
     id_gen: &Rc<RefCell<u32>>,
     cb: Value<'js>,
     delay_ms: u64,
@@ -145,7 +242,7 @@ fn parse_timer_delay_ms(delay_opt: Option<Value<'_>>, min_ms: u64) -> u64 {
 pub(super) fn bind_timers<'js>(
     ctx: &Ctx<'js>,
     globals: &Object<'js>,
-    timers: &Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>>,
+    timers: &Rc<RefCell<TimerTable<'js>>>,
     next_timer_id: &Rc<RefCell<u32>>,
 ) {
     // `setTimeout(cb, delay?, ...args)` & `setInterval(cb, delay?, ...args)`
@@ -191,7 +288,7 @@ pub(super) fn bind_timers<'js>(
             if let Some(v) = id_val.0
                 && let Some(id) = extract_timer_id(&v)
             {
-                timers_c.borrow_mut().remove(&id);
+                timers_c.borrow_mut().remove(id);
             }
         }) {
             let _ = globals.set(clear_name, f);

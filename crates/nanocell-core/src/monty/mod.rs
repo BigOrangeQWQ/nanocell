@@ -30,7 +30,7 @@ use crate::in_process::{
 };
 use crate::ptc::{
     PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
-    PtcUsageTracker, is_valid_python_identifier, resolve_ptc_spec,
+    PtcUsageTracker,
 };
 use http::build_native_py_http_bridge_module;
 use crate::py_subprocess::{
@@ -337,35 +337,7 @@ pub async fn exec_monty_with_catalog(
             .memory_limit_bytes
             .min(DEFAULT_HTTP_MAX_RESPONSE_BYTES);
 
-        const BUILTIN_NAMES: &[&str] = &[
-            "stdin_text",
-            "argv",
-            "ptc",
-            "ptc_all",
-            "ptc_list",
-            "ptc_search",
-            "ptc_call",
-            "_nanocell_http_request",
-        ];
-        // Map flat tool identifier -> `catalog_key` for `preset` and `default` tools (`preset` takes precedence).
-        let mut flat_ptc_aliases: BTreeMap<String, String> = BTreeMap::new();
-        for spec in &ptc_catalog.specs {
-            if !spec.allow_flat_alias()
-                || !is_valid_python_identifier(&spec.name)
-                || BUILTIN_NAMES.contains(&spec.name.as_str())
-            {
-                continue;
-            }
-            if spec.preset || !flat_ptc_aliases.contains_key(&spec.name) {
-                flat_ptc_aliases.insert(spec.name.clone(), spec.catalog_key());
-            }
-        }
-        let spec_idx_by_catalog_key: HashMap<String, usize> = ptc_catalog
-            .specs
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| (s.catalog_key(), idx))
-            .collect();
+        let flat_ptc_aliases = ptc_catalog.monty_flat_aliases();
 
         let (exit_code, value_json, error_msg, timed_out, aborted) = {
             let _alloc_guard = MontyAllocGuard::enter();
@@ -526,11 +498,11 @@ pub async fn exec_monty_with_catalog(
                         } else if let OsFunctionCall::Import(ref imp_args) = os_call.function_call
                             && let Some(sub_ns) = imp_args.module.strip_prefix("ptc.")
                         {
-                            let canonical_ns = ptc_catalog
-                                .namespaces
-                                .iter()
-                                .find(|n| n.as_str() == sub_ns)
-                                .or_else(|| ptc_catalog.namespace_aliases.get(sub_ns));
+                            let canonical_ns = if ptc_catalog.has_namespace(sub_ns) {
+                                Some(sub_ns)
+                            } else {
+                                ptc_catalog.namespace_aliases.get(sub_ns).map(String::as_str)
+                            };
                             if let Some(ns) = canonical_ns {
                                 build_ptc_namespace_submodule(ns, &ptc_catalog.specs, &ptc_catalog)
                                     .into()
@@ -1213,10 +1185,9 @@ pub async fn exec_monty_with_catalog(
                                                     binary_input,
                                                     opts.cwd.clone(),
                                                 );
-                                                if let Some(spec) = resolve_ptc_spec(
-                                                    &ptc_catalog.specs,
-                                                    &requested_tool,
-                                                ) {
+                                                if let Some(spec) =
+                                                    ptc_catalog.resolve_spec(&requested_tool)
+                                                {
                                                     req.tool = spec.dispatch_name();
                                                     req.namespace =
                                                         spec.effective_namespace().to_string();
@@ -1244,10 +1215,7 @@ pub async fn exec_monty_with_catalog(
                                 let cat_key = other
                                     .strip_prefix(PTC_INVOKE_PREFIX)
                                     .unwrap_or_else(|| flat_ptc_aliases[other].as_str());
-                                let Some(spec) = spec_idx_by_catalog_key
-                                    .get(cat_key)
-                                    .and_then(|&idx| ptc_catalog.specs.get(idx))
-                                else {
+                                let Some(spec_idx) = ptc_catalog.resolve_spec_index(cat_key) else {
                                     let res: ExtFunctionResult =
                                         ExtFunctionResult::not_found_exception(cat_key).into();
                                     progress = match fn_call
@@ -1267,6 +1235,7 @@ pub async fn exec_monty_with_catalog(
                                     };
                                     continue;
                                 };
+                                let spec = &ptc_catalog.specs[spec_idx];
                                 if pending_calls >= MAX_INFLIGHT_TOOL_CALLS {
                                     FnCallAction::Resume(
                                         MontyException::new(
@@ -1282,7 +1251,8 @@ pub async fn exec_monty_with_catalog(
                                     // Support positional arguments matching the `.pyi` signature order,
                                     // keyword arguments, and single-dict argument (`await tool({"k": "v"})`).
                                     let (ordered_params, first_is_object) =
-                                        spec.ordered_py_params();
+                                        ptc_catalog.py_ordered_params(spec_idx);
+                                    let first_is_object = *first_is_object;
                                     let display_name = spec.catalog_key();
                                     let parsed_args: Result<
                                         serde_json::Map<String, serde_json::Value>,

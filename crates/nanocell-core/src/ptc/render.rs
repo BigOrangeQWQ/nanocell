@@ -1,12 +1,15 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::registry::build_ptc_lookup_index;
+use super::search::PtcBm25Index;
 use super::{
     DEFAULT_PTC_NAMESPACE, PRESET_PTC_NAMESPACE, PTC_ALL_DIRECTORY_PREVIEW_TOOLS,
-    PTC_PROGRESSIVE_THRESHOLD, PtcToolSpec, PtcUsageSnapshot, is_valid_identifier,
-    is_valid_js_property_name, is_valid_python_identifier, sanitize_identifier_alias,
-    select_tools_for_all,
+    PTC_PROGRESSIVE_THRESHOLD, PtcSearchMatch, PtcSearchOptions, PtcToolSpec, PtcUsageSnapshot,
+    is_valid_identifier, is_valid_js_property_name, is_valid_python_identifier,
+    sanitize_identifier_alias, select_tools_for_all,
 };
 
 /// Progressive-disclosure code artifacts and runtime introspection metadata built from [`PtcToolSpec`]s.
@@ -36,6 +39,16 @@ pub struct PtcRenderedCatalog {
     pub py_tool_doc: BTreeMap<String, String>,
     /// Pre-indexed tool positions per namespace for O(1) namespace lookup during progressive rendering.
     ns_tool_indices: BTreeMap<String, Vec<usize>>,
+    /// Pre-built O(1) tool lookup index (`catalog_key` / `dispatch_name` / `schema_name` / alias -> spec idx).
+    lookup_index: HashMap<String, usize>,
+    /// Pre-tokenized BM25 inverted index reused across `ptc.search()` queries.
+    bm25_index: PtcBm25Index,
+    /// Cached `ordered_py_params()` per spec index for O(1) Monty tool dispatch.
+    py_ordered_params: Vec<(Vec<String>, bool)>,
+    /// Cached flat Python tool alias map (`tool_name -> catalog_key`) for O(1) Monty startup.
+    monty_flat_aliases: BTreeMap<String, String>,
+    /// Cached sorted `nanocell:ptc` ESM export names for O(1) QuickJS startup.
+    js_ptc_export_names: Arc<Vec<String>>,
 }
 
 impl Default for PtcRenderedCatalog {
@@ -45,6 +58,59 @@ impl Default for PtcRenderedCatalog {
 }
 
 impl PtcRenderedCatalog {
+    #[inline]
+    pub fn has_namespace(&self, ns: &str) -> bool {
+        self.ns_tool_indices.contains_key(ns)
+    }
+
+    #[inline]
+    pub fn ns_tool_indices(&self, ns: &str) -> &[usize] {
+        self.ns_tool_indices
+            .get(ns)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn resolve_spec_index(&self, requested: &str) -> Option<usize> {
+        self.lookup_index.get(requested).copied()
+    }
+
+    #[inline]
+    pub fn resolve_spec(&self, requested: &str) -> Option<&PtcToolSpec> {
+        self.resolve_spec_index(requested)
+            .and_then(|idx| self.specs.get(idx))
+    }
+
+    #[inline]
+    pub(crate) fn py_ordered_params(&self, spec_idx: usize) -> &(Vec<String>, bool) {
+        &self.py_ordered_params[spec_idx]
+    }
+
+    #[inline]
+    pub(crate) fn monty_flat_aliases(&self) -> &BTreeMap<String, String> {
+        &self.monty_flat_aliases
+    }
+
+    #[inline]
+    pub(crate) fn js_ptc_export_names(&self) -> Arc<Vec<String>> {
+        Arc::clone(&self.js_ptc_export_names)
+    }
+
+    pub fn search_with_total(
+        &self,
+        query: &str,
+        opts: &PtcSearchOptions,
+    ) -> (Vec<PtcSearchMatch>, usize) {
+        self.bm25_index.search_with_total(
+            &self.specs,
+            &self.ns_tool_indices,
+            &self.namespace_aliases,
+            query,
+            opts,
+        )
+    }
+
     fn resolve_ns_key<'a>(&'a self, raw_ns: &'a str) -> Option<&'a str> {
         let trimmed = raw_ns.trim();
         if trimmed.is_empty() {
@@ -347,7 +413,7 @@ impl PtcRenderedCatalog {
             let stem = sanitize_group_file_stem(ns, &mut used_stems);
             namespace_stems.insert(ns.clone(), stem);
             let alias = sanitize_identifier_alias(ns);
-            if alias != *ns && !namespaces.contains(&alias) {
+            if alias != *ns && !grouped.contains_key(&alias) {
                 namespace_aliases.entry(alias).or_insert_with(|| ns.clone());
             }
         }
@@ -605,6 +671,52 @@ impl PtcRenderedCatalog {
         files.insert("index.d.ts".to_string(), ts_index);
         files.insert("__init__.pyi".to_string(), py_index);
 
+        let lookup_index = build_ptc_lookup_index(specs);
+        let bm25_index = PtcBm25Index::build(specs);
+        let py_ordered_params: Vec<(Vec<String>, bool)> =
+            specs.iter().map(PtcToolSpec::ordered_py_params).collect();
+
+        const MONTY_BUILTIN_NAMES: &[&str] = &[
+            "stdin_text",
+            "argv",
+            "ptc",
+            "ptc_all",
+            "ptc_list",
+            "ptc_search",
+            "ptc_call",
+            "_nanocell_http_request",
+        ];
+        let mut monty_flat_aliases: BTreeMap<String, String> = BTreeMap::new();
+        for spec in specs {
+            if !spec.allow_flat_alias()
+                || !is_valid_python_identifier(&spec.name)
+                || MONTY_BUILTIN_NAMES.contains(&spec.name.as_str())
+            {
+                continue;
+            }
+            if spec.preset || !monty_flat_aliases.contains_key(&spec.name) {
+                monty_flat_aliases.insert(spec.name.clone(), spec.catalog_key());
+            }
+        }
+
+        let mut js_export_names: Vec<String> = Vec::new();
+        for ns in &namespaces {
+            if is_valid_js_property_name(ns) {
+                js_export_names.push(ns.clone());
+            }
+            let alias = sanitize_identifier_alias(ns);
+            if alias != *ns && is_valid_js_property_name(&alias) {
+                js_export_names.push(alias);
+            }
+        }
+        for spec in specs {
+            if spec.allow_flat_alias() && is_valid_js_property_name(&spec.name) {
+                js_export_names.push(spec.name.clone());
+            }
+        }
+        js_export_names.sort();
+        js_export_names.dedup();
+
         Self {
             specs: specs.to_vec(),
             display_tools_dir: dir_display.to_string(),
@@ -618,6 +730,11 @@ impl PtcRenderedCatalog {
             py_by_namespace,
             py_tool_doc,
             ns_tool_indices,
+            lookup_index,
+            bm25_index,
+            py_ordered_params,
+            monty_flat_aliases,
+            js_ptc_export_names: Arc::new(js_export_names),
         }
     }
 }
@@ -1033,8 +1150,9 @@ fn sanitize_group_file_stem(name: &str, used: &mut HashSet<String>) -> String {
             }
         })
         .collect();
-    while stem.starts_with('-') {
-        stem.remove(0);
+    let trimmed = stem.trim_start_matches('-');
+    if trimmed.len() != stem.len() {
+        stem = trimmed.to_string();
     }
     if stem.is_empty() || stem == "index" || stem == "__init__" {
         stem = format!("ns_{stem}");
@@ -1113,7 +1231,7 @@ fn schema_to_ts_type(schema: &Value) -> String {
             }
             return "Record<string, never>".to_string();
         }
-        let required: Vec<&str> = obj
+        let required: HashSet<&str> = obj
             .get("required")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -1121,7 +1239,7 @@ fn schema_to_ts_type(schema: &Value) -> String {
 
         let mut fields = Vec::with_capacity(props.len());
         for (k, v) in props {
-            let opt = if required.iter().any(|r| r == k) {
+            let opt = if required.contains(k.as_str()) {
                 ""
             } else {
                 "?"
@@ -1144,6 +1262,10 @@ fn schema_to_ts_type(schema: &Value) -> String {
 }
 
 fn json_schema_field_to_ts(schema: &Value) -> String {
+    json_schema_field_to_ts_inner(schema, None)
+}
+
+fn json_schema_field_to_ts_inner(schema: &Value, type_override: Option<&str>) -> String {
     let Some(obj) = schema.as_object() else {
         return "unknown".to_string();
     };
@@ -1172,12 +1294,12 @@ fn json_schema_field_to_ts(schema: &Value) -> String {
             return parts.join(" | ");
         }
     }
-    if let Some(type_arr) = obj.get("type").and_then(Value::as_array) {
+    if type_override.is_none()
+        && let Some(type_arr) = obj.get("type").and_then(Value::as_array)
+    {
         let mut parts = Vec::new();
         for t in type_arr.iter().filter_map(Value::as_str) {
-            let mut single = obj.clone();
-            single.insert("type".to_string(), Value::String(t.to_string()));
-            let rendered = json_schema_field_to_ts(&Value::Object(single));
+            let rendered = json_schema_field_to_ts_inner(schema, Some(t));
             if !parts.contains(&rendered) {
                 parts.push(rendered);
             }
@@ -1186,7 +1308,7 @@ fn json_schema_field_to_ts(schema: &Value) -> String {
             return parts.join(" | ");
         }
     }
-    match obj.get("type").and_then(Value::as_str) {
+    match type_override.or_else(|| obj.get("type").and_then(Value::as_str)) {
         Some("string") => "string".to_string(),
         Some("integer" | "number") => "number".to_string(),
         Some("boolean") => "boolean".to_string(),
@@ -1230,7 +1352,7 @@ fn schema_to_py_params(
     if props.is_empty() {
         return (String::new(), false);
     }
-    let required: Vec<&str> = obj
+    let required: HashSet<&str> = obj
         .get("required")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -1246,7 +1368,7 @@ fn schema_to_py_params(
         let nested_name = format!("{type_prefix}{}", pascal_case(k));
         let (py_ty, field_lit) = json_schema_field_to_py(v, &nested_name, td_out, used_td_names);
         uses_literal |= field_lit;
-        if required.iter().any(|r| r == k) {
+        if required.contains(k.as_str()) {
             req_parts.push(format!("{k}: {py_ty}"));
         } else if py_ty.contains("None") {
             opt_parts.push(format!("{k}: {py_ty} = None"));
@@ -1260,6 +1382,16 @@ fn schema_to_py_params(
 
 fn json_schema_field_to_py(
     schema: &Value,
+    suggested_td_name: &str,
+    td_out: &mut Option<&mut Vec<String>>,
+    used_td_names: &mut HashSet<String>,
+) -> (String, bool) {
+    json_schema_field_to_py_inner(schema, None, suggested_td_name, td_out, used_td_names)
+}
+
+fn json_schema_field_to_py_inner(
+    schema: &Value,
+    type_override: Option<&str>,
     suggested_td_name: &str,
     td_out: &mut Option<&mut Vec<String>>,
     used_td_names: &mut HashSet<String>,
@@ -1303,14 +1435,19 @@ fn json_schema_field_to_py(
             return (parts.join(" | "), uses_lit);
         }
     }
-    if let Some(type_arr) = obj.get("type").and_then(Value::as_array) {
+    if type_override.is_none()
+        && let Some(type_arr) = obj.get("type").and_then(Value::as_array)
+    {
         let mut parts = Vec::new();
         let mut uses_lit = false;
         for t in type_arr.iter().filter_map(Value::as_str) {
-            let mut single = obj.clone();
-            single.insert("type".to_string(), Value::String(t.to_string()));
-            let (ty, lit) =
-                json_schema_field_to_py(&Value::Object(single), suggested_td_name, td_out, used_td_names);
+            let (ty, lit) = json_schema_field_to_py_inner(
+                schema,
+                Some(t),
+                suggested_td_name,
+                td_out,
+                used_td_names,
+            );
             uses_lit |= lit;
             if !parts.contains(&ty) {
                 parts.push(ty);
@@ -1320,7 +1457,7 @@ fn json_schema_field_to_py(
             return (parts.join(" | "), uses_lit);
         }
     }
-    match obj.get("type").and_then(Value::as_str) {
+    match type_override.or_else(|| obj.get("type").and_then(Value::as_str)) {
         Some("string") => ("str".to_string(), false),
         Some("integer") => ("int".to_string(), false),
         Some("number") => ("float".to_string(), false),
@@ -1380,7 +1517,7 @@ fn render_py_object_schema(
                 idx += 1;
             }
         }
-        let required: Vec<&str> = obj
+        let required: HashSet<&str> = obj
             .get("required")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -1388,7 +1525,7 @@ fn render_py_object_schema(
         let all_required = props
             .keys()
             .filter(|k| is_valid_python_identifier(k))
-            .all(|k| required.iter().any(|r| r == k));
+            .all(|k| required.contains(k.as_str()));
 
         let mut nested_defs = Vec::<String>::new();
         let mut uses_lit = false;
@@ -1413,7 +1550,7 @@ fn render_py_object_schema(
                 .filter(|s| !s.is_empty())
                 .map(|d| format!("  # {}", d.replace('\n', " ")))
                 .unwrap_or_default();
-            let is_req = required.iter().any(|r| r == k);
+            let is_req = required.contains(k.as_str());
             if !all_required && !is_req && !fty.contains("None") {
                 fields.push_str(&format!("    {k}: {fty} | None{desc_comment}\n"));
             } else {

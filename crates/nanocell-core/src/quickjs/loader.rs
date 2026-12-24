@@ -23,6 +23,9 @@ pub(super) struct VfsModuleResolver {
     pub(super) vfs: Arc<dyn InProcessVfsOps>,
     pub(super) cwd: Arc<Mutex<String>>,
     pub(super) env: Arc<BTreeMap<String, String>>,
+    /// One-shot handoff cache transferring already-read module source directly to `VfsModuleLoader`
+    /// so every ESM `import` reads the file from VFS once instead of twice.
+    pub(super) resolved_source_handoff: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Resolver for VfsModuleResolver {
@@ -40,7 +43,12 @@ impl Resolver for VfsModuleResolver {
             .unwrap_or_else(|_| "/".to_string());
         match resolve_js_module(self.vfs.as_ref(), &cur_cwd, base, name, &self.env, true) {
             Ok(ResolvedJsModule::VirtualPtc) => Ok(VIRTUAL_PTC_MODULE.to_string()),
-            Ok(ResolvedJsModule::File { path, .. }) => Ok(path),
+            Ok(ResolvedJsModule::File { path, source }) => {
+                if let Ok(mut handoff) = self.resolved_source_handoff.lock() {
+                    handoff.insert(path.clone(), source);
+                }
+                Ok(path)
+            }
             Err(ModuleResolveError::PermissionDenied(err)) => Err(throw_vfs_error(ctx, err)),
             Err(ModuleResolveError::NotFound(spec)) => Err(QjsError::new_resolving_message(
                 base,
@@ -101,6 +109,7 @@ pub(super) fn declare_esm_module_cached<'js>(
 pub(super) struct VfsModuleLoader {
     pub(super) vfs: Arc<dyn InProcessVfsOps>,
     pub(super) ptc_export_names: Arc<Vec<String>>,
+    pub(super) resolved_source_handoff: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Loader for VfsModuleLoader {
@@ -124,15 +133,25 @@ impl Loader for VfsModuleLoader {
             return Module::declare(ctx.clone(), name, src);
         }
 
-        let source = match read_resolved_module_source(self.vfs.as_ref(), name) {
-            Ok(s) => s,
-            Err(ModuleResolveError::PermissionDenied(err)) => return Err(throw_vfs_error(ctx, err)),
-            Err(ModuleResolveError::NotFound(spec)) => {
-                return Err(QjsError::new_loading_message(
-                    name,
-                    format!("Cannot find module '{spec}'"),
-                ));
-            }
+        let handed_off = self
+            .resolved_source_handoff
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(name));
+        let source = match handed_off {
+            Some(s) => s,
+            None => match read_resolved_module_source(self.vfs.as_ref(), name) {
+                Ok(s) => s,
+                Err(ModuleResolveError::PermissionDenied(err)) => {
+                    return Err(throw_vfs_error(ctx, err));
+                }
+                Err(ModuleResolveError::NotFound(spec)) => {
+                    return Err(QjsError::new_loading_message(
+                        name,
+                        format!("Cannot find module '{spec}'"),
+                    ));
+                }
+            },
         };
 
         // JSON module (`import data from './config.json'`): strictly validate JSON so
