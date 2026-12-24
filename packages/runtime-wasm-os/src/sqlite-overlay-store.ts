@@ -14,6 +14,11 @@ import {
   type OverlayStore,
   type StoreIndex,
 } from 'unkernel';
+import {
+  acquireDiskLock,
+  wrapIdempotentDiskClose,
+  type DiskLockHandle,
+} from './disk-lock.js';
 
 export const COMPACT_DISK_BLOCK_SIZE = 4096;
 const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
@@ -34,6 +39,11 @@ export interface CompactDataDiskOptions {
   log?: (msg: string) => void;
   /** Persistence error callback passed to `CowDisk`. */
   onError?: (err: unknown) => void;
+  /**
+   * Acquire an exclusive cross-process lock (`<diskPath>.lock`) to prevent concurrent VMs
+   * from mounting the same ext4 data disk read-write simultaneously. Default: `true`.
+   */
+  lock?: boolean;
 }
 
 /**
@@ -343,18 +353,26 @@ export class SqliteOverlayStore implements OverlayStore {
  */
 export class SqliteCowDisk extends CowDisk {
   private closed = false;
+  private lock: DiskLockHandle | null;
 
-  constructor(base: ZeroBase, opts: CowDiskOptions) {
+  constructor(base: ZeroBase, opts: CowDiskOptions, lock: DiskLockHandle | null = null) {
     super(base, opts);
+    this.lock = lock;
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const lock = this.lock;
+    this.lock = null;
     try {
       await this.flush();
     } finally {
-      await this.store?.close?.();
+      try {
+        await this.store?.close?.();
+      } finally {
+        await lock?.release().catch(() => {});
+      }
     }
   }
 }
@@ -454,58 +472,74 @@ export async function openCompactDataDisk(
   getTemplate: () => Promise<Uint8Array | undefined> | Uint8Array | undefined,
   opts: CompactDataDiskOptions = {}
 ): Promise<BlockDevice | undefined> {
-  let exists = true;
+  const lock = opts.lock === false ? null : await acquireDiskLock(diskPath);
   try {
-    await fs.access(diskPath);
-  } catch {
-    exists = false;
-  }
-
-  if (exists && !(await isSqliteFile(diskPath))) {
-    // Preserve full backwards compatibility with existing raw ext4 `*-data.img` files.
-    return await openDisk(diskPath);
-  }
-
-  let seeded = false;
-  if (!exists) {
-    const template = await getTemplate();
-    if (!template) return undefined;
-    seeded = await seedCompactDataDisk(diskPath, template);
-  }
-
-  const store = new SqliteOverlayStore(diskPath);
-  try {
-    let meta = await store.readMeta();
-    if (!meta.initialized || meta.size === undefined) {
-      // Handle an empty/uninitialized SQLite file (e.g. interrupted creation).
-      const template = await getTemplate();
-      if (!template) {
-        await store.close();
-        return undefined;
-      }
-      const img = await readKwsparse(template);
-      const identity = makeIdentity(img.size);
-      await store.seed(iterKwsparse4kBlocks(img), identity, img.size);
-      seeded = true;
-      meta = await store.readMeta();
+    let exists = true;
+    try {
+      await fs.access(diskPath);
+    } catch {
+      exists = false;
     }
 
-    const diskSize = meta.size!;
-    const identity = meta.identity ?? makeIdentity(diskSize);
-    const base = new ZeroBase(diskSize);
-    base.identity = identity;
+    if (exists && !(await isSqliteFile(diskPath))) {
+      // Preserve full backwards compatibility with existing raw ext4 `*-data.img` files,
+      // wrapping `FileDisk.close()` so repeated close() calls are idempotent and release the lock.
+      const legacy = await openDisk(diskPath);
+      return wrapIdempotentDiskClose(legacy, lock);
+    }
 
-    const disk = new SqliteCowDisk(base, {
-      store,
-      log: opts.log,
-      onError: opts.onError,
-    });
-    await disk.open({ onMismatch: 'refuse' });
-    disk.seeded = seeded;
-    disk.identity = identity;
-    return disk;
+    let seeded = false;
+    if (!exists) {
+      const template = await getTemplate();
+      if (!template) {
+        await lock?.release().catch(() => {});
+        return undefined;
+      }
+      seeded = await seedCompactDataDisk(diskPath, template);
+    }
+
+    const store = new SqliteOverlayStore(diskPath);
+    try {
+      let meta = await store.readMeta();
+      if (!meta.initialized || meta.size === undefined) {
+        // Handle an empty/uninitialized SQLite file (e.g. interrupted creation).
+        const template = await getTemplate();
+        if (!template) {
+          await store.close();
+          await lock?.release().catch(() => {});
+          return undefined;
+        }
+        const img = await readKwsparse(template);
+        const identity = makeIdentity(img.size);
+        await store.seed(iterKwsparse4kBlocks(img), identity, img.size);
+        seeded = true;
+        meta = await store.readMeta();
+      }
+
+      const diskSize = meta.size!;
+      const identity = meta.identity ?? makeIdentity(diskSize);
+      const base = new ZeroBase(diskSize);
+      base.identity = identity;
+
+      const disk = new SqliteCowDisk(
+        base,
+        {
+          store,
+          log: opts.log,
+          onError: opts.onError,
+        },
+        lock
+      );
+      await disk.open({ onMismatch: 'refuse' });
+      disk.seeded = seeded;
+      disk.identity = identity;
+      return disk;
+    } catch (err) {
+      await store.close().catch(() => {});
+      throw err;
+    }
   } catch (err) {
-    await store.close().catch(() => {});
+    await lock?.release().catch(() => {});
     throw err;
   }
 }

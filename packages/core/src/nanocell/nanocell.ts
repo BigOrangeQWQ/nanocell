@@ -441,9 +441,20 @@ export class Nanocell {
       return this._os;
     }
     if (!this._osLoading) {
+      const extraMounts: Record<string, string> = {};
+      for (const m of this.listMounts()) {
+        if (
+          m.guestPath !== '/' &&
+          m.guestPath !== this.workDir &&
+          !m.guestPath.startsWith(`${this.workDir}/`)
+        ) {
+          extraMounts[m.guestPath] = m.guestPath;
+        }
+      }
       const runtimeOpts: OsSandboxRuntimeOptions = {
         mountPath: this.workDir,
         vfsBasePrefix: this.workDir,
+        ...(Object.keys(extraMounts).length > 0 ? { extraMounts } : {}),
         onAudit: this.auditSink,
         ...this.osState.runtimeOpts,
       };

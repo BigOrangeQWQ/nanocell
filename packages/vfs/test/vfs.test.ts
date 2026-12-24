@@ -346,6 +346,29 @@ describe('OverlayVfs (Host Read-Only Lower + SQLite CoW Upper)', () => {
       fs.rmSync(outsideFile, { force: true });
     }
   });
+
+  it('performs partial lower-file readAt without full read and avoids copyUp on 0-byte writeAt probes', () => {
+    const hostDir = createTempDir('nanocell-overlay-readat-');
+    fs.writeFileSync(path.join(hostDir, 'data.bin'), '0123456789abcdef');
+    try {
+      const overlay = new OverlayVfs({ lowerDir: hostDir });
+      try {
+        expect(new TextDecoder().decode(overlay.readAt('/data.bin', 4, 6))).toBe('456789');
+        expect(overlay.readAt('/data.bin', 100, 10).byteLength).toBe(0);
+        // 0-byte writeAt validates access without copying the host file into upper SQLite
+        const revBefore = overlay.getRev();
+        expect(overlay.writeAt('/data.bin', 0, new Uint8Array(0))).toBe(0);
+        expect(overlay.getRev()).toBe(revBefore);
+        expect(overlay.diffFromLower()).toEqual([]);
+        expect(() => overlay.writeAt('/missing.bin', 0, new Uint8Array(0))).toThrowError(/ENOENT/);
+        expect(() => overlay.writeAt('/', 0, new Uint8Array(0))).toThrowError(/EISDIR/);
+      } finally {
+        overlay.close();
+      }
+    } finally {
+      fs.rmSync(hostDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('MountVfs (Unified Multi-VFS Mount Table)', () => {

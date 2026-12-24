@@ -326,13 +326,54 @@ export class OverlayVfs implements Vfs {
     if (this.existsInUpper(norm)) {
       return this.upper.readAt(norm, offset, length);
     }
-    const full = this.readFile(norm);
-    if (offset >= full.byteLength || length <= 0) return new Uint8Array(0);
-    return full.subarray(offset, Math.min(full.byteLength, offset + length));
+    const lowerSt = this.statLower(norm);
+    if (!lowerSt) {
+      throw new VfsError('ENOENT', 'no such file or directory', { path, syscall: 'readAt' });
+    }
+    if (lowerSt.isDirectory()) {
+      throw new VfsError('EISDIR', 'illegal operation on a directory', { path, syscall: 'readAt' });
+    }
+    if (offset < 0 || offset >= lowerSt.size || length <= 0) {
+      return new Uint8Array(0);
+    }
+    const toRead = Math.min(length, lowerSt.size - offset);
+    const hostPath = this.toLowerPath(norm);
+    this.assertLowerTargetInsideRoot(hostPath, norm);
+    const fd = fs.openSync(hostPath, 'r');
+    try {
+      const buf = new Uint8Array(toRead);
+      let total = 0;
+      while (total < toRead) {
+        const n = fs.readSync(fd, buf, total, toRead - total, offset + total);
+        if (n <= 0) break;
+        total += n;
+      }
+      return total === toRead ? buf : buf.subarray(0, total);
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   writeAt(path: string, offset: number, data: Uint8Array): number {
     const norm = normalizePath(path);
+    this.checkTargetPath(norm, 'writeAt');
+    if (data.byteLength === 0) {
+      // Avoid triggering a full host-file copyUp or mutating mtime on a 0-byte write probe.
+      if (this.existsInUpper(norm)) {
+        if (this.upper.stat(norm).type === 'dir') {
+          throw new VfsError('EISDIR', 'illegal operation on a directory', { path, syscall: 'writeAt' });
+        }
+      } else {
+        const lowerSt = this.statLower(norm);
+        if (!lowerSt) {
+          throw new VfsError('ENOENT', 'no such file or directory', { path, syscall: 'writeAt' });
+        }
+        if (lowerSt.isDirectory()) {
+          throw new VfsError('EISDIR', 'illegal operation on a directory', { path, syscall: 'writeAt' });
+        }
+      }
+      return 0;
+    }
     return this.upper.transaction(() => {
       if (!this.existsInUpper(norm)) {
         this.copyUp(norm);

@@ -8,6 +8,7 @@ import {
   OsSandboxUnavailableError,
   createNanocell,
   isOsSandboxPackageAvailable,
+  isWasmOsRuntimeSupported,
   resolveOsSandboxBackend,
 } from '../src/index.js';
 import {
@@ -196,8 +197,11 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     };
     expect(resolveOsSandboxBackend('native', { native: unavailableNative })).toBeNull();
     expect(resolveOsSandboxBackend('auto', { native: unavailableNative })).toBe(
-      isOsSandboxPackageAvailable() ? 'wasm-os' : null
+      isWasmOsRuntimeSupported() && isOsSandboxPackageAvailable() ? 'wasm-os' : null
     );
+    expect(isWasmOsRuntimeSupported('22.18.0', { Suspending: () => {}, promising: () => {} })).toBe(false);
+    expect(isWasmOsRuntimeSupported('24.0.0', {})).toBe(false);
+    expect(isWasmOsRuntimeSupported('24.0.0', { Suspending: () => {}, promising: () => {} })).toBe(true);
     if (seatbeltDetected) {
       expect(resolveOsSandboxBackend('native', { native: { driver: 'seatbelt' } })).toBe('native');
       expect(resolveOsSandboxBackend('auto', { native: { driver: 'seatbelt' } })).toBe('native');

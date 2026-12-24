@@ -60,6 +60,13 @@
   - 在 `WasmOsRuntime` 中替换原有的 `createImageFromKwsparse()` 4 GiB 原始镜像创建逻辑：新建持久化数据盘（`<distro>-data.img`）在 Windows NTFS / exFAT / FAT32、macOS 与 Linux 上仅占约 2.4 MiB 实际磁盘空间（不再触发 4 GiB 物理零填充或拷贝膨胀），支持 `DISCARD`/TRIM 通过 `PRAGMA incremental_vacuum` 回收空间，并在 `WasmOsRuntime.stop()` 时刷盘、checkpoint WAL 并关闭句柄。
   - 通过检测 SQLite 文件头自动识别历史 4 GiB 原始 ext4 `*-data.img` 文件并平滑回退到 `unkernel` 的 `openDisk()`，完全兼容旧数据盘。
 
+- **全面加固 `unkernel` OS Sandbox 在网络、执行生命周期、9P VFS、磁盘锁与镜像下载中的隐藏缺陷（`@nanocell/runtime-wasm-os`、`@nanocell/vfs`、`@nanocell/wasi-host`、`@nanocell/core`）**：
+  - **网络 SSRF 与 DoS 防护（`createHardenedNetworkBackend`）**：替换裸 `directBackend()`，默认拦截内网/回环/Docker/CGNAT/云元数据（`169.254.169.254`）IP 与任意非 DNS UDP，限制最大并发 TCP 连接数（`maxTcpConnections`）、单连接上传缓冲（`maxSocketBufferedBytes`）和 DNS 并发/超时，并对定时器与 UDP socket 调用 `.unref()` 且增加空闲连接超时。
+  - **按次执行安全策略与流式输出对齐（`WasmOsRuntime`）**：正式接线 `policyOverride`、`allowNetwork: false`、`onStdoutChunk` 与 `onStderrChunk`；改用 `vm.spawn({ pty: false })` + 串行执行队列 + 硬超时 `Promise.race`（杜绝后台孙进程占住 stdout 导致 `timeoutMs`/`AbortSignal` 永久挂起），并对 >32 KiB 长脚本自动改走 stdin/临时脚本执行，突破 `unkernel` 的 64 KiB `OPEN` 帧上限。
+  - **数据盘排他锁、内核崩溃自愈与默认关闭 JIT**：新增跨进程/同进程 `acquireDiskLock()`（支持死进程陈旧锁自动清理及旧 `FileDisk` 的幂等关闭 `wrapIdempotentDiskClose()`）、启动后检测 `/run/kw-overlay.msg` 坏盘告警、`stop()` 前优雅 `vm.sync()`、`vm.exited` 意外退出自动冷重启自愈，并将 `jit` 默认设为 `false`（可通过 `jit: true` 或 `NANOCELL_OS_JIT=1` 开启），兼顾更快冷启动并彻底规避 `JitHost` 高达 4 GiB 的 GC 内存尖刺。
+  - **安全加固镜像下载器（`fetchDistroSafe`）**：替换上游 `fetchDistro()`，改用 `FileHandle` 避免未捕获 `WriteStream` 崩溃与 Windows `rename` 前句柄未关 `EBUSY` 竞态，加入跨进程下载锁、流式 SHA-256 校验、下载途中字节上限校验、`HTTP_PROXY`/`HTTPS_PROXY` 支持及 `/tmp` 符号链接 `lstatSync` 防护。
+  - **9P VFS、`OverlayVfs`、`PolicyVfs` 与运行时检测修复**：修复 `NanocellUnkernelFs.open()` 在 `OverlayVfs` 下因不支持 `InodeVfs` 报错 `EINVAL`；优化 `OverlayVfs.readAt()` 为按区间局部读取且 0 字节 `writeAt()` 不误触发 `copyUp`；为 `PolicyVfs.closeInode()` 补齐引用计数堵住 `ro` 绕过；修复 `drop_caches` 以 `root` 执行并在 `HostCommandBus` 修改 VFS 后即时刷缓存；为 `MountVfs` 按挂载点生成独立 `dev` 消除 QID 碰撞；跟踪 `rename` 后打开文件路径并保留未传时间戳；透传 `workDir` 之外的 `extraMounts`；在 `resolveOsSandboxBackend('wasm-os')` 校验 Node 24 + JSPI（`isWasmOsRuntimeSupported()`）。
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:

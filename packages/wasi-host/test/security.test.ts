@@ -49,4 +49,33 @@ describe('Security & PolicyVfs Symlink Escape Hardening', () => {
       vfs.close();
     }
   });
+
+  it('refcounts PolicyVfs inode access so closing one handle never drops ro enforcement on another open handle', () => {
+    const vfs = new SqliteVfs();
+    try {
+      vfs.mkdir('/readonly', { recursive: true });
+      vfs.writeFile('/readonly/spec.txt', 'immutable');
+      const policy = new PolicyVfs(vfs, {
+        rules: [{ prefix: '/readonly', access: 'ro' }],
+      });
+
+      const ino1 = policy.openInode('/readonly/spec.txt', true);
+      const ino2 = policy.openInode('/readonly/spec.txt', true);
+      expect(ino1).toBe(ino2);
+
+      // Closing the first handle must NOT clear the read-only guard while ino2 is still open
+      policy.closeInode(ino1);
+      expect(() =>
+        policy.writeInodeAt(ino2, 0, new TextEncoder().encode('hacked'))
+      ).toThrowError(/EROFS/);
+      expect(() =>
+        policy.appendInode(ino2, new TextEncoder().encode('hacked'))
+      ).toThrowError(/EROFS/);
+
+      policy.closeInode(ino2);
+      expect(vfs.readTextFile('/readonly/spec.txt')).toBe('immutable');
+    } finally {
+      vfs.close();
+    }
+  });
 });
