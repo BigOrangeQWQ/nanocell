@@ -221,15 +221,17 @@ int main(int argc, char** argv) {
     const char* aot_cache_dir = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : NULL;
 
     uint32_t abi = nanocell_ffi_abi_version();
-    if (abi != NANOCELL_FFI_ABI_VERSION || abi != 3u) {
+    if (abi != NANOCELL_FFI_ABI_VERSION || abi != 4u) {
         fprintf(stderr, "[c_smoke] unexpected ABI version: %u (expected %u)\n", abi, NANOCELL_FFI_ABI_VERSION);
         return 1;
     }
 
     NanocellBuffer caps = nanocell_ffi_capabilities_json();
-    if (!buf_contains(caps, "\"abiVersion\":3") ||
-        !buf_contains(caps, "\"runtimes\":[\"ts\",\"js\",\"py\",\"bash\"]") ||
+    if (!buf_contains(caps, "\"abiVersion\":4") ||
+        !buf_contains(caps, "\"runtimes\":[\"ts\",\"js\",\"py\",\"bash\",\"os\"]") ||
         buf_contains(caps, "\"l3Available\"") ||
+        !buf_contains(caps, "\"witPtc\":true") ||
+        !buf_contains(caps, "\"osSandbox\":{") ||
         !buf_contains(caps, "\"hostMounts\":true") ||
         !buf_contains(caps, "\"overlayCow\":true") ||
         !buf_contains(caps, "\"snapshots\":true") ||
@@ -240,7 +242,7 @@ int main(int argc, char** argv) {
         !buf_contains(caps, "\"customDevices\":false") ||
         !buf_contains(caps, "\"toolbox\":{") ||
         !buf_contains(caps, "\"brush.wasm\"")) {
-        fprintf(stderr, "[c_smoke] capabilities JSON missing v3 fields: ");
+        fprintf(stderr, "[c_smoke] capabilities JSON missing v4 fields: ");
         print_buf_snippet(stderr, caps);
         fprintf(stderr, "\n");
         nanocell_buffer_free(caps);
@@ -275,10 +277,43 @@ int main(int argc, char** argv) {
     }
     nanocell_buffer_free(err);
 
+    NanocellBuffer rt_stats = nanocell_runtime_stats(rt, &err);
+    if (err.ptr != NULL ||
+        !buf_contains(rt_stats, "\"totalMemoryLimitBytes\":") ||
+        !buf_contains(rt_stats, "\"defaultMemoryLimitBytes\":") ||
+        !buf_contains(rt_stats, "\"memoryUsedBytes\":0")) {
+        nanocell_buffer_free(rt_stats);
+        fail_with_buf("nanocell_runtime_stats", err);
+    }
+    nanocell_buffer_free(rt_stats);
+    nanocell_buffer_free(err);
+
     NanocellSessionHandle* sess = nanocell_session_create(rt, NULL, 0, &err);
     if (sess == NULL) {
         nanocell_runtime_destroy(rt);
         fail_with_buf("nanocell_session_create", err);
+    }
+    nanocell_buffer_free(err);
+
+    /* Verify OS Sandbox defaults to disabled and rejects boot with OS_SANDBOX_UNAVAILABLE. */
+    NanocellBuffer os_st = nanocell_session_os_control(sess, NULL, 0, &err);
+    if (err.ptr != NULL || !buf_contains(os_st, "\"enabled\":false")) {
+        nanocell_buffer_free(os_st);
+        fail_with_buf("nanocell_session_os_control(status)", err);
+    }
+    nanocell_buffer_free(os_st);
+    nanocell_buffer_free(err);
+
+    const char* os_boot = "{\"action\":\"boot\"}";
+    NanocellBuffer os_boot_res = nanocell_session_os_control(
+        sess,
+        (const uint8_t*)os_boot,
+        strlen(os_boot),
+        &err
+    );
+    if (os_boot_res.ptr != NULL || !buf_contains(err, "\"code\":\"OS_SANDBOX_UNAVAILABLE\"")) {
+        nanocell_buffer_free(os_boot_res);
+        fail_with_buf("nanocell_session_os_control(boot disabled)", err);
     }
     nanocell_buffer_free(err);
 
@@ -577,6 +612,20 @@ int main(int argc, char** argv) {
         fail_with_buf("ptc_inspect(usageSnapshot)", err);
     }
     nanocell_buffer_free(usage_snap);
+    nanocell_buffer_free(err);
+
+    const char* search_schema_req = "{\"action\":\"searchToolSchema\",\"strict\":true}";
+    NanocellBuffer search_schema = nanocell_session_ptc_inspect(
+        sess,
+        (const uint8_t*)search_schema_req,
+        strlen(search_schema_req),
+        &err
+    );
+    if (err.ptr != NULL || !buf_contains(search_schema, "\"name\":\"search_tool\"")) {
+        nanocell_buffer_free(search_schema);
+        fail_with_buf("ptc_inspect(searchToolSchema)", err);
+    }
+    nanocell_buffer_free(search_schema);
     nanocell_buffer_free(err);
 
     SmokeStreamState stream_st = { 0, 0 };

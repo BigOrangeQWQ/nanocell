@@ -1,4 +1,4 @@
-//! C-ABI v3 dynamic library bindings for `nanocell-core`.
+//! C-ABI v4 dynamic library bindings for `nanocell-core` (**Core Sandbox** + **OS Sandbox**).
 //!
 //! Designed for zero-Node.js embedding via C# P/Invoke (`LibraryImport`), C/C++, Go cgo,
 //! or Python ctypes/cffi. Every exported `extern "C"` function catches panics via
@@ -20,6 +20,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use nanocell_core::{
     DEFAULT_TOOLBOX_WASM_FILES, MontyTrackingAllocator, NATIVE_BUILTIN_COMMANDS,
     UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS, default_toolbox_commands,
+    detect_os_capabilities,
 };
 
 pub use buffer::{
@@ -40,15 +41,16 @@ pub use runtime::{
     NanocellAbortHandle, NanocellCancelToken, NanocellRuntimeHandle, nanocell_abort_create,
     nanocell_abort_destroy, nanocell_abort_trigger, nanocell_cancel_is_requested,
     nanocell_runtime_create, nanocell_runtime_destroy, nanocell_runtime_register_wasip3_bytes,
-    nanocell_runtime_register_wasip3_file,
+    nanocell_runtime_register_wasip3_file, nanocell_runtime_stats,
 };
 pub use session::{
     NanocellSessionHandle, nanocell_session_abort_all, nanocell_session_create,
     nanocell_session_destroy, nanocell_session_exec, nanocell_session_list_commands,
-    nanocell_session_ptc_inspect, nanocell_session_ptc_remove_tools,
-    nanocell_session_ptc_restore_usage, nanocell_session_ptc_set_tools,
-    nanocell_session_set_fs_policy, nanocell_session_set_network_policy,
-    nanocell_session_staged_set_tools,
+    nanocell_session_os_control, nanocell_session_ptc_inspect,
+    nanocell_session_ptc_register_wasip3_bytes, nanocell_session_ptc_register_wasip3_file,
+    nanocell_session_ptc_remove_tools, nanocell_session_ptc_restore_usage,
+    nanocell_session_ptc_set_tools, nanocell_session_set_fs_policy,
+    nanocell_session_set_network_policy, nanocell_session_staged_set_tools,
 };
 pub use snapshot::{
     nanocell_session_snapshot_create, nanocell_session_snapshot_delete,
@@ -68,7 +70,7 @@ pub use vfs::{
 #[global_allocator]
 static GLOBAL_ALLOCATOR: MontyTrackingAllocator = MontyTrackingAllocator;
 
-pub const NANOCELL_FFI_ABI_VERSION: u32 = 3;
+pub const NANOCELL_FFI_ABI_VERSION: u32 = 4;
 
 pub const NANOCELL_OK: i32 = 0;
 pub const NANOCELL_ERR: i32 = -1;
@@ -95,24 +97,26 @@ pub const NANOCELL_TX_ROLLBACK: u32 = 3;
 pub const NANOCELL_STREAM_STDOUT: u8 = 1;
 pub const NANOCELL_STREAM_STDERR: u8 = 2;
 
-/// Returns the C-ABI contract version implemented by this shared library (`3`).
+/// Returns the C-ABI contract version implemented by this shared library (`4`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nanocell_ffi_abi_version() -> u32 {
     NANOCELL_FFI_ABI_VERSION
 }
 
-/// Returns a UTF-8 JSON object describing supported ABI v3 capabilities and build metadata.
+/// Returns a UTF-8 JSON object describing supported ABI v4 capabilities and build metadata.
 #[unsafe(no_mangle)]
 pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
     catch_unwind(AssertUnwindSafe(|| {
+        let os_caps = detect_os_capabilities();
         let mut payload = serde_json::json!({
             "abiVersion": NANOCELL_FFI_ABI_VERSION,
             "crateVersion": env!("CARGO_PKG_VERSION"),
             "targetTriple": option_env!("NANOCELL_BUILD_TARGET").unwrap_or("unknown"),
             "buildProfile": option_env!("NANOCELL_BUILD_PROFILE").unwrap_or("unknown"),
-            "runtimes": ["ts", "js", "py", "bash"],
+            "runtimes": ["ts", "js", "py", "bash", "os"],
             "ptc": true,
             "binarySafePtc": true,
+            "witPtc": true,
             "stagedExternalTools": true,
             "networkPolicy": true,
             "wasip3Plugins": true,
@@ -125,6 +129,7 @@ pub extern "C" fn nanocell_ffi_capabilities_json() -> NanocellBuffer {
             "shellInterpreters": true,
             "audit": true,
             "customDevices": false,
+            "osSandbox": os_caps,
             "toolbox": {
                 "wasmFiles": DEFAULT_TOOLBOX_WASM_FILES,
                 "coreutilsCommands": UUTILS_COREUTILS_COMMANDS,

@@ -77,6 +77,33 @@ pub unsafe extern "C" fn nanocell_runtime_destroy(runtime: *mut NanocellRuntimeH
     }));
 }
 
+/// Returns a UTF-8 JSON `RuntimeStats` telemetry snapshot for `runtime`
+/// (`totalMemoryLimitBytes`, `defaultMemoryLimitBytes`, `memoryUsedBytes`).
+///
+/// # Safety
+/// `runtime` must be a live [`NanocellRuntimeHandle`]; `out_error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_runtime_stats(
+    runtime: *const NanocellRuntimeHandle,
+    out_error: *mut NanocellBuffer,
+) -> NanocellBuffer {
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { clear_error(out_error) };
+    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
+        if runtime.is_null() {
+            return Err(CoreError::invalid_arg("runtime handle is null"));
+        }
+        // SAFETY: Caller provides a live `NanocellRuntimeHandle`.
+        let rt = unsafe { &*runtime };
+        let stats = rt.inner.stats();
+        let json = serde_json::to_string(&stats)
+            .map_err(|e| CoreError::runtime(format!("failed to serialize RuntimeStats: {e}")))?;
+        Ok(NanocellBuffer::from_string(json))
+    }));
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { finish_buffer(res, out_error, "nanocell_runtime_stats") }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RegisterWasip3OptsDto {
@@ -106,16 +133,19 @@ fn parse_register_wasip3_opts(
     })
 }
 
-fn serialize_aot_stats(stats: &AotLoadStats) -> NanocellBuffer {
-    let payload = serde_json::json!({
+pub(crate) fn serialize_aot_stats_value(stats: &AotLoadStats) -> serde_json::Value {
+    serde_json::json!({
         "name": stats.name,
         "wasmBytes": stats.wasm_bytes,
         "cwasmBytes": stats.cwasm_bytes,
         "cacheHit": stats.cache_hit,
         "compileMs": stats.compile_ms,
         "loadMs": stats.load_ms
-    });
-    NanocellBuffer::from_string(payload.to_string())
+    })
+}
+
+fn serialize_aot_stats(stats: &AotLoadStats) -> NanocellBuffer {
+    NanocellBuffer::from_string(serialize_aot_stats_value(stats).to_string())
 }
 
 /// Registers a WASI 0.3 (`wasm32-wasip3`) CLI component file exporting `wasi:cli/run`

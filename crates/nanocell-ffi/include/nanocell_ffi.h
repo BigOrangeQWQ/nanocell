@@ -1,10 +1,10 @@
 /**
  * @file nanocell_ffi.h
- * @brief Panic-safe C-ABI v3 bindings for the pure-Rust Nanocell Core Sandbox runtime.
+ * @brief Panic-safe C-ABI v4 bindings for the pure-Rust Nanocell Core Sandbox and OS Sandbox runtime.
  *
- * This header defines the complete C11-compatible ABI v3 contract
- * (`NANOCELL_FFI_ABI_VERSION == 3`) for zero-Node.js host embeddings (C/C++,
- * C# `LibraryImport`, Go cgo, Python ctypes/cffi).
+ * This header defines the complete C11-compatible ABI v4 contract
+ * (`NANOCELL_FFI_ABI_VERSION == 4`, 70 exported symbols) for zero-Node.js host
+ * embeddings (C/C++, C# `LibraryImport`, Go cgo, Python ctypes/cffi).
  *
  * General ABI invariants:
  * - **Panic safety**: Every exported function catches Rust panics via
@@ -59,7 +59,7 @@ extern "C" {
  * Hosts should verify `nanocell_ffi_abi_version() == NANOCELL_FFI_ABI_VERSION`
  * immediately after loading the shared library.
  */
-#define NANOCELL_FFI_ABI_VERSION 3u
+#define NANOCELL_FFI_ABI_VERSION 4u
 
 /** @brief Operation succeeded. */
 #define NANOCELL_OK 0
@@ -85,7 +85,7 @@ extern "C" {
  */
 #define NANOCELL_ERR_POLICY (-5)
 
-/** @brief Operation is unsupported for the target handle or mount mode (e.g. overlay commit on `ro` mount). */
+/** @brief Operation is unsupported or unavailable (e.g. overlay commit on `ro` mount, or `OS_SANDBOX_UNAVAILABLE`). */
 #define NANOCELL_ERR_NOT_SUPPORTED (-6)
 
 /**
@@ -208,7 +208,7 @@ typedef struct NanocellExecOutput {
      * `valueJson`, `error`, `stdoutTruncated`, `stderrTruncated`, `timedOut`,
      * `aborted`, `durationMs`, optional `peakOpenHandles`,
      * `leakedHandlesAfterTeardown`, `networkBlockedCount`,
-     * `networkBlockedTargets`, `escalationHint`).
+     * `networkBlockedTargets`, `escalationHint`, `escalatedFrom`, `signal`).
      */
     NanocellBuffer meta_json;
     /** Raw unmodified stdout bytes (empty when nothing written or `captureOutput` is `false`). */
@@ -408,22 +408,23 @@ typedef void (*NanocellCliCallback)(
 /* ========================================================================= */
 
 /**
- * @brief Returns the C-ABI version implemented by this library (`3`).
+ * @brief Returns the C-ABI version implemented by this library (`4`).
  *
  * Thread-safe and infallible.
  */
 uint32_t nanocell_ffi_abi_version(void);
 
 /**
- * @brief Returns a UTF-8 JSON object advertising build metadata and ABI v3 features.
+ * @brief Returns a UTF-8 JSON object advertising build metadata and ABI v4 features.
  *
- * Includes `abiVersion`, `crateVersion`, `targetTriple`, `buildProfile`, optional
- * `gitSha`, `runtimes` (`["ts","js","py","bash"]`), `ptc`, `binarySafePtc`,
- * `stagedExternalTools`, `networkPolicy`, `wasip3Plugins`, `wasip3Http`,
- * `hostMounts`, `overlayCow`, `snapshots`, `streamingOutput`, `shellCommands`,
- * `shellInterpreters`, `audit`, `customDevices` (`false` in ABI v3), and `toolbox`
- * (`wasmFiles`, `coreutilsCommands`, `nativeBuiltinCommands`,
- * `wasmToolboxCommands`, `defaultCommands`).
+ * Includes `abiVersion` (`4`), `crateVersion`, `targetTriple`, `buildProfile`,
+ * optional `gitSha`, `runtimes` (`["ts","js","py","bash","os"]`), `ptc`,
+ * `binarySafePtc`, `witPtc`, `stagedExternalTools`, `networkPolicy`,
+ * `wasip3Plugins`, `wasip3Http`, `hostMounts`, `overlayCow`, `snapshots`,
+ * `streamingOutput`, `shellCommands`, `shellInterpreters`, `audit`,
+ * `customDevices` (`false` in ABI v4), `osSandbox` (`backends`, `nativeDriver`,
+ * `jit`, `hostShellBridge`), and `toolbox` (`wasmFiles`, `coreutilsCommands`,
+ * `nativeBuiltinCommands`, `wasmToolboxCommands`, `defaultCommands`).
  *
  * @return Owned `NanocellBuffer` that MUST be freed via `nanocell_buffer_free`.
  */
@@ -449,16 +450,17 @@ void nanocell_buffer_free(NanocellBuffer buf);
 void nanocell_exec_output_free(NanocellExecOutput out);
 
 /* ========================================================================= */
-/* 5. Runtime, WASI 0.3 Plugins & Cancellation (8)                           */
+/* 5. Runtime, WASI 0.3 Plugins & Cancellation (9)                           */
 /* ========================================================================= */
 
 /**
  * @brief Creates a process-wide `NanocellRuntimeHandle`.
  *
  * @param config_json_ptr  Optional UTF-8 JSON `RuntimeConfig` (`wasmDir`, `aotCache`,
- *                         `aotCacheDir`, `epochTickMs`, `defaultMemoryLimitBytes`,
- *                         `poolingAllocator`, `disabledWasm`, `workerThreads`,
- *                         `stagingRoot`, `cleanStagingRootOnStart`). May be `NULL`
+ *                         `aotCacheDir`, `epochTickMs`, `totalMemoryLimitBytes`,
+ *                         `defaultMemoryLimitBytes`, `poolingAllocator`,
+ *                         `disabledWasm`, `workerThreads`, `stagingRoot`,
+ *                         `cleanStagingRootOnStart`). May be `NULL`
  *                         when `config_json_len == 0` to use defaults.
  * @param config_json_len  Byte length of `config_json_ptr`.
  * @param out_error        Optional error buffer populated with structured JSON on failure.
@@ -479,6 +481,21 @@ NanocellRuntimeHandle* nanocell_runtime_create(
  * @param runtime  Runtime handle to destroy.
  */
 void nanocell_runtime_destroy(NanocellRuntimeHandle* runtime);
+
+/**
+ * @brief Returns process-wide runtime telemetry (`RuntimeStats`) as UTF-8 JSON.
+ *
+ * JSON schema: `{ "totalMemoryLimitBytes": usize, "defaultMemoryLimitBytes": usize, "memoryUsedBytes": usize }`.
+ *
+ * @param runtime    Live runtime handle.
+ * @param out_error  Optional structured error output.
+ * @return Owned UTF-8 JSON `RuntimeStats` buffer on success, or empty buffer on error.
+ *         Free via `nanocell_buffer_free`.
+ */
+NanocellBuffer nanocell_runtime_stats(
+    const NanocellRuntimeHandle* runtime,
+    NanocellBuffer* out_error
+);
 
 /**
  * @brief Registers a WASI 0.3 (`wasm32-wasip3`) CLI component file exporting
@@ -577,7 +594,7 @@ void nanocell_abort_destroy(NanocellAbortHandle* abort);
 uint8_t nanocell_cancel_is_requested(const NanocellCancelToken* token);
 
 /* ========================================================================= */
-/* 6. Session Lifecycle, Policies, Audit & Command Catalog (7)               */
+/* 6. Session Lifecycle, Policies, Audit, Command Catalog & OS Control (8)   */
 /* ========================================================================= */
 
 /**
@@ -585,13 +602,14 @@ uint8_t nanocell_cancel_is_requested(const NanocellCancelToken* token);
  *
  * @param runtime          Live runtime handle.
  * @param config_json_ptr  Optional UTF-8 JSON `SessionConfig` (`vfsBackend`,
- *                         `sqliteFilename`, `workDir`, `homeDir`, `quota`, `mounts`,
- *                         `files`, `fsPolicy`, `networkPolicy`, `devices`,
+ *                         `sqliteFilename`, `workDir`, `homeDir`, `timezone`,
+ *                         `env`, `quota`, `mounts`, `files`, `fsPolicy`,
+ *                         `networkPolicy`, `devices`,
  *                         `registerShellInterpreters`, `extraJsStdlibDir`,
  *                         `extraPyStdlibDir`, `memoryLimitBytes`, `maxOutputBytes`,
  *                         `maxOpenHandles`, `maxConcurrentPtc`,
- *                         `maxPtcBinaryInputBytes`, `presetPtcTools`). May be `NULL`
- *                         when `config_json_len == 0` to use defaults.
+ *                         `maxPtcBinaryInputBytes`, `presetPtcTools`, `os`).
+ *                         May be `NULL` when `config_json_len == 0` to use defaults.
  * @param config_json_len  Byte length of `config_json_ptr`.
  * @param out_error        Optional structured error output.
  * @return Live session handle on success, or `NULL` on failure.
@@ -712,7 +730,8 @@ int32_t nanocell_session_set_audit_handler(
 /**
  * @brief Synchronizes and returns a sorted JSON string array of all commands
  *        currently visible in `/usr/bin` (WASI toolbox, dynamic WASI 0.3 plugins,
- *        embedded shell interpreters, and registered Shell Commands).
+ *        embedded shell interpreters, registered Shell Commands, and lazy Linux
+ *        distro commands when a POSIX OS Sandbox is enabled).
  *
  * @param session    Live session handle.
  * @param out_error  Optional structured error output.
@@ -724,13 +743,43 @@ NanocellBuffer nanocell_session_list_commands(
     NanocellBuffer* out_error
 );
 
+/**
+ * @brief Queries or controls the lifecycle of the optional OS Sandbox attached to `session`.
+ *
+ * Request JSON (`OsControlRequest`):
+ * `{ "action": "status" | "boot" | "stop" | "warmup" }`.
+ * Passing an empty slice (`req_json_len == 0`) defaults to `{ "action": "status" }`.
+ *
+ * Response JSON (`OsSandboxStatus`):
+ * `{ "enabled": bool, "available": bool, "backend"?: "wasm-os"|"native", "driver"?: "bwrap"|"seatbelt"|"appcontainer", "booted": bool, "distro"?: string, "jit"?: { "enabled": bool, "compiled": uint64, "live": uint64, "maxLive": uint64, "freed": uint64, "failed": uint64, "compileMs": double } }`.
+ *
+ * When OS Sandbox is disabled or unavailable:
+ * - `"status"` succeeds with `enabled: false` / `available: false`.
+ * - `"stop"` is an idempotent no-op returning the current status.
+ * - `"boot"` and `"warmup"` return an empty buffer and populate `out_error`
+ *   with `kind: "not_supported"` and `code: "OS_SANDBOX_UNAVAILABLE"`.
+ *
+ * @param session       Live session handle.
+ * @param req_json_ptr  Optional UTF-8 JSON `OsControlRequest` (`NULL` when `req_json_len == 0`).
+ * @param req_json_len  Byte length of `req_json_ptr`.
+ * @param out_error     Optional structured error output.
+ * @return Owned UTF-8 JSON `OsSandboxStatus` buffer on success, or empty buffer on error.
+ *         Free via `nanocell_buffer_free`.
+ */
+NanocellBuffer nanocell_session_os_control(
+    const NanocellSessionHandle* session,
+    const uint8_t* req_json_ptr,
+    size_t req_json_len,
+    NanocellBuffer* out_error
+);
+
 /* ========================================================================= */
 /* 7. Execution (1)                                                          */
 /* ========================================================================= */
 
 /**
- * @brief Executes code or a Bash script in `session` synchronously (blocking the
- *        calling thread) across `auto`, `ts`, `js`, `py`, and `bash` runtimes.
+ * @brief Executes code or a shell script in `session` synchronously (blocking the
+ *        calling thread) across `auto`, `ts`, `js`, `py`, `bash`, and `os` runtimes.
  *
  * Populates `out_result` with binary-safe `meta_json`, `stdout_bytes`, and
  * `stderr_bytes`. When `on_output != NULL`, stdout/stderr chunks are streamed
@@ -742,6 +791,8 @@ NanocellBuffer nanocell_session_list_commands(
  * `nanocell_exec_output_free(*out_result)` after a successful call.
  *
  * Passing an unrecognized `runtime` value returns `NANOCELL_ERR_INVALID_ARG`.
+ * Requesting `runtime: "os"` (or `#!os`) when OS Sandbox is disabled or
+ * unavailable returns `NANOCELL_ERR_NOT_SUPPORTED` (`code: "OS_SANDBOX_UNAVAILABLE"`).
  *
  * @param runtime           Live runtime handle.
  * @param session           Live session handle.
@@ -750,7 +801,7 @@ NanocellBuffer nanocell_session_list_commands(
  *                          `maxOutputBytes`, `maxOpenHandles`, `atomic`,
  *                          `rollbackOnNonZeroExit`, `captureOutput`,
  *                          `fsPolicyOverride`, `networkPolicyOverride`, `quickjs`,
- *                          `monty`).
+ *                          `monty`, `fallbackToOs`).
  * @param req_json_len      Byte length of `req_json_ptr`.
  * @param stdin_ptr         Optional raw stdin bytes (`NULL` when `stdin_len == 0`).
  * @param stdin_len         Byte length of `stdin_ptr`.
@@ -1470,7 +1521,7 @@ int32_t nanocell_session_vfs_seed(
 );
 
 /* ========================================================================= */
-/* 11. PTC Tools, Staged Tools, Shell Commands & Reply Sinks (13)            */
+/* 11. PTC Tools, WIT PTC, Staged Tools, Shell Commands & Reply Sinks (15)   */
 /* ========================================================================= */
 
 /**
@@ -1589,11 +1640,64 @@ int32_t nanocell_session_ptc_set_tools(
 );
 
 /**
- * @brief Removes registered PTC tools by name or namespace, clears all tools,
- *        and/or resets progressive-disclosure usage statistics.
+ * @brief Loads, reflects, and registers a WASI 0.3 (`.wasm`) component file
+ *        exporting typed WIT interfaces as native Core Sandbox PTC tools on
+ *        `session`, refreshing `<homeDir>/nanocell/tools`.
+ *
+ * Optional `opts_json` schema (`WitPtcRegisterOptions`, camelCase):
+ * `{ "componentName"?: string, "namespace"?: string, "interfaceFilter"?: string[], "witSource"?: string, "preset"?: bool, "maxBinaryInputBytes"?: usize }`.
+ *
+ * @param session        Live session handle.
+ * @param wasm_path_ptr  Host filesystem path to the `.wasm` component file (UTF-8).
+ * @param wasm_path_len  Byte length of `wasm_path_ptr`.
+ * @param opts_json_ptr  Optional UTF-8 JSON options (`NULL` when `opts_json_len == 0`).
+ * @param opts_json_len  Byte length of `opts_json_ptr`.
+ * @param out_error      Optional structured error output.
+ * @return Owned UTF-8 JSON `{ "tools": PtcToolSpec[], "stats": AotLoadStats }`
+ *         on success, or empty buffer on error. Free via `nanocell_buffer_free`.
+ */
+NanocellBuffer nanocell_session_ptc_register_wasip3_file(
+    const NanocellSessionHandle* session,
+    const uint8_t* wasm_path_ptr,
+    size_t wasm_path_len,
+    const uint8_t* opts_json_ptr,
+    size_t opts_json_len,
+    NanocellBuffer* out_error
+);
+
+/**
+ * @brief Loads, reflects, and registers an in-memory WASI 0.3 (`.wasm`) component
+ *        exporting typed WIT interfaces as native Core Sandbox PTC tools on
+ *        `session`, refreshing `<homeDir>/nanocell/tools`.
+ *
+ * Optional `opts_json` schema matches `nanocell_session_ptc_register_wasip3_file`.
+ *
+ * @param session         Live session handle.
+ * @param wasm_bytes_ptr  Raw `.wasm` component binary bytes.
+ * @param wasm_bytes_len  Byte length of `wasm_bytes_ptr`.
+ * @param opts_json_ptr   Optional UTF-8 JSON options (`NULL` when `opts_json_len == 0`).
+ * @param opts_json_len   Byte length of `opts_json_ptr`.
+ * @param out_error       Optional structured error output.
+ * @return Owned UTF-8 JSON `{ "tools": PtcToolSpec[], "stats": AotLoadStats }`
+ *         on success, or empty buffer on error. Free via `nanocell_buffer_free`.
+ */
+NanocellBuffer nanocell_session_ptc_register_wasip3_bytes(
+    const NanocellSessionHandle* session,
+    const uint8_t* wasm_bytes_ptr,
+    size_t wasm_bytes_len,
+    const uint8_t* opts_json_ptr,
+    size_t opts_json_len,
+    NanocellBuffer* out_error
+);
+
+/**
+ * @brief Removes registered host PTC and/or WIT-backed PTC tools by name,
+ *        namespace, or component, clears all tools, and/or resets
+ *        progressive-disclosure usage statistics.
  *
  * Request schema:
- * `{ "names"?: string[], "namespaces"?: string[], "clearAll"?: boolean, "resetUsage"?: boolean }`.
+ * `{ "names"?: string[], "namespaces"?: string[], "witComponents"?: string[], "witNamespaces"?: string[], "clearAll"?: boolean, "resetUsage"?: boolean }`.
+ * When `clearAll` is `true`, both host PTC tools and WIT-backed PTC tools are cleared.
  *
  * @param session       Live session handle.
  * @param req_json_ptr  UTF-8 JSON request payload.
@@ -1610,20 +1714,24 @@ int32_t nanocell_session_ptc_remove_tools(
 
 /**
  * @brief Queries PTC tool metadata, rendered progressive-disclosure catalogs,
- *        generated stubs/files, or usage statistics.
+ *        BM25 search hits, tool schemas, generated stubs/files, or usage statistics.
  *
  * Request schema:
- * `{ "action": "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot", "namespace"?: string, "language"?: "ts"|"py" }`.
+ * `{ "action": "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot"|"search"|"renderSearch"|"schemas"|"searchToolSchema", "namespace"?: string, "language"?: "ts"|"py", "full"?: boolean, "query"?: string, "limit"?: usize, "includePreset"?: boolean, "format"?: "agent"|"ts"|"py", "strict"?: boolean, "includeSearchTool"?: boolean }`.
  *
  * Return buffer encoding by `action`:
  * - `"list"`: UTF-8 JSON `string[]` of tool dispatch names.
  * - `"listNamespaces"`: UTF-8 JSON `string[]` of active namespaces.
  * - `"listSpecs"`: UTF-8 JSON `PtcToolSpec[]` (filtered by `namespace` if given).
- * - `"renderAll"`: Raw UTF-8 progressive-disclosure `ptc.all()` declarations.
+ * - `"renderAll"`: Raw UTF-8 `ptc.all()` declarations (`full: true` disables truncation).
  * - `"renderNamespace"`: Raw UTF-8 declarations for required `namespace`.
  * - `"generateStubs"`: Raw UTF-8 ambient TypeScript (`"ts"`) or Python (`"py"`) stubs.
  * - `"generateFiles"`: UTF-8 JSON `Record<string, string>` map of virtual stub files.
  * - `"usageSnapshot"`: UTF-8 JSON `PtcUsageSnapshot` (`{ "seq", "entries" }`).
+ * - `"search"`: UTF-8 JSON `PtcSearchMatch[]` BM25 search hits (`limit`, `namespace`, `includePreset`).
+ * - `"renderSearch"`: Raw UTF-8 rendered BM25 search output (`format`: `"agent"|"ts"|"py"`).
+ * - `"schemas"`: UTF-8 JSON `PtcToolSchemaEntry[]` (`namespace`, `strict`, `includeSearchTool`).
+ * - `"searchToolSchema"`: UTF-8 JSON `PtcToolSchemaEntry` for standalone `search_tool` (`strict`).
  *
  * @param session       Live session handle.
  * @param req_json_ptr  UTF-8 JSON inspection request.
