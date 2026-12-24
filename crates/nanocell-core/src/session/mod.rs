@@ -8,9 +8,10 @@
 pub mod types;
 
 pub use types::{
-    ExecRuntime, FsPolicyConfig, RuntimeConfig, SeedEncoding, SeedFileInput, SeedFilesRequest,
-    SessionConfig, SessionDevicesConfig, SessionExecMeta, SessionExecRawResult, SessionExecRequest,
-    SessionExecResult, SessionMontyOptions, SessionQuickJsOptions, VfsBackend, decode_base64,
+    ExecRuntime, FsPolicyConfig, RuntimeConfig, RuntimeStats, SeedEncoding, SeedFileInput,
+    SeedFilesRequest, SessionConfig, SessionDevicesConfig, SessionExecMeta, SessionExecRawResult,
+    SessionExecRequest, SessionExecResult, SessionMontyOptions, SessionQuickJsOptions, VfsBackend,
+    decode_base64,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -114,13 +115,20 @@ impl NanocellRuntime {
             .build()
             .map_err(|e| CoreError::runtime(format!("failed to build Tokio runtime: {e}")))?;
 
+        let total_mem = config.total_memory_limit_bytes.unwrap_or_else(|| {
+            nanocell_engine::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES
+                .max(config.default_memory_limit_bytes.unwrap_or(0))
+        });
+        let default_mem = config
+            .default_memory_limit_bytes
+            .unwrap_or_else(|| nanocell_engine::derive_per_store_memory_limit(total_mem));
+
         let mut engine_opts = EngineOptions {
             wasm_dir: config.wasm_dir,
             aot_cache: config.aot_cache,
             aot_cache_dir: config.aot_cache_dir,
-            default_memory_limit_bytes: config
-                .default_memory_limit_bytes
-                .unwrap_or(nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES),
+            default_memory_limit_bytes: default_mem,
+            total_memory_limit_bytes: total_mem,
             disabled_wasm: config.disabled_wasm,
             ..EngineOptions::default()
         };
@@ -152,6 +160,17 @@ impl NanocellRuntime {
 
     pub fn engine(&self) -> &Arc<NanocellEngine> {
         self.executor.engine()
+    }
+
+    /// Return current process-wide runtime telemetry (elastic memory pool ceiling,
+    /// default per-store limit, and live claimed memory bytes).
+    pub fn stats(&self) -> RuntimeStats {
+        let engine = self.engine();
+        RuntimeStats {
+            total_memory_limit_bytes: engine.total_memory_limit_bytes(),
+            default_memory_limit_bytes: engine.default_memory_limit_bytes(),
+            memory_used_bytes: engine.memory_used_bytes(),
+        }
     }
 
     pub fn tokio_handle(&self) -> tokio::runtime::Handle {
@@ -316,6 +335,7 @@ impl NanocellRuntime {
             work_dir,
             home_dir,
             timezone: config.timezone,
+            default_env: config.env,
             ptc_tools_dir,
             register_shell_interpreters: config.register_shell_interpreters,
             network_policy: RwLock::new(Arc::new(config.network_policy)),
@@ -392,6 +412,7 @@ pub struct NanocellSession {
     work_dir: String,
     home_dir: String,
     timezone: Option<String>,
+    default_env: BTreeMap<String, String>,
     ptc_tools_dir: String,
     register_shell_interpreters: bool,
     network_policy: RwLock<Arc<NetworkPolicy>>,
@@ -848,6 +869,15 @@ impl NanocellSession {
         removed
     }
 
+    /// Remove all registered WIT-backed PTC tools from this session.
+    pub fn clear_wasip3_ptc_tools(&self) -> usize {
+        let removed = self.wit_ptc_registry.clear();
+        if removed > 0 {
+            self.sync_ptc_virtual_dir();
+        }
+        removed
+    }
+
     /// Register or update staged external heavy tools.
     pub fn register_staged_tools(&self, specs: Vec<StagedToolSpec>) {
         self.staged_registry.upsert_specs(specs);
@@ -1022,6 +1052,11 @@ impl NanocellSession {
         opts: &crate::ptc::PtcSchemaExportOptions,
     ) -> Vec<crate::ptc::PtcToolSchemaEntry> {
         crate::ptc::export_ptc_tool_schemas(&self.all_tool_specs(), opts)
+    }
+
+    /// Build the standalone `search_tool` JSON schema definition.
+    pub fn ptc_search_tool_schema(&self, strict: bool) -> crate::ptc::PtcToolSchemaEntry {
+        crate::ptc::build_search_tool_schema(strict)
     }
 
     /// Signal cancellation to all active executions and in-flight host tool callbacks
@@ -1228,7 +1263,7 @@ impl NanocellSession {
             exec_cancel.clone(),
         );
         let cli_handler = self.build_audited_cli_handler();
-        let mut exec_env = req.env;
+        let mut exec_env = self.default_env.clone();
         exec_env
             .entry("HOME".to_string())
             .or_insert_with(|| self.home_dir.clone());
@@ -1236,9 +1271,10 @@ impl NanocellSession {
             .entry("TMPDIR".to_string())
             .or_insert_with(|| "/tmp".to_string());
         if let Some(ref tz) = self.timezone {
-            exec_env
-                .entry("TZ".to_string())
-                .or_insert_with(|| tz.clone());
+            exec_env.insert("TZ".to_string(), tz.clone());
+        }
+        for (k, v) in req.env {
+            exec_env.insert(k, v);
         }
 
         let runtime_label = match req.runtime {

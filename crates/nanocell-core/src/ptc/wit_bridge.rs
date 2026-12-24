@@ -145,6 +145,19 @@ impl WitPtcRegistry {
         0
     }
 
+    /// Remove all registered WIT-backed bindings. Returns the count of removed tools.
+    pub fn clear(&self) -> usize {
+        if let (Ok(mut list), Ok(mut index)) = (self.bindings.write(), self.by_key.write()) {
+            let removed = list.len();
+            if removed > 0 {
+                list.clear();
+                index.clear();
+            }
+            return removed;
+        }
+        0
+    }
+
     /// Return all registered WIT-backed [`PtcToolSpec`]s.
     pub fn list_ptc_specs(&self) -> Vec<PtcToolSpec> {
         self.bindings

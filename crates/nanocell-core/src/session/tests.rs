@@ -1605,3 +1605,162 @@ fn restore_ptc_usage_and_memory_tmpfs_exclude_from_diff() {
     assert!(!s2.vfs_exists_ex("/tracked_mem/keep.txt", false).unwrap());
     assert!(!s2.vfs_exists_ex("/work/main.txt", false).unwrap());
 }
+
+#[test]
+fn runtime_elastic_memory_pool_config_and_stats() {
+    let default_rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let default_stats = default_rt.stats();
+    assert_eq!(
+        default_stats.total_memory_limit_bytes,
+        nanocell_engine::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES
+    );
+    assert_eq!(
+        default_stats.default_memory_limit_bytes,
+        nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES
+    );
+    assert_eq!(default_stats.memory_used_bytes, 0);
+
+    let custom_pool = 128 * 1024 * 1024;
+    let custom_rt = NanocellRuntime::new(RuntimeConfig {
+        total_memory_limit_bytes: Some(custom_pool),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let custom_stats = custom_rt.stats();
+    assert_eq!(custom_stats.total_memory_limit_bytes, custom_pool);
+    assert_eq!(
+        custom_stats.default_memory_limit_bytes,
+        nanocell_engine::derive_per_store_memory_limit(custom_pool)
+    );
+    assert_eq!(custom_stats.memory_used_bytes, 0);
+
+    // Raising default_memory_limit_bytes above the 512 MiB default expands the pool automatically.
+    let large_store = 640 * 1024 * 1024;
+    let expanded_rt = NanocellRuntime::new(RuntimeConfig {
+        default_memory_limit_bytes: Some(large_store),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let expanded_stats = expanded_rt.stats();
+    assert_eq!(expanded_stats.total_memory_limit_bytes, large_store);
+    assert_eq!(expanded_stats.default_memory_limit_bytes, large_store);
+}
+
+#[test]
+fn session_default_env_merges_with_timezone_and_per_exec_override() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let mut default_env = BTreeMap::new();
+    default_env.insert("APP_MODE".to_string(), "staging".to_string());
+    default_env.insert("SHARED_KEY".to_string(), "from_session".to_string());
+    default_env.insert("TZ".to_string(), "America/New_York".to_string());
+
+    let session = rt
+        .create_session(SessionConfig {
+            timezone: Some("Asia/Shanghai".to_string()),
+            env: default_env,
+            ..SessionConfig::default()
+        })
+        .unwrap();
+
+    let mut per_exec = BTreeMap::new();
+    per_exec.insert("SHARED_KEY".to_string(), "from_exec".to_string());
+
+    let py_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: r#"
+import os
+[os.environ.get("APP_MODE"), os.environ.get("SHARED_KEY"), os.environ.get("TZ")]
+"#
+                .to_string(),
+                runtime: ExecRuntime::Py,
+                env: per_exec,
+                timeout_ms: Some(10_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(py_res.exit_code, 0, "stderr: {}", py_res.stderr);
+    assert_eq!(
+        py_res.value_json.as_deref(),
+        Some(r#"["staging","from_exec","Asia/Shanghai"]"#)
+    );
+
+    let js_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "return [env.APP_MODE, env.SHARED_KEY, env.TZ];".to_string(),
+                runtime: ExecRuntime::Js,
+                env: BTreeMap::from([("TZ".to_string(), "UTC".to_string())]),
+                timeout_ms: Some(10_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(js_res.exit_code, 0, "stderr: {}", js_res.stderr);
+    assert_eq!(
+        js_res.value_json.as_deref(),
+        Some(r#"["staging","from_session","UTC"]"#)
+    );
+}
+
+#[test]
+fn session_ptc_full_all_include_preset_and_search_tool_schema() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt.create_session(SessionConfig::default()).unwrap();
+
+    let mut specs = Vec::new();
+    specs.push(PtcToolSpec {
+        name: "read_issue".to_string(),
+        namespace: Some("preset_ns".to_string()),
+        description: "Read a preset issue".to_string(),
+        parameters_schema: serde_json::json!({ "type": "object" }),
+        preset: true,
+        ..PtcToolSpec::default()
+    });
+    for i in 0..20 {
+        specs.push(PtcToolSpec {
+            name: format!("op_{i:02}"),
+            namespace: Some(format!("ns_{}", i % 5)),
+            description: format!("Dynamic operation {i}"),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            ..PtcToolSpec::default()
+        });
+    }
+    session.register_ptc_tools(specs);
+
+    let compact = session.ptc_all("ts", false);
+    let expanded = session.ptc_all("ts", true);
+    assert!(expanded.len() > compact.len());
+    assert!(expanded.contains("op_19"));
+
+    let with_preset = session.ptc_search_tools(
+        "issue",
+        &crate::ptc::PtcSearchOptions {
+            include_preset: true,
+            ..Default::default()
+        },
+    );
+    assert!(with_preset.iter().any(|h| h.tool_name == "read_issue"));
+
+    let without_preset = session.ptc_search_tools(
+        "issue",
+        &crate::ptc::PtcSearchOptions {
+            include_preset: false,
+            ..Default::default()
+        },
+    );
+    assert!(!without_preset.iter().any(|h| h.tool_name == "read_issue"));
+
+    let strict_schema = session.ptc_search_tool_schema(true);
+    assert_eq!(strict_schema.name, "search_tool");
+    assert!(strict_schema.namespace.is_none());
+
+    let verbose_schema = session.ptc_search_tool_schema(false);
+    assert_eq!(verbose_schema.name, "search_tool");
+    assert!(verbose_schema.input_schema.is_object());
+}

@@ -394,6 +394,11 @@ impl NanocellEngine {
         self.memory_budget.limit_bytes()
     }
 
+    /// Configured default per-store Wasm linear memory cap in bytes.
+    pub fn default_memory_limit_bytes(&self) -> usize {
+        self.default_memory_limit_bytes
+    }
+
     /// Dynamically adjust the shared elastic memory pool ceiling in bytes.
     pub fn set_total_memory_limit_bytes(&self, bytes: usize) {
         self.memory_budget.set_limit_bytes(bytes.max(64 * 1024));

@@ -171,7 +171,12 @@ pub struct RuntimeConfig {
     /// Epoch ticker interval in milliseconds for hard timeouts. Default: `10`.
     #[serde(default)]
     pub epoch_tick_ms: Option<u64>,
-    /// Default Wasm linear memory limit in bytes per WASI store.
+    /// Shared elastic memory pool ceiling across all concurrent WASI stores in bytes.
+    /// Default: `512 MiB`.
+    #[serde(default)]
+    pub total_memory_limit_bytes: Option<usize>,
+    /// Default Wasm linear memory limit in bytes per WASI store (derived from the elastic pool,
+    /// default `256 MiB`).
     pub default_memory_limit_bytes: Option<usize>,
     /// Enable Wasmtime's pooling allocator for sub-millisecond instance reuse. Default: `false`.
     #[serde(default)]
@@ -196,6 +201,7 @@ impl Default for RuntimeConfig {
             aot_cache: true,
             aot_cache_dir: None,
             epoch_tick_ms: None,
+            total_memory_limit_bytes: None,
             default_memory_limit_bytes: None,
             pooling_allocator: None,
             disabled_wasm: Vec::new(),
@@ -204,6 +210,18 @@ impl Default for RuntimeConfig {
             clean_staging_root_on_start: false,
         }
     }
+}
+
+/// Process-wide runtime telemetry snapshot returned by [`crate::NanocellRuntime::stats`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStats {
+    /// Configured shared elastic memory pool ceiling in bytes.
+    pub total_memory_limit_bytes: usize,
+    /// Configured default per-store Wasm linear memory limit in bytes.
+    pub default_memory_limit_bytes: usize,
+    /// Bytes currently claimed across all live WASI stores (0 when idle).
+    pub memory_used_bytes: usize,
 }
 
 /// Per-session sandbox workspace configuration.
@@ -226,6 +244,9 @@ pub struct SessionConfig {
     /// `TZ` for executions unless overridden per-call in `env`. Defaults to host local timezone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// Default environment variables injected into every execution unless overridden per-call.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// Optional VFS storage quota (max total bytes, max files, max single file size).
     pub quota: Option<VfsQuota>,
     /// Optional declarative mounts attached on startup.
@@ -247,7 +268,7 @@ pub struct SessionConfig {
     /// are active in Bash pipelines. Default: `true`.
     #[serde(default = "default_true")]
     pub register_shell_interpreters: bool,
-    /// Execution memory limit in bytes (default 32 MiB for QuickJS/Monty, 128 MiB for WASI).
+    /// Execution memory limit in bytes (default 32 MiB for QuickJS/Monty, 256 MiB for WASI).
     pub memory_limit_bytes: Option<usize>,
     /// Default stdout/stderr output capture limit in bytes. Default: 256 KiB.
     pub max_output_bytes: Option<usize>,
@@ -291,6 +312,7 @@ impl Default for SessionConfig {
             work_dir: default_work_dir(),
             home_dir: default_home_dir(),
             timezone: None,
+            env: BTreeMap::new(),
             quota: None,
             mounts: Vec::new(),
             files: BTreeMap::new(),

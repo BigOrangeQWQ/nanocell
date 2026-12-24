@@ -74,7 +74,7 @@ pub use quickjs::{
 };
 pub use session::{
     CombinedAbortHandle, ExecRuntime, FsPolicyConfig, NanocellRuntime, NanocellSession,
-    RuntimeConfig, SeedEncoding, SeedFileInput, SeedFilesRequest, SessionConfig,
+    RuntimeConfig, RuntimeStats, SeedEncoding, SeedFileInput, SeedFilesRequest, SessionConfig,
     SessionDevicesConfig, SessionExecMeta, SessionExecRawResult, SessionExecRequest,
     SessionExecResult, SessionMontyOptions, SessionQuickJsOptions, VfsBackend, decode_base64,
 };
