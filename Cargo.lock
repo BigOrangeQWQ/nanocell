@@ -1836,16 +1836,31 @@ dependencies = [
 name = "nanocell-os"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "getrandom 0.3.4",
+ "http",
+ "http-body-util",
+ "hyper",
  "libc",
  "nanocell-engine",
  "nanocell-vfs",
  "regex",
+ "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "url",
  "uuid",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
+ "wasmtime",
+ "webpki-roots",
  "windows-sys 0.61.2",
 ]
 

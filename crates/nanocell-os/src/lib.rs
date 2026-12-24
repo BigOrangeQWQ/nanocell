@@ -14,6 +14,8 @@ pub mod native;
 pub mod paths;
 pub mod router;
 pub mod vfs_sync;
+#[cfg(feature = "wasm-os")]
+pub mod wasm_os;
 
 pub use config::{
     JitStatsSnapshot, NativeOsConfig, NativeOsDriver, NativeOsDriverSelector, OsCapabilitiesInfo,
@@ -31,6 +33,8 @@ pub use router::{
     ShellRoute, has_explicit_core_directive, has_explicit_os_directive, select_shell_route,
 };
 pub use vfs_sync::{DerivedHostPolicyPaths, VfsStageMirror, derive_host_policy_paths};
+#[cfg(feature = "wasm-os")]
+pub use wasm_os::{WasmOsSandbox, WasmOsSandboxParams};
 
 /// Detect whether the Wasm-Linux (`wasm-os`) backend is compiled into this binary.
 pub fn is_wasm_os_compiled() -> bool {
