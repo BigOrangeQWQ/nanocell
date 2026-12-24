@@ -1,6 +1,6 @@
 # Core/OS Two-Layer Sandbox Model and C-ABI v3
 
-Status: accepted
+Status: accepted (FFI Core-only ABI v3 scope superseded by [ADR 0006](./0006-rust-os-sandbox-and-ffi-v4.md); Core/OS two-layer naming model retained)
 
 Nanocell originally described its execution architecture with three numbered tiers (`L1` in-process QuickJS/Monty, `L2` WASI 0.3 Brush/toolbox, `L3` optional OS/Wasm-Linux fallback). Because the in-process script runtimes and the WASI 0.3 shell/toolbox now share a single pure-Rust execution core with direct in-process interpreter bridges, numbered tier names have become misleading and create severe ambiguity if renumbered. We retire all `L1`/`L2`/`L3` identifiers across Rust, C-ABI, N-API, TypeScript SDK, CLI, harnesses, and documentation in favor of a semantic two-layer model (**Core Sandbox** `core` and **OS Sandbox** `os`), rename execution target fields from `tier` to `runtime` (`auto | ts | js | py | bash | os`), and bump `NANOCELL_FFI_ABI_VERSION` from `2` to `3`.
 

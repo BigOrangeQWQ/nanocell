@@ -14,9 +14,21 @@ _Avoid_: L1, L2, embedded tier, local tier
 The optional outer operating-system-level sandbox layer (`os`) providing full OS or Linux container/VM isolation when workloads exceed the **Core Sandbox**.
 _Avoid_: L3, fallback VM, Linux tier
 
+**Wasm-Linux Backend**:
+The portable **OS Sandbox** backend running a Linux userland inside a WebAssembly virtual machine with identical POSIX semantics across host operating systems.
+_Avoid_: Linux VM, unkernel backend, JSPI backend
+
+**Native OS Backend**:
+The host-process **OS Sandbox** backend isolating host executables through operating-system sandboxing primitives without a guest Linux kernel.
+_Avoid_: Host driver, local sandbox, OS driver
+
 **Runtime**:
 The process-wide execution host shared across multiple **Sessions**, owning pooled execution engines and compiled component caches.
 _Avoid_: Engine, global context, host
+
+**Elastic Memory Pool**:
+The process-wide linear memory budget shared dynamically across concurrent executions within a **Runtime**, enforcing both an aggregate ceiling and a per-execution cap.
+_Avoid_: Global heap, memory quota, Wasm limit
 
 **Session**:
 An isolated sandbox **Workspace** and aggregate root owning its filesystem state, mount table, access policies, and registered tool catalogs.
@@ -67,6 +79,10 @@ _Avoid_: Root access, admin mode, unsafe access
 **PTC Tool**:
 A structured, binary-safe host capability exposed to in-process code runtimes under a two-tier namespace catalog.
 _Avoid_: Function tool, in-process tool, callback tool
+
+**WIT PTC Tool**:
+A typed **PTC Tool** reflected directly from a WebAssembly component interface and executed natively inside the sandbox without host callback marshaling.
+_Avoid_: Wasm tool, component tool, native PTC
 
 **Staged Tool**:
 An external host capability whose declared filesystem inputs and outputs are safely exported to an isolated host staging directory, executed by the host, and atomically committed back into the **Session**.
