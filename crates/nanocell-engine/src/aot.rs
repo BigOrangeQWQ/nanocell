@@ -1,6 +1,5 @@
 use std::borrow::Cow;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -254,22 +253,6 @@ impl AotCache {
         hex
     }
 
-    fn cache_key_from_file(&self, wasm_path: &Path) -> Result<(String, usize)> {
-        let mut f = File::open(wasm_path).with_context(|| format!("open wasm {wasm_path:?}"))?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut total = 0usize;
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            total += n;
-        }
-        Ok((self.finish_hash(hasher), total))
-    }
-
     fn cache_key_from_bytes(&self, wasm_bytes: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(wasm_bytes);
@@ -277,10 +260,10 @@ impl AotCache {
     }
 
     fn is_trusted_cache_file(path: &Path) -> bool {
-        let Ok(meta) = fs::metadata(path) else {
+        let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
-        if !meta.is_file() {
+        if !meta.file_type().is_file() {
             return false;
         }
         #[cfg(unix)]
@@ -288,6 +271,9 @@ impl AotCache {
             // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
             let current_uid = unsafe { libc::geteuid() };
             if meta.uid() != current_uid {
+                return false;
+            }
+            if (meta.mode() & 0o077) != 0 {
                 return false;
             }
         }
@@ -373,10 +359,18 @@ impl AotCache {
             "{tmp_prefix}.tmp.{}.{seq}.{nanos}",
             std::process::id()
         ));
-        fs::write(&tmp_path, bytes)?;
-        #[cfg(unix)]
         {
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            use std::io::Write as _;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(bytes)?;
+            f.flush()?;
         }
         match fs::rename(&tmp_path, dest) {
             Ok(()) => Ok(()),
@@ -496,11 +490,14 @@ impl AotCache {
 
         // Fast path: 1 stat syscall against our 0700 UID-trusted stat index (zero .wasm file reads!).
         let (fp_opt, fast_hit) = self.try_fast_stat_key(cache_dir, wasm_path);
-        let (key, wasm_bytes_len, used_fast_path) = if let Some((k, len)) = fast_hit {
-            (k, len, true)
+        let (key, wasm_bytes_len, used_fast_path, preloaded_bytes) = if let Some((k, len)) = fast_hit
+        {
+            (k, len, true, None)
         } else {
-            let (k, len) = self.cache_key_from_file(wasm_path)?;
-            (k, len, false)
+            let bytes = fs::read(wasm_path).with_context(|| format!("read wasm {wasm_path:?}"))?;
+            let k = self.cache_key_from_bytes(&bytes);
+            let len = bytes.len();
+            (k, len, false, Some(bytes))
         };
 
         let res = self.load_or_compile_cached(
@@ -509,10 +506,11 @@ impl AotCache {
             name,
             &key,
             wasm_bytes_len,
-            || {
-                fs::read(wasm_path)
+            || match preloaded_bytes {
+                Some(bytes) => Ok(Cow::Owned(bytes)),
+                None => fs::read(wasm_path)
                     .with_context(|| format!("read wasm {wasm_path:?}"))
-                    .map(Cow::Owned)
+                    .map(Cow::Owned),
             },
         )?;
 

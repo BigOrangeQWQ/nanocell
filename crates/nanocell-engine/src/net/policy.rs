@@ -180,15 +180,17 @@ impl DomainPattern {
         let normalized = host
             .trim()
             .trim_matches(|c| c == '[' || c == ']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if normalized == self.suffix {
+            .trim_end_matches('.');
+        if normalized.eq_ignore_ascii_case(&self.suffix) {
             return true;
         }
-        if self.wildcard
-            && let Some(prefix) = normalized.strip_suffix(&self.suffix)
-        {
-            return prefix.ends_with('.');
+        if self.wildcard && normalized.len() > self.suffix.len() {
+            let split = normalized.len() - self.suffix.len();
+            if normalized.as_bytes()[split - 1] == b'.'
+                && normalized[split..].eq_ignore_ascii_case(&self.suffix)
+            {
+                return true;
+            }
         }
         false
     }
@@ -299,14 +301,15 @@ impl fmt::Display for NetworkDeniedReason {
 }
 
 impl NetworkPolicy {
-    /// Create a policy from a simple legacy `allow_network` boolean.
+    /// Create a policy from a simple `allow_network` boolean.
     ///
-    /// When constructed via the legacy boolean flag, private networks are NOT blocked so
-    /// existing local integration tests talking to loopback servers retain full backwards compatibility.
+    /// Preserves SSRF protection (`block_private_networks: true`) by default; callers that
+    /// intentionally need access to loopback/private networks must pass an explicit
+    /// `NetworkPolicy` with `block_private_networks: false` or `allow_cidrs`.
     pub fn from_legacy_allow(allow_network: bool) -> Self {
         Self {
             allow_network,
-            block_private_networks: false,
+            block_private_networks: true,
             ..Self::default()
         }
     }
@@ -432,6 +435,17 @@ fn strip_brackets(host: &str) -> &str {
     host.trim().trim_start_matches('[').trim_end_matches(']')
 }
 
+/// Return a shared cached [`NetworkPolicy`] for legacy `allow_network: bool` callers.
+pub(crate) fn legacy_network_policy(allow_network: bool) -> Arc<NetworkPolicy> {
+    static ALLOW: OnceLock<Arc<NetworkPolicy>> = OnceLock::new();
+    static DENY: OnceLock<Arc<NetworkPolicy>> = OnceLock::new();
+    if allow_network {
+        Arc::clone(ALLOW.get_or_init(|| Arc::new(NetworkPolicy::from_legacy_allow(true))))
+    } else {
+        Arc::clone(DENY.get_or_init(|| Arc::new(NetworkPolicy::from_legacy_allow(false))))
+    }
+}
+
 /// Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) into an IPv4 address so IPv4 CIDR rules apply uniformly.
 pub fn unwrap_mapped_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -490,6 +504,9 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 && is_private_or_reserved_ip(IpAddr::V4(Ipv4Addr::from(
                     ((segs[1] as u32) << 16) | (segs[2] as u32),
                 )));
+            // Teredo (`2001::/32`, RFC 4380): block unconditionally as a reserved tunneling prefix
+            // (also prevents obfuscated embedded IPv4 SSRF).
+            let is_teredo = seg0 == 0x2001 && segs[1] == 0x0000;
 
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -500,6 +517,7 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 || is_nat64_local
                 || is_nat64_private
                 || is_6to4_private
+                || is_teredo
                 // fc00::/7 (Unique Local Address)
                 || (seg0 & 0xfe00) == 0xfc00
                 // fe80::/10 (Link-Local)
@@ -989,5 +1007,12 @@ mod tests {
         assert!(is_private_or_reserved_ip("100::1".parse().unwrap()));
         assert!(is_private_or_reserved_ip("2002:7f00:0001::1".parse().unwrap()));
         assert!(!is_private_or_reserved_ip("2002:0808:0808::1".parse().unwrap()));
+        // Teredo (`2001::/32`, RFC 4380) is unconditionally blocked as reserved tunneling prefix.
+        assert!(is_private_or_reserved_ip(
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()
+        ));
+        assert!(is_private_or_reserved_ip("2001::1".parse().unwrap()));
+        // Regular global IPv6 under 2001::/16 (non-Teredo, non-documentation) stays public.
+        assert!(!is_private_or_reserved_ip("2001:4860:4860::8888".parse().unwrap()));
     }
 }
