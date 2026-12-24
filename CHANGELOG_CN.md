@@ -16,6 +16,11 @@
 
 ### Added
 
+- **内存占用与增长基准测试、纯 Rust 内存回归测试与沙箱释放/标准库内存优化（`scripts/bench.mjs`、`crates/nanocell-core`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`）**：
+  - **整合内存占用与增长基准（`pnpm bench`、`pnpm bench:memory`、`pnpm bench:memory:rust`）**：在 `scripts/bench.mjs` 中新增独立子进程（`--expose-gc`）驱动的长跑、大 payload I/O 抖动、VFS 快照 GC 抖动、多沙箱并发扩展、生命周期创建释放抖动、WASI 工具链渐进加载与可选 OS Sandbox 长跑共 9 个场景，采集真实物理脏内存（`physicalMiB`）、`RSS`、V8 `heapUsed`/`external`/`arrayBuffers`、最小二乘增长斜率（`KiB/op`）、单沙箱边际开销与 `close()` 后残留，支持 `--memory-only`、`--speed-only`、`--no-growth`、`--quick`、`--scenario=<csv>`、`--with-rust`、`--check`、`--json`，并同步将 OS Sandbox 探测迁移至 Style 1 `cell.os.available` / `cell.os.exec(...)`。
+  - **纯 Rust 侧内存基准与回归测试（`crates/nanocell-core`）**：新增 `examples/mem_bench.rs`（基于 `proc_pid_rusage`/`smaps_rollup` 与独立子进程采样，支持在 `--with-rust` 模式下与 Node/N-API 侧直出增量二分对比）以及 `tests/memory_growth_tests.rs`（覆盖混合长跑、生命周期高频抖动、多会话扩展与 SQLite VFS 快照回滚 GC）。
+  - **确定性 N-API 资源释放与内置 stdlib 进程级共享（`crates/nanocell-core`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`）**：将不可变只读 `/usr/lib/nanocell`（约 864 KiB）改为进程级 `OnceLock` 共享只读树，消除每沙箱重复拷贝；同时补齐 `NativeVfs.close()`（区分策略视图与根 VFS，避免误清空底层存储）与 `NativeDeviceRegistry.close()` 并接入 `Nanocell.close()`，关闭沙箱时立即释放 SQLite 连接、挂载表、overlay 及策略/设备 `ThreadsafeFunction` 回调，不再堆积等待 V8 GC finalizer。
+
 - **DSH 插件（`@nanocell/dsh-nanocell`）与 `@nanocell/harness-runtime` 全面升级至 0.3.0 / `dsh-v0.4.0-alpha.1`、分类存储适配、交互体验升级与 E2E 测试套件**：
   - 将 `@deepseek-ai/dsh-*` 升级至 `^0.4.0-alpha.1`、`@deepseek-ai/cordis` 升级至 `~4.2.2-alpha.3`、`@deepseek-ai/schemastery` 升级至 `~3.20.2-alpha.3`，补充 `"engines": { "dsh": "^0.4.0-alpha.1" }` 与 Windows `pwsh-sandbox` 禁用补丁，完整适配 v0.4 多目录工作区（`policy.additionalWritableRoots`、`ensureHostMount()` `ro -> cow` 别名重绑、`nanocell_request_host_access` 严格 JSON Schema 及 `ConnectionState === 'connected'`）。
   - 新增按需加载的 WASI 0.3 工具包配置（`toolboxes`、`configFile`、`skills`、`timezone`、`env`、`networkPolicy` 与带按次 `policyOverride` 的 `os: { backend: 'auto' }` 回退）、迁入新版插件设置页（`plugins.bundle.config`）的双语 WASI 工具包自动扫描配置界面、宿主机权限面板子目录展开与直接 RO/RW 授权（`NANOCELL_ACCESS_LIST_DIRS`）、`ctx.spillStore.root` 自动只读挂载（`mountSpillStore`，默认开启）及热替换/HMR 在途排空加固（`Nanocell.reloadWasmEngine()`、`Nanocell.resetWasip3()`、`mountProviderWhenSlotFree`）。

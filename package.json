@@ -24,6 +24,8 @@
     "test:napi:smoke": "node scripts/test-napi-smoke.mjs",
     "nanocell": "node packages/core/dist/cli.js",
     "bench": "node scripts/bench.mjs",
+    "bench:memory": "node scripts/bench.mjs --memory-only",
+    "bench:memory:rust": "cargo run --release -p nanocell-core --example mem_bench --",
     "bench:vfs": "pnpm --filter @nanocell/vfs bench",
     "typecheck": "pnpm -r typecheck",
     "version:set": "node scripts/set-version.mjs",

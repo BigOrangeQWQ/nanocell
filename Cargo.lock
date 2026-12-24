@@ -1724,6 +1724,8 @@ version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "jiff",
+ "lexopt",
+ "libc",
  "monty",
  "monty-types",
  "nanocell-engine",
