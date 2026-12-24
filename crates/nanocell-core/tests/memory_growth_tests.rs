@@ -5,7 +5,12 @@
 //! lifecycle create/drop churn, multi-session scaling, and SQLite VFS snapshot/GC churn.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// All tests in this file measure process-wide physical memory (`proc_pid_rusage` /
+/// `/proc/self/smaps_rollup`), so serialize them to prevent concurrent Wasmtime AOT
+/// compilations in sibling tests from contaminating each other's RSS/PSS deltas.
+static PROCESS_MEM_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use nanocell_core::{
     ExecRuntime, NanocellRuntime, PtcToolResponse, PtcToolSpec, RuntimeConfig, SessionConfig,
@@ -83,6 +88,9 @@ fn make_test_runtime() -> Option<NanocellRuntime> {
 
 #[test]
 fn sustained_core_exec_memory_stays_bounded() {
+    let _guard = PROCESS_MEM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(rt) = make_test_runtime() else {
         return;
     };
@@ -240,6 +248,9 @@ fn sustained_core_exec_memory_stays_bounded() {
 
 #[test]
 fn session_lifecycle_churn_memory_stays_bounded() {
+    let _guard = PROCESS_MEM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(rt) = make_test_runtime() else {
         return;
     };
@@ -322,17 +333,23 @@ fn session_lifecycle_churn_memory_stays_bounded() {
 
 #[test]
 fn multi_session_scaling_stays_lightweight() {
+    let _guard = PROCESS_MEM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(rt) = make_test_runtime() else {
         return;
     };
 
-    // Warm shared runtime once
+    // Warm shared runtime once (including `coreutils.wasm` via `cat` so cold AOT compile
+    // happens before the baseline measurement).
     {
         let warm = rt.create_session(SessionConfig::default()).unwrap();
+        warm.vfs_write_file("/work/warm.txt", b"warm\n", true)
+            .unwrap();
         let _ = rt
             .block_on(warm.exec(
                 SessionExecRequest {
-                    code: "echo warm".to_string(),
+                    code: "cat /work/warm.txt".to_string(),
                     runtime: ExecRuntime::Bash,
                     ..SessionExecRequest::default()
                 },
@@ -377,6 +394,9 @@ fn multi_session_scaling_stays_lightweight() {
 
 #[test]
 fn vfs_snapshot_rollback_gc_churn_stays_bounded() {
+    let _guard = PROCESS_MEM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(rt) = make_test_runtime() else {
         return;
     };
