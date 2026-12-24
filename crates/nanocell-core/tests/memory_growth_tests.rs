@@ -38,21 +38,19 @@ fn current_physical_bytes() -> Option<u64> {
 fn current_physical_bytes() -> Option<u64> {
     if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("Pss:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                {
-                    return Some(kb * 1024);
-                }
+            if let Some(rest) = line.strip_prefix("Pss:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                return Some(kb * 1024);
             }
         }
     }
     if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                {
-                    return Some(kb * 1024);
-                }
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                return Some(kb * 1024);
             }
         }
     }
