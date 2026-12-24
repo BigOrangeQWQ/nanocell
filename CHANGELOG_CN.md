@@ -82,6 +82,15 @@
 
 ### Changed
 
+- **扩展 WASI 0.3 类型化 `stream<T>` 反射、Guest 侧真增量异步流式输出与 `BytePipe` 并发加固（`crates/nanocell-engine`、`wasi/office`、`wasi/typst`）**：
+  - **扩展 `wit_ptc` 类型化流反射与背压早停（`crates/nanocell-engine/src/wit_ptc.rs`）**：将 `CollectConsumer`、`drain_stream_any`、`json_to_wit_val` 与 JSON Schema 反射从仅支持 `stream<u8>` / `stream<string>` 扩展至 `stream<list<string>>`、`stream<list<u8>>` 及全部基础标量流（`bool`、`s8..s64`、`u16..u64`、`f32`、`f64`），并在触及上限时立即返回 `StreamResult::Dropped` 触发背压早停。
+  - **Guest 侧真增量异步流式产出（`wasi/office`、`wasi/typst`）**：
+    - 重构 `pdf::stream-pages` 并新增 `typst::compile-svg-stream`（`stream<string>`），改为在 `wit_bindgen::spawn_local` 内**逐页提取/渲染并逐页推送**，消费端关闭即立刻早停，不再预先全量拼装。
+    - 新增 `excel::stream-rows`（`stream<list<string>>`），按 64 行分批异步流式推送表格行，避免大表格一次性全量实体化。
+    - 新增零 VFS 落盘流式接口：`render::render-svg-from-stream`（全双工 `stream<u8> -> stream<u8>`）、`image::info-from-stream`、`image::generate-qr-stream`、`diagram::render-mermaid-png-stream` 与 `diagram::render-dot-png-stream`。
+    - 为所有入参 `stream<u8>` 增加 64 KiB 分块有界读取 `collect_stream_bounded()`（消除 `data.collect().await` 无界 OOM 风险），并将输出字节流统一改为 64 KiB 分块异步推送 `spawn_wit_byte_stream!`（支持消费端 drop 早停）。
+  - **`BytePipe` 多唤醒防死锁与缓冲回收（`crates/nanocell-engine/src/pipes.rs`）**：将单 `Option<Waker>` 升级为去重 `Vec<Waker>`（释放锁后再唤醒）彻底消除多并发写者/读者唤醒丢失死锁，并在 `close_read()`、`abort()` 与大突发排空后即时释放 `VecDeque` 内存。
+
 - **重构 `ptc.all()` 为“轻量目录 + 小热集”渐进式披露策略（`crates/nanocell-core`、`@nanocell/wasi-host`、`@nanocell/core`）**：
   - 将渐进式披露阈值从 `50` 降至 `16`（`PTC_PROGRESSIVE_THRESHOLD = 16`），动态热工具上限收紧至全局 `12` 个（`PTC_ALL_MAX_TOOLS = 12`）、单命名空间 `4` 个（`PTC_ALL_MAX_TOOLS_PER_NAMESPACE = 4`），`preset: true` 工具改为独立全量展开，不再挤压动态热工具配额。
   - 冷命名空间不再输出冗长空壳代码块，改为每命名空间 1 行的紧凑目录（包含工具数、描述、前 6 个工具名预览 `PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6`、桩文件路径及 `ptc.search()` / `ptc.list()` 引导提示），并在 `index.d.ts` / `__init__.pyi` 补齐 `ptc.search(...)` 声明。

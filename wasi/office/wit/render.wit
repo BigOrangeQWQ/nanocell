@@ -51,6 +51,16 @@ interface render {
         background: option<string>,
         font-paths: option<list<string>>,
     ) -> result<stream<u8>, string>;
+
+    /// Rasterize an SVG/SVGZ byte stream directly to a zero-boxing PNG byte stream without writing to VFS.
+    render-svg-from-stream: async func(
+        data: stream<u8>,
+        width: option<u32>,
+        height: option<u32>,
+        zoom: option<f32>,
+        background: option<string>,
+        font-paths: option<list<string>>,
+    ) -> result<stream<u8>, string>;
 }
 
 world render-exports {

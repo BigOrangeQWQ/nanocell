@@ -72,7 +72,7 @@ impl wit::Guest for RenderWitComponent {
         let (_, _, _, bytes) = rendered
             .pop()
             .ok_or_else(|| format!("page {page} not found"))?;
-        Ok(crate::spawn_wit_stream!(bindings, bytes))
+        Ok(crate::spawn_wit_byte_stream!(bindings, bytes))
     }
 
     async fn render_svg(
@@ -115,6 +115,31 @@ impl wit::Guest for RenderWitComponent {
             ..Default::default()
         };
         let png = crate::svg_raster::rasterize_svg_to_png(svg.as_bytes(), &opts)?;
-        Ok(crate::spawn_wit_stream!(bindings, png))
+        Ok(crate::spawn_wit_byte_stream!(bindings, png))
+    }
+
+    async fn render_svg_from_stream(
+        data: wit_bindgen::StreamReader<u8>,
+        width: Option<u32>,
+        height: Option<u32>,
+        zoom: Option<f32>,
+        background: Option<String>,
+        font_paths: Option<Vec<String>>,
+    ) -> Result<wit_bindgen::StreamReader<u8>, String> {
+        nanocell_wasi_init_cwd::init_cwd();
+        let raw =
+            crate::util::collect_stream_bounded(data, crate::util::MAX_WIT_STREAM_INPUT_BYTES)
+                .await?;
+        let svg_bytes = crate::util::maybe_decompress(raw)?;
+        let opts = crate::svg_raster::SvgRasterOptions {
+            width,
+            height,
+            zoom,
+            background,
+            font_paths: font_paths.unwrap_or_default(),
+            ..Default::default()
+        };
+        let png = crate::svg_raster::rasterize_svg_to_png(&svg_bytes, &opts)?;
+        Ok(crate::spawn_wit_byte_stream!(bindings, png))
     }
 }

@@ -82,6 +82,15 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Generalized Typed WASI 0.3 `stream<T>` PTC Reflection, True Incremental Async Guest Streaming & `BytePipe` Concurrency Hardening (`crates/nanocell-engine`, `wasi/office`, `wasi/typst`)**:
+  - **Expanded `wit_ptc` stream reflection & backpressure (`crates/nanocell-engine/src/wit_ptc.rs`)**: Extended `CollectConsumer`, `drain_stream_any`, `json_to_wit_val`, and JSON Schema reflection beyond `stream<u8>` / `stream<string>` to support `stream<list<string>>`, `stream<list<u8>>`, and all primitive streams (`bool`, `s8..s64`, `u16..u64`, `f32`, `f64`), and fixed `CollectConsumer` to return `StreamResult::Dropped` immediately upon reaching `limit` so async guest producers stop promptly.
+  - **True incremental async guest streaming (`wasi/office`, `wasi/typst`)**:
+    - Refactored `pdf::stream-pages` and added `typst::compile-svg-stream` (`stream<string>`) to render/extract and emit **one page at a time** inside `wit_bindgen::spawn_local` with drop-aware early stop instead of materializing all pages upfront.
+    - Added `excel::stream-rows` (`stream<list<string>>`) streaming 64-row batches incrementally without materializing the entire sheet into a `Vec<Vec<String>>`.
+    - Added zero-VFS streaming endpoints `render::render-svg-from-stream` (`stream<u8> -> stream<u8>`), `image::info-from-stream`, `image::generate-qr-stream`, `diagram::render-mermaid-png-stream`, and `diagram::render-dot-png-stream`.
+    - Added bounded 64 KiB `collect_stream_bounded()` for incoming `stream<u8>` parameters (replacing unbounded `data.collect().await` OOM risks) and 64 KiB chunked `spawn_wit_byte_stream!` output streaming with drop-aware early stop.
+  - **`BytePipe` multi-waker deadlock fix & buffer reclamation (`crates/nanocell-engine/src/pipes.rs`)**: Replaced single `Option<Waker>` fields with deduped `Vec<Waker>` queues (woken after dropping the mutex) so concurrent writers/readers never lose wakeups, and reclaimed `VecDeque` capacity on `close_read()` / `abort()` and post-spike drains.
+
 - **Lightweight Directory + Small Hot Working Set Strategy for `ptc.all()` (`crates/nanocell-core`, `@nanocell/wasi-host`, `@nanocell/core`)**:
   - Lowered progressive-disclosure threshold from `50` to `16` tools (`PTC_PROGRESSIVE_THRESHOLD = 16`) and tightened the dynamic hot working set to at most `12` tools total (`PTC_ALL_MAX_TOOLS = 12`) and `4` per namespace (`PTC_ALL_MAX_TOOLS_PER_NAMESPACE = 4`), while always expanding `preset: true` tools independently without starving dynamic hot tools.
   - Replaced verbose empty namespace shells for cold namespaces with a compact 1-line-per-namespace directory showing tool counts, descriptions, inline tool-name previews (`PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6`), stub file paths, and pointers to `ptc.search(query)` / `ptc.list(ns)`; also added `ptc.search(...)` declarations to `index.d.ts` and `__init__.pyi`.
