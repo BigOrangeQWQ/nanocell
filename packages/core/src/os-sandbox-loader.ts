@@ -70,6 +70,8 @@ export interface OsSandboxRuntimeOptions {
   mountPath?: string;
   /** VFS subtree prefix exposed at `mountPath`. Default: `'/'`. */
   vfsBasePrefix?: string;
+  /** Additional VFS subtrees to mount inside Wasm-Linux (`guestPath -> vfsPrefix`, e.g. skills dirs). */
+  extraMounts?: Record<string, string>;
   /** Guest Linux RAM in MiB. Default: `256` for Debian/Alpine images, `128` for `'busybox'`. */
   memoryMiB?: number;
   /**
@@ -82,7 +84,7 @@ export interface OsSandboxRuntimeOptions {
   network?: boolean;
   /** Keep OS Sandbox userland changes across boots via unkernel's persistent data disk (default `true` for Debian/Alpine; a path or `false`). */
   persist?: boolean | string;
-  /** Enable kwemu runtime JIT (default `true`). */
+  /** Enable kwemu runtime JIT (default `false`; set `true` or `NANOCELL_OS_JIT=1` to enable). */
   jit?: boolean;
   /** Optional extra `unkernel` createKernel options. */
   kernelOptions?: Record<string, unknown>;
@@ -186,6 +188,23 @@ export function isOsSandboxPackageAvailable(
 }
 
 /**
+ * Check whether the current Node.js process supports the Wasm-Linux (`unkernel`) backend
+ * (requires Node.js 24+ with WebAssembly JSPI: `WebAssembly.Suspending` & `WebAssembly.promising`).
+ */
+export function isWasmOsRuntimeSupported(
+  nodeVersion = process.versions.node,
+  wasm: Record<string, unknown> = WebAssembly as unknown as Record<string, unknown>
+): boolean {
+  const major = Number.parseInt(nodeVersion.split('.')[0] ?? '0', 10);
+  return (
+    Number.isFinite(major) &&
+    major >= 24 &&
+    typeof wasm.Suspending === 'function' &&
+    typeof wasm.promising === 'function'
+  );
+}
+
+/**
  * Resolve an OS Sandbox backend selection to an actually usable backend.
  *
  * `'auto'` prefers the native host OS sandbox when its driver is installed and falls
@@ -202,7 +221,8 @@ export function resolveOsSandboxBackend(
   }
   const nativeAvailable = (): boolean =>
     detectOsSandboxDriver(opts.native?.driver ?? 'auto', opts.native) !== null;
-  const wasmAvailable = (): boolean => isOsSandboxPackageAvailable(opts.moduleSpecifier);
+  const wasmAvailable = (): boolean =>
+    isWasmOsRuntimeSupported() && isOsSandboxPackageAvailable(opts.moduleSpecifier);
 
   if (backend === 'native') return nativeAvailable() ? 'native' : null;
   if (backend === 'auto') {
@@ -271,7 +291,7 @@ export async function loadOsSandboxRuntime(
     native: opts.native,
   });
   if (selected === null) {
-    if (backend === 'wasm-os') {
+    if (backend === 'wasm-os' && isWasmOsRuntimeSupported()) {
       throw new OsSandboxUnavailableError('not-installed', moduleSpecifier);
     }
     throw new OsSandboxUnavailableError(
