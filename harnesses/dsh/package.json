@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/dsh-nanocell",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "DeepSeek Harness (Cordis) plugin providing a consistent cross-platform Linux Bash environment and sandboxed filesystem powered by Nanocell",
   "keywords": [

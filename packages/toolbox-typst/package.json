@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/toolbox-typst",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "Optional WASI 0.3 Typst typesetting toolbox (typst.wasm: CLI + WIT PTC -> PDF/SVG) for Nanocell",
   "keywords": [
