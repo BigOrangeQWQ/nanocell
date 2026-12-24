@@ -8,7 +8,7 @@ use nanocell_vfs::{
     AuditCallback, FileType, FsAccessLevel, FsAuditEvent, FsPolicyRule, MkdirOptions, Vfs,
     VfsError, VfsErrorCode, VfsStat, VirtualDeviceInstance, VirtualDeviceOpenFlags,
     VirtualDeviceRegistry, VirtualDeviceSpec, VirtualDeviceType, VirtualDirEntryType,
-    WriteFileOptions, is_subpath_or_equal, join_path, normalize_path,
+    WriteFileOptions, join_path, normalize_path,
 };
 use tokio::sync::oneshot;
 use wasmtime::component::{
@@ -63,18 +63,27 @@ pub fn build_device_policy_checker(
     rules: Vec<FsPolicyRule>,
     on_audit: Option<AuditCallback>,
 ) -> DevicePolicyChecker {
+    let mut normalized_rules: Vec<(String, FsAccessLevel)> = rules
+        .into_iter()
+        .filter_map(|rule| normalize_path(&rule.prefix).ok().map(|rp| (rp, rule.access)))
+        .collect();
+    // Stable sort descending by normalized prefix length so the first match is longest-prefix.
+    normalized_rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
     Arc::new(move |device_path: &str, write: bool| {
-        let norm = normalize_path(device_path).map_err(|e| e.code)?;
-        let mut matched: Option<(usize, FsAccessLevel)> = None;
-        for rule in &rules {
-            let rp = normalize_path(&rule.prefix).map_err(|e| e.code)?;
-            if is_subpath_or_equal(&norm, &rp).map_err(|e| e.code)?
-                && matched.is_none_or(|(best_len, _)| rp.len() > best_len)
-            {
-                matched = Some((rp.len(), rule.access));
-            }
+        if normalized_rules.is_empty() {
+            return Ok(());
         }
-        if let Some((_, access)) = matched {
+        let norm = normalize_path(device_path).map_err(|e| e.code)?;
+        let matched = normalized_rules.iter().find_map(|(rp, access)| {
+            let is_match = norm == *rp
+                || rp == "/"
+                || (norm.len() > rp.len()
+                    && norm.starts_with(rp.as_str())
+                    && norm.as_bytes()[rp.len()] == b'/');
+            is_match.then_some(*access)
+        });
+        if let Some(access) = matched {
             match access {
                 FsAccessLevel::Deny => {
                     if let Some(cb) = &on_audit {
@@ -1035,66 +1044,100 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             let view = store.get();
             let desc = view.table.get(&fd)?;
             let dir_path = desc.path.clone();
-            let mut merged: BTreeMap<String, DescriptorType> = BTreeMap::new();
 
-            let mut vfs_ok = false;
-            match &desc.backing {
-                DescriptorBacking::Vfs { ino } => {
-                    let list_res = vfs_by_ino(
-                        &view.state.vfs,
-                        *ino,
-                        &dir_path,
-                        |g, i| g.readdir_inode(i),
-                        |g, p| g.readdir(p),
-                    );
-                    match list_res {
-                        Ok(list) => {
-                            vfs_ok = true;
-                            for e in list {
-                                merged.insert(e.name, file_type_to_wasi(e.file_type));
-                            }
+            let dev_entries = view.state.devices.list_directory(&dir_path);
+            let has_extra_fds = dir_path == "/dev/fd" && !view.state.dev_io.extra_fds.is_empty();
+
+            if dev_entries.is_empty() && !has_extra_fds {
+                // Fast path (99%+ of all directories): no devfs entries under `dir_path`,
+                // so convert VFS dirents directly into `Vec<DirectoryEntry>` in O(E) with no BTreeMap.
+                match &desc.backing {
+                    DescriptorBacking::Vfs { ino } => {
+                        match vfs_by_ino(
+                            &view.state.vfs,
+                            *ino,
+                            &dir_path,
+                            |g, i| g.readdir_inode(i),
+                            |g, p| g.readdir(p),
+                        ) {
+                            Ok(list) => Ok(list
+                                .into_iter()
+                                .map(|e| DirectoryEntry {
+                                    type_: file_type_to_wasi(e.file_type),
+                                    name: e.name,
+                                })
+                                .collect()),
+                            Err(e) => return return_dir_err(&mut store, vfs_err_to_wasi(e)),
                         }
-                        Err(e) if !view.state.devices.is_directory(&dir_path) => {
-                            return return_dir_err(&mut store, vfs_err_to_wasi(e));
-                        }
-                        Err(_) => {}
+                    }
+                    DescriptorBacking::VirtualDir => Ok(Vec::new()),
+                    DescriptorBacking::Device { .. }
+                    | DescriptorBacking::Pipe { .. }
+                    | DescriptorBacking::StdioCapture { .. } => {
+                        return return_dir_err(&mut store, ErrorCode::NotDirectory);
                     }
                 }
-                DescriptorBacking::VirtualDir => {
-                    vfs_ok = true;
-                }
-                DescriptorBacking::Device { .. }
-                | DescriptorBacking::Pipe { .. }
-                | DescriptorBacking::StdioCapture { .. } => {
-                    return return_dir_err(&mut store, ErrorCode::NotDirectory);
-                }
-            }
-
-            // Merge virtual devfs entries under dir_path (e.g. `/dev` in `/`, or devices under `/dev`, `/dev/fd`)
-            for ve in view.state.devices.list_directory(&dir_path) {
-                let child_path = join_path(&[&dir_path, &ve.name]).unwrap_or_default();
-                if !view.state.is_device_denied(&child_path) {
-                    merged
-                        .entry(ve.name)
-                        .or_insert_with(|| dir_entry_type_to_wasi(ve.entry_type));
-                }
-            }
-            // Also include any per-process extra_fds under `/dev/fd`
-            if dir_path == "/dev/fd" {
-                for &fd_num in view.state.dev_io.extra_fds.keys() {
-                    merged
-                        .entry(fd_num.to_string())
-                        .or_insert(DescriptorType::Fifo);
-                }
-            }
-
-            if !vfs_ok && merged.is_empty() {
-                Err(ErrorCode::NoEntry)
             } else {
-                Ok(merged
-                    .into_iter()
-                    .map(|(name, type_)| DirectoryEntry { type_, name })
-                    .collect())
+                let mut merged: BTreeMap<String, DescriptorType> = BTreeMap::new();
+                let mut vfs_ok = false;
+                match &desc.backing {
+                    DescriptorBacking::Vfs { ino } => {
+                        let list_res = vfs_by_ino(
+                            &view.state.vfs,
+                            *ino,
+                            &dir_path,
+                            |g, i| g.readdir_inode(i),
+                            |g, p| g.readdir(p),
+                        );
+                        match list_res {
+                            Ok(list) => {
+                                vfs_ok = true;
+                                for e in list {
+                                    merged.insert(e.name, file_type_to_wasi(e.file_type));
+                                }
+                            }
+                            Err(e) if !view.state.devices.is_directory(&dir_path) => {
+                                return return_dir_err(&mut store, vfs_err_to_wasi(e));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    DescriptorBacking::VirtualDir => {
+                        vfs_ok = true;
+                    }
+                    DescriptorBacking::Device { .. }
+                    | DescriptorBacking::Pipe { .. }
+                    | DescriptorBacking::StdioCapture { .. } => {
+                        return return_dir_err(&mut store, ErrorCode::NotDirectory);
+                    }
+                }
+
+                // Merge virtual devfs entries under dir_path (e.g. `/dev` in `/`, or devices under `/dev`, `/dev/fd`)
+                for ve in dev_entries {
+                    let child_path = join_path(&[&dir_path, &ve.name]).unwrap_or_default();
+                    if !view.state.is_device_denied(&child_path) {
+                        merged
+                            .entry(ve.name)
+                            .or_insert_with(|| dir_entry_type_to_wasi(ve.entry_type));
+                    }
+                }
+                // Also include any per-process extra_fds under `/dev/fd`
+                if has_extra_fds {
+                    for &fd_num in view.state.dev_io.extra_fds.keys() {
+                        merged
+                            .entry(fd_num.to_string())
+                            .or_insert(DescriptorType::Fifo);
+                    }
+                }
+
+                if !vfs_ok && merged.is_empty() {
+                    Err(ErrorCode::NoEntry)
+                } else {
+                    Ok(merged
+                        .into_iter()
+                        .map(|(name, type_)| DirectoryEntry { type_, name })
+                        .collect())
+                }
             }
         };
 
@@ -1449,26 +1492,46 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                         {
                             return Ok(Err(ErrorCode::IsDirectory));
                         }
+                        let wants_read = flags.contains(DescriptorFlags::READ);
+                        let wants_write_flag = flags.contains(DescriptorFlags::WRITE);
                         if open_flags.contains(OpenFlags::TRUNCATE) {
                             if let Err(e) = g.truncate(&target, 0) {
                                 return Ok(Err(vfs_err_to_wasi(e)));
                             }
-                        } else if flags.contains(DescriptorFlags::WRITE) {
-                            // Ensure PolicyVfs write check fires at open time (e.g. ro or list-only file)
-                            if let Err(e) = g.write_at(&target, 0, &[]) {
-                                return Ok(Err(vfs_err_to_wasi(e)));
+                            if g.supports_inode() {
+                                match g.open_inode_with_mode(
+                                    &target,
+                                    follow,
+                                    wants_read,
+                                    wants_write_flag,
+                                ) {
+                                    Ok(i) => Some(i),
+                                    Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+                                }
+                            } else {
+                                None
                             }
-                        } else if st.file_type != FileType::Dir
-                            && flags.contains(DescriptorFlags::READ)
-                        {
-                            // Ensure PolicyVfs content-read check fires at open time (e.g. list-only file)
-                            if let Err(e) = g.read_at(&target, 0, 0) {
-                                return Ok(Err(vfs_err_to_wasi(e)));
+                        } else if g.supports_inode() {
+                            let check_read = st.file_type != FileType::Dir && wants_read;
+                            match g.open_inode_with_mode(
+                                &target,
+                                follow,
+                                check_read,
+                                wants_write_flag,
+                            ) {
+                                Ok(i) => Some(i),
+                                Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
                             }
-                        }
-                        if g.supports_inode() {
-                            g.open_inode(&target, follow).ok()
                         } else {
+                            if wants_write_flag {
+                                if let Err(e) = g.write_at(&target, 0, &[]) {
+                                    return Ok(Err(vfs_err_to_wasi(e)));
+                                }
+                            } else if st.file_type != FileType::Dir && wants_read {
+                                if let Err(e) = g.read_at(&target, 0, 0) {
+                                    return Ok(Err(vfs_err_to_wasi(e)));
+                                }
+                            }
                             None
                         }
                     }
@@ -1482,7 +1545,13 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                             return Ok(Err(vfs_err_to_wasi(we)));
                         }
                         if g.supports_inode() {
-                            g.open_inode(&target, true).ok()
+                            g.open_inode_with_mode(
+                                &target,
+                                true,
+                                flags.contains(DescriptorFlags::READ),
+                                flags.contains(DescriptorFlags::WRITE),
+                            )
+                            .ok()
                         } else {
                             None
                         }

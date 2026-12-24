@@ -91,6 +91,12 @@
     - 为所有入参 `stream<u8>` 增加 64 KiB 分块有界读取 `collect_stream_bounded()`（消除 `data.collect().await` 无界 OOM 风险），并将输出字节流统一改为 64 KiB 分块异步推送 `spawn_wit_byte_stream!`（支持消费端 drop 早停）。
   - **`BytePipe` 多唤醒防死锁与缓冲回收（`crates/nanocell-engine/src/pipes.rs`）**：将单 `Option<Waker>` 升级为去重 `Vec<Waker>`（释放锁后再唤醒）彻底消除多并发写者/读者唤醒丢失死锁，并在 `close_read()`、`abort()` 与大突发排空后即时释放 `VecDeque` 内存。
 
+- **全面消除 Rust VFS 与 WASI FS 层的超线性时间复杂度热点（`crates/nanocell-vfs`、`crates/nanocell-engine`）**：
+  - **单趟 $O(D)$ 分层路径解析（`Vfs::probe_path` / `PathResolveOutcome`）**：为 `SqliteVfs`、`MemoryVfs`、`OverlayVfs`、`MountVfs` 与 `PolicyVfs` 统一实现非递归单趟 `probe_path`，将多层叠加 VFS（如 `PolicyVfs → MountVfs → PolicyVfs(Ro) → OverlayVfs → SqliteVfs`）单次路径访问的 $O(D^3)\sim O(D^5)$ 逐前缀 `lstat` 级联压降至单趟 $O(D)$；同时为无显式规则的统一策略（如只读宿主机挂载与 `/usr/bin` 虚拟层）提供 $O(1)$ 快速路径，跳过冗余符号链接遍历。
+  - **$O(1)$ `MemoryVfs` 撤销日志事务与文件内容哈希缓存**：将 `MemoryVfs::begin_tx` 由 $O(N + H)$ 的全量节点与历史变更日志深拷贝重构为增量节点/目录项撤销日志（完整支持嵌套事务提交/回滚及事务内快照回滚），并在 `MemNode` 上缓存 SHA-256 哈希以避免 `snapshot()` / `diff()` 重复全量哈希未改动文件。
+  - **$O(1)$ `SqliteVfs` 配额计数与 whiteout 索引、批量快照采集及 $O(D)$/`O(N)` 递归操作**：引入惰性缓存的节点数/文件总大小配额计数（文件库通过 `PRAGMA data_version` 感知跨连接变更）与内存 `WhiteoutIndex`（零表结构变更，100% 兼容 TS `@nanocell/vfs` 互通）；将 `capture_tree_payload` 的 N+1 查询合并为 3 条批量 SQL；将 `mkdir(recursive)` 与 `OverlayVfs::ensure_parent_dirs_in_upper` 优化为 $O(D)$ 递进遍历、`rm(recursive)` 优化为 $O(N)$ 按 inode 递归（消除嵌套 savepoint）、`OverlayVfs::copy_tree_to_upper` 优化为 $O(N + D)$、`OverlayVfs::discard_overlay` 改为批量 `DELETE`、`walk_upper_tree` 直接复用单分块 CAS 哈希、`detect_case_conflicts` 改为 $O(1)$ 子项 whiteout 查询，并对 `collect_deleted_lower_subtree` 增加重叠子树去重。
+  - **$O(1)$ `MountVfs` / `PolicyVfs` / `VirtualDeviceRegistry` 与 `fs_p3` 热路径优化**：为 `MountVfs` 预构建挂载 ID、虚拟祖先及直接子挂载索引；为 `PolicyVfs::readdir` 增加无 `Deny` 子规则短路，并让 `check_missing_ancestors_writable` 跳过已可写祖先；将 `VirtualDeviceRegistry::list_directory` 改为基于范围索引的零分配快返；预归一化 `build_device_policy_checker` 规则；让 `fs_p3::read_directory` 在非 devfs 目录下免 `BTreeMap` 直转输出，并将 `open_at(..., O_TRUNC)` 收敛为 `open_inode_with_mode` + `truncate_inode`。
+
 - **重构 `ptc.all()` 为“轻量目录 + 小热集”渐进式披露策略（`crates/nanocell-core`、`@nanocell/wasi-host`、`@nanocell/core`）**：
   - 将渐进式披露阈值从 `50` 降至 `16`（`PTC_PROGRESSIVE_THRESHOLD = 16`），动态热工具上限收紧至全局 `12` 个（`PTC_ALL_MAX_TOOLS = 12`）、单命名空间 `4` 个（`PTC_ALL_MAX_TOOLS_PER_NAMESPACE = 4`），`preset: true` 工具改为独立全量展开，不再挤压动态热工具配额。
   - 冷命名空间不再输出冗长空壳代码块，改为每命名空间 1 行的紧凑目录（包含工具数、描述、前 6 个工具名预览 `PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6`、桩文件路径及 `ptc.search()` / `ptc.list()` 引导提示），并在 `index.d.ts` / `__init__.pyi` 补齐 `ptc.search(...)` 声明。
