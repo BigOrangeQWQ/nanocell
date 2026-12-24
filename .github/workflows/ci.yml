@@ -225,7 +225,6 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      NANOCELL_CACHE_DIR: ${{ runner.temp }}/nanocell-cache
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -265,6 +264,10 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Configure Wasmtime AOT cache directory
+        shell: bash
+        run: echo "NANOCELL_CACHE_DIR=${{ runner.temp }}/nanocell-cache" >> "$GITHUB_ENV"
+
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
         with:
@@ -300,8 +303,6 @@ jobs:
         (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped')
       }}
     runs-on: ${{ matrix.os }}
-    env:
-      NANOCELL_CACHE_DIR: ${{ runner.temp }}/nanocell-cache
     strategy:
       fail-fast: false
       matrix:
@@ -343,6 +344,10 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.base_components != '' }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Configure Wasmtime AOT cache directory
+        shell: bash
+        run: echo "NANOCELL_CACHE_DIR=${{ runner.temp }}/nanocell-cache" >> "$GITHUB_ENV"
+
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
         with:
@@ -380,7 +385,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      NANOCELL_CACHE_DIR: ${{ runner.temp }}/nanocell-cache
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -410,6 +414,10 @@ jobs:
           suite: base
           has_overrides: ${{ needs.detect-wasi.outputs.base_components != '' }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Wasmtime AOT cache directory
+        shell: bash
+        run: echo "NANOCELL_CACHE_DIR=${{ runner.temp }}/nanocell-cache" >> "$GITHUB_ENV"
 
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
@@ -466,7 +474,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      NANOCELL_CACHE_DIR: ${{ runner.temp }}/nanocell-cache
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -512,6 +519,10 @@ jobs:
           suite: all
           has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Wasmtime AOT cache directory
+        shell: bash
+        run: echo "NANOCELL_CACHE_DIR=${{ runner.temp }}/nanocell-cache" >> "$GITHUB_ENV"
 
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
