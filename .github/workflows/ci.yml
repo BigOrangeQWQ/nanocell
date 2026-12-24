@@ -264,14 +264,10 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Configure Wasmtime AOT cache directory
-        shell: bash
-        run: echo "NANOCELL_CACHE_DIR=${{ runner.temp }}/nanocell-cache" >> "$GITHUB_ENV"
-
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/nanocell-cache/aot
+          path: ~/.cache/nanocell/aot
           key: wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm', 'packages/toolbox-office/wasm/*.wasm', 'packages/toolbox-typst/wasm/*.wasm') }}
           restore-keys: |
             wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
@@ -344,14 +340,12 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.base_components != '' }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Configure Wasmtime AOT cache directory
-        shell: bash
-        run: echo "NANOCELL_CACHE_DIR=${{ runner.temp }}/nanocell-cache" >> "$GITHUB_ENV"
-
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/nanocell-cache/aot
+          path: |
+            ~/.cache/nanocell/aot
+            ~/AppData/Local/nanocell/cache/aot
           key: wasmtime-aot-base-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm') }}
           restore-keys: |
             wasmtime-aot-base-${{ runner.os }}-
@@ -415,14 +409,12 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.base_components != '' }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Configure Wasmtime AOT cache directory
-        shell: bash
-        run: echo "NANOCELL_CACHE_DIR=${{ runner.temp }}/nanocell-cache" >> "$GITHUB_ENV"
-
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/nanocell-cache/aot
+          path: |
+            ~/.cache/nanocell/aot
+            ~/AppData/Local/nanocell/cache/aot
           key: wasmtime-aot-base-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm') }}
           restore-keys: |
             wasmtime-aot-base-${{ runner.os }}-
@@ -520,14 +512,10 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Configure Wasmtime AOT cache directory
-        shell: bash
-        run: echo "NANOCELL_CACHE_DIR=${{ runner.temp }}/nanocell-cache" >> "$GITHUB_ENV"
-
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/nanocell-cache/aot
+          path: ~/.cache/nanocell/aot
           key: wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm', 'packages/toolbox-office/wasm/*.wasm', 'packages/toolbox-typst/wasm/*.wasm') }}
           restore-keys: |
             wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
