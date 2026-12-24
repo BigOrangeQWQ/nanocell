@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -225,6 +227,37 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Result of a single-pass, non-recursive path probe (`Vfs::probe_path`).
+///
+/// Enables layered VFS wrappers (`PolicyVfs`, `MountVfs`, `OverlayVfs`) to resolve
+/// paths in $O(D)$ total steps instead of re-walking prefixes $O(D^2)\sim O(D^5)$ times.
+#[derive(Debug, Clone)]
+pub enum PathResolveOutcome {
+    /// No symlink needing expansion was encountered along the probed path.
+    /// `stat` is `Some` if the target exists, or `None` if the target or an intermediate
+    /// directory does not exist (`ENOENT`).
+    Direct { stat: Option<VfsStat> },
+    /// A symlink requiring expansion was encountered along the path (either an intermediate
+    /// component, or the leaf component when `follow_last == true`).
+    Symlink {
+        /// Normalized path of the symlink itself (relative to this VFS).
+        link_path: String,
+        /// Target string stored in the symlink (or resolved overlay-relative target when
+        /// `mount_local == true`).
+        target: String,
+        /// Remaining unconsumed normalized path tail after the symlink (no leading `/`; empty if leaf).
+        remaining: String,
+        /// When `true`, an absolute `target` is relative to this VFS's mount root (e.g. a host
+        /// lower-layer absolute symlink inside `OverlayVfs`) rather than the global `MountVfs` root.
+        mount_local: bool,
+    },
+    /// A non-directory component was encountered before the end of the path (`ENOTDIR`).
+    NotDir {
+        /// Normalized path of the non-directory component (relative to this VFS).
+        at_path: String,
+    },
+}
+
 /// Synchronous POSIX-oriented VFS contract.
 pub trait Vfs: Send {
     // File I/O
@@ -301,6 +334,17 @@ pub trait Vfs: Send {
             "VFS does not support inode handles",
         ))
     }
+    /// Open an inode with declared intent (`read`, `write`), allowing policy wrappers
+    /// to check access and open the underlying handle in a single pass.
+    fn open_inode_with_mode(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        _read: bool,
+        _write: bool,
+    ) -> VfsResult<i64> {
+        self.open_inode(path, follow_last)
+    }
     fn close_inode(&mut self, _ino: i64) {}
     fn stat_inode(&mut self, _ino: i64) -> VfsResult<VfsStat> {
         Err(crate::error::VfsError::new(
@@ -344,6 +388,64 @@ pub trait Vfs: Send {
             "VFS does not support inode handles",
         ))
     }
+
+    /// Single-pass path probe that walks an already-normalized absolute path (`norm_path`)
+    /// from `/` without expanding symlinks internally, stopping at the first symlink that
+    /// requires expansion (any intermediate symlink, or the leaf symlink when `follow_last == true`).
+    ///
+    /// Default implementation falls back to prefix-by-prefix `lstat`/`readlink` so custom
+    /// `Vfs` implementations keep working without changes; built-in VFS backends override
+    /// this for strict $O(D)$ path resolution.
+    fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
+        if norm_path == "/" {
+            return match self.lstat("/") {
+                Ok(st) => Ok(PathResolveOutcome::Direct { stat: Some(st) }),
+                Err(e) if e.is_code(VfsErrorCode::Enoent) => {
+                    Ok(PathResolveOutcome::Direct { stat: None })
+                }
+                Err(e) => Err(e),
+            };
+        }
+        let mut acc = String::with_capacity(norm_path.len());
+        let mut rest = &norm_path[1..];
+        let mut last_stat = None;
+        while !rest.is_empty() {
+            let (part, remaining) = crate::path::next_segment(rest);
+            let is_last = remaining.is_empty();
+            acc.push('/');
+            acc.push_str(part);
+            match self.lstat(&acc) {
+                Ok(lst) => {
+                    if lst.file_type == FileType::Symlink && (!is_last || follow_last) {
+                        let target = self.readlink(&acc)?;
+                        return Ok(PathResolveOutcome::Symlink {
+                            link_path: acc,
+                            target,
+                            remaining: remaining.to_string(),
+                            mount_local: false,
+                        });
+                    }
+                    if lst.file_type != FileType::Dir && !is_last {
+                        return Ok(PathResolveOutcome::NotDir { at_path: acc });
+                    }
+                    if is_last {
+                        last_stat = Some(lst);
+                    }
+                }
+                Err(e) if e.is_code(VfsErrorCode::Enoent) => {
+                    return Ok(PathResolveOutcome::Direct { stat: None });
+                }
+                Err(e) if e.is_code(VfsErrorCode::Enotdir) => {
+                    return Ok(PathResolveOutcome::NotDir {
+                        at_path: crate::path::split_normalized_parent(&acc).0.to_string(),
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+            rest = remaining;
+        }
+        Ok(PathResolveOutcome::Direct { stat: last_stat })
+    }
 }
 
 /// Helper to execute a closure inside a VFS transaction (with automatic rollback on error).
@@ -364,142 +466,254 @@ pub fn run_transaction<V: Vfs + ?Sized, T>(
     }
 }
 
+/// Summary fields needed to diff two sorted VFS trees.
+pub(crate) struct DiffNodeSummary {
+    pub file_type: FileType,
+    pub mode: u32,
+    pub size: u64,
+    pub hash: Option<String>,
+}
+
+/// O(N + M) two-pointer merge diff over two sorted `BTreeMap` trees (zero key `HashSet`/sort).
+pub(crate) fn diff_sorted_trees<T>(
+    from: &BTreeMap<String, T>,
+    to: &BTreeMap<String, T>,
+    summarize: impl Fn(&T) -> DiffNodeSummary,
+) -> Vec<DiffEntry> {
+    let mut from_it = from.iter().peekable();
+    let mut to_it = to.iter().peekable();
+    let mut out = Vec::new();
+    let push_deleted = |out: &mut Vec<DiffEntry>, p: &String, o: DiffNodeSummary| {
+        out.push(DiffEntry {
+            path: p.clone(),
+            kind: DiffKind::Deleted,
+            file_type: o.file_type,
+            old_size: Some(o.size),
+            new_size: None,
+            old_hash: Some(o.hash),
+            new_hash: None,
+        });
+    };
+    let push_added = |out: &mut Vec<DiffEntry>, p: &String, n: DiffNodeSummary| {
+        out.push(DiffEntry {
+            path: p.clone(),
+            kind: DiffKind::Added,
+            file_type: n.file_type,
+            old_size: None,
+            new_size: Some(n.size),
+            old_hash: None,
+            new_hash: Some(n.hash),
+        });
+    };
+
+    while let Some(ord) = match (from_it.peek(), to_it.peek()) {
+        (Some(&(fk, _)), Some(&(tk, _))) => Some(fk.cmp(tk)),
+        (Some(_), None) => Some(Ordering::Less),
+        (None, Some(_)) => Some(Ordering::Greater),
+        (None, None) => None,
+    } {
+        match ord {
+            Ordering::Less => {
+                let (p, o) = from_it.next().unwrap();
+                push_deleted(&mut out, p, summarize(o));
+            }
+            Ordering::Greater => {
+                let (p, n) = to_it.next().unwrap();
+                push_added(&mut out, p, summarize(n));
+            }
+            Ordering::Equal => {
+                let (p, o) = from_it.next().unwrap();
+                let (_, n) = to_it.next().unwrap();
+                let (o, n) = (summarize(o), summarize(n));
+                if o.file_type != n.file_type
+                    || o.hash != n.hash
+                    || o.mode != n.mode
+                    || o.size != n.size
+                {
+                    out.push(DiffEntry {
+                        path: p.clone(),
+                        kind: DiffKind::Modified,
+                        file_type: n.file_type,
+                        old_size: Some(o.size),
+                        new_size: Some(n.size),
+                        old_hash: Some(o.hash),
+                        new_hash: Some(n.hash),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Delegate transaction, snapshot, revision, and GC methods of [`Vfs`] to an inner target.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! delegate_vfs_tx_and_snapshot {
+    ($self_ident:ident => $target:expr) => {
+        fn begin_tx(&mut $self_ident) -> $crate::error::VfsResult<()> {
+            ($target).begin_tx()
+        }
+        fn commit_tx(&mut $self_ident) -> $crate::error::VfsResult<()> {
+            ($target).commit_tx()
+        }
+        fn rollback_tx(&mut $self_ident) -> $crate::error::VfsResult<()> {
+            ($target).rollback_tx()
+        }
+        fn snapshot(&mut $self_ident, name: Option<&str>) -> $crate::error::VfsResult<$crate::types::SnapshotInfo> {
+            ($target).snapshot(name)
+        }
+        fn list_snapshots(&mut $self_ident) -> $crate::error::VfsResult<Vec<$crate::types::SnapshotInfo>> {
+            ($target).list_snapshots()
+        }
+        fn rollback(&mut $self_ident, snapshot_id: &str) -> $crate::error::VfsResult<()> {
+            ($target).rollback(snapshot_id)
+        }
+        fn diff(
+            &mut $self_ident,
+            from_snapshot_id: &str,
+            to_snapshot_id: Option<&str>,
+        ) -> $crate::error::VfsResult<Vec<$crate::types::DiffEntry>> {
+            ($target).diff(from_snapshot_id, to_snapshot_id)
+        }
+        fn delete_snapshot(&mut $self_ident, snapshot_id: &str) -> $crate::error::VfsResult<()> {
+            ($target).delete_snapshot(snapshot_id)
+        }
+        fn get_rev(&mut $self_ident) -> $crate::error::VfsResult<i64> {
+            ($target).get_rev()
+        }
+        fn get_changes_since(&mut $self_ident, rev: i64) -> $crate::error::VfsResult<Vec<$crate::types::VfsChange>> {
+            ($target).get_changes_since(rev)
+        }
+        fn gc(&mut $self_ident) -> $crate::error::VfsResult<$crate::types::GcResult> {
+            ($target).gc()
+        }
+    };
+}
+
+/// Delegate all `VfsResult`-returning methods of [`Vfs`] to an inner target expression.
+macro_rules! delegate_vfs_methods {
+    ($self_ident:ident => $target:expr) => {
+        fn read_file(&mut $self_ident, path: &str) -> VfsResult<Vec<u8>> {
+            ($target).read_file(path)
+        }
+        fn read_text_file(&mut $self_ident, path: &str) -> VfsResult<String> {
+            ($target).read_text_file(path)
+        }
+        fn write_file(&mut $self_ident, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
+            ($target).write_file(path, data, opts)
+        }
+        fn append_file(&mut $self_ident, path: &str, data: &[u8]) -> VfsResult<()> {
+            ($target).append_file(path, data)
+        }
+        fn truncate(&mut $self_ident, path: &str, length: u64) -> VfsResult<()> {
+            ($target).truncate(path, length)
+        }
+        fn read_at(&mut $self_ident, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+            ($target).read_at(path, offset, length)
+        }
+        fn read_at_into(&mut $self_ident, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+            ($target).read_at_into(path, offset, dst)
+        }
+        fn write_at(&mut $self_ident, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
+            ($target).write_at(path, offset, data)
+        }
+        fn mkdir(&mut $self_ident, path: &str, opts: MkdirOptions) -> VfsResult<()> {
+            ($target).mkdir(path, opts)
+        }
+        fn readdir(&mut $self_ident, path: &str) -> VfsResult<Vec<VfsDirent>> {
+            ($target).readdir(path)
+        }
+        fn rmdir(&mut $self_ident, path: &str, recursive: bool) -> VfsResult<()> {
+            ($target).rmdir(path, recursive)
+        }
+        fn stat(&mut $self_ident, path: &str) -> VfsResult<VfsStat> {
+            ($target).stat(path)
+        }
+        fn lstat(&mut $self_ident, path: &str) -> VfsResult<VfsStat> {
+            ($target).lstat(path)
+        }
+        fn unlink(&mut $self_ident, path: &str) -> VfsResult<()> {
+            ($target).unlink(path)
+        }
+        fn rm(&mut $self_ident, path: &str, opts: RmOptions) -> VfsResult<()> {
+            ($target).rm(path, opts)
+        }
+        fn rename(&mut $self_ident, old_path: &str, new_path: &str) -> VfsResult<()> {
+            ($target).rename(old_path, new_path)
+        }
+        fn copy_file(&mut $self_ident, src: &str, dst: &str) -> VfsResult<()> {
+            ($target).copy_file(src, dst)
+        }
+        fn chmod(&mut $self_ident, path: &str, mode: u32) -> VfsResult<()> {
+            ($target).chmod(path, mode)
+        }
+        fn utimes(&mut $self_ident, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
+            ($target).utimes(path, atime_ms, mtime_ms)
+        }
+        fn symlink(&mut $self_ident, target: &str, link_path: &str) -> VfsResult<()> {
+            ($target).symlink(target, link_path)
+        }
+        fn readlink(&mut $self_ident, path: &str) -> VfsResult<String> {
+            ($target).readlink(path)
+        }
+        fn realpath(&mut $self_ident, path: &str) -> VfsResult<String> {
+            ($target).realpath(path)
+        }
+        fn link(&mut $self_ident, existing_path: &str, new_path: &str) -> VfsResult<()> {
+            ($target).link(existing_path, new_path)
+        }
+        $crate::delegate_vfs_tx_and_snapshot!($self_ident => $target);
+        fn open_inode(&mut $self_ident, path: &str, follow_last: bool) -> VfsResult<i64> {
+            ($target).open_inode(path, follow_last)
+        }
+        fn open_inode_with_mode(
+            &mut $self_ident,
+            path: &str,
+            follow_last: bool,
+            read: bool,
+            write: bool,
+        ) -> VfsResult<i64> {
+            ($target).open_inode_with_mode(path, follow_last, read, write)
+        }
+        fn stat_inode(&mut $self_ident, ino: i64) -> VfsResult<VfsStat> {
+            ($target).stat_inode(ino)
+        }
+        fn read_inode_at(&mut $self_ident, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+            ($target).read_inode_at(ino, offset, length)
+        }
+        fn read_inode_at_into(&mut $self_ident, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+            ($target).read_inode_at_into(ino, offset, dst)
+        }
+        fn write_inode_at(&mut $self_ident, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
+            ($target).write_inode_at(ino, offset, data)
+        }
+        fn append_inode(&mut $self_ident, ino: i64, data: &[u8]) -> VfsResult<usize> {
+            ($target).append_inode(ino, data)
+        }
+        fn truncate_inode(&mut $self_ident, ino: i64, length: u64) -> VfsResult<()> {
+            ($target).truncate_inode(ino, length)
+        }
+        fn readdir_inode(&mut $self_ident, ino: i64) -> VfsResult<Vec<VfsDirent>> {
+            ($target).readdir_inode(ino)
+        }
+        fn probe_path(&mut $self_ident, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
+            ($target).probe_path(norm_path, follow_last)
+        }
+    };
+}
+
 impl Vfs for Box<dyn Vfs> {
-    fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
-        (**self).read_file(path)
-    }
-    fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
-        (**self).write_file(path, data, opts)
-    }
-    fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        (**self).append_file(path, data)
-    }
-    fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
-        (**self).truncate(path, length)
-    }
-    fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        (**self).read_at(path, offset, length)
-    }
-    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        (**self).read_at_into(path, offset, dst)
-    }
-    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        (**self).write_at(path, offset, data)
-    }
-    fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
-        (**self).mkdir(path, opts)
-    }
-    fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        (**self).readdir(path)
-    }
-    fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
-        (**self).rmdir(path, recursive)
-    }
-    fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        (**self).stat(path)
-    }
-    fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        (**self).lstat(path)
-    }
+    delegate_vfs_methods!(self => **self);
+
     fn exists(&mut self, path: &str) -> bool {
         (**self).exists(path)
-    }
-    fn unlink(&mut self, path: &str) -> VfsResult<()> {
-        (**self).unlink(path)
-    }
-    fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
-        (**self).rm(path, opts)
-    }
-    fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
-        (**self).rename(old_path, new_path)
-    }
-    fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        (**self).copy_file(src, dst)
-    }
-    fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
-        (**self).chmod(path, mode)
-    }
-    fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
-        (**self).utimes(path, atime_ms, mtime_ms)
-    }
-    fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
-        (**self).symlink(target, link_path)
-    }
-    fn readlink(&mut self, path: &str) -> VfsResult<String> {
-        (**self).readlink(path)
-    }
-    fn realpath(&mut self, path: &str) -> VfsResult<String> {
-        (**self).realpath(path)
-    }
-    fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
-        (**self).link(existing_path, new_path)
-    }
-    fn begin_tx(&mut self) -> VfsResult<()> {
-        (**self).begin_tx()
-    }
-    fn commit_tx(&mut self) -> VfsResult<()> {
-        (**self).commit_tx()
-    }
-    fn rollback_tx(&mut self) -> VfsResult<()> {
-        (**self).rollback_tx()
-    }
-    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
-        (**self).snapshot(name)
-    }
-    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
-        (**self).list_snapshots()
-    }
-    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        (**self).rollback(snapshot_id)
-    }
-    fn diff(
-        &mut self,
-        from_snapshot_id: &str,
-        to_snapshot_id: Option<&str>,
-    ) -> VfsResult<Vec<DiffEntry>> {
-        (**self).diff(from_snapshot_id, to_snapshot_id)
-    }
-    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        (**self).delete_snapshot(snapshot_id)
-    }
-    fn get_rev(&mut self) -> VfsResult<i64> {
-        (**self).get_rev()
-    }
-    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
-        (**self).get_changes_since(rev)
-    }
-    fn gc(&mut self) -> VfsResult<GcResult> {
-        (**self).gc()
     }
     fn supports_inode(&self) -> bool {
         (**self).supports_inode()
     }
-    fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        (**self).open_inode(path, follow_last)
-    }
     fn close_inode(&mut self, ino: i64) {
         (**self).close_inode(ino)
-    }
-    fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
-        (**self).stat_inode(ino)
-    }
-    fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        (**self).read_inode_at(ino, offset, length)
-    }
-    fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        (**self).read_inode_at_into(ino, offset, dst)
-    }
-    fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        (**self).write_inode_at(ino, offset, data)
-    }
-    fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
-        (**self).append_inode(ino, data)
-    }
-    fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
-        (**self).truncate_inode(ino, length)
-    }
-    fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
-        (**self).readdir_inode(ino)
     }
 }
 
@@ -522,145 +736,17 @@ impl<V: Vfs> SharedVfsHandle<V> {
 }
 
 impl<V: Vfs> Vfs for SharedVfsHandle<V> {
-    fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
-        self.lock_inner()?.read_file(path)
-    }
-    fn read_text_file(&mut self, path: &str) -> VfsResult<String> {
-        self.lock_inner()?.read_text_file(path)
-    }
-    fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
-        self.lock_inner()?.write_file(path, data, opts)
-    }
-    fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        self.lock_inner()?.append_file(path, data)
-    }
-    fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
-        self.lock_inner()?.truncate(path, length)
-    }
-    fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        self.lock_inner()?.read_at(path, offset, length)
-    }
-    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        self.lock_inner()?.read_at_into(path, offset, dst)
-    }
-    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.lock_inner()?.write_at(path, offset, data)
-    }
-    fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
-        self.lock_inner()?.mkdir(path, opts)
-    }
-    fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        self.lock_inner()?.readdir(path)
-    }
-    fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
-        self.lock_inner()?.rmdir(path, recursive)
-    }
-    fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        self.lock_inner()?.stat(path)
-    }
-    fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        self.lock_inner()?.lstat(path)
-    }
+    delegate_vfs_methods!(self => self.lock_inner()?);
+
     fn exists(&mut self, path: &str) -> bool {
         self.0.lock().map(|mut g| g.exists(path)).unwrap_or(false)
     }
-    fn unlink(&mut self, path: &str) -> VfsResult<()> {
-        self.lock_inner()?.unlink(path)
-    }
-    fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
-        self.lock_inner()?.rm(path, opts)
-    }
-    fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
-        self.lock_inner()?.rename(old_path, new_path)
-    }
-    fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        self.lock_inner()?.copy_file(src, dst)
-    }
-    fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
-        self.lock_inner()?.chmod(path, mode)
-    }
-    fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
-        self.lock_inner()?.utimes(path, atime_ms, mtime_ms)
-    }
-    fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
-        self.lock_inner()?.symlink(target, link_path)
-    }
-    fn readlink(&mut self, path: &str) -> VfsResult<String> {
-        self.lock_inner()?.readlink(path)
-    }
-    fn realpath(&mut self, path: &str) -> VfsResult<String> {
-        self.lock_inner()?.realpath(path)
-    }
-    fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
-        self.lock_inner()?.link(existing_path, new_path)
-    }
-    fn begin_tx(&mut self) -> VfsResult<()> {
-        self.lock_inner()?.begin_tx()
-    }
-    fn commit_tx(&mut self) -> VfsResult<()> {
-        self.lock_inner()?.commit_tx()
-    }
-    fn rollback_tx(&mut self) -> VfsResult<()> {
-        self.lock_inner()?.rollback_tx()
-    }
-    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
-        self.lock_inner()?.snapshot(name)
-    }
-    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
-        self.lock_inner()?.list_snapshots()
-    }
-    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        self.lock_inner()?.rollback(snapshot_id)
-    }
-    fn diff(
-        &mut self,
-        from_snapshot_id: &str,
-        to_snapshot_id: Option<&str>,
-    ) -> VfsResult<Vec<DiffEntry>> {
-        self.lock_inner()?.diff(from_snapshot_id, to_snapshot_id)
-    }
-    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        self.lock_inner()?.delete_snapshot(snapshot_id)
-    }
-    fn get_rev(&mut self) -> VfsResult<i64> {
-        self.lock_inner()?.get_rev()
-    }
-    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
-        self.lock_inner()?.get_changes_since(rev)
-    }
-    fn gc(&mut self) -> VfsResult<GcResult> {
-        self.lock_inner()?.gc()
-    }
     fn supports_inode(&self) -> bool {
         self.0.lock().map(|g| g.supports_inode()).unwrap_or(false)
-    }
-    fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        self.lock_inner()?.open_inode(path, follow_last)
     }
     fn close_inode(&mut self, ino: i64) {
         if let Ok(mut g) = self.0.lock() {
             g.close_inode(ino);
         }
-    }
-    fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
-        self.lock_inner()?.stat_inode(ino)
-    }
-    fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        self.lock_inner()?.read_inode_at(ino, offset, length)
-    }
-    fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        self.lock_inner()?.read_inode_at_into(ino, offset, dst)
-    }
-    fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.lock_inner()?.write_inode_at(ino, offset, data)
-    }
-    fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
-        self.lock_inner()?.append_inode(ino, data)
-    }
-    fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
-        self.lock_inner()?.truncate_inode(ino, length)
-    }
-    fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
-        self.lock_inner()?.readdir_inode(ino)
     }
 }

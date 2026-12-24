@@ -1,21 +1,28 @@
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uuid::Uuid;
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::memory_vfs::MemoryVfs;
 use crate::path::{
-    is_host_namespace_path, is_normalized_subpath_or_equal, join_path, normalize_path,
-    resolve_symlink_target, split_path,
+    is_host_namespace_path, is_normalized_subpath_or_equal, join_normalized_child, join_path,
+    normalize_path, normalize_path_cow, resolve_symlink_with_remaining, split_normalized_parent,
 };
 use crate::policy_vfs::{FsAccessLevel, PolicyVfs, PolicyVfsOptions};
 use crate::types::{
-    DiffEntry, FileType, GcResult, MkdirOptions, RmOptions, SharedVfsHandle, SnapshotInfo, Vfs,
-    VfsChange, VfsDirent, VfsStat, WriteFileOptions, now_ms,
+    DiffEntry, FileType, GcResult, MkdirOptions, PathResolveOutcome, RmOptions, SharedVfsHandle,
+    SnapshotInfo, Vfs, VfsChange, VfsDirent, VfsStat, WriteFileOptions, now_ms,
 };
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MAX_REV_CHECKPOINTS: usize = 256;
+
+struct VirtualInode {
+    mount_id: u64,
+    full_path: String,
+    inner_ino: i64,
+}
 
 struct MountEntry {
     id: u64,
@@ -41,6 +48,11 @@ struct CompositeSnapshot {
 /// (e.g. `/` -> `SqliteVfs`, `/repo` -> `OverlayVfs`, `/tmp` -> `MemoryVfs`).
 pub struct MountVfs {
     mounts: Vec<MountEntry>,
+    /// O(1) lookup indices rebuilt only on `mount` / `unmount`.
+    mount_id_to_idx: HashMap<u64, usize>,
+    mount_point_set: HashSet<String>,
+    virtual_ancestors: HashSet<String>,
+    direct_child_mounts: HashMap<String, Vec<String>>,
     next_mount_id: u64,
     snapshots: HashMap<String, CompositeSnapshot>,
     composite_rev: i64,
@@ -49,11 +61,13 @@ pub struct MountVfs {
     evicted_through_rev: Option<i64>,
     has_multi_mount_history: bool,
     next_virtual_ino: i64,
-    virtual_inodes: HashMap<i64, (String, String, i64)>,
+    virtual_inodes: HashMap<i64, VirtualInode>,
 }
 
 impl MountVfs {
     pub fn new(root: Box<dyn Vfs>) -> Self {
+        let mut mount_id_to_idx = HashMap::new();
+        mount_id_to_idx.insert(1, 0);
         Self {
             mounts: vec![MountEntry {
                 id: 1,
@@ -63,6 +77,10 @@ impl MountVfs {
                 exclude_from_diff: false,
                 alias: false,
             }],
+            mount_id_to_idx,
+            mount_point_set: HashSet::new(),
+            virtual_ancestors: HashSet::new(),
+            direct_child_mounts: HashMap::new(),
             next_mount_id: 2,
             snapshots: HashMap::new(),
             composite_rev: 0,
@@ -72,6 +90,59 @@ impl MountVfs {
             has_multi_mount_history: false,
             next_virtual_ino: 1,
             virtual_inodes: HashMap::new(),
+        }
+    }
+
+    fn rebuild_mount_indices(&mut self) {
+        self.mount_id_to_idx.clear();
+        self.mount_point_set.clear();
+        self.virtual_ancestors.clear();
+        self.direct_child_mounts.clear();
+
+        let mut children_map: HashMap<String, BTreeMap<String, ()>> = HashMap::new();
+        for (idx, entry) in self.mounts.iter().enumerate() {
+            self.mount_id_to_idx.insert(entry.id, idx);
+            if entry.mount_point == "/" {
+                continue;
+            }
+            self.mount_point_set.insert(entry.mount_point.clone());
+            // Register every strict ancestor of `entry.mount_point` and direct child segment.
+            let mut cur = entry.mount_point.as_str();
+            while cur != "/" {
+                let (parent, name) = split_normalized_parent(cur);
+                self.virtual_ancestors.insert(parent.to_string());
+                children_map
+                    .entry(parent.to_string())
+                    .or_default()
+                    .insert(name.to_string(), ());
+                cur = parent;
+            }
+        }
+        for (dir, set) in children_map {
+            self.direct_child_mounts
+                .insert(dir, set.into_keys().collect());
+        }
+    }
+
+    #[inline]
+    fn strip_mount_prefix(norm_path: &str, mount_point: &str) -> String {
+        if mount_point == "/" {
+            norm_path.to_string()
+        } else if norm_path == mount_point {
+            "/".to_string()
+        } else {
+            norm_path[mount_point.len()..].to_string()
+        }
+    }
+
+    #[inline]
+    fn prefix_mount_path(mount_point: &str, inner_path: &str) -> String {
+        if mount_point == "/" {
+            inner_path.to_string()
+        } else if inner_path == "/" {
+            mount_point.to_string()
+        } else {
+            join_normalized_child(mount_point, &inner_path[1..])
         }
     }
 
@@ -189,6 +260,7 @@ impl MountVfs {
         });
         self.mounts
             .sort_by(|a, b| b.mount_point.len().cmp(&a.mount_point.len()));
+        self.rebuild_mount_indices();
         Ok(())
     }
 
@@ -216,6 +288,7 @@ impl MountVfs {
         if was_tracked == Some(true) {
             self.has_multi_mount_history = true;
         }
+        self.rebuild_mount_indices();
         Ok(())
     }
 
@@ -241,154 +314,206 @@ impl MountVfs {
         )
     }
 
-    fn is_virtual_mount_ancestor(&self, norm_path: &str) -> VfsResult<bool> {
-        if norm_path == "/" {
-            return Ok(true);
-        }
-        for m in &self.mounts {
-            if m.mount_point != "/"
-                && m.mount_point != norm_path
-                && is_normalized_subpath_or_equal(&m.mount_point, norm_path)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    fn is_virtual_mount_ancestor(&self, norm_path: &str) -> bool {
+        norm_path == "/" || self.virtual_ancestors.contains(norm_path)
     }
 
     fn is_active_mount_point(&self, norm_path: &str) -> bool {
-        self.mounts
-            .iter()
-            .any(|m| m.mount_point != "/" && m.mount_point == norm_path)
+        self.mount_point_set.contains(norm_path)
+    }
+
+    fn has_active_mount_under(&self, norm_path: &str) -> bool {
+        self.mount_point_set.contains(norm_path) || self.virtual_ancestors.contains(norm_path)
     }
 
     fn resolve_across_mounts(
         &mut self,
         input_path: &str,
         follow_last: bool,
-        depth: usize,
-    ) -> VfsResult<(usize, String, String)> {
-        if depth > MAX_SYMLINK_DEPTH {
-            return Err(
-                VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
-                    .with_path(input_path),
-            );
-        }
-        let norm = normalize_path(input_path)?;
-        if norm == "/" {
+        _depth: usize,
+    ) -> VfsResult<(usize, String, String, Option<VfsStat>)> {
+        let mut cur = normalize_path_cow(input_path)?.into_owned();
+        if cur == "/" {
             let (idx, inner) = self.route_direct_idx("/")?;
-            return Ok((idx, inner, "/".to_string()));
+            return Ok((idx, inner, "/".to_string(), None));
         }
 
-        let parts = split_path(&norm)?;
-        let mut acc = String::new();
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-            acc.push('/');
-            acc.push_str(part);
-            let (idx, inner) = self.route_direct_idx(&acc)?;
-            match self.mounts[idx].vfs.lstat(&inner) {
-                Ok(lst) => {
-                    if lst.file_type == FileType::Symlink && (!is_last || follow_last) {
-                        let target = self.mounts[idx].vfs.readlink(&inner)?;
-                        let resolved_target = resolve_symlink_target(&acc, &target)?;
-                        let remaining = &parts[i + 1..];
-                        let next_input = if remaining.is_empty() {
-                            resolved_target
-                        } else {
-                            let mut segs: Vec<&str> = Vec::with_capacity(remaining.len() + 1);
-                            segs.push(&resolved_target);
-                            for r in remaining {
-                                segs.push(r.as_str());
-                            }
-                            join_path(&segs)?
-                        };
-                        return self.resolve_across_mounts(&next_input, follow_last, depth + 1);
-                    }
+        for _ in 0..=MAX_SYMLINK_DEPTH {
+            match self.probe_path(&cur, follow_last)? {
+                PathResolveOutcome::Direct { stat } => {
+                    let (idx, inner) = self.route_direct_idx(&cur)?;
+                    return Ok((idx, inner, cur, stat));
                 }
-                Err(e) if e.is_code(VfsErrorCode::Enoent) => {
-                    if self.is_virtual_mount_ancestor(&acc)? {
-                        continue;
-                    }
-                    let (d_idx, d_inner) = self.route_direct_idx(&norm)?;
-                    return Ok((d_idx, d_inner, norm));
+                PathResolveOutcome::Symlink {
+                    link_path,
+                    target,
+                    remaining,
+                    ..
+                } => {
+                    cur = resolve_symlink_with_remaining(&link_path, &target, &remaining)?;
                 }
-                Err(e) => return Err(e),
+                PathResolveOutcome::NotDir { at_path } => {
+                    return Err(
+                        VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(&at_path),
+                    );
+                }
             }
         }
-        let (idx, inner) = self.route_direct_idx(&acc)?;
-        Ok((idx, inner, acc))
+        Err(
+            VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
+                .with_path(input_path),
+        )
     }
 
-    fn mount_idx_by_point(&self, mp: &str) -> Option<usize> {
-        self.mounts.iter().position(|m| m.mount_point == mp)
+    #[inline]
+    fn mount_idx_by_id(&self, id: u64) -> Option<usize> {
+        self.mount_id_to_idx.get(&id).copied()
     }
 
-    fn direct_child_mount_names(&self, norm_dir: &str) -> VfsResult<Vec<String>> {
-        let mut names = BTreeMap::new();
-        for entry in &self.mounts {
-            if entry.mount_point == "/" || entry.mount_point == norm_dir {
-                continue;
-            }
-            if !is_normalized_subpath_or_equal(&entry.mount_point, norm_dir) {
-                continue;
-            }
-            let rel = if norm_dir == "/" {
-                &entry.mount_point[1..]
+    fn resolve_virtual_inode(&self, ino: i64) -> VfsResult<(usize, i64)> {
+        let entry = self
+            .virtual_inodes
+            .get(&ino)
+            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}")))?;
+        let idx = self
+            .mount_idx_by_id(entry.mount_id)
+            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+        Ok((idx, entry.inner_ino))
+    }
+
+    fn virtual_dir_stat() -> VfsStat {
+        VfsStat {
+            ino: 0,
+            file_type: FileType::Dir,
+            mode: 0o755,
+            size: 0,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            atime_ms: 0,
+            mtime_ms: 0,
+            ctime_ms: 0,
+            rev: 0,
+        }
+    }
+
+    fn stat_inner(&mut self, path: &str, follow_last: bool) -> VfsResult<VfsStat> {
+        if self.mounts.len() == 1 {
+            return if follow_last {
+                self.mounts[0].vfs.stat(path)
             } else {
-                &entry.mount_point[norm_dir.len() + 1..]
+                self.mounts[0].vfs.lstat(path)
             };
-            if let Some(first) = rel.split('/').next() {
-                names.insert(first.to_string(), ());
-            }
         }
-        Ok(names.into_keys().collect())
+        let (idx, inner, resolved, cached_stat) =
+            self.resolve_across_mounts(path, follow_last, 0)?;
+        if let Some(st) = cached_stat {
+            return Ok(st);
+        }
+        let res = if follow_last {
+            self.mounts[idx].vfs.stat(&inner)
+        } else {
+            self.mounts[idx].vfs.lstat(&inner)
+        };
+        match res {
+            Ok(st) => Ok(st),
+            Err(e)
+                if e.is_code(VfsErrorCode::Enoent)
+                    && self.is_virtual_mount_ancestor(&resolved) =>
+            {
+                Ok(Self::virtual_dir_stat())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn route_target<'a>(
+        &mut self,
+        path: &'a str,
+        follow_last: bool,
+    ) -> VfsResult<(usize, Cow<'a, str>)> {
+        if self.mounts.len() == 1 {
+            return Ok((0, Cow::Borrowed(path)));
+        }
+        let (idx, inner, _, _) = self.resolve_across_mounts(path, follow_last, 0)?;
+        Ok((idx, Cow::Owned(inner)))
+    }
+
+    fn ensure_not_mount_protected(
+        &self,
+        norm: &str,
+        include_descendants: bool,
+        path: &str,
+        syscall: &str,
+        msg: &str,
+    ) -> VfsResult<()> {
+        let blocked = if include_descendants {
+            self.has_active_mount_under(norm)
+        } else {
+            self.is_active_mount_point(norm)
+        };
+        if blocked {
+            return Err(VfsError::new(VfsErrorCode::Eacces, msg)
+                .with_path(path)
+                .with_syscall(syscall));
+        }
+        Ok(())
+    }
+
+    fn direct_child_mount_names(&self, norm_dir: &str) -> &[String] {
+        self.direct_child_mounts
+            .get(norm_dir)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 
 impl Vfs for MountVfs {
     fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.read_file(&inner)
     }
 
     fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.write_file(&inner, data, opts)
     }
 
     fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.append_file(&inner, data)
     }
 
     fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.truncate(&inner, length)
     }
 
     fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.read_at(&inner, offset, length)
     }
 
     fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.read_at_into(&inner, offset, dst)
     }
 
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.write_at(&inner, offset, data)
     }
 
     fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, false, 0)?;
+        let (idx, inner) = self.route_target(path, false)?;
         self.mounts[idx].vfs.mkdir(&inner, opts)
     }
 
     fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        let (idx, inner, resolved) = self.resolve_across_mounts(path, true, 0)?;
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.readdir(path);
+        }
+        let (idx, inner, resolved, _) = self.resolve_across_mounts(path, true, 0)?;
         let mut merged: BTreeMap<String, VfsDirent> = BTreeMap::new();
         match self.mounts[idx].vfs.readdir(&inner) {
             Ok(list) => {
@@ -396,10 +521,13 @@ impl Vfs for MountVfs {
                     merged.insert(e.name.clone(), e);
                 }
             }
-            Err(e) if e.is_code(VfsErrorCode::Enoent) && self.is_virtual_mount_ancestor(&resolved)? => {}
+            Err(e)
+                if e.is_code(VfsErrorCode::Enoent)
+                    && self.is_virtual_mount_ancestor(&resolved) => {}
             Err(e) => return Err(e),
         }
-        for name in self.direct_child_mount_names(&resolved)? {
+        let extra_names: Vec<String> = self.direct_child_mount_names(&resolved).to_vec();
+        for name in extra_names {
             merged.entry(name.clone()).or_insert(VfsDirent {
                 name,
                 file_type: FileType::Dir,
@@ -410,106 +538,67 @@ impl Vfs for MountVfs {
     }
 
     fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
-        let norm = normalize_path(path)?;
-        if self.is_active_mount_point(&norm) {
-            return Err(
-                VfsError::new(VfsErrorCode::Eacces, "cannot remove active mount point")
-                    .with_path(path)
-                    .with_syscall("rmdir"),
-            );
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.rmdir(path, recursive);
         }
-        let (idx, inner, _) = self.resolve_across_mounts(&norm, false, 0)?;
+        let norm = normalize_path_cow(path)?.into_owned();
+        self.ensure_not_mount_protected(&norm, recursive, path, "rmdir", "cannot remove active mount point")?;
+        let (idx, inner, resolved, _) = self.resolve_across_mounts(&norm, false, 0)?;
+        self.ensure_not_mount_protected(&resolved, recursive, path, "rmdir", "cannot remove active mount point")?;
         self.mounts[idx].vfs.rmdir(&inner, recursive)
     }
 
     fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        let (idx, inner, resolved) = self.resolve_across_mounts(path, true, 0)?;
-        match self.mounts[idx].vfs.stat(&inner) {
-            Ok(st) => Ok(st),
-            Err(e) if e.is_code(VfsErrorCode::Enoent) && self.is_virtual_mount_ancestor(&resolved)? => {
-                Ok(VfsStat {
-                    ino: 0,
-                    file_type: FileType::Dir,
-                    mode: 0o755,
-                    size: 0,
-                    uid: 0,
-                    gid: 0,
-                    nlink: 2,
-                    atime_ms: 0,
-                    mtime_ms: 0,
-                    ctime_ms: 0,
-                    rev: 0,
-                })
-            }
-            Err(e) => Err(e),
-        }
+        self.stat_inner(path, true)
     }
 
     fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        let (idx, inner, resolved) = self.resolve_across_mounts(path, false, 0)?;
-        match self.mounts[idx].vfs.lstat(&inner) {
-            Ok(st) => Ok(st),
-            Err(e) if e.is_code(VfsErrorCode::Enoent) && self.is_virtual_mount_ancestor(&resolved)? => {
-                Ok(VfsStat {
-                    ino: 0,
-                    file_type: FileType::Dir,
-                    mode: 0o755,
-                    size: 0,
-                    uid: 0,
-                    gid: 0,
-                    nlink: 2,
-                    atime_ms: 0,
-                    mtime_ms: 0,
-                    ctime_ms: 0,
-                    rev: 0,
-                })
-            }
-            Err(e) => Err(e),
-        }
+        self.stat_inner(path, false)
     }
 
     fn exists(&mut self, path: &str) -> bool {
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.exists(path);
+        }
         self.stat(path).is_ok()
     }
 
     fn unlink(&mut self, path: &str) -> VfsResult<()> {
-        let norm = normalize_path(path)?;
-        if self.is_active_mount_point(&norm) {
-            return Err(
-                VfsError::new(VfsErrorCode::Eacces, "cannot unlink active mount point")
-                    .with_path(path)
-                    .with_syscall("unlink"),
-            );
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.unlink(path);
         }
-        let (idx, inner, _) = self.resolve_across_mounts(&norm, false, 0)?;
+        let norm = normalize_path_cow(path)?.into_owned();
+        self.ensure_not_mount_protected(&norm, false, path, "unlink", "cannot unlink active mount point")?;
+        let (idx, inner, resolved, _) = self.resolve_across_mounts(&norm, false, 0)?;
+        self.ensure_not_mount_protected(&resolved, false, path, "unlink", "cannot unlink active mount point")?;
         self.mounts[idx].vfs.unlink(&inner)
     }
 
     fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
-        let norm = normalize_path(path)?;
-        if self.is_active_mount_point(&norm) {
-            return Err(
-                VfsError::new(VfsErrorCode::Eacces, "cannot remove active mount point")
-                    .with_path(path)
-                    .with_syscall("rm"),
-            );
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.rm(path, opts);
         }
-        let (idx, inner, _) = self.resolve_across_mounts(&norm, false, 0)?;
+        let norm = normalize_path_cow(path)?.into_owned();
+        self.ensure_not_mount_protected(&norm, opts.recursive, path, "rm", "cannot remove active mount point")?;
+        let (idx, inner, resolved, _) = self.resolve_across_mounts(&norm, false, 0)?;
+        self.ensure_not_mount_protected(&resolved, opts.recursive, path, "rm", "cannot remove active mount point")?;
         self.mounts[idx].vfs.rm(&inner, opts)
     }
 
     fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
-        let old_norm = normalize_path(old_path)?;
-        let new_norm = normalize_path(new_path)?;
-        if self.is_active_mount_point(&old_norm) || self.is_active_mount_point(&new_norm) {
-            return Err(
-                VfsError::new(VfsErrorCode::Eacces, "cannot rename active mount point")
-                    .with_path(old_path)
-                    .with_syscall("rename"),
-            );
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.rename(old_path, new_path);
         }
-        let (src_idx, src_inner, _) = self.resolve_across_mounts(&old_norm, false, 0)?;
-        let (dst_idx, dst_inner, _) = self.resolve_across_mounts(&new_norm, false, 0)?;
+        let old_norm = normalize_path_cow(old_path)?.into_owned();
+        let new_norm = normalize_path_cow(new_path)?.into_owned();
+        self.ensure_not_mount_protected(&old_norm, true, old_path, "rename", "cannot rename active mount point")?;
+        self.ensure_not_mount_protected(&new_norm, false, old_path, "rename", "cannot rename active mount point")?;
+        let (src_idx, src_inner, src_resolved, _) =
+            self.resolve_across_mounts(&old_norm, false, 0)?;
+        let (dst_idx, dst_inner, dst_resolved, _) =
+            self.resolve_across_mounts(&new_norm, false, 0)?;
+        self.ensure_not_mount_protected(&src_resolved, true, old_path, "rename", "cannot rename active mount point")?;
+        self.ensure_not_mount_protected(&dst_resolved, false, old_path, "rename", "cannot rename active mount point")?;
         if src_idx == dst_idx {
             return self.mounts[src_idx].vfs.rename(&src_inner, &dst_inner);
         }
@@ -544,8 +633,11 @@ impl Vfs for MountVfs {
     }
 
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        let (src_idx, src_inner, _) = self.resolve_across_mounts(src, true, 0)?;
-        let (dst_idx, dst_inner, _) = self.resolve_across_mounts(dst, true, 0)?;
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.copy_file(src, dst);
+        }
+        let (src_idx, src_inner, _, _) = self.resolve_across_mounts(src, true, 0)?;
+        let (dst_idx, dst_inner, _, _) = self.resolve_across_mounts(dst, true, 0)?;
         if src_idx == dst_idx {
             return self.mounts[src_idx].vfs.copy_file(&src_inner, &dst_inner);
         }
@@ -562,33 +654,51 @@ impl Vfs for MountVfs {
     }
 
     fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.chmod(&inner, mode)
     }
 
     fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, true, 0)?;
+        let (idx, inner) = self.route_target(path, true)?;
         self.mounts[idx].vfs.utimes(&inner, atime_ms, mtime_ms)
     }
 
     fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
-        let (idx, inner, _) = self.resolve_across_mounts(link_path, false, 0)?;
+        let (idx, inner) = self.route_target(link_path, false)?;
         self.mounts[idx].vfs.symlink(target, &inner)
     }
 
     fn readlink(&mut self, path: &str) -> VfsResult<String> {
-        let (idx, inner, _) = self.resolve_across_mounts(path, false, 0)?;
+        let (idx, inner) = self.route_target(path, false)?;
         self.mounts[idx].vfs.readlink(&inner)
     }
 
     fn realpath(&mut self, path: &str) -> VfsResult<String> {
-        let (_, _, resolved) = self.resolve_across_mounts(path, true, 0)?;
-        Ok(resolved)
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.realpath(path);
+        }
+        let (idx, inner, resolved, cached_stat) = self.resolve_across_mounts(path, true, 0)?;
+        if cached_stat.is_some() {
+            return Ok(resolved);
+        }
+        match self.mounts[idx].vfs.lstat(&inner) {
+            Ok(_) => Ok(resolved),
+            Err(e)
+                if e.is_code(VfsErrorCode::Enoent)
+                    && self.is_virtual_mount_ancestor(&resolved) =>
+            {
+                Ok(resolved)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
-        let (src_idx, src_inner, _) = self.resolve_across_mounts(existing_path, false, 0)?;
-        let (dst_idx, dst_inner, _) = self.resolve_across_mounts(new_path, false, 0)?;
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.link(existing_path, new_path);
+        }
+        let (src_idx, src_inner, _, _) = self.resolve_across_mounts(existing_path, false, 0)?;
+        let (dst_idx, dst_inner, _, _) = self.resolve_across_mounts(new_path, false, 0)?;
         if src_idx != dst_idx {
             return Err(VfsError::new(
                 VfsErrorCode::Einval,
@@ -601,11 +711,18 @@ impl Vfs for MountVfs {
     }
 
     fn begin_tx(&mut self) -> VfsResult<()> {
-        for m in &mut self.mounts {
+        let mut started: Vec<usize> = Vec::with_capacity(self.mounts.len());
+        for (i, m) in self.mounts.iter_mut().enumerate() {
             if !m.is_tracked() {
                 continue;
             }
-            m.vfs.begin_tx()?;
+            if let Err(err) = m.vfs.begin_tx() {
+                for prev in started.into_iter().rev() {
+                    let _ = self.mounts[prev].vfs.rollback_tx();
+                }
+                return Err(err);
+            }
+            started.push(i);
         }
         Ok(())
     }
@@ -861,7 +978,23 @@ impl Vfs for MountVfs {
     }
 
     fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        let (idx, inner, resolved) = self.resolve_across_mounts(path, follow_last, 0)?;
+        self.open_inode_with_mode(path, follow_last, false, false)
+    }
+
+    fn open_inode_with_mode(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        read: bool,
+        write: bool,
+    ) -> VfsResult<i64> {
+        let (idx, inner, resolved) = if self.mounts.len() == 1 {
+            let norm = normalize_path(path)?;
+            (0usize, norm.clone(), norm)
+        } else {
+            let (idx, inner, resolved, _) = self.resolve_across_mounts(path, follow_last, 0)?;
+            (idx, inner, resolved)
+        };
         if !self.mounts[idx].vfs.supports_inode() {
             return Err(VfsError::new(
                 VfsErrorCode::Einval,
@@ -869,117 +1002,93 @@ impl Vfs for MountVfs {
             )
             .with_path(path));
         }
-        let inner_ino = self.mounts[idx].vfs.open_inode(&inner, follow_last)?;
-        let mp = self.mounts[idx].mount_point.clone();
+        let inner_ino = if read || write {
+            self.mounts[idx]
+                .vfs
+                .open_inode_with_mode(&inner, follow_last, read, write)?
+        } else {
+            self.mounts[idx].vfs.open_inode(&inner, follow_last)?
+        };
+        let mount_id = self.mounts[idx].id;
         let v_ino = self.next_virtual_ino;
         self.next_virtual_ino += 1;
-        self.virtual_inodes.insert(v_ino, (mp, resolved, inner_ino));
+        self.virtual_inodes.insert(
+            v_ino,
+            VirtualInode {
+                mount_id,
+                full_path: resolved,
+                inner_ino,
+            },
+        );
         Ok(v_ino)
     }
 
     fn close_inode(&mut self, ino: i64) {
-        if let Some((mp, _, inner_ino)) = self.virtual_inodes.remove(&ino) {
-            if let Some(idx) = self.mount_idx_by_point(&mp) {
-                self.mounts[idx].vfs.close_inode(inner_ino);
+        if let Some(entry) = self.virtual_inodes.remove(&ino) {
+            if let Some(idx) = self.mount_idx_by_id(entry.mount_id) {
+                self.mounts[idx].vfs.close_inode(entry.inner_ino);
             }
         }
     }
 
     fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
-        let (mp, _, inner_ino) = self
-            .virtual_inodes
-            .get(&ino)
-            .cloned()
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}")))?;
-        let idx = self
-            .mount_idx_by_point(&mp)
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+        let (idx, inner_ino) = self.resolve_virtual_inode(ino)?;
         self.mounts[idx].vfs.stat_inode(inner_ino)
     }
 
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        let (mp, _, inner_ino) = self
-            .virtual_inodes
-            .get(&ino)
-            .cloned()
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}")))?;
-        let idx = self
-            .mount_idx_by_point(&mp)
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+        let (idx, inner_ino) = self.resolve_virtual_inode(ino)?;
         self.mounts[idx]
             .vfs
             .read_inode_at(inner_ino, offset, length)
     }
 
     fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        let (mp, _, inner_ino) = self
-            .virtual_inodes
-            .get(&ino)
-            .cloned()
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}")))?;
-        let idx = self
-            .mount_idx_by_point(&mp)
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+        let (idx, inner_ino) = self.resolve_virtual_inode(ino)?;
         self.mounts[idx]
             .vfs
             .read_inode_at_into(inner_ino, offset, dst)
     }
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        let (mp, _, inner_ino) = self
-            .virtual_inodes
-            .get(&ino)
-            .cloned()
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}")))?;
-        let idx = self
-            .mount_idx_by_point(&mp)
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+        let (idx, inner_ino) = self.resolve_virtual_inode(ino)?;
         self.mounts[idx].vfs.write_inode_at(inner_ino, offset, data)
     }
 
     fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
-        let (mp, _, inner_ino) = self
-            .virtual_inodes
-            .get(&ino)
-            .cloned()
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}")))?;
-        let idx = self
-            .mount_idx_by_point(&mp)
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+        let (idx, inner_ino) = self.resolve_virtual_inode(ino)?;
         self.mounts[idx].vfs.append_inode(inner_ino, data)
     }
 
     fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
-        let (mp, _, inner_ino) = self
-            .virtual_inodes
-            .get(&ino)
-            .cloned()
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}")))?;
-        let idx = self
-            .mount_idx_by_point(&mp)
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+        let (idx, inner_ino) = self.resolve_virtual_inode(ino)?;
         self.mounts[idx].vfs.truncate_inode(inner_ino, length)
     }
 
     fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
-        let (mp, full_path, inner_ino) = self
-            .virtual_inodes
-            .get(&ino)
-            .cloned()
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}")))?;
-        let idx = self
-            .mount_idx_by_point(&mp)
-            .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+        let (idx, inner_ino, full_path) = {
+            let entry = self.virtual_inodes.get(&ino).ok_or_else(|| {
+                VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
+            })?;
+            let idx = self
+                .mount_idx_by_id(entry.mount_id)
+                .ok_or_else(|| VfsError::new(VfsErrorCode::Enoent, "mount removed"))?;
+            (idx, entry.inner_ino, entry.full_path.clone())
+        };
         let list = self.mounts[idx].vfs.readdir_inode(inner_ino)?;
-        let extra = self.direct_child_mount_names(&full_path)?;
+        if self.mounts.len() == 1 {
+            return Ok(list);
+        }
+        let extra = self.direct_child_mount_names(&full_path);
         if extra.is_empty() {
             return Ok(list);
         }
+        let extra_owned = extra.to_vec();
         let mut merged: BTreeMap<String, VfsDirent> = BTreeMap::new();
         for e in list {
             merged.insert(e.name.clone(), e);
         }
-        for name in extra {
+        for name in extra_owned {
             merged.entry(name.clone()).or_insert(VfsDirent {
                 name,
                 file_type: FileType::Dir,
@@ -987,6 +1096,107 @@ impl Vfs for MountVfs {
             });
         }
         Ok(merged.into_values().collect())
+    }
+
+    fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
+        if self.mounts.len() == 1 {
+            return self.mounts[0].vfs.probe_path(norm_path, follow_last);
+        }
+        if norm_path == "/" {
+            let (idx, _) = self.route_direct_idx("/")?;
+            return self.mounts[idx].vfs.probe_path("/", follow_last);
+        }
+
+        // Collect all mounts along `norm_path` ordered shortest -> longest (e.g. `/` then `/a/b`).
+        let mut chain: Vec<usize> = Vec::with_capacity(4);
+        for idx in (0..self.mounts.len()).rev() {
+            if is_normalized_subpath_or_equal(norm_path, &self.mounts[idx].mount_point) {
+                chain.push(idx);
+            }
+        }
+        if chain.is_empty() {
+            return Err(
+                VfsError::new(VfsErrorCode::Enoent, "no matching mount").with_path(norm_path),
+            );
+        }
+
+        // Probe intermediate mount spans before each mount transition (at most O(D) total segments).
+        for win in chain.windows(2) {
+            let m_idx = win[0];
+            let next_idx = win[1];
+            let (probe_global_len, mp, inner_sub) = {
+                let probe_global = split_normalized_parent(&self.mounts[next_idx].mount_point).0;
+                if probe_global == self.mounts[m_idx].mount_point {
+                    continue;
+                }
+                let mp = self.mounts[m_idx].mount_point.clone();
+                let inner_sub = Self::strip_mount_prefix(probe_global, &mp);
+                (probe_global.len(), mp, inner_sub)
+            };
+            match self.mounts[m_idx].vfs.probe_path(&inner_sub, true)? {
+                PathResolveOutcome::Symlink {
+                    link_path,
+                    target,
+                    remaining,
+                    mount_local,
+                } => {
+                    let suffix = &norm_path[probe_global_len + 1..];
+                    let full_remaining = if remaining.is_empty() {
+                        suffix.to_string()
+                    } else {
+                        format!("{remaining}/{suffix}")
+                    };
+                    let full_link = Self::prefix_mount_path(&mp, &link_path);
+                    let full_target = if mount_local && target.starts_with('/') {
+                        Self::prefix_mount_path(&mp, &target)
+                    } else {
+                        target
+                    };
+                    return Ok(PathResolveOutcome::Symlink {
+                        link_path: full_link,
+                        target: full_target,
+                        remaining: full_remaining,
+                        mount_local: false,
+                    });
+                }
+                PathResolveOutcome::NotDir { at_path } => {
+                    return Ok(PathResolveOutcome::NotDir {
+                        at_path: Self::prefix_mount_path(&mp, &at_path),
+                    });
+                }
+                PathResolveOutcome::Direct { .. } => {}
+            }
+        }
+
+        // Probe the remaining path inside the deepest matching mount in one single pass.
+        let last_idx = *chain.last().unwrap();
+        let mp = self.mounts[last_idx].mount_point.clone();
+        let inner = Self::strip_mount_prefix(norm_path, &mp);
+        match self.mounts[last_idx].vfs.probe_path(&inner, follow_last)? {
+            PathResolveOutcome::Direct { stat } => Ok(PathResolveOutcome::Direct { stat }),
+            PathResolveOutcome::Symlink {
+                link_path,
+                target,
+                remaining,
+                mount_local,
+            } => {
+                let full_link = Self::prefix_mount_path(&mp, &link_path);
+                let full_target = if mount_local && target.starts_with('/') {
+                    Self::prefix_mount_path(&mp, &target)
+                } else {
+                    target
+                };
+                Ok(PathResolveOutcome::Symlink {
+                    link_path: full_link,
+                    target: full_target,
+                    remaining,
+                    mount_local: false,
+                })
+            }
+            PathResolveOutcome::NotDir { at_path } => Ok(PathResolveOutcome::NotDir {
+                at_path: Self::prefix_mount_path(&mp, &at_path),
+            }),
+        }
     }
 }
 

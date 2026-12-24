@@ -1,15 +1,16 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::path::{
-    is_normalized_subpath_or_equal, join_path, normalize_path, resolve_symlink_target, split_path,
+    is_normalized_subpath_or_equal, join_normalized_child, normalize_path, normalize_path_cow,
+    resolve_symlink_with_remaining, split_normalized_parent,
 };
 use crate::types::{
-    DiffEntry, FileType, GcResult, MkdirOptions, RmOptions, SnapshotInfo, Vfs, VfsChange,
-    VfsDirent, VfsStat, WriteFileOptions, now_ms,
+    MkdirOptions, PathResolveOutcome, RmOptions, Vfs, VfsDirent, VfsStat, WriteFileOptions, now_ms,
 };
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -56,16 +57,26 @@ impl Default for PolicyVfsOptions {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessMode {
+    Meta,
+    Read,
+    Write,
+}
+
 struct InodeMeta {
     path: String,
     readable: bool,
     writable: bool,
+    ref_count: usize,
 }
 
 /// Pre-normalized, longest-prefix-sorted filesystem capability policy snapshot.
 #[derive(Debug, Clone)]
 pub struct CompiledFsPolicy {
     rules: Vec<FsPolicyRule>,
+    deny_prefixes: Vec<String>,
+    non_rw_rules: Vec<FsPolicyRule>,
     default_access: FsAccessLevel,
 }
 
@@ -79,8 +90,20 @@ impl CompiledFsPolicy {
             });
         }
         normalized.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
+        let deny_prefixes = normalized
+            .iter()
+            .filter(|r| r.access == FsAccessLevel::Deny)
+            .map(|r| r.prefix.clone())
+            .collect();
+        let non_rw_rules = normalized
+            .iter()
+            .filter(|r| r.access != FsAccessLevel::Rw)
+            .cloned()
+            .collect();
         Ok(Self {
             rules: normalized,
+            deny_prefixes,
+            non_rw_rules,
             default_access,
         })
     }
@@ -88,6 +111,8 @@ impl CompiledFsPolicy {
     pub fn unrestricted() -> Self {
         Self {
             rules: Vec::new(),
+            deny_prefixes: Vec::new(),
+            non_rw_rules: Vec::new(),
             default_access: FsAccessLevel::Rw,
         }
     }
@@ -96,29 +121,60 @@ impl CompiledFsPolicy {
         self.rules.is_empty() && self.default_access == FsAccessLevel::Rw
     }
 
+    /// True when every path has the exact same `default_access` (zero rules).
+    /// Symlink hops cannot change the access level under a uniform policy, so path-prefix
+    /// probing can be skipped completely (eliminating overhead on RO mounts & virtual layers).
+    #[inline]
+    pub fn is_uniform(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn resolve_explicit_access_infallible(
+        &self,
+        norm_path: &str,
+    ) -> Option<FsAccessLevel> {
+        self.rules
+            .iter()
+            .find(|r| is_normalized_subpath_or_equal(norm_path, &r.prefix))
+            .map(|r| r.access)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_access_infallible(&self, norm_path: &str) -> FsAccessLevel {
+        self.resolve_explicit_access_infallible(norm_path)
+            .unwrap_or(self.default_access)
+    }
+
     pub fn resolve_access(&self, norm_path: &str) -> VfsResult<FsAccessLevel> {
-        for rule in &self.rules {
-            if is_normalized_subpath_or_equal(norm_path, &rule.prefix) {
-                return Ok(rule.access);
-            }
-        }
-        Ok(self.default_access)
+        Ok(self.resolve_access_infallible(norm_path))
     }
 
     pub fn resolve_explicit_access(&self, norm_path: &str) -> VfsResult<Option<FsAccessLevel>> {
-        for rule in &self.rules {
-            if is_normalized_subpath_or_equal(norm_path, &rule.prefix) {
-                return Ok(Some(rule.access));
-            }
-        }
-        Ok(None)
+        Ok(self.resolve_explicit_access_infallible(norm_path))
+    }
+
+    /// True if any explicit `Deny` rule lies strictly inside `norm_dir`.
+    /// When false and `norm_dir` itself is already allowed, no direct child can be `Deny`.
+    #[inline]
+    fn has_deny_rule_under(&self, norm_dir: &str) -> bool {
+        self.deny_prefixes
+            .iter()
+            .any(|p| p != norm_dir && is_normalized_subpath_or_equal(p, norm_dir))
+    }
+
+    /// Returns any explicit rule strictly inside `norm_prefix` whose access is stricter than `Rw`.
+    fn find_restricted_subrule(&self, norm_prefix: &str) -> Option<&FsPolicyRule> {
+        self.non_rw_rules.iter().find(|r| {
+            r.prefix != norm_prefix && is_normalized_subpath_or_equal(&r.prefix, norm_prefix)
+        })
     }
 }
 
 /// Shared live capability policy cell observed immediately by all [`PolicyVfs`] views bound to it.
 pub type SharedFsPolicy = Arc<RwLock<Arc<CompiledFsPolicy>>>;
 
-/// Hardened capability-enforcing VFS wrapper implementing longest-prefix `rw` / `ro` / `deny` rules.
+/// Hardened capability-enforcing VFS wrapper implementing longest-prefix `rw` / `ro` / `list` / `deny` rules.
 pub struct PolicyVfs<V: Vfs = Box<dyn Vfs>> {
     inner: V,
     policy: SharedFsPolicy,
@@ -168,15 +224,17 @@ impl<V: Vfs> PolicyVfs<V> {
     }
 
     pub fn resolve_access(&self, input_path: &str) -> VfsResult<FsAccessLevel> {
-        let norm = normalize_path(input_path)?;
-        self.current_policy().resolve_access(&norm)
+        let norm = normalize_path_cow(input_path)?;
+        Ok(self.current_policy().resolve_access_infallible(&norm))
     }
 
     /// Returns the access level ONLY if an explicit rule matches `input_path`
     /// (ignoring `default_access`), used for virtual devices under `/dev/*`.
     pub fn resolve_explicit_access(&self, input_path: &str) -> VfsResult<Option<FsAccessLevel>> {
-        let norm = normalize_path(input_path)?;
-        self.current_policy().resolve_explicit_access(&norm)
+        let norm = normalize_path_cow(input_path)?;
+        Ok(self
+            .current_policy()
+            .resolve_explicit_access_infallible(&norm))
     }
 
     fn emit_denied(&self, path: &str, op: &str, reason: &str) {
@@ -191,228 +249,367 @@ impl<V: Vfs> PolicyVfs<V> {
         }
     }
 
-    /// Resolve symlinks step-by-step even when the final target does not yet exist
-    /// (preventing dangling-symlink write escapes into `ro` or `deny` directories).
-    fn resolve_effective_path(
-        &mut self,
-        input_path: &str,
-        follow_last: bool,
-        depth: usize,
-    ) -> VfsResult<String> {
-        if depth > MAX_SYMLINK_DEPTH {
-            return Err(
-                VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
-                    .with_path(input_path),
-            );
-        }
-        let norm = normalize_path(input_path)?;
-        if norm == "/" {
-            return Ok("/".to_string());
-        }
-        let parts = split_path(&norm)?;
-        let mut acc = String::new();
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-            acc.push('/');
-            acc.push_str(part);
-            match self.inner.lstat(&acc) {
-                Ok(lst) => {
-                    if lst.file_type == FileType::Symlink && (!is_last || follow_last) {
-                        let target = self.inner.readlink(&acc)?;
-                        let resolved_target = resolve_symlink_target(&acc, &target)?;
-                        let remaining = &parts[i + 1..];
-                        let next = if remaining.is_empty() {
-                            resolved_target
-                        } else {
-                            let mut segs: Vec<&str> = Vec::with_capacity(remaining.len() + 1);
-                            segs.push(&resolved_target);
-                            for r in remaining {
-                                segs.push(r.as_str());
-                            }
-                            join_path(&segs)?
-                        };
-                        return self.resolve_effective_path(&next, follow_last, depth + 1);
-                    }
-                }
-                Err(e) if e.is_code(VfsErrorCode::Enoent) => {
-                    let remaining = &parts[i + 1..];
-                    if remaining.is_empty() {
-                        return Ok(acc);
-                    }
-                    let mut segs: Vec<&str> = Vec::with_capacity(remaining.len() + 1);
-                    segs.push(&acc);
-                    for r in remaining {
-                        segs.push(r.as_str());
-                    }
-                    return join_path(&segs);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(acc)
+    fn deny_err(&self, path: &str, op: &str, code: VfsErrorCode, reason: &str, msg: &str) -> VfsError {
+        self.emit_denied(path, op, reason);
+        VfsError::new(code, msg).with_path(path).with_syscall(op)
     }
 
-    fn check_path_meta(&self, norm_path: &str, op: &str) -> VfsResult<()> {
-        if self.resolve_access(norm_path)? == FsAccessLevel::Deny {
-            self.emit_denied(norm_path, op, "deny rule");
-            return Err(VfsError::new(
+    fn check_path_access(
+        &self,
+        policy: &CompiledFsPolicy,
+        norm_path: &str,
+        op: &str,
+        mode: AccessMode,
+    ) -> VfsResult<FsAccessLevel> {
+        let level = policy.resolve_access_infallible(norm_path);
+        match (mode, level) {
+            (_, FsAccessLevel::Deny) => Err(self.deny_err(
+                norm_path,
+                op,
                 VfsErrorCode::Eacces,
+                "deny rule",
                 "access denied by capability policy",
-            )
-            .with_path(norm_path)
-            .with_syscall(op));
+            )),
+            (AccessMode::Read, FsAccessLevel::List) => Err(self.deny_err(
+                norm_path,
+                op,
+                VfsErrorCode::Eacces,
+                "list-only rule",
+                "read access denied under list-only capability policy",
+            )),
+            (AccessMode::Write, FsAccessLevel::List) => Err(self.deny_err(
+                norm_path,
+                op,
+                VfsErrorCode::Erofs,
+                "list-only rule",
+                "write access denied under list-only capability policy",
+            )),
+            (AccessMode::Write, FsAccessLevel::Ro) => Err(self.deny_err(
+                norm_path,
+                op,
+                VfsErrorCode::Erofs,
+                "read-only rule",
+                "read-only path under capability policy",
+            )),
+            _ => Ok(level),
+        }
+    }
+
+    /// Resolve symlinks in $O(D)$ per hop via `self.inner.probe_path`, rejecting intermediate
+    /// `Deny` symlink hops, dangling-symlink write escapes, and `ENOTDIR` existence oracles.
+    fn resolve_effective_path_with_stat(
+        &mut self,
+        policy: &CompiledFsPolicy,
+        input_path: &str,
+        follow_last: bool,
+        op: &str,
+    ) -> VfsResult<(String, Option<VfsStat>)> {
+        let mut cur = normalize_path_cow(input_path)?.into_owned();
+        for depth in 0..=MAX_SYMLINK_DEPTH {
+            // On every symlink hop, reject `Deny` targets BEFORE probing `self.inner`
+            // so neither intermediate symlink chains (`/rw/l1 -> /deny/l2 -> /rw/t`) nor
+            // `ENOTDIR` oracles (`/rw/l -> /deny/file`, `stat("/rw/l/sub")`) can bypass `Deny`.
+            if depth > 0 && policy.resolve_access_infallible(&cur) == FsAccessLevel::Deny {
+                return Err(self.deny_err(
+                    &cur,
+                    op,
+                    VfsErrorCode::Eacces,
+                    "deny rule",
+                    "access denied by capability policy",
+                ));
+            }
+            if cur == "/" {
+                return Ok((cur, None));
+            }
+            match self.inner.probe_path(&cur, follow_last)? {
+                PathResolveOutcome::Direct { stat } => {
+                    return Ok((cur, stat));
+                }
+                PathResolveOutcome::Symlink {
+                    link_path,
+                    target,
+                    remaining,
+                    ..
+                } => {
+                    if policy.resolve_access_infallible(&link_path) == FsAccessLevel::Deny {
+                        return Err(self.deny_err(
+                            &link_path,
+                            op,
+                            VfsErrorCode::Eacces,
+                            "deny rule",
+                            "access denied by capability policy",
+                        ));
+                    }
+                    cur = resolve_symlink_with_remaining(&link_path, &target, &remaining)?;
+                }
+                PathResolveOutcome::NotDir { at_path } => {
+                    if policy.resolve_access_infallible(&at_path) == FsAccessLevel::Deny
+                        || policy.resolve_access_infallible(&cur) == FsAccessLevel::Deny
+                    {
+                        return Err(self.deny_err(
+                            &at_path,
+                            op,
+                            VfsErrorCode::Eacces,
+                            "deny rule",
+                            "access denied by capability policy",
+                        ));
+                    }
+                    return Err(
+                        VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(&at_path),
+                    );
+                }
+            }
+        }
+        Err(
+            VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
+                .with_path(input_path),
+        )
+    }
+
+    fn assert_access_with_stat(
+        &mut self,
+        path: &str,
+        op: &str,
+        mode: AccessMode,
+        follow_last: bool,
+    ) -> VfsResult<(Arc<CompiledFsPolicy>, String, Option<VfsStat>)> {
+        let policy = self.current_policy();
+        if policy.is_unrestricted() {
+            return Ok((policy, path.to_string(), None));
+        }
+        if policy.is_uniform() {
+            self.check_path_access(&policy, path, op, mode)?;
+            return Ok((policy, path.to_string(), None));
+        }
+        let lexical = normalize_path_cow(path)?;
+        self.check_path_access(&policy, &lexical, op, mode)?;
+        let (effective, stat) =
+            self.resolve_effective_path_with_stat(&policy, &lexical, follow_last, op)?;
+        if effective != lexical.as_ref() {
+            self.check_path_access(&policy, &effective, op, mode)?;
+        }
+        Ok((policy, effective, stat))
+    }
+
+    fn assert_access(
+        &mut self,
+        path: &str,
+        op: &str,
+        mode: AccessMode,
+        follow_last: bool,
+    ) -> VfsResult<(Arc<CompiledFsPolicy>, String)> {
+        let (policy, eff, _) = self.assert_access_with_stat(path, op, mode, follow_last)?;
+        Ok((policy, eff))
+    }
+
+    fn check_subtree_writable(
+        &self,
+        policy: &CompiledFsPolicy,
+        effective: &str,
+        op: &str,
+    ) -> VfsResult<()> {
+        if policy.is_unrestricted() {
+            return Ok(());
+        }
+        if let Some(rule) = policy.find_restricted_subrule(effective) {
+            return Err(self.deny_err(
+                &rule.prefix,
+                op,
+                VfsErrorCode::Eacces,
+                "restricted subtree rule",
+                "operation crosses restricted path under capability policy",
+            ));
         }
         Ok(())
     }
 
-    fn check_path_read(&self, norm_path: &str, op: &str) -> VfsResult<()> {
-        match self.resolve_access(norm_path)? {
-            FsAccessLevel::Deny => {
-                self.emit_denied(norm_path, op, "deny rule");
-                Err(VfsError::new(
-                    VfsErrorCode::Eacces,
-                    "access denied by capability policy",
-                )
-                .with_path(norm_path)
-                .with_syscall(op))
+    /// Ensure every non-existent ancestor directory that a recursive `mkdir` or `write_file`
+    /// would create is writable (`Rw`) under `policy`.
+    /// Skips `lstat` on ancestors already allowed as `Rw`, performing at most 1 `lstat` call.
+    fn check_missing_ancestors_writable(
+        &mut self,
+        policy: &CompiledFsPolicy,
+        effective: &str,
+        op: &str,
+    ) -> VfsResult<()> {
+        if policy.is_uniform() || effective == "/" {
+            return Ok(());
+        }
+        let mut cur = split_normalized_parent(effective).0;
+        while cur != "/" {
+            if policy.resolve_access_infallible(cur) == FsAccessLevel::Rw {
+                cur = split_normalized_parent(cur).0;
+                continue;
             }
-            FsAccessLevel::List => {
-                self.emit_denied(norm_path, op, "list-only rule");
-                Err(VfsError::new(
-                    VfsErrorCode::Eacces,
-                    "read access denied under list-only capability policy",
-                )
-                .with_path(norm_path)
-                .with_syscall(op))
+            match self.inner.lstat(cur) {
+                Ok(_) => break,
+                Err(e) if e.is_code(VfsErrorCode::Enoent) => {
+                    self.check_path_access(policy, cur, op, AccessMode::Write)?;
+                    cur = split_normalized_parent(cur).0;
+                }
+                Err(_) => break,
             }
-            FsAccessLevel::Ro | FsAccessLevel::Rw => Ok(()),
+        }
+        Ok(())
+    }
+
+    fn check_inode_access(
+        &self,
+        ino: i64,
+        op: &str,
+        mode: AccessMode,
+    ) -> VfsResult<&InodeMeta> {
+        let meta = self.inode_access.get(&ino).ok_or_else(|| {
+            VfsError::new(
+                VfsErrorCode::Ebadf,
+                format!("untracked or closed inode handle: {ino}"),
+            )
+            .with_syscall(op)
+        })?;
+        match mode {
+            AccessMode::Meta => Ok(meta),
+            AccessMode::Read => {
+                if !meta.readable {
+                    return Err(self.deny_err(
+                        &meta.path,
+                        op,
+                        VfsErrorCode::Eacces,
+                        "list-only rule",
+                        "read access denied under list-only capability policy",
+                    ));
+                }
+                Ok(meta)
+            }
+            AccessMode::Write => {
+                if !meta.writable {
+                    return Err(self.deny_err(
+                        &meta.path,
+                        op,
+                        VfsErrorCode::Erofs,
+                        "read-only inode",
+                        "read-only path under capability policy",
+                    ));
+                }
+                Ok(meta)
+            }
         }
     }
 
-    fn check_path_write(&self, norm_path: &str, op: &str) -> VfsResult<()> {
-        match self.resolve_access(norm_path)? {
-            FsAccessLevel::Deny => {
-                self.emit_denied(norm_path, op, "deny rule");
-                Err(VfsError::new(
-                    VfsErrorCode::Eacces,
-                    "access denied by capability policy",
-                )
-                .with_path(norm_path)
-                .with_syscall(op))
+    fn open_inode_inner(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        required_mode: AccessMode,
+    ) -> VfsResult<i64> {
+        let policy = self.current_policy();
+        let (effective, readable, writable) = if policy.is_unrestricted() {
+            (normalize_path(path)?, true, true)
+        } else if policy.is_uniform() {
+            let norm = normalize_path(path)?;
+            let level = self.check_path_access(&policy, &norm, "openInode", required_mode)?;
+            let readable = matches!(level, FsAccessLevel::Rw | FsAccessLevel::Ro);
+            let writable = level == FsAccessLevel::Rw;
+            (norm, readable, writable)
+        } else {
+            let lexical = normalize_path(path)?;
+            let lex_access = self.check_path_access(&policy, &lexical, "openInode", required_mode)?;
+            let (effective, _) =
+                self.resolve_effective_path_with_stat(&policy, &lexical, follow_last, "openInode")?;
+            let eff_access = if effective != lexical {
+                self.check_path_access(&policy, &effective, "openInode", required_mode)?
+            } else {
+                lex_access
+            };
+            let readable = matches!(lex_access, FsAccessLevel::Rw | FsAccessLevel::Ro)
+                && matches!(eff_access, FsAccessLevel::Rw | FsAccessLevel::Ro);
+            let writable = lex_access == FsAccessLevel::Rw && eff_access == FsAccessLevel::Rw;
+            (effective, readable, writable)
+        };
+        if !self.inner.supports_inode() {
+            return Err(VfsError::new(
+                VfsErrorCode::Einval,
+                "inner VFS does not support inode handles",
+            )
+            .with_path(path));
+        }
+        let ino = self.inner.open_inode(&effective, follow_last)?;
+        match self.inode_access.entry(ino) {
+            Entry::Occupied(mut e) => {
+                let meta = e.get_mut();
+                meta.ref_count += 1;
+                meta.readable &= readable;
+                meta.writable &= writable;
             }
-            FsAccessLevel::List => {
-                self.emit_denied(norm_path, op, "list-only rule");
-                Err(VfsError::new(
-                    VfsErrorCode::Erofs,
-                    "write access denied under list-only capability policy",
-                )
-                .with_path(norm_path)
-                .with_syscall(op))
+            Entry::Vacant(e) => {
+                e.insert(InodeMeta {
+                    path: effective,
+                    readable,
+                    writable,
+                    ref_count: 1,
+                });
             }
-            FsAccessLevel::Ro => {
-                self.emit_denied(norm_path, op, "read-only rule");
-                Err(VfsError::new(
-                    VfsErrorCode::Erofs,
-                    "read-only path under capability policy",
-                )
-                .with_path(norm_path)
-                .with_syscall(op))
-            }
-            FsAccessLevel::Rw => Ok(()),
         }
-    }
-
-    fn assert_meta(&mut self, path: &str, op: &str, follow_last: bool) -> VfsResult<String> {
-        let lexical = normalize_path(path)?;
-        if self.current_policy().is_unrestricted() {
-            return Ok(lexical);
-        }
-        self.check_path_meta(&lexical, op)?;
-        let effective = self.resolve_effective_path(&lexical, follow_last, 0)?;
-        if effective != lexical {
-            self.check_path_meta(&effective, op)?;
-        }
-        Ok(effective)
-    }
-
-    fn assert_read(&mut self, path: &str, op: &str, follow_last: bool) -> VfsResult<String> {
-        let lexical = normalize_path(path)?;
-        if self.current_policy().is_unrestricted() {
-            return Ok(lexical);
-        }
-        self.check_path_read(&lexical, op)?;
-        let effective = self.resolve_effective_path(&lexical, follow_last, 0)?;
-        if effective != lexical {
-            self.check_path_read(&effective, op)?;
-        }
-        Ok(effective)
-    }
-
-    fn assert_write(&mut self, path: &str, op: &str, follow_last: bool) -> VfsResult<String> {
-        let lexical = normalize_path(path)?;
-        if self.current_policy().is_unrestricted() {
-            return Ok(lexical);
-        }
-        self.check_path_write(&lexical, op)?;
-        let effective = self.resolve_effective_path(&lexical, follow_last, 0)?;
-        if effective != lexical {
-            self.check_path_write(&effective, op)?;
-        }
-        Ok(effective)
+        Ok(ino)
     }
 }
 
 impl<V: Vfs> Vfs for PolicyVfs<V> {
     fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
-        self.assert_read(path, "readFile", true)?;
-        self.inner.read_file(path)
+        let (_, eff) = self.assert_access(path, "readFile", AccessMode::Read, true)?;
+        self.inner.read_file(&eff)
     }
 
     fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
-        self.assert_write(path, "writeFile", true)?;
-        self.inner.write_file(path, data, opts)
+        let (policy, eff) = self.assert_access(path, "writeFile", AccessMode::Write, true)?;
+        if opts.recursive {
+            self.check_missing_ancestors_writable(&policy, &eff, "writeFile")?;
+        }
+        self.inner.write_file(&eff, data, opts)
     }
 
     fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        self.assert_write(path, "appendFile", true)?;
-        self.inner.append_file(path, data)
+        let (_, eff) = self.assert_access(path, "appendFile", AccessMode::Write, true)?;
+        self.inner.append_file(&eff, data)
     }
 
     fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
-        self.assert_write(path, "truncate", true)?;
-        self.inner.truncate(path, length)
+        let (_, eff) = self.assert_access(path, "truncate", AccessMode::Write, true)?;
+        self.inner.truncate(&eff, length)
     }
 
     fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        self.assert_read(path, "readAt", true)?;
-        self.inner.read_at(path, offset, length)
+        let (_, eff) = self.assert_access(path, "readAt", AccessMode::Read, true)?;
+        self.inner.read_at(&eff, offset, length)
     }
 
     fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        self.assert_read(path, "readAt", true)?;
-        self.inner.read_at_into(path, offset, dst)
+        let (_, eff) = self.assert_access(path, "readAt", AccessMode::Read, true)?;
+        self.inner.read_at_into(&eff, offset, dst)
     }
 
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.assert_write(path, "writeAt", true)?;
-        self.inner.write_at(path, offset, data)
+        let (_, eff) = self.assert_access(path, "writeAt", AccessMode::Write, true)?;
+        self.inner.write_at(&eff, offset, data)
     }
 
     fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
-        self.assert_write(path, "mkdir", false)?;
-        self.inner.mkdir(path, opts)
+        let (policy, eff) = self.assert_access(path, "mkdir", AccessMode::Write, false)?;
+        if opts.recursive {
+            self.check_missing_ancestors_writable(&policy, &eff, "mkdir")?;
+        }
+        self.inner.mkdir(&eff, opts)
     }
 
     fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        if self.current_policy().is_unrestricted() {
-            return self.inner.readdir(path);
+        let (policy, eff) = self.assert_access(path, "readdir", AccessMode::Meta, true)?;
+        let entries = self.inner.readdir(&eff)?;
+        if !policy.has_deny_rule_under(&eff) {
+            return Ok(entries);
         }
-        let effective = self.assert_meta(path, "readdir", true)?;
-        let entries = self.inner.readdir(path)?;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            let child = join_path(&[&effective, &entry.name])?;
-            if self.resolve_access(&child)? != FsAccessLevel::Deny {
+            let child = join_normalized_child(&eff, &entry.name);
+            if policy.resolve_access_infallible(&child) != FsAccessLevel::Deny {
                 out.push(entry);
             }
         }
@@ -420,134 +617,119 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
-        self.assert_write(path, "rmdir", false)?;
-        self.inner.rmdir(path, recursive)
+        let (policy, eff) = self.assert_access(path, "rmdir", AccessMode::Write, false)?;
+        if recursive {
+            self.check_subtree_writable(&policy, &eff, "rmdir")?;
+        }
+        self.inner.rmdir(&eff, recursive)
     }
 
     fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        self.assert_meta(path, "stat", true)?;
-        self.inner.stat(path)
+        let (_, eff, stat) = self.assert_access_with_stat(path, "stat", AccessMode::Meta, true)?;
+        if let Some(st) = stat {
+            return Ok(st);
+        }
+        self.inner.stat(&eff)
     }
 
     fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        self.assert_meta(path, "lstat", false)?;
-        self.inner.lstat(path)
+        let (_, eff, stat) =
+            self.assert_access_with_stat(path, "lstat", AccessMode::Meta, false)?;
+        if let Some(st) = stat {
+            return Ok(st);
+        }
+        self.inner.lstat(&eff)
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        if self.current_policy().is_unrestricted() {
-            return self.inner.exists(path);
+        let policy = self.current_policy();
+        if policy.is_uniform() {
+            return policy.default_access != FsAccessLevel::Deny && self.inner.exists(path);
         }
-        let Ok(lexical) = normalize_path(path) else {
+        let Ok(lexical) = normalize_path_cow(path) else {
             return false;
         };
-        if self.resolve_access(&lexical).ok() == Some(FsAccessLevel::Deny) {
+        if policy.resolve_access_infallible(&lexical) == FsAccessLevel::Deny {
             return false;
         }
-        let Ok(effective) = self.resolve_effective_path(&lexical, true, 0) else {
+        let Ok((effective, stat)) =
+            self.resolve_effective_path_with_stat(&policy, &lexical, true, "exists")
+        else {
             return false;
         };
-        if self.resolve_access(&effective).ok() == Some(FsAccessLevel::Deny) {
+        if policy.resolve_access_infallible(&effective) == FsAccessLevel::Deny {
             return false;
         }
-        self.inner.exists(path)
+        if stat.is_some() {
+            return true;
+        }
+        self.inner.exists(&effective)
     }
 
     fn unlink(&mut self, path: &str) -> VfsResult<()> {
-        self.assert_write(path, "unlink", false)?;
-        self.inner.unlink(path)
+        let (_, eff) = self.assert_access(path, "unlink", AccessMode::Write, false)?;
+        self.inner.unlink(&eff)
     }
 
     fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
-        self.assert_write(path, "rm", false)?;
-        self.inner.rm(path, opts)
+        let (policy, eff) = self.assert_access(path, "rm", AccessMode::Write, false)?;
+        if opts.recursive {
+            self.check_subtree_writable(&policy, &eff, "rm")?;
+        }
+        self.inner.rm(&eff, opts)
     }
 
     fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
-        self.assert_write(old_path, "rename", false)?;
-        self.assert_write(new_path, "rename", false)?;
-        self.inner.rename(old_path, new_path)
+        let (policy, old_eff) = self.assert_access(old_path, "rename", AccessMode::Write, false)?;
+        let (_, new_eff) = self.assert_access(new_path, "rename", AccessMode::Write, false)?;
+        self.check_subtree_writable(&policy, &old_eff, "rename")?;
+        self.check_subtree_writable(&policy, &new_eff, "rename")?;
+        self.inner.rename(&old_eff, &new_eff)
     }
 
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        self.assert_read(src, "copyFile", true)?;
-        self.assert_write(dst, "copyFile", true)?;
-        self.inner.copy_file(src, dst)
+        let (_, src_eff) = self.assert_access(src, "copyFile", AccessMode::Read, true)?;
+        let (_, dst_eff) = self.assert_access(dst, "copyFile", AccessMode::Write, true)?;
+        self.inner.copy_file(&src_eff, &dst_eff)
     }
 
     fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
-        self.assert_write(path, "chmod", true)?;
-        self.inner.chmod(path, mode)
+        let (_, eff) = self.assert_access(path, "chmod", AccessMode::Write, true)?;
+        self.inner.chmod(&eff, mode)
     }
 
     fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
-        self.assert_write(path, "utimes", true)?;
-        self.inner.utimes(path, atime_ms, mtime_ms)
+        let (_, eff) = self.assert_access(path, "utimes", AccessMode::Write, true)?;
+        self.inner.utimes(&eff, atime_ms, mtime_ms)
     }
 
     fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
-        self.assert_write(link_path, "symlink", false)?;
-        self.inner.symlink(target, link_path)
+        let (_, eff) = self.assert_access(link_path, "symlink", AccessMode::Write, false)?;
+        self.inner.symlink(target, &eff)
     }
 
     fn readlink(&mut self, path: &str) -> VfsResult<String> {
-        self.assert_meta(path, "readlink", false)?;
-        self.inner.readlink(path)
+        let (_, eff) = self.assert_access(path, "readlink", AccessMode::Meta, false)?;
+        self.inner.readlink(&eff)
     }
 
     fn realpath(&mut self, path: &str) -> VfsResult<String> {
-        if self.current_policy().is_unrestricted() {
-            return self.inner.realpath(path);
+        let (policy, eff) = self.assert_access(path, "realpath", AccessMode::Meta, true)?;
+        let resolved = self.inner.realpath(&eff)?;
+        if !policy.is_unrestricted() {
+            self.check_path_access(&policy, &resolved, "realpath", AccessMode::Meta)?;
         }
-        self.assert_meta(path, "realpath", true)?;
-        let resolved = self.inner.realpath(path)?;
-        self.check_path_meta(&resolved, "realpath")?;
         Ok(resolved)
     }
 
     fn link(&mut self, existing_path: &str, new_path: &str) -> VfsResult<()> {
-        self.assert_read(existing_path, "link", true)?;
-        self.assert_write(new_path, "link", false)?;
-        self.inner.link(existing_path, new_path)
+        let (_, existing_eff) =
+            self.assert_access(existing_path, "link", AccessMode::Write, false)?;
+        let (_, new_eff) = self.assert_access(new_path, "link", AccessMode::Write, false)?;
+        self.inner.link(&existing_eff, &new_eff)
     }
 
-    fn begin_tx(&mut self) -> VfsResult<()> {
-        self.inner.begin_tx()
-    }
-    fn commit_tx(&mut self) -> VfsResult<()> {
-        self.inner.commit_tx()
-    }
-    fn rollback_tx(&mut self) -> VfsResult<()> {
-        self.inner.rollback_tx()
-    }
-    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
-        self.inner.snapshot(name)
-    }
-    fn list_snapshots(&mut self) -> VfsResult<Vec<SnapshotInfo>> {
-        self.inner.list_snapshots()
-    }
-    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        self.inner.rollback(snapshot_id)
-    }
-    fn diff(
-        &mut self,
-        from_snapshot_id: &str,
-        to_snapshot_id: Option<&str>,
-    ) -> VfsResult<Vec<DiffEntry>> {
-        self.inner.diff(from_snapshot_id, to_snapshot_id)
-    }
-    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        self.inner.delete_snapshot(snapshot_id)
-    }
-    fn get_rev(&mut self) -> VfsResult<i64> {
-        self.inner.get_rev()
-    }
-    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
-        self.inner.get_changes_since(rev)
-    }
-    fn gc(&mut self) -> VfsResult<GcResult> {
-        self.inner.gc()
-    }
+    crate::delegate_vfs_tx_and_snapshot!(self => self.inner);
 
     // ==================== InodeVfs ====================
 
@@ -556,136 +738,138 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        let effective = self.assert_meta(path, "openInode", follow_last)?;
-        if !self.inner.supports_inode() {
-            return Err(VfsError::new(
-                VfsErrorCode::Einval,
-                "inner VFS does not support inode handles",
-            )
-            .with_path(path));
-        }
-        let ino = self.inner.open_inode(path, follow_last)?;
-        let lexical = normalize_path(path)?;
-        let lex_access = self.resolve_access(&lexical)?;
-        let eff_access = self.resolve_access(&effective)?;
-        let readable = matches!(lex_access, FsAccessLevel::Rw | FsAccessLevel::Ro)
-            && matches!(eff_access, FsAccessLevel::Rw | FsAccessLevel::Ro);
-        let writable = lex_access == FsAccessLevel::Rw && eff_access == FsAccessLevel::Rw;
-        self.inode_access.insert(
-            ino,
-            InodeMeta {
-                path: effective,
-                readable,
-                writable,
-            },
-        );
-        Ok(ino)
+        self.open_inode_inner(path, follow_last, AccessMode::Meta)
+    }
+
+    fn open_inode_with_mode(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        read: bool,
+        write: bool,
+    ) -> VfsResult<i64> {
+        let mode = if write {
+            AccessMode::Write
+        } else if read {
+            AccessMode::Read
+        } else {
+            AccessMode::Meta
+        };
+        self.open_inode_inner(path, follow_last, mode)
     }
 
     fn close_inode(&mut self, ino: i64) {
-        self.inode_access.remove(&ino);
+        if let Some(meta) = self.inode_access.get_mut(&ino) {
+            if meta.ref_count <= 1 {
+                self.inode_access.remove(&ino);
+            } else {
+                meta.ref_count -= 1;
+            }
+        }
         if self.inner.supports_inode() {
             self.inner.close_inode(ino);
         }
     }
 
     fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
+        self.check_inode_access(ino, "statInode", AccessMode::Meta)?;
         self.inner.stat_inode(ino)
     }
 
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.readable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "readInodeAt", "list-only rule");
-                return Err(VfsError::new(
-                    VfsErrorCode::Eacces,
-                    "read access denied under list-only capability policy",
-                )
-                .with_path(p)
-                .with_syscall("readInodeAt"));
-            }
-        }
+        self.check_inode_access(ino, "readInodeAt", AccessMode::Read)?;
         self.inner.read_inode_at(ino, offset, length)
     }
 
     fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.readable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "readInodeAt", "list-only rule");
-                return Err(VfsError::new(
-                    VfsErrorCode::Eacces,
-                    "read access denied under list-only capability policy",
-                )
-                .with_path(p)
-                .with_syscall("readInodeAt"));
-            }
-        }
+        self.check_inode_access(ino, "readInodeAt", AccessMode::Read)?;
         self.inner.read_inode_at_into(ino, offset, dst)
     }
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.writable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "writeInodeAt", "read-only inode");
-                return Err(VfsError::new(
-                    VfsErrorCode::Erofs,
-                    "read-only path under capability policy",
-                )
-                .with_path(p)
-                .with_syscall("writeInodeAt"));
-            }
-        }
+        self.check_inode_access(ino, "writeInodeAt", AccessMode::Write)?;
         self.inner.write_inode_at(ino, offset, data)
     }
 
     fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
-        if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.writable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "appendInode", "read-only inode");
-                return Err(VfsError::new(
-                    VfsErrorCode::Erofs,
-                    "read-only path under capability policy",
-                )
-                .with_path(p)
-                .with_syscall("appendInode"));
-            }
-        }
+        self.check_inode_access(ino, "appendInode", AccessMode::Write)?;
         self.inner.append_inode(ino, data)
     }
 
     fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
-        if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.writable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "truncateInode", "read-only inode");
-                return Err(VfsError::new(
-                    VfsErrorCode::Erofs,
-                    "read-only path under capability policy",
-                )
-                .with_path(p)
-                .with_syscall("truncateInode"));
-            }
-        }
+        self.check_inode_access(ino, "truncateInode", AccessMode::Write)?;
         self.inner.truncate_inode(ino, length)
     }
 
     fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
+        let base_path = self
+            .check_inode_access(ino, "readdirInode", AccessMode::Meta)?
+            .path
+            .clone();
         let entries = self.inner.readdir_inode(ino)?;
-        let Some(meta) = self.inode_access.get(&ino) else {
+        let policy = self.current_policy();
+        if !policy.has_deny_rule_under(&base_path) {
             return Ok(entries);
-        };
-        let base_path = meta.path.clone();
+        }
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            let child = join_path(&[&base_path, &entry.name])?;
-            if self.resolve_access(&child)? != FsAccessLevel::Deny {
+            let child = join_normalized_child(&base_path, &entry.name);
+            if policy.resolve_access_infallible(&child) != FsAccessLevel::Deny {
                 out.push(entry);
             }
         }
         Ok(out)
+    }
+
+    fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
+        let policy = self.current_policy();
+        if policy.is_uniform() {
+            if policy.default_access == FsAccessLevel::Deny {
+                return Err(self.deny_err(
+                    norm_path,
+                    "lstat",
+                    VfsErrorCode::Eacces,
+                    "deny rule",
+                    "access denied by capability policy",
+                ));
+            }
+            return self.inner.probe_path(norm_path, follow_last);
+        }
+        if policy.resolve_access_infallible(norm_path) == FsAccessLevel::Deny {
+            return Err(self.deny_err(
+                norm_path,
+                "lstat",
+                VfsErrorCode::Eacces,
+                "deny rule",
+                "access denied by capability policy",
+            ));
+        }
+        let outcome = self.inner.probe_path(norm_path, follow_last)?;
+        match &outcome {
+            PathResolveOutcome::Symlink { link_path, .. }
+                if policy.resolve_access_infallible(link_path) == FsAccessLevel::Deny =>
+            {
+                return Err(self.deny_err(
+                    link_path,
+                    "lstat",
+                    VfsErrorCode::Eacces,
+                    "deny rule",
+                    "access denied by capability policy",
+                ));
+            }
+            PathResolveOutcome::NotDir { at_path }
+                if policy.resolve_access_infallible(at_path) == FsAccessLevel::Deny =>
+            {
+                return Err(self.deny_err(
+                    at_path,
+                    "lstat",
+                    VfsErrorCode::Eacces,
+                    "deny rule",
+                    "access denied by capability policy",
+                ));
+            }
+            _ => {}
+        }
+        Ok(outcome)
     }
 }

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 
 pub const MAX_NAME_BYTES: usize = 255;
@@ -47,12 +49,10 @@ fn is_already_normalized(input: &str) -> bool {
     true
 }
 
-/// Normalize an arbitrary POSIX path into a canonical absolute path rooted at `/`.
-/// Rejects empty strings, NUL bytes, overly long path segments (>255 UTF-8 bytes),
-/// excessive depth (>128), and prevents escaping above `/`.
-pub fn normalize_path(input: &str) -> VfsResult<String> {
+/// Zero-allocation path normalization when `input` is already canonical.
+pub(crate) fn normalize_path_cow(input: &str) -> VfsResult<Cow<'_, str>> {
     if is_already_normalized(input) {
-        return Ok(input.to_string());
+        return Ok(Cow::Borrowed(input));
     }
     if input.is_empty() {
         return Err(VfsError::new(
@@ -94,50 +94,110 @@ pub fn normalize_path(input: &str) -> VfsResult<String> {
     }
 
     if stack.is_empty() {
-        Ok("/".to_string())
+        Ok(Cow::Borrowed("/"))
     } else {
         let mut out = String::with_capacity(input.len() + 1);
         for seg in stack {
             out.push('/');
             out.push_str(seg);
         }
-        Ok(out)
+        Ok(Cow::Owned(out))
+    }
+}
+
+/// Normalize an arbitrary POSIX path into a canonical absolute path rooted at `/`.
+/// Rejects empty strings, NUL bytes, overly long path segments (>255 UTF-8 bytes),
+/// excessive depth (>128), and prevents escaping above `/`.
+pub fn normalize_path(input: &str) -> VfsResult<String> {
+    normalize_path_cow(input).map(Cow::into_owned)
+}
+
+/// Zero-allocation iterator over segments of an already-normalized path (`"/"` yields nothing).
+#[inline]
+pub(crate) fn iter_segments(norm: &str) -> impl Iterator<Item = &str> {
+    let rest = if norm == "/" { "" } else { &norm[1..] };
+    rest.split('/').filter(|s| !s.is_empty())
+}
+
+/// Split the next segment from a non-empty normalized path tail (`"a/b/c"` -> `("a", "b/c")`).
+#[inline]
+pub(crate) fn next_segment(rest: &str) -> (&str, &str) {
+    match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (rest, ""),
+    }
+}
+
+/// Split an already-normalized non-root path into `(parent, name)` with zero allocations.
+#[inline]
+pub(crate) fn split_normalized_parent(norm: &str) -> (&str, &str) {
+    match norm.rfind('/') {
+        Some(0) | None => ("/", &norm[1..]),
+        Some(idx) => (&norm[..idx], &norm[idx + 1..]),
+    }
+}
+
+/// Join an already-normalized directory path and a single validated child name.
+#[inline]
+pub(crate) fn join_normalized_child(norm_parent: &str, name: &str) -> String {
+    if norm_parent == "/" {
+        let mut s = String::with_capacity(1 + name.len());
+        s.push('/');
+        s.push_str(name);
+        s
+    } else {
+        let mut s = String::with_capacity(norm_parent.len() + 1 + name.len());
+        s.push_str(norm_parent);
+        s.push('/');
+        s.push_str(name);
+        s
+    }
+}
+
+/// Resolve a symlink target relative to `link_path` and append any `remaining` path suffix.
+pub(crate) fn resolve_symlink_with_remaining(
+    link_path: &str,
+    target: &str,
+    remaining: &str,
+) -> VfsResult<String> {
+    let resolved_target = resolve_symlink_target(link_path, target)?;
+    if remaining.is_empty() {
+        Ok(resolved_target)
+    } else {
+        join_path(&[&resolved_target, remaining])
     }
 }
 
 pub fn split_path(input: &str) -> VfsResult<Vec<String>> {
-    let norm = normalize_path(input)?;
-    if norm == "/" {
-        return Ok(Vec::new());
-    }
-    Ok(norm[1..].split('/').map(|s| s.to_string()).collect())
+    let norm = normalize_path_cow(input)?;
+    Ok(iter_segments(&norm).map(|s| s.to_string()).collect())
 }
 
 pub fn dirname(input: &str) -> VfsResult<String> {
-    let norm = normalize_path(input)?;
+    let norm = normalize_path_cow(input)?;
     if norm == "/" {
         return Ok("/".to_string());
     }
-    match norm.rfind('/') {
-        Some(0) | None => Ok("/".to_string()),
-        Some(idx) => Ok(norm[..idx].to_string()),
-    }
+    Ok(split_normalized_parent(&norm).0.to_string())
 }
 
 pub fn basename(input: &str) -> VfsResult<String> {
-    let norm = normalize_path(input)?;
+    let norm = normalize_path_cow(input)?;
     if norm == "/" {
         return Ok("/".to_string());
     }
-    match norm.rfind('/') {
-        Some(idx) => Ok(norm[idx + 1..].to_string()),
-        None => Ok(norm),
-    }
+    Ok(split_normalized_parent(&norm).1.to_string())
 }
 
 pub fn join_path(parts: &[&str]) -> VfsResult<String> {
-    let non_empty: Vec<&str> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
-    normalize_path(&non_empty.join("/"))
+    let mut buf = String::new();
+    for p in parts.iter().copied().filter(|p| !p.is_empty()) {
+        if !buf.is_empty() {
+            buf.push('/');
+        }
+        buf.push_str(p);
+    }
+    normalize_path(&buf)
 }
 
 /// Resolve a symlink target relative to the directory containing the symlink.
@@ -145,8 +205,13 @@ pub fn resolve_symlink_target(link_path: &str, target: &str) -> VfsResult<String
     if target.starts_with('/') {
         normalize_path(target)
     } else {
-        let parent = dirname(link_path)?;
-        join_path(&[&parent, target])
+        let norm_link = normalize_path_cow(link_path)?;
+        let parent = if norm_link == "/" {
+            "/"
+        } else {
+            split_normalized_parent(&norm_link).0
+        };
+        join_path(&[parent, target])
     }
 }
 
@@ -162,8 +227,8 @@ pub fn is_normalized_subpath_or_equal(norm_candidate: &str, norm_prefix: &str) -
 
 /// Check if `candidate` is equal to or strictly inside `prefix`.
 pub fn is_subpath_or_equal(candidate: &str, prefix: &str) -> VfsResult<bool> {
-    let norm_candidate = normalize_path(candidate)?;
-    let norm_prefix = normalize_path(prefix)?;
+    let norm_candidate = normalize_path_cow(candidate)?;
+    let norm_prefix = normalize_path_cow(prefix)?;
     Ok(is_normalized_subpath_or_equal(&norm_candidate, &norm_prefix))
 }
 
@@ -187,7 +252,8 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 ///   and Win32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`,
 ///   with or without an extension).
 pub fn validate_windows_path(norm_path: &str) -> VfsResult<()> {
-    for seg in split_path(norm_path)? {
+    let norm = normalize_path_cow(norm_path)?;
+    for seg in iter_segments(&norm) {
         if let Some(ch) = seg
             .chars()
             .find(|&c| (c as u32) <= 0x1F || WINDOWS_FORBIDDEN_CHARS.contains(&c))
@@ -207,9 +273,11 @@ pub fn validate_windows_path(norm_path: &str) -> VfsResult<()> {
             )
             .with_path(norm_path));
         }
-        let stem = seg.split('.').next().unwrap_or(&seg);
-        let upper_stem = stem.to_ascii_uppercase();
-        if WINDOWS_RESERVED_NAMES.contains(&upper_stem.as_str()) {
+        let stem = seg.split('.').next().unwrap_or(seg);
+        if WINDOWS_RESERVED_NAMES
+            .iter()
+            .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        {
             return Err(VfsError::new(
                 VfsErrorCode::Einval,
                 format!(
