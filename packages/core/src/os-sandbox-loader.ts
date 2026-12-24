@@ -291,7 +291,7 @@ export async function loadOsSandboxRuntime(
     native: opts.native,
   });
   if (selected === null) {
-    if (backend === 'wasm-os' && isWasmOsRuntimeSupported()) {
+    if (backend === 'wasm-os' && !isOsSandboxPackageAvailable(moduleSpecifier)) {
       throw new OsSandboxUnavailableError('not-installed', moduleSpecifier);
     }
     throw new OsSandboxUnavailableError(
