@@ -501,22 +501,27 @@ impl<V: Vfs> PolicyVfs<V> {
         follow_last: bool,
         required_mode: AccessMode,
     ) -> VfsResult<i64> {
+        let audit_op = match required_mode {
+            AccessMode::Read => "readAt",
+            AccessMode::Write => "writeAt",
+            AccessMode::Meta => "openInode",
+        };
         let policy = self.current_policy();
         let (effective, readable, writable) = if policy.is_unrestricted() {
             (normalize_path(path)?, true, true)
         } else if policy.is_uniform() {
             let norm = normalize_path(path)?;
-            let level = self.check_path_access(&policy, &norm, "openInode", required_mode)?;
+            let level = self.check_path_access(&policy, &norm, audit_op, required_mode)?;
             let readable = matches!(level, FsAccessLevel::Rw | FsAccessLevel::Ro);
             let writable = level == FsAccessLevel::Rw;
             (norm, readable, writable)
         } else {
             let lexical = normalize_path(path)?;
-            let lex_access = self.check_path_access(&policy, &lexical, "openInode", required_mode)?;
+            let lex_access = self.check_path_access(&policy, &lexical, audit_op, required_mode)?;
             let (effective, _) =
-                self.resolve_effective_path_with_stat(&policy, &lexical, follow_last, "openInode")?;
+                self.resolve_effective_path_with_stat(&policy, &lexical, follow_last, audit_op)?;
             let eff_access = if effective != lexical {
-                self.check_path_access(&policy, &effective, "openInode", required_mode)?
+                self.check_path_access(&policy, &effective, audit_op, required_mode)?
             } else {
                 lex_access
             };

@@ -1142,7 +1142,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     for &fd_num in view.state.dev_io.extra_fds.keys() {
                         merged
                             .entry(fd_num.to_string())
-                            .or_insert(DescriptorType::RegularFile);
+                            .or_insert(DescriptorType::Fifo);
                     }
                 }
 
@@ -1510,22 +1510,23 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                         if st.file_type == FileType::Dir && wants_write {
                             return Ok(Err(ErrorCode::IsDirectory));
                         }
+                        let wants_read = flags.contains(DescriptorFlags::READ);
+                        let wants_write_flag = flags.contains(DescriptorFlags::WRITE);
                         if open_flags.contains(OpenFlags::TRUNCATE) {
+                            if let Err(e) = g.truncate(&target, 0) {
+                                return Ok(Err(vfs_err_to_wasi(e)));
+                            }
                             if g.supports_inode() {
-                                match g.open_inode_with_mode(&target, follow, wants_read, true) {
-                                    Ok(i) => {
-                                        if let Err(e) = g.truncate_inode(i, 0) {
-                                            g.close_inode(i);
-                                            return Ok(Err(vfs_err_to_wasi(e)));
-                                        }
-                                        Some(i)
-                                    }
+                                match g.open_inode_with_mode(
+                                    &target,
+                                    follow,
+                                    wants_read,
+                                    wants_write_flag,
+                                ) {
+                                    Ok(i) => Some(i),
                                     Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
                                 }
                             } else {
-                                if let Err(e) = g.truncate(&target, 0) {
-                                    return Ok(Err(vfs_err_to_wasi(e)));
-                                }
                                 None
                             }
                         } else if g.supports_inode() {
