@@ -640,13 +640,17 @@ fn run_quickjs_in_ctx<'js>(
         }
         return out;
       },
+      set(t, prop, value) {
+        t[prop] = value;
+        return true;
+      },
       getOwnPropertyDescriptor(t, prop) {
         const d = Reflect.getOwnPropertyDescriptor(t, prop);
         if (d) return d;
         if (typeof prop === "string") {
           const val = proxy[prop];
           if (val !== undefined) {
-            return { configurable: true, enumerable: true, writable: false, value: val };
+            return { configurable: true, enumerable: true, writable: true, value: val };
           }
         }
         return undefined;
@@ -680,13 +684,17 @@ fn run_quickjs_in_ctx<'js>(
       }
       return out;
     },
+    set(t, prop, value) {
+      t[prop] = value;
+      return true;
+    },
     getOwnPropertyDescriptor(t, prop) {
       const d = Reflect.getOwnPropertyDescriptor(t, prop);
       if (d) return d;
       if (typeof prop === "string") {
         const val = rootProxy[prop];
         if (val !== undefined) {
-          return { configurable: true, enumerable: true, writable: false, value: val };
+          return { configurable: true, enumerable: true, writable: true, value: val };
         }
       }
       return undefined;
