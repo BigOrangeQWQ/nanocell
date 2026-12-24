@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/nanocell-vfs",
     "crates/nanocell-engine",
+    "crates/nanocell-os",
     "crates/nanocell-core",
     "crates/nanocell-ffi",
     "crates/nanocell-napi",
@@ -27,6 +28,7 @@ license = "MIT"
 [workspace.dependencies]
 nanocell-vfs = { path = "crates/nanocell-vfs" }
 nanocell-engine = { path = "crates/nanocell-engine" }
+nanocell-os = { path = "crates/nanocell-os" }
 nanocell-core = { path = "crates/nanocell-core" }
 rusqlite = { version = "0.37", features = ["bundled", "limits", "hooks"] }
 serde = { version = "1", features = ["derive"] }

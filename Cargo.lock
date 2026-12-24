@@ -1833,6 +1833,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocell-os"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "nanocell-engine",
+ "nanocell-vfs",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "nanocell-vfs"
 version = "0.3.0"
 dependencies = [
