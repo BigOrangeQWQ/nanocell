@@ -195,7 +195,7 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify C-ABI v3 header matches Rust exports
+      - name: Verify C-ABI v4 header matches Rust exports
         run: node scripts/verify-ffi-header.mjs
 
       - name: Verify WASI 0.3 toolbox integrity (base, office, typst) & crate track
@@ -256,7 +256,7 @@ jobs:
 
       - name: Run cargo clippy
         run: |
-          cargo clippy -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
+          cargo clippy -p nanocell-os -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
           cargo clippy --workspace --lib --bins --no-deps -- -A clippy::all -D clippy::unwrap_used
 
       - name: Run cargo test

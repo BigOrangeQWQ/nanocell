@@ -1,17 +1,17 @@
-# Nanocell C-ABI FFI v3 契约规范
+# Nanocell C-ABI FFI v4 契约规范
 
-> [English](./ffi-abi-v3.md) | 简体中文
+> [English](./ffi-abi-v4.md) | 简体中文
 
-本文档定义 `crates/nanocell-ffi` 与 `crates/nanocell-ffi/include/nanocell_ffi.h` 的跨语言 C-ABI v3 契约（`NANOCELL_FFI_ABI_VERSION = 3`），面向零 Node.js 宿主嵌入（C# `LibraryImport`、C/C++、Go cgo、Python ctypes/cffi），提供完整的纯 Rust **Core Sandbox** 能力接口。
+本文档定义 `crates/nanocell-ffi` 与 `crates/nanocell-ffi/include/nanocell_ffi.h` 的跨语言 C-ABI v4 契约（`NANOCELL_FFI_ABI_VERSION = 4`，共 70 个导出符号），面向零 Node.js 宿主嵌入（C# `LibraryImport`、C/C++、Go cgo、Python ctypes/cffi），同时提供完整的纯 Rust **Core Sandbox** 与可选的纯 Rust **OS Sandbox**（`wasm-os` + `native`）。
 
-领域术语以 [GLOSSARY.md](../GLOSSARY.md) 为准，关键架构决策记录于 [docs/adr/](./adr/)。
+领域术语以 [GLOSSARY.md](../GLOSSARY.md) 为准，关键架构决策记录于 [docs/adr/](./adr/)（特别是 [ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)）。
 
 ---
 
 ## 1. 设计原则与句柄拓扑
 
-- **扁平句柄拓扑**：跨 C-ABI 边界仅存在三个拥有所有权的不透明句柄：`NanocellRuntimeHandle`、`NanocellSessionHandle` 与 `NanocellAbortHandle`。`NanocellSessionHandle` 是文件系统状态、挂载表、**Overlay**、快照、策略与工具注册表的唯一聚合根（见 [ADR 0001](./adr/0001-session-centric-ffi-aggregate.md)）。
-- **二进制零拷贝热路径 + 结构化 JSON 控制面**：原始二进制载荷（文件读写、分片读写、`exec` 的 stdin/stdout/stderr、WASI 0.3 `.wasm` 字节码）一律使用原始 `(const uint8_t* ptr, size_t len)` 切片与 `NanocellBuffer` 传递；结构化配置、元数据与多态操作统一使用 UTF-8 camelCase JSON（见 [ADR 0002](./adr/0002-ffi-v2-abi-design-and-merge-rules.md) 与 [ADR 0004](./adr/0004-core-os-sandbox-model-and-ffi-v3.md)）。
+- **扁平句柄拓扑**：跨 C-ABI 边界仅存在三个拥有所有权的不透明句柄：`NanocellRuntimeHandle`、`NanocellSessionHandle` 与 `NanocellAbortHandle`。`NanocellSessionHandle` 是文件系统状态、挂载表、**Overlay**、快照、策略、工具注册表与可选 **OS Sandbox** 的唯一聚合根（见 [ADR 0001](./adr/0001-session-centric-ffi-aggregate.md)）。
+- **二进制零拷贝热路径 + 结构化 JSON 控制面**：原始二进制载荷（文件读写、分片读写、`exec` 的 stdin/stdout/stderr、WASI 0.3 `.wasm` 字节码）一律使用原始 `(const uint8_t* ptr, size_t len)` 切片与 `NanocellBuffer` 传递；结构化配置、元数据与多态操作统一使用 UTF-8 camelCase JSON（见 [ADR 0002](./adr/0002-ffi-v2-abi-design-and-merge-rules.md) 与 [ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)）。
 - **头文件完整文档覆盖**：`nanocell_ffi.h` 中的每一个宏、位掩码标志、结构体、回调类型定义和导出函数，都必须提供完整的 API 文档注释，明确说明契约、内存所有权、线程/重入安全性与错误语义。
 - **Panic 安全**：所有 `extern "C"` 导出函数内部均经 `catch_unwind` 兜底，绝不让 Rust panic 跨越 FFI 边界展开。Release 构建固定保留 `panic = "unwind"` 以保证该不变式。
 
@@ -29,7 +29,7 @@
 | `NANOCELL_ERR_INVALID_ARG` | `-3` | 空指针、非法 UTF-8、非法 JSON、未知 `runtime` 或非法标志位/参数 |
 | `NANOCELL_ERR_VFS` | `-4` | POSIX 文件系统错误（具体错误码见 `out_error.code`，如 `ENOENT`、`EROFS`、`ENOSPC`） |
 | `NANOCELL_ERR_POLICY` | `-5` | 被文件系统能力策略（`PolicyVfs`）拒绝；执行期出站 `NetworkPolicy` 拦截仍返回 `NANOCELL_OK`，并在 `meta_json` 中上报 `networkBlockedCount` / `networkBlockedTargets` 及 `network.blocked` 审计事件 |
-| `NANOCELL_ERR_NOT_SUPPORTED` | `-6` | 不支持的操作（如对 `ro` 挂载执行 `overlay_commit`） |
+| `NANOCELL_ERR_NOT_SUPPORTED` | `-6` | 不支持或不可用的操作（如对 `ro` 挂载执行 `overlay_commit`，或在未启用/不可用 OS Sandbox 时请求 `runtime: "os"` / `boot` / `warmup`，对应 `code: "OS_SANDBOX_UNAVAILABLE"`） |
 
 ### 2.2 结构化错误载荷（`out_error`）
 
@@ -45,7 +45,7 @@
 }
 ```
 
-- `code`：POSIX `VfsErrorCode`（如 `ENOENT`、`EEXIST`、`EISDIR`、`ENOTDIR`、`ENOTEMPTY`、`EINVAL`、`EACCES`、`EROFS`、`ENOSPC`、`ELOOP`、`ENAMETOOLONG`、`EFBIG`、`EIO`）或领域错误码（`INVALID_ARG`、`POLICY_DENIED`、`NOT_SUPPORTED`、`RUNTIME_ERR`、`PANIC`）。
+- `code`：POSIX `VfsErrorCode`（如 `ENOENT`、`EEXIST`、`EISDIR`、`ENOTDIR`、`ENOTEMPTY`、`EINVAL`、`EACCES`、`EROFS`、`ENOSPC`、`ELOOP`、`ENAMETOOLONG`、`EFBIG`、`EIO`）或领域错误码（`INVALID_ARG`、`POLICY_DENIED`、`NOT_SUPPORTED`、`OS_SANDBOX_UNAVAILABLE`、`RUNTIME_ERR`、`PANIC`）。
 - `kind`：`"vfs" | "policy" | "invalid_arg" | "not_supported" | "runtime" | "panic"`。
 - `syscall` 与 `path`：适用时提供，便于跨语言 SDK 无损重建强类型异常。
 
@@ -98,19 +98,6 @@ typedef struct NanocellExecOutput {
 | `vfs_remove` | `NONE \| PRIVILEGED \| RECURSIVE \| FORCE \| DIR_ONLY \| FILE_ONLY`（`DIR_ONLY` 与 `FILE_ONLY` 互斥） |
 | `vfs_link` | `NONE \| PRIVILEGED \| SYMLINK` |
 | `vfs_seed` | *（无 `flags` 参数，使用 JSON 字段 `"privileged"`，默认 `true`）* |
-
-```c
-/* 示例：特权模式递归写文件，自动建父目录并设置 0755 权限 */
-uint32_t write_flags = NANOCELL_VFS_FLAG_PRIVILEGED | NANOCELL_VFS_FLAG_RECURSIVE;
-nanocell_session_vfs_write(sess, path, path_len, data, data_len, 0755u, write_flags, &err);
-
-/* 示例：策略受控下的 lstat（不跟随末级软链接） */
-NanocellBuffer st = nanocell_session_vfs_stat(sess, link_path, link_len, NANOCELL_VFS_FLAG_NOFOLLOW, &err);
-
-/* 示例：强制递归删除目录（等价于 rm -rf） */
-uint32_t rm_flags = NANOCELL_VFS_FLAG_RECURSIVE | NANOCELL_VFS_FLAG_FORCE;
-nanocell_session_vfs_remove(sess, dir_path, dir_len, rm_flags, &err);
-```
 
 **事务操作常量（`nanocell_session_vfs_tx` 的 `uint32_t op`）**：
 - `NANOCELL_TX_BEGIN = 1u`：开启显式 VFS 事务
@@ -171,53 +158,55 @@ typedef void (*NanocellCliCallback)(
 
 ---
 
-## 3. 完整导出函数总表（共 66 个）
+## 3. 完整导出函数总表（共 70 个）
 
 ### 3.1 元信息与内存管理（4）
 
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
-| `nanocell_ffi_abi_version` | `() -> uint32_t` | 返回 `3` |
-| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | 构建与能力探测 JSON（`abiVersion`、`crateVersion`、`targetTriple`、`buildProfile`、`gitSha`、`runtimes`: `["ts","js","py","bash"]`、`ptc`、`binarySafePtc`、`stagedExternalTools`、`networkPolicy`、`wasip3Plugins`、`wasip3Http`、`hostMounts`、`overlayCow`、`snapshots`、`streamingOutput`、`shellCommands`、`shellInterpreters`、`audit`、`customDevices: false`，以及权威 WASI `toolbox` 元数据：`wasmFiles`、`coreutilsCommands`、`nativeBuiltinCommands`、`wasmToolboxCommands`、`defaultCommands`） |
+| `nanocell_ffi_abi_version` | `() -> uint32_t` | 返回 `4` |
+| `nanocell_ffi_capabilities_json` | `() -> NanocellBuffer` | 构建与能力探测 JSON（`abiVersion`: `4`、`crateVersion`、`targetTriple`、`buildProfile`、`gitSha`、`runtimes`: `["ts","js","py","bash","os"]`、`ptc`、`binarySafePtc`、`witPtc`、`stagedExternalTools`、`networkPolicy`、`wasip3Plugins`、`wasip3Http`、`hostMounts`、`overlayCow`、`snapshots`、`streamingOutput`、`shellCommands`、`shellInterpreters`、`audit`、`customDevices: false`、`osSandbox`: `{ backends, nativeDriver, jit, hostShellBridge }`，以及权威 WASI `toolbox` 元数据） |
 | `nanocell_buffer_free` | `(NanocellBuffer buf) -> void` | 空缓冲调用安全幂等 |
 | `nanocell_exec_output_free` | `(NanocellExecOutput out) -> void` | 一次性释放 `NanocellExecOutput` 全部三个缓冲 |
 
-### 3.2 Runtime、WASI 0.3 插件与取消控制（8）
+### 3.2 Runtime、弹性内存池、WASI 0.3 插件与取消控制（9）
 
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
-| `nanocell_runtime_create` | `(config_json, out_error) -> NanocellRuntimeHandle*` | 详见 §4.1 `RuntimeConfig`（`wasmDir`、`aotCache`、`aotCacheDir`、`epochTickMs`、`defaultMemoryLimitBytes`、`poolingAllocator`、`disabledWasm`、`workerThreads`、`stagingRoot`、`cleanStagingRootOnStart`） |
+| `nanocell_runtime_create` | `(config_json, out_error) -> NanocellRuntimeHandle*` | 详见 §4.1 `RuntimeConfig`（`wasmDir`、`aotCache`、`aotCacheDir`、`epochTickMs`、`totalMemoryLimitBytes`、`defaultMemoryLimitBytes`、`poolingAllocator`、`disabledWasm`、`workerThreads`、`stagingRoot`、`cleanStagingRootOnStart`） |
 | `nanocell_runtime_destroy` | `(runtime) -> void` | 销毁前调用方必须先销毁所有关联 Session |
+| `nanocell_runtime_stats` | `(runtime, out_error) -> NanocellBuffer` | 返回 **Elastic Memory Pool** 运行时统计 JSON（`{ totalMemoryLimitBytes, defaultMemoryLimitBytes, memoryUsedBytes }`） |
 | `nanocell_runtime_register_wasip3_file` | `(runtime, cmd_name, wasm_path, opts_json, out_error) -> NanocellBuffer` | 动态注册 WASI 0.3 CLI 组件文件（`wasi:cli/run` + `wasi:http/client`）；`opts_json` 支持 `argvPrefix`、`componentName`、`aliases`；返回 `AotLoadStats` JSON |
 | `nanocell_runtime_register_wasip3_bytes` | `(runtime, cmd_name, wasm_bytes, opts_json, out_error) -> NanocellBuffer` | 同上，直接传入原始 `.wasm` 字节；返回 `AotLoadStats` JSON |
-| `nanocell_abort_create` | `(runtime) -> NanocellAbortHandle*` | 创建统一取消句柄（联动进程内脚本解释器与 Wasmtime Bash/WASI） |
-| `nanocell_abort_trigger` | `(abort) -> void` | 线程安全；同时触发进程内取消标志与 Wasmtime epoch 中断 |
+| `nanocell_abort_create` | `(runtime) -> NanocellAbortHandle*` | 创建统一取消句柄（联动进程内脚本解释器、Wasmtime Bash/WASI 与 **OS Sandbox** 执行） |
+| `nanocell_abort_trigger` | `(abort) -> void` | 线程安全；同时触发进程内取消标志、Wasmtime epoch 中断与 OS Sandbox 中止 |
 | `nanocell_abort_destroy` | `(abort) -> void` | 释放取消句柄 |
 | `nanocell_cancel_is_requested` | `(token) -> uint8_t` | 已取消返回 `1`，否则返回 `0` |
 
-### 3.3 Session 生命周期、策略、审计与命令目录（7）
+### 3.3 Session 生命周期、策略、审计、命令目录与 OS 控制（8）
 
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
-| `nanocell_session_create` | `(runtime, config_json, out_error) -> NanocellSessionHandle*` | 详见 §4.2 `SessionConfig` |
-| `nanocell_session_destroy` | `(session) -> void` | 中止全部活跃执行并排空在途回调后销毁 |
+| `nanocell_session_create` | `(runtime, config_json, out_error) -> NanocellSessionHandle*` | 详见 §4.2 `SessionConfig`（含 `timezone`、`env`、`os`） |
+| `nanocell_session_destroy` | `(session) -> void` | 中止全部活跃执行、停止已启动的 **OS Sandbox** 并排空在途回调后销毁 |
 | `nanocell_session_abort_all` | `(session) -> int32_t` | 取消该 Session 下所有活跃执行与在途回调 |
 | `nanocell_session_set_fs_policy` | `(session, policy_json, out_error) -> int32_t` | 热更新 `FsPolicyConfig`（§4.3）与 `/dev` 设备策略检查器，自动保留内置只读虚拟目录的默认 `ro` 规则；传空切片可重置为无限制 `rw` |
-| `nanocell_session_set_network_policy` | `(session, policy_json, out_error) -> int32_t` | 热更新出站 `NetworkPolicy`（§4.4）；必须传非空 JSON（传 `"{}"` 重置为默认值） |
-| `nanocell_session_set_audit_handler` | `(session, callback, user_data) -> int32_t` | 注册/卸载实时 JSON 审计回调（详见 §4.8 `SessionAuditEvent`） |
-| `nanocell_session_list_commands` | `(session, out_error) -> NanocellBuffer` | 返回 `/usr/bin` 完整有序命令名 JSON 数组（含 WASI 工具箱 + 动态 WASI 0.3 插件 + 原生下沉解释器 + 宿主 **Shell Commands**） |
+| `nanocell_session_set_network_policy` | `(session, policy_json, out_error) -> int32_t` | 热更新出站 `NetworkPolicy`（§4.4），同时生效于 Core Sandbox 与 OS Sandbox；必须传非空 JSON（传 `"{}"` 重置为默认值） |
+| `nanocell_session_set_audit_handler` | `(session, callback, user_data) -> int32_t` | 注册/卸载实时 JSON 审计回调（详见 §4.9 `SessionAuditEvent`） |
+| `nanocell_session_list_commands` | `(session, out_error) -> NanocellBuffer` | 返回 `/usr/bin` 完整有序命令名 JSON 数组（含 WASI 工具箱 + 动态 WASI 0.3 插件 + 原生下沉解释器 + 宿主 **Shell Commands** + 启用 POSIX OS Sandbox 时的懒加载 Linux 发行版命令） |
+| `nanocell_session_os_control` | `(session, req_json, out_error) -> NanocellBuffer` | 查询或控制当前 Session 的 **OS Sandbox** 生命周期（`{ action: "status" \| "boot" \| "stop" \| "warmup" }`；空切片默认 `"status"`），返回 `OsSandboxStatus` JSON（§4.5） |
 
 ### 3.4 统一执行入口（1）
 
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
-| `nanocell_session_exec` | `(runtime, session, req_json, stdin_ptr, stdin_len, abort_handle, on_output, output_user_data, out_result, out_error) -> int32_t` | 同步阻塞执行 Core Sandbox 内的 `auto`/`ts`/`js`/`py`/`bash`；填充三通道 `NanocellExecOutput`；支持可选流式回调 `on_output`。详见 §4.5 |
+| `nanocell_session_exec` | `(runtime, session, req_json, stdin_ptr, stdin_len, abort_handle, on_output, output_user_data, out_result, out_error) -> int32_t` | 同步阻塞执行 `auto`/`ts`/`js`/`py`/`bash`/`os`，支持可选 Core → OS 自动路由与升级（`fallbackToOs`）；填充三通道 `NanocellExecOutput`；支持实时流式回调 `on_output`。详见 §4.6 |
 
 ### 3.5 挂载与 Copy-on-Write Overlay 生命周期（6）
 
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
-| `nanocell_session_mount` | `(session, spec_json, out_error) -> int32_t` | 多态 Tagged JSON 挂载入口（`"kind": "host" \| "memory" \| "alias" \| "virtualFiles" \| "virtualHostDir"`）。详见 §4.6 |
+| `nanocell_session_mount` | `(session, spec_json, out_error) -> int32_t` | 多态 Tagged JSON 挂载入口（`"kind": "host" \| "memory" \| "alias" \| "virtualFiles" \| "virtualHostDir"`）。详见 §4.7 |
 | `nanocell_session_unmount` | `(session, guest_path, out_error) -> int32_t` | 拒绝卸载 `"/"` 以及仍有活跃别名引用的宿主挂载目标；刷新虚拟挂载只读策略并触发 `mount.unmounted` 审计事件 |
 | `nanocell_session_list_mounts` | `(session, out_error) -> NanocellBuffer` | 返回所有活跃非根挂载 JSON 数组（`kind`、`guestPath`、`hostDir?`、`mode?`、`targetGuestPath?`） |
 | `nanocell_session_overlay_diff` | `(session, guest_path, out_error) -> NanocellBuffer` | 预览相对宿主机下层目录的暂存变更（`DiffEntry[]` JSON）；必须显式传入 `guest_path`，对非 `cow` 挂载返回 `NANOCELL_ERR_NOT_SUPPORTED` |
@@ -264,7 +253,7 @@ typedef void (*NanocellCliCallback)(
 - `nanocell_session_vfs_realpath(session, path, flags /* PRIVILEGED */, out_error) -> NanocellBuffer`
 - `nanocell_session_vfs_seed(session, seed_json, out_error) -> int32_t`（原子事务批量写入，相对 `baseDir` 按 `workDir` 解析；`{ baseDir?, privileged?: true, files: Record<path, string | { content, encoding?: "utf8"|"base64", mode? }> }`）
 
-### 3.8 PTC 工具、Staged 工具、Shell Command 与回复通道（13）
+### 3.8 PTC 工具、WIT PTC 工具、Staged 工具、Shell Command 与回复通道（15）
 
 **回复通道（5）**：
 - `nanocell_reply_set_json(reply_sink, json_ptr, json_len) -> void`
@@ -273,27 +262,29 @@ typedef void (*NanocellCliCallback)(
 - `nanocell_reply_set_error(reply_sink, err_ptr, err_len) -> void`
 - `nanocell_cli_reply_set(reply_sink, exit_code, stdout_ptr, stdout_len, stderr_ptr, stderr_len) -> void`（回调中未设置即视作未处理，由 Bash 返回 POSIX `127`）
 
-**PTC 工具（5）**：
+**PTC 工具与 WIT PTC 工具（7）**：
 - `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t`（`{ mode?: "upsert"|"replace"（默认 "upsert"）, parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools?: <任意受支持的 JSON/MCP/OpenAI/Anthropic/Nanocell 定义> }`）
-- `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t`（`{ names?: string[], namespaces?: string[], clearAll?: bool, resetUsage?: bool }`）
-- `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer`（`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot", namespace?: string, language?: "ts"|"py" }`）
+- `nanocell_session_ptc_register_wasip3_file(session, wasm_path, opts_json, out_error) -> NanocellBuffer`（加载并反射 WASI 0.3 `.wasm` **WIT PTC Tool** 组件文件；`opts_json`: `{ componentName?, namespace?, interfaceFilter?, witSource?, preset?, maxBinaryInputBytes? }`；返回 `{ tools: PtcToolSpec[], stats: AotLoadStats }`）
+- `nanocell_session_ptc_register_wasip3_bytes(session, wasm_bytes, opts_json, out_error) -> NanocellBuffer`（同上，直接传入原始 `.wasm` 字节）
+- `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t`（`{ names?: string[], namespaces?: string[], witComponents?: string[], witNamespaces?: string[], clearAll?: bool, resetUsage?: bool }`；`clearAll: true` 会同时清空宿主 PTC 工具与 **WIT PTC Tools**）
+- `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer`（`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot"|"search"|"renderSearch"|"schemas"|"searchToolSchema", namespace?: string, language?: "ts"|"py", full?: bool, query?: string, limit?: usize, includePreset?: bool, format?: "agent"|"ts"|"py", strict?: bool, includeSearchTool?: bool }`）
 - `nanocell_session_ptc_restore_usage(session, snapshot_json, out_error) -> int32_t`（从先前由 `ptc_inspect` `action: "usageSnapshot"` 导出的 `PtcUsageSnapshot` JSON 恢复用量与衰减权重）
 - `nanocell_session_ptc_set_handler(session, callback, user_data) -> int32_t`
 
 **Staged 工具（2）**：
-- `nanocell_session_staged_set_tools(session, req_json, out_error) -> int32_t`（`{ mode: "upsert"|"replace"|"remove"|"clear", specs?: StagedToolSpec[], names?: string[] }`，详见 §4.7）
+- `nanocell_session_staged_set_tools(session, req_json, out_error) -> int32_t`（`{ mode: "upsert"|"replace"|"remove"|"clear", specs?: StagedToolSpec[], names?: string[] }`，详见 §4.8）
 - `nanocell_session_staged_set_handler(session, callback, user_data) -> int32_t`
 
 **Shell Command（1）**：
-- `nanocell_session_cli_set_handler(session, commands_json, callback, user_data, out_error) -> int32_t`（`commands_json` 声明命令名数组并同步至只读 `/usr/bin`；传 `callback == NULL` 排空在途调用并清理对应 `/usr/bin` 存根）
+- `nanocell_session_cli_set_handler(session, commands_json, callback, user_data, out_error) -> int32_t`（`commands_json` 声明命令名数组并同步至只读 `/usr/bin`，同时通过 vsock `kwbox cmd` 桥接至 **Wasm-Linux Backend**；传 `callback == NULL` 排空在途调用并清理对应 `/usr/bin` 存根）
 
 ---
 
 ## 4. 核心 JSON 结构说明
 
-### 4.1 `RuntimeConfig`（`nanocell_runtime_create`）
+### 4.1 `RuntimeConfig`（`nanocell_runtime_create`）与 `RuntimeStats`（`nanocell_runtime_stats`）
 
-全部字段均为可选；传 `NULL` / `0`（或 `"{}"`）即使用默认值。
+`RuntimeConfig` 全部字段均为可选；传 `NULL` / `0`（或 `"{}"`）即使用默认值。
 
 ```json
 {
@@ -301,7 +292,8 @@ typedef void (*NanocellCliCallback)(
   "aotCache": true,
   "aotCacheDir": null,
   "epochTickMs": 10,
-  "defaultMemoryLimitBytes": 134217728,
+  "totalMemoryLimitBytes": 536870912,
+  "defaultMemoryLimitBytes": null,
   "poolingAllocator": false,
   "disabledWasm": [],
   "workerThreads": null,
@@ -310,13 +302,24 @@ typedef void (*NanocellCliCallback)(
 }
 ```
 
+- `totalMemoryLimitBytes`：所有并发 WASI Store 共享的 **Elastic Memory Pool** 总上限（默认 `512 MiB`）。省略 `defaultMemoryLimitBytes` 时按池容量自动派生单 Store 上限（`512 MiB` 池对应 `256 MiB`）。
 - `disabledWasm`：需在进程级禁用的工具箱组件名（如 `"curl"`、`"git"`）或嵌入式解释器（`"monty"`、`"quickjs"`）。
 - `workerThreads`：Tokio 工作线程数（默认 `max(cpus / 2, 1)`）。
 - `cleanStagingRootOnStart`：设为 `true` 且配置了 `stagingRoot` 时，启动时自动清理残留的 `nanocell-stage-*` 子目录。
 
+`nanocell_runtime_stats` 返回：
+
+```json
+{
+  "totalMemoryLimitBytes": 536870912,
+  "defaultMemoryLimitBytes": 268435456,
+  "memoryUsedBytes": 0
+}
+```
+
 ### 4.2 `SessionConfig`（`nanocell_session_create`）
 
-全部字段均为可选；传 `NULL` / `0`（或 `"{}"`）即使用默认值。嵌套结构完整字段详见 §4.3（`fsPolicy`）、§4.4（`networkPolicy`）与 §4.6（`mounts`）。
+全部字段均为可选；传 `NULL` / `0`（或 `"{}"`）即使用默认值。嵌套结构完整字段详见 §4.3（`fsPolicy`）、§4.4（`networkPolicy`）、§4.5（`os`）与 §4.7（`mounts`）。
 
 ```json
 {
@@ -324,6 +327,8 @@ typedef void (*NanocellCliCallback)(
   "sqliteFilename": ":memory:",
   "workDir": "/work",
   "homeDir": "/root",
+  "timezone": "Asia/Shanghai",
+  "env": { "NODE_ENV": "production" },
   "quota": { "maxFileSize": null, "maxTotalSize": null, "maxNodes": null },
   "mounts": [
     { "kind": "host", "hostDir": "/path/to/repo", "guestPath": "/work", "mode": "cow", "upperDbFilename": ":memory:", "validateWindowsFilenames": false },
@@ -333,24 +338,8 @@ typedef void (*NanocellCliCallback)(
     "config.json": "{\"env\":\"prod\"}\n",
     "bin/run.sh": { "content": "#!/bin/sh\necho hi\n", "encoding": "utf8", "mode": 493 }
   },
-  "fsPolicy": {
-    "defaultAccess": "rw",
-    "rules": [
-      { "prefix": "/work/secrets", "access": "deny" },
-      { "prefix": "/work/ro", "access": "ro" },
-      { "prefix": "/work/meta-only", "access": "list" }
-    ]
-  },
-  "networkPolicy": {
-    "allowNetwork": true,
-    "blockPrivateNetworks": true,
-    "defaultDeny": false,
-    "allowDomains": [],
-    "denyDomains": [],
-    "allowCidrs": [],
-    "denyCidrs": [],
-    "proxyUrl": null
-  },
+  "fsPolicy": { "defaultAccess": "rw", "rules": [] },
+  "networkPolicy": { "allowNetwork": true, "blockPrivateNetworks": true },
   "devices": { "randomSeed": null },
   "registerShellInterpreters": true,
   "extraJsStdlibDir": null,
@@ -360,15 +349,18 @@ typedef void (*NanocellCliCallback)(
   "maxOpenHandles": null,
   "maxConcurrentPtc": 8,
   "maxPtcBinaryInputBytes": 16777216,
-  "presetPtcTools": null
+  "presetPtcTools": null,
+  "os": null
 }
 ```
 
-- **默认 `/tmp` tmpfs**：只要 `workDir != "/tmp"` 且 `homeDir != "/tmp"`，会话创建时会自动将 `/tmp` 挂载为内存 `tmpfs`（继承 `quota`，排除出 `snapshot_diff`，参与 `snapshot_rollback`，配合默认 `TMPDIR=/tmp`）；若在 `mounts` 中显式声明 `"/tmp"` 则会覆盖默认挂载。
-- **Shell 原生下沉解释器**：`registerShellInterpreters` 默认为 `true`，通过 `CoreExecutor` 与 `nanocell-engine` 的原生命令派发（`NativeCommand`）将 `python3`/`python` 直连进程内 Rust Monty、将 `node`/`qjs`/`js`/`ts`/`tsx` 直连进程内 Rust QuickJS-NG，具备实时 `BytePipe` 管道流、共享虚拟标准库 `/usr/lib/nanocell`、`NetworkPolicy`、PTC 与瞬时取消能力。如需在进程级禁用某个嵌入式解释器，可在 `RuntimeConfig.disabledWasm` 中加入 `"monty"` 或 `"quickjs"`。
-- **DevFS 向前兼容预留**：`NanocellSession` 内部独立持有由 `devices.randomSeed` 初始化的 `VirtualDeviceRegistry`。标准 POSIX 设备（`/dev/null`、`/dev/zero`、`/dev/full`、`/dev/urandom`、`/dev/random`、`/dev/tty`、`/dev/stdin|stdout|stderr`、`/dev/fd/*`）及 Bash `<(...)`/`>(...)` 进程替换开箱可用，并服从 `fsPolicy` 中对 `/dev/*` 的显式规则。未来如需支持静态设备或自定义设备回调，只需在 `devices` 对象或导出函数中向后兼容增量追加，无需推翻 ABI v3。
+- **默认 `/tmp` tmpfs**：只要 `workDir != "/tmp"` 且 `homeDir != "/tmp"`，会话创建时会自动将 `/tmp` 挂载为内存 `tmpfs`（继承 `quota`，排除出 `snapshot_diff`，参与 `snapshot_rollback`，配合默认 `TMPDIR=/tmp`）。
+- **`timezone` 与 `env`**：`env` 定义会话级默认环境变量（未设置时自动填充 `HOME` 与 `TMPDIR`）；`timezone` 注入 `TZ`（并通过内置 IANA 时区库透传至 Monty `OsPolicy.timezone`），均可被单次 `SessionExecRequest.env` 覆盖。
+- **`os`**：可选 **OS Sandbox** 配置（§4.5）。默认 `null`（关闭，零启动开销、零内存占用、零网络下载）。
+- **Shell 原生下沉解释器**：`registerShellInterpreters` 默认为 `true`，将 `python3`/`python` 直连进程内 Rust Monty、将 `node`/`qjs`/`js`/`ts`/`tsx` 直连进程内 Rust QuickJS-NG。
+- **DevFS 向前兼容**：标准 POSIX 设备（`/dev/null`、`/dev/zero`、`/dev/full`、`/dev/urandom`、`/dev/random`、`/dev/tty`、`/dev/stdin|stdout|stderr`、`/dev/fd/*`）及 Bash `<(...)`/`>(...)` 进程替换开箱可用，并服从 `fsPolicy` 中对 `/dev/*` 的显式规则。
 
-### 4.3 `FsPolicyConfig`（`nanocell_session_set_fs_policy` 的 `policy_json`、`SessionConfig.fsPolicy`、`SessionExecRequest.fsPolicyOverride`）
+### 4.3 `FsPolicyConfig`（`nanocell_session_set_fs_policy`、`SessionConfig.fsPolicy`、`SessionExecRequest.fsPolicyOverride`）
 
 ```json
 {
@@ -388,18 +380,11 @@ typedef void (*NanocellCliCallback)(
 | `defaultAccess` | `"rw" \| "ro" \| "list" \| "deny"` | `"rw"` | 无规则命中时的默认访问级别 |
 | `rules` | `Array<{ prefix: string, access: "rw" \| "ro" \| "list" \| "deny" }>` | `[]` | 规范化路径前缀规则，按**最长前缀优先**匹配（精确路径或其子路径） |
 
-**四种访问级别语义**：
-- `"rw"`：完整读写、创建、删除与元数据权限。
-- `"ro"`：允许读取内容、列目录与查元数据；所有写操作返回 `NANOCELL_ERR_POLICY`（`EROFS`）。
-- `"list"`：仅可浏览结构——允许 `stat`、`lstat`、`exists`、`list_dir`、`readlink`、`realpath`；读取文件内容（`read`、`read_range`）及所有写操作均返回 `NANOCELL_ERR_POLICY`（`EACCES` / `EROFS`）。
-- `"deny"`：完全隐藏与禁止访问（`exists` 返回 `0`，其余调用返回 `NANOCELL_ERR_POLICY` / `EACCES`）。
+- `"rw"`：完整读写与元数据权限。`"ro"`：允许读/列目录/查元数据，写操作返回 `NANOCELL_ERR_POLICY`（`EROFS`）。`"list"`：仅可浏览结构（`stat`/`lstat`/`exists`/`list_dir`/`readlink`/`realpath`），内容读取与写操作均被拒绝。`"deny"`：完全隐藏与禁止访问（`exists` 返回 `0`）。
+- 当 `defaultAccess != "rw"` 或 `rules` 非空时，系统自动为 `/usr/bin`、`/usr/lib/nanocell`、`<homeDir>/nanocell/tools` 及活跃用户 `virtualFiles`/`virtualHostDir` 挂载注入 `"ro"` 规则（除非同前缀存在显式规则）。
+- 向 `nanocell_session_set_fs_policy` 传入 `policy_json_len == 0` 将重置为无限制 `{ "defaultAccess": "rw", "rules": [] }`。
 
-**补充规则**：
-- **虚拟只读目录自动放行**：当 `defaultAccess != "rw"` 或 `rules` 非空时，系统会自动为 `/usr/bin`、`/usr/lib/nanocell`、`<homeDir>/nanocell/tools` 及活跃的用户 `virtualFiles` / `virtualHostDir` 挂载注入 `"ro"` 规则（除非调用方对相同精确前缀配置了显式规则）。
-- **`/dev/*` 设备策略**：前缀匹配 `/dev/...` 的显式规则同时作用于虚拟设备策略检查器。
-- **空切片重置**：向 `nanocell_session_set_fs_policy` 传入 `policy_json_len == 0` 将重置为无限制的 `{ "defaultAccess": "rw", "rules": [] }`。
-
-### 4.4 `NetworkPolicy`（`nanocell_session_set_network_policy` 的 `policy_json`、`SessionConfig.networkPolicy`、`SessionExecRequest.networkPolicyOverride`）
+### 4.4 `NetworkPolicy`（`nanocell_session_set_network_policy`、`SessionConfig.networkPolicy`、`SessionExecRequest.networkPolicyOverride`）
 
 ```json
 {
@@ -414,56 +399,107 @@ typedef void (*NanocellCliCallback)(
 }
 ```
 
-| 字段 | 类型 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `allowNetwork` | `boolean` | `true` | 出站 HTTP/HTTPS 总开关（`false` 时拦截一切外连） |
-| `blockPrivateNetworks` | `boolean` | `true` | 拦截回环、链路本地、RFC 1918 私网、ULA、CGNAT 及保留 IPv4/IPv6 网段（含 IPv4-mapped IPv6） |
-| `defaultDeny` | `boolean` | `false` | 设为 `true` 时，拒绝所有未显式命中 `allowDomains` 或 `allowCidrs` 的目标 |
-| `denyDomains` | `string[]` | `[]` | 域名黑名单（最高优先级） |
-| `allowDomains` | `string[]` | `[]` | 域名白名单（可覆盖 `blockPrivateNetworks` 与 `defaultDeny`，不可覆盖 `denyDomains`/`denyCidrs`） |
-| `denyCidrs` | `string[]` | `[]` | IPv4/IPv6 CIDR 或单 IP 黑名单（最高优先级） |
-| `allowCidrs` | `string[]` | `[]` | IPv4/IPv6 CIDR 或单 IP 白名单（可覆盖 `blockPrivateNetworks` 与 `defaultDeny`，不可覆盖 `denyCidrs`） |
-| `proxyUrl` | `string \| null` | `null` | 可选出站 `http://` 代理地址（暂不支持 `https://` 代理协议） |
+- 同时生效于 Core Sandbox（`fetch`、`curl`/`wget`/`xh`、Python `http.client`/`urllib`/`requests`、WASI 0.3 插件）与 **Wasm-Linux Backend** 的 Guest IPv4 网络（SLiRP NAT）；在 **Native OS Backend** 下，`allowNetwork: false` 直接在 OS 级禁用联网（Linux `--unshare-net`、macOS Seatbelt 禁止网络、Windows AppContainer 不授予 `internetClient` 能力）。
+- 判定优先级（高到低）：`allowNetwork == false` → `denyDomains`/`denyCidrs` → `allowDomains`/`allowCidrs` → `blockPrivateNetworks` → `defaultDeny`。
+- 向 `nanocell_session_set_network_policy` 传 `policy_json_len == 0` 返回 `NANOCELL_ERR_INVALID_ARG`；传 `"{}"` 重置为默认策略。
 
-**匹配语法与优先级**：
-- **域名模式**：大小写不敏感，忽略末尾 `.`。精确域名（`"example.com"`）仅匹配该主机；以 `*.` 或 `.` 开头（`"*.example.com"` / `".example.com"`）同时匹配根域名及其任意子域名。
-- **CIDR 格式**：支持 IPv4/IPv6 CIDR（`"192.0.2.0/24"`、`"2001:db8::/32"`）或裸 IP（`"10.0.0.1"` 等价于 `/32`，`"2001:db8::1"` 等价于 `/128`）。
-- **判定优先级（从高到低）**：`allowNetwork == false`（拒绝）→ `denyDomains` / `denyCidrs`（拒绝）→ `allowDomains` / `allowCidrs`（放行）→ `blockPrivateNetworks`（拦截私网/保留 IP）→ `defaultDeny`（未命中白名单即拒绝）。
-- **空切片行为**：与 `nanocell_session_set_fs_policy` 不同，`nanocell_session_set_network_policy` 传 `policy_json_len == 0` 会返回 `NANOCELL_ERR_INVALID_ARG`；如需重置为默认策略请传入 `"{}"`。
+### 4.5 `OsSandboxConfig`（`SessionConfig.os`）、`OsControlRequest` 与 `OsSandboxStatus`（`nanocell_session_os_control`）
 
-### 4.5 `SessionExecRequest` 与 `NanocellExecOutput.meta_json`
+```json
+{
+  "enabled": true,
+  "backend": "wasm-os",
+  "mountPath": "/work",
+  "cacheDir": null,
+  "dataDir": null,
+  "wasmOs": {
+    "distro": "debian",
+    "memoryMib": 256,
+    "cpus": 1,
+    "jit": true,
+    "persist": true,
+    "bundlePath": null,
+    "distroPath": null,
+    "distroCacheDir": null,
+    "artifactBaseUrl": null,
+    "offline": false,
+    "network": true
+  },
+  "native": {
+    "driver": "auto",
+    "hostWorkDir": null,
+    "network": true,
+    "extraReadOnlyPaths": [],
+    "extraWritablePaths": [],
+    "denyPaths": [],
+    "bwrapBinary": null,
+    "seatbeltBinary": null,
+    "maxProcesses": 64,
+    "memoryLimitBytes": null
+  }
+}
+```
+
+- **`backend`**：
+  - `"wasm-os"`（默认）：可移植纯 Rust **Wasm-Linux Backend**，在 Wasmtime 51 上运行完整 Linux 微虚拟机（`unkernel`），默认开启 Cranelift Guest JIT（`jit: true`），通过 9P2000.L 直连 Nanocell `SharedVfs`/`PolicyVfs`、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 稀疏盘持久化（`persist`）以及 vsock `kwbox cmd` 宿主命令桥接。外部 `unkernel.wasm`（GPL-2.0-only）与 Linux rootfs 镜像绝不静态打包进 MIT 发布二进制，支持通过 `bundlePath`/`distroPath`（`offline: true`）本地加载，或按需下载并校验 SHA-256 缓存至 `<cacheDir>/os-images`。
+  - `"native"`：宿主进程级 **Native OS Backend** —— Linux `bwrap`、macOS `seatbelt`（`/usr/bin/sandbox-exec`）或零驱动用户态 Windows `AppContainer` + `Job Object` + NTFS ACL（无需管理员权限或内核驱动签名）。
+  - `"auto"`：Linux/macOS 优先选择 `native`（不可用时回退 `wasm-os`），Windows 默认选择 `wasm-os` 以保持 POSIX/Linux 脚本跨平台一致。
+- **POSIX 自动路由保护**：仅当实际解析的 OS 后端兼容 POSIX（`wasm-os`、`bwrap`、`seatbelt`）时才启用 Core → OS 自动路由与失败升级；Windows `AppContainer`（`driver: "appcontainer"`）仅承接显式 `runtime: "os"` / `#!os` 执行，绝不误拦截 POSIX Bash/JS/Python 脚本。
+- **`nanocell_session_os_control` 响应（`OsSandboxStatus`）**：
+
+```json
+{
+  "enabled": true,
+  "available": true,
+  "backend": "wasm-os",
+  "booted": true,
+  "distro": "debian",
+  "jit": {
+    "enabled": true,
+    "compiled": 42,
+    "live": 38,
+    "maxLive": 38,
+    "freed": 4,
+    "failed": 0,
+    "compileMs": 148.2
+  }
+}
+```
+
+### 4.6 `SessionExecRequest` 与 `NanocellExecOutput.meta_json`
 
 **请求载荷（`req_json`）**：
-- `code`、`runtime`（`"auto" | "ts" | "js" | "py" | "bash"`，省略或传 `null` 默认为 `"auto"`；传入未知取值或未知字段如旧 `"tier"` 返回 `NANOCELL_ERR_INVALID_ARG`）、`args`（透传至 Bash 位置参数 `$1..$N` 及 QuickJS/Monty `argv`）、`cwd`、`env`、`filename`
+- `code`、`runtime`（`"auto" | "ts" | "js" | "py" | "bash" | "os"`，省略或传 `null` 默认为 `"auto"`；未知取值或未知字段返回 `NANOCELL_ERR_INVALID_ARG`）、`args`（`string[]`）、`cwd`、`env`、`filename`
 - `timeoutMs`（`0` 表示禁用超时，缺省默认 `60000`）、`memoryLimitBytes`、`maxOutputBytes`、`maxOpenHandles`
-- `atomic`、`rollbackOnNonZeroExit`、`captureOutput`（默认 `true`；纯流式消费时可设 `false` 避免双重缓冲）
-- `fsPolicyOverride`（可选 `FsPolicyConfig`，格式见 §4.3，仅对本次执行生效的零拷贝策略覆盖）
-- `networkPolicyOverride`（可选 `NetworkPolicy`，格式见 §4.4，仅对本次执行生效）
+- `atomic`、`rollbackOnNonZeroExit`、`captureOutput`（默认 `true`；纯流式消费时可设 `false`）
+- `fallbackToOs`（默认 `true`；控制启用 POSIX OS Sandbox 时是否允许自动路由与升级）
+- `fsPolicyOverride`（可选 `FsPolicyConfig`，仅对本次执行生效的零拷贝策略覆盖）
+- `networkPolicyOverride`（可选 `NetworkPolicy`，仅对本次执行生效）
 - `quickjs`：`{ maxStackSizeBytes?, wrapAsyncIife? }`
 - `monty`：`{ maxRecursionDepth?, inputsJson? }`
 
 **结果元数据（`out_result.meta_json`）**：
-- `runtime`（`"ts" | "js" | "py" | "bash"`）、`exitCode`、`valueJson`、`error`
+- `runtime`（`"ts" | "js" | "py" | "bash" | "os"`）、`exitCode`、`valueJson`、`error`
 - `stdoutTruncated`、`stderrTruncated`、`timedOut`、`aborted`、`durationMs`
 - `peakOpenHandles`、`leakedHandlesAfterTeardown`
 - `networkBlockedCount`、`networkBlockedTargets`
-- `escalationHint`（可选的结构化 **Core Sandbox** → **OS Sandbox** 升级诊断提示，如 `"command-not-found"`、`"interpreter-unsupported"`、`"tool-unsupported"`、`"quickjs-unsupported"`、`"monty-unsupported"`）
+- `escalationHint`（可选结构化 Core → OS 升级诊断提示）
+- `escalatedFrom`（自动升级至 **OS Sandbox** 时记录来源运行时 `"bash" | "ts" | "js" | "py"`）
+- `signal`（可选，**OS Sandbox** 内进程被信号终止时的 POSIX 信号编号）
 
-### 4.6 `MountSpec`（`nanocell_session_mount` 与 `SessionConfig.mounts[]`）
+### 4.7 `MountSpec`（`nanocell_session_mount` 与 `SessionConfig.mounts[]`）
 
 | `kind` | 必填字段 | 可选字段 | 行为说明 |
 | :--- | :--- | :--- | :--- |
 | `"host"` | `hostDir`、`guestPath` | `mode`（默认 `"cow"`，可选 `"ro"`）、`upperDbFilename`、`quota`、`validateWindowsFilenames` | 挂载 **Host Mount**；仅 `cow` 模式支持 **Overlay** diff/commit/discard |
-| `"memory"` | `guestPath` | `quota`、`excludeFromDiff`（默认 `false`） | 挂载临时 **Memory Mount**（继承会话 `quota`，带配额时使用内存 SQLite，否则使用 `MemoryVfs`；`excludeFromDiff: true` 时按 `tmpfs` 语义排除出 `snapshot_diff`，仍参与 `snapshot_rollback`） |
-| `"alias"` | `guestPath`、`targetGuestPath` | — | 挂载 **Alias Mount**，零拷贝共享同一底层 **Host Mount** 实例（拒绝自别名；排除在事务/快照/Diff/修订追踪/GC 之外；卸载或替换源挂载前须先卸载别名） |
+| `"memory"` | `guestPath` | `quota`、`excludeFromDiff`（默认 `false`） | 挂载临时 **Memory Mount**（继承会话 `quota`；`excludeFromDiff: true` 为 `tmpfs` 语义） |
+| `"alias"` | `guestPath`、`targetGuestPath` | — | 挂载 **Alias Mount**，零拷贝共享同一底层 **Host Mount** 实例 |
 | `"virtualFiles"` | `guestPath`、`files`（`Record<relPath, string>`） | `mode`（默认 `0o644`） | 挂载只读 **Virtual Mount**，排除在快照、Diff、修订追踪与 GC 之外 |
-| `"virtualHostDir"` | `guestPath`、`hostDir` | — | 将宿主机目录以只读 **Virtual Mount** 形式挂载（如 `/usr/lib/nanocell/ext/*` 外部标准库扩展），排除在快照、Diff、修订追踪与 GC 之外 |
+| `"virtualHostDir"` | `guestPath`、`hostDir` | — | 将宿主机目录以只读 **Virtual Mount** 形式挂载（如 `/usr/lib/nanocell/ext/*`） |
 
 保留路径（`"/"`、`"/dev"`、`"/dev/*"`）一律拒绝并返回 `NANOCELL_ERR_INVALID_ARG`。
 
-### 4.7 `StagedToolSpec` 与 `StagedInvocation`（`nanocell_session_staged_*`）
-
-**`StagedToolSpec`**（`nanocell_session_staged_set_tools` 中 `specs` 数组元素）：
+### 4.8 `StagedToolSpec` 与 `StagedInvocation`（`nanocell_session_staged_*`）
 
 ```json
 {
@@ -491,9 +527,7 @@ typedef void (*NanocellCliCallback)(
 - 传给 `NanocellStagedCallback` 的 `StagedInvocation` JSON：
   `{ "tool": string, "stagingDir": string, "stagedArgs": object, "inputMappings": Record<vfsPath, hostPath>, "outputMappings": Record<vfsPath, hostPath>, "timeoutMs": uint64 }`。
 
-### 4.8 `SessionAuditEvent`（`NanocellAuditCallback`）
-
-每条审计回调事件均为以 `"kind"` 区分的 UTF-8 camelCase JSON 对象（均包含毫秒级 Unix 时间戳 `"ts"`）：
+### 4.9 `SessionAuditEvent`（`NanocellAuditCallback`）
 
 | `kind` | 字段列表 |
 | :--- | :--- |
@@ -508,10 +542,12 @@ typedef void (*NanocellCliCallback)(
 | `"mount.unmounted"` | `ts`、`guestPath` |
 | `"network.blocked"` | `ts`、`runtime`、`count`、`targets` |
 
-### 4.9 VFS、快照与 Overlay 返回值 JSON 结构
+### 4.10 VFS、快照、Overlay 与工具返回值 JSON 结构
 
 | 类型 | 对应接口 | 精确 JSON 字段 |
 | :--- | :--- | :--- |
+| `RuntimeStats` | `runtime_stats` | `{ "totalMemoryLimitBytes", "defaultMemoryLimitBytes", "memoryUsedBytes" }` |
+| `OsSandboxStatus` | `session_os_control` | `{ "enabled", "available", "backend"?, "driver"?, "booted", "distro"?, "jit"? }` |
 | `VfsStat` | `vfs_stat` | `{ "ino", "type": "file"\|"dir"\|"symlink", "mode", "size", "uid", "gid", "nlink", "atimeMs", "mtimeMs", "ctimeMs", "rev" }` |
 | `VfsDirent` | `vfs_list_dir` | `{ "name", "type": "file"\|"dir"\|"symlink", "ino" }` |
 | `VfsChange` | `vfs_changes_since` | `{ "rev", "path", "op": "create"\|"modify"\|"delete"\|"chmod"\|"rename", "type": "file"\|"dir"\|"symlink", "mtimeMs" }` |
@@ -520,6 +556,7 @@ typedef void (*NanocellCliCallback)(
 | `CommitResult` | `overlay_commit` | `{ "added", "modified", "deleted" }` |
 | `GcResult` | `vfs_gc` | `{ "removedBlobs", "freedBytes" }` |
 | `AotLoadStats` | `runtime_register_wasip3_{file,bytes}` | `{ "name", "wasmBytes", "cwasmBytes", "cacheHit", "compileMs", "loadMs" }` |
+| `WitPtcRegisterResult` | `session_ptc_register_wasip3_{file,bytes}` | `{ "tools": PtcToolSpec[], "stats": AotLoadStats }` |
 | `PtcUsageSnapshot` | `ptc_inspect`（`usageSnapshot`）、`ptc_restore_usage` | `{ "seq", "entries": Record<catalogKey, { "totalCalls", "recentEma", "lastSeq" }> }` |
 
 ---
@@ -528,7 +565,7 @@ typedef void (*NanocellCliCallback)(
 
 - **多会话并发**：多个 `NanocellSessionHandle` 可在多线程下安全共享同一个 `NanocellRuntimeHandle`。
 - **回调重入安全**：执行 `nanocell_session_exec` 期间，引擎仅在单次底层文件调用时短暂加锁 `vfs`，**在触发宿主 PTC、Staged 或 Shell Command 回调时绝不持有 `vfs` 或 `mount_root` 锁**。宿主可在回调线程内部直接重入调用 `nanocell_session_mount`、`nanocell_session_unmount`、`nanocell_session_list_mounts` 或 `nanocell_session_vfs_*`，零死锁风险。
-- **推荐的动态审批挂载范式**：宿主若需允许 Agent 按需申请访问宿主机目录，可自行注册 **PTC Tool**（供 QuickJS/Monty 调用）和/或 **Shell Command**（供 Bash 调用），并定义业务友好的参数结构（例如逻辑项目名而非暴露宿主机绝对路径）。宿主审批通过后在回调中直接调用 `nanocell_session_mount`（默认拒绝策略下可同步调用 `nanocell_session_set_fs_policy` 放行），同一条脚本的后续语句将立即看到新挂载的目录与最新策略。
+- **推荐的动态审批挂载范式**：宿主若需允许 Agent 按需申请访问宿主机目录，可自行注册 **PTC Tool**（供 QuickJS/Monty 调用）和/或 **Shell Command**（供 Bash 及 **Wasm-Linux Backend** 调用），并定义业务友好的参数结构（例如逻辑项目名而非暴露宿主机绝对路径）。宿主审批通过后在回调中直接调用 `nanocell_session_mount`（默认拒绝策略下可同步调用 `nanocell_session_set_fs_policy` 放行），同一条脚本的后续语句将立即看到新挂载的目录与最新策略。
 
 ---
 
@@ -536,14 +573,14 @@ typedef void (*NanocellCliCallback)(
 
 从 `@nanocell/core` 迁移或编写多语言宿主封装时，请注意以下有意差异：
 
-| 能力 | TypeScript SDK（`@nanocell/core`） | C-ABI FFI v3（`nanocell-ffi`） | 设计理由 |
+| 能力 | TypeScript SDK（`@nanocell/core`） | C-ABI FFI v4（`nanocell-ffi`） | 设计理由 |
 | :--- | :--- | :--- | :--- |
-| **OS Sandbox** 外层沙箱 | 内置 `os` 路由至 `@nanocell/runtime-wasm-os`、`NativeOsSandboxRuntime` 或 `DockerRuntime` | 仅提供纯 Rust **Core Sandbox**（`ts`/`js`/`py`/`bash`）及结构化 `escalationHint` | 非 Node 宿主可按 `escalationHint` 自由组合外部 OS/容器沙箱（[ADR 0004](./adr/0004-core-os-sandbox-model-and-ffi-v3.md)） |
+| **OS Sandbox** 外层沙箱 | `@nanocell/runtime-wasm-os`（Node.js 24+ JSPI）、`NativeOsSandboxRuntime`（Unix）、`DockerRuntime` | 纯 Rust `crates/nanocell-os`（基于 Wasmtime 51 + Cranelift JIT 的 `wasm-os`，以及支持 `bwrap`/`seatbelt`/Windows `AppContainer` 的 `native`） | 零 Node.js 依赖、跨平台 Linux 与零驱动 Windows 原生隔离；显式 Docker 边车仍由宿主按需组合（[ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)） |
 | 独立 VFS 句柄 | 额外导出独立 `NativeVfs`、`OverlayVfs`、`MountVfs` | 仅以 `NanocellSessionHandle` 为唯一聚合根 | 消除跨 FFI 借用悬挂与异构 GC 析构序风险（[ADR 0001](./adr/0001-session-centric-ffi-aggregate.md)） |
 | 策略隔离视图 | `cell.withPolicy(policy)` 返回 `NanocellPolicyView` 对象 | `nanocell_session_set_fs_policy` + `SessionExecRequest.fsPolicyOverride` | 维持扁平句柄拓扑，同时支持同 Session 并发执行不同策略（[ADR 0003](./adr/0003-policy-override-over-view-handles.md)） |
 | Overlay 目标选择 | 省略 `guestPath` 时隐式回退至 `primary_mount` | 强制显式传入 `guest_path`，且拒绝非 `cow` 挂载 | 避免多挂载场景下误写回或静默空提交 |
-| 沙箱动态申请挂载 | 内置 `onMountRequest`、`nanocell-mount`、`ptc.requestMount` | 由宿主用 `session_mount` + PTC / Shell Command 回调自由组合 | 解耦底层机制与宿主审批交互，避免向沙箱暴露宿主机真实路径格式 |
-| 自定义 `/dev/*` 设备 | 提供 `cell.registerDevice(path, spec)` 回调桥 | 内置标准 POSIX `/dev/*` + `devices.randomSeed` + `/dev/*` 策略拦截（`customDevices: false`） | 避免 v3 阶段引入有状态的跨语言设备描述符表，同时保留向后兼容的增量扩展点 |
+| 沙箱动态申请挂载 | 内置 `mountApproval`、`nanocell-mount`、`ptc.requestMount` | 由宿主用 `session_mount` + PTC / Shell Command 回调自由组合 | 解耦底层机制与宿主审批交互，避免向沙箱暴露宿主机真实路径格式 |
+| 自定义 `/dev/*` 设备 | 提供 `devices` 回调桥 | 内置标准 POSIX `/dev/*` + `devices.randomSeed` + `/dev/*` 策略拦截（`customDevices: false`） | 避免引入有状态的跨语言设备描述符表，同时保留向后兼容的增量扩展点 |
 | 底层 Inode 句柄 | `@nanocell/native` 暴露 `openInode` 等方法 | 不暴露 | 仅服务内部 WASI/9p 驱动，宿主侧已有完整路径分片读写 |
 | 命名沙箱持久化目录 | `sandbox-store.ts`（`~/.local/share/nanocell/sandboxes`） | 留给宿主或上层 SDK 管理 | 属于应用层目录约定，非沙箱内核原语 |
 | Staged External Tools | TS SDK 暂未暴露 | 原生提供（`nanocell_session_staged_*`） | Rust 内置的重型外部宿主程序暂存导出与原子回写桥接 |

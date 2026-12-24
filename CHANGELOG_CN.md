@@ -8,6 +8,11 @@
 
 ### BREAKINGCHANGE:
 
+- **BREAKINGCHANGE: 将 `crates/nanocell-ffi` 从 C-ABI v3 升级至 C-ABI v4（`NANOCELL_FFI_ABI_VERSION = 4`，共 70 个导出符号），全面接入纯 Rust OS Sandbox 并对齐核心库能力**：
+  - 将 `NANOCELL_FFI_ABI_VERSION` 由 `3` 升级为 `4`，以 `docs/ffi-abi-v4{,.zh-CN}.md` 替代 `docs/ffi-abi-v3{,.zh-CN}.md`。校验 `nanocell_ffi_abi_version()` 的外部语言绑定需同步更新期望版本号为 `4`。
+  - `nanocell_session_exec` 现将 `"runtime": "os"` 视为合法运行时：当 `SessionConfig.os` 未启用或后端不可用时，请求 `"os"`（或 `#!os`）将返回 `NANOCELL_ERR_NOT_SUPPORTED`（结构化错误码 `OS_SANDBOX_UNAVAILABLE`），而非先前的 `NANOCELL_ERR_INVALID_ARG`。
+  - 新增 4 个导出符号（`nanocell_runtime_stats`、`nanocell_session_os_control`、`nanocell_session_ptc_register_wasip3_file`、`nanocell_session_ptc_register_wasip3_bytes`），扩展 `nanocell_ffi_capabilities_json`（`runtimes` 包含 `"os"`，新增 `witPtc: true` 与 `osSandbox`），并扩展 `nanocell_session_ptc_remove_tools` 与 `nanocell_session_ptc_inspect`。
+
 - **BREAKINGCHANGE: 精简 `@nanocell/core` 的 `NanocellOptions`（30 个平铺字段收敛至 12 个），统一核心链式方法与 `.load()` 插件加载**：
   - **存储与工作区配置收敛**：`sqliteFilename` 重命名为 `sqlite`；`hostDir`、`hostDirMode`、`hostDirRo`、`overlayDbFilename` 合并为 `hostDir?: string | { dir, mode?, ro?, upperDb? }`。
   - **资源上限、挂载审批与底层注入分组**：`quota`、`maxOpenHandles`、`maxOutputBytes`、`maxConcurrentPtc`、`maxPtcBinaryInputBytes` 归入 `limits?: { ... }`；`onMountRequest`、`registerMountCommand`、`registerMountPtc` 合并为 `mountApproval?: MountRequestHandler | { handler, cli?, ptc? }`；`vfs`、`nativeEngine`、`registerShellInterpreters`（现为 `shellInterpreters`）、`devices`、`deviceOptions`、`onAudit` 归入 `runtime?: { ... }`。
@@ -15,6 +20,13 @@
   - **可选包/插件加载与 Style 1 `cell.os` 命名空间**：插件加载统一收敛至 `cell.load(office(...), typst(), toolbox(...))`、`createNanocell({ plugins: [...] })` 与 `cell.plugins.*`；将 `cell.osAvailable`、`cell.osBooted`、`cell.getOsSandbox()`、`cell.execLinux(...)` 统一收口至 `cell.os` 命名空间（`cell.os.available`、`cell.os.booted`、`cell.os.runtime()`、`cell.os.exec(...)`）。
 
 ### Added
+
+- **纯 Rust OS Sandbox（`crates/nanocell-os`）、`nanocell-core` 深度集成与 C-ABI v4 核心能力对齐（`crates/nanocell-os`、`crates/nanocell-core`、`crates/nanocell-ffi`）**：
+  - 新增 `crates/nanocell-os`，默认启用两套纯 Rust OS Sandbox 后端（`wasm-os` 与 `native`）：
+    - **Wasm-Linux 后端（`wasm-os`）**：基于仓库唯一 `wasmtime 51` 运行时直接承载 `unkernel` Linux 微虚拟机，默认开启 Cranelift Guest JIT（`jit: true`），零 Node.js / JSPI 依赖；通过 9P2000.L 直连 `SharedVfs`/`PolicyVfs`、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 4 KiB 稀疏数据盘持久化、vsock `kwbox cmd` 宿主命令桥接，并采用外部按需 SHA-256 加载机制（绝不将 GPL-2.0 `unkernel.wasm` 打包进 MIT 发布二进制）。
+    - **Native OS 后端（`native`）**：支持 Linux `bwrap`、macOS `seatbelt` 及零驱动用户态 Windows `AppContainer` + `Job Object` + NTFS ACL 隔离（无需管理员权限或内核驱动签名），配合增量 VFS 暂存同步与 `atomic` 快照回滚。
+  - 将 `nanocell-os` 懒加载集成至 `crates/nanocell-core`（`SessionConfig.os`、`ExecRuntime::Os`、`SessionExecRequest.fallback_to_os`、`NanocellSession::os_status` / `os_control` / `os_control_async`、`SessionExecMeta.escalated_from` / `signal`、`CoreError::os_unavailable` -> `OS_SANDBOX_UNAVAILABLE`），实现 POSIX-only 自动路由与升级前快照回滚（确保 Windows `AppContainer` 不劫持 Linux 脚本）。
+  - 全面对齐纯 Rust `nanocell-core` 与 C-ABI v4 `nanocell-ffi`（70 个导出符号）：补齐 `RuntimeConfig.totalMemoryLimitBytes` 与 `nanocell_runtime_stats`、`SessionConfig.env` 与 `timezone`、`nanocell_session_os_control`（`status`/`boot`/`stop`/`warmup`）、`nanocell_session_ptc_register_wasip3_{file,bytes}`、`nanocell_session_ptc_remove_tools` 的 WIT PTC 卸载字段（`witComponents`/`witNamespaces`/`clearAll`）以及 `nanocell_session_ptc_inspect` 全部 12 种查询动作（含 `full`、`includePreset`、`searchToolSchema`）。
 
 - **统一跨平台宿主存储目录规范（`NanocellStoragePaths`）、`NANOCELL_CACHE_DIR` 修复与用户自定义配置（`crates/nanocell-engine`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`、`@nanocell/runtime-wasm-os`）**：
   - 在 `@nanocell/core` 新增 `NanocellStoragePaths`（`configDir`、`dataDir`、`stateDir`、`cacheDir`）、`NanocellStorageInput`（支持逐项覆写或单根目录 `{ rootDir }`）、`resolveNanocellStorage()`、`mergeNanocellStorageInputs()` 及派生路径辅助函数（`getNanocellAotCacheDir`、`getNanocellOsDataDir`、`getNanocellOsImageCacheDir`、`getNanocellToolboxesDir`），并在 `@nanocell/native` / `@nanocell/core` 导出 `getSharedNativeEngineOptions()`。

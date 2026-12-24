@@ -82,7 +82,7 @@ jobs:
             node scripts/fetch-toolbox.mjs --suite all --track "$MINOR_TRACK" --fallback-previous
           fi
 
-      - name: Verify C-ABI v3 header, all WASI toolboxes & CHANGELOG (EN/CN)
+      - name: Verify C-ABI v4 header, all WASI toolboxes & CHANGELOG (EN/CN)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
