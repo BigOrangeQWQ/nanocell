@@ -41,8 +41,9 @@ use nanocell_vfs::{
 };
 
 use self::os_bridge::{
-    SessionOsManager, build_os_shell_command, collect_os_extra_mounts, is_missing_in_os_sandbox,
-    strip_leading_os_directive, uses_esm_syntax, with_posix_default_path,
+    SessionOsManager, build_escalated_js_command, build_escalated_py_command,
+    build_os_shell_command, collect_os_extra_mounts, is_missing_in_os_sandbox,
+    strip_leading_os_directive, translate_os_cwd, with_posix_default_path,
 };
 
 use crate::audit::{SessionAuditEvent, SessionAuditSink, SharedAuditSink};
@@ -126,12 +127,17 @@ impl NanocellRuntime {
             .build()
             .map_err(|e| CoreError::runtime(format!("failed to build Tokio runtime: {e}")))?;
 
-        let total_mem = config.total_memory_limit_bytes.unwrap_or_else(|| {
-            nanocell_engine::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES
-                .max(config.default_memory_limit_bytes.unwrap_or(0))
-        });
+        const MIN_MEM_BYTES: usize = 64 * 1024;
+        let total_mem = config
+            .total_memory_limit_bytes
+            .unwrap_or_else(|| {
+                nanocell_engine::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES
+                    .max(config.default_memory_limit_bytes.unwrap_or(0))
+            })
+            .max(MIN_MEM_BYTES);
         let default_mem = config
             .default_memory_limit_bytes
+            .map(|m| m.clamp(MIN_MEM_BYTES, total_mem))
             .unwrap_or_else(|| nanocell_engine::derive_per_store_memory_limit(total_mem));
 
         let mut engine_opts = EngineOptions {
@@ -657,37 +663,20 @@ impl NanocellSession {
         };
         let extra_mounts = self.collect_extra_os_mounts();
         let action = req.action;
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // Avoid blocking a Tokio runtime thread or nesting `block_on` during artifact fetch.
-            std::thread::spawn(move || mgr.control_blocking(action, extra_mounts))
-                .join()
-                .map_err(|_| CoreError::runtime("OS Sandbox control worker thread panicked"))?
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let run = || {
+                std::thread::spawn(move || mgr.control_blocking(action, extra_mounts))
+                    .join()
+                    .map_err(|_| CoreError::runtime("OS Sandbox control worker thread panicked"))?
+            };
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(run)
+            } else {
+                run()
+            }
         } else {
             mgr.control_blocking(action, extra_mounts)
         }
-    }
-
-    /// Async counterpart to [`Self::os_control`] running blocking lifecycle operations on the
-    /// runtime's blocking thread pool.
-    pub async fn os_control_async(&self, req: OsControlRequest) -> CoreResult<OsSandboxStatus> {
-        if req.action == OsControlAction::Status {
-            return Ok(self.os_status());
-        }
-        let Some(mgr) = self.os_manager.as_ref().map(Arc::clone) else {
-            return match req.action {
-                OsControlAction::Stop => Ok(SessionOsManager::disabled_status()),
-                OsControlAction::Boot | OsControlAction::Warmup => Err(CoreError::os_unavailable(
-                    "OS Sandbox is disabled for this session",
-                )),
-                OsControlAction::Status => Ok(SessionOsManager::disabled_status()),
-            };
-        };
-        let extra_mounts = self.collect_extra_os_mounts();
-        let action = req.action;
-        self.tokio_handle
-            .spawn_blocking(move || mgr.control_blocking(action, extra_mounts))
-            .await
-            .map_err(|e| CoreError::runtime(format!("OS Sandbox control task failed: {e}")))?
     }
 
     fn sync_virtual_bin(&self) -> Vec<String> {
@@ -696,6 +685,7 @@ impl NanocellSession {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let wasm_os_active = self.os_manager.as_ref().is_some_and(|m| m.is_wasm_os());
         let cfg = VirtualBinConfig {
             engine_commands: self.executor.engine().registry().list_commands(),
             host_commands: cli_cmds.clone(),
@@ -703,7 +693,7 @@ impl NanocellSession {
             register_shell_interpreters: self.register_shell_interpreters,
             enable_python: self.executor.enable_python(),
             enable_js: self.executor.enable_js(),
-            os_available: self.is_posix_os_available(),
+            os_available: wasm_os_active,
             os_distro: self
                 .os_manager
                 .as_ref()
@@ -724,6 +714,25 @@ impl NanocellSession {
 
     // ==================== Mounts & Copy-on-Write Overlays ====================
 
+    fn sync_os_extra_mounts(&self) {
+        let Some(mgr) = self.os_manager.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let extra_mounts = self.collect_extra_os_mounts();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let run = || {
+                let _ = std::thread::spawn(move || mgr.sync_extra_mounts(extra_mounts)).join();
+            };
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(run);
+            } else {
+                run();
+            }
+        } else {
+            let _ = mgr.sync_extra_mounts(extra_mounts);
+        }
+    }
+
     /// Dynamically attach a host, memory, alias, or virtual mount into this session.
     pub fn mount(&self, spec: MountSpec) -> CoreResult<MountInfo> {
         let info = self
@@ -732,6 +741,7 @@ impl NanocellSession {
         // Refresh auto read-only virtual mount rules whenever mounts change (covers both
         // adding a virtual mount and replacing an existing virtual mount with a writable mount).
         self.refresh_fs_policy_for_virtual_mounts();
+        self.sync_os_extra_mounts();
         self.audit_sink.emit(SessionAuditEvent::MountMounted {
             ts: now_ms(),
             mount_kind: info.kind.clone(),
@@ -746,6 +756,7 @@ impl NanocellSession {
     pub fn unmount(&self, guest_path: &str) -> CoreResult<()> {
         let norm = self.mounts.unmount(&self.mount_root, guest_path)?;
         self.refresh_fs_policy_for_virtual_mounts();
+        self.sync_os_extra_mounts();
         self.audit_sink.emit(SessionAuditEvent::MountUnmounted {
             ts: now_ms(),
             guest_path: norm,
@@ -795,8 +806,12 @@ impl NanocellSession {
 
     /// Hot-update the outbound network policy for subsequent executions in this session.
     pub fn set_network_policy(&self, policy: NetworkPolicy) {
+        let shared = Arc::new(policy);
         if let Ok(mut guard) = self.network_policy.write() {
-            *guard = Arc::new(policy);
+            *guard = Arc::clone(&shared);
+        }
+        if let Some(ref mgr) = self.os_manager {
+            mgr.set_network_policy(shared);
         }
     }
 
@@ -1121,11 +1136,6 @@ impl NanocellSession {
         }
     }
 
-    /// Render the progressive-disclosure `ptc.all()` catalog (`"ts"` or `"py"`).
-    pub fn ptc_render_all(&self, language: &str) -> String {
-        self.ptc_all(language, false)
-    }
-
     /// Render the concrete `ptc.list(namespace)` declarations (`"ts"` or `"py"`).
     pub fn ptc_render_namespace(&self, namespace: &str, language: &str) -> String {
         self.ptc_list(Some(namespace), language)
@@ -1313,17 +1323,21 @@ impl NanocellSession {
 
     // ==================== Execution ====================
 
-    async fn exec_in_os(&self, ctx: OsExecContext) -> CoreResult<SessionExecRawResult> {
+    async fn exec_in_os(&self, ctx: OsExecContext) -> CoreResult<(SessionExecRawResult, bool)> {
         let Some(mgr) = self.os_manager.as_ref().map(Arc::clone) else {
             return Err(CoreError::os_unavailable(
                 "OS Sandbox is disabled for this session",
             ));
         };
+        // Validate backend availability before emitting ExecStart so unavailable backends
+        // never produce an unpaired audit ExecStart event.
+        mgr.require_backend()?;
 
+        let os_cwd = translate_os_cwd(&ctx.cwd, &self.work_dir, mgr.mount_path());
         self.audit_sink.emit(SessionAuditEvent::ExecStart {
             ts: now_ms(),
             runtime: "os".to_string(),
-            cwd: ctx.cwd.clone(),
+            cwd: os_cwd.clone(),
         });
 
         let extra_mounts = self.collect_extra_os_mounts();
@@ -1335,14 +1349,22 @@ impl NanocellSession {
         let effective_policy = ctx
             .fs_policy_override
             .unwrap_or_else(|| self.current_fs_policy());
+        // Keep a small diagnostic capture when an escalated run has `capture_output: false` so
+        // `is_missing_in_os_sandbox` can still detect missing tools before discarding buffers.
+        const ESCALATION_DIAGNOSTIC_CAPTURE_BYTES: usize = 4096;
+        let need_diag_capture = ctx.escalated_from.is_some() && !ctx.capture_output;
         let os_req = OsExecRequest {
             command: ctx.command,
-            cwd: Some(ctx.cwd),
+            cwd: Some(os_cwd),
             env: ctx.env,
             stdin: ctx.stdin,
             timeout_ms: ctx.timeout_ms,
-            max_output_bytes: ctx.max_output_bytes,
-            capture_output: ctx.capture_output,
+            max_output_bytes: if need_diag_capture {
+                ESCALATION_DIAGNOSTIC_CAPTURE_BYTES
+            } else {
+                ctx.max_output_bytes
+            },
+            capture_output: ctx.capture_output || need_diag_capture,
             atomic: ctx.atomic,
             rollback_on_non_zero_exit: ctx.rollback_on_non_zero_exit,
             fs_policy: OsFsPolicy {
@@ -1362,6 +1384,9 @@ impl NanocellSession {
             .spawn_blocking(move || mgr.exec_blocking(os_req, exec_vfs, extra_mounts))
             .await
             .map_err(|e| CoreError::runtime(format!("OS Sandbox execution task failed: {e}")))??;
+
+        let missing_in_os =
+            is_missing_in_os_sandbox(out.exit_code, &out.stdout_bytes, &out.stderr_bytes);
 
         self.emit_script_exec_audit(
             "os",
@@ -1386,28 +1411,110 @@ impl NanocellSession {
             (Vec::new(), Vec::new(), false, false)
         };
 
-        Ok(SessionExecRawResult {
-            meta: SessionExecMeta {
-                runtime: "os".to_string(),
-                exit_code: out.exit_code,
-                value_json: None,
-                error: None,
-                stdout_truncated,
-                stderr_truncated,
-                timed_out: out.timed_out,
-                aborted: out.aborted,
-                duration_ms: out.duration_ms,
-                peak_open_handles: 0,
-                leaked_handles_after_teardown: 0,
-                network_blocked_count: out.network_blocked_count,
-                network_blocked_targets: out.network_blocked_targets,
-                escalation_hint: None,
-                escalated_from: ctx.escalated_from,
-                signal: out.signal,
+        Ok((
+            SessionExecRawResult {
+                meta: SessionExecMeta {
+                    runtime: "os".to_string(),
+                    exit_code: out.exit_code,
+                    value_json: None,
+                    error: None,
+                    stdout_truncated,
+                    stderr_truncated,
+                    timed_out: out.timed_out,
+                    aborted: out.aborted,
+                    duration_ms: out.duration_ms,
+                    peak_open_handles: 0,
+                    leaked_handles_after_teardown: 0,
+                    network_blocked_count: out.network_blocked_count,
+                    network_blocked_targets: out.network_blocked_targets,
+                    escalation_hint: None,
+                    escalated_from: ctx.escalated_from,
+                    signal: out.signal,
+                },
+                stdout_bytes,
+                stderr_bytes,
             },
-            stdout_bytes,
-            stderr_bytes,
-        })
+            missing_in_os,
+        ))
+    }
+
+    /// Execute an escalated workload inside the OS Sandbox with remaining-timeout accounting
+    /// and rollback protection if the OS image lacks the escalated runtime/tool.
+    async fn try_escalate_to_os(
+        &self,
+        esc_guard: &mut EscalationSnapshotGuard,
+        base: OsExecShared,
+        command: OsCommand,
+        escalated_from: &str,
+        add_posix_path: bool,
+        fallback_on_missing: bool,
+    ) -> CoreResult<Option<SessionExecRawResult>> {
+        let remaining_timeout = match base.timeout_ms {
+            Some(total_ms) => {
+                let elapsed_ms = base.exec_started.elapsed().as_millis() as u64;
+                let left = total_ms.saturating_sub(elapsed_ms);
+                if left == 0 {
+                    return Ok(None);
+                }
+                Some(left)
+            }
+            None => None,
+        };
+
+        if fallback_on_missing {
+            // Roll back partial Core mutations before running OS, while keeping the snapshot
+            // alive so we can also clean up partial OS writes if we end up falling back.
+            esc_guard.rollback_keep();
+        } else {
+            esc_guard.rollback_and_delete();
+        }
+
+        let env = if add_posix_path {
+            with_posix_default_path(base.env)
+        } else {
+            base.env
+        };
+
+        let ctx = OsExecContext {
+            command,
+            cwd: base.cwd,
+            env,
+            stdin: base.stdin,
+            timeout_ms: remaining_timeout,
+            max_output_bytes: base.max_output_bytes,
+            capture_output: base.capture_output,
+            atomic: base.atomic,
+            rollback_on_non_zero_exit: base.rollback_on_non_zero_exit,
+            fs_policy_override: base.fs_policy_override,
+            exec_vfs: base.exec_vfs,
+            network_policy: base.network_policy,
+            abort_flag: base.abort_flag,
+            on_stdout_chunk: base.on_stdout_chunk,
+            on_stderr_chunk: base.on_stderr_chunk,
+            cli_handler: base.cli_handler,
+            escalated_from: Some(escalated_from.to_string()),
+        };
+
+        match self.exec_in_os(ctx).await {
+            Ok((os_res, missing_in_os)) if !(fallback_on_missing && missing_in_os) => {
+                esc_guard.delete();
+                Ok(Some(os_res))
+            }
+            Ok(_) => {
+                esc_guard.rollback_and_delete();
+                Ok(None)
+            }
+            Err(e) if fallback_on_missing && is_spawn_not_found_error(&e) => {
+                esc_guard.rollback_and_delete();
+                Ok(None)
+            }
+            Err(e) => {
+                if fallback_on_missing {
+                    esc_guard.rollback_and_delete();
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Execute code or a shell script returning raw binary-safe stdout/stderr buffers and
@@ -1420,6 +1527,7 @@ impl NanocellSession {
         on_stdout_chunk: Option<OutputChunkCallback>,
         on_stderr_chunk: Option<OutputChunkCallback>,
     ) -> CoreResult<SessionExecRawResult> {
+        let exec_started = Instant::now();
         let cwd = match req.cwd.as_deref() {
             Some(c) => resolve_vfs_path(&self.work_dir, c)
                 .map_err(|e| CoreError::invalid_arg(format!("invalid cwd '{c}': {e}")))?,
@@ -1480,19 +1588,22 @@ impl NanocellSession {
             exec_cancel.clone(),
         );
         let cli_handler = self.build_audited_cli_handler();
-        let mut exec_env = self.default_env.clone();
-        exec_env
-            .entry("HOME".to_string())
-            .or_insert_with(|| self.home_dir.clone());
-        exec_env
-            .entry("TMPDIR".to_string())
-            .or_insert_with(|| "/tmp".to_string());
+        // Keep OS env free of Core virtual HOME/TMPDIR defaults so guest Linux/native hosts
+        // preserve their own home and temp directories unless explicitly set by the caller.
+        let mut os_env = self.default_env.clone();
         if let Some(ref tz) = self.timezone {
-            exec_env.insert("TZ".to_string(), tz.clone());
+            os_env.insert("TZ".to_string(), tz.clone());
         }
         for (k, v) in req.env {
-            exec_env.insert(k, v);
+            os_env.insert(k, v);
         }
+        let mut core_env = os_env.clone();
+        core_env
+            .entry("HOME".to_string())
+            .or_insert_with(|| self.home_dir.clone());
+        core_env
+            .entry("TMPDIR".to_string())
+            .or_insert_with(|| "/tmp".to_string());
 
         match req.runtime {
             ExecRuntime::Os => {
@@ -1503,7 +1614,7 @@ impl NanocellSession {
                     .exec_in_os(OsExecContext {
                         command,
                         cwd,
-                        env: exec_env,
+                        env: os_env,
                         stdin: stdin_bytes,
                         timeout_ms: effective_timeout_ms,
                         max_output_bytes: max_output,
@@ -1519,27 +1630,28 @@ impl NanocellSession {
                         cli_handler,
                         escalated_from: None,
                     })
-                    .await;
+                    .await
+                    .map(|(r, _)| r);
                 exec_cancel.cancel();
                 res
             }
             ExecRuntime::Ts | ExecRuntime::Js => {
-                let lang = if req.runtime == ExecRuntime::Ts {
-                    "ts"
-                } else {
-                    "js"
-                };
+                let is_ts = req.runtime == ExecRuntime::Ts;
+                let lang = if is_ts { "ts" } else { "js" };
                 self.audit_sink.emit(SessionAuditEvent::ExecStart {
                     ts: now_ms(),
                     runtime: lang.to_string(),
                     cwd: cwd.clone(),
                 });
                 let allow_fallback = req.fallback_to_os && self.is_posix_os_available();
+                let filename = req.filename.unwrap_or_else(|| format!("main.{lang}"));
                 let os_backup = if allow_fallback {
                     Some((
                         req.code.clone(),
+                        filename.clone(),
+                        req.args.clone(),
                         cwd.clone(),
-                        exec_env.clone(),
+                        os_env,
                         stdin_bytes.clone(),
                     ))
                 } else {
@@ -1548,7 +1660,6 @@ impl NanocellSession {
                 let mut esc_guard =
                     EscalationSnapshotGuard::enter(&self.mount_root, allow_fallback)?;
 
-                let filename = req.filename.unwrap_or_else(|| format!("main.{lang}"));
                 let mut argv = Vec::with_capacity(1 + req.args.len());
                 argv.push(filename.clone());
                 argv.extend(req.args);
@@ -1565,7 +1676,7 @@ impl NanocellSession {
                             language: lang.to_string(),
                             cwd,
                             filename,
-                            env: exec_env,
+                            env: core_env,
                             stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
                             argv,
                             ptc_tool_names: ptc_names,
@@ -1622,57 +1733,35 @@ impl NanocellSession {
                     && !res.timed_out
                     && !res.aborted
                     && res.escalation_hint == Some(EscalationHint::QuickjsUnsupported)
-                    && let Some((code_os, cwd_os, env_os, stdin_os)) = os_backup
+                    && let Some((code_os, filename_os, args_os, cwd_os, env_os, stdin_os)) =
+                        os_backup
                 {
-                    esc_guard.rollback_and_delete();
-                    let command = if uses_esm_syntax(&code_os) {
-                        OsCommand::Argv(vec![
-                            "node".to_string(),
-                            "--input-type=module".to_string(),
-                            "-e".to_string(),
-                            code_os,
-                        ])
-                    } else {
-                        OsCommand::Argv(vec!["node".to_string(), "-e".to_string(), code_os])
+                    let command =
+                        build_escalated_js_command(&code_os, &filename_os, is_ts, &args_os);
+                    let shared = OsExecShared {
+                        cwd: cwd_os,
+                        env: env_os,
+                        stdin: stdin_os,
+                        timeout_ms: effective_timeout_ms,
+                        exec_started,
+                        max_output_bytes: max_output,
+                        capture_output,
+                        atomic: req.atomic,
+                        rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                        fs_policy_override,
+                        exec_vfs,
+                        network_policy: net_policy,
+                        abort_flag: effective_abort.script.flag(),
+                        on_stdout_chunk,
+                        on_stderr_chunk,
+                        cli_handler,
                     };
-                    match self
-                        .exec_in_os(OsExecContext {
-                            command,
-                            cwd: cwd_os,
-                            env: with_posix_default_path(env_os),
-                            stdin: stdin_os,
-                            timeout_ms: effective_timeout_ms,
-                            max_output_bytes: max_output,
-                            capture_output,
-                            atomic: req.atomic,
-                            rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
-                            fs_policy_override,
-                            exec_vfs,
-                            network_policy: net_policy,
-                            abort_flag: effective_abort.script.flag(),
-                            on_stdout_chunk,
-                            on_stderr_chunk,
-                            cli_handler,
-                            escalated_from: Some(lang.to_string()),
-                        })
-                        .await
+                    if let Some(os_res) = self
+                        .try_escalate_to_os(&mut esc_guard, shared, command, lang, true, true)
+                        .await?
                     {
-                        Ok(os_res)
-                            if !is_missing_in_os_sandbox(
-                                os_res.meta.exit_code,
-                                &os_res.stdout_bytes,
-                                &os_res.stderr_bytes,
-                            ) =>
-                        {
-                            exec_cancel.cancel();
-                            return Ok(os_res);
-                        }
-                        Ok(_) => {}
-                        Err(e) if is_spawn_not_found_error(&e) => {}
-                        Err(e) => {
-                            exec_cancel.cancel();
-                            return Err(e);
-                        }
+                        exec_cancel.cancel();
+                        return Ok(os_res);
                     }
                 }
 
@@ -1721,8 +1810,9 @@ impl NanocellSession {
                 let os_backup = if allow_fallback {
                     Some((
                         req.code.clone(),
+                        req.args.clone(),
                         cwd.clone(),
-                        exec_env.clone(),
+                        os_env,
                         stdin_bytes.clone(),
                     ))
                 } else {
@@ -1780,7 +1870,7 @@ impl NanocellSession {
                         MontyExecOptions {
                             cwd,
                             script_name,
-                            env: exec_env,
+                            env: core_env,
                             stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
                             argv,
                             inputs_json: monty_opts.inputs_json,
@@ -1838,49 +1928,33 @@ impl NanocellSession {
                     && !res.timed_out
                     && !res.aborted
                     && res.escalation_hint == Some(EscalationHint::MontyUnsupported)
-                    && let Some((code_os, cwd_os, env_os, stdin_os)) = os_backup
+                    && let Some((code_os, args_os, cwd_os, env_os, stdin_os)) = os_backup
                 {
-                    esc_guard.rollback_and_delete();
-                    let command =
-                        OsCommand::Argv(vec!["python3".to_string(), "-c".to_string(), code_os]);
-                    match self
-                        .exec_in_os(OsExecContext {
-                            command,
-                            cwd: cwd_os,
-                            env: with_posix_default_path(env_os),
-                            stdin: stdin_os,
-                            timeout_ms: effective_timeout_ms,
-                            max_output_bytes: max_output,
-                            capture_output,
-                            atomic: req.atomic,
-                            rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
-                            fs_policy_override,
-                            exec_vfs,
-                            network_policy: net_policy,
-                            abort_flag: effective_abort.script.flag(),
-                            on_stdout_chunk,
-                            on_stderr_chunk,
-                            cli_handler,
-                            escalated_from: Some("py".to_string()),
-                        })
-                        .await
+                    let command = build_escalated_py_command(&code_os, &args_os);
+                    let shared = OsExecShared {
+                        cwd: cwd_os,
+                        env: env_os,
+                        stdin: stdin_os,
+                        timeout_ms: effective_timeout_ms,
+                        exec_started,
+                        max_output_bytes: max_output,
+                        capture_output,
+                        atomic: req.atomic,
+                        rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                        fs_policy_override,
+                        exec_vfs,
+                        network_policy: net_policy,
+                        abort_flag: effective_abort.script.flag(),
+                        on_stdout_chunk,
+                        on_stderr_chunk,
+                        cli_handler,
+                    };
+                    if let Some(os_res) = self
+                        .try_escalate_to_os(&mut esc_guard, shared, command, "py", true, true)
+                        .await?
                     {
-                        Ok(os_res)
-                            if !is_missing_in_os_sandbox(
-                                os_res.meta.exit_code,
-                                &os_res.stdout_bytes,
-                                &os_res.stderr_bytes,
-                            ) =>
-                        {
-                            exec_cancel.cancel();
-                            return Ok(os_res);
-                        }
-                        Ok(_) => {}
-                        Err(e) if is_spawn_not_found_error(&e) => {}
-                        Err(e) => {
-                            exec_cancel.cancel();
-                            return Err(e);
-                        }
+                        exec_cancel.cancel();
+                        return Ok(os_res);
                     }
                 }
 
@@ -1931,7 +2005,7 @@ impl NanocellSession {
                         .exec_in_os(OsExecContext {
                             command,
                             cwd,
-                            env: exec_env,
+                            env: os_env,
                             stdin: stdin_bytes,
                             timeout_ms: effective_timeout_ms,
                             max_output_bytes: max_output,
@@ -1947,7 +2021,8 @@ impl NanocellSession {
                             cli_handler,
                             escalated_from: None,
                         })
-                        .await;
+                        .await
+                        .map(|(r, _)| r);
                     exec_cancel.cancel();
                     return res;
                 }
@@ -1967,7 +2042,7 @@ impl NanocellSession {
                         req.code.clone(),
                         req.args.clone(),
                         cwd.clone(),
-                        exec_env.clone(),
+                        os_env,
                         stdin_bytes.clone(),
                     ))
                 } else {
@@ -2019,7 +2094,7 @@ impl NanocellSession {
                 let exec_opts = ExecOptions {
                     args: req.args,
                     cwd,
-                    env: exec_env,
+                    env: core_env,
                     stdin: stdin_bytes,
                     timeout_ms: effective_timeout_ms,
                     abort_handle: Some(effective_abort.engine.clone()),
@@ -2074,40 +2149,35 @@ impl NanocellSession {
                         }
                     && let Some((code_os, args_os, cwd_os, env_os, stdin_os)) = os_backup
                 {
-                    esc_guard.rollback_and_delete();
                     let command = build_os_shell_command(code_os, args_os, true);
-                    let env = if add_posix_path {
-                        with_posix_default_path(env_os)
-                    } else {
-                        env_os
+                    let shared = OsExecShared {
+                        cwd: cwd_os,
+                        env: env_os,
+                        stdin: stdin_os,
+                        timeout_ms: effective_timeout_ms,
+                        exec_started,
+                        max_output_bytes: max_output,
+                        capture_output,
+                        atomic: req.atomic,
+                        rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                        fs_policy_override,
+                        exec_vfs,
+                        network_policy: net_policy,
+                        abort_flag: effective_abort.script.flag(),
+                        on_stdout_chunk,
+                        on_stderr_chunk,
+                        cli_handler,
                     };
-                    let os_res = self
-                        .exec_in_os(OsExecContext {
+                    if let Some(os_res) = self
+                        .try_escalate_to_os(
+                            &mut esc_guard,
+                            shared,
                             command,
-                            cwd: cwd_os,
-                            env,
-                            stdin: stdin_os,
-                            timeout_ms: effective_timeout_ms,
-                            max_output_bytes: max_output,
-                            capture_output,
-                            atomic: req.atomic,
-                            rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
-                            fs_policy_override,
-                            exec_vfs,
-                            network_policy: net_policy,
-                            abort_flag: effective_abort.script.flag(),
-                            on_stdout_chunk,
-                            on_stderr_chunk,
-                            cli_handler,
-                            escalated_from: Some("bash".to_string()),
-                        })
-                        .await?;
-                    if !(fallback_on_missing
-                        && is_missing_in_os_sandbox(
-                            os_res.meta.exit_code,
-                            &os_res.stdout_bytes,
-                            &os_res.stderr_bytes,
-                        ))
+                            "bash",
+                            add_posix_path,
+                            fallback_on_missing,
+                        )
+                        .await?
                     {
                         exec_cancel.cancel();
                         return Ok(os_res);
@@ -2646,6 +2716,25 @@ impl Drop for AtomicSnapshotGuard {
     }
 }
 
+struct OsExecShared {
+    cwd: String,
+    env: BTreeMap<String, String>,
+    stdin: Vec<u8>,
+    timeout_ms: Option<u64>,
+    exec_started: Instant,
+    max_output_bytes: usize,
+    capture_output: bool,
+    atomic: bool,
+    rollback_on_non_zero_exit: bool,
+    fs_policy_override: Option<FsPolicyConfig>,
+    exec_vfs: SharedVfs,
+    network_policy: Arc<NetworkPolicy>,
+    abort_flag: Arc<AtomicBool>,
+    on_stdout_chunk: Option<OutputChunkCallback>,
+    on_stderr_chunk: Option<OutputChunkCallback>,
+    cli_handler: Option<HostCommandHandler>,
+}
+
 struct OsExecContext {
     command: OsCommand,
     cwd: String,
@@ -2690,6 +2779,24 @@ impl EscalationSnapshotGuard {
             mount_root: Arc::clone(mount_root),
             snap_id: Some(snap.id),
         })
+    }
+
+    fn rollback_keep(&self) {
+        let Some(id) = self.snap_id.as_deref() else {
+            return;
+        };
+        if let Ok(mut g) = self.mount_root.lock() {
+            let _ = g.rollback(id);
+        }
+    }
+
+    fn delete(&mut self) {
+        let Some(id) = self.snap_id.take() else {
+            return;
+        };
+        if let Ok(mut g) = self.mount_root.lock() {
+            let _ = g.delete_snapshot(&id);
+        }
     }
 
     fn rollback_and_delete(&mut self) {

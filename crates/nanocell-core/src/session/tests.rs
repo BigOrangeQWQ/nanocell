@@ -2164,3 +2164,144 @@ fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and
         .unwrap();
     assert!(!st_stopped.booted);
 }
+
+#[test]
+fn runtime_clamps_zero_memory_limit_and_validates_os_config_eagerly() {
+    let rt = NanocellRuntime::new(RuntimeConfig {
+        default_memory_limit_bytes: Some(0),
+        total_memory_limit_bytes: Some(0),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let stats = rt.stats();
+    assert!(stats.total_memory_limit_bytes >= 64 * 1024);
+    assert!(stats.default_memory_limit_bytes >= 64 * 1024);
+    assert!(stats.default_memory_limit_bytes <= stats.total_memory_limit_bytes);
+
+    // Invalid wasmOs.cpus / memoryMib / mountPath="/" fail fast at session creation.
+    for bad_cfg in [
+        nanocell_os::OsSandboxConfig {
+            enabled: true,
+            backend: nanocell_os::OsSandboxBackendKind::WasmOs,
+            mount_path: Some("/".to_string()),
+            ..nanocell_os::OsSandboxConfig::default()
+        },
+        nanocell_os::OsSandboxConfig {
+            enabled: true,
+            backend: nanocell_os::OsSandboxBackendKind::WasmOs,
+            wasm_os: nanocell_os::WasmOsConfig {
+                cpus: Some(0),
+                ..nanocell_os::WasmOsConfig::default()
+            },
+            ..nanocell_os::OsSandboxConfig::default()
+        },
+        nanocell_os::OsSandboxConfig {
+            enabled: true,
+            backend: nanocell_os::OsSandboxBackendKind::WasmOs,
+            wasm_os: nanocell_os::WasmOsConfig {
+                memory_mib: Some(16),
+                ..nanocell_os::WasmOsConfig::default()
+            },
+            ..nanocell_os::OsSandboxConfig::default()
+        },
+    ] {
+        let err = rt
+            .create_session(SessionConfig {
+                os: Some(bad_cfg),
+                ..SessionConfig::default()
+            })
+            .err()
+            .expect("invalid OS config must fail at create_session");
+        assert_eq!(err.kind(), CoreErrorKind::InvalidArg);
+    }
+}
+
+#[test]
+fn os_bridge_helpers_translate_cwd_strip_ts_and_forward_args() {
+    assert_eq!(
+        os_bridge::translate_os_cwd("/work", "/work", "/workspace"),
+        "/workspace"
+    );
+    assert_eq!(
+        os_bridge::translate_os_cwd("/work/sub/dir", "/work", "/workspace"),
+        "/workspace/sub/dir"
+    );
+    // Sibling prefix must not be rewritten.
+    assert_eq!(
+        os_bridge::translate_os_cwd("/work2/file", "/work", "/workspace"),
+        "/work2/file"
+    );
+
+    let js_cmd = os_bridge::build_escalated_js_command(
+        "const x: number = 42; console.log(x, process.argv.slice(1));",
+        "main.ts",
+        true,
+        &["arg1".to_string(), "arg2".to_string()],
+    );
+    match js_cmd {
+        nanocell_os::OsCommand::Argv(argv) => {
+            assert_eq!(argv[0], "node");
+            assert_eq!(argv[1], "-e");
+            assert!(!argv[2].contains(": number"), "TS type not stripped: {}", argv[2]);
+            assert_eq!(&argv[3..], &["--", "arg1", "arg2"]);
+        }
+        other => panic!("expected Argv, got {other:?}"),
+    }
+
+    let py_cmd = os_bridge::build_escalated_py_command(
+        "import sys; print(sys.argv[1:])",
+        &["hello".to_string()],
+    );
+    match py_cmd {
+        nanocell_os::OsCommand::Argv(argv) => {
+            assert_eq!(argv, vec!["python3", "-c", "import sys; print(sys.argv[1:])", "hello"]);
+        }
+        other => panic!("expected Argv, got {other:?}"),
+    }
+}
+
+#[test]
+fn os_disabled_audit_exec_start_pairing_and_native_virtual_bin_isolation() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt.create_session(SessionConfig::default()).unwrap();
+    let events = Arc::new(Mutex::new(Vec::<SessionAuditEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    session.set_audit_handler(Some(Arc::new(move |ev| {
+        if let Ok(mut g) = events_cb.lock() {
+            g.push(ev);
+        }
+    })));
+
+    let err = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "echo hi".to_string(),
+                runtime: ExecRuntime::Os,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "unavailable OS exec must not emit unpaired ExecStart"
+    );
+    assert_eq!(session.clear_wasip3_ptc_tools(), 0);
+
+    // Native OS backend must NOT advertise Debian/Alpine distro tools (`apt`/`dpkg`) in `/usr/bin`.
+    let native_sess = rt
+        .create_session(SessionConfig {
+            os: Some(nanocell_os::OsSandboxConfig {
+                enabled: true,
+                backend: nanocell_os::OsSandboxBackendKind::Native,
+                ..nanocell_os::OsSandboxConfig::default()
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+    let cmds = native_sess.list_commands();
+    assert!(!cmds.iter().any(|c| c == "apt" || c == "dpkg"));
+}

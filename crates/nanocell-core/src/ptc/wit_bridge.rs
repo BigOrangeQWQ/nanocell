@@ -131,11 +131,19 @@ impl WitPtcRegistry {
         0
     }
 
-    /// Remove all bindings belonging to `namespace`. Returns the count of removed tools.
+    /// Remove all bindings belonging to `namespace` (or its sanitized identifier alias).
+    /// Returns the count of removed tools.
     pub fn unregister_namespace(&self, namespace: &str) -> usize {
+        let target = namespace.trim();
+        if target.is_empty() {
+            return 0;
+        }
         if let (Ok(mut list), Ok(mut index)) = (self.bindings.write(), self.by_key.write()) {
             let before = list.len();
-            list.retain(|b| b.spec.effective_namespace() != namespace);
+            list.retain(|b| {
+                let eff = b.spec.effective_namespace();
+                eff != target && sanitize_identifier_alias(eff) != target
+            });
             let removed = before - list.len();
             if removed > 0 {
                 rebuild_index(&list, &mut index);

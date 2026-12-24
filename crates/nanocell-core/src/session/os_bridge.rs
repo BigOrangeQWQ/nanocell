@@ -6,8 +6,8 @@
 //! worker threads.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use nanocell_engine::{NetworkPolicy, SharedVfs};
 use nanocell_os::{
@@ -16,15 +16,20 @@ use nanocell_os::{
     WasmOsSandboxParams, detect_configured_native_driver, has_explicit_os_directive,
     resolve_os_backend,
 };
-use nanocell_vfs::normalize_path;
+use nanocell_vfs::{is_normalized_subpath_or_equal, normalize_path};
 
 use crate::error::{CoreError, CoreResult};
 use crate::mount::MountInfo;
+use crate::quickjs::module::{source_uses_esm_syntax, strip_typescript_oxc};
 
 /// Standard POSIX `PATH` injected when escalating JS/TS/Python or Core shell commands into
 /// a POSIX OS Sandbox so guest `node` / `python3` / system tools are discoverable.
 pub(crate) const OS_POSIX_DEFAULT_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+const WASM_OS_MAX_VCPUS: u32 = 16;
+const WASM_OS_MIN_MEMORY_MIB: u32 = 48;
+const WASM_OS_MAX_MEMORY_MIB: u32 = 2048;
 
 pub(crate) struct SessionOsManager {
     config: OsSandboxConfig,
@@ -35,11 +40,13 @@ pub(crate) struct SessionOsManager {
     work_dir: String,
     default_vfs: SharedVfs,
     raw_vfs: SharedVfs,
-    default_network_policy: Arc<NetworkPolicy>,
+    default_network_policy: RwLock<Arc<NetworkPolicy>>,
     runtime_handle: tokio::runtime::Handle,
     wasm_slot: Mutex<Option<Arc<WasmOsSandbox>>>,
     native_slot: Mutex<Option<NativeOsSandbox>>,
     native_booted: AtomicBool,
+    active_aborts: Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
+    next_abort_id: AtomicU64,
 }
 
 impl SessionOsManager {
@@ -68,6 +75,44 @@ impl SessionOsManager {
             None
         };
 
+        // Fail fast at session creation on invalid OS backend configuration rather than
+        // deferring validation errors until the first lazy boot.
+        if enabled {
+            match resolved_backend {
+                Some(ResolvedOsBackend::WasmOs) => {
+                    if mount_path == "/" {
+                        return Err(CoreError::invalid_arg(
+                            "os.mountPath cannot be '/' for wasm-os backend",
+                        ));
+                    }
+                    if let Some(cpus) = config.wasm_os.cpus
+                        && !(1..=WASM_OS_MAX_VCPUS).contains(&cpus)
+                    {
+                        return Err(CoreError::invalid_arg(format!(
+                            "os.wasmOs.cpus must be in 1..={WASM_OS_MAX_VCPUS}, got {cpus}"
+                        )));
+                    }
+                    if let Some(mem) = config.wasm_os.memory_mib
+                        && !(WASM_OS_MIN_MEMORY_MIB..=WASM_OS_MAX_MEMORY_MIB).contains(&mem)
+                    {
+                        return Err(CoreError::invalid_arg(format!(
+                            "os.wasmOs.memoryMib must be in {WASM_OS_MIN_MEMORY_MIB}..={WASM_OS_MAX_MEMORY_MIB}, got {mem}"
+                        )));
+                    }
+                }
+                Some(ResolvedOsBackend::Native) => {
+                    if let Some(ref host_dir) = config.native.host_work_dir
+                        && host_dir.as_os_str().to_string_lossy().trim().is_empty()
+                    {
+                        return Err(CoreError::invalid_arg(
+                            "os.native.hostWorkDir cannot be empty",
+                        ));
+                    }
+                }
+                None => {}
+            }
+        }
+
         Ok(Self {
             config,
             enabled,
@@ -77,12 +122,52 @@ impl SessionOsManager {
             work_dir,
             default_vfs,
             raw_vfs,
-            default_network_policy,
+            default_network_policy: RwLock::new(default_network_policy),
             runtime_handle,
             wasm_slot: Mutex::new(None),
             native_slot: Mutex::new(None),
             native_booted: AtomicBool::new(false),
+            active_aborts: Mutex::new(BTreeMap::new()),
+            next_abort_id: AtomicU64::new(1),
         })
+    }
+
+    pub(crate) fn mount_path(&self) -> &str {
+        &self.mount_path
+    }
+
+    pub(crate) fn is_wasm_os(&self) -> bool {
+        self.enabled && self.resolved_backend == Some(ResolvedOsBackend::WasmOs)
+    }
+
+    pub(crate) fn set_network_policy(&self, policy: Arc<NetworkPolicy>) {
+        if let Ok(mut g) = self.default_network_policy.write() {
+            *g = Arc::clone(&policy);
+        }
+        if let Ok(slot) = self.wasm_slot.lock()
+            && let Some(sb) = slot.as_ref()
+        {
+            sb.set_default_network_policy(policy);
+        }
+    }
+
+    pub(crate) fn sync_extra_mounts(&self, extra_mounts: Vec<(String, String)>) -> CoreResult<()> {
+        let sb = self.wasm_slot.lock().ok().and_then(|g| g.clone());
+        if let Some(sb) = sb {
+            sb.sync_extra_mounts(extra_mounts)?;
+        }
+        Ok(())
+    }
+
+    fn abort_in_flight(&self) {
+        let flags: Vec<Arc<AtomicBool>> = self
+            .active_aborts
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for flag in flags {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 
     pub(crate) fn disabled_status() -> OsSandboxStatus {
@@ -116,8 +201,8 @@ impl SessionOsManager {
     /// Returns the effective Linux distro identifier when `wasm-os` is selected (used to
     /// advertise lazy OS distro commands in virtual `/usr/bin`).
     pub(crate) fn wasm_distro_for_virtual_bin(&self) -> Option<String> {
-        if self.enabled && self.resolved_backend == Some(ResolvedOsBackend::WasmOs) {
-            Some(effective_wasm_distro(&self.config))
+        if self.is_wasm_os() {
+            Some(self.config.wasm_os.effective_distro())
         } else {
             None
         }
@@ -147,7 +232,7 @@ impl SessionOsManager {
                     ),
                     None => (
                         false,
-                        effective_wasm_distro(&self.config),
+                        self.config.wasm_os.effective_distro(),
                         JitStatsSnapshot {
                             enabled: self.config.wasm_os.jit,
                             ..JitStatsSnapshot::default()
@@ -176,7 +261,7 @@ impl SessionOsManager {
         }
     }
 
-    fn require_backend(&self) -> CoreResult<ResolvedOsBackend> {
+    pub(crate) fn require_backend(&self) -> CoreResult<ResolvedOsBackend> {
         if !self.enabled {
             return Err(CoreError::os_unavailable(
                 "OS Sandbox is disabled for this session",
@@ -201,13 +286,18 @@ impl SessionOsManager {
         if let Some(existing) = slot.as_ref() {
             return Ok(Arc::clone(existing));
         }
+        let default_net = self
+            .default_network_policy
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(NetworkPolicy::default()));
         let sandbox = Arc::new(WasmOsSandbox::new(WasmOsSandboxParams {
             config: self.config.wasm_os.clone(),
             mount_path: self.mount_path.clone(),
             vfs_base_prefix: self.work_dir.clone(),
             extra_mounts,
             default_vfs: Arc::clone(&self.default_vfs),
-            default_network_policy: Arc::clone(&self.default_network_policy),
+            default_network_policy: default_net,
             cache_dir: self.config.cache_dir.clone(),
             data_dir: self.config.data_dir.clone(),
             runtime_handle: self.runtime_handle.clone(),
@@ -226,6 +316,8 @@ impl SessionOsManager {
         match action {
             OsControlAction::Status => Ok(self.status()),
             OsControlAction::Stop => {
+                // Signal in-flight OS executions to abort promptly before waiting for teardown locks.
+                self.abort_in_flight();
                 if let Ok(slot) = self.wasm_slot.lock()
                     && let Some(sb) = slot.clone()
                 {
@@ -286,6 +378,31 @@ impl SessionOsManager {
         extra_mounts: Vec<(String, String)>,
     ) -> CoreResult<OsExecOutput> {
         let backend = self.require_backend()?;
+        let abort_id = req.abort_flag.as_ref().map(|flag| {
+            let id = self.next_abort_id.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut map) = self.active_aborts.lock() {
+                map.insert(id, Arc::clone(flag));
+            }
+            id
+        });
+        struct AbortRegGuard<'a> {
+            mgr: &'a SessionOsManager,
+            id: Option<u64>,
+        }
+        impl Drop for AbortRegGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.id.take()
+                    && let Ok(mut map) = self.mgr.active_aborts.lock()
+                {
+                    map.remove(&id);
+                }
+            }
+        }
+        let _abort_guard = AbortRegGuard {
+            mgr: self,
+            id: abort_id,
+        };
+
         match backend {
             ResolvedOsBackend::WasmOs => {
                 let sb = self.ensure_wasm_sandbox(extra_mounts)?;
@@ -316,20 +433,27 @@ impl SessionOsManager {
     }
 }
 
-pub(crate) fn effective_wasm_distro(cfg: &OsSandboxConfig) -> String {
-    cfg.wasm_os
-        .distro
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("NANOCELL_OS_DISTRO")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "debian".to_string())
+/// Map a VFS `cwd` rooted under `work_dir` to the configured OS Sandbox `mount_path`.
+pub(crate) fn translate_os_cwd(cwd: &str, work_dir: &str, mount_path: &str) -> String {
+    if work_dir == mount_path {
+        return cwd.to_string();
+    }
+    if !is_normalized_subpath_or_equal(cwd, work_dir) {
+        return cwd.to_string();
+    }
+    if cwd == work_dir {
+        return mount_path.to_string();
+    }
+    let suffix = if work_dir == "/" {
+        cwd
+    } else {
+        &cwd[work_dir.len()..]
+    };
+    if mount_path == "/" {
+        suffix.to_string()
+    } else {
+        format!("{mount_path}{suffix}")
+    }
 }
 
 /// Collect active session mounts outside `work_dir` that should be mounted into the Wasm-Linux
@@ -411,21 +535,42 @@ pub(crate) fn is_missing_in_os_sandbox(exit_code: i32, stdout: &[u8], stderr: &[
     false
 }
 
-/// Lightweight check for top-level ESM `import`/`export` statements when escalating JS/TS to `node`.
-pub(crate) fn uses_esm_syntax(code: &str) -> bool {
-    code.lines().any(|line| {
-        let trimmed = line.trim_start();
-        let check_kw = |kw: &str| {
-            trimmed.strip_prefix(kw).is_some_and(|rest| {
-                rest.starts_with(char::is_whitespace)
-                    || rest.starts_with('{')
-                    || rest.starts_with('*')
-                    || rest.starts_with('"')
-                    || rest.starts_with('\'')
-            })
-        };
-        check_kw("import") || check_kw("export")
-    })
+/// Build a `node -e` [`OsCommand`] for escalated JS/TS snippets, stripping TypeScript types
+/// via Oxc when `is_ts` is `true` and forwarding any positional `args`.
+pub(crate) fn build_escalated_js_command(
+    code: &str,
+    filename: &str,
+    is_ts: bool,
+    args: &[String],
+) -> OsCommand {
+    let is_esm = source_uses_esm_syntax(code, filename);
+    let runnable = if is_ts {
+        strip_typescript_oxc(code, filename, is_esm).unwrap_or_else(|_| code.to_string())
+    } else {
+        code.to_string()
+    };
+    let mut argv = Vec::with_capacity(4 + args.len());
+    argv.push("node".to_string());
+    if is_esm {
+        argv.push("--input-type=module".to_string());
+    }
+    argv.push("-e".to_string());
+    argv.push(runnable);
+    if !args.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(args.iter().cloned());
+    }
+    OsCommand::Argv(argv)
+}
+
+/// Build a `python3 -c` [`OsCommand`] for escalated Python snippets, forwarding any `args`.
+pub(crate) fn build_escalated_py_command(code: &str, args: &[String]) -> OsCommand {
+    let mut argv = Vec::with_capacity(3 + args.len());
+    argv.push("python3".to_string());
+    argv.push("-c".to_string());
+    argv.push(code.to_string());
+    argv.extend(args.iter().cloned());
+    OsCommand::Argv(argv)
 }
 
 /// Ensure `PATH` is populated with standard POSIX directories when escalating into a POSIX OS Sandbox.
