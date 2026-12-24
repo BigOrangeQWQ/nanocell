@@ -291,12 +291,12 @@ fn send(
         url: url.clone(),
         headers: headers.clone(),
         body,
-        request_target: None,
         allow_http09: false,
         suppress_host: false,
         version: HttpVersion::Http11,
         connect_timeout: None,
         max_time: None,
+        max_filesize: None,
     };
     WasiTransport
         .send(request)

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{CurlError, Result};
-use crate::util::parse_seconds;
+use crate::util::{has_crlf, lexopt_next_string, parse_seconds};
 
 /// A single `-H` instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +129,6 @@ pub struct Config {
     pub suppress_host: bool,
     pub upload_files: Vec<PathBuf>,
     pub upload_glob: bool,
-    pub request_target: Option<String>,
     pub help: bool,
     pub version: bool,
     pub warnings: Vec<String>,
@@ -281,7 +280,12 @@ where
                 Long("form-string") => push_form(&mut cfg, &take_value(&mut parser)?, true)?,
                 Short('b') | Long("cookie") => {
                     let v = take_value(&mut parser)?;
-                    if v.contains('=') { push_cookie(&mut cfg, &v); } else { cfg.cookie_files.push(PathBuf::from(v)); }
+                    if v.contains('=') {
+                        reject_crlf(&v, "cookie")?;
+                        push_cookie(&mut cfg, &v);
+                    } else {
+                        cfg.cookie_files.push(PathBuf::from(v));
+                    }
                 }
                 Short('o') | Long("output") => {
                     let v = take_value(&mut parser)?;
@@ -357,6 +361,18 @@ where
         ));
     }
 
+    for (val, label) in [
+        (cfg.method.as_deref(), "HTTP method"),
+        (cfg.user_agent.as_deref(), "User-Agent"),
+        (cfg.referer.as_deref(), "Referer"),
+        (cfg.range.as_deref(), "Range"),
+        (cfg.time_cond.as_deref(), "time condition"),
+    ] {
+        if let Some(v) = val {
+            reject_crlf(v, label)?;
+        }
+    }
+
     // `-G` with data means "move data into the query string", not a body.
     if cfg.get && !cfg.data.is_empty() {
         cfg.method = Some("GET".to_string());
@@ -364,16 +380,21 @@ where
     Ok(cfg)
 }
 
+fn reject_crlf(value: &str, label: &str) -> Result<()> {
+    if has_crlf(value) {
+        return Err(CurlError::Usage(format!(
+            "invalid {label}: CR/LF characters are not allowed"
+        )));
+    }
+    Ok(())
+}
+
 fn usage(error: impl std::fmt::Display) -> CurlError {
     CurlError::Usage(error.to_string())
 }
 
 fn take_value(parser: &mut lexopt::Parser) -> Result<String> {
-    parser
-        .value()
-        .map_err(usage)?
-        .into_string()
-        .map_err(|_| CurlError::Usage("non-Unicode argument".to_string()))
+    lexopt_next_string(parser).map_err(CurlError::Usage)
 }
 
 fn parse_opt<T>(
@@ -408,45 +429,172 @@ fn parse_url_query(cfg: &mut Config, value: String) -> Result<()> {
     Ok(())
 }
 
+fn short_takes_value(ch: char) -> bool {
+    matches!(
+        ch,
+        'X' | 'u' | 'A' | 'e' | 'w' | 'r' | 'z' | 'C' | 'c' | 'D' | 'H' | 'd' | 'F' | 'b' | 'o'
+            | 'm' | 'T' | 'K' | 'x'
+    )
+}
+
+fn long_takes_value(name: &str) -> bool {
+    matches!(
+        name,
+        "request"
+            | "user"
+            | "user-agent"
+            | "referer"
+            | "write-out"
+            | "range"
+            | "time-cond"
+            | "continue-at"
+            | "cookie-jar"
+            | "output-dir"
+            | "dump-header"
+            | "trace"
+            | "trace-ascii"
+            | "stderr"
+            | "url"
+            | "header"
+            | "data"
+            | "data-ascii"
+            | "data-raw"
+            | "data-binary"
+            | "data-urlencode"
+            | "json"
+            | "form"
+            | "form-string"
+            | "cookie"
+            | "output"
+            | "max-redirs"
+            | "connect-timeout"
+            | "max-time"
+            | "max-filesize"
+            | "upload-file"
+            | "netrc-file"
+            | "url-query"
+            | "expect100-timeout"
+            | "proto-default"
+            | "config"
+    )
+}
+
+fn expand_config_file(path: &str, depth: usize, out: &mut Vec<String>) -> Result<()> {
+    if path == "-" {
+        return Err(CurlError::UnsupportedFeature(
+            "config file from stdin is not supported".into(),
+        ));
+    }
+    out.extend(expand_config_args(
+        config_file_tokens(Path::new(path))?,
+        depth + 1,
+    )?);
+    Ok(())
+}
+
 fn expand_config_args(args: Vec<String>, depth: usize) -> Result<Vec<String>> {
     if depth > 8 {
         return Err(CurlError::Usage("config file nesting too deep".into()));
     }
-    let mut out = Vec::new();
-    let disable = args.iter().any(|a| {
-        a == "-q"
-            || a == "--disable"
-            || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('q'))
-    });
-    if !disable {
+    let mut expanded = Vec::with_capacity(args.len());
+    let mut disable = false;
+    let mut after_dd = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if after_dd {
+            expanded.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_dd = true;
+            expanded.push(arg.clone());
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline_val) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            if name == "disable" {
+                disable = true;
+                expanded.push(arg.clone());
+                continue;
+            }
+            if name == "config" {
+                let path = match inline_val {
+                    Some(v) => v.to_string(),
+                    None => {
+                        let Some(v) = args.get(i) else {
+                            return Err(CurlError::Usage("option --config requires a value".into()));
+                        };
+                        i += 1;
+                        v.clone()
+                    }
+                };
+                expand_config_file(&path, depth, &mut expanded)?;
+                continue;
+            }
+            expanded.push(arg.clone());
+            if inline_val.is_none() && long_takes_value(name) {
+                if let Some(val) = args.get(i) {
+                    expanded.push(val.clone());
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let rest = &arg[1..];
+            let mut handled = false;
+            for (pos, ch) in rest.char_indices() {
+                if ch == 'q' {
+                    disable = true;
+                } else if ch == 'K' {
+                    if pos > 0 {
+                        expanded.push(format!("-{}", &rest[..pos]));
+                    }
+                    let after_k = &rest[pos + ch.len_utf8()..];
+                    let path = if !after_k.is_empty() {
+                        after_k.to_string()
+                    } else {
+                        let Some(v) = args.get(i) else {
+                            return Err(CurlError::Usage("option -K requires a value".into()));
+                        };
+                        i += 1;
+                        v.clone()
+                    };
+                    expand_config_file(&path, depth, &mut expanded)?;
+                    handled = true;
+                    break;
+                } else if short_takes_value(ch) {
+                    expanded.push(arg.clone());
+                    if pos + ch.len_utf8() == rest.len() {
+                        if let Some(val) = args.get(i) {
+                            expanded.push(val.clone());
+                            i += 1;
+                        }
+                    }
+                    handled = true;
+                    break;
+                }
+            }
+            if !handled {
+                expanded.push(arg.clone());
+            }
+            continue;
+        }
+        expanded.push(arg.clone());
+    }
+    if depth == 0 && !disable {
         if let Some(path) = default_config_file() {
-            out.extend(expand_config_args(config_file_tokens(&path)?, depth + 1)?);
+            let mut out = expand_config_args(config_file_tokens(&path)?, depth + 1)?;
+            out.extend(expanded);
+            return Ok(out);
         }
     }
-    let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        let config_path = if arg == "-K" || arg == "--config" {
-            iter.next()
-        } else if let Some(rest) = arg.strip_prefix("--config=") {
-            Some(rest.to_string())
-        } else if let Some(rest) = arg.strip_prefix("-K").filter(|r| !r.is_empty()) {
-            Some(rest.to_string())
-        } else {
-            None
-        };
-        match config_path {
-            Some(path) if path == "-" => {
-                return Err(CurlError::UnsupportedFeature(
-                    "config file from stdin is not supported".into(),
-                ));
-            }
-            Some(path) => {
-                out.extend(expand_config_args(config_file_tokens(Path::new(&path))?, depth + 1)?);
-            }
-            None => out.push(arg),
-        }
-    }
-    Ok(out)
+    Ok(expanded)
 }
 
 fn default_config_file() -> Option<PathBuf> {
@@ -514,6 +662,7 @@ fn push_form(cfg: &mut Config, value: &str, form_string: bool) -> Result<()> {
     if name.is_empty() {
         return Err(CurlError::Usage("empty form field name".into()));
     }
+    reject_crlf(name, "form field name")?;
     let mut part = FormPart { name: name.to_string(), ..Default::default() };
     let val = if form_string {
         raw
@@ -522,10 +671,13 @@ fn push_form(cfg: &mut Config, value: &str, form_string: bool) -> Result<()> {
         let first = pieces.next().unwrap_or("");
         for piece in pieces.map(str::trim) {
             if let Some(v) = piece.strip_prefix("type=") {
+                reject_crlf(v, "form Content-Type")?;
                 part.content_type = Some(v.to_string());
             } else if let Some(v) = piece.strip_prefix("filename=") {
+                reject_crlf(v, "form filename")?;
                 part.filename = Some(v.to_string());
             } else if let Some(v) = piece.strip_prefix("charset=") {
+                reject_crlf(v, "form charset")?;
                 part.content_type = Some(format!("{};charset={v}", part.content_type.unwrap_or_default()));
             }
         }
@@ -577,6 +729,7 @@ pub(crate) fn parse_header(cfg: &mut Config, value: &str) -> Result<()> {
 }
 
 fn parse_header_value(cfg: &mut Config, value: &str, preserve_name: bool) -> Result<()> {
+    reject_crlf(value, "header")?;
     if let Some((name, raw)) = value.split_once(';').filter(|(n, _)| !n.contains(':')) {
         let name = name.trim();
         if name.is_empty() {
@@ -721,5 +874,33 @@ mod tests {
     fn double_dash_stops_option_parsing() {
         let cfg = parse(&["--", "-not-an-option"]);
         assert_eq!(cfg.urls, vec!["-not-an-option"]);
+    }
+
+    #[test]
+    fn expand_config_args_respects_double_dash_and_flag_values() {
+        // `-d -K/nonexistent` must treat `-K/nonexistent` as data, not a config file.
+        let cfg = parse(&["-d", "-K/nonexistent", "http://a"]);
+        assert_eq!(cfg.data[0].value, "-K/nonexistent");
+        // `-d -q` must treat `-q` as data, not disable flag.
+        let cfg = parse(&["-d", "-q", "http://a"]);
+        assert_eq!(cfg.data[0].value, "-q");
+        // `-oq` must treat `q` as output filename, not `-q`.
+        let cfg = parse(&["-oq", "http://a"]);
+        assert_eq!(cfg.outputs, vec![OutputTarget::File("q".into())]);
+        // `--` stops `-K` expansion.
+        let cfg = parse(&["--", "-K", "/nonexistent"]);
+        assert_eq!(cfg.urls, vec!["-K", "/nonexistent"]);
+    }
+
+    #[test]
+    fn rejects_crlf_in_header_and_metadata_options() {
+        assert!(parse_args(["-H", "X-Test: a\r\nEvil: 1", "http://a"]).is_err());
+        assert!(parse_args(["-X", "GET\r\nEvil: 1", "http://a"]).is_err());
+        assert!(parse_args(["-A", "ua\r\nEvil: 1", "http://a"]).is_err());
+        assert!(parse_args(["-e", "http://r\nEvil: 1", "http://a"]).is_err());
+        assert!(parse_args(["-b", "a=1\r\nEvil: 1", "http://a"]).is_err());
+        assert!(parse_args(["-r", "0-1\r\nEvil: 1", "http://a"]).is_err());
+        assert!(parse_args(["-z", "2020-01-01\r\nEvil: 1", "http://a"]).is_err());
+        assert!(parse_args(["-F", "a=1;filename=x\r\nEvil: 1", "http://a"]).is_err());
     }
 }

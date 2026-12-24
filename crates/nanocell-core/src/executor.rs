@@ -17,10 +17,12 @@ use nanocell_engine::{
 
 use crate::escalation::detect_interpreter_escalation_hint;
 use crate::in_process::InProcessVfsOps;
-use crate::monty::{MontyExecOptions, MontyExecResult, exec_monty};
-use crate::quickjs::{QuickJsExecOptions, QuickJsExecResult, exec_quickjs};
+use crate::monty::{MontyExecOptions, MontyExecResult, exec_monty_with_catalog};
+use crate::ptc::PtcRenderedCatalog;
+use crate::quickjs::{QuickJsExecOptions, QuickJsExecResult, exec_quickjs_with_catalog};
 use crate::shell_bridge::{
-    ShellBridgeConfig, build_shell_interpreter_overrides, register_shell_interpreters,
+    ShellBridgeConfig, ShellBridgeExtra, build_shell_interpreter_overrides_with_extra,
+    register_shell_interpreters,
 };
 
 fn is_component_disabled(disabled_wasm: &[String], target: &str) -> bool {
@@ -106,15 +108,36 @@ impl CoreExecutor {
         &self,
         vfs: SharedVfs,
         script: &str,
-        mut opts: ExecOptions,
+        opts: ExecOptions,
         bridge_cfg: Option<ShellBridgeConfig>,
     ) -> Result<RawExecResult, String> {
+        let extra = ShellBridgeExtra {
+            enable_python: self.enable_python,
+            enable_js: self.enable_js,
+            host_handler: opts.host_handler.clone(),
+            ..ShellBridgeExtra::default()
+        };
+        self.exec_bash_raw_with_extra(vfs, script, opts, bridge_cfg, extra)
+            .await
+    }
+
+    /// Execute a Bash script through `NanocellEngine` with explicit [`ShellBridgeExtra`]
+    /// propagation (interpreter masks, host CLI handlers, and prebuilt PTC catalog).
+    pub async fn exec_bash_raw_with_extra(
+        &self,
+        vfs: SharedVfs,
+        script: &str,
+        mut opts: ExecOptions,
+        bridge_cfg: Option<ShellBridgeConfig>,
+        mut extra: ShellBridgeExtra,
+    ) -> Result<RawExecResult, String> {
+        extra.enable_python &= self.enable_python;
+        extra.enable_js &= self.enable_js;
         if let Some(mut cfg) = bridge_cfg {
             if cfg.engine.is_none() {
                 cfg.engine = Some(Arc::downgrade(&self.engine));
             }
-            let overrides =
-                build_shell_interpreter_overrides(cfg, self.enable_python, self.enable_js);
+            let overrides = build_shell_interpreter_overrides_with_extra(cfg, extra);
             for (cmd, handler) in overrides {
                 opts.native_commands.entry(cmd).or_insert(handler);
             }
@@ -171,7 +194,18 @@ impl CoreExecutor {
         vfs: Arc<dyn InProcessVfsOps>,
         opts: QuickJsExecOptions,
     ) -> Result<QuickJsExecResult, String> {
-        exec_quickjs(code, vfs, opts).await
+        exec_quickjs_with_catalog(code, vfs, opts, None).await
+    }
+
+    /// Execute JavaScript or TypeScript in-process reusing a prebuilt [`PtcRenderedCatalog`].
+    pub async fn exec_js_with_catalog(
+        &self,
+        code: String,
+        vfs: Arc<dyn InProcessVfsOps>,
+        opts: QuickJsExecOptions,
+        ptc_catalog: Option<Arc<PtcRenderedCatalog>>,
+    ) -> Result<QuickJsExecResult, String> {
+        exec_quickjs_with_catalog(code, vfs, opts, ptc_catalog).await
     }
 
     /// Execute Python 3 in-process via Monty, routing outbound network requests through
@@ -182,7 +216,18 @@ impl CoreExecutor {
         vfs: Arc<dyn InProcessVfsOps>,
         opts: MontyExecOptions,
     ) -> Result<MontyExecResult, String> {
-        exec_monty(code, vfs, opts).await
+        exec_monty_with_catalog(code, vfs, opts, None).await
+    }
+
+    /// Execute Python 3 in-process reusing a prebuilt [`PtcRenderedCatalog`].
+    pub async fn exec_py_with_catalog(
+        &self,
+        code: String,
+        vfs: Arc<dyn InProcessVfsOps>,
+        opts: MontyExecOptions,
+        ptc_catalog: Option<Arc<PtcRenderedCatalog>>,
+    ) -> Result<MontyExecResult, String> {
+        exec_monty_with_catalog(code, vfs, opts, ptc_catalog).await
     }
 }
 

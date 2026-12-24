@@ -18,7 +18,8 @@ use nanocell_curl::transport::{HttpRequest, HttpResponse, Transport};
 use nanocell_curl::url::Url;
 use nanocell_curl::util::{
     basic_auth_header, decode_gzip_deflate, encode_multipart, follow_redirect, guess_mime,
-    parse_seconds, percent_encode, remote_name_or, unique_path, HeaderMap, MultipartPart,
+    has_crlf, is_safe_filename, lexopt_next_string, parse_seconds, percent_encode, remote_name_or,
+    unique_path, HeaderMap, MultipartPart,
 };
 use serde_json::{Map, Value};
 
@@ -106,27 +107,68 @@ const UNSUPPORTED: &[&str] = &[
     "no-check-status", "debug", "traceback", "headers-file",
 ];
 
-fn next_opt_str(parser: &mut lexopt::Parser, flag: &str) -> Res<String> {
-    parser
-        .value()
-        .map_err(|_| Fail::new(format!("option '{flag}' requires a value")))?
-        .into_string()
-        .map_err(|_| Fail::new(format!("option '{flag}' value must be valid UTF-8")))
+fn next_opt_str(parser: &mut lexopt::Parser) -> Res<String> {
+    lexopt_next_string(parser).map_err(Fail::new)
+}
+
+fn reject_crlf(value: &str, label: &str) -> Res<()> {
+    if has_crlf(value) {
+        return Err(Fail::new(format!(
+            "invalid {label}: CR/LF characters are not allowed"
+        )));
+    }
+    Ok(())
 }
 
 macro_rules! match_xh_args {
     (
         $arg:expr, $parser:expr, $o:expr;
         bool: [ $( $bp:pat => $bf:ident ),* $(,)? ];
-        str:  [ $( $sp:pat => $sf:ident : $flag:literal ),* $(,)? ];
+        str:  [ $( $sp:pat => $sf:ident ),* $(,)? ];
         rest: { $( $rest:tt )* }
     ) => {
         match $arg {
             $( $bp => $o.$bf = true, )*
-            $( $sp => $o.$sf = Some(next_opt_str(&mut $parser, $flag)?), )*
+            $( $sp => $o.$sf = Some(next_opt_str(&mut $parser)?), )*
             $( $rest )*
         }
     };
+}
+
+fn is_standard_http_method(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "CONNECT" | "OPTIONS" | "TRACE" | "PATCH"
+    )
+}
+
+fn is_port_authority(s: &str) -> bool {
+    let Some((_, after_colon)) = s.split_once(':') else {
+        return false;
+    };
+    let port_part = after_colon
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    !port_part.is_empty() && port_part.parse::<u16>().is_ok()
+}
+
+fn is_method_token(first: &str, next: &str) -> bool {
+    if first.is_empty() || !first.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if next.contains("://") || next.starts_with([':', '/']) {
+        return is_standard_http_method(first) || first.chars().all(|c| c.is_ascii_uppercase());
+    }
+    let next_is_item = match split_item(next) {
+        None => false,
+        Some((_, ":", _)) => !(is_standard_http_method(first) && is_port_authority(next)),
+        Some(_) => true,
+    };
+    if next_is_item {
+        return false;
+    }
+    is_standard_http_method(first) || first.chars().all(|c| c.is_ascii_uppercase())
 }
 
 fn parse_args(args: &[String]) -> Res<Opts> {
@@ -151,27 +193,27 @@ fn parse_args(args: &[String]) -> Res<Opts> {
                 Long("offline") => offline,
             ];
             str: [
-                Short('p') | Long("print") => print : "--print",
-                Short('a') | Long("auth") => auth : "--auth",
-                Short('A') | Long("auth-type") => auth_type : "--auth-type",
-                Long("bearer") => bearer : "--bearer",
-                Short('o') | Long("output") => output : "--output",
-                Long("raw") => raw : "--raw",
-                Long("pretty") => pretty : "--pretty",
-                Long("default-scheme") => default_scheme : "--default-scheme",
+                Short('p') | Long("print") => print,
+                Short('a') | Long("auth") => auth,
+                Short('A') | Long("auth-type") => auth_type,
+                Long("bearer") => bearer,
+                Short('o') | Long("output") => output,
+                Long("raw") => raw,
+                Long("pretty") => pretty,
+                Long("default-scheme") => default_scheme,
             ];
             rest: {
                 Short('S') | Long("stream") => {}
                 Long("max-redirects") => {
-                    let v = next_opt_str(&mut parser, "--max-redirects")?;
+                    let v = next_opt_str(&mut parser)?;
                     o.max_redirects = Some(v.parse().map_err(|_| Fail::new(format!("invalid --max-redirects '{v}'")))?);
                 }
                 Long("timeout") => {
-                    let v = next_opt_str(&mut parser, "--timeout")?;
+                    let v = next_opt_str(&mut parser)?;
                     o.timeout = Some(parse_seconds(&v).ok_or_else(|| Fail::new(format!("invalid --timeout '{v}'")))?);
                 }
                 Long("verify") => {
-                    let v = next_opt_str(&mut parser, "--verify")?;
+                    let v = next_opt_str(&mut parser)?;
                     if matches!(v.to_ascii_lowercase().as_str(), "no" | "false") {
                         return Err(Fail::new("--verify=no is not supported (TLS verification cannot be disabled)"));
                     }
@@ -187,10 +229,16 @@ fn parse_args(args: &[String]) -> Res<Opts> {
             }
         }
     }
+    if let Some(a) = &o.auth {
+        reject_crlf(a, "--auth")?;
+    }
+    if let Some(b) = &o.bearer {
+        reject_crlf(b, "--bearer")?;
+    }
     let mut pos = positional.into_iter();
     let first = pos.next().ok_or_else(|| Fail::new("missing URL (usage: xh [METHOD] URL [ITEM...])"))?;
     let mut rest: Vec<String> = pos.collect();
-    if !first.is_empty() && first.chars().all(|c| c.is_ascii_alphabetic()) && !rest.is_empty() {
+    if let Some(next) = rest.first() && is_method_token(&first, next) {
         o.method = Some(first.to_ascii_uppercase());
         o.url = rest.remove(0);
     } else {
@@ -228,9 +276,19 @@ fn parse_item(s: &str) -> Res<Item> {
     let (k, sep, v) = split_item(s)
         .ok_or_else(|| Fail::new(format!("invalid request item '{s}' (expected Header:Value, name=value, name==value, name:=json, name@file)")))?;
     Ok(match sep {
-        ":" if v.is_empty() => Item::Header(k, None),
-        ":" => Item::Header(k, Some(v.trim_start().to_string())),
-        ";" if v.is_empty() => Item::Header(k, Some(String::new())),
+        ":" if v.is_empty() => {
+            reject_crlf(&k, "header name")?;
+            Item::Header(k, None)
+        }
+        ":" => {
+            reject_crlf(&k, "header name")?;
+            reject_crlf(&v, "header value")?;
+            Item::Header(k, Some(v.trim_start().to_string()))
+        }
+        ";" if v.is_empty() => {
+            reject_crlf(&k, "header name")?;
+            Item::Header(k, Some(String::new()))
+        }
         ";" => return Err(Fail::new(format!("invalid request item '{s}'"))),
         "==" => Item::Query(k, v),
         "=" => Item::Data(k, v),
@@ -402,12 +460,13 @@ fn pretty_json(body: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_body(headers: &HeaderMap, body: Vec<u8>) -> Vec<u8> {
-    headers
-        .get("content-encoding")
-        .and_then(|enc| decode_gzip_deflate(&body, enc))
-        .and_then(Result::ok)
-        .unwrap_or(body)
+fn decode_body(headers: &HeaderMap, body: Vec<u8>) -> Res<Vec<u8>> {
+    if let Some(enc) = headers.get("content-encoding") {
+        if let Some(res) = decode_gzip_deflate(&body, enc) {
+            return res.map_err(|e| Fail::new(format!("failed to decode {enc} response body: {e}")));
+        }
+    }
+    Ok(body)
 }
 
 fn render_body<'a>(b: &'a [u8], ct: Option<&str>, pretty: bool) -> Cow<'a, [u8]> {
@@ -526,12 +585,47 @@ fn write_all_sections<W: Write + ?Sized>(
     Ok(())
 }
 
+fn parse_cd_filename(cd: &str) -> Option<&str> {
+    let mut rest = cd;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t', ';']);
+        if rest.is_empty() {
+            break;
+        }
+        let semi = rest.find(';');
+        let Some(eq) = rest.find('=') else {
+            break;
+        };
+        if let Some(s) = semi && s < eq {
+            rest = &rest[s + 1..];
+            continue;
+        }
+        let key = rest[..eq].trim();
+        let after_eq = rest[eq + 1..].trim_start();
+        let (val, next_rest) = if let Some(quoted) = after_eq.strip_prefix('"') {
+            if let Some(end_q) = quoted.find('"') {
+                (&quoted[..end_q], &quoted[end_q + 1..])
+            } else {
+                (quoted, "")
+            }
+        } else if let Some(s) = after_eq.find(';') {
+            (after_eq[..s].trim_end(), &after_eq[s + 1..])
+        } else {
+            (after_eq.trim_end(), "")
+        };
+        if key.eq_ignore_ascii_case("filename") {
+            return Some(val);
+        }
+        rest = next_rest;
+    }
+    None
+}
+
 fn download_name(url: &Url, resp: &HttpResponse) -> String {
     if let Some(cd) = resp.headers.get("content-disposition") {
-        if let Some(i) = cd.find("filename=") {
-            let n = cd[i + 9..].split(';').next().unwrap_or("").trim().trim_matches('"');
-            let n = n.rsplit('/').next().unwrap_or(n);
-            if !n.is_empty() && n != ".." {
+        if let Some(raw) = parse_cd_filename(cd) {
+            let n = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+            if is_safe_filename(n) {
                 return n.to_string();
             }
         }
@@ -660,7 +754,6 @@ fn run_inner(
         url,
         headers,
         body: body.map(|b| b.bytes).unwrap_or_default(),
-        request_target: None,
         allow_http09: false,
         suppress_host: false,
         version: HttpVersion::Http11,
@@ -707,8 +800,10 @@ fn run_inner(
         return Ok(0);
     }
 
+    let need_sections = !o.quiet || (o.output.is_some() && !o.download);
+
     // Capture rendered request body before `req` is moved into `transport.send` (only when `B` is requested).
-    let req_body_owned = (!o.quiet && print.contains('B'))
+    let req_body_owned = (need_sections && print.contains('B'))
         .then(|| render_body(&req.body, req.headers.get("content-type"), pretty).into_owned());
 
     // Send, following redirects when asked.
@@ -746,20 +841,20 @@ fn run_inner(
         r
     };
 
-    let body = decode_body(&resp.headers, std::mem::take(&mut resp.body));
-    let shown_body = (!o.quiet && print.contains('b') && !o.download)
+    let body = decode_body(&resp.headers, std::mem::take(&mut resp.body))?;
+    let shown_body = (need_sections && print.contains('b') && !o.download)
         .then(|| render_body(&body, resp.headers.get("content-type"), pretty));
-    let resp_head = (!o.quiet && print.contains('h')).then(|| {
+    let resp_head = (need_sections && print.contains('h')).then(|| {
         let mut h = Vec::new();
         let _ = resp.write_head(&mut h, "", "\n");
         h
     });
-    let elapsed_line = (!o.quiet && print.contains('m'))
+    let elapsed_line = (need_sections && print.contains('m'))
         .then(|| format!("Elapsed time: {:.9}s\n", start.elapsed().as_secs_f64()));
 
-    if !o.quiet {
-        if o.download {
-            let mut sw = SectionWriter::new(err, true, None);
+    let emit_sections =
+        |sink: &mut dyn Write, ignore_broken_pipe: bool, err_prefix: Option<&str>| -> Res<()> {
+            let mut sw = SectionWriter::new(sink, ignore_broken_pipe, err_prefix);
             write_all_sections(
                 &mut sw,
                 only_body,
@@ -769,12 +864,19 @@ fn run_inner(
                 shown_body.as_deref(),
                 elapsed_line.as_deref(),
             )?;
-            sw.finish()?;
-            let dl_url = final_url.as_ref().expect("download URL captured");
-            let base = o.output.clone().unwrap_or_else(|| download_name(dl_url, &resp));
-            let path = unique_path(Path::new(&base), '-');
-            std::fs::write(&path, &body)
-                .map_err(|e| Fail::new(format!("cannot write '{}': {e}", path.display())))?;
+            sw.finish()
+        };
+
+    if o.download {
+        if !o.quiet {
+            emit_sections(err, true, None)?;
+        }
+        let dl_url = final_url.as_ref().expect("download URL captured");
+        let base = o.output.clone().unwrap_or_else(|| download_name(dl_url, &resp));
+        let path = unique_path(Path::new(&base), '-');
+        std::fs::write(&path, &body)
+            .map_err(|e| Fail::new(format!("cannot write '{}': {e}", path.display())))?;
+        if !o.quiet {
             let _ = writeln!(
                 err,
                 "Downloading to \"{}\"\nDone. {} bytes in {:.5}s",
@@ -782,34 +884,14 @@ fn run_inner(
                 body.len(),
                 start.elapsed().as_secs_f64()
             );
-        } else if let Some(path) = &o.output {
-            let file = std::fs::File::create(path)
-                .map_err(|e| Fail::new(format!("cannot write '{path}': {e}")))?;
-            let mut bw = io::BufWriter::with_capacity(64 * 1024, file);
-            let mut sw = SectionWriter::new(&mut bw, false, Some(path.as_str()));
-            write_all_sections(
-                &mut sw,
-                only_body,
-                req_head.as_deref(),
-                req_body_owned.as_deref(),
-                resp_head.as_deref(),
-                shown_body.as_deref(),
-                elapsed_line.as_deref(),
-            )?;
-            sw.finish()?;
-        } else {
-            let mut sw = SectionWriter::new(out, true, None);
-            write_all_sections(
-                &mut sw,
-                only_body,
-                req_head.as_deref(),
-                req_body_owned.as_deref(),
-                resp_head.as_deref(),
-                shown_body.as_deref(),
-                elapsed_line.as_deref(),
-            )?;
-            sw.finish()?;
         }
+    } else if let Some(path) = &o.output {
+        let file = std::fs::File::create(path)
+            .map_err(|e| Fail::new(format!("cannot write '{path}': {e}")))?;
+        let mut bw = io::BufWriter::with_capacity(64 * 1024, file);
+        emit_sections(&mut bw, false, Some(path.as_str()))?;
+    } else if !o.quiet {
+        emit_sections(out, true, None)?;
     }
 
     if o.check_status {

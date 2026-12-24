@@ -228,9 +228,9 @@ pub struct WitPtcComponent {
     engine: Engine,
     pre: InstancePre<ChildState>,
     uses_initial_cwd: bool,
-    funcs: Vec<ReflectedFuncEntry>,
-    /// Lookup by `(interface_name, wit_or_snake_func_name)` and `(namespace, wit_or_snake_func_name)`.
-    by_key: HashMap<(String, String), usize>,
+    funcs: Vec<Arc<ReflectedFuncEntry>>,
+    /// Lookup by `interface_or_namespace -> wit_or_snake_func_name -> func index` (zero alloc on lookup).
+    by_key: HashMap<String, HashMap<String, usize>>,
 }
 
 impl WitPtcComponent {
@@ -250,7 +250,7 @@ impl WitPtcComponent {
                 .unwrap_or("wit-component")
                 .to_string()
         });
-        let (comp, stats) = cache.load_from_file(engine, &comp_name, wasm_path)?;
+        let (comp, stats) = cache.load_from_bytes(engine, &comp_name, &raw_bytes)?;
         let embedded_wit = extract_custom_section(&raw_bytes, WIT_SOURCE_CUSTOM_SECTION)
             .and_then(|b| String::from_utf8(b).ok());
         let instance = Self::from_component(engine, comp_name, comp, embedded_wit, opts)?;
@@ -405,18 +405,24 @@ impl WitPtcComponent {
                 };
 
                 let idx = funcs.len();
-                by_key.insert((export_name.to_string(), fn_wit_name.to_string()), idx);
-                by_key.insert((export_name.to_string(), fn_snake_name.clone()), idx);
-                by_key.insert((short_name.to_string(), fn_wit_name.to_string()), idx);
-                by_key.insert((short_name.to_string(), fn_snake_name.clone()), idx);
-                by_key.insert((namespace.clone(), fn_wit_name.to_string()), idx);
-                by_key.insert((namespace.clone(), fn_snake_name), idx);
+                let mut insert_key = |ns: &str, name: &str| {
+                    by_key
+                        .entry(ns.to_string())
+                        .or_insert_with(HashMap::new)
+                        .insert(name.to_string(), idx);
+                };
+                insert_key(export_name, fn_wit_name);
+                insert_key(export_name, &fn_snake_name);
+                insert_key(short_name, fn_wit_name);
+                insert_key(short_name, &fn_snake_name);
+                insert_key(&namespace, fn_wit_name);
+                insert_key(&namespace, &fn_snake_name);
 
-                funcs.push(ReflectedFuncEntry {
+                funcs.push(Arc::new(ReflectedFuncEntry {
                     spec,
                     param_types,
                     result_types: raw_results,
-                });
+                }));
             }
         }
 
@@ -450,9 +456,10 @@ impl WitPtcComponent {
         &self,
         interface_or_ns: &str,
         func_name: &str,
-    ) -> Option<&ReflectedFuncEntry> {
+    ) -> Option<&Arc<ReflectedFuncEntry>> {
         self.by_key
-            .get(&(interface_or_ns.to_string(), func_name.to_string()))
+            .get(interface_or_ns)
+            .and_then(|m| m.get(func_name))
             .and_then(|&idx| self.funcs.get(idx))
     }
 
@@ -485,7 +492,7 @@ impl WitPtcComponent {
                 network_policy: opts
                     .network_policy
                     .clone()
-                    .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(opts.allow_network))),
+                    .unwrap_or_else(|| crate::net::policy::legacy_network_policy(opts.allow_network)),
                 network_blocks: Arc::clone(&network_blocks),
                 memory_limit_bytes: opts
                     .memory_limit_bytes
@@ -496,9 +503,13 @@ impl WitPtcComponent {
         (store, network_blocks)
     }
 
-    fn require_entry(&self, interface_or_ns: &str, func_name: &str) -> Result<ReflectedFuncEntry> {
+    fn require_entry(
+        &self,
+        interface_or_ns: &str,
+        func_name: &str,
+    ) -> Result<Arc<ReflectedFuncEntry>> {
         self.lookup_entry(interface_or_ns, func_name)
-            .cloned()
+            .map(Arc::clone)
             .ok_or_else(|| {
                 wasmtime::format_err!(
                     "WIT function '{interface_or_ns}.{func_name}' not found in component '{}'",
@@ -544,7 +555,7 @@ impl WitPtcComponent {
         call: F,
     ) -> Result<(TimedOutcome<R>, f64, usize, Vec<String>)>
     where
-        F: FnOnce(Store<ChildState>, wasmtime::component::Func, ReflectedFuncEntry) -> Fut,
+        F: FnOnce(Store<ChildState>, wasmtime::component::Func, Arc<ReflectedFuncEntry>) -> Fut,
         Fut: std::future::Future<Output = Result<R>>,
     {
         let entry = self.require_entry(interface_or_ns, func_name)?;
@@ -609,7 +620,7 @@ impl WitPtcComponent {
                     }
 
                     let mut results = vec![Val::Bool(false); entry.result_types.len()];
-                    let result_types = entry.result_types;
+                    let entry_for_res = Arc::clone(&entry);
 
                     store
                         .run_concurrent(async move |accessor| -> Result<(bool, Option<WitPtcValue>, Option<String>)> {
@@ -617,7 +628,13 @@ impl WitPtcComponent {
                             let Some(primary_val) = results.into_iter().next() else {
                                 return Ok((true, Some(WitPtcValue::Json(Value::Null)), None));
                             };
-                            convert_wit_result(accessor, primary_val, &result_types[0], max_stream_bytes).await
+                            convert_wit_result(
+                                accessor,
+                                primary_val,
+                                &entry_for_res.result_types[0],
+                                max_stream_bytes,
+                            )
+                            .await
                         })
                         .await?
                 },
@@ -1316,6 +1333,34 @@ fn json_to_wit_val(
             }
             Ok(Val::List(out))
         }
+        Type::FixedLengthList(fl) => {
+            let expected_len = fl.len() as usize;
+            let elem_ty = fl.ty();
+            if matches!(elem_ty, Type::U8) && val.is_string() {
+                let bytes = extract_binary_from_json_or_slot(Some(val), binary_slot)?;
+                if bytes.len() != expected_len {
+                    return Err(format!(
+                        "expected fixed-length byte list of length {expected_len}, got {}",
+                        bytes.len()
+                    ));
+                }
+                return Ok(Val::FixedLengthList(bytes.into_iter().map(Val::U8).collect()));
+            }
+            let arr = val
+                .as_array()
+                .ok_or_else(|| "expected array for fixed-length list".to_string())?;
+            if arr.len() != expected_len {
+                return Err(format!(
+                    "expected fixed-length list of length {expected_len}, got {}",
+                    arr.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(expected_len);
+            for item in arr {
+                out.push(json_to_wit_val(store, Some(item), &elem_ty, binary_slot)?);
+            }
+            Ok(Val::FixedLengthList(out))
+        }
         Type::Tuple(t) => {
             let arr = val.as_array().ok_or_else(|| "expected tuple array".to_string())?;
             let types: Vec<Type> = t.types().collect();
@@ -1399,13 +1444,42 @@ fn json_to_wit_val(
             let val_ty = m.value();
             let mut out = Vec::with_capacity(obj.len());
             for (k, v) in obj {
-                let kv = json_to_wit_val(store, Some(&Value::String(k.clone())), &key_ty, binary_slot)?;
+                let key_json = parse_map_key_json(k, &key_ty)?;
+                let kv = json_to_wit_val(store, Some(&key_json), &key_ty, binary_slot)?;
                 let vv = json_to_wit_val(store, Some(v), &val_ty, binary_slot)?;
                 out.push((kv, vv));
             }
             Ok(Val::Map(out))
         }
         other => Err(format!("unsupported WIT parameter type {other:?}")),
+    }
+}
+
+fn parse_map_key_json(key: &str, key_ty: &Type) -> Result<Value, String> {
+    match key_ty {
+        Type::String | Type::Char | Type::Enum(_) => Ok(Value::String(key.to_string())),
+        Type::Bool => match key {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(format!("invalid boolean map key '{key}'")),
+        },
+        Type::S8 | Type::S16 | Type::S32 | Type::S64 => key
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| format!("invalid signed integer map key '{key}'")),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 => key
+            .parse::<u64>()
+            .map(Value::from)
+            .map_err(|_| format!("invalid unsigned integer map key '{key}'")),
+        Type::Float32 | Type::Float64 => {
+            let f = key
+                .parse::<f64>()
+                .map_err(|_| format!("invalid float map key '{key}'"))?;
+            serde_json::Number::from_f64(f)
+                .map(Value::Number)
+                .ok_or_else(|| format!("non-finite float map key '{key}'"))
+        }
+        _ => serde_json::from_str::<Value>(key).or_else(|_| Ok(Value::String(key.to_string()))),
     }
 }
 
@@ -1761,4 +1835,126 @@ pub fn extract_custom_section(wasm_bytes: &[u8], section_name: &str) -> Option<V
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocell_vfs::{DefaultDevicesOptions, MemoryVfs, create_default_device_registry};
+
+    #[test]
+    fn parse_map_key_json_handles_non_string_primitive_keys() {
+        assert_eq!(parse_map_key_json("true", &Type::Bool).unwrap(), Value::Bool(true));
+        assert_eq!(parse_map_key_json("false", &Type::Bool).unwrap(), Value::Bool(false));
+        assert!(parse_map_key_json("yes", &Type::Bool).is_err());
+
+        assert_eq!(parse_map_key_json("-42", &Type::S32).unwrap(), Value::from(-42));
+        assert_eq!(parse_map_key_json("99", &Type::U32).unwrap(), Value::from(99u64));
+        assert!(parse_map_key_json("-1", &Type::U32).is_err());
+        assert_eq!(
+            parse_map_key_json("a", &Type::Char).unwrap(),
+            Value::String("a".to_string())
+        );
+        assert!(parse_map_key_json("NaN", &Type::Float64).is_err());
+    }
+
+    #[test]
+    fn json_to_wit_val_supports_fixed_length_list_and_non_string_map_keys() {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.wasm_component_model_async(true);
+        config.wasm_component_model_map(true);
+        config.wasm_component_model_fixed_length_lists(true);
+        let engine = Engine::new(&config).unwrap();
+
+        // Minimal valid WebAssembly Component binary importing `test-fn(nums: list<u32, 3>, labels: map<u32, string>)`.
+        let mut type_sec = Vec::new();
+        type_sec.push(3); // 3 types
+        type_sec.extend_from_slice(&[0x67, 0x79, 0x03]); // type 0: fixed-length-list<u32, 3>
+        type_sec.extend_from_slice(&[0x63, 0x79, 0x73]); // type 1: map<u32, string>
+        // type 2: func(nums: type 0, labels: type 1)
+        type_sec.push(0x40); // ComponentFunc
+        type_sec.push(2); // 2 params
+        type_sec.push(4);
+        type_sec.extend_from_slice(b"nums");
+        type_sec.push(0x00); // type index 0
+        type_sec.push(6);
+        type_sec.extend_from_slice(b"labels");
+        type_sec.push(0x01); // type index 1
+        type_sec.extend_from_slice(&[0x01, 0x00]); // empty result list
+
+        let mut import_sec = Vec::new();
+        import_sec.push(1); // 1 import
+        import_sec.push(0x00); // kebab-name discriminant
+        import_sec.push(7);
+        import_sec.extend_from_slice(b"test-fn");
+        import_sec.extend_from_slice(&[0x01, 0x02]); // extern func, type index 2
+
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        wasm.push(7); // component type section
+        wasm.push(type_sec.len() as u8);
+        wasm.extend_from_slice(&type_sec);
+        wasm.push(10); // component import section
+        wasm.push(import_sec.len() as u8);
+        wasm.extend_from_slice(&import_sec);
+
+        let comp = Component::new(&engine, &wasm).unwrap();
+        let comp_ty = comp.component_type();
+        let (_, fn_item) = comp_ty
+            .imports(&engine)
+            .find(|(name, _)| *name == "test-fn")
+            .expect("import test-fn");
+        let ComponentItem::ComponentFunc(func_ty) = fn_item.ty else {
+            panic!("expected component func");
+        };
+        let params: Vec<(String, Type)> = func_ty
+            .params()
+            .map(|(n, t)| (n.to_string(), t))
+            .collect();
+        assert_eq!(params.len(), 2);
+
+        let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
+        let mut store = build_child_store(
+            &engine,
+            ChildStoreParams {
+                wasi: WasiCtx::builder().build(),
+                vfs,
+                devices: Arc::new(create_default_device_registry(
+                    DefaultDevicesOptions::default(),
+                )),
+                dev_io: ProcessDevIo::default(),
+                device_policy: None,
+                cwd: "/".to_string(),
+                env: Vec::new(),
+                max_open_handles: crate::fs_p3::DEFAULT_MAX_OPEN_HANDLES,
+                single_root_preopen: true,
+                network_policy: crate::net::policy::legacy_network_policy(false),
+                network_blocks: Arc::new(NetworkBlockTracker::default()),
+                memory_limit_bytes: crate::registry::DEFAULT_MEMORY_LIMIT_BYTES,
+                memory_budget: None,
+            },
+        );
+
+        let mut bin_slot = None;
+        let fl_json = serde_json::json!([10, 20, 30]);
+        let fl_val = json_to_wit_val(&mut store, Some(&fl_json), &params[0].1, &mut bin_slot).unwrap();
+        assert_eq!(
+            fl_val,
+            Val::FixedLengthList(vec![Val::U32(10), Val::U32(20), Val::U32(30)])
+        );
+
+        // Wrong length is rejected cleanly.
+        let bad_fl = serde_json::json!([10, 20]);
+        assert!(json_to_wit_val(&mut store, Some(&bad_fl), &params[0].1, &mut bin_slot).is_err());
+
+        // Non-string map key (`u32`) parsed from JSON object string key.
+        let mp_json = serde_json::json!({"1": "one", "2": "two"});
+        let mp_val = json_to_wit_val(&mut store, Some(&mp_json), &params[1].1, &mut bin_slot).unwrap();
+        let Val::Map(entries) = mp_val else {
+            panic!("expected Val::Map");
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains(&(Val::U32(1), Val::String("one".to_string()))));
+        assert!(entries.contains(&(Val::U32(2), Val::String("two".to_string()))));
+    }
 }

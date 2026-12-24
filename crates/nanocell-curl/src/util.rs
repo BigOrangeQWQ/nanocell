@@ -121,6 +121,29 @@ pub fn percent_encode(input: &[u8], space_as_plus: bool) -> String {
     }
 }
 
+/// Reads the next option value from a `lexopt::Parser` as UTF-8.
+pub fn lexopt_next_string(parser: &mut lexopt::Parser) -> std::result::Result<String, String> {
+    parser
+        .value()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|_| "non-UTF-8 argument".to_string())
+}
+
+/// Returns `true` if `s` contains CR (`\r`) or LF (`\n`).
+pub fn has_crlf(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n')
+}
+
+/// Returns `true` if `name` is a safe single-component local filename
+/// (non-empty, not `.` or `..`, and containing no `/`, `\`, or NUL byte).
+pub fn is_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+}
+
 /// Parses a curl-style seconds value (`2`, `0.5`).
 pub fn parse_seconds(value: &str) -> Option<Duration> {
     let secs: f64 = value.parse().ok()?;
@@ -128,11 +151,6 @@ pub fn parse_seconds(value: &str) -> Option<Duration> {
         return None;
     }
     Duration::try_from_secs_f64(secs).ok()
-}
-
-/// Formats a duration in seconds with six decimals, like curl's time variables.
-pub fn format_seconds(duration: Duration) -> String {
-    format!("{:.6}", duration.as_secs_f64())
 }
 
 /// Standard HTTP reason phrase for common status codes.
@@ -182,16 +200,31 @@ pub fn unique_path(path: &Path, sep: char) -> PathBuf {
 }
 
 /// Extracts a safe local filename from `url`'s final path segment, or `fallback`
-/// when the path ends with `/`, is empty, or decodes to `.` / `..` / a path
-/// containing `/`.
-pub fn remote_name_or(url: &Url, fallback: &str) -> String {
-    let last = url.path().rsplit('/').next().unwrap_or("");
-    let decoded = percent_encoding::percent_decode_str(last).decode_utf8_lossy();
-    if decoded.is_empty() || decoded == "." || decoded == ".." || decoded.contains('/') {
-        fallback.to_string()
+/// when empty or unsafe (`.`, `..`, or containing `/`, `\`, or NUL).
+///
+/// When `ignore_trailing_slashes` is `true` (curl `-O`), trailing `/` characters
+/// are trimmed before extracting the last segment (so `/a/b/` yields `b`, while
+/// `/` yields `fallback`).
+pub fn remote_name_or_with(url: &Url, fallback: &str, ignore_trailing_slashes: bool) -> String {
+    let path = if ignore_trailing_slashes {
+        url.path().trim_end_matches('/')
     } else {
+        url.path()
+    };
+    let last = path.rsplit('/').next().unwrap_or("");
+    let decoded = percent_encoding::percent_decode_str(last).decode_utf8_lossy();
+    if is_safe_filename(&decoded) {
         decoded.into_owned()
+    } else {
+        fallback.to_string()
     }
+}
+
+/// Extracts a safe local filename from `url`'s final path segment, or `fallback`
+/// when the path ends with `/`, is empty, or decodes to `.` / `..` / a path
+/// containing `/`, `\`, or NUL.
+pub fn remote_name_or(url: &Url, fallback: &str) -> String {
+    remote_name_or_with(url, fallback, false)
 }
 
 /// Guesses a MIME type from a file path, falling back to `application/octet-stream`.
@@ -220,6 +253,18 @@ impl<'a> MultipartPart<'a> {
     }
 }
 
+fn write_quoted_param(out: &mut Vec<u8>, value: &str) {
+    for b in value.bytes() {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\r' => out.extend_from_slice(b"%0D"),
+            b'\n' => out.extend_from_slice(b"%0A"),
+            other => out.push(other),
+        }
+    }
+}
+
 /// Encodes `parts` as a `multipart/form-data` body, returning `(body, boundary)`.
 pub fn encode_multipart(parts: &[MultipartPart<'_>]) -> (Vec<u8>, String) {
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -232,19 +277,41 @@ pub fn encode_multipart(parts: &[MultipartPart<'_>]) -> (Vec<u8>, String) {
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
     // Match libcurl's 46-byte multipart boundary length.
     let boundary = format!("------------------------------{seed:016x}");
-    let mut body = Vec::new();
+    let estimated: usize = parts
+        .iter()
+        .map(|p| {
+            boundary.len()
+                + 64
+                + p.name.len()
+                + p.filename.as_deref().map_or(0, |f| f.len() + 16)
+                + p.content_type.as_deref().map_or(0, |c| c.len() + 18)
+                + p.data.len()
+        })
+        .sum::<usize>()
+        + boundary.len()
+        + 8;
+    let mut body = Vec::with_capacity(estimated);
     for part in parts {
         let _ = write!(
             body,
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"",
-            part.name
+            "--{boundary}\r\nContent-Disposition: form-data; name=\""
         );
+        write_quoted_param(&mut body, &part.name);
+        body.push(b'"');
         if let Some(filename) = &part.filename {
-            let _ = write!(body, "; filename=\"{filename}\"");
+            body.extend_from_slice(b"; filename=\"");
+            write_quoted_param(&mut body, filename);
+            body.push(b'"');
         }
         body.extend_from_slice(b"\r\n");
         if let Some(ct) = &part.content_type {
-            let _ = write!(body, "Content-Type: {ct}\r\n");
+            body.extend_from_slice(b"Content-Type: ");
+            for b in ct.bytes() {
+                if b != b'\r' && b != b'\n' {
+                    body.push(b);
+                }
+            }
+            body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(b"\r\n");
         body.extend_from_slice(&part.data);
@@ -329,7 +396,11 @@ pub fn follow_redirect(
         return Err(CurlError::TooManyRedirects(max_redirects));
     }
     let next = url.resolve(loc)?;
-    if !keep_auth && (next.host() != url.host() || next.port() != url.port()) {
+    if !keep_auth
+        && (next.scheme() != url.scheme()
+            || !next.host().eq_ignore_ascii_case(url.host())
+            || next.port() != url.port())
+    {
         headers.remove("authorization");
     }
     if downgrade_body {
@@ -391,8 +462,82 @@ mod tests {
         assert_eq!(parse_seconds("-1"), None);
         assert_eq!(parse_seconds("abc"), None);
         assert_eq!(parse_seconds("1e30"), None);
-        assert_eq!(format_seconds(Duration::from_millis(1250)), "1.250000");
     }
 
+    #[test]
+    fn remote_name_sanitizes_traversal_and_special_chars() {
+        let u = Url::parse("http://example.com/a/file.txt").unwrap();
+        assert_eq!(remote_name_or_with(&u, "curl_response", true), "file.txt");
+        let u = Url::parse("http://example.com/a/").unwrap();
+        assert_eq!(remote_name_or_with(&u, "curl_response", true), "a");
+        assert_eq!(remote_name_or(&u, "index.html"), "index.html");
+        for bad in [
+            "http://example.com/%2e%2e%2fetc%2fpasswd",
+            "http://example.com/%2e%2e",
+            "http://example.com/%2e",
+            "http://example.com/a%5cb",
+            "http://example.com/a%00b",
+            "http://example.com/",
+        ] {
+            let u = Url::parse(bad).unwrap();
+            assert_eq!(
+                remote_name_or_with(&u, "curl_response", true),
+                "curl_response",
+                "bad url {bad}"
+            );
+            assert_eq!(
+                remote_name_or(&u, "index.html"),
+                "index.html",
+                "bad url {bad}"
+            );
+        }
+    }
 
+    #[test]
+    fn encode_multipart_escapes_quotes_backslashes_and_crlf() {
+        let parts = [MultipartPart::new(
+            "a\"b\\c\r\nX-Evil: 1",
+            Some(Cow::Borrowed("f\"name\\x\r\nInjected: yes")),
+            Some(Cow::Borrowed("text/plain\r\nX-Bad: 2")),
+            b"payload".as_slice(),
+        )];
+        let (body, _boundary) = encode_multipart(&parts);
+        let text = String::from_utf8(body).unwrap();
+        assert!(!text.contains("\r\nX-Evil:"));
+        assert!(!text.contains("\r\nInjected:"));
+        assert!(!text.contains("\r\nX-Bad:"));
+        assert!(text.contains(r#"name="a\"b\\c%0D%0AX-Evil: 1""#));
+        assert!(text.contains(r#"filename="f\"name\\x%0D%0AInjected: yes""#));
+        assert!(text.contains("Content-Type: text/plainX-Bad: 2\r\n"));
+    }
+
+    #[test]
+    fn follow_redirect_strips_auth_on_scheme_change() {
+        let mut url = Url::parse("https://example.com:8080/start").unwrap();
+        let mut method = "GET".to_string();
+        let mut headers = HeaderMap::new();
+        headers.set("Authorization", "Bearer secret");
+        let mut body = Vec::new();
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.set("Location", "http://example.com:8080/next");
+        let resp = HttpResponse {
+            http_version: "HTTP/1.1".to_string(),
+            status: 302,
+            reason: "Found".to_string(),
+            headers: resp_headers,
+            body: Vec::new(),
+            remote_ip: None,
+            local_ip: None,
+            local_port: None,
+            informational: Vec::new(),
+            newline: "\r\n",
+        };
+        let redirected = follow_redirect(
+            &mut url, &mut method, &mut headers, &mut body, &resp, 0, 5, false, false, false,
+        )
+        .unwrap();
+        assert!(redirected);
+        assert_eq!(url.effective(), "http://example.com:8080/next");
+        assert!(!headers.contains("authorization"));
+    }
 }

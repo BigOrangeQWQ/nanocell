@@ -605,3 +605,50 @@ fn status_without_reason_has_no_trailing_space() {
     assert_eq!(result.code, 0);
     assert!(result.stdout.starts_with("HTTP/1.1 200\r\n\r\nbody"));
 }
+
+#[test]
+fn remote_name_rejects_traversal_and_stays_in_output_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = run(
+        &[
+            "-O",
+            "--output-dir",
+            dir.path().to_str().unwrap(),
+            "http://example.com/%2e%2e%2fescaped.txt",
+        ],
+        vec![Ok(resp(200, &[], "safe"))],
+    );
+    assert_eq!(result.code, 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("curl_response")).unwrap(),
+        "safe"
+    );
+    assert!(!dir.path().parent().unwrap().join("escaped.txt").exists());
+}
+
+#[test]
+fn resume_download_appends_on_206_and_allows_200_for_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.bin");
+
+    // Nonexistent file: -C - sends no Range header and accepts 200 OK.
+    let result = run(
+        &["-C", "-", "-o", path.to_str().unwrap(), "http://example.com/f"],
+        vec![Ok(resp(200, &[], "hello"))],
+    );
+    assert_eq!(result.code, 0);
+    assert_eq!(result.transport.requests()[0].headers.get("range"), None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+
+    // Existing file: -C - sends Range: bytes=5- and appends 206 body without truncating.
+    let result = run(
+        &["-C", "-", "-o", path.to_str().unwrap(), "http://example.com/f"],
+        vec![Ok(resp(206, &[], " world"))],
+    );
+    assert_eq!(result.code, 0);
+    assert_eq!(
+        result.transport.requests()[0].headers.get("range"),
+        Some("bytes=5-")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world");
+}

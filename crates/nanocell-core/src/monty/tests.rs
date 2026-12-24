@@ -1443,3 +1443,210 @@ conn.close()
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn monty_yaml_enforces_node_budget_on_alias_bomb_and_dag() {
+    let (_, vfs) = make_script_vfs();
+    // 1. YAML alias bomb (exponential expansion) must fail cleanly instead of OOMing
+    let bomb_code = r#"
+import yaml
+doc = """
+a: &a [x, x, x, x, x, x, x, x, x, x]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
+"""
+try:
+    yaml.safe_load(doc)
+    res = "unexpected_ok"
+except Exception as e:
+    res = type(e).__name__ + ":" + str(e)
+res
+"#;
+    let res = exec_monty(bomb_code.to_string(), Arc::clone(&vfs), MontyExecOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+    let val = res.value_json.unwrap_or_default();
+    assert!(
+        val.contains("YAMLError") || val.contains("ValueError"),
+        "expected YAMLError/ValueError on alias bomb, got {val}"
+    );
+
+    // 2. Shared-reference Python DAG must fail cleanly in yaml.safe_dump instead of OOMing
+    let dag_code = r#"
+import yaml
+x = [1, 2]
+for _ in range(20):
+    x = [x, x]
+try:
+    yaml.safe_dump(x)
+    res = "unexpected_ok"
+except Exception as e:
+    res = type(e).__name__ + ":" + str(e)
+res
+"#;
+    let res2 = exec_monty(dag_code.to_string(), Arc::clone(&vfs), MontyExecOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res2.exit_code, 0, "stderr: {}", res2.stderr);
+    let val2 = res2.value_json.unwrap_or_default();
+    assert!(
+        val2.contains("node count") || val2.contains("YAMLError") || val2.contains("ValueError"),
+        "expected node budget error on Python DAG dump, got {val2}"
+    );
+}
+
+#[tokio::test]
+async fn monty_zoneinfo_rejects_out_of_range_time_fields_and_extreme_timestamps() {
+    let (_, vfs) = make_script_vfs();
+    let code = r#"
+import _nanocell_zoneinfo as zi
+
+bad_fields = [
+    ("hh_high", (2024, 1, 1, 25, 0, 0, 0)),
+    ("hh_neg", (2024, 1, 1, -1, 0, 0, 0)),
+    ("mm_high", (2024, 1, 1, 0, 60, 0, 0)),
+    ("ss_high", (2024, 1, 1, 0, 0, 60, 0)),
+    ("us_high", (2024, 1, 1, 0, 0, 0, 1_000_000)),
+    ("us_neg", (2024, 1, 1, 0, 0, 0, -1)),
+]
+results = {}
+for label, args in bad_fields:
+    try:
+        zi.info_local("UTC", *args, 0)
+        results[label] = "ok"
+    except ValueError:
+        results[label] = "ValueError"
+
+for label, ts in [("pos_huge", 1e25), ("neg_huge", -1e25)]:
+    try:
+        zi.info_ts("UTC", ts)
+        results[label] = "ok"
+    except OverflowError:
+        results[label] = "OverflowError"
+
+results
+"#;
+    let res = exec_monty(code.to_string(), Arc::clone(&vfs), MontyExecOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr: {} err: {:?}", res.stderr, res.error);
+    let val: serde_json::Value =
+        serde_json::from_str(res.value_json.as_deref().unwrap()).unwrap();
+    for k in ["hh_high", "hh_neg", "mm_high", "ss_high", "us_high", "us_neg"] {
+        assert_eq!(val[k], "ValueError", "expected ValueError for {k}");
+    }
+    assert_eq!(val["pos_huge"], "OverflowError");
+    assert_eq!(val["neg_huge"], "OverflowError");
+}
+
+#[tokio::test]
+async fn monty_path_resolve_follows_symlinks_and_ptc_search_limit_zero_and_no_dup_call_line() {
+    let (raw, vfs) = make_script_vfs();
+    {
+        let mut g = raw.lock().unwrap();
+        g.write_file(
+            "/work/real_dir/target.txt",
+            b"hello",
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+        g.symlink("/work/real_dir", "/work/link_dir").unwrap();
+    }
+
+    let specs = vec![
+        PtcToolSpec {
+            name: "alpha".to_string(),
+            namespace: Some("tools".to_string()),
+            description: "Common search term alpha".to_string(),
+            ..PtcToolSpec::default()
+        },
+        PtcToolSpec {
+            name: "beta".to_string(),
+            namespace: Some("tools".to_string()),
+            description: "Common search term beta".to_string(),
+            ..PtcToolSpec::default()
+        },
+        PtcToolSpec {
+            name: "gamma".to_string(),
+            namespace: Some("tools".to_string()),
+            description: "Common search term gamma".to_string(),
+            ..PtcToolSpec::default()
+        },
+    ];
+
+    let code = r##"
+from pathlib import Path
+import ptc
+
+resolved_existing = str(Path("/work/link_dir/target.txt").resolve())
+resolved_missing = str(Path("/work/link_dir/not_yet.txt").resolve())
+search_zero = ptc.search("Common search term", 0)
+call_lines = [l for l in search_zero.splitlines() if l.lower().startswith("# call:")]
+{
+    "existing": resolved_existing,
+    "missing": resolved_missing,
+    "match_header": search_zero.splitlines()[0],
+    "call_line_count": len(call_lines),
+}
+"##;
+    let res = exec_monty(
+        code.to_string(),
+        Arc::clone(&vfs),
+        MontyExecOptions {
+            ptc_specs: specs,
+            ..MontyExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr: {} err: {:?}", res.stderr, res.error);
+    let val: serde_json::Value =
+        serde_json::from_str(res.value_json.as_deref().unwrap()).unwrap();
+    assert_eq!(val["existing"], "/work/real_dir/target.txt");
+    assert_eq!(val["missing"], "/work/real_dir/not_yet.txt");
+    assert!(
+        val["match_header"].as_str().unwrap().contains("1 match(es)"),
+        "limit=0 should clamp to 1 match, got: {}",
+        val["match_header"]
+    );
+    assert_eq!(
+        val["call_line_count"], 1,
+        "Python search output must not emit duplicate # call: lines"
+    );
+}
+
+#[tokio::test]
+async fn monty_vfs_writes_do_not_charge_python_memory_limit() {
+    let (_, vfs) = make_script_vfs();
+    // Write 16 files x 256 KiB = 4 MiB into MemoryVfs under a 2 MiB Python memory limit.
+    let code = r#"
+from pathlib import Path
+chunk = b"a" * (256 * 1024)
+for i in range(16):
+    Path(f"/work/f_{i}.bin").write_bytes(chunk)
+"ok"
+"#;
+    let res = exec_monty(
+        code.to_string(),
+        Arc::clone(&vfs),
+        MontyExecOptions {
+            memory_limit_bytes: 2 * 1024 * 1024,
+            ..MontyExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res.exit_code, 0,
+        "VFS writes should not trigger Python MemoryError; stderr: {} err: {:?}",
+        res.stderr, res.error
+    );
+    assert_eq!(res.value_json.as_deref(), Some("\"ok\""));
+}
