@@ -8,33 +8,35 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use nanocell_engine::OutputChunkCallback;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, LocalFree, S_OK, SetHandleInformation, TRUE, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, LocalFree, S_OK, SetHandleInformation, TRUE, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-    NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
+    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, FreeSid, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    ACL, DACL_SECURITY_INFORMATION, FreeSid, GetSecurityDescriptorControl,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    ReadFile, WriteFile,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -48,7 +50,7 @@ use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -59,9 +61,30 @@ const HRESULT_ERROR_ALREADY_EXISTS: i32 = (0x8007_0000u32 | ERROR_ALREADY_EXISTS
 const INTERNET_CLIENT_CAPABILITY_SID: &str = "S-1-15-3-1";
 const PRIVATE_NETWORK_CAPABILITY_SID: &str = "S-1-15-3-3";
 const DEFAULT_MAX_PROCESSES: u32 = 64;
+const MAX_INLINE_CMD_CHARS: usize = 7_500;
 
-fn to_wide_nul(s: impl AsRef<OsStr>) -> Vec<u16> {
-    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+fn to_wide_nul_checked(s: impl AsRef<OsStr>, label: &str) -> OsResult<Vec<u16>> {
+    let mut out = Vec::new();
+    for unit in s.as_ref().encode_wide() {
+        if unit == 0 {
+            return Err(OsError::invalid_arg(format!(
+                "{label} must not contain embedded NUL characters"
+            )));
+        }
+        out.push(unit);
+    }
+    out.push(0);
+    Ok(out)
+}
+
+fn to_wide_nul_literal(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    })
 }
 
 /// RAII wrapper around a Win32 kernel `HANDLE`.
@@ -110,9 +133,9 @@ impl Drop for OwnedLocalMem {
     }
 }
 
-/// RAII wrapper around a `PROC_THREAD_ATTRIBUTE_LIST` buffer.
+/// RAII wrapper around a pointer-aligned `PROC_THREAD_ATTRIBUTE_LIST` buffer.
 struct OwnedAttrList {
-    buf: Vec<u8>,
+    buf: Vec<usize>,
     initialized: bool,
 }
 
@@ -129,8 +152,9 @@ impl OwnedAttrList {
                 std::io::Error::last_os_error()
             )));
         }
-        let mut buf = vec![0u8; size];
-        // SAFETY: `buf` has at least `size` bytes as returned by the size probe.
+        let words = size.div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        // SAFETY: `buf` is `align_of::<usize>()`-aligned and has at least `size` bytes.
         let ok = unsafe {
             InitializeProcThreadAttributeList(
                 buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -167,12 +191,14 @@ impl Drop for OwnedAttrList {
     }
 }
 
-/// Per-sandbox Windows AppContainer profile owning its unique package SID and tracking any
-/// external host paths granted temporary ACEs so they are cleanly revoked on teardown.
+/// Per-sandbox Windows AppContainer profile owning its unique package SID and tracking every
+/// path granted temporary ACEs (plus whether *we* added `SE_DACL_PROTECTED`) so sequential
+/// executions and teardown cleanly restore NTFS ACLs without weakening pre-protected folders.
 pub struct AppContainerProfile {
     profile_name: String,
     sid: PSID,
-    external_acl_paths: BTreeMap<PathBuf, bool>,
+    /// Maps touched path -> `true` ONLY if we flipped `SE_DACL_PROTECTED` from unprotected to protected.
+    tracked_acl_paths: BTreeMap<PathBuf, bool>,
 }
 
 // SAFETY: `PSID` is an immutable Win32 SID buffer allocated by `CreateAppContainerProfile` /
@@ -185,9 +211,9 @@ impl AppContainerProfile {
     pub fn create() -> OsResult<Self> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let profile_name = format!("nanocell.os.{}", &id[..16]);
-        let name_w = to_wide_nul(&profile_name);
-        let display_w = to_wide_nul("Nanocell OS Sandbox");
-        let desc_w = to_wide_nul("Isolated user-mode sandbox profile managed by Nanocell");
+        let name_w = to_wide_nul_literal(&profile_name);
+        let display_w = to_wide_nul_literal("Nanocell OS Sandbox");
+        let desc_w = to_wide_nul_literal("Isolated user-mode sandbox profile managed by Nanocell");
 
         let mut sid: PSID = ptr::null_mut();
         // SAFETY: All wide strings are NUL-terminated and live for the duration of the call;
@@ -222,16 +248,60 @@ impl AppContainerProfile {
         Ok(Self {
             profile_name,
             sid,
-            external_acl_paths: BTreeMap::new(),
+            tracked_acl_paths: BTreeMap::new(),
         })
     }
 
+    fn ensure_live_sid(&self) -> OsResult<PSID> {
+        if self.sid.is_null() {
+            return Err(OsError::runtime(
+                "Windows AppContainer profile has already been cleaned up",
+            ));
+        }
+        Ok(self.sid)
+    }
+
+    fn record_tracked(&mut self, path: &Path, added_protection: bool) {
+        let entry = self
+            .tracked_acl_paths
+            .entry(path.to_path_buf())
+            .or_insert(false);
+        if added_protection {
+            *entry = true;
+        }
+    }
+
+    /// Revoke our AppContainer SID from all previously tracked paths and restore DACL inheritance
+    /// only on paths where this profile originally added `SE_DACL_PROTECTED`.
+    pub fn revoke_tracked_acls(&mut self) {
+        if self.sid.is_null() {
+            self.tracked_acl_paths.clear();
+            return;
+        }
+        let paths: Vec<(PathBuf, bool)> = std::mem::take(&mut self.tracked_acl_paths)
+            .into_iter()
+            .collect();
+        // Revoke deepest first so child protections are restored cleanly before parent ACEs.
+        let mut sorted = paths;
+        sorted.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+        for (p, we_added_protection) in sorted {
+            let _ = revoke_sid_ace(&p, self.sid, we_added_protection);
+        }
+    }
+
     pub fn grant_read_write(&mut self, path: &Path, track_for_revoke: bool) -> OsResult<()> {
-        let mask =
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD;
-        apply_single_ace(path, self.sid, GRANT_ACCESS, mask, false)?;
+        let sid = self.ensure_live_sid()?;
+        if is_reparse_point(path) {
+            return Err(OsError::invalid_arg(format!(
+                "refusing to grant AppContainer ACL on symlink/reparse point {path:?}"
+            )));
+        }
+        // Omit `FILE_DELETE_CHILD` so a writable parent cannot delete protected RO/Deny direct children;
+        // writable children inherit `DELETE` via `SUB_CONTAINERS_AND_OBJECTS_INHERIT`.
+        let mask = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+        apply_single_ace(path, sid, SET_ACCESS, mask, false)?;
         if track_for_revoke {
-            self.external_acl_paths.entry(path.to_path_buf()).or_insert(false);
+            self.record_tracked(path, false);
         }
         Ok(())
     }
@@ -242,45 +312,57 @@ impl AppContainerProfile {
         break_parent_inheritance: bool,
         track_for_revoke: bool,
     ) -> OsResult<()> {
-        // When `path` is nested inside a writable workspace, first protect its DACL so inherited
-        // workspace write ACEs become explicit, then revoke our SID before granting RX.
-        if break_parent_inheritance {
-            protect_dacl_copy_inherited(path)?;
-            apply_single_ace(path, self.sid, REVOKE_ACCESS, 0, true)?;
+        let sid = self.ensure_live_sid()?;
+        if is_reparse_point(path) {
+            return Err(OsError::invalid_arg(format!(
+                "refusing to apply AppContainer read-only ACL on symlink/reparse point {path:?}"
+            )));
         }
+        // When `path` is nested inside a writable ancestor, protect its DACL first (recording
+        // whether it was previously unprotected), then strip prior SID ACEs before granting RX.
+        let added_protection = if break_parent_inheritance {
+            let added = protect_dacl_copy_inherited(path)?;
+            apply_single_ace(path, sid, REVOKE_ACCESS, 0, true)?;
+            added
+        } else {
+            false
+        };
         let read_mask = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        // Use `SET_ACCESS` (replaces any prior explicit ACE for our SID rather than unioning).
         apply_single_ace(
             path,
-            self.sid,
-            GRANT_ACCESS,
+            sid,
+            if break_parent_inheritance {
+                GRANT_ACCESS
+            } else {
+                SET_ACCESS
+            },
             read_mask,
             break_parent_inheritance,
         )?;
-        if track_for_revoke {
-            self.external_acl_paths
-                .insert(path.to_path_buf(), break_parent_inheritance);
+        if track_for_revoke || added_protection {
+            self.record_tracked(path, added_protection);
         }
         Ok(())
     }
 
     pub fn deny_all(&mut self, path: &Path, track_for_revoke: bool) -> OsResult<()> {
-        // Protect the DACL first so inherited workspace ACEs become explicit, then revoke our
-        // AppContainer SID so default-deny AppContainer checks reject both reads and writes.
-        protect_dacl_copy_inherited(path)?;
-        apply_single_ace(path, self.sid, REVOKE_ACCESS, 0, true)?;
-        if track_for_revoke {
-            self.external_acl_paths.insert(path.to_path_buf(), true);
+        let sid = self.ensure_live_sid()?;
+        if is_reparse_point(path) {
+            return Err(OsError::invalid_arg(format!(
+                "refusing to apply AppContainer deny ACL on symlink/reparse point {path:?}"
+            )));
+        }
+        let added_protection = protect_dacl_copy_inherited(path)?;
+        apply_single_ace(path, sid, REVOKE_ACCESS, 0, true)?;
+        if track_for_revoke || added_protection {
+            self.record_tracked(path, added_protection);
         }
         Ok(())
     }
 
     pub fn cleanup(&mut self) {
-        let paths: Vec<(PathBuf, bool)> = std::mem::take(&mut self.external_acl_paths)
-            .into_iter()
-            .collect();
-        for (p, was_protected) in paths {
-            let _ = revoke_sid_ace(&p, self.sid, was_protected);
-        }
+        self.revoke_tracked_acls();
         if !self.sid.is_null() {
             // SAFETY: `self.sid` was returned by `CreateAppContainerProfile` or
             // `DeriveAppContainerSidFromAppContainerName` and is freed exactly once.
@@ -289,7 +371,7 @@ impl AppContainerProfile {
             }
             self.sid = ptr::null_mut();
         }
-        let name_w = to_wide_nul(&self.profile_name);
+        let name_w = to_wide_nul_literal(&self.profile_name);
         // SAFETY: `name_w` is a valid NUL-terminated UTF-16 profile name.
         unsafe {
             let _ = DeleteAppContainerProfile(name_w.as_ptr());
@@ -303,11 +385,14 @@ impl Drop for AppContainerProfile {
     }
 }
 
-fn protect_dacl_copy_inherited(path: &Path) -> OsResult<()> {
-    if !path.exists() {
-        return Ok(());
+/// Protect `path`'s DACL copying inherited entries as explicit ACEs.
+/// Returns `Ok(true)` if `SE_DACL_PROTECTED` was newly added by this call, or `Ok(false)` if
+/// the path did not exist or was already protected.
+fn protect_dacl_copy_inherited(path: &Path) -> OsResult<bool> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(false);
     }
-    let path_w = to_wide_nul(path);
+    let path_w = to_wide_nul_checked(path, "ACL path")?;
     let mut old_dacl: *mut ACL = ptr::null_mut();
     let mut sd: *mut core::ffi::c_void = ptr::null_mut();
 
@@ -331,6 +416,17 @@ fn protect_dacl_copy_inherited(path: &Path) -> OsResult<()> {
         )));
     }
 
+    let mut control: SECURITY_DESCRIPTOR_CONTROL = 0;
+    let mut revision: u32 = 0;
+    // SAFETY: `sd` is a valid security descriptor returned by `GetNamedSecurityInfoW`.
+    let already_protected = unsafe {
+        GetSecurityDescriptorControl(sd, &mut control, &mut revision) != 0
+            && (control & SE_DACL_PROTECTED) != 0
+    };
+    if already_protected {
+        return Ok(false);
+    }
+
     // SAFETY: Re-applying `old_dacl` with `PROTECTED_DACL_SECURITY_INFORMATION` converts inherited
     // parent ACEs into explicit entries on `path` so `REVOKE_ACCESS` can strip our AppContainer SID.
     let rc = unsafe {
@@ -349,7 +445,7 @@ fn protect_dacl_copy_inherited(path: &Path) -> OsResult<()> {
             "SetNamedSecurityInfoW(PROTECTED, {path:?}) failed with Win32 error {rc}"
         )));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn apply_single_ace(
@@ -359,10 +455,10 @@ fn apply_single_ace(
     permissions: u32,
     protect_dacl: bool,
 ) -> OsResult<()> {
-    if !path.exists() {
+    if std::fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
-    let path_w = to_wide_nul(path);
+    let path_w = to_wide_nul_checked(path, "ACL path")?;
     let mut old_dacl: *mut ACL = ptr::null_mut();
     let mut sd: *mut core::ffi::c_void = ptr::null_mut();
 
@@ -436,10 +532,10 @@ fn apply_single_ace(
 }
 
 fn revoke_sid_ace(path: &Path, sid: PSID, restore_inheritance: bool) -> OsResult<()> {
-    if !path.exists() {
+    if std::fs::symlink_metadata(path).is_err() || is_reparse_point(path) {
         return Ok(());
     }
-    let path_w = to_wide_nul(path);
+    let path_w = to_wide_nul_checked(path, "ACL path")?;
     let mut old_dacl: *mut ACL = ptr::null_mut();
     let mut sd: *mut core::ffi::c_void = ptr::null_mut();
 
@@ -510,6 +606,7 @@ pub struct WindowsSandboxExecParams<'a> {
     pub tmp_dir: &'a Path,
     pub env: &'a BTreeMap<String, String>,
     pub network: bool,
+    pub allow_private_networks: bool,
     pub max_processes: Option<u32>,
     pub memory_limit_bytes: Option<usize>,
     pub stdin_bytes: Vec<u8>,
@@ -521,8 +618,20 @@ pub struct WindowsSandboxExecParams<'a> {
     pub on_stderr_chunk: Option<OutputChunkCallback>,
 }
 
+struct TempBatchFile(Option<PathBuf>);
+
+impl Drop for TempBatchFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Run a single command inside the AppContainer profile guarded by a Win32 Job Object.
 pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResult<OsExecOutput> {
+    let profile_sid = params.profile.ensure_live_sid()?;
+
     if params
         .abort_flag
         .as_ref()
@@ -554,14 +663,16 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
     )?;
 
     // Optional network capability SIDs when networking is explicitly enabled.
+    // Respect `block_private_networks` by omitting `S-1-15-3-3` unless explicitly allowed.
     let mut cap_guards: Vec<OwnedLocalMem> = Vec::new();
     let mut cap_entries: Vec<SID_AND_ATTRIBUTES> = Vec::new();
     if params.network {
-        for sid_str in [
-            INTERNET_CLIENT_CAPABILITY_SID,
-            PRIVATE_NETWORK_CAPABILITY_SID,
-        ] {
-            let sid_w = to_wide_nul(sid_str);
+        let mut cap_sids: Vec<&str> = vec![INTERNET_CLIENT_CAPABILITY_SID];
+        if params.allow_private_networks {
+            cap_sids.push(PRIVATE_NETWORK_CAPABILITY_SID);
+        }
+        for sid_str in cap_sids {
+            let sid_w = to_wide_nul_literal(sid_str);
             let mut cap_sid: PSID = ptr::null_mut();
             // SAFETY: `sid_w` is a valid NUL-terminated well-known SID string; `cap_sid` is freed via `OwnedLocalMem`.
             let ok = unsafe { ConvertStringSidToSidW(sid_w.as_ptr(), &mut cap_sid) };
@@ -576,7 +687,7 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
     }
 
     let mut sec_caps = SECURITY_CAPABILITIES {
-        AppContainerSid: params.profile.sid,
+        AppContainerSid: profile_sid,
         Capabilities: if cap_entries.is_empty() {
             ptr::null_mut()
         } else {
@@ -593,7 +704,7 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
     ];
 
     let mut attr_list = OwnedAttrList::new(2)?;
-    // SAFETY: `sec_caps` and `cap_entries`/`cap_guards` outlive `CreateProcessW`.
+    // SAFETY: `sec_caps` and `cap_entries`/`cap_guards` outlive `CreateProcessW` and `attr_list`.
     let ok_cap = unsafe {
         UpdateProcThreadAttribute(
             attr_list.as_mut_ptr(),
@@ -612,7 +723,7 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
         )));
     }
 
-    // SAFETY: `inherited_handles` outlives `CreateProcessW` and contains only the three child stdio ends.
+    // SAFETY: `inherited_handles` outlives `CreateProcessW` and `attr_list`.
     let ok_handles = unsafe {
         UpdateProcThreadAttribute(
             attr_list.as_mut_ptr(),
@@ -631,8 +742,8 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
         )));
     }
 
-    let mut cmdline_w = build_windows_command_line(params.command)?;
-    let cwd_w = to_wide_nul(params.cwd);
+    let (mut cmdline_w, _temp_batch) = build_windows_command_line(params.command, params.tmp_dir)?;
+    let cwd_w = to_wide_nul_checked(params.cwd, "cwd")?;
     let env_block = build_windows_env_block(params.work_dir, params.tmp_dir, params.env);
 
     // SAFETY: Zero-initializing Win32 POD `STARTUPINFOEXW` and `PROCESS_INFORMATION` before setting `cb`.
@@ -668,6 +779,10 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
             &mut pi,
         )
     };
+    // Release `attr_list` immediately after `CreateProcessW` so it never outlives `sec_caps`/`cap_guards`.
+    drop(attr_list);
+    drop(cap_entries);
+    drop(cap_guards);
     if created == 0 {
         return Err(OsError::runtime(format!(
             "CreateProcessW inside AppContainer failed: {}",
@@ -690,9 +805,9 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
     let assigned = unsafe { AssignProcessToJobObject(job.raw(), proc_handle.raw()) };
     if assigned == 0 {
         let err = std::io::Error::last_os_error();
-        // SAFETY: Terminating the suspended child process we just created on assignment failure.
+        // SAFETY: `proc_handle` was NOT added to `job`, so terminate the suspended child directly.
         unsafe {
-            let _ = TerminateJobObject(job.raw(), 1);
+            let _ = TerminateProcess(proc_handle.raw(), 1);
         }
         return Err(OsError::runtime(format!(
             "AssignProcessToJobObject failed: {err}"
@@ -745,6 +860,19 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
         if wait_rc == WAIT_OBJECT_0 {
             break;
         }
+        if wait_rc == WAIT_FAILED {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Terminate the sandbox Job Object cleanly on wait failure to prevent spin/leak.
+            unsafe {
+                let _ = TerminateJobObject(job.raw(), 1);
+            }
+            let _ = stdin_thread.join();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(OsError::runtime(format!(
+                "WaitForSingleObject failed on AppContainer process: {err}"
+            )));
+        }
         if params
             .abort_flag
             .as_ref()
@@ -784,8 +912,6 @@ pub fn run_windows_appcontainer(params: WindowsSandboxExecParams<'_>) -> OsResul
     let _ = stdin_thread.join();
     let (stdout_bytes, stdout_truncated) = stdout_thread.join().unwrap_or_default();
     let (stderr_bytes, stderr_truncated) = stderr_thread.join().unwrap_or_default();
-
-    drop(cap_guards);
 
     let exit_code = if timed_out {
         124
@@ -954,26 +1080,82 @@ fn read_win_pipe_bounded(
     (out, truncated)
 }
 
-fn build_windows_command_line(command: &OsCommand) -> OsResult<Vec<u16>> {
+fn is_batch_program(prog: &str) -> bool {
+    let trimmed = prog.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    lower.ends_with(".bat") || lower.ends_with(".cmd")
+}
+
+fn build_windows_command_line(
+    command: &OsCommand,
+    tmp_dir: &Path,
+) -> OsResult<(Vec<u16>, TempBatchFile)> {
     match command {
         OsCommand::Shell(script) => {
+            if script.contains('\0') {
+                return Err(OsError::invalid_arg(
+                    "OS Sandbox shell command must not contain NUL bytes",
+                ));
+            }
             let comspec = std::env::var("COMSPEC")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string());
-            let line = format!("{} /d /s /c \"{}\"", quote_windows_arg(&comspec), script);
-            Ok(to_wide_nul(line))
+            if script.contains('\n') || script.contains('\r') || script.len() > MAX_INLINE_CMD_CHARS {
+                // Multi-line or long scripts must be staged as a `.cmd` file because `cmd.exe /c`
+                // truncates at the first CR/LF and rejects lines longer than 8,191 characters.
+                let batch_path = tmp_dir.join(format!("nanocell-run-{}.cmd", uuid::Uuid::new_v4()));
+                let normalized = script.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+                let body = format!("@echo off\r\n{normalized}\r\n");
+                std::fs::write(&batch_path, body.as_bytes()).map_err(|e| {
+                    OsError::runtime(format!("stage temporary Windows batch script failed: {e}"))
+                })?;
+                let line = format!(
+                    "{} /d /c {}",
+                    quote_windows_arg(&comspec),
+                    quote_windows_arg(&batch_path.to_string_lossy())
+                );
+                let wide = to_wide_nul_checked(line, "command line")?;
+                Ok((wide, TempBatchFile(Some(batch_path))))
+            } else {
+                let line = format!("{} /d /s /c \"{}\"", quote_windows_arg(&comspec), script);
+                let wide = to_wide_nul_checked(line, "command line")?;
+                Ok((wide, TempBatchFile(None)))
+            }
         }
         OsCommand::Argv(argv) => {
-            if argv.is_empty() {
-                return Err(OsError::invalid_arg("OS Sandbox command argv cannot be empty"));
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err(OsError::invalid_arg(
+                    "OS Sandbox command argv[0] cannot be empty",
+                ));
+            }
+            for arg in argv {
+                if arg.contains('\0') {
+                    return Err(OsError::invalid_arg(
+                        "OS Sandbox command argv must not contain NUL bytes",
+                    ));
+                }
+            }
+            // Guard against BatBadBut (CVE-2024-24576) when invoking `.bat`/`.cmd` scripts directly.
+            if is_batch_program(&argv[0]) {
+                for arg in &argv[1..] {
+                    if arg
+                        .chars()
+                        .any(|c| matches!(c, '\r' | '\n' | '&' | '|' | '<' | '>' | '%' | '^'))
+                    {
+                        return Err(OsError::invalid_arg(
+                            "batch script argv contains unsafe cmd.exe metacharacters",
+                        ));
+                    }
+                }
             }
             let joined = argv
                 .iter()
                 .map(|a| quote_windows_arg(a))
                 .collect::<Vec<_>>()
                 .join(" ");
-            Ok(to_wide_nul(joined))
+            let wide = to_wide_nul_checked(joined, "command line")?;
+            Ok((wide, TempBatchFile(None)))
         }
     }
 }
@@ -1079,7 +1261,20 @@ fn build_windows_env_block(
 
 /// Probe whether Windows AppContainer user-mode sandboxing is supported on the current host.
 pub fn is_windows_appcontainer_available() -> bool {
-    true
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let probe_w = to_wide_nul_literal("nanocell.os.probe");
+        let mut sid: PSID = ptr::null_mut();
+        // SAFETY: `DeriveAppContainerSidFromAppContainerName` is a read-only deterministic SID derivation.
+        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(probe_w.as_ptr(), &mut sid) };
+        if !sid.is_null() {
+            // SAFETY: `sid` was allocated by `DeriveAppContainerSidFromAppContainerName`.
+            unsafe {
+                FreeSid(sid);
+            }
+        }
+        hr == S_OK
+    })
 }
 
 #[cfg(test)]

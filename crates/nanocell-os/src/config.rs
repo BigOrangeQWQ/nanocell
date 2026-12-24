@@ -150,6 +150,24 @@ pub struct WasmOsConfig {
     pub network: bool,
 }
 
+impl WasmOsConfig {
+    /// Resolve the effective Linux distro identifier (`self.distro` -> `NANOCELL_OS_DISTRO` -> `"debian"`).
+    pub fn effective_distro(&self) -> String {
+        self.distro
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("NANOCELL_OS_DISTRO")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "debian".to_string())
+    }
+}
+
 impl Default for WasmOsConfig {
     fn default() -> Self {
         Self {

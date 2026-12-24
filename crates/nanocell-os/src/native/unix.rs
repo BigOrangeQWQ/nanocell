@@ -9,14 +9,15 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
-use std::sync::Arc;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, OnceLock};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use nanocell_engine::OutputChunkCallback;
+use nanocell_vfs::FsAccessLevel;
 
 #[cfg(unix)]
 use crate::config::{OsError, OsExecOutput, OsResult};
@@ -41,11 +42,10 @@ const DEFAULT_MACOS_RO_ROOTS: &[&str] = &[
 pub struct SeatbeltProfileSpec {
     pub work_dir: PathBuf,
     pub tmp_dir: PathBuf,
-    pub work_dir_read_only: bool,
+    pub workspace_access: FsAccessLevel,
     pub network: bool,
-    pub read_only_paths: Vec<PathBuf>,
-    pub writable_paths: Vec<PathBuf>,
-    pub deny_paths: Vec<PathBuf>,
+    /// Ordered shallowest-to-deepest per-path rules so child rules override parent rules.
+    pub ordered_rules: Vec<(PathBuf, FsAccessLevel)>,
 }
 
 /// Input parameters for constructing Linux `bwrap` (`bubblewrap`) CLI arguments.
@@ -54,11 +54,10 @@ pub struct BwrapArgsSpec {
     pub host_work_dir: PathBuf,
     pub mount_path: String,
     pub guest_cwd: String,
-    pub work_dir_read_only: bool,
+    pub workspace_access: FsAccessLevel,
     pub network: bool,
-    pub read_only_paths: Vec<PathBuf>,
-    pub writable_paths: Vec<PathBuf>,
-    pub deny_paths: Vec<PathBuf>,
+    /// Ordered shallowest-to-deepest per-path rules so child mounts override parent mounts.
+    pub ordered_rules: Vec<(PathBuf, FsAccessLevel)>,
     pub env: BTreeMap<String, String>,
     pub command_argv: Vec<String>,
 }
@@ -67,26 +66,79 @@ fn sbpl_escape(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn expand_mac_path_variants(path: &Path) -> Vec<String> {
-    let abs = path.to_string_lossy().into_owned();
-    let mut out = BTreeSet::new();
-    out.insert(abs.clone());
+fn normalize_sbpl_path_str(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn emit_sbpl_path_matcher(path: &str) -> String {
+    if path == "/" {
+        "  (literal \"/\")".to_string()
+    } else {
+        format!("  (subpath \"{}\")", sbpl_escape(path))
+    }
+}
+
+fn canonicalize_longest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     if let Ok(real) = std::fs::canonicalize(path) {
-        out.insert(real.to_string_lossy().into_owned());
-    } else if abs == "/var"
-        || abs.starts_with("/var/")
-        || abs == "/tmp"
-        || abs.starts_with("/tmp/")
+        return Some(real);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(real_parent) = std::fs::canonicalize(parent) {
+            let mut combined = real_parent;
+            for seg in tail.into_iter().rev() {
+                combined.push(seg);
+            }
+            return Some(combined);
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn expand_mac_path_variants(path: &Path) -> Vec<String> {
+    let raw_s = path.to_string_lossy();
+    let abs_path = if path.is_absolute() || raw_s.starts_with('/') {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = BTreeSet::new();
+    if let Some(abs) = normalize_sbpl_path_str(&abs_path.to_string_lossy()) {
+        out.insert(abs.clone());
+        for prefix in ["/var", "/tmp", "/etc"] {
+            if abs == prefix || abs.starts_with(&format!("{prefix}/")) {
+                out.insert(format!("/private{abs}"));
+            }
+        }
+    }
+    if let Some(real) = canonicalize_longest_existing_ancestor(&abs_path)
+        && let Some(norm_real) = normalize_sbpl_path_str(&real.to_string_lossy())
     {
-        out.insert(format!("/private{abs}"));
+        out.insert(norm_real);
     }
     out.into_iter().collect()
 }
 
 /// Build a deny-by-default macOS Seatbelt SBPL (`sandbox-exec`) profile.
 ///
-/// Explicit `(deny ...)` rules are emitted last so Seatbelt's last-match precedence
-/// guarantees denied or read-only subpaths override broader allow rules.
+/// Rules are emitted shallowest-to-deepest after the workspace baseline so Seatbelt's
+/// last-match precedence mirrors `PolicyVfs` longest-prefix matching.
 pub fn build_seatbelt_profile(spec: &SeatbeltProfileSpec) -> String {
     let mut lines: Vec<String> = vec![
         "(version 1)".to_string(),
@@ -100,56 +152,28 @@ pub fn build_seatbelt_profile(spec: &SeatbeltProfileSpec) -> String {
         "(allow file-map-executable)".to_string(),
     ];
 
-    let mut read_paths: BTreeSet<String> = DEFAULT_MACOS_RO_ROOTS
+    let mut base_read_paths: BTreeSet<String> = DEFAULT_MACOS_RO_ROOTS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    for v in expand_mac_path_variants(&spec.work_dir) {
-        read_paths.insert(v);
-    }
     for v in expand_mac_path_variants(&spec.tmp_dir) {
-        read_paths.insert(v);
-    }
-    for p in &spec.read_only_paths {
-        for v in expand_mac_path_variants(p) {
-            read_paths.insert(v);
-        }
-    }
-    for p in &spec.writable_paths {
-        for v in expand_mac_path_variants(p) {
-            read_paths.insert(v);
-        }
+        base_read_paths.insert(v);
     }
 
     lines.push("(allow file-read*".to_string());
     lines.push("  (literal \"/\")".to_string());
-    for p in read_paths {
-        lines.push(format!("  (subpath \"{}\")", sbpl_escape(&p)));
+    for p in base_read_paths {
+        lines.push(emit_sbpl_path_matcher(&p));
     }
     lines.push(")".to_string());
-
-    let mut write_paths = BTreeSet::new();
-    for v in expand_mac_path_variants(&spec.tmp_dir) {
-        write_paths.insert(v);
-    }
-    if !spec.work_dir_read_only {
-        for v in expand_mac_path_variants(&spec.work_dir) {
-            write_paths.insert(v);
-        }
-    }
-    for p in &spec.writable_paths {
-        for v in expand_mac_path_variants(p) {
-            write_paths.insert(v);
-        }
-    }
 
     lines.push("(allow file-write*".to_string());
     lines.push("  (literal \"/dev/null\")".to_string());
     lines.push("  (literal \"/dev/zero\")".to_string());
     lines.push("  (literal \"/dev/tty\")".to_string());
     lines.push("  (literal \"/dev/dtracehelper\")".to_string());
-    for p in write_paths {
-        lines.push(format!("  (subpath \"{}\")", sbpl_escape(&p)));
+    for v in expand_mac_path_variants(&spec.tmp_dir) {
+        lines.push(emit_sbpl_path_matcher(&v));
     }
     lines.push(")".to_string());
 
@@ -161,24 +185,51 @@ pub fn build_seatbelt_profile(spec: &SeatbeltProfileSpec) -> String {
         lines.push("(deny network*)".to_string());
     }
 
-    if !spec.read_only_paths.is_empty() {
-        lines.push("(deny file-write*".to_string());
-        for p in &spec.read_only_paths {
-            for v in expand_mac_path_variants(p) {
-                lines.push(format!("  (subpath \"{}\")", sbpl_escape(&v)));
+    let emit_access = |lines: &mut Vec<String>, path: &Path, access: FsAccessLevel| {
+        let variants = expand_mac_path_variants(path);
+        if variants.is_empty() {
+            return;
+        }
+        match access {
+            FsAccessLevel::Rw => {
+                lines.push("(allow file-read* file-write*".to_string());
+                for v in &variants {
+                    lines.push(emit_sbpl_path_matcher(v));
+                }
+                lines.push(")".to_string());
+            }
+            FsAccessLevel::Ro => {
+                lines.push("(allow file-read*".to_string());
+                for v in &variants {
+                    lines.push(emit_sbpl_path_matcher(v));
+                }
+                lines.push(")".to_string());
+                lines.push("(deny file-write*".to_string());
+                for v in &variants {
+                    lines.push(emit_sbpl_path_matcher(v));
+                }
+                lines.push(")".to_string());
+            }
+            FsAccessLevel::List => {
+                lines.push("(deny file-read-data file-write*".to_string());
+                for v in &variants {
+                    lines.push(emit_sbpl_path_matcher(v));
+                }
+                lines.push(")".to_string());
+            }
+            FsAccessLevel::Deny => {
+                lines.push("(deny file-read* file-write*".to_string());
+                for v in &variants {
+                    lines.push(emit_sbpl_path_matcher(v));
+                }
+                lines.push(")".to_string());
             }
         }
-        lines.push(")".to_string());
-    }
+    };
 
-    if !spec.deny_paths.is_empty() {
-        lines.push("(deny file-read* file-write*".to_string());
-        for p in &spec.deny_paths {
-            for v in expand_mac_path_variants(p) {
-                lines.push(format!("  (subpath \"{}\")", sbpl_escape(&v)));
-            }
-        }
-        lines.push(")".to_string());
+    emit_access(&mut lines, &spec.work_dir, spec.workspace_access);
+    for (p, access) in &spec.ordered_rules {
+        emit_access(&mut lines, p, *access);
     }
 
     let mut profile = lines.join("\n");
@@ -186,8 +237,28 @@ pub fn build_seatbelt_profile(spec: &SeatbeltProfileSpec) -> String {
     profile
 }
 
+fn map_bwrap_guest_dest(host_path: &Path, host_work_dir: &Path, mount_path: &str) -> String {
+    if let Ok(rel) = host_path.strip_prefix(host_work_dir) {
+        let mut guest = mount_path.trim_end_matches('/').to_string();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                guest.push('/');
+                guest.push_str(&seg.to_string_lossy());
+            }
+        }
+        if guest.is_empty() {
+            "/".to_string()
+        } else {
+            guest
+        }
+    } else {
+        host_path.to_string_lossy().into_owned()
+    }
+}
+
 /// Build Linux `bwrap` (`bubblewrap`) CLI arguments with namespace isolation, read-only system
-/// binds, ephemeral `/tmp`, optional `--unshare-net`, and `/dev/null` / `--tmpfs` deny masking.
+/// binds, ephemeral `/tmp`, optional `--unshare-net`, and shallowest-to-deepest policy mounts
+/// mapped onto `spec.mount_path`.
 pub fn build_bwrap_args(spec: &BwrapArgsSpec) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--die-with-parent".into(),
@@ -221,39 +292,51 @@ pub fn build_bwrap_args(spec: &BwrapArgsSpec) -> Vec<String> {
         }
     }
 
-    args.push(if spec.work_dir_read_only {
-        "--ro-bind".into()
-    } else {
-        "--bind".into()
-    });
-    args.push(spec.host_work_dir.to_string_lossy().into_owned());
-    args.push(spec.mount_path.clone());
-
-    for p in &spec.read_only_paths {
-        let s = p.to_string_lossy().into_owned();
-        args.push("--ro-bind-try".into());
-        args.push(s.clone());
-        args.push(s);
-    }
-    for p in &spec.writable_paths {
-        let s = p.to_string_lossy().into_owned();
-        args.push("--bind-try".into());
-        args.push(s.clone());
-        args.push(s);
-    }
-
-    for deny_path in &spec.deny_paths {
-        let s = deny_path.to_string_lossy().into_owned();
-        let is_dir = std::fs::metadata(deny_path)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        if is_dir {
-            args.push("--tmpfs".into());
-            args.push(s);
-        } else {
+    match spec.workspace_access {
+        FsAccessLevel::Rw => {
+            args.push("--bind".into());
+            args.push(spec.host_work_dir.to_string_lossy().into_owned());
+            args.push(spec.mount_path.clone());
+        }
+        FsAccessLevel::Ro => {
             args.push("--ro-bind".into());
-            args.push("/dev/null".into());
-            args.push(s);
+            args.push(spec.host_work_dir.to_string_lossy().into_owned());
+            args.push(spec.mount_path.clone());
+        }
+        FsAccessLevel::Deny | FsAccessLevel::List => {
+            args.push("--tmpfs".into());
+            args.push(spec.mount_path.clone());
+        }
+    }
+
+    for (host_path, access) in &spec.ordered_rules {
+        let src = host_path.to_string_lossy().into_owned();
+        let dst = map_bwrap_guest_dest(host_path, &spec.host_work_dir, &spec.mount_path);
+        match access {
+            FsAccessLevel::Rw => {
+                args.push("--bind-try".into());
+                args.push(src);
+                args.push(dst);
+            }
+            FsAccessLevel::Ro => {
+                args.push("--ro-bind-try".into());
+                args.push(src);
+                args.push(dst);
+            }
+            FsAccessLevel::Deny | FsAccessLevel::List => {
+                // Use `symlink_metadata` so symlinks aren't followed; skip non-existent host paths
+                // so read-only parents don't cause `bwrap` mount creation failures.
+                if let Ok(meta) = std::fs::symlink_metadata(host_path) {
+                    if meta.file_type().is_dir() {
+                        args.push("--tmpfs".into());
+                        args.push(dst);
+                    } else {
+                        args.push("--ro-bind".into());
+                        args.push("/dev/null".into());
+                        args.push(dst);
+                    }
+                }
+            }
         }
     }
 
@@ -270,29 +353,117 @@ pub fn build_bwrap_args(spec: &BwrapArgsSpec) -> Vec<String> {
     args
 }
 
-/// Check whether a Unix executable path or PATH command is available and executable.
+/// Check whether a Unix executable path or PATH command is available and executable by the
+/// current user via `access(..., X_OK)`.
 #[cfg(unix)]
 pub fn is_unix_executable_available(cmd: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let is_exec = |p: &Path| -> bool {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(cpath) = CString::new(p.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `cpath` is a valid NUL-terminated path string; `access(X_OK)` has no side effects.
+        unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
+    };
+
     let raw = cmd.to_string_lossy();
     if raw.contains('/') {
-        return std::fs::metadata(cmd)
-            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .unwrap_or(false);
+        return is_exec(cmd);
     }
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(cmd);
-        if std::fs::metadata(&candidate)
-            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .unwrap_or(false)
-        {
+        if is_exec(&dir.join(cmd)) {
             return true;
         }
     }
     false
+}
+
+/// Probe whether Linux `bwrap` can actually create a minimal sandboxed namespace on this host
+/// (catches Ubuntu 24.04 AppArmor userns restrictions and container seccomp blocks).
+#[cfg(target_os = "linux")]
+pub fn is_bwrap_functional(bin: &Path) -> bool {
+    if !is_unix_executable_available(bin) {
+        return false;
+    }
+    let probe = |b: &Path| -> bool {
+        Command::new(b)
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--unshare-pid",
+                "--",
+                "/bin/true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if bin == Path::new("bwrap") {
+        static DEFAULT_OK: OnceLock<bool> = OnceLock::new();
+        *DEFAULT_OK.get_or_init(|| probe(bin))
+    } else {
+        probe(bin)
+    }
+}
+
+#[cfg(unix)]
+fn write_stdin_nosigpipe(mut pipe: std::process::ChildStdin, stdin_bytes: Vec<u8>) {
+    if stdin_bytes.is_empty() {
+        drop(pipe);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: Setting `F_SETNOSIGPIPE` on our uniquely owned pipe fd prevents SIGPIPE in cdylib hosts.
+        unsafe {
+            let _ = libc::fcntl(pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1);
+        }
+        let _ = pipe.write_all(&stdin_bytes);
+        drop(pipe);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Block SIGPIPE on this worker thread so a broken pipe never kills non-Rust cdylib hosts.
+        // SAFETY: Standard POSIX thread signal mask manipulation with valid `sigset_t` pointers.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGPIPE);
+            let mut old_set: libc::sigset_t = std::mem::zeroed();
+            let masked = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old_set) == 0;
+            let write_res = pipe.write_all(&stdin_bytes);
+            drop(pipe);
+            if masked {
+                if write_res.is_err() {
+                    let ts = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    let _ = libc::sigtimedwait(&set, std::ptr::null_mut(), &ts);
+                }
+                let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+            }
+        }
+    }
 }
 
 /// Execute a sandboxed subprocess on Unix in its own process group so timeout/abort kills the
@@ -364,24 +535,23 @@ pub fn run_unix_sandbox_process(
         .map_err(|e| OsError::runtime(format!("spawn native OS sandbox {spawn_bin:?}: {e}")))?;
     let pid = child.id() as libc::pid_t;
 
-    let stdin_handle = child.stdin.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            if !stdin_bytes.is_empty() {
-                let _ = pipe.write_all(&stdin_bytes);
-            }
-            drop(pipe);
-        })
+    let stdin_handle = child.stdin.take().map(|pipe| {
+        std::thread::spawn(move || write_stdin_nosigpipe(pipe, stdin_bytes))
     });
 
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     let stdout_handle = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || {
-            read_pipe_bounded(pipe, max_output_bytes, capture_output, on_stdout_chunk)
+            let res = read_pipe_bounded(pipe, max_output_bytes, capture_output, on_stdout_chunk);
+            let _ = stdout_tx.send(res);
         })
     });
 
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
     let stderr_handle = child.stderr.take().map(|pipe| {
         std::thread::spawn(move || {
-            read_pipe_bounded(pipe, max_output_bytes, capture_output, on_stderr_chunk)
+            let res = read_pipe_bounded(pipe, max_output_bytes, capture_output, on_stderr_chunk);
+            let _ = stderr_tx.send(res);
         })
     });
 
@@ -397,6 +567,10 @@ pub fn run_unix_sandbox_process(
             Ok(None) => {}
             Err(e) => {
                 kill_unix_group(pid, &mut child);
+                let _ = child.wait();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
                 return Err(OsError::runtime(format!("wait native OS sandbox: {e}")));
             }
         }
@@ -423,17 +597,42 @@ pub fn run_unix_sandbox_process(
     if let Some(h) = stdin_handle {
         let _ = h.join();
     }
-    let (stdout_bytes, stdout_truncated) = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let (stderr_bytes, stderr_truncated) = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let drain_timeout = if timed_out || aborted {
+        Some(Duration::from_secs(2))
+    } else {
+        None
+    };
+    let (stdout_bytes, stdout_truncated) = match (stdout_handle, drain_timeout) {
+        (Some(h), None) => {
+            let _ = h.join();
+            stdout_rx.try_recv().unwrap_or_default()
+        }
+        (Some(_), Some(wait)) => stdout_rx.recv_timeout(wait).unwrap_or_default(),
+        (None, _) => (Vec::new(), false),
+    };
+    let (stderr_bytes, stderr_truncated) = match (stderr_handle, drain_timeout) {
+        (Some(h), None) => {
+            let _ = h.join();
+            stderr_rx.try_recv().unwrap_or_default()
+        }
+        (Some(_), Some(wait)) => stderr_rx.recv_timeout(wait).unwrap_or_default(),
+        (None, _) => (Vec::new(), false),
+    };
 
-    let signal = status.signal();
-    let exit_code = status
-        .code()
-        .unwrap_or_else(|| signal.map_or(1, |sig| 128 + sig));
+    let signal = if timed_out || aborted {
+        status.signal().or(Some(9))
+    } else {
+        status.signal()
+    };
+    let exit_code = if timed_out {
+        124
+    } else if aborted {
+        130
+    } else {
+        status
+            .code()
+            .unwrap_or_else(|| signal.map_or(1, |sig| 128 + sig))
+    };
 
     Ok(OsExecOutput {
         exit_code,
@@ -504,42 +703,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seatbelt_profile_emits_deny_rules_last() {
+    fn seatbelt_profile_emits_nested_rules_shallowest_to_deepest() {
         let profile = build_seatbelt_profile(&SeatbeltProfileSpec {
             work_dir: PathBuf::from("/tmp/ws"),
             tmp_dir: PathBuf::from("/tmp/os-tmp"),
-            work_dir_read_only: false,
+            workspace_access: FsAccessLevel::Rw,
             network: false,
-            read_only_paths: vec![PathBuf::from("/tmp/ws/ro")],
-            writable_paths: Vec::new(),
-            deny_paths: vec![PathBuf::from("/tmp/ws/secret")],
+            ordered_rules: vec![
+                (PathBuf::from("/tmp/ws/ro"), FsAccessLevel::Ro),
+                (PathBuf::from("/tmp/ws/secret"), FsAccessLevel::Deny),
+                (PathBuf::from("/tmp/ws/ro/writable"), FsAccessLevel::Rw),
+            ],
         });
         assert!(profile.contains("(deny default)"));
         assert!(profile.contains("(deny network*)"));
-        let write_pos = profile.find("(allow file-write*").unwrap();
-        let ro_deny_pos = profile.find("(deny file-write*").unwrap();
-        let full_deny_pos = profile.find("(deny file-read* file-write*").unwrap();
-        assert!(write_pos < ro_deny_pos);
-        assert!(ro_deny_pos < full_deny_pos);
+        let ws_allow = profile.find("(allow file-read* file-write*\n  (subpath \"/private/tmp/ws\")").unwrap();
+        let ro_deny = profile.find("(deny file-write*\n  (subpath \"/private/tmp/ws/ro\")").unwrap();
+        let nested_rw = profile
+            .find("(allow file-read* file-write*\n  (subpath \"/private/tmp/ws/ro/writable\")")
+            .unwrap();
+        assert!(ws_allow < ro_deny);
+        assert!(ro_deny < nested_rw);
     }
 
     #[test]
-    fn bwrap_args_include_unshare_net_and_clearenv() {
+    fn bwrap_args_map_workspace_policy_rules_to_guest_mount_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ro_dir = tmp.path().join("ro");
+        let rw_nested = ro_dir.join("writable");
+        let sec_dir = tmp.path().join("secrets");
+        std::fs::create_dir_all(&rw_nested).unwrap();
+        std::fs::create_dir_all(&sec_dir).unwrap();
+
         let args = build_bwrap_args(&BwrapArgsSpec {
-            host_work_dir: PathBuf::from("/host/ws"),
+            host_work_dir: tmp.path().to_path_buf(),
             mount_path: "/work".to_string(),
             guest_cwd: "/work".to_string(),
-            work_dir_read_only: true,
+            workspace_access: FsAccessLevel::Rw,
             network: false,
-            read_only_paths: Vec::new(),
-            writable_paths: Vec::new(),
-            deny_paths: Vec::new(),
+            ordered_rules: vec![
+                (ro_dir.clone(), FsAccessLevel::Ro),
+                (sec_dir.clone(), FsAccessLevel::Deny),
+                (rw_nested.clone(), FsAccessLevel::Rw),
+            ],
             env: BTreeMap::from([("FOO".to_string(), "bar".to_string())]),
             command_argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
         });
         assert!(args.contains(&"--unshare-net".to_string()));
-        assert!(args.contains(&"--ro-bind".to_string()));
         assert!(args.contains(&"--clearenv".to_string()));
+        let ro_idx = args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind-try" && w[1] == ro_dir.to_string_lossy() && w[2] == "/work/ro")
+            .expect("expected guest-mapped /work/ro");
+        let rw_idx = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind-try" && w[1] == rw_nested.to_string_lossy() && w[2] == "/work/ro/writable"
+            })
+            .expect("expected guest-mapped /work/ro/writable");
+        assert!(ro_idx < rw_idx);
+        assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/work/secrets"));
         assert!(args.ends_with(&["--".to_string(), "/bin/sh".into(), "-c".into(), "echo ok".into()]));
+    }
+
+    #[test]
+    fn bwrap_denied_workspace_mounts_tmpfs() {
+        let args = build_bwrap_args(&BwrapArgsSpec {
+            host_work_dir: PathBuf::from("/host/ws"),
+            mount_path: "/work".to_string(),
+            guest_cwd: "/work".to_string(),
+            workspace_access: FsAccessLevel::Deny,
+            network: false,
+            ordered_rules: Vec::new(),
+            env: BTreeMap::new(),
+            command_argv: vec!["/bin/sh".into(), "-c".into(), "ls".into()],
+        });
+        assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/work"));
+        assert!(!args.iter().any(|a| a == "/host/ws"));
     }
 }

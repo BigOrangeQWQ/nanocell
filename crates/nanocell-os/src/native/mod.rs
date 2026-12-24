@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use nanocell_engine::SharedVfs;
-use nanocell_vfs::normalize_path;
+use nanocell_vfs::{FsAccessLevel, normalize_path};
 
 #[cfg(any(unix, test))]
 use crate::config::OsCommand;
@@ -18,7 +18,8 @@ use crate::config::{
     OsResult,
 };
 use crate::vfs_sync::{
-    VfsStageMirror, canonicalize_clean, derive_host_policy_paths, remove_dir_with_retries,
+    VfsStageMirror, canonicalize_clean, derive_host_policy_paths, join_host_rel, rel_from_prefix,
+    remove_dir_with_retries,
 };
 
 #[cfg(unix)]
@@ -36,7 +37,7 @@ pub fn detect_native_driver(
     #[cfg(target_os = "linux")]
     {
         let bin = bwrap_binary.unwrap_or_else(|| Path::new("bwrap"));
-        let has_bwrap = unix::is_unix_executable_available(bin);
+        let has_bwrap = unix::is_bwrap_functional(bin);
         return match selector {
             NativeOsDriverSelector::Auto | NativeOsDriverSelector::Bwrap if has_bwrap => {
                 Some(NativeOsDriver::Bwrap)
@@ -155,10 +156,11 @@ impl NativeOsSandbox {
             return Ok(());
         }
         if self.sandbox_tmp_dir.is_none() {
-            let tmp =
-                std::env::temp_dir().join(format!("nanocell-os-tmp-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&tmp)
-                .map_err(|e| OsError::runtime(format!("create OS sandbox tmp dir failed: {e}")))?;
+            let tmp = tempfile::Builder::new()
+                .prefix("nanocell-os-tmp-")
+                .tempdir()
+                .map_err(|e| OsError::runtime(format!("create OS sandbox tmp dir failed: {e}")))?
+                .keep();
             self.sandbox_tmp_dir = Some(canonicalize_clean(&tmp));
         }
         if self.direct_host_work_dir.is_none() && self.stage_mirror.is_none() {
@@ -197,16 +199,16 @@ impl NativeOsSandbox {
         if norm == self.mount_path {
             return host_work_dir.to_path_buf();
         }
-        if let Some(rel) = norm
-            .strip_prefix(&self.mount_path)
-            .and_then(|s| s.strip_prefix('/'))
+        if let Some(rel) = rel_from_prefix(&norm, &self.mount_path)
+            && !rel.is_empty()
+            && let Ok(candidate) = join_host_rel(host_work_dir, rel)
+            && let Ok(real_candidate) = fs::canonicalize(&candidate)
+            && real_candidate.is_dir()
         {
-            let mut candidate = host_work_dir.to_path_buf();
-            for seg in rel.split('/').filter(|s| !s.is_empty()) {
-                candidate.push(seg);
-            }
-            if candidate.is_dir() {
-                return candidate;
+            let clean_candidate = canonicalize_clean(&real_candidate);
+            let clean_root = canonicalize_clean(host_work_dir);
+            if path_is_within(&clean_candidate, &clean_root) {
+                return clean_candidate;
             }
         }
         host_work_dir.to_path_buf()
@@ -222,16 +224,49 @@ impl NativeOsSandbox {
     ) -> OsResult<OsExecOutput> {
         self.boot()?;
 
-        let atomic_snap_id = if req.atomic {
-            let mut g = raw_vfs
-                .lock()
-                .map_err(|_| OsError::runtime("VFS mutex poisoned before OS atomic snapshot"))?;
-            let snap = g
-                .snapshot(Some("__nanocell_os_native_atomic"))
-                .map_err(|e| OsError::runtime(format!("create OS atomic snapshot failed: {e}")))?;
-            Some(snap.id)
-        } else {
-            None
+        // RAII guard ensures the atomic snapshot is always rolled back and deleted even on early `?`.
+        struct NativeAtomicGuard<'a> {
+            raw_vfs: &'a SharedVfs,
+            snap_id: Option<String>,
+        }
+        impl NativeAtomicGuard<'_> {
+            fn commit(&mut self) {
+                if let Some(id) = self.snap_id.take()
+                    && let Ok(mut g) = self.raw_vfs.lock()
+                {
+                    let _ = g.delete_snapshot(&id);
+                }
+            }
+            fn rollback(&mut self) -> bool {
+                let Some(id) = self.snap_id.take() else {
+                    return false;
+                };
+                if let Ok(mut g) = self.raw_vfs.lock() {
+                    let _ = g.rollback(&id);
+                    let _ = g.delete_snapshot(&id);
+                }
+                true
+            }
+        }
+        impl Drop for NativeAtomicGuard<'_> {
+            fn drop(&mut self) {
+                self.rollback();
+            }
+        }
+
+        let mut atomic_guard = NativeAtomicGuard {
+            raw_vfs,
+            snap_id: if req.atomic {
+                let mut g = raw_vfs
+                    .lock()
+                    .map_err(|_| OsError::runtime("VFS mutex poisoned before OS atomic snapshot"))?;
+                let snap = g
+                    .snapshot(Some("__nanocell_os_native_atomic"))
+                    .map_err(|e| OsError::runtime(format!("create OS atomic snapshot failed: {e}")))?;
+                Some(snap.id)
+            } else {
+                None
+            },
         };
 
         if let Some(mirror) = self.stage_mirror.as_mut() {
@@ -251,56 +286,62 @@ impl NativeOsSandbox {
             .ok_or_else(|| OsError::runtime("native OS sandbox tmpDir not initialized"))?;
 
         let derived = derive_host_policy_paths(&req.fs_policy, &host_work_dir, &self.vfs_base_prefix);
-        let effective_network = self.config.network && req.network_policy.allow_network;
+        let default_deny_blocks_all = req.network_policy.default_deny
+            && req.network_policy.allow_domains.is_empty()
+            && req.network_policy.allow_cidrs.is_empty();
+        let effective_network =
+            self.config.network && req.network_policy.allow_network && !default_deny_blocks_all;
+        let allow_private_networks = !req.network_policy.block_private_networks;
 
-        let mut read_only_paths = self.config.extra_read_only_paths.clone();
-        read_only_paths.extend(derived.read_only_paths.clone());
-        let mut writable_paths = self.config.extra_writable_paths.clone();
-        writable_paths.extend(derived.writable_paths.clone());
-        let mut deny_paths = self.config.deny_paths.clone();
-        deny_paths.extend(derived.deny_paths.clone());
+        // Merge config-level extra paths + derived policy rules sorted shallowest-to-deepest.
+        let mut ordered_rules: Vec<(PathBuf, FsAccessLevel)> = Vec::new();
+        for p in &self.config.extra_writable_paths {
+            ordered_rules.push((p.clone(), FsAccessLevel::Rw));
+        }
+        for p in &self.config.extra_read_only_paths {
+            ordered_rules.push((p.clone(), FsAccessLevel::Ro));
+        }
+        for p in &self.config.deny_paths {
+            ordered_rules.push((p.clone(), FsAccessLevel::Deny));
+        }
+        ordered_rules.extend(derived.ordered_rules.clone());
+        ordered_rules.sort_by_key(|(p, _)| (p.components().count(), p.as_os_str().len()));
 
         let exec_result = self.dispatch_platform_exec(
             &host_work_dir,
             &tmp_dir,
-            derived.workspace_read_only,
+            derived.workspace_access,
             effective_network,
-            &read_only_paths,
-            &writable_paths,
-            &deny_paths,
+            allow_private_networks,
+            &ordered_rules,
             req,
         );
 
-        let finalize = |snap_id: Option<String>,
-                        should_rollback: bool,
-                        mirror: &mut Option<VfsStageMirror>| {
-            if let Some(id) = snap_id {
-                if let Ok(mut g) = raw_vfs.lock() {
-                    if should_rollback {
-                        let _ = g.rollback(&id);
-                    }
-                    let _ = g.delete_snapshot(&id);
-                }
-                if should_rollback && let Some(m) = mirror.as_mut() {
-                    let _ = m.sync_out(policy_vfs);
-                }
-            }
-        };
-
         match exec_result {
             Ok((output, rollback_on_nonzero)) => {
-                let should_rollback = atomic_snap_id.is_some()
+                let should_rollback = atomic_guard.snap_id.is_some()
                     && (output.timed_out
                         || output.aborted
                         || (rollback_on_nonzero && output.exit_code != 0));
-                if !should_rollback && let Some(mirror) = self.stage_mirror.as_mut() {
-                    mirror.sync_in(policy_vfs)?;
+                if should_rollback {
+                    atomic_guard.rollback();
+                    if let Some(mirror) = self.stage_mirror.as_mut() {
+                        let _ = mirror.sync_out(policy_vfs);
+                    }
+                } else {
+                    if let Some(mirror) = self.stage_mirror.as_mut() {
+                        mirror.sync_in(policy_vfs)?;
+                    }
+                    atomic_guard.commit();
                 }
-                finalize(atomic_snap_id, should_rollback, &mut self.stage_mirror);
                 Ok(output)
             }
             Err(err) => {
-                finalize(atomic_snap_id, true, &mut self.stage_mirror);
+                if atomic_guard.rollback()
+                    && let Some(mirror) = self.stage_mirror.as_mut()
+                {
+                    let _ = mirror.sync_out(policy_vfs);
+                }
                 Err(err)
             }
         }
@@ -311,17 +352,17 @@ impl NativeOsSandbox {
         &mut self,
         host_work_dir: &Path,
         tmp_dir: &Path,
-        work_dir_read_only: bool,
+        workspace_access: FsAccessLevel,
         effective_network: bool,
-        read_only_paths: &[PathBuf],
-        writable_paths: &[PathBuf],
-        deny_paths: &[PathBuf],
+        allow_private_networks: bool,
+        ordered_rules: &[(PathBuf, FsAccessLevel)],
         req: OsExecRequest,
     ) -> OsResult<(OsExecOutput, bool)> {
         let rollback_on_nonzero = req.rollback_on_non_zero_exit;
 
         #[cfg(unix)]
         {
+            let _ = allow_private_networks;
             let command_argv = match req.command {
                 OsCommand::Shell(script) => vec!["/bin/sh".to_string(), "-c".to_string(), script],
                 OsCommand::Argv(argv) => {
@@ -338,33 +379,29 @@ impl NativeOsSandbox {
                         .to_string()
                 })
             });
-            env.insert(
-                "HOME".to_string(),
+            env.entry("HOME".to_string()).or_insert_with(|| {
                 if self.driver == NativeOsDriver::Bwrap {
                     self.mount_path.clone()
                 } else {
                     host_work_dir.to_string_lossy().into_owned()
-                },
-            );
-            env.insert(
-                "TMPDIR".to_string(),
+                }
+            });
+            env.entry("TMPDIR".to_string()).or_insert_with(|| {
                 if self.driver == NativeOsDriver::Bwrap {
                     "/tmp".to_string()
                 } else {
                     tmp_dir.to_string_lossy().into_owned()
-                },
-            );
+                }
+            });
 
             match self.driver {
                 NativeOsDriver::Seatbelt => {
                     let profile = build_seatbelt_profile(&SeatbeltProfileSpec {
                         work_dir: host_work_dir.to_path_buf(),
                         tmp_dir: tmp_dir.to_path_buf(),
-                        work_dir_read_only,
+                        workspace_access,
                         network: effective_network,
-                        read_only_paths: read_only_paths.to_vec(),
-                        writable_paths: writable_paths.to_vec(),
-                        deny_paths: deny_paths.to_vec(),
+                        ordered_rules: ordered_rules.to_vec(),
                     });
                     let bin = self
                         .config
@@ -404,11 +441,9 @@ impl NativeOsSandbox {
                         host_work_dir: host_work_dir.to_path_buf(),
                         mount_path: self.mount_path.clone(),
                         guest_cwd,
-                        work_dir_read_only,
+                        workspace_access,
                         network: effective_network,
-                        read_only_paths: read_only_paths.to_vec(),
-                        writable_paths: writable_paths.to_vec(),
-                        deny_paths: deny_paths.to_vec(),
+                        ordered_rules: ordered_rules.to_vec(),
                         env,
                         command_argv,
                     });
@@ -436,33 +471,44 @@ impl NativeOsSandbox {
         #[cfg(windows)]
         {
             let cwd = self.resolve_host_cwd(req.cwd.as_deref(), host_work_dir);
-            let track_work_dir = self.direct_host_work_dir.is_some();
             let profile = self
                 .appcontainer
                 .as_mut()
                 .ok_or_else(|| OsError::runtime("Windows AppContainer profile not initialized"))?;
 
-            // Always grant the sandbox SID access to its private tmpDir and workspace.
-            profile.grant_read_write(tmp_dir, false)?;
-            if work_dir_read_only {
-                profile.grant_read_only(host_work_dir, false, track_work_dir)?;
-            } else {
-                profile.grant_read_write(host_work_dir, track_work_dir)?;
+            // Reset prior exec's SID ACEs and restore any protection we added so tightening or
+            // relaxing per-exec policy never leaks stale permissions across sequential calls.
+            profile.revoke_tracked_acls();
+
+            // Always grant the sandbox SID access to its private tmpDir.
+            profile.grant_read_write(tmp_dir, true)?;
+
+            // Apply workspace baseline access.
+            match workspace_access {
+                FsAccessLevel::Rw => profile.grant_read_write(host_work_dir, true)?,
+                FsAccessLevel::Ro => profile.grant_read_only(host_work_dir, false, true)?,
+                FsAccessLevel::Deny | FsAccessLevel::List => profile.deny_all(host_work_dir, true)?,
             }
 
-            // Apply explicit writable/read-only/deny paths (tracking external host paths for cleanup).
-            for p in writable_paths {
-                let external = !p.starts_with(host_work_dir) || track_work_dir;
-                profile.grant_read_write(p, external)?;
-            }
-            for p in read_only_paths {
-                let inside_writable_ws = !work_dir_read_only && p.starts_with(host_work_dir);
-                let external = !p.starts_with(host_work_dir) || track_work_dir;
-                profile.grant_read_only(p, inside_writable_ws, external)?;
-            }
-            for p in deny_paths {
-                let external = !p.starts_with(host_work_dir) || track_work_dir;
-                profile.deny_all(p, external)?;
+            // Apply ordered rules shallowest-to-deepest so child rules override parents cleanly.
+            for (p, access) in ordered_rules {
+                match access {
+                    FsAccessLevel::Rw => profile.grant_read_write(p, true)?,
+                    FsAccessLevel::Ro => {
+                        // Break parent inheritance whenever `p` may inherit broader write access
+                        // (e.g., inside a writable workspace or inside a writable parent rule).
+                        let inside_ws = path_is_within(p, host_work_dir);
+                        let break_inherit = inside_ws
+                            && (workspace_access == FsAccessLevel::Rw
+                                || ordered_rules.iter().any(|(anc, acc)| {
+                                    *acc == FsAccessLevel::Rw
+                                        && anc != p
+                                        && path_is_within(p, anc)
+                                }));
+                        profile.grant_read_only(p, break_inherit, true)?;
+                    }
+                    FsAccessLevel::Deny | FsAccessLevel::List => profile.deny_all(p, true)?,
+                }
             }
 
             let out = windows::run_windows_appcontainer(windows::WindowsSandboxExecParams {
@@ -473,6 +519,7 @@ impl NativeOsSandbox {
                 tmp_dir,
                 env: &req.env,
                 network: effective_network,
+                allow_private_networks,
                 max_processes: self.config.max_processes,
                 memory_limit_bytes: self.config.memory_limit_bytes,
                 stdin_bytes: req.stdin,
@@ -491,11 +538,10 @@ impl NativeOsSandbox {
             let _ = (
                 host_work_dir,
                 tmp_dir,
-                work_dir_read_only,
+                workspace_access,
                 effective_network,
-                read_only_paths,
-                writable_paths,
-                deny_paths,
+                allow_private_networks,
+                ordered_rules,
                 req,
                 rollback_on_nonzero,
             );
@@ -503,6 +549,28 @@ impl NativeOsSandbox {
                 "native OS sandbox is unsupported on this target platform",
             ))
         }
+    }
+}
+
+fn path_is_within(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let c = canonicalize_clean(candidate)
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let r = canonicalize_clean(root)
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let r_trimmed = r.trim_end_matches('\\');
+        c == r_trimmed
+            || c.strip_prefix(r_trimmed)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == root || candidate.starts_with(root)
     }
 }
 

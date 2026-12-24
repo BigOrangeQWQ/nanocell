@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// Expand leading `~`, `~/`, or `~\` using `HOME` on Unix and `USERPROFILE` on Windows.
+use sha2::{Digest, Sha256};
+
+/// Expand leading `~`, `~/` (and `~\` on Windows) using `HOME` on Unix and `USERPROFILE` on Windows.
 pub fn expand_tilde(path: &Path) -> PathBuf {
     let Some(raw) = path.to_str() else {
         return path.to_path_buf();
@@ -14,13 +16,12 @@ fn expand_tilde_with<F>(raw: &str, get_env: F, is_unix: bool) -> PathBuf
 where
     F: Fn(&str) -> Option<String>,
 {
-    let trimmed = raw.trim();
-    let rest = if trimmed == "~" {
+    let rest = if raw == "~" {
         Some("")
+    } else if is_unix {
+        raw.strip_prefix("~/")
     } else {
-        trimmed
-            .strip_prefix("~/")
-            .or_else(|| trimmed.strip_prefix("~\\"))
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
     };
     if let Some(sub) = rest {
         let home_key = if is_unix { "HOME" } else { "USERPROFILE" };
@@ -32,7 +33,19 @@ where
             }
         }
     }
-    PathBuf::from(trimmed)
+    PathBuf::from(raw)
+}
+
+fn temp_nanocell_root(is_unix: bool) -> PathBuf {
+    if is_unix {
+        #[cfg(unix)]
+        {
+            // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            return std::env::temp_dir().join(format!("nanocell-{uid}"));
+        }
+    }
+    std::env::temp_dir().join("nanocell")
 }
 
 fn non_empty_path(path: Option<&Path>) -> Option<PathBuf> {
@@ -90,7 +103,7 @@ where
             }
         }
     }
-    std::env::temp_dir().join("nanocell").join("cache")
+    temp_nanocell_root(is_unix).join("cache")
 }
 
 /// Resolve the default durable host data directory for Nanocell (`NANOCELL_DATA_DIR` >
@@ -148,7 +161,7 @@ where
             }
         }
     }
-    std::env::temp_dir().join("nanocell").join("data")
+    temp_nanocell_root(is_unix).join("data")
 }
 
 /// Resolve the OS Sandbox image cache directory (`<cacheDir>/os-images`).
@@ -164,8 +177,8 @@ pub fn resolve_os_image_cache_dir(
 
 /// Resolve the durable persistent overlay disk path (`<dataDir>/os/<distro>-data.img`).
 pub fn resolve_os_data_disk_path(distro: &str, explicit_data_dir: Option<&Path>) -> PathBuf {
-    let safe_distro: String = distro
-        .trim()
+    let raw_trimmed = distro.trim();
+    let safe_distro: String = raw_trimmed
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -177,6 +190,16 @@ pub fn resolve_os_data_disk_path(distro: &str, explicit_data_dir: Option<&Path>)
         .collect();
     let name = if safe_distro.is_empty() {
         "debian".to_string()
+    } else if safe_distro.len() > 64 {
+        let digest = Sha256::digest(raw_trimmed.as_bytes());
+        format!(
+            "{}_{:02x}{:02x}{:02x}{:02x}",
+            &safe_distro[..55],
+            digest[0],
+            digest[1],
+            digest[2],
+            digest[3]
+        )
     } else {
         safe_distro
     };
@@ -221,5 +244,15 @@ mod tests {
             resolve_cache_dir_with(|k| env_unix.get(k).map(|s| (*s).to_string()), true),
             PathBuf::from("/var/cache/alice").join("nanocell")
         );
+
+        // Unix must not strip `~\`, and long custom distro names stay bounded in length.
+        assert_eq!(
+            expand_tilde_with(r"~\literal", |_| Some("/home/alice".to_string()), true),
+            PathBuf::from(r"~\literal")
+        );
+        let long_distro = format!("/very/long/path/{}/custom.erofs", "a".repeat(200));
+        let disk = resolve_os_data_disk_path(&long_distro, Some(Path::new("/tmp/data")));
+        let fname = disk.file_name().unwrap().to_string_lossy();
+        assert!(fname.len() < 96, "filename too long: {fname}");
     }
 }

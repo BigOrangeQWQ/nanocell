@@ -18,13 +18,13 @@ fn compile_regex(pattern: &str) -> Option<Regex> {
 
 fn os_directive_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| compile_regex(r"^(?:#!os|#\s*@runtime\s+os)(?:\s|$)"))
+    RE.get_or_init(|| compile_regex(r"^(?:#!os|#\s*@runtime\s+os)[ \t]*(?:\r?\n|$)"))
         .as_ref()
 }
 
 fn core_directive_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| compile_regex(r"^(?:#!core|#\s*@runtime\s+core)(?:\s|$)"))
+    RE.get_or_init(|| compile_regex(r"^(?:#!core|#\s*@runtime\s+core)[ \t]*(?:\r?\n|$)"))
         .as_ref()
 }
 
@@ -32,7 +32,7 @@ fn os_command_patterns() -> &'static [Regex] {
     static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATS.get_or_init(|| {
         let raw = [
-            r"(?:^|[;&|(\s])(?:ps|free|dmesg|mount|umount|ip|ifconfig|ping|vi|ash|apk|apt|apt-get|make|gcc|cc)(?:$|\s)",
+            r"(?:^|[;&|(\s])(?:ps|free|dmesg|mount|umount|ip|ifconfig|ping|vi|ash|apk|apt|apt-get|make|gcc|cc)(?:$|[\s;&|)])",
             r"(?:^|[;&|(\s])git\s+(?:(?:-C|-c|--git-dir|--work-tree)\s+\S+\s+|(?:--git-dir|--work-tree|--no-pager|--bare)\S*\s+)*(?:add|am|apply|archive|bisect|checkout|cherry-pick|clean|clone|commit|daemon|fetch|gc|init|merge|mv|notes|pull|push|rebase|reflog|remote\s+(?:add|remove|rm|rename|set-url|prune|update)|reset|restore|revert|rm|sparse-checkout|stash|submodule|switch|worktree)(?:$|[\s;&|)])",
             r"(?:^|[;&|(\s])uname\b",
         ];
@@ -132,5 +132,9 @@ mod tests {
         assert_eq!(select_shell_route("cat /dev/null", true), ShellRoute::Bash);
         assert_eq!(select_shell_route("cat /dev/urandom | head -c 4", true), ShellRoute::Bash);
         assert_eq!(select_shell_route("ls /dev/loop0", true), ShellRoute::Os);
+        assert!(!has_explicit_os_directive("#!os echo hi"));
+        assert_eq!(select_shell_route("ps; echo ok", true), ShellRoute::Os);
+        assert_eq!(select_shell_route("(free)", true), ShellRoute::Os);
+        assert_eq!(select_shell_route("dmesg|head", true), ShellRoute::Os);
     }
 }
