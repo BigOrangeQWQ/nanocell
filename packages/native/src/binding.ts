@@ -349,6 +349,7 @@ export interface NativeVfsHandle {
   diffFromHost(guestPath?: string): JsDiffEntry[];
   commitToHost(checkCaseConflicts?: boolean, guestPath?: string): JsCommitResult;
   discardOverlay(guestPath?: string): void;
+  close(): void;
 }
 
 export interface NativeVfsConstructor {
@@ -376,6 +377,7 @@ export interface NativeDeviceRegistryHandle {
     handler: (req: JsDeviceCallRequest) => JsDeviceCallResponse
   ): void;
   unregister(devicePath: string): boolean;
+  close(): void;
 }
 
 export interface NativeAbortHandleBinding {

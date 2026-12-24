@@ -920,6 +920,10 @@ export class Nanocell {
     if (this._os && this.osState.ownsInstance) {
       await this._os.stop();
     }
+    if (this.nativeExecVfs && this.nativeExecVfs !== this.storage.nativeVfs) {
+      this.nativeExecVfs.close();
+    }
+    this.nativeDevices?.close();
     this.storage.close();
   }
 

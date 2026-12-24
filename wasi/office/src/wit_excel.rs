@@ -49,6 +49,60 @@ impl wit::Guest for ExcelWitComponent {
         })
     }
 
+    async fn stream_rows(
+        path: String,
+        sheet: Option<String>,
+        range: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<wit_bindgen::StreamReader<Vec<String>>, String> {
+        let max_rows = limit.map(|n| n as usize);
+        let bounds = crate::excel::open_sheet_range_bounds(
+            &wit_read(&path)?,
+            sheet.as_deref(),
+            range.as_deref(),
+            max_rows,
+        )?;
+        let (mut tx, rx) = bindings::wit_stream::new();
+        wit_bindgen::spawn_local(async move {
+            if bounds.empty {
+                return;
+            }
+            const BATCH_ROWS: usize = 64;
+            let cols = (bounds.c2 - bounds.c1 + 1) as usize;
+            let mut batch: Vec<Vec<String>> = Vec::with_capacity(BATCH_ROWS);
+            let mut emitted = 0usize;
+            for r in bounds.r1..=bounds.r2 {
+                if let Some(lim) = max_rows
+                    && emitted >= lim
+                {
+                    break;
+                }
+                let mut row = Vec::with_capacity(cols);
+                for c in bounds.c1..=bounds.c2 {
+                    let s = bounds
+                        .range
+                        .get_value((r, c))
+                        .map(crate::excel::data_to_string)
+                        .unwrap_or_default();
+                    row.push(s);
+                }
+                batch.push(row);
+                emitted += 1;
+                if batch.len() >= BATCH_ROWS {
+                    let rem = tx.write_all(std::mem::take(&mut batch)).await;
+                    if !rem.is_empty() {
+                        return;
+                    }
+                    batch = Vec::with_capacity(BATCH_ROWS);
+                }
+            }
+            if !batch.is_empty() {
+                let _ = tx.write_all(batch).await;
+            }
+        });
+        Ok(rx)
+    }
+
     async fn to_markdown(path: String, sheet: Option<String>) -> Result<String, String> {
         crate::excel::to_markdown(&wit_read(&path)?, sheet.as_deref())
     }

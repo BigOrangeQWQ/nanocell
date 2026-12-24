@@ -906,8 +906,9 @@ fn run_inner(
         let ct = resp.headers.get("content-type");
         if pretty && is_json(ct) {
             // Drop raw `body` as soon as JSON is parsed/formatted (avoids retaining both raw + pretty).
-            if let Some(formatted) = pretty_json(&body) {
+            if let Some(mut formatted) = pretty_json(&body) {
                 drop(body);
+                formatted.push(b'\n');
                 (Some(formatted), None)
             } else {
                 (Some(body), None)

@@ -144,12 +144,22 @@ fn resolve_sheet_name(sheet_names: &[String], selector: Option<&str>) -> Result<
     }
 }
 
-pub fn extract_sheet_rows(
+pub struct SheetRangeBounds {
+    pub sheet_name: String,
+    pub range: calamine::Range<Data>,
+    pub r1: u32,
+    pub c1: u32,
+    pub r2: u32,
+    pub c2: u32,
+    pub empty: bool,
+}
+
+pub fn open_sheet_range_bounds(
     bytes: &[u8],
     sheet: Option<&str>,
     range_spec: Option<&str>,
     limit: Option<usize>,
-) -> Result<(String, Vec<Vec<Data>>), String> {
+) -> Result<SheetRangeBounds, String> {
     let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes))
         .map_err(|e| format!("failed to open spreadsheet: {e}"))?;
     let names = wb.sheet_names().to_vec();
@@ -161,7 +171,15 @@ pub fn extract_sheet_rows(
     let (start_r, start_c) = range.start().unwrap_or((0, 0));
     let (end_r, end_c) = range.end().unwrap_or((0, 0));
     if range.is_empty() {
-        return Ok((sheet_name, Vec::new()));
+        return Ok(SheetRangeBounds {
+            sheet_name,
+            range,
+            r1: 0,
+            c1: 0,
+            r2: 0,
+            c2: 0,
+            empty: true,
+        });
     }
 
     let ((r1, c1), (raw_r2, raw_c2)) = match range_spec {
@@ -171,7 +189,15 @@ pub fn extract_sheet_rows(
     let r2 = raw_r2.min(end_r);
     let c2 = raw_c2.min(end_c);
     if r1 > r2 || c1 > c2 {
-        return Ok((sheet_name, Vec::new()));
+        return Ok(SheetRangeBounds {
+            sheet_name,
+            range,
+            r1: 0,
+            c1: 0,
+            r2: 0,
+            c2: 0,
+            empty: true,
+        });
     }
     let total_cells = ((r2 - r1) as u64 + 1).saturating_mul((c2 - c1) as u64 + 1);
     if limit.is_none() && total_cells > MAX_EXCEL_CELLS {
@@ -180,16 +206,39 @@ pub fn extract_sheet_rows(
         ));
     }
 
+    Ok(SheetRangeBounds {
+        sheet_name,
+        range,
+        r1,
+        c1,
+        r2,
+        c2,
+        empty: false,
+    })
+}
+
+pub fn extract_sheet_rows(
+    bytes: &[u8],
+    sheet: Option<&str>,
+    range_spec: Option<&str>,
+    limit: Option<usize>,
+) -> Result<(String, Vec<Vec<Data>>), String> {
+    let bounds = open_sheet_range_bounds(bytes, sheet, range_spec, limit)?;
+    if bounds.empty {
+        return Ok((bounds.sheet_name, Vec::new()));
+    }
+
     let mut rows = Vec::new();
-    for r in r1..=r2 {
+    for r in bounds.r1..=bounds.r2 {
         if let Some(max_rows) = limit
             && rows.len() >= max_rows
         {
             break;
         }
-        let mut row = Vec::with_capacity((c2 - c1 + 1) as usize);
-        for c in c1..=c2 {
-            let cell = range
+        let mut row = Vec::with_capacity((bounds.c2 - bounds.c1 + 1) as usize);
+        for c in bounds.c1..=bounds.c2 {
+            let cell = bounds
+                .range
                 .get_value((r, c))
                 .cloned()
                 .unwrap_or(Data::Empty);
@@ -197,7 +246,7 @@ pub fn extract_sheet_rows(
         }
         rows.push(row);
     }
-    Ok((sheet_name, rows))
+    Ok((bounds.sheet_name, rows))
 }
 
 pub fn to_markdown(bytes: &[u8], sheet_filter: Option<&str>) -> Result<String, String> {

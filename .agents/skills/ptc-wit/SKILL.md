@@ -44,7 +44,8 @@ Nanocell's `nanocell-engine` (`crates/nanocell-engine/src/wit_ptc.rs`) reflects 
 5. **Zero-Copy & Streaming Rules**
    - **Files on VFS (preferred for large documents)**: accept/return VFS `path: string`. The guest reads/writes directly through Nanocell's `fs_p3` VFS streams with 0 bytes copied across the Core Sandbox interpreter boundary.
    - **In-memory binary payloads**: prefer `stream<u8>` over `list<u8>` for payloads larger than a few tens of KiB. `nanocell-engine` converts `stream<u8>` via `StreamAny::try_into_stream_reader::<u8>()` with 1:1 bulk byte chunks (avoiding `Val::U8` per-byte boxing).
-   - **Large text/page sequences**: use `stream<string>` (natively drained by `wit_ptc`).
+   - **Large text/page/row sequences**: use `stream<string>` (pages/SVG/lines), `stream<list<string>>` (batched table rows), `stream<list<u8>>` (binary frames), or primitive `stream<bool|s8..s64|u16..u64|f32|f64>` — all natively reflected and drained by `wit_ptc` with drop-aware backpressure.
+   - **True incremental guest streaming**: inside `wit_bindgen::spawn_local(async move { ... })`, emit items/batches one at a time via `tx.write_one(...).await` or 64 KiB chunks via `tx.write_all(...).await` and `break` immediately when the receiver drops; bound incoming `stream<u8>` reads rather than calling unbounded `.collect().await`.
    - **Dynamic reflection boundary (v1)**: avoid `resource` (`own`/`borrow`), `future<T>`, `error-context`, and `stream<custom-record>` in dynamically reflected PTC exports — `wit_ptc` skips functions containing those types.
 
 6. **Naming & Self-Contained Docstrings**

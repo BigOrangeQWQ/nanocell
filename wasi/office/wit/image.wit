@@ -18,6 +18,9 @@ interface image {
     /// Inspect format, dimensions, color type, and size of a PNG/JPEG/WebP/GIF/BMP file in VFS.
     info: async func(path: string) -> result<image-info, string>;
 
+    /// Inspect an image directly from a zero-boxing binary byte stream without writing to VFS.
+    info-from-stream: async func(data: stream<u8>) -> result<image-info, string>;
+
     /// Resize an image in VFS (aspect-preserving unless exact=true) and write to output path.
     resize: async func(
         path: string,
@@ -36,6 +39,13 @@ interface image {
 
     /// Generate a QR code in SVG (or PNG if output ends with .png) and write to output path in VFS.
     generate-qr: async func(text: string, output: string, size: option<u32>) -> result<u64, string>;
+
+    /// Generate a QR code directly to a zero-boxing byte stream (format: "png" or "svg", default "png").
+    generate-qr-stream: async func(
+        text: string,
+        format: option<string>,
+        size: option<u32>,
+    ) -> result<stream<u8>, string>;
 
     /// Decode all 1D/2D barcodes and QR codes (QR, Code128, Code39, EAN-13/8, UPC, DataMatrix, PDF417, Aztec) from an image file in VFS.
     decode-barcodes: async func(path: string) -> result<list<barcode-result>, string>;

@@ -21,6 +21,17 @@ interface diagram {
         font-paths: option<list<string>>,
     ) -> result<u64, string>;
 
+    /// Render Mermaid markup directly to a zero-boxing PNG byte stream without writing to VFS.
+    render-mermaid-png-stream: async func(
+        source: string,
+        theme: option<string>,
+        background: option<string>,
+        width: option<u32>,
+        height: option<u32>,
+        scale: option<f32>,
+        font-paths: option<list<string>>,
+    ) -> result<stream<u8>, string>;
+
     /// Render Graphviz DOT markup using any of the 8 engines (dot, neato, fdp, sfdp, twopi, circo, osage, patchwork) to SVG (or json/dot/plain).
     render-dot-svg: async func(
         source: string,
@@ -37,6 +48,13 @@ interface diagram {
         dpi: option<f32>,
         font-paths: option<list<string>>,
     ) -> result<u64, string>;
+    /// Render Graphviz DOT markup directly to a zero-boxing PNG byte stream without writing to VFS.
+    render-dot-png-stream: async func(
+        source: string,
+        engine: option<string>,
+        dpi: option<f32>,
+        font-paths: option<list<string>>,
+    ) -> result<stream<u8>, string>;
 }
 
 world diagram-exports {

@@ -225,6 +225,18 @@ export class NativeDeviceRegistryAdapter {
   unregister(devicePath: string): boolean {
     return this.native.unregister(devicePath);
   }
+
+  close(): void {
+    for (const entry of this.openInstances.values()) {
+      try {
+        entry.inst.close?.();
+      } catch {
+        // ignore device close errors during teardown
+      }
+    }
+    this.openInstances.clear();
+    this.native.close();
+  }
 }
 
 export type ToolboxMetadata = Readonly<{
