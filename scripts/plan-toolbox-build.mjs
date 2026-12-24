@@ -80,6 +80,9 @@ const baseSet = new Set();
 const officeSet = new Set();
 const upstreamSet = new Set();
 let buildTypst = false;
+let hasRustChanges = false;
+let hasFfiChanges = false;
+let hasConformanceChanges = false;
 const buildBrush =
   mode === 'toolbox' && Boolean((process.env.INPUT_BRUSH_REPO || '').trim());
 const toolchain = (process.env.INPUT_TOOLCHAIN || 'nightly').trim() || 'nightly';
@@ -141,8 +144,50 @@ function planFromChangedFiles(changed) {
     ) {
       buildTypst = true;
     }
+
+    // Track Rust workspace, FFI, and conformance scope for PR CI fast-paths.
+    const isCiInfra =
+      f === '.github/workflows/ci.yml' ||
+      f.startsWith('.github/actions/') ||
+      f === 'scripts/plan-toolbox-build.mjs' ||
+      f === 'Cargo.toml' ||
+      f === 'Cargo.lock';
+    if (
+      isCiInfra ||
+      f.startsWith('crates/') ||
+      f.startsWith('wasi/') ||
+      f.startsWith('packages/vfs/')
+    ) {
+      hasRustChanges = true;
+    }
+    if (
+      isCiInfra ||
+      f.startsWith('crates/nanocell-ffi/') ||
+      f.startsWith('crates/nanocell-core/') ||
+      f.startsWith('crates/nanocell-engine/') ||
+      f.startsWith('crates/nanocell-vfs/') ||
+      f.startsWith('crates/nanocell-curl/') ||
+      f.startsWith('crates/nanocell-xh/') ||
+      f.startsWith('wasi/') ||
+      f === 'scripts/build-ffi.mjs' ||
+      f === 'scripts/verify-ffi-header.mjs' ||
+      f === 'scripts/test-ffi-smoke.mjs' ||
+      f === 'scripts/package-toolbox.mjs'
+    ) {
+      hasFfiChanges = true;
+    }
+    if (
+      isCiInfra ||
+      f.startsWith('crates/nanocell-engine/') ||
+      f.startsWith('crates/nanocell-vfs/') ||
+      f.startsWith('wasi/')
+    ) {
+      hasConformanceChanges = true;
+    }
   }
 }
+
+const isPrCi = mode === 'ci' && process.env.EVENT_NAME === 'pull_request';
 
 if (mode === 'toolbox' && process.env.EVENT_NAME === 'workflow_dispatch') {
   const explicit = (process.env.INPUT_COMPONENTS || '')
@@ -166,15 +211,29 @@ if (mode === 'toolbox' && process.env.EVENT_NAME === 'workflow_dispatch') {
     if (scope === 'upstream') ALL_UPSTREAM.forEach((c) => upstreamSet.add(c));
   }
 } else if (mode === 'ci' && process.env.EVENT_NAME === 'workflow_dispatch') {
-  // Manual CI dispatch uses the published toolbox baseline by default.
+  // Manual CI dispatch runs full Rust/FFI/conformance suites against the published toolbox baseline.
+  hasRustChanges = true;
+  hasFfiChanges = true;
+  hasConformanceChanges = true;
 } else {
   const changed = collectChangedFiles();
   if (changed.length === 0) {
     if (mode === 'toolbox') {
       ALL_BASE.forEach((c) => baseSet.add(c));
+    } else {
+      // Fail safe: if diff range could not be resolved, run all Rust/FFI/conformance checks.
+      hasRustChanges = true;
+      hasFfiChanges = true;
+      hasConformanceChanges = true;
     }
   } else {
     planFromChangedFiles(changed);
+    // Always run full Rust/FFI/conformance suites on main pushes (non-PR CI).
+    if (mode === 'ci' && !isPrCi) {
+      hasRustChanges = true;
+      hasFfiChanges = true;
+      hasConformanceChanges = true;
+    }
     // In toolbox workflow mode, workflow/packaging-only edits run a fast single-crate smoke check.
     if (mode === 'toolbox' && baseSet.size === 0 && officeSet.size === 0 && !buildTypst) {
       baseSet.add('strings');
@@ -183,6 +242,11 @@ if (mode === 'toolbox' && process.env.EVENT_NAME === 'workflow_dispatch') {
 }
 
 const hasWasiChanges = baseSet.size > 0 || officeSet.size > 0 || buildTypst;
+if (hasWasiChanges) {
+  hasRustChanges = true;
+  hasFfiChanges = true;
+  hasConformanceChanges = true;
+}
 
 const out = {
   base_components: [...baseSet].join(','),
@@ -191,6 +255,9 @@ const out = {
   upstream_components: [...upstreamSet].join(','),
   build_brush: String(buildBrush),
   has_wasi_changes: String(hasWasiChanges),
+  has_rust_changes: String(hasRustChanges),
+  has_ffi_changes: String(hasFfiChanges),
+  has_conformance_changes: String(hasConformanceChanges),
   toolchain,
 };
 
