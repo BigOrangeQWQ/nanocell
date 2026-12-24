@@ -13,7 +13,7 @@ import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { watchClient } from './bundle-client.mjs';
-import { renderHmrRow, resolvePackages, resolveWasmDir, toPosix } from './dev-hmr.mjs';
+import { renderHmrRow, resolvePackages, resolveWasmDirs, toPosix } from './dev-hmr.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(scriptDir, '..');
@@ -68,8 +68,8 @@ try {
 }
 
 if (printHmr) {
-  const wasmDir = resolveWasmDir(pkgDir);
-  console.log(renderHmrRow(packages, { extraWatchDirs: wasmDir ? [wasmDir] : [] }));
+  const wasmDirs = resolveWasmDirs(pkgDir);
+  console.log(renderHmrRow(packages, { extraWatchDirs: wasmDirs }));
   process.exit(0);
 }
 
@@ -118,8 +118,10 @@ const rel = (p) => toPosix(path.relative(process.cwd(), p)) || '.';
 console.log('[dev] starting dsh-nanocell development watchers');
 for (const pkg of packages) console.log(`[dev]   host   ${rel(pkg.dir)} -> ${rel(pkg.distDir)} (tsc --watch)`);
 console.log(`[dev]   client ${rel(pkgDir)}/src/client -> ${rel(path.join(pkgDir, 'dist', 'client.js'))} (esbuild watch)`);
-const wasmDir = resolveWasmDir(pkgDir);
-if (wasmDir) console.log(`[dev]   wasm   ${rel(wasmDir)} -> DSH hmr/change resets the shared native engine`);
+const wasmDirs = resolveWasmDirs(pkgDir);
+for (const wasmDir of wasmDirs) {
+  console.log(`[dev]   wasm   ${rel(wasmDir)} -> DSH hmr/change reloads shared & isolated native engines`);
+}
 console.log('[dev] DSH hot-swaps rebuilt host modules and the browser bundle; no publish or reinstall needed.');
 console.log(`[dev] hmr row for the iterated profile: node ${rel(path.join(scriptDir, 'dev.mjs'))}${extraDirs.length ? ' ' + extraDirs.map((dir) => `--extra ${rel(dir)}`).join(' ') : ''} --print-hmr`);
 

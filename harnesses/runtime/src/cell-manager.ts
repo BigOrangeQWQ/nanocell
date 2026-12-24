@@ -7,19 +7,27 @@ import {
   createPluginsFacade,
   joinPath,
   normalizePath,
+  resolveNanocellStorage,
   skills as createSkillsPlugin,
   type CommitResult,
   type DiffEntry,
   type HostMountMode,
+  type LoadToolboxOptions,
+  type LoadedToolboxResult,
   type Nanocell,
   type NanocellLimitsOptions,
   type NanocellMountConfig,
+  type NanocellOs,
+  type NanocellOsConfig,
   type NanocellPlugin,
   type NanocellPluginInput,
   type NanocellPlugins,
   type NanocellPolicyView,
+  type NanocellStorageInput,
+  type NanocellStoragePaths,
   type SkillsMountOptions,
   type SkillsSourceInput,
+  type ToolPackManifest,
   type VfsQuota,
 } from '@nanocell/core';
 import {
@@ -51,6 +59,63 @@ export const DEFAULT_DSH_DENY_SUBPATHS: readonly string[] = [
   '.env',
 ];
 
+function canonicalizePathWithMissingTail(targetPath: string): string {
+  let cursor = path.resolve(targetPath);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return path.resolve(targetPath);
+      }
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * Compute relative POSIX subpaths of internal Nanocell storage directories (`configDir`,
+ * `dataDir`, `stateDir`, `cacheDir`) that reside strictly inside `mountedHostDir`.
+ *
+ * Used to automatically deny guest sandbox access to Nanocell's own AOT caches, OS disks,
+ * state files, and configs when a host harness home (e.g. `~/.dsh` or `~/.pi`) is mounted.
+ */
+export function computeInternalStorageDenySubpaths(
+  mountedHostDir: string,
+  storage: NanocellStoragePaths
+): string[] {
+  const base = canonicalizePathWithMissingTail(mountedHostDir);
+  const dirs = [storage.configDir, storage.dataDir, storage.stateDir, storage.cacheDir];
+  const out = new Set<string>();
+  for (const dir of dirs) {
+    const resolved = canonicalizePathWithMissingTail(dir);
+    const rel = path.relative(base, resolved);
+    if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
+      continue;
+    }
+    out.add(rel.replace(/\\/g, '/'));
+  }
+  return Array.from(out).sort();
+}
+
+function mergeDenySubpaths(
+  explicit: readonly string[] | undefined,
+  extra: readonly string[]
+): string[] | undefined {
+  if (extra.length === 0) {
+    return explicit ? [...explicit] : undefined;
+  }
+  const merged = new Set<string>(explicit ?? []);
+  for (const rel of extra) {
+    merged.add(rel);
+  }
+  return Array.from(merged);
+}
+
 export interface ExtraHostMountSpec {
   hostDir: string;
   mode?: HostMountMode;
@@ -76,10 +141,20 @@ export interface HarnessCellOptions {
   /** Optional additional host directories mounted at `/host/<path>` (Layer 3). */
   extraMounts?: readonly ExtraHostMountSpec[];
   /**
-   * Functional plugins loaded onto this cell at startup (e.g. `skills('~/.agents/skills', '~/.claude/skills')`
+   * Functional plugins loaded onto this cell at startup (e.g. `office({ preset: 'data' })`,
+   * `typst()`, `toolbox('./packs/acme')`, `skills('~/.agents/skills', '~/.claude/skills')`,
    * or custom `(cell) => void` extensions). Falsy entries (`false | null | undefined`) are ignored.
    */
   plugins?: readonly HarnessCellPluginInput[];
+  /**
+   * Optional OS Sandbox fallback configuration (`false` disables OS Sandbox; pass
+   * `{ backend: 'auto' | 'native' | 'wasm-os', ... }` to enable fallback). Default: `false`.
+   */
+  os?: NanocellOsConfig;
+  /** Default IANA timezone (e.g. `'Asia/Shanghai'`, `'UTC'`) propagated as `TZ`. */
+  timezone?: string;
+  /** Default environment variables merged into Core Sandbox and OS Sandbox executions. */
+  env?: Record<string, string>;
   /**
    * How mutations in `~/workspace` synchronize to the host directory:
    * - `'auto-commit'` (default): immediately commits CoW upper back to host after each successful write/exec.
@@ -100,16 +175,21 @@ export interface HarnessCellOptions {
   hostRootDir?: string;
   /** Whether to create VFS symlink mirrors (`<hostPath>` and `/host/<hostPath>`). Default: `true`. */
   mirrorSymlinks?: boolean;
-  /** Use native Rust Wasmtime + NativeVfs engine (default `true`). */
-  useNative?: boolean;
   /** Optional upper SQLite file path for the workspace CoW overlay. Default: `':memory:'`. */
   workspaceUpperDbFilename?: string;
   /** Resource & output capture limits forwarded to `createNanocell({ limits })`. */
   limits?: NanocellLimitsOptions;
   /** Shared elastic memory pool ceiling in bytes for Core Sandbox runtimes (merged into `limits.memoryBytes`). Default: 512 MiB. */
   memoryLimitBytes?: number;
-  /** Default max stdout/stderr capture bytes. */
+  /** Default max stdout/stderr capture bytes (merged into `limits.maxOutputBytes`). */
   maxOutputBytes?: number;
+  /**
+   * Optional host filesystem storage layout (`configDir`, `dataDir`, `stateDir`, `cacheDir`, or
+   * `{ rootDir }`) forwarded to `createNanocell({ storage })`. Any storage directory residing
+   * inside a mounted host home (e.g. `dshHomeDir` or `extraMounts`) is automatically added to
+   * that mount's `denySubpaths`.
+   */
+  storage?: NanocellStorageInput;
 }
 
 /**
@@ -126,9 +206,13 @@ export class HarnessCell {
   readonly dshHomeGuestPath: string | undefined;
   readonly tmpGuestPath: string;
   readonly workspaceSync: WorkspaceSyncMode;
+  readonly timezone?: string;
+  /** Resolved host storage directories used by this cell. */
+  readonly storagePaths: NanocellStoragePaths;
   /** Style-1 plugin inspection & loading namespace (`list()`, `get()`, `has()`, `load()`). */
   readonly plugins: NanocellPlugins<HarnessCell>;
 
+  private readonly defaultEnvOverrides?: Readonly<Record<string, string>>;
   private readonly mirrorSymlinks: boolean;
   private readonly pluginRegistry = new NanocellPluginRegistry<HarnessCell>();
   private readonly disposers: Array<() => void> = [];
@@ -139,6 +223,8 @@ export class HarnessCell {
     this.workspaceGuestPath = joinPath(this.agentHome, 'workspace');
     this.tmpGuestPath = normalizePath(opts.tmpPath ?? DEFAULT_TMP_MOUNT);
     this.workspaceSync = opts.workspaceSync ?? 'auto-commit';
+    this.timezone = opts.timezone;
+    this.defaultEnvOverrides = opts.env ? { ...opts.env } : undefined;
     this.mirrorSymlinks = opts.mirrorSymlinks !== false;
 
     const { canonical: canonicalWorkspace } = resolveExistingHostDir(opts.workspaceDir);
@@ -152,13 +238,17 @@ export class HarnessCell {
       ...(opts.maxOutputBytes !== undefined ? { maxOutputBytes: opts.maxOutputBytes } : {}),
     };
 
-    // OS Sandbox is intentionally disabled here (Core Sandbox only footprint).
     this.cell = createNanocell({
       workDir: this.workspaceGuestPath,
       homeDir: this.agentHome,
-      os: false,
+      os: opts.os ?? false,
+      ...(opts.timezone !== undefined ? { timezone: opts.timezone } : {}),
+      ...(opts.env !== undefined ? { env: opts.env } : {}),
       limits: mergedLimits,
+      ...(opts.storage !== undefined ? { storage: opts.storage } : {}),
     });
+    this.storagePaths = this.cell.storagePaths;
+    const explicitStorage = opts.storage !== undefined ? this.storagePaths : undefined;
 
     this.layout = new MountLayout(this.cell, {
       agentHome: this.agentHome,
@@ -191,12 +281,18 @@ export class HarnessCell {
       // Layer 1: Optional `~/.dsh` mounted at `/home/agent/.dsh` (only if directory exists on host)
       if (opts.dshHomeDir && fs.existsSync(opts.dshHomeDir) && fs.statSync(opts.dshHomeDir).isDirectory()) {
         const dshGuest = joinPath(this.agentHome, '.dsh');
+        const autoStorageDenies = explicitStorage
+          ? computeInternalStorageDenySubpaths(opts.dshHomeDir, explicitStorage)
+          : [];
         const dshMount = this.layout.mountHostLayer({
           kind: 'dsh-home',
           hostDir: opts.dshHomeDir,
           canonicalGuestPath: dshGuest,
           mode: opts.dshHomeMode ?? 'ro',
-          denySubpaths: opts.dshHomeDenySubpaths ?? DEFAULT_DSH_DENY_SUBPATHS,
+          denySubpaths: mergeDenySubpaths(
+            opts.dshHomeDenySubpaths ?? DEFAULT_DSH_DENY_SUBPATHS,
+            autoStorageDenies
+          ),
           mirrorSymlinks: this.mirrorSymlinks,
         });
         this.disposers.push(dshMount.dispose);
@@ -209,12 +305,15 @@ export class HarnessCell {
           if (!fs.existsSync(extra.hostDir) || !fs.statSync(extra.hostDir).isDirectory()) {
             continue;
           }
+          const autoExtraDenies = explicitStorage
+            ? computeInternalStorageDenySubpaths(extra.hostDir, explicitStorage)
+            : [];
           const mounted = this.layout.mountHostLayer({
             kind: 'extra-host',
             hostDir: extra.hostDir,
             canonicalGuestPath: extra.guestPath,
             mode: extra.mode ?? 'ro',
-            denySubpaths: extra.denySubpaths,
+            denySubpaths: mergeDenySubpaths(extra.denySubpaths, autoExtraDenies),
             mirrorSymlinks: this.mirrorSymlinks,
           });
           this.disposers.push(mounted.dispose);
@@ -323,15 +422,27 @@ export class HarnessCell {
       if (existing.kind === 'extra-host') {
         const { canonical } = resolveExistingHostDir(hostDir);
         const guestPath = existing.canonicalGuestPath;
+        for (const aliasPath of existing.mountAliases) {
+          try {
+            this.cell.unmount(aliasPath);
+          } catch {
+            // ignore
+          }
+        }
         this.cell.unmount(guestPath);
-        // Remove old record via layout re-mount helper: keep it clean by unmounting through a fresh mount
-        // Note: existing aliases still point to `guestPath`, so re-mounting at the exact same `guestPath`
-        // preserves all symlink mirrors seamlessly.
+        // Re-mounting at the exact same `guestPath` preserves symlink mirrors and re-binds mountAliases.
         this.cell.mount({
           hostDir: canonical,
           guestPath,
           mode: 'cow',
         });
+        for (const aliasPath of existing.mountAliases) {
+          try {
+            this.cell.mountAlias(aliasPath, guestPath);
+          } catch {
+            // ignore
+          }
+        }
         (existing as { mountMode: HostMountMode | 'memory' }).mountMode = 'cow';
         return existing;
       }
@@ -430,8 +541,8 @@ export class HarnessCell {
     let totalDeleted = 0;
     for (const entry of this.layout.list()) {
       if (entry.mountMode !== 'cow') continue;
-      const diffs = this.cell.diffFromHost(entry.canonicalGuestPath);
-      if (diffs.length === 0) continue;
+      // commitToHost exits in O(1) when upper has no staged mutations/whiteouts and
+      // applies changes directly without redundant diffFromHost() SHA-256 hashing.
       const res = this.cell.commitToHost({ guestPath: entry.canonicalGuestPath });
       totalAdded += res.added;
       totalModified += res.modified;
@@ -458,12 +569,79 @@ export class HarnessCell {
     this.cell.discardOverlay(this.workspaceGuestPath);
   }
 
+  /** Style-1 OS Sandbox namespace (`available`, `booted`, `runtime()`, `exec()`). */
+  get os(): NanocellOs {
+    return this.cell.os;
+  }
+
+  /**
+   * Dynamically register a WASI 0.3 (`wasm32-wasip3`) CLI component file onto this cell's
+   * isolated Wasmtime engine (enables loading `office()`, `typst()`, `toolbox(...)` directly on `HarnessCell`).
+   */
+  registerWasip3File(
+    cmdName: string,
+    wasmPath: string,
+    opts?: Parameters<Nanocell['registerWasip3File']>[2]
+  ): ReturnType<Nanocell['registerWasip3File']> {
+    this.assertActive();
+    return this.cell.registerWasip3File(cmdName, wasmPath, opts);
+  }
+
+  /**
+   * Dynamically compile & register a WASI 0.3 (`wasm32-wasip3`) CLI component from bytes onto
+   * this cell's isolated Wasmtime engine.
+   */
+  registerWasip3Bytes(
+    cmdName: string,
+    wasmBytes: Uint8Array,
+    opts?: Parameters<Nanocell['registerWasip3Bytes']>[2]
+  ): ReturnType<Nanocell['registerWasip3Bytes']> {
+    this.assertActive();
+    return this.cell.registerWasip3Bytes(cmdName, wasmBytes, opts);
+  }
+
+  /** Load an official or third-party WASI 0.3 ToolPack (`nanocell-toolbox.toml` / `.json`). */
+  loadToolbox(
+    source: string | ToolPackManifest,
+    opts?: LoadToolboxOptions
+  ): LoadedToolboxResult {
+    this.assertActive();
+    return this.cell.loadToolbox(source, opts);
+  }
+
+  /** Drop and recreate this cell's isolated Wasmtime engine (if any) and re-register all `.wasm` files from disk. */
+  reloadWasmEngine(): boolean {
+    if (this.disposed) return false;
+    return this.cell.reloadWasmEngine();
+  }
+
+  /**
+   * Atomically replace all loaded WASI 0.3 toolbox plugins on this live cell without
+   * disposing mounts, `/tmp` VFS files, or session state.
+   */
+  reconfigureToolboxes(toolboxPlugins: readonly HarnessCellPluginInput[]): void {
+    this.assertActive();
+    this.cell.resetWasip3();
+    this.pluginRegistry.removeByKind('toolbox');
+    if (toolboxPlugins.length > 0) {
+      this.load(...toolboxPlugins);
+    }
+  }
+
+  /** Sorted list of all CLI commands currently available inside this cell (matching `/usr/bin`). */
+  listCommands(): string[] {
+    this.assertActive();
+    return this.cell.listCommands();
+  }
+
   /** Default POSIX environment variables for commands executed inside this cell. */
   defaultEnv(): Record<string, string> {
     return {
+      ...(this.defaultEnvOverrides ?? {}),
       HOME: this.agentHome,
       TMPDIR: this.tmpGuestPath,
       PATH: '/bin:/usr/bin',
+      ...(this.timezone ? { TZ: this.timezone } : {}),
     };
   }
 
@@ -508,6 +686,9 @@ export interface HarnessCellManagerOptions {
   dshHomeDenySubpaths?: readonly string[];
   extraMounts?: readonly ExtraHostMountSpec[];
   plugins?: readonly HarnessCellPluginInput[];
+  os?: NanocellOsConfig;
+  timezone?: string;
+  env?: Record<string, string>;
   workspaceSync?: WorkspaceSyncMode;
   /**
    * Whether concurrent sessions on the same workspace get isolated cells:
@@ -522,10 +703,11 @@ export interface HarnessCellManagerOptions {
   mountHostRoot?: boolean;
   hostRootDir?: string;
   mirrorSymlinks?: boolean;
-  useNative?: boolean;
   limits?: NanocellLimitsOptions;
   memoryLimitBytes?: number;
   maxOutputBytes?: number;
+  /** Optional host filesystem storage layout forwarded to every materialized {@link HarnessCell}. */
+  storage?: NanocellStorageInput;
 }
 
 /**
@@ -533,12 +715,14 @@ export interface HarnessCellManagerOptions {
  * providing deterministic teardown (`disposeAll`) aligned with Cordis plugin disposal.
  */
 export class HarnessCellManager {
+  readonly storagePaths: NanocellStoragePaths;
   private readonly opts: HarnessCellManagerOptions;
   private readonly cells = new Map<string, HarnessCell>();
   private disposed = false;
 
   constructor(opts: HarnessCellManagerOptions = {}) {
     this.opts = opts;
+    this.storagePaths = resolveNanocellStorage(opts.storage);
   }
 
   get size(): number {
@@ -551,6 +735,11 @@ export class HarnessCellManager {
 
   get isolation(): 'workspace' | 'session' {
     return this.opts.isolation ?? (this.workspaceSync === 'staged-cow' ? 'session' : 'workspace');
+  }
+
+  /** Update the startup plugin list used when lazily materializing future cells. */
+  setPlugins(plugins: readonly HarnessCellPluginInput[]): void {
+    this.opts.plugins = [...plugins];
   }
 
   private keyFor(workspaceDir: string, sessionId?: string): string {
@@ -586,6 +775,9 @@ export class HarnessCellManager {
         dshHomeDenySubpaths: this.opts.dshHomeDenySubpaths,
         extraMounts: this.opts.extraMounts,
         plugins: this.opts.plugins,
+        os: this.opts.os,
+        timezone: this.opts.timezone,
+        env: this.opts.env,
         workspaceSync: this.opts.workspaceSync,
         agentHome: this.opts.agentHome,
         hostPrefix: this.opts.hostPrefix,
@@ -594,10 +786,10 @@ export class HarnessCellManager {
         mountHostRoot: this.opts.mountHostRoot,
         hostRootDir: this.opts.hostRootDir,
         mirrorSymlinks: this.opts.mirrorSymlinks,
-        useNative: this.opts.useNative,
         limits: this.opts.limits,
         memoryLimitBytes: this.opts.memoryLimitBytes,
         maxOutputBytes: this.opts.maxOutputBytes,
+        storage: this.opts.storage,
       });
       this.cells.set(key, cell);
     }

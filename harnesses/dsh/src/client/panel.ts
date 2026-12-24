@@ -13,10 +13,11 @@ import type {
   HostAccessKind,
   HostAccessRequest,
 } from '@nanocell/harness-runtime';
-import type { AccessibleMountInfo } from '../protocol.js';
+import type { AccessibleMountInfo, HostSubdirEntry } from '../protocol.js';
 import {
   buildCompactFolderTree,
   formatCompactSegments,
+  normalizePathSlashes,
   type CompactFolderNode,
 } from './folder-tree.js';
 import {
@@ -58,6 +59,10 @@ export interface AccessPanelProps {
   onDecide: (requestId: string, decision: HostAccessDecision) => Promise<boolean>;
   onSetGrant: (sessionId: string, grantDir: string, access: HostAccessKind) => Promise<boolean>;
   onRevoke: (sessionId: string, grantDir: string) => Promise<boolean>;
+  onListSubdirs?: (
+    dir: string,
+    opts?: { force?: boolean; includeHidden?: boolean }
+  ) => Promise<readonly HostSubdirEntry[]>;
   onRefresh: () => Promise<void>;
 }
 
@@ -453,6 +458,48 @@ export const NANOCELL_DSH_CSS = `
   color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.72));
   padding: 2px 6px;
 }
+.nanocell-tree-row[data-browsed="true"] .nanocell-tree-seg[data-leaf="true"] {
+  font-weight: 400;
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.92));
+}
+.nanocell-tree-row[data-denied="true"] {
+  opacity: 0.62;
+}
+.nanocell-tree-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.78));
+}
+.nanocell-tree-note[data-tone="error"] {
+  color: var(--dsw-alias-state-error-primary, #ef4444);
+}
+.nanocell-tree-browse-btn {
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+}
+.nanocell-section-toggle {
+  border: 0.5px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.24));
+  border-radius: 5px;
+  background: transparent;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.85));
+}
+.nanocell-section-toggle:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.1));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.nanocell-section-toggle[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 40%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82f6) 10%, transparent);
+  color: var(--dsw-alias-state-business-primary, #3b82f6);
+}
 
 /* Silky sliding RO <-> RW segmented control */
 .nanocell-seg {
@@ -482,6 +529,24 @@ export const NANOCELL_DSH_CSS = `
 .nanocell-seg[data-value="write"] .nanocell-seg-thumb {
   transform: translateX(100%);
   background: var(--dsw-alias-state-warn-tertiary, color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 22%, var(--dsw-alias-bg-base, #fff)));
+}
+.nanocell-seg[data-value="none"] {
+  background: transparent;
+}
+.nanocell-seg[data-value="none"] .nanocell-seg-thumb {
+  opacity: 0;
+}
+.nanocell-seg[data-value="none"] > button {
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.78));
+}
+.nanocell-seg[data-value="none"] > button[data-opt="read"]:hover:not(:disabled) {
+  color: var(--dsw-alias-state-success-primary, #16a34a);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 10%, transparent);
+}
+.nanocell-seg[data-value="none"] > button[data-opt="write"]:hover:not(:disabled) {
+  color: var(--dsw-alias-state-warn-primary, #d97706);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 12%, transparent);
 }
 .nanocell-seg > button {
   position: relative;
@@ -959,6 +1024,27 @@ function OpenSidebarIcon(): ReactElement {
   );
 }
 
+function BrowseSubdirsIcon(): ReactElement {
+  return createElement(
+    'svg',
+    {
+      width: 13,
+      height: 13,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.3,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    createElement('path', {
+      d: 'M2 4.25A1.25 1.25 0 0 1 3.25 3h2.9l1.2 1.35h5.4A1.25 1.25 0 0 1 14 5.6v6.15A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z',
+    }),
+    createElement('path', { d: 'M8 7v3.5M6.25 8.75h3.5' })
+  );
+}
+
 /**
  * Live right-sidebar tab chip & floating panel title (`sidebar.right.pane.tab.title`).
  * Displays pending queue count in amber directly on DSH's right-sidebar tab strip.
@@ -1266,8 +1352,22 @@ export function AccessToolCard(props: AccessToolCardProps): ReactElement {
  * 3. Collapsible Recent History
  */
 export function AccessPanel(props: AccessPanelProps): ReactElement {
-  const { store, sessionId, useTabInfo, onDecide, onSetGrant, onRevoke, onRefresh } = props;
+  const {
+    store,
+    sessionId,
+    useTabInfo,
+    onDecide,
+    onSetGrant,
+    onRevoke,
+    onListSubdirs,
+    onRefresh,
+  } = props;
   const t = props.t ?? createFallbackTranslate();
+  const effectiveSessionId = sessionId ?? '__default__';
+  const fetchSubdirs =
+    onListSubdirs ??
+    ((dir: string, opts?: { force?: boolean; includeHidden?: boolean }) =>
+      store.listSubdirs(dir, opts));
 
   useEffect(() => {
     ensureNanocellStyles();
@@ -1282,8 +1382,12 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
   const visibleQueue = pending.slice(0, MAX_VISIBLE_QUEUE_ITEMS);
   const overflowCount = Math.max(0, pending.length - MAX_VISIBLE_QUEUE_ITEMS);
 
-  // Per-node tree collapse state (default expanded) & per-chain middle-segment expand state
+  // Per-node tree collapse state (active parents default expanded),
+  // per-node subdirectory browse state (leaf/host folders default collapsed),
+  // and per-chain middle-segment expand state.
   const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedSubdirDirs, setExpandedSubdirDirs] = useState<ReadonlySet<string>>(() => new Set());
+  const [showHiddenFolders, setShowHiddenFolders] = useState(false);
   const [expandedChains, setExpandedChains] = useState<ReadonlySet<string>>(() => new Set());
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [copyNonce, setCopyNonce] = useState(0);
@@ -1296,21 +1400,97 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
     []
   );
 
+  // Only feed browsed subdirectory entries for currently-expanded folders into the compact tree
+  const activeBrowsedSubdirs = useMemo(() => {
+    if (expandedSubdirDirs.size === 0) return undefined;
+    const map: Record<string, readonly HostSubdirEntry[]> = {};
+    for (const hostKey of expandedSubdirDirs) {
+      const entry = state.subdirs[hostKey];
+      if (entry && entry.entries.length > 0) {
+        map[hostKey] = entry.entries;
+      }
+    }
+    return map;
+  }, [expandedSubdirDirs, state.subdirs]);
+
   const folderTree = useMemo(
-    () => buildCompactFolderTree(grants, mounts),
-    [grants, mounts]
+    () => buildCompactFolderTree(grants, mounts, activeBrowsedSubdirs),
+    [grants, mounts, activeBrowsedSubdirs]
   );
 
-  const toggleFolderCollapsed = (nodeId: string) => {
+  const openSubdirs = (hostPath: string, force = false): void => {
+    const key = normalizePathSlashes(hostPath);
     setCollapsedFolders((prev) => {
+      if (!prev.has(hostPath) && !prev.has(key)) return prev;
       const next = new Set(prev);
-      if (next.has(nodeId)) {
-        next.delete(nodeId);
-      } else {
-        next.add(nodeId);
-      }
+      next.delete(hostPath);
+      next.delete(key);
       return next;
     });
+    setExpandedSubdirDirs((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    void fetchSubdirs(hostPath, { force, includeHidden: showHiddenFolders });
+  };
+
+  const toggleNodeExpanded = (node: CompactFolderNode): void => {
+    const hostKey = node.hostPath ? normalizePathSlashes(node.hostPath) : undefined;
+    const hasActiveChildren = node.children.some((c) => !c.browsed || c.activeCount > 0);
+    const isBrowsing = hostKey !== undefined && expandedSubdirDirs.has(hostKey);
+    const currentlyExpanded =
+      (hasActiveChildren && !collapsedFolders.has(node.id)) || isBrowsing;
+
+    if (currentlyExpanded) {
+      if (hasActiveChildren) {
+        setCollapsedFolders((prev) => {
+          const next = new Set(prev);
+          next.add(node.id);
+          return next;
+        });
+      }
+      if (hostKey && isBrowsing) {
+        setExpandedSubdirDirs((prev) => {
+          const next = new Set(prev);
+          next.delete(hostKey);
+          return next;
+        });
+      }
+      return;
+    }
+
+    // Expanding: clear collapsed marker, and if the node has no active children yet,
+    // lazily fetch its real host subdirectories.
+    setCollapsedFolders((prev) => {
+      if (!prev.has(node.id)) return prev;
+      const next = new Set(prev);
+      next.delete(node.id);
+      return next;
+    });
+    if (!hasActiveChildren && node.hostPath && !node.denied) {
+      openSubdirs(node.hostPath);
+    }
+  };
+
+  const toggleShowHiddenFolders = (): void => {
+    const nextHidden = !showHiddenFolders;
+    setShowHiddenFolders(nextHidden);
+    for (const hostKey of expandedSubdirDirs) {
+      void fetchSubdirs(hostKey, { force: true, includeHidden: nextHidden });
+    }
+  };
+
+  const handleRefreshAll = async (): Promise<void> => {
+    await onRefresh();
+    if (expandedSubdirDirs.size > 0) {
+      await Promise.all(
+        Array.from(expandedSubdirDirs).map((hostKey) =>
+          fetchSubdirs(hostKey, { force: true, includeHidden: showHiddenFolders })
+        )
+      );
+    }
   };
 
   const toggleChainExpanded = (nodeId: string) => {
@@ -1601,6 +1781,54 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
     );
   };
 
+  const renderBrowseSubdirControls = (hostPath: string, folderLabel: string) => {
+    const busyKey = `${effectiveSessionId}:${hostPath}`;
+    const busy = state.busyIds.has(busyKey);
+    return createElement(
+      'div',
+      { className: 'nanocell-folder-controls' },
+      createElement(
+        'div',
+        {
+          className: 'nanocell-seg',
+          role: 'group',
+          'aria-label': t('grantSubdirLabel', { folder: folderLabel }),
+          'data-value': 'none',
+          'data-testid': `seg-browsed-${hostPath}`,
+        },
+        createElement('span', { className: 'nanocell-seg-thumb', 'aria-hidden': 'true' }),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            disabled: busy,
+            'data-opt': 'read',
+            'aria-pressed': false,
+            onClick: (ev: { stopPropagation(): void }) => {
+              ev.stopPropagation();
+              void onSetGrant(effectiveSessionId, hostPath, 'read');
+            },
+          },
+          t('badgeRo')
+        ),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            disabled: busy,
+            'data-opt': 'write',
+            'aria-pressed': false,
+            onClick: (ev: { stopPropagation(): void }) => {
+              ev.stopPropagation();
+              void onSetGrant(effectiveSessionId, hostPath, 'write');
+            },
+          },
+          t('badgeRw')
+        )
+      )
+    );
+  };
+
   const renderCompactPath = (node: CompactFolderNode) => {
     const isChainExpanded = expandedChains.has(node.id);
     const display = formatCompactSegments(node.segments, { expanded: isChainExpanded });
@@ -1682,7 +1910,7 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
       }
     }
 
-    const copyable = Boolean(node.grant || node.mount);
+    const copyable = Boolean(node.grant || node.mount || node.browsed);
     const pathProps = copyable
       ? copyPathProps(node.fullPath)
       : { className: 'nanocell-tree-segments', title: node.fullPath };
@@ -1698,10 +1926,78 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
   };
 
   const renderTreeNode = (node: CompactFolderNode): ReactElement => {
-    const hasChildren = node.children.length > 0;
-    const isExpanded = hasChildren && !collapsedFolders.has(node.id);
-    const isPureGroup = !node.grant && !node.mount;
+    const hostKey = node.hostPath ? normalizePathSlashes(node.hostPath) : undefined;
+    const subdirState = hostKey ? state.subdirs[hostKey] : undefined;
+    const isBrowsing = hostKey !== undefined && expandedSubdirDirs.has(hostKey);
+    const hasActiveChildren = node.children.some((c) => !c.browsed || c.activeCount > 0);
+    const canBrowseHost = Boolean(node.hostPath) && !node.denied && node.hasHostSubdirs !== false;
+    const canExpand = hasActiveChildren || canBrowseHost;
+    const isExpanded =
+      (hasActiveChildren && !collapsedFolders.has(node.id)) || isBrowsing;
+    const isPureGroup = !node.grant && !node.mount && !node.browsed;
     const folderLabel = node.segments[node.segments.length - 1] ?? folderDisplayName(node.fullPath);
+
+    const showBrowseButton =
+      Boolean(node.hostPath) &&
+      !node.denied &&
+      hasActiveChildren &&
+      !isBrowsing;
+
+    const renderBrowseBtn = () =>
+      showBrowseButton && node.hostPath
+        ? createElement(
+            'button',
+            {
+              type: 'button',
+              className: 'nanocell-icon-btn nanocell-tree-browse-btn',
+              title: t('browseSubdirs'),
+              'aria-label': t('browseSubdirs'),
+              'data-testid': `browse-${node.hostPath}`,
+              onClick: (ev: { stopPropagation(): void }) => {
+                ev.stopPropagation();
+                openSubdirs(node.hostPath!);
+              },
+            },
+            createElement(BrowseSubdirsIcon)
+          )
+        : null;
+
+    const rightControls = node.grant
+      ? createElement(
+          'div',
+          { className: 'nanocell-folder-controls' },
+          renderBrowseBtn(),
+          renderGrantControls(node.grant, folderLabel)
+        )
+      : node.mount
+        ? createElement(
+            'div',
+            { className: 'nanocell-folder-controls' },
+            renderBrowseBtn(),
+            renderMountBadge(node.mount)
+          )
+        : node.denied
+          ? createElement(
+              'div',
+              { className: 'nanocell-folder-controls' },
+              createElement(
+                'span',
+                { className: 'nanocell-badge', 'data-tone': 'error' },
+                t('badgeDeny')
+              )
+            )
+          : node.browsed && node.hostPath
+            ? renderBrowseSubdirControls(node.hostPath, folderLabel)
+            : createElement(
+                'div',
+                { className: 'nanocell-folder-controls' },
+                renderBrowseBtn(),
+                createElement(
+                  'span',
+                  { className: 'nanocell-tree-group-count' },
+                  String(node.activeCount)
+                )
+              );
 
     return createElement(
       'div',
@@ -1709,24 +2005,28 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
         key: node.id,
         className: 'nanocell-tree-branch',
         role: 'treeitem',
-        'aria-expanded': hasChildren ? isExpanded : undefined,
+        'aria-expanded': canExpand ? isExpanded : undefined,
         'data-testid': node.grant
           ? `grant-${node.grant.grantDir}`
           : node.mount
             ? `mount-${node.mount.kind}`
-            : `group-${node.id}`,
+            : node.browsed && node.hostPath
+              ? `subdir-${node.hostPath}`
+              : `group-${node.id}`,
       },
       createElement(
         'div',
         {
           className: 'nanocell-tree-row',
           'data-group': isPureGroup ? 'true' : undefined,
-          onClick: isPureGroup && hasChildren ? () => toggleFolderCollapsed(node.id) : undefined,
+          'data-browsed': node.browsed ? 'true' : undefined,
+          'data-denied': node.denied ? 'true' : undefined,
+          onClick: isPureGroup && canExpand ? () => toggleNodeExpanded(node) : undefined,
         },
         createElement(
           'div',
           { className: 'nanocell-tree-main' },
-          hasChildren
+          canExpand
             ? createElement(
                 'button',
                 {
@@ -1737,7 +2037,7 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
                   'aria-label': isExpanded ? t('collapseFolder') : t('expandFolder'),
                   onClick: (ev: { stopPropagation(): void }) => {
                     ev.stopPropagation();
-                    toggleFolderCollapsed(node.id);
+                    toggleNodeExpanded(node);
                   },
                 },
                 createElement(ChevronRightIcon)
@@ -1750,21 +2050,58 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
           ),
           renderCompactPath(node)
         ),
-        node.grant
-          ? renderGrantControls(node.grant, folderLabel)
-          : node.mount
-            ? renderMountBadge(node.mount)
-            : createElement(
-                'span',
-                { className: 'nanocell-tree-group-count' },
-                String(node.activeCount)
-              )
+        rightControls
       ),
-      hasChildren && isExpanded
+      isExpanded
         ? createElement(
             'div',
             { className: 'nanocell-tree-children', role: 'group' },
-            ...node.children.map(renderTreeNode)
+            ...node.children.map(renderTreeNode),
+            isBrowsing && subdirState?.status === 'loading'
+              ? createElement(
+                  'div',
+                  { className: 'nanocell-tree-note', 'data-testid': `subdirs-loading-${hostKey}` },
+                  t('loadingSubdirs')
+                )
+              : null,
+            isBrowsing && subdirState?.status === 'error'
+              ? createElement(
+                  'div',
+                  {
+                    className: 'nanocell-tree-note',
+                    'data-tone': 'error',
+                    'data-testid': `subdirs-error-${hostKey}`,
+                  },
+                  createElement('span', null, subdirState.error || t('subdirsError')),
+                  node.hostPath
+                    ? createElement(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'nanocell-btn',
+                          onClick: () => openSubdirs(node.hostPath!, true),
+                        },
+                        t('retrySubdirs')
+                      )
+                    : null
+                )
+              : null,
+            isBrowsing &&
+              subdirState?.status === 'ready' &&
+              node.children.length === 0
+              ? createElement(
+                  'div',
+                  { className: 'nanocell-tree-note', 'data-testid': `subdirs-empty-${hostKey}` },
+                  t('emptySubdirs')
+                )
+              : null,
+            isBrowsing && subdirState?.status === 'ready' && subdirState.truncated
+              ? createElement(
+                  'div',
+                  { className: 'nanocell-tree-note' },
+                  t('subdirsTruncated', { count: subdirState.entries.length })
+                )
+              : null
           )
         : null
     );
@@ -1854,7 +2191,7 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
             className: 'nanocell-icon-btn',
             title: t('refresh'),
             'aria-label': t('refresh'),
-            onClick: () => void onRefresh(),
+            onClick: () => void handleRefreshAll(),
           },
           createElement(RefreshIcon)
         )
@@ -1915,7 +2252,20 @@ export function AccessPanel(props: AccessPanelProps): ReactElement {
             { className: 'nanocell-section-title' },
             t('foldersTitle'),
             createElement('span', { className: 'nanocell-count-pill' }, String(totalFoldersCount))
-          )
+          ),
+          folderTree.roots.length > 0
+            ? createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'nanocell-section-toggle',
+                  'aria-pressed': showHiddenFolders,
+                  'data-testid': 'nanocell-toggle-hidden-folders',
+                  onClick: toggleShowHiddenFolders,
+                },
+                showHiddenFolders ? t('hideHiddenFolders') : t('showHiddenFolders')
+              )
+            : null
         ),
         totalFoldersCount === 0
           ? createElement('div', { className: 'nanocell-empty' }, t('emptyGrants'))

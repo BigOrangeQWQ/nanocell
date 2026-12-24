@@ -29,6 +29,20 @@ import {
   type AccessClientState,
   type ClientRpcConnection,
 } from './store.js';
+import {
+  NANOCELL_TOOLBOXES_CSS,
+  ToolboxesSettingsIcon,
+  ToolboxesSettingsSection,
+  formatToolboxBytes,
+  installNanocellToolboxesStyles,
+  pickBilingualText,
+  type ToolboxesSettingsIconProps,
+  type ToolboxesSettingsSectionProps,
+} from './toolboxes-settings.js';
+import {
+  ToolboxesClientStore,
+  type ToolboxesClientState,
+} from './toolboxes-store.js';
 
 export {
   buildCompactFolderTree,
@@ -44,6 +58,7 @@ export {
   filterSnapshotForSession,
   type AccessClientState,
   type ClientRpcConnection,
+  type SubdirBrowseState,
 } from './store.js';
 export {
   AccessDock,
@@ -72,8 +87,26 @@ export {
   type NanocellTranslate,
 } from './locales.js';
 
+export {
+  NANOCELL_TOOLBOXES_CSS,
+  ToolboxesSettingsIcon,
+  ToolboxesSettingsSection,
+  formatToolboxBytes,
+  installNanocellToolboxesStyles,
+  pickBilingualText,
+  type ToolboxesSettingsIconProps,
+  type ToolboxesSettingsSectionProps,
+} from './toolboxes-settings.js';
+export {
+  ToolboxesClientStore,
+  type ToolboxesClientState,
+} from './toolboxes-store.js';
+
 export const NANOCELL_PANEL_ID = '@nanocell/dsh-nanocell';
 export const NANOCELL_PANEL_KIND = 'nanocell-access';
+export const NANOCELL_PLUGIN_CONFIG_SLOT = 'plugins.bundle.config';
+/** @deprecated Legacy global `settings.section` id retained for backwards compatibility. */
+export const NANOCELL_TOOLBOXES_SECTION_ID = 'nanocell-toolboxes';
 export const NANOCELL_LOCALE_NS = 'nanocell';
 export const NANOCELL_REQUEST_TOOL_NAME = 'nanocell_request_host_access';
 export const name = 'dsh-nanocell-client';
@@ -134,8 +167,9 @@ interface SlotsLike {
       key?: string;
       id?: string;
       order?: number;
+      label?: () => string;
       locale?: string;
-      inject: (sessionId?: string) => TProps;
+      inject?: (sessionId?: string) => TProps;
     },
     component: unknown
   ): () => void;
@@ -170,8 +204,9 @@ export function apply(ctx: Context): void {
     return;
   }
 
-  // Own injected <style> tag under this Cordis fiber so disable/reload removes it from document.head
+  // Own injected <style> tags under this Cordis fiber so disable/reload removes them from document.head
   ctx.effect(() => installNanocellStyles(), 'nanocell:styles');
+  ctx.effect(() => installNanocellToolboxesStyles(), 'nanocell:toolboxes-styles');
 
   // Register bilingual dictionaries into DSH's locale service when available
   const localeService = ctx.get('locale') as LocaleServiceLike | undefined;
@@ -289,6 +324,7 @@ export function apply(ctx: Context): void {
                 onDecide: (requestId, decision) => store.decide(requestId, decision),
                 onSetGrant: (sid, dir, access) => store.setGrant(sid, dir, access),
                 onRevoke: (sid, dir) => store.revoke(sid, dir),
+                onListSubdirs: (dir, opts) => store.listSubdirs(dir, opts),
                 onRefresh: () => store.refresh(sessionId),
               };
             },
@@ -351,6 +387,31 @@ export function apply(ctx: Context): void {
         )
       ),
     'nanocell:composer-dock'
+  );
+
+  const toolboxesStore = new ToolboxesClientStore(connection);
+  ctx.effect(() => toolboxesStore.start(), 'nanocell:toolboxes-client-store');
+
+  // 6. Register WASI ToolPacks inside DSH's unified Plugin Settings page
+  // (`plugins.bundle.config`, keyed by this bundle's package name `@nanocell/dsh-nanocell`).
+  // Appears in Plugins -> Nanocell Sandbox -> Settings tab without cluttering global Settings.
+  ctx.effect(
+    () =>
+      slots.inject(NANOCELL_PLUGIN_CONFIG_SLOT, () =>
+        slots.register<Omit<ToolboxesSettingsSectionProps, 'view' | 'form' | 'close'>>(
+          {
+            name: NANOCELL_PLUGIN_CONFIG_SLOT,
+            key: NANOCELL_PANEL_ID,
+            ...localeOption,
+            inject: () => ({
+              store: toolboxesStore,
+              t,
+            }),
+          },
+          ToolboxesSettingsSection
+        )
+      ),
+    'nanocell:plugin-settings'
   );
 }
 
