@@ -175,18 +175,19 @@ impl NativePtcRegistry {
 
     #[napi]
     pub fn generate_stubs(&self, language: String) -> String {
-        let specs = self.inner.list_specs();
-        if is_python_language(&language) {
-            generate_python_stubs(&specs)
-        } else {
-            generate_typescript_stubs(&specs)
-        }
+        self.inner.with_specs(|specs| {
+            if is_python_language(&language) {
+                generate_python_stubs(specs)
+            } else {
+                generate_typescript_stubs(specs)
+            }
+        })
     }
 
     #[napi]
     pub fn generate_files(&self) -> HashMap<String, String> {
-        let specs = self.inner.list_specs();
-        generate_ptc_tool_files(&specs).into_iter().collect()
+        self.inner
+            .with_specs(|specs| generate_ptc_tool_files(specs).into_iter().collect())
     }
 
     #[napi]

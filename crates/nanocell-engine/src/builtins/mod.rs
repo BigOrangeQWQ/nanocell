@@ -531,49 +531,174 @@ async fn run_column(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) 
         }
     }
 
+    if !table_mode {
+        // Non-table passthrough: stream chunks directly without buffering entire inputs.
+        let targets: Vec<String> = if files.is_empty() {
+            vec!["-".to_string()]
+        } else {
+            files
+        };
+        let mut stdin_used = false;
+        let mut had_err = false;
+        let mut buf = vec![0u8; 64 * 1024];
+        for path in &targets {
+            if ctx.is_cancelled() || io.stdout.is_read_closed() || io.stdout.had_broken_pipe() {
+                break;
+            }
+            let pipe_opt = if path == "-" {
+                if stdin_used {
+                    None
+                } else {
+                    stdin_used = true;
+                    Some(io.stdin)
+                }
+            } else {
+                let full = resolve_path(&ctx.cwd, path);
+                full.strip_prefix("/dev/fd/")
+                    .and_then(|r| r.parse::<u32>().ok())
+                    .and_then(|fd| io.extra_fds.get(&fd).map(|(p, _)| p))
+            };
+            if let Some(pipe) = pipe_opt {
+                loop {
+                    if ctx.is_cancelled() || io.stdout.is_read_closed() {
+                        pipe.close_read();
+                        break;
+                    }
+                    let n = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf))
+                        .await
+                        .unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    if !io.stdout.write_all_async(&buf[..n]).await {
+                        pipe.close_read();
+                        break;
+                    }
+                }
+                continue;
+            }
+            if path == "-" {
+                continue;
+            }
+            let full = resolve_path(&ctx.cwd, path);
+            let mut reader = match VfsChunkReader::open(ctx, &full, 0, None) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = io
+                        .stderr
+                        .write_all_async(format!("column: {path}: {}\n", e.message).as_bytes())
+                        .await;
+                    had_err = true;
+                    continue;
+                }
+            };
+            loop {
+                if ctx.is_cancelled() || io.stdout.is_read_closed() {
+                    break;
+                }
+                match reader.read_chunk(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !io.stdout.write_all_async(&buf[..n]).await {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = io
+                            .stderr
+                            .write_all_async(format!("column: {path}: {}\n", e.message).as_bytes())
+                            .await;
+                        had_err = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(if had_err { 1 } else { 0 });
+    }
+
     let (inputs, had_err) = read_input_sources(ctx, &files, io, "column").await;
-    let mut combined = String::new();
+    let total_bytes: usize = inputs.iter().map(|b| b.len()).sum();
+    if total_bytes == 0 {
+        return Ok(if had_err { 1 } else { 0 });
+    }
+    let mut combined = String::with_capacity(total_bytes);
     for bytes in inputs {
         combined.push_str(&String::from_utf8_lossy(&bytes));
     }
-    if combined.is_empty() {
-        return Ok(if had_err { 1 } else { 0 });
-    }
 
-    if !table_mode {
-        let _ = io.stdout.write_all_async(combined.as_bytes()).await;
-        return Ok(if had_err { 1 } else { 0 });
+    // Build O(1) ASCII bitmap + small non-ASCII fallback for `-s` separator matching.
+    struct SepMatcher {
+        ascii: [bool; 128],
+        non_ascii: Vec<char>,
     }
+    impl SepMatcher {
+        fn new(seps: &str) -> Self {
+            let mut ascii = [false; 128];
+            let mut non_ascii = Vec::new();
+            for c in seps.chars() {
+                if (c as u32) < 128 {
+                    ascii[c as usize] = true;
+                } else if !non_ascii.contains(&c) {
+                    non_ascii.push(c);
+                }
+            }
+            Self { ascii, non_ascii }
+        }
+        #[inline]
+        fn contains(&self, c: char) -> bool {
+            let cp = c as u32;
+            if cp < 128 {
+                self.ascii[cp as usize]
+            } else {
+                self.non_ascii.contains(&c)
+            }
+        }
+    }
+    let sep_matcher = sep_chars.as_deref().map(SepMatcher::new);
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
+    // Borrow `&str` slices directly from `combined` and cache each cell's char width once.
+    let mut rows: Vec<Vec<(&str, usize)>> = Vec::new();
+    let mut widths: Vec<usize> = Vec::new();
     for line in combined.lines() {
-        let cols: Vec<String> = match &sep_chars {
-            Some(seps) => line
-                .split(|c| seps.contains(c))
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect(),
-            None => line.split_whitespace().map(|s| s.to_string()).collect(),
-        };
+        let mut cols: Vec<(&str, usize)> = Vec::new();
+        match &sep_matcher {
+            Some(matcher) => {
+                for cell in line.split(|c| matcher.contains(c)).filter(|s| !s.is_empty()) {
+                    let w = cell.chars().count();
+                    let idx = cols.len();
+                    if idx == widths.len() {
+                        widths.push(w);
+                    } else if w > widths[idx] {
+                        widths[idx] = w;
+                    }
+                    cols.push((cell, w));
+                }
+            }
+            None => {
+                for cell in line.split_whitespace() {
+                    let w = cell.chars().count();
+                    let idx = cols.len();
+                    if idx == widths.len() {
+                        widths.push(w);
+                    } else if w > widths[idx] {
+                        widths[idx] = w;
+                    }
+                    cols.push((cell, w));
+                }
+            }
+        }
         if !cols.is_empty() {
             rows.push(cols);
         }
     }
 
-    let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    let mut widths = vec![0usize; max_cols];
+    let mut out = String::with_capacity(32 * 1024);
     for row in &rows {
-        for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.chars().count());
-        }
-    }
-
-    let mut out = String::new();
-    for row in &rows {
-        for (idx, cell) in row.iter().enumerate() {
+        for (idx, &(cell, cell_w)) in row.iter().enumerate() {
             out.push_str(cell);
             if idx + 1 < row.len() {
-                let pad = widths[idx].saturating_sub(cell.chars().count());
+                let pad = widths[idx].saturating_sub(cell_w);
                 for _ in 0..pad {
                     out.push(' ');
                 }
@@ -581,8 +706,16 @@ async fn run_column(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) 
             }
         }
         out.push('\n');
+        if out.len() >= 32 * 1024 {
+            if !io.stdout.write_all_async(out.as_bytes()).await {
+                return Ok(if had_err { 1 } else { 0 });
+            }
+            out.clear();
+        }
     }
-    let _ = io.stdout.write_all_async(out.as_bytes()).await;
+    if !out.is_empty() {
+        let _ = io.stdout.write_all_async(out.as_bytes()).await;
+    }
     Ok(if had_err { 1 } else { 0 })
 }
 
@@ -614,6 +747,7 @@ async fn stream_lines_source(
     };
     let mut buf = vec![0u8; 64 * 1024];
     let mut pending: Vec<u8> = Vec::new();
+    let mut scan_from = 0usize;
     loop {
         if ctx.is_cancelled() || stdout.is_read_closed() || stdout.had_broken_pipe() {
             return StreamLinesOutcome::BrokenPipe;
@@ -634,9 +768,11 @@ async fn stream_lines_source(
             pending.extend_from_slice(&buf[..n]);
         }
         let mut consumed = 0usize;
-        while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
-            on_line(&pending[consumed..consumed + rel], true, out);
-            consumed += rel + 1;
+        while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+            let nl_pos = scan_from + rel;
+            on_line(&pending[consumed..nl_pos], true, out);
+            consumed = nl_pos + 1;
+            scan_from = consumed;
             if out.len() >= 32 * 1024 {
                 if !stdout.write_all_async(out.as_bytes()).await {
                     out.clear();
@@ -648,6 +784,7 @@ async fn stream_lines_source(
         if consumed > 0 {
             pending.drain(..consumed);
         }
+        scan_from = pending.len();
         if out.len() >= flush_threshold {
             if !stdout.write_all_async(out.as_bytes()).await {
                 out.clear();
@@ -1731,7 +1868,9 @@ fn canonicalize_vfs_path(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-    let mut resolved: Vec<String> = Vec::new();
+    // Single reusable path buffer + segment-start stack: O(|path|) instead of O(D^2).
+    let mut resolved_path = String::with_capacity(start_abs.len().max(16));
+    let mut seg_starts: Vec<usize> = Vec::new();
     let mut hops: usize = 0;
     let mut missing_tail = false;
 
@@ -1741,21 +1880,20 @@ fn canonicalize_vfs_path(
             continue;
         }
         if seg == ".." {
-            resolved.pop();
+            if let Some(prev_len) = seg_starts.pop() {
+                resolved_path.truncate(prev_len);
+            }
             continue;
         }
+        let saved_len = resolved_path.len();
+        resolved_path.push('/');
+        resolved_path.push_str(&seg);
         if missing_tail {
-            resolved.push(seg);
+            seg_starts.push(saved_len);
             continue;
         }
-        let mut candidate = String::from("/");
-        for part in &resolved {
-            candidate.push_str(part);
-            candidate.push('/');
-        }
-        candidate.push_str(&seg);
 
-        match vfs.lstat(&candidate) {
+        match vfs.lstat(&resolved_path) {
             Ok(st) if st.file_type == FileType::Symlink => {
                 hops += 1;
                 if hops > 40 {
@@ -1764,29 +1902,26 @@ fn canonicalize_vfs_path(
                         "Too many levels of symbolic links",
                     ));
                 }
-                let target = vfs.readlink(&candidate)?;
+                let target = vfs.readlink(&resolved_path)?;
+                resolved_path.truncate(saved_len);
                 if target.starts_with('/') {
-                    resolved.clear();
+                    resolved_path.clear();
+                    seg_starts.clear();
                 }
-                let target_segs: Vec<String> = target
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                for tseg in target_segs.into_iter().rev() {
-                    pending.push_front(tseg);
+                for tseg in target.rsplit('/').filter(|s| !s.is_empty()) {
+                    pending.push_front(tseg.to_string());
                 }
             }
             Ok(st) => {
                 if !pending.is_empty() && st.file_type != FileType::Dir {
                     if mode == CanonicalizeMode::Missing {
-                        resolved.push(seg);
+                        seg_starts.push(saved_len);
                         missing_tail = true;
                         continue;
                     }
                     return Err(VfsError::new(VfsErrorCode::Enotdir, "Not a directory"));
                 }
-                resolved.push(seg);
+                seg_starts.push(saved_len);
             }
             Err(e) if e.is_code(VfsErrorCode::Enoent) => match mode {
                 CanonicalizeMode::Existing => return Err(e),
@@ -1794,10 +1929,10 @@ fn canonicalize_vfs_path(
                     if !pending.is_empty() {
                         return Err(e);
                     }
-                    resolved.push(seg);
+                    seg_starts.push(saved_len);
                 }
                 CanonicalizeMode::Missing => {
-                    resolved.push(seg);
+                    seg_starts.push(saved_len);
                     missing_tail = true;
                 }
                 CanonicalizeMode::NoSymlinks => unreachable!(),
@@ -1806,10 +1941,10 @@ fn canonicalize_vfs_path(
         }
     }
 
-    if resolved.is_empty() {
+    if resolved_path.is_empty() {
         Ok("/".to_string())
     } else {
-        Ok(format!("/{}", resolved.join("/")))
+        Ok(resolved_path)
     }
 }
 

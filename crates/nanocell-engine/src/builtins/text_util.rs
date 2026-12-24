@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use encoding_rs::Encoding;
@@ -110,6 +111,201 @@ pub(crate) async fn run_iconv(
         None | Some("auto") | Some("AUTO") => None,
         Some(spec) => Some(resolve_iconv_encoding(spec)?),
     };
+
+    // Streaming 64 KiB fast path when writing to stdout: O(1) RAM (~256 KiB) with early EPIPE exit.
+    if output_file.is_none() {
+        let targets: Vec<String> = if files.is_empty() {
+            vec!["-".to_string()]
+        } else {
+            files
+        };
+        let mut stdin_used = false;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut decoded_chunk = String::with_capacity(64 * 1024 * 2);
+        let mut encoded_chunk: Vec<u8> = Vec::with_capacity(64 * 1024 * 2);
+
+        let mut src_enc: Option<&'static encoding_rs::Encoding> = explicit_src;
+        let mut decoder: Option<encoding_rs::Decoder> = explicit_src.map(|e| e.new_decoder());
+        let mut encoder = dst_enc.new_encoder();
+
+        let flush_decoded_chunk = |text: &str,
+                                   enc: &mut encoding_rs::Encoder,
+                                   out: &mut Vec<u8>|
+         -> Result<(), BuiltinErr> {
+            out.clear();
+            if dst_enc == encoding_rs::UTF_8 {
+                out.extend_from_slice(text.as_bytes());
+            } else if dst_enc == encoding_rs::UTF_16LE {
+                out.reserve(text.len() * 2);
+                for u in text.encode_utf16() {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+            } else if dst_enc == encoding_rs::UTF_16BE {
+                out.reserve(text.len() * 2);
+                for u in text.encode_utf16() {
+                    out.extend_from_slice(&u.to_be_bytes());
+                }
+            } else {
+                let mut rem = text;
+                while !rem.is_empty() {
+                    let needed = enc
+                        .max_buffer_length_from_utf8_if_no_unmappables(rem.len())
+                        .unwrap_or(rem.len() * 4 + 32)
+                        .min(256 * 1024);
+                    let start = out.len();
+                    out.resize(start + needed, 0);
+                    let (res, read, written) = enc.encode_from_utf8_without_replacement(
+                        rem,
+                        &mut out[start..],
+                        false,
+                    );
+                    out.truncate(start + written);
+                    rem = &rem[read..];
+                    match res {
+                        encoding_rs::EncoderResult::InputEmpty => break,
+                        encoding_rs::EncoderResult::OutputFull => {}
+                        encoding_rs::EncoderResult::Unmappable(_) => {
+                            if !ignore_errors {
+                                return Err(format!(
+                                    "cannot convert some characters to {} (pass -c to ignore)",
+                                    dst_enc.name()
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let process_bytes = |chunk: &[u8],
+                                 is_last: bool,
+                                 src_enc: &mut Option<&'static encoding_rs::Encoding>,
+                                 decoder: &mut Option<encoding_rs::Decoder>,
+                                 encoder: &mut encoding_rs::Encoder,
+                                 decoded_chunk: &mut String,
+                                 encoded_chunk: &mut Vec<u8>|
+         -> Result<(), BuiltinErr> {
+            let active_src = *src_enc.get_or_insert_with(|| detect_encoding_auto(chunk));
+            let dec = decoder.get_or_insert_with(|| active_src.new_decoder());
+            decoded_chunk.clear();
+            let mut rem = chunk;
+            loop {
+                let cap = dec
+                    .max_utf8_buffer_length(rem.len())
+                    .unwrap_or(rem.len() * 3 + 16);
+                decoded_chunk.reserve(cap);
+                let (res, read, had_err) = dec.decode_to_string(rem, decoded_chunk, is_last);
+                if had_err && !ignore_errors && explicit_src.is_some() {
+                    return Err(format!(
+                        "illegal input sequence for encoding {} (pass -c to ignore)",
+                        active_src.name()
+                    )
+                    .into());
+                }
+                rem = &rem[read..];
+                match res {
+                    encoding_rs::CoderResult::InputEmpty => break,
+                    encoding_rs::CoderResult::OutputFull => {}
+                }
+            }
+            if ignore_errors && decoded_chunk.contains('\u{FFFD}') {
+                let cleaned = decoded_chunk.replace('\u{FFFD}', "");
+                flush_decoded_chunk(&cleaned, encoder, encoded_chunk)?;
+            } else {
+                flush_decoded_chunk(decoded_chunk, encoder, encoded_chunk)?;
+            }
+            Ok(())
+        };
+
+        for (ti, f) in targets.iter().enumerate() {
+            let is_final_target = ti + 1 == targets.len();
+            if ctx.is_cancelled() || stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                return Ok(141);
+            }
+            if f == "-" {
+                if stdin_used {
+                    continue;
+                }
+                stdin_used = true;
+                loop {
+                    if ctx.is_cancelled() || stdout_pipe.is_read_closed() {
+                        stdin_pipe.close_read();
+                        return Ok(141);
+                    }
+                    let n = std::future::poll_fn(|cx| stdin_pipe.poll_read_slice(cx, &mut buf))
+                        .await
+                        .unwrap_or(0);
+                    let eof = n == 0;
+                    if n > 0 || (eof && is_final_target) {
+                        process_bytes(
+                            &buf[..n],
+                            eof && is_final_target,
+                            &mut src_enc,
+                            &mut decoder,
+                            &mut encoder,
+                            &mut decoded_chunk,
+                            &mut encoded_chunk,
+                        )?;
+                        if !encoded_chunk.is_empty()
+                            && !stdout_pipe.write_all_async(&encoded_chunk).await
+                        {
+                            stdin_pipe.close_read();
+                            return Ok(141);
+                        }
+                    }
+                    if eof {
+                        break;
+                    }
+                }
+            } else {
+                let full = resolve_path(&ctx.cwd, f);
+                let mut reader = crate::builtins::VfsChunkReader::open(ctx, &full, 0, None)
+                    .map_err(|e| BuiltinErr::msg(format!("{f}: {}", e.message)))?;
+                loop {
+                    if ctx.is_cancelled() || stdout_pipe.is_read_closed() {
+                        return Ok(141);
+                    }
+                    let n = reader
+                        .read_chunk(&mut buf)
+                        .map_err(|e| BuiltinErr::msg(format!("{f}: {}", e.message)))?;
+                    let eof = n == 0;
+                    if n > 0 || (eof && is_final_target) {
+                        process_bytes(
+                            &buf[..n],
+                            eof && is_final_target,
+                            &mut src_enc,
+                            &mut decoder,
+                            &mut encoder,
+                            &mut decoded_chunk,
+                            &mut encoded_chunk,
+                        )?;
+                        if !encoded_chunk.is_empty()
+                            && !stdout_pipe.write_all_async(&encoded_chunk).await
+                        {
+                            return Ok(141);
+                        }
+                    }
+                    if eof {
+                        break;
+                    }
+                }
+            }
+        }
+        // Flush any final encoder state (e.g. ISO-2022-JP shift-out).
+        if dst_enc != encoding_rs::UTF_8
+            && dst_enc != encoding_rs::UTF_16LE
+            && dst_enc != encoding_rs::UTF_16BE
+        {
+            let mut tail = [0u8; 32];
+            let (_, _, written) = encoder.encode_from_utf8_without_replacement("", &mut tail, true);
+            if written > 0 {
+                let _ = stdout_pipe.write_all_async(&tail[..written]).await;
+            }
+        }
+        return Ok(0);
+    }
 
     let mut input_bytes = Vec::new();
     if files.is_empty() {
@@ -577,31 +773,163 @@ fn is_js_ident(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-fn flatten_gron(val: &JsonValue, path: &str, out: &mut Vec<String>) {
+fn push_gron_key(path_buf: &mut String, key: &str) {
+    if is_js_ident(key) {
+        path_buf.push('.');
+        path_buf.push_str(key);
+    } else {
+        let escaped = serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""));
+        path_buf.push('[');
+        path_buf.push_str(&escaped);
+        path_buf.push(']');
+    }
+}
+
+#[cfg(test)]
+fn flatten_gron_buf(val: &JsonValue, path_buf: &mut String, emit: &mut impl FnMut(&str, &str)) {
     match val {
         JsonValue::Object(map) => {
-            out.push(format!("{path} = {{}};"));
+            emit(path_buf, "{}");
             for (k, v) in map {
-                let child = if is_js_ident(k) {
-                    format!("{path}.{k}")
-                } else {
-                    let escaped = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
-                    format!("{path}[{escaped}]")
-                };
-                flatten_gron(v, &child, out);
+                let saved = path_buf.len();
+                push_gron_key(path_buf, k);
+                flatten_gron_buf(v, path_buf, emit);
+                path_buf.truncate(saved);
             }
         }
         JsonValue::Array(arr) => {
-            out.push(format!("{path} = [];"));
+            emit(path_buf, "[]");
             for (idx, v) in arr.iter().enumerate() {
-                let child = format!("{path}[{idx}]");
-                flatten_gron(v, &child, out);
+                let saved = path_buf.len();
+                let _ = write!(path_buf, "[{idx}]");
+                flatten_gron_buf(v, path_buf, emit);
+                path_buf.truncate(saved);
             }
         }
         other => {
             let lit = serde_json::to_string(other).unwrap_or_else(|_| "null".to_string());
-            out.push(format!("{path} = {lit};"));
+            emit(path_buf, &lit);
         }
+    }
+}
+
+#[cfg(test)]
+fn flatten_gron(val: &JsonValue, path: &str, out: &mut Vec<String>) {
+    let mut path_buf = path.to_string();
+    flatten_gron_buf(val, &mut path_buf, &mut |p, rhs| {
+        out.push(format!("{p} = {rhs};"));
+    });
+}
+
+/// Iterative streaming gron emission: O(D) path buffer, O(1) output chunk buffer,
+/// and direct leaf emission for `-v` (`values_only`) without building or re-parsing paths.
+async fn stream_gron_output(
+    root: &JsonValue,
+    values_only: bool,
+    stdout_pipe: &BytePipe,
+) {
+    const FLUSH_THRESHOLD: usize = 32 * 1024;
+    let mut out = String::with_capacity(FLUSH_THRESHOLD);
+
+    if values_only {
+        let mut stack: Vec<&JsonValue> = vec![root];
+        while let Some(val) = stack.pop() {
+            if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                return;
+            }
+            match val {
+                JsonValue::Object(map) => {
+                    // Push in reverse so pop order preserves original map iteration order.
+                    let children: Vec<&JsonValue> = map.values().collect();
+                    for v in children.into_iter().rev() {
+                        stack.push(v);
+                    }
+                }
+                JsonValue::Array(arr) => {
+                    for v in arr.iter().rev() {
+                        stack.push(v);
+                    }
+                }
+                other => {
+                    let lit = serde_json::to_string(other).unwrap_or_else(|_| "null".to_string());
+                    out.push_str(&lit);
+                    out.push('\n');
+                    if out.len() >= FLUSH_THRESHOLD {
+                        if !stdout_pipe.write_all_async(out.as_bytes()).await {
+                            return;
+                        }
+                        out.clear();
+                    }
+                }
+            }
+        }
+    } else {
+        enum Step<'a> {
+            Visit(&'a JsonValue),
+            PushKey(&'a str, &'a JsonValue),
+            PushIdx(usize, &'a JsonValue),
+            Truncate(usize),
+        }
+        let mut path_buf = String::from("json");
+        let mut stack: Vec<Step<'_>> = vec![Step::Visit(root)];
+        while let Some(step) = stack.pop() {
+            if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                return;
+            }
+            match step {
+                Step::Truncate(saved) => {
+                    path_buf.truncate(saved);
+                }
+                Step::PushKey(k, v) => {
+                    let saved = path_buf.len();
+                    push_gron_key(&mut path_buf, k);
+                    stack.push(Step::Truncate(saved));
+                    stack.push(Step::Visit(v));
+                }
+                Step::PushIdx(idx, v) => {
+                    let saved = path_buf.len();
+                    let _ = write!(path_buf, "[{idx}]");
+                    stack.push(Step::Truncate(saved));
+                    stack.push(Step::Visit(v));
+                }
+                Step::Visit(val) => match val {
+                    JsonValue::Object(map) => {
+                        out.push_str(&path_buf);
+                        out.push_str(" = {};\n");
+                        let entries: Vec<(&str, &JsonValue)> =
+                            map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                        for (k, v) in entries.into_iter().rev() {
+                            stack.push(Step::PushKey(k, v));
+                        }
+                    }
+                    JsonValue::Array(arr) => {
+                        out.push_str(&path_buf);
+                        out.push_str(" = [];\n");
+                        for (idx, v) in arr.iter().enumerate().rev() {
+                            stack.push(Step::PushIdx(idx, v));
+                        }
+                    }
+                    other => {
+                        let lit =
+                            serde_json::to_string(other).unwrap_or_else(|_| "null".to_string());
+                        out.push_str(&path_buf);
+                        out.push_str(" = ");
+                        out.push_str(&lit);
+                        out.push_str(";\n");
+                    }
+                },
+            }
+            if out.len() >= FLUSH_THRESHOLD {
+                if !stdout_pipe.write_all_async(out.as_bytes()).await {
+                    return;
+                }
+                out.clear();
+            }
+        }
+    }
+
+    if !out.is_empty() {
+        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
     }
 }
 
@@ -844,26 +1172,7 @@ pub(crate) async fn run_gron(
     } else {
         let parsed: JsonValue = serde_json::from_str(&raw)
             .map_err(|e| BuiltinErr::msg(format!("failed to parse JSON: {e}")))?;
-        let mut lines = Vec::new();
-        flatten_gron(&parsed, "json", &mut lines);
-        let out = if values_only {
-            lines
-                .into_iter()
-                .filter_map(|l| {
-                    split_gron_assignment(&l)
-                        .map(|(_, v)| v.trim().trim_end_matches(';').trim().to_string())
-                })
-                .filter(|v| v != "{}" && v != "[]")
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            lines.join("\n")
-        };
-        if !out.is_empty() {
-            let _ = stdout_pipe
-                .write_all_async(format!("{out}\n").as_bytes())
-                .await;
-        }
+        stream_gron_output(&parsed, values_only, stdout_pipe).await;
     }
     Ok(0)
 }

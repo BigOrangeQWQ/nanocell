@@ -538,13 +538,12 @@ impl NativeVfs {
         // (e.g. `/usr/bin`, `/usr/lib/nanocell`, `<homeDir>/nanocell/tools`) unless the caller
         // explicitly configured a rule for that exact prefix.
         let virtual_dirs = base.lock_mount_root()?.virtual_mount_points();
+        let existing_prefixes: std::collections::HashSet<String> = parsed_rules
+            .iter()
+            .filter_map(|r| nanocell_vfs::normalize_path(&r.prefix).ok())
+            .collect();
         for vdir in virtual_dirs {
-            let has_explicit = parsed_rules.iter().any(|r| {
-                nanocell_vfs::normalize_path(&r.prefix)
-                    .ok()
-                    .is_some_and(|p| p == vdir)
-            });
-            if !has_explicit {
+            if !existing_prefixes.contains(&vdir) {
                 parsed_rules.push(FsPolicyRule {
                     prefix: vdir,
                     access: FsAccessLevel::Ro,
@@ -1064,8 +1063,9 @@ impl NativeVfs {
         ptc_tools_dir: String,
         registry: &NativePtcRegistry,
     ) -> Result<()> {
-        let specs = registry.inner().list_specs();
-        let files = nanocell_core::generate_ptc_tool_files(&specs);
+        let files = registry
+            .inner()
+            .with_specs(nanocell_core::generate_ptc_tool_files);
         self.lock_mount_root()?
             .mount_virtual_files(&ptc_tools_dir, files, 0o644)
             .map_err(vfs_err_to_napi)

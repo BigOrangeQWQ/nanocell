@@ -481,13 +481,12 @@ impl NanocellSession {
 
         let compiled = if !policy.rules.is_empty() || policy.default_access != FsAccessLevel::Rw {
             let mut effective_rules = policy.rules.clone();
+            let existing_prefixes: std::collections::HashSet<String> = effective_rules
+                .iter()
+                .filter_map(|r| normalize_path(&r.prefix).ok())
+                .collect();
             for ro_vdir in &auto_ro_vdirs {
-                let has_explicit = effective_rules.iter().any(|r| {
-                    normalize_path(&r.prefix)
-                        .ok()
-                        .is_some_and(|p| p == *ro_vdir)
-                });
-                if !has_explicit {
+                if !existing_prefixes.contains(ro_vdir) {
                     effective_rules.push(FsPolicyRule {
                         prefix: ro_vdir.clone(),
                         access: FsAccessLevel::Ro,
@@ -792,10 +791,8 @@ impl NanocellSession {
                     changed = true;
                 }
             }
-            for name in names {
-                if self.ptc_registry.remove_tool(name).is_some() {
-                    changed = true;
-                }
+            if !self.ptc_registry.remove_tools(names).is_empty() {
+                changed = true;
             }
         }
         if reset_usage {

@@ -365,14 +365,14 @@ fn urlencoded_and_json_bodies() {
         vec![Ok(resp(200, &[], ""))],
     );
     assert_eq!(result.code, 0);
-    assert_eq!(result.transport.requests()[0].body, b"name=hello+world");
+    assert_eq!(result.transport.requests()[0].body.as_ref(), b"name=hello+world");
 
     let result = run(
         &["--json", "{\"a\":1}", "http://example.com/x"],
         vec![Ok(resp(200, &[], ""))],
     );
     let req = result.transport.requests()[0].clone();
-    assert_eq!(req.body, b"{\"a\":1}");
+    assert_eq!(req.body.as_ref(), b"{\"a\":1}");
     assert_eq!(req.headers.get("content-type"), Some("application/json"));
     assert_eq!(req.headers.get("accept"), Some("application/json"));
 }

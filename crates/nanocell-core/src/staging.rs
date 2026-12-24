@@ -852,15 +852,23 @@ fn sanitize_filename(vfs_path: &str, fallback: &str) -> String {
     }
 }
 
-fn allocate_unique_name(base: String, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_ascii_lowercase()) {
+fn allocate_unique_name(
+    base: String,
+    used: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, usize>,
+) -> String {
+    let base_lower = base.to_ascii_lowercase();
+    if used.insert(base_lower.clone()) {
         return base;
     }
     let (stem, ext) = match base.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, Some(e)),
         _ => (base.as_str(), None),
     };
-    for idx in 1usize.. {
+    let counter = next_suffix.entry(base_lower).or_insert(1);
+    loop {
+        let idx = *counter;
+        *counter += 1;
         let candidate = match ext {
             Some(e) => format!("{stem}_{idx}.{e}"),
             None => format!("{stem}_{idx}"),
@@ -869,7 +877,6 @@ fn allocate_unique_name(base: String, used: &mut HashSet<String>) -> String {
             return candidate;
         }
     }
-    unreachable!()
 }
 
 fn export_single_vfs_file_to_path(
@@ -973,6 +980,7 @@ fn export_vfs_dir(
                 .map_err(|e| format!("cannot list VFS input directory '{cur_vfs}': {e}"))?
         };
         let mut used_names = HashSet::with_capacity(entries.len());
+        let mut next_suffix = HashMap::new();
 
         for entry in entries {
             let child_vfs = if cur_vfs == "/" {
@@ -980,8 +988,11 @@ fn export_vfs_dir(
             } else {
                 format!("{cur_vfs}/{}", entry.name)
             };
-            let safe_name =
-                allocate_unique_name(sanitize_filename(&entry.name, "entry"), &mut used_names);
+            let safe_name = allocate_unique_name(
+                sanitize_filename(&entry.name, "entry"),
+                &mut used_names,
+                &mut next_suffix,
+            );
             let child_host = cur_host.join(&safe_name);
             match entry.file_type {
                 nanocell_vfs::FileType::Dir => {

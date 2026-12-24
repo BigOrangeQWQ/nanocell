@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -10,9 +11,8 @@ use uuid::Uuid;
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::path::{
-    basename, dirname, iter_segments, join_normalized_child, next_segment, normalize_path,
-    normalize_path_cow, resolve_symlink_target, resolve_symlink_with_remaining,
-    split_normalized_parent,
+    iter_segments, join_normalized_child, next_segment, normalize_path, normalize_path_cow,
+    resolve_symlink_target, resolve_symlink_with_remaining, split_normalized_parent,
 };
 use crate::schema::{DEFAULT_CHUNK_SIZE, ROOT_INO, SCHEMA_VERSION, VFS_SCHEMA_SQL};
 use crate::types::{
@@ -102,10 +102,13 @@ impl NodeRow {
 }
 
 #[derive(Debug, Clone)]
-struct ChunkRow {
-    chunk_idx: u64,
-    hash: String,
-    length: usize,
+pub(crate) struct TreeCommitEntry {
+    pub(crate) path: String,
+    pub(crate) ino: i64,
+    pub(crate) file_type: FileType,
+    pub(crate) mode: u32,
+    pub(crate) size: u64,
+    pub(crate) target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,7 +180,7 @@ fn content_digest(node: &SnapshotNodeRecord) -> Option<String> {
 
 #[derive(Default)]
 struct WhiteoutIndex {
-    entries: HashMap<String, WhiteoutKind>,
+    entries: BTreeMap<String, WhiteoutKind>,
     child_whiteouts: HashMap<String, HashSet<String>>,
 }
 
@@ -219,6 +222,23 @@ impl WhiteoutIndex {
                     self.child_whiteouts.remove(parent);
                 }
             }
+        }
+    }
+
+    fn remove_under(&mut self, norm_prefix: &str) {
+        self.remove(norm_prefix);
+        let range_start = format!("{norm_prefix}/");
+        let range_end = format!("{norm_prefix}0");
+        let to_remove: Vec<String> = self
+            .entries
+            .range::<str, _>((
+                Bound::Included(range_start.as_str()),
+                Bound::Excluded(range_end.as_str()),
+            ))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in to_remove {
+            self.remove(&key);
         }
     }
 }
@@ -308,12 +328,6 @@ impl SqliteVfs {
     fn invalidate_nodes_cache(&self) {
         self.non_root_nodes_cache
             .store(CACHE_UNKNOWN, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn invalidate_whiteouts_cache(&self) {
-        self.whiteouts_cache.store(CACHE_UNKNOWN, Ordering::Relaxed);
-        *self.whiteout_index.borrow_mut() = None;
     }
 
     #[inline]
@@ -678,22 +692,6 @@ impl SqliteVfs {
         Ok(hash)
     }
 
-    fn get_chunks(&self, ino: i64) -> VfsResult<Vec<ChunkRow>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT chunk_idx, hash, length FROM vfs_chunks WHERE ino = ?1 ORDER BY chunk_idx ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![ino], |r| {
-                Ok(ChunkRow {
-                    chunk_idx: r.get::<_, i64>(0)? as u64,
-                    hash: r.get(1)?,
-                    length: r.get::<_, i64>(2)? as usize,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
     fn write_all_chunks(&self, ino: i64, data: &[u8], clear_existing: bool) -> VfsResult<()> {
         if clear_existing {
             let mut del = self
@@ -949,26 +947,33 @@ impl SqliteVfs {
             for idx in start_chunk..=end_chunk {
                 let chunk_base = idx * cs;
                 let target_len = cs.min(new_size - chunk_base) as usize;
-                let mut buf = vec![0u8; target_len];
-
-                if let Some(existing) = this.read_chunk_bytes(ino, idx)? {
-                    let copy_n = existing.len().min(target_len);
-                    buf[..copy_n].copy_from_slice(&existing[..copy_n]);
-                }
-
                 let write_start = offset.saturating_sub(chunk_base) as usize;
                 let write_end = (end_off - chunk_base).min(target_len as u64) as usize;
                 let src_start = (chunk_base + write_start as u64 - offset) as usize;
                 let copy_len = write_end - write_start;
-                buf[write_start..write_end]
-                    .copy_from_slice(&data[src_start..src_start + copy_len]);
 
-                let hash = this.put_blob(&buf)?;
+                let (hash, chunk_len) = if write_start == 0 && write_end == target_len {
+                    // Full-chunk overwrite: zero heap allocation and zero chunk read query.
+                    let slice = &data[src_start..src_start + copy_len];
+                    (this.put_blob(slice)?, slice.len())
+                } else {
+                    let mut buf = vec![0u8; target_len];
+                    if chunk_base < old_size
+                        && let Some(existing) = this.read_chunk_bytes(ino, idx)?
+                    {
+                        let copy_n = existing.len().min(target_len);
+                        buf[..copy_n].copy_from_slice(&existing[..copy_n]);
+                    }
+                    buf[write_start..write_end]
+                        .copy_from_slice(&data[src_start..src_start + copy_len]);
+                    (this.put_blob(&buf)?, buf.len())
+                };
+
                 let mut upsert = this.conn.prepare_cached(
                     "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(ino, chunk_idx) DO UPDATE SET hash = excluded.hash, length = excluded.length",
                 )?;
-                upsert.execute(params![ino, idx as i64, hash, buf.len() as i64])?;
+                upsert.execute(params![ino, idx as i64, hash, chunk_len as i64])?;
             }
 
             let now = now_ms();
@@ -1076,6 +1081,185 @@ impl SqliteVfs {
             upd.execute(params![now, now, rev, parent_ino])?;
         }
         Ok(ino)
+    }
+
+    /// Stream bytes from `reader` directly into `self.chunk_size`-aligned CAS blobs/chunks
+    /// under `parent_ino` in O(chunk_size) RAM instead of buffering the entire file.
+    pub(crate) fn write_file_from_reader_under_ino(
+        &mut self,
+        parent_ino: i64,
+        name: &str,
+        canonical_path: &str,
+        mode: u32,
+        mut reader: impl std::io::Read,
+    ) -> VfsResult<i64> {
+        let now = now_ms();
+        let rev = self.next_rev(canonical_path, VfsChangeOp::Create, FileType::File, now)?;
+        let ino = self.create_node(FileType::File, mode, 0, rev, now, None)?;
+        {
+            let mut ins = self.conn.prepare_cached(
+                "INSERT INTO vfs_dirents (parent_ino, name, ino) VALUES (?1, ?2, ?3)",
+            )?;
+            ins.execute(params![parent_ino, name, ino])?;
+        }
+
+        let mut total_size = 0u64;
+        let mut chunk_idx = 0u64;
+        let mut buf = vec![0u8; self.chunk_size];
+        loop {
+            let mut filled = 0usize;
+            while filled < self.chunk_size {
+                match reader.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            let next_total = total_size + filled as u64;
+            self.check_size_quota(next_total, total_size, canonical_path)?;
+            let hash = self.put_blob(&buf[..filled])?;
+            {
+                let mut ins = self.conn.prepare_cached(
+                    "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                ins.execute(params![ino, chunk_idx as i64, hash, filled as i64])?;
+            }
+            self.adjust_cached_total_file_size(total_size, next_total);
+            total_size = next_total;
+            chunk_idx += 1;
+        }
+
+        if total_size > 0 {
+            let mut upd = self
+                .conn
+                .prepare_cached("UPDATE vfs_nodes SET size = ?1 WHERE ino = ?2")?;
+            upd.execute(params![total_size as i64, ino])?;
+        }
+        {
+            let mut upd_p = self.conn.prepare_cached(
+                "UPDATE vfs_nodes SET mtime_ms = ?1, ctime_ms = ?2, rev = ?3 WHERE ino = ?4",
+            )?;
+            upd_p.execute(params![now, now, rev, parent_ino])?;
+        }
+        Ok(ino)
+    }
+
+    /// Stream an inode's file content directly to `writer` chunk-by-chunk in O(chunk_size) RAM,
+    /// zero-filling any sparse holes to match exact POSIX `read` semantics.
+    pub(crate) fn stream_inode_to_writer(
+        &self,
+        ino: i64,
+        file_size: u64,
+        writer: &mut impl std::io::Write,
+    ) -> VfsResult<()> {
+        if file_size == 0 {
+            return Ok(());
+        }
+        let cs = self.chunk_size as u64;
+        let zeros = [0u8; 16 * 1024];
+        let write_zeros = |mut count: u64, w: &mut dyn std::io::Write| -> VfsResult<()> {
+            while count > 0 {
+                let n = (count as usize).min(zeros.len());
+                w.write_all(&zeros[..n])?;
+                count -= n as u64;
+            }
+            Ok(())
+        };
+
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.chunk_idx, b.data
+             FROM vfs_chunks c
+             JOIN vfs_blobs b ON b.hash = c.hash
+             WHERE c.ino = ?1
+             ORDER BY c.chunk_idx ASC",
+        )?;
+        let mut rows = stmt.query(params![ino])?;
+        let mut cursor = 0u64;
+        while let Some(row) = rows.next()? {
+            let chunk_idx = row.get::<_, i64>(0)? as u64;
+            let chunk_start = chunk_idx.saturating_mul(cs);
+            if chunk_start >= file_size {
+                break;
+            }
+            if chunk_start > cursor {
+                write_zeros(chunk_start - cursor, writer)?;
+                cursor = chunk_start;
+            }
+            let blob = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+            let max_in_file = (file_size - cursor) as usize;
+            let to_write = blob.len().min(max_in_file);
+            if to_write > 0 {
+                writer.write_all(&blob[..to_write])?;
+                cursor += to_write as u64;
+            }
+        }
+        if cursor < file_size {
+            write_zeros(file_size - cursor, writer)?;
+        }
+        Ok(())
+    }
+
+    /// Bulk-load commit metadata for every non-root node in 1 SQL query, already ordered
+    /// shallowest-first (BFS), avoiding O(U log U) sorting and O(U * D) per-file path lookups.
+    pub(crate) fn list_all_tree_commit_entries(&self) -> VfsResult<Vec<TreeCommitEntry>> {
+        if !self.has_non_root_nodes()? {
+            return Ok(Vec::new());
+        }
+        let mut children_by_parent: HashMap<i64, Vec<(String, i64, FileType, u32, u64, Option<String>)>> =
+            HashMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT d.parent_ino, d.name, d.ino, n.type, n.mode, n.size, n.target
+                 FROM vfs_dirents d
+                 JOIN vfs_nodes n ON n.ino = d.ino
+                 ORDER BY d.parent_ino ASC, d.name ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let type_str = r.get_ref(3)?.as_str()?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    FileType::from_db(type_str).unwrap_or(FileType::File),
+                    r.get::<_, i64>(4)? as u32,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (parent_ino, name, ino, ft, mode, size, target) = row?;
+                children_by_parent
+                    .entry(parent_ino)
+                    .or_default()
+                    .push((name, ino, ft, mode, size, target));
+            }
+        }
+        let mut out = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back((ROOT_INO, "/".to_string()));
+        while let Some((dir_ino, dir_path)) = queue.pop_front() {
+            if let Some(children) = children_by_parent.remove(&dir_ino) {
+                for (name, ino, ft, mode, size, target) in children {
+                    let full = join_normalized_child(&dir_path, &name);
+                    if ft == FileType::Dir {
+                        queue.push_back((ino, full.clone()));
+                    }
+                    out.push(TreeCommitEntry {
+                        path: full,
+                        ino,
+                        file_type: ft,
+                        mode,
+                        size,
+                        target,
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn write_file_under_ino(
@@ -1295,15 +1479,27 @@ impl SqliteVfs {
                                 // Single contiguous chunk at idx 0: its CAS SHA-256 IS the whole-file SHA-256!
                                 chunks[0].1.clone()
                             } else {
-                                // Multi-chunk or sparse file: compute exact whole-file SHA-256
-                                let node = self.get_node(*child_ino)?.ok_or_else(|| {
-                                    VfsError::new(
-                                        VfsErrorCode::Eio,
-                                        format!("missing inode {child_ino}"),
-                                    )
-                                })?;
-                                let bytes = self.read_node_at(&node, 0, *size as usize)?;
-                                sha256_hex(&bytes)
+                                // Multi-chunk or sparse file: stream chunks directly into SHA-256
+                                // in O(chunk_size) RAM instead of reading the whole file.
+                                struct Sha256Writer(Sha256);
+                                impl std::io::Write for Sha256Writer {
+                                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                                        self.0.update(buf);
+                                        Ok(buf.len())
+                                    }
+                                    fn flush(&mut self) -> std::io::Result<()> {
+                                        Ok(())
+                                    }
+                                }
+                                let mut w = Sha256Writer(Sha256::new());
+                                self.stream_inode_to_writer(*child_ino, *size, &mut w)?;
+                                let digest = w.0.finalize();
+                                let mut hex = String::with_capacity(digest.len() * 2);
+                                for b in digest {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(hex, "{b:02x}");
+                                }
+                                hex
                             };
                             map.insert(full, (FileType::File, *size, Some(hash)));
                         }
@@ -1325,8 +1521,20 @@ impl SqliteVfs {
         Ok(())
     }
 
-    /// O(N) inode-based recursive directory removal (runs inside caller's transaction:
-    /// zero per-child root path re-resolution and zero per-child nested savepoints).
+    /// O(1) index-assisted check whether `dir_ino` contains at least one child entry.
+    pub(crate) fn has_children_inode(&self, dir_ino: i64) -> VfsResult<bool> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM vfs_dirents WHERE parent_ino = ?1 LIMIT 1")?;
+        Ok(stmt
+            .query_row(params![dir_ino], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some())
+    }
+
+    /// Bulk recursive directory removal inside caller's transaction:
+    /// 1 recursive CTE query collects the subtree, followed by batched dirent/node deletions,
+    /// a single `vfs_meta('rev')` update, and a single surviving parent update.
     fn remove_dir_recursive_by_ino(
         &mut self,
         root_ino: i64,
@@ -1334,52 +1542,166 @@ impl SqliteVfs {
         root_name: String,
         root_canonical: String,
     ) -> VfsResult<()> {
-        let mut stack: Vec<(i64, i64, String, String, bool)> =
-            vec![(root_ino, root_parent_ino, root_name, root_canonical, false)];
-        while let Some((dir_ino, parent_ino, name, dir_path, visited)) = stack.pop() {
-            if visited {
-                let now = now_ms();
-                let rev = self.next_rev(&dir_path, VfsChangeOp::Delete, FileType::Dir, now)?;
-                {
-                    let mut del = self.conn.prepare_cached(
-                        "DELETE FROM vfs_dirents WHERE parent_ino = ?1 AND name = ?2",
-                    )?;
-                    del.execute(params![parent_ino, name])?;
-                }
-                self.decrement_and_maybe_delete_node(dir_ino)?;
-                {
-                    let mut upd = self.conn.prepare_cached(
-                        "UPDATE vfs_nodes SET nlink = MAX(2, nlink - 1), mtime_ms = ?1, ctime_ms = ?2, rev = ?3 WHERE ino = ?4",
-                    )?;
-                    upd.execute(params![now, now, rev, parent_ino])?;
-                }
-                continue;
+        struct SubEntry {
+            ino: i64,
+            path: String,
+            file_type: FileType,
+            size: u64,
+            nlink: i64,
+        }
+
+        // Collect all subtree entries (root + all descendants) in a single recursive CTE query.
+        let entries: Vec<SubEntry> = {
+            let mut stmt = self.conn.prepare_cached(
+                "WITH RECURSIVE sub(ino, path, type, size, nlink) AS (
+                     SELECT ino, ?2, type, size, nlink FROM vfs_nodes WHERE ino = ?1
+                     UNION ALL
+                     SELECT n.ino,
+                            CASE WHEN sub.path = '/' THEN '/' || d.name ELSE sub.path || '/' || d.name END,
+                            n.type, n.size, n.nlink
+                     FROM sub
+                     JOIN vfs_dirents d ON d.parent_ino = sub.ino
+                     JOIN vfs_nodes n ON n.ino = d.ino
+                     WHERE sub.type = 'dir'
+                 )
+                 SELECT ino, path, type, size, nlink FROM sub",
+            )?;
+            stmt.query_map(params![root_ino, root_canonical], |r| {
+                let type_str: String = r.get(2)?;
+                Ok(SubEntry {
+                    ino: r.get(0)?,
+                    path: r.get(1)?,
+                    file_type: FileType::from_db(&type_str).unwrap_or(FileType::File),
+                    size: r.get::<_, i64>(3)? as u64,
+                    nlink: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let now = now_ms();
+        let current_rev = self
+            .get_meta("rev")?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let final_rev = current_rev + entries.len() as i64;
+        self.set_meta("rev", &final_rev.to_string())?;
+
+        // Emit delete change records in post-order (children before parents) using one rev update.
+        {
+            let mut ins = self.conn.prepare_cached(
+                "INSERT INTO vfs_changes (rev, path, op, type, mtime_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut rev = current_rev;
+            for entry in entries.iter().rev() {
+                rev += 1;
+                ins.execute(params![
+                    rev,
+                    entry.path,
+                    VfsChangeOp::Delete.as_str(),
+                    entry.file_type.as_str(),
+                    now
+                ])?;
             }
-            let entries = self.readdir_inode(dir_ino)?;
-            stack.push((dir_ino, parent_ino, name, dir_path.clone(), true));
-            for entry in entries {
-                let child_path = join_normalized_child(&dir_path, &entry.name);
-                if entry.file_type == FileType::Dir {
-                    stack.push((entry.ino, dir_ino, entry.name, child_path, false));
+        }
+
+        // Remove the root dirent linking `root_parent_ino -> root_ino`.
+        {
+            let mut del = self
+                .conn
+                .prepare_cached("DELETE FROM vfs_dirents WHERE parent_ino = ?1 AND name = ?2")?;
+            del.execute(params![root_parent_ino, root_name])?;
+        }
+
+        // Aggregate per-inode link decrements and collect subtree directory inodes.
+        let mut dir_inos: Vec<i64> = Vec::new();
+        let mut inode_decrements: HashMap<i64, (i64, FileType, u64, i64)> =
+            HashMap::with_capacity(entries.len());
+        for e in &entries {
+            if e.file_type == FileType::Dir {
+                dir_inos.push(e.ino);
+            }
+            inode_decrements
+                .entry(e.ino)
+                .and_modify(|v| v.0 += 1)
+                .or_insert((1, e.file_type, e.size, e.nlink));
+        }
+
+        // Delete all dirents belonging to directories inside the removed subtree in batches.
+        const BATCH: usize = 500;
+        for chunk in dir_inos.chunks(BATCH) {
+            let mut sql = String::from("DELETE FROM vfs_dirents WHERE parent_ino IN (");
+            for (i, _) in chunk.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut stmt = self.conn.prepare(&sql)?;
+            stmt.execute(rusqlite::params_from_iter(chunk.iter()))?;
+        }
+
+        // Split nodes into fully deleted vs. surviving (hardlinked outside subtree or open handles).
+        let mut delete_inos: Vec<i64> = Vec::new();
+        let mut deleted_count = 0isize;
+        let mut freed_file_bytes = 0u64;
+        let mut upd_nlink = self
+            .conn
+            .prepare_cached("UPDATE vfs_nodes SET nlink = ?1 WHERE ino = ?2")?;
+
+        for (ino, (decr, ft, size, initial_nlink)) in inode_decrements {
+            let remaining = if ft == FileType::Dir {
+                0
+            } else {
+                (initial_nlink - decr).max(0)
+            };
+            if remaining == 0 {
+                if self.open_inode_refs.get(&ino).copied().unwrap_or(0) > 0 {
+                    upd_nlink.execute(params![0i64, ino])?;
                 } else {
-                    let now = now_ms();
-                    let rev =
-                        self.next_rev(&child_path, VfsChangeOp::Delete, entry.file_type, now)?;
-                    {
-                        let mut del = self.conn.prepare_cached(
-                            "DELETE FROM vfs_dirents WHERE parent_ino = ?1 AND name = ?2",
-                        )?;
-                        del.execute(params![dir_ino, entry.name])?;
-                    }
-                    self.decrement_and_maybe_delete_node(entry.ino)?;
-                    {
-                        let mut upd = self.conn.prepare_cached(
-                            "UPDATE vfs_nodes SET mtime_ms = ?1, ctime_ms = ?2, rev = ?3 WHERE ino = ?4",
-                        )?;
-                        upd.execute(params![now, now, rev, dir_ino])?;
+                    delete_inos.push(ino);
+                    deleted_count += 1;
+                    if ft == FileType::File {
+                        freed_file_bytes = freed_file_bytes.saturating_add(size);
                     }
                 }
+            } else {
+                upd_nlink.execute(params![remaining, ino])?;
             }
+        }
+        drop(upd_nlink);
+
+        for chunk in delete_inos.chunks(BATCH) {
+            let mut sql = String::from("DELETE FROM vfs_nodes WHERE ino IN (");
+            for (i, _) in chunk.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut stmt = self.conn.prepare(&sql)?;
+            stmt.execute(rusqlite::params_from_iter(chunk.iter()))?;
+        }
+
+        if deleted_count > 0 {
+            self.adjust_cached_node_count(-deleted_count);
+            if freed_file_bytes > 0 {
+                self.adjust_cached_total_file_size(freed_file_bytes, 0);
+            }
+        }
+
+        // Update the surviving parent directory once.
+        {
+            let mut upd = self.conn.prepare_cached(
+                "UPDATE vfs_nodes SET nlink = MAX(2, nlink - 1), mtime_ms = ?1, ctime_ms = ?2, rev = ?3 WHERE ino = ?4",
+            )?;
+            upd.execute(params![now, now, final_rev, root_parent_ino])?;
         }
         Ok(())
     }
@@ -1571,7 +1893,16 @@ impl SqliteVfs {
             "DELETE FROM vfs_whiteouts WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
         )?;
         stmt.execute(params![norm.as_ref(), range_start, range_end])?;
-        self.invalidate_whiteouts_cache();
+        let mut cleared_empty = false;
+        if let Some(idx) = self.whiteout_index.borrow_mut().as_mut() {
+            idx.remove_under(&norm);
+            cleared_empty = idx.entries.is_empty();
+        }
+        if cleared_empty && self.is_memory {
+            self.whiteouts_cache.store(CACHE_FALSE, Ordering::Relaxed);
+        } else if self.whiteout_index.borrow().is_none() {
+            self.whiteouts_cache.store(CACHE_UNKNOWN, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -1748,7 +2079,6 @@ impl SqliteVfs {
     fn copy_file_inner(
         &mut self,
         src_node: &NodeRow,
-        src_chunks: &[ChunkRow],
         dst: &str,
         depth: usize,
     ) -> VfsResult<()> {
@@ -1768,7 +2098,7 @@ impl SqliteVfs {
             if existing_node.file_type == FileType::Symlink {
                 let target = existing_node.target.as_deref().unwrap_or("");
                 let target_path = resolve_symlink_target(&canonical_path, target)?;
-                return self.copy_file_inner(src_node, src_chunks, &target_path, depth + 1);
+                return self.copy_file_inner(src_node, &target_path, depth + 1);
             }
             if existing_node.file_type == FileType::Dir {
                 return Err(VfsError::new(
@@ -1790,11 +2120,10 @@ impl SqliteVfs {
                 }
                 {
                     let mut ins = self.conn.prepare_cached(
-                        "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length) VALUES (?1, ?2, ?3, ?4)",
+                        "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length)
+                         SELECT ?1, chunk_idx, hash, length FROM vfs_chunks WHERE ino = ?2",
                     )?;
-                    for ch in src_chunks {
-                        ins.execute(params![ino, ch.chunk_idx as i64, ch.hash, ch.length as i64])?;
-                    }
+                    ins.execute(params![ino, src_node.ino])?;
                 }
             }
             {
@@ -1825,16 +2154,10 @@ impl SqliteVfs {
         }
         {
             let mut ins = self.conn.prepare_cached(
-                "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO vfs_chunks (ino, chunk_idx, hash, length)
+                 SELECT ?1, chunk_idx, hash, length FROM vfs_chunks WHERE ino = ?2",
             )?;
-            for ch in src_chunks {
-                ins.execute(params![
-                    dst_ino,
-                    ch.chunk_idx as i64,
-                    ch.hash,
-                    ch.length as i64
-                ])?;
-            }
+            ins.execute(params![dst_ino, src_node.ino])?;
         }
         {
             let mut upd_p = self.conn.prepare_cached(
@@ -2026,13 +2349,7 @@ impl Vfs for SqliteVfs {
         }
 
         run_transaction(self, |this| {
-            let child_count: i64 = {
-                let mut stmt = this
-                    .conn
-                    .prepare_cached("SELECT COUNT(*) FROM vfs_dirents WHERE parent_ino = ?1")?;
-                stmt.query_row(params![node.ino], |r| r.get(0))?
-            };
-            if child_count > 0 {
+            if this.has_children_inode(node.ino)? {
                 return Err(
                     VfsError::new(VfsErrorCode::Enotempty, "directory not empty")
                         .with_path(path)
@@ -2213,13 +2530,7 @@ impl Vfs for SqliteVfs {
                         .with_path(new_path)
                         .with_syscall("rename"));
                     }
-                    let cnt: i64 = {
-                        let mut stmt = this.conn.prepare_cached(
-                            "SELECT COUNT(*) FROM vfs_dirents WHERE parent_ino = ?1",
-                        )?;
-                        stmt.query_row(params![existing_dst_ino], |r| r.get(0))?
-                    };
-                    if cnt > 0 {
+                    if this.has_children_inode(existing_dst_ino)? {
                         return Err(VfsError::new(
                             VfsErrorCode::Enotempty,
                             "target directory not empty",
@@ -2290,8 +2601,7 @@ impl Vfs for SqliteVfs {
                         .with_syscall("copyFile"),
                 );
             }
-            let src_chunks = this.get_chunks(src_node.ino)?;
-            this.copy_file_inner(&src_node, &src_chunks, dst, 0)
+            this.copy_file_inner(&src_node, dst, 0)
         })
     }
 
@@ -2539,16 +2849,14 @@ impl Vfs for SqliteVfs {
                 params![now, now, rev, ROOT_INO],
             )?;
 
-            let mut path_to_ino: HashMap<String, i64> = HashMap::new();
-            path_to_ino.insert("/".to_string(), ROOT_INO);
+            let mut path_to_ino: HashMap<&str, i64> = HashMap::with_capacity(payload.nodes.len() + 1);
+            path_to_ino.insert("/", ROOT_INO);
 
-            let mut sorted_paths: Vec<&String> = payload.nodes.keys().collect();
-            sorted_paths.sort_by_cached_key(|p| (p.bytes().filter(|&b| b == b'/').count(), p.as_str()));
-
-            for full_path in sorted_paths {
-                let rec = &payload.nodes[full_path];
-                let parent_path = dirname(full_path)?;
-                let parent_ino = *path_to_ino.get(&parent_path).ok_or_else(|| {
+            // Normalized POSIX paths in a `BTreeMap` are already in valid parent-before-child
+            // topological order because every ancestor is a strict prefix of its descendants.
+            for (full_path, rec) in &payload.nodes {
+                let (parent_path, name) = split_normalized_parent(full_path);
+                let parent_ino = *path_to_ino.get(parent_path).ok_or_else(|| {
                     VfsError::new(
                         VfsErrorCode::Einval,
                         format!("corrupt snapshot: missing parent for {full_path}"),
@@ -2579,12 +2887,12 @@ impl Vfs for SqliteVfs {
                     ])?;
                 }
                 let ino = this.conn.last_insert_rowid();
-                path_to_ino.insert(full_path.clone(), ino);
+                path_to_ino.insert(full_path.as_str(), ino);
                 {
                     let mut ins_d = this.conn.prepare_cached(
                         "INSERT INTO vfs_dirents (parent_ino, name, ino) VALUES (?1, ?2, ?3)",
                     )?;
-                    ins_d.execute(params![parent_ino, basename(full_path)?, ino])?;
+                    ins_d.execute(params![parent_ino, name, ino])?;
                 }
                 if rec.file_type == FileType::File {
                     if let Some(chunks) = &rec.chunks {
@@ -2684,63 +2992,98 @@ impl Vfs for SqliteVfs {
     }
 
     fn gc(&mut self) -> VfsResult<GcResult> {
+        #[derive(Deserialize)]
+        struct GcSnapshotChunk {
+            hash: String,
+        }
+        #[derive(Deserialize)]
+        struct GcSnapshotNode {
+            chunks: Option<Vec<GcSnapshotChunk>>,
+        }
+        #[derive(Deserialize)]
+        struct GcSnapshotPayload {
+            nodes: HashMap<String, GcSnapshotNode>,
+        }
+
         run_transaction(self, |this| {
-            let mut live_hashes: HashSet<String> = HashSet::new();
-            {
+            let has_snapshots = {
                 let mut stmt = this
                     .conn
-                    .prepare_cached("SELECT DISTINCT hash FROM vfs_chunks")?;
-                let rows = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for h in rows {
-                    live_hashes.insert(h);
+                    .prepare_cached("SELECT 1 FROM vfs_snapshots LIMIT 1")?;
+                stmt.query_row([], |r| r.get::<_, i64>(0))
+                    .optional()?
+                    .is_some()
+            };
+
+            if !has_snapshots {
+                // Zero-snapshot fast path: O(1) Rust memory, 1-2 bulk SQL queries.
+                let (removed_blobs, freed_bytes): (i64, i64) = {
+                    let mut stmt = this.conn.prepare_cached(
+                        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM vfs_blobs b
+                         WHERE NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = b.hash)",
+                    )?;
+                    stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                };
+                if removed_blobs > 0 {
+                    let mut del = this.conn.prepare_cached(
+                        "DELETE FROM vfs_blobs
+                         WHERE NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = vfs_blobs.hash)",
+                    )?;
+                    del.execute([])?;
                 }
+                return Ok(GcResult {
+                    removed_blobs: removed_blobs as usize,
+                    freed_bytes: freed_bytes as u64,
+                });
             }
+
+            // Stream snapshots one row at a time into a transient TEMP TABLE so peak Rust RAM
+            // stays O(single snapshot) and dead blobs are deleted in a single bulk SQL statement.
+            this.conn.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _gc_snap_hashes (hash TEXT PRIMARY KEY);
+                 DELETE FROM _gc_snap_hashes;",
+            )?;
             {
                 let mut stmt = this
                     .conn
                     .prepare_cached("SELECT tree_json FROM vfs_snapshots")?;
-                let jsons = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for json in jsons {
-                    let payload: SnapshotPayload = serde_json::from_str(&json)?;
+                let mut ins = this.conn.prepare_cached(
+                    "INSERT OR IGNORE INTO _gc_snap_hashes (hash) VALUES (?1)",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let json: String = row.get(0)?;
+                    let payload: GcSnapshotPayload = serde_json::from_str(&json)?;
                     for node in payload.nodes.values() {
                         if let Some(chunks) = &node.chunks {
                             for ch in chunks {
-                                live_hashes.insert(ch.hash.clone());
+                                ins.execute(params![ch.hash])?;
                             }
                         }
                     }
                 }
             }
 
-            let all_blobs: Vec<(String, u64)> = {
-                let mut stmt = this
-                    .conn
-                    .prepare_cached("SELECT hash, size FROM vfs_blobs")?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
+            let (removed_blobs, freed_bytes): (i64, i64) = {
+                let mut stmt = this.conn.prepare_cached(
+                    "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM vfs_blobs b
+                     WHERE NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = b.hash)
+                       AND NOT EXISTS (SELECT 1 FROM _gc_snap_hashes s WHERE s.hash = b.hash)",
+                )?;
+                stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?
             };
-
-            let mut removed_blobs = 0usize;
-            let mut freed_bytes = 0u64;
-            let mut del = this
-                .conn
-                .prepare_cached("DELETE FROM vfs_blobs WHERE hash = ?1")?;
-            for (hash, size) in all_blobs {
-                if !live_hashes.contains(&hash) {
-                    del.execute(params![hash])?;
-                    removed_blobs += 1;
-                    freed_bytes += size;
-                }
+            if removed_blobs > 0 {
+                let mut del = this.conn.prepare_cached(
+                    "DELETE FROM vfs_blobs
+                     WHERE NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = vfs_blobs.hash)
+                       AND NOT EXISTS (SELECT 1 FROM _gc_snap_hashes s WHERE s.hash = vfs_blobs.hash)",
+                )?;
+                del.execute([])?;
             }
+            this.conn.execute("DELETE FROM _gc_snap_hashes", [])?;
             Ok(GcResult {
-                removed_blobs,
-                freed_bytes,
+                removed_blobs: removed_blobs as usize,
+                freed_bytes: freed_bytes as u64,
             })
         })
     }

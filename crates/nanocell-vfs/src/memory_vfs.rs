@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::path::{
-    basename, dirname, iter_segments, join_normalized_child, next_segment, normalize_path_cow,
-    resolve_symlink_target, resolve_symlink_with_remaining, split_normalized_parent,
+    iter_segments, join_normalized_child, next_segment, normalize_path_cow, resolve_symlink_target,
+    resolve_symlink_with_remaining, split_normalized_parent,
 };
-use crate::sqlite_vfs::sha256_hex;
 use crate::types::{
     DiffEntry, DiffNodeSummary, FileType, GcResult, MkdirOptions, PathResolveOutcome, RmOptions,
     SnapshotInfo, Vfs, VfsChange, VfsChangeOp, VfsDirent, VfsStat, WriteFileOptions,
@@ -17,6 +17,182 @@ use crate::types::{
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 const ROOT_INO: i64 = 1;
+const MEM_CHUNK_SIZE: usize = 64 * 1024;
+
+fn zero_chunk() -> Arc<Vec<u8>> {
+    static ZERO: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    Arc::clone(ZERO.get_or_init(|| Arc::new(vec![0u8; MEM_CHUNK_SIZE])))
+}
+
+/// 64 KiB chunked Copy-on-Write byte storage for `MemoryVfs`:
+/// cloning for snapshots / transactions / `copy_file` shares all untouched chunks via `Arc`,
+/// and transactional/post-snapshot appends or random writes copy only the touched 64 KiB chunk(s)
+/// instead of deep-copying the entire file (`O(C + B)` instead of `O(S)`).
+#[derive(Debug, Clone, Default)]
+struct ChunkedBytes {
+    chunks: Vec<Arc<Vec<u8>>>,
+    len: usize,
+}
+
+impl ChunkedBytes {
+    fn from_slice(data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::default();
+        }
+        let chunks = data
+            .chunks(MEM_CHUNK_SIZE)
+            .map(|c| Arc::new(c.to_vec()))
+            .collect();
+        Self {
+            chunks,
+            len: data.len(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        for ch in &self.chunks {
+            out.extend_from_slice(ch);
+        }
+        out
+    }
+
+    fn sha256_hex(&self) -> String {
+        let mut hasher = Sha256::new();
+        for ch in &self.chunks {
+            hasher.update(ch.as_slice());
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+
+    fn read_at_into(&self, off: usize, dst: &mut [u8]) -> usize {
+        if off >= self.len || dst.is_empty() {
+            return 0;
+        }
+        let to_read = dst.len().min(self.len - off);
+        let mut written = 0usize;
+        let mut cur_off = off;
+        while written < to_read {
+            let cidx = cur_off / MEM_CHUNK_SIZE;
+            let in_chunk = cur_off % MEM_CHUNK_SIZE;
+            let chunk = &self.chunks[cidx];
+            let avail = chunk.len() - in_chunk;
+            let take = avail.min(to_read - written);
+            dst[written..written + take].copy_from_slice(&chunk[in_chunk..in_chunk + take]);
+            written += take;
+            cur_off += take;
+        }
+        written
+    }
+
+    fn read_at(&self, off: usize, length: usize) -> Vec<u8> {
+        if off >= self.len || length == 0 {
+            return Vec::new();
+        }
+        let to_read = length.min(self.len - off);
+        let mut out = vec![0u8; to_read];
+        let n = self.read_at_into(off, &mut out);
+        out.truncate(n);
+        out
+    }
+
+    fn resize(&mut self, new_len: usize) {
+        if new_len == self.len {
+            return;
+        }
+        if new_len == 0 {
+            self.chunks.clear();
+            self.len = 0;
+            return;
+        }
+        if new_len < self.len {
+            let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
+            self.chunks.truncate(needed_chunks);
+            let tail_len = new_len - (needed_chunks - 1) * MEM_CHUNK_SIZE;
+            if let Some(last) = self.chunks.last_mut()
+                && last.len() != tail_len
+            {
+                Arc::make_mut(last).truncate(tail_len);
+            }
+            self.len = new_len;
+            return;
+        }
+        // Grow with zero bytes: pad existing partial tail chunk, share static zero chunks
+        // for full middle chunks, and append a zero tail chunk if needed.
+        let num_chunks = self.chunks.len();
+        if let Some(last) = self.chunks.last_mut()
+            && last.len() < MEM_CHUNK_SIZE
+        {
+            let target = (new_len - (num_chunks - 1) * MEM_CHUNK_SIZE).min(MEM_CHUNK_SIZE);
+            Arc::make_mut(last).resize(target, 0);
+        }
+        let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
+        while self.chunks.len() < needed_chunks {
+            let chunk_base = self.chunks.len() * MEM_CHUNK_SIZE;
+            let rem = new_len - chunk_base;
+            if rem >= MEM_CHUNK_SIZE {
+                self.chunks.push(zero_chunk());
+            } else {
+                self.chunks.push(Arc::new(vec![0u8; rem]));
+            }
+        }
+        self.len = new_len;
+    }
+
+    fn write_at(&mut self, off: usize, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let end = off + data.len();
+        if off > self.len {
+            self.resize(off);
+        }
+        let new_len = self.len.max(end);
+        let start_chunk = off / MEM_CHUNK_SIZE;
+        let end_chunk = (end - 1) / MEM_CHUNK_SIZE;
+        // Ensure chunk slots exist up to `end_chunk` (will be filled right below).
+        while self.chunks.len() <= end_chunk {
+            self.chunks.push(Arc::new(Vec::new()));
+        }
+
+        for cidx in start_chunk..=end_chunk {
+            let chunk_base = cidx * MEM_CHUNK_SIZE;
+            let target_len = (new_len - chunk_base).min(MEM_CHUNK_SIZE);
+            let w_start = off.saturating_sub(chunk_base);
+            let w_end = (end - chunk_base).min(target_len);
+            let src_start = chunk_base + w_start - off;
+            let copy_len = w_end - w_start;
+
+            if w_start == 0 && w_end == target_len {
+                // Full-chunk overwrite: replace directly without copying previous chunk bytes.
+                self.chunks[cidx] = Arc::new(data[src_start..src_start + copy_len].to_vec());
+            } else {
+                let buf = Arc::make_mut(&mut self.chunks[cidx]);
+                if buf.len() < target_len {
+                    buf.resize(target_len, 0);
+                }
+                buf[w_start..w_end].copy_from_slice(&data[src_start..src_start + copy_len]);
+            }
+        }
+        self.len = new_len;
+    }
+}
 
 #[derive(Debug, Clone)]
 struct MemNodeMeta {
@@ -30,7 +206,7 @@ struct MemNodeMeta {
     mtime_ms: i64,
     ctime_ms: i64,
     rev: i64,
-    data: Arc<Vec<u8>>,
+    data: ChunkedBytes,
     target: Option<String>,
     cached_hash: Option<String>,
 }
@@ -47,7 +223,7 @@ struct MemNode {
     mtime_ms: i64,
     ctime_ms: i64,
     rev: i64,
-    data: Arc<Vec<u8>>,
+    data: ChunkedBytes,
     target: Option<String>,
     cached_hash: Option<String>,
     children: BTreeMap<String, i64>,
@@ -66,7 +242,7 @@ impl MemNode {
             mtime_ms: self.mtime_ms,
             ctime_ms: self.ctime_ms,
             rev: self.rev,
-            data: Arc::clone(&self.data),
+            data: self.data.clone(),
             target: self.target.clone(),
             cached_hash: self.cached_hash.clone(),
         }
@@ -138,7 +314,7 @@ struct MemSnapEntry {
     mode: u32,
     size: u64,
     hash: Option<String>,
-    data: Arc<Vec<u8>>,
+    data: ChunkedBytes,
     target: Option<String>,
     mtime_ms: i64,
 }
@@ -198,7 +374,7 @@ impl MemoryVfs {
                 mtime_ms: now,
                 ctime_ms: now,
                 rev: 0,
-                data: Arc::new(Vec::new()),
+                data: ChunkedBytes::default(),
                 target: None,
                 cached_hash: None,
                 children: BTreeMap::new(),
@@ -432,7 +608,7 @@ impl MemoryVfs {
                             Some("empty".to_string())
                         } else {
                             if child.cached_hash.is_none() {
-                                child.cached_hash = Some(sha256_hex(&child.data));
+                                child.cached_hash = Some(child.data.sha256_hex());
                             }
                             child.cached_hash.clone()
                         }
@@ -445,7 +621,7 @@ impl MemoryVfs {
                         mode: child.mode,
                         size: child.size(),
                         hash,
-                        data: Arc::clone(&child.data),
+                        data: child.data.clone(),
                         target: child.target.clone(),
                         mtime_ms: child.mtime_ms,
                     },
@@ -480,7 +656,7 @@ impl MemoryVfs {
             mtime_ms: now,
             ctime_ms: now,
             rev,
-            data: Arc::new(Vec::new()),
+            data: ChunkedBytes::default(),
             target: None,
             cached_hash: None,
             children: BTreeMap::new(),
@@ -509,6 +685,17 @@ impl MemoryVfs {
         &mut self,
         path: &str,
         data: &[u8],
+        opts: WriteFileOptions,
+        depth: usize,
+    ) -> VfsResult<()> {
+        self.write_file_chunked_inner(path, ChunkedBytes::from_slice(data), None, opts, depth)
+    }
+
+    fn write_file_chunked_inner(
+        &mut self,
+        path: &str,
+        data: ChunkedBytes,
+        cached_hash: Option<String>,
         opts: WriteFileOptions,
         depth: usize,
     ) -> VfsResult<()> {
@@ -550,7 +737,13 @@ impl MemoryVfs {
                     .clone()
                     .unwrap_or_default();
                 let target_path = resolve_symlink_target(&canonical, &target)?;
-                return self.write_file_inner(&target_path, data, opts, depth + 1);
+                return self.write_file_chunked_inner(
+                    &target_path,
+                    data,
+                    cached_hash,
+                    opts,
+                    depth + 1,
+                );
             }
             if ft == FileType::Dir {
                 return Err(
@@ -561,8 +754,8 @@ impl MemoryVfs {
             }
             let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
             let node = self.node_mut(existing_ino)?;
-            node.data = Arc::new(data.to_vec());
-            node.cached_hash = None;
+            node.data = data;
+            node.cached_hash = cached_hash;
             if let Some(m) = opts.mode {
                 node.mode = m;
             }
@@ -585,9 +778,9 @@ impl MemoryVfs {
             mtime_ms: now,
             ctime_ms: now,
             rev,
-            data: Arc::new(data.to_vec()),
+            data,
             target: None,
-            cached_hash: None,
+            cached_hash,
             children: BTreeMap::new(),
         });
         self.set_child(parent_ino, name, ino)?;
@@ -620,7 +813,7 @@ impl MemoryVfs {
             VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
                 .with_syscall(syscall)
         })?;
-        let end = off.checked_add(data.len()).ok_or_else(|| {
+        let _end = off.checked_add(data.len()).ok_or_else(|| {
             VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
                 .with_syscall(syscall)
         })?;
@@ -630,11 +823,7 @@ impl MemoryVfs {
         let now = now_ms();
         let rev = self.next_rev(change_path, VfsChangeOp::Modify, FileType::File, now);
         let node = self.node_mut(ino)?;
-        let buf = Arc::make_mut(&mut node.data);
-        if end > buf.len() {
-            buf.resize(end, 0);
-        }
-        buf[off..end].copy_from_slice(data);
+        node.data.write_at(off, data);
         node.cached_hash = None;
         node.mtime_ms = now;
         node.ctime_ms = now;
@@ -671,7 +860,7 @@ impl MemoryVfs {
         let now = now_ms();
         let rev = self.next_rev(change_path, VfsChangeOp::Modify, FileType::File, now);
         let node = self.node_mut(ino)?;
-        Arc::make_mut(&mut node.data).resize(new_len, 0);
+        node.data.resize(new_len);
         node.cached_hash = None;
         node.mtime_ms = now;
         node.ctime_ms = now;
@@ -691,7 +880,7 @@ impl Vfs for MemoryVfs {
                     .with_syscall("readFile"),
             );
         }
-        Ok((*node.data).clone())
+        Ok(node.data.to_vec())
     }
 
     fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
@@ -1067,15 +1256,31 @@ impl Vfs for MemoryVfs {
     }
 
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        let bytes = self.read_file(src)?;
-        let st = self.stat(src)?;
-        self.write_file(
+        let (src_ino, _) = self.resolve_ino(src, true, 0)?;
+        let (data, mode, cached_hash) = {
+            let node = &self.state.nodes[&src_ino];
+            if node.file_type == FileType::Dir {
+                return Err(
+                    VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                        .with_path(src)
+                        .with_syscall("copyFile"),
+                );
+            }
+            (
+                node.data.clone(),
+                node.mode,
+                node.cached_hash.clone(),
+            )
+        };
+        self.write_file_chunked_inner(
             dst,
-            &bytes,
+            data,
+            cached_hash,
             WriteFileOptions {
-                mode: Some(st.mode),
+                mode: Some(mode),
                 recursive: false,
             },
+            0,
         )
     }
 
@@ -1127,7 +1332,7 @@ impl Vfs for MemoryVfs {
             mtime_ms: now,
             ctime_ms: now,
             rev,
-            data: Arc::new(Vec::new()),
+            data: ChunkedBytes::default(),
             target: Some(target.to_string()),
             cached_hash: None,
             children: BTreeMap::new(),
@@ -1301,15 +1506,16 @@ impl Vfs for MemoryVfs {
     }
 
     fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        let snap = self.snapshots.get(snapshot_id).cloned().ok_or_else(|| {
-            VfsError::new(
+        if !self.snapshots.contains_key(snapshot_id) {
+            return Err(VfsError::new(
                 VfsErrorCode::Enoent,
                 format!("snapshot not found: {snapshot_id}"),
-            )
-        })?;
+            ));
+        }
         self.record_full_nodes_backup();
         let now = now_ms();
         let rev = self.next_rev("/", VfsChangeOp::Modify, FileType::Dir, now);
+        let snap = &self.snapshots[snapshot_id];
         self.state.nodes.clear();
         self.state.nodes.insert(
             ROOT_INO,
@@ -1324,7 +1530,7 @@ impl Vfs for MemoryVfs {
                 mtime_ms: now,
                 ctime_ms: now,
                 rev,
-                data: Arc::new(Vec::new()),
+                data: ChunkedBytes::default(),
                 target: None,
                 cached_hash: None,
                 children: BTreeMap::new(),
@@ -1332,16 +1538,13 @@ impl Vfs for MemoryVfs {
         );
         self.state.next_ino = 2;
 
-        let mut path_to_ino: HashMap<String, i64> = HashMap::new();
-        path_to_ino.insert("/".to_string(), ROOT_INO);
+        let mut path_to_ino: HashMap<&str, i64> = HashMap::with_capacity(snap.tree.len() + 1);
+        path_to_ino.insert("/", ROOT_INO);
 
-        let mut paths: Vec<&String> = snap.tree.keys().collect();
-        paths.sort_by_cached_key(|p| (p.bytes().filter(|&b| b == b'/').count(), p.as_str()));
-
-        for p in paths {
-            let e = &snap.tree[p];
-            let parent_dir = dirname(p)?;
-            let parent_ino = path_to_ino.get(&parent_dir).copied().ok_or_else(|| {
+        // Normalized POSIX paths in `BTreeMap` are already in parent-before-child order.
+        for (p, e) in &snap.tree {
+            let (parent_dir, name) = split_normalized_parent(p);
+            let parent_ino = path_to_ino.get(parent_dir).copied().ok_or_else(|| {
                 VfsError::new(
                     VfsErrorCode::Eio,
                     format!("snapshot missing parent directory '{parent_dir}'"),
@@ -1362,7 +1565,7 @@ impl Vfs for MemoryVfs {
                     mtime_ms: e.mtime_ms,
                     ctime_ms: now,
                     rev,
-                    data: Arc::clone(&e.data),
+                    data: e.data.clone(),
                     target: e.target.clone(),
                     cached_hash: if e.file_type == FileType::File && !e.data.is_empty() {
                         e.hash.clone()
@@ -1372,9 +1575,9 @@ impl Vfs for MemoryVfs {
                     children: BTreeMap::new(),
                 },
             );
-            path_to_ino.insert(p.clone(), ino);
+            path_to_ino.insert(p.as_str(), ino);
             if let Some(parent) = self.state.nodes.get_mut(&parent_ino) {
-                parent.children.insert(basename(p)?, ino);
+                parent.children.insert(name.to_string(), ino);
             }
         }
         Ok(())
@@ -1485,13 +1688,7 @@ impl Vfs for MemoryVfs {
         let Ok(off) = usize::try_from(offset) else {
             return Ok(0);
         };
-        if off >= node.data.len() || dst.is_empty() {
-            return Ok(0);
-        }
-        let end = off.saturating_add(dst.len()).min(node.data.len());
-        let n = end - off;
-        dst[..n].copy_from_slice(&node.data[off..end]);
-        Ok(n)
+        Ok(node.data.read_at_into(off, dst))
     }
 
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
@@ -1507,11 +1704,7 @@ impl Vfs for MemoryVfs {
         let Ok(off) = usize::try_from(offset) else {
             return Ok(Vec::new());
         };
-        if off >= node.data.len() || length == 0 {
-            return Ok(Vec::new());
-        }
-        let end = off.saturating_add(length).min(node.data.len());
-        Ok(node.data[off..end].to_vec())
+        Ok(node.data.read_at(off, length))
     }
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {

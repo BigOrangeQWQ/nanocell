@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, RwLock};
 
@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::path::{
-    is_normalized_subpath_or_equal, join_normalized_child, normalize_path, normalize_path_cow,
-    resolve_symlink_with_remaining, split_normalized_parent,
+    normalize_path, normalize_path_cow, resolve_symlink_with_remaining, split_normalized_parent,
 };
 use crate::types::{
     MkdirOptions, PathResolveOutcome, RmOptions, Vfs, VfsDirent, VfsStat, WriteFileOptions, now_ms,
@@ -71,12 +70,34 @@ struct InodeMeta {
     ref_count: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PolicyTrieNode {
+    access: Option<FsAccessLevel>,
+    children: HashMap<String, PolicyTrieNode>,
+    /// Direct child segment names whose effective access is explicitly `Deny`.
+    direct_denied_children: HashSet<String>,
+    /// Index into `CompiledFsPolicy::rules` of the longest-prefix non-`Rw` rule
+    /// strictly beneath this node, if any.
+    first_non_rw_descendant: Option<usize>,
+}
+
+impl PolicyTrieNode {
+    fn populate_direct_denied(&mut self) {
+        self.direct_denied_children.clear();
+        for (seg, child) in &mut self.children {
+            if child.access == Some(FsAccessLevel::Deny) {
+                self.direct_denied_children.insert(seg.clone());
+            }
+            child.populate_direct_denied();
+        }
+    }
+}
+
 /// Pre-normalized, longest-prefix-sorted filesystem capability policy snapshot.
 #[derive(Debug, Clone)]
 pub struct CompiledFsPolicy {
     rules: Vec<FsPolicyRule>,
-    deny_prefixes: Vec<String>,
-    non_rw_rules: Vec<FsPolicyRule>,
+    trie: PolicyTrieNode,
     default_access: FsAccessLevel,
 }
 
@@ -90,20 +111,26 @@ impl CompiledFsPolicy {
             });
         }
         normalized.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
-        let deny_prefixes = normalized
-            .iter()
-            .filter(|r| r.access == FsAccessLevel::Deny)
-            .map(|r| r.prefix.clone())
-            .collect();
-        let non_rw_rules = normalized
-            .iter()
-            .filter(|r| r.access != FsAccessLevel::Rw)
-            .cloned()
-            .collect();
+        let mut trie = PolicyTrieNode::default();
+        for (idx, rule) in normalized.iter().enumerate() {
+            let is_non_rw = rule.access != FsAccessLevel::Rw;
+            if rule.prefix == "/" {
+                trie.access.get_or_insert(rule.access);
+                continue;
+            }
+            let mut node = &mut trie;
+            for seg in rule.prefix[1..].split('/') {
+                if is_non_rw {
+                    node.first_non_rw_descendant.get_or_insert(idx);
+                }
+                node = node.children.entry(seg.to_string()).or_default();
+            }
+            node.access.get_or_insert(rule.access);
+        }
+        trie.populate_direct_denied();
         Ok(Self {
             rules: normalized,
-            deny_prefixes,
-            non_rw_rules,
+            trie,
             default_access,
         })
     }
@@ -111,8 +138,7 @@ impl CompiledFsPolicy {
     pub fn unrestricted() -> Self {
         Self {
             rules: Vec::new(),
-            deny_prefixes: Vec::new(),
-            non_rw_rules: Vec::new(),
+            trie: PolicyTrieNode::default(),
             default_access: FsAccessLevel::Rw,
         }
     }
@@ -130,14 +156,37 @@ impl CompiledFsPolicy {
     }
 
     #[inline]
+    fn find_trie_node(&self, norm_path: &str) -> Option<&PolicyTrieNode> {
+        let mut node = &self.trie;
+        if norm_path != "/" {
+            for seg in norm_path[1..].split('/') {
+                node = node.children.get(seg)?;
+            }
+        }
+        Some(node)
+    }
+
+    #[inline]
     pub(crate) fn resolve_explicit_access_infallible(
         &self,
         norm_path: &str,
     ) -> Option<FsAccessLevel> {
-        self.rules
-            .iter()
-            .find(|r| is_normalized_subpath_or_equal(norm_path, &r.prefix))
-            .map(|r| r.access)
+        let mut node = &self.trie;
+        let mut best = node.access;
+        if norm_path != "/" {
+            for seg in norm_path[1..].split('/') {
+                match node.children.get(seg) {
+                    Some(child) => {
+                        node = child;
+                        if child.access.is_some() {
+                            best = child.access;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        best
     }
 
     #[inline]
@@ -154,20 +203,59 @@ impl CompiledFsPolicy {
         Ok(self.resolve_explicit_access_infallible(norm_path))
     }
 
-    /// True if any explicit `Deny` rule lies strictly inside `norm_dir`.
-    /// When false and `norm_dir` itself is already allowed, no direct child can be `Deny`.
+    /// Returns the set of direct child names explicitly denied under `norm_dir`, if any.
+    /// Because `norm_dir` itself is already verified to be non-`Deny`, a direct child can
+    /// only resolve to `Deny` when it has an explicit `Deny` rule at `norm_dir/<name>`.
     #[inline]
-    fn has_deny_rule_under(&self, norm_dir: &str) -> bool {
-        self.deny_prefixes
-            .iter()
-            .any(|p| p != norm_dir && is_normalized_subpath_or_equal(p, norm_dir))
+    fn direct_denied_children(&self, norm_dir: &str) -> Option<&HashSet<String>> {
+        let node = self.find_trie_node(norm_dir)?;
+        if node.direct_denied_children.is_empty() {
+            None
+        } else {
+            Some(&node.direct_denied_children)
+        }
     }
 
     /// Returns any explicit rule strictly inside `norm_prefix` whose access is stricter than `Rw`.
+    #[inline]
     fn find_restricted_subrule(&self, norm_prefix: &str) -> Option<&FsPolicyRule> {
-        self.non_rw_rules.iter().find(|r| {
-            r.prefix != norm_prefix && is_normalized_subpath_or_equal(&r.prefix, norm_prefix)
-        })
+        let node = self.find_trie_node(norm_prefix)?;
+        node.first_non_rw_descendant.map(|idx| &self.rules[idx])
+    }
+
+    /// Returns the deepest strict non-root ancestor slice of `effective` whose access is not `Rw`,
+    /// computed in a single O(min(D, D_rule)) top-down trie walk.
+    fn deepest_non_rw_ancestor<'a>(&self, effective: &'a str) -> Option<&'a str> {
+        let parent = split_normalized_parent(effective).0;
+        if parent == "/" {
+            return None;
+        }
+        let mut node = &self.trie;
+        let mut cur_access = node.access.unwrap_or(self.default_access);
+        let mut last_non_rw_end: Option<usize> = None;
+        let mut pos = 0usize;
+        for seg in parent[1..].split('/') {
+            let next_pos = pos + 1 + seg.len();
+            match node.children.get(seg) {
+                Some(child) => {
+                    node = child;
+                    if let Some(acc) = child.access {
+                        cur_access = acc;
+                    }
+                    if cur_access != FsAccessLevel::Rw {
+                        last_non_rw_end = Some(next_pos);
+                    }
+                    pos = next_pos;
+                }
+                None => {
+                    if cur_access != FsAccessLevel::Rw {
+                        return Some(parent);
+                    }
+                    break;
+                }
+            }
+        }
+        last_non_rw_end.map(|end| &effective[..end])
     }
 }
 
@@ -425,7 +513,7 @@ impl<V: Vfs> PolicyVfs<V> {
 
     /// Ensure every non-existent ancestor directory that a recursive `mkdir` or `write_file`
     /// would create is writable (`Rw`) under `policy`.
-    /// Skips `lstat` on ancestors already allowed as `Rw`, performing at most 1 `lstat` call.
+    /// Uses a single O(min(D, D_rule)) trie walk and performs at most 1 `lstat` call.
     fn check_missing_ancestors_writable(
         &mut self,
         policy: &CompiledFsPolicy,
@@ -435,20 +523,13 @@ impl<V: Vfs> PolicyVfs<V> {
         if policy.is_uniform() || effective == "/" {
             return Ok(());
         }
-        let mut cur = split_normalized_parent(effective).0;
-        while cur != "/" {
-            if policy.resolve_access_infallible(cur) == FsAccessLevel::Rw {
-                cur = split_normalized_parent(cur).0;
-                continue;
-            }
-            match self.inner.lstat(cur) {
-                Ok(_) => break,
-                Err(e) if e.is_code(VfsErrorCode::Enoent) => {
-                    self.check_path_access(policy, cur, op, AccessMode::Write)?;
-                    cur = split_normalized_parent(cur).0;
-                }
-                Err(_) => break,
-            }
+        let Some(deepest_non_rw) = policy.deepest_non_rw_ancestor(effective) else {
+            return Ok(());
+        };
+        if let Err(e) = self.inner.lstat(deepest_non_rw)
+            && e.is_code(VfsErrorCode::Enoent)
+        {
+            self.check_path_access(policy, deepest_non_rw, op, AccessMode::Write)?;
         }
         Ok(())
     }
@@ -607,18 +688,11 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
 
     fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
         let (policy, eff) = self.assert_access(path, "readdir", AccessMode::Meta, true)?;
-        let entries = self.inner.readdir(&eff)?;
-        if !policy.has_deny_rule_under(&eff) {
-            return Ok(entries);
+        let mut entries = self.inner.readdir(&eff)?;
+        if let Some(denied) = policy.direct_denied_children(&eff) {
+            entries.retain(|entry| !denied.contains(&entry.name));
         }
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let child = join_normalized_child(&eff, &entry.name);
-            if policy.resolve_access_infallible(&child) != FsAccessLevel::Deny {
-                out.push(entry);
-            }
-        }
-        Ok(out)
+        Ok(entries)
     }
 
     fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
@@ -811,19 +885,12 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
             .check_inode_access(ino, "readdirInode", AccessMode::Meta)?
             .path
             .clone();
-        let entries = self.inner.readdir_inode(ino)?;
+        let mut entries = self.inner.readdir_inode(ino)?;
         let policy = self.current_policy();
-        if !policy.has_deny_rule_under(&base_path) {
-            return Ok(entries);
+        if let Some(denied) = policy.direct_denied_children(&base_path) {
+            entries.retain(|entry| !denied.contains(&entry.name));
         }
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let child = join_normalized_child(&base_path, &entry.name);
-            if policy.resolve_access_infallible(&child) != FsAccessLevel::Deny {
-                out.push(entry);
-            }
-        }
-        Ok(out)
+        Ok(entries)
     }
 
     fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {

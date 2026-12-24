@@ -182,15 +182,6 @@ impl VirtualDeviceRegistry {
         self.get(device_path).is_some()
     }
 
-    fn collect_all_paths(&self, out: &mut BTreeMap<String, Arc<dyn VirtualDeviceSpec>>) {
-        if let Some(parent) = &self.parent {
-            parent.collect_all_paths(out);
-        }
-        for (p, spec) in &self.specs {
-            out.insert(p.clone(), spec.clone());
-        }
-    }
-
     fn is_directory_prefix(&self, prefix: &str) -> bool {
         use std::ops::Bound;
         if let Some((k, _)) = self
@@ -228,21 +219,61 @@ impl VirtualDeviceRegistry {
         if let Some(parent) = &self.parent {
             parent.collect_directory_children(prefix, children);
         }
-        for (p, spec) in self
-            .specs
-            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
-        {
+        // Seek past discovered subdirectories in O(log N) instead of scanning every descendant
+        // (e.g. skipping all `/dev/fd/*` entries in one jump when listing `/dev`).
+        let mut cursor = Bound::Included(prefix.to_string());
+        loop {
+            let next_entry = {
+                let mut range = self
+                    .specs
+                    .range::<str, _>((cursor.as_ref().map(String::as_str), Bound::Unbounded));
+                range.next()
+            };
+            let Some((p, spec)) = next_entry else {
+                break;
+            };
             let Some(rest) = p.strip_prefix(prefix) else {
                 break;
             };
             if rest.is_empty() {
+                cursor = Bound::Excluded(p.clone());
                 continue;
             }
             if let Some(slash_idx) = rest.find('/') {
                 let sub_dir = &rest[..slash_idx];
                 children.insert(sub_dir.to_string(), VirtualDirEntryType::Directory);
+                // Jump past all keys under `{prefix}{sub_dir}/` since `'/'` (0x2F) < `'0'` (0x30).
+                cursor = Bound::Included(format!("{prefix}{sub_dir}0"));
             } else {
                 children.insert(rest.to_string(), spec.device_type().into());
+                cursor = Bound::Excluded(p.clone());
+            }
+        }
+    }
+
+    fn collect_top_level_dirs(&self, tops: &mut BTreeSet<String>) {
+        use std::ops::Bound;
+        if let Some(parent) = &self.parent {
+            parent.collect_top_level_dirs(tops);
+        }
+        let mut cursor: Bound<String> = Bound::Unbounded;
+        loop {
+            let next_key = self
+                .specs
+                .range::<str, _>((cursor.as_ref().map(String::as_str), Bound::Unbounded))
+                .next()
+                .map(|(k, _)| k.as_str());
+            let Some(p) = next_key else {
+                break;
+            };
+            let trimmed = p.trim_start_matches('/');
+            if let Some(seg) = trimmed.split('/').next()
+                && !seg.is_empty()
+            {
+                tops.insert(format!("/{seg}"));
+                cursor = Bound::Included(format!("/{seg}0"));
+            } else {
+                cursor = Bound::Excluded(p.to_string());
             }
         }
     }
@@ -271,16 +302,8 @@ impl VirtualDeviceRegistry {
 
     /// Top-level virtual directories (e.g. `["/dev"]`) for preopen exposure when `cwd != "/"`.
     pub fn top_level_dirs(&self) -> Vec<String> {
-        let mut all = BTreeMap::new();
-        self.collect_all_paths(&mut all);
         let mut tops = BTreeSet::new();
-        for p in all.keys() {
-            if let Some(seg) = p.trim_start_matches('/').split('/').next() {
-                if !seg.is_empty() {
-                    tops.insert(format!("/{seg}"));
-                }
-            }
-        }
+        self.collect_top_level_dirs(&mut tops);
         tops.into_iter().collect()
     }
 

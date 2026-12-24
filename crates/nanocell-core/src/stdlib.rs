@@ -60,7 +60,7 @@ pub fn lookup_builtin_stdlib_file(abs_vfs_path: &str) -> Option<&'static str> {
         .map(|idx| BUILTIN_STDLIB_FILES[idx].1)
 }
 
-/// Check if an absolute VFS path is a directory within the built-in static stdlib tree.
+/// Check if an absolute VFS path is a directory within the built-in static stdlib tree (O(log N)).
 pub fn is_builtin_stdlib_dir(abs_vfs_path: &str) -> bool {
     if abs_vfs_path == STDLIB_MOUNT_POINT {
         return true;
@@ -68,9 +68,10 @@ pub fn is_builtin_stdlib_dir(abs_vfs_path: &str) -> bool {
     let Some(rel) = abs_vfs_path.strip_prefix(STDLIB_MOUNT_PREFIX) else {
         return false;
     };
+    let idx = BUILTIN_STDLIB_FILES.partition_point(|(k, _)| *k <= rel);
     BUILTIN_STDLIB_FILES
-        .iter()
-        .any(|(k, _)| k.len() > rel.len() && k.starts_with(rel) && k.as_bytes()[rel.len()] == b'/')
+        .get(idx)
+        .is_some_and(|(k, _)| k.len() > rel.len() && k.starts_with(rel) && k.as_bytes()[rel.len()] == b'/')
 }
 
 /// Process-wide shared read-only VFS backing `/usr/lib/nanocell` so creating many sandboxes

@@ -6,8 +6,8 @@ use uuid::Uuid;
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::memory_vfs::MemoryVfs;
 use crate::path::{
-    is_host_namespace_path, is_normalized_subpath_or_equal, join_normalized_child, join_path,
-    normalize_path, normalize_path_cow, resolve_symlink_with_remaining, split_normalized_parent,
+    is_host_namespace_path, join_normalized_child, join_path, normalize_path, normalize_path_cow,
+    resolve_symlink_with_remaining, split_normalized_parent,
 };
 use crate::policy_vfs::{FsAccessLevel, PolicyVfs, PolicyVfsOptions};
 use crate::types::{
@@ -44,12 +44,75 @@ struct CompositeSnapshot {
     child_snapshots: HashMap<String, String>,
 }
 
+#[derive(Default)]
+struct MountTrieNode {
+    mount_idx: Option<usize>,
+    children: HashMap<String, MountTrieNode>,
+}
+
+/// Merge a sorted `Vec<VfsDirent>` with sorted virtual child mount names in O(E + K).
+fn merge_dirents_with_extra(mut list: Vec<VfsDirent>, extra: &[String]) -> Vec<VfsDirent> {
+    if extra.is_empty() {
+        return list;
+    }
+    if list.is_empty() {
+        return extra
+            .iter()
+            .map(|name| VfsDirent {
+                name: name.clone(),
+                file_type: FileType::Dir,
+                ino: 0,
+            })
+            .collect();
+    }
+    if !list.is_sorted_by(|a, b| a.name <= b.name) {
+        list.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    }
+    let mut out = Vec::with_capacity(list.len() + extra.len());
+    let mut it_list = list.into_iter().peekable();
+    let mut it_extra = extra.iter().peekable();
+    while let (Some(l), Some(r)) = (it_list.peek(), it_extra.peek()) {
+        match l.name.as_str().cmp(r.as_str()) {
+            std::cmp::Ordering::Less => {
+                if let Some(item) = it_list.next() {
+                    out.push(item);
+                }
+            }
+            std::cmp::Ordering::Equal => {
+                if let Some(item) = it_list.next() {
+                    out.push(item);
+                }
+                it_extra.next();
+            }
+            std::cmp::Ordering::Greater => {
+                if let Some(name) = it_extra.next() {
+                    out.push(VfsDirent {
+                        name: name.clone(),
+                        file_type: FileType::Dir,
+                        ino: 0,
+                    });
+                }
+            }
+        }
+    }
+    out.extend(it_list);
+    for name in it_extra {
+        out.push(VfsDirent {
+            name: name.clone(),
+            file_type: FileType::Dir,
+            ino: 0,
+        });
+    }
+    out
+}
+
 /// Composes multiple VFS instances under a unified POSIX mount table
 /// (e.g. `/` -> `SqliteVfs`, `/repo` -> `OverlayVfs`, `/tmp` -> `MemoryVfs`).
 pub struct MountVfs {
     mounts: Vec<MountEntry>,
-    /// O(1) lookup indices rebuilt only on `mount` / `unmount`.
+    /// O(1)/O(D) lookup indices rebuilt only on `mount` / `unmount`.
     mount_id_to_idx: HashMap<u64, usize>,
+    mount_trie: MountTrieNode,
     mount_point_set: HashSet<String>,
     virtual_ancestors: HashSet<String>,
     direct_child_mounts: HashMap<String, Vec<String>>,
@@ -68,6 +131,10 @@ impl MountVfs {
     pub fn new(root: Box<dyn Vfs>) -> Self {
         let mut mount_id_to_idx = HashMap::new();
         mount_id_to_idx.insert(1, 0);
+        let mount_trie = MountTrieNode {
+            mount_idx: Some(0),
+            children: HashMap::new(),
+        };
         Self {
             mounts: vec![MountEntry {
                 id: 1,
@@ -78,6 +145,7 @@ impl MountVfs {
                 alias: false,
             }],
             mount_id_to_idx,
+            mount_trie,
             mount_point_set: HashSet::new(),
             virtual_ancestors: HashSet::new(),
             direct_child_mounts: HashMap::new(),
@@ -95,6 +163,7 @@ impl MountVfs {
 
     fn rebuild_mount_indices(&mut self) {
         self.mount_id_to_idx.clear();
+        self.mount_trie = MountTrieNode::default();
         self.mount_point_set.clear();
         self.virtual_ancestors.clear();
         self.direct_child_mounts.clear();
@@ -103,8 +172,15 @@ impl MountVfs {
         for (idx, entry) in self.mounts.iter().enumerate() {
             self.mount_id_to_idx.insert(entry.id, idx);
             if entry.mount_point == "/" {
+                self.mount_trie.mount_idx = Some(idx);
                 continue;
             }
+            let mut node = &mut self.mount_trie;
+            for seg in entry.mount_point[1..].split('/') {
+                node = node.children.entry(seg.to_string()).or_default();
+            }
+            node.mount_idx = Some(idx);
+
             self.mount_point_set.insert(entry.mount_point.clone());
             // Register every strict ancestor of `entry.mount_point` and direct child segment.
             let mut cur = entry.mount_point.as_str();
@@ -296,18 +372,73 @@ impl MountVfs {
         self.mounts.iter().map(|m| m.mount_point.as_str()).collect()
     }
 
-    fn route_direct_idx(&self, norm_path: &str) -> VfsResult<(usize, String)> {
-        for (idx, entry) in self.mounts.iter().enumerate() {
-            if is_normalized_subpath_or_equal(norm_path, &entry.mount_point) {
-                let inner_path = if entry.mount_point == "/" {
-                    norm_path.to_string()
-                } else if norm_path == entry.mount_point {
-                    "/".to_string()
-                } else {
-                    norm_path[entry.mount_point.len()..].to_string()
-                };
-                return Ok((idx, inner_path));
+    /// Stream-copy a file across two distinct mounts in 64 KiB chunks (O(1) peak RAM).
+    fn stream_copy_across_mounts(
+        &mut self,
+        src_idx: usize,
+        src_inner: &str,
+        dst_idx: usize,
+        dst_inner: &str,
+        mode: u32,
+        size: u64,
+    ) -> VfsResult<()> {
+        const CHUNK: usize = 64 * 1024;
+        if size <= CHUNK as u64 {
+            let bytes = self.mounts[src_idx].vfs.read_file(src_inner)?;
+            return self.mounts[dst_idx].vfs.write_file(
+                dst_inner,
+                &bytes,
+                WriteFileOptions {
+                    mode: Some(mode),
+                    recursive: false,
+                },
+            );
+        }
+        self.mounts[dst_idx].vfs.write_file(
+            dst_inner,
+            &[],
+            WriteFileOptions {
+                mode: Some(mode),
+                recursive: false,
+            },
+        )?;
+        let mut buf = vec![0u8; CHUNK];
+        let mut offset = 0u64;
+        loop {
+            let n = self.mounts[src_idx]
+                .vfs
+                .read_at_into(src_inner, offset, &mut buf)?;
+            if n == 0 {
+                break;
             }
+            self.mounts[dst_idx]
+                .vfs
+                .write_at(dst_inner, offset, &buf[..n])?;
+            offset += n as u64;
+        }
+        Ok(())
+    }
+
+    fn route_direct_idx(&self, norm_path: &str) -> VfsResult<(usize, String)> {
+        let mut node = &self.mount_trie;
+        let mut best = node.mount_idx;
+        if norm_path != "/" {
+            for seg in norm_path[1..].split('/') {
+                match node.children.get(seg) {
+                    Some(child) => {
+                        node = child;
+                        if child.mount_idx.is_some() {
+                            best = child.mount_idx;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        if let Some(idx) = best {
+            let entry = &self.mounts[idx];
+            let inner_path = Self::strip_mount_prefix(norm_path, &entry.mount_point);
+            return Ok((idx, inner_path));
         }
         Err(
             VfsError::new(VfsErrorCode::Enoent, "no matching mount").with_path(norm_path),
@@ -514,27 +645,21 @@ impl Vfs for MountVfs {
             return self.mounts[0].vfs.readdir(path);
         }
         let (idx, inner, resolved, _) = self.resolve_across_mounts(path, true, 0)?;
-        let mut merged: BTreeMap<String, VfsDirent> = BTreeMap::new();
-        match self.mounts[idx].vfs.readdir(&inner) {
-            Ok(list) => {
-                for e in list {
-                    merged.insert(e.name.clone(), e);
-                }
-            }
+        let list = match self.mounts[idx].vfs.readdir(&inner) {
+            Ok(list) => list,
             Err(e)
                 if e.is_code(VfsErrorCode::Enoent)
-                    && self.is_virtual_mount_ancestor(&resolved) => {}
+                    && self.is_virtual_mount_ancestor(&resolved) =>
+            {
+                Vec::new()
+            }
             Err(e) => return Err(e),
+        };
+        let extra = self.direct_child_mount_names(&resolved);
+        if extra.is_empty() {
+            return Ok(list);
         }
-        let extra_names: Vec<String> = self.direct_child_mount_names(&resolved).to_vec();
-        for name in extra_names {
-            merged.entry(name.clone()).or_insert(VfsDirent {
-                name,
-                file_type: FileType::Dir,
-                ino: 0,
-            });
-        }
-        Ok(merged.into_values().collect())
+        Ok(merge_dirents_with_extra(list, extra))
     }
 
     fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
@@ -605,14 +730,13 @@ impl Vfs for MountVfs {
         let st = self.mounts[src_idx].vfs.lstat(&src_inner)?;
         match st.file_type {
             FileType::File => {
-                let bytes = self.mounts[src_idx].vfs.read_file(&src_inner)?;
-                self.mounts[dst_idx].vfs.write_file(
+                self.stream_copy_across_mounts(
+                    src_idx,
+                    &src_inner,
+                    dst_idx,
                     &dst_inner,
-                    &bytes,
-                    WriteFileOptions {
-                        mode: Some(st.mode),
-                        recursive: false,
-                    },
+                    st.mode,
+                    st.size,
                 )?;
                 self.mounts[src_idx].vfs.unlink(&src_inner)?;
                 Ok(())
@@ -641,16 +765,15 @@ impl Vfs for MountVfs {
         if src_idx == dst_idx {
             return self.mounts[src_idx].vfs.copy_file(&src_inner, &dst_inner);
         }
-        let bytes = self.mounts[src_idx].vfs.read_file(&src_inner)?;
         let st = self.mounts[src_idx].vfs.stat(&src_inner)?;
-        self.mounts[dst_idx].vfs.write_file(
-            &dst_inner,
-            &bytes,
-            WriteFileOptions {
-                mode: Some(st.mode),
-                recursive: false,
-            },
-        )
+        if st.file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_path(src)
+                    .with_syscall("copyFile"),
+            );
+        }
+        self.stream_copy_across_mounts(src_idx, &src_inner, dst_idx, &dst_inner, st.mode, st.size)
     }
 
     fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
@@ -1083,19 +1206,7 @@ impl Vfs for MountVfs {
         if extra.is_empty() {
             return Ok(list);
         }
-        let extra_owned = extra.to_vec();
-        let mut merged: BTreeMap<String, VfsDirent> = BTreeMap::new();
-        for e in list {
-            merged.insert(e.name.clone(), e);
-        }
-        for name in extra_owned {
-            merged.entry(name.clone()).or_insert(VfsDirent {
-                name,
-                file_type: FileType::Dir,
-                ino: 0,
-            });
-        }
-        Ok(merged.into_values().collect())
+        Ok(merge_dirents_with_extra(list, extra))
     }
 
     fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
@@ -1107,11 +1218,22 @@ impl Vfs for MountVfs {
             return self.mounts[idx].vfs.probe_path("/", follow_last);
         }
 
-        // Collect all mounts along `norm_path` ordered shortest -> longest (e.g. `/` then `/a/b`).
+        // Collect all mounts along `norm_path` ordered shortest -> longest (e.g. `/` then `/a/b`)
+        // in O(min(D, D_mount)) via the mount prefix trie.
         let mut chain: Vec<usize> = Vec::with_capacity(4);
-        for idx in (0..self.mounts.len()).rev() {
-            if is_normalized_subpath_or_equal(norm_path, &self.mounts[idx].mount_point) {
-                chain.push(idx);
+        let mut node = &self.mount_trie;
+        if let Some(idx) = node.mount_idx {
+            chain.push(idx);
+        }
+        for seg in norm_path[1..].split('/') {
+            match node.children.get(seg) {
+                Some(child) => {
+                    node = child;
+                    if let Some(idx) = child.mount_idx {
+                        chain.push(idx);
+                    }
+                }
+                None => break,
             }
         }
         if chain.is_empty() {

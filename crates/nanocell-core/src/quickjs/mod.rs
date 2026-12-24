@@ -33,11 +33,11 @@ use crate::in_process::{
 };
 use crate::ptc::{
     PtcPayload, PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
-    PtcUsageTracker, is_valid_js_property_name, resolve_ptc_spec, sanitize_identifier_alias,
+    PtcUsageTracker, is_valid_js_property_name, sanitize_identifier_alias,
 };
 use crate::stdlib::JS_STDLIB_DIR;
 
-use bindings::{ActiveTimer, bind_fs_methods, bind_process, bind_timers};
+use bindings::{TimerTable, bind_fs_methods, bind_process, bind_timers};
 use helpers::{
     extract_bytes_arg, format_caught_error, format_console_arg, make_uint8_array, push_capture,
     reject_with_error, throw_type_error, value_to_json_opt,
@@ -196,7 +196,7 @@ struct QuickJsRunParams {
 struct QuickJsRunCleanupGuard<'js> {
     handles: Rc<RefCell<HashMap<u32, tokio::task::JoinHandle<()>>>>,
     pending: Rc<RefCell<HashMap<u32, (Function<'js>, Function<'js>)>>>,
-    timers: Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>>,
+    timers: Rc<RefCell<TimerTable<'js>>>,
 }
 
 impl Drop for QuickJsRunCleanupGuard<'_> {
@@ -286,8 +286,7 @@ fn run_quickjs_in_ctx<'js>(
         Rc::new(RefCell::new(HashMap::new()));
     let spawned_handles: Rc<RefCell<HashMap<u32, tokio::task::JoinHandle<()>>>> =
         Rc::new(RefCell::new(HashMap::new()));
-    let timers: Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>> =
-        Rc::new(RefCell::new(BTreeMap::new()));
+    let timers: Rc<RefCell<TimerTable<'js>>> = Rc::new(RefCell::new(TimerTable::default()));
     let _cleanup_guard = QuickJsRunCleanupGuard {
         handles: Rc::clone(&spawned_handles),
         pending: Rc::clone(&pending_promises),
@@ -405,7 +404,7 @@ fn run_quickjs_in_ctx<'js>(
             .map(|g| g.clone())
             .unwrap_or_else(|_| "/".to_string());
         let mut req = PtcToolRequest::new(requested_tool.clone(), args_json, binary_input, &cur_cwd);
-        if let Some(spec) = resolve_ptc_spec(&cat_ref.specs, &requested_tool) {
+        if let Some(spec) = cat_ref.resolve_spec(&requested_tool) {
             req.tool = spec.dispatch_name();
             req.namespace = spec.effective_namespace().to_string();
             req.name = spec.name.clone();
@@ -500,87 +499,231 @@ fn run_quickjs_in_ctx<'js>(
         "constructor",
     ];
 
-    let mut ns_objects: BTreeMap<String, Object<'js>> = BTreeMap::new();
-    for ns in &ptc_catalog.namespaces {
-        let Ok(ns_obj) = Object::new(ctx.clone()) else {
-            continue;
-        };
-        if let Some(ns_code) = ptc_catalog.ts_by_namespace.get(ns).cloned()
-            && let Ok(to_str) = Function::new(ctx.clone(), move || -> String { ns_code.clone() })
-        {
-            let _ = ns_obj.set("toString", to_str);
-        }
-        if !RESERVED_PTC_ROOT.contains(&ns.as_str()) {
-            let _ = ptc_obj.set(ns.as_str(), ns_obj.clone());
-        }
-        let alias = sanitize_identifier_alias(ns);
-        if alias != *ns
-            && !RESERVED_PTC_ROOT.contains(&alias.as_str())
-            && !ptc_catalog.namespaces.contains(&alias)
-        {
-            let _ = ptc_obj.set(alias.as_str(), ns_obj.clone());
-        }
-        ns_objects.insert(ns.clone(), ns_obj);
-    }
-
-    for spec in &ptc_catalog.specs {
-        let ns = spec.effective_namespace();
-        let cat_key = spec.catalog_key();
-        let pending_map = Rc::clone(&pending_promises);
-        let handles_map = Rc::clone(&spawned_handles);
-        let id_gen = Rc::clone(&next_call_id);
-        let tx = reply_tx.clone();
-        let handler = ptc_handler.clone();
-        let cwd_c = Arc::clone(&cwd);
-        let handle = tokio_handle.clone();
-        let cat_c = Arc::clone(&ptc_catalog);
-        let usage_c = Arc::clone(&ptc_usage);
-        let bound_key = cat_key.clone();
-        let Ok(f) = Function::new(
+    // Lazily bind `globalThis.ptc` via a JS Proxy backed by O(1) catalog lookups so startup
+    // allocates O(1) closures and zero `.d.ts` strings regardless of registered tool count N.
+    let resolve_ns_fn = {
+        let cat = Arc::clone(&ptc_catalog);
+        Function::new(ctx.clone(), move |prop: String| -> Option<String> {
+            if RESERVED_PTC_ROOT.contains(&prop.as_str()) {
+                return None;
+            }
+            if cat.has_namespace(&prop) {
+                return Some(prop);
+            }
+            cat.namespace_aliases.get(&prop).cloned()
+        })
+    };
+    let get_ns_doc_fn = {
+        let cat = Arc::clone(&ptc_catalog);
+        Function::new(ctx.clone(), move |ns: String| -> Option<String> {
+            cat.ts_by_namespace.get(&ns).cloned()
+        })
+    };
+    let resolve_tool_fn = {
+        let cat = Arc::clone(&ptc_catalog);
+        Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  args_val: Opt<Value<'js>>,
-                  bin_val: Opt<Value<'js>>|
-                  -> rquickjs::Result<Promise<'js>> {
-                dispatch_ptc_js(
-                    &ctx,
-                    bound_key.clone(),
-                    args_val,
-                    bin_val,
-                    &cat_c,
-                    &usage_c,
-                    record_usage_on_dispatch,
-                    &pending_map,
-                    &handles_map,
-                    &id_gen,
-                    &tx,
-                    &handler,
-                    &cwd_c,
-                    &handle,
-                )
+            move |ns: String, prop: String| -> Option<Vec<String>> {
+                if ns.is_empty() {
+                    if RESERVED_PTC_ROOT.contains(&prop.as_str())
+                        || !is_valid_js_property_name(&prop)
+                        || cat.has_namespace(&prop)
+                        || cat.namespace_aliases.contains_key(&prop)
+                    {
+                        return None;
+                    }
+                    let spec = cat.resolve_spec(&prop)?;
+                    if !spec.allow_flat_alias() || spec.name != prop {
+                        return None;
+                    }
+                    let cat_key = spec.catalog_key();
+                    let doc = cat.ts_tool_code.get(&cat_key).cloned().unwrap_or_default();
+                    return Some(vec![cat_key, doc]);
+                }
+                if RESERVED_NS_PROPS.contains(&prop.as_str()) {
+                    return None;
+                }
+                let key = format!("{ns}.{prop}");
+                let spec = cat.resolve_spec(&key)?;
+                if spec.effective_namespace() != ns || spec.name != prop {
+                    return None;
+                }
+                let cat_key = spec.catalog_key();
+                let doc = cat.ts_tool_code.get(&cat_key).cloned().unwrap_or_default();
+                Some(vec![cat_key, doc])
             },
-        ) else {
-            continue;
-        };
-        if let Some(tool_ts) = ptc_catalog.ts_tool_code.get(&cat_key).cloned()
-            && let Ok(to_str) = Function::new(ctx.clone(), move || -> String { tool_ts.clone() })
-        {
-            let _ = f.set("toString", to_str);
-        }
-        if !RESERVED_NS_PROPS.contains(&spec.name.as_str())
-            && let Some(ns_obj) = ns_objects.get(ns)
-        {
-            let _ = ns_obj.set(spec.name.as_str(), f.clone());
-        }
-        if spec.allow_flat_alias()
-            && is_valid_js_property_name(&spec.name)
-            && !RESERVED_PTC_ROOT.contains(&spec.name.as_str())
-            && !ns_objects.contains_key(&spec.name)
-        {
-            let _ = ptc_obj.set(spec.name.as_str(), f);
-        }
+        )
+    };
+    let list_root_keys_fn = {
+        let cat = Arc::clone(&ptc_catalog);
+        Function::new(ctx.clone(), move || -> Vec<String> {
+            let mut keys = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for ns in &cat.namespaces {
+                if !RESERVED_PTC_ROOT.contains(&ns.as_str()) && seen.insert(ns.clone()) {
+                    keys.push(ns.clone());
+                }
+                let alias = sanitize_identifier_alias(ns);
+                if alias != *ns
+                    && !RESERVED_PTC_ROOT.contains(&alias.as_str())
+                    && !cat.has_namespace(&alias)
+                    && seen.insert(alias.clone())
+                {
+                    keys.push(alias);
+                }
+            }
+            for spec in &cat.specs {
+                if spec.allow_flat_alias()
+                    && is_valid_js_property_name(&spec.name)
+                    && !RESERVED_PTC_ROOT.contains(&spec.name.as_str())
+                    && !cat.has_namespace(&spec.name)
+                    && seen.insert(spec.name.clone())
+                {
+                    keys.push(spec.name.clone());
+                }
+            }
+            keys
+        })
+    };
+    let list_ns_keys_fn = {
+        let cat = Arc::clone(&ptc_catalog);
+        Function::new(ctx.clone(), move |ns: String| -> Vec<String> {
+            let mut keys = Vec::new();
+            for &idx in cat.ns_tool_indices(&ns) {
+                let name = &cat.specs[idx].name;
+                if !RESERVED_NS_PROPS.contains(&name.as_str()) {
+                    keys.push(name.clone());
+                }
+            }
+            keys
+        })
+    };
+
+    const PTC_PROXY_BOOTSTRAP: &str = r#"(function(base, resolveNs, getNsDoc, resolveTool, listRootKeys, listNsKeys) {
+  const nsCache = Object.create(null);
+  const flatCache = Object.create(null);
+  function makeToolFn(catKey, doc) {
+    const fn = function(args, bin) { return base.call(catKey, args, bin); };
+    if (doc) {
+      fn.toString = function() { return doc; };
     }
-    let _ = globals.set("ptc", ptc_obj);
+    return fn;
+  }
+  function getNsProxy(ns) {
+    if (nsCache[ns]) return nsCache[ns];
+    const target = {};
+    const toolCache = Object.create(null);
+    let docCached;
+    target.toString = function() {
+      if (docCached === undefined) docCached = getNsDoc(ns) || "";
+      return docCached;
+    };
+    const proxy = new Proxy(target, {
+      get(t, prop, recv) {
+        if (prop in t || typeof prop !== "string") return Reflect.get(t, prop, recv);
+        if (prop in toolCache) return toolCache[prop];
+        const info = resolveTool(ns, prop);
+        if (!info) return undefined;
+        const fn = makeToolFn(info[0], info[1]);
+        toolCache[prop] = fn;
+        return fn;
+      },
+      has(t, prop) {
+        if (prop in t) return true;
+        return typeof prop === "string" && (prop in toolCache || resolveTool(ns, prop) !== undefined);
+      },
+      ownKeys(t) {
+        const out = Reflect.ownKeys(t);
+        const extra = listNsKeys(ns);
+        for (let i = 0; i < extra.length; i++) {
+          if (out.indexOf(extra[i]) === -1) out.push(extra[i]);
+        }
+        return out;
+      },
+      set(t, prop, value) {
+        t[prop] = value;
+        return true;
+      },
+      getOwnPropertyDescriptor(t, prop) {
+        const d = Reflect.getOwnPropertyDescriptor(t, prop);
+        if (d) return d;
+        if (typeof prop === "string") {
+          const val = proxy[prop];
+          if (val !== undefined) {
+            return { configurable: true, enumerable: true, writable: true, value: val };
+          }
+        }
+        return undefined;
+      },
+    });
+    nsCache[ns] = proxy;
+    return proxy;
+  }
+  const rootProxy = new Proxy(base, {
+    get(t, prop, recv) {
+      if (prop in t || typeof prop !== "string") return Reflect.get(t, prop, recv);
+      const ns = resolveNs(prop);
+      if (ns !== undefined) return getNsProxy(ns);
+      if (prop in flatCache) return flatCache[prop];
+      const info = resolveTool("", prop);
+      if (!info) return undefined;
+      const fn = makeToolFn(info[0], info[1]);
+      flatCache[prop] = fn;
+      return fn;
+    },
+    has(t, prop) {
+      if (prop in t) return true;
+      if (typeof prop !== "string") return false;
+      return resolveNs(prop) !== undefined || prop in flatCache || resolveTool("", prop) !== undefined;
+    },
+    ownKeys(t) {
+      const out = Reflect.ownKeys(t);
+      const extra = listRootKeys();
+      for (let i = 0; i < extra.length; i++) {
+        if (out.indexOf(extra[i]) === -1) out.push(extra[i]);
+      }
+      return out;
+    },
+    set(t, prop, value) {
+      t[prop] = value;
+      return true;
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      const d = Reflect.getOwnPropertyDescriptor(t, prop);
+      if (d) return d;
+      if (typeof prop === "string") {
+        const val = rootProxy[prop];
+        if (val !== undefined) {
+          return { configurable: true, enumerable: true, writable: true, value: val };
+        }
+      }
+      return undefined;
+    },
+  });
+  return rootProxy;
+})"#;
+
+    let ptc_value: Value<'js> = if let (Ok(r_ns), Ok(g_doc), Ok(r_tool), Ok(l_root), Ok(l_ns)) = (
+        resolve_ns_fn,
+        get_ns_doc_fn,
+        resolve_tool_fn,
+        list_root_keys_fn,
+        list_ns_keys_fn,
+    ) && let Ok(builder) = ctx.eval::<Function<'js>, _>(PTC_PROXY_BOOTSTRAP)
+        && let Ok(proxy) = builder.call::<_, Value<'js>>((
+            ptc_obj.clone(),
+            r_ns,
+            g_doc,
+            r_tool,
+            l_root,
+            l_ns,
+        ))
+    {
+        proxy
+    } else {
+        ptc_obj.into_value()
+    };
+    let _ = globals.set("ptc", ptc_value);
 
     // 5. Bind native async HTTP primitive (`__nanocell_http_request`)
     {
@@ -1039,29 +1182,12 @@ fn run_quickjs_in_ctx<'js>(
             return (1, None, None);
         }
 
-        // Fire all ready timers
+        // Fire all ready timers in O(k log T) using the schedule-ordered `TimerTable`.
         let now = Instant::now();
-        let due_ids: Vec<u32> = timers
-            .borrow()
-            .iter()
-            .filter(|(_, t)| t.fire_at <= now)
-            .map(|(id, _)| *id)
-            .collect();
+        let due_ids = timers.borrow().collect_due_ids(now);
         let mut fired_any = false;
         for id in due_ids {
-            let maybe_cb = {
-                let mut map = timers.borrow_mut();
-                if let Some(entry) = map.get_mut(&id) {
-                    if let Some(interval) = entry.interval {
-                        entry.fire_at = Instant::now() + interval;
-                        Some((entry.callback.clone(), entry.args.clone()))
-                    } else {
-                        map.remove(&id).map(|e| (e.callback, e.args))
-                    }
-                } else {
-                    None
-                }
-            };
+            let maybe_cb = timers.borrow_mut().trigger_timer(id);
             if let Some((cb, args)) = maybe_cb {
                 fired_any = true;
                 let mut call_args = rquickjs::function::Args::new(ctx.clone(), args.len());
@@ -1115,8 +1241,10 @@ fn run_quickjs_in_ctx<'js>(
         }
 
         let has_pending_host = !pending_promises.borrow().is_empty();
-        let has_any_timers = !timers.borrow().is_empty();
-        let has_refed_timers = timers.borrow().values().any(|t| t.refed);
+        let (has_any_timers, has_refed_timers, next_fire_at) = {
+            let t = timers.borrow();
+            (!t.is_empty(), t.has_refed(), t.next_fire_at())
+        };
 
         if top_pending {
             if !has_pending_host && !has_any_timers {
@@ -1126,15 +1254,11 @@ fn run_quickjs_in_ctx<'js>(
             break;
         }
 
-        let next_timer_wait = timers
-            .borrow()
-            .values()
-            .map(|t| t.fire_at.saturating_duration_since(Instant::now()))
-            .min();
+        let now = Instant::now();
+        let next_timer_wait = next_fire_at.map(|fire_at| fire_at.saturating_duration_since(now));
 
         let mut wait_dur = match deadline {
             Some(dl) => {
-                let now = Instant::now();
                 if now >= dl {
                     timed_out_flag.store(true, Ordering::Relaxed);
                     return (1, None, None);
@@ -1317,23 +1441,7 @@ pub async fn exec_quickjs_with_catalog(
                 ))
             }
         };
-        let mut ptc_export_names: Vec<String> = Vec::new();
-        for ns in &ptc_catalog.namespaces {
-            if is_valid_js_property_name(ns) {
-                ptc_export_names.push(ns.clone());
-            }
-            let alias = sanitize_identifier_alias(ns);
-            if alias != *ns && is_valid_js_property_name(&alias) {
-                ptc_export_names.push(alias);
-            }
-        }
-        for spec in &ptc_catalog.specs {
-            if spec.allow_flat_alias() && is_valid_js_property_name(&spec.name) {
-                ptc_export_names.push(spec.name.clone());
-            }
-        }
-        ptc_export_names.sort();
-        ptc_export_names.dedup();
+        let ptc_export_names = ptc_catalog.js_ptc_export_names();
 
         let mut full_env = BTreeMap::new();
         full_env.insert("HOME".to_string(), "/root".to_string());
@@ -1346,15 +1454,18 @@ pub async fn exec_quickjs_with_catalog(
         let entry_path = resolve_vfs_path(&opts.cwd, &opts.filename)
             .unwrap_or_else(|_| format!("{}/main.ts", opts.cwd.trim_end_matches('/')));
 
+        let resolved_source_handoff = Arc::new(Mutex::new(HashMap::new()));
         rt.set_loader(
             VfsModuleResolver {
                 vfs: Arc::clone(&vfs),
                 cwd: Arc::clone(&cwd_arc),
                 env: Arc::clone(&env_arc),
+                resolved_source_handoff: Arc::clone(&resolved_source_handoff),
             },
             VfsModuleLoader {
                 vfs: Arc::clone(&vfs),
-                ptc_export_names: Arc::new(ptc_export_names),
+                ptc_export_names,
+                resolved_source_handoff,
             },
         );
 

@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use lexopt::prelude::*;
@@ -17,9 +17,9 @@ use nanocell_curl::options::HttpVersion;
 use nanocell_curl::transport::{HttpRequest, HttpResponse, Transport};
 use nanocell_curl::url::Url;
 use nanocell_curl::util::{
-    basic_auth_header, decode_gzip_deflate, encode_multipart, follow_redirect, guess_mime,
-    has_crlf, is_safe_filename, lexopt_next_string, parse_seconds, percent_encode, remote_name_or,
-    unique_path, HeaderMap, MultipartPart,
+    basic_auth_header, decode_gzip_deflate, follow_redirect, guess_mime, has_crlf,
+    is_safe_filename, lexopt_next_string, parse_seconds, percent_encode, remote_name_or,
+    unique_path, HeaderMap, MultipartBuilder,
 };
 use serde_json::{Map, Value};
 
@@ -371,24 +371,27 @@ fn build_body(o: &Opts, env: &mut Env, has_data: bool) -> Res<(Option<Body>, boo
             return Err(Fail::new("raw JSON fields (:=) are not allowed in --form mode"));
         }
         if multipart {
-            let mut mp = Vec::new();
+            let mut builder = MultipartBuilder::new();
             for item in &o.items {
                 match item {
-                    Item::Data(k, v) => mp.push(MultipartPart::new(k.as_str(), None, None, v.as_bytes())),
-                    Item::DataFile(k, p) => mp.push(MultipartPart::new(k.as_str(), None, None, read_text(p)?.into_bytes())),
+                    Item::Data(k, v) => builder.push_bytes(k.as_str(), None, None, v.as_bytes()),
+                    Item::DataFile(k, p) => {
+                        let text = read_text(p)?;
+                        builder.push_bytes(k.as_str(), None, None, text.as_bytes());
+                    }
                     Item::File(k, p) => {
                         let fname = p.rsplit('/').next().unwrap_or(p);
-                        mp.push(MultipartPart::new(
-                            k.as_str(),
-                            Some(Cow::Borrowed(fname)),
-                            Some(Cow::Owned(guess_mime(fname))),
-                            read_file(p)?,
-                        ));
+                        let mime = guess_mime(fname);
+                        let mut file = std::fs::File::open(p)
+                            .map_err(|e| Fail::new(format!("cannot read '{p}': {e}")))?;
+                        builder
+                            .push_reader(k.as_str(), Some(fname), Some(&mime), &mut file)
+                            .map_err(|e| Fail::new(format!("cannot read '{p}': {e}")))?;
                     }
                     _ => {}
                 }
             }
-            let (bytes, boundary) = encode_multipart(&mp);
+            let (bytes, boundary) = builder.finish();
             return Ok((
                 Some(Body { bytes, content_type: Some(format!("multipart/form-data; boundary={boundary}")) }),
                 true,
@@ -593,13 +596,14 @@ fn parse_cd_filename(cd: &str) -> Option<&str> {
             break;
         }
         let semi = rest.find(';');
-        let Some(eq) = rest.find('=') else {
+        let seg_end = semi.unwrap_or(rest.len());
+        let Some(eq) = rest[..seg_end].find('=') else {
+            if let Some(s) = semi {
+                rest = &rest[s + 1..];
+                continue;
+            }
             break;
         };
-        if let Some(s) = semi && s < eq {
-            rest = &rest[s + 1..];
-            continue;
-        }
         let key = rest[..eq].trim();
         let after_eq = rest[eq + 1..].trim_start();
         let (val, next_rest) = if let Some(quoted) = after_eq.strip_prefix('"') {
@@ -753,7 +757,9 @@ fn run_inner(
         method,
         url,
         headers,
-        body: body.map(|b| b.bytes).unwrap_or_default(),
+        body: body
+            .map(|b| std::sync::Arc::from(b.bytes))
+            .unwrap_or_else(|| std::sync::Arc::from([])),
         allow_http09: false,
         suppress_host: false,
         version: HttpVersion::Http11,
@@ -806,16 +812,57 @@ fn run_inner(
     let req_body_owned = (need_sections && print.contains('B'))
         .then(|| render_body(&req.body, req.headers.get("content-type"), pretty).into_owned());
 
-    // Send, following redirects when asked.
+    // Send, following redirects when asked. Stream directly to disk on `--download` for
+    // uncompressed responses so large downloads stay O(1) in RAM.
     let final_url;
+    let mut streamed_dl_path: Option<PathBuf> = None;
+    let mut streamed_dl_bytes: Option<u64> = None;
     let mut resp = if !o.follow {
         final_url = o.download.then(|| req.url.clone());
-        transport.send(req)?
+        if let Some(dl_url) = final_url.as_ref() {
+            let mut open_dl = |head: &HttpResponse| -> nanocell_curl::error::Result<Option<Box<dyn Write>>> {
+                if head.headers.get("content-encoding").is_some_and(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity")) {
+                    return Ok(None);
+                }
+                let base = o.output.clone().unwrap_or_else(|| download_name(dl_url, head));
+                let path = unique_path(Path::new(&base), '-');
+                let file = std::fs::File::create(&path)
+                    .map_err(|e| nanocell_curl::error::CurlError::Write(format!("cannot write '{}': {e}", path.display())))?;
+                streamed_dl_path = Some(path);
+                Ok(Some(Box::new(io::BufWriter::with_capacity(64 * 1024, file))))
+            };
+            let (r, streamed) = transport.send_streaming(req, &mut open_dl)?;
+            streamed_dl_bytes = streamed;
+            r
+        } else {
+            transport.send(req)?
+        }
     } else {
         let max = o.max_redirects.unwrap_or(10);
         let mut hops = 0u32;
         let r = loop {
-            let resp = transport.send(req.clone())?;
+            let (resp, streamed) = if o.download {
+                let hop_url = req.url.clone();
+                let mut open_dl = |head: &HttpResponse| -> nanocell_curl::error::Result<Option<Box<dyn Write>>> {
+                    if matches!(head.status, 301 | 302 | 303 | 307 | 308)
+                        && head.headers.get("location").is_some_and(|l| !l.trim().is_empty())
+                    {
+                        return Ok(None);
+                    }
+                    if head.headers.get("content-encoding").is_some_and(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity")) {
+                        return Ok(None);
+                    }
+                    let base = o.output.clone().unwrap_or_else(|| download_name(&hop_url, head));
+                    let path = unique_path(Path::new(&base), '-');
+                    let file = std::fs::File::create(&path)
+                        .map_err(|e| nanocell_curl::error::CurlError::Write(format!("cannot write '{}': {e}", path.display())))?;
+                    streamed_dl_path = Some(path);
+                    Ok(Some(Box::new(io::BufWriter::with_capacity(64 * 1024, file))))
+                };
+                transport.send_streaming(req.clone(), &mut open_dl)?
+            } else {
+                (transport.send(req.clone())?, None)
+            };
             let downgrade =
                 resp.status == 303 || matches!(resp.status, 301 | 302) && req.method == "POST";
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
@@ -832,18 +879,46 @@ fn run_inner(
                     false,
                 )?
             {
+                streamed_dl_path = None;
                 hops += 1;
                 continue;
             }
+            streamed_dl_bytes = streamed;
             break resp;
         };
         final_url = o.download.then_some(req.url);
         r
     };
 
-    let body = decode_body(&resp.headers, std::mem::take(&mut resp.body))?;
-    let shown_body = (need_sections && print.contains('b') && !o.download)
-        .then(|| render_body(&body, resp.headers.get("content-type"), pretty));
+    let body = if streamed_dl_bytes.is_some() {
+        Vec::new()
+    } else {
+        decode_body(&resp.headers, std::mem::take(&mut resp.body))?
+    };
+    let (shown_body, dl_body): (Option<Vec<u8>>, Option<Vec<u8>>) = if o.download {
+        let dl = if streamed_dl_bytes.is_none() {
+            Some(body)
+        } else {
+            None
+        };
+        (None, dl)
+    } else if need_sections && print.contains('b') {
+        let ct = resp.headers.get("content-type");
+        if pretty && is_json(ct) {
+            // Drop raw `body` as soon as JSON is parsed/formatted (avoids retaining both raw + pretty).
+            if let Some(mut formatted) = pretty_json(&body) {
+                drop(body);
+                formatted.push(b'\n');
+                (Some(formatted), None)
+            } else {
+                (Some(body), None)
+            }
+        } else {
+            (Some(body), None)
+        }
+    } else {
+        (None, None)
+    };
     let resp_head = (need_sections && print.contains('h')).then(|| {
         let mut h = Vec::new();
         let _ = resp.write_head(&mut h, "", "\n");
@@ -871,17 +946,24 @@ fn run_inner(
         if !o.quiet {
             emit_sections(err, true, None)?;
         }
-        let dl_url = final_url.as_ref().expect("download URL captured");
-        let base = o.output.clone().unwrap_or_else(|| download_name(dl_url, &resp));
-        let path = unique_path(Path::new(&base), '-');
-        std::fs::write(&path, &body)
-            .map_err(|e| Fail::new(format!("cannot write '{}': {e}", path.display())))?;
+        let (path, total_bytes) = if let (Some(p), Some(n)) = (streamed_dl_path, streamed_dl_bytes)
+        {
+            (p, n as usize)
+        } else {
+            let dl_url = final_url.as_ref().expect("download URL captured");
+            let base = o.output.clone().unwrap_or_else(|| download_name(dl_url, &resp));
+            let path = unique_path(Path::new(&base), '-');
+            let bytes = dl_body.as_deref().unwrap_or(&[]);
+            std::fs::write(&path, bytes)
+                .map_err(|e| Fail::new(format!("cannot write '{}': {e}", path.display())))?;
+            (path, bytes.len())
+        };
         if !o.quiet {
             let _ = writeln!(
                 err,
                 "Downloading to \"{}\"\nDone. {} bytes in {:.5}s",
                 path.display(),
-                body.len(),
+                total_bytes,
                 start.elapsed().as_secs_f64()
             );
         }

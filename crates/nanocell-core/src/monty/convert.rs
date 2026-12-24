@@ -185,13 +185,35 @@ impl<'a> ScanSource for VfsScanSource<'a> {
         };
         let mut items = Vec::with_capacity(entries.len());
         for entry in entries {
-            let child_full = if full == "/" {
-                format!("/{}", entry.name)
-            } else {
-                format!("{full}/{}", entry.name)
-            };
-            if let Some(info) = self.entry_info_for(&child_full)? {
-                items.push((entry.name, info));
+            // `readdir` already provides `FileType` and filters denied entries; avoid redundant
+            // per-entry `lstat` path walks except for symlinks whose target type must be resolved.
+            match entry.file_type {
+                FileType::File => items.push((
+                    entry.name,
+                    EntryInfo {
+                        is_dir: false,
+                        is_file: true,
+                        is_symlink: false,
+                    },
+                )),
+                FileType::Dir => items.push((
+                    entry.name,
+                    EntryInfo {
+                        is_dir: true,
+                        is_file: false,
+                        is_symlink: false,
+                    },
+                )),
+                FileType::Symlink => {
+                    let child_full = if full == "/" {
+                        format!("/{}", entry.name)
+                    } else {
+                        format!("{full}/{}", entry.name)
+                    };
+                    if let Some(info) = self.entry_info_for(&child_full)? {
+                        items.push((entry.name, info));
+                    }
+                }
             }
         }
         items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -394,14 +416,16 @@ pub(super) fn build_ptc_namespace_submodule(
     specs: &[PtcToolSpec],
     catalog: &PtcRenderedCatalog,
 ) -> MontyObject {
-    let mut ns_attrs: Vec<(MontyObject, MontyObject)> = Vec::new();
+    let indices = catalog.ns_tool_indices(ns);
+    let mut ns_attrs: Vec<(MontyObject, MontyObject)> = Vec::with_capacity(indices.len() + 1);
     if let Some(ns_doc) = catalog.py_by_namespace.get(ns) {
         ns_attrs.push((
             MontyObject::string("__doc__"),
             MontyObject::string(ns_doc.clone()),
         ));
     }
-    for spec in specs.iter().filter(|s| s.effective_namespace() == ns) {
+    for &idx in indices {
+        let spec = &specs[idx];
         if !is_valid_python_identifier(&spec.name) {
             continue;
         }
@@ -469,16 +493,14 @@ pub(super) fn build_ptc_module(
         let alias = sanitize_identifier_alias(ns);
         if alias != *ns
             && !RESERVED_MOD_ATTRS.contains(&alias.as_str())
-            && !catalog.namespaces.contains(&alias)
+            && !catalog.has_namespace(&alias)
         {
             attrs.push((MontyObject::string(alias), submod));
         }
     }
 
     for (flat_name, cat_key) in flat_aliases {
-        if RESERVED_MOD_ATTRS.contains(&flat_name.as_str())
-            || catalog.namespaces.contains(flat_name)
-        {
+        if RESERVED_MOD_ATTRS.contains(&flat_name.as_str()) || catalog.has_namespace(flat_name) {
             continue;
         }
         let cb_name = format!("{PTC_INVOKE_PREFIX}{cat_key}");

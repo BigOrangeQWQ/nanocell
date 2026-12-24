@@ -621,7 +621,7 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "ok");
         let err_str = String::from_utf8(err).unwrap();
         assert!(err_str.contains("X-Server: nanocell-test"), "stderr was: {err_str}");
-        let sent_body = String::from_utf8(reqs.lock().unwrap()[0].body.clone()).unwrap();
+        let sent_body = String::from_utf8(reqs.lock().unwrap()[0].body.to_vec()).unwrap();
         assert_eq!(sent_body, format!("@{}", secret.display()));
     }
 }

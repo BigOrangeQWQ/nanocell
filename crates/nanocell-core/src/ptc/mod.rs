@@ -198,7 +198,7 @@ impl PtcToolSpec {
         let Some(props) = obj.get("properties").and_then(Value::as_object) else {
             return (Vec::new(), false);
         };
-        let required: Vec<&str> = obj
+        let required: std::collections::HashSet<&str> = obj
             .get("required")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -212,7 +212,7 @@ impl PtcToolSpec {
             if !is_valid_identifier(k) {
                 continue;
             }
-            if required.iter().any(|r| r == k) {
+            if required.contains(k.as_str()) {
                 req_names.push(k.clone());
                 req_schemas.push(v);
             } else {

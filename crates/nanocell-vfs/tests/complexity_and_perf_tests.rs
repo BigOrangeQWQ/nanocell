@@ -444,3 +444,138 @@ fn devfs_list_directory_fast_path_and_child_overlay() {
     assert!(fd_entries.iter().any(|e| e.name == "0"));
     assert!(child.list_directory("/tmp").is_empty());
 }
+
+#[test]
+fn policy_trie_and_mount_trie_semantics_and_sqlite_bulk_rm_gc() {
+    // 1. PolicyVfs prefix trie: first-wins duplicate rule, direct vs nested deny filtering,
+    //    and single-lstat deepest non-rw ancestor check.
+    let mut mem = MemoryVfs::new();
+    mem.write_file(
+        "/ws/visible/a.txt",
+        b"ok",
+        WriteFileOptions {
+            recursive: true,
+            mode: None,
+        },
+    )
+    .unwrap();
+    mem.write_file(
+        "/ws/secret.txt",
+        b"no",
+        WriteFileOptions {
+            recursive: true,
+            mode: None,
+        },
+    )
+    .unwrap();
+    mem.write_file(
+        "/ws/visible/deep/hidden.env",
+        b"no",
+        WriteFileOptions {
+            recursive: true,
+            mode: None,
+        },
+    )
+    .unwrap();
+
+    let mut rules = vec![
+        FsPolicyRule {
+            prefix: "/ws".to_string(),
+            access: FsAccessLevel::Rw,
+        },
+        // Duplicate prefix: first-wins (`Rw`) must beat subsequent `Deny`.
+        FsPolicyRule {
+            prefix: "/ws".to_string(),
+            access: FsAccessLevel::Deny,
+        },
+        FsPolicyRule {
+            prefix: "/ws/secret.txt".to_string(),
+            access: FsAccessLevel::Deny,
+        },
+        FsPolicyRule {
+            prefix: "/ws/visible/deep/hidden.env".to_string(),
+            access: FsAccessLevel::Deny,
+        },
+    ];
+    for i in 0..100 {
+        rules.push(FsPolicyRule {
+            prefix: format!("/extra/rule_{i}"),
+            access: FsAccessLevel::Ro,
+        });
+    }
+    let mut policy = PolicyVfs::new(
+        mem,
+        PolicyVfsOptions {
+            rules,
+            default_access: FsAccessLevel::Deny,
+            on_audit: None,
+        },
+    )
+    .unwrap();
+
+    // Direct child `/ws/secret.txt` is filtered; `/ws/visible` stays visible despite nested deny.
+    let ws_names: Vec<String> = policy
+        .readdir("/ws")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(ws_names, vec!["visible"]);
+    let deep_names: Vec<String> = policy
+        .readdir("/ws/visible/deep")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(deep_names.is_empty());
+
+    // 2. SqliteVfs bulk CTE recursive rm (with hardlink outside subtree) + zero/multi-snapshot GC
+    let mut sq = SqliteVfs::in_memory().unwrap();
+    sq.mkdir(
+        "/bulk/sub",
+        MkdirOptions {
+            recursive: true,
+            mode: None,
+        },
+    )
+    .unwrap();
+    for i in 0..50 {
+        sq.write_file(
+            &format!("/bulk/sub/f{i}.bin"),
+            &vec![i as u8; 1024],
+            WriteFileOptions::default(),
+        )
+        .unwrap();
+    }
+    sq.link("/bulk/sub/f0.bin", "/keep_hardlink.bin").unwrap();
+    let s1 = sq.snapshot(Some("with_bulk")).unwrap();
+    sq.rm(
+        "/bulk",
+        RmOptions {
+            recursive: true,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(!sq.exists("/bulk"));
+    assert_eq!(sq.read_file("/keep_hardlink.bin").unwrap().len(), 1024);
+
+    // Snapshot keeps blobs alive during GC; deleting snapshot frees them via zero-snapshot SQL path.
+    let gc_with_snap = sq.gc().unwrap();
+    assert_eq!(gc_with_snap.removed_blobs, 0);
+    sq.delete_snapshot(&s1.id).unwrap();
+    let gc_after_del = sq.gc().unwrap();
+    assert!(gc_after_del.removed_blobs >= 49);
+    assert!(gc_after_del.freed_bytes >= 49 * 1024);
+
+    // 3. OverlayVfs truncate(0) on lower file + upper-to-upper copy_file + is_dir_empty
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("huge.bin"), vec![0xABu8; 256 * 1024]).unwrap();
+    let mut ov = OverlayVfs::new(OverlayVfsOptions::new(tmp.path())).unwrap();
+    ov.truncate("/huge.bin", 0).unwrap();
+    assert_eq!(ov.read_file("/huge.bin").unwrap(), b"");
+    ov.write_file("/u1.bin", &[0xCDu8; 70 * 1024], WriteFileOptions::default())
+        .unwrap();
+    ov.copy_file("/u1.bin", "/u2.bin").unwrap();
+    assert_eq!(ov.read_file("/u2.bin").unwrap().len(), 70 * 1024);
+}
