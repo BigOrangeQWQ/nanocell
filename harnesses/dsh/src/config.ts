@@ -1,5 +1,13 @@
 import z from '@deepseek-ai/schemastery';
+import { dshPath, resolveDshHome } from '@deepseek-ai/dsh-home-paths';
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox';
+import {
+  resolveNanocellStorage,
+  type NanocellOsConfig,
+  type NanocellStorageInput,
+  type NanocellStoragePaths,
+  type OsSandboxBackend,
+} from '@nanocell/core';
 import type { AccessRequestHandler, WorkspaceSyncMode } from '@nanocell/harness-runtime';
 import {
   DEFAULT_AGENT_HOME,
@@ -21,6 +29,55 @@ export interface NanocellExtraMountConfig {
   denySubpaths?: string[];
 }
 
+export interface NanocellSkillMountConfig {
+  /** Host skills directory (supports `~`). Default: `$NANOCELL_SKILLS_DIR` or `~/.agents/skills`. */
+  hostDir?: string;
+  /** Guest mount path (supports `~`). Defaults to mirrored `~` path or `<agentHome>/.agents/skills`. */
+  guestPath?: string;
+  /** Mount mode: `'ro'` (default) or `'cow'`. */
+  mode?: 'ro' | 'cow';
+  /** Throw if the skills directory does not exist on host. Default: `false`. */
+  strict?: boolean;
+}
+
+export interface NanocellToolboxPluginConfig {
+  /** Explicit enablement gate. Default: `true` when passed as an object entry. */
+  enabled?: boolean;
+  /** Package name, directory path, or `nanocell-toolbox.toml`/`.json` path. Default: `@nanocell/toolbox-<key>`. */
+  source?: string;
+  /** Optional named preset declared in the ToolPack manifest (e.g. `'docs'`, `'data'`, `'media'`, `'all'`). */
+  preset?: string;
+  /** Explicit component IDs to include (overrides `preset`). */
+  include?: string[];
+  /** Explicit command/alias/component names to select (e.g. `['pdf', 'xlsx']`). */
+  commands?: string[];
+  /** Component IDs to exclude. */
+  exclude?: string[];
+  /** Register classic CLI aliases declared by each component. Default: `true`. */
+  aliases?: boolean;
+  /** Verify SHA-256 digests when declared in the manifest. Default: `true`. */
+  verifySha256?: boolean;
+  /** Allow overriding protected core shell commands. Default: `false`. */
+  allowOverride?: boolean;
+}
+
+export interface NanocellOsPluginConfig {
+  /** Set `false` to disable OS Sandbox fallback (Core Sandbox only). Default: `true`. */
+  enabled?: boolean;
+  /** OS Sandbox backend (`'auto'` prefers macOS Seatbelt / Linux bwrap and falls back to `'wasm-os'`). Default: `'auto'`. */
+  backend?: OsSandboxBackend;
+  /** Linux userland for Wasm-Linux (`'debian'`, `'alpine'`, `'busybox'`, or custom image path/URL). */
+  distro?: string;
+  /** Optional cache directory for downloaded Wasm-Linux distro images (defaults to `<storage.cacheDir>/os-images`). */
+  distroCacheDir?: string;
+  /** Give the OS Sandbox guest network access. Defaults to `allowNetwork`. */
+  network?: boolean;
+  /** Persist Wasm-Linux userland changes across boots (`true` stores under `<storage.dataDir>/os/<distro>-data.img`, or pass an explicit path or `false`). */
+  persist?: boolean | string;
+  /** Guest Linux RAM in MiB for Wasm-Linux. */
+  memoryMiB?: number;
+}
+
 export interface NanocellPluginConfig {
   /** Fallback workspace root when no `ctx.sandboxPolicy` or session cwd is supplied. */
   cwd?: string;
@@ -28,6 +85,12 @@ export interface NanocellPluginConfig {
   mode?: SandboxMode;
   /** Explicit host path for `~/.dsh`. Omitted uses `resolveDshHome()` (`$DSH_HOME` then `~/.dsh`). */
   dshHome?: string;
+  /**
+   * Optional override for Nanocell's host storage directories (`configDir`, `dataDir`, `stateDir`,
+   * `cacheDir`, or `{ rootDir }`). Defaults to DSH's categorized plugin paths under `$DSH_HOME`:
+   * `$DSH_HOME/{config,data,state,cache}/nanocell`.
+   */
+  storage?: NanocellStorageInput;
   /** Mount host `~/.dsh` at `/home/agent/.dsh` (Layer 1), including its real `~/.dsh/skills` user-skill root (created if missing) as a read-only mount. Default: `true`. */
   mountDshHome?: boolean;
   /** Mount mode for `~/.dsh`. Default: `'ro'`. */
@@ -106,27 +169,68 @@ export interface NanocellPluginConfig {
   /** Maximum byte size for contextual diff basis (`before`/`after`). Default: 10 MiB. */
   diffBasisMaxBytes?: number;
   /**
-   * Toggle bundled WASI `.wasm` components by name (`rg`, `sed`, `diffutils`, `awk-rs`/`awk`, `jaq`,
-   * `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`, `coreutils`, plus embedded `monty`/`quickjs`
-   * shell bridges). `false` disables the component and unregisters its commands (e.g. `rg: false`
-   * removes `rg` and `grep`); omitted keys stay enabled. `brush` (the shell) cannot be disabled.
-   * Applies process-wide to the shared native engine.
+   * Toggle bundled WASI `.wasm` components by name (`archive`, `bc`, `rg`, `sed`, `diffutils`,
+   * `awk-rs`/`awk`, `jaq`, `find`, `strings`, `curl`, `wget`, `xh`, `git`, `coreutils`).
+   * `false` disables the component and unregisters its commands; omitted keys stay enabled.
+   * `brush` (the shell) cannot be disabled. Applies process-wide to the shared native engine
+   * and any isolated per-cell engines.
    */
   wasm?: Record<string, boolean>;
-  /** Allow outbound HTTP/HTTPS requests in Core Sandbox shell (`curl`/`wget`/`xh`/`python3`/`node`/`js`/`ts`/`tsx`) and PTC (`fetch`/`axios`). Default: `true`. */
+  /**
+   * Optional WASI 0.3 ToolPacks to load into every cell (disabled unless explicitly configured).
+   * Keys map to `@nanocell/toolbox-<key>` by default (e.g. `{ office: true }`,
+   * `{ office: { preset: 'docs' }, typst: true }`, or `{ acme: { source: './packs/acme' } }`).
+   */
+  toolboxes?: Record<string, boolean | NanocellToolboxPluginConfig>;
+  /** Additional host directories to auto-scan for WASI 0.3 ToolPacks (`nanocell-toolbox.toml`/`.json`). */
+  toolboxScanDirs?: string[];
+  /** Explicit YAML/JSON path for persisting Settings UI ToolPack toggles (defaults to `<storage.configDir>/toolboxes.yaml`, i.e. `$DSH_HOME/config/nanocell/toolboxes.yaml`). */
+  toolboxesStatePath?: string;
+  /** Persist Settings UI ToolPack toggle changes to disk. Defaults to `true` when `mountDshHome`, `dshHome`, `storage`, or `toolboxesStatePath` is set. */
+  persistToolboxesState?: boolean;
+  /**
+   * Optional `nanocell.toml` / `~/.config/nanocell/config.toml` discovery:
+   * - `false` (default): do not read external config files.
+   * - `true`: discover `./nanocell.toml` or `$XDG_CONFIG_HOME/nanocell/config.toml`.
+   * - `string`: load from an explicit TOML path (explicit Cordis config fields still take precedence).
+   */
+  configFile?: boolean | string;
+  /** Additional host skills directories mounted via `HarnessCell.skills(...)` (e.g. `['~/.claude/skills']`). */
+  skills?: Array<string | NanocellSkillMountConfig>;
+  /**
+   * OS Sandbox fallback configuration for commands unsupported by the Core Sandbox.
+   * Defaults to `{ backend: 'auto' }` (prefers native macOS Seatbelt / Linux bwrap, falling
+   * back to `@nanocell/runtime-wasm-os` when available). Pass `false` or `{ enabled: false }`
+   * for Core Sandbox only mode.
+   */
+  os?: false | NanocellOsPluginConfig;
+  /** Default IANA timezone (e.g. `'Asia/Shanghai'`, `'UTC'`) propagated as `TZ` to shell & PTC executions. */
+  timezone?: string;
+  /** Default environment variables merged into Core Sandbox & OS Sandbox executions. */
+  env?: Record<string, string>;
+  /** Allow outbound HTTP/HTTPS requests in Core Sandbox shell (`curl`/`wget`/`xh`/`python3`/`node`/`js`/`ts`/`tsx`), PTC (`fetch`/`axios`), and OS Sandbox. Default: `true`. */
   allowNetwork?: boolean;
-  /** Use native Rust Wasmtime + NativeVfs engine. Default: `true`. */
-  useNative?: boolean;
+  /** Optional granular `NetworkPolicy` (domain/CIDR allow & deny, private IP blocking, HTTP proxy) applied to Core Sandbox shell & PTC HTTP clients. */
+  networkPolicy?: Record<string, unknown>;
   /** Register `NanocellFileSystem` as `ctx.fs`. Default: `true`. */
   provideFs?: boolean;
   /** Register `NanocellShellExecutor` as `ctx.shell`. Default: `true`. */
   provideShell?: boolean;
+  /** Register `NanocellPtcRuntime` as `ctx.ptcRuntime`. Default: `true`. */
+  providePtc?: boolean;
+  /**
+   * Automatically mount DSH's `ctx.spillStore.root` directory read-only inside the sandbox so
+   * DSH's own spilled tool outputs can be read and grepped without triggering Host Access prompts.
+   * Default: `true`.
+   */
+  mountSpillStore?: boolean;
 }
 
 export interface ResolvedNanocellPluginConfig {
   cwd: string;
   mode: SandboxMode;
   dshHome?: string;
+  storage?: NanocellStorageInput;
   mountDshHome: boolean;
   dshHomeMode: 'ro' | 'cow';
   dshHomeDenySubpaths: string[];
@@ -158,10 +262,22 @@ export interface ResolvedNanocellPluginConfig {
   maxOutputBytes: number;
   diffBasisMaxBytes: number;
   wasm: Record<string, boolean>;
+  toolboxes: Record<string, boolean | NanocellToolboxPluginConfig>;
+  toolboxScanDirs: string[];
+  toolboxesStatePath?: string;
+  persistToolboxesState?: boolean;
+  configFile: boolean | string;
+  skills: Array<string | NanocellSkillMountConfig>;
+  os: false | NanocellOsPluginConfig;
+  timezone?: string;
+  env?: Record<string, string>;
   allowNetwork: boolean;
-  useNative: boolean;
+  networkPolicy?: Record<string, unknown>;
   provideFs: boolean;
   provideShell: boolean;
+  providePtc: boolean;
+  /** Whether to auto-mount `ctx.spillStore.root` read-only into sandbox cells. */
+  mountSpillStore: boolean;
 }
 
 const ExtraMountSchema = z.object({
@@ -171,10 +287,59 @@ const ExtraMountSchema = z.object({
   denySubpaths: z.array(z.string()),
 });
 
+const SkillMountSchema = z.union([
+  z.string(),
+  z.object({
+    hostDir: z.string(),
+    guestPath: z.string(),
+    mode: z.union(['ro', 'cow']),
+    strict: z.boolean(),
+  }),
+]);
+
+const ToolboxEntrySchema = z.union([
+  z.boolean(),
+  z.object({
+    enabled: z.boolean(),
+    source: z.string(),
+    preset: z.string(),
+    include: z.array(z.string()),
+    commands: z.array(z.string()),
+    exclude: z.array(z.string()),
+    aliases: z.boolean(),
+    verifySha256: z.boolean(),
+    allowOverride: z.boolean(),
+  }),
+]);
+
+const StorageConfigSchema = z.object({
+  rootDir: z
+    .string()
+    .description('Single root directory deriving {config,data,state,cache} subdirectories (supports ~/ expansion)'),
+  configDir: z.string().description('Custom user config directory override (overrides NANOCELL_CONFIG_DIR)'),
+  dataDir: z.string().description('Custom durable data directory override (overrides NANOCELL_DATA_DIR)'),
+  stateDir: z.string().description('Custom runtime state directory override (overrides NANOCELL_STATE_DIR)'),
+  cacheDir: z.string().description('Custom cache directory override for AOT & OS images (overrides NANOCELL_CACHE_DIR)'),
+});
+
+const OsConfigSchema = z.union([
+  z.const(false),
+  z.object({
+    enabled: z.boolean(),
+    backend: z.union(['auto', 'native', 'wasm-os']).default('auto'),
+    distro: z.union(['debian', 'alpine', 'busybox']),
+    distroCacheDir: z.string(),
+    network: z.boolean(),
+    persist: z.union([z.boolean(), z.string()]),
+    memoryMiB: z.number(),
+  }),
+]);
+
 export const NanocellPluginConfigSchema: z<NanocellPluginConfig> = z.object({
   cwd: z.string(),
   mode: z.union(['read-only', 'workspace-write', 'danger-full-access']).default('workspace-write'),
   dshHome: z.string(),
+  storage: StorageConfigSchema,
   mountDshHome: z.boolean().default(true),
   dshHomeMode: z.union(['ro', 'cow']).default('ro'),
   dshHomeDenySubpaths: z.array(z.string()).default([...DEFAULT_DSH_DENY_SUBPATHS]),
@@ -205,10 +370,21 @@ export const NanocellPluginConfigSchema: z<NanocellPluginConfig> = z.object({
   maxOutputBytes: z.number().default(DEFAULT_MAX_OUTPUT_BYTES),
   diffBasisMaxBytes: z.number().default(DEFAULT_DIFF_BASIS_MAX_BYTES),
   wasm: z.dict(z.boolean()).default({}),
+  toolboxes: z.dict(ToolboxEntrySchema).default({}),
+  toolboxScanDirs: z.array(z.string()).default([]),
+  toolboxesStatePath: z.string(),
+  persistToolboxesState: z.boolean(),
+  configFile: z.union([z.boolean(), z.string()]).default(false),
+  skills: z.array(SkillMountSchema).default([]),
+  os: OsConfigSchema,
+  timezone: z.string(),
+  env: z.dict(z.string()),
   allowNetwork: z.boolean().default(true),
-  useNative: z.boolean().default(true),
+  networkPolicy: z.any(),
   provideFs: z.boolean().default(true),
   provideShell: z.boolean().default(true),
+  providePtc: z.boolean().default(true),
+  mountSpillStore: z.boolean().default(true),
 }) as unknown as z<NanocellPluginConfig>;
 
 /** Component names whose `wasm` toggle is `false` (normalized, `brush` excluded). */
@@ -216,6 +392,55 @@ export function disabledWasmFromConfig(wasm: Record<string, boolean>): string[] 
   return Object.entries(wasm)
     .filter(([name, on]) => on === false && name.replace(/\.wasm$/i, '').toLowerCase() !== 'brush')
     .map(([name]) => name);
+}
+
+/** Whether `storage` specifies at least one explicit directory (guards against Schemastery materializing empty `{}`). */
+export function hasExplicitStorageConfig(storage?: NanocellStorageInput): boolean {
+  if (!storage || typeof storage !== 'object') return false;
+  const s = storage as Partial<NanocellStoragePaths> & { rootDir?: string };
+  return Boolean(
+    s.rootDir?.trim() ||
+      s.configDir?.trim() ||
+      s.dataDir?.trim() ||
+      s.stateDir?.trim() ||
+      s.cacheDir?.trim()
+  );
+}
+
+/**
+ * Resolve Nanocell's host storage layout under DeepSeek Harness using `@deepseek-ai/dsh-home-paths`:
+ * explicit `storage` overrides > `NANOCELL_{CONFIG,DATA,STATE,CACHE}_DIR` env vars >
+ * `$DSH_HOME/{config,data,state,cache}/nanocell`.
+ */
+export function resolveDshStoragePaths(
+  dshHome?: string,
+  storage?: NanocellStorageInput
+): NanocellStoragePaths {
+  const resolvedHome = resolveDshHome(dshHome);
+  return resolveNanocellStorage(hasExplicitStorageConfig(storage) ? storage : undefined, {
+    configDir: dshPath({ category: 'config', dshHome: resolvedHome }, 'nanocell'),
+    dataDir: dshPath({ category: 'data', dshHome: resolvedHome }, 'nanocell'),
+    stateDir: dshPath({ category: 'state', dshHome: resolvedHome }, 'nanocell'),
+    cacheDir: dshPath({ category: 'cache', dshHome: resolvedHome }, 'nanocell'),
+  });
+}
+
+/** Convert DSH plugin `os` + `allowNetwork` config into `@nanocell/core`'s `NanocellOsConfig`. */
+export function resolveEffectiveOsConfig(
+  osCfg: false | NanocellOsPluginConfig,
+  allowNetwork: boolean
+): NanocellOsConfig {
+  if (osCfg === false || osCfg.enabled === false) {
+    return false;
+  }
+  return {
+    backend: osCfg.backend ?? 'auto',
+    ...(osCfg.distro !== undefined ? { distro: osCfg.distro } : {}),
+    ...(osCfg.distroCacheDir !== undefined ? { distroCacheDir: osCfg.distroCacheDir } : {}),
+    network: osCfg.network ?? allowNetwork,
+    ...(osCfg.persist !== undefined ? { persist: osCfg.persist } : {}),
+    ...(osCfg.memoryMiB !== undefined ? { memoryMiB: osCfg.memoryMiB } : {}),
+  };
 }
 
 export function resolvePluginConfig(
@@ -226,6 +451,7 @@ export function resolvePluginConfig(
     cwd: cfg.cwd ?? process.cwd(),
     mode: cfg.mode ?? 'workspace-write',
     dshHome: cfg.dshHome,
+    storage: hasExplicitStorageConfig(cfg.storage) ? cfg.storage : undefined,
     mountDshHome: cfg.mountDshHome ?? true,
     dshHomeMode: cfg.dshHomeMode ?? 'ro',
     dshHomeDenySubpaths: cfg.dshHomeDenySubpaths ?? [...DEFAULT_DSH_DENY_SUBPATHS],
@@ -257,9 +483,20 @@ export function resolvePluginConfig(
     maxOutputBytes: cfg.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
     diffBasisMaxBytes: cfg.diffBasisMaxBytes ?? DEFAULT_DIFF_BASIS_MAX_BYTES,
     wasm: cfg.wasm ?? {},
+    toolboxes: cfg.toolboxes ?? {},
+    toolboxScanDirs: cfg.toolboxScanDirs ?? [],
+    toolboxesStatePath: cfg.toolboxesStatePath,
+    persistToolboxesState: cfg.persistToolboxesState,
+    configFile: cfg.configFile ?? false,
+    skills: cfg.skills ?? [],
+    os: cfg.os === undefined ? { backend: 'auto' } : cfg.os,
+    timezone: cfg.timezone,
+    env: cfg.env,
     allowNetwork: cfg.allowNetwork ?? true,
-    useNative: cfg.useNative ?? true,
+    networkPolicy: cfg.networkPolicy,
     provideFs: cfg.provideFs ?? true,
     provideShell: cfg.provideShell ?? true,
+    providePtc: cfg.providePtc ?? true,
+    mountSpillStore: cfg.mountSpillStore ?? true,
   };
 }

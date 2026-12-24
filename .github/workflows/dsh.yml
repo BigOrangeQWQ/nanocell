@@ -1,0 +1,68 @@
+name: DSH Harness
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'harnesses/dsh/**'
+      - 'harnesses/runtime/**'
+      - 'packages/core/**'
+      - 'packages/native/**'
+      - 'packages/toolbox/**'
+      - 'packages/toolbox-office/**'
+      - 'packages/toolbox-typst/**'
+      - 'crates/**'
+      - 'wasi/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/dsh.yml'
+  pull_request:
+    paths:
+      - 'harnesses/dsh/**'
+      - 'harnesses/runtime/**'
+      - 'packages/core/**'
+      - 'packages/native/**'
+      - 'packages/toolbox/**'
+      - 'packages/toolbox-office/**'
+      - 'packages/toolbox-typst/**'
+      - 'crates/**'
+      - 'wasi/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/dsh.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test dsh-nanocell
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.5.1
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace dependencies and dsh-nanocell
+        run: pnpm --filter @nanocell/dsh-nanocell... build
+
+      - name: Typecheck dsh-nanocell
+        run: pnpm --filter @nanocell/dsh-nanocell typecheck
+
+      - name: Test dsh-nanocell in DSH harness
+        run: pnpm test:dsh

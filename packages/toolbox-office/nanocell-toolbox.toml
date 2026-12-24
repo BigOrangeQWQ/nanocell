@@ -5,6 +5,10 @@ id = "office"
 name = "@nanocell/toolbox-office"
 version = "0.3.0"
 abi = "wasip3"
+title = "Office, PDF, Diagram & Image Suite"
+title_zh = "办公文档、PDF、图表与图像处理套件"
+description = "11 pure-Rust WASI components for Excel/Word/PowerPoint/PDF editing, email/calendar parsing, SVG charts, Mermaid/Graphviz diagrams, PDF/SVG rasterization, image processing, and QR/barcode scanning."
+description_zh = "11 个纯 Rust WASI 组件，覆盖 Excel/Word/PPT/PDF 处理、邮件与日历解析、SVG 图表、Mermaid/Graphviz 架构图渲染、PDF/SVG 转图、图像编辑与二维码/条码识别。"
 
 [presets]
 docs = ["docx", "pptx", "pdf", "office", "render"]

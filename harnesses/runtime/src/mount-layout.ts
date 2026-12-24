@@ -151,6 +151,12 @@ export class MountLayout {
   private readonly createdSymlinks = new Map<string, string>(); // linkPath -> target
   private readonly createdMirrorDirs: string[] = [];
   private nextId = 1;
+  private _revision = 0;
+
+  /** Monotonically increasing revision bumped on every mount/unmount mutation. */
+  get revision(): number {
+    return this._revision;
+  }
 
   constructor(
     cell: Nanocell,
@@ -265,6 +271,7 @@ export class MountLayout {
       denySubpaths: [],
     };
     this.entries.set(guestPath, entry);
+    this._revision += 1;
 
     let disposed = false;
     return {
@@ -321,6 +328,7 @@ export class MountLayout {
       denySubpaths: [],
     };
     this.entries.set(guestPath, entry);
+    this._revision += 1;
 
     let disposed = false;
     return () => {
@@ -405,6 +413,7 @@ export class MountLayout {
       denySubpaths: [...(req.denySubpaths ?? [])],
     };
     this.entries.set(canonicalGuestPath, entry);
+    this._revision += 1;
 
     let disposed = false;
     const dispose = () => {
@@ -544,6 +553,7 @@ export class MountLayout {
     const entry = this.entries.get(canonicalGuestPath);
     if (!entry) return;
     this.entries.delete(canonicalGuestPath);
+    this._revision += 1;
 
     // 1. Remove symlink aliases and mount aliases first
     for (const alias of entry.aliases) {

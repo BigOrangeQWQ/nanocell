@@ -1,16 +1,32 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Context, Service } from '@deepseek-ai/cordis';
 import type z from '@deepseek-ai/schemastery';
 import { resolveAgentsHome, resolveDshHome } from '@deepseek-ai/dsh-home-paths';
 import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandbox';
 import type SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy';
 import {
+  configureSharedNativeEngine,
+  getNanocellAotCacheDir,
+  getSharedNativeEngineOptions,
   joinPath,
+  loadNanocellConfig,
+  mergeNanocellStorageInputs,
   normalizePath,
+  resolveNanocellConfigPath,
+  resolveOsSandboxBackend,
+  resolveToolboxManifestPath,
+  skills as createSkillsPlugin,
+  toolbox as createToolboxPlugin,
   type AuditSink,
   type HostMountMode,
+  type LoadedPluginInfo,
+  type NanocellConfigFile,
+  type NanocellOsConfig,
   type NanocellPolicyView,
+  type NanocellStoragePaths,
   type PolicyVfsOptions,
 } from '@nanocell/core';
 import {
@@ -22,6 +38,7 @@ import {
   resolvePolicyAccess,
   toPosixHostPath,
   type AccessGrantSnapshot,
+  type HarnessCellPluginInput,
   type HostAccessDecision,
   type HostAccessGrant,
   type HostAccessKind,
@@ -30,13 +47,16 @@ import {
   type MountAccessLevel,
   type RequestHostAccessResult,
 } from '@nanocell/harness-runtime';
-import { configureSharedNativeEngine } from '@nanocell/core';
 import {
   NanocellPluginConfigSchema,
   disabledWasmFromConfig,
+  resolveDshStoragePaths,
+  resolveEffectiveOsConfig,
   resolvePluginConfig,
   type NanocellExtraMountConfig,
   type NanocellPluginConfig,
+  type NanocellSkillMountConfig,
+  type NanocellToolboxPluginConfig,
   type ResolvedNanocellPluginConfig,
 } from './config.js';
 import {
@@ -44,18 +64,40 @@ import {
   NANOCELL_ACCESS_CHANNEL,
   NANOCELL_ACCESS_DECIDE,
   NANOCELL_ACCESS_LIST,
+  NANOCELL_ACCESS_LIST_DIRS,
   NANOCELL_ACCESS_REVOKE,
   NANOCELL_ACCESS_SET_GRANT,
+  NANOCELL_EXEC_TIMING_EVENT,
+  NANOCELL_TOOLBOXES_CHANGED_EVENT,
+  NANOCELL_TOOLBOXES_CHANNEL,
+  NANOCELL_TOOLBOXES_LIST,
+  NANOCELL_TOOLBOXES_RESCAN,
+  NANOCELL_TOOLBOXES_SET_ENABLED,
   isHostAccessDecision,
   isHostAccessKind,
   type AccessDecideParams,
+  type AccessListDirsParams,
+  type AccessListDirsPayload,
   type AccessListParams,
   type AccessRevokeParams,
   type AccessRpcResult,
   type AccessSetGrantParams,
   type AccessibleMountInfo,
+  type HostSubdirEntry,
+  type NanocellExecTimingEvent,
+  type ScannedToolboxInfo,
+  type ToolboxSetEnabledParams,
+  type ToolboxesListPayload,
 } from './protocol.js';
 import { resolveDshSkillsDir } from './skill-mounts.js';
+import {
+  loadPersistedToolboxStates,
+  resolveToolboxesStatePath,
+  savePersistedToolboxStates,
+  scanWasiToolboxes,
+  type DiscoveredToolboxRecord,
+  type PersistedToolboxEntry,
+} from './toolbox-scanner.js';
 import { applyWasmHmrChange } from './wasm-hmr.js';
 
 export const DEFAULT_SESSION_KEY = '__default__';
@@ -66,6 +108,8 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     [NANOCELL_ACCESS_CHANGED_EVENT](snapshot: AccessGrantSnapshot): void;
+    [NANOCELL_TOOLBOXES_CHANGED_EVENT](payload: ToolboxesListPayload): void;
+    [NANOCELL_EXEC_TIMING_EVENT](event: NanocellExecTimingEvent): void;
   }
 }
 
@@ -122,33 +166,114 @@ export class NanocellService extends Service {
   static readonly Config: z<NanocellPluginConfig> = NanocellPluginConfigSchema;
 
   readonly config: ResolvedNanocellPluginConfig;
+  /** Resolved DSH-categorized host storage directories (`$DSH_HOME/{config,data,state,cache}/nanocell` unless overridden). */
+  readonly storage: NanocellStoragePaths;
   readonly manager: HarnessCellManager;
   readonly accessGrants: AccessGrantStore;
+  readonly effectiveOsConfig: NanocellOsConfig;
+  configuredToolboxes: readonly string[];
+
+  private readonly hostDshHome: string;
+  private readonly dshHomeDir?: string;
+  private readonly configFileDir?: string;
+  private readonly toolboxesStatePath?: string;
+  private readonly skillPlugins: HarnessCellPluginInput[];
+  private readonly persistedToolboxOverrides: Record<string, PersistedToolboxEntry>;
+  private discoveredToolboxes: DiscoveredToolboxRecord[] = [];
+  private toolboxesScannedAt = 0;
+
+  private readonly prevSharedEngineOpts?: ReturnType<typeof getSharedNativeEngineOptions>;
+  private readonly appliedSharedEngineOpts?: NonNullable<
+    ReturnType<typeof getSharedNativeEngineOptions>
+  >;
 
   private readonly cellsById = new Map<string, HarnessCell>();
   private readonly idsByCell = new WeakMap<HarnessCell, string>();
   private readonly sessionIdByCell = new WeakMap<HarnessCell, string>();
+  private readonly policyExtraRootsByCell = new WeakMap<HarnessCell, Set<string>>();
   private readonly activeExecutions = new Set<TrackedExecution>();
+  private readonly recentTimings: NanocellExecTimingEvent[] = [];
   private readonly writableRootDisposers = new Map<string, () => void>();
+  private accessGrantsRevision = 0;
+  private readonly policyCacheByCell = new WeakMap<
+    HarnessCell,
+    { key: string; policy: PolicyVfsOptions }
+  >();
+  private readonly hostPathVariantsCache = new Map<string, readonly string[]>();
   private nextCellId = 1;
   private disposed = false;
 
   constructor(ctx: Context, rawConfig: NanocellPluginConfig = {}) {
     super(ctx, 'nanocell');
     const baseConfig = resolvePluginConfig(rawConfig);
+    this.hostDshHome = resolveDshHome(baseConfig.dshHome);
+    const initialStorage = resolveDshStoragePaths(baseConfig.dshHome, baseConfig.storage);
+    const fileConfig = loadOptionalNanocellConfig(baseConfig, initialStorage);
+    this.configFileDir = fileConfig?.configDir;
+    const effectiveStorageInput = mergeNanocellStorageInputs(
+      fileConfig?.storage,
+      baseConfig.storage
+    );
+    this.storage = effectiveStorageInput
+      ? resolveDshStoragePaths(baseConfig.dshHome, effectiveStorageInput)
+      : initialStorage;
+    const mergedConfig = mergeConfigWithFile(baseConfig, rawConfig, fileConfig);
     const profileContext = this.ctx.get('profileContext') as
       | { readonly installAnchor?: string }
       | undefined;
     this.config = {
-      ...baseConfig,
-      extraMounts: buildEffectiveExtraMounts(baseConfig, profileContext?.installAnchor),
+      ...mergedConfig,
+      extraMounts: buildEffectiveExtraMounts(mergedConfig, profileContext?.installAnchor),
     };
 
-    const dshHomeDir = this.config.mountDshHome
-      ? resolveDshHome(this.config.dshHome)
-      : undefined;
+    this.effectiveOsConfig = resolveEffectiveOsConfig(this.config.os, this.config.allowNetwork);
 
-    const hardDenyPaths: string[] = [...this.config.hardDenyHostPaths];
+    const dshHomeDir = this.config.mountDshHome ? this.hostDshHome : undefined;
+    this.dshHomeDir = dshHomeDir;
+
+    const hasExplicitDshContext = Boolean(
+      this.config.mountDshHome || this.config.dshHome || this.config.storage
+    );
+    const shouldPersistToolboxes =
+      this.config.persistToolboxesState ??
+      Boolean(hasExplicitDshContext || this.config.toolboxesStatePath);
+    this.toolboxesStatePath = shouldPersistToolboxes
+      ? resolveToolboxesStatePath({
+          explicitPath: this.config.toolboxesStatePath,
+          storage: this.storage,
+        })
+      : undefined;
+    const legacyToolboxesStatePaths = !this.config.toolboxesStatePath
+      ? [
+          path.join(this.storage.stateDir, 'toolboxes.json'),
+          path.join(this.hostDshHome, 'nanocell-toolboxes.json'),
+        ]
+      : undefined;
+    this.persistedToolboxOverrides = this.toolboxesStatePath
+      ? loadPersistedToolboxStates(this.toolboxesStatePath, legacyToolboxesStatePaths)
+      : {};
+
+    this.skillPlugins =
+      this.config.skills.length > 0
+        ? [createSkillsPlugin(this.config.skills, { baseDir: this.configFileDir ?? this.config.cwd })]
+        : [];
+
+    this.discoveredToolboxes = this.runToolboxScan();
+    const { toolboxPlugins, toolboxNames } = buildActiveToolboxPlugins(
+      this.config,
+      this.discoveredToolboxes,
+      this.configFileDir
+    );
+    this.configuredToolboxes = Object.freeze(toolboxNames);
+    const plugins: HarnessCellPluginInput[] = [...this.skillPlugins, ...toolboxPlugins];
+
+    const hardDenyPaths: string[] = [
+      ...this.config.hardDenyHostPaths,
+      this.storage.configDir,
+      this.storage.dataDir,
+      this.storage.stateDir,
+      this.storage.cacheDir,
+    ];
     if (dshHomeDir) {
       for (const rel of this.config.dshHomeDenySubpaths) {
         hardDenyPaths.push(path.join(dshHomeDir, rel));
@@ -167,8 +292,15 @@ export class NanocellService extends Service {
     });
 
     const disabledWasm = disabledWasmFromConfig(this.config.wasm);
-    if (this.config.useNative && disabledWasm.length > 0) {
-      configureSharedNativeEngine({ disabledWasm });
+    const nextEngineOpts = {
+      aotCacheDir: getNanocellAotCacheDir(this.storage),
+      ...(disabledWasm.length > 0 ? { disabledWasm } : {}),
+    };
+    const prevEngineOpts = getSharedNativeEngineOptions();
+    if (JSON.stringify(prevEngineOpts) !== JSON.stringify(nextEngineOpts)) {
+      this.prevSharedEngineOpts = prevEngineOpts;
+      this.appliedSharedEngineOpts = nextEngineOpts;
+      configureSharedNativeEngine(nextEngineOpts);
     }
 
     this.manager = new HarnessCellManager({
@@ -176,6 +308,11 @@ export class NanocellService extends Service {
       dshHomeMode: this.config.dshHomeMode,
       dshHomeDenySubpaths: this.config.dshHomeDenySubpaths,
       extraMounts: this.config.extraMounts,
+      plugins,
+      os: this.effectiveOsConfig,
+      storage: this.storage,
+      timezone: this.config.timezone,
+      env: this.config.env,
       workspaceSync: this.config.workspaceSync,
       isolation: this.config.isolation,
       agentHome: this.config.agentHome,
@@ -188,7 +325,6 @@ export class NanocellService extends Service {
       mountHostRoot: this.config.browseHostRoot,
       hostRootDir: this.config.hostRootDir,
       mirrorSymlinks: this.config.mirrorSymlinks,
-      useNative: this.config.useNative,
       maxOutputBytes: this.config.maxOutputBytes,
     });
 
@@ -196,22 +332,26 @@ export class NanocellService extends Service {
     this.ctx.effect(
       () =>
         this.accessGrants.subscribe((snap) => {
+          this.accessGrantsRevision += 1;
           this.ctx.emit(NANOCELL_ACCESS_CHANGED_EVENT, snap);
         }),
       'nanocell:access-events'
     );
 
     // WASI component hot reload: DSH HMR emits `hmr/change` for watched non-module
-    // files (the dev hmr row includes `packages/toolbox/wasm`). Reset the
-    // process-wide shared engine so the next command re-reads the rebuilt component,
-    // without disposing cells or interrupting executions already in flight.
+    // files (the dev hmr row watches `packages/toolbox*/wasm`). Reset the process-wide
+    // shared engine and reload isolated per-cell engines so the next command re-reads
+    // the rebuilt component without disposing cells or interrupting in-flight runs.
     this.ctx.on('hmr/change', (url) => {
-      void applyWasmHmrChange(url).catch((error) => {
+      void applyWasmHmrChange(
+        url,
+        this.listCells().map(({ cell }) => cell)
+      ).catch((error) => {
         this.ctx.logger.warn('nanocell: failed to reload rebuilt WASM component: %s', error);
       });
     });
 
-    // Register authenticated owner-only RPC channel whenever BOTH DSH `connection`
+    // Register authenticated owner-only RPC channels whenever BOTH DSH `connection`
     // and `webServer` services are active (`connection.rpc.handle` registers a route
     // on `owner.get('webServer')`, matching `@deepseek-ai/dsh-timeline`).
     this.ctx.inject(['connection', 'webServer'], (scope) => {
@@ -219,12 +359,19 @@ export class NanocellService extends Service {
         (scope as unknown as { connection?: ConnectionLike }).connection ??
         (scope.get('connection') as ConnectionLike | undefined);
       if (!conn?.rpc?.handle) return;
-      const disposer = conn.rpc.handle(
+      const accessDisposer = conn.rpc.handle(
         NANOCELL_ACCESS_CHANNEL,
         async (method, payload, _signal, peer) => this.handleAccessRpc(method, payload, peer)
       );
-      if (typeof disposer === 'function') {
-        scope.effect(() => disposer, 'nanocell:access-rpc');
+      if (typeof accessDisposer === 'function') {
+        scope.effect(() => accessDisposer, 'nanocell:access-rpc');
+      }
+      const toolboxesDisposer = conn.rpc.handle(
+        NANOCELL_TOOLBOXES_CHANNEL,
+        async (method, payload, _signal, peer) => this.handleToolboxesRpc(method, payload, peer)
+      );
+      if (typeof toolboxesDisposer === 'function') {
+        scope.effect(() => toolboxesDisposer, 'nanocell:toolboxes-rpc');
       }
     });
 
@@ -240,6 +387,239 @@ export class NanocellService extends Service {
   /** Optional `ctx.sandboxPolicy` service if loaded in the Cordis app. */
   get sandboxPolicyService(): SandboxPolicyService | undefined {
     return this.ctx.get('sandboxPolicy') as SandboxPolicyService | undefined;
+  }
+
+  /** Whether OS Sandbox fallback is enabled by config. */
+  get osSandboxEnabled(): boolean {
+    return this.effectiveOsConfig !== false;
+  }
+
+  /** Whether OS Sandbox fallback is both enabled and backed by an available driver/package on this host. */
+  get osSandboxAvailable(): boolean {
+    if (this.effectiveOsConfig === false) return false;
+    const backend =
+      typeof this.effectiveOsConfig === 'object' && 'backend' in this.effectiveOsConfig
+        ? (this.effectiveOsConfig.backend ?? 'auto')
+        : 'auto';
+    return resolveOsSandboxBackend(backend) !== null;
+  }
+
+  /** Return loaded plugin snapshots from the first active cell (if materialized). */
+  listLoadedPlugins(): LoadedPluginInfo[] {
+    const first = this.listCells()[0]?.cell;
+    return first ? first.plugins.list() : [];
+  }
+
+  /** Return currently discovered WASI 0.3 ToolPacks with bilingual metadata & toggle states. */
+  listScannedToolboxes(): ScannedToolboxInfo[] {
+    return this.discoveredToolboxes.map((r) => r.info);
+  }
+
+  /** Build the RPC/event snapshot payload for discovered WASI 0.3 ToolPacks. */
+  getToolboxesSnapshot(): ToolboxesListPayload {
+    return {
+      toolboxes: this.listScannedToolboxes(),
+      scannedAt: this.toolboxesScannedAt,
+      ...(this.toolboxesStatePath ? { persistedPath: this.toolboxesStatePath } : {}),
+    };
+  }
+
+  /** Force a fresh scan of installed packages and local ToolPack directories. */
+  rescanToolboxes(): ToolboxesListPayload {
+    this.assertActive();
+    this.discoveredToolboxes = this.runToolboxScan();
+    const { toolboxPlugins, toolboxNames } = buildActiveToolboxPlugins(
+      this.config,
+      this.discoveredToolboxes,
+      this.configFileDir
+    );
+    this.configuredToolboxes = Object.freeze(toolboxNames);
+    this.manager.setPlugins([...this.skillPlugins, ...toolboxPlugins]);
+    const payload = this.getToolboxesSnapshot();
+    this.ctx.emit(NANOCELL_TOOLBOXES_CHANGED_EVENT, payload);
+    return payload;
+  }
+
+  /**
+   * Toggle a discovered WASI 0.3 ToolPack on or off (and optionally switch its preset),
+   * persisting the choice and reconfiguring all active cells live without restarting DSH.
+   */
+  setToolboxEnabled(
+    idOrKey: string,
+    enabled: boolean,
+    preset?: string
+  ): { toolbox: ScannedToolboxInfo; toolboxes: readonly ScannedToolboxInfo[] } {
+    this.assertActive();
+    const findRecord = () =>
+      this.discoveredToolboxes.find(
+        (r) => r.info.id === idOrKey || r.info.key === idOrKey || r.info.name === idOrKey
+      );
+    let record = findRecord();
+    if (!record) {
+      this.discoveredToolboxes = this.runToolboxScan();
+      record = findRecord();
+    }
+    if (!record) {
+      throw new Error(`WASI ToolPack '${idOrKey}' not found`);
+    }
+
+    const normalizedPreset =
+      typeof preset === 'string' && preset.trim().length > 0 ? preset.trim() : undefined;
+    if (normalizedPreset && !record.manifest.presets[normalizedPreset]) {
+      throw new Error(
+        `Unknown preset '${normalizedPreset}' for ToolPack '${record.info.id}' (available: ${record.info.presets.join(', ') || 'none'})`
+      );
+    }
+
+    const effectivePreset = normalizedPreset ?? record.info.activePreset;
+    if (enabled) {
+      const requiredIds = effectivePreset ? new Set(record.manifest.presets[effectivePreset]) : null;
+      const missingForSelection = record.info.components
+        .filter((c) => (!requiredIds || requiredIds.has(c.id)) && !c.present)
+        .map((c) => c.id);
+      if (missingForSelection.length > 0) {
+        throw new Error(
+          `ToolPack '${record.info.id}' is missing WASM binaries for components: ${missingForSelection.join(', ')}`
+        );
+      }
+    }
+
+    const prevOverride = this.persistedToolboxOverrides[record.info.id];
+    const nextOverride: PersistedToolboxEntry = {
+      enabled,
+      ...(effectivePreset !== undefined ? { preset: effectivePreset } : {}),
+      source: record.info.source,
+    };
+    this.persistedToolboxOverrides[record.info.id] = nextOverride;
+
+    try {
+      const rescanned = this.runToolboxScan();
+      const { toolboxPlugins, toolboxNames } = buildActiveToolboxPlugins(
+        this.config,
+        rescanned,
+        this.configFileDir
+      );
+
+      // Apply live to all active cells BEFORE committing persisted state so failures roll back cleanly
+      for (const { cell } of this.listCells()) {
+        cell.reconfigureToolboxes(toolboxPlugins);
+      }
+
+      this.discoveredToolboxes = rescanned;
+      this.configuredToolboxes = Object.freeze(toolboxNames);
+      this.manager.setPlugins([...this.skillPlugins, ...toolboxPlugins]);
+
+      if (this.toolboxesStatePath) {
+        savePersistedToolboxStates(this.toolboxesStatePath, this.persistedToolboxOverrides);
+      }
+    } catch (err) {
+      if (prevOverride === undefined) {
+        delete this.persistedToolboxOverrides[record.info.id];
+      } else {
+        this.persistedToolboxOverrides[record.info.id] = prevOverride;
+      }
+      throw err;
+    }
+
+    const payload = this.getToolboxesSnapshot();
+    this.ctx.emit(NANOCELL_TOOLBOXES_CHANGED_EVENT, payload);
+    const updated =
+      payload.toolboxes.find((t) => t.id === record!.info.id) ?? record.info;
+    return {
+      toolbox: updated,
+      toolboxes: payload.toolboxes,
+    };
+  }
+
+  /**
+   * Handle authenticated owner RPC requests for `/nanocell-toolboxes` (`list` / `rescan` / `set-enabled`).
+   */
+  async handleToolboxesRpc(
+    method: string,
+    payload: unknown,
+    peer?: RpcPeerLike
+  ): Promise<AccessRpcResult> {
+    if (peer?.principal?.kind !== undefined && peer.principal.kind !== 'owner') {
+      return {
+        ok: false,
+        error: {
+          code: 'nanocell/forbidden',
+          message: 'ToolPack management requires owner access.',
+          details: {},
+        },
+      };
+    }
+
+    if (method === NANOCELL_TOOLBOXES_LIST) {
+      return {
+        ok: true,
+        value: this.getToolboxesSnapshot(),
+      };
+    }
+
+    if (method === NANOCELL_TOOLBOXES_RESCAN) {
+      return {
+        ok: true,
+        value: this.rescanToolboxes(),
+      };
+    }
+
+    if (method === NANOCELL_TOOLBOXES_SET_ENABLED) {
+      const params = payload as Partial<ToolboxSetEnabledParams> | undefined;
+      if (
+        !params ||
+        typeof params.id !== 'string' ||
+        !params.id.trim() ||
+        typeof params.enabled !== 'boolean'
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'nanocell/invalid-params',
+            message: 'set-enabled requires { id: string, enabled: boolean, preset?: string }',
+            details: {},
+          },
+        };
+      }
+      try {
+        const res = this.setToolboxEnabled(params.id, params.enabled, params.preset);
+        return { ok: true, value: res };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const code = message.includes('not found')
+          ? 'nanocell/not-found'
+          : message.includes('missing WASM')
+            ? 'nanocell/toolbox-unavailable'
+            : 'nanocell/toolbox-error';
+        return {
+          ok: false,
+          error: { code, message, details: {} },
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: 'nanocell/unknown-method',
+        message: `Unknown toolboxes RPC method '${method}'`,
+        details: {},
+      },
+    };
+  }
+
+  private runToolboxScan(): DiscoveredToolboxRecord[] {
+    this.toolboxesScannedAt = Date.now();
+    return scanWasiToolboxes({
+      dshPackageDir: DSH_PLUGIN_PKG_DIR,
+      cwd: this.config.cwd,
+      storage: this.storage,
+      dshHomeDir: this.hostDshHome,
+      configDir: this.configFileDir,
+      configuredToolboxes: this.config.toolboxes,
+      persistedOverrides: this.persistedToolboxOverrides,
+      extraScanDirs: this.config.toolboxScanDirs,
+    });
   }
 
   /** Deployment default sandbox mode (delegates to `ctx.sandboxPolicy` when present). */
@@ -343,13 +723,19 @@ export class NanocellService extends Service {
 
       const canonicalWs = this.canonicalizeHostPath(workspaceRoot);
       const wsPosix = toPosixHostPath(canonicalWs);
-      if (!isSubpathOrEqual(lookupPosix, wsPosix)) continue;
-
-      if (!fs.existsSync(canonicalWs)) continue;
-      try {
-        if (!fs.statSync(canonicalWs).isDirectory()) continue;
-      } catch {
-        continue;
+      const candidateRoots: Array<{ dir: string; posix: string; isPrimary: boolean }> = [
+        { dir: canonicalWs, posix: wsPosix, isPrimary: true },
+      ];
+      if (policy?.additionalWritableRoots) {
+        for (const extraRoot of policy.additionalWritableRoots) {
+          if (!extraRoot || !path.isAbsolute(extraRoot)) continue;
+          const canonicalExtra = this.canonicalizeHostPath(extraRoot);
+          candidateRoots.push({
+            dir: canonicalExtra,
+            posix: toPosixHostPath(canonicalExtra),
+            isPrimary: false,
+          });
+        }
       }
 
       const effectivePolicy: SandboxExecutionPolicy = policy ?? {
@@ -358,8 +744,21 @@ export class NanocellService extends Service {
         ...(session.id ? { sessionId: session.id as never } : {}),
       };
 
-      if (!best || wsPosix.length >= best.workspacePosix.length) {
-        best = { policy: effectivePolicy, workspacePosix: wsPosix };
+      for (const candidate of candidateRoots) {
+        if (!isSubpathOrEqual(lookupPosix, candidate.posix)) continue;
+        if (!fs.existsSync(candidate.dir)) continue;
+        try {
+          if (!fs.statSync(candidate.dir).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+        if (
+          !best ||
+          candidate.posix.length > best.workspacePosix.length ||
+          (candidate.posix.length === best.workspacePosix.length && candidate.isPrimary)
+        ) {
+          best = { policy: effectivePolicy, workspacePosix: candidate.posix };
+        }
       }
     }
 
@@ -378,11 +777,17 @@ export class NanocellService extends Service {
     const cell = this.manager.getOrCreate({
       workspaceDir: resolved.workspaceRoot,
       sessionId: resolved.sessionId ? String(resolved.sessionId) : undefined,
-      additionalWritableRoots: resolved.additionalWritableRoots,
     });
     if (sessionKey !== DEFAULT_SESSION_KEY || !this.sessionIdByCell.has(cell)) {
       this.sessionIdByCell.set(cell, sessionKey);
     }
+
+    // Synchronize workspace additional directories (e.g. DSH multi-directory workspace environments)
+    this.syncPolicyAdditionalRoots(cell, resolved);
+
+    // Mount DSH's spillStore root read-only (when present) so DSH's own spilled tool outputs
+    // can be read and grepped inside the sandbox without triggering host-access prompts.
+    this.ensureSpillStoreMounted(cell);
 
     // Ensure any active session write grants are mounted as CoW overlays on this cell
     for (const grant of this.accessGrants.listGrants(sessionKey)) {
@@ -396,6 +801,57 @@ export class NanocellService extends Service {
     }
 
     return { id: this.ensureCellId(cell), cell };
+  }
+
+  /**
+   * Resolve DSH's `ctx.spillStore.root` directory when `mountSpillStore` is enabled.
+   * Returns the lexical absolute path (preserving OS symlink spelling such as macOS
+   * `/var/folders/...` so `MountLayout` mirrors both raw and canonical `/private/var/...` paths).
+   */
+  getSpillStoreRoot(): string | undefined {
+    if (!this.config.mountSpillStore) return undefined;
+    const spillStore = this.ctx.get('spillStore') as { readonly root?: unknown } | undefined;
+    const rawRoot = spillStore?.root;
+    if (typeof rawRoot !== 'string' || !path.isAbsolute(rawRoot)) return undefined;
+    return path.resolve(rawRoot);
+  }
+
+  /** Whether `hostPath` resides inside DSH's read-only `ctx.spillStore.root` directory. */
+  isSpillStorePath(hostPath: string): boolean {
+    const spillRoot = this.getSpillStoreRoot();
+    if (!spillRoot) return false;
+    return isSubpathOrEqual(
+      toPosixHostPath(this.canonicalizeHostPath(hostPath)),
+      toPosixHostPath(this.canonicalizeHostPath(spillRoot))
+    );
+  }
+
+  /**
+   * Ensure DSH's `ctx.spillStore.root` directory is mounted read-only on `cell`
+   * so spilled tool & `run_code` outputs are directly readable/searchable inside the sandbox.
+   */
+  ensureSpillStoreMounted(cell: HarnessCell): string | undefined {
+    const spillRoot = this.getSpillStoreRoot();
+    if (!spillRoot || !directoryExists(spillRoot)) return undefined;
+    try {
+      const entry = cell.ensureHostMount(spillRoot, 'ro');
+      return entry.canonicalGuestPath;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Mount `ctx.spillStore.root` read-only on all currently active cells (e.g. after first spill). */
+  ensureSpillStoreMountedOnActiveCells(): void {
+    const spillRoot = this.getSpillStoreRoot();
+    if (!spillRoot || !directoryExists(spillRoot)) return;
+    for (const { cell } of this.listCells()) {
+      try {
+        cell.ensureHostMount(spillRoot, 'ro');
+      } catch {
+        // ignore disposed cell
+      }
+    }
   }
 
   /** Look up a previously acquired {@link HarnessCell} by its opaque `cellId`. */
@@ -527,13 +983,19 @@ export class NanocellService extends Service {
     );
 
     if (matchedCell) {
+      const policyAdditionalGuests = this.syncPolicyAdditionalRoots(matchedCell, policy);
+      const spillRoot = this.getSpillStoreRoot();
+      const spillRootPosix = spillRoot
+        ? toPosixHostPath(this.canonicalizeHostPath(spillRoot))
+        : undefined;
       for (const entry of matchedCell.layout.list()) {
         if (
           entry.kind === 'extra-host' &&
           entry.hostDir &&
-          grantedDirs.has(toPosixHostPath(entry.hostDir))
+          (grantedDirs.has(toPosixHostPath(entry.hostDir)) ||
+            (spillRootPosix !== undefined && toPosixHostPath(entry.hostDir) === spillRootPosix))
         ) {
-          // Shown as an interactive session grant row instead of a static mount
+          // Session grants render as interactive rows; internal spillStore stays out of the user folder tree
           continue;
         }
         const key = `${entry.kind}:${entry.hostDir ?? entry.canonicalGuestPath}`;
@@ -551,6 +1013,8 @@ export class NanocellService extends Service {
           access = 'rw';
         } else if (entry.kind === 'dsh-home') {
           access = this.config.dshHomeMode === 'cow' ? 'rw' : 'ro';
+        } else if (policyAdditionalGuests.has(entry.canonicalGuestPath)) {
+          access = 'rw';
         } else {
           access = this.isConfiguredCowExtraMount(entry.hostDir) ? 'rw' : 'ro';
         }
@@ -575,6 +1039,25 @@ export class NanocellService extends Service {
       access: policy.mode === 'read-only' ? 'ro' : 'rw',
       editable: false,
     });
+    if (policy.additionalWritableRoots) {
+      const wsPosix = toPosixHostPath(this.canonicalizeHostPath(policy.workspaceRoot));
+      for (const extraRoot of policy.additionalWritableRoots) {
+        if (!directoryExists(extraRoot)) continue;
+        const canonicalExtra = this.canonicalizeHostPath(extraRoot);
+        const extraPosix = toPosixHostPath(canonicalExtra);
+        if (isSubpathOrEqual(extraPosix, wsPosix)) continue;
+        const key = `extra-host:${canonicalExtra}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          kind: 'extra-host',
+          hostDir: canonicalExtra,
+          guestPath: joinPath(this.config.hostPrefix, extraPosix),
+          access: policy.mode === 'read-only' ? 'ro' : 'rw',
+          editable: false,
+        });
+      }
+    }
     if (this.config.mountDshHome) {
       const dshHome = resolveDshHome(this.config.dshHome);
       if (fs.existsSync(dshHome)) {
@@ -737,12 +1220,153 @@ export class NanocellService extends Service {
       };
     }
 
+    if (method === NANOCELL_ACCESS_LIST_DIRS) {
+      const params = payload as Partial<AccessListDirsParams> | undefined;
+      if (!params || typeof params.dir !== 'string' || params.dir.trim().length === 0) {
+        return {
+          ok: false,
+          error: {
+            code: 'nanocell/invalid-params',
+            message: 'list-dirs requires { dir: string, includeHidden?: boolean }',
+            details: {},
+          },
+        };
+      }
+      return this.listHostSubdirs(params.dir, {
+        includeHidden: params.includeHidden === true,
+      });
+    }
+
     return {
       ok: false,
       error: {
         code: 'nanocell/unknown-method',
         message: `Unknown access RPC method '${method}'`,
         details: {},
+      },
+    };
+  }
+
+  /**
+   * Enumerate direct host subdirectories for interactive folder-tree expansion in the
+   * Host Access panel. Rejects hard-denied paths and marks hard-denied child directories.
+   */
+  listHostSubdirs(
+    rawDir: string,
+    opts?: { includeHidden?: boolean; maxEntries?: number }
+  ): AccessRpcResult<AccessListDirsPayload> {
+    const trimmed = rawDir.trim();
+    const expanded =
+      trimmed === '~'
+        ? os.homedir()
+        : trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+          ? path.join(os.homedir(), trimmed.slice(2))
+          : trimmed;
+
+    if (!path.isAbsolute(expanded)) {
+      return {
+        ok: false,
+        error: {
+          code: 'nanocell/invalid-params',
+          message: `Directory path must be absolute: '${rawDir}'`,
+          details: {},
+        },
+      };
+    }
+
+    const canonical = this.canonicalizeHostPath(expanded);
+    if (this.accessGrants.isHardDenied(canonical)) {
+      return {
+        ok: false,
+        error: {
+          code: 'nanocell/hard-denied',
+          message: `Path '${canonical}' is hard-denied by sandbox policy`,
+          details: {},
+        },
+      };
+    }
+
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(canonical);
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: 'nanocell/not-found',
+          message: `Directory not found: '${canonical}'`,
+          details: {},
+        },
+      };
+    }
+    if (!st.isDirectory()) {
+      return {
+        ok: false,
+        error: {
+          code: 'nanocell/not-directory',
+          message: `Path is not a directory: '${canonical}'`,
+          details: {},
+        },
+      };
+    }
+
+    const includeHidden = opts?.includeHidden === true;
+    const maxEntries = Math.max(1, opts?.maxEntries ?? 200);
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(canonical, { withFileTypes: true });
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          code: 'nanocell/io-error',
+          message: err instanceof Error ? err.message : String(err),
+          details: {},
+        },
+      };
+    }
+
+    const subdirNames: string[] = [];
+    for (const dirent of dirents) {
+      if (!includeHidden && dirent.name.startsWith('.')) continue;
+      const childPath = path.join(canonical, dirent.name);
+      if (dirent.isDirectory()) {
+        subdirNames.push(dirent.name);
+      } else if (dirent.isSymbolicLink()) {
+        try {
+          if (fs.statSync(childPath).isDirectory()) {
+            subdirNames.push(dirent.name);
+          }
+        } catch {
+          // Ignore broken symlink
+        }
+      }
+    }
+
+    subdirNames.sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })
+    );
+    const truncated = subdirNames.length > maxEntries;
+    const visibleNames = truncated ? subdirNames.slice(0, maxEntries) : subdirNames;
+
+    const entries: HostSubdirEntry[] = visibleNames.map((name) => {
+      const childPath = path.join(canonical, name);
+      const denied = this.accessGrants.isHardDenied(childPath);
+      const hasChildren = denied ? false : hasVisibleSubdirectory(childPath, includeHidden);
+      return {
+        name,
+        path: childPath,
+        hasChildren,
+        ...(denied ? { denied: true } : {}),
+      };
+    });
+
+    return {
+      ok: true,
+      value: {
+        dir: canonical,
+        entries,
+        truncated,
       },
     };
   }
@@ -763,20 +1387,25 @@ export class NanocellService extends Service {
       cell.ensureWritableForFullAccess();
     }
 
-    const mountAccess = new Map<string, MountAccessLevel>();
     const sessionKey = this.sessionKeyOf(policy);
-    const activeGrants = this.accessGrants.listGrants(sessionKey);
 
-    // Ensure any additional writable roots exist on host before granting rw
-    const extraWritableGuests = new Set<string>();
-    if (policy.mode === 'workspace-write' && policy.additionalWritableRoots) {
-      for (const extraRoot of policy.additionalWritableRoots) {
-        if (fs.existsSync(extraRoot) && fs.statSync(extraRoot).isDirectory()) {
-          const entry = cell.ensureHostMount(extraRoot, 'cow');
-          extraWritableGuests.add(entry.canonicalGuestPath);
-        }
-      }
+    // Synchronize workspace additional directories (e.g. DSH multi-directory workspace environments):
+    // readable under read-only, writable (CoW) under workspace-write / danger-full-access,
+    // and cleanly unmounted if removed from the workspace's environment mid-session.
+    const extraPolicyGuests = this.syncPolicyAdditionalRoots(cell, policy);
+    this.ensureSpillStoreMounted(cell);
+    const extraPolicyKey =
+      extraPolicyGuests.size > 0 ? Array.from(extraPolicyGuests).sort().join('\0') : '';
+    const cacheKey = `${policy.mode}|${sessionKey}|${cell.layout.revision}|${this.accessGrantsRevision}|${extraPolicyKey}`;
+    const cached = this.policyCacheByCell.get(cell);
+    if (cached && cached.key === cacheKey) {
+      return onAudit ? { ...cached.policy, onAudit } : cached.policy;
     }
+
+    const mountAccess = new Map<string, MountAccessLevel>();
+    const activeGrants = this.accessGrants.listGrants(sessionKey);
+    const extraWritableGuests =
+      policy.mode === 'workspace-write' ? extraPolicyGuests : new Set<string>();
 
     // Track session-granted write directories so their CoW extra mounts receive `'rw'`
     const grantedWriteHostDirs = new Set<string>();
@@ -802,6 +1431,13 @@ export class NanocellService extends Service {
       for (const grant of activeGrants) {
         const grantedLevel: MountAccessLevel =
           grant.access === 'write' && policy.mode !== 'read-only' ? 'rw' : 'ro';
+        const canonicalGuest = cell.paths.fromHostPath(grant.grantDir);
+        if (canonicalGuest) {
+          extraRules.push({
+            prefix: canonicalGuest,
+            access: grantedLevel,
+          });
+        }
         for (const posixDir of this.expandHostPathVariants(grant.grantDir)) {
           extraRules.push({
             prefix: joinPath(cell.layout.hostPrefix, posixDir),
@@ -823,13 +1459,14 @@ export class NanocellService extends Service {
       }
     }
 
-    return buildMirroredPolicy(cell.layout, {
+    const builtBase = buildMirroredPolicy(cell.layout, {
       defaultAccess: policy.mode === 'danger-full-access' ? 'rw' : 'ro',
       mountAccess,
       extraRules,
       skipDenySubpaths: policy.mode === 'danger-full-access',
-      onAudit,
     });
+    this.policyCacheByCell.set(cell, { key: cacheKey, policy: builtBase });
+    return onAudit ? { ...builtBase, onAudit } : builtBase;
   }
 
   /**
@@ -894,6 +1531,44 @@ export class NanocellService extends Service {
     };
   }
 
+  /**
+   * Record structured execution timing metrics into a bounded in-memory ring buffer,
+   * emit `nanocell/exec-timing` on the Cordis event bus, and log a concise diagnostic line.
+   */
+  recordExecTiming(event: NanocellExecTimingEvent): void {
+    const MAX_RECENT_TIMINGS = 100;
+    this.recentTimings.push(event);
+    if (this.recentTimings.length > MAX_RECENT_TIMINGS) {
+      this.recentTimings.splice(0, this.recentTimings.length - MAX_RECENT_TIMINGS);
+    }
+
+    const runtimeLabel = event.escalatedFrom
+      ? `${event.runtime}(from=${event.escalatedFrom}${event.escalateAtMs !== undefined ? `@${Math.round(event.escalateAtMs)}ms` : ''})`
+      : event.runtime;
+    const syncPart = event.syncMs !== undefined ? ` sync=${Math.round(event.syncMs)}ms` : '';
+    const exitPart = event.exitCode !== null ? ` exit=${event.exitCode}` : '';
+    const line =
+      `nanocell[${event.kind}] status=${event.status} runtime=${runtimeLabel} ` +
+      `total=${Math.round(event.totalMs)}ms${syncPart}${exitPart} ` +
+      `out=${event.stdoutBytes}B err=${event.stderrBytes}B cwd=${event.cwd} ` +
+      `cmd=${JSON.stringify(event.commandPreview)}`;
+
+    if (event.totalMs >= 2000 || event.status === 'timeout' || event.status === 'error') {
+      this.ctx.logger.warn(line);
+    } else {
+      this.ctx.logger.info(line);
+    }
+
+    if (!this.disposed) {
+      this.ctx.emit(NANOCELL_EXEC_TIMING_EVENT, event);
+    }
+  }
+
+  /** Return recent shell & PTC execution timing records (oldest first, up to 100 entries). */
+  listRecentTimings(): readonly NanocellExecTimingEvent[] {
+    return [...this.recentTimings];
+  }
+
   /** Kill all active executions, revoke/cancel access requests, unmount every layer, and close every cell. */
   async dispose(): Promise<void> {
     if (this.disposed) return;
@@ -925,6 +1600,14 @@ export class NanocellService extends Service {
 
     this.cellsById.clear();
     await this.manager.disposeAll();
+
+    if (
+      this.appliedSharedEngineOpts &&
+      JSON.stringify(getSharedNativeEngineOptions()) ===
+        JSON.stringify(this.appliedSharedEngineOpts)
+    ) {
+      configureSharedNativeEngine(this.prevSharedEngineOpts ?? {});
+    }
   }
 
   private syncDshWritableRoot(sessionId: string, grantDir: string, writable: boolean): void {
@@ -996,6 +1679,94 @@ export class NanocellService extends Service {
         // ignore
       }
     }
+  }
+
+  /**
+   * Whether `hostPath` falls under any directory listed in `policy.additionalWritableRoots`
+   * (e.g. secondary directories of a DSH multi-directory workspace environment).
+   */
+  isPolicyAdditionalRoot(
+    policy: SandboxExecutionPolicy | undefined,
+    hostPath: string
+  ): boolean {
+    const roots = policy?.additionalWritableRoots;
+    if (!roots || roots.length === 0) return false;
+    const targetPosix = toPosixHostPath(this.canonicalizeHostPath(hostPath));
+    for (const root of roots) {
+      if (!root) continue;
+      const rootPosix = toPosixHostPath(this.canonicalizeHostPath(root));
+      if (isSubpathOrEqual(targetPosix, rootPosix)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isConfiguredExtraMount(hostDir?: string): boolean {
+    if (!hostDir) return false;
+    const target = toPosixHostPath(this.canonicalizeHostPath(hostDir));
+    return this.config.extraMounts.some(
+      (m) => toPosixHostPath(this.canonicalizeHostPath(m.hostDir)) === target
+    );
+  }
+
+  /**
+   * Synchronize `policy.additionalWritableRoots` (including DSH v0.4 multi-directory workspace
+   * environments registered through `sandboxPolicy.registerWritableRoot`) onto `cell`:
+   * - Mounts each existing extra directory (`'ro'` under `read-only`, `'cow'` otherwise)
+   * - Unmounts previously mounted dynamic policy directories when they are removed from the
+   *   workspace environment, unless kept alive by a static `extraMounts` entry or session grant.
+   */
+  private syncPolicyAdditionalRoots(
+    cell: HarnessCell,
+    policy: SandboxExecutionPolicy
+  ): Set<string> {
+    const activeGuests = new Set<string>();
+    const desiredDirs = new Set<string>();
+    const wsPosix = toPosixHostPath(this.canonicalizeHostPath(cell.workspaceHostDir));
+    const dshHomeHostDir = cell.layout.getByKind('dsh-home')[0]?.hostDir;
+    const dshPosix = dshHomeHostDir
+      ? toPosixHostPath(this.canonicalizeHostPath(dshHomeHostDir))
+      : undefined;
+    const mountMode: HostMountMode = policy.mode === 'read-only' ? 'ro' : 'cow';
+
+    if (policy.additionalWritableRoots) {
+      for (const extraRoot of policy.additionalWritableRoots) {
+        if (!extraRoot || !directoryExists(extraRoot)) continue;
+        const canonicalExtra = this.canonicalizeHostPath(extraRoot);
+        const extraPosix = toPosixHostPath(canonicalExtra);
+        if (isSubpathOrEqual(extraPosix, wsPosix)) continue;
+        if (dshPosix && isSubpathOrEqual(extraPosix, dshPosix)) continue;
+        const entry = cell.ensureHostMount(extraRoot, mountMode);
+        activeGuests.add(entry.canonicalGuestPath);
+        desiredDirs.add(canonicalExtra);
+      }
+    }
+
+    const prevDirs = this.policyExtraRootsByCell.get(cell);
+    if (prevDirs && prevDirs.size > 0) {
+      const sessionKey = this.sessionKeyOf(policy);
+      const grantedWriteDirs = new Set(
+        this.accessGrants
+          .listGrants(sessionKey)
+          .filter((g) => g.access === 'write')
+          .map((g) => toPosixHostPath(this.canonicalizeHostPath(g.grantDir)))
+      );
+      for (const oldDir of prevDirs) {
+        if (desiredDirs.has(oldDir)) continue;
+        if (this.isConfiguredExtraMount(oldDir)) continue;
+        const oldPosix = toPosixHostPath(oldDir);
+        if (grantedWriteDirs.has(oldPosix)) continue;
+        try {
+          cell.unmountExtraHostDir(oldDir);
+        } catch {
+          // ignore if already unmounted
+        }
+      }
+    }
+
+    this.policyExtraRootsByCell.set(cell, desiredDirs);
+    return activeGuests;
   }
 
   private isConfiguredCowExtraMount(hostDir?: string): boolean {
@@ -1084,7 +1855,9 @@ export class NanocellService extends Service {
     }
   }
 
-  private expandHostPathVariants(rawPath: string): string[] {
+  private expandHostPathVariants(rawPath: string): readonly string[] {
+    const cached = this.hostPathVariantsCache.get(rawPath);
+    if (cached) return cached;
     const out = new Set<string>();
     const lexical = path.resolve(rawPath);
     const canonical = this.canonicalizeHostPath(lexical);
@@ -1102,7 +1875,12 @@ export class NanocellService extends Service {
         // ignore
       }
     }
-    return Array.from(out);
+    const result = Array.from(out);
+    if (this.hostPathVariantsCache.size >= 512) {
+      this.hostPathVariantsCache.clear();
+    }
+    this.hostPathVariantsCache.set(rawPath, result);
+    return result;
   }
 
   private assertActive(): void {
@@ -1117,6 +1895,35 @@ function directoryExists(dir: string): boolean {
     return fs.statSync(dir).isDirectory();
   } catch {
     return false;
+  }
+}
+
+/** O(1)-best-case check whether `dir` contains at least one direct visible subdirectory. */
+function hasVisibleSubdirectory(dir: string, includeHidden: boolean): boolean {
+  let handle: fs.Dir | undefined;
+  try {
+    handle = fs.opendirSync(dir);
+    let entry: fs.Dirent | null;
+    while ((entry = handle.readSync()) !== null) {
+      if (!includeHidden && entry.name.startsWith('.')) continue;
+      if (entry.isDirectory()) return true;
+      if (entry.isSymbolicLink()) {
+        try {
+          if (fs.statSync(path.join(dir, entry.name)).isDirectory()) return true;
+        } catch {
+          // Ignore broken symlink
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    try {
+      handle?.closeSync();
+    } catch {
+      // Ignore close error
+    }
   }
 }
 
@@ -1202,4 +2009,162 @@ function buildEffectiveExtraMounts(
   }
 
   return mounts;
+}
+
+const DSH_PLUGIN_PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function loadOptionalNanocellConfig(
+  config: ResolvedNanocellPluginConfig,
+  storage: NanocellStoragePaths
+): NanocellConfigFile | undefined {
+  if (!config.configFile) return undefined;
+  const explicit = typeof config.configFile === 'string' ? config.configFile : undefined;
+  const configPath = resolveNanocellConfigPath(explicit, config.cwd, { storage });
+  if (!configPath) return undefined;
+  return loadNanocellConfig(configPath);
+}
+
+function mergeConfigWithFile(
+  resolved: ResolvedNanocellPluginConfig,
+  raw: NanocellPluginConfig,
+  fileCfg: NanocellConfigFile | undefined
+): ResolvedNanocellPluginConfig {
+  if (!fileCfg) return resolved;
+
+  const mergedToolboxes: Record<string, boolean | NanocellToolboxPluginConfig> = {};
+  for (const [key, entry] of Object.entries(fileCfg.toolboxes)) {
+    mergedToolboxes[key] = {
+      enabled: entry.enabled,
+      source: entry.source,
+      ...(entry.preset !== undefined ? { preset: entry.preset } : {}),
+      ...(entry.include !== undefined ? { include: entry.include } : {}),
+      ...(entry.exclude !== undefined ? { exclude: entry.exclude } : {}),
+      ...(entry.aliases !== undefined ? { aliases: entry.aliases } : {}),
+      ...(entry.verifySha256 !== undefined ? { verifySha256: entry.verifySha256 } : {}),
+      ...(entry.allowOverride !== undefined ? { allowOverride: entry.allowOverride } : {}),
+    };
+  }
+  for (const [key, entry] of Object.entries(resolved.toolboxes)) {
+    mergedToolboxes[key] = entry;
+  }
+
+  const fileSkills: Array<string | NanocellSkillMountConfig> = fileCfg.skills.map((s) => ({
+    ...(s.hostDir !== undefined ? { hostDir: s.hostDir } : {}),
+    ...(s.guestPath !== undefined ? { guestPath: s.guestPath } : {}),
+    ...(s.mode !== undefined ? { mode: s.mode } : {}),
+    ...(s.strict !== undefined ? { strict: s.strict } : {}),
+  }));
+
+  const mergedOs =
+    raw.os !== undefined
+      ? resolved.os
+      : fileCfg.os !== undefined
+        ? fileCfg.os.enabled === false
+          ? false
+          : {
+              ...(fileCfg.os.enabled !== undefined ? { enabled: fileCfg.os.enabled } : {}),
+              ...(fileCfg.os.backend !== undefined ? { backend: fileCfg.os.backend } : {}),
+              ...(fileCfg.os.distro !== undefined ? { distro: fileCfg.os.distro } : {}),
+              ...(fileCfg.os.distroCacheDir !== undefined
+                ? { distroCacheDir: fileCfg.os.distroCacheDir }
+                : {}),
+              ...(fileCfg.os.network !== undefined ? { network: fileCfg.os.network } : {}),
+              ...(fileCfg.os.persist !== undefined ? { persist: fileCfg.os.persist } : {}),
+              ...(fileCfg.os.memoryMiB !== undefined ? { memoryMiB: fileCfg.os.memoryMiB } : {}),
+            }
+        : resolved.os;
+
+  const mergedEnv =
+    fileCfg.env || resolved.env ? { ...(fileCfg.env ?? {}), ...(resolved.env ?? {}) } : undefined;
+
+  const mergedStorage = mergeNanocellStorageInputs(fileCfg.storage, resolved.storage);
+
+  return {
+    ...resolved,
+    ...(mergedStorage !== undefined ? { storage: mergedStorage } : {}),
+    timezone: raw.timezone ?? fileCfg.timezone ?? resolved.timezone,
+    env: mergedEnv,
+    os: mergedOs,
+    skills: [...fileSkills, ...resolved.skills],
+    toolboxes: mergedToolboxes,
+  };
+}
+
+function isLikelyPathSource(source: string): boolean {
+  return (
+    source.startsWith('.') ||
+    source.startsWith('/') ||
+    source.startsWith('~') ||
+    path.isAbsolute(source)
+  );
+}
+
+function pickToolboxResolveDir(source: string, fallbackBaseDir: string): string {
+  if (isLikelyPathSource(source)) {
+    return fallbackBaseDir;
+  }
+  // Prefer resolving installed optionalDependencies (e.g. `@nanocell/toolbox-office`) from
+  // `@nanocell/dsh-nanocell`'s own package directory first, falling back to `fallbackBaseDir`.
+  try {
+    resolveToolboxManifestPath(source, DSH_PLUGIN_PKG_DIR);
+    return DSH_PLUGIN_PKG_DIR;
+  } catch {
+    return fallbackBaseDir;
+  }
+}
+
+function buildActiveToolboxPlugins(
+  config: ResolvedNanocellPluginConfig,
+  discovered: readonly DiscoveredToolboxRecord[],
+  configDir?: string
+): { toolboxPlugins: HarnessCellPluginInput[]; toolboxNames: string[] } {
+  const toolboxPlugins: HarnessCellPluginInput[] = [];
+  const toolboxNames: string[] = [];
+  const handledKeys = new Set<string>();
+  const baseDir = configDir ?? config.cwd;
+
+  for (const record of discovered) {
+    handledKeys.add(record.info.key);
+    handledKeys.add(record.info.id);
+    if (!record.info.enabled) continue;
+    const cfg = record.configOptions;
+    toolboxPlugins.push(
+      createToolboxPlugin(record.manifest, {
+        ...(record.info.activePreset !== undefined ? { preset: record.info.activePreset } : {}),
+        ...(cfg?.include !== undefined ? { include: cfg.include } : {}),
+        ...(cfg?.commands !== undefined ? { commands: cfg.commands } : {}),
+        ...(cfg?.exclude !== undefined ? { exclude: cfg.exclude } : {}),
+        ...(cfg?.aliases !== undefined ? { aliases: cfg.aliases } : {}),
+        ...(cfg?.verifySha256 !== undefined ? { verifySha256: cfg.verifySha256 } : {}),
+        ...(cfg?.allowOverride !== undefined ? { allowOverride: cfg.allowOverride } : {}),
+        resolveFromDir: record.resolveFromDir,
+      })
+    );
+    toolboxNames.push(record.info.key);
+  }
+
+  // Fallback for any explicitly configured toolbox entry whose manifest couldn't be pre-scanned
+  // (preserves clear load-time error diagnostics on misconfigured explicit entries).
+  for (const [key, entry] of Object.entries(config.toolboxes)) {
+    if (handledKeys.has(key) || entry === false) continue;
+    const cfg: NanocellToolboxPluginConfig = entry === true ? { enabled: true } : entry;
+    if (cfg.enabled === false) continue;
+    const source = cfg.source?.trim() || `@nanocell/toolbox-${key}`;
+    const resolveFromDir = pickToolboxResolveDir(source, baseDir);
+    toolboxPlugins.push(
+      createToolboxPlugin(source, {
+        ...(cfg.preset !== undefined ? { preset: cfg.preset } : {}),
+        ...(cfg.include !== undefined ? { include: cfg.include } : {}),
+        ...(cfg.commands !== undefined ? { commands: cfg.commands } : {}),
+        ...(cfg.exclude !== undefined ? { exclude: cfg.exclude } : {}),
+        ...(cfg.aliases !== undefined ? { aliases: cfg.aliases } : {}),
+        ...(cfg.verifySha256 !== undefined ? { verifySha256: cfg.verifySha256 } : {}),
+        ...(cfg.allowOverride !== undefined ? { allowOverride: cfg.allowOverride } : {}),
+        resolveFromDir,
+      })
+    );
+    toolboxNames.push(key);
+  }
+
+  return { toolboxPlugins, toolboxNames };
 }

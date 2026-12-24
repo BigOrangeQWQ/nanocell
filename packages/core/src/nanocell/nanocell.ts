@@ -455,6 +455,19 @@ export class Nanocell {
     return true;
   }
 
+  /**
+   * Clear all dynamically registered WASI 0.3 `.wasm` components on this cell, dropping
+   * its isolated Wasmtime engine and reverting to the shared base engine.
+   */
+  resetWasip3(): void {
+    if (this.customNativeEngine) return;
+    this.registeredWasip3Files.length = 0;
+    if (this.isolatedNativeEngine) {
+      this.isolatedNativeEngine = undefined;
+    }
+    this.refreshVirtualBin();
+  }
+
   private getCliCatalogContext() {
     return {
       commandBus: this.commandBus,

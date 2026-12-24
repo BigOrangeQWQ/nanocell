@@ -279,6 +279,18 @@ export class NanocellPluginRegistry<TTarget> {
     return this.get(idOrName) !== undefined;
   }
 
+  /** Remove tracked records matching `kind` (used when dynamically reconfiguring toolbox plugins). */
+  removeByKind(kind: NanocellPluginKind): number {
+    let removed = 0;
+    for (const [id, info] of this.records.entries()) {
+      if (info.kind === kind) {
+        this.records.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   async disposeAll(): Promise<void> {
     const hooks = this.disposers.splice(0).reverse();
     for (const hook of hooks) {

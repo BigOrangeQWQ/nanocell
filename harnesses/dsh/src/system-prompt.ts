@@ -45,9 +45,21 @@ export function buildNanocellPromptSection(svc: NanocellService): string {
   const workspaceGuest = joinPath(cfg.agentHome, 'workspace');
   const lines = [
     '## Nanocell Sandbox',
-    `- Isolated WASI Bash 5 environment. Relative paths, \`~/workspace\`, \`${workspaceGuest}\`, and the host workspace path all refer to the same live workspace.`,
+    `- Core Sandbox (WASI Bash 5 + in-process \`python3\` & \`node\`/\`ts\`/\`tsx\` + pure-Rust CLI tools: \`rg\`/\`grep\`, \`jq\`/\`yq\`/\`tomlq\`/\`xq\`, \`sqlite3\`, \`iconv\`, \`patch\`, \`bc\`, \`archive\`/\`tar\`/\`zip\`/\`gzip\`/\`7z\`/\`zstd\`, \`date\`/\`cal\`/\`dadd\`/\`ddiff\`, \`timeout\`, \`curl\`/\`wget\`/\`xh\`, read-only \`git\`). Relative paths, \`~/workspace\`, \`${workspaceGuest}\`, and the host workspace path all refer to the same live workspace.`,
     '- Check available CLI tools via `ls /usr/bin` or `which <cmd>` (read `/usr/bin/<cmd>` for its runtime).',
   ];
+
+  if (svc.configuredToolboxes.length > 0) {
+    lines.push(
+      `- Loaded optional WASI ToolPacks: ${svc.configuredToolboxes.join(', ')} (commands available in \`/usr/bin\`).`
+    );
+  }
+
+  if (svc.osSandboxAvailable) {
+    lines.push(
+      '- Automatic OS Sandbox fallback is enabled for workloads unsupported by the Core Sandbox (or explicit `#!os` scripts) under the same session file policy.'
+    );
+  }
 
   if (cfg.browseHostRoot) {
     lines.push(
@@ -107,11 +119,36 @@ export function buildNanocellRuntimeContext(
     );
   }
 
+  const runtimeMeta: string[] = [`mode: ${policy.mode}`];
+  if (cfg.timezone) {
+    runtimeMeta.push(`tz: ${cfg.timezone}`);
+  }
+  if (svc.osSandboxAvailable) {
+    runtimeMeta.push('os-fallback: on');
+  }
+
   const lines = [
-    `Nanocell runtime (mode: ${policy.mode}):`,
+    `Nanocell runtime (${runtimeMeta.join(', ')}):`,
     `- Workspace (CWD): ${workspaceGuest} -> ${workspaceHost} (${wsMode})`,
-    `- ${mounts.join(' | ')}`,
   ];
+
+  if (policy.additionalWritableRoots && policy.additionalWritableRoots.length > 0) {
+    lines.push(
+      `- Additional workspace dirs (${wsMode}): ${policy.additionalWritableRoots.join(', ')}`
+    );
+  }
+
+  lines.push(`- ${mounts.join(' | ')}`);
+
+  const loadedPlugins = svc.listLoadedPlugins();
+  if (loadedPlugins.length > 0) {
+    const summary = loadedPlugins.map((p) =>
+      p.commands.length > 0 ? `${p.id} (${p.commands.slice(0, 6).join(', ')}${p.commands.length > 6 ? ', …' : ''})` : p.id
+    );
+    lines.push(`- Active plugins: ${summary.join(' | ')}`);
+  } else if (svc.configuredToolboxes.length > 0) {
+    lines.push(`- Configured toolboxes: ${svc.configuredToolboxes.join(', ')}`);
+  }
 
   const grants = policy.mode === 'danger-full-access' ? [] : svc.accessGrants.listGrants(sessionId);
   if (grants.length > 0) {
