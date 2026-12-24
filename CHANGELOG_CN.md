@@ -130,6 +130,12 @@
 
 ### Fixed
 
+- **Core Sandbox（`brush`+WASI）与 OS Sandbox（`unkernel`）衔接顺畅度、动态挂载与执行语义一致性修复（`@nanocell/core`、`@nanocell/runtime-wasm-os`）**：
+  - **`WasmOsRuntime` 动态多挂载同步与 `$HOME` 对齐**：除工作目录外，通过 9p `vm.mount()`/`unmount()` 自动同步镜像 `homeDir`（默认 `/root` 或自定义 `/home/agent`）、`cell.skills()` 技能目录、动态宿主机/内存/别名挂载（`cell.mount`、`cell.mountMemory`、`cell.mountAlias`、`cell.mountStdlib`、`/usr/lib/nanocell`）、用户创建的非系统顶层 VFS 目录以及在 `unkernel` 内实时调用 `nanocell-mount` 新增的挂载（避开 Linux 系统保留路径、追踪 Core Sandbox VFS epoch 并对齐 `HOME`/`TMPDIR`）。
+  - **对齐 Shell 方言、位置参数 `args`、Shebang、`PATH`、流式透传与宿主命令桥接**：在 OS Sandbox 自动探测并优先使用 `/bin/bash`（在 Debian 及原生后端匹配 Core Sandbox Bash 5 语法而非 `dash`），在 `execRouted()` 透传位置参数 `opts.args`、`onStdoutChunk`/`onStderrChunk`、`maxOutputBytes` 与 `allowNetwork`，兼容非 Shell 内联 Shebang（如 `#!/usr/bin/env python3`），覆盖 `PATH` 时始终保留 `/run/kw/bin` 与 `/usr/lib/kw/bin`，同步过滤 `host.*`/内置解释器并通过 `vm.removeCommand()` 清理已注销命令，且 `policyOverride` 优先复用 Rust `NativeVfsAdapter.withPolicy()`。
+  - **Shell 命令位置精准路由与失败升级干净回滚**：将 `selectShellRuntime()` 中易误判的空白符正则替换为单遍 Shell 词法扫描（跳过注释、引号内字面量、heredoc 正文及自定义 `/dev/*` 设备，消除 `echo "free memory"`、`grep make README.md` 等误触发 Linux VM 启动）；当回退升级因 OS 侧缺失解释器/工具（`exit 127`）退回 Core Sandbox 结果前，重新回滚 OS 侧已产生的部分 VFS 变更。
+  - **补齐 `NanocellUnkernelFs` 9p 适配器 POSIX 与 Rust `NativeVfs` 子挂载一致性**：`create()` 改用 `lstat()`（悬空符号链接返回 `EEXIST`、拒绝路径返回 `EACCES`），在打开阶段对 Rust `NativeVfsAdapter.withPolicy` 探测读权限以在 `open()` 阶段拦截 `list`-only 策略，过滤非法 `ino <= 0`，并支持 `resolveDev` 为 Rust `NativeVfsAdapter` 下嵌套子挂载分配独立 9p `dev` 编号。
+
 - **为 OS Sandbox 持久化数据盘改用紧凑 SQLite 稀疏块存储，消除 4 GiB 原始镜像物理分配（`@nanocell/runtime-wasm-os`）**：
   - 基于 Node.js 24 内置 `node:sqlite`（`DatabaseSync`）与 `unkernel` 原生 `CowDisk` + `ZeroBase`（支持 `F_FLUSH | F_DISCARD | F_WRITE_ZEROES`），新增 `SqliteOverlayStore`、`SqliteCowDisk`、`openCompactDataDisk()`、`seedCompactDataDisk()` 与 `isSqliteFile()`。
   - 在 `WasmOsRuntime` 中替换原有的 `createImageFromKwsparse()` 4 GiB 原始镜像创建逻辑：新建持久化数据盘（`<distro>-data.img`）在 Windows NTFS / exFAT / FAT32、macOS 与 Linux 上仅占约 2.4 MiB 实际磁盘空间（不再触发 4 GiB 物理零填充或拷贝膨胀），支持 `DISCARD`/TRIM 通过 `PRAGMA incremental_vacuum` 回收空间，并在 `WasmOsRuntime.stop()` 时刷盘、checkpoint WAL 并关闭句柄。

@@ -465,9 +465,12 @@ export class NativeOsSandboxRuntime implements OsSandboxRuntimeLike {
 
     const { hostWorkDir, tmpDir } = await this.ensureInitialized();
 
+    const shellBin = isExecutableAvailable('/bin/bash') ? '/bin/bash' : '/bin/sh';
     const commandArgv: readonly string[] =
       typeof commandOrArgv === 'string'
-        ? ['/bin/sh', '-c', commandOrArgv]
+        ? opts.args && opts.args.length > 0
+          ? [shellBin, '-c', commandOrArgv, path.posix.basename(shellBin), ...opts.args]
+          : [shellBin, '-c', commandOrArgv]
         : commandOrArgv;
 
     const effectiveHost = opts.policyOverride

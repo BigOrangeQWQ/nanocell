@@ -75,6 +75,8 @@ export interface ExecOrchestratorContext {
     opts?: OsSandboxExecOptions
   ): Promise<NanocellExecResult>;
   seedFiles(files: SeedFilesMap, opts?: NanocellSeedFilesOptions): void;
+  bumpVfsEpoch?: () => void;
+  getCustomDevicePaths?: () => readonly string[];
 }
 
 function osNativeEnv(extra?: Record<string, string>): Record<string, string> {
@@ -121,69 +123,73 @@ export async function execBashScript(
     opts.memoryLimitBytes ?? ctx.memoryLimitBytes
   );
 
-  if (ctx.nativeExecVfs) {
-    const res = await ctx.getNativeEngine().execBash(ctx.nativeExecVfs, script, {
-      args: opts.args,
+  try {
+    if (ctx.nativeExecVfs) {
+      const res = await ctx.getNativeEngine().execBash(ctx.nativeExecVfs, script, {
+        args: opts.args,
+        cwd: opts.cwd ?? ctx.workDir,
+        env: mergedEnv,
+        stdin: opts.stdin,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+        maxOutputBytes: opts.maxOutputBytes ?? ctx.maxOutputBytes,
+        maxOpenHandles: opts.maxOpenHandles ?? ctx.maxOpenHandles,
+        ...(effectiveMemoryLimitBytes !== undefined
+          ? { memoryLimitBytes: effectiveMemoryLimitBytes }
+          : {}),
+        atomic: opts.atomic,
+        rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+        allowNetwork: effectiveAllowNetwork,
+        networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
+        disabledNativeCommands: getDisabledNativeCommands(ctx),
+        onStdoutChunk: opts.onStdoutChunk,
+        onStderrChunk: opts.onStderrChunk,
+        onAudit: ctx.auditSink,
+        commandBus: ctx.commandBus,
+        ptcBus: ctx.ptcBus,
+        ptcToolsDisplayDir: ctx.ptcToolsDir,
+        devices: ctx.nativeDevices ?? undefined,
+      });
+
+      return {
+        runtime: 'bash',
+        exitCode: res.exitCode,
+        get stdout() {
+          return res.stdout;
+        },
+        get stderr() {
+          return res.stderr;
+        },
+        stdoutBytes: res.stdoutBytes,
+        stderrBytes: res.stderrBytes,
+        stdoutTruncated: res.stdoutTruncated,
+        stderrTruncated: res.stderrTruncated,
+        durationMs: res.stats.durationMs,
+        ...(res.escalationHint !== undefined ? { escalationHint: res.escalationHint } : {}),
+      };
+    }
+
+    const res = await ctx.getBash().exec(script, {
+      ...opts,
       cwd: opts.cwd ?? ctx.workDir,
-      env: mergedEnv,
-      stdin: opts.stdin,
-      timeoutMs: opts.timeoutMs,
-      signal: opts.signal,
-      maxOutputBytes: opts.maxOutputBytes ?? ctx.maxOutputBytes,
-      maxOpenHandles: opts.maxOpenHandles ?? ctx.maxOpenHandles,
+      allowNetwork: effectiveAllowNetwork,
       ...(effectiveMemoryLimitBytes !== undefined
         ? { memoryLimitBytes: effectiveMemoryLimitBytes }
         : {}),
-      atomic: opts.atomic,
-      rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
-      allowNetwork: effectiveAllowNetwork,
-      networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
-      disabledNativeCommands: getDisabledNativeCommands(ctx),
-      onStdoutChunk: opts.onStdoutChunk,
-      onStderrChunk: opts.onStderrChunk,
-      onAudit: ctx.auditSink,
-      commandBus: ctx.commandBus,
-      ptcBus: ctx.ptcBus,
-      ptcToolsDisplayDir: ctx.ptcToolsDir,
-      devices: ctx.nativeDevices ?? undefined,
+      env: mergedEnv,
     });
-
     return {
       runtime: 'bash',
       exitCode: res.exitCode,
-      get stdout() {
-        return res.stdout;
-      },
-      get stderr() {
-        return res.stderr;
-      },
-      stdoutBytes: res.stdoutBytes,
-      stderrBytes: res.stderrBytes,
+      stdout: res.stdout,
+      stderr: res.stderr,
       stdoutTruncated: res.stdoutTruncated,
       stderrTruncated: res.stderrTruncated,
       durationMs: res.stats.durationMs,
-      ...(res.escalationHint !== undefined ? { escalationHint: res.escalationHint } : {}),
     };
+  } finally {
+    ctx.bumpVfsEpoch?.();
   }
-
-  const res = await ctx.getBash().exec(script, {
-    ...opts,
-    cwd: opts.cwd ?? ctx.workDir,
-    allowNetwork: effectiveAllowNetwork,
-    ...(effectiveMemoryLimitBytes !== undefined
-      ? { memoryLimitBytes: effectiveMemoryLimitBytes }
-      : {}),
-    env: mergedEnv,
-  });
-  return {
-    runtime: 'bash',
-    exitCode: res.exitCode,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    stdoutTruncated: res.stdoutTruncated,
-    stderrTruncated: res.stderrTruncated,
-    durationMs: res.stats.durationMs,
-  };
 }
 
 /**
@@ -229,6 +235,10 @@ async function runWithOsFallback<TPrimary extends NanocellExecResult>(
     try {
       const osRes = await params.runOs(plan.commandOrArgv, plan.env);
       if (plan.fallbackOnMissingInOs && isMissingInOsSandbox(osRes)) {
+        // Roll back any partial VFS writes made by the OS Sandbox before it hit missing tool (exit 127).
+        if (preSnap) {
+          vfs.rollback(preSnap.id);
+        }
         return primary;
       }
       return {
@@ -239,6 +249,9 @@ async function runWithOsFallback<TPrimary extends NanocellExecResult>(
       if (plan.ignoreSpawnNotFoundError) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/ENOENT|not found|No such file/i.test(msg)) {
+          if (preSnap) {
+            vfs.rollback(preSnap.id);
+          }
           return primary;
         }
       }
@@ -268,14 +281,18 @@ export async function execRouted(
     env?: Record<string, string>
   ) =>
     ctx.execLinux(commandOrArgv, {
+      args: typeof commandOrArgv === 'string' ? opts.args : undefined,
       cwd,
       env,
       stdin: opts.stdin,
       timeoutMs: opts.timeoutMs,
       signal: opts.signal,
-      maxOutputBytes: opts.maxOutputBytes,
+      maxOutputBytes: opts.maxOutputBytes ?? ctx.maxOutputBytes,
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+      allowNetwork: opts.allowNetwork ?? ctx.defaultNetwork,
+      onStdoutChunk: opts.onStdoutChunk,
+      onStderrChunk: opts.onStderrChunk,
     });
 
   if (requested === 'ts' || requested === 'js') {
@@ -375,6 +392,7 @@ export async function execRouted(
 
   const chosen = selectShellRuntime(scriptOrCode, requested, {
     osAvailable: ctx.osAvailable,
+    customDevicePaths: ctx.getCustomDevicePaths?.(),
   });
   if (chosen === 'os') {
     return runOs(scriptOrCode, opts.env);
@@ -496,6 +514,7 @@ export function createPolicyView(
         env?: Record<string, string>
       ) =>
         ctx.execLinux(commandOrArgv, {
+          args: typeof commandOrArgv === 'string' ? opts.args : undefined,
           cwd: opts.cwd ?? ctx.workDir,
           env: buildOsEnv(env),
           stdin: opts.stdin,
@@ -512,86 +531,93 @@ export function createPolicyView(
 
       const allowFallback = opts.fallbackToOs === true && ctx.osAvailable;
       if (allowFallback) {
-        const chosen = selectShellRuntime(script, 'auto', { osAvailable: true });
+        const chosen = selectShellRuntime(script, 'auto', {
+          osAvailable: true,
+          customDevicePaths: ctx.getCustomDevicePaths?.(),
+        });
         if (chosen === 'os') {
           return runScopedOs(script, mergedEnv);
         }
       }
 
       const runPrimary = async (): Promise<NanocellExecResult> => {
-        if (scopedNativeVfs) {
-          const res = await ctx.getNativeEngine().execBash(scopedNativeVfs, script, {
-            args: opts.args,
+        try {
+          if (scopedNativeVfs) {
+            const res = await ctx.getNativeEngine().execBash(scopedNativeVfs, script, {
+              args: opts.args,
+              cwd: opts.cwd ?? ctx.workDir,
+              env: mergedEnv,
+              stdin: opts.stdin,
+              timeoutMs: opts.timeoutMs,
+              signal: opts.signal,
+              maxOutputBytes: opts.maxOutputBytes ?? ctx.maxOutputBytes,
+              maxOpenHandles: opts.maxOpenHandles ?? ctx.maxOpenHandles,
+              ...(effectiveMemoryLimitBytes !== undefined
+                ? { memoryLimitBytes: effectiveMemoryLimitBytes }
+                : {}),
+              atomic: opts.atomic,
+              rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
+              allowNetwork: effectiveAllowNetwork,
+              networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
+              disabledNativeCommands: getDisabledNativeCommands(ctx),
+              onStdoutChunk: opts.onStdoutChunk,
+              onStderrChunk: opts.onStderrChunk,
+              onAudit: combinedAudit,
+              commandBus: ctx.commandBus,
+              ptcBus: ctx.ptcBus,
+              ptcToolsDisplayDir: ctx.ptcToolsDir,
+              devices: ctx.nativeDevices ?? undefined,
+            });
+            return {
+              runtime: 'bash',
+              exitCode: res.exitCode,
+              get stdout() {
+                return res.stdout;
+              },
+              get stderr() {
+                return res.stderr;
+              },
+              stdoutBytes: res.stdoutBytes,
+              stderrBytes: res.stderrBytes,
+              stdoutTruncated: res.stdoutTruncated,
+              stderrTruncated: res.stderrTruncated,
+              durationMs: res.stats.durationMs,
+              ...(res.escalationHint !== undefined ? { escalationHint: res.escalationHint } : {}),
+            };
+          }
+
+          const scopedHost = new WasiHost({
+            vfs: ctx.vfs,
+            policy: effectivePolicy,
+            commandBus: ctx.commandBus,
+            devices: ctx.devices,
+            onAudit: combinedAudit,
+            maxOpenHandles: ctx.maxOpenHandles,
+            maxOutputBytes: ctx.maxOutputBytes,
+          });
+          const brush = new BrushRuntime(scopedHost);
+          const res = await brush.exec(script, {
+            ...opts,
             cwd: opts.cwd ?? ctx.workDir,
             env: mergedEnv,
-            stdin: opts.stdin,
-            timeoutMs: opts.timeoutMs,
-            signal: opts.signal,
-            maxOutputBytes: opts.maxOutputBytes ?? ctx.maxOutputBytes,
-            maxOpenHandles: opts.maxOpenHandles ?? ctx.maxOpenHandles,
+            allowNetwork: effectiveAllowNetwork,
+            networkPolicy: opts.networkPolicy,
             ...(effectiveMemoryLimitBytes !== undefined
               ? { memoryLimitBytes: effectiveMemoryLimitBytes }
               : {}),
-            atomic: opts.atomic,
-            rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
-            allowNetwork: effectiveAllowNetwork,
-            networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
-            disabledNativeCommands: getDisabledNativeCommands(ctx),
-            onStdoutChunk: opts.onStdoutChunk,
-            onStderrChunk: opts.onStderrChunk,
-            onAudit: combinedAudit,
-            commandBus: ctx.commandBus,
-            ptcBus: ctx.ptcBus,
-            ptcToolsDisplayDir: ctx.ptcToolsDir,
-            devices: ctx.nativeDevices ?? undefined,
           });
           return {
             runtime: 'bash',
             exitCode: res.exitCode,
-            get stdout() {
-              return res.stdout;
-            },
-            get stderr() {
-              return res.stderr;
-            },
-            stdoutBytes: res.stdoutBytes,
-            stderrBytes: res.stderrBytes,
+            stdout: res.stdout,
+            stderr: res.stderr,
             stdoutTruncated: res.stdoutTruncated,
             stderrTruncated: res.stderrTruncated,
             durationMs: res.stats.durationMs,
-            ...(res.escalationHint !== undefined ? { escalationHint: res.escalationHint } : {}),
           };
+        } finally {
+          ctx.bumpVfsEpoch?.();
         }
-
-        const scopedHost = new WasiHost({
-          vfs: ctx.vfs,
-          policy: effectivePolicy,
-          commandBus: ctx.commandBus,
-          devices: ctx.devices,
-          onAudit: combinedAudit,
-          maxOpenHandles: ctx.maxOpenHandles,
-          maxOutputBytes: ctx.maxOutputBytes,
-        });
-        const brush = new BrushRuntime(scopedHost);
-        const res = await brush.exec(script, {
-          ...opts,
-          cwd: opts.cwd ?? ctx.workDir,
-          env: mergedEnv,
-          allowNetwork: effectiveAllowNetwork,
-          networkPolicy: opts.networkPolicy,
-          ...(effectiveMemoryLimitBytes !== undefined
-            ? { memoryLimitBytes: effectiveMemoryLimitBytes }
-            : {}),
-        });
-        return {
-          runtime: 'bash',
-          exitCode: res.exitCode,
-          stdout: res.stdout,
-          stderr: res.stderr,
-          stdoutTruncated: res.stdoutTruncated,
-          stderrTruncated: res.stderrTruncated,
-          durationMs: res.stats.durationMs,
-        };
       };
 
       if (!allowFallback) {
