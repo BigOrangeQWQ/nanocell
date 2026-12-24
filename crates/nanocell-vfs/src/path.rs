@@ -3,10 +3,57 @@ use crate::error::{VfsError, VfsErrorCode, VfsResult};
 pub const MAX_NAME_BYTES: usize = 255;
 pub const MAX_PATH_DEPTH: usize = 128;
 
+/// Fast check for whether `input` is already a canonical normalized absolute path
+/// (`/` or `/seg1/seg2/...` with no NULs, empty segments, `.` / `..`, or overlong segments).
+#[inline]
+fn is_already_normalized(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' {
+        return false;
+    }
+    if bytes.len() == 1 {
+        return true;
+    }
+    if bytes[bytes.len() - 1] == b'/' {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut seg_start = 1usize;
+    let mut i = 1usize;
+    while i <= bytes.len() {
+        let b = if i < bytes.len() { bytes[i] } else { b'/' };
+        if b == 0 {
+            return false;
+        }
+        if b == b'/' {
+            let seg_len = i - seg_start;
+            if seg_len == 0 || seg_len > MAX_NAME_BYTES {
+                return false;
+            }
+            if seg_len == 1 && bytes[seg_start] == b'.' {
+                return false;
+            }
+            if seg_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.' {
+                return false;
+            }
+            depth += 1;
+            if depth > MAX_PATH_DEPTH {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Normalize an arbitrary POSIX path into a canonical absolute path rooted at `/`.
 /// Rejects empty strings, NUL bytes, overly long path segments (>255 UTF-8 bytes),
 /// excessive depth (>128), and prevents escaping above `/`.
 pub fn normalize_path(input: &str) -> VfsResult<String> {
+    if is_already_normalized(input) {
+        return Ok(input.to_string());
+    }
     if input.is_empty() {
         return Err(VfsError::new(
             VfsErrorCode::Einval,
@@ -103,18 +150,21 @@ pub fn resolve_symlink_target(link_path: &str, target: &str) -> VfsResult<String
     }
 }
 
+/// Zero-allocation subpath check when both `norm_candidate` and `norm_prefix` are already
+/// normalized absolute paths (e.g. inside `PolicyVfs` rule loops and `MountVfs` routing).
+#[inline]
+pub fn is_normalized_subpath_or_equal(norm_candidate: &str, norm_prefix: &str) -> bool {
+    norm_prefix == "/"
+        || norm_candidate == norm_prefix
+        || (norm_candidate.starts_with(norm_prefix)
+            && norm_candidate.as_bytes().get(norm_prefix.len()) == Some(&b'/'))
+}
+
 /// Check if `candidate` is equal to or strictly inside `prefix`.
 pub fn is_subpath_or_equal(candidate: &str, prefix: &str) -> VfsResult<bool> {
     let norm_candidate = normalize_path(candidate)?;
     let norm_prefix = normalize_path(prefix)?;
-    if norm_prefix == "/" {
-        return Ok(true);
-    }
-    if norm_candidate == norm_prefix {
-        return Ok(true);
-    }
-    Ok(norm_candidate.starts_with(&norm_prefix)
-        && norm_candidate.as_bytes().get(norm_prefix.len()) == Some(&b'/'))
+    Ok(is_normalized_subpath_or_equal(&norm_candidate, &norm_prefix))
 }
 
 /// Returns true if a normalized guest path lies inside the reserved `/host` mount namespace

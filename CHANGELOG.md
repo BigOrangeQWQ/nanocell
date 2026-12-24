@@ -16,6 +16,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Ranged `OverlayVfs` I/O, Inode Handles & `SqliteVfs`/`PolicyVfs` Fast Paths (`crates/nanocell-vfs`)**:
+  - Replaced `OverlayVfs::read_at()` full-file `fs::read()` with true ranged host I/O (`pread` on Unix / `seek`+`read` on Windows) and implemented `OverlayVfs::read_at_into()`, eliminating $O(N^2)$ chunked reads on host files and avoiding unnecessary reads/`copy_up` on zero-length permission probes.
+  - Added full `OverlayVfs` inode handle support (`open_inode`/`read_inode_at_into`/`stat_inode`/`write_inode_at`/`close_inode`) caching read-only host OS `File` descriptors for zero-reopen streaming reads, used `DirEntry::file_type()`/`ino()` in `OverlayVfs::readdir()` to skip per-entry `symlink_metadata`, optimized non-symlink `stat_lower()` to a single stat, and switched `OverlayVfs::commit_to_host()` to direct zero-SHA-256 commits with O(1) no-op fast return.
+  - Added `SqliteVfs` atomic empty-state caches (`has_non_root_nodes`/`has_whiteouts`), `list_child_whiteout_names()`, and zero-SQL in-memory empty snapshots, plus zero-allocation `is_normalized_subpath_or_equal()` and single-scan `normalize_path()` fast paths in `PolicyVfs`/`MountVfs`.
+
 - **Introspectable Plugin System (`cell.plugins.*`), Descriptor Objects & Immutable FP `plugin()` Builder (`@nanocell/core`, `@nanocell/toolbox-office`, `@nanocell/toolbox-typst`, `@nanocell/harness-runtime`)**:
   - Added Style-1 `cell.plugins` namespace (`cell.plugins.list()`, `cell.plugins.get(idOrName)`, `cell.plugins.has(idOrName)`, `cell.plugins.load(...)`, plus reverse-order `dispose()` teardown on `cell.close()` / `HarnessCell.dispose()`) returning immutable `LoadedPluginInfo` snapshots (`id`, `name`, `kind`, `version`, `description`, `config`, `commands`, `mounts`, `loadedAt`).
   - `cell.load(...)` and `plugins: [...]` now support three forms seamlessly: plain `NanocellPluginObject` descriptors (`{ name, id?, kind?, version?, config?, commands?, mounts?, setup, dispose? }`), the immutable FP `plugin(nameOrSource)` builder (`.id()`, `.kind()`, `.version()`, `.description()`, `.config()`, `.preset()`, `.include()`, `.exclude()`, `.commands()`, `.mounts()`, `.aliases()`, `.verifySha256()`, `.allowOverride()`, `.resolveFrom()`, `.setup()`, `.dispose()`), and bare functions.

@@ -20,8 +20,8 @@ pub use mount_vfs::{MountVfs, SharedMountVfs};
 pub use overlay_vfs::{OverlayVfs, OverlayVfsOptions};
 pub use path::{
     MAX_NAME_BYTES, MAX_PATH_DEPTH, basename, dirname, is_host_namespace_path,
-    is_subpath_or_equal, join_path, normalize_path, resolve_symlink_target, split_path,
-    validate_windows_path,
+    is_normalized_subpath_or_equal, is_subpath_or_equal, join_path, normalize_path,
+    resolve_symlink_target, split_path, validate_windows_path,
 };
 pub use policy_vfs::{
     AuditCallback, CompiledFsPolicy, FsAccessLevel, FsAuditEvent, FsPolicyRule, PolicyVfs,

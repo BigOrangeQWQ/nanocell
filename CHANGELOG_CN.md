@@ -16,6 +16,11 @@
 
 ### Added
 
+- **`OverlayVfs` 区间读取、Inode 句柄缓存与 `SqliteVfs`/`PolicyVfs` 快路径优化（`crates/nanocell-vfs`）**：
+  - 将 `OverlayVfs::read_at()` 从每次整文件 `fs::read()` 改为真正的区间读取（Unix `pread` / Windows `seek+read`）并实现 `OverlayVfs::read_at_into()`，消除分块读宿主机文件的 $O(N^2)$ 放大及零字节探测触发的整文件读取与无谓 `copy_up`。
+  - 为 `OverlayVfs` 实现完整 `open_inode`/`read_inode_at_into`/`stat_inode`/`write_inode_at`/`close_inode` 并缓存只读宿主机 OS `File` 句柄消除流式读取的重复 `open/stat/canonicalize/close`；`OverlayVfs::readdir()` 改用 `DirEntry::file_type()`/`ino()` 跳过逐项 `symlink_metadata`；非符号链接 `stat_lower()` 降为单次 stat；`commit_to_host()` 跳过冗余 `diffFromHost()` SHA-256 哈希并在无变更时 O(1) 返回。
+  - 为内存 `SqliteVfs` 新增原子空表缓存（`has_non_root_nodes`/`has_whiteouts`）、`list_child_whiteout_names()` 与零 SQL 内存空快照快路径，并在 `PolicyVfs`/`MountVfs` 接入零分配 `is_normalized_subpath_or_equal()` 与 `normalize_path()` 单扫快路径。
+
 - **可自省插件系统（`cell.plugins.*`）、插件描述对象与不可变 FP `plugin()` 构造器（`@nanocell/core`、`@nanocell/toolbox-office`、`@nanocell/toolbox-typst`、`@nanocell/harness-runtime`）**：
   - 在 `Nanocell` 与 `HarnessCell` 上新增 Style 1 `cell.plugins` 命名空间（`cell.plugins.list()`、`cell.plugins.get(idOrName)`、`cell.plugins.has(idOrName)`、`cell.plugins.load(...)` 与逆序 `dispose()` 生命周期钩子），返回包含 `id`、`name`、`kind`、`version`、`description`、`config`、`commands`、`mounts`、`loadedAt` 的不可变 `LoadedPluginInfo` 快照。
   - `cell.load(...)` 与 `plugins: [...]` 同时兼容三种形态：声明式插件描述对象 `NanocellPluginObject`（`{ name, id?, kind?, version?, config?, commands?, mounts?, setup, dispose? }`）、不可变函数式 `plugin(nameOrSource)` 链式构造器（`.id()` / `.kind()` / `.version()` / `.description()` / `.config()` / `.preset()` / `.include()` / `.exclude()` / `.commands()` / `.mounts()` / `.aliases()` / `.verifySha256()` / `.allowOverride()` / `.resolveFrom()` / `.setup()` / `.dispose()`）以及裸函数。

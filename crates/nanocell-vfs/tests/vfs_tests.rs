@@ -856,3 +856,196 @@ fn mount_vfs_changes_since_tracks_secondary_mount_and_rejects_evicted_checkpoint
         }
     }
 }
+
+#[test]
+fn overlay_vfs_ranged_reads_zero_probe_and_whiteout_fast_paths() {
+    let tmp = TempDir::new().unwrap();
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    fs::write(tmp.path().join("blob.bin"), &payload).unwrap();
+    fs::create_dir_all(tmp.path().join("sub")).unwrap();
+    fs::write(tmp.path().join("sub/keep.txt"), b"keep").unwrap();
+    fs::write(tmp.path().join("sub/drop.txt"), b"drop").unwrap();
+
+    let mut ov = OverlayVfs::new(OverlayVfsOptions::new(tmp.path())).unwrap();
+
+    // 1. Ranged read_at & read_at_into directly from lower host file
+    assert_eq!(ov.read_at("/blob.bin", 0, 0).unwrap(), Vec::<u8>::new());
+    assert_eq!(
+        ov.read_at("/blob.bin", 100_000, 128).unwrap(),
+        payload[100_000..100_128]
+    );
+    assert_eq!(
+        ov.read_at("/blob.bin", payload.len() as u64 + 10, 64).unwrap(),
+        Vec::<u8>::new()
+    );
+    let mut buf = [0u8; 64];
+    let n = ov.read_at_into("/blob.bin", 200_000, &mut buf).unwrap();
+    assert_eq!(n, 64);
+    assert_eq!(&buf[..], &payload[200_000..200_064]);
+
+    // Directory read_at / write_at returns EISDIR
+    assert_eq!(ov.read_at("/sub", 0, 16).unwrap_err().code, VfsErrorCode::Eisdir);
+    assert_eq!(ov.write_at("/sub", 0, &[]).unwrap_err().code, VfsErrorCode::Eisdir);
+
+    // 2. Zero-length write_at probe does NOT copy_up lower file into upper SQLite
+    assert_eq!(ov.write_at("/blob.bin", 0, &[]).unwrap(), 0);
+    assert!(ov.diff_from_lower().unwrap().is_empty());
+    assert!(ov.upper_mut().readdir("/").unwrap().is_empty());
+
+    // 3. Whiteout fast path & single-query child whiteout filtering in readdir
+    let initial_names: Vec<String> = ov
+        .readdir("/sub")
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(initial_names, vec!["drop.txt", "keep.txt"]);
+    assert!(!ov.upper().has_whiteouts().unwrap());
+
+    ov.unlink("/sub/drop.txt").unwrap();
+    assert!(ov.upper().has_whiteouts().unwrap());
+    let after_unlink: Vec<String> = ov
+        .readdir("/sub")
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(after_unlink, vec!["keep.txt"]);
+
+    // Parent root readdir still lists `sub` (nested whiteout must not hide parent dir)
+    let root_names: Vec<String> = ov
+        .readdir("/")
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(root_names, vec!["blob.bin", "sub"]);
+}
+
+#[test]
+fn overlay_vfs_cached_lower_inode_handles_empty_caches_and_fast_commit() {
+    let host_dir = TempDir::new().unwrap();
+    let payload: Vec<u8> = (0..180_000).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    fs::write(host_dir.path().join("data.bin"), &payload).unwrap();
+    fs::write(host_dir.path().join("unlink_me.txt"), "still readable while open").unwrap();
+
+    let mut ov = OverlayVfs::new(OverlayVfsOptions::new(host_dir.path())).unwrap();
+    assert!(ov.supports_inode());
+    assert!(!ov.has_staged_changes().unwrap());
+    assert!(!ov.upper().has_non_root_nodes().unwrap());
+    assert!(!ov.upper().has_whiteouts().unwrap());
+
+    // 1. Clean commit_to_host exits O(1) with zeros
+    let noop = ov.commit_to_host(None).unwrap();
+    assert_eq!(noop.added, 0);
+    assert_eq!(noop.modified, 0);
+    assert_eq!(noop.deleted, 0);
+
+    // 2. Open lower regular file & directory via inode handles
+    let dir_ino = ov.open_inode("/", true).unwrap();
+    let dir_names: Vec<String> = ov
+        .readdir_inode(dir_ino)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(dir_names, vec!["data.bin", "unlink_me.txt"]);
+    ov.close_inode(dir_ino);
+
+    let ino = ov.open_inode("/data.bin", true).unwrap();
+    let st = ov.stat_inode(ino).unwrap();
+    assert_eq!(st.size, payload.len() as u64);
+    assert!(!ov.has_staged_changes().unwrap());
+
+    let mut chunk = vec![0u8; 4096];
+    let n1 = ov.read_inode_at_into(ino, 0, &mut chunk).unwrap();
+    assert_eq!(n1, 4096);
+    assert_eq!(&chunk[..], &payload[0..4096]);
+
+    let n2 = ov.read_inode_at_into(ino, 120_000, &mut chunk).unwrap();
+    assert_eq!(n2, 4096);
+    assert_eq!(&chunk[..], &payload[120_000..124_096]);
+
+    // 3. Zero-byte write_inode_at does not copy_up, while non-empty write promotes handle to upper
+    assert_eq!(ov.write_inode_at(ino, 0, &[]).unwrap(), 0);
+    assert!(!ov.has_staged_changes().unwrap());
+
+    assert_eq!(ov.write_inode_at(ino, 0, b"PATCH").unwrap(), 5);
+    assert!(ov.has_staged_changes().unwrap());
+    assert!(ov.upper().has_non_root_nodes().unwrap());
+    assert_eq!(ov.read_inode_at(ino, 0, 5).unwrap(), b"PATCH");
+    ov.close_inode(ino);
+
+    // 4. POSIX open-unlink on lower file continues reading from cached OS fd
+    let unlinked_ino = ov.open_inode("/unlink_me.txt", true).unwrap();
+    ov.unlink("/unlink_me.txt").unwrap();
+    assert!(ov.upper().has_whiteouts().unwrap());
+    assert_eq!(
+        ov.read_inode_at(unlinked_ino, 0, 64).unwrap(),
+        b"still readable while open"
+    );
+    ov.close_inode(unlinked_ino);
+
+    // 5. Direct commit_to_host applies patch & deletion without SHA-256 diff and resets empty caches
+    let committed = ov.commit_to_host(None).unwrap();
+    assert_eq!(committed.added, 0);
+    assert_eq!(committed.modified, 1);
+    assert_eq!(committed.deleted, 1);
+    assert!(!ov.has_staged_changes().unwrap());
+    assert!(!ov.upper().has_non_root_nodes().unwrap());
+    assert!(!ov.upper().has_whiteouts().unwrap());
+    assert!(!host_dir.path().join("unlink_me.txt").exists());
+    let disk = fs::read(host_dir.path().join("data.bin")).unwrap();
+    assert_eq!(&disk[..5], b"PATCH");
+    assert_eq!(&disk[5..], &payload[5..]);
+
+    // 6. Snapshot rollback invalidates SqliteVfs empty-state caches accurately
+    let snap = ov.snapshot(Some("clean")).unwrap();
+    ov.write_file("/temp.txt", b"x", WriteFileOptions::default())
+        .unwrap();
+    assert!(ov.has_staged_changes().unwrap());
+    ov.rollback(&snap.id).unwrap();
+    assert!(!ov.has_staged_changes().unwrap());
+    assert!(!ov.upper().has_non_root_nodes().unwrap());
+
+    // 7. Empty in-memory snapshot fast path supports list, diff, rollback, and delete
+    let empty_s1 = ov.snapshot(Some("empty-1")).unwrap();
+    assert_eq!(empty_s1.node_count, 0);
+    assert!(ov.list_snapshots().unwrap().iter().any(|s| s.id == empty_s1.id));
+    ov.write_file("/added.txt", b"hello", WriteFileOptions::default())
+        .unwrap();
+    let empty_diff = ov.diff(&empty_s1.id, None).unwrap();
+    assert_eq!(empty_diff.len(), 1);
+    assert_eq!(empty_diff[0].path, "/added.txt");
+    ov.rollback(&empty_s1.id).unwrap();
+    assert!(!ov.has_staged_changes().unwrap());
+    ov.delete_snapshot(&empty_s1.id).unwrap();
+    assert!(!ov.list_snapshots().unwrap().iter().any(|s| s.id == empty_s1.id));
+}
+
+#[test]
+fn normalized_path_fast_paths_match_general_behavior() {
+    use nanocell_vfs::{is_normalized_subpath_or_equal, is_subpath_or_equal, normalize_path};
+
+    assert_eq!(normalize_path("/").unwrap(), "/");
+    assert_eq!(normalize_path("/a/b/c").unwrap(), "/a/b/c");
+    assert_eq!(normalize_path("/a/b/").unwrap(), "/a/b");
+    assert_eq!(normalize_path("/a/./b/../c").unwrap(), "/a/c");
+    assert_eq!(normalize_path("/a/.hidden/..dots").unwrap(), "/a/.hidden/..dots");
+    assert!(normalize_path("/a\0b").is_err());
+
+    for (cand, pref) in [
+        ("/home/agent/workspace/a.ts", "/home/agent/workspace"),
+        ("/home/agent/workspace", "/home/agent/workspace"),
+        ("/home/agent/workspace2", "/home/agent/workspace"),
+        ("/home/agent", "/"),
+        ("/", "/"),
+        ("/etc/passwd", "/home"),
+    ] {
+        assert_eq!(
+            is_normalized_subpath_or_equal(cand, pref),
+            is_subpath_or_equal(cand, pref).unwrap(),
+            "mismatch for ({cand}, {pref})"
+        );
+    }
+}
