@@ -16,6 +16,21 @@
 
 ### Added
 
+- **Rust 全仓 Crate 安全加固、高频热路径性能优化与代码去重瘦身（`crates/nanocell-{vfs,engine,core,ffi,napi,curl,xh}`）**：
+  - **安全与沙箱隔离修复**：
+    - `nanocell-vfs`：阻断 `OverlayVfs::{lstat_lower,open_inode,readlink,commit_to_host}` 经由宿主机符号链接逃逸读写（提交前先解除已有宿主机符号链接）；修复 `PolicyVfs::link` 的 `RO → RW` 硬链接提权，为递归 `rm`/`rmdir`/`mkdir`/`write_file`/`rename` 补齐子树与缺失祖先策略校验，为 `inode_access` 补齐引用计数与 fail-closed，阻断中间 `Deny` 跳转；限制 `write_file`/`copy_file` 符号链接递归深度；将 SQLite whiteout `LIKE` 查询替换为精确 B-Tree 范围查询。
+    - `nanocell-core`：阻断循环 `package.json` 栈溢出；将 QuickJS ESM `.json` 原始求值改为 `JSON.parse` 消除任意 JS 执行；将 `device_policy`/`devices`/内存句柄上限与禁用解释器配置完整透传至 Python `subprocess.run()`；为 `monty/yaml.rs` 增加 `MAX_YAML_NODES` 预算防别名/DAG 炸弹 OOM；在 `MontyAllocGuard` 中隔离宿主机 VFS 写入；将 `RetryingTempDir` 清理卸载至 `spawn_blocking`。
+    - `nanocell-engine`：在 `NetworkPolicy` 中补齐 IPv6 Teredo（`2001::/32`）拦截；从 HTTP `Host` 头剥离 URL `userinfo`；在 HTTP `await` 期间及时响应 `abort_flag`；解压后移除旧 `content-length` 并直接透传 zlib `BodyTooLarge`；`sqlite3` 临时文件改用 `0o600` + `create_new` 安全创建。
+    - `nanocell-curl` 与 `nanocell-xh`：对 `-O` 与 `Content-Disposition` 文件名做路径穿越过滤；为 `CookieJar` 补齐 `Domain=` 归属校验与过期删除语义；拦截 CRLF 与 multipart 头注入；修复 `wget --post-data="@..."` 误读本地文件外泄；跨协议重定向剥离 `Authorization`；修复恶意 `Content-Length`/chunk size 整数溢出 panic。
+  - **并发、FFI/N-API 健全性与功能正确性修复**：
+    - `nanocell-engine`：`BytePipe` 升级多 waker 队列消除 `xargs -P` 永久死锁；区分借用的 `/dev/stdio`/`/dev/fd` 管道避免 `Drop` 误关活管道；为后台排空任务增加中止守卫；修复 `BoundedCapture` UTF-8 截断后乱序拼接；将 `sqlite3` 移至 `spawn_blocking` 并修复 DDL/`PRAGMA` 回写、SQL+点命令混写与 `CREATE TRIGGER` 分割；补齐 `wit_ptc` 对 `FixedLengthList`、非字符串 `Map` 键及超限 `StreamResult::Dropped` 的支持。
+    - `nanocell-ffi` 与 `nanocell-napi`：修复全部 4 个 `set_*_handler` 并发替换 gate 竞态，为 `nanocell_session_exec` 的 `output_user_data` 增加 panic 展开 `DeactivateOnDrop` 守卫与中毒锁排空；统一 `execBash`/`execQuickJs`/`execMonty` 异步流式输出刷新消除 Promise 抢跑；在 `make_host_handler` 中显式返回 JS 异常；拒绝在只读挂载上执行 `commitToHost`/`discardOverlay`；消除 `JsVirtualDeviceInstance::Drop` 主线程事件循环死锁风险。
+    - `nanocell-vfs` / `nanocell-curl` / `nanocell-xh`：修复 `OverlayVfs` 跨层符号链接、opaque 子目录旧文件清理及下层重命名/链接冲突；修复 `MountVfs::realpath` 缺失返回 `ENOENT` 及按 `mount_id` 索引虚拟 inode；修复 `curl -C -`/`wget -c` 续传截断与新文件报错、204/304 keep-alive 卡死、`--url-query +` 非 ASCII UTF-8 破坏及 `xh -q -d/-o` 静默不落盘。
+  - **高频热路径性能与代码精简**：
+    - 通过单趟 `probe_path` / `open_inode_with_mode`、单条 `JOIN` 的 `SqliteVfs::resolve_node`、零分配 `path.rs` 辅助函数及 `Arc<Vec<u8>>` undo-log 事务消除跨层 VFS $O(D^3)$ 路径解析与全量拷贝。
+    - 在 `NanocellSession`、`PtcRegistry` 与 `nanocell-napi` 缓存 `Arc<PtcRenderedCatalog>` 消除每次 exec 全量 Schema 深拷贝与双份渲染；合并 QuickJS Oxc 模块解析为单趟；用 `tokio::sync::Notify` 替代 10–15ms 轮询取消任务；将 64–128 KiB 异步 `Future` 栈数组移至堆上；消除 `AotCache`/`WitPtcComponent` 重复读盘；将 `nanocell-curl` chunked 解码从 $O(N^2)$ 改为增量游标解码；`nanocell-napi` 审计事件改为单次 fence 刷新；`nanocell-ffi` 回调改为零 DOM 借用 DTO 序列化。
+    - 全仓 7 个 crate 清理重复样板与死代码（VFS 透传宏、`OverlayVfs::run_transaction`、`grep`/`rev`/`nl`/`xxd` 流式统一、`monty` resume 合并、`ptc/render` 统一、`nanocell-ffi` 守卫助手，并移除多余的 `unsafe` `PinnedJsBuffer`）。
+
 - **DSH 插件（`@nanocell/dsh-nanocell`）与 `@nanocell/harness-runtime` 全面升级至 0.3.0 / `dsh-v0.4.0-alpha.1`、分类存储适配、交互体验升级与 E2E 测试套件**：
   - 将 `@deepseek-ai/dsh-*` 升级至 `^0.4.0-alpha.1`、`@deepseek-ai/cordis` 升级至 `~4.2.2-alpha.3`、`@deepseek-ai/schemastery` 升级至 `~3.20.2-alpha.3`，补充 `"engines": { "dsh": "^0.4.0-alpha.1" }` 与 Windows `pwsh-sandbox` 禁用补丁，完整适配 v0.4 多目录工作区（`policy.additionalWritableRoots`、`ensureHostMount()` `ro -> cow` 别名重绑、`nanocell_request_host_access` 严格 JSON Schema 及 `ConnectionState === 'connected'`）。
   - 新增按需加载的 WASI 0.3 工具包配置（`toolboxes`、`configFile`、`skills`、`timezone`、`env`、`networkPolicy` 与带按次 `policyOverride` 的 `os: { backend: 'auto' }` 回退）、迁入新版插件设置页（`plugins.bundle.config`）的双语 WASI 工具包自动扫描配置界面、宿主机权限面板子目录展开与直接 RO/RW 授权（`NANOCELL_ACCESS_LIST_DIRS`）、`ctx.spillStore.root` 自动只读挂载（`mountSpillStore`，默认开启）及热替换/HMR 在途排空加固（`Nanocell.reloadWasmEngine()`、`Nanocell.resetWasip3()`、`mountProviderWhenSlotFree`）。
