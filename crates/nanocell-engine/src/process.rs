@@ -363,9 +363,9 @@ fn resolve_shebang_path(
 /// its `#!` interpreter (e.g. `./run.sh` -> `sh ./run.sh`).
 fn resolve_shebang_program(
     vfs: &SharedVfs,
+    cwd: &str,
     req: &SpawnRequest,
 ) -> Option<(String, Vec<String>)> {
-    let cwd = resolve_physical_cwd(vfs, &req.cwd);
     let mut candidates: Vec<&str> = Vec::new();
     for raw in [req.argv0.as_str(), req.program.as_str()] {
         if !raw.is_empty() && raw.contains('/') && !candidates.contains(&raw) {
@@ -374,12 +374,47 @@ fn resolve_shebang_program(
     }
 
     for raw in candidates {
-        if let Some(resolved) = resolve_shebang_path(vfs, &cwd, raw, &req.args) {
+        if let Some(resolved) = resolve_shebang_path(vfs, cwd, raw, &req.args) {
             return Some(resolved);
         }
     }
 
     None
+}
+
+/// Abort-on-drop guard for background `BytePipe::drain_all_async` tasks so cancellation/timeout
+/// never leaves an orphaned Tokio task pinned waiting on a pipe write end.
+struct PipeDrainGuard {
+    pipe: BytePipe,
+    handle: Option<tokio::task::JoinHandle<Vec<u8>>>,
+}
+
+impl PipeDrainGuard {
+    fn spawn(pipe: BytePipe) -> Self {
+        let pipe_r = pipe.clone();
+        let handle = tokio::spawn(async move { pipe_r.drain_all_async().await });
+        Self {
+            pipe,
+            handle: Some(handle),
+        }
+    }
+
+    async fn finish(mut self) -> Vec<u8> {
+        self.pipe.close_write();
+        match self.handle.take() {
+            Some(h) => h.await.unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+}
+
+impl Drop for PipeDrainGuard {
+    fn drop(&mut self) {
+        self.pipe.close_write();
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
 }
 
 const MAX_SHELL_DEPTH: usize = 16;
@@ -699,93 +734,176 @@ impl ProcessDispatcher {
         let mut dash_c = false;
         let mut dash_s = false;
         let mut set_lines: Vec<String> = Vec::new();
-        let mut i = 0usize;
 
-        while i < args.len() {
-            let a = &args[i];
-            if a == "--" {
-                i += 1;
-                break;
-            }
-            if a == "--version" {
-                let _ = stdout_pipe
-                    .write_all_async(b"GNU bash, version 5.2.0(1)-release (nanocell-brush)\n")
-                    .await;
-                return 0;
-            }
-            if a == "--norc" || a == "--noprofile" || a == "--login" || a == "--posix" {
-                i += 1;
+        // Normalize POSIX/Bash shell options (`+e`, `+o opt`, `-` end-of-options, and stopping
+        // option parsing at the first positional argument) so `lexopt` handles all flag parsing.
+        let mut norm_args: Vec<String> = Vec::with_capacity(args.len() + 2);
+        let mut past_opts = false;
+        let mut expect_val = false;
+        for a in args {
+            if past_opts || expect_val {
+                expect_val = false;
+                norm_args.push(a.clone());
                 continue;
             }
-            if a == "--verbose" {
-                set_lines.push("set -v".to_string());
-                i += 1;
+            if a == "--" || a == "-" {
+                past_opts = true;
+                norm_args.push("--".to_string());
                 continue;
             }
             if a == "--rcfile" || a == "--init-file" {
-                i += 2;
+                expect_val = true;
+                norm_args.push(a.clone());
                 continue;
             }
-            if a == "-" {
-                i += 1;
-                break;
+            if a.starts_with("--") {
+                norm_args.push(a.clone());
+                continue;
             }
-            if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
-                let sign = a.as_bytes()[0] as char;
-                let chars: Vec<char> = a[1..].chars().collect();
-                let mut j = 0;
-                while j < chars.len() {
-                    let ch = chars[j];
-                    match ch {
-                        'c' if sign == '-' => dash_c = true,
-                        's' if sign == '-' => dash_s = true,
-                        'e' | 'u' | 'x' | 'f' | 'a' | 'v' | 'n' => {
-                            set_lines.push(format!("set {sign}{ch}"));
+            if let Some(rest) = a.strip_prefix('+')
+                && !rest.is_empty()
+            {
+                let mut chars = rest.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == 'o' {
+                        let tail = chars.as_str();
+                        if tail.is_empty() {
+                            norm_args.push("--plus-o".to_string());
+                            expect_val = true;
+                        } else {
+                            norm_args.push(format!("--plus-o={tail}"));
                         }
-                        'l' | 'p' | 'i' => {}
-                        'o' => {
-                            let rest: String = chars[j + 1..].iter().collect();
-                            let opt_name = if !rest.is_empty() {
-                                rest
-                            } else if i + 1 < args.len() {
-                                i += 1;
-                                args[i].clone()
-                            } else {
-                                let _ = stderr_pipe
-                                    .write_all_async(
-                                        format!("{cmd_name}: {sign}o: option requires an argument\n")
-                                            .as_bytes(),
-                                    )
-                                    .await;
-                                return 2;
-                            };
-                            if opt_name
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                            {
-                                set_lines.push(format!("set {sign}o {opt_name}"));
-                            }
-                            break;
+                        break;
+                    }
+                    norm_args.push(format!("--plus-short={ch}"));
+                }
+                continue;
+            }
+            if let Some(rest) = a.strip_prefix('-')
+                && !rest.is_empty()
+            {
+                norm_args.push(a.clone());
+                // Short flag cluster ending in `o` (e.g. `-o` or `-eo`) consumes the next arg.
+                let mut chars = rest.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == 'o' {
+                        if chars.as_str().is_empty() {
+                            expect_val = true;
                         }
+                        break;
+                    }
+                }
+                continue;
+            }
+            // First positional operand: stop shell option parsing so script args pass through.
+            past_opts = true;
+            norm_args.push("--".to_string());
+            norm_args.push(a.clone());
+        }
+
+        let mut remaining: Vec<String> = Vec::new();
+        let mut parser = lexopt::Parser::from_args(&norm_args);
+        while let Some(arg) = match parser.next() {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("{cmd_name}: {e}\n").as_bytes())
+                    .await;
+                return 2;
+            }
+        } {
+            match arg {
+                Long("version") => {
+                    let _ = stdout_pipe
+                        .write_all_async(b"GNU bash, version 5.2.0(1)-release (nanocell-brush)\n")
+                        .await;
+                    return 0;
+                }
+                Long("norc" | "noprofile" | "login" | "posix") => {}
+                Long("verbose") => set_lines.push("set -v".to_string()),
+                Long("rcfile" | "init-file") => {
+                    let _ = parser.value();
+                }
+                Short('c') => dash_c = true,
+                Short('s') => dash_s = true,
+                Short(ch @ ('e' | 'u' | 'x' | 'f' | 'a' | 'v' | 'n')) => {
+                    set_lines.push(format!("set -{ch}"));
+                }
+                Short('l' | 'p' | 'i') => {}
+                Short('o') => {
+                    let Ok(opt_name) = lexopt_next_str(&mut parser) else {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("{cmd_name}: -o: option requires an argument\n").as_bytes(),
+                            )
+                            .await;
+                        return 2;
+                    };
+                    if opt_name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
+                        set_lines.push(format!("set -o {opt_name}"));
+                    }
+                }
+                Long("plus-short") => {
+                    let ch = lexopt_next_str(&mut parser).unwrap_or_default();
+                    match ch.as_str() {
+                        "e" | "u" | "x" | "f" | "a" | "v" | "n" => {
+                            set_lines.push(format!("set +{ch}"));
+                        }
+                        "l" | "p" | "i" => {}
                         other => {
                             let _ = stderr_pipe
                                 .write_all_async(
-                                    format!("{cmd_name}: {sign}{other}: invalid option\n")
-                                        .as_bytes(),
+                                    format!("{cmd_name}: +{other}: invalid option\n").as_bytes(),
                                 )
                                 .await;
                             return 2;
                         }
                     }
-                    j += 1;
                 }
-                i += 1;
-                continue;
+                Long("plus-o") => {
+                    let Ok(opt_name) = lexopt_next_str(&mut parser) else {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("{cmd_name}: +o: option requires an argument\n").as_bytes(),
+                            )
+                            .await;
+                        return 2;
+                    };
+                    if opt_name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
+                        set_lines.push(format!("set +o {opt_name}"));
+                    }
+                }
+                Value(val) => {
+                    remaining.push(lexopt_val_str(val).unwrap_or_default());
+                    remaining.extend(drain_raw_args(&mut parser));
+                    break;
+                }
+                Short(other) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{cmd_name}: -{other}: invalid option\n").as_bytes(),
+                        )
+                        .await;
+                    return 2;
+                }
+                Long(other) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{cmd_name}: --{other}: invalid option\n").as_bytes(),
+                        )
+                        .await;
+                    return 2;
+                }
             }
-            break;
         }
 
-        let remaining = &args[i..];
+        let remaining = remaining.as_slice();
         let (raw_script, pos_args, child_stdin): (String, Vec<String>, BytePipe) = if dash_c {
             let Some(cmd_str) = remaining.first() else {
                 let _ = stderr_pipe
@@ -908,7 +1026,9 @@ impl ProcessDispatcher {
         Box::pin(async move {
             match spec {
                 BinarySpec::Direct {
-                    pre, argv_prefix, ..
+                    pre,
+                    argv_prefix,
+                    ..
                 } => match pre.resolve().await {
                     Ok(resolved) => {
                         let mut full_args = Vec::with_capacity(argv_prefix.len() + args.len());
@@ -1056,9 +1176,9 @@ impl ProcessDispatcher {
             match arg {
                 Short('i') | Long("ignore-environment") => env_map.clear(),
                 Short('u') | Long("unset") => {
-                    if let Ok(name) = lexopt_next_str(&mut parser) {
-                        env_map.remove(&name);
-                    }
+                    let name = lexopt_next_str(&mut parser)
+                        .map_err(|e| BuiltinErr::code(125, e))?;
+                    env_map.remove(&name);
                 }
                 Value(val) => {
                     let s = lexopt_val_str(val).unwrap_or_default();
@@ -1387,10 +1507,17 @@ impl ProcessDispatcher {
                         }
                     };
                 }
-                Short('E') | Long("eof") => {
-                    if let Ok(val) = lexopt_next_str(&mut parser) {
-                        eof_str = Some(val);
-                    }
+                Short('E') => {
+                    let val = lexopt_str(&mut parser)
+                        .map_err(|_| BuiltinErr::msg("option requires an argument -- 'E'"))?;
+                    eof_str = (!val.is_empty()).then_some(val);
+                }
+                Long("eof") => {
+                    let val = parser
+                        .optional_value()
+                        .and_then(|v| lexopt_val_str(v).ok())
+                        .unwrap_or_default();
+                    eof_str = (!val.is_empty()).then_some(val);
                 }
                 Value(val) => {
                     let first = lexopt_val_str(val).unwrap_or_default();
@@ -1540,6 +1667,8 @@ impl ProcessDispatcher {
 
         // Parallel execution (`-P N`): bound concurrency with Semaphore and flush outputs atomically
         let sem = Arc::new(tokio::sync::Semaphore::new(max_procs));
+        let out_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let err_lock = Arc::new(tokio::sync::Mutex::new(()));
         let mut join_set = tokio::task::JoinSet::new();
         for inv_args in invocations {
             if ctx.is_cancelled() {
@@ -1562,6 +1691,8 @@ impl ProcessDispatcher {
             let cmd = cmd_name.clone();
             let out_pipe = stdout_pipe.clone();
             let err_pipe = stderr_pipe.clone();
+            let out_lock = Arc::clone(&out_lock);
+            let err_lock = Arc::clone(&err_lock);
             join_set.spawn(async move {
                 let _permit = permit;
                 if c.is_cancelled() || out_pipe.is_read_closed() || out_pipe.had_broken_pipe() {
@@ -1573,25 +1704,24 @@ impl ProcessDispatcher {
                     } else {
                         format!("{cmd} {}\n", inv_args.join(" "))
                     };
+                    let _g = err_lock.lock().await;
                     let _ = err_pipe.write_all_async(line.as_bytes()).await;
                 }
                 let cap_out = BytePipe::new(None);
                 let cap_err = BytePipe::new(None);
-                let cap_out_r = cap_out.clone();
-                let cap_err_r = cap_err.clone();
-                let out_drain = tokio::spawn(async move { cap_out_r.drain_all_async().await });
-                let err_drain = tokio::spawn(async move { cap_err_r.drain_all_async().await });
+                let out_drain = PipeDrainGuard::spawn(cap_out.clone());
+                let err_drain = PipeDrainGuard::spawn(cap_err.clone());
                 let code = disp
-                    .run_xargs_invocation(&c, &cmd, &inv_args, cap_out.clone(), cap_err.clone())
+                    .run_xargs_invocation(&c, &cmd, &inv_args, cap_out, cap_err)
                     .await;
-                cap_out.close_write();
-                cap_err.close_write();
-                let ob = out_drain.await.unwrap_or_default();
-                let eb = err_drain.await.unwrap_or_default();
+                let ob = out_drain.finish().await;
+                let eb = err_drain.finish().await;
                 if !ob.is_empty() {
+                    let _g = out_lock.lock().await;
                     let _ = out_pipe.write_all_async(&ob).await;
                 }
                 if !eb.is_empty() {
+                    let _g = err_lock.lock().await;
                     let _ = err_pipe.write_all_async(&eb).await;
                 }
                 code
@@ -1759,9 +1889,14 @@ impl process::Host for BrushState {
     fn spawn(&mut self, mut req: SpawnRequest) -> wasmtime::Result<Result<Resource<HostChild>, String>> {
         let dispatcher = ProcessDispatcher::from_brush_state(self);
         let mut cmd_name = resolve_command_name(&req).to_string();
-        if let Some((interpreter, args)) = resolve_shebang_program(&self.fs.vfs, &req) {
-            cmd_name = interpreter;
-            req.args = args;
+        let mut resolved_cwd: Option<String> = None;
+        if req.argv0.contains('/') || req.program.contains('/') {
+            let cwd = resolve_physical_cwd(&self.fs.vfs, &req.cwd);
+            if let Some((interpreter, args)) = resolve_shebang_program(&self.fs.vfs, &cwd, &req) {
+                cmd_name = interpreter;
+                req.args = args;
+            }
+            resolved_cwd = Some(cwd);
         }
         let binary_spec = dispatcher.resolve(&cmd_name);
 
@@ -1841,7 +1976,7 @@ impl process::Host for BrushState {
         let exit_code = Arc::new(Mutex::new(None));
         let exit_code_task = Arc::clone(&exit_code);
         let notifier = self.notifier.clone();
-        let cwd = resolve_physical_cwd(&self.fs.vfs, &req.cwd);
+        let cwd = resolved_cwd.unwrap_or_else(|| resolve_physical_cwd(&self.fs.vfs, &req.cwd));
 
         let task = if let Some(spec) = binary_spec {
             let child_devices: Arc<VirtualDeviceRegistry> = if extra_fds_child.is_empty() {
@@ -2233,20 +2368,18 @@ async fn run_rg_wrapper(
     }
 
     let cap_stderr = BytePipe::new(None);
-    let cap_stderr_drain = cap_stderr.clone();
-    let drain_handle = tokio::spawn(async move { cap_stderr_drain.drain_all_async().await });
+    let stderr_drain = PipeDrainGuard::spawn(cap_stderr.clone());
     let raw_code = run_child_component(
         rg_pre,
         &rg_ctx,
         &full_args,
         stdin_pipe,
         stdout_pipe,
-        cap_stderr.clone(),
+        cap_stderr,
         extra_fds,
     )
     .await;
-    cap_stderr.close_write();
-    let err_bytes = drain_handle.await.unwrap_or_default();
+    let err_bytes = stderr_drain.finish().await;
     if !err_bytes.is_empty() {
         let _ = stderr_pipe.write_all_async(&err_bytes).await;
     }

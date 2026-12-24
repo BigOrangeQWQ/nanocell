@@ -260,8 +260,29 @@ pub(crate) async fn run_line_ending_conv(
     };
 
     if files.is_empty() || (files.len() == 1 && files[0] == "-") {
+        fn push_dos2unix_bytes(bytes: &[u8], pending_cr: &mut bool, out: &mut Vec<u8>) {
+            for &b in bytes {
+                if *pending_cr {
+                    if b == b'\n' {
+                        out.push(b'\n');
+                        *pending_cr = false;
+                    } else if b == b'\r' {
+                        out.push(b'\r');
+                    } else {
+                        out.push(b'\r');
+                        out.push(b);
+                        *pending_cr = false;
+                    }
+                } else if b == b'\r' {
+                    *pending_cr = true;
+                } else {
+                    out.push(b);
+                }
+            }
+        }
+
         // Stream 64 KiB chunks so large stdin pipes never double-buffer in RAM.
-        let mut read_buf = [0u8; 64 * 1024];
+        let mut read_buf = vec![0u8; 64 * 1024];
         let mut out = Vec::with_capacity(64 * 1024);
         let mut bom_buf: Vec<u8> = Vec::new();
         let mut bom_done = to_dos || !strip_bom;
@@ -287,25 +308,7 @@ pub(crate) async fn run_line_ending_conv(
                 if bom_buf.len() == 3 || n == 0 {
                     bom_done = true;
                     if bom_buf.as_slice() != [0xEF, 0xBB, 0xBF] {
-                        // Emit buffered non-BOM prefix through normal dos2unix state machine.
-                        for &b in &bom_buf {
-                            if pending_cr {
-                                if b == b'\n' {
-                                    out.push(b'\n');
-                                    pending_cr = false;
-                                } else if b == b'\r' {
-                                    out.push(b'\r');
-                                } else {
-                                    out.push(b'\r');
-                                    out.push(b);
-                                    pending_cr = false;
-                                }
-                            } else if b == b'\r' {
-                                pending_cr = true;
-                            } else {
-                                out.push(b);
-                            }
-                        }
+                        push_dos2unix_bytes(&bom_buf, &mut pending_cr, &mut out);
                     }
                     bom_buf.clear();
                 } else {
@@ -322,24 +325,7 @@ pub(crate) async fn run_line_ending_conv(
                     prev_was_cr = b == b'\r';
                 }
             } else {
-                for &b in slice {
-                    if pending_cr {
-                        if b == b'\n' {
-                            out.push(b'\n');
-                            pending_cr = false;
-                        } else if b == b'\r' {
-                            out.push(b'\r');
-                        } else {
-                            out.push(b'\r');
-                            out.push(b);
-                            pending_cr = false;
-                        }
-                    } else if b == b'\r' {
-                        pending_cr = true;
-                    } else {
-                        out.push(b);
-                    }
-                }
+                push_dos2unix_bytes(slice, &mut pending_cr, &mut out);
                 if n == 0 && pending_cr {
                     out.push(b'\r');
                     pending_cr = false;
@@ -764,6 +750,32 @@ impl SparseNode {
     }
 }
 
+/// Split a gron assignment (`lhs = rhs;`) on the first `=` outside quoted strings/keys
+/// so keys like `json["a=b"] = 1;` round-trip cleanly.
+fn split_gron_assignment(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'=' {
+            return Some((&line[..i], &line[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
 fn ungron_text(input: &str) -> Result<JsonValue, String> {
     let mut root = SparseNode::Leaf(JsonValue::Null);
     let mut saw_any = false;
@@ -772,7 +784,7 @@ fn ungron_text(input: &str) -> Result<JsonValue, String> {
         if line.is_empty() {
             continue;
         }
-        let Some((lhs, rhs_raw)) = line.split_once('=') else {
+        let Some((lhs, rhs_raw)) = split_gron_assignment(line) else {
             return Err(format!("line {}: expected '=' assignment", line_no + 1));
         };
         let rhs = rhs_raw.trim().trim_end_matches(';').trim();
@@ -838,8 +850,8 @@ pub(crate) async fn run_gron(
             lines
                 .into_iter()
                 .filter_map(|l| {
-                    l.split_once(" = ")
-                        .map(|(_, v)| v.trim_end_matches(';').to_string())
+                    split_gron_assignment(&l)
+                        .map(|(_, v)| v.trim().trim_end_matches(';').trim().to_string())
                 })
                 .filter(|v| v != "{}" && v != "[]")
                 .collect::<Vec<_>>()
@@ -854,4 +866,36 @@ pub(crate) async fn run_gron(
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod gron_tests {
+    use super::*;
+
+    #[test]
+    fn gron_and_ungron_handle_equals_inside_quoted_keys() {
+        let orig: JsonValue = serde_json::json!({
+            "a=b": 1,
+            "nested": { "k=1": "v=2" }
+        });
+        let mut lines = Vec::new();
+        flatten_gron(&orig, "json", &mut lines);
+        let flat = lines.join("\n");
+        assert!(flat.contains(r#"json["a=b"] = 1;"#), "got: {flat}");
+
+        let reconstructed = ungron_text(&flat).unwrap();
+        assert_eq!(reconstructed, orig);
+
+        // `-v` value extraction splits on `=` outside quotes
+        let vals: Vec<String> = lines
+            .iter()
+            .filter_map(|l| {
+                split_gron_assignment(l)
+                    .map(|(_, v)| v.trim().trim_end_matches(';').trim().to_string())
+            })
+            .filter(|v| v != "{}" && v != "[]")
+            .collect();
+        assert!(vals.contains(&"1".to_string()), "vals={vals:?}");
+        assert!(vals.contains(&"\"v=2\"".to_string()), "vals={vals:?}");
+    }
 }

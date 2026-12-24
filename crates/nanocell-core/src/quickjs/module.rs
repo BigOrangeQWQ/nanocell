@@ -1,6 +1,6 @@
 //! VFS-backed JS/TS module resolution, TypeScript stripping, and ESM/CJS analysis for QuickJS.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use nanocell_vfs::{FileType, VfsError, VfsErrorCode, dirname, join_path, normalize_path};
 use oxc_ast::ast::{AssignmentTarget, Expression, ObjectPropertyKind, PropertyKey, Statement};
@@ -10,6 +10,8 @@ use crate::ptc::is_valid_js_property_name;
 use crate::stdlib::{
     JS_EXT_STDLIB_DIR, JS_STDLIB_DIR, is_builtin_stdlib_dir, lookup_builtin_stdlib_file,
 };
+
+const MAX_PACKAGE_RESOLVE_DEPTH: usize = 16;
 
 const JS_EXTENSIONS: &[&str] = &[".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".json"];
 const INDEX_FILES: &[&str] = &[
@@ -222,6 +224,33 @@ fn resolve_file_or_dir(
     is_esm: bool,
     allow_static_fallback: bool,
 ) -> Result<Option<(String, String)>, VfsError> {
+    let mut visited = HashSet::new();
+    resolve_file_or_dir_inner(
+        vfs,
+        abs_base,
+        is_esm,
+        allow_static_fallback,
+        0,
+        &mut visited,
+    )
+}
+
+fn resolve_file_or_dir_inner(
+    vfs: &dyn InProcessVfsOps,
+    abs_base: &str,
+    is_esm: bool,
+    allow_static_fallback: bool,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> Result<Option<(String, String)>, VfsError> {
+    if depth > MAX_PACKAGE_RESOLVE_DEPTH || !visited.insert(abs_base.to_string()) {
+        return Err(VfsError::new(
+            VfsErrorCode::Eloop,
+            format!("circular package.json resolution detected at '{abs_base}'"),
+        )
+        .with_path(abs_base));
+    }
+
     // 1. Exact file match
     match probe_read_file(vfs, abs_base, allow_static_fallback) {
         VfsReadProbe::Found(src) => return Ok(Some((abs_base.to_string(), src))),
@@ -266,8 +295,14 @@ fn resolve_file_or_dir(
                     if let Some(entry_rel) = resolve_package_json_entry(&pkg_src, None, is_esm)
                         && let Ok(entry_abs) = join_path(&[abs_base, &entry_rel])
                         && entry_abs != abs_base
-                        && let Some(found) =
-                            resolve_file_or_dir(vfs, &entry_abs, is_esm, allow_static_fallback)?
+                        && let Some(found) = resolve_file_or_dir_inner(
+                            vfs,
+                            &entry_abs,
+                            is_esm,
+                            allow_static_fallback,
+                            depth + 1,
+                            visited,
+                        )?
                     {
                         return Ok(Some(found));
                     }
@@ -493,6 +528,40 @@ pub fn is_typescript_path(path: &str) -> bool {
         || lower.ends_with(".tsx")
 }
 
+fn transform_parsed_ts<'a>(
+    allocator: &'a oxc_allocator::Allocator,
+    mut program: oxc_ast::ast::Program<'a>,
+    filename: &str,
+) -> Result<String, String> {
+    let semantic_ret = oxc_semantic::SemanticBuilder::new().build(&program);
+    let scoping = semantic_ret.semantic.into_scoping();
+    let transform_opts = oxc_transformer::TransformOptions::default();
+    let tx_ret = oxc_transformer::Transformer::new(
+        allocator,
+        std::path::Path::new(filename),
+        &transform_opts,
+    )
+    .build_with_scoping(scoping, &mut program);
+    if !tx_ret.diagnostics.is_empty() {
+        let msg = tx_ret
+            .diagnostics
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(msg);
+    }
+    Ok(oxc_codegen::Codegen::new().build(&program).code)
+}
+
+fn format_oxc_diagnostics<T: std::fmt::Display>(diags: &[T]) -> String {
+    diags
+        .iter()
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Strip TypeScript annotations using Oxc in either script or ES module mode.
 pub fn strip_typescript_oxc(
     source: &str,
@@ -514,34 +583,119 @@ pub fn strip_typescript_oxc(
 
     let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
-        let msg = parsed
-            .diagnostics
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(msg);
+        return Err(format_oxc_diagnostics(&parsed.diagnostics));
     }
-    let mut program = parsed.program;
-    let semantic_ret = oxc_semantic::SemanticBuilder::new().build(&program);
-    let scoping = semantic_ret.semantic.into_scoping();
-    let transform_opts = oxc_transformer::TransformOptions::default();
-    let tx_ret = oxc_transformer::Transformer::new(
-        &allocator,
-        std::path::Path::new(filename),
-        &transform_opts,
-    )
-    .build_with_scoping(scoping, &mut program);
-    if !tx_ret.diagnostics.is_empty() {
-        let msg = tx_ret
-            .diagnostics
+    transform_parsed_ts(&allocator, parsed.program, filename)
+}
+
+/// Single-pass module preparation result for VFS ESM/CJS loaders.
+pub enum PreparedModule {
+    Esm(String),
+    Cjs { js: String, named_exports: Vec<String> },
+}
+
+/// Analyze ESM vs CJS syntax, strip TypeScript annotations (if `.ts`/`.tsx`/`.mts`/`.cts`),
+/// and extract CJS named exports in a single Oxc parse pass.
+pub fn analyze_and_prepare_module(
+    source: &str,
+    filename: &str,
+    force_esm: bool,
+    need_cjs_exports: bool,
+) -> Result<PreparedModule, String> {
+    let lower = filename.to_ascii_lowercase();
+    let is_ts = is_typescript_path(filename);
+    let is_esm_ext = force_esm || lower.ends_with(".mjs") || lower.ends_with(".mts");
+
+    if !is_ts {
+        if is_esm_ext {
+            return Ok(PreparedModule::Esm(source.to_string()));
+        }
+        let maybe_esm = source.contains("import") || source.contains("export");
+        if !maybe_esm {
+            let named_exports = if need_cjs_exports {
+                extract_cjs_named_exports(source, filename)
+            } else {
+                Vec::new()
+            };
+            return Ok(PreparedModule::Cjs {
+                js: source.to_string(),
+                named_exports,
+            });
+        }
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed =
+            oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::mjs()).parse();
+        if parsed
+            .program
+            .body
             .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(msg);
+            .any(|stmt| stmt.is_module_declaration())
+        {
+            return Ok(PreparedModule::Esm(source.to_string()));
+        }
+        let named_exports = if need_cjs_exports {
+            if parsed.diagnostics.is_empty() {
+                collect_cjs_named_exports_from_body(&parsed.program.body)
+            } else {
+                extract_cjs_named_exports(source, filename)
+            }
+        } else {
+            Vec::new()
+        };
+        return Ok(PreparedModule::Cjs {
+            js: source.to_string(),
+            named_exports,
+        });
     }
-    Ok(oxc_codegen::Codegen::new().build(&program).code)
+
+    // TypeScript / TSX: parse ONCE as module (unless we know there's no ESM and script mode is safer).
+    let base_st = if lower.ends_with(".tsx") {
+        oxc_span::SourceType::tsx()
+    } else {
+        oxc_span::SourceType::ts()
+    };
+    let maybe_esm = is_esm_ext || source.contains("import") || source.contains("export");
+    let allocator = oxc_allocator::Allocator::default();
+    if maybe_esm {
+        let parsed =
+            oxc_parser::Parser::new(&allocator, source, base_st.with_module(true)).parse();
+        let has_esm = is_esm_ext
+            || parsed
+                .program
+                .body
+                .iter()
+                .any(|stmt| stmt.is_module_declaration());
+        if has_esm {
+            if !parsed.diagnostics.is_empty() {
+                return Err(format_oxc_diagnostics(&parsed.diagnostics));
+            }
+            let js = transform_parsed_ts(&allocator, parsed.program, filename)?;
+            return Ok(PreparedModule::Esm(js));
+        }
+        if parsed.diagnostics.is_empty() {
+            let named_exports = if need_cjs_exports {
+                collect_cjs_named_exports_from_body(&parsed.program.body)
+            } else {
+                Vec::new()
+            };
+            let js = transform_parsed_ts(&allocator, parsed.program, filename)?;
+            return Ok(PreparedModule::Cjs { js, named_exports });
+        }
+    }
+
+    let script_alloc = oxc_allocator::Allocator::default();
+    let parsed =
+        oxc_parser::Parser::new(&script_alloc, source, base_st.with_script(true)).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(format_oxc_diagnostics(&parsed.diagnostics));
+    }
+    let named_exports = if need_cjs_exports {
+        collect_cjs_named_exports_from_body(&parsed.program.body)
+    } else {
+        Vec::new()
+    };
+    let js = transform_parsed_ts(&script_alloc, parsed.program, filename)?;
+    Ok(PreparedModule::Cjs { js, named_exports })
 }
 
 /// Detect whether a JS/TS source file uses static ESM `import` or `export` declarations.
@@ -619,7 +773,10 @@ pub fn prepare_entry_source(
 
         if has_export {
             let js = if is_ts {
-                strip_typescript_oxc(code, filename, true)?
+                if !parsed.diagnostics.is_empty() {
+                    return Err(format_oxc_diagnostics(&parsed.diagnostics));
+                }
+                transform_parsed_ts(&allocator, parsed.program, filename)?
             } else {
                 code.to_string()
             };
@@ -674,7 +831,10 @@ pub fn prepare_entry_source(
                 });
             } else {
                 let js = if is_ts {
-                    strip_typescript_oxc(code, filename, true)?
+                    if !parsed.diagnostics.is_empty() {
+                        return Err(format_oxc_diagnostics(&parsed.diagnostics));
+                    }
+                    transform_parsed_ts(&allocator, parsed.program, filename)?
                 } else {
                     code.to_string()
                 };
@@ -710,19 +870,10 @@ pub fn read_resolved_module_source(vfs: &dyn InProcessVfsOps, abs_path: &str) ->
     }
 }
 
-/// Statically detect common CJS named exports (`exports.foo = ...`, `module.exports.foo = ...`,
-/// `module.exports = { foo, bar }`) so ESM `import { foo } from './lib.cjs'` works seamlessly.
-pub fn extract_cjs_named_exports(js_source: &str, filename: &str) -> Vec<String> {
-    let allocator = oxc_allocator::Allocator::default();
-    let source_type = if is_typescript_path(filename) {
-        oxc_span::SourceType::ts().with_script(true)
-    } else {
-        oxc_span::SourceType::cjs()
-    };
-    let parsed = oxc_parser::Parser::new(&allocator, js_source, source_type).parse();
+fn collect_cjs_named_exports_from_body(body: &[Statement<'_>]) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
 
-    for stmt in &parsed.program.body {
+    for stmt in body {
         let Statement::ExpressionStatement(expr_stmt) = stmt else {
             continue;
         };
@@ -773,6 +924,19 @@ pub fn extract_cjs_named_exports(js_source: &str, filename: &str) -> Vec<String>
     }
 
     names.into_iter().collect()
+}
+
+/// Statically detect common CJS named exports (`exports.foo = ...`, `module.exports.foo = ...`,
+/// `module.exports = { foo, bar }`) so ESM `import { foo } from './lib.cjs'` works seamlessly.
+pub fn extract_cjs_named_exports(js_source: &str, filename: &str) -> Vec<String> {
+    let allocator = oxc_allocator::Allocator::default();
+    let source_type = if is_typescript_path(filename) {
+        oxc_span::SourceType::ts().with_script(true)
+    } else {
+        oxc_span::SourceType::cjs()
+    };
+    let parsed = oxc_parser::Parser::new(&allocator, js_source, source_type).parse();
+    collect_cjs_named_exports_from_body(&parsed.program.body)
 }
 
 #[cfg(test)]

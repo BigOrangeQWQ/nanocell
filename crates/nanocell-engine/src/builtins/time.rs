@@ -114,6 +114,9 @@ fn timezone_label(zdt: &ZonedDateTime) -> String {
 }
 
 fn excel_serial_to_zdt(serial: f64, tz: &TimeZone) -> Result<ZonedDateTime, String> {
+    if !serial.is_finite() {
+        return Err(format!("invalid excel serial date '{serial}'"));
+    }
     // Excel 1900 date system: serial 1 = 1900-01-01, serial 60 is Lotus 1-2-3's phantom 1900-02-29,
     // so serial 0 = 1899-12-30 for dates >= 61 (and 1899-12-31 for 1..=59).
     let whole_days = serial.floor() as i64;
@@ -403,8 +406,17 @@ pub fn parse_date_input(input: &str, tz: &TimeZone) -> Result<ZonedDateTime, Str
             return Ok(ts.to_zoned_datetime(tz.clone()));
         }
         if let Ok(fsecs) = rest.parse::<f64>() {
-            let whole = fsecs.floor() as i64;
-            let nanos = ((fsecs - whole as f64) * 1_000_000_000.0).round() as i32;
+            if !fsecs.is_finite() {
+                return Err(format!("invalid epoch timestamp '{s}'"));
+            }
+            let mut whole = fsecs.floor() as i64;
+            let mut nanos = ((fsecs - whole as f64) * 1_000_000_000.0).round() as i32;
+            if nanos >= 1_000_000_000 {
+                whole = whole
+                    .checked_add(1)
+                    .ok_or_else(|| format!("invalid epoch timestamp '{s}'"))?;
+                nanos -= 1_000_000_000;
+            }
             let ts = Timestamp::new(whole, nanos)
                 .map_err(|e| format!("invalid unix timestamp '{s}': {e}"))?;
             return Ok(ts.to_zoned_datetime(tz.clone()));
@@ -1170,18 +1182,67 @@ pub(crate) async fn run_ddiff(
         serde_json::to_string_pretty(&payload).unwrap_or_default()
     } else {
         let fmt = format_str.as_deref().unwrap_or("%d");
-        fmt.replace("%d", &calendar_days.to_string())
-            .replace("%b", &bdays.to_string())
-            .replace("%w", &weeks.to_string())
-            .replace("%H", &total_hours.to_string())
-            .replace("%M", &total_mins.to_string())
-            .replace("%S", &total_secs.to_string())
+        format_ddiff(
+            fmt,
+            calendar_days,
+            bdays,
+            weeks,
+            total_hours,
+            total_mins,
+            total_secs,
+        )
     };
 
     let _ = stdout_pipe
         .write_all_async(format!("{out}\n").as_bytes())
         .await;
     Ok(0)
+}
+
+fn format_ddiff(
+    fmt: &str,
+    calendar_days: i64,
+    bdays: i64,
+    weeks: i64,
+    total_hours: i64,
+    total_mins: i64,
+    total_secs: i64,
+) -> String {
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('d') => {
+                    let _ = write!(out, "{calendar_days}");
+                }
+                Some('b') => {
+                    let _ = write!(out, "{bdays}");
+                }
+                Some('w') => {
+                    let _ = write!(out, "{weeks}");
+                }
+                Some('H') => {
+                    let _ = write!(out, "{total_hours}");
+                }
+                Some('M') => {
+                    let _ = write!(out, "{total_mins}");
+                }
+                Some('S') => {
+                    let _ = write!(out, "{total_secs}");
+                }
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 // ==================== GNU duration parsing & `sleep` ====================
@@ -1373,5 +1434,24 @@ mod tests {
         for bad in ["", " ", "s", "-1", "-0.5", "-inf", "nan", "NaN", "1ms", "1S", "abc", "1 2"] {
             assert!(parse_gnu_duration(bad).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_date_input_handles_float_carry_non_finite_and_ddiff_percent_escape() {
+        // Rounding carry: 1.9999999999s rounds nanos to 1_000_000_000 -> must carry into 2s + 0ns.
+        let zdt = parse_date_input("@1.9999999999", &TimeZone::UTC).unwrap();
+        assert_eq!(zdt.timestamp().as_second(), 2);
+        assert_eq!(zdt.timestamp().subsec_nanosecond(), 0);
+
+        // Non-finite values rejected cleanly for both `@<float>` and `excel:<float>`.
+        assert!(parse_date_input("@NaN", &TimeZone::UTC).is_err());
+        assert!(parse_date_input("@inf", &TimeZone::UTC).is_err());
+        assert!(parse_date_input("@-inf", &TimeZone::UTC).is_err());
+        assert!(parse_date_input("excel:NaN", &TimeZone::UTC).is_err());
+        assert!(parse_date_input("excel:inf", &TimeZone::UTC).is_err());
+
+        // `%%` escaping in `ddiff` format strings
+        assert_eq!(format_ddiff("%%d=%d %%", 5, 3, 0, 120, 7200, 432000), "%d=5 %");
+        assert_eq!(format_ddiff("%%%%%d", 7, 5, 1, 168, 10080, 604800), "%%7");
     }
 }

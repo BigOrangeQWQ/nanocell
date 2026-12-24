@@ -21,6 +21,7 @@ include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
 
 /// Root virtual mount point for built-in runtime libraries.
 pub const STDLIB_MOUNT_POINT: &str = "/usr/lib/nanocell";
+const STDLIB_MOUNT_PREFIX: &str = "/usr/lib/nanocell/";
 /// Built-in Python stdlib root inside VFS.
 pub const PY_STDLIB_DIR: &str = "/usr/lib/nanocell/py";
 /// Optional external Python stdlib extension mount point (searched before `PY_STDLIB_DIR`).
@@ -52,8 +53,7 @@ pub fn builtin_stdlib_file_map() -> BTreeMap<String, String> {
 /// did not explicitly mount `/usr/lib/nanocell`. Callers should always check the live VFS first
 /// so external mounts / overrides take precedence.
 pub fn lookup_builtin_stdlib_file(abs_vfs_path: &str) -> Option<&'static str> {
-    let prefix = format!("{STDLIB_MOUNT_POINT}/");
-    let rel = abs_vfs_path.strip_prefix(&prefix)?;
+    let rel = abs_vfs_path.strip_prefix(STDLIB_MOUNT_PREFIX)?;
     BUILTIN_STDLIB_FILES
         .binary_search_by_key(&rel, |(k, _)| *k)
         .ok()
@@ -65,14 +65,12 @@ pub fn is_builtin_stdlib_dir(abs_vfs_path: &str) -> bool {
     if abs_vfs_path == STDLIB_MOUNT_POINT {
         return true;
     }
-    let prefix = format!("{STDLIB_MOUNT_POINT}/");
-    let Some(rel) = abs_vfs_path.strip_prefix(&prefix) else {
+    let Some(rel) = abs_vfs_path.strip_prefix(STDLIB_MOUNT_PREFIX) else {
         return false;
     };
-    let dir_prefix = format!("{rel}/");
     BUILTIN_STDLIB_FILES
         .iter()
-        .any(|(k, _)| k.starts_with(&dir_prefix))
+        .any(|(k, _)| k.len() > rel.len() && k.starts_with(rel) && k.as_bytes()[rel.len()] == b'/')
 }
 
 /// Process-wide shared read-only VFS backing `/usr/lib/nanocell` so creating many sandboxes

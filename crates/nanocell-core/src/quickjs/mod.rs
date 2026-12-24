@@ -27,7 +27,10 @@ use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Function, Module, Object, Promise, Runtime, Value};
 
 use module::{PreparedEntry, prepare_entry_source, read_resolved_module_source};
-use crate::in_process::{InProcessVfsOps, ScriptAbortHandle, ScriptOutputCapture, resolve_vfs_path};
+use crate::in_process::{
+    InProcessVfsOps, ScriptAbortHandle, ScriptOutputCapture, finalize_output_capture,
+    http_error_kind_str, resolve_vfs_path,
+};
 use crate::ptc::{
     PtcPayload, PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
     PtcUsageTracker, is_valid_js_property_name, resolve_ptc_spec, sanitize_identifier_alias,
@@ -172,7 +175,6 @@ struct QuickJsRunParams {
     env_map: Arc<BTreeMap<String, String>>,
     stdin_text: String,
     argv: Vec<String>,
-    ptc_specs: Arc<Vec<PtcToolSpec>>,
     ptc_catalog: Arc<PtcRenderedCatalog>,
     ptc_usage: Arc<PtcUsageTracker>,
     record_usage_on_dispatch: bool,
@@ -192,14 +194,14 @@ struct QuickJsRunParams {
 }
 
 struct QuickJsRunCleanupGuard<'js> {
-    handles: Rc<RefCell<Vec<tokio::task::JoinHandle<()>>>>,
+    handles: Rc<RefCell<HashMap<u32, tokio::task::JoinHandle<()>>>>,
     pending: Rc<RefCell<HashMap<u32, (Function<'js>, Function<'js>)>>>,
     timers: Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>>,
 }
 
 impl Drop for QuickJsRunCleanupGuard<'_> {
     fn drop(&mut self) {
-        for h in self.handles.borrow_mut().drain(..) {
+        for (_, h) in self.handles.borrow_mut().drain() {
             h.abort();
         }
         // Release pending JS handles before Context/Runtime drop so closures bound on
@@ -220,7 +222,6 @@ fn run_quickjs_in_ctx<'js>(
         env_map,
         stdin_text,
         argv,
-        ptc_specs,
         ptc_catalog,
         ptc_usage,
         record_usage_on_dispatch,
@@ -283,8 +284,8 @@ fn run_quickjs_in_ctx<'js>(
     let (reply_tx, reply_rx) = mpsc::channel::<AsyncHostReply>();
     let pending_promises: Rc<RefCell<HashMap<u32, (Function<'js>, Function<'js>)>>> =
         Rc::new(RefCell::new(HashMap::new()));
-    let spawned_handles: Rc<RefCell<Vec<tokio::task::JoinHandle<()>>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let spawned_handles: Rc<RefCell<HashMap<u32, tokio::task::JoinHandle<()>>>> =
+        Rc::new(RefCell::new(HashMap::new()));
     let timers: Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>> =
         Rc::new(RefCell::new(BTreeMap::new()));
     let _cleanup_guard = QuickJsRunCleanupGuard {
@@ -323,7 +324,6 @@ fn run_quickjs_in_ctx<'js>(
     }
     {
         let cat = Arc::clone(&ptc_catalog);
-        let specs = Arc::clone(&ptc_specs);
         if let Ok(f) = Function::new(
             ctx.clone(),
             move |query: String, limit: Opt<u32>, ns: Opt<String>| -> String {
@@ -335,7 +335,7 @@ fn run_quickjs_in_ctx<'js>(
                     namespace: ns.0,
                     ..Default::default()
                 };
-                crate::ptc::render_ptc_search_results(&specs, Some(&cat), &query, &opts, "ts")
+                crate::ptc::render_ptc_search_results(&cat.specs, Some(&cat), &query, &opts, "ts")
             },
         ) {
             let _ = ptc_obj.set("search", f);
@@ -356,11 +356,11 @@ fn run_quickjs_in_ctx<'js>(
                            requested_tool: String,
                            args_val: Opt<Value<'js>>,
                            bin_val: Opt<Value<'js>>,
-                           specs_ref: &Arc<Vec<PtcToolSpec>>,
+                           cat_ref: &Arc<PtcRenderedCatalog>,
                            usage_ref: &Arc<PtcUsageTracker>,
                            record_usage: bool,
                            pending_map: &Rc<RefCell<HashMap<u32, (Function<'js>, Function<'js>)>>>,
-                           handles_vec: &Rc<RefCell<Vec<tokio::task::JoinHandle<()>>>>,
+                           handles_map: &Rc<RefCell<HashMap<u32, tokio::task::JoinHandle<()>>>>,
                            id_gen: &Rc<RefCell<u32>>,
                            tx: &mpsc::Sender<AsyncHostReply>,
                            handler: &Option<PtcToolHandler>,
@@ -405,7 +405,7 @@ fn run_quickjs_in_ctx<'js>(
             .map(|g| g.clone())
             .unwrap_or_else(|_| "/".to_string());
         let mut req = PtcToolRequest::new(requested_tool.clone(), args_json, binary_input, &cur_cwd);
-        if let Some(spec) = resolve_ptc_spec(specs_ref, &requested_tool) {
+        if let Some(spec) = resolve_ptc_spec(&cat_ref.specs, &requested_tool) {
             req.tool = spec.dispatch_name();
             req.namespace = spec.effective_namespace().to_string();
             req.name = spec.name.clone();
@@ -437,20 +437,20 @@ fn run_quickjs_in_ctx<'js>(
                 response,
             });
         });
-        handles_vec.borrow_mut().push(jh);
+        handles_map.borrow_mut().insert(call_id, jh);
 
         Ok(promise)
     };
 
     {
         let pending_map = Rc::clone(&pending_promises);
-        let handles_vec = Rc::clone(&spawned_handles);
+        let handles_map = Rc::clone(&spawned_handles);
         let id_gen = Rc::clone(&next_call_id);
         let tx = reply_tx.clone();
         let handler = ptc_handler.clone();
         let cwd_c = Arc::clone(&cwd);
         let handle = tokio_handle.clone();
-        let specs_c = Arc::clone(&ptc_specs);
+        let cat_c = Arc::clone(&ptc_catalog);
         let usage_c = Arc::clone(&ptc_usage);
         if let Ok(f) = Function::new(
             ctx.clone(),
@@ -464,11 +464,11 @@ fn run_quickjs_in_ctx<'js>(
                     tool,
                     args_val,
                     bin_val,
-                    &specs_c,
+                    &cat_c,
                     &usage_c,
                     record_usage_on_dispatch,
                     &pending_map,
-                    &handles_vec,
+                    &handles_map,
                     &id_gen,
                     &tx,
                     &handler,
@@ -484,6 +484,7 @@ fn run_quickjs_in_ctx<'js>(
     const RESERVED_PTC_ROOT: &[&str] = &[
         "all",
         "list",
+        "search",
         "call",
         "toString",
         "valueOf",
@@ -522,17 +523,17 @@ fn run_quickjs_in_ctx<'js>(
         ns_objects.insert(ns.clone(), ns_obj);
     }
 
-    for spec in ptc_specs.iter() {
+    for spec in &ptc_catalog.specs {
         let ns = spec.effective_namespace();
         let cat_key = spec.catalog_key();
         let pending_map = Rc::clone(&pending_promises);
-        let handles_vec = Rc::clone(&spawned_handles);
+        let handles_map = Rc::clone(&spawned_handles);
         let id_gen = Rc::clone(&next_call_id);
         let tx = reply_tx.clone();
         let handler = ptc_handler.clone();
         let cwd_c = Arc::clone(&cwd);
         let handle = tokio_handle.clone();
-        let specs_c = Arc::clone(&ptc_specs);
+        let cat_c = Arc::clone(&ptc_catalog);
         let usage_c = Arc::clone(&ptc_usage);
         let bound_key = cat_key.clone();
         let Ok(f) = Function::new(
@@ -546,11 +547,11 @@ fn run_quickjs_in_ctx<'js>(
                     bound_key.clone(),
                     args_val,
                     bin_val,
-                    &specs_c,
+                    &cat_c,
                     &usage_c,
                     record_usage_on_dispatch,
                     &pending_map,
-                    &handles_vec,
+                    &handles_map,
                     &id_gen,
                     &tx,
                     &handler,
@@ -584,7 +585,7 @@ fn run_quickjs_in_ctx<'js>(
     // 5. Bind native async HTTP primitive (`__nanocell_http_request`)
     {
         let pending_map = Rc::clone(&pending_promises);
-        let handles_vec = Rc::clone(&spawned_handles);
+        let handles_map = Rc::clone(&spawned_handles);
         let id_gen = Rc::clone(&next_call_id);
         let tx = reply_tx.clone();
         let policy = Arc::clone(&network_policy);
@@ -650,7 +651,7 @@ fn run_quickjs_in_ctx<'js>(
                     .await;
                     let _ = tx_c.send(AsyncHostReply::Http { call_id, result });
                 });
-                handles_vec.borrow_mut().push(jh);
+                handles_map.borrow_mut().insert(call_id, jh);
                 Ok(promise)
             },
         ) {
@@ -897,6 +898,7 @@ fn run_quickjs_in_ctx<'js>(
             tool,
             response,
         } => {
+            spawned_handles.borrow_mut().remove(&call_id);
             let Some((resolve, reject)) = pending_promises.borrow_mut().remove(&call_id) else {
                 return;
             };
@@ -963,6 +965,7 @@ fn run_quickjs_in_ctx<'js>(
             }
         }
         AsyncHostReply::Http { call_id, result } => {
+            spawned_handles.borrow_mut().remove(&call_id);
             let Some((resolve, reject)) = pending_promises.borrow_mut().remove(&call_id) else {
                 return;
             };
@@ -999,10 +1002,7 @@ fn run_quickjs_in_ctx<'js>(
                     let _ = resolve.call::<_, ()>((obj,));
                 }
                 Err(err) => {
-                    let kind_str = serde_json::to_value(err.kind)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_string))
-                        .unwrap_or_else(|| "connection".to_string());
+                    let kind_str = http_error_kind_str(err.kind);
                     if let Ok(err_obj) = Object::new(ctx.clone()) {
                         let _ = err_obj.set("kind", kind_str);
                         let _ = err_obj.set("message", err.message);
@@ -1217,6 +1217,17 @@ pub async fn exec_quickjs(
     vfs: Arc<dyn InProcessVfsOps>,
     opts: QuickJsExecOptions,
 ) -> Result<QuickJsExecResult, String> {
+    exec_quickjs_with_catalog(code, vfs, opts, None).await
+}
+
+/// Execute JavaScript or TypeScript inside QuickJS-NG reusing an optional prebuilt
+/// [`PtcRenderedCatalog`] to avoid per-execution catalog rebuilds and schema deep-clones.
+pub async fn exec_quickjs_with_catalog(
+    code: String,
+    vfs: Arc<dyn InProcessVfsOps>,
+    opts: QuickJsExecOptions,
+    prebuilt_catalog: Option<Arc<PtcRenderedCatalog>>,
+) -> Result<QuickJsExecResult, String> {
     let start = Instant::now();
     let abort_flag = opts
         .abort_handle
@@ -1286,21 +1297,26 @@ pub async fn exec_quickjs(
             })));
         }
 
-        let effective_specs: Vec<PtcToolSpec> = if !opts.ptc_specs.is_empty() {
-            opts.ptc_specs
-        } else {
-            opts.ptc_tool_names
-                .into_iter()
-                .map(|name| PtcToolSpec {
-                    name,
-                    ..PtcToolSpec::default()
-                })
-                .collect()
+        let ptc_catalog = match prebuilt_catalog {
+            Some(cat) => cat,
+            None => {
+                let effective_specs: Vec<PtcToolSpec> = if !opts.ptc_specs.is_empty() {
+                    opts.ptc_specs
+                } else {
+                    opts.ptc_tool_names
+                        .into_iter()
+                        .map(|name| PtcToolSpec {
+                            name,
+                            ..PtcToolSpec::default()
+                        })
+                        .collect()
+                };
+                Arc::new(PtcRenderedCatalog::build(
+                    &effective_specs,
+                    &opts.ptc_tools_display_dir,
+                ))
+            }
         };
-        let ptc_catalog = Arc::new(PtcRenderedCatalog::build(
-            &effective_specs,
-            &opts.ptc_tools_display_dir,
-        ));
         let mut ptc_export_names: Vec<String> = Vec::new();
         for ns in &ptc_catalog.namespaces {
             if is_valid_js_property_name(ns) {
@@ -1311,7 +1327,7 @@ pub async fn exec_quickjs(
                 ptc_export_names.push(alias);
             }
         }
-        for spec in &effective_specs {
+        for spec in &ptc_catalog.specs {
             if spec.allow_flat_alias() && is_valid_js_property_name(&spec.name) {
                 ptc_export_names.push(spec.name.clone());
             }
@@ -1352,7 +1368,6 @@ pub async fn exec_quickjs(
             opts.on_stderr_chunk,
         )));
 
-        let ptc_specs = Arc::new(effective_specs);
         let ptc_usage = opts
             .ptc_usage
             .unwrap_or_else(|| Arc::new(PtcUsageTracker::new()));
@@ -1376,7 +1391,6 @@ pub async fn exec_quickjs(
                     env_map: env_arc,
                     stdin_text: opts.stdin,
                     argv: opts.argv,
-                    ptc_specs,
                     ptc_catalog,
                     ptc_usage,
                     record_usage_on_dispatch,
@@ -1400,16 +1414,8 @@ pub async fn exec_quickjs(
         drop(ctx);
         drop(rt);
 
-        let (stdout, stdout_truncated) = Arc::try_unwrap(stdout_cap)
-            .ok()
-            .and_then(|m| m.into_inner().ok())
-            .map(ScriptOutputCapture::into_parts)
-            .unwrap_or_default();
-        let (stderr, stderr_truncated) = Arc::try_unwrap(stderr_cap)
-            .ok()
-            .and_then(|m| m.into_inner().ok())
-            .map(ScriptOutputCapture::into_parts)
-            .unwrap_or_default();
+        let (stdout, stdout_truncated) = finalize_output_capture(stdout_cap);
+        let (stderr, stderr_truncated) = finalize_output_capture(stderr_cap);
 
         let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
         let timed_out = timed_out_flag.load(Ordering::Relaxed);

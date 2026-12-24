@@ -8,9 +8,9 @@ use monty_types::{
     scan::{ScanReply, collect_scan},
     symlink_stat,
 };
-use nanocell_vfs::{FileType, VfsError, VfsErrorCode};
+use nanocell_vfs::{FileType, VfsError, VfsErrorCode, normalize_path};
 
-use crate::in_process::{InProcessVfsOps, resolve_vfs_path};
+use crate::in_process::{InProcessVfsOps, resolve_vfs_path, without_monty_tracking};
 use crate::stdlib::{PY_EXT_STDLIB_DIR, PY_STDLIB_DIR, lookup_builtin_stdlib_file};
 
 use super::MAX_URANDOM_BYTES;
@@ -19,6 +19,39 @@ use super::polyfill::inject_monty_builtin_polyfills;
 
 fn resolve_os_path(cwd: &str, raw: &str) -> Result<String, MontyException> {
     resolve_vfs_path(cwd, raw).map_err(|e| vfs_err_to_monty_exc(&e, raw))
+}
+
+/// Resolve symlinks along `abs_path` using `vfs.realpath`. If the target does not exist yet
+/// (matching CPython `Path.resolve(strict=False)`), resolve the deepest existing ancestor and
+/// re-append the remaining path segments.
+fn resolve_with_symlinks(vfs: &dyn InProcessVfsOps, abs_path: &str) -> String {
+    if let Ok(real) = vfs.realpath(abs_path) {
+        return real;
+    }
+    let mut cur = abs_path;
+    let mut tail: Vec<&str> = Vec::new();
+    while let Some(slash) = cur.rfind('/') {
+        let seg = &cur[slash + 1..];
+        if !seg.is_empty() {
+            tail.push(seg);
+        }
+        let parent = if slash == 0 { "/" } else { &cur[..slash] };
+        if let Ok(real_parent) = vfs.realpath(parent) {
+            let mut joined = real_parent;
+            for seg in tail.into_iter().rev() {
+                if !joined.ends_with('/') {
+                    joined.push('/');
+                }
+                joined.push_str(seg);
+            }
+            return normalize_path(&joined).unwrap_or(joined);
+        }
+        if slash == 0 {
+            break;
+        }
+        cur = parent;
+    }
+    abs_path.to_string()
 }
 
 
@@ -39,7 +72,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.exists(&full) {
+            match without_monty_tracking(|| vfs.exists(&full)) {
                 Ok(b) => MontyObject::bool(b).into(),
                 Err(e) if e.code == VfsErrorCode::Eacces => vfs_err_to_monty_exc(&e, &full).into(),
                 Err(_) => MontyObject::bool(false).into(),
@@ -50,7 +83,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.stat(&full) {
+            match without_monty_tracking(|| vfs.stat(&full)) {
                 Ok(m) => MontyObject::bool(m.file_type == FileType::File).into(),
                 Err(e) if e.code == VfsErrorCode::Eacces => vfs_err_to_monty_exc(&e, &full).into(),
                 Err(_) => MontyObject::bool(false).into(),
@@ -61,7 +94,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.stat(&full) {
+            match without_monty_tracking(|| vfs.stat(&full)) {
                 Ok(m) => MontyObject::bool(m.file_type == FileType::Dir).into(),
                 Err(e) if e.code == VfsErrorCode::Eacces => vfs_err_to_monty_exc(&e, &full).into(),
                 Err(_) => MontyObject::bool(false).into(),
@@ -72,7 +105,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.lstat(&full) {
+            match without_monty_tracking(|| vfs.lstat(&full)) {
                 Ok(m) => MontyObject::bool(m.file_type == FileType::Symlink).into(),
                 Err(e) if e.code == VfsErrorCode::Eacces => vfs_err_to_monty_exc(&e, &full).into(),
                 Err(_) => MontyObject::bool(false).into(),
@@ -83,7 +116,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.read_text_file(&full) {
+            match without_monty_tracking(|| vfs.read_text_file(&full)) {
                 Ok(s) => MontyObject::string(s).into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -93,7 +126,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.read_file(&full) {
+            match without_monty_tracking(|| vfs.read_file(&full)) {
                 Ok(b) => MontyObject::bytes(b).into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -103,7 +136,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.stat(&full) {
+            match without_monty_tracking(|| vfs.stat(&full)) {
                 Ok(st) => {
                     let mtime = (st.mtime_ms as f64) / 1000.0;
                     let mode = (st.mode & 0o7777) as i64;
@@ -121,7 +154,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.readdir(&full) {
+            match without_monty_tracking(|| vfs.readdir(&full)) {
                 Ok(entries) => {
                     let out = entries.into_iter().map(|e| {
                         let child = if full == "/" {
@@ -151,13 +184,21 @@ pub(super) fn handle_os_call(
                 aborted_hit,
                 timed_out_hit,
             };
-            match collect_scan(&args, &mut src) {
+            match without_monty_tracking(|| collect_scan(&args, &mut src)) {
                 Ok(Some(reply)) => reply.into_object().into(),
                 Ok(None) => ScanReply::Tree(Vec::new()).into_object().into(),
                 Err(exc) => exc.into(),
             }
         }
-        OsFunctionCall::Resolve(p) | OsFunctionCall::Absolute(p) => {
+        OsFunctionCall::Resolve(p) => {
+            let full = match resolve_os_path(cwd, p.as_str()) {
+                Ok(v) => v,
+                Err(exc) => return exc.into(),
+            };
+            let resolved = without_monty_tracking(|| resolve_with_symlinks(vfs, &full));
+            MontyObject::path(resolved).into()
+        }
+        OsFunctionCall::Absolute(p) => {
             let full = match resolve_os_path(cwd, p.as_str()) {
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
@@ -170,7 +211,7 @@ pub(super) fn handle_os_call(
                 Err(exc) => return exc.into(),
             };
             let char_len = args.data.chars().count() as i64;
-            match vfs.write_file(&full, args.data.as_bytes()) {
+            match without_monty_tracking(|| vfs.write_file(&full, args.data.as_bytes())) {
                 Ok(()) => MontyObject::int(char_len).into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -181,7 +222,7 @@ pub(super) fn handle_os_call(
                 Err(exc) => return exc.into(),
             };
             let char_len = args.data.chars().count() as i64;
-            match vfs.append_file(&full, args.data.as_bytes()) {
+            match without_monty_tracking(|| vfs.append_file(&full, args.data.as_bytes())) {
                 Ok(()) => MontyObject::int(char_len).into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -192,7 +233,7 @@ pub(super) fn handle_os_call(
                 Err(exc) => return exc.into(),
             };
             let n = args.data.len() as i64;
-            match vfs.write_file(&full, &args.data) {
+            match without_monty_tracking(|| vfs.write_file(&full, &args.data)) {
                 Ok(()) => MontyObject::int(n).into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -203,7 +244,7 @@ pub(super) fn handle_os_call(
                 Err(exc) => return exc.into(),
             };
             let n = args.data.len() as i64;
-            match vfs.append_file(&full, &args.data) {
+            match without_monty_tracking(|| vfs.append_file(&full, &args.data)) {
                 Ok(()) => MontyObject::int(n).into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -217,7 +258,7 @@ pub(super) fn handle_os_call(
                 Err(exc) => return exc.into(),
             };
             let n = args.data.len() as i64;
-            match vfs.write_at(&full, args.offset, &args.data) {
+            match without_monty_tracking(|| vfs.write_at(&full, args.offset, &args.data)) {
                 Ok(_) => MontyObject::int(n).into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -227,7 +268,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            let res: Result<(), VfsError> = match args.mode {
+            let res: Result<(), VfsError> = without_monty_tracking(|| match args.mode {
                 FileMode::Read(_) => match vfs.stat(&full) {
                     Ok(st) if st.file_type == FileType::Dir => Err(VfsError::new(
                         VfsErrorCode::Eisdir,
@@ -252,7 +293,7 @@ pub(super) fn handle_os_call(
                         vfs.write_file(&full, &[])
                     }
                 }
-            };
+            });
             match res {
                 Ok(()) => MontyObject::file_handle(MontyFileHandle {
                     path: full,
@@ -272,20 +313,20 @@ pub(super) fn handle_os_call(
                 Err(exc) => return exc.into(),
             };
             // Use `lstat` so dangling symlinks are rejected under O_CREAT|O_EXCL semantics.
-            match vfs.lstat(&full) {
-                Ok(_) => {
-                    return vfs_err_to_monty_exc(
-                        &VfsError::new(VfsErrorCode::Eexist, format!("File exists: {full}")),
-                        &full,
-                    )
-                    .into();
+            let create_res: Result<(), VfsError> = without_monty_tracking(|| {
+                match vfs.lstat(&full) {
+                    Ok(_) => {
+                        return Err(VfsError::new(
+                            VfsErrorCode::Eexist,
+                            format!("File exists: {full}"),
+                        ));
+                    }
+                    Err(e) if e.code != VfsErrorCode::Enoent => return Err(e),
+                    Err(_) => {}
                 }
-                Err(e) if e.code != VfsErrorCode::Enoent => {
-                    return vfs_err_to_monty_exc(&e, &full).into();
-                }
-                Err(_) => {}
-            }
-            match vfs.write_file(&full, &[]) {
+                vfs.write_file(&full, &[])
+            });
+            match create_res {
                 Ok(()) => MontyObject::file_handle(MontyFileHandle {
                     path: full,
                     mode: args.mode,
@@ -300,13 +341,16 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            if args.exist_ok
-                && let Ok(st) = vfs.stat(&full)
-                && st.file_type == FileType::Dir
-            {
-                return MontyObject::none().into();
-            }
-            match vfs.mkdir(&full, args.parents) {
+            let res = without_monty_tracking(|| {
+                if args.exist_ok
+                    && let Ok(st) = vfs.stat(&full)
+                    && st.file_type == FileType::Dir
+                {
+                    return Ok(());
+                }
+                vfs.mkdir(&full, args.parents)
+            });
+            match res {
                 Ok(()) => MontyObject::none().into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -316,7 +360,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.unlink(&full) {
+            match without_monty_tracking(|| vfs.unlink(&full)) {
                 Ok(()) => MontyObject::none().into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -326,7 +370,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.rmdir(&full) {
+            match without_monty_tracking(|| vfs.rmdir(&full)) {
                 Ok(()) => MontyObject::none().into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &full).into(),
             }
@@ -340,7 +384,7 @@ pub(super) fn handle_os_call(
                 Ok(v) => v,
                 Err(exc) => return exc.into(),
             };
-            match vfs.rename(&src, &dst) {
+            match without_monty_tracking(|| vfs.rename(&src, &dst)) {
                 Ok(()) => MontyObject::path(dst).into(),
                 Err(e) => vfs_err_to_monty_exc(&e, &src).into(),
             }
@@ -386,8 +430,14 @@ pub(super) fn handle_os_call(
         | OsFunctionCall::SystemSleep(dur)
         | OsFunctionCall::AsyncSleep(dur)
         | OsFunctionCall::AsyncSystemSleep(dur) => {
-            let target = Instant::now() + dur.min(Duration::from_secs(60));
-            while Instant::now() < target {
+            let now = Instant::now();
+            let target = match (now.checked_add(dur), deadline) {
+                (Some(t), Some(dl)) => t.min(dl),
+                (Some(t), None) => t,
+                (None, Some(dl)) => dl,
+                (None, None) => now + Duration::from_secs(3600),
+            };
+            loop {
                 if abort_flag.load(Ordering::Relaxed) {
                     aborted_hit.store(true, Ordering::Relaxed);
                     return MontyException::new(
@@ -396,8 +446,9 @@ pub(super) fn handle_os_call(
                     )
                     .into();
                 }
+                let cur = Instant::now();
                 if let Some(dl) = deadline
-                    && Instant::now() >= dl
+                    && cur >= dl
                 {
                     timed_out_hit.store(true, Ordering::Relaxed);
                     return MontyException::new(
@@ -406,8 +457,11 @@ pub(super) fn handle_os_call(
                     )
                     .into();
                 }
+                if cur >= target {
+                    break;
+                }
                 let step = target
-                    .saturating_duration_since(Instant::now())
+                    .saturating_duration_since(cur)
                     .min(Duration::from_millis(10));
                 if !step.is_zero() {
                     std::thread::sleep(step);
@@ -415,16 +469,7 @@ pub(super) fn handle_os_call(
             }
             MontyObject::none().into()
         }
-        OsFunctionCall::Import(args) => {
-            if args.module == "bytearray" {
-                let builtin_path = format!("{PY_STDLIB_DIR}/bytearray.py");
-                if let Some(src) = lookup_builtin_stdlib_file(&builtin_path) {
-                    return ExtFunctionResult::ModuleFile(ModuleFile {
-                        path: builtin_path,
-                        source: src.to_string(),
-                    });
-                }
-            }
+        OsFunctionCall::Import(args) => without_monty_tracking(|| {
             let stdlib_prefix = format!("{PY_STDLIB_DIR}/");
             // 1. First honour Monty's own `args.candidates()` (script dir, sys.path, package `__path__`).
             for candidate in args.candidates() {
@@ -525,7 +570,7 @@ pub(super) fn handle_os_call(
                 }
             }
             ExtFunctionResult::NotFound(args.module)
-        }
+        }),
         OsFunctionCall::ImportStubs(_) | OsFunctionCall::GetTypeHints(_) => {
             MontyObject::dict(std::iter::empty::<(MontyObject, MontyObject)>()).into()
         }

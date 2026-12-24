@@ -3,14 +3,17 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
-use nanocell_engine::{OutputChunkCallback, SharedVfs, align_utf8_boundary};
+use nanocell_engine::{HttpErrorKind, OutputChunkCallback, SharedVfs, align_utf8_boundary};
 use nanocell_vfs::{
     MkdirOptions, RmOptions, VfsDirent, VfsError, VfsErrorCode, VfsResult, VfsStat,
     WriteFileOptions, join_path, normalize_path,
 };
+use tokio::sync::Notify;
 
 // ==================== Thread-Scoped Monty Memory Accounting ====================
 
@@ -146,9 +149,19 @@ impl Drop for MontyAllocGuard {
 // ==================== Lightweight Script Abort Handle ====================
 
 /// Lightweight atomic abort handle for in-process QuickJS & Monty script executions.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ScriptAbortHandle {
     aborted: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Default for ScriptAbortHandle {
+    fn default() -> Self {
+        Self {
+            aborted: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
 }
 
 impl ScriptAbortHandle {
@@ -158,6 +171,7 @@ impl ScriptAbortHandle {
 
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     pub fn is_aborted(&self) -> bool {
@@ -167,13 +181,41 @@ impl ScriptAbortHandle {
     pub fn flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.aborted)
     }
+
+    pub fn notify_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    /// Asynchronously wait until [`Self::abort`] is invoked (zero polling).
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_aborted() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// Lock-free, cloneable cooperative cancellation token supporting parent-to-child propagation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
-    parents: Vec<Arc<AtomicBool>>,
+    notify: Arc<Notify>,
+    parents: Vec<(Arc<AtomicBool>, Option<Arc<Notify>>)>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            parents: Vec::new(),
+        }
+    }
 }
 
 impl CancelToken {
@@ -183,20 +225,22 @@ impl CancelToken {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
-            || self.parents.iter().any(|p| p.load(Ordering::Acquire))
+            || self.parents.iter().any(|(p, _)| p.load(Ordering::Acquire))
     }
 
     /// Create a child token that observes this token and all of its ancestors.
     pub fn child(&self) -> Self {
         let mut parents = Vec::with_capacity(self.parents.len() + 1);
         parents.extend(self.parents.iter().cloned());
-        parents.push(Arc::clone(&self.cancelled));
+        parents.push((Arc::clone(&self.cancelled), Some(Arc::clone(&self.notify))));
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
             parents,
         }
     }
@@ -204,8 +248,78 @@ impl CancelToken {
     /// Return a cloned token that also observes an external atomic flag.
     pub fn with_parent_flag(&self, flag: Arc<AtomicBool>) -> Self {
         let mut next = self.clone();
-        next.parents.push(flag);
+        next.parents.push((flag, None));
         next
+    }
+
+    /// Return a cloned token that also observes a [`ScriptAbortHandle`] with zero-polling wakeups.
+    pub fn with_parent_abort(&self, abort: &ScriptAbortHandle) -> Self {
+        let mut next = self.clone();
+        next.parents
+            .push((abort.flag(), Some(abort.notify_handle())));
+        next
+    }
+
+    /// Asynchronously wait until this token or any ancestor is cancelled.
+    ///
+    /// Uses `tokio::sync::Notify` directly (zero polling) whenever all ancestors have
+    /// notify handles, falling back to a short periodic check only if a raw atomic flag
+    /// was attached via [`Self::with_parent_flag`].
+    pub async fn cancelled(&self) {
+        let has_unnotified_parent = self.parents.iter().any(|(_, n)| n.is_none());
+        let mut notifies: Vec<Arc<Notify>> = Vec::with_capacity(1 + self.parents.len());
+        notifies.push(Arc::clone(&self.notify));
+        for (_, n) in &self.parents {
+            if let Some(n) = n {
+                notifies.push(Arc::clone(n));
+            }
+        }
+
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let mut futs: Vec<_> = notifies
+                .iter()
+                .map(|n| Box::pin(n.notified()))
+                .collect();
+            for f in &mut futs {
+                f.as_mut().enable();
+            }
+            if self.is_cancelled() {
+                return;
+            }
+            let wait_any = poll_fn(|cx| {
+                for f in &mut futs {
+                    if f.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                }
+                Poll::Pending
+            });
+            if has_unnotified_parent {
+                tokio::select! {
+                    () = wait_any => {}
+                    () = tokio::time::sleep(std::time::Duration::from_millis(15)) => {}
+                }
+            } else {
+                wait_any.await;
+            }
+        }
+    }
+}
+
+/// Convert [`HttpErrorKind`] to its canonical snake_case string without `serde_json` overhead.
+pub(crate) const fn http_error_kind_str(kind: HttpErrorKind) -> &'static str {
+    match kind {
+        HttpErrorKind::PolicyDenied => "policy_denied",
+        HttpErrorKind::InvalidUrl => "invalid_url",
+        HttpErrorKind::Timeout => "timeout",
+        HttpErrorKind::Aborted => "aborted",
+        HttpErrorKind::TooManyRedirects => "too_many_redirects",
+        HttpErrorKind::BodyTooLarge => "body_too_large",
+        HttpErrorKind::Connection => "connection",
+        HttpErrorKind::Protocol => "protocol",
     }
 }
 
@@ -258,6 +372,31 @@ impl ScriptOutputCapture {
         let text = String::from_utf8_lossy(&self.buf[..len]).into_owned();
         (text, self.truncated)
     }
+
+    pub fn take_parts(&mut self) -> (String, bool) {
+        let buf = std::mem::take(&mut self.buf);
+        let len = align_utf8_boundary(&buf, buf.len());
+        let text = String::from_utf8_lossy(&buf[..len]).into_owned();
+        let truncated = std::mem::replace(&mut self.truncated, false);
+        (text, truncated)
+    }
+}
+
+/// Extract captured stdout/stderr from a shared `ScriptOutputCapture`, falling back to
+/// locking and draining the buffer if any lingering `Arc` clone still exists.
+pub(crate) fn finalize_output_capture(
+    cap: Arc<std::sync::Mutex<ScriptOutputCapture>>,
+) -> (String, bool) {
+    match Arc::try_unwrap(cap) {
+        Ok(m) => m
+            .into_inner()
+            .map(ScriptOutputCapture::into_parts)
+            .unwrap_or_default(),
+        Err(arc) => arc
+            .lock()
+            .map(|mut g| g.take_parts())
+            .unwrap_or_default(),
+    }
 }
 
 // ==================== Pure-Rust In-Process VFS Abstraction ====================
@@ -280,6 +419,9 @@ pub trait InProcessVfsOps: Send + Sync {
     fn rename(&self, from: &str, to: &str) -> VfsResult<()>;
     fn symlink(&self, target: &str, link_path: &str) -> VfsResult<()>;
     fn readlink(&self, path: &str) -> VfsResult<String>;
+    fn realpath(&self, path: &str) -> VfsResult<String> {
+        normalize_path(path)
+    }
 }
 
 /// Resolve a potentially relative path against `cwd` inside the virtual filesystem.
@@ -398,6 +540,10 @@ impl InProcessVfsOps for SharedVfsInProcessAdapter {
 
     fn readlink(&self, path: &str) -> VfsResult<String> {
         self.0.lock().map_err(|_| lock_err())?.readlink(path)
+    }
+
+    fn realpath(&self, path: &str) -> VfsResult<String> {
+        self.0.lock().map_err(|_| lock_err())?.realpath(path)
     }
 }
 

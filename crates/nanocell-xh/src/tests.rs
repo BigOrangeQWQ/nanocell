@@ -227,3 +227,75 @@ fn item_splitting() {
     assert_eq!(parse_item("u==v=w").unwrap(), Item::Query("u".into(), "v=w".into()));
     assert_eq!(parse_item("H:http://x").unwrap(), Item::Header("H".into(), Some("http://x".into())));
 }
+
+#[test]
+fn download_name_sanitizes_and_parses_content_disposition_safely() {
+    let u = Url::parse("http://example.com/fallback.bin").unwrap();
+    let r = resp(200, &[("Content-Disposition", r#"attachment; otherfilename="evil.txt"; FILENAME="good.txt""#)], "");
+    assert_eq!(download_name(&u, &r), "good.txt");
+
+    let r = resp(200, &[("Content-Disposition", r#"attachment; filename="..\..\win.exe""#)], "");
+    assert_eq!(download_name(&u, &r), "win.exe");
+
+    let r = resp(200, &[("Content-Disposition", r#"attachment; filename="..""#)], "");
+    assert_eq!(download_name(&u, &r), "fallback.bin");
+
+    let r = resp(200, &[("Content-Disposition", r#"attachment; filename=".""#)], "");
+    assert_eq!(download_name(&u, &r), "fallback.bin");
+}
+
+#[test]
+fn rejects_crlf_in_headers_and_auth() {
+    let r = go("xh", &["http://h/", "X-Test:ok\r\nEvil:1"], "", false, vec![]);
+    assert_ne!(r.code, 0);
+    let r = go("xh", &["--bearer", "tok\r\nEvil:1", "http://h/"], "", false, vec![]);
+    assert_ne!(r.code, 0);
+    let r = go("xh", &["-A", "bearer", "-a", "tok\nEvil:1", "http://h/"], "", false, vec![]);
+    assert_ne!(r.code, 0);
+}
+
+#[test]
+fn single_label_hostname_with_items_is_not_misclassified_as_method() {
+    let r = go("xh", &["localhost", "foo=bar"], "", false, ok("ok"));
+    assert_eq!(r.code, 0);
+    assert_eq!(r.seen[0].method, "POST");
+    assert_eq!(r.seen[0].url.host(), "localhost");
+    assert_eq!(String::from_utf8_lossy(&r.seen[0].body), r#"{"foo":"bar"}"#);
+
+    let r = go("xh", &["localhost", "X-Tok:1"], "", false, ok("ok"));
+    assert_eq!(r.code, 0);
+    assert_eq!(r.seen[0].method, "GET");
+    assert_eq!(r.seen[0].url.host(), "localhost");
+    assert_eq!(r.seen[0].headers.get("x-tok"), Some("1"));
+}
+
+#[test]
+fn quiet_still_writes_output_and_download_files() {
+    let dir = std::env::temp_dir().join(format!("xh-quiet-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out_path = dir.join("out.txt");
+    let r = go("xh", &["-q", "-o", out_path.to_str().unwrap(), "http://h/x"], "", false, ok("saved-out"));
+    assert_eq!(r.code, 0);
+    assert!(r.stdout.is_empty());
+    assert!(r.stderr.is_empty());
+    assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "saved-out");
+
+    let dl_path = dir.join("dl.bin");
+    let r = go("xh", &["-q", "-d", "-o", dl_path.to_str().unwrap(), "http://h/x"], "", false, ok("saved-dl"));
+    assert_eq!(r.code, 0);
+    assert!(r.stdout.is_empty());
+    assert!(r.stderr.is_empty());
+    assert_eq!(std::fs::read_to_string(&dl_path).unwrap(), "saved-dl");
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn corrupt_gzip_propagates_error() {
+    let rsp = resp(200, &[("Content-Encoding", "gzip")], "not valid gzip");
+    let r = go("xh", &["http://h/"], "", false, vec![rsp]);
+    assert_ne!(r.code, 0);
+    assert!(r.stdout.is_empty());
+    assert!(r.stderr.contains("failed to decode"));
+}

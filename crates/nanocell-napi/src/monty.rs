@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,16 +6,17 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use nanocell_core::{
     CoreExecutor, DEFAULT_MONTY_MAX_OUTPUT_BYTES, DEFAULT_MONTY_MAX_RECURSION_DEPTH,
-    DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions, NetworkPolicy, ShellBridgeConfig,
-    exec_monty as core_exec_monty, make_engine_subprocess_handler,
+    DEFAULT_MONTY_MEMORY_LIMIT_BYTES, EngineSubprocessContext, MontyExecOptions, MontyExecResult,
+    NetworkPolicy, ShellBridgeConfig, exec_monty_with_catalog as core_exec_monty_with_catalog,
+    make_engine_subprocess_handler_with_context,
 };
 use nanocell_engine::NetworkBlockTracker;
 
-use crate::engine::{JsChunkTsfn, make_batched_chunk_callback};
+use crate::engine::{JsChunkTsfn, flush_chunk_batchers, make_batched_chunk_callback};
 use crate::in_process::{
     JsInProcessVfsTsfn, JsPtcToolSpec, JsPtcTsfn, NativeScriptAbortHandle, build_in_process_vfs,
-    flush_chunk_batchers_blocking, make_ptc_handler, parse_network_policy_json,
-    resolve_ptc_exec_inputs,
+    define_js_script_exec_result, make_ptc_handler, normalize_display_tools_dir,
+    parse_network_policy_json, resolve_ptc_exec_inputs,
 };
 use crate::ptc::NativePtcRegistry;
 use crate::vfs::NativeVfs;
@@ -25,7 +26,7 @@ use crate::vfs::NativeVfs;
 pub struct JsMontyExecOptions {
     pub cwd: Option<String>,
     pub script_name: Option<String>,
-    pub env: Option<HashMap<String, String>>,
+    pub env: Option<BTreeMap<String, String>>,
     pub stdin: Option<String>,
     pub argv: Option<Vec<String>>,
     pub inputs_json: Option<String>,
@@ -51,22 +52,7 @@ pub struct JsMontyExecOptions {
     pub vfs_bridge: Option<JsInProcessVfsTsfn>,
 }
 
-#[napi(object)]
-pub struct JsMontyExecResult {
-    pub exit_code: i32,
-    pub value_json: Option<String>,
-    pub error: Option<String>,
-    pub stdout: String,
-    pub stderr: String,
-    pub stdout_truncated: bool,
-    pub stderr_truncated: bool,
-    pub timed_out: bool,
-    pub aborted: bool,
-    pub duration_ms: f64,
-    pub network_blocked_count: u32,
-    pub network_blocked_targets: Vec<String>,
-    pub escalation_hint: Option<String>,
-}
+define_js_script_exec_result!(JsMontyExecResult, MontyExecResult);
 
 pub(crate) async fn run_monty_exec(
     executor: Option<&CoreExecutor>,
@@ -83,11 +69,14 @@ pub(crate) async fn run_monty_exec(
     let (stdout_cb, stdout_batcher) = make_batched_chunk_callback(opts.on_stdout_chunk);
     let (stderr_cb, stderr_batcher) = make_batched_chunk_callback(opts.on_stderr_chunk);
     let ptc_handler = make_ptc_handler(opts.ptc_handler);
+    let display_dir =
+        normalize_display_tools_dir(opts.ptc_tools_display_dir.as_deref()).to_string();
     let ptc = resolve_ptc_exec_inputs(
         native_ptc,
         opts.ptc_tool_names,
         opts.ptc_specs,
         opts.ptc_usage_json.as_deref(),
+        &display_dir,
     )?;
     let network_policy = parse_network_policy_json(opts.network_policy_json.as_deref())?;
 
@@ -116,32 +105,39 @@ pub(crate) async fn run_monty_exec(
                 .filter(|&ms| ms > 0)
                 .map(|ms| Instant::now() + Duration::from_millis(ms));
             let bridge_cfg = ShellBridgeConfig {
-                ptc_tool_names: ptc.tool_names.clone(),
-                ptc_specs: ptc.specs.clone(),
                 ptc_usage: ptc.usage.clone(),
                 record_usage_on_dispatch: ptc.record_usage_on_dispatch,
-                ptc_tools_display_dir: opts
-                    .ptc_tools_display_dir
-                    .clone()
-                    .unwrap_or_else(|| "~/nanocell/tools".to_string()),
+                ptc_tools_display_dir: display_dir.clone(),
                 ptc_handler: ptc_handler.clone(),
                 monty_memory_limit_bytes: Some(memory_limit_bytes),
                 quickjs_memory_limit_bytes: None,
                 engine: Some(Arc::downgrade(exec.engine())),
                 subprocess_depth: 0,
+                ..ShellBridgeConfig::default()
             };
-            Some(make_engine_subprocess_handler(
-                Arc::downgrade(exec.engine()),
-                nv.shared(),
-                eff_net,
-                Some(Arc::clone(&net_blocks)),
-                abort_flag,
-                deadline,
-                max_output_bytes,
-                Some(bridge_cfg),
-                exec.enable_python(),
-                exec.enable_js(),
-                0,
+            Some(make_engine_subprocess_handler_with_context(
+                EngineSubprocessContext {
+                    engine: Arc::downgrade(exec.engine()),
+                    vfs: nv.shared(),
+                    network_policy: eff_net,
+                    network_blocks: Some(Arc::clone(&net_blocks)),
+                    parent_abort: abort_flag,
+                    parent_abort_handle: abort_inner.clone(),
+                    parent_deadline: deadline,
+                    max_output_bytes,
+                    max_open_handles: None,
+                    memory_limit_bytes: None,
+                    device_policy: nv.device_policy(),
+                    devices: None,
+                    host_handler: None,
+                    cli_commands: Vec::new(),
+                    bridge_cfg: Some(bridge_cfg),
+                    ptc_catalog: ptc.catalog.clone(),
+                    enable_python: exec.enable_python(),
+                    enable_js: exec.enable_js(),
+                    register_shell_interpreters: true,
+                    depth: 0,
+                },
             ))
         }
         _ => None,
@@ -151,20 +147,14 @@ pub(crate) async fn run_monty_exec(
         cwd: opts.cwd.unwrap_or_else(|| "/".to_string()),
         argv: opts.argv.unwrap_or_else(|| vec![script_name.clone()]),
         script_name,
-        env: opts
-            .env
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<BTreeMap<_, _>>(),
+        env: opts.env.unwrap_or_default(),
         stdin: opts.stdin.unwrap_or_default(),
         inputs_json: opts.inputs_json,
-        ptc_tool_names: ptc.tool_names,
-        ptc_specs: ptc.specs,
+        ptc_tool_names: Vec::new(),
+        ptc_specs: Vec::new(),
         ptc_usage: ptc.usage,
         record_usage_on_dispatch: ptc.record_usage_on_dispatch,
-        ptc_tools_display_dir: opts
-            .ptc_tools_display_dir
-            .unwrap_or_else(|| "~/nanocell/tools".to_string()),
+        ptc_tools_display_dir: display_dir,
         timeout_ms,
         memory_limit_bytes,
         max_recursion_depth: opts
@@ -183,8 +173,8 @@ pub(crate) async fn run_monty_exec(
     };
 
     let res = match executor {
-        Some(exec) => exec.exec_py(code, vfs, exec_opts).await,
-        None => core_exec_monty(code, vfs, exec_opts).await,
+        Some(exec) => exec.exec_py_with_catalog(code, vfs, exec_opts, ptc.catalog).await,
+        None => core_exec_monty_with_catalog(code, vfs, exec_opts, ptc.catalog).await,
     }
     .map_err(|e| {
         if e.starts_with("Invalid inputsJson:") {
@@ -194,23 +184,9 @@ pub(crate) async fn run_monty_exec(
         }
     })?;
 
-    flush_chunk_batchers_blocking([stdout_batcher, stderr_batcher]);
+    flush_chunk_batchers([stdout_batcher, stderr_batcher], res.aborted).await;
 
-    Ok(JsMontyExecResult {
-        exit_code: res.exit_code,
-        value_json: res.value_json,
-        error: res.error,
-        stdout: res.stdout,
-        stderr: res.stderr,
-        stdout_truncated: res.stdout_truncated,
-        stderr_truncated: res.stderr_truncated,
-        timed_out: res.timed_out,
-        aborted: res.aborted,
-        duration_ms: res.duration_ms,
-        network_blocked_count: res.network_blocked_count as u32,
-        network_blocked_targets: res.network_blocked_targets,
-        escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
-    })
+    Ok(res.into())
 }
 
 /// Execute Python 3 in-process inside Monty by delegating to `nanocell-core`.

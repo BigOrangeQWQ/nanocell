@@ -286,3 +286,84 @@ fn ptc_all_is_loop_resilient_fair_across_namespaces_and_cache_stable() {
     assert_eq!(sel_heavy["preset"].len(), 15);
     assert_eq!(sel_heavy["dyn"].len(), 1);
 }
+
+#[tokio::test]
+async fn ptc_registry_skips_usage_on_rejected_calls_and_caches_rendered_catalog() {
+    let reg = PtcRegistry::with_limits(4, 16);
+    reg.upsert_specs(vec![
+        PtcToolSpec {
+            name: "upload".to_string(),
+            namespace: Some("files".to_string()),
+            description: "Upload bytes".to_string(),
+            max_binary_input_bytes: Some(8),
+            ..PtcToolSpec::default()
+        },
+        PtcToolSpec {
+            name: "ping".to_string(),
+            namespace: Some("preset".to_string()),
+            description: "Preset ping".to_string(),
+            preset: true,
+            ..PtcToolSpec::default()
+        },
+    ]);
+
+    // 1. Rendered catalog is cached in O(1) until specs mutate.
+    let c1 = reg.rendered_catalog("~/nanocell/tools");
+    let c2 = reg.rendered_catalog("~/nanocell/tools");
+    assert!(std::sync::Arc::ptr_eq(&c1, &c2), "catalog should be cached");
+
+    // 2. Rejected due to binary size limit -> usage MUST NOT be recorded.
+    let r_big = reg
+        .invoke(PtcToolRequest::new(
+            "files.upload",
+            serde_json::json!({}),
+            Some(vec![0u8; 32]),
+            "/work",
+        ))
+        .await
+        .unwrap();
+    assert!(!r_big.ok);
+    assert_eq!(reg.usage_snapshot().seq, 0);
+
+    // 3. Rejected due to cancelled token -> usage MUST NOT be recorded.
+    let cancelled_req = PtcToolRequest::new("files.upload", serde_json::json!({}), None, "/work");
+    cancelled_req.cancel_token.cancel();
+    let r_cancel = reg.invoke(cancelled_req).await.unwrap();
+    assert!(!r_cancel.ok);
+    assert_eq!(reg.usage_snapshot().seq, 0);
+
+    // 4. Rejected due to missing handler -> usage MUST NOT be recorded.
+    let r_no_handler = reg
+        .invoke(PtcToolRequest::new("files.upload", serde_json::json!({}), None, "/work"))
+        .await
+        .unwrap();
+    assert!(!r_no_handler.ok);
+    assert_eq!(reg.usage_snapshot().seq, 0);
+
+    // 5. Once handler is installed, non-preset call records usage while preset call does not.
+    reg.set_handler(Some(std::sync::Arc::new(|_| {
+        Box::pin(async { Some(PtcToolResponse::ok_json(serde_json::json!({"ok": true}))) })
+    })));
+    let r_preset = reg
+        .invoke(PtcToolRequest::new("ping", serde_json::json!({}), None, "/work"))
+        .await
+        .unwrap();
+    assert!(r_preset.ok);
+    assert_eq!(reg.usage_snapshot().seq, 0, "preset tool must not record usage");
+
+    let r_ok = reg
+        .invoke(PtcToolRequest::new("files__upload", serde_json::json!({}), Some(vec![1, 2]), "/work"))
+        .await
+        .unwrap();
+    assert!(r_ok.ok);
+    assert_eq!(reg.usage_snapshot().seq, 1);
+
+    // 6. Spec mutation invalidates catalog cache.
+    reg.upsert_specs(vec![PtcToolSpec {
+        name: "extra".to_string(),
+        namespace: Some("files".to_string()),
+        ..PtcToolSpec::default()
+    }]);
+    let c3 = reg.rendered_catalog("~/nanocell/tools");
+    assert!(!std::sync::Arc::ptr_eq(&c1, &c3), "upsert_specs must invalidate catalog cache");
+}

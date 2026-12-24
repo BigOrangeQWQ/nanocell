@@ -211,8 +211,10 @@ fn decompress_body_if_needed(
         return Ok((decoded, true));
     }
     if enc == "deflate" {
-        if let Ok(decoded) = read_bounded(ZlibDecoder::new(&raw[..]), limit) {
-            return Ok((decoded, true));
+        match read_bounded(ZlibDecoder::new(&raw[..]), limit) {
+            Ok(decoded) => return Ok((decoded, true)),
+            Err(e) if e.kind == HttpErrorKind::BodyTooLarge => return Err(e),
+            Err(_) => {}
         }
         let decoded = read_bounded(DeflateDecoder::new(&raw[..]), limit)?;
         return Ok((decoded, true));
@@ -244,16 +246,66 @@ fn check_abort_and_deadline(
     Ok(None)
 }
 
+async fn wait_for_abort(flag: &AtomicBool) {
+    if flag.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut interval = tokio::time::interval(Duration::from_millis(10));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        if flag.load(Ordering::Relaxed) {
+            return;
+        }
+    }
+}
+
 async fn hop_timeout<T>(
     fut: impl std::future::Future<Output = T>,
     remaining: Option<Duration>,
+    abort_flag: Option<&AtomicBool>,
     timeout_msg: impl FnOnce() -> String,
 ) -> Result<T, HttpClientError> {
+    if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err(HttpClientError::new(
+            HttpErrorKind::Aborted,
+            "HTTP request aborted",
+        ));
+    }
+    let raced = async {
+        match abort_flag {
+            Some(flag) => {
+                tokio::select! {
+                    biased;
+                    res = fut => Ok(res),
+                    _ = wait_for_abort(flag) => Err(HttpClientError::new(
+                        HttpErrorKind::Aborted,
+                        "HTTP request aborted",
+                    )),
+                }
+            }
+            None => Ok(fut.await),
+        }
+    };
     match remaining {
-        Some(dur) => tokio::time::timeout(dur, fut)
+        Some(dur) => tokio::time::timeout(dur, raced)
             .await
-            .map_err(|_| HttpClientError::new(HttpErrorKind::Timeout, timeout_msg())),
-        None => Ok(fut.await),
+            .map_err(|_| HttpClientError::new(HttpErrorKind::Timeout, timeout_msg()))?,
+        None => raced.await,
+    }
+}
+
+fn build_host_header(uri: &Uri) -> Option<String> {
+    let host = uri.host()?;
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match uri.port_u16() {
+        Some(port) => Some(format!("{formatted_host}:{port}")),
+        None => Some(formatted_host),
     }
 }
 
@@ -281,7 +333,7 @@ pub async fn execute_http_request(
         })?;
 
     let mut current_headers = req.headers;
-    let mut current_body = req.body;
+    let mut current_body = Bytes::from(req.body);
     let max_body = req.max_response_bytes.clamp(1024, MAX_HTTP_RESPONSE_BYTES_CAP);
     let max_redirects = req.max_redirects.min(50);
 
@@ -305,16 +357,12 @@ pub async fn execute_http_request(
         let uri: Uri = url_str.parse().map_err(|_| {
             HttpClientError::new(HttpErrorKind::InvalidUrl, format!("Invalid URL: '{url_str}'"))
         })?;
-        let authority = uri
-            .authority()
-            .ok_or_else(|| {
-                HttpClientError::new(
-                    HttpErrorKind::InvalidUrl,
-                    format!("URL missing host: '{url_str}'"),
-                )
-            })?
-            .as_str()
-            .to_string();
+        let host_header = build_host_header(&uri).ok_or_else(|| {
+            HttpClientError::new(
+                HttpErrorKind::InvalidUrl,
+                format!("URL missing host: '{url_str}'"),
+            )
+        })?;
 
         let mut headers = HeaderMap::new();
         for (k, v) in &current_headers {
@@ -325,7 +373,7 @@ pub async fn execute_http_request(
                 headers.append(name, val);
             }
         }
-        if let Ok(hv) = HeaderValue::from_str(&authority) {
+        if let Ok(hv) = HeaderValue::from_str(&host_header) {
             headers.entry(http::header::HOST).or_insert(hv);
         }
         headers
@@ -347,7 +395,7 @@ pub async fn execute_http_request(
                 .or_insert_with(|| HeaderValue::from(current_body.len()));
         }
 
-        let body = Full::new(Bytes::from(current_body.clone()))
+        let body = Full::new(current_body.clone())
             .map_err(|infallible| match infallible {})
             .boxed_unsync();
         let mut http_req = Request::builder()
@@ -375,7 +423,7 @@ pub async fn execute_http_request(
             http_req,
             Some(req_opts),
         );
-        let (res, io_fut) = hop_timeout(send_fut, remaining, || {
+        let (res, io_fut) = hop_timeout(send_fut, remaining, abort_flag.as_deref(), || {
             format!("Request to '{url_str}' timed out")
         })
         .await?
@@ -458,7 +506,7 @@ pub async fn execute_http_request(
                 || (matches!(status, 301 | 302) && current_method == Method::POST);
             if downgrade_to_get {
                 current_method = Method::GET;
-                current_body.clear();
+                current_body = Bytes::new();
                 current_headers.retain(|(k, _)| {
                     !k.eq_ignore_ascii_case("content-length")
                         && !k.eq_ignore_ascii_case("content-type")
@@ -476,7 +524,7 @@ pub async fn execute_http_request(
         while let Some(frame_res) = {
             let rem =
                 check_abort_and_deadline(abort_flag.as_deref(), effective_deadline, url_str)?;
-            hop_timeout(resp_body.frame(), rem, || {
+            hop_timeout(resp_body.frame(), rem, abort_flag.as_deref(), || {
                 format!("Timed out reading response body from '{url_str}'")
             })
             .await?
@@ -501,7 +549,10 @@ pub async fn execute_http_request(
             (collected, false)
         };
         if was_decompressed {
-            resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+            resp_headers.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case("content-encoding")
+                    && !k.eq_ignore_ascii_case("content-length")
+            });
         }
 
         return Ok(HttpResponse {
@@ -512,5 +563,57 @@ pub async fn execute_http_request(
             body: final_body,
             redirected: redirects_followed > 0,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+
+    #[test]
+    fn build_host_header_strips_userinfo_and_brackets_ipv6() {
+        let u1: Uri = "https://alice:secret@example.com/path".parse().unwrap();
+        assert_eq!(build_host_header(&u1).as_deref(), Some("example.com"));
+
+        let u2: Uri = "https://alice:secret@example.com:8443/path".parse().unwrap();
+        assert_eq!(build_host_header(&u2).as_deref(), Some("example.com:8443"));
+
+        let u3: Uri = "http://user:pass@[::1]:8080/api".parse().unwrap();
+        assert_eq!(build_host_header(&u3).as_deref(), Some("[::1]:8080"));
+    }
+
+    #[test]
+    fn deflate_decompression_propagates_body_too_large_immediately() {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&vec![b'A'; 4096]).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let err = decompress_body_if_needed(Some("deflate"), compressed, 512).unwrap_err();
+        assert_eq!(err.kind, HttpErrorKind::BodyTooLarge);
+    }
+
+    #[tokio::test]
+    async fn hop_timeout_honors_abort_flag_promptly() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::clone(&flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            f2.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let err = hop_timeout(
+            std::future::pending::<()>(),
+            Some(Duration::from_secs(10)),
+            Some(flag.as_ref()),
+            || "timed out".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, HttpErrorKind::Aborted);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

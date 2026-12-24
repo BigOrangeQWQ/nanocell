@@ -6,7 +6,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
 use nanocell_core::{CoreError, CoreErrorKind, CoreResult, StructuredError};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
+use crate::session::NanocellSessionHandle;
 use crate::{
     NANOCELL_ERR, NANOCELL_ERR_INVALID_ARG, NANOCELL_ERR_NOT_SUPPORTED, NANOCELL_ERR_PANIC,
     NANOCELL_ERR_POLICY, NANOCELL_ERR_VFS, NANOCELL_OK,
@@ -264,5 +267,128 @@ pub(crate) unsafe fn finish_buffer(
             unsafe { set_error(out_error, panic_error_json(fn_name)) };
             NanocellBuffer::empty()
         }
+    }
+}
+
+/// Returns `(null, 0)` for empty slices or `(ptr, len)` for non-empty slices.
+#[inline]
+pub(crate) fn raw_bytes_parts(bytes: &[u8]) -> (*const u8, usize) {
+    if bytes.is_empty() {
+        (std::ptr::null(), 0)
+    } else {
+        (bytes.as_ptr(), bytes.len())
+    }
+}
+
+/// Parses a UTF-8 JSON payload from a raw FFI byte slice into `T`.
+///
+/// # Safety
+/// Same memory validity preconditions as [`bytes_from_raw`].
+pub(crate) unsafe fn parse_json_raw<T: DeserializeOwned>(
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> CoreResult<T> {
+    let raw = unsafe { str_from_raw(ptr, len) }?;
+    serde_json::from_str::<T>(raw)
+        .map_err(|e| CoreError::invalid_arg(format!("invalid {label} JSON: {e}")))
+}
+
+/// Parses an optional UTF-8 JSON payload into `T`, returning `T::default()` when `len == 0`.
+///
+/// # Safety
+/// Same memory validity preconditions as [`bytes_from_raw`].
+pub(crate) unsafe fn parse_json_raw_or_default<T: DeserializeOwned + Default>(
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> CoreResult<T> {
+    if len == 0 {
+        return Ok(T::default());
+    }
+    unsafe { parse_json_raw(ptr, len, label) }
+}
+
+/// Serializes `val` as compact JSON directly into a [`NanocellBuffer`].
+pub(crate) fn to_json_buffer<T: Serialize + ?Sized>(
+    val: &T,
+    label: &str,
+) -> CoreResult<NanocellBuffer> {
+    serde_json::to_string(val)
+        .map(NanocellBuffer::from_string)
+        .map_err(|e| CoreError::runtime(format!("failed to serialize {label}: {e}")))
+}
+
+unsafe fn ffi_session_call<R, F>(
+    session: *const NanocellSessionHandle,
+    out_error: *mut NanocellBuffer,
+    f: F,
+) -> std::thread::Result<CoreResult<R>>
+where
+    F: FnOnce(&NanocellSessionHandle) -> CoreResult<R>,
+{
+    unsafe { clear_error(out_error) };
+    catch_unwind(AssertUnwindSafe(|| {
+        if session.is_null() {
+            return Err(CoreError::invalid_arg("session handle is null"));
+        }
+        // SAFETY: Caller provides a live `NanocellSessionHandle`.
+        f(unsafe { &*session })
+    }))
+}
+
+/// Panic-safe FFI entry guard for session operations returning a status code (`i32`).
+///
+/// # Safety
+/// `session` must be null or a live [`NanocellSessionHandle`]; `out_error` must be null or writable.
+pub(crate) unsafe fn ffi_session_status<F>(
+    session: *const NanocellSessionHandle,
+    out_error: *mut NanocellBuffer,
+    fn_name: &str,
+    f: F,
+) -> i32
+where
+    F: FnOnce(&NanocellSessionHandle) -> CoreResult<()>,
+{
+    let res = unsafe { ffi_session_call(session, out_error, f) };
+    unsafe { finish_status(res, out_error, fn_name) }
+}
+
+/// Panic-safe FFI entry guard for session operations returning a [`NanocellBuffer`].
+///
+/// # Safety
+/// `session` must be null or a live [`NanocellSessionHandle`]; `out_error` must be null or writable.
+pub(crate) unsafe fn ffi_session_buffer<F>(
+    session: *const NanocellSessionHandle,
+    out_error: *mut NanocellBuffer,
+    fn_name: &str,
+    f: F,
+) -> NanocellBuffer
+where
+    F: FnOnce(&NanocellSessionHandle) -> CoreResult<NanocellBuffer>,
+{
+    let res = unsafe { ffi_session_call(session, out_error, f) };
+    unsafe { finish_buffer(res, out_error, fn_name) }
+}
+
+/// Panic-safe FFI entry guard for session operations returning a JSON [`NanocellBuffer`].
+///
+/// # Safety
+/// `session` must be null or a live [`NanocellSessionHandle`]; `out_error` must be null or writable.
+pub(crate) unsafe fn ffi_session_json<T, F>(
+    session: *const NanocellSessionHandle,
+    out_error: *mut NanocellBuffer,
+    fn_name: &str,
+    type_label: &str,
+    f: F,
+) -> NanocellBuffer
+where
+    T: Serialize,
+    F: FnOnce(&NanocellSessionHandle) -> CoreResult<T>,
+{
+    unsafe {
+        ffi_session_buffer(session, out_error, fn_name, |sess| {
+            to_json_buffer(&f(sess)?, type_label)
+        })
     }
 }
