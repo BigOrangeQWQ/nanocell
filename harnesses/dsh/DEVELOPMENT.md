@@ -80,6 +80,18 @@ Both profiles stay under the same `DSH_HOME`, so sessions, workspaces/storages, 
 
 The dev instance is a separate process, so the live session running in the original process is not moved. You can open past sessions from the shared history, but avoid resuming the same session in both processes at the same time.
 
+## Start without an existing DSH profile
+
+The repository includes a minimal DSH profile template. Create it under the current `DSH_HOME`, link this checkout, and add the HMR roots in one command:
+
+```sh
+node harnesses/dsh/scripts/dev-profile.mjs --template --name nanocell-dev
+pnpm --filter @nanocell/dsh-nanocell dev
+dsh --profile nanocell-dev --port 3081
+```
+
+The template supplies the DSH base/web bundles and the Nanocell Cordis patch, so no manual plugin or patch configuration is required.
+
 ### Iterating on workspace dependencies
 
 `harnesses/runtime` (`@nanocell/harness-runtime`) and `packages/core` are loaded through workspace links too, so rebuilt `dist` files in them are hot-replaceable. Watch them and include their `dist` directories in the `hmr` row with `--extra`:
@@ -112,4 +124,4 @@ This depends on the `resetSharedNativeEngine` export shipped with the current `@
 - `scripts/dev-hmr.mjs` — shared package/dist resolution and `hmr` row rendering.
 - `scripts/bundle-client.mjs` — one-shot build used by `pnpm build`, plus `--watch` and the exported `buildClient()` / `watchClient()` used by `dev.mjs`.
 
-Verified against DSH 0.3.0-rc.1. The host and client HMR behaviour is documented in the installed `@deepseek-ai/dsh-hmr` and `@deepseek-ai/dsh-client-hmr` package READMEs.
+Verified against DSH 0.4.0-alpha.1. The host and client HMR behaviour is documented in the installed `@deepseek-ai/dsh-hmr` and `@deepseek-ai/dsh-client-hmr` package READMEs.

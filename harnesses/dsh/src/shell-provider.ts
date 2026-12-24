@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { Context } from '@deepseek-ai/cordis';
 import {
   DSH_ENV_PREFIX,
@@ -20,6 +21,12 @@ import {
   type HostAccessKind,
 } from '@nanocell/harness-runtime';
 import { BoundedOutputCollector } from './output-buffer.js';
+import type { NanocellExecTimingStatus } from './protocol.js';
+
+function previewCommand(raw: string, maxLen = 160): string {
+  const singleLine = raw.replace(/\s+/g, ' ').trim();
+  return singleLine.length <= maxLen ? singleLine : `${singleLine.slice(0, maxLen - 1)}…`;
+}
 
 const MODEL_FRIENDLY_ENV: Record<string, string> = {
   NO_COLOR: '1',
@@ -36,8 +43,9 @@ function assertPositiveFinite(name: string, value: number): void {
 
 /**
  * DeepSeek Harness `ctx.shell` provider backed by Nanocell's Core Sandbox Wasmtime Brush engine
- * (with 90+ pure-Rust WASI CLI tools, in-process `python3` with `requests`/`urllib3`/`urllib`,
- * and `node`/`qjs`/`js`/`ts`/`tsx` with `fetch`/`axios`).
+ * (with 90+ pure-Rust WASI CLI tools, optional ToolPacks like Office/Typst, in-process `python3`
+ * with `requests`/`urllib3`/`urllib`/`yaml`/`toml`, and `node`/`qjs`/`js`/`ts`/`tsx` with
+ * `fetch`/`axios`/`zod`/`dayjs`) plus automatic OS Sandbox fallback (`cell.os`).
  *
  * Shares the exact same {@link HarnessCell} and 3-layer + `/tmp` mount layout with
  * {@link NanocellFileSystem} (`ctx.fs`), and enforces per-call `SandboxExecutionPolicy`
@@ -224,10 +232,21 @@ export class NanocellShellExecutor extends ShellExecutor {
     };
 
     let untrack = () => {};
+    const startedAt = performance.now();
+    const sessionId = svc.sessionKeyOf(policy);
+    const commandPreview = previewCommand(spec.command);
 
     const run = async (): Promise<void> => {
+      let execRuntime = 'bash';
+      let escalatedFrom: string | undefined;
+      let escalateAtMs: number | undefined;
+      let syncMs: number | undefined;
+      let timingStatus: NanocellExecTimingStatus = 'completed';
+
       try {
         if (execSignal.aborted) {
+          const { timedOut, aborted } = classifyFirstCause();
+          timingStatus = timedOut ? 'timeout' : aborted ? 'aborted' : 'killed';
           proc.status = 'killed';
           proc.exitCode = null;
           proc.signal = 'SIGKILL';
@@ -244,6 +263,17 @@ export class NanocellShellExecutor extends ShellExecutor {
           stdin: spec.stdin,
           signal: execSignal,
           allowNetwork: cfg.allowNetwork,
+          ...(cfg.networkPolicy ? { networkPolicy: cfg.networkPolicy } : {}),
+          fallbackToOs: svc.osSandboxEnabled,
+          onEscalate: () => {
+            escalateAtMs = performance.now() - startedAt;
+            if (stdoutOffset === 0 && stderrOffset === 0) {
+              stdoutCollector.reset();
+              stderrCollector.reset();
+              streamedStdout = false;
+              streamedStderr = false;
+            }
+          },
           maxOutputBytes: Math.max(spec.stdoutMaxBytes, cfg.maxOutputBytes),
           onStdoutChunk: (chunk) => {
             streamedStdout = true;
@@ -254,6 +284,8 @@ export class NanocellShellExecutor extends ShellExecutor {
             stderrCollector.append(chunk);
           },
         });
+        execRuntime = res.runtime;
+        escalatedFrom = res.escalatedFrom;
 
         // In case an execution path did not fire chunk callbacks, ensure final buffers are captured
         if (!streamedStdout && res.stdout.length > 0) {
@@ -286,17 +318,21 @@ export class NanocellShellExecutor extends ShellExecutor {
 
         const { timedOut, aborted } = classifyFirstCause();
         if (timedOut || aborted || killController.signal.aborted) {
+          timingStatus = timedOut ? 'timeout' : aborted ? 'aborted' : 'killed';
           proc.status = 'killed';
           proc.exitCode = null;
           proc.signal = 'SIGKILL';
         } else {
+          timingStatus = 'completed';
           if (proc.status === 'running') {
             proc.status = 'completed';
           }
           proc.exitCode = res.exitCode;
           proc.signal = null;
           if (!cell.isDisposed) {
+            const tSync = performance.now();
             cell.syncWritableMountsIfAuto();
+            syncMs = performance.now() - tSync;
           }
         }
         proc.sandbox = buildSandboxInfo(policy.mode, sandboxDenied);
@@ -310,6 +346,14 @@ export class NanocellShellExecutor extends ShellExecutor {
           killController.signal.aborted ||
           proc.status === 'killed'
         ) {
+          timingStatus =
+            err instanceof HostTimeoutError || timedOut
+              ? 'timeout'
+              : aborted
+                ? 'aborted'
+                : killController.signal.aborted
+                  ? 'killed'
+                  : 'aborted';
           proc.status = 'killed';
           proc.exitCode = null;
           proc.signal = 'SIGKILL';
@@ -317,6 +361,7 @@ export class NanocellShellExecutor extends ShellExecutor {
           return;
         }
 
+        timingStatus = 'error';
         proc.status = 'killed';
         proc.exitCode = null;
         proc.signal = null;
@@ -334,6 +379,24 @@ export class NanocellShellExecutor extends ShellExecutor {
       } finally {
         disarmDeadline();
         untrack();
+        svc.recordExecTiming({
+          ts: Date.now(),
+          kind: 'shell',
+          sessionId,
+          mode: policy.mode,
+          cwd: guestCwd,
+          commandPreview,
+          runtime: execRuntime,
+          ...(escalatedFrom !== undefined ? { escalatedFrom } : {}),
+          ...(escalateAtMs !== undefined ? { escalateAtMs } : {}),
+          totalMs: performance.now() - startedAt,
+          ...(syncMs !== undefined ? { syncMs } : {}),
+          exitCode: proc.exitCode,
+          status: timingStatus,
+          stdoutBytes: stdoutCollector.length,
+          stderrBytes: stderrCollector.length,
+          sandboxDenied,
+        });
       }
     };
 

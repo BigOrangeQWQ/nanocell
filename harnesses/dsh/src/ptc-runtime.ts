@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   PtcRuntime,
@@ -25,18 +26,23 @@ import {
   type PtcUsageSnapshot,
 } from '@nanocell/core';
 import type { HarnessCell } from '@nanocell/harness-runtime';
+import type { NanocellExecTimingStatus } from './protocol.js';
 import type { NanocellService } from './service.js';
+
+function previewProgram(raw: string, maxLen = 160): string {
+  const singleLine = raw.replace(/\s+/g, ' ').trim();
+  return singleLine.length <= maxLen ? singleLine : `${singleLine.slice(0, maxLen - 1)}…`;
+}
 
 export const NANOCELL_PTC_EXECUTION_INSTRUCTIONS =
   'Programs run in Nanocell\'s in-process QuickJS sandbox against the session workspace and file policy. ' +
-  'Call host tools as `await tools.<name>(args)` (or via `import ptc from "ptc"` with `ptc.all()`, `ptc.list(namespace)`, and `await ptc.<namespace>.<name>(args)`; type declarations live under `~/nanocell/tools/`), ' +
-  'make HTTP requests with built-in `fetch` / `axios` (`import axios from "axios"`), and select output with `inspect(...values)`; ' +
+  'Call host tools as `await tools.<name>(args)` (or via `import ptc from "ptc"` with `ptc.all()` for a lightweight directory + hot working set, `ptc.search(query, limit?, namespace?)` for BM25 tool search, `ptc.list(namespace)` for full namespace declarations, and `await ptc.<namespace>.<name>(args)`; type declarations live under `~/nanocell/tools/`), ' +
+  'use built-in stdlib (`node:fs`, `node:path`, `zod`, `dayjs`, `yaml`, `toml`, `csv`, `papaparse`, `uuid`, `nanoid`, `dotenv`) and HTTP (`fetch` / `import axios from "axios"`), and select output with `inspect(...values)`; ' +
   'top-level await is allowed in the function body.';
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
-const QUICKJS_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 const QUICKJS_MAX_OUTPUT_BYTES = 1024 * 1024;
 
 function invalidArgument(message: string): never {
@@ -396,6 +402,7 @@ export class NanocellPtcRuntime extends PtcRuntime {
   readonly isolation = 'quickjs';
 
   private readonly active = new Set<AbortController>();
+  private readonly inFlight = new Set<Promise<unknown>>();
   private readonly usageByCell = new WeakMap<HarnessCell, PtcUsageSnapshot>();
   private readonly syncedToolSigByCell = new WeakMap<HarnessCell, string>();
   private disposed = false;
@@ -403,10 +410,13 @@ export class NanocellPtcRuntime extends PtcRuntime {
   constructor(ctx: Context) {
     super(ctx);
     ctx.effect(
-      () => () => {
+      () => async () => {
         this.disposed = true;
         for (const controller of this.active) controller.abort();
         this.active.clear();
+        if (this.inFlight.size > 0) {
+          await Promise.allSettled(Array.from(this.inFlight));
+        }
       },
       'nanocell-ptc-runtime:lifecycle'
     );
@@ -481,6 +491,16 @@ export class NanocellPtcRuntime extends PtcRuntime {
         'PTC_RUNTIME_UNAVAILABLE'
       );
     }
+    const execPromise = this.runInternal(spec);
+    this.inFlight.add(execPromise);
+    try {
+      return await execPromise;
+    } finally {
+      this.inFlight.delete(execPromise);
+    }
+  }
+
+  private async runInternal(spec: PtcRunSpec): Promise<PtcRunResult> {
     const svc = this.service();
     const policy = spec.sandboxPolicy ?? svc.resolveExecutionPolicy();
     const { cell } = svc.acquireCell(policy);
@@ -558,6 +578,14 @@ export class NanocellPtcRuntime extends PtcRuntime {
     }
 
     const sandbox: NonNullable<PtcRunResult['sandbox']> = { mode: policy.mode, denied };
+    const startedAt = performance.now();
+    const sessionId = svc.sessionKeyOf(policy);
+    const commandPreview = previewProgram(spec.program);
+    let timingStatus: NanocellExecTimingStatus = 'completed';
+    let timingExitCode: number | null = 0;
+    let timingSyncMs: number | undefined;
+    let timingStdoutBytes = 0;
+    let timingStderrBytes = 0;
 
     try {
       const source = buildProgramSource(spec);
@@ -567,12 +595,14 @@ export class NanocellPtcRuntime extends PtcRuntime {
           language: 'ts',
           cwd: spec.cwd,
           env: {
+            ...(svc.config.env ?? {}),
             HOME: cell.agentHome,
+            ...(svc.config.timezone ? { TZ: svc.config.timezone } : {}),
           },
           timeoutMs: spec.timeoutMs === null ? undefined : spec.timeoutMs,
           signal,
           allowNetwork: svc.config.allowNetwork,
-          memoryLimitBytes: QUICKJS_MEMORY_LIMIT_BYTES,
+          ...(svc.config.networkPolicy ? { networkPolicy: svc.config.networkPolicy } : {}),
           maxOutputBytes: QUICKJS_MAX_OUTPUT_BYTES,
           filename: 'nanocell-ptc-program.ts',
           ptcBus,
@@ -580,6 +610,8 @@ export class NanocellPtcRuntime extends PtcRuntime {
       } catch (error) {
         this.usageByCell.set(cell, ptcBus.getUsageSnapshot());
         if (error instanceof HostTimeoutError) {
+          timingStatus = 'timeout';
+          timingExitCode = null;
           return {
             output: [],
             sandbox,
@@ -587,17 +619,29 @@ export class NanocellPtcRuntime extends PtcRuntime {
           };
         }
         if (error instanceof HostAbortedError) {
+          timingStatus = 'aborted';
+          timingExitCode = null;
           return {
             output: [],
             sandbox,
             error: { kind: 'abort', message: error.message || 'execution canceled' },
           };
         }
+        timingStatus = 'error';
+        timingExitCode = null;
         throw error;
       }
 
       this.usageByCell.set(cell, ptcBus.getUsageSnapshot());
-      if (!cell.isDisposed) cell.syncWritableMountsIfAuto();
+      if (!cell.isDisposed) {
+        const tSync = performance.now();
+        cell.syncWritableMountsIfAuto();
+        timingSyncMs = performance.now() - tSync;
+      }
+
+      timingExitCode = result.exitCode;
+      timingStdoutBytes = Buffer.byteLength(result.stdout, 'utf8');
+      timingStderrBytes = Buffer.byteLength(result.stderr, 'utf8');
 
       const output = normalizePtcOutput(
         isRecord(result.value) ? result.value.output : undefined
@@ -618,6 +662,7 @@ export class NanocellPtcRuntime extends PtcRuntime {
       });
 
       if (result.exitCode !== 0) {
+        timingStatus = 'error';
         return finish(
           undefined,
           {
@@ -631,12 +676,14 @@ export class NanocellPtcRuntime extends PtcRuntime {
 
       const envelope = isRecord(result.value) ? result.value : undefined;
       if (envelope === undefined) {
+        timingStatus = 'error';
         return finish(undefined, {
           kind: 'exception',
           message: 'Nanocell PTC runtime returned an invalid program result',
         });
       }
       if (typeof envelope.error === 'string') {
+        timingStatus = 'error';
         return finish(undefined, { kind: 'exception', message: envelope.error });
       }
 
@@ -648,6 +695,22 @@ export class NanocellPtcRuntime extends PtcRuntime {
     } finally {
       this.active.delete(controller);
       controller.abort();
+      svc.recordExecTiming({
+        ts: Date.now(),
+        kind: 'ptc',
+        sessionId,
+        mode: policy.mode,
+        cwd: spec.cwd ?? cell.workspaceGuestPath,
+        commandPreview,
+        runtime: 'quickjs',
+        totalMs: performance.now() - startedAt,
+        ...(timingSyncMs !== undefined ? { syncMs: timingSyncMs } : {}),
+        exitCode: timingExitCode,
+        status: timingStatus,
+        stdoutBytes: timingStdoutBytes,
+        stderrBytes: timingStderrBytes,
+        sandboxDenied: denied,
+      });
     }
   }
 }

@@ -64,15 +64,31 @@ export function resolvePackages(pluginDir, extraDirs) {
 }
 
 /**
- * Directory holding the default WASI toolbox components, when this checkout has one.
- * DSH's `hmr` root also watches it so rebuilt `*.wasm` files emit `hmr/change`;
- * dsh-nanocell resets the shared native engine in response.
+ * Directories holding WASI toolbox components (`toolbox`, `toolbox-office`, `toolbox-typst`),
+ * when present in this checkout. DSH's `hmr` root watches them so rebuilt `*.wasm` files emit
+ * `hmr/change`; `dsh-nanocell` resets the shared engine and reloads isolated cell engines.
  * @param {string} pluginDir absolute path to harnesses/dsh
- * @returns {string | undefined} canonical wasm directory
+ * @returns {string[]} canonical wasm directories
  */
+export function resolveWasmDirs(pluginDir) {
+  const candidates = [
+    '../../packages/toolbox/wasm',
+    '../../packages/toolbox-office/wasm',
+    '../../packages/toolbox-typst/wasm',
+  ];
+  const out = [];
+  for (const rel of candidates) {
+    const dir = path.resolve(pluginDir, rel);
+    if (fs.existsSync(dir)) {
+      out.push(fs.realpathSync(dir));
+    }
+  }
+  return out;
+}
+
+/** @deprecated Use {@link resolveWasmDirs}; returns the primary base toolbox wasm directory. */
 export function resolveWasmDir(pluginDir) {
-  const dir = path.resolve(pluginDir, '../../packages/toolbox/wasm');
-  return fs.existsSync(dir) ? fs.realpathSync(dir) : undefined;
+  return resolveWasmDirs(pluginDir)[0];
 }
 
 /** YAML `hmr` row pointing DSH's host watcher at the built dist directories. */

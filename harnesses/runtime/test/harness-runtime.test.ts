@@ -8,6 +8,7 @@ import {
   DEFAULT_SKILLS_MOUNT,
   HarnessCell,
   HarnessCellManager,
+  computeInternalStorageDenySubpaths,
   promoteToGrantDirectory,
   toPosixHostPath,
 } from '../src/index.js';
@@ -523,5 +524,87 @@ describe('@nanocell/harness-runtime', () => {
     expect(
       withParent.cell.fs.readTextFile('/home/agent/.my-harness/skills/harness-only/SKILL.md')
     ).toBe('# harness-only\n');
+  });
+
+  it('forwards timezone, env, os, and reloadWasmEngine/listCommands on HarnessCell', async () => {
+    const workspaceDir = makeTempDir('nc-rt-030-');
+    await using hc = new HarnessCell({
+      workspaceDir,
+      timezone: 'Asia/Tokyo',
+      env: { CUSTOM_FLAG: 'yes' },
+      os: false,
+    });
+
+    expect(hc.timezone).toBe('Asia/Tokyo');
+    expect(hc.os.available).toBe(false);
+    expect(hc.defaultEnv().TZ).toBe('Asia/Tokyo');
+    expect(hc.defaultEnv().CUSTOM_FLAG).toBe('yes');
+    expect(hc.listCommands()).toContain('jq');
+    expect(hc.reloadWasmEngine()).toBe(false);
+  });
+
+  it('automatically denies internal Nanocell storage subpaths inside mounted host harness homes (DSH, Pi, etc.)', async () => {
+    const base = makeTempDir('nc-rt-storage-deny-');
+    const workspaceDir = path.join(base, 'repo');
+    const piHomeDir = path.join(base, '.pi');
+    const storageRoot = path.join(piHomeDir, 'nanocell');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(path.join(storageRoot, 'cache', 'aot'), { recursive: true });
+    fs.mkdirSync(path.join(storageRoot, 'data', 'os'), { recursive: true });
+    fs.mkdirSync(path.join(storageRoot, 'state'), { recursive: true });
+    fs.mkdirSync(path.join(storageRoot, 'config'), { recursive: true });
+    fs.writeFileSync(path.join(piHomeDir, 'public.txt'), 'visible\n');
+    fs.writeFileSync(path.join(storageRoot, 'cache', 'aot', 'brush.cwasm'), 'AOT');
+    fs.writeFileSync(path.join(storageRoot, 'data', 'os', 'debian-data.img'), 'DISK');
+    fs.writeFileSync(path.join(storageRoot, 'state', 'toolboxes.json'), '{}');
+    fs.writeFileSync(path.join(storageRoot, 'config', 'config.toml'), 'sandbox = "x"\n');
+
+    const denies = computeInternalStorageDenySubpaths(piHomeDir, {
+      configDir: path.join(storageRoot, 'config'),
+      dataDir: path.join(storageRoot, 'data'),
+      stateDir: path.join(storageRoot, 'state'),
+      cacheDir: path.join(storageRoot, 'cache'),
+    });
+    expect(denies).toEqual([
+      'nanocell/cache',
+      'nanocell/config',
+      'nanocell/data',
+      'nanocell/state',
+    ]);
+
+    const mgr = new HarnessCellManager({
+      storage: { rootDir: storageRoot },
+      extraMounts: [{ hostDir: piHomeDir, mode: 'ro', guestPath: '/home/agent/.pi' }],
+      os: false,
+    });
+
+    try {
+      expect(mgr.storagePaths.dataDir).toBe(path.join(storageRoot, 'data'));
+      const hc = mgr.getOrCreate({ workspaceDir });
+      const view = hc.scopedView({
+        defaultAccess: 'deny',
+        mountAccess: {
+          '/home/agent/workspace': 'rw',
+          '/tmp': 'rw',
+          '/home/agent/.pi': 'ro',
+        },
+      });
+
+      expect(view.fs.readTextFile('/home/agent/.pi/public.txt')).toBe('visible\n');
+      expect(() =>
+        view.fs.readTextFile('/home/agent/.pi/nanocell/cache/aot/brush.cwasm')
+      ).toThrow();
+      expect(() =>
+        view.fs.readTextFile('/home/agent/.pi/nanocell/data/os/debian-data.img')
+      ).toThrow();
+      expect(() =>
+        view.fs.readTextFile('/home/agent/.pi/nanocell/state/toolboxes.json')
+      ).toThrow();
+      expect(() =>
+        view.fs.readTextFile('/home/agent/.pi/nanocell/config/config.toml')
+      ).toThrow();
+    } finally {
+      await mgr.disposeAll();
+    }
   });
 });

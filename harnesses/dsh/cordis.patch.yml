@@ -7,6 +7,9 @@
 - id: bash-sandbox
   disabled: true
 
+- id: pwsh-sandbox
+  disabled: true
+
 # PTC's shipped Node runtime runs `run_code` programs on the host Node process
 # (only nested tools use Nanocell), bypassing Nanocell's VFS/policy. Keep it
 # disabled; `dsh-nanocell` provides the Nanocell-backed QuickJS ptcRuntime that

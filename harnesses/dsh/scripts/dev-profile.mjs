@@ -13,7 +13,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { renderHmrRow, resolvePackages, resolveWasmDir, toPosix } from './dev-hmr.mjs';
+import { renderHmrRow, resolvePackages, resolveWasmDirs, toPosix } from './dev-hmr.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(scriptDir, '..');
@@ -30,6 +30,7 @@ Clone an existing DSH profile into a dev profile that inherits its config:
 
 Options:
   --from <profile>  Source profile (default: $DSH_PROFILE, else "web")
+  --template        Create from the repository's self-contained DSH profile template
   --name <profile>  New profile name (default: <from>-dev)
   --extra <dir>     Also watch and rebuild another workspace package (repeatable)
   --no-hmr          Do not add the hmr row (client hot reload only; host code
@@ -52,6 +53,7 @@ const extraDirs = [];
 let from;
 let name;
 let hmr = true;
+let template = false;
 const argv = process.argv.slice(2);
 for (let index = 0; index < argv.length; index += 1) {
   const arg = argv[index];
@@ -64,6 +66,8 @@ for (let index = 0; index < argv.length; index += 1) {
     index += 1;
   } else if (arg === '--no-hmr') {
     hmr = false;
+  } else if (arg === '--template') {
+    template = true;
   } else if (arg === '-h' || arg === '--help') {
     console.log(USAGE);
     process.exit(0);
@@ -85,7 +89,7 @@ if (from === name) fail(`--name must differ from --from (both are "${from}")`);
 
 const homeEnv = process.env.DSH_HOME?.trim();
 const dshHome = path.resolve(expandHome(homeEnv || path.join(os.homedir(), '.dsh')));
-const sourceDir = path.join(dshHome, 'profiles', from);
+const sourceDir = template ? path.join(pkgDir, 'profile') : path.join(dshHome, 'profiles', from);
 const destDir = path.join(dshHome, 'profiles', name);
 if (!fs.existsSync(path.join(sourceDir, 'package.json'))) fail(`source profile does not exist: ${sourceDir}`);
 if (fs.existsSync(destDir)) {
@@ -127,12 +131,12 @@ try {
     const patchPath = path.join(destDir, 'cordis.patch.yml');
     const existing = fs.existsSync(patchPath) ? fs.readFileSync(patchPath, 'utf8') : '';
     const base = existing.replace(/\s+$/, '');
-    const wasmDir = resolveWasmDir(pkgDir);
+    const wasmDirs = resolveWasmDirs(pkgDir);
     const block = [
       '# dsh-nanocell dev loop: rebuild dist -> hot-reload the linked plugin in this profile.',
       renderHmrRow(packages, {
         header: false,
-        extraWatchDirs: wasmDir ? [wasmDir] : [],
+        extraWatchDirs: wasmDirs,
       }).trimEnd(),
     ].join('\n');
     fs.writeFileSync(patchPath, `${base ? base + '\n\n' : ''}${block}\n`);
@@ -148,11 +152,11 @@ console.log(`[dev-profile] cloned ${from} -> ${name} at ${destDir}`);
 console.log(`[dev-profile] copied profile config (cordis.patch.yml and package.json) from ${from}`);
 console.log(`[dev-profile] linked @nanocell/dsh-nanocell -> ${pkgDir}`);
 if (hmr) {
-  const wasmDir = resolveWasmDir(pkgDir);
+  const wasmDirs = resolveWasmDirs(pkgDir);
   console.log(
     `[dev-profile] added the hmr row for: ${[
       ...packages.map((pkg) => pkg.distDir),
-      ...(wasmDir ? [wasmDir] : []),
+      ...wasmDirs,
     ].join(', ')}`
   );
 } else {

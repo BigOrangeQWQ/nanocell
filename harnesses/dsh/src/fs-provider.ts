@@ -202,6 +202,9 @@ export class NanocellFileSystem extends FileSystem {
   ): Promise<FsTarget> {
     throwIfAborted(opts?.signal, 'resolve');
     const { id: cellId, cell } = this.selectCellForCwd(opts?.cwd, rawPath);
+    if (path.isAbsolute(rawPath) && this.ctx.nanocell.isSpillStorePath(rawPath)) {
+      this.ctx.nanocell.ensureSpillStoreMounted(cell);
+    }
     const guestPath = cell.paths.toGuestPath(rawPath, opts?.cwd);
 
     // Canonicalize deepest existing ancestor via VFS realpath so symlink aliases
@@ -282,6 +285,9 @@ export class NanocellFileSystem extends FileSystem {
   ): Promise<FsPathInfo | undefined> {
     throwIfAborted(signal, 'lstat');
     const { cell } = this.selectCellForCwd(opts?.cwd, rawPath);
+    if (path.isAbsolute(rawPath) && this.ctx.nanocell.isSpillStorePath(rawPath)) {
+      this.ctx.nanocell.ensureSpillStoreMounted(cell);
+    }
     const guestPath = cell.paths.toGuestPath(rawPath, opts?.cwd, { followLast: false });
     const view = this.readView(cell);
     try {
@@ -1004,10 +1010,14 @@ export class NanocellFileSystem extends FileSystem {
    * Determine whether `guestPath` lies under the browse-only `/host` root (outside the
    * approval-exempt workspace, `/tmp`, `~/.dsh`, and static `extraMounts`).
    */
-  private isHostApprovalPath(cell: HarnessCell, guestPath: string): string | undefined {
+  private isHostApprovalPath(
+    cell: HarnessCell,
+    guestPath: string,
+    policy?: SandboxExecutionPolicy
+  ): string | undefined {
     if (!cell.layout.hasHostRoot()) return undefined;
     if (!isSubpathOrEqual(guestPath, cell.layout.hostPrefix)) return undefined;
-    // Exclude workspace, /tmp, ~/.dsh, and static read-only extraMounts configured by admin
+    // Exclude workspace, /tmp, ~/.dsh, policy additional roots (multi-dir workspaces), and static extraMounts
     if (isSubpathOrEqual(guestPath, cell.workspaceGuestPath)) return undefined;
     if (isSubpathOrEqual(guestPath, cell.tmpGuestPath)) return undefined;
     if (cell.dshHomeGuestPath && isSubpathOrEqual(guestPath, cell.dshHomeGuestPath)) return undefined;
@@ -1015,6 +1025,12 @@ export class NanocellFileSystem extends FileSystem {
     if (!hostPath) return undefined;
     const hostPosix = canonicalizeHostPosix(hostPath);
     if (isSubpathOrEqual(hostPosix, canonicalizeHostPosix(cell.workspaceHostDir))) {
+      return undefined;
+    }
+    if (this.ctx.nanocell.isPolicyAdditionalRoot(policy, hostPath)) {
+      return undefined;
+    }
+    if (this.ctx.nanocell.isSpillStorePath(hostPath)) {
       return undefined;
     }
     const dshHomeHostDir = cell.layout.getByKind('dsh-home')[0]?.hostDir;
@@ -1040,7 +1056,7 @@ export class NanocellFileSystem extends FileSystem {
     const policy = this.ctx.nanocell.resolvePolicyForCell(cell);
     const access = this.ctx.nanocell.resolvePathAccess(cell, policy, guestPath);
     if (access === 'list') {
-      const hostPath = this.isHostApprovalPath(cell, guestPath) ?? displayPath;
+      const hostPath = this.isHostApprovalPath(cell, guestPath, policy) ?? displayPath;
       if (!this.ctx.nanocell.config.autoPromptOnAccess) {
         this.ctx.nanocell.recordDeniedHostAccess({
           hostPath,
@@ -1095,7 +1111,7 @@ export class NanocellFileSystem extends FileSystem {
       );
     }
     if (access !== 'rw') {
-      const hostPath = this.isHostApprovalPath(cell, guestPath);
+      const hostPath = this.isHostApprovalPath(cell, guestPath, policy);
       if (hostPath !== undefined) {
         if (!this.ctx.nanocell.config.autoPromptOnAccess) {
           this.ctx.nanocell.recordDeniedHostAccess({

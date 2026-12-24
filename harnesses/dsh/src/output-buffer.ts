@@ -59,6 +59,14 @@ export class BoundedOutputCollector implements SubprocessOutputReader {
     this.append(Buffer.from(text, 'utf8'));
   }
 
+  /** Clear all retained output (used when Core Sandbox rolls back and escalates to OS Sandbox). */
+  reset(): void {
+    this.chunks = [];
+    this.retainedBytes = 0;
+    this.headOffset = 0;
+    this.totalBytes = 0;
+  }
+
   /** Current total bytes seen across the lifetime of this stream. */
   get length(): number {
     return this.totalBytes;

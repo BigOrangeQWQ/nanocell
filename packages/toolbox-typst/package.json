@@ -15,7 +15,9 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    }
+    },
+    "./nanocell-toolbox.toml": "./nanocell-toolbox.toml",
+    "./package.json": "./package.json"
   },
   "nanocell": {
     "toolbox": "./nanocell-toolbox.toml"
