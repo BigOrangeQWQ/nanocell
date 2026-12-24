@@ -317,10 +317,38 @@ fn make_civil(
     let day = i8::try_from(d).map_err(|_| {
         MontyException::new(ExcType::ValueError, Some(format!("day out of range: {d}")))
     })?;
-    let hour = i8::try_from(hh).unwrap_or(0);
-    let minute = i8::try_from(mm).unwrap_or(0);
-    let second = i8::try_from(ss).unwrap_or(0);
-    let nano = i32::try_from(us.saturating_mul(1_000)).unwrap_or(0);
+    let hour = if (0..=23).contains(&hh) {
+        hh as i8
+    } else {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!("hour must be in 0..23: {hh}")),
+        ));
+    };
+    let minute = if (0..=59).contains(&mm) {
+        mm as i8
+    } else {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!("minute must be in 0..59: {mm}")),
+        ));
+    };
+    let second = if (0..=59).contains(&ss) {
+        ss as i8
+    } else {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!("second must be in 0..59: {ss}")),
+        ));
+    };
+    let nano = if (0..=999_999).contains(&us) {
+        (us * 1_000) as i32
+    } else {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!("microsecond must be in 0..999999: {us}")),
+        ));
+    };
     civil::DateTime::new(year, month, day, hour, minute, second, nano)
         .map_err(|e| MontyException::new(ExcType::ValueError, Some(format!("invalid datetime: {e}"))))
 }
@@ -421,15 +449,42 @@ pub fn execute_py_zi_info_ts(key_arg: ObjectRef<'_>, ts_secs: f64) -> ExtFunctio
         Ok(tz) => tz,
         Err(exc) => return exc.into(),
     };
+    let min_secs = Timestamp::MIN.as_second() as f64 - 1.0;
+    let max_secs = Timestamp::MAX.as_second() as f64 + 1.0;
+    if ts_secs < min_secs || ts_secs > max_secs {
+        return MontyException::new(
+            ExcType::OverflowError,
+            Some(format!("timestamp out of range: {ts_secs}")),
+        )
+        .into();
+    }
     let whole = ts_secs.floor();
     let frac_us = ((ts_secs - whole) * 1_000_000.0).round() as i64;
     let mut secs = whole as i64;
     let mut micros = frac_us;
     if micros >= 1_000_000 {
-        secs += 1;
+        secs = match secs.checked_add(1) {
+            Some(s) => s,
+            None => {
+                return MontyException::new(
+                    ExcType::OverflowError,
+                    Some("timestamp out of range".to_string()),
+                )
+                .into();
+            }
+        };
         micros -= 1_000_000;
     } else if micros < 0 {
-        secs -= 1;
+        secs = match secs.checked_sub(1) {
+            Some(s) => s,
+            None => {
+                return MontyException::new(
+                    ExcType::OverflowError,
+                    Some("timestamp out of range".to_string()),
+                )
+                .into();
+            }
+        };
         micros += 1_000_000;
     }
     let dur = SignedDuration::new(secs, (micros * 1_000) as i32);

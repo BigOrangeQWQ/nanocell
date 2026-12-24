@@ -1,14 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use nanocell_core::{CoreExecutor, QuickJsExecOptions, exec_quickjs as core_exec_quickjs};
+use nanocell_core::{
+    CoreExecutor, QuickJsExecOptions, QuickJsExecResult,
+    exec_quickjs_with_catalog as core_exec_quickjs_with_catalog,
+};
 
-use crate::engine::{JsChunkTsfn, make_batched_chunk_callback};
+use crate::engine::{JsChunkTsfn, flush_chunk_batchers, make_batched_chunk_callback};
 use crate::in_process::{
     JsInProcessVfsTsfn, JsPtcToolSpec, JsPtcTsfn, NativeScriptAbortHandle, build_in_process_vfs,
-    flush_chunk_batchers_blocking, make_ptc_handler, parse_network_policy_json,
-    resolve_ptc_exec_inputs,
+    define_js_script_exec_result, make_ptc_handler, normalize_display_tools_dir,
+    parse_network_policy_json, resolve_ptc_exec_inputs,
 };
 use crate::ptc::NativePtcRegistry;
 use crate::vfs::NativeVfs;
@@ -23,7 +26,7 @@ pub struct JsQuickJsExecOptions {
     pub language: Option<String>,
     pub cwd: Option<String>,
     pub filename: Option<String>,
-    pub env: Option<HashMap<String, String>>,
+    pub env: Option<BTreeMap<String, String>>,
     pub stdin: Option<String>,
     pub argv: Option<Vec<String>>,
     pub ptc_tool_names: Option<Vec<String>>,
@@ -49,22 +52,7 @@ pub struct JsQuickJsExecOptions {
     pub vfs_bridge: Option<JsInProcessVfsTsfn>,
 }
 
-#[napi(object)]
-pub struct JsQuickJsExecResult {
-    pub exit_code: i32,
-    pub value_json: Option<String>,
-    pub error: Option<String>,
-    pub stdout: String,
-    pub stderr: String,
-    pub stdout_truncated: bool,
-    pub stderr_truncated: bool,
-    pub timed_out: bool,
-    pub aborted: bool,
-    pub duration_ms: f64,
-    pub network_blocked_count: u32,
-    pub network_blocked_targets: Vec<String>,
-    pub escalation_hint: Option<String>,
-}
+define_js_script_exec_result!(JsQuickJsExecResult, QuickJsExecResult);
 
 pub(crate) async fn run_quickjs_exec(
     executor: Option<&CoreExecutor>,
@@ -81,11 +69,14 @@ pub(crate) async fn run_quickjs_exec(
     let (stdout_cb, stdout_batcher) = make_batched_chunk_callback(opts.on_stdout_chunk);
     let (stderr_cb, stderr_batcher) = make_batched_chunk_callback(opts.on_stderr_chunk);
     let ptc_handler = make_ptc_handler(opts.ptc_handler);
+    let display_dir =
+        normalize_display_tools_dir(opts.ptc_tools_display_dir.as_deref()).to_string();
     let ptc = resolve_ptc_exec_inputs(
         native_ptc,
         opts.ptc_tool_names,
         opts.ptc_specs,
         opts.ptc_usage_json.as_deref(),
+        &display_dir,
     )?;
     let network_policy = parse_network_policy_json(opts.network_policy_json.as_deref())?;
 
@@ -94,19 +85,13 @@ pub(crate) async fn run_quickjs_exec(
         cwd: opts.cwd.unwrap_or_else(|| "/".to_string()),
         argv: opts.argv.unwrap_or_else(|| vec![filename.clone()]),
         filename,
-        env: opts
-            .env
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<BTreeMap<_, _>>(),
+        env: opts.env.unwrap_or_default(),
         stdin: opts.stdin.unwrap_or_default(),
-        ptc_tool_names: ptc.tool_names,
-        ptc_specs: ptc.specs,
+        ptc_tool_names: Vec::new(),
+        ptc_specs: Vec::new(),
         ptc_usage: ptc.usage,
         record_usage_on_dispatch: ptc.record_usage_on_dispatch,
-        ptc_tools_display_dir: opts
-            .ptc_tools_display_dir
-            .unwrap_or_else(|| "~/nanocell/tools".to_string()),
+        ptc_tools_display_dir: display_dir,
         timeout_ms: opts.timeout_ms.map(u64::from),
         memory_limit_bytes: opts
             .memory_limit_bytes
@@ -131,28 +116,14 @@ pub(crate) async fn run_quickjs_exec(
     };
 
     let res = match executor {
-        Some(exec) => exec.exec_js(code, vfs, exec_opts).await,
-        None => core_exec_quickjs(code, vfs, exec_opts).await,
+        Some(exec) => exec.exec_js_with_catalog(code, vfs, exec_opts, ptc.catalog).await,
+        None => core_exec_quickjs_with_catalog(code, vfs, exec_opts, ptc.catalog).await,
     }
     .map_err(|e| Error::new(Status::GenericFailure, e))?;
 
-    flush_chunk_batchers_blocking([stdout_batcher, stderr_batcher]);
+    flush_chunk_batchers([stdout_batcher, stderr_batcher], res.aborted).await;
 
-    Ok(JsQuickJsExecResult {
-        exit_code: res.exit_code,
-        value_json: res.value_json,
-        error: res.error,
-        stdout: res.stdout,
-        stderr: res.stderr,
-        stdout_truncated: res.stdout_truncated,
-        stderr_truncated: res.stderr_truncated,
-        timed_out: res.timed_out,
-        aborted: res.aborted,
-        duration_ms: res.duration_ms,
-        network_blocked_count: res.network_blocked_count as u32,
-        network_blocked_targets: res.network_blocked_targets,
-        escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
-    })
+    Ok(res.into())
 }
 
 /// Execute JavaScript or TypeScript inside QuickJS-NG by delegating to `nanocell-core`.

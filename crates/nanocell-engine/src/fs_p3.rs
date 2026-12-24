@@ -142,6 +142,9 @@ pub enum DescriptorBacking {
         pipe: BytePipe,
         writable: bool,
         dev_type: VirtualDeviceType,
+        /// `false` for descriptors borrowing process stdio or spliced `/dev/fd/<n>` pipes,
+        /// whose lifecycle is owned by the process rather than individual `open("/dev/...")` handles.
+        owned: bool,
     },
     StdioCapture {
         capture: BoundedCapture,
@@ -170,11 +173,18 @@ impl Drop for NanocellDescriptor {
                     inst.close();
                 }
             }
-            DescriptorBacking::Pipe { pipe, writable, .. } => {
-                if *writable {
-                    pipe.close_write();
-                } else {
-                    pipe.close_read();
+            DescriptorBacking::Pipe {
+                pipe,
+                writable,
+                owned,
+                ..
+            } => {
+                if *owned {
+                    if *writable {
+                        pipe.close_write();
+                    } else {
+                        pipe.close_read();
+                    }
                 }
             }
             DescriptorBacking::VirtualDir
@@ -331,7 +341,10 @@ fn resolve_new_timestamp(ts: NewTimestamp, current_ms: i64) -> i64 {
     match ts {
         NewTimestamp::NoChange => current_ms,
         NewTimestamp::Now => nanocell_vfs::types::now_ms(),
-        NewTimestamp::Timestamp(inst) => inst.seconds * 1000 + (inst.nanoseconds / 1_000_000) as i64,
+        NewTimestamp::Timestamp(inst) => inst
+            .seconds
+            .saturating_mul(1000)
+            .saturating_add((inst.nanoseconds / 1_000_000) as i64),
     }
 }
 
@@ -923,6 +936,7 @@ fn stdio_out_backing(
             pipe: p.clone(),
             writable: true,
             dev_type: VirtualDeviceType::CharacterDevice,
+            owned: false,
         })
     } else {
         capture.as_ref().map(|c| DescriptorBacking::StdioCapture {
@@ -939,6 +953,7 @@ fn try_open_process_dev_io(state: &NanocellFsState, target: &str) -> Option<Desc
                 pipe: pipe.clone(),
                 writable: false,
                 dev_type: VirtualDeviceType::CharacterDevice,
+                owned: false,
             }
         }),
         "/dev/stdout" | "/dev/fd/1" => {
@@ -955,6 +970,7 @@ fn try_open_process_dev_io(state: &NanocellFsState, target: &str) -> Option<Desc
                 pipe: pipe.clone(),
                 writable: *writable,
                 dev_type: VirtualDeviceType::Fifo,
+                owned: false,
             }),
     }
 }
@@ -1457,8 +1473,11 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     );
                 }
                 TargetKind::VirtualDir => {
-                    if let Err(ec) = view.state.check_device_policy(&target, false) {
+                    if let Err(ec) = view.state.check_device_policy(&target, wants_write) {
                         return Ok(Err(ec));
+                    }
+                    if wants_write {
+                        return Ok(Err(ErrorCode::IsDirectory));
                     }
                     if !crate::lock_vfs(&view.state.vfs).is_ok_and(|mut g| g.exists(&target)) {
                         return alloc_push(view, target, DescriptorBacking::VirtualDir);
@@ -1469,6 +1488,8 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
 
             // 3. Real VFS entry
             let follow = path_flags.contains(PathFlags::SYMLINK_FOLLOW);
+            let wants_read = flags.contains(DescriptorFlags::READ);
+            let wants_write_flag = flags.contains(DescriptorFlags::WRITE);
             let ino = {
                 let mut g = match crate::lock_vfs(&view.state.vfs) {
                     Ok(g) => g,
@@ -1486,10 +1507,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                         {
                             return Ok(Err(ErrorCode::NotDirectory));
                         }
-                        if st.file_type == FileType::Dir
-                            && (flags.contains(DescriptorFlags::WRITE)
-                                || open_flags.contains(OpenFlags::TRUNCATE))
-                        {
+                        if st.file_type == FileType::Dir && wants_write {
                             return Ok(Err(ErrorCode::IsDirectory));
                         }
                         let wants_read = flags.contains(DescriptorFlags::READ);
@@ -1545,13 +1563,8 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                             return Ok(Err(vfs_err_to_wasi(we)));
                         }
                         if g.supports_inode() {
-                            g.open_inode_with_mode(
-                                &target,
-                                true,
-                                flags.contains(DescriptorFlags::READ),
-                                flags.contains(DescriptorFlags::WRITE),
-                            )
-                            .ok()
+                            g.open_inode_with_mode(&target, true, wants_read, wants_write_flag)
+                                .ok()
                         } else {
                             None
                         }
@@ -1767,5 +1780,103 @@ fn write_stream_impl<U>(
             data.close(&mut ctx)?;
             ready_result_future(&mut ctx, Err(ec))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocell_vfs::{MemoryVfs, create_default_device_registry, DefaultDevicesOptions};
+
+    #[test]
+    fn dropping_borrowed_dev_stdio_and_fd_descriptors_does_not_close_live_pipes() {
+        let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
+        let devices = Arc::new(create_default_device_registry(
+            DefaultDevicesOptions::default(),
+        ));
+        let stdin_pipe = BytePipe::new(None);
+        let stdout_pipe = BytePipe::new(None);
+        let extra_pipe = BytePipe::new(None);
+        let mut extra_fds = BTreeMap::new();
+        extra_fds.insert(3, (extra_pipe.clone(), true));
+
+        let dev_io = ProcessDevIo {
+            stdin_pipe: Some(stdin_pipe.clone()),
+            stdout_pipe: Some(stdout_pipe.clone()),
+            stderr_pipe: None,
+            stdout_capture: None,
+            stderr_capture: None,
+            extra_fds,
+        };
+        let state = NanocellFsState::new(
+            vfs,
+            devices,
+            dev_io,
+            None,
+            "/".to_string(),
+            Vec::new(),
+            DEFAULT_MAX_OPEN_HANDLES,
+        );
+
+        // Open and drop borrowed `/dev/stdin`, `/dev/stdout`, and `/dev/fd/3` descriptors.
+        for path in ["/dev/stdin", "/dev/stdout", "/dev/fd/3"] {
+            let backing = try_open_process_dev_io(&state, path).expect("dev io backing");
+            let desc = state
+                .alloc_descriptor(
+                    path.to_string(),
+                    DescriptorFlags::READ | DescriptorFlags::WRITE,
+                    backing,
+                )
+                .unwrap();
+            drop(desc);
+        }
+
+        // Underlying process pipes must still be open and usable!
+        assert!(!stdin_pipe.is_read_closed());
+        assert!(stdin_pipe.try_write_chunk(b"still-open").unwrap());
+        assert!(stdout_pipe.try_write_chunk(b"live-out").unwrap());
+        assert!(extra_pipe.try_write_chunk(b"live-fd3").unwrap());
+        assert!(matches!(
+            stdout_pipe.try_read_chunk(16),
+            crate::pipes::PipeReadState::Data(d) if d == b"live-out"
+        ));
+        assert!(matches!(
+            extra_pipe.try_read_chunk(16),
+            crate::pipes::PipeReadState::Data(d) if d == b"live-fd3"
+        ));
+    }
+
+    #[test]
+    fn resolve_new_timestamp_saturates_without_overflow_panic() {
+        let max_ts = NewTimestamp::Timestamp(WasiInstant {
+            seconds: i64::MAX,
+            nanoseconds: 999_999_999,
+        });
+        assert_eq!(resolve_new_timestamp(max_ts, 0), i64::MAX);
+    }
+
+    #[test]
+    fn device_policy_checker_pre_normalizes_and_uses_longest_prefix() {
+        let checker = build_device_policy_checker(
+            vec![
+                FsPolicyRule {
+                    prefix: "/dev".to_string(),
+                    access: FsAccessLevel::Ro,
+                },
+                FsPolicyRule {
+                    prefix: "/dev/null/".to_string(),
+                    access: FsAccessLevel::Rw,
+                },
+                FsPolicyRule {
+                    prefix: "/dev/urandom".to_string(),
+                    access: FsAccessLevel::Deny,
+                },
+            ],
+            None,
+        );
+        assert!(checker("/dev/zero", false).is_ok());
+        assert_eq!(checker("/dev/zero", true), Err(VfsErrorCode::Erofs));
+        assert!(checker("/dev/null", true).is_ok());
+        assert_eq!(checker("/dev/urandom", false), Err(VfsErrorCode::Eacces));
     }
 }

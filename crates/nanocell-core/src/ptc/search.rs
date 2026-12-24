@@ -547,12 +547,7 @@ pub fn search_ptc_tools_with_total(
         if score == 0.0 && query_terms.len() <= 8 {
             let mut matched_terms = HashSet::new();
             for (term, _) in &query_terms {
-                if term.len() >= 3
-                    && doc
-                        .tf
-                        .keys()
-                        .any(|k| k.starts_with(term.as_str()) || k.contains(term.as_str()))
-                {
+                if term.len() >= 3 && doc.tf.keys().any(|k| k.contains(term.as_str())) {
                     matched_terms.insert(term.as_str());
                 }
             }
@@ -802,7 +797,6 @@ pub fn render_ptc_search_results(
             hits.len()
         ));
         for hit in &hits {
-            out.push_str(&format!("# call: await {}(...)\n", hit.ptc_call));
             if let Some(doc) = cat_ref.and_then(|c| c.py_tool_doc.get(&hit.catalog_key)) {
                 out.push_str(doc.trim_end());
                 out.push('\n');

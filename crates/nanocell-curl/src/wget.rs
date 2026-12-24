@@ -12,11 +12,13 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::client::run_with_io;
+use crate::client::run_with_io_and_headers;
 use crate::options::{parse_header, push_cookie, Config, DataPart, FailMode, OutputTarget};
 use crate::transport::Transport;
 use crate::url::Url;
-use crate::util::{parse_seconds, remote_name_or, status_reason, unique_path};
+use crate::util::{
+    has_crlf, lexopt_next_string, parse_seconds, remote_name_or, status_reason, unique_path,
+};
 
 pub const WGET_VERSION: &str = "1.21.4";
 const DEFAULT_TRIES: u32 = 1;
@@ -31,6 +33,7 @@ pub struct Opts {
     pub quiet: bool,
     pub no_clobber: bool,
     pub continue_download: bool,
+    pub server_response: bool,
     pub tries: Option<u32>,
     pub password: Option<String>,
     pub input_file: Option<String>,
@@ -78,12 +81,11 @@ const UNSUPPORTED_LONG_FLAGS: &[&str] = &[
     "span-hosts", "no-parent", "background", "random-wait",
 ];
 
-fn next_val(parser: &mut lexopt::Parser) -> Result<String, String> {
-    parser
-        .value()
-        .map_err(|e| e.to_string())?
-        .into_string()
-        .map_err(|_| "non-UTF-8 argument".to_string())
+fn reject_crlf(val: &str, label: &str) -> Result<(), String> {
+    if has_crlf(val) {
+        return Err(format!("invalid {label}: CR/LF characters are not allowed"));
+    }
+    Ok(())
 }
 
 /// Parse `wget` arguments (without argv[0]).
@@ -121,50 +123,67 @@ where
         match arg {
             Short('h') | Long("help") => return Ok(Parsed::Help),
             Short('V') | Long("version") => return Ok(Parsed::Version),
-            Short('O') | Long("output-document") => opts.output_document = Some(next_val(&mut parser)?),
-            Short('P') | Long("directory-prefix") => opts.prefix = Some(next_val(&mut parser)?),
-            Short('i') | Long("input-file") => opts.input_file = Some(next_val(&mut parser)?),
-            Long("password" | "http-password") => opts.password = Some(next_val(&mut parser)?),
-            Short('U') | Long("user-agent") => opts.config.user_agent = Some(next_val(&mut parser)?),
-            Long("referer") => opts.config.referer = Some(next_val(&mut parser)?),
-            Long("user" | "http-user") => opts.config.user = Some(next_val(&mut parser)?),
-            Long("save-cookies") => opts.config.cookie_jar = Some(PathBuf::from(next_val(&mut parser)?)),
-            Long("post-data" | "body-data") => post_data = Some(next_val(&mut parser)?),
-            Long("post-file" | "body-file") => post_file = Some(next_val(&mut parser)?),
-            Long("method") => method = Some(next_val(&mut parser)?),
+            Short('O') | Long("output-document") => opts.output_document = Some(lexopt_next_string(&mut parser)?),
+            Short('P') | Long("directory-prefix") => opts.prefix = Some(lexopt_next_string(&mut parser)?),
+            Short('i') | Long("input-file") => opts.input_file = Some(lexopt_next_string(&mut parser)?),
+            Long("password" | "http-password") => opts.password = Some(lexopt_next_string(&mut parser)?),
+            Short('U') | Long("user-agent") => {
+                let v = lexopt_next_string(&mut parser)?;
+                reject_crlf(&v, "User-Agent")?;
+                opts.config.user_agent = Some(v);
+            }
+            Long("referer") => {
+                let v = lexopt_next_string(&mut parser)?;
+                reject_crlf(&v, "Referer")?;
+                opts.config.referer = Some(v);
+            }
+            Long("user" | "http-user") => opts.config.user = Some(lexopt_next_string(&mut parser)?),
+            Long("save-cookies") => opts.config.cookie_jar = Some(PathBuf::from(lexopt_next_string(&mut parser)?)),
+            Long("post-data" | "body-data") => post_data = Some(lexopt_next_string(&mut parser)?),
+            Long("post-file" | "body-file") => post_file = Some(lexopt_next_string(&mut parser)?),
+            Long("method") => {
+                let v = lexopt_next_string(&mut parser)?;
+                reject_crlf(&v, "HTTP method")?;
+                method = Some(v);
+            }
             Short('T') | Long("timeout" | "read-timeout" | "dns-timeout") => {
-                let v = next_val(&mut parser)?;
+                let v = lexopt_next_string(&mut parser)?;
                 let t = parse_seconds(&v).ok_or_else(|| format!("invalid timeout value: {v}"))?;
                 if !has_connect_timeout { opts.config.connect_timeout = Some(t); }
             }
             Long("connect-timeout") => {
-                let v = next_val(&mut parser)?;
+                let v = lexopt_next_string(&mut parser)?;
                 opts.config.connect_timeout = Some(parse_seconds(&v).ok_or_else(|| format!("invalid timeout value: {v}"))?);
                 has_connect_timeout = true;
             }
             Short('t') | Long("tries") => {
-                let v = next_val(&mut parser)?;
+                let v = lexopt_next_string(&mut parser)?;
                 let n: u32 = v.parse().map_err(|_| format!("invalid number '{v}' for --tries"))?;
                 opts.tries = Some(if n == 0 { 20 } else { n });
             }
             Long("max-redirect") => {
-                let v = next_val(&mut parser)?;
+                let v = lexopt_next_string(&mut parser)?;
                 opts.config.max_redirs = Some(v.parse().map_err(|_| format!("invalid --max-redirect value: {v}"))?);
             }
-            Long("header") => parse_header(&mut opts.config, &next_val(&mut parser)?).map_err(|e| e.to_string())?,
+            Long("header") => parse_header(&mut opts.config, &lexopt_next_string(&mut parser)?).map_err(|e| e.to_string())?,
             Long("load-cookies") => {
-                let c = next_val(&mut parser)?;
-                if c.contains('=') { push_cookie(&mut opts.config, &c); } else { opts.config.cookie_files.push(PathBuf::from(c)); }
+                let c = lexopt_next_string(&mut parser)?;
+                if c.contains('=') {
+                    reject_crlf(&c, "cookie")?;
+                    push_cookie(&mut opts.config, &c);
+                } else {
+                    opts.config.cookie_files.push(PathBuf::from(c));
+                }
             }
-            Long("compression") => opts.config.compressed = matches!(next_val(&mut parser)?.as_str(), "auto" | "gzip"),
+            Long("compression") => opts.config.compressed = matches!(lexopt_next_string(&mut parser)?.as_str(), "auto" | "gzip"),
             Short('q') | Long("quiet") => opts.quiet = true,
             Long("no-clobber") => opts.no_clobber = true,
             Short('c') | Long("continue") => opts.continue_download = true,
             Long("spider") => { opts.config.head = true; opts.config.show_headers = true; }
-            Short('S') | Long("server-response") => opts.config.dump_headers = Some(PathBuf::from("/dev/stderr")),
+            Short('S') | Long("server-response") => opts.server_response = true,
             Long("no-check-certificate") => opts.config.insecure = true,
-            Short('o' | 'e' | 'w' | 'Q' | 'B') => { let _ = next_val(&mut parser)?; }
-            Long(n) if IGNORED_LONG_VALUES.contains(&n) => { let _ = next_val(&mut parser)?; }
+            Short('o' | 'e' | 'w' | 'Q' | 'B') => { let _ = lexopt_next_string(&mut parser)?; }
+            Long(n) if IGNORED_LONG_VALUES.contains(&n) => { let _ = lexopt_next_string(&mut parser)?; }
             Short('v' | 'N' | 'E' | 'F' | 'd' | 'L' | 'x') => {}
             Long(n) if IGNORED_LONG_FLAGS.contains(&n) => {}
             Short(c @ ('r' | 'm' | 'p' | 'K' | 'H' | 'l' | 'k' | 'b')) => {
@@ -182,7 +201,7 @@ where
         if let Some(file) = post_file {
             opts.config.data.push(DataPart::new(format!("@{file}"), true, false, true));
         } else if let Some(data) = post_data {
-            opts.config.data.push(DataPart::new(data, true, false, true));
+            opts.config.data.push(DataPart::new(data, false, false, true));
         }
         opts.config.method = method;
     }
@@ -413,13 +432,28 @@ where
         let existed_before = target.as_ref().is_some_and(|p| p.exists());
         let mut code = 1;
         let mut err_text = String::new();
+        let mut server_headers = Vec::new();
         for attempt in 1..=tries {
             let mut errbuf: Vec<u8> = Vec::new();
-            code = run_with_io(base_config.clone(), mk_transport(), stdout, &mut errbuf);
+            server_headers.clear();
+            code = run_with_io_and_headers(
+                base_config.clone(),
+                mk_transport(),
+                stdout,
+                &mut errbuf,
+                if opts.server_response {
+                    Some(&mut server_headers)
+                } else {
+                    None
+                },
+            );
             err_text = String::from_utf8_lossy(&errbuf).into_owned();
             if code == 0 || !matches!(code, 28 | 52 | 56) || attempt == tries {
                 break;
             }
+        }
+        if opts.server_response && !server_headers.is_empty() {
+            let _ = stderr.write_all(&server_headers);
         }
 
         if code == 0 {
@@ -483,7 +517,7 @@ mod tests {
                 crate::options::HeaderAction::Set("C".into(), "d".into()),
             ]
         );
-        assert_eq!(o.config.data, vec![DataPart::new("x=1".into(), true, false, true)]);
+        assert_eq!(o.config.data, vec![DataPart::new("x=1".into(), false, false, true)]);
         assert!(o.no_clobber);
     }
 
@@ -539,5 +573,55 @@ mod tests {
         assert_eq!(map_exit_code(23), 3);
         assert_eq!(map_exit_code(60), 5);
         assert_eq!(map_exit_code(3), 1);
+    }
+
+    #[test]
+    fn post_data_does_not_read_files_and_server_response_writes_to_stderr() {
+        use crate::transport::{HttpRequest, HttpResponse};
+        use crate::util::HeaderMap;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Mock(Arc<Mutex<Vec<HttpRequest>>>, Arc<Mutex<Vec<HttpResponse>>>);
+        impl Transport for Mock {
+            fn send(&self, request: HttpRequest) -> crate::error::Result<HttpResponse> {
+                self.0.lock().unwrap().push(request);
+                Ok(self.1.lock().unwrap().remove(0))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "TOP_SECRET").unwrap();
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.append("X-Server", "nanocell-test");
+        let resp = HttpResponse {
+            http_version: "HTTP/1.1".into(),
+            status: 200,
+            reason: "OK".into(),
+            headers: hdrs,
+            body: b"ok".to_vec(),
+            remote_ip: None,
+            local_ip: None,
+            local_port: None,
+            informational: Vec::new(),
+            newline: "\r\n",
+        };
+        let reqs = Arc::new(Mutex::new(Vec::new()));
+        let resps = Arc::new(Mutex::new(vec![resp]));
+        let mock = Mock(reqs.clone(), resps);
+
+        let post_arg = format!("--post-data=@{}", secret.display());
+        let opts = run_opts(&["-q", "-S", "-O-", &post_arg, "http://example.com/a"]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_wget(opts, || mock.clone(), &mut out, &mut err);
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "ok");
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(err_str.contains("X-Server: nanocell-test"), "stderr was: {err_str}");
+        let sent_body = String::from_utf8(reqs.lock().unwrap()[0].body.clone()).unwrap();
+        assert_eq!(sent_body, format!("@{}", secret.display()));
     }
 }

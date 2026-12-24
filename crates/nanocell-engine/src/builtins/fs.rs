@@ -101,22 +101,50 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     glob_match_single(pattern, text)
 }
 
+trait GlobAtom: Copy + Ord + PartialEq {
+    fn from_ascii(b: u8) -> Self;
+}
+
+impl GlobAtom for u8 {
+    #[inline]
+    fn from_ascii(b: u8) -> Self {
+        b
+    }
+}
+
+impl GlobAtom for char {
+    #[inline]
+    fn from_ascii(b: u8) -> Self {
+        b as char
+    }
+}
+
 pub(crate) fn glob_match_single(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_slice<T: GlobAtom>(p: &[T], t: &[T]) -> bool {
+    let qmark = T::from_ascii(b'?');
+    let star = T::from_ascii(b'*');
+    let lbrack = T::from_ascii(b'[');
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '?' {
+        if pi < p.len() && p[pi] == qmark {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
-        } else if pi < p.len() && p[pi] == '[' {
-            if let Some((matched, next_pi)) = match_char_class(&p, pi, t[ti]) {
+        } else if pi < p.len() && p[pi] == lbrack {
+            if let Some((matched, next_pi)) = match_char_class(p, pi, t[ti]) {
                 if matched {
                     pi = next_pi;
                     ti += 1;
@@ -145,28 +173,32 @@ pub(crate) fn glob_match_single(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
 }
 
-fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+fn match_char_class<T: GlobAtom>(p: &[T], start: usize, ch: T) -> Option<(bool, usize)> {
+    let bang = T::from_ascii(b'!');
+    let caret = T::from_ascii(b'^');
+    let rbrack = T::from_ascii(b']');
+    let dash = T::from_ascii(b'-');
     let mut i = start + 1;
     if i >= p.len() {
         return None;
     }
-    let negate = p[i] == '!' || p[i] == '^';
+    let negate = p[i] == bang || p[i] == caret;
     if negate {
         i += 1;
     }
     let mut matched = false;
     let first = i;
     while i < p.len() {
-        if p[i] == ']' && i > first {
+        if p[i] == rbrack && i > first {
             return Some((if negate { !matched } else { matched }, i + 1));
         }
-        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+        if i + 2 < p.len() && p[i + 1] == dash && p[i + 2] != rbrack {
             if ch >= p[i] && ch <= p[i + 2] {
                 matched = true;
             }

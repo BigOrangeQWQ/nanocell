@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 
 use nanocell_vfs::{FileType, VfsError};
 use rquickjs::function::{Opt, Rest, This};
-use rquickjs::{Ctx, Error as QjsError, Function, Object, Value};
+use rquickjs::{Array, BigInt, Ctx, Error as QjsError, Function, Object, Value};
 
 use crate::in_process::{InProcessVfsOps, ScriptOutputCapture, resolve_vfs_path};
 
 use super::{MAX_ACTIVE_TIMERS, PROCESS_EXIT_SENTINEL};
 use super::helpers::{
     extract_bytes_arg, make_uint8_array, push_capture, throw_type_error, throw_vfs_error,
-    vfs_stat_to_json,
+    vfs_stat_to_js_object,
 };
 
 pub(super) struct ActiveTimer<'js> {
@@ -97,14 +97,59 @@ fn make_timer_handle<'js>(
     Ok(handle)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn schedule_timer<'js>(
+    ctx: &Ctx<'js>,
+    timers: &Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>>,
+    id_gen: &Rc<RefCell<u32>>,
+    cb: Value<'js>,
+    delay_ms: u64,
+    is_interval: bool,
+    args: Vec<Value<'js>>,
+    fn_name: &str,
+) -> rquickjs::Result<Object<'js>> {
+    let func = cb
+        .into_function()
+        .ok_or_else(|| throw_type_error(ctx, &format!("{fn_name} callback must be a function")))?;
+    if timers.borrow().len() >= MAX_ACTIVE_TIMERS {
+        return Err(throw_type_error(ctx, "Too many active timers"));
+    }
+    let id = {
+        let mut g = id_gen.borrow_mut();
+        let cur = *g;
+        *g = g.wrapping_add(1).max(1);
+        cur
+    };
+    let delay = Duration::from_millis(delay_ms);
+    timers.borrow_mut().insert(
+        id,
+        ActiveTimer {
+            fire_at: Instant::now() + delay,
+            interval: is_interval.then_some(delay),
+            callback: func,
+            args,
+            refed: true,
+        },
+    );
+    make_timer_handle(ctx, id, timers)
+}
+
+fn parse_timer_delay_ms(delay_opt: Option<Value<'_>>, min_ms: u64) -> u64 {
+    delay_opt
+        .and_then(|v| v.as_number())
+        .filter(|n| n.is_finite() && *n >= min_ms as f64)
+        .map(|n| n.min(2_147_483_647.0) as u64)
+        .unwrap_or(min_ms)
+}
+
 pub(super) fn bind_timers<'js>(
     ctx: &Ctx<'js>,
     globals: &Object<'js>,
     timers: &Rc<RefCell<BTreeMap<u32, ActiveTimer<'js>>>>,
     next_timer_id: &Rc<RefCell<u32>>,
 ) {
-    // `setTimeout(cb, delay?, ...args)`
-    {
+    // `setTimeout(cb, delay?, ...args)` & `setInterval(cb, delay?, ...args)`
+    for (name, min_ms, is_interval) in [("setTimeout", 0u64, false), ("setInterval", 1u64, true)] {
         let timers_c = Rc::clone(timers);
         let id_gen = Rc::clone(next_timer_id);
         if let Ok(f) = Function::new(
@@ -114,85 +159,11 @@ pub(super) fn bind_timers<'js>(
                   delay_opt: Opt<Value<'js>>,
                   rest: Rest<Value<'js>>|
                   -> rquickjs::Result<Object<'js>> {
-                let func = cb
-                    .into_function()
-                    .ok_or_else(|| throw_type_error(&ctx, "setTimeout callback must be a function"))?;
-                if timers_c.borrow().len() >= MAX_ACTIVE_TIMERS {
-                    return Err(throw_type_error(&ctx, "Too many active timers"));
-                }
-                let delay_ms = delay_opt
-                    .0
-                    .and_then(|v| v.as_number())
-                    .filter(|n| n.is_finite() && *n > 0.0)
-                    .map(|n| n.min(2_147_483_647.0) as u64)
-                    .unwrap_or(0);
-                let id = {
-                    let mut g = id_gen.borrow_mut();
-                    let cur = *g;
-                    *g = g.wrapping_add(1).max(1);
-                    cur
-                };
-                timers_c.borrow_mut().insert(
-                    id,
-                    ActiveTimer {
-                        fire_at: Instant::now() + Duration::from_millis(delay_ms),
-                        interval: None,
-                        callback: func,
-                        args: rest.0,
-                        refed: true,
-                    },
-                );
-                make_timer_handle(&ctx, id, &timers_c)
+                let delay_ms = parse_timer_delay_ms(delay_opt.0, min_ms);
+                schedule_timer(&ctx, &timers_c, &id_gen, cb, delay_ms, is_interval, rest.0, name)
             },
         ) {
-            let _ = globals.set("setTimeout", f);
-        }
-    }
-
-    // `setInterval(cb, delay?, ...args)`
-    {
-        let timers_c = Rc::clone(timers);
-        let id_gen = Rc::clone(next_timer_id);
-        if let Ok(f) = Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  cb: Value<'js>,
-                  delay_opt: Opt<Value<'js>>,
-                  rest: Rest<Value<'js>>|
-                  -> rquickjs::Result<Object<'js>> {
-                let func = cb
-                    .into_function()
-                    .ok_or_else(|| throw_type_error(&ctx, "setInterval callback must be a function"))?;
-                if timers_c.borrow().len() >= MAX_ACTIVE_TIMERS {
-                    return Err(throw_type_error(&ctx, "Too many active timers"));
-                }
-                let delay_ms = delay_opt
-                    .0
-                    .and_then(|v| v.as_number())
-                    .filter(|n| n.is_finite() && *n >= 1.0)
-                    .map(|n| n.min(2_147_483_647.0) as u64)
-                    .unwrap_or(1);
-                let interval = Duration::from_millis(delay_ms);
-                let id = {
-                    let mut g = id_gen.borrow_mut();
-                    let cur = *g;
-                    *g = g.wrapping_add(1).max(1);
-                    cur
-                };
-                timers_c.borrow_mut().insert(
-                    id,
-                    ActiveTimer {
-                        fire_at: Instant::now() + interval,
-                        interval: Some(interval),
-                        callback: func,
-                        args: rest.0,
-                        refed: true,
-                    },
-                );
-                make_timer_handle(&ctx, id, &timers_c)
-            },
-        ) {
-            let _ = globals.set("setInterval", f);
+            let _ = globals.set(name, f);
         }
     }
 
@@ -206,29 +177,7 @@ pub(super) fn bind_timers<'js>(
                   cb: Value<'js>,
                   rest: Rest<Value<'js>>|
                   -> rquickjs::Result<Object<'js>> {
-                let func = cb
-                    .into_function()
-                    .ok_or_else(|| throw_type_error(&ctx, "setImmediate callback must be a function"))?;
-                if timers_c.borrow().len() >= MAX_ACTIVE_TIMERS {
-                    return Err(throw_type_error(&ctx, "Too many active timers"));
-                }
-                let id = {
-                    let mut g = id_gen.borrow_mut();
-                    let cur = *g;
-                    *g = g.wrapping_add(1).max(1);
-                    cur
-                };
-                timers_c.borrow_mut().insert(
-                    id,
-                    ActiveTimer {
-                        fire_at: Instant::now(),
-                        interval: None,
-                        callback: func,
-                        args: rest.0,
-                        refed: true,
-                    },
-                );
-                make_timer_handle(&ctx, id, &timers_c)
+                schedule_timer(&ctx, &timers_c, &id_gen, cb, 0, false, rest.0, "setImmediate")
             },
         ) {
             let _ = globals.set("setImmediate", f);
@@ -421,12 +370,19 @@ pub(super) fn bind_process<'js>(
                         nanos += 1_000_000_000;
                     }
                 }
-                ctx.json_parse(format!("[{secs},{nanos}]"))
+                let out = Array::new(ctx.clone())?;
+                out.set(0, secs)?;
+                out.set(1, nanos)?;
+                Ok(out.into_value())
             },
         ) {
             if let Ok(bi) = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
                 let ns = start_instant.elapsed().as_nanos();
-                ctx.eval::<Value<'js>, _>(format!("{ns}n"))
+                if let Ok(ns_u64) = u64::try_from(ns) {
+                    Ok(BigInt::from_u64(ctx, ns_u64)?.into_value())
+                } else {
+                    ctx.eval::<Value<'js>, _>(format!("{ns}n"))
+                }
             }) {
                 let _ = hr.set("bigint", bi);
             }
@@ -541,7 +497,7 @@ pub(super) fn bind_fs_methods<'js>(
                 let full = resolve_vfs_path(&cur_cwd(&cwd), &p)
                     .map_err(|e| throw_vfs_error(&ctx, e))?;
                 let st = vfs.stat(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
-                ctx.json_parse(vfs_stat_to_json(&st).to_string())
+                vfs_stat_to_js_object(&ctx, &st)
             },
         ) {
             let _ = fs_obj.set("stat", f);
@@ -556,7 +512,7 @@ pub(super) fn bind_fs_methods<'js>(
                 let full = resolve_vfs_path(&cur_cwd(&cwd), &p)
                     .map_err(|e| throw_vfs_error(&ctx, e))?;
                 let st = vfs.lstat(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
-                ctx.json_parse(vfs_stat_to_json(&st).to_string())
+                vfs_stat_to_js_object(&ctx, &st)
             },
         ) {
             let _ = fs_obj.set("lstat", f);
@@ -571,8 +527,11 @@ pub(super) fn bind_fs_methods<'js>(
                 let full = resolve_vfs_path(&cur_cwd(&cwd), p.0.as_deref().unwrap_or("."))
                     .map_err(|e| throw_vfs_error(&ctx, e))?;
                 let entries = vfs.readdir(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
-                let names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
-                ctx.json_parse(serde_json::to_string(&names).unwrap_or_else(|_| "[]".into()))
+                let arr = Array::new(ctx.clone())?;
+                for (i, entry) in entries.into_iter().enumerate() {
+                    arr.set(i, entry.name)?;
+                }
+                Ok(arr.into_value())
             },
         ) {
             let _ = fs_obj.set("readdir", f);
@@ -587,18 +546,20 @@ pub(super) fn bind_fs_methods<'js>(
                 let full = resolve_vfs_path(&cur_cwd(&cwd), p.0.as_deref().unwrap_or("."))
                     .map_err(|e| throw_vfs_error(&ctx, e))?;
                 let entries = vfs.readdir(&full).map_err(|e| throw_vfs_error(&ctx, e))?;
-                let arr: Vec<serde_json::Value> = entries
-                    .into_iter()
-                    .map(|e| {
-                        let t = match e.file_type {
-                            FileType::File => "file",
-                            FileType::Dir => "dir",
-                            FileType::Symlink => "symlink",
-                        };
-                        serde_json::json!({ "name": e.name, "type": t, "ino": e.ino })
-                    })
-                    .collect();
-                ctx.json_parse(serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()))
+                let arr = Array::new(ctx.clone())?;
+                for (i, e) in entries.into_iter().enumerate() {
+                    let t = match e.file_type {
+                        FileType::File => "file",
+                        FileType::Dir => "dir",
+                        FileType::Symlink => "symlink",
+                    };
+                    let item = Object::new(ctx.clone())?;
+                    item.set("name", e.name)?;
+                    item.set("type", t)?;
+                    item.set("ino", e.ino)?;
+                    arr.set(i, item)?;
+                }
+                Ok(arr.into_value())
             },
         ) {
             let _ = fs_obj.set("readdirEntries", f);

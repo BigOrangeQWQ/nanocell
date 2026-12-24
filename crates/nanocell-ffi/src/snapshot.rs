@@ -1,10 +1,8 @@
 //! Composite snapshot, explicit VFS transaction, monotonic revision, and CAS GC C-ABI bindings.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use nanocell_core::CoreError;
 
-use nanocell_core::{CoreError, CoreResult};
-
-use crate::buffer::{NanocellBuffer, clear_error, finish_buffer, finish_status, str_from_raw};
+use crate::buffer::{NanocellBuffer, ffi_session_json, ffi_session_status, str_from_raw};
 use crate::session::NanocellSessionHandle;
 use crate::{NANOCELL_TX_BEGIN, NANOCELL_TX_COMMIT, NANOCELL_TX_ROLLBACK};
 
@@ -21,27 +19,23 @@ pub unsafe extern "C" fn nanocell_session_snapshot_create(
     label_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let label = if label_len == 0 {
-            None
-        } else {
-            // SAFETY: Caller passes valid UTF-8 label slice.
-            Some(unsafe { str_from_raw(label_ptr, label_len) }?)
-        };
-        let info = sess.inner.snapshot_create(label)?;
-        let json = serde_json::to_string(&info)
-            .map_err(|e| CoreError::runtime(format!("failed to serialize SnapshotInfo: {e}")))?;
-        Ok(NanocellBuffer::from_string(json))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_session_snapshot_create") }
+    // SAFETY: Caller guarantees `session` is live, label slice is readable when non-empty, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_json(
+            session,
+            out_error,
+            "nanocell_session_snapshot_create",
+            "SnapshotInfo",
+            |sess| {
+                let label = if label_len == 0 {
+                    None
+                } else {
+                    Some(str_from_raw(label_ptr, label_len)?)
+                };
+                sess.inner.snapshot_create(label)
+            },
+        )
+    }
 }
 
 /// Lists all snapshots in `session` as a JSON array of `SnapshotInfo`.
@@ -53,21 +47,16 @@ pub unsafe extern "C" fn nanocell_session_snapshot_list(
     session: *const NanocellSessionHandle,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let list = sess.inner.snapshot_list()?;
-        let json = serde_json::to_string(&list)
-            .map_err(|e| CoreError::runtime(format!("failed to serialize SnapshotInfo[]: {e}")))?;
-        Ok(NanocellBuffer::from_string(json))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_session_snapshot_list") }
+    // SAFETY: Caller guarantees `session` is live and `out_error` is null or writable.
+    unsafe {
+        ffi_session_json(
+            session,
+            out_error,
+            "nanocell_session_snapshot_list",
+            "SnapshotInfo[]",
+            |sess| sess.inner.snapshot_list(),
+        )
+    }
 }
 
 /// Atomically rolls back all tracked mounts in `session` to `snapshot_id`.
@@ -82,20 +71,18 @@ pub unsafe extern "C" fn nanocell_session_snapshot_rollback(
     snapshot_id_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 snapshot ID slice.
-        let id = unsafe { str_from_raw(snapshot_id_ptr, snapshot_id_len) }?;
-        sess.inner.snapshot_rollback(id)
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_snapshot_rollback") }
+    // SAFETY: Caller guarantees `session` is live, ID slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_snapshot_rollback",
+            |sess| {
+                let id = str_from_raw(snapshot_id_ptr, snapshot_id_len)?;
+                sess.inner.snapshot_rollback(id)
+            },
+        )
+    }
 }
 
 /// Diffs `from_id` against `to_id` (or against live state when `to_id_len == 0`), returning
@@ -113,28 +100,24 @@ pub unsafe extern "C" fn nanocell_session_snapshot_diff(
     to_id_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 snapshot ID slices.
-        let from_id = unsafe { str_from_raw(from_id_ptr, from_id_len) }?;
-        let to_id = if to_id_len == 0 {
-            None
-        } else {
-            Some(unsafe { str_from_raw(to_id_ptr, to_id_len) }?)
-        };
-        let entries = sess.inner.snapshot_diff(from_id, to_id)?;
-        let json = serde_json::to_string(&entries)
-            .map_err(|e| CoreError::runtime(format!("failed to serialize DiffEntry[]: {e}")))?;
-        Ok(NanocellBuffer::from_string(json))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_session_snapshot_diff") }
+    // SAFETY: Caller guarantees `session` is live, ID slices are readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_json(
+            session,
+            out_error,
+            "nanocell_session_snapshot_diff",
+            "DiffEntry[]",
+            |sess| {
+                let from_id = str_from_raw(from_id_ptr, from_id_len)?;
+                let to_id = if to_id_len == 0 {
+                    None
+                } else {
+                    Some(str_from_raw(to_id_ptr, to_id_len)?)
+                };
+                sess.inner.snapshot_diff(from_id, to_id)
+            },
+        )
+    }
 }
 
 /// Deletes snapshot metadata for `snapshot_id`.
@@ -149,20 +132,18 @@ pub unsafe extern "C" fn nanocell_session_snapshot_delete(
     snapshot_id_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 snapshot ID slice.
-        let id = unsafe { str_from_raw(snapshot_id_ptr, snapshot_id_len) }?;
-        sess.inner.snapshot_delete(id)
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_snapshot_delete") }
+    // SAFETY: Caller guarantees `session` is live, ID slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_snapshot_delete",
+            |sess| {
+                let id = str_from_raw(snapshot_id_ptr, snapshot_id_len)?;
+                sess.inner.snapshot_delete(id)
+            },
+        )
+    }
 }
 
 /// Controls explicit VFS transactions (`NANOCELL_TX_BEGIN`, `NANOCELL_TX_COMMIT`, or
@@ -176,25 +157,19 @@ pub unsafe extern "C" fn nanocell_session_vfs_tx(
     op: u32,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        match op {
-            NANOCELL_TX_BEGIN => sess.inner.vfs_begin_tx(),
-            NANOCELL_TX_COMMIT => sess.inner.vfs_commit_tx(),
-            NANOCELL_TX_ROLLBACK => sess.inner.vfs_rollback_tx(),
-            _ => Err(CoreError::invalid_arg(format!(
-                "invalid VFS transaction op {op} (expected BEGIN=1, COMMIT=2, or ROLLBACK=3)"
-            ))),
-        }
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_vfs_tx") }
+    // SAFETY: Caller guarantees `session` is live and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(session, out_error, "nanocell_session_vfs_tx", |sess| {
+            match op {
+                NANOCELL_TX_BEGIN => sess.inner.vfs_begin_tx(),
+                NANOCELL_TX_COMMIT => sess.inner.vfs_commit_tx(),
+                NANOCELL_TX_ROLLBACK => sess.inner.vfs_rollback_tx(),
+                _ => Err(CoreError::invalid_arg(format!(
+                    "invalid VFS transaction op {op} (expected BEGIN=1, COMMIT=2, or ROLLBACK=3)"
+                ))),
+            }
+        })
+    }
 }
 
 /// Writes the current monotonic VFS revision number into `out_rev`.
@@ -208,26 +183,17 @@ pub unsafe extern "C" fn nanocell_session_vfs_rev(
     out_rev: *mut i64,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        if out_rev.is_null() {
-            return Err(CoreError::invalid_arg("out_rev pointer is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let rev = sess.inner.vfs_rev()?;
-        // SAFETY: Checked non-null and caller guarantees writable `i64`.
-        unsafe {
+    // SAFETY: Caller guarantees `session` is live, `out_rev` is writable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(session, out_error, "nanocell_session_vfs_rev", |sess| {
+            if out_rev.is_null() {
+                return Err(CoreError::invalid_arg("out_rev pointer is null"));
+            }
+            let rev = sess.inner.vfs_rev()?;
             *out_rev = rev;
-        }
-        Ok(())
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_vfs_rev") }
+            Ok(())
+        })
+    }
 }
 
 /// Returns a JSON array of `VfsChange` entries recorded after `since_rev`.
@@ -240,21 +206,16 @@ pub unsafe extern "C" fn nanocell_session_vfs_changes_since(
     since_rev: i64,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let changes = sess.inner.vfs_changes_since(since_rev)?;
-        let json = serde_json::to_string(&changes)
-            .map_err(|e| CoreError::runtime(format!("failed to serialize VfsChange[]: {e}")))?;
-        Ok(NanocellBuffer::from_string(json))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_session_vfs_changes_since") }
+    // SAFETY: Caller guarantees `session` is live and `out_error` is null or writable.
+    unsafe {
+        ffi_session_json(
+            session,
+            out_error,
+            "nanocell_session_vfs_changes_since",
+            "VfsChange[]",
+            |sess| sess.inner.vfs_changes_since(since_rev),
+        )
+    }
 }
 
 /// Runs content-addressed blob garbage collection across tracked VFS mounts, returning
@@ -267,19 +228,14 @@ pub unsafe extern "C" fn nanocell_session_vfs_gc(
     session: *const NanocellSessionHandle,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let gc = sess.inner.vfs_gc()?;
-        let json = serde_json::to_string(&gc)
-            .map_err(|e| CoreError::runtime(format!("failed to serialize GcResult: {e}")))?;
-        Ok(NanocellBuffer::from_string(json))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_session_vfs_gc") }
+    // SAFETY: Caller guarantees `session` is live and `out_error` is null or writable.
+    unsafe {
+        ffi_session_json(
+            session,
+            out_error,
+            "nanocell_session_vfs_gc",
+            "GcResult",
+            |sess| sess.inner.vfs_gc(),
+        )
+    }
 }

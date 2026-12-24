@@ -45,7 +45,6 @@ pub fn wit_func_spec_to_ptc_spec(
     }
 }
 
-#[derive(Clone)]
 struct WitPtcBinding {
     component: Arc<WitPtcComponent>,
     component_name: String,
@@ -54,10 +53,15 @@ struct WitPtcBinding {
     spec: PtcToolSpec,
 }
 
+#[derive(Default)]
+struct WitPtcTable {
+    bindings: Vec<Arc<WitPtcBinding>>,
+    by_key: HashMap<String, usize>,
+}
+
 /// Session-scoped registry of WIT-backed WASI 0.3 PTC components.
 pub struct WitPtcRegistry {
-    bindings: RwLock<Vec<WitPtcBinding>>,
-    by_key: RwLock<HashMap<String, usize>>,
+    table: RwLock<WitPtcTable>,
     semaphore: Arc<Semaphore>,
     default_max_binary_input_bytes: usize,
 }
@@ -74,8 +78,7 @@ impl Default for WitPtcRegistry {
 impl WitPtcRegistry {
     pub fn new(max_concurrent: usize, default_max_binary_input_bytes: usize) -> Self {
         Self {
-            bindings: RwLock::new(Vec::new()),
-            by_key: RwLock::new(HashMap::new()),
+            table: RwLock::new(WitPtcTable::default()),
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             default_max_binary_input_bytes,
         }
@@ -94,24 +97,26 @@ impl WitPtcRegistry {
         for f in component.functions() {
             let spec = wit_func_spec_to_ptc_spec(f, preset, max_binary_input_bytes);
             added_specs.push(spec.clone());
-            new_entries.push(WitPtcBinding {
+            new_entries.push(Arc::new(WitPtcBinding {
                 component: Arc::clone(&component),
                 component_name: comp_name.clone(),
                 interface_name: f.interface_name.clone(),
                 wit_func_name: f.wit_name.clone(),
                 spec,
-            });
+            }));
         }
 
-        if let (Ok(mut list), Ok(mut index)) = (self.bindings.write(), self.by_key.write()) {
+        if let Ok(mut tbl) = self.table.write() {
             // Replace any prior registrations for the same catalog key
-            let replacing: Vec<String> = new_entries
+            let replacing: std::collections::HashSet<String> = new_entries
                 .iter()
                 .map(|b| b.spec.catalog_key())
                 .collect();
-            list.retain(|existing| !replacing.contains(&existing.spec.catalog_key()));
-            list.extend(new_entries);
-            rebuild_index(&list, &mut index);
+            tbl.bindings
+                .retain(|existing| !replacing.contains(&existing.spec.catalog_key()));
+            tbl.bindings.extend(new_entries);
+            let WitPtcTable { bindings, by_key } = &mut *tbl;
+            rebuild_index(bindings, by_key);
         }
 
         added_specs
@@ -119,12 +124,13 @@ impl WitPtcRegistry {
 
     /// Remove all bindings registered by `component_name`. Returns the count of removed tools.
     pub fn unregister_component(&self, component_name: &str) -> usize {
-        if let (Ok(mut list), Ok(mut index)) = (self.bindings.write(), self.by_key.write()) {
-            let before = list.len();
-            list.retain(|b| b.component_name != component_name);
-            let removed = before - list.len();
+        if let Ok(mut tbl) = self.table.write() {
+            let before = tbl.bindings.len();
+            tbl.bindings.retain(|b| b.component_name != component_name);
+            let removed = before - tbl.bindings.len();
             if removed > 0 {
-                rebuild_index(&list, &mut index);
+                let WitPtcTable { bindings, by_key } = &mut *tbl;
+                rebuild_index(bindings, by_key);
             }
             return removed;
         }
@@ -133,12 +139,14 @@ impl WitPtcRegistry {
 
     /// Remove all bindings belonging to `namespace`. Returns the count of removed tools.
     pub fn unregister_namespace(&self, namespace: &str) -> usize {
-        if let (Ok(mut list), Ok(mut index)) = (self.bindings.write(), self.by_key.write()) {
-            let before = list.len();
-            list.retain(|b| b.spec.effective_namespace() != namespace);
-            let removed = before - list.len();
+        if let Ok(mut tbl) = self.table.write() {
+            let before = tbl.bindings.len();
+            tbl.bindings
+                .retain(|b| b.spec.effective_namespace() != namespace);
+            let removed = before - tbl.bindings.len();
             if removed > 0 {
-                rebuild_index(&list, &mut index);
+                let WitPtcTable { bindings, by_key } = &mut *tbl;
+                rebuild_index(bindings, by_key);
             }
             return removed;
         }
@@ -147,25 +155,24 @@ impl WitPtcRegistry {
 
     /// Return all registered WIT-backed [`PtcToolSpec`]s.
     pub fn list_ptc_specs(&self) -> Vec<PtcToolSpec> {
-        self.bindings
+        self.table
             .read()
-            .map(|g| g.iter().map(|b| b.spec.clone()).collect())
+            .map(|tbl| tbl.bindings.iter().map(|b| b.spec.clone()).collect())
             .unwrap_or_default()
     }
 
-    fn resolve_binding(&self, tool: &str, namespace: &str, name: &str) -> Option<WitPtcBinding> {
-        let list = self.bindings.read().ok()?;
-        let index = self.by_key.read().ok()?;
-        if let Some(&idx) = index.get(tool) {
-            return list.get(idx).cloned();
+    fn resolve_binding(&self, tool: &str, namespace: &str, name: &str) -> Option<Arc<WitPtcBinding>> {
+        let tbl = self.table.read().ok()?;
+        if let Some(&idx) = tbl.by_key.get(tool) {
+            return tbl.bindings.get(idx).cloned();
         }
         let qualified = format!("{namespace}.{name}");
-        if let Some(&idx) = index.get(&qualified) {
-            return list.get(idx).cloned();
+        if let Some(&idx) = tbl.by_key.get(&qualified) {
+            return tbl.bindings.get(idx).cloned();
         }
         let sanitized = format!("{}.{name}", sanitize_identifier_alias(namespace));
-        if let Some(&idx) = index.get(&sanitized) {
-            return list.get(idx).cloned();
+        if let Some(&idx) = tbl.by_key.get(&sanitized) {
+            return tbl.bindings.get(idx).cloned();
         }
         None
     }
@@ -173,6 +180,17 @@ impl WitPtcRegistry {
     /// Check whether a requested PTC tool key resolves to a registered WIT component binding.
     pub fn has_tool(&self, tool: &str, namespace: &str, name: &str) -> bool {
         self.resolve_binding(tool, namespace, name).is_some()
+    }
+
+    /// Resolve a matching WIT tool's `(catalog_key, preset)` metadata without cloning JSON schemas.
+    pub fn resolve_spec_meta(
+        &self,
+        tool: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Option<(String, bool)> {
+        self.resolve_binding(tool, namespace, name)
+            .map(|b| (b.spec.catalog_key(), b.spec.preset))
     }
 
     /// Execute a matching WIT PTC binding directly inside `engine` over `vfs`.
@@ -220,14 +238,12 @@ impl WitPtcRegistry {
             )));
         }
 
-        // Bridge `req.cancel_token` -> Wasmtime `ExecAbortHandle`
+        // Bridge `req.cancel_token` -> Wasmtime `ExecAbortHandle` (zero polling via Notify)
         let cancel_watcher = {
             let token = req.cancel_token.clone();
             let ah = abort_handle.clone();
             tokio::spawn(async move {
-                while !token.is_cancelled() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
+                token.cancelled().await;
                 ah.abort();
             })
         };
@@ -276,16 +292,43 @@ impl WitPtcRegistry {
     }
 }
 
-fn rebuild_index(list: &[WitPtcBinding], index: &mut HashMap<String, usize>) {
+fn index_keys_for_spec(spec: &PtcToolSpec) -> [String; 4] {
+    [
+        spec.catalog_key(),
+        spec.dispatch_name(),
+        spec.schema_name(),
+        format!(
+            "{}.{}",
+            sanitize_identifier_alias(spec.effective_namespace()),
+            spec.name
+        ),
+    ]
+}
+
+fn rebuild_index(list: &[Arc<WitPtcBinding>], index: &mut HashMap<String, usize>) {
     index.clear();
     for (idx, b) in list.iter().enumerate() {
-        index.insert(b.spec.catalog_key(), idx);
-        index.insert(b.spec.dispatch_name(), idx);
-        let sanitized = format!(
-            "{}.{}",
-            sanitize_identifier_alias(b.spec.effective_namespace()),
-            b.spec.name
-        );
-        index.insert(sanitized, idx);
+        for key in index_keys_for_spec(&b.spec) {
+            index.insert(key, idx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wit_index_includes_schema_name_dunder_key_and_sanitized_alias() {
+        let spec = PtcToolSpec {
+            name: "extract_text".to_string(),
+            namespace: Some("my-pdf".to_string()),
+            preset: true,
+            ..PtcToolSpec::default()
+        };
+        let keys = index_keys_for_spec(&spec);
+        assert!(keys.iter().any(|k| k == "my-pdf.extract_text"));
+        assert!(keys.iter().any(|k| k == "my-pdf__extract_text"));
+        assert!(keys.iter().any(|k| k == "my_pdf.extract_text"));
     }
 }

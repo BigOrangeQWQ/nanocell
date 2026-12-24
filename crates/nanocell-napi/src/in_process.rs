@@ -13,9 +13,90 @@ use nanocell_core::{
 };
 use nanocell_vfs::{FileType, VfsDirent, VfsError, VfsErrorCode, VfsResult, VfsStat};
 
-use crate::engine::MicroBatcher;
 use crate::ptc::NativePtcRegistry;
 use crate::vfs::NativeVfs;
+
+pub(crate) const DEFAULT_PTC_TOOLS_DISPLAY_DIR: &str = "~/nanocell/tools";
+
+pub(crate) fn normalize_display_tools_dir(dir: Option<&str>) -> &str {
+    dir.filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_PTC_TOOLS_DISPLAY_DIR)
+}
+
+pub(crate) fn is_python_language(language: &str) -> bool {
+    language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python")
+}
+
+pub(crate) fn render_catalog_all(
+    catalog: &PtcRenderedCatalog,
+    language: &str,
+    usage: &PtcUsageSnapshot,
+    full: bool,
+) -> String {
+    if is_python_language(language) {
+        catalog.render_py_all_with_mode(usage, full)
+    } else {
+        catalog.render_ts_all_with_mode(usage, full)
+    }
+}
+
+pub(crate) fn render_catalog_namespace(
+    catalog: &PtcRenderedCatalog,
+    namespace: &str,
+    language: &str,
+) -> String {
+    let usage = PtcUsageSnapshot::default();
+    if is_python_language(language) {
+        catalog.lookup_py_list(Some(namespace), &usage)
+    } else {
+        catalog.lookup_ts_list(Some(namespace), &usage)
+    }
+}
+
+/// Define a N-API script execution result object (`JsQuickJsExecResult` / `JsMontyExecResult`)
+/// and its lossless `From<CoreResult>` mapping without duplicating struct fields or conversions.
+macro_rules! define_js_script_exec_result {
+    ($js_name:ident, $core_type:ty) => {
+        #[napi(object)]
+        pub struct $js_name {
+            pub exit_code: i32,
+            pub value_json: Option<String>,
+            pub error: Option<String>,
+            pub stdout: String,
+            pub stderr: String,
+            pub stdout_truncated: bool,
+            pub stderr_truncated: bool,
+            pub timed_out: bool,
+            pub aborted: bool,
+            pub duration_ms: f64,
+            pub network_blocked_count: u32,
+            pub network_blocked_targets: Vec<String>,
+            pub escalation_hint: Option<String>,
+        }
+
+        impl From<$core_type> for $js_name {
+            fn from(res: $core_type) -> Self {
+                Self {
+                    exit_code: res.exit_code,
+                    value_json: res.value_json,
+                    error: res.error,
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                    stdout_truncated: res.stdout_truncated,
+                    stderr_truncated: res.stderr_truncated,
+                    timed_out: res.timed_out,
+                    aborted: res.aborted,
+                    duration_ms: res.duration_ms,
+                    network_blocked_count: res.network_blocked_count as u32,
+                    network_blocked_targets: res.network_blocked_targets,
+                    escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use define_js_script_exec_result;
 
 /// Lightweight atomic abort handle for in-process QuickJS & Monty script executions.
 #[napi]
@@ -166,37 +247,53 @@ impl From<BridgeDirent> for VfsDirent {
     }
 }
 
+pub(crate) fn call_js_vfs_tsfn_sync<Req, Resp>(
+    tsfn: &ThreadsafeFunction<Req, Resp, Req, Status, false, true>,
+    req: Req,
+    label: &str,
+    extract_error: impl FnOnce(&Resp) -> (Option<&str>, Option<&str>),
+) -> VfsResult<Resp>
+where
+    Req: 'static + Send + ToNapiValue,
+    Resp: 'static + Send + FromNapiValue,
+{
+    let (tx, rx) = mpsc::sync_channel::<Result<Resp>>(1);
+    let status = tsfn.call_with_return_value(
+        req,
+        ThreadsafeFunctionCallMode::Blocking,
+        move |res: Result<Resp>, _env| {
+            let _ = tx.send(res);
+            Ok(())
+        },
+    );
+    if status != Status::Ok {
+        return Err(VfsError::new(
+            VfsErrorCode::Eio,
+            format!("{label} dispatch failed: {status:?}"),
+        ));
+    }
+    let resp = rx
+        .recv()
+        .map_err(|_| VfsError::new(VfsErrorCode::Eio, format!("{label} dropped")))?
+        .map_err(|e| VfsError::new(VfsErrorCode::Eio, e.to_string()))?;
+    let (error_code, error_message) = extract_error(&resp);
+    if let Some(code) = error_code {
+        return Err(VfsError::new(
+            parse_vfs_code(code),
+            error_message.unwrap_or(code).to_string(),
+        ));
+    }
+    Ok(resp)
+}
+
 /// Bridges synchronous JS VFS callbacks (`JsInProcessVfsTsfn`) into `nanocell_core::InProcessVfsOps`.
 struct JsBridgeInProcessVfs(Arc<JsInProcessVfsTsfn>);
 
 impl JsBridgeInProcessVfs {
     fn call_js(&self, req: JsInProcessVfsRequest) -> VfsResult<JsInProcessVfsResponse> {
-        let (tx, rx) = mpsc::sync_channel::<Result<JsInProcessVfsResponse>>(1);
-        let status = self.0.call_with_return_value(
-            req,
-            ThreadsafeFunctionCallMode::Blocking,
-            move |res: Result<JsInProcessVfsResponse>, _env| {
-                let _ = tx.send(res);
-                Ok(())
-            },
-        );
-        if status != Status::Ok {
-            return Err(VfsError::new(
-                VfsErrorCode::Eio,
-                format!("JS VFS bridge dispatch failed: {status:?}"),
-            ));
-        }
-        let resp = rx
-            .recv()
-            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "JS VFS bridge dropped"))?
-            .map_err(|e| VfsError::new(VfsErrorCode::Eio, e.to_string()))?;
-        if let Some(code) = &resp.error_code {
-            return Err(VfsError::new(
-                parse_vfs_code(code),
-                resp.error_message.clone().unwrap_or_else(|| code.clone()),
-            ));
-        }
-        Ok(resp)
+        call_js_vfs_tsfn_sync(&self.0, req, "JS VFS bridge", |r| {
+            (r.error_code.as_deref(), r.error_message.as_deref())
+        })
     }
 
     fn simple_req(op: &str, path: &str) -> JsInProcessVfsRequest {
@@ -434,8 +531,7 @@ pub(crate) fn parse_usage_tracker(usage_json: Option<&str>) -> Result<Option<Arc
 }
 
 pub(crate) struct ResolvedPtcExecInputs {
-    pub tool_names: Vec<String>,
-    pub specs: Vec<PtcToolSpec>,
+    pub catalog: Option<Arc<PtcRenderedCatalog>>,
     pub usage: Option<Arc<PtcUsageTracker>>,
     pub record_usage_on_dispatch: bool,
 }
@@ -445,24 +541,35 @@ pub(crate) fn resolve_ptc_exec_inputs(
     ptc_tool_names: Option<Vec<String>>,
     ptc_specs: Option<Vec<JsPtcToolSpec>>,
     ptc_usage_json: Option<&str>,
+    display_tools_dir: &str,
 ) -> Result<ResolvedPtcExecInputs> {
     if let Some(reg) = native_ptc {
         let inner = reg.inner();
         Ok(ResolvedPtcExecInputs {
-            tool_names: inner.list_dispatch_names(),
-            specs: inner.list_specs(),
+            catalog: Some(inner.rendered_catalog(display_tools_dir)),
             usage: Some(inner.usage_tracker()),
             record_usage_on_dispatch: false,
         })
     } else {
-        let specs = match ptc_specs {
-            Some(raw) => js_specs_to_core(raw)?,
-            None => Vec::new(),
+        let specs: Vec<PtcToolSpec> = match ptc_specs {
+            Some(raw) if !raw.is_empty() => js_specs_to_core(raw)?,
+            _ => ptc_tool_names
+                .unwrap_or_default()
+                .into_iter()
+                .map(|name| PtcToolSpec {
+                    name,
+                    ..PtcToolSpec::default()
+                })
+                .collect(),
+        };
+        let catalog = if specs.is_empty() {
+            None
+        } else {
+            Some(Arc::new(PtcRenderedCatalog::build(&specs, display_tools_dir)))
         };
         let usage = parse_usage_tracker(ptc_usage_json)?;
         Ok(ResolvedPtcExecInputs {
-            tool_names: ptc_tool_names.unwrap_or_default(),
-            specs,
+            catalog,
             usage,
             record_usage_on_dispatch: true,
         })
@@ -483,19 +590,6 @@ pub(crate) fn parse_network_policy_json(
             Ok(Some(Arc::new(parsed)))
         }
         _ => Ok(None),
-    }
-}
-
-pub(crate) fn flush_chunk_batchers_blocking(
-    batchers: [Option<Arc<std::sync::Mutex<MicroBatcher>>>; 2],
-) {
-    for batcher_opt in batchers {
-        if let Some(b) = batcher_opt
-            && let Ok(mut guard) = b.lock()
-            && let Some((tsfn, data)) = guard.take_flush()
-        {
-            let _ = tsfn.call(Buffer::from(data), ThreadsafeFunctionCallMode::Blocking);
-        }
     }
 }
 
@@ -572,7 +666,7 @@ pub(crate) fn make_ptc_handler(tsfn: Option<JsPtcTsfn>) -> Option<PtcToolHandler
 #[napi]
 pub fn generate_ptc_stubs(specs: Vec<JsPtcToolSpec>, language: String) -> Result<String> {
     let core_specs = js_specs_to_core(specs)?;
-    if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
+    if is_python_language(&language) {
         Ok(generate_python_stubs(&core_specs))
     } else {
         Ok(generate_typescript_stubs(&core_specs))
@@ -639,22 +733,19 @@ pub fn render_ptc_all(
     full: Option<bool>,
 ) -> Result<String> {
     let core_specs = js_specs_to_core(specs)?;
-    let dir = display_tools_dir
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("~/nanocell/tools");
+    let dir = normalize_display_tools_dir(display_tools_dir.as_deref());
     let catalog = PtcRenderedCatalog::build(&core_specs, dir);
     let usage = match usage_json.as_deref() {
         Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<PtcUsageSnapshot>(raw)
             .map_err(|e| Error::new(Status::InvalidArg, format!("Invalid usageJson: {e}")))?,
         _ => PtcUsageSnapshot::default(),
     };
-    let expand_all = full.unwrap_or(false);
-    if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-        Ok(catalog.render_py_all_with_mode(&usage, expand_all))
-    } else {
-        Ok(catalog.render_ts_all_with_mode(&usage, expand_all))
-    }
+    Ok(render_catalog_all(
+        &catalog,
+        &language,
+        &usage,
+        full.unwrap_or(false),
+    ))
 }
 
 /// Render `ptc.list(namespace)` output (`"ts"` or `"py"`) for a single namespace.
@@ -666,17 +757,9 @@ pub fn render_ptc_namespace(
     display_tools_dir: Option<String>,
 ) -> Result<String> {
     let core_specs = js_specs_to_core(specs)?;
-    let dir = display_tools_dir
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("~/nanocell/tools");
+    let dir = normalize_display_tools_dir(display_tools_dir.as_deref());
     let catalog = PtcRenderedCatalog::build(&core_specs, dir);
-    let usage = PtcUsageSnapshot::default();
-    if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-        Ok(catalog.lookup_py_list(Some(&namespace), &usage))
-    } else {
-        Ok(catalog.lookup_ts_list(Some(&namespace), &usage))
-    }
+    Ok(render_catalog_namespace(&catalog, &namespace, &language))
 }
 
 /// Return the built-in read-only stdlib files (relative to `/usr/lib/nanocell`) for
@@ -686,4 +769,161 @@ pub fn get_builtin_stdlib_files() -> HashMap<String, String> {
     nanocell_core::builtin_stdlib_file_map()
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monty::JsMontyExecResult;
+    use crate::quickjs::JsQuickJsExecResult;
+    use nanocell_core::{MontyExecResult, QuickJsExecResult};
+    use nanocell_engine::EscalationHint;
+
+    fn sample_js_spec(name: &str, ns: Option<&str>) -> JsPtcToolSpec {
+        JsPtcToolSpec {
+            name: name.to_string(),
+            namespace: ns.map(str::to_string),
+            namespace_description: None,
+            description: Some(format!("Tool {name}")),
+            parameters_schema_json: Some(r#"{"type":"object","properties":{}}"#.to_string()),
+            output_schema_json: None,
+            returns_binary: Some(false),
+            max_binary_input_bytes: None,
+            preset: Some(false),
+        }
+    }
+
+    #[test]
+    fn normalize_display_dir_defaults_on_empty_or_whitespace() {
+        assert_eq!(normalize_display_tools_dir(None), DEFAULT_PTC_TOOLS_DISPLAY_DIR);
+        assert_eq!(normalize_display_tools_dir(Some("")), DEFAULT_PTC_TOOLS_DISPLAY_DIR);
+        assert_eq!(
+            normalize_display_tools_dir(Some("   ")),
+            DEFAULT_PTC_TOOLS_DISPLAY_DIR
+        );
+        assert_eq!(
+            normalize_display_tools_dir(Some("/custom/tools")),
+            "/custom/tools"
+        );
+    }
+
+    #[test]
+    fn resolve_ptc_exec_inputs_reuses_cached_catalog_arc() {
+        let reg = NativePtcRegistry::new(None, None);
+        reg.upsert_specs(vec![
+            sample_js_spec("search", Some("github")),
+            sample_js_spec("echo", None),
+        ])
+        .unwrap();
+
+        let first =
+            resolve_ptc_exec_inputs(Some(&reg), None, None, None, "~/nanocell/tools").unwrap();
+        let second =
+            resolve_ptc_exec_inputs(Some(&reg), None, None, None, "~/nanocell/tools").unwrap();
+
+        let c1 = first.catalog.expect("catalog should be cached");
+        let c2 = second.catalog.expect("catalog should be cached");
+        assert!(Arc::ptr_eq(&c1, &c2), "expected O(1) Arc reuse across execs");
+        assert!(!first.record_usage_on_dispatch);
+
+        // Mutating specs invalidates cache and produces a fresh catalog Arc
+        reg.upsert_specs(vec![sample_js_spec("ping", Some("net"))])
+            .unwrap();
+        let third =
+            resolve_ptc_exec_inputs(Some(&reg), None, None, None, "~/nanocell/tools").unwrap();
+        let c3 = third.catalog.expect("rebuilt catalog");
+        assert!(!Arc::ptr_eq(&c1, &c3));
+    }
+
+    #[test]
+    fn resolve_ptc_exec_inputs_legacy_fallback_handles_names_specs_and_empty() {
+        let empty =
+            resolve_ptc_exec_inputs(None, None, None, None, "~/nanocell/tools").unwrap();
+        assert!(empty.catalog.is_none());
+        assert!(empty.record_usage_on_dispatch);
+
+        let from_names = resolve_ptc_exec_inputs(
+            None,
+            Some(vec!["echo".to_string()]),
+            Some(Vec::new()),
+            None,
+            "~/nanocell/tools",
+        )
+        .unwrap();
+        let cat = from_names.catalog.expect("catalog from tool names");
+        assert_eq!(cat.specs.len(), 1);
+        assert_eq!(cat.specs[0].name, "echo");
+    }
+
+    #[test]
+    fn registry_render_matches_standalone_render_for_ts_and_py() {
+        let specs = vec![
+            sample_js_spec("search", Some("github")),
+            sample_js_spec("echo", None),
+        ];
+        let reg = NativePtcRegistry::new(None, None);
+        reg.upsert_specs(specs.clone()).unwrap();
+
+        for lang in ["ts", "py"] {
+            assert_eq!(
+                reg.render_all(lang.into(), None, Some(true)),
+                render_ptc_all(specs.clone(), lang.into(), None, None, Some(true)).unwrap()
+            );
+            assert_eq!(
+                reg.render_namespace("github".into(), lang.into(), None),
+                render_ptc_namespace(specs.clone(), "github".into(), lang.into(), None).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn script_exec_result_macro_maps_all_fields_losslessly() {
+        let qjs = QuickJsExecResult {
+            exit_code: 2,
+            value_json: Some("42".into()),
+            error: Some("boom".into()),
+            stdout: "out".into(),
+            stderr: "err".into(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+            timed_out: false,
+            aborted: true,
+            duration_ms: 12.5,
+            network_blocked_count: 3,
+            network_blocked_targets: vec!["example.com".into()],
+            escalation_hint: Some(EscalationHint::QuickjsUnsupported),
+        };
+        let js_qjs: JsQuickJsExecResult = qjs.into();
+        assert_eq!(js_qjs.exit_code, 2);
+        assert_eq!(js_qjs.value_json.as_deref(), Some("42"));
+        assert_eq!(js_qjs.error.as_deref(), Some("boom"));
+        assert!(js_qjs.stdout_truncated);
+        assert!(js_qjs.aborted);
+        assert_eq!(js_qjs.network_blocked_count, 3);
+        assert_eq!(
+            js_qjs.escalation_hint.as_deref(),
+            Some(EscalationHint::QuickjsUnsupported.as_str())
+        );
+
+        let py = MontyExecResult {
+            exit_code: 0,
+            value_json: Some("\"ok\"".into()),
+            error: None,
+            stdout: "hello".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: false,
+            aborted: false,
+            duration_ms: 3.25,
+            network_blocked_count: 0,
+            network_blocked_targets: Vec::new(),
+            escalation_hint: None,
+        };
+        let js_py: JsMontyExecResult = py.into();
+        assert_eq!(js_py.exit_code, 0);
+        assert_eq!(js_py.value_json.as_deref(), Some("\"ok\""));
+        assert_eq!(js_py.stdout, "hello");
+        assert!(js_py.escalation_hint.is_none());
+    }
 }

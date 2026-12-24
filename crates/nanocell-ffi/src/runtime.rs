@@ -8,10 +8,11 @@ use nanocell_core::{
     AotLoadStats, CancelToken, CombinedAbortHandle, CoreError, CoreResult, NanocellRuntime,
     RegisterWasmOptions, RuntimeConfig,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::buffer::{
-    NanocellBuffer, bytes_from_raw, clear_error, finish_buffer, finish_ptr, str_from_raw,
+    NanocellBuffer, bytes_from_raw, clear_error, finish_buffer, finish_ptr,
+    parse_json_raw_or_default, str_from_raw, to_json_buffer,
 };
 
 /// Opaque runtime handle.
@@ -43,14 +44,9 @@ pub unsafe extern "C" fn nanocell_runtime_create(
     // SAFETY: Caller guarantees `out_error` is null or writable.
     unsafe { clear_error(out_error) };
     let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<*mut NanocellRuntimeHandle> {
-        let cfg = if config_json_len == 0 {
-            RuntimeConfig::default()
-        } else {
-            // SAFETY: Caller supplied a valid UTF-8 JSON buffer for this call.
-            let raw = unsafe { str_from_raw(config_json_ptr, config_json_len) }?;
-            serde_json::from_str::<RuntimeConfig>(raw)
-                .map_err(|e| CoreError::invalid_arg(format!("invalid RuntimeConfig JSON: {e}")))?
-        };
+        // SAFETY: Caller supplied a valid UTF-8 JSON buffer when `config_json_len > 0`.
+        let cfg: RuntimeConfig =
+            unsafe { parse_json_raw_or_default(config_json_ptr, config_json_len, "RuntimeConfig") }?;
         let runtime = NanocellRuntime::new(cfg)?;
         Ok(Box::into_raw(Box::new(NanocellRuntimeHandle {
             inner: runtime,
@@ -77,7 +73,7 @@ pub unsafe extern "C" fn nanocell_runtime_destroy(runtime: *mut NanocellRuntimeH
     }));
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RegisterWasip3OptsDto {
     #[serde(default)]
@@ -88,34 +84,69 @@ struct RegisterWasip3OptsDto {
     aliases: Option<Vec<String>>,
 }
 
-fn parse_register_wasip3_opts(
-    opts_json_ptr: *const u8,
-    opts_json_len: usize,
-) -> CoreResult<RegisterWasmOptions> {
-    if opts_json_len == 0 {
-        return Ok(RegisterWasmOptions::default());
+impl From<RegisterWasip3OptsDto> for RegisterWasmOptions {
+    fn from(dto: RegisterWasip3OptsDto) -> Self {
+        Self {
+            argv_prefix: dto.argv_prefix,
+            component_name: dto.component_name,
+            aliases: dto.aliases.unwrap_or_default(),
+        }
     }
-    // SAFETY: Caller guarantees `(opts_json_ptr, opts_json_len)` is valid readable UTF-8 for this call.
-    let raw = unsafe { str_from_raw(opts_json_ptr, opts_json_len) }?;
-    let dto = serde_json::from_str::<RegisterWasip3OptsDto>(raw)
-        .map_err(|e| CoreError::invalid_arg(format!("invalid register_wasip3 options JSON: {e}")))?;
-    Ok(RegisterWasmOptions {
-        argv_prefix: dto.argv_prefix,
-        component_name: dto.component_name,
-        aliases: dto.aliases.unwrap_or_default(),
-    })
 }
 
-fn serialize_aot_stats(stats: &AotLoadStats) -> NanocellBuffer {
-    let payload = serde_json::json!({
-        "name": stats.name,
-        "wasmBytes": stats.wasm_bytes,
-        "cwasmBytes": stats.cwasm_bytes,
-        "cacheHit": stats.cache_hit,
-        "compileMs": stats.compile_ms,
-        "loadMs": stats.load_ms
-    });
-    NanocellBuffer::from_string(payload.to_string())
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AotLoadStatsDto<'a> {
+    name: &'a str,
+    wasm_bytes: usize,
+    cwasm_bytes: usize,
+    cache_hit: bool,
+    compile_ms: Option<f64>,
+    load_ms: f64,
+}
+
+pub(crate) fn serialize_aot_stats(stats: &AotLoadStats) -> CoreResult<NanocellBuffer> {
+    to_json_buffer(
+        &AotLoadStatsDto {
+            name: &stats.name,
+            wasm_bytes: stats.wasm_bytes,
+            cwasm_bytes: stats.cwasm_bytes,
+            cache_hit: stats.cache_hit,
+            compile_ms: stats.compile_ms,
+            load_ms: stats.load_ms,
+        },
+        "AotLoadStats",
+    )
+}
+
+unsafe fn register_wasip3_with<F>(
+    runtime: *const NanocellRuntimeHandle,
+    cmd_name_raw: (*const u8, usize),
+    opts_json_raw: (*const u8, usize),
+    out_error: *mut NanocellBuffer,
+    fn_name: &str,
+    register: F,
+) -> NanocellBuffer
+where
+    F: FnOnce(&NanocellRuntime, &str, RegisterWasmOptions) -> CoreResult<AotLoadStats>,
+{
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { clear_error(out_error) };
+    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
+        if runtime.is_null() {
+            return Err(CoreError::invalid_arg("runtime handle is null"));
+        }
+        // SAFETY: Caller provides a live `NanocellRuntimeHandle` and valid slices.
+        let rt = unsafe { &*runtime };
+        let cmd_name = unsafe { str_from_raw(cmd_name_raw.0, cmd_name_raw.1) }?;
+        let opts: RegisterWasip3OptsDto = unsafe {
+            parse_json_raw_or_default(opts_json_raw.0, opts_json_raw.1, "register_wasip3 options")
+        }?;
+        let stats = register(&rt.inner, cmd_name, opts.into())?;
+        serialize_aot_stats(&stats)
+    }));
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { finish_buffer(res, out_error, fn_name) }
 }
 
 /// Registers a WASI 0.3 (`wasm32-wasip3`) CLI component file exporting `wasi:cli/run`
@@ -135,24 +166,20 @@ pub unsafe extern "C" fn nanocell_runtime_register_wasip3_file(
     opts_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if runtime.is_null() {
-            return Err(CoreError::invalid_arg("runtime handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellRuntimeHandle` and valid slices.
-        let rt = unsafe { &*runtime };
-        let cmd_name = unsafe { str_from_raw(cmd_name_ptr, cmd_name_len) }?;
-        let wasm_path = unsafe { str_from_raw(wasm_path_ptr, wasm_path_len) }?;
-        let opts = parse_register_wasip3_opts(opts_json_ptr, opts_json_len)?;
-        let stats = rt
-            .inner
-            .register_wasip3_file(cmd_name, Path::new(wasm_path), opts)?;
-        Ok(serialize_aot_stats(&stats))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_runtime_register_wasip3_file") }
+    // SAFETY: Caller guarantees `runtime` is live, all slices are readable, and `out_error` is null or writable.
+    unsafe {
+        register_wasip3_with(
+            runtime,
+            (cmd_name_ptr, cmd_name_len),
+            (opts_json_ptr, opts_json_len),
+            out_error,
+            "nanocell_runtime_register_wasip3_file",
+            |rt, cmd_name, opts| {
+                let wasm_path = str_from_raw(wasm_path_ptr, wasm_path_len)?;
+                rt.register_wasip3_file(cmd_name, Path::new(wasm_path), opts)
+            },
+        )
+    }
 }
 
 /// Registers a WASI 0.3 (`wasm32-wasip3`) CLI component from raw bytes exporting `wasi:cli/run`
@@ -172,24 +199,20 @@ pub unsafe extern "C" fn nanocell_runtime_register_wasip3_bytes(
     opts_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if runtime.is_null() {
-            return Err(CoreError::invalid_arg("runtime handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellRuntimeHandle` and valid slices.
-        let rt = unsafe { &*runtime };
-        let cmd_name = unsafe { str_from_raw(cmd_name_ptr, cmd_name_len) }?;
-        let wasm_bytes = unsafe { bytes_from_raw(wasm_bytes_ptr, wasm_bytes_len) }?;
-        let opts = parse_register_wasip3_opts(opts_json_ptr, opts_json_len)?;
-        let stats = rt
-            .inner
-            .register_wasip3_bytes(cmd_name, wasm_bytes, opts)?;
-        Ok(serialize_aot_stats(&stats))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_runtime_register_wasip3_bytes") }
+    // SAFETY: Caller guarantees `runtime` is live, all slices are readable, and `out_error` is null or writable.
+    unsafe {
+        register_wasip3_with(
+            runtime,
+            (cmd_name_ptr, cmd_name_len),
+            (opts_json_ptr, opts_json_len),
+            out_error,
+            "nanocell_runtime_register_wasip3_bytes",
+            |rt, cmd_name, opts| {
+                let wasm_bytes = bytes_from_raw(wasm_bytes_ptr, wasm_bytes_len)?;
+                rt.register_wasip3_bytes(cmd_name, wasm_bytes, opts)
+            },
+        )
+    }
 }
 
 /// Creates a [`NanocellAbortHandle`] bound to `runtime`.
