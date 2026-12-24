@@ -415,7 +415,7 @@ async fn drive_child(
     let task_id = live_guard.id;
 
     let mut exit_code: Option<i32> = None;
-    let mut read_buf = vec![0u8; IO_CHUNK_BYTES];
+    let mut read_buf: Vec<u8> = Vec::new();
     let mut local_yields: u32 = 0;
 
     let status = loop {
@@ -425,8 +425,18 @@ async fn drive_child(
         let mut had_local_wouldblock = false;
 
         // 1. Pump stdin and readable extra FDs (`/dev/fd/<n>` for `<(...)`) -> child
-        for pump in &mut read_pumps {
-            pump_read(&child, pump, &mut read_buf, &mut made_progress, &mut had_local_wouldblock);
+        if !read_pumps.is_empty() {
+            if read_pumps.iter().any(|p| !p.closed) {
+                if read_buf.is_empty() {
+                    read_buf.resize(IO_CHUNK_BYTES, 0);
+                }
+                for pump in &mut read_pumps {
+                    pump_read(&child, pump, &mut read_buf, &mut made_progress, &mut had_local_wouldblock);
+                }
+            }
+            if !read_buf.is_empty() && read_pumps.iter().all(|p| p.closed) {
+                read_buf = Vec::new();
+            }
         }
 
         // 2. Drain child stdout, stderr, and writable extra FDs (`/dev/fd/<n>` for `>(...)`)

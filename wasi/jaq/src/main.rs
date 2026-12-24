@@ -10,7 +10,7 @@ use jaq_all::{
 };
 use lexopt::prelude::*;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Cursor, Read, Write};
+use std::io::{self, BufRead as _, BufReader, Cursor, Read, Write};
 use std::path::Path;
 use std::process;
 
@@ -78,28 +78,33 @@ fn next_pair(parser: &mut lexopt::Parser, err_msg: &str) -> Result<(String, Stri
     Ok((next_str(parser, Some(err_msg))?, next_str(parser, Some(err_msg))?))
 }
 
-fn read_input_sources(files: &[String]) -> Result<Vec<(String, Option<&str>, Vec<u8>)>, String> {
+fn input_sources(files: &[String]) -> Vec<Option<&str>> {
     if files.is_empty() {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        return Ok(vec![("<stdin>".to_string(), None, buf)]);
+        return vec![None];
     }
     let mut out = Vec::with_capacity(files.len());
     let mut stdin_used = false;
     for path in files {
         if path == "-" {
-            if std::mem::replace(&mut stdin_used, true) {
-                continue;
+            if !std::mem::replace(&mut stdin_used, true) {
+                out.push(None);
             }
-            let mut buf = Vec::new();
-            io::stdin().read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            out.push(("<stdin>".to_string(), None, buf));
         } else {
-            let buf = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-            out.push((path.clone(), Some(path.as_str()), buf));
+            out.push(Some(path.as_str()));
         }
     }
-    Ok(out)
+    out
+}
+
+fn read_one_source(src: Option<&str>) -> Result<Vec<u8>, String> {
+    match src {
+        None => {
+            let mut buf = Vec::new();
+            io::stdin().read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            Ok(buf)
+        }
+        Some(path) => fs::read(path).map_err(|e| format!("{path}: {e}")),
+    }
 }
 
 struct ExecCtx<'a> {
@@ -130,7 +135,8 @@ impl ExecCtx<'_> {
             },
         };
         let fname_val = Val::from(fname.to_string());
-        data::run(
+        let mut broken_pipe = false;
+        let res = data::run(
             &runner,
             self.filter,
             Vars::new(self.var_values.clone()),
@@ -139,19 +145,33 @@ impl ExecCtx<'_> {
             |v| {
                 let val = unwrap_valr(v).map_err(|e| io::Error::other(e.to_string()))?;
                 self.last_truthy = Some(!matches!(val, Val::Null | Val::Bool(false)));
-                if self.raw_output || matches!(runner.writer.format, Format::Raw) {
+                let write_res = if self.raw_output || matches!(runner.writer.format, Format::Raw) {
                     if let Val::TStr(ref s) | Val::BStr(ref s) = val {
-                        sink.write_all(s)?;
-                        if !self.join_output {
-                            sink.write_all(b"\n")?;
-                        }
-                        return Ok(());
+                        sink.write_all(s).and_then(|()| {
+                            if !self.join_output {
+                                sink.write_all(b"\n")
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    } else {
+                        fmts::write::write(sink, &runner.writer, &val)
                     }
+                } else {
+                    fmts::write::write(sink, &runner.writer, &val)
+                };
+                if let Err(ref e) = write_res
+                    && e.kind() == io::ErrorKind::BrokenPipe
+                {
+                    broken_pipe = true;
                 }
-                fmts::write::write(sink, &runner.writer, &val)
+                write_res
             },
-        )
-        .map_err(|e| e.to_string())
+        );
+        if broken_pipe {
+            return Ok(());
+        }
+        res.map_err(|e| e.to_string())
     }
 
     fn run_bytes(
@@ -263,7 +283,8 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
             Long("args") => pos_mode = ArgPosMode::Args,
             Long("jsonargs") => pos_mode = ArgPosMode::JsonArgs,
             Long("help") => {
-                println!(
+                let _ = writeln!(
+                    io::stdout(),
                     "Usage: {prog} [OPTIONS] FILTER [FILE...]\n\n\
                      Options:\n\
                      \x20 -i, --in-place          edit input file(s) in-place\n\
@@ -282,7 +303,7 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             Short('h') => {
-                println!("Usage: {prog} [OPTIONS] FILTER [FILE...]");
+                let _ = writeln!(io::stdout(), "Usage: {prog} [OPTIONS] FILTER [FILE...]");
                 return Ok(0);
             }
             Value(val) => {
@@ -374,53 +395,139 @@ fn run(prog: &str, raw_args: &[String]) -> Result<i32, String> {
 
     if in_place {
         for path in &files {
-            let raw_bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
             let in_fmt = resolve_input_fmt(Some(path));
+            let out_fmt = resolve_output_fmt(in_fmt);
             let mut out_buf = Vec::new();
-            ctx.run_bytes(path, in_fmt, resolve_output_fmt(in_fmt), &raw_bytes, slurp, &mut out_buf)?;
+            if !slurp && matches!(in_fmt, Format::Json) {
+                let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+                let mut iter = fmts::read::json::read_many(BufReader::new(f))
+                    .map(|r| r.map_err(|e| e.to_string()));
+                ctx.run(path, &mut iter, false, out_fmt, &mut out_buf)?;
+            } else {
+                let raw_bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+                ctx.run_bytes(path, in_fmt, out_fmt, &raw_bytes, slurp, &mut out_buf)?;
+            }
             fs::write(path, &out_buf).map_err(|e| format!("{path}: {e}"))?;
         }
         return Ok(ctx.exit_code(exit_status));
     }
 
-    let mut stdout = io::stdout().lock();
+    let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     if null_input {
         ctx.run("<null>", &mut std::iter::empty(), true, resolve_output_fmt(default_from), &mut stdout)?;
-    } else {
-        let sources = read_input_sources(&files)?;
+    } else if raw_input && slurp {
+        let sources = input_sources(&files);
         let first_fname = files.first().map(String::as_str).unwrap_or("<stdin>");
-        if raw_input {
-            let mut combined = String::new();
-            for (label, _, bytes) in sources {
-                combined.push_str(&String::from_utf8(bytes).map_err(|e| format!("{label}: {e}"))?);
+        let mut combined = String::new();
+        for src in sources {
+            match src {
+                None => {
+                    BufReader::new(io::stdin().lock())
+                        .read_to_string(&mut combined)
+                        .map_err(|e| format!("<stdin>: {e}"))?;
+                }
+                Some(path) => {
+                    let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+                    BufReader::new(f)
+                        .read_to_string(&mut combined)
+                        .map_err(|e| format!("{path}: {e}"))?;
+                }
             }
-            let out_fmt = resolve_output_fmt(Format::Raw);
-            if slurp {
-                ctx.run(first_fname, &mut std::iter::once(Ok(Val::from(combined))), false, out_fmt, &mut stdout)?;
+        }
+        ctx.run(
+            first_fname,
+            &mut std::iter::once(Ok(Val::from(combined))),
+            false,
+            resolve_output_fmt(Format::Raw),
+            &mut stdout,
+        )?;
+    } else if slurp {
+        let sources = input_sources(&files);
+        let first_fname = files.first().map(String::as_str).unwrap_or("<stdin>");
+        let first_in_fmt = sources
+            .first()
+            .copied()
+            .map(resolve_input_fmt)
+            .unwrap_or(default_from);
+        let mut arr: Vec<Val> = Vec::new();
+        for src in sources {
+            let in_fmt = resolve_input_fmt(src);
+            if matches!(in_fmt, Format::Json) {
+                match src {
+                    None => {
+                        for item in fmts::read::json::read_many(BufReader::new(io::stdin().lock())) {
+                            arr.push(item.map_err(|e| e.to_string())?);
+                        }
+                    }
+                    Some(path) => {
+                        let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+                        for item in fmts::read::json::read_many(BufReader::new(f)) {
+                            arr.push(item.map_err(|e| e.to_string())?);
+                        }
+                    }
+                }
             } else {
-                let mut iter = combined.lines().map(|s| Ok(Val::from(s.to_string())));
-                ctx.run(first_fname, &mut iter, false, out_fmt, &mut stdout)?;
-            }
-        } else if slurp {
-            let mut arr: Vec<Val> = Vec::new();
-            let first_in_fmt = sources.first().map(|(_, p, _)| resolve_input_fmt(*p)).unwrap_or(default_from);
-            for (_, path_hint, buf) in &sources {
-                let in_fmt = resolve_input_fmt(*path_hint);
-                let s = fmts::read::bytes_str(in_fmt, buf).map_err(|e| e.to_string())?;
+                let buf = read_one_source(src)?;
+                let s = fmts::read::bytes_str(in_fmt, &buf).map_err(|e| e.to_string())?;
                 for item in fmts::read::read(in_fmt, Cursor::new(buf.as_slice()), s, false) {
                     arr.push(item.map_err(|e| e.to_string())?);
                 }
             }
-            let mut one = std::iter::once(Ok(Val::Arr(arr.into())));
-            ctx.run(first_fname, &mut one, false, resolve_output_fmt(first_in_fmt), &mut stdout)?;
-        } else {
-            for (label, path_hint, buf) in sources {
-                let in_fmt = resolve_input_fmt(path_hint);
-                ctx.run_bytes(&label, in_fmt, resolve_output_fmt(in_fmt), &buf, false, &mut stdout)?;
+        }
+        let mut one = std::iter::once(Ok(Val::Arr(arr.into())));
+        ctx.run(first_fname, &mut one, false, resolve_output_fmt(first_in_fmt), &mut stdout)?;
+    } else {
+        for src in input_sources(&files) {
+            let label = src.unwrap_or("<stdin>");
+            let in_fmt = if raw_input {
+                Format::Raw
+            } else {
+                resolve_input_fmt(src)
+            };
+            let out_fmt = resolve_output_fmt(in_fmt);
+            match in_fmt {
+                Format::Raw => match src {
+                    None => {
+                        let stdin = io::stdin();
+                        let mut iter = BufReader::new(stdin.lock())
+                            .lines()
+                            .map(|r| r.map(Val::from).map_err(|e| e.to_string()));
+                        ctx.run(label, &mut iter, false, out_fmt, &mut stdout)?;
+                    }
+                    Some(path) => {
+                        let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+                        let mut iter = BufReader::new(f)
+                            .lines()
+                            .map(|r| r.map(Val::from).map_err(|e| e.to_string()));
+                        ctx.run(label, &mut iter, false, out_fmt, &mut stdout)?;
+                    }
+                },
+                Format::Json => match src {
+                    None => {
+                        let stdin = io::stdin();
+                        let mut iter = fmts::read::json::read_many(BufReader::new(stdin.lock()))
+                            .map(|r| r.map_err(|e| e.to_string()));
+                        ctx.run(label, &mut iter, false, out_fmt, &mut stdout)?;
+                    }
+                    Some(path) => {
+                        let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+                        let mut iter = fmts::read::json::read_many(BufReader::new(f))
+                            .map(|r| r.map_err(|e| e.to_string()));
+                        ctx.run(label, &mut iter, false, out_fmt, &mut stdout)?;
+                    }
+                },
+                _ => {
+                    let buf = read_one_source(src)?;
+                    ctx.run_bytes(label, in_fmt, out_fmt, &buf, false, &mut stdout)?;
+                }
             }
         }
     }
 
-    stdout.flush().map_err(|e| e.to_string())?;
+    match stdout.flush() {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    }
     Ok(ctx.exit_code(exit_status))
 }

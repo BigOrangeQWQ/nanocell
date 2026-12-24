@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,16 +10,58 @@ use gix::object::Kind;
 use gix::sec::Permission;
 use lexopt::prelude::*;
 
-// GNU commands exit quietly when their output pipe closes (for example `git log | head`).
-// The standard print!/println! macros panic on EPIPE, so this binary swallows the write
-// error instead of printing a Rust panic and leaving the shell pipeline with a 101 exit.
+thread_local! {
+    static BUFFERED_STDOUT: RefCell<BufWriter<io::Stdout>> =
+        RefCell::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
+}
+
+pub(crate) fn flush_buffered_stdout() {
+    let _ = BUFFERED_STDOUT.with(|cell| {
+        let mut out = cell.borrow_mut();
+        match out.flush() {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+            Err(e) => Err(e),
+        }
+    });
+}
+
+pub(crate) fn write_buffered_stdout(args: std::fmt::Arguments<'_>, newline: bool) {
+    BUFFERED_STDOUT.with(|cell| {
+        let mut out = cell.borrow_mut();
+        let res = if newline {
+            out.write_fmt(args).and_then(|()| out.write_all(b"\n"))
+        } else {
+            out.write_fmt(args)
+        };
+        if let Err(e) = res
+            && e.kind() == io::ErrorKind::BrokenPipe
+        {
+            std::process::exit(0);
+        }
+    });
+}
+
+pub(crate) fn with_buffered_stdout(f: impl FnOnce(&mut BufWriter<io::Stdout>) -> io::Result<()>) {
+    BUFFERED_STDOUT.with(|cell| {
+        let mut out = cell.borrow_mut();
+        if let Err(e) = f(&mut out)
+            && e.kind() == io::ErrorKind::BrokenPipe
+        {
+            std::process::exit(0);
+        }
+    });
+}
+
+// GNU commands exit quietly and immediately when their output pipe closes (for example
+// `git log | head`), using a 64 KiB BufWriter to avoid per-line/per-token WASI syscalls.
 macro_rules! println {
-    () => {{ use std::io::Write as _; let _ = std::writeln!(std::io::stdout()); }};
-    ($($arg:tt)*) => {{ use std::io::Write as _; let _ = std::writeln!(std::io::stdout(), $($arg)*); }};
+    () => {{ crate::write_buffered_stdout(format_args!(""), true); }};
+    ($($arg:tt)*) => {{ crate::write_buffered_stdout(format_args!($($arg)*), true); }};
 }
 
 macro_rules! print {
-    ($($arg:tt)*) => {{ use std::io::Write as _; let _ = std::write!(std::io::stdout(), $($arg)*); }};
+    ($($arg:tt)*) => {{ crate::write_buffered_stdout(format_args!($($arg)*), false); }};
 }
 
 macro_rules! eprintln {
@@ -28,7 +71,7 @@ macro_rules! eprintln {
 
 /// Flush output and terminate with `code` (WASI 0.3 collapses `ExitCode` to 0/1).
 pub(crate) fn exit_with_code(code: i32) -> ExitCode {
-    let _ = std::io::stdout().flush();
+    flush_buffered_stdout();
     let _ = std::io::stderr().flush();
     std::process::exit(code)
 }
@@ -166,90 +209,136 @@ pub(crate) fn load_blob(repo: &gix::Repository, id: gix::ObjectId) -> Option<Vec
     repo.find_object(id).ok().map(|o| o.detach().data)
 }
 
-pub(crate) fn collect_tree_blobs(
+fn dir_may_match_pathspecs(dir: &str, specs: &[String]) -> bool {
+    if specs.is_empty() {
+        return true;
+    }
+    specs.iter().any(|s| {
+        let clean = s.trim_start_matches("./").trim_end_matches('/');
+        if clean.is_empty() || clean == "." {
+            return true;
+        }
+        dir == clean
+            || (dir.len() > clean.len()
+                && dir.starts_with(clean)
+                && dir.as_bytes()[clean.len()] == b'/')
+            || (clean.len() > dir.len()
+                && clean.starts_with(dir)
+                && clean.as_bytes()[dir.len()] == b'/')
+    })
+}
+
+pub(crate) fn visit_tree_blobs(
     repo: &gix::Repository,
     tree_id: gix::ObjectId,
-    prefix: &str,
-    out: &mut BTreeMap<String, (gix::ObjectId, u32)>,
-) -> Result<(), GitErr> {
+    pathspecs: &[String],
+    visit: &mut impl FnMut(&str, gix::ObjectId, u32) -> std::ops::ControlFlow<()>,
+) -> Result<std::ops::ControlFlow<()>, GitErr> {
+    let mut prefix = String::new();
+    visit_tree_blobs_rec(repo, tree_id, &mut prefix, pathspecs, visit)
+}
+
+fn visit_tree_blobs_rec(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+    prefix: &mut String,
+    pathspecs: &[String],
+    visit: &mut impl FnMut(&str, gix::ObjectId, u32) -> std::ops::ControlFlow<()>,
+) -> Result<std::ops::ControlFlow<()>, GitErr> {
     let tree = repo.find_tree(tree_id).map_err(GitErr::fatal)?;
+    let saved_len = prefix.len();
     for entry in tree.iter() {
         let entry = entry.map_err(GitErr::fatal)?;
         let name = entry.filename().to_str_lossy();
-        let full = if prefix.is_empty() { name.into_owned() } else { format!("{prefix}/{name}") };
-        if entry.mode().is_tree() {
-            collect_tree_blobs(repo, entry.object_id(), &full, out)?;
-        } else {
-            out.insert(full, (entry.object_id(), u32::from(entry.mode().value())));
+        if saved_len > 0 {
+            prefix.push('/');
         }
+        prefix.push_str(&name);
+        if entry.mode().is_tree() {
+            if dir_may_match_pathspecs(prefix, pathspecs) {
+                let flow = visit_tree_blobs_rec(repo, entry.object_id(), prefix, pathspecs, visit)?;
+                if flow.is_break() {
+                    prefix.truncate(saved_len);
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+            }
+        } else if matches_pathspecs(prefix, pathspecs)
+            && visit(prefix, entry.object_id(), u32::from(entry.mode().value())).is_break()
+        {
+            prefix.truncate(saved_len);
+            return Ok(std::ops::ControlFlow::Break(()));
+        }
+        prefix.truncate(saved_len);
     }
-    Ok(())
+    Ok(std::ops::ControlFlow::Continue(()))
 }
 
 pub(crate) fn is_binary(data: &[u8]) -> bool {
     data[..data.len().min(8000)].contains(&0)
 }
 
-struct StringHunkConsumer(String);
+struct WriteHunkConsumer<'a, W: Write>(&'a mut W);
 
-impl gix::diff::blob::unified_diff::ConsumeHunk for StringHunkConsumer {
-    type Out = String;
+impl<W: Write> gix::diff::blob::unified_diff::ConsumeHunk for WriteHunkConsumer<'_, W> {
+    type Out = ();
 
     fn consume_hunk(
         &mut self,
         h: gix::diff::blob::unified_diff::HunkHeader,
         lines: &[(gix::diff::blob::unified_diff::DiffLineKind, &[u8])],
     ) -> std::io::Result<()> {
-        use std::fmt::Write as _;
         let b_hdr = if h.before_hunk_len == 0 { h.before_hunk_start.saturating_sub(1) } else { h.before_hunk_start };
         let a_hdr = if h.after_hunk_len == 0 { h.after_hunk_start.saturating_sub(1) } else { h.after_hunk_start };
-        let _ = writeln!(self.0, "@@ -{b_hdr},{} +{a_hdr},{} @@", h.before_hunk_len, h.after_hunk_len);
+        writeln!(self.0, "@@ -{b_hdr},{} +{a_hdr},{} @@", h.before_hunk_len, h.after_hunk_len)?;
         for &(kind, line) in lines {
-            self.0.push(kind.to_prefix());
-            self.0.push_str(&String::from_utf8_lossy(line));
+            self.0.write_all(&[kind.to_prefix() as u8])?;
+            self.0.write_all(line)?;
             if !line.ends_with(b"\n") {
-                self.0.push_str("\n\\ No newline at end of file\n");
+                self.0.write_all(b"\n\\ No newline at end of file\n")?;
             }
         }
         Ok(())
     }
 
-    fn finish(self) -> String {
-        self.0
-    }
+    fn finish(self) {}
 }
 
-pub(crate) fn unified_diff_bytes(
+pub(crate) fn write_unified_diff_bytes<W: Write>(
+    out: &mut W,
     path: &str,
     old_bytes: Option<&[u8]>,
     new_bytes: Option<&[u8]>,
     context: u32,
-) -> String {
+) -> io::Result<()> {
     let (old, new) = (old_bytes.unwrap_or(&[]), new_bytes.unwrap_or(&[]));
     if old == new && old_bytes.is_some() && new_bytes.is_some() {
-        return String::new();
+        return Ok(());
     }
-    let mut out = format!("diff --git a/{path} b/{path}\n");
+    writeln!(out, "diff --git a/{path} b/{path}")?;
     if old_bytes.is_none() {
-        out.push_str("new file mode 100644\n");
+        out.write_all(b"new file mode 100644\n")?;
     } else if new_bytes.is_none() {
-        out.push_str("deleted file mode 100644\n");
+        out.write_all(b"deleted file mode 100644\n")?;
     }
     if is_binary(old) || is_binary(new) {
-        out.push_str(&format!("Binary files a/{path} and b/{path} differ\n"));
-        return out;
+        writeln!(out, "Binary files a/{path} and b/{path} differ")?;
+        return Ok(());
     }
-    let old_label = old_bytes.map_or_else(|| "/dev/null".to_string(), |_| format!("a/{path}"));
-    let new_label = new_bytes.map_or_else(|| "/dev/null".to_string(), |_| format!("b/{path}"));
-    out.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
+    if old_bytes.is_some() {
+        writeln!(out, "--- a/{path}")?;
+    } else {
+        out.write_all(b"--- /dev/null\n")?;
+    }
+    if new_bytes.is_some() {
+        writeln!(out, "+++ b/{path}")?;
+    } else {
+        out.write_all(b"+++ /dev/null\n")?;
+    }
 
     let input = gix::diff::blob::InternedInput::new(old, new);
     let diff = gix::diff::blob::Diff::compute(Algorithm::Histogram, &input);
     let ctx = gix::diff::blob::unified_diff::ContextSize::symmetrical(context);
-    if let Ok(hunks) = gix::diff::blob::UnifiedDiff::new(&diff, &input, StringHunkConsumer(String::new()), ctx).consume() {
-        out.push_str(&hunks);
-    }
-    out
+    gix::diff::blob::UnifiedDiff::new(&diff, &input, WriteHunkConsumer(out), ctx).consume()
 }
 
 pub(crate) fn count_diff_lines(old: &[u8], new: &[u8]) -> (usize, usize) {
@@ -307,7 +396,9 @@ pub(crate) fn emit_diff_entry(
             let (add, del) = count_diff_lines(old.unwrap_or(&[]), new.unwrap_or(&[]));
             println!(" {path} | {} {}{}", add + del, "+".repeat(add.min(20)), "-".repeat(del.min(20)));
         }
-        DiffOutputMode::Patch(ctx) => print!("{}", unified_diff_bytes(path, old, new, ctx)),
+        DiffOutputMode::Patch(ctx) => {
+            with_buffered_stdout(|out| write_unified_diff_bytes(out, path, old, new, ctx));
+        }
     }
 }
 
@@ -484,13 +575,14 @@ pub(crate) fn parse_rev_spec_into(
 }
 
 /// Shared commit-graph walker for `log`, `rev-list`, and `shortlog`.
+/// Streams `walk.all()` via callback when `!reverse` to keep memory O(1).
 pub(crate) fn walk_commits(
     repo: &gix::Repository,
     specs: &[String],
     mut tips: Vec<gix::ObjectId>,
     reverse: bool,
-    early_limit: Option<usize>,
-) -> Result<Vec<gix::ObjectId>, GitErr> {
+    mut visit: impl FnMut(gix::ObjectId) -> std::ops::ControlFlow<()>,
+) -> Result<(), GitErr> {
     let mut hidden = Vec::new();
     if specs.is_empty() && tips.is_empty() {
         tips.push(repo.head_id().map_err(GitErr::fatal)?.detach());
@@ -500,33 +592,41 @@ pub(crate) fn walk_commits(
         }
     }
     if tips.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut walk = repo.rev_walk(tips);
     if !hidden.is_empty() {
         walk = walk.with_hidden(hidden);
     }
-    let mut commits = Vec::new();
-    for info in walk.all().map_err(|_| GitErr::fatal("rev-walk failed"))?.flatten() {
-        commits.push(info.id);
-        if !reverse && early_limit.is_some_and(|n| commits.len() >= n) {
-            break;
+    let iter = walk.all().map_err(|_| GitErr::fatal("rev-walk failed"))?;
+    if !reverse {
+        for info in iter.flatten() {
+            if visit(info.id).is_break() {
+                break;
+            }
         }
-    }
-    if reverse {
+    } else {
+        let mut commits: Vec<gix::ObjectId> = iter.flatten().map(|info| info.id).collect();
         commits.reverse();
-        if let Some(n) = early_limit {
-            commits.truncate(n);
+        for cid in commits {
+            if visit(cid).is_break() {
+                break;
+            }
         }
     }
-    Ok(commits)
+    Ok(())
 }
 
 pub(crate) fn matches_pathspecs(path: &str, specs: &[String]) -> bool {
     specs.is_empty()
         || specs.iter().any(|s| {
             let clean = s.trim_start_matches("./").trim_end_matches('/');
-            clean.is_empty() || clean == "." || path == clean || path.starts_with(&format!("{clean}/"))
+            clean.is_empty()
+                || clean == "."
+                || path == clean
+                || (path.len() > clean.len()
+                    && path.starts_with(clean)
+                    && path.as_bytes()[clean.len()] == b'/')
         })
 }
 
@@ -855,25 +955,38 @@ fn cmd_log(repo: &gix::Repository, args: &[String]) -> GitResult {
     pathspecs.extend(post.iter().cloned());
 
     let specs: Vec<String> = rev_spec.into_iter().collect();
-    let commits = walk_commits(repo, &specs, Vec::new(), reverse, pathspecs.is_empty().then_some(limit).flatten())?;
-
     let mut printed = 0usize;
-    for cid in commits {
-        if limit.is_some_and(|n| printed >= n) { break; }
-        let Ok(commit) = repo.find_commit(cid) else { continue; };
+    walk_commits(repo, &specs, Vec::new(), reverse, |cid| {
+        if limit.is_some_and(|n| printed >= n) {
+            return std::ops::ControlFlow::Break(());
+        }
+        let Ok(commit) = repo.find_commit(cid) else {
+            return std::ops::ControlFlow::Continue(());
+        };
         let changes = if !pathspecs.is_empty() || diff_mode.is_some() {
             commit_tree_changes(repo, &commit, &pathspecs).unwrap_or_default()
         } else {
             Vec::new()
         };
-        if !pathspecs.is_empty() && changes.is_empty() { continue; }
-        if printed > 0 && custom_format.is_none() && !oneline { println!(); }
+        if !pathspecs.is_empty() && changes.is_empty() {
+            return std::ops::ControlFlow::Continue(());
+        }
+        if printed > 0 && custom_format.is_none() && !oneline {
+            println!();
+        }
         print_commit_header(&commit, custom_format.as_deref(), oneline);
         if let Some(mode) = diff_mode {
-            for ch in &changes { emit_tree_change(repo, mode, ch, false); }
+            for ch in &changes {
+                emit_tree_change(repo, mode, ch, false);
+            }
         }
         printed += 1;
-    }
+        if limit.is_some_and(|n| printed >= n) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1155,12 +1268,14 @@ fn cmd_ls_tree(repo: &gix::Repository, args: &[String]) -> GitResult {
     let tree_id = readonly_ext::resolve_tree_id(repo, &rev_str)?;
 
     if recursive {
-        let mut blobs = BTreeMap::new();
-        collect_tree_blobs(repo, tree_id, "", &mut blobs)?;
-        for (p, (oid, mode)) in blobs {
-            if !matches_pathspecs(&p, &pathspecs) { continue; }
-            if name_only { println!("{p}"); } else { println!("{mode:06o} blob {oid}\t{p}"); }
-        }
+        let _ = visit_tree_blobs(repo, tree_id, &pathspecs, &mut |p, oid, mode| {
+            if name_only {
+                println!("{p}");
+            } else {
+                println!("{mode:06o} blob {oid}\t{p}");
+            }
+            std::ops::ControlFlow::Continue(())
+        })?;
     } else if let Ok(tree) = repo.find_tree(tree_id) {
         print_tree_entries(&tree, &pathspecs, name_only);
     }
@@ -1183,15 +1298,33 @@ fn cmd_cat_file(repo: &gix::Repository, args: &[String]) -> GitResult {
     let Ok(id) = repo.rev_parse_single(spec.as_str()) else {
         return Err(if mode == 'e' { GitErr::Code(1) } else { GitErr::fatal(format!("Not a valid object name {spec}")) });
     };
-    let obj = repo.find_object(id.detach()).map_err(|_| GitErr::Code(1))?;
+    let oid = id.detach();
     match mode {
-        'e' => {}
-        't' => println!("{}", readonly_ext::kind_name(obj.kind)),
-        's' => println!("{}", obj.data.len()),
-        'p' if obj.kind == Kind::Tree => {
-            if let Ok(tree) = obj.try_into_tree() { print_tree_entries(&tree, &[], false); }
+        'e' => {
+            repo.find_header(oid).map_err(|_| GitErr::Code(1))?;
         }
-        'p' => { let _ = std::io::stdout().write_all(&obj.data); }
+        't' => {
+            let hdr = repo.find_header(oid).map_err(|_| GitErr::Code(1))?;
+            println!("{}", readonly_ext::kind_name(hdr.kind()));
+        }
+        's' => {
+            let hdr = repo.find_header(oid).map_err(|_| GitErr::Code(1))?;
+            println!("{}", hdr.size());
+        }
+        'p' => {
+            let obj = repo.find_object(oid).map_err(|_| GitErr::Code(1))?;
+            if obj.kind == Kind::Tree {
+                if let Ok(tree) = obj.try_into_tree() { print_tree_entries(&tree, &[], false); }
+            } else {
+                flush_buffered_stdout();
+                let mut stdout = io::stdout().lock();
+                if let Err(e) = stdout.write_all(&obj.data)
+                    && e.kind() == io::ErrorKind::BrokenPipe
+                {
+                    std::process::exit(0);
+                }
+            }
+        }
         _ => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
@@ -1346,11 +1479,25 @@ fn cmd_rev_list(repo: &gix::Repository, args: &[String]) -> GitResult {
         }
     }
     let specs = vec![rev.unwrap_or_else(|| "HEAD".to_string())];
-    let ids = walk_commits(repo, &specs, Vec::new(), reverse, limit).map_err(|_| GitErr::Code(128))?;
+    let mut count = 0usize;
+    let need_reverse = reverse && !count_only;
+    walk_commits(repo, &specs, Vec::new(), need_reverse, |id| {
+        if limit.is_some_and(|n| count >= n) {
+            return std::ops::ControlFlow::Break(());
+        }
+        if !count_only {
+            println!("{id}");
+        }
+        count += 1;
+        if limit.is_some_and(|n| count >= n) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+    .map_err(|_| GitErr::Code(128))?;
     if count_only {
-        println!("{}", ids.len());
-    } else {
-        for id in ids { println!("{id}"); }
+        println!("{count}");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1441,7 +1588,10 @@ fn dispatch() -> GitResult {
 fn main() -> ExitCode {
     nanocell_wasi_init_cwd::init_cwd();
     match dispatch() {
-        Ok(code) => code,
+        Ok(code) => {
+            flush_buffered_stdout();
+            code
+        }
         Err(GitErr::Fatal(msg)) => { eprintln!("{msg}"); exit_with_code(128) }
         Err(GitErr::Usage(msg)) => { eprintln!("{msg}"); exit_with_code(129) }
         Err(GitErr::Code(code)) => exit_with_code(code),

@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, BufWriter, Cursor, Write};
+use std::path::Path;
 
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use lexopt::prelude::*;
@@ -9,12 +10,15 @@ use rust_xlsxwriter::{Format, Formula, Workbook};
 use serde::Serialize;
 
 use crate::ooxml_common::{
-    parse_rels, read_zip_entries, rewrite_xml_section, write_empty_xml_el, write_zip_entries,
+    parse_rels, read_zip_entry, rewrite_xml_section, write_empty_xml_el,
 };
 use crate::util::{
-    col_to_letters, format_md_table, parse_a1_range, parse_a1_ref, read_all_inputs,
-    read_input_bytes, write_bytes_output, write_json_output, write_text_output, xml_attr,
+    col_to_letters, create_buffered_file, format_md_table, md_escape_cell, parse_a1_range,
+    parse_a1_ref, read_input_bytes, write_bytes_output, write_json_output, write_text_output,
+    xml_attr,
 };
+
+const MAX_EXCEL_CELLS: u64 = 2_000_000;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,10 +164,21 @@ pub fn extract_sheet_rows(
         return Ok((sheet_name, Vec::new()));
     }
 
-    let ((r1, c1), (r2, c2)) = match range_spec {
+    let ((r1, c1), (raw_r2, raw_c2)) = match range_spec {
         Some(spec) => parse_a1_range(spec)?,
         None => ((start_r, start_c), (end_r, end_c)),
     };
+    let r2 = raw_r2.min(end_r);
+    let c2 = raw_c2.min(end_c);
+    if r1 > r2 || c1 > c2 {
+        return Ok((sheet_name, Vec::new()));
+    }
+    let total_cells = ((r2 - r1) as u64 + 1).saturating_mul((c2 - c1) as u64 + 1);
+    if limit.is_none() && total_cells > MAX_EXCEL_CELLS {
+        return Err(format!(
+            "requested Excel range ({total_cells} cells) exceeds maximum ({MAX_EXCEL_CELLS} cells); specify --limit or a smaller --range"
+        ));
+    }
 
     let mut rows = Vec::new();
     for r in r1..=r2 {
@@ -216,72 +231,212 @@ pub fn to_markdown(bytes: &[u8], sheet_filter: Option<&str>) -> Result<String, S
     Ok(out)
 }
 
-fn format_rows_csv(rows: &[Vec<Data>], delimiter: u8) -> Result<String, String> {
-    let mut wtr = csv::WriterBuilder::new()
-        .delimiter(delimiter)
-        .from_writer(Vec::new());
-    for row in rows {
-        let fields: Vec<String> = row.iter().map(data_to_string).collect();
-        wtr.write_record(&fields)
-            .map_err(|e| format!("csv write error: {e}"))?;
-    }
-    let bytes = wtr
-        .into_inner()
-        .map_err(|e| format!("csv flush error: {e}"))?;
-    String::from_utf8(bytes).map_err(|e| format!("utf8 error: {e}"))
+enum RowView<'a> {
+    Slice(&'a [Data]),
+    SubRange {
+        range: &'a calamine::Range<Data>,
+        row: u32,
+        c1: u32,
+        cols: usize,
+    },
 }
 
-fn format_rows_json(rows: &[Vec<Data>], no_header: bool, jsonl: bool) -> Result<String, String> {
-    if rows.is_empty() {
-        return Ok(if jsonl {
+impl<'a> RowView<'a> {
+    fn len(&self) -> usize {
+        match self {
+            RowView::Slice(s) => s.len(),
+            RowView::SubRange { cols, .. } => *cols,
+        }
+    }
+
+    fn get(&self, col_offset: usize) -> &Data {
+        static EMPTY: Data = Data::Empty;
+        match self {
+            RowView::Slice(s) => s.get(col_offset).unwrap_or(&EMPTY),
+            RowView::SubRange { range, row, c1, .. } => range
+                .get_value((*row, *c1 + col_offset as u32))
+                .unwrap_or(&EMPTY),
+        }
+    }
+}
+
+fn for_each_range_row(
+    range: &calamine::Range<Data>,
+    range_spec: Option<&str>,
+    limit: Option<usize>,
+    mut on_row: impl FnMut(RowView<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    let (start_r, start_c) = range.start().unwrap_or((0, 0));
+    let (end_r, end_c) = range.end().unwrap_or((0, 0));
+    let ((r1, c1), (raw_r2, raw_c2)) = match range_spec {
+        Some(spec) => parse_a1_range(spec)?,
+        None => ((start_r, start_c), (end_r, end_c)),
+    };
+    let r2 = raw_r2.min(end_r);
+    let c2 = raw_c2.min(end_c);
+    if r1 > r2 || c1 > c2 {
+        return Ok(());
+    }
+    let total_cells = ((r2 - r1) as u64 + 1).saturating_mul((c2 - c1) as u64 + 1);
+    if limit.is_none() && total_cells > MAX_EXCEL_CELLS {
+        return Err(format!(
+            "requested Excel range ({total_cells} cells) exceeds maximum ({MAX_EXCEL_CELLS} cells); specify --limit or a smaller --range"
+        ));
+    }
+
+    let max_rows = limit.unwrap_or(usize::MAX);
+    if r1 == start_r && c1 == start_c && r2 == end_r && c2 == end_c {
+        for row_slice in range.rows().take(max_rows) {
+            on_row(RowView::Slice(row_slice))?;
+        }
+    } else {
+        let cols = (c2 - c1 + 1) as usize;
+        for (emitted, r) in (r1..=r2).enumerate() {
+            if emitted >= max_rows {
+                break;
+            }
+            on_row(RowView::SubRange {
+                range,
+                row: r,
+                c1,
+                cols,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn write_streaming_range<W: Write>(
+    range: &calamine::Range<Data>,
+    range_spec: Option<&str>,
+    limit: Option<usize>,
+    format: &str,
+    no_header: bool,
+    wtr: &mut W,
+) -> Result<(), String> {
+    let map_io = |e: io::Error| {
+        if e.kind() == io::ErrorKind::BrokenPipe {
             String::new()
         } else {
-            "[]\n".to_string()
-        });
-    }
-    let items: Vec<serde_json::Value> = if no_header {
-        rows.iter()
-            .map(|r| serde_json::Value::Array(r.iter().map(data_to_json).collect()))
-            .collect()
-    } else {
-        let headers: Vec<String> = rows[0]
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let s = data_to_string(c);
-                if s.is_empty() {
-                    col_to_letters(i as u32)
-                } else {
-                    s
-                }
-            })
-            .collect();
-        rows[1..]
-            .iter()
-            .map(|r| {
-                let mut obj = serde_json::Map::new();
-                for (i, h) in headers.iter().enumerate() {
-                    let val = r.get(i).map(data_to_json).unwrap_or(serde_json::Value::Null);
-                    obj.insert(h.clone(), val);
-                }
-                serde_json::Value::Object(obj)
-            })
-            .collect()
-    };
-
-    if jsonl {
-        let mut out = String::new();
-        for item in items {
-            let line = serde_json::to_string(&item).map_err(|e| e.to_string())?;
-            out.push_str(&line);
-            out.push('\n');
+            format!("output write error: {e}")
         }
-        Ok(out)
-    } else {
-        let mut out = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
-        out.push('\n');
-        Ok(out)
+    };
+    match format {
+        "csv" | "tsv" => {
+            let delimiter = if format == "tsv" { b'\t' } else { b',' };
+            let mut csv_wtr = csv::WriterBuilder::new()
+                .delimiter(delimiter)
+                .from_writer(wtr);
+            let mut fields: Vec<String> = Vec::new();
+            for_each_range_row(range, range_spec, limit, |row| {
+                fields.clear();
+                for c in 0..row.len() {
+                    fields.push(data_to_string(row.get(c)));
+                }
+                csv_wtr
+                    .write_record(&fields)
+                    .map_err(|e| format!("csv write error: {e}"))
+            })?;
+            csv_wtr
+                .flush()
+                .map_err(|e| format!("csv flush error: {e}"))?;
+        }
+        "md" | "markdown" => {
+            let mut row_idx = 0usize;
+            for_each_range_row(range, range_spec, limit, |row| {
+                let cols = row.len();
+                if cols == 0 {
+                    return Ok(());
+                }
+                wtr.write_all(b"|").map_err(map_io)?;
+                for c in 0..cols {
+                    let val = md_escape_cell(&data_to_string(row.get(c)));
+                    write!(wtr, " {val} |").map_err(map_io)?;
+                }
+                wtr.write_all(b"\n").map_err(map_io)?;
+                if row_idx == 0 {
+                    wtr.write_all(b"|").map_err(map_io)?;
+                    for _ in 0..cols {
+                        wtr.write_all(b" --- |").map_err(map_io)?;
+                    }
+                    wtr.write_all(b"\n").map_err(map_io)?;
+                }
+                row_idx += 1;
+                Ok(())
+            })?;
+        }
+        "json" | "jsonl" | "ndjson" => {
+            let jsonl = format != "json";
+            let mut headers: Option<Vec<String>> = None;
+            let mut item_count = 0usize;
+            for_each_range_row(range, range_spec, limit, |row| {
+                let item = if no_header {
+                    let vals: Vec<serde_json::Value> =
+                        (0..row.len()).map(|c| data_to_json(row.get(c))).collect();
+                    serde_json::Value::Array(vals)
+                } else if headers.is_none() {
+                    let hdrs: Vec<String> = (0..row.len())
+                        .map(|i| {
+                            let s = data_to_string(row.get(i));
+                            if s.is_empty() {
+                                col_to_letters(i as u32)
+                            } else {
+                                s
+                            }
+                        })
+                        .collect();
+                    headers = Some(hdrs);
+                    return Ok(());
+                } else {
+                    let hdrs = headers.as_ref().unwrap();
+                    let mut obj = serde_json::Map::with_capacity(hdrs.len());
+                    for (i, h) in hdrs.iter().enumerate() {
+                        let val = if i < row.len() {
+                            data_to_json(row.get(i))
+                        } else {
+                            serde_json::Value::Null
+                        };
+                        obj.insert(h.clone(), val);
+                    }
+                    serde_json::Value::Object(obj)
+                };
+
+                if jsonl {
+                    serde_json::to_writer(&mut *wtr, &item).map_err(|e| e.to_string())?;
+                    wtr.write_all(b"\n").map_err(map_io)?;
+                } else {
+                    if item_count == 0 {
+                        wtr.write_all(b"[\n").map_err(map_io)?;
+                    } else {
+                        wtr.write_all(b",\n").map_err(map_io)?;
+                    }
+                    let pretty =
+                        serde_json::to_string_pretty(&item).map_err(|e| e.to_string())?;
+                    for (li, line) in pretty.lines().enumerate() {
+                        if li > 0 {
+                            wtr.write_all(b"\n").map_err(map_io)?;
+                        }
+                        wtr.write_all(b"  ").map_err(map_io)?;
+                        wtr.write_all(line.as_bytes()).map_err(map_io)?;
+                    }
+                }
+                item_count += 1;
+                Ok(())
+            })?;
+            if !jsonl {
+                if item_count == 0 {
+                    wtr.write_all(b"[]\n").map_err(map_io)?;
+                } else {
+                    wtr.write_all(b"\n]\n").map_err(map_io)?;
+                }
+            }
+        }
+        other => return Err(format!("xlsx read: unsupported format '{other}'")),
     }
+    Ok(())
 }
 
 enum CellVal<'a> {
@@ -499,29 +654,30 @@ enum CellPatch {
 
 /// Patch an existing `.xlsx` archive in place (preserving original styles/formatting) for
 /// `--set Sheet!A1=val`, `--formula Sheet!B1==SUM(...)`, `--add-sheet`, and `--del-sheet`.
+/// Decompresses only the modified XML parts and raw-copies all untouched ZIP entries.
 fn edit_xlsx_bytes(
     xlsx_bytes: &[u8],
     sets: &[(Option<String>, String, CellPatch)],
     add_sheets: &[String],
     del_sheets: &[String],
 ) -> Result<Vec<u8>, String> {
-    let mut entries = read_zip_entries(xlsx_bytes)?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(xlsx_bytes))
+        .map_err(|e| format!("failed to open archive: {e}"))?;
 
-    // Parse workbook.xml and workbook.xml.rels to map sheet names -> zip paths
-    let wb_xml = entries
-        .get("xl/workbook.xml")
-        .ok_or_else(|| "invalid xlsx: missing xl/workbook.xml".to_string())?
-        .clone();
-    let rels_xml = entries
-        .get("xl/_rels/workbook.xml.rels")
-        .ok_or_else(|| "invalid xlsx: missing xl/_rels/workbook.xml.rels".to_string())?
-        .clone();
+    // Parse only workbook.xml and workbook.xml.rels to map sheet names -> zip paths
+    let mut wb_xml = read_zip_entry(&mut archive, "xl/workbook.xml")
+        .ok_or_else(|| "invalid xlsx: missing xl/workbook.xml".to_string())?;
+    let mut rels_xml = read_zip_entry(&mut archive, "xl/_rels/workbook.xml.rels")
+        .ok_or_else(|| "invalid xlsx: missing xl/_rels/workbook.xml.rels".to_string())?;
 
     let mut rel_targets: std::collections::HashMap<String, String> = parse_rels(&rels_xml)?
         .into_iter()
         .map(|(id, (_, target))| (id, target))
         .collect();
     let mut sheet_entries = parse_workbook_sheets(&wb_xml)?;
+
+    let mut modified: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut deleted: HashSet<String> = HashSet::new();
 
     // Handle --del-sheet
     if !del_sheets.is_empty() {
@@ -530,7 +686,7 @@ fn edit_xlsx_bytes(
                 let removed = sheet_entries.remove(pos);
                 if let Some(target) = rel_targets.get(&removed.rel_id) {
                     let full_path = normalize_xl_target(target);
-                    entries.remove(&full_path);
+                    deleted.insert(full_path);
                 }
             } else {
                 return Err(format!("cannot delete missing sheet '{del_name}'"));
@@ -539,8 +695,8 @@ fn edit_xlsx_bytes(
         if sheet_entries.is_empty() {
             return Err("cannot delete all sheets from workbook".to_string());
         }
-        let wb_updated = rewrite_workbook_xml_sheets(&wb_xml, &sheet_entries)?;
-        entries.insert("xl/workbook.xml".to_string(), wb_updated);
+        wb_xml = rewrite_workbook_xml_sheets(&wb_xml, &sheet_entries)?;
+        modified.insert("xl/workbook.xml".to_string(), wb_xml.clone());
     }
 
     // Handle --add-sheet
@@ -551,15 +707,18 @@ fn edit_xlsx_bytes(
             .filter_map(|k| k.strip_prefix("rId").and_then(|n| n.parse::<u32>().ok()))
             .max()
             .unwrap_or(0);
-        let mut next_sheet_file_num = entries
-            .keys()
-            .filter_map(|k| {
-                k.strip_prefix("xl/worksheets/sheet")
+        let mut next_sheet_file_num = 0u32;
+        for i in 0..archive.len() {
+            if let Ok(f) = archive.by_index_raw(i)
+                && let Ok(name) = f.name()
+                && let Some(n) = name
+                    .strip_prefix("xl/worksheets/sheet")
                     .and_then(|s| s.strip_suffix(".xml"))
                     .and_then(|n| n.parse::<u32>().ok())
-            })
-            .max()
-            .unwrap_or(0);
+            {
+                next_sheet_file_num = next_sheet_file_num.max(n);
+            }
+        }
 
         let mut added_rels: Vec<(String, String)> = Vec::new();
         let mut added_overrides: Vec<String> = Vec::new();
@@ -584,21 +743,16 @@ fn edit_xlsx_bytes(
             added_overrides.push(format!("/{full_path}"));
             let empty_sheet = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
-            entries.insert(full_path, empty_sheet.to_vec());
+            deleted.remove(&full_path);
+            modified.insert(full_path, empty_sheet.to_vec());
         }
 
-        let wb_now = entries.get("xl/workbook.xml").unwrap().clone();
-        entries.insert(
-            "xl/workbook.xml".to_string(),
-            rewrite_workbook_xml_sheets(&wb_now, &sheet_entries)?,
-        );
-        let rels_now = entries.get("xl/_rels/workbook.xml.rels").unwrap().clone();
-        entries.insert(
-            "xl/_rels/workbook.xml.rels".to_string(),
-            append_rels_entries(&rels_now, &added_rels)?,
-        );
-        if let Some(ct_now) = entries.get("[Content_Types].xml").cloned() {
-            entries.insert(
+        wb_xml = rewrite_workbook_xml_sheets(&wb_xml, &sheet_entries)?;
+        modified.insert("xl/workbook.xml".to_string(), wb_xml);
+        rels_xml = append_rels_entries(&rels_xml, &added_rels)?;
+        modified.insert("xl/_rels/workbook.xml.rels".to_string(), rels_xml);
+        if let Some(ct_now) = read_zip_entry(&mut archive, "[Content_Types].xml") {
+            modified.insert(
                 "[Content_Types].xml".to_string(),
                 append_content_type_sheets(&ct_now, &added_overrides)?,
             );
@@ -630,14 +784,46 @@ fn edit_xlsx_bytes(
     }
 
     for (path, sheet_patches) in patches_by_path {
-        let sheet_xml = entries
-            .get(&path)
-            .ok_or_else(|| format!("worksheet XML '{path}' missing in xlsx"))?;
-        let patched = patch_worksheet_xml(sheet_xml, &sheet_patches)?;
-        entries.insert(path, patched);
+        let patched = if let Some(existing) = modified.get(&path) {
+            patch_worksheet_xml(existing, &sheet_patches)?
+        } else {
+            let sheet_xml = read_zip_entry(&mut archive, &path)
+                .ok_or_else(|| format!("worksheet XML '{path}' missing in xlsx"))?;
+            patch_worksheet_xml(&sheet_xml, &sheet_patches)?
+        };
+        modified.insert(path, patched);
     }
 
-    write_zip_entries(entries)
+    // Write output ZIP, raw-copying untouched entries without decompression/recompression
+    let mut out_cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut out_cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..archive.len() {
+            let raw = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+            if raw.is_dir() {
+                continue;
+            }
+            let name = raw.name().map(|c| c.into_owned()).unwrap_or_default();
+            if deleted.contains(&name) {
+                continue;
+            }
+            if let Some(new_data) = modified.remove(&name) {
+                drop(raw);
+                zw.start_file(name, options).map_err(|e| e.to_string())?;
+                zw.write_all(&new_data).map_err(|e| e.to_string())?;
+            } else {
+                zw.raw_copy_file(raw).map_err(|e| e.to_string())?;
+            }
+        }
+        for (name, new_data) in modified {
+            zw.start_file(name, options).map_err(|e| e.to_string())?;
+            zw.write_all(&new_data).map_err(|e| e.to_string())?;
+        }
+        zw.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(out_cursor.into_inner())
 }
 
 #[derive(Debug, Clone)]
@@ -964,14 +1150,8 @@ pub fn run_xlsx2csv(args: &[String]) -> Result<i32, String> {
     run_read(args)
 }
 
-fn run_info(args: &[String]) -> Result<i32, String> {
-    crate::parse_cli!(args, "xlsx info", help: "Usage: xlsx info <file> [--json]\n",
-        pos path: req("missing input file"),
-        flag Long("json") => json,
-    );
-    let bytes = read_input_bytes(&path)?;
-    let fmt = crate::detect::detect_format(&bytes, Some(&path)).as_str();
-    let info = inspect_workbook(&bytes, fmt)?;
+pub(crate) fn run_info_from_bytes(bytes: &[u8], fmt: &str, json: bool) -> Result<i32, String> {
+    let info = inspect_workbook(bytes, fmt)?;
     if json {
         write_json_output(None, &info)?;
     } else {
@@ -993,33 +1173,74 @@ fn run_info(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn run_info(args: &[String]) -> Result<i32, String> {
+    crate::parse_cli!(args, "xlsx info", help: "Usage: xlsx info <file> [--json]\n",
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
+    let bytes = read_input_bytes(&path)?;
+    let fmt = crate::detect::detect_format(&bytes, Some(&path)).as_str();
+    run_info_from_bytes(&bytes, fmt, json)
+}
+
 fn run_read(args: &[String]) -> Result<i32, String> {
     crate::parse_cli!(args, "xlsx read", help: HELP_TEXT,
         pos path: req("missing input file"),
         opt Short('s') | Long("sheet") => sheet: opt,
-        opt Short('r') | Long("range") => range: opt,
+        opt Short('r') | Long("range") => range_spec: opt,
         opt Short('f') | Long("format") => format: lower = "csv",
         flag Long("no-header") => no_header,
         opt Long("limit") => limit: parse_opt(usize),
         opt Short('o') | Long("output") => out: opt,
     );
+    if !matches!(
+        format.as_str(),
+        "csv" | "tsv" | "md" | "markdown" | "json" | "jsonl" | "ndjson"
+    ) {
+        return Err(format!("xlsx read: unsupported format '{format}'"));
+    }
     let bytes = read_input_bytes(&path)?;
-    let (_name, rows) = extract_sheet_rows(&bytes, sheet.as_deref(), range.as_deref(), limit)?;
-    let rendered = match format.as_str() {
-        "csv" => format_rows_csv(&rows, b',')?,
-        "tsv" => format_rows_csv(&rows, b'\t')?,
-        "md" | "markdown" => {
-            let str_rows: Vec<Vec<String>> = rows
-                .iter()
-                .map(|r| r.iter().map(data_to_string).collect())
-                .collect();
-            format_md_table(&str_rows)
+    let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes.as_slice()))
+        .map_err(|e| format!("failed to open spreadsheet: {e}"))?;
+    let names = wb.sheet_names().to_vec();
+    let sheet_name = resolve_sheet_name(&names, sheet.as_deref())?;
+    let range = wb
+        .worksheet_range(&sheet_name)
+        .map_err(|e| format!("failed to read sheet '{sheet_name}': {e}"))?;
+    drop(wb);
+    drop(bytes);
+
+    match out.as_deref() {
+        Some(p) if p != "-" => {
+            let mut wtr = create_buffered_file(p)?;
+            write_streaming_range(
+                &range,
+                range_spec.as_deref(),
+                limit,
+                &format,
+                no_header,
+                &mut wtr,
+            )?;
+            wtr.flush()
+                .map_err(|e| format!("failed to flush '{p}': {e}"))?;
         }
-        "json" => format_rows_json(&rows, no_header, false)?,
-        "jsonl" | "ndjson" => format_rows_json(&rows, no_header, true)?,
-        other => return Err(format!("xlsx read: unsupported format '{other}'")),
-    };
-    write_text_output(out.as_deref(), &rendered)?;
+        _ => {
+            let stdout = io::stdout();
+            let mut wtr = BufWriter::new(stdout.lock());
+            if let Err(err) = write_streaming_range(
+                &range,
+                range_spec.as_deref(),
+                limit,
+                &format,
+                no_header,
+                &mut wtr,
+            ) && !err.is_empty()
+            {
+                return Err(err);
+            }
+            let _ = wtr.flush();
+        }
+    }
     Ok(0)
 }
 
@@ -1060,26 +1281,48 @@ fn run_edit(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn write_data_rows_to_sheet(
+fn write_data_cell(
     ws: &mut rust_xlsxwriter::Worksheet,
-    rows: &[Vec<Data>],
-    header_bold: bool,
+    r: u32,
+    c: u16,
+    cell: &Data,
+    fmt: Option<&Format>,
 ) -> Result<(), String> {
-    let bold = Format::new().set_bold();
-    for (r_idx, row) in rows.iter().enumerate() {
-        let fmt = (header_bold && r_idx == 0).then_some(&bold);
-        for (c_idx, cell) in row.iter().enumerate() {
-            let (r, c) = (r_idx as u32, c_idx as u16);
-            match cell {
-                Data::Empty => {}
-                Data::Int(i) => write_ws_cell(ws, r, c, CellVal::Num(*i as f64), fmt)?,
-                Data::Float(f) => write_ws_cell(ws, r, c, CellVal::Num(*f), fmt)?,
-                Data::Bool(b) => write_ws_cell(ws, r, c, CellVal::Bool(*b), fmt)?,
-                _ => write_ws_cell(ws, r, c, CellVal::Str(&data_to_string(cell)), fmt)?,
-            }
-        }
+    match cell {
+        Data::Empty => Ok(()),
+        Data::Int(i) => write_ws_cell(ws, r, c, CellVal::Num(*i as f64), fmt),
+        Data::Float(f) => write_ws_cell(ws, r, c, CellVal::Num(*f), fmt),
+        Data::Bool(b) => write_ws_cell(ws, r, c, CellVal::Bool(*b), fmt),
+        _ => write_ws_cell(ws, r, c, CellVal::Str(&data_to_string(cell)), fmt),
+    }
+}
+
+fn write_data_row(
+    ws: &mut rust_xlsxwriter::Worksheet,
+    r: u32,
+    row: &[Data],
+    fmt: Option<&Format>,
+) -> Result<(), String> {
+    for (c_idx, cell) in row.iter().enumerate() {
+        write_data_cell(ws, r, c_idx as u16, cell, fmt)?;
     }
     Ok(())
+}
+
+fn save_workbook_to_path(wb: &mut Workbook, out_path: &str) -> Result<(), String> {
+    if out_path == "-" {
+        let bytes = wb.save_to_buffer().map_err(|e| e.to_string())?;
+        write_bytes_output(None, &bytes)
+    } else {
+        if let Some(parent) = Path::new(out_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        }
+        wb.save(out_path)
+            .map_err(|e| format!("failed to save '{out_path}': {e}"))
+    }
 }
 
 fn sanitize_sheet_name(raw: &str, used: &mut Vec<String>) -> String {
@@ -1123,39 +1366,72 @@ fn sanitize_filename_part(raw: &str) -> String {
     }
 }
 
-fn write_single_sheet_xlsx(
-    sheet_name: Option<&str>,
-    rows: &[Vec<Data>],
-    header_bold: bool,
-    strict_name: bool,
-) -> Result<Vec<u8>, String> {
-    let mut wb = Workbook::new();
-    let ws = wb.add_worksheet();
-    if let Some(name) = sheet_name {
-        let res = ws.set_name(name);
-        if strict_name {
-            res.map_err(|e| e.to_string())?;
+fn append_wb_for_merge(
+    bytes: &[u8],
+    mode_rows: bool,
+    sheet_selector: Option<&str>,
+    out_wb: &mut Workbook,
+    used_names: &mut Vec<String>,
+    first_hdr: &mut Option<Vec<String>>,
+    next_row: &mut u32,
+    sheet_count: &mut usize,
+    bold: &Format,
+) -> Result<(), String> {
+    let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes))
+        .map_err(|e| format!("failed to open spreadsheet: {e}"))?;
+    let names = wb.sheet_names().to_vec();
+
+    if mode_rows {
+        let sheet_name = resolve_sheet_name(&names, sheet_selector)?;
+        let range = wb
+            .worksheet_range(&sheet_name)
+            .map_err(|e| format!("failed to read sheet '{sheet_name}': {e}"))?;
+        if range.is_empty() {
+            return Ok(());
+        }
+        let (h, w) = range.get_size();
+        let total_cells = (h as u64).saturating_mul(w as u64);
+        if total_cells > MAX_EXCEL_CELLS {
+            return Err(format!(
+                "requested Excel range ({total_cells} cells) exceeds maximum ({MAX_EXCEL_CELLS} cells)"
+            ));
+        }
+        let ws = out_wb
+            .worksheets_mut()
+            .first_mut()
+            .ok_or_else(|| "internal error: missing merged worksheet".to_string())?;
+        let mut row_iter = range.rows();
+        if let Some(first_row) = row_iter.next() {
+            let cur_hdr: Vec<String> = first_row.iter().map(data_to_string).collect();
+            let skip_hdr = first_hdr.as_ref().is_some_and(|hdr| hdr == &cur_hdr);
+            if first_hdr.is_none() {
+                *first_hdr = Some(cur_hdr);
+                write_data_row(ws, *next_row, first_row, Some(bold))?;
+                *next_row += 1;
+            } else if !skip_hdr {
+                write_data_row(ws, *next_row, first_row, None)?;
+                *next_row += 1;
+            }
+            for row in row_iter {
+                write_data_row(ws, *next_row, row, None)?;
+                *next_row += 1;
+            }
+        }
+    } else {
+        for name in names {
+            let Ok(range) = wb.worksheet_range(&name) else {
+                continue;
+            };
+            let unique_name = sanitize_sheet_name(&name, used_names);
+            let ws = out_wb.add_worksheet();
+            ws.set_name(&unique_name).map_err(|e| e.to_string())?;
+            for (r_idx, row) in range.rows().enumerate() {
+                write_data_row(ws, r_idx as u32, row, None)?;
+            }
+            *sheet_count += 1;
         }
     }
-    write_data_rows_to_sheet(ws, rows, header_bold)?;
-    wb.save_to_buffer().map_err(|e| e.to_string())
-}
-
-fn save_split_sheet(
-    out_dir: &str,
-    stem: &str,
-    sheet_name: Option<&str>,
-    rows: &[Vec<Data>],
-    header_bold: bool,
-) -> Result<String, String> {
-    let out_bytes = write_single_sheet_xlsx(sheet_name, rows, header_bold, false)?;
-    let dest = format!(
-        "{}/{}.xlsx",
-        out_dir.trim_end_matches('/'),
-        sanitize_filename_part(stem)
-    );
-    write_bytes_output(Some(&dest), &out_bytes)?;
-    Ok(dest)
+    Ok(())
 }
 
 /// Merge multiple spreadsheets either by combining sheets (`mode = "sheets"`) or stacking rows (`mode = "rows"`).
@@ -1167,52 +1443,81 @@ pub fn merge_workbooks(
     if inputs.is_empty() {
         return Err("xlsx merge: at least one input workbook is required".to_string());
     }
-    if mode.eq_ignore_ascii_case("rows") {
-        let mut combined: Vec<Vec<Data>> = Vec::new();
-        for (idx, bytes) in inputs.iter().enumerate() {
-            let (_sname, rows) = extract_sheet_rows(bytes, sheet_selector, None, None)?;
-            if rows.is_empty() {
-                continue;
-            }
-            if idx == 0 || combined.is_empty() {
-                combined.extend(rows);
-            } else {
-                let first_hdr: Vec<String> = combined[0].iter().map(data_to_string).collect();
-                let cur_hdr: Vec<String> = rows[0].iter().map(data_to_string).collect();
-                let start = usize::from(first_hdr == cur_hdr);
-                combined.extend(rows.into_iter().skip(start));
-            }
-        }
-        let out_bytes = write_single_sheet_xlsx(
-            Some(sheet_selector.unwrap_or("Merged")),
-            &combined,
-            true,
-            true,
+    let mode_rows = mode.eq_ignore_ascii_case("rows");
+    let mut out_wb = Workbook::new();
+    if mode_rows {
+        out_wb
+            .add_worksheet()
+            .set_name(sheet_selector.unwrap_or("Merged"))
+            .map_err(|e| e.to_string())?;
+    }
+    let bold = Format::new().set_bold();
+    let mut used_names = Vec::new();
+    let mut first_hdr: Option<Vec<String>> = None;
+    let mut next_row = 0u32;
+    let mut sheet_count = 0usize;
+
+    for bytes in inputs {
+        append_wb_for_merge(
+            bytes,
+            mode_rows,
+            sheet_selector,
+            &mut out_wb,
+            &mut used_names,
+            &mut first_hdr,
+            &mut next_row,
+            &mut sheet_count,
+            &bold,
         )?;
-        return Ok((out_bytes, combined.len()));
     }
 
-    let mut out_wb = Workbook::new();
-    let mut used_names = Vec::new();
-    let mut sheet_count = 0usize;
-    for bytes in inputs {
-        let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes.as_slice()))
-            .map_err(|e| format!("failed to open spreadsheet: {e}"))?;
-        let names = wb.sheet_names().to_vec();
-        for name in names {
-            let Ok(range) = wb.worksheet_range(&name) else {
-                continue;
-            };
-            let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
-            let unique_name = sanitize_sheet_name(&name, &mut used_names);
-            let ws = out_wb.add_worksheet();
-            ws.set_name(&unique_name).map_err(|e| e.to_string())?;
-            write_data_rows_to_sheet(ws, &rows, false)?;
-            sheet_count += 1;
-        }
-    }
     let out_bytes = out_wb.save_to_buffer().map_err(|e| e.to_string())?;
-    Ok((out_bytes, sheet_count))
+    let count = if mode_rows { next_row as usize } else { sheet_count };
+    Ok((out_bytes, count))
+}
+
+/// Merge multiple spreadsheet files one at a time directly into `rust_xlsxwriter::Workbook`
+/// without pre-loading all input files into memory.
+pub fn merge_workbook_files(
+    inputs: &[String],
+    output: &str,
+    mode: &str,
+    sheet_selector: Option<&str>,
+) -> Result<usize, String> {
+    if inputs.is_empty() {
+        return Err("xlsx merge: at least one input workbook is required".to_string());
+    }
+    let mode_rows = mode.eq_ignore_ascii_case("rows");
+    let mut out_wb = Workbook::new();
+    if mode_rows {
+        out_wb
+            .add_worksheet()
+            .set_name(sheet_selector.unwrap_or("Merged"))
+            .map_err(|e| e.to_string())?;
+    }
+    let bold = Format::new().set_bold();
+    let mut used_names = Vec::new();
+    let mut first_hdr: Option<Vec<String>> = None;
+    let mut next_row = 0u32;
+    let mut sheet_count = 0usize;
+
+    for path in inputs {
+        let bytes = read_input_bytes(path)?;
+        append_wb_for_merge(
+            &bytes,
+            mode_rows,
+            sheet_selector,
+            &mut out_wb,
+            &mut used_names,
+            &mut first_hdr,
+            &mut next_row,
+            &mut sheet_count,
+            &bold,
+        )?;
+    }
+
+    save_workbook_to_path(&mut out_wb, output)?;
+    Ok(if mode_rows { next_row as usize } else { sheet_count })
 }
 
 /// Split a spreadsheet into multiple `.xlsx` files inside `out_dir`, either one file per sheet
@@ -1226,12 +1531,27 @@ pub fn split_workbook(
     std::fs::create_dir_all(out_dir).map_err(|e| format!("failed to create '{out_dir}': {e}"))?;
     let mut created = Vec::new();
 
+    let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes))
+        .map_err(|e| format!("failed to open spreadsheet: {e}"))?;
+    let names = wb.sheet_names().to_vec();
+
     if let Some(col_spec) = by_col {
-        let (_sname, rows) = extract_sheet_rows(bytes, sheet_selector, None, None)?;
-        if rows.len() < 2 {
+        let sheet_name = resolve_sheet_name(&names, sheet_selector)?;
+        let range = wb
+            .worksheet_range(&sheet_name)
+            .map_err(|e| format!("failed to read sheet '{sheet_name}': {e}"))?;
+        let (h, w) = range.get_size();
+        let total_cells = (h as u64).saturating_mul(w as u64);
+        if total_cells > MAX_EXCEL_CELLS {
+            return Err(format!(
+                "requested Excel range ({total_cells} cells) exceeds maximum ({MAX_EXCEL_CELLS} cells)"
+            ));
+        }
+        if h < 2 {
             return Err("xlsx split --by-col: worksheet must contain a header and at least one data row".to_string());
         }
-        let header = &rows[0];
+        let mut row_iter = range.rows();
+        let header = row_iter.next().unwrap();
         let col_idx = if let Ok(i) = col_spec.parse::<usize>() {
             if i < header.len() {
                 i
@@ -1245,29 +1565,54 @@ pub fn split_workbook(
                 .ok_or_else(|| format!("column '{col_spec}' not found in header"))?
         };
 
-        let mut groups: BTreeMap<String, Vec<Vec<Data>>> = BTreeMap::new();
-        for row in &rows[1..] {
+        // Group by row index instead of cloning every row's Data cells.
+        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (offset, row) in row_iter.enumerate() {
             let key = row.get(col_idx).map(data_to_string).unwrap_or_default();
-            groups.entry(key).or_default().push(row.clone());
+            groups.entry(key).or_default().push(offset + 1);
         }
-        for (key, group_rows) in groups {
-            let mut full_rows = Vec::with_capacity(group_rows.len() + 1);
-            full_rows.push(header.clone());
-            full_rows.extend(group_rows);
-            created.push(save_split_sheet(out_dir, &key, None, &full_rows, true)?);
+
+        let bold = Format::new().set_bold();
+        for (key, row_indices) in groups {
+            let mut out_wb = Workbook::new();
+            let ws = out_wb.add_worksheet();
+            write_data_row(ws, 0, header, Some(&bold))?;
+            for (out_r, &src_r) in row_indices.iter().enumerate() {
+                let target_r = (out_r + 1) as u32;
+                for c in 0..w {
+                    if let Some(cell) = range.get((src_r, c)) {
+                        write_data_cell(ws, target_r, c as u16, cell, None)?;
+                    }
+                }
+            }
+            let dest = format!(
+                "{}/{}.xlsx",
+                out_dir.trim_end_matches('/'),
+                sanitize_filename_part(&key)
+            );
+            save_workbook_to_path(&mut out_wb, &dest)?;
+            created.push(dest);
         }
         return Ok(created);
     }
 
-    let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes))
-        .map_err(|e| format!("failed to open spreadsheet: {e}"))?;
-    let names = wb.sheet_names().to_vec();
     for name in names {
         let Ok(range) = wb.worksheet_range(&name) else {
             continue;
         };
-        let rows: Vec<Vec<Data>> = range.rows().map(|r| r.to_vec()).collect();
-        created.push(save_split_sheet(out_dir, &name, Some(&name), &rows, false)?);
+        let mut out_wb = Workbook::new();
+        let ws = out_wb.add_worksheet();
+        let _ = ws.set_name(&name);
+        for (r_idx, row) in range.rows().enumerate() {
+            write_data_row(ws, r_idx as u32, row, None)?;
+        }
+        let dest = format!(
+            "{}/{}.xlsx",
+            out_dir.trim_end_matches('/'),
+            sanitize_filename_part(&name)
+        );
+        save_workbook_to_path(&mut out_wb, &dest)?;
+        created.push(dest);
     }
     Ok(created)
 }
@@ -1280,9 +1625,7 @@ fn run_merge(args: &[String]) -> Result<i32, String> {
         opt Long("mode") => mode: lower = "sheets",
         opt Short('s') | Long("sheet") => sheet: opt,
     );
-    let raw_inputs = read_all_inputs(&inputs)?;
-    let (merged, _count) = merge_workbooks(&raw_inputs, &mode, sheet.as_deref())?;
-    write_bytes_output(Some(&output), &merged)?;
+    merge_workbook_files(&inputs, &output, &mode, sheet.as_deref())?;
     Ok(0)
 }
 

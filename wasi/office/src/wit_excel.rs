@@ -8,7 +8,7 @@ crate::define_wit_component!(
 #[cfg(target_os = "wasi")]
 use bindings::exports::nanocell::office::excel as wit;
 #[cfg(target_os = "wasi")]
-use crate::util::{wit_read, wit_read_all, wit_write_len};
+use crate::util::{wit_read, wit_write_len};
 
 crate::impl_wit_from!(crate::excel::SheetInfo => wit::SheetInfo | s {
     name, rows: s.rows as u32, cols: s.cols as u32, headers,
@@ -75,12 +75,13 @@ impl wit::Guest for ExcelWitComponent {
         mode: Option<String>,
         sheet: Option<String>,
     ) -> Result<u32, String> {
-        let (merged, count) = crate::excel::merge_workbooks(
-            &wit_read_all(&inputs)?,
+        nanocell_wasi_init_cwd::init_cwd();
+        let count = crate::excel::merge_workbook_files(
+            &inputs,
+            &output,
             mode.as_deref().unwrap_or("sheets"),
             sheet.as_deref(),
         )?;
-        wit_write_len(&output, &merged)?;
         Ok(count as u32)
     }
 

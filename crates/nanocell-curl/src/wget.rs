@@ -291,11 +291,11 @@ fn rewrite_error(raw: &str, url: &str) -> String {
 pub fn cli_main<T: Transport, F: Fn() -> T>(mk_transport: F) -> i32 {
     match parse_wget_args(std::env::args().skip(1)) {
         Ok(Parsed::Help) => {
-            print!("{}", help_text());
+            let _ = write!(io::stdout(), "{}", help_text());
             0
         }
         Ok(Parsed::Version) => {
-            print!("{}", version_text());
+            let _ = write!(io::stdout(), "{}", version_text());
             0
         }
         Ok(Parsed::Run(opts)) => {

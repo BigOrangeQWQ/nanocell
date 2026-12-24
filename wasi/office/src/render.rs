@@ -61,47 +61,67 @@ impl Default for PdfRenderOptions {
     }
 }
 
-fn collect_font_files(paths: &[String]) -> Result<Vec<FontData>, String> {
-    let mut out = Vec::new();
+fn find_first_font_file(paths: &[String]) -> Result<Option<FontData>, String> {
     for raw in paths {
-        collect_font_files_recursive(Path::new(raw), &mut out)?;
+        if let Some(font) = find_first_font_depth(Path::new(raw), 0)? {
+            return Ok(Some(font));
+        }
     }
-    Ok(out)
+    Ok(None)
 }
 
-fn collect_font_files_recursive(path: &Path, out: &mut Vec<FontData>) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("font path '{}': {e}", path.display()))?;
+const MAX_FONT_DIR_DEPTH: usize = 16;
+
+fn find_first_font_depth(path: &Path, depth: usize) -> Result<Option<FontData>, String> {
+    if depth > MAX_FONT_DIR_DEPTH {
+        return Ok(None);
+    }
+    let meta = if depth == 0 {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+    .map_err(|e| format!("font path '{}': {e}", path.display()))?;
+    if depth > 0 && meta.file_type().is_symlink() {
+        return Ok(None);
+    }
     if meta.is_file() {
         let data = fs::read(path).map_err(|e| format!("read font '{}': {e}", path.display()))?;
-        out.push(Arc::new(data));
-        return Ok(());
+        return Ok(Some(Arc::new(data)));
     }
     if meta.is_dir() {
         let entries =
             fs::read_dir(path).map_err(|e| format!("read font dir '{}': {e}", path.display()))?;
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
-                collect_font_files_recursive(&p, out)?;
+            let Ok(child_meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if child_meta.is_dir() {
+                if let Some(found) = find_first_font_depth(&p, depth + 1)? {
+                    return Ok(Some(found));
+                }
             } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                 let lower = ext.to_ascii_lowercase();
-                if matches!(lower.as_str(), "ttf" | "otf" | "ttc" | "otc") {
-                    if let Ok(data) = fs::read(&p) {
-                        out.push(Arc::new(data));
-                    }
+                if matches!(lower.as_str(), "ttf" | "otf" | "ttc" | "otc")
+                    && let Ok(data) = fs::read(&p)
+                {
+                    return Ok(Some(Arc::new(data)));
                 }
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn build_interpreter_settings(font_paths: &[String]) -> Result<InterpreterSettings, String> {
     if font_paths.is_empty() {
         return Ok(InterpreterSettings::default());
     }
-    let extra_fonts = Arc::new(collect_font_files(font_paths)?);
-    let fallback_font = extra_fonts.first().cloned();
+    let fallback_font = find_first_font_file(font_paths)?;
     Ok(InterpreterSettings {
         font_resolver: Arc::new(move |query| match query {
             FontQuery::Standard(s) => Some(s.get_font_data()),
@@ -155,38 +175,54 @@ fn encode_pixmap(
             Ok((w, h, bytes))
         }
         PdfOutputFormat::Jpeg => {
-            let png_bytes = pixmap
-                .into_png()
-                .map_err(|e| format!("PNG intermediate encode failed: {e}"))?;
-            let img = image::load_from_memory(&png_bytes)
-                .map_err(|e| format!("JPEG convert decode failed: {e}"))?;
-            let rgb = img.to_rgb8();
+            // Convert premultiplied RGBA pixels directly to opaque RGB (composited over white)
+            // without a PNG encode -> decode intermediate round-trip.
+            let src = pixmap.data();
+            let mut rgb = Vec::with_capacity(src.len().saturating_mul(3));
+            for px in src {
+                let inv = 255u8.saturating_sub(px.a);
+                rgb.push(px.r.saturating_add(inv));
+                rgb.push(px.g.saturating_add(inv));
+                rgb.push(px.b.saturating_add(inv));
+            }
+            drop(pixmap);
             let mut out = Cursor::new(Vec::new());
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-            enc.encode_image(&rgb)
+            enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
                 .map_err(|e| format!("JPEG encode failed: {e}"))?;
             Ok((w, h, out.into_inner()))
         }
     }
 }
 
-pub fn render_pdf_pages_bytes(
+/// Parse `pdf_bytes` once and stream rendered pages one-by-one into `on_page`, allowing callers
+/// to write and immediately drop each encoded page without buffering all pages in memory.
+/// Callback arguments: `(total_pages, page_num, width, height, encoded_bytes)`.
+pub fn render_pdf_with_callback<F>(
     pdf_bytes: Vec<u8>,
     page_spec: Option<&str>,
+    max_pages: Option<usize>,
     opts: &PdfRenderOptions,
-) -> Result<Vec<(u32, u32, u32, Vec<u8>)>, String> {
+    mut on_page: F,
+) -> Result<(), String>
+where
+    F: FnMut(u32, u32, u32, u32, Vec<u8>) -> Result<(), String>,
+{
     let pdf = Pdf::new(pdf_bytes).map_err(|e| format!("failed to parse PDF: {e:?}"))?;
     let total = pdf.pages().len() as u32;
     if total == 0 {
         return Err("PDF contains no pages".to_string());
     }
-    let selected_pages: Vec<u32> = match page_spec {
+    let mut selected_pages: Vec<u32> = match page_spec {
         Some(spec) if !spec.trim().is_empty() => parse_range_spec(spec, total as usize)?
             .into_iter()
             .map(|p| p as u32)
             .collect(),
         _ => (1..=total).collect(),
     };
+    if let Some(limit) = max_pages {
+        selected_pages.truncate(limit);
+    }
 
     let interpreter_settings = build_interpreter_settings(&opts.font_paths)?;
     let cache = RenderCache::new();
@@ -197,7 +233,6 @@ pub fn render_pdf_pages_bytes(
         WHITE
     };
 
-    let mut rendered_pages = Vec::with_capacity(selected_pages.len());
     for page_num in selected_pages {
         let idx = (page_num - 1) as usize;
         let page = pdf
@@ -218,8 +253,21 @@ pub fn render_pdf_pages_bytes(
             },
         );
         let (w, h, encoded) = encode_pixmap(pixmap, opts.format, opts.quality)?;
-        rendered_pages.push((page_num, w, h, encoded));
+        on_page(total, page_num, w, h, encoded)?;
     }
+    Ok(())
+}
+
+pub fn render_pdf_pages_bytes(
+    pdf_bytes: Vec<u8>,
+    page_spec: Option<&str>,
+    opts: &PdfRenderOptions,
+) -> Result<Vec<(u32, u32, u32, Vec<u8>)>, String> {
+    let mut rendered_pages = Vec::new();
+    render_pdf_with_callback(pdf_bytes, page_spec, None, opts, |_, page_num, w, h, encoded| {
+        rendered_pages.push((page_num, w, h, encoded));
+        Ok(())
+    })?;
     Ok(rendered_pages)
 }
 
@@ -230,41 +278,45 @@ pub fn render_pdf_to_files(
     single_file: bool,
     opts: &PdfRenderOptions,
 ) -> Result<Vec<RenderedPageInfo>, String> {
-    let total_pages = {
-        let probe = Pdf::new(pdf_bytes.clone()).map_err(|e| format!("failed to parse PDF: {e:?}"))?;
-        probe.pages().len() as u32
-    };
-    let pages = render_pdf_pages_bytes(pdf_bytes, page_spec, opts)?;
     let ext = match opts.format {
         PdfOutputFormat::Png => "png",
         PdfOutputFormat::Jpeg => "jpg",
     };
-    let width_digits = total_pages.max(1).to_string().len();
+    let mut infos = Vec::new();
+    let mut rendered_idx = 0usize;
+    let max_pages = single_file.then_some(1);
 
-    let mut infos = Vec::with_capacity(pages.len());
-    for (i, (page_num, w, h, bytes)) in pages.into_iter().enumerate() {
-        let out_path = if single_file && i == 0 {
-            let lower = output_prefix.to_ascii_lowercase();
-            if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-                output_prefix.to_string()
+    render_pdf_with_callback(
+        pdf_bytes,
+        page_spec,
+        max_pages,
+        opts,
+        |total_pages, page_num, w, h, bytes| {
+            let width_digits = total_pages.max(1).to_string().len();
+            let out_path = if single_file && rendered_idx == 0 {
+                let lower = output_prefix.to_ascii_lowercase();
+                if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                    output_prefix.to_string()
+                } else {
+                    format!("{output_prefix}.{ext}")
+                }
             } else {
-                format!("{output_prefix}.{ext}")
-            }
-        } else {
-            format!("{output_prefix}-{page_num:0>width_digits$}.{ext}")
-        };
-        write_bytes_output(Some(&out_path), &bytes)?;
-        infos.push(RenderedPageInfo {
-            page: page_num,
-            path: out_path,
-            width: w,
-            height: h,
-            bytes: bytes.len() as u64,
-        });
-        if single_file {
-            break;
-        }
-    }
+                format!("{output_prefix}-{page_num:0>width_digits$}.{ext}")
+            };
+            rendered_idx += 1;
+            write_bytes_output(Some(&out_path), &bytes)?;
+            let byte_len = bytes.len() as u64;
+            drop(bytes);
+            infos.push(RenderedPageInfo {
+                page: page_num,
+                path: out_path,
+                width: w,
+                height: h,
+                bytes: byte_len,
+            });
+            Ok(())
+        },
+    )?;
     Ok(infos)
 }
 
@@ -420,12 +472,7 @@ pub fn run_pdftoppm(args: &[String]) -> Result<i32, String> {
         let f = first_page.unwrap_or(1);
         match last_page {
             Some(l) => Some(format!("{f}-{l}")),
-            None => {
-                let probe =
-                    Pdf::new(pdf_bytes.clone()).map_err(|e| format!("failed to parse PDF: {e:?}"))?;
-                let total = probe.pages().len().max(1) as u32;
-                Some(format!("{f}-{total}"))
-            }
+            None => Some(format!("{f}-")),
         }
     } else {
         None
@@ -445,10 +492,13 @@ pub fn run_pdftoppm(args: &[String]) -> Result<i32, String> {
 
     match output_prefix {
         None | Some("-") => {
-            let pages = render_pdf_pages_bytes(pdf_bytes, effective_pages.as_deref(), &opts)?;
-            if let Some((_, _, _, bytes)) = pages.into_iter().next() {
-                write_bytes_output(None, &bytes)?;
-            }
+            render_pdf_with_callback(
+                pdf_bytes,
+                effective_pages.as_deref(),
+                Some(1),
+                &opts,
+                |_, _, _, _, bytes| write_bytes_output(None, &bytes),
+            )?;
         }
         Some(prefix) => {
             render_pdf_to_files(

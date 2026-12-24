@@ -1,12 +1,11 @@
-use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use lexopt::prelude::*;
 
 use crate::common::{
-    ExtractOptions, ListStyle, cat_member, create_archive, extract_archive, list_archive, next_str,
-    print_listing, write_to_stdout,
+    COPY_BUF_SIZE, ExtractOptions, ListStyle, cat_member_file, create_archive,
+    extract_archive_file, list_archive_file, next_str, print_listing,
 };
 
 fn print_help() {
@@ -88,7 +87,6 @@ fn run_decompress(args: &[String]) -> Result<i32, String> {
     }
 
     for arch in &archives {
-        let bytes = fs::read(arch).map_err(|e| format!("{arch}: {e}"))?;
         let opts = ExtractOptions {
             dest_dir: dest_dir.clone(),
             password: password.clone(),
@@ -100,7 +98,7 @@ fn run_decompress(args: &[String]) -> Result<i32, String> {
             to_stdout: false,
             filters: filters.clone(),
         };
-        extract_archive(&bytes, Some(arch), &opts)?;
+        extract_archive_file(Path::new(arch), &opts)?;
     }
     Ok(0)
 }
@@ -183,8 +181,8 @@ fn run_list(args: &[String]) -> Result<i32, String> {
     }
 
     let path = archive_path.ok_or_else(|| "missing archive path".to_string())?;
-    let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    let (fmt, entries) = list_archive(&bytes, Some(&path), password.as_deref(), encoding.as_deref())?;
+    let (fmt, entries) =
+        list_archive_file(Path::new(&path), password.as_deref(), encoding.as_deref())?;
     let style = if json {
         ListStyle::Json {
             include_archive: true,
@@ -218,14 +216,13 @@ fn run_cat(args: &[String]) -> Result<i32, String> {
     if positional.len() != 2 {
         return Err("Usage: ouch cat <archive> <member> [-p <pwd>] [-e <encoding>]".to_string());
     }
-    let bytes = fs::read(&positional[0]).map_err(|e| format!("{}: {e}", positional[0]))?;
-    let data = cat_member(
-        &bytes,
-        Some(&positional[0]),
+    let mut stdout = BufWriter::with_capacity(COPY_BUF_SIZE, io::stdout().lock());
+    cat_member_file(
+        Path::new(&positional[0]),
         &positional[1],
         password.as_deref(),
         encoding.as_deref(),
+        &mut stdout,
     )?;
-    write_to_stdout(&data)?;
     Ok(0)
 }

@@ -80,15 +80,18 @@ impl Default for EngineOptions {
 #[derive(Clone)]
 pub struct ExecAbortHandle {
     aborted: Arc<AtomicBool>,
-    notify: Arc<tokio::sync::Notify>,
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+    rx: tokio::sync::watch::Receiver<bool>,
     engine: Engine,
 }
 
 impl ExecAbortHandle {
     pub(crate) fn new(engine: Engine) -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
         Self {
             aborted: Arc::new(AtomicBool::new(false)),
-            notify: Arc::new(tokio::sync::Notify::new()),
+            tx: Arc::new(tx),
+            rx,
             engine,
         }
     }
@@ -96,7 +99,7 @@ impl ExecAbortHandle {
     pub fn abort(&self) {
         if !self.aborted.swap(true, Ordering::SeqCst) {
             self.engine.increment_epoch();
-            self.notify.notify_waiters();
+            let _ = self.tx.send(true);
         }
     }
 
@@ -104,15 +107,16 @@ impl ExecAbortHandle {
         self.aborted.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.aborted)
+    }
+
     async fn cancelled(&self) {
         if self.is_aborted() {
             return;
         }
-        let notified = self.notify.notified();
-        if self.is_aborted() {
-            return;
-        }
-        notified.await;
+        let mut rx = self.rx.clone();
+        let _ = rx.wait_for(|&aborted| aborted).await;
     }
 }
 
@@ -561,6 +565,11 @@ impl NanocellEngine {
             .timeout_ms
             .filter(|&ms| ms > 0)
             .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let abort_flag = opts
+            .abort_handle
+            .as_ref()
+            .map(ExecAbortHandle::flag)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
         let (mut store, open_counter, peak_counter) = build_brush_store(
             &self.engine,
@@ -582,6 +591,7 @@ impl NanocellEngine {
                 max_output_bytes: opts.max_output_bytes,
                 memory_limit_bytes: mem_limit,
                 deadline,
+                abort_flag,
             },
         );
 
@@ -861,5 +871,28 @@ mod shebang_tests {
         let wrapped = wrap_shebang_script("#!/usr/bin/env python3\nprint('NANOCELL_SHEBANG_EOF')")
             .expect("should wrap python3 shebang");
         assert!(wrapped.contains("NANOCELL_SHEBANG_EOF_X"));
+    }
+
+    #[tokio::test]
+    async fn exec_abort_handle_wakes_without_lost_wakeup() {
+        let mut config = Config::new();
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config).expect("create engine");
+
+        // 1. Pre-aborted handle resolves immediately without blocking.
+        let pre = ExecAbortHandle::new(engine.clone());
+        pre.abort();
+        assert!(pre.is_aborted());
+        tokio::time::timeout(Duration::from_millis(200), pre.cancelled())
+            .await
+            .expect("pre-aborted cancelled() should resolve immediately");
+
+        // 2. Concurrent abort wakes an already-created (not yet polled) future.
+        let handle = ExecAbortHandle::new(engine);
+        let fut = handle.cancelled();
+        handle.abort();
+        tokio::time::timeout(Duration::from_millis(200), fut)
+            .await
+            .expect("cancelled() created before abort() must not miss wakeup");
     }
 }

@@ -5,8 +5,8 @@ use nanocell_vfs::FileType;
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::builtins::{
-    BuiltinErr, BuiltinResult, drain_stdin_once, finish_builtin_result, lexopt_os, lexopt_str,
-    resolve_path, try_read_pipe_source,
+    BuiltinErr, BuiltinResult, VfsChunkReader, drain_stdin_once, finish_builtin_result, lexopt_os,
+    lexopt_str, resolve_path, try_read_pipe_source,
 };
 use super::fs::{glob_match_single as glob_match, join_child_path, read_sorted_dir};
 use crate::pipes::BytePipe;
@@ -535,7 +535,8 @@ fn search_buffer(
 
     // Standard output mode (with optional -o, -n, -b, -A/-B/-C, -m)
     let has_context = opts.before_context > 0 || opts.after_context > 0;
-    let mut before_buf: VecDeque<(usize, usize, &[u8])> = VecDeque::with_capacity(opts.before_context);
+    let mut before_buf: VecDeque<(usize, usize, &[u8])> =
+        VecDeque::with_capacity(opts.before_context.min(4096));
     let mut after_remaining: usize = 0;
     let mut last_printed_line: Option<usize> = None;
     let mut match_count: usize = 0;
@@ -605,8 +606,16 @@ fn search_buffer(
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamSearchOutcome {
+    Continue,
+    QuitZero,
+    BrokenPipe,
+    Cancelled,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn search_vfs_file(
+async fn search_vfs_file(
     ctx: &ChildRunContext,
     vfs_path: &str,
     display_name: &str,
@@ -616,19 +625,308 @@ fn search_vfs_file(
     state: &mut SearchState,
     out_buf: &mut Vec<u8>,
     err_buf: &mut Vec<u8>,
-) -> bool {
-    let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(vfs_path));
-    match read_res {
-        Ok(data) => search_buffer(&data, display_name, re, opts, show_filename, state, out_buf),
+    stdout_pipe: &BytePipe,
+) -> StreamSearchOutcome {
+    let mut reader = match VfsChunkReader::open(ctx, vfs_path, 0, None) {
+        Ok(r) => r,
         Err(e) => {
             state.had_error = true;
             if !opts.no_messages {
                 err_buf
                     .extend_from_slice(format!("grep: {display_name}: {}\n", e.message).as_bytes());
             }
-            false
+            return StreamSearchOutcome::Continue;
+        }
+    };
+
+    let emit_filename = |out: &mut Vec<u8>| {
+        out.extend_from_slice(display_name.as_bytes());
+        out.push(if opts.null_after_filename { 0 } else { b'\n' });
+    };
+    let emit_count = |out: &mut Vec<u8>, count: usize| {
+        write_prefix(
+            out,
+            display_name,
+            show_filename,
+            None,
+            None,
+            b':',
+            opts.null_after_filename,
+        );
+        out.extend_from_slice(count.to_string().as_bytes());
+        out.push(b'\n');
+    };
+    let emit_line = |out: &mut Vec<u8>,
+                     state: &mut SearchState,
+                     line_no: usize,
+                     byte_off: usize,
+                     sep: u8,
+                     content: &[u8]| {
+        write_prefix(
+            out,
+            display_name,
+            show_filename,
+            opts.line_number.then_some(line_no),
+            opts.byte_offset.then_some(byte_off),
+            sep,
+            opts.null_after_filename,
+        );
+        out.extend_from_slice(content);
+        out.push(b'\n');
+        state.printed_any_line = true;
+    };
+
+    let mut buf = [0u8; 64 * 1024];
+    let first_n = match reader.read_chunk(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            state.had_error = true;
+            if !opts.no_messages {
+                err_buf
+                    .extend_from_slice(format!("grep: {display_name}: {}\n", e.message).as_bytes());
+            }
+            return StreamSearchOutcome::Continue;
+        }
+    };
+
+    let binary = opts.max_count != Some(0)
+        && opts.binary_mode != BinaryMode::Text
+        && is_probably_binary(&buf[..first_n]);
+    if opts.max_count == Some(0) || (binary && opts.binary_mode == BinaryMode::WithoutMatch) {
+        if opts.files_without_match {
+            emit_filename(out_buf);
+        } else if opts.count_only {
+            emit_count(out_buf, 0);
+        }
+        return StreamSearchOutcome::Continue;
+    }
+
+    let fast_mode =
+        opts.quiet || opts.files_with_matches || opts.files_without_match || opts.count_only;
+    let has_context = !fast_mode && (opts.before_context > 0 || opts.after_context > 0);
+    let mut before_buf: VecDeque<(usize, usize, Vec<u8>)> = if !fast_mode && opts.before_context > 0
+    {
+        VecDeque::with_capacity(opts.before_context.min(4096))
+    } else {
+        VecDeque::new()
+    };
+    let mut after_remaining: usize = 0;
+    let mut last_printed_line: Option<usize> = None;
+    let mut match_count: usize = 0;
+    let mut line_no: usize = 0;
+    let mut byte_off: usize = 0;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut first_chunk = Some(first_n);
+    let mut stop_file = false;
+
+    loop {
+        if ctx.is_cancelled() {
+            return StreamSearchOutcome::Cancelled;
+        }
+        if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+            return StreamSearchOutcome::BrokenPipe;
+        }
+        let n = match first_chunk.take() {
+            Some(n) => n,
+            None => match reader.read_chunk(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    state.had_error = true;
+                    if !opts.no_messages {
+                        err_buf.extend_from_slice(
+                            format!("grep: {display_name}: {}\n", e.message).as_bytes(),
+                        );
+                    }
+                    return StreamSearchOutcome::Continue;
+                }
+            },
+        };
+        if n > 0 {
+            pending.extend_from_slice(&buf[..n]);
+        }
+
+        let mut consumed = 0usize;
+        while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
+            let line = &pending[consumed..consumed + rel];
+            let line_byte_off = byte_off;
+            line_no += 1;
+            byte_off += rel + 1;
+            consumed += rel + 1;
+
+            if fast_mode {
+                if line_matches(re, line, opts) {
+                    match_count += 1;
+                    if opts.quiet {
+                        state.any_matched = true;
+                        return StreamSearchOutcome::QuitZero;
+                    }
+                    if opts.files_with_matches || opts.files_without_match {
+                        stop_file = true;
+                        break;
+                    }
+                    if let Some(max) = opts.max_count
+                        && match_count >= max
+                    {
+                        stop_file = true;
+                        break;
+                    }
+                }
+            } else {
+                let is_match = line_matches(re, line, opts);
+                if is_match {
+                    match_count += 1;
+                    state.any_matched = true;
+                    if binary {
+                        out_buf.extend_from_slice(
+                            format!("grep: {display_name}: binary file matches\n").as_bytes(),
+                        );
+                        state.printed_any_line = true;
+                        stop_file = true;
+                        break;
+                    }
+                    if has_context && !opts.no_group_separator && state.printed_any_line {
+                        let first_to_print =
+                            before_buf.front().map(|(ln, _, _)| *ln).unwrap_or(line_no);
+                        let contiguous =
+                            last_printed_line.is_some_and(|prev| first_to_print <= prev + 1);
+                        if !contiguous {
+                            out_buf.extend_from_slice(b"--\n");
+                        }
+                    }
+                    while let Some((ctx_no, ctx_off, ctx_line)) = before_buf.pop_front() {
+                        if last_printed_line.is_some_and(|prev| ctx_no <= prev) {
+                            continue;
+                        }
+                        emit_line(out_buf, state, ctx_no, ctx_off, b'-', &ctx_line);
+                        last_printed_line = Some(ctx_no);
+                    }
+                    if opts.only_matching && !opts.invert_match {
+                        for (ms, me) in line_only_matches(re, line, opts) {
+                            emit_line(
+                                out_buf,
+                                state,
+                                line_no,
+                                line_byte_off + ms,
+                                b':',
+                                &line[ms..me],
+                            );
+                        }
+                    } else {
+                        emit_line(out_buf, state, line_no, line_byte_off, b':', line);
+                    }
+                    last_printed_line = Some(line_no);
+                    after_remaining = opts.after_context;
+                    if let Some(max) = opts.max_count
+                        && match_count >= max
+                    {
+                        stop_file = true;
+                        break;
+                    }
+                } else if after_remaining > 0 {
+                    after_remaining -= 1;
+                    emit_line(out_buf, state, line_no, line_byte_off, b'-', line);
+                    last_printed_line = Some(line_no);
+                } else if opts.before_context > 0 {
+                    if before_buf.len() == opts.before_context {
+                        before_buf.pop_front();
+                    }
+                    before_buf.push_back((line_no, line_byte_off, line.to_vec()));
+                }
+            }
+        }
+        if consumed > 0 {
+            pending.drain(..consumed);
+        }
+        if out_buf.len() >= 32 * 1024 {
+            if !stdout_pipe.write_all_async(out_buf).await {
+                out_buf.clear();
+                return StreamSearchOutcome::BrokenPipe;
+            }
+            out_buf.clear();
+        }
+        if stop_file {
+            break;
+        }
+        if n == 0 {
+            if !pending.is_empty() {
+                let line = &pending[..];
+                let line_byte_off = byte_off;
+                line_no += 1;
+                if fast_mode {
+                    if line_matches(re, line, opts) {
+                        match_count += 1;
+                        if opts.quiet {
+                            state.any_matched = true;
+                            return StreamSearchOutcome::QuitZero;
+                        }
+                    }
+                } else {
+                    let is_match = line_matches(re, line, opts);
+                    if is_match {
+                        state.any_matched = true;
+                        if binary {
+                            out_buf.extend_from_slice(
+                                format!("grep: {display_name}: binary file matches\n").as_bytes(),
+                            );
+                            state.printed_any_line = true;
+                        } else {
+                            if has_context && !opts.no_group_separator && state.printed_any_line {
+                                let first_to_print =
+                                    before_buf.front().map(|(ln, _, _)| *ln).unwrap_or(line_no);
+                                let contiguous = last_printed_line
+                                    .is_some_and(|prev| first_to_print <= prev + 1);
+                                if !contiguous {
+                                    out_buf.extend_from_slice(b"--\n");
+                                }
+                            }
+                            while let Some((ctx_no, ctx_off, ctx_line)) = before_buf.pop_front() {
+                                if last_printed_line.is_some_and(|prev| ctx_no <= prev) {
+                                    continue;
+                                }
+                                emit_line(out_buf, state, ctx_no, ctx_off, b'-', &ctx_line);
+                                last_printed_line = Some(ctx_no);
+                            }
+                            if opts.only_matching && !opts.invert_match {
+                                for (ms, me) in line_only_matches(re, line, opts) {
+                                    emit_line(
+                                        out_buf,
+                                        state,
+                                        line_no,
+                                        line_byte_off + ms,
+                                        b':',
+                                        &line[ms..me],
+                                    );
+                                }
+                            } else {
+                                emit_line(out_buf, state, line_no, line_byte_off, b':', line);
+                            }
+                        }
+                    } else if after_remaining > 0 {
+                        emit_line(out_buf, state, line_no, line_byte_off, b'-', line);
+                    }
+                }
+            }
+            break;
         }
     }
+
+    if fast_mode {
+        if match_count > 0 {
+            state.any_matched = true;
+        }
+        if opts.files_with_matches {
+            if match_count > 0 {
+                emit_filename(out_buf);
+            }
+        } else if opts.files_without_match {
+            if match_count == 0 {
+                emit_filename(out_buf);
+            }
+        } else if opts.count_only {
+            emit_count(out_buf, match_count);
+        }
+    }
+    StreamSearchOutcome::Continue
 }
 
 /// Engine-native GNU-compatible `grep` running directly on the VFS (0 Wasm instantiation overhead).
@@ -751,13 +1049,179 @@ async fn run_grep_inner(
     let mut err_buf: Vec<u8> = Vec::new();
 
     for op in &opts.operands {
-        if let Some(dl) = ctx.deadline
-            && std::time::Instant::now() >= dl
-        {
-            return Ok(124);
+        if ctx.is_cancelled() {
+            return Ok(if ctx.abort_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                130
+            } else {
+                124
+            });
+        }
+        if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+            return Ok(141);
         }
 
         if op == "-" {
+            if !stdin_consumed
+                && opts.before_context == 0
+                && opts.after_context == 0
+                && !opts.files_without_match
+                && !opts.count_only
+                && opts.binary_mode != BinaryMode::WithoutMatch
+            {
+                stdin_consumed = true;
+                let mut buf = [0u8; 64 * 1024];
+                let mut pending: Vec<u8> = Vec::new();
+                let mut line_no = 0usize;
+                let mut byte_off = 0usize;
+                let mut match_count = 0usize;
+                let mut broken_pipe = false;
+                loop {
+                    if ctx.is_cancelled() {
+                        return Ok(if ctx.abort_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            130
+                        } else {
+                            124
+                        });
+                    }
+                    if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                        broken_pipe = true;
+                        break;
+                    }
+                    let res =
+                        std::future::poll_fn(|cx| stdin_pipe.poll_read_slice(cx, &mut buf)).await;
+                    let n = match res {
+                        Ok(0) | Err(_) => 0,
+                        Ok(n) => n,
+                    };
+                    if n > 0 {
+                        pending.extend_from_slice(&buf[..n]);
+                    }
+                    let mut consumed = 0usize;
+                    while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
+                        let line = &pending[consumed..consumed + rel];
+                        let line_byte_off = byte_off;
+                        line_no += 1;
+                        byte_off += rel + 1;
+                        consumed += rel + 1;
+
+                        if opts.max_count == Some(0) {
+                            continue;
+                        }
+                        if line_matches(regex.as_ref(), line, &opts) {
+                            match_count += 1;
+                            state.any_matched = true;
+                            if opts.quiet {
+                                return Ok(0);
+                            }
+                            if opts.files_with_matches {
+                                out_buf.extend_from_slice(stdin_label.as_bytes());
+                                out_buf.push(if opts.null_after_filename { 0 } else { b'\n' });
+                                let _ = stdout_pipe.write_all_async(&out_buf).await;
+                                out_buf.clear();
+                                return Ok(0);
+                            }
+                            if opts.only_matching && !opts.invert_match {
+                                for (ms, me) in line_only_matches(regex.as_ref(), line, &opts) {
+                                    write_prefix(
+                                        &mut out_buf,
+                                        stdin_label,
+                                        show_filename,
+                                        opts.line_number.then_some(line_no),
+                                        opts.byte_offset.then_some(line_byte_off + ms),
+                                        b':',
+                                        opts.null_after_filename,
+                                    );
+                                    out_buf.extend_from_slice(&line[ms..me]);
+                                    out_buf.push(b'\n');
+                                }
+                            } else {
+                                write_prefix(
+                                    &mut out_buf,
+                                    stdin_label,
+                                    show_filename,
+                                    opts.line_number.then_some(line_no),
+                                    opts.byte_offset.then_some(line_byte_off),
+                                    b':',
+                                    opts.null_after_filename,
+                                );
+                                out_buf.extend_from_slice(line);
+                                out_buf.push(b'\n');
+                            }
+                            state.printed_any_line = true;
+                            if let Some(max) = opts.max_count
+                                && match_count >= max
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    if consumed > 0 {
+                        pending.drain(..consumed);
+                    }
+                    if !out_buf.is_empty() {
+                        if !stdout_pipe.write_all_async(&out_buf).await {
+                            broken_pipe = true;
+                            out_buf.clear();
+                            break;
+                        }
+                        out_buf.clear();
+                    }
+                    if let Some(max) = opts.max_count
+                        && match_count >= max
+                    {
+                        break;
+                    }
+                    if n == 0 {
+                        if !pending.is_empty() && opts.max_count != Some(0) {
+                            line_no += 1;
+                            if line_matches(regex.as_ref(), &pending, &opts) {
+                                state.any_matched = true;
+                                if opts.quiet {
+                                    return Ok(0);
+                                }
+                                if opts.files_with_matches {
+                                    out_buf.extend_from_slice(stdin_label.as_bytes());
+                                    out_buf.push(if opts.null_after_filename { 0 } else { b'\n' });
+                                } else if opts.only_matching && !opts.invert_match {
+                                    for (ms, me) in
+                                        line_only_matches(regex.as_ref(), &pending, &opts)
+                                    {
+                                        write_prefix(
+                                            &mut out_buf,
+                                            stdin_label,
+                                            show_filename,
+                                            opts.line_number.then_some(line_no),
+                                            opts.byte_offset.then_some(byte_off + ms),
+                                            b':',
+                                            opts.null_after_filename,
+                                        );
+                                        out_buf.extend_from_slice(&pending[ms..me]);
+                                        out_buf.push(b'\n');
+                                    }
+                                } else {
+                                    write_prefix(
+                                        &mut out_buf,
+                                        stdin_label,
+                                        show_filename,
+                                        opts.line_number.then_some(line_no),
+                                        opts.byte_offset.then_some(byte_off),
+                                        b':',
+                                        opts.null_after_filename,
+                                    );
+                                    out_buf.extend_from_slice(&pending);
+                                    out_buf.push(b'\n');
+                                }
+                                state.printed_any_line = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if broken_pipe {
+                    return Ok(141);
+                }
+                continue;
+            }
             let data = drain_stdin_once(stdin_pipe, &mut stdin_consumed).await;
             if search_buffer(
                 &data,
@@ -818,10 +1282,12 @@ async fn run_grep_inner(
                     let mut visited_dirs: HashSet<String> = HashSet::new();
                     let mut stack: Vec<(String, String)> = vec![(full, op.clone())];
                     while let Some((dir_vfs, dir_disp)) = stack.pop() {
-                        if let Some(dl) = ctx.deadline
-                            && std::time::Instant::now() >= dl
-                        {
-                            return Ok(124);
+                        if ctx.is_cancelled() {
+                            return Ok(if ctx.abort_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                130
+                            } else {
+                                124
+                            });
                         }
                         let visit_key = if opts.dereference_recursive {
                             crate::lock_vfs(&ctx.vfs)
@@ -849,6 +1315,13 @@ async fn run_grep_inner(
                         // Push subdirectories in reverse so lexicographical order is preserved on LIFO stack.
                         let mut subdirs = Vec::new();
                         for entry in entries {
+                            if ctx.is_cancelled() {
+                                return Ok(if ctx.abort_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                    130
+                                } else {
+                                    124
+                                });
+                            }
                             let child_vfs = join_child_path(&dir_vfs, &entry.name);
                             let child_disp = join_child_path(&dir_disp, &entry.name);
                             let ftype = if entry.file_type == FileType::Symlink {
@@ -881,7 +1354,8 @@ async fn run_grep_inner(
                                 subdirs.push((child_vfs, child_disp));
                             } else if ftype == FileType::File
                                 && matches_file_filters(&entry.name, &opts)
-                                && search_vfs_file(
+                            {
+                                match search_vfs_file(
                                     ctx,
                                     &child_vfs,
                                     &child_disp,
@@ -891,9 +1365,30 @@ async fn run_grep_inner(
                                     &mut state,
                                     &mut out_buf,
                                     &mut err_buf,
+                                    stdout_pipe,
                                 )
-                            {
-                                return Ok(0);
+                                .await
+                                {
+                                    StreamSearchOutcome::QuitZero => return Ok(0),
+                                    StreamSearchOutcome::BrokenPipe => return Ok(141),
+                                    StreamSearchOutcome::Cancelled => {
+                                        return Ok(if ctx
+                                            .abort_flag
+                                            .load(std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            130
+                                        } else {
+                                            124
+                                        });
+                                    }
+                                    StreamSearchOutcome::Continue => {}
+                                }
+                                if !out_buf.is_empty() {
+                                    if !stdout_pipe.write_all_async(&out_buf).await {
+                                        return Ok(141);
+                                    }
+                                    out_buf.clear();
+                                }
                             }
                         }
                         for sub in subdirs.into_iter().rev() {
@@ -908,7 +1403,7 @@ async fn run_grep_inner(
                 {
                     continue;
                 }
-                if search_vfs_file(
+                match search_vfs_file(
                     ctx,
                     &full,
                     op,
@@ -918,8 +1413,26 @@ async fn run_grep_inner(
                     &mut state,
                     &mut out_buf,
                     &mut err_buf,
-                ) {
-                    return Ok(0);
+                    stdout_pipe,
+                )
+                .await
+                {
+                    StreamSearchOutcome::QuitZero => return Ok(0),
+                    StreamSearchOutcome::BrokenPipe => return Ok(141),
+                    StreamSearchOutcome::Cancelled => {
+                        return Ok(if ctx.abort_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            130
+                        } else {
+                            124
+                        });
+                    }
+                    StreamSearchOutcome::Continue => {}
+                }
+                if !out_buf.is_empty() {
+                    if !stdout_pipe.write_all_async(&out_buf).await {
+                        return Ok(141);
+                    }
+                    out_buf.clear();
                 }
             }
         }

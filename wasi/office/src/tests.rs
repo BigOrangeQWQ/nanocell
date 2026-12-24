@@ -323,7 +323,13 @@ fn email_eml_roundtrip_rfc2047_and_html_fallback() {
         "Please find attached.",
         &[("attach.txt".to_string(), b"attached-invoice-data\n".to_vec())],
     );
-    let parsed = crate::email::parse_email_bytes(&eml).unwrap();
+    let parsed_meta = crate::email::parse_email_bytes(&eml, false).unwrap();
+    assert_eq!(parsed_meta.attachments.len(), 1);
+    assert_eq!(parsed_meta.attachments[0].filename, "attach.txt");
+    assert_eq!(parsed_meta.attachments[0].size, b"attached-invoice-data\n".len());
+    assert!(parsed_meta.attachments[0].data.is_empty());
+
+    let parsed = crate::email::parse_email_bytes(&eml, true).unwrap();
     assert_eq!(parsed.format, "eml");
     assert_eq!(parsed.from, "Alice <alice@acme.com>");
     assert_eq!(parsed.to, "bob@acme.com");
@@ -346,7 +352,7 @@ fn email_eml_roundtrip_rfc2047_and_html_fallback() {
         "\r\n",
         "<h1>Report</h1><p>Hello <b>Bob</b></p>\r\n",
     );
-    let parsed2 = crate::email::parse_email_bytes(raw_html_eml.as_bytes()).unwrap();
+    let parsed2 = crate::email::parse_email_bytes(raw_html_eml.as_bytes(), false).unwrap();
     assert_eq!(parsed2.subject, "测试邮件");
     assert!(parsed2.from.contains("张三"));
     assert!(parsed2.text_body.contains("# Report"));
@@ -487,4 +493,58 @@ fn excel_merge_rows_and_sheets() {
     let (merged_sheets, sheet_cnt) = crate::excel::merge_workbooks(&[a, b], "sheets", None).unwrap();
     assert_eq!(sheet_cnt, 2);
     assert_eq!(inspect_workbook(&merged_sheets, "xlsx").unwrap().sheet_count, 2);
+}
+
+#[cfg(feature = "img")]
+#[test]
+fn img2pdf_embeds_jpeg_directly_with_dctdecode() {
+    let png = crate::img::generate_qr_png("https://nanocell.dev", 64).unwrap();
+    let jpg = crate::img::convert_image_bytes(&png, "out.jpg", 85).unwrap();
+    let pdf = crate::img::images_to_pdf_bytes(&[jpg.clone()]).unwrap();
+    let doc = Document::load_mem(&pdf).unwrap();
+    assert_eq!(doc.get_pages().len(), 1);
+    let first_page = *doc.get_pages().values().next().unwrap();
+    let imgs = doc.get_page_images(first_page).unwrap();
+    assert_eq!(imgs.len(), 1);
+    assert_eq!(
+        imgs[0].filters.as_deref().and_then(|f| f.first()).map(String::as_str),
+        Some("DCTDecode")
+    );
+    assert_eq!(imgs[0].content, jpg.as_slice());
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn render_pdf_streaming_and_direct_jpeg_encoding() {
+    let pdf_bytes = create_pdf_from_text("# Hello Render\n\nPage one content.", Some("Render Test")).unwrap();
+    let mut opts = crate::render::PdfRenderOptions::default();
+    opts.dpi_x = 72.0;
+    opts.dpi_y = 72.0;
+    opts.format = crate::render::PdfOutputFormat::Jpeg;
+
+    let mut pages_seen = 0usize;
+    crate::render::render_pdf_with_callback(
+        pdf_bytes,
+        None,
+        Some(1),
+        &opts,
+        |total, page_num, w, h, bytes| {
+            assert_eq!(total, 1);
+            assert_eq!(page_num, 1);
+            assert!(w > 0 && h > 0);
+            assert!(bytes.starts_with(&[0xFF, 0xD8]));
+            pages_seen += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(pages_seen, 1);
+}
+
+#[cfg(feature = "svg-raster")]
+#[test]
+fn svg_raster_zero_copy_fontdb_renders_text() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><text x="10" y="25" font-size="16">Hello</text></svg>"#;
+    let png = crate::svg_raster::rasterize_svg_to_png(svg, &crate::svg_raster::SvgRasterOptions::default()).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 }

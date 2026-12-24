@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::process;
 use std::str::FromStr;
@@ -206,36 +206,134 @@ pub fn read_all_inputs(paths: &[String]) -> Result<Vec<Vec<u8>>, String> {
     paths.iter().map(|p| read_input_bytes(p)).collect()
 }
 
+/// Guardrail ceiling for standalone & OOXML archive decompression (256 MiB).
+pub const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Streaming reader wrapper that aborts with an `InvalidData` error if more than `max_bytes`
+/// are read from `inner`. Allows streaming XML/media directly from compressed entries without
+/// buffering the entire payload in memory while still enforcing decompression limits.
+pub struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    max_bytes: u64,
+    label: String,
+}
+
+impl<R: Read> BoundedReader<R> {
+    pub fn new(inner: R, max_bytes: u64, label: &str) -> Self {
+        Self {
+            inner,
+            remaining: max_bytes,
+            max_bytes,
+            label: label.to_string(),
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            let n = self.inner.read(&mut probe)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}: decompressed data exceeds maximum allowed size ({} bytes)",
+                    self.label, self.max_bytes
+                ),
+            ));
+        }
+        let allowed = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..allowed])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Counting `Write` wrapper that tracks exact bytes written while streaming to disk or stdout.
+pub struct CountingWriter<W> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: Write> CountingWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self { inner, written: 0 }
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.written
+    }
+
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Create parent directories for `path` (if any) and open a buffered `File` for writing.
+pub fn create_buffered_file(path: &str) -> Result<BufWriter<fs::File>, String> {
+    if let Some(parent) = Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+    }
+    let file = fs::File::create(path).map_err(|e| format!("failed to create '{path}': {e}"))?;
+    Ok(BufWriter::new(file))
+}
+
+/// Read at most `max_bytes` from `reader`, returning an error if the stream exceeds the cap.
+pub fn read_bounded<R: Read>(reader: R, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{label}: {e}"))?;
+    if out.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label}: decompressed data exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(out)
+}
+
 /// Transparently decompress standalone zstd / bzip2 / gzip frames while leaving
 /// ZIP/OOXML (`PK..`), OLE2 (`D0 CF 11 E0`), and PDF (`%PDF-`) bytes untouched.
 pub fn maybe_decompress(data: Vec<u8>) -> Result<Vec<u8>, String> {
     // Zstandard frame magic: 28 B5 2F FD
     if data.len() >= 4 && data[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(Cursor::new(&data))
+        let decoder = ruzstd::decoding::StreamingDecoder::new(Cursor::new(&data))
             .map_err(|e| format!("zstd decode init failed: {e}"))?;
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| format!("zstd decode failed: {e}"))?;
-        return Ok(out);
+        return read_bounded(decoder, MAX_DECOMPRESSED_BYTES, "zstd decode failed");
     }
     // Bzip2 magic: "BZh" + '1'..='9'
     if data.len() >= 4 && &data[..3] == b"BZh" && (b'1'..=b'9').contains(&data[3]) {
-        let mut decoder = bzip2::read::BzDecoder::new(Cursor::new(&data));
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| format!("bzip2 decode failed: {e}"))?;
-        return Ok(out);
+        let decoder = bzip2::read::BzDecoder::new(Cursor::new(&data));
+        return read_bounded(decoder, MAX_DECOMPRESSED_BYTES, "bzip2 decode failed");
     }
     // Gzip magic: 1F 8B 08
     if data.len() >= 3 && data[..3] == [0x1F, 0x8B, 0x08] {
-        let mut decoder = flate2::read::GzDecoder::new(Cursor::new(&data));
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| format!("gzip decode failed: {e}"))?;
-        return Ok(out);
+        let decoder = flate2::read::GzDecoder::new(Cursor::new(&data));
+        return read_bounded(decoder, MAX_DECOMPRESSED_BYTES, "gzip decode failed");
     }
     Ok(data)
 }
@@ -591,16 +689,69 @@ pub fn add_pdf_page(
     lopdf::Object::Reference(page_id)
 }
 
-/// Finalize a newly created PDF (`Pages` + `Catalog` + optional `/Info`) and serialize to bytes.
+/// Parse JPEG SOF header to extract `(width, height, color_components)` without decoding pixels.
 #[cfg(any(feature = "pdf", feature = "img"))]
-pub fn finalize_pdf_document(
+pub(crate) fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32, u8)> {
+    let mut i = 2usize;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+            let comps = bytes[i + 9];
+            return Some((w, h, comps));
+        }
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        if i + 4 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        i += 2 + seg_len;
+    }
+    None
+}
+
+/// Stream a `lopdf::Document` directly to a file path (via `BufWriter<File>`) or stdout (`"-"`),
+/// avoiding serializing the entire PDF into an intermediate `Vec<u8>`.
+#[cfg(any(feature = "pdf", feature = "img"))]
+pub fn save_pdf_to_path(doc: &mut lopdf::Document, out_path: &str) -> Result<u64, String> {
+    if out_path == "-" {
+        let stdout = io::stdout();
+        let mut wtr = CountingWriter::new(BufWriter::new(stdout.lock()));
+        doc.save_to(&mut wtr)
+            .map_err(|e| format!("failed to serialize PDF: {e}"))?;
+        let _ = wtr.flush();
+        Ok(wtr.bytes_written())
+    } else {
+        let mut wtr = CountingWriter::new(create_buffered_file(out_path)?);
+        doc.save_to(&mut wtr)
+            .map_err(|e| format!("failed to serialize PDF to '{out_path}': {e}"))?;
+        wtr.flush()
+            .map_err(|e| format!("failed to flush '{out_path}': {e}"))?;
+        Ok(wtr.bytes_written())
+    }
+}
+
+/// Finalize a newly created PDF's `Pages`, `Catalog`, optional `/Info`, and optional compression.
+#[cfg(any(feature = "pdf", feature = "img"))]
+pub fn finalize_pdf_document_in_place(
     doc: &mut lopdf::Document,
     pages_id: lopdf::ObjectId,
     page_ids: Vec<lopdf::Object>,
     title: Option<&str>,
     with_info: bool,
     compress: bool,
-) -> Result<Vec<u8>, String> {
+) {
     let count = page_ids.len() as i64;
     doc.objects.insert(
         pages_id,
@@ -626,10 +777,38 @@ pub fn finalize_pdf_document(
     if compress {
         doc.compress();
     }
+}
+
+/// Finalize a newly created PDF (`Pages` + `Catalog` + optional `/Info`) and serialize to bytes.
+#[cfg(any(feature = "pdf", feature = "img"))]
+pub fn finalize_pdf_document(
+    doc: &mut lopdf::Document,
+    pages_id: lopdf::ObjectId,
+    page_ids: Vec<lopdf::Object>,
+    title: Option<&str>,
+    with_info: bool,
+    compress: bool,
+) -> Result<Vec<u8>, String> {
+    finalize_pdf_document_in_place(doc, pages_id, page_ids, title, with_info, compress);
     let mut out = Vec::new();
     doc.save_to(&mut out)
         .map_err(|e| format!("failed to serialize PDF: {e}"))?;
     Ok(out)
+}
+
+/// Finalize a newly created PDF and stream it directly to `out_path` (or stdout if `"-"`).
+#[cfg(any(feature = "pdf", feature = "img"))]
+pub fn finalize_pdf_to_path(
+    doc: &mut lopdf::Document,
+    pages_id: lopdf::ObjectId,
+    page_ids: Vec<lopdf::Object>,
+    title: Option<&str>,
+    with_info: bool,
+    compress: bool,
+    out_path: &str,
+) -> Result<u64, String> {
+    finalize_pdf_document_in_place(doc, pages_id, page_ids, title, with_info, compress);
+    save_pdf_to_path(doc, out_path)
 }
 
 /// Decode a `quick_xml` attribute value to a UTF-8 `String` with XML entities unescaped.
@@ -675,6 +854,7 @@ pub fn xml_event_text(ev: &quick_xml::events::Event<'_>) -> Option<String> {
 }
 
 /// Extract embedded media files from a ZIP archive matching `prefix` into `out_dir`.
+/// Streams each entry via bounded `io::copy` to `BufWriter<File>` to avoid unbounded RAM spikes.
 /// Returns sorted list of written filenames relative to `out_dir`.
 #[cfg(any(feature = "excel", feature = "docx", feature = "pptx", feature = "docconv"))]
 pub fn extract_zip_media(
@@ -687,8 +867,9 @@ pub fn extract_zip_media(
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create media directory '{out_dir}': {e}"))?;
     let mut extracted = Vec::new();
+    let mut total_bytes: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("failed to read archive entry {i}: {e}"))?;
         let name = entry.name().map(|c| c.into_owned()).unwrap_or_default();
@@ -700,13 +881,24 @@ pub fn extract_zip_media(
             .and_then(|s| s.to_str())
             .unwrap_or("media.bin")
             .to_string();
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("failed to read media '{name}': {e}"))?;
         let dest = Path::new(out_dir).join(&file_name);
-        fs::write(&dest, &buf)
+        let remaining = MAX_DECOMPRESSED_BYTES.saturating_sub(total_bytes);
+        let mut reader = BoundedReader::new(entry, remaining, &name);
+        let file = fs::File::create(&dest)
             .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
+        let mut writer = BufWriter::new(file);
+        let copied = match io::copy(&mut reader, &mut writer) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(writer);
+                let _ = fs::remove_file(&dest);
+                return Err(format!("failed to read media '{name}': {e}"));
+            }
+        };
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush '{}': {e}", dest.display()))?;
+        total_bytes = total_bytes.saturating_add(copied);
         extracted.push(file_name);
     }
     extracted.sort();

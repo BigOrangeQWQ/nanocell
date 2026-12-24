@@ -1,14 +1,14 @@
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 
 use lexopt::prelude::*;
 
 use crate::common::{
-    ArchiveFormat, ExtractOptions, ListStyle, StreamKind, collect_input_paths,
-    detect_archive_format, detect_format_by_extension, detect_stream_magic, extract_archive,
-    extract_tar_stream, list_archive, list_tar_stream, next_str, print_listing,
-    write_output_file_or_stdout, write_tar_stream,
+    ArchiveFormat, COPY_BUF_SIZE, ExtractOptions, ListStyle, StreamKind, collect_input_paths,
+    detect_format_by_extension, detect_stream_magic, ensure_parent_dir, extract_archive_bytes,
+    extract_archive_file, extract_tar_reader, is_7z_magic, is_zip_magic, list_archive_bytes,
+    list_archive_file, list_tar_reader, next_str, peek_head, print_listing, write_tar_to_writer,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,55 +131,71 @@ fn infer_create_stream_kind(opts: &TarOptions) -> StreamKind {
     })
 }
 
-fn read_raw_input(opts: &TarOptions) -> Result<Vec<u8>, String> {
-    let mut raw = Vec::new();
-    match opts.file.as_deref() {
-        None | Some("-") => {
-            io::stdin().read_to_end(&mut raw).map_err(|e| e.to_string())?;
-        }
-        Some(path) => {
-            let f = File::open(path).map_err(|e| format!("{path}: Cannot open: {e}"))?;
-            BufReader::new(f)
-                .read_to_end(&mut raw)
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(raw)
-}
-
 fn do_create(opts: &TarOptions) -> Result<i32, String> {
     if opts.items.is_empty() {
         return Err("cowardly refusing to create an empty archive".to_string());
     }
     let collected = collect_input_paths(&opts.items, &opts.excludes)?;
     let kind = infer_create_stream_kind(opts);
-    let final_bytes = write_tar_stream(&collected, kind, None, opts.verbose)?;
-    write_output_file_or_stdout(opts.file.as_deref(), &final_bytes)?;
+    match opts.file.as_deref() {
+        None | Some("-") => {
+            let stdout = BufWriter::with_capacity(COPY_BUF_SIZE, io::stdout().lock());
+            write_tar_to_writer(stdout, &collected, kind, None, opts.verbose, true)?;
+        }
+        Some(path) => {
+            ensure_parent_dir(Path::new(path))?;
+            let file = File::create(path).map_err(|e| format!("{path}: {e}"))?;
+            let writer = BufWriter::with_capacity(COPY_BUF_SIZE, file);
+            write_tar_to_writer(writer, &collected, kind, None, opts.verbose, false)?;
+        }
+    }
     Ok(0)
 }
 
 fn do_list(opts: &TarOptions) -> Result<i32, String> {
-    let raw = read_raw_input(opts)?;
-    let fmt = detect_archive_format(&raw, opts.file.as_deref());
     // bsdtar-style support: allow `tar -tf foo.zip` / `foo.7z` in addition to tar.*
-    let (resolved_fmt, entries) = if matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
-        list_archive(&raw, opts.file.as_deref(), None, None)?
-    } else {
-        let kind = opts
-            .compression
-            .unwrap_or_else(|| detect_stream_magic(&raw));
-        (
-            ArchiveFormat::from_stream(kind, true),
-            list_tar_stream(&raw, kind, None)?,
-        )
+    let (resolved_fmt, entries) = match opts.file.as_deref() {
+        Some(path) if path != "-" => {
+            let file = File::open(path).map_err(|e| format!("{path}: Cannot open: {e}"))?;
+            let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, file);
+            let head = peek_head(&mut reader, 512)?;
+            if is_zip_magic(&head) || is_7z_magic(&head) {
+                drop(reader);
+                list_archive_file(Path::new(path), None, None)?
+            } else {
+                let kind = opts
+                    .compression
+                    .unwrap_or_else(|| detect_stream_magic(&head));
+                let chained = Cursor::new(head).chain(reader);
+                (
+                    ArchiveFormat::from_stream(kind, true),
+                    list_tar_reader(chained, kind, None)?,
+                )
+            }
+        }
+        _ => {
+            let mut stdin = BufReader::with_capacity(COPY_BUF_SIZE, io::stdin().lock());
+            let mut head = peek_head(&mut stdin, 512)?;
+            if is_zip_magic(&head) || is_7z_magic(&head) {
+                stdin.read_to_end(&mut head).map_err(|e| e.to_string())?;
+                list_archive_bytes(&head, None, None, None)?
+            } else {
+                let kind = opts
+                    .compression
+                    .unwrap_or_else(|| detect_stream_magic(&head));
+                let chained = Cursor::new(head).chain(stdin);
+                (
+                    ArchiveFormat::from_stream(kind, true),
+                    list_tar_reader(chained, kind, None)?,
+                )
+            }
+        }
     };
     print_listing(opts.file.as_deref(), resolved_fmt, &entries, ListStyle::Plain)?;
     Ok(0)
 }
 
 fn do_extract(opts: &TarOptions) -> Result<i32, String> {
-    let raw = read_raw_input(opts)?;
-    let fmt = detect_archive_format(&raw, opts.file.as_deref());
     let ex_opts = ExtractOptions {
         dest_dir: opts.base_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
         password: None,
@@ -192,13 +208,36 @@ fn do_extract(opts: &TarOptions) -> Result<i32, String> {
         filters: opts.items.iter().map(|(_, p)| p.clone()).collect(),
     };
     // bsdtar-style fallback: allow `tar -xf foo.zip` or `tar -xf foo.7z`
-    if !opts.to_stdout && matches!(fmt, Ok(ArchiveFormat::Zip | ArchiveFormat::SevenZ)) {
-        extract_archive(&raw, opts.file.as_deref(), &ex_opts)?;
-    } else {
-        let kind = opts
-            .compression
-            .unwrap_or_else(|| detect_stream_magic(&raw));
-        extract_tar_stream(&raw, kind, &ex_opts)?;
+    match opts.file.as_deref() {
+        Some(path) if path != "-" => {
+            let file = File::open(path).map_err(|e| format!("{path}: Cannot open: {e}"))?;
+            let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, file);
+            let head = peek_head(&mut reader, 512)?;
+            if !opts.to_stdout && (is_zip_magic(&head) || is_7z_magic(&head)) {
+                drop(reader);
+                extract_archive_file(Path::new(path), &ex_opts)?;
+            } else {
+                let kind = opts
+                    .compression
+                    .unwrap_or_else(|| detect_stream_magic(&head));
+                let chained = Cursor::new(head).chain(reader);
+                extract_tar_reader(chained, kind, &ex_opts)?;
+            }
+        }
+        _ => {
+            let mut stdin = BufReader::with_capacity(COPY_BUF_SIZE, io::stdin().lock());
+            let mut head = peek_head(&mut stdin, 512)?;
+            if !opts.to_stdout && (is_zip_magic(&head) || is_7z_magic(&head)) {
+                stdin.read_to_end(&mut head).map_err(|e| e.to_string())?;
+                extract_archive_bytes(&head, None, &ex_opts)?;
+            } else {
+                let kind = opts
+                    .compression
+                    .unwrap_or_else(|| detect_stream_magic(&head));
+                let chained = Cursor::new(head).chain(stdin);
+                extract_tar_reader(chained, kind, &ex_opts)?;
+            }
+        }
     }
     Ok(0)
 }

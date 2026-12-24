@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +9,7 @@ use crate::options::{parse_args, Config, DataPart, FailMode, HeaderAction, Outpu
 use crate::transport::{HttpRequest, HttpResponse, Transport};
 use crate::url::Url;
 use crate::util::{
-    basic_auth_header, decode_gzip_deflate, encode_multipart, follow_redirect, guess_mime,
+    basic_auth_header, encode_multipart, follow_redirect, guess_mime,
     percent_encode, unique_path, MultipartPart,
 };
 use crate::writeout::{render_to, WriteOutContext};
@@ -36,11 +36,11 @@ pub fn cli_main<T: Transport>(transport: T) -> i32 {
         }
     };
     if config.help {
-        print!("{}", help_text());
+        let _ = write!(io::stdout(), "{}", help_text());
         return 0;
     }
     if config.version {
-        print!("{}", version_text());
+        let _ = write!(io::stdout(), "{}", version_text());
         return 0;
     }
     if let Some(path) = &config.trace {
@@ -250,18 +250,25 @@ impl<T: Transport> Client<T> {
         if let Some(offset) = resume_from.filter(|offset| *offset > 0) {
             headers.set("Range", format!("bytes={offset}-"));
         }
-        let response = loop {
+        let initial_upload_size = body.len() as u64;
+        let mut response = loop {
+            let req_body = if self.config.location {
+                body.clone()
+            } else {
+                std::mem::take(&mut body)
+            };
             let request = HttpRequest {
                 method: method.clone(),
                 url: url.clone(),
                 headers: headers.clone(),
-                body: body.clone(),
+                body: req_body,
                 request_target: self.config.request_target.clone(),
                 allow_http09: self.config.allow_http09,
                 suppress_host: self.config.suppress_host,
                 version: self.config.http_version,
                 connect_timeout: self.config.connect_timeout,
                 max_time: self.config.max_time,
+                max_filesize: self.config.max_filesize,
             };
             self.trace_request(&request);
             self.verbose_request(&request, stderr);
@@ -329,11 +336,22 @@ impl<T: Transport> Client<T> {
             }
             break resp;
         };
-        let mut output_body = response.body.clone();
+        let mut output_body = std::mem::take(&mut response.body);
+        let decode_limit = self
+            .config
+            .max_filesize
+            .unwrap_or(crate::util::MAX_DECOMPRESSED_BODY_BYTES);
         if self.config.compressed && !self.config.head {
             if let Some(encoding) = response.headers.get("content-encoding") {
-                output_body = decode_body(&output_body, encoding)
-                    .map_err(|e| CurlError::BadEncoding(e.to_string()))?;
+                output_body = decode_body(output_body, encoding, decode_limit).map_err(|e| {
+                    if e.kind() == io::ErrorKind::FileTooLarge
+                        && let Some(limit) = self.config.max_filesize
+                    {
+                        CurlError::FileSize(limit)
+                    } else {
+                        CurlError::BadEncoding(e.to_string())
+                    }
+                })?;
             }
         }
         if let Some(limit) = self.config.max_filesize {
@@ -381,20 +399,21 @@ impl<T: Transport> Client<T> {
         let target = self.output_target(index);
         let mut filename_effective = String::new();
         if !(fail && self.config.fail == FailMode::Fail) {
-            let mut payload = Vec::new();
-            if (self.config.include || self.config.show_headers)
-                && response.http_version != "HTTP/0.9"
-            {
-                payload.extend_from_slice(&include_blocks);
-            }
-            if !self.config.head {
-                payload.extend_from_slice(&output_body);
-            }
+            let write_include = (self.config.include || self.config.show_headers)
+                && response.http_version != "HTTP/0.9";
+            let write_body = !self.config.head;
             match &target {
                 OutputTarget::Stdout => {
-                    stdout
-                        .write_all(&payload)
-                        .map_err(|e| CurlError::Write(e.to_string()))?;
+                    if write_include && !include_blocks.is_empty() {
+                        stdout
+                            .write_all(&include_blocks)
+                            .map_err(|e| CurlError::Write(e.to_string()))?;
+                    }
+                    if write_body && !output_body.is_empty() {
+                        stdout
+                            .write_all(&output_body)
+                            .map_err(|e| CurlError::Write(e.to_string()))?;
+                    }
                 }
                 OutputTarget::Null => {}
                 OutputTarget::File(_) | OutputTarget::RemoteName => {
@@ -407,7 +426,16 @@ impl<T: Transport> Client<T> {
                     if self.config.create_dirs {
                         ensure_parent_dirs(&path)?;
                     }
-                    write_file(&path, &payload)?;
+                    let mut file = fs::File::create(&path)
+                        .map_err(|e| CurlError::Write(format!("{}: {e}", path.display())))?;
+                    if write_include && !include_blocks.is_empty() {
+                        file.write_all(&include_blocks)
+                            .map_err(|e| CurlError::Write(format!("{}: {e}", path.display())))?;
+                    }
+                    if write_body && !output_body.is_empty() {
+                        file.write_all(&output_body)
+                            .map_err(|e| CurlError::Write(format!("{}: {e}", path.display())))?;
+                    }
                     filename_effective = path.display().to_string();
                 }
             }
@@ -427,7 +455,11 @@ impl<T: Transport> Client<T> {
             method: method.clone(),
             scheme: url.scheme().to_string(),
             size_download: output_body.len() as u64,
-            size_upload: body.len() as u64,
+            size_upload: if self.config.location {
+                body.len() as u64
+            } else {
+                initial_upload_size
+            },
             size_header: header_block.len() as u64,
             time_total: elapsed,
             num_redirects: redirects,
@@ -810,19 +842,22 @@ fn resolve_data(part: &DataPart) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_body(body: &[u8], encoding: &str) -> std::io::Result<Vec<u8>> {
-    if let Some(res) = decode_gzip_deflate(body, encoding) {
+fn decode_body(body: Vec<u8>, encoding: &str, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    if let Some(res) = crate::util::decode_gzip_deflate_bounded(&body, encoding, max_bytes) {
         return res;
     }
-    let mut out = Vec::new();
     match encoding.trim().to_ascii_lowercase().as_str() {
-        "br" => brotli::Decompressor::new(body, 4096).read_to_end(&mut out)?,
-        "zstd" => ruzstd::decoding::StreamingDecoder::new(body)
-            .map_err(std::io::Error::other)?
-            .read_to_end(&mut out)?,
-        _ => return Ok(body.to_vec()),
-    };
-    Ok(out)
+        "br" => crate::util::read_bounded(
+            brotli::Decompressor::new(body.as_slice(), 4096),
+            max_bytes,
+        ),
+        "zstd" => {
+            let dec = ruzstd::decoding::StreamingDecoder::new(body.as_slice())
+                .map_err(std::io::Error::other)?;
+            crate::util::read_bounded(dec, max_bytes)
+        }
+        _ => Ok(body),
+    }
 }
 
 fn render_headers(response: &HttpResponse) -> Vec<u8> {
@@ -1034,16 +1069,24 @@ impl CookieJar {
     }
 }
 
+const MAX_EXPANDED_URLS: usize = 10_000;
+
 /// Expands curl-style URL globbing (`{a,b}` and `[1-3]`), unless `-g` was used.
 pub(crate) fn expand_urls(urls: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for url in urls {
+        if out.len() >= MAX_EXPANDED_URLS {
+            break;
+        }
         expand_one(url, 0, &mut out);
     }
     if out.is_empty() { urls.to_vec() } else { out }
 }
 
 fn expand_one(url: &str, start: usize, out: &mut Vec<String>) {
+    if out.len() >= MAX_EXPANDED_URLS {
+        return;
+    }
     let bytes = url.as_bytes();
     let mut index = start;
     while index < bytes.len() {
@@ -1064,6 +1107,9 @@ fn expand_one(url: &str, start: usize, out: &mut Vec<String>) {
         };
         if let Some((end, values)) = expanded {
             for value in values {
+                if out.len() >= MAX_EXPANDED_URLS {
+                    return;
+                }
                 let mut next = String::with_capacity(url.len());
                 next.push_str(&url[..index]);
                 next.push_str(&value);
@@ -1116,8 +1162,14 @@ fn stepped_range(
     let mut out = Vec::new();
     let mut v = a;
     while if delta > 0 { v <= b } else { v >= b } {
+        if out.len() >= MAX_EXPANDED_URLS {
+            break;
+        }
         out.push(fmt(v)?);
-        v += delta;
+        v = match v.checked_add(delta) {
+            Some(next) => next,
+            None => break,
+        };
     }
     Some(out)
 }

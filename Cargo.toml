@@ -28,7 +28,7 @@ license = "MIT"
 nanocell-vfs = { path = "crates/nanocell-vfs" }
 nanocell-engine = { path = "crates/nanocell-engine" }
 nanocell-core = { path = "crates/nanocell-core" }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "limits", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"

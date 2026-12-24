@@ -370,7 +370,10 @@ fn parse_relative_words(base: ZonedDateTime, expr: &str) -> Option<Result<ZonedD
     if core.len() == 2 || (core.len() == 3 && core[1] == "business" && matches!(core[2], "day" | "days")) {
         if let Ok(mut n) = core[0].parse::<i64>() {
             if is_ago {
-                n = -n;
+                n = match n.checked_neg() {
+                    Some(v) => v,
+                    None => return Some(Err("date relative offset overflow".to_string())),
+                };
             }
             let unit = if core.len() == 3 { "bd" } else { core[1] };
             let tok = if n >= 0 {

@@ -83,10 +83,66 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
         headers.append(name, String::from_utf8_lossy(&value).into_owned());
     }
 
+    let is_redirect = (300..400).contains(&status)
+        && headers
+            .get("location")
+            .is_some_and(|loc| !loc.trim().is_empty());
+    let stream_limit = if is_redirect {
+        None
+    } else {
+        request.max_filesize
+    };
+
+    if let Some(limit) = stream_limit {
+        let header_length = headers
+            .get("content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        if header_length.is_some_and(|length| length > limit) {
+            return Err(CurlError::FileSize(limit));
+        }
+    }
+
     let (body_result_writer, body_result) = bindings::wit_future::new(|| Ok(()));
     drop(body_result_writer);
-    let (body_reader, trailers_reader) = Response::consume_body(response, body_result);
-    let body = body_reader.collect().await;
+    let (mut body_reader, trailers_reader) = Response::consume_body(response, body_result);
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let mut body = Vec::new();
+    let mut chunk = Vec::new();
+    loop {
+        let read_status = if let Some(limit) = stream_limit {
+            let remaining = limit.saturating_sub(body.len() as u64);
+            let want = remaining.saturating_add(1).min(CHUNK_SIZE as u64) as usize;
+            chunk.clear();
+            if chunk.capacity() > want {
+                chunk = Vec::with_capacity(want);
+            } else if chunk.capacity() < want {
+                chunk.reserve_exact(want - chunk.capacity());
+            }
+            let (read_status, buf) = body_reader.read(chunk).await;
+            chunk = buf;
+            if !chunk.is_empty() {
+                let new_len = (body.len() as u64).saturating_add(chunk.len() as u64);
+                if new_len > limit {
+                    drop(body_reader);
+                    drop(trailers_reader);
+                    return Err(CurlError::FileSize(limit));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            read_status
+        } else {
+            if body.len() == body.capacity() {
+                body.reserve(CHUNK_SIZE);
+            }
+            let (read_status, buf) = body_reader.read(body).await;
+            body = buf;
+            read_status
+        };
+        match read_status {
+            wit_bindgen::StreamResult::Complete(_) => {}
+            wit_bindgen::StreamResult::Dropped | wit_bindgen::StreamResult::Cancelled => break,
+        }
+    }
     let _ = trailers_reader.await;
 
     Ok(HttpResponse {

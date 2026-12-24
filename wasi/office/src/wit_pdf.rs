@@ -8,7 +8,7 @@ crate::define_wit_component!(
 #[cfg(target_os = "wasi")]
 use bindings::exports::nanocell::office::pdf as wit;
 #[cfg(target_os = "wasi")]
-use crate::util::{wit_read, wit_read_all, wit_write_len};
+use crate::util::wit_read;
 
 crate::impl_wit_from!(crate::pdf::PdfInfo => wit::PdfInfo | i {
     version,
@@ -52,10 +52,8 @@ impl wit::Guest for PdfWitComponent {
     }
 
     async fn merge(inputs: Vec<String>, output: String) -> Result<u32, String> {
-        let merged = crate::pdf::merge_pdfs(&wit_read_all(&inputs)?)?;
-        let pages = crate::pdf::inspect_pdf(&merged)?.pages as u32;
-        wit_write_len(&output, &merged)?;
-        Ok(pages)
+        nanocell_wasi_init_cwd::init_cwd();
+        crate::pdf::merge_pdf_files_to_path(&inputs, &output)
     }
 
     async fn create_bytes(markdown: String, title: Option<String>) -> Result<Vec<u8>, String> {
@@ -80,16 +78,17 @@ impl wit::Guest for PdfWitComponent {
         font_size: Option<f32>,
         color: Option<String>,
     ) -> Result<u64, String> {
-        let out = crate::pdf::watermark_pdf(
-            &wit_read(&path)?,
+        nanocell_wasi_init_cwd::init_cwd();
+        crate::pdf::watermark_pdf_to_path(
+            &path,
+            &output,
             &text,
             pages.as_deref(),
             opacity.unwrap_or(0.25),
             angle.unwrap_or(45.0),
             font_size.unwrap_or(48.0),
             color.as_deref().unwrap_or("#888888"),
-        )?;
-        wit_write_len(&output, &out)
+        )
     }
 
     async fn stamp(
@@ -103,16 +102,17 @@ impl wit::Guest for PdfWitComponent {
         height: Option<f32>,
         opacity: Option<f32>,
     ) -> Result<u64, String> {
-        let out = crate::pdf::stamp_pdf(
-            &wit_read(&path)?,
-            &wit_read(&image_path)?,
+        nanocell_wasi_init_cwd::init_cwd();
+        crate::pdf::stamp_pdf_to_path(
+            &path,
+            &image_path,
+            &output,
             pages.as_deref(),
             x,
             y,
             width,
             height,
             opacity.unwrap_or(0.95),
-        )?;
-        wit_write_len(&output, &out)
+        )
     }
 }

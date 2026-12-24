@@ -1,9 +1,12 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lexopt::prelude::*;
 use nanocell_vfs::{MkdirOptions, WriteFileOptions, dirname};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
@@ -268,6 +271,7 @@ fn format_query_rows(
 }
 
 fn execute_sql_batch(
+    ctx: &ChildRunContext,
     conn: &Connection,
     sql: &str,
     opts: &SqliteOptions,
@@ -275,6 +279,9 @@ fn execute_sql_batch(
 ) -> Result<(), String> {
     let mut rest = sql.trim();
     while !rest.is_empty() {
+        if ctx.is_cancelled() {
+            return Err("interrupted".to_string());
+        }
         // Prepare one statement at a time using SQLite's own statement splitter via rusqlite
         // Split cleanly respecting quotes and comments
         let (stmt_sql, tail) = split_next_sql_stmt(rest);
@@ -293,27 +300,146 @@ fn execute_sql_batch(
             let col_names: Vec<String> = (0..col_count)
                 .map(|i| stmt.column_name(i).unwrap_or("").to_string())
                 .collect();
-            let mut rows_str = Vec::new();
-            let mut rows_json = Vec::new();
             let mut rows = stmt.query([]).map_err(|e| format!("Runtime error: {e}"))?;
-            while let Some(row) = rows.next().map_err(|e| format!("Runtime error: {e}"))? {
-                if opts.mode == OutputMode::Json {
-                    let mut map = serde_json::Map::new();
-                    for (ci, cname) in col_names.iter().enumerate() {
-                        let v = row.get_ref_unwrap(ci);
-                        map.insert(cname.clone(), value_ref_to_json(v));
+            match opts.mode {
+                OutputMode::Column => {
+                    // Column mode needs full-column width calculation before formatting.
+                    let mut rows_str = Vec::new();
+                    while let Some(row) = rows.next().map_err(|e| format!("Runtime error: {e}"))? {
+                        if ctx.is_cancelled() {
+                            return Err("interrupted".to_string());
+                        }
+                        let mut line = Vec::with_capacity(col_count);
+                        for ci in 0..col_count {
+                            let v = row.get_ref_unwrap(ci);
+                            line.push(value_ref_to_string(v, &opts.null_value));
+                        }
+                        rows_str.push(line);
                     }
-                    rows_json.push(map);
-                } else {
-                    let mut line = Vec::with_capacity(col_count);
-                    for ci in 0..col_count {
-                        let v = row.get_ref_unwrap(ci);
-                        line.push(value_ref_to_string(v, &opts.null_value));
+                    out.push_str(&format_query_rows(&col_names, &rows_str, &[], opts));
+                }
+                OutputMode::Json => {
+                    // Stream JSON objects directly into `out` without buffering `Vec<Map>` + `Vec<Value>`.
+                    out.push('[');
+                    let mut row_idx = 0usize;
+                    let mut map = serde_json::Map::with_capacity(col_count);
+                    while let Some(row) = rows.next().map_err(|e| format!("Runtime error: {e}"))? {
+                        if ctx.is_cancelled() {
+                            return Err("interrupted".to_string());
+                        }
+                        if row_idx > 0 {
+                            out.push(',');
+                        }
+                        map.clear();
+                        for (ci, cname) in col_names.iter().enumerate() {
+                            let v = row.get_ref_unwrap(ci);
+                            map.insert(cname.clone(), value_ref_to_json(v));
+                        }
+                        if let Ok(encoded) = serde_json::to_string(&map) {
+                            out.push_str(&encoded);
+                        }
+                        row_idx += 1;
                     }
-                    rows_str.push(line);
+                    out.push_str("]\n");
+                }
+                OutputMode::List => {
+                    if opts.headers && !col_names.is_empty() {
+                        out.push_str(&col_names.join(&opts.separator));
+                        out.push('\n');
+                    }
+                    while let Some(row) = rows.next().map_err(|e| format!("Runtime error: {e}"))? {
+                        if ctx.is_cancelled() {
+                            return Err("interrupted".to_string());
+                        }
+                        for ci in 0..col_count {
+                            if ci > 0 {
+                                out.push_str(&opts.separator);
+                            }
+                            let v = row.get_ref_unwrap(ci);
+                            out.push_str(&value_ref_to_string(v, &opts.null_value));
+                        }
+                        out.push('\n');
+                    }
+                }
+                OutputMode::Csv => {
+                    if opts.headers && !col_names.is_empty() {
+                        for (ci, c) in col_names.iter().enumerate() {
+                            if ci > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(&csv_escape(c));
+                        }
+                        out.push('\n');
+                    }
+                    while let Some(row) = rows.next().map_err(|e| format!("Runtime error: {e}"))? {
+                        if ctx.is_cancelled() {
+                            return Err("interrupted".to_string());
+                        }
+                        for ci in 0..col_count {
+                            if ci > 0 {
+                                out.push(',');
+                            }
+                            let v = row.get_ref_unwrap(ci);
+                            let s = value_ref_to_string(v, &opts.null_value);
+                            out.push_str(&csv_escape(&s));
+                        }
+                        out.push('\n');
+                    }
+                }
+                OutputMode::Line => {
+                    let width = col_names.iter().map(|c| c.len()).max().unwrap_or(0);
+                    let mut ri = 0usize;
+                    while let Some(row) = rows.next().map_err(|e| format!("Runtime error: {e}"))? {
+                        if ctx.is_cancelled() {
+                            return Err("interrupted".to_string());
+                        }
+                        if ri > 0 {
+                            out.push('\n');
+                        }
+                        for (ci, cname) in col_names.iter().enumerate() {
+                            let v = row.get_ref_unwrap(ci);
+                            let val = value_ref_to_string(v, &opts.null_value);
+                            let _ = writeln!(out, "{cname:>width$} = {val}");
+                        }
+                        ri += 1;
+                    }
+                }
+                OutputMode::Markdown => {
+                    if !col_names.is_empty() {
+                        out.push_str("| ");
+                        out.push_str(&col_names.join(" | "));
+                        out.push_str(" |\n| ");
+                        for ci in 0..col_names.len() {
+                            if ci > 0 {
+                                out.push_str(" | ");
+                            }
+                            out.push_str("---");
+                        }
+                        out.push_str(" |\n");
+                        while let Some(row) =
+                            rows.next().map_err(|e| format!("Runtime error: {e}"))?
+                        {
+                            if ctx.is_cancelled() {
+                                return Err("interrupted".to_string());
+                            }
+                            out.push_str("| ");
+                            for ci in 0..col_count {
+                                if ci > 0 {
+                                    out.push_str(" | ");
+                                }
+                                let v = row.get_ref_unwrap(ci);
+                                let val = value_ref_to_string(v, &opts.null_value);
+                                if val.contains('|') {
+                                    out.push_str(&val.replace('|', "\\|"));
+                                } else {
+                                    out.push_str(&val);
+                                }
+                            }
+                            out.push_str(" |\n");
+                        }
+                    }
                 }
             }
-            out.push_str(&format_query_rows(&col_names, &rows_str, &rows_json, opts));
         }
     }
     Ok(())
@@ -373,6 +499,7 @@ fn run_dot_command(
     opts: &mut SqliteOptions,
     out: &mut String,
     modified: &mut bool,
+    depth: usize,
 ) -> Result<bool, String> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.is_empty() {
@@ -515,17 +642,24 @@ fn run_dot_command(
             if parts.len() < 2 {
                 return Err("Usage: .read <FILE>".to_string());
             }
+            if depth >= MAX_SQLITE_READ_DEPTH {
+                return Err(format!(
+                    ".read recursion depth limit ({MAX_SQLITE_READ_DEPTH}) exceeded"
+                ));
+            }
             let full = resolve_path(&ctx.cwd, parts[1]);
             let raw = crate::lock_vfs(&ctx.vfs)
                 .and_then(|mut g| g.read_file(&full))
                 .map_err(|e| format!("{}: {}", parts[1], e.message))?;
             let text = String::from_utf8_lossy(&raw).into_owned();
-            execute_script_lines(ctx, conn, &text, opts, out, modified)?;
+            execute_script_lines(ctx, conn, &text, opts, out, modified, depth + 1)?;
         }
         other => return Err(format!("unknown command '{other}'")),
     }
     Ok(false)
 }
+
+const MAX_SQLITE_READ_DEPTH: usize = 32;
 
 fn execute_script_lines(
     ctx: &ChildRunContext,
@@ -534,12 +668,16 @@ fn execute_script_lines(
     opts: &mut SqliteOptions,
     out: &mut String,
     modified: &mut bool,
+    depth: usize,
 ) -> Result<(), String> {
     let mut sql_buf = String::new();
     for raw_line in script.lines() {
+        if ctx.is_cancelled() {
+            return Err("interrupted".to_string());
+        }
         let trimmed = raw_line.trim();
         if sql_buf.trim().is_empty() && trimmed.starts_with('.') {
-            if run_dot_command(ctx, conn, trimmed, opts, out, modified)? {
+            if run_dot_command(ctx, conn, trimmed, opts, out, modified, depth)? {
                 return Ok(());
             }
             continue;
@@ -549,7 +687,7 @@ fn execute_script_lines(
     }
     if !sql_buf.trim().is_empty() {
         let before = conn.total_changes();
-        execute_sql_batch(conn, &sql_buf, opts, out)?;
+        execute_sql_batch(ctx, conn, &sql_buf, opts, out)?;
         if conn.total_changes() != before || sql_looks_mutating(&sql_buf) {
             *modified = true;
         }
@@ -702,6 +840,24 @@ pub(crate) async fn run_sqlite3(
         let _ = conn.execute_batch("PRAGMA journal_mode=DELETE;");
     }
 
+    // Security hardening: block host filesystem escape via `ATTACH DATABASE` and `VACUUM INTO`.
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+    conn.authorizer(Some(|auth: AuthContext<'_>| match auth.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+
+    // Cancellation hardening: interrupt long-running / infinite recursive CTE queries promptly.
+    let abort_flag = Arc::clone(&ctx.abort_flag);
+    let deadline = ctx.deadline;
+    conn.progress_handler(
+        1000,
+        Some(move || {
+            abort_flag.load(Ordering::Relaxed)
+                || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        }),
+    );
+
     let main_script = if positional.len() > 1 {
         positional[1..].join("\n")
     } else {
@@ -712,11 +868,11 @@ pub(crate) async fn run_sqlite3(
     let mut modified = false;
 
     for cmd in &init_cmds {
-        execute_script_lines(ctx, &conn, cmd, &mut opts, &mut out, &mut modified)?;
+        execute_script_lines(ctx, &conn, cmd, &mut opts, &mut out, &mut modified, 0)?;
     }
 
     let exec_err =
-        execute_script_lines(ctx, &conn, &main_script, &mut opts, &mut out, &mut modified);
+        execute_script_lines(ctx, &conn, &main_script, &mut opts, &mut out, &mut modified, 0);
 
     // Close connection explicitly before reading temp file back into VFS
     drop(conn);
@@ -761,4 +917,59 @@ pub(crate) async fn run_sqlite3(
         let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sqlite_authorizer_blocks_attach_and_vacuum_into_host_escape() {
+        let conn = Connection::open_in_memory().unwrap();
+        let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+        conn.authorizer(Some(|auth: AuthContext<'_>| match auth.action {
+            AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+
+        // Normal queries still work
+        conn.execute_batch("CREATE TABLE t(x INT); INSERT INTO t VALUES (42);")
+            .unwrap();
+        let v: i64 = conn.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 42);
+
+        // ATTACH DATABASE must be blocked
+        let attach_err = conn.execute_batch("ATTACH DATABASE '/tmp/nanocell_should_not_exist.db' AS x;");
+        assert!(attach_err.is_err(), "ATTACH DATABASE must be denied");
+
+        // VACUUM INTO must be blocked
+        let vacuum_err = conn.execute_batch("VACUUM INTO '/tmp/nanocell_should_not_exist_vacuum.db';");
+        assert!(vacuum_err.is_err(), "VACUUM INTO must be denied");
+    }
+
+    #[test]
+    fn sqlite_progress_handler_interrupts_infinite_cte() {
+        let conn = Connection::open_in_memory().unwrap();
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let deadline = Some(Instant::now() + Duration::from_millis(40));
+        let flag_clone = Arc::clone(&abort_flag);
+        conn.progress_handler(
+            1000,
+            Some(move || {
+                flag_clone.load(Ordering::Relaxed)
+                    || deadline.is_some_and(|dl| Instant::now() >= dl)
+            }),
+        );
+
+        let started = Instant::now();
+        let res: rusqlite::Result<i64> = conn.query_row(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c;",
+            [],
+            |r| r.get(0),
+        );
+        assert!(res.is_err(), "infinite recursive CTE must be interrupted");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }
