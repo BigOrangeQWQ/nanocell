@@ -169,11 +169,19 @@ fn wrap_overlay_for_mode(
     }
 }
 
+#[derive(Default)]
+struct MountRegistryState {
+    overlays: BTreeMap<String, OverlayMountRecord>,
+    mounts: BTreeMap<String, MountInfo>,
+}
+
 /// Manages active non-root mounts and direct Copy-on-Write overlay handles for a session.
+///
+/// Consistent lock ordering: always acquire `self.state` before `mount_root` so concurrent
+/// `mount`/`unmount` calls cannot race across dependent-alias checks and table mutations.
 #[derive(Default)]
 pub struct SessionMounts {
-    overlays: Mutex<BTreeMap<String, OverlayMountRecord>>,
-    mounts: Mutex<BTreeMap<String, MountInfo>>,
+    state: Mutex<MountRegistryState>,
 }
 
 impl SessionMounts {
@@ -181,15 +189,15 @@ impl SessionMounts {
         Self::default()
     }
 
-    fn ensure_no_dependent_aliases(&self, target_guest_path: &str, action: &str) -> CoreResult<()> {
-        let table = self
-            .mounts
-            .lock()
-            .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
-        let dependents: Vec<String> = table
+    fn ensure_no_dependent_aliases_locked(
+        mounts: &BTreeMap<String, MountInfo>,
+        target_guest_path: &str,
+        action: &str,
+    ) -> CoreResult<()> {
+        let dependents: Vec<&str> = mounts
             .values()
             .filter(|m| m.target_guest_path.as_deref() == Some(target_guest_path))
-            .map(|m| m.guest_path.clone())
+            .map(|m| m.guest_path.as_str())
             .collect();
         if !dependents.is_empty() {
             return Err(CoreError::invalid_arg(format!(
@@ -200,13 +208,36 @@ impl SessionMounts {
         Ok(())
     }
 
-    /// Mount a branch onto `mount_root` and record its metadata.
+    fn record_mount_locked(
+        state: &mut MountRegistryState,
+        norm_guest: String,
+        overlay: Option<OverlayMountRecord>,
+        info: MountInfo,
+    ) -> MountInfo {
+        match overlay {
+            Some(rec) => {
+                state.overlays.insert(norm_guest.clone(), rec);
+            }
+            None => {
+                state.overlays.remove(&norm_guest);
+            }
+        }
+        state.mounts.insert(norm_guest, info.clone());
+        info
+    }
+
+    /// Mount a branch onto `mount_root` and record its metadata atomically.
     pub fn mount(
         &self,
         mount_root: &Arc<Mutex<MountVfs>>,
         spec: MountSpec,
         default_quota: Option<VfsQuota>,
     ) -> CoreResult<MountInfo> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
+
         match spec {
             MountSpec::Host {
                 host_dir,
@@ -217,7 +248,7 @@ impl SessionMounts {
                 validate_windows_filenames,
             } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
-                self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
+                Self::ensure_no_dependent_aliases_locked(&state.mounts, &norm_guest, "replace mount")?;
                 let upper_path = upper_db_filename
                     .as_deref()
                     .map(str::trim)
@@ -225,7 +256,7 @@ impl SessionMounts {
                     .map(PathBuf::from);
                 let effective_quota = quota.or(default_quota).unwrap_or_default();
                 let overlay = OverlayVfs::new(OverlayVfsOptions {
-                    lower_dir: host_dir.clone(),
+                    lower_dir: host_dir,
                     upper: None,
                     upper_options: SqliteVfsOptions {
                         filename: upper_path,
@@ -252,19 +283,15 @@ impl SessionMounts {
                     mode: Some(mode.as_str().to_string()),
                     target_guest_path: None,
                 };
-                if let Ok(mut ovs) = self.overlays.lock() {
-                    ovs.insert(
-                        norm_guest.clone(),
-                        OverlayMountRecord {
-                            mode,
-                            overlay: shared_overlay,
-                        },
-                    );
-                }
-                if let Ok(mut table) = self.mounts.lock() {
-                    table.insert(norm_guest, info.clone());
-                }
-                Ok(info)
+                Ok(Self::record_mount_locked(
+                    &mut state,
+                    norm_guest,
+                    Some(OverlayMountRecord {
+                        mode,
+                        overlay: shared_overlay,
+                    }),
+                    info,
+                ))
             }
             MountSpec::Memory {
                 guest_path,
@@ -272,7 +299,7 @@ impl SessionMounts {
                 exclude_from_diff,
             } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
-                self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
+                Self::ensure_no_dependent_aliases_locked(&state.mounts, &norm_guest, "replace mount")?;
                 let mounted = create_memory_backed_vfs(quota.or(default_quota))?;
                 {
                     let mut root = mount_root
@@ -284,9 +311,6 @@ impl SessionMounts {
                         root.mount(&norm_guest, mounted)?;
                     }
                 }
-                if let Ok(mut ovs) = self.overlays.lock() {
-                    ovs.remove(&norm_guest);
-                }
                 let info = MountInfo {
                     kind: "memory".to_string(),
                     guest_path: norm_guest.clone(),
@@ -294,10 +318,7 @@ impl SessionMounts {
                     mode: None,
                     target_guest_path: None,
                 };
-                if let Ok(mut table) = self.mounts.lock() {
-                    table.insert(norm_guest, info.clone());
-                }
-                Ok(info)
+                Ok(Self::record_mount_locked(&mut state, norm_guest, None, info))
             }
             MountSpec::Alias {
                 guest_path,
@@ -310,31 +331,22 @@ impl SessionMounts {
                         "alias guestPath '{norm_alias}' cannot equal targetGuestPath"
                     )));
                 }
-                self.ensure_no_dependent_aliases(&norm_alias, "replace mount")?;
-                let rec = {
-                    let ovs = self
-                        .overlays
-                        .lock()
-                        .map_err(|_| CoreError::runtime("overlay registry mutex poisoned"))?;
-                    ovs.get(&norm_target).cloned().ok_or_else(|| {
-                        CoreError::Vfs(
-                            VfsError::new(
-                                VfsErrorCode::Enoent,
-                                format!("no host mount found at '{norm_target}'"),
-                            )
-                            .with_path(&norm_target),
+                Self::ensure_no_dependent_aliases_locked(&state.mounts, &norm_alias, "replace mount")?;
+                let rec = state.overlays.get(&norm_target).cloned().ok_or_else(|| {
+                    CoreError::Vfs(
+                        VfsError::new(
+                            VfsErrorCode::Enoent,
+                            format!("no host mount found at '{norm_target}'"),
                         )
-                    })?
-                };
+                        .with_path(&norm_target),
+                    )
+                })?;
                 let mounted = wrap_overlay_for_mode(Arc::clone(&rec.overlay), rec.mode)?;
                 {
                     let mut root = mount_root
                         .lock()
                         .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
                     root.mount_alias(&norm_alias, mounted)?;
-                }
-                if let Ok(mut ovs) = self.overlays.lock() {
-                    ovs.remove(&norm_alias);
                 }
                 let info = MountInfo {
                     kind: "alias".to_string(),
@@ -343,10 +355,7 @@ impl SessionMounts {
                     mode: Some(rec.mode.as_str().to_string()),
                     target_guest_path: Some(norm_target),
                 };
-                if let Ok(mut table) = self.mounts.lock() {
-                    table.insert(norm_alias, info.clone());
-                }
-                Ok(info)
+                Ok(Self::record_mount_locked(&mut state, norm_alias, None, info))
             }
             MountSpec::VirtualFiles {
                 guest_path,
@@ -354,16 +363,13 @@ impl SessionMounts {
                 mode,
             } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
-                self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
+                Self::ensure_no_dependent_aliases_locked(&state.mounts, &norm_guest, "replace mount")?;
                 let file_mode = mode.filter(|&m| m != 0).unwrap_or(0o644);
                 {
                     let mut root = mount_root
                         .lock()
                         .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
                     root.mount_virtual_files(&norm_guest, files, file_mode)?;
-                }
-                if let Ok(mut ovs) = self.overlays.lock() {
-                    ovs.remove(&norm_guest);
                 }
                 let info = MountInfo {
                     kind: "virtualFiles".to_string(),
@@ -372,17 +378,14 @@ impl SessionMounts {
                     mode: Some("ro".to_string()),
                     target_guest_path: None,
                 };
-                if let Ok(mut table) = self.mounts.lock() {
-                    table.insert(norm_guest, info.clone());
-                }
-                Ok(info)
+                Ok(Self::record_mount_locked(&mut state, norm_guest, None, info))
             }
             MountSpec::VirtualHostDir {
                 guest_path,
                 host_dir,
             } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
-                self.ensure_no_dependent_aliases(&norm_guest, "replace mount")?;
+                Self::ensure_no_dependent_aliases_locked(&state.mounts, &norm_guest, "replace mount")?;
                 let canonical = std::fs::canonicalize(&host_dir)
                     .unwrap_or_else(|_| host_dir.clone())
                     .to_string_lossy()
@@ -393,9 +396,6 @@ impl SessionMounts {
                         .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
                     mount_external_stdlib_dir(&mut root, &norm_guest, &host_dir)?;
                 }
-                if let Ok(mut ovs) = self.overlays.lock() {
-                    ovs.remove(&norm_guest);
-                }
                 let info = MountInfo {
                     kind: "virtualHostDir".to_string(),
                     guest_path: norm_guest.clone(),
@@ -403,10 +403,7 @@ impl SessionMounts {
                     mode: Some("ro".to_string()),
                     target_guest_path: None,
                 };
-                if let Ok(mut table) = self.mounts.lock() {
-                    table.insert(norm_guest, info.clone());
-                }
-                Ok(info)
+                Ok(Self::record_mount_locked(&mut state, norm_guest, None, info))
             }
         }
     }
@@ -425,27 +422,27 @@ impl SessionMounts {
         if norm == "/" {
             return Err(CoreError::invalid_arg("cannot unmount root \"/\""));
         }
-        self.ensure_no_dependent_aliases(&norm, "unmount")?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
+        Self::ensure_no_dependent_aliases_locked(&state.mounts, &norm, "unmount")?;
         {
             let mut root = mount_root
                 .lock()
                 .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
             root.unmount(&norm)?;
         }
-        if let Ok(mut ovs) = self.overlays.lock() {
-            ovs.remove(&norm);
-        }
-        if let Ok(mut table) = self.mounts.lock() {
-            table.remove(&norm);
-        }
+        state.overlays.remove(&norm);
+        state.mounts.remove(&norm);
         Ok(norm)
     }
 
     /// List all tracked non-root mounts sorted by `guestPath`.
     pub fn list(&self) -> Vec<MountInfo> {
-        self.mounts
+        self.state
             .lock()
-            .map(|g| g.values().cloned().collect())
+            .map(|g| g.mounts.values().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -457,11 +454,11 @@ impl SessionMounts {
             )));
         }
         let norm = normalize_path(trimmed)?;
-        let ovs = self
-            .overlays
+        let state = self
+            .state
             .lock()
-            .map_err(|_| CoreError::runtime("overlay registry mutex poisoned"))?;
-        if let Some(rec) = ovs.get(&norm) {
+            .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
+        if let Some(rec) = state.overlays.get(&norm) {
             if rec.mode != HostMountMode::Cow {
                 return Err(CoreError::not_supported(format!(
                     "{op} is not supported on read-only host mount '{norm}'"
@@ -469,12 +466,7 @@ impl SessionMounts {
             }
             return Ok(Arc::clone(&rec.overlay));
         }
-        let mount_exists = self
-            .mounts
-            .lock()
-            .map(|m| m.contains_key(&norm))
-            .unwrap_or(false);
-        if mount_exists {
+        if state.mounts.contains_key(&norm) {
             return Err(CoreError::not_supported(format!(
                 "{op} is only supported on Copy-on-Write host mounts (not '{norm}')"
             )));

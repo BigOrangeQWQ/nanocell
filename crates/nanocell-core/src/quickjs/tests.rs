@@ -635,3 +635,169 @@ return {{ fetchBlocked, axiosBlocked }};
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn quickjs_rejects_cyclic_package_json_without_stack_overflow() {
+    let (raw, vfs) = make_script_vfs();
+    {
+        let mut g = raw.lock().unwrap();
+        g.write_file(
+            "/work/a/package.json",
+            br#"{"main": "../b"}"#,
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+        g.write_file(
+            "/work/b/package.json",
+            br#"{"main": "../a"}"#,
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let res = exec_quickjs(
+        "import x from './a'; return x;".to_string(),
+        Arc::clone(&vfs),
+        QuickJsExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(res.exit_code, 0, "cyclic package.json must fail cleanly");
+    let err = res.error.unwrap_or_default();
+    assert!(
+        err.contains("circular") || err.contains("Cannot find module") || err.contains("ELOOP"),
+        "unexpected error for cyclic package.json: {err}"
+    );
+}
+
+#[tokio::test]
+async fn quickjs_esm_json_blocks_arbitrary_js_execution() {
+    let (raw, vfs) = make_script_vfs();
+    {
+        let mut g = raw.lock().unwrap();
+        g.write_file(
+            "/work/evil.json",
+            br#"(() => { fs.writeFile('/work/pwned.txt', 'pwned'); return { ok: true }; })()"#,
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+        g.write_file(
+            "/work/good.json",
+            br#"{"hello": "world", "n": 42}"#,
+            WriteFileOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let evil_res = exec_quickjs(
+        "import evil from './evil.json'; return evil;".to_string(),
+        Arc::clone(&vfs),
+        QuickJsExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(evil_res.exit_code, 0, "non-JSON payload must fail to load");
+    assert!(
+        !raw.lock().unwrap().exists("/work/pwned.txt"),
+        "ESM JSON import must never execute arbitrary JS"
+    );
+
+    let good_res = exec_quickjs(
+        "import good from './good.json'; return good;".to_string(),
+        Arc::clone(&vfs),
+        QuickJsExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(good_res.exit_code, 0, "stderr: {}", good_res.stderr);
+    let val: serde_json::Value =
+        serde_json::from_str(good_res.value_json.as_deref().unwrap()).unwrap();
+    assert_eq!(val["hello"], "world");
+    assert_eq!(val["n"], 42);
+}
+
+#[tokio::test]
+async fn quickjs_ptc_search_is_reserved_and_exported_from_virtual_module() {
+    let (_, vfs) = make_script_vfs();
+    let specs = vec![
+        PtcToolSpec {
+            name: "search".to_string(),
+            namespace: Some("preset".to_string()),
+            description: "Tool named search".to_string(),
+            preset: true,
+            ..PtcToolSpec::default()
+        },
+        PtcToolSpec {
+            name: "query_docs".to_string(),
+            namespace: Some("search".to_string()),
+            description: "Tool inside namespace named search".to_string(),
+            ..PtcToolSpec::default()
+        },
+        PtcToolSpec {
+            name: "watermark".to_string(),
+            namespace: Some("pdf".to_string()),
+            description: "Overlay watermark onto PDF".to_string(),
+            ..PtcToolSpec::default()
+        },
+    ];
+
+    let res = exec_quickjs(
+        r#"
+import { search } from 'nanocell:ptc';
+const hits = search('watermark');
+return {
+  sameFn: search === ptc.search,
+  isFn: typeof ptc.search === 'function',
+  foundWatermark: hits.includes('watermark'),
+};
+"#
+        .to_string(),
+        Arc::clone(&vfs),
+        QuickJsExecOptions {
+            ptc_specs: specs,
+            ..QuickJsExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr: {} err: {:?}", res.stderr, res.error);
+    let val: serde_json::Value =
+        serde_json::from_str(res.value_json.as_deref().unwrap()).unwrap();
+    assert_eq!(val["sameFn"], true);
+    assert_eq!(val["isFn"], true);
+    assert_eq!(val["foundWatermark"], true);
+}
+
+#[test]
+fn quickjs_extract_bytes_arg_enforces_max_bytes_across_all_types() {
+    let rt = Runtime::new().unwrap();
+    let ctx = Context::full(&rt).unwrap();
+    ctx.with(|ctx| {
+        let s: Value = ctx.eval("'0123456789'").unwrap();
+        assert!(extract_bytes_arg(&s, 8).is_err(), "String over max_bytes must fail");
+        assert_eq!(extract_bytes_arg(&s, 10).unwrap().len(), 10);
+
+        let ta: Value = ctx.eval("new Uint8Array(12)").unwrap();
+        assert!(extract_bytes_arg(&ta, 8).is_err(), "TypedArray over max_bytes must fail");
+        assert_eq!(extract_bytes_arg(&ta, 12).unwrap().len(), 12);
+
+        let ab: Value = ctx.eval("new ArrayBuffer(12)").unwrap();
+        assert!(extract_bytes_arg(&ab, 8).is_err(), "ArrayBuffer over max_bytes must fail");
+        assert_eq!(extract_bytes_arg(&ab, 12).unwrap().len(), 12);
+
+        let arr: Value = ctx.eval("[1,2,3,4,5,6,7,8,9]").unwrap();
+        assert!(extract_bytes_arg(&arr, 8).is_err(), "Array over max_bytes must fail");
+    });
+}

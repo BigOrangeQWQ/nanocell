@@ -8,7 +8,7 @@ mod polyfill;
 mod tests;
 mod yaml;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -26,7 +26,7 @@ use nanocell_engine::{
 
 use crate::in_process::{
     CancelToken, InProcessVfsOps, MontyAllocGuard, ScriptAbortHandle, ScriptOutputCapture,
-    resolve_vfs_path, without_monty_tracking,
+    finalize_output_capture, http_error_kind_str, resolve_vfs_path, without_monty_tracking,
 };
 use crate::ptc::{
     PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolResponse, PtcToolSpec,
@@ -212,11 +212,28 @@ enum MontyHostReply {
 }
 
 
+enum FnCallAction {
+    Resume(ExtFunctionResult),
+    Pending,
+    Break((i32, Option<String>, Option<String>, bool, bool)),
+}
+
 /// Execute Python 3 code in-process inside Monty on a Tokio blocking worker.
 pub async fn exec_monty(
     code: String,
     vfs: Arc<dyn InProcessVfsOps>,
     opts: MontyExecOptions,
+) -> Result<MontyExecResult, String> {
+    exec_monty_with_catalog(code, vfs, opts, None).await
+}
+
+/// Execute Python 3 code in-process inside Monty reusing an optional prebuilt
+/// [`PtcRenderedCatalog`] to avoid per-execution catalog rebuilds and schema deep-clones.
+pub async fn exec_monty_with_catalog(
+    code: String,
+    vfs: Arc<dyn InProcessVfsOps>,
+    opts: MontyExecOptions,
+    prebuilt_catalog: Option<Arc<PtcRenderedCatalog>>,
 ) -> Result<MontyExecResult, String> {
     let start = Instant::now();
     let mut env_map = BTreeMap::new();
@@ -283,19 +300,26 @@ pub async fn exec_monty(
             opts.cwd.clone()
         };
 
-        let effective_specs: Vec<PtcToolSpec> = if !opts.ptc_specs.is_empty() {
-            opts.ptc_specs.clone()
-        } else {
-            opts.ptc_tool_names
-                .iter()
-                .cloned()
-                .map(|name| PtcToolSpec {
-                    name,
-                    ..PtcToolSpec::default()
-                })
-                .collect()
+        let ptc_catalog = match prebuilt_catalog {
+            Some(cat) => cat,
+            None => {
+                let effective_specs: Vec<PtcToolSpec> = if !opts.ptc_specs.is_empty() {
+                    opts.ptc_specs
+                } else {
+                    opts.ptc_tool_names
+                        .into_iter()
+                        .map(|name| PtcToolSpec {
+                            name,
+                            ..PtcToolSpec::default()
+                        })
+                        .collect()
+                };
+                Arc::new(PtcRenderedCatalog::build(
+                    &effective_specs,
+                    &opts.ptc_tools_display_dir,
+                ))
+            }
         };
-        let ptc_catalog = PtcRenderedCatalog::build(&effective_specs, &opts.ptc_tools_display_dir);
         let ptc_usage = opts
             .ptc_usage
             .clone()
@@ -325,7 +349,7 @@ pub async fn exec_monty(
         ];
         // Map flat tool identifier -> `catalog_key` for `preset` and `default` tools (`preset` takes precedence).
         let mut flat_ptc_aliases: BTreeMap<String, String> = BTreeMap::new();
-        for spec in &effective_specs {
+        for spec in &ptc_catalog.specs {
             if !spec.allow_flat_alias()
                 || !is_valid_python_identifier(&spec.name)
                 || BUILTIN_NAMES.contains(&spec.name.as_str())
@@ -336,27 +360,32 @@ pub async fn exec_monty(
                 flat_ptc_aliases.insert(spec.name.clone(), spec.catalog_key());
             }
         }
-        let specs_by_catalog_key: BTreeMap<String, PtcToolSpec> = effective_specs
+        let spec_idx_by_catalog_key: HashMap<String, usize> = ptc_catalog
+            .specs
             .iter()
-            .map(|s| (s.catalog_key(), s.clone()))
+            .enumerate()
+            .map(|(idx, s)| (s.catalog_key(), idx))
             .collect();
 
         let (exit_code, value_json, error_msg, timed_out, aborted) = {
             let _alloc_guard = MontyAllocGuard::enter();
 
-            struct AbortHandlesGuard(Vec<tokio::task::JoinHandle<()>>);
+            struct AbortHandlesGuard(HashMap<u32, tokio::task::JoinHandle<()>>);
             impl Drop for AbortHandlesGuard {
                 fn drop(&mut self) {
                     without_monty_tracking(|| {
-                        for h in self.0.drain(..) {
+                        for (_, h) in self.0.drain() {
                             h.abort();
                         }
                     });
                 }
             }
-            let mut spawned_handles = AbortHandlesGuard(Vec::new());
+            let mut spawned_handles = AbortHandlesGuard(HashMap::new());
+            let mut cached_ptc_module: Option<MontyObject> = None;
 
-            let code = inject_monty_builtin_polyfills(&code, None).into_owned();
+            let code = without_monty_tracking(|| {
+                inject_monty_builtin_polyfills(&code, None).into_owned()
+            });
             let mut runner = match MontyRun::new(
                 code,
                 &opts.script_name,
@@ -484,7 +513,15 @@ pub async fn exec_monty(
                             os_call.function_call
                             && imp_args.module == "ptc"
                         {
-                            build_ptc_module(&effective_specs, &ptc_catalog, &flat_ptc_aliases)
+                            cached_ptc_module
+                                .get_or_insert_with(|| {
+                                    build_ptc_module(
+                                        &ptc_catalog.specs,
+                                        &ptc_catalog,
+                                        &flat_ptc_aliases,
+                                    )
+                                })
+                                .clone()
                                 .into()
                         } else if let OsFunctionCall::Import(ref imp_args) = os_call.function_call
                             && let Some(sub_ns) = imp_args.module.strip_prefix("ptc.")
@@ -495,7 +532,7 @@ pub async fn exec_monty(
                                 .find(|n| n.as_str() == sub_ns)
                                 .or_else(|| ptc_catalog.namespace_aliases.get(sub_ns));
                             if let Some(ns) = canonical_ns {
-                                build_ptc_namespace_submodule(ns, &effective_specs, &ptc_catalog)
+                                build_ptc_namespace_submodule(ns, &ptc_catalog.specs, &ptc_catalog)
                                     .into()
                             } else {
                                 ExtFunctionResult::NotFound(imp_args.module.clone())
@@ -562,65 +599,35 @@ pub async fn exec_monty(
                                 "argv" => NameLookupResult::Value(MontyObject::list(
                                     opts.argv.iter().cloned().map(MontyObject::string),
                                 )),
-                                "ptc" => NameLookupResult::Value(build_ptc_module(
-                                    &effective_specs,
-                                    &ptc_catalog,
-                                    &flat_ptc_aliases,
-                                )),
-                                "ptc_all" => NameLookupResult::Value(MontyObject::function(
-                                    "ptc_all",
-                                    None,
-                                )),
-                                "ptc_list" => NameLookupResult::Value(MontyObject::function(
-                                    "ptc_list",
-                                    None,
-                                )),
-                                "ptc_search" => NameLookupResult::Value(MontyObject::function(
-                                    "ptc_search",
-                                    None,
-                                )),
-                                "ptc_call" => NameLookupResult::Value(MontyObject::function(
-                                    "ptc_call",
-                                    None,
-                                )),
-                                "_nanocell_http_request" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_http_request", None),
+                                "ptc" => NameLookupResult::Value(
+                                    cached_ptc_module
+                                        .get_or_insert_with(|| {
+                                            build_ptc_module(
+                                                &ptc_catalog.specs,
+                                                &ptc_catalog,
+                                                &flat_ptc_aliases,
+                                            )
+                                        })
+                                        .clone(),
                                 ),
-                                "_nanocell_yaml_parse_all" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_yaml_parse_all", None),
-                                ),
-                                "_nanocell_yaml_dump" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_yaml_dump", None),
-                                ),
-                                "_nanocell_get_argv" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_get_argv", None),
-                                ),
-                                "_nanocell_get_stdin" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_get_stdin", None),
-                                ),
-                                "_nanocell_zi_validate" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_zi_validate", None),
-                                ),
-                                "_nanocell_zi_validate_tzif" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_zi_validate_tzif", None),
-                                ),
-                                "_nanocell_zi_available" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_zi_available", None),
-                                ),
-                                "_nanocell_zi_info_local" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_zi_info_local", None),
-                                ),
-                                "_nanocell_zi_info_utc" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_zi_info_utc", None),
-                                ),
-                                "_nanocell_zi_info_now" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_zi_info_now", None),
-                                ),
-                                "_nanocell_zi_info_ts" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_zi_info_ts", None),
-                                ),
-                                "_nanocell_subprocess_run" => NameLookupResult::Value(
-                                    MontyObject::function("_nanocell_subprocess_run", None),
+                                "ptc_all"
+                                | "ptc_list"
+                                | "ptc_search"
+                                | "ptc_call"
+                                | "_nanocell_http_request"
+                                | "_nanocell_yaml_parse_all"
+                                | "_nanocell_yaml_dump"
+                                | "_nanocell_get_argv"
+                                | "_nanocell_get_stdin"
+                                | "_nanocell_zi_validate"
+                                | "_nanocell_zi_validate_tzif"
+                                | "_nanocell_zi_available"
+                                | "_nanocell_zi_info_local"
+                                | "_nanocell_zi_info_utc"
+                                | "_nanocell_zi_info_now"
+                                | "_nanocell_zi_info_ts"
+                                | "_nanocell_subprocess_run" => NameLookupResult::Value(
+                                    MontyObject::function(lookup.name.clone(), None),
                                 ),
                                 other if flat_ptc_aliases.contains_key(other) => {
                                     let cat_key = &flat_ptc_aliases[other];
@@ -651,163 +658,84 @@ pub async fn exec_monty(
                     }
                     RunProgress::FunctionCall(fn_call) => {
                         let fn_name = fn_call.function_name.clone();
-                        match fn_name.as_str() {
-                            "_nanocell_yaml_parse_all" => {
-                                let res = without_monty_tracking(|| {
+                        let spawn_ptc_request =
+                            |call_id: u32,
+                             req: PtcToolRequest,
+                             pending_calls: &mut usize,
+                             spawned_handles: &mut AbortHandlesGuard|
+                             -> FnCallAction {
+                                let jh = without_monty_tracking(|| {
+                                    let tx = reply_tx.clone();
+                                    let tool_name = req.tool.clone();
+                                    let h_opt = opts.ptc_handler.clone();
+                                    tokio_handle.spawn(async move {
+                                        let response = match h_opt {
+                                            Some(h) => h(req).await,
+                                            None => None,
+                                        };
+                                        let _ = tx.send(MontyHostReply::Ptc {
+                                            call_id,
+                                            tool: tool_name,
+                                            response,
+                                        });
+                                    })
+                                });
+                                spawned_handles.0.insert(call_id, jh);
+                                *pending_calls += 1;
+                                FnCallAction::Pending
+                            };
+
+                        let action: FnCallAction = match fn_name.as_str() {
+                            "_nanocell_yaml_parse_all" => FnCallAction::Resume(
+                                without_monty_tracking(|| {
                                     let text = fn_call
                                         .args
                                         .arg(0)
                                         .map(monty_arg_to_string)
                                         .unwrap_or_default();
                                     execute_py_yaml_parse_all(&text)
-                                });
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
-                            "_nanocell_yaml_dump" => {
-                                let res = without_monty_tracking(|| match fn_call.args.arg(0) {
+                                }),
+                            ),
+                            "_nanocell_yaml_dump" => FnCallAction::Resume(without_monty_tracking(
+                                || match fn_call.args.arg(0) {
                                     Some(val) => execute_py_yaml_dump(val),
                                     None => MontyObject::string("null\n").into(),
-                                });
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
-                            "_nanocell_get_argv" => {
-                                let res: ExtFunctionResult = MontyObject::list(
+                                },
+                            )),
+                            "_nanocell_get_argv" => FnCallAction::Resume(
+                                MontyObject::list(
                                     opts.argv.iter().cloned().map(MontyObject::string),
                                 )
-                                .into();
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
-                            "_nanocell_get_stdin" => {
-                                let res: ExtFunctionResult =
-                                    MontyObject::string(opts.stdin.clone()).into();
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
-                            "_nanocell_zi_validate" => {
-                                let res = without_monty_tracking(|| {
+                                .into(),
+                            ),
+                            "_nanocell_get_stdin" => FnCallAction::Resume(
+                                MontyObject::string(opts.stdin.clone()).into(),
+                            ),
+                            "_nanocell_zi_validate" => FnCallAction::Resume(
+                                without_monty_tracking(|| {
                                     let key = fn_call
                                         .args
                                         .arg(0)
                                         .map(monty_arg_to_string)
                                         .unwrap_or_default();
                                     execute_py_zi_validate(&key)
-                                });
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
-                            "_nanocell_zi_validate_tzif" => {
-                                let res = without_monty_tracking(|| match fn_call.args.arg(0) {
+                                }),
+                            ),
+                            "_nanocell_zi_validate_tzif" => FnCallAction::Resume(
+                                without_monty_tracking(|| match fn_call.args.arg(0) {
                                     Some(val) => execute_py_zi_validate_tzif(val),
                                     None => MontyException::new(
                                         ExcType::TypeError,
                                         Some("missing TZif bytes argument".to_string()),
                                     )
                                     .into(),
-                                });
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
+                                }),
+                            ),
                             "_nanocell_zi_available" => {
-                                let res = without_monty_tracking(execute_py_zi_available);
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                                FnCallAction::Resume(without_monty_tracking(execute_py_zi_available))
                             }
-                            "_nanocell_zi_info_local" => {
-                                let res = without_monty_tracking(|| {
+                            "_nanocell_zi_info_local" => FnCallAction::Resume(
+                                without_monty_tracking(|| {
                                     let Some(key_arg) = fn_call.args.arg(0) else {
                                         return MontyException::new(
                                             ExcType::TypeError,
@@ -829,25 +757,10 @@ pub async fn exec_monty(
                                         iarg(7),
                                         iarg(8),
                                     )
-                                });
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
-                            "_nanocell_zi_info_utc" => {
-                                let res = without_monty_tracking(|| {
+                                }),
+                            ),
+                            "_nanocell_zi_info_utc" => FnCallAction::Resume(
+                                without_monty_tracking(|| {
                                     let Some(key_arg) = fn_call.args.arg(0) else {
                                         return MontyException::new(
                                             ExcType::TypeError,
@@ -868,50 +781,20 @@ pub async fn exec_monty(
                                         iarg(6),
                                         iarg(7),
                                     )
-                                });
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
-                            "_nanocell_zi_info_now" => {
-                                let res = without_monty_tracking(|| match fn_call.args.arg(0) {
+                                }),
+                            ),
+                            "_nanocell_zi_info_now" => FnCallAction::Resume(
+                                without_monty_tracking(|| match fn_call.args.arg(0) {
                                     Some(key_arg) => execute_py_zi_info_now(key_arg),
                                     None => MontyException::new(
                                         ExcType::TypeError,
                                         Some("missing timezone key".to_string()),
                                     )
                                     .into(),
-                                });
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
-                            "_nanocell_zi_info_ts" => {
-                                let res = without_monty_tracking(|| {
+                                }),
+                            ),
+                            "_nanocell_zi_info_ts" => FnCallAction::Resume(
+                                without_monty_tracking(|| {
                                     let Some(key_arg) = fn_call.args.arg(0) else {
                                         return MontyException::new(
                                             ExcType::TypeError,
@@ -927,23 +810,8 @@ pub async fn exec_monty(
                                         })
                                         .unwrap_or(0.0);
                                     execute_py_zi_info_ts(key_arg, ts_secs)
-                                });
-                                progress = match fn_call
-                                    .resume(res, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
-                            }
+                                }),
+                            ),
                             "_nanocell_subprocess_run" => {
                                 let parsed_sub = without_monty_tracking(|| {
                                     let meta_str = fn_call
@@ -970,114 +838,102 @@ pub async fn exec_monty(
                                         merge_stderr: meta.merge_stderr,
                                     })
                                 });
-                                let sub_req = match parsed_sub {
-                                    Ok(r) => r,
-                                    Err(msg) => {
-                                        let exc = MontyException::new(ExcType::ValueError, Some(msg));
-                                        progress = match fn_call
-                                            .resume(exc, PrintWriter::Callback(&mut writer))
-                                        {
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                break classify_exc(
-                                                    e,
-                                                    &stderr_cap,
-                                                    &abort_flag,
-                                                    &aborted_hit,
-                                                    &timed_out_hit,
-                                                    deadline,
-                                                );
+                                match parsed_sub {
+                                    Err(msg) => FnCallAction::Resume(
+                                        MontyException::new(ExcType::ValueError, Some(msg)).into(),
+                                    ),
+                                    Ok(sub_req) => {
+                                        if let Some(ref handler) = opts.subprocess_handler {
+                                            let sub_res = without_monty_tracking(|| {
+                                                tokio_handle.block_on(handler(sub_req))
+                                            });
+                                            if abort_flag.load(Ordering::Relaxed) {
+                                                aborted_hit.store(true, Ordering::Relaxed);
+                                                FnCallAction::Break((1, None, None, false, true))
+                                            } else if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                                timed_out_hit.store(true, Ordering::Relaxed);
+                                                FnCallAction::Break((1, None, None, true, false))
+                                            } else {
+                                                let reply_obj = match sub_res {
+                                                    Ok(resp) => {
+                                                        let mut pairs = vec![
+                                                            (
+                                                                MontyObject::string("ok"),
+                                                                MontyObject::bool(true),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("returncode"),
+                                                                MontyObject::int(i64::from(
+                                                                    resp.returncode,
+                                                                )),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("stdout"),
+                                                                MontyObject::bytes(resp.stdout),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("stderr"),
+                                                                MontyObject::bytes(resp.stderr),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("timed_out"),
+                                                                MontyObject::bool(resp.timed_out),
+                                                            ),
+                                                        ];
+                                                        if let Some(nf) = resp.not_found {
+                                                            pairs.push((
+                                                                MontyObject::string("not_found"),
+                                                                MontyObject::string(nf),
+                                                            ));
+                                                        }
+                                                        if let Some(nad) = resp.not_a_dir {
+                                                            pairs.push((
+                                                                MontyObject::string("not_a_dir"),
+                                                                MontyObject::string(nad),
+                                                            ));
+                                                        }
+                                                        if let Some(pd) = resp.permission_denied {
+                                                            pairs.push((
+                                                                MontyObject::string(
+                                                                    "permission_denied",
+                                                                ),
+                                                                MontyObject::string(pd),
+                                                            ));
+                                                        }
+                                                        MontyObject::dict(pairs)
+                                                    }
+                                                    Err(msg) => MontyObject::dict([
+                                                        (
+                                                            MontyObject::string("ok"),
+                                                            MontyObject::bool(false),
+                                                        ),
+                                                        (
+                                                            MontyObject::string("error"),
+                                                            MontyObject::string(msg),
+                                                        ),
+                                                    ]),
+                                                };
+                                                FnCallAction::Resume(reply_obj.into())
                                             }
-                                        };
-                                        continue;
-                                    }
-                                };
-                                let reply_obj = if let Some(ref handler) = opts.subprocess_handler {
-                                    let sub_res = without_monty_tracking(|| {
-                                        tokio_handle.block_on(handler(sub_req))
-                                    });
-                                    if abort_flag.load(Ordering::Relaxed) {
-                                        aborted_hit.store(true, Ordering::Relaxed);
-                                        break (1, None, None, false, true);
-                                    }
-                                    if let Some(dl) = deadline
-                                        && Instant::now() >= dl
-                                    {
-                                        timed_out_hit.store(true, Ordering::Relaxed);
-                                        break (1, None, None, true, false);
-                                    }
-                                    match sub_res {
-                                        Ok(resp) => {
-                                            let mut pairs = vec![
-                                                (MontyObject::string("ok"), MontyObject::bool(true)),
-                                                (
-                                                    MontyObject::string("returncode"),
-                                                    MontyObject::int(i64::from(resp.returncode)),
-                                                ),
-                                                (
-                                                    MontyObject::string("stdout"),
-                                                    MontyObject::bytes(resp.stdout),
-                                                ),
-                                                (
-                                                    MontyObject::string("stderr"),
-                                                    MontyObject::bytes(resp.stderr),
-                                                ),
-                                                (
-                                                    MontyObject::string("timed_out"),
-                                                    MontyObject::bool(resp.timed_out),
-                                                ),
-                                            ];
-                                            if let Some(nf) = resp.not_found {
-                                                pairs.push((
-                                                    MontyObject::string("not_found"),
-                                                    MontyObject::string(nf),
-                                                ));
-                                            }
-                                            if let Some(nad) = resp.not_a_dir {
-                                                pairs.push((
-                                                    MontyObject::string("not_a_dir"),
-                                                    MontyObject::string(nad),
-                                                ));
-                                            }
-                                            if let Some(pd) = resp.permission_denied {
-                                                pairs.push((
-                                                    MontyObject::string("permission_denied"),
-                                                    MontyObject::string(pd),
-                                                ));
-                                            }
-                                            MontyObject::dict(pairs)
+                                        } else {
+                                            FnCallAction::Resume(
+                                                MontyObject::dict([
+                                                    (
+                                                        MontyObject::string("ok"),
+                                                        MontyObject::bool(false),
+                                                    ),
+                                                    (
+                                                        MontyObject::string("error"),
+                                                        MontyObject::string(
+                                                            "subprocess runner is not configured for this Python execution",
+                                                        ),
+                                                    ),
+                                                ])
+                                                .into(),
+                                            )
                                         }
-                                        Err(msg) => MontyObject::dict([
-                                            (MontyObject::string("ok"), MontyObject::bool(false)),
-                                            (MontyObject::string("error"), MontyObject::string(msg)),
-                                        ]),
                                     }
-                                } else {
-                                    MontyObject::dict([
-                                        (MontyObject::string("ok"), MontyObject::bool(false)),
-                                        (
-                                            MontyObject::string("error"),
-                                            MontyObject::string(
-                                                "subprocess runner is not configured for this Python execution",
-                                            ),
-                                        ),
-                                    ])
-                                };
-                                progress = match fn_call
-                                    .resume(reply_obj, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                                }
                             }
                             "_nanocell_http_request" => {
                                 let parsed_http = without_monty_tracking(|| {
@@ -1107,142 +963,109 @@ pub async fn exec_monty(
                                         decompress: meta.decompress.unwrap_or(true),
                                     })
                                 });
-                                let http_req = match parsed_http {
-                                    Ok(r) => r,
-                                    Err(msg) => {
-                                        let exc = MontyException::new(ExcType::ValueError, Some(msg));
-                                        progress = match fn_call
-                                            .resume(exc, PrintWriter::Callback(&mut writer))
-                                        {
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                break classify_exc(
-                                                    e,
-                                                    &stderr_cap,
-                                                    &abort_flag,
-                                                    &aborted_hit,
-                                                    &timed_out_hit,
-                                                    deadline,
-                                                );
-                                            }
-                                        };
-                                        continue;
-                                    }
-                                };
-
-                                let http_res = without_monty_tracking(|| {
-                                    tokio_handle.block_on(execute_http_request(
-                                        Arc::clone(&effective_net_policy),
-                                        Some(Arc::clone(&network_blocks)),
-                                        http_req,
-                                        Some(Arc::clone(&abort_flag)),
-                                        deadline,
-                                    ))
-                                });
-
-                                if abort_flag.load(Ordering::Relaxed) {
-                                    aborted_hit.store(true, Ordering::Relaxed);
-                                    break (1, None, None, false, true);
-                                }
-                                if let Some(dl) = deadline
-                                    && Instant::now() >= dl
-                                {
-                                    timed_out_hit.store(true, Ordering::Relaxed);
-                                    break (1, None, None, true, false);
-                                }
-
-                                let reply_obj = match http_res {
-                                    Ok(resp) => {
-                                        let hdrs = MontyObject::list(resp.headers.into_iter().map(
-                                            |(k, v)| {
-                                                MontyObject::list([
-                                                    MontyObject::string(k),
-                                                    MontyObject::string(v),
-                                                ])
-                                            },
-                                        ));
-                                        MontyObject::dict([
-                                            (MontyObject::string("ok"), MontyObject::bool(true)),
-                                            (
-                                                MontyObject::string("status"),
-                                                MontyObject::int(i64::from(resp.status)),
-                                            ),
-                                            (
-                                                MontyObject::string("status_text"),
-                                                MontyObject::string(resp.status_text),
-                                            ),
-                                            (
-                                                MontyObject::string("url"),
-                                                MontyObject::string(resp.url),
-                                            ),
-                                            (
-                                                MontyObject::string("redirected"),
-                                                MontyObject::bool(resp.redirected),
-                                            ),
-                                            (MontyObject::string("headers"), hdrs),
-                                            (
-                                                MontyObject::string("body"),
-                                                MontyObject::bytes(resp.body),
-                                            ),
-                                        ])
-                                    }
-                                    Err(err) => {
-                                        if err.kind == HttpErrorKind::Aborted {
+                                match parsed_http {
+                                    Err(msg) => FnCallAction::Resume(
+                                        MontyException::new(ExcType::ValueError, Some(msg)).into(),
+                                    ),
+                                    Ok(http_req) => {
+                                        let http_res = without_monty_tracking(|| {
+                                            tokio_handle.block_on(execute_http_request(
+                                                Arc::clone(&effective_net_policy),
+                                                Some(Arc::clone(&network_blocks)),
+                                                http_req,
+                                                Some(Arc::clone(&abort_flag)),
+                                                deadline,
+                                            ))
+                                        });
+                                        if abort_flag.load(Ordering::Relaxed) {
                                             aborted_hit.store(true, Ordering::Relaxed);
-                                            break (1, None, None, false, true);
+                                            FnCallAction::Break((1, None, None, false, true))
+                                        } else if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                            timed_out_hit.store(true, Ordering::Relaxed);
+                                            FnCallAction::Break((1, None, None, true, false))
+                                        } else {
+                                            match http_res {
+                                                Ok(resp) => {
+                                                    let hdrs = MontyObject::list(
+                                                        resp.headers.into_iter().map(|(k, v)| {
+                                                            MontyObject::list([
+                                                                MontyObject::string(k),
+                                                                MontyObject::string(v),
+                                                            ])
+                                                        }),
+                                                    );
+                                                    FnCallAction::Resume(
+                                                        MontyObject::dict([
+                                                            (
+                                                                MontyObject::string("ok"),
+                                                                MontyObject::bool(true),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("status"),
+                                                                MontyObject::int(i64::from(
+                                                                    resp.status,
+                                                                )),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("status_text"),
+                                                                MontyObject::string(
+                                                                    resp.status_text,
+                                                                ),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("url"),
+                                                                MontyObject::string(resp.url),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("redirected"),
+                                                                MontyObject::bool(resp.redirected),
+                                                            ),
+                                                            (
+                                                                MontyObject::string("headers"),
+                                                                hdrs,
+                                                            ),
+                                                            (
+                                                                MontyObject::string("body"),
+                                                                MontyObject::bytes(resp.body),
+                                                            ),
+                                                        ])
+                                                        .into(),
+                                                    )
+                                                }
+                                                Err(err) if err.kind == HttpErrorKind::Aborted => {
+                                                    aborted_hit.store(true, Ordering::Relaxed);
+                                                    FnCallAction::Break((1, None, None, false, true))
+                                                }
+                                                Err(err) => FnCallAction::Resume(
+                                                    MontyObject::dict([
+                                                        (
+                                                            MontyObject::string("ok"),
+                                                            MontyObject::bool(false),
+                                                        ),
+                                                        (
+                                                            MontyObject::string("kind"),
+                                                            MontyObject::string(
+                                                                http_error_kind_str(err.kind),
+                                                            ),
+                                                        ),
+                                                        (
+                                                            MontyObject::string("message"),
+                                                            MontyObject::string(err.message),
+                                                        ),
+                                                    ])
+                                                    .into(),
+                                                ),
+                                            }
                                         }
-                                        let kind_str = serde_json::to_value(err.kind)
-                                            .ok()
-                                            .and_then(|v| v.as_str().map(str::to_string))
-                                            .unwrap_or_else(|| "connection".to_string());
-                                        MontyObject::dict([
-                                            (MontyObject::string("ok"), MontyObject::bool(false)),
-                                            (
-                                                MontyObject::string("kind"),
-                                                MontyObject::string(kind_str),
-                                            ),
-                                            (
-                                                MontyObject::string("message"),
-                                                MontyObject::string(err.message),
-                                            ),
-                                        ])
                                     }
-                                };
-                                progress = match fn_call
-                                    .resume(reply_obj, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                                }
                             }
                             "ptc_all" => {
                                 let usage_snap = without_monty_tracking(|| ptc_usage.snapshot());
-                                let rendered = ptc_catalog.render_py_all(&usage_snap);
-                                let out_str = MontyObject::string(rendered);
-                                progress = match fn_call
-                                    .resume(out_str, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                                FnCallAction::Resume(
+                                    MontyObject::string(ptc_catalog.render_py_all(&usage_snap))
+                                        .into(),
+                                )
                             }
                             "ptc_list" => {
                                 let ns_opt: Option<String> = without_monty_tracking(|| {
@@ -1261,67 +1084,61 @@ pub async fn exec_monty(
                                         })
                                 });
                                 let usage_snap = without_monty_tracking(|| ptc_usage.snapshot());
-                                let rendered =
-                                    ptc_catalog.lookup_py_list(ns_opt.as_deref(), &usage_snap);
-                                let out_str = MontyObject::string(rendered);
-                                progress = match fn_call
-                                    .resume(out_str, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                                FnCallAction::Resume(
+                                    MontyObject::string(
+                                        ptc_catalog
+                                            .lookup_py_list(ns_opt.as_deref(), &usage_snap),
+                                    )
+                                    .into(),
+                                )
                             }
                             "ptc_search" => {
-                                let (query, limit_opt, ns_opt): (String, Option<usize>, Option<String>) =
-                                    without_monty_tracking(|| {
-                                        let q = fn_call
-                                            .args
-                                            .arg(0)
-                                            .or_else(|| {
-                                                find_kwarg(fn_call.args.kwargs(), &["query", "q"])
-                                            })
-                                            .map(monty_arg_to_string)
-                                            .unwrap_or_default();
-                                        let lim = fn_call
-                                            .args
-                                            .arg(1)
-                                            .or_else(|| {
-                                                find_kwarg(fn_call.args.kwargs(), &["limit", "top_k"])
-                                            })
-                                            .and_then(|v| {
-                                                if v.type_name() == "NoneType" {
-                                                    None
-                                                } else {
-                                                    monty_arg_to_string(v)
-                                                        .parse::<usize>()
-                                                        .ok()
-                                                        .filter(|&n| n > 0)
-                                                }
-                                            });
-                                        let ns = fn_call
-                                            .args
-                                            .arg(2)
-                                            .or_else(|| {
-                                                find_kwarg(fn_call.args.kwargs(), &["namespace", "ns"])
-                                            })
-                                            .and_then(|v| {
-                                                if v.type_name() == "NoneType" {
-                                                    None
-                                                } else {
-                                                    Some(monty_arg_to_string(v))
-                                                }
-                                            });
-                                        (q, lim, ns)
-                                    });
+                                let (query, limit_opt, ns_opt): (
+                                    String,
+                                    Option<usize>,
+                                    Option<String>,
+                                ) = without_monty_tracking(|| {
+                                    let q = fn_call
+                                        .args
+                                        .arg(0)
+                                        .or_else(|| {
+                                            find_kwarg(fn_call.args.kwargs(), &["query", "q"])
+                                        })
+                                        .map(monty_arg_to_string)
+                                        .unwrap_or_default();
+                                    let lim = fn_call
+                                        .args
+                                        .arg(1)
+                                        .or_else(|| {
+                                            find_kwarg(fn_call.args.kwargs(), &["limit", "top_k"])
+                                        })
+                                        .and_then(|v| {
+                                            if v.type_name() == "NoneType" {
+                                                None
+                                            } else if let Some(n) = v.as_int() {
+                                                Some(n.max(0) as usize)
+                                            } else {
+                                                monty_arg_to_string(v)
+                                                    .parse::<isize>()
+                                                    .ok()
+                                                    .map(|n| n.max(0) as usize)
+                                            }
+                                        });
+                                    let ns = fn_call
+                                        .args
+                                        .arg(2)
+                                        .or_else(|| {
+                                            find_kwarg(fn_call.args.kwargs(), &["namespace", "ns"])
+                                        })
+                                        .and_then(|v| {
+                                            if v.type_name() == "NoneType" {
+                                                None
+                                            } else {
+                                                Some(monty_arg_to_string(v))
+                                            }
+                                        });
+                                    (q, lim, ns)
+                                });
                                 let search_opts = crate::ptc::PtcSearchOptions {
                                     limit: limit_opt
                                         .unwrap_or(crate::ptc::DEFAULT_PTC_SEARCH_LIMIT),
@@ -1329,54 +1146,31 @@ pub async fn exec_monty(
                                     ..Default::default()
                                 };
                                 let rendered = crate::ptc::render_ptc_search_results(
-                                    &effective_specs,
+                                    &ptc_catalog.specs,
                                     Some(&ptc_catalog),
                                     &query,
                                     &search_opts,
                                     "py",
                                 );
-                                let out_str = MontyObject::string(rendered);
-                                progress = match fn_call
-                                    .resume(out_str, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                                FnCallAction::Resume(MontyObject::string(rendered).into())
                             }
                             "ptc_call" => {
                                 if pending_calls >= MAX_INFLIGHT_TOOL_CALLS {
-                                    let exc = MontyException::new(
-                                        ExcType::RuntimeError,
-                                        Some("too many concurrent in-flight tool calls".to_string()),
-                                    );
-                                    progress = match fn_call
-                                        .resume(exc, PrintWriter::Callback(&mut writer))
-                                    {
-                                        Ok(p) => p,
-                                        Err(e) => {
-                                            break classify_exc(
-                                                e,
-                                                &stderr_cap,
-                                                &abort_flag,
-                                                &aborted_hit,
-                                                &timed_out_hit,
-                                                deadline,
-                                            );
-                                        }
-                                    };
-                                    continue;
-                                }
-                                let parsed_req: Result<(String, serde_json::Value, Option<Vec<u8>>), String> =
-                                    without_monty_tracking(|| {
+                                    FnCallAction::Resume(
+                                        MontyException::new(
+                                            ExcType::RuntimeError,
+                                            Some(
+                                                "too many concurrent in-flight tool calls"
+                                                    .to_string(),
+                                            ),
+                                        )
+                                        .into(),
+                                    )
+                                } else {
+                                    let parsed_req: Result<
+                                        (String, serde_json::Value, Option<Vec<u8>>),
+                                        String,
+                                    > = without_monty_tracking(|| {
                                         let tool = fn_call
                                             .args
                                             .arg(0)
@@ -1398,83 +1192,50 @@ pub async fn exec_monty(
                                             .args
                                             .arg(2)
                                             .or_else(|| {
-                                                find_kwarg(fn_call.args.kwargs(), &["binary_input"])
+                                                find_kwarg(
+                                                    fn_call.args.kwargs(),
+                                                    &["binary_input"],
+                                                )
                                             })
                                             .and_then(monty_arg_to_opt_bytes);
                                         Ok((tool, args_json, binary_input))
                                     });
-                                let (requested_tool, args_json, binary_input) = match parsed_req {
-                                    Ok(v) => v,
-                                    Err(msg) => {
-                                        let exc = MontyException::new(ExcType::ValueError, Some(msg));
-                                        progress = match fn_call
-                                            .resume(exc, PrintWriter::Callback(&mut writer))
-                                        {
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                break classify_exc(
-                                                    e,
-                                                    &stderr_cap,
-                                                    &abort_flag,
-                                                    &aborted_hit,
-                                                    &timed_out_hit,
-                                                    deadline,
+                                    match parsed_req {
+                                        Err(msg) => FnCallAction::Resume(
+                                            MontyException::new(ExcType::ValueError, Some(msg))
+                                                .into(),
+                                        ),
+                                        Ok((requested_tool, args_json, binary_input)) => {
+                                            let req = without_monty_tracking(|| {
+                                                let mut req = PtcToolRequest::new(
+                                                    requested_tool.clone(),
+                                                    args_json,
+                                                    binary_input,
+                                                    opts.cwd.clone(),
                                                 );
-                                            }
-                                        };
-                                        continue;
-                                    }
-                                };
-                                let call_id = fn_call.call_id;
-                                let jh = without_monty_tracking(|| {
-                                    let mut req = PtcToolRequest::new(
-                                        requested_tool.clone(),
-                                        args_json,
-                                        binary_input,
-                                        opts.cwd.clone(),
-                                    );
-                                    if let Some(spec) =
-                                        resolve_ptc_spec(&effective_specs, &requested_tool)
-                                    {
-                                        req.tool = spec.dispatch_name();
-                                        req.namespace = spec.effective_namespace().to_string();
-                                        req.name = spec.name.clone();
-                                        if record_usage_on_dispatch && !spec.preset {
-                                            ptc_usage.record_call(&spec.catalog_key());
+                                                if let Some(spec) = resolve_ptc_spec(
+                                                    &ptc_catalog.specs,
+                                                    &requested_tool,
+                                                ) {
+                                                    req.tool = spec.dispatch_name();
+                                                    req.namespace =
+                                                        spec.effective_namespace().to_string();
+                                                    req.name = spec.name.clone();
+                                                    if record_usage_on_dispatch && !spec.preset {
+                                                        ptc_usage.record_call(&spec.catalog_key());
+                                                    }
+                                                }
+                                                req
+                                            });
+                                            spawn_ptc_request(
+                                                fn_call.call_id,
+                                                req,
+                                                &mut pending_calls,
+                                                &mut spawned_handles,
+                                            )
                                         }
                                     }
-                                    let tx = reply_tx.clone();
-                                    let tool_name = req.tool.clone();
-                                    let h_opt = opts.ptc_handler.clone();
-                                    tokio_handle.spawn(async move {
-                                        let response = match h_opt {
-                                            Some(h) => h(req).await,
-                                            None => None,
-                                        };
-                                        let _ = tx.send(MontyHostReply::Ptc {
-                                            call_id,
-                                            tool: tool_name,
-                                            response,
-                                        });
-                                    })
-                                });
-                                spawned_handles.0.push(jh);
-                                pending_calls += 1;
-                                progress = match fn_call
-                                    .resume_pending(PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                                }
                             }
                             other
                                 if other.starts_with(PTC_INVOKE_PREFIX)
@@ -1483,10 +1244,14 @@ pub async fn exec_monty(
                                 let cat_key = other
                                     .strip_prefix(PTC_INVOKE_PREFIX)
                                     .unwrap_or_else(|| flat_ptc_aliases[other].as_str());
-                                let Some(spec) = specs_by_catalog_key.get(cat_key) else {
-                                    let exc = ExtFunctionResult::not_found_exception(cat_key);
+                                let Some(spec) = spec_idx_by_catalog_key
+                                    .get(cat_key)
+                                    .and_then(|&idx| ptc_catalog.specs.get(idx))
+                                else {
+                                    let res: ExtFunctionResult =
+                                        ExtFunctionResult::not_found_exception(cat_key).into();
                                     progress = match fn_call
-                                        .resume(exc, PrintWriter::Callback(&mut writer))
+                                        .resume(res, PrintWriter::Callback(&mut writer))
                                     {
                                         Ok(p) => p,
                                         Err(exc) => {
@@ -1503,216 +1268,183 @@ pub async fn exec_monty(
                                     continue;
                                 };
                                 if pending_calls >= MAX_INFLIGHT_TOOL_CALLS {
-                                    let exc = MontyException::new(
-                                        ExcType::RuntimeError,
-                                        Some("too many concurrent in-flight tool calls".to_string()),
-                                    );
-                                    progress = match fn_call
-                                        .resume(exc, PrintWriter::Callback(&mut writer))
-                                    {
-                                        Ok(p) => p,
-                                        Err(e) => {
-                                            break classify_exc(
-                                                e,
-                                                &stderr_cap,
-                                                &abort_flag,
-                                                &aborted_hit,
-                                                &timed_out_hit,
-                                                deadline,
-                                            );
+                                    FnCallAction::Resume(
+                                        MontyException::new(
+                                            ExcType::RuntimeError,
+                                            Some(
+                                                "too many concurrent in-flight tool calls"
+                                                    .to_string(),
+                                            ),
+                                        )
+                                        .into(),
+                                    )
+                                } else {
+                                    // Support positional arguments matching the `.pyi` signature order,
+                                    // keyword arguments, and single-dict argument (`await tool({"k": "v"})`).
+                                    let (ordered_params, first_is_object) =
+                                        spec.ordered_py_params();
+                                    let display_name = spec.catalog_key();
+                                    let parsed_args: Result<
+                                        serde_json::Map<String, serde_json::Value>,
+                                        MontyException,
+                                    > = without_monty_tracking(|| {
+                                        let mut pos_vals = Vec::new();
+                                        let mut pos_idx = 0usize;
+                                        while let Some(v) = fn_call.args.arg(pos_idx) {
+                                            pos_vals.push(v);
+                                            pos_idx += 1;
                                         }
-                                    };
-                                    continue;
-                                }
+                                        let kw_pairs: Vec<_> = fn_call.args.kwargs().collect();
+                                        let mut map = serde_json::Map::new();
 
-                                // Support positional arguments matching the `.pyi` signature order,
-                                // keyword arguments, and single-dict argument (`await tool({"k": "v"})`).
-                                let (ordered_params, first_is_object) = spec.ordered_py_params();
-                                let display_name = spec.catalog_key();
-                                let parsed_args: Result<
-                                    serde_json::Map<String, serde_json::Value>,
-                                    MontyException,
-                                > = without_monty_tracking(|| {
-                                    let mut pos_vals = Vec::new();
-                                    let mut pos_idx = 0usize;
-                                    while let Some(v) = fn_call.args.arg(pos_idx) {
-                                        pos_vals.push(v);
-                                        pos_idx += 1;
-                                    }
-                                    let kw_pairs: Vec<_> = fn_call.args.kwargs().collect();
-                                    let mut map = serde_json::Map::new();
-
-                                    let mut handled_single_dict = false;
-                                    if pos_vals.len() == 1 && kw_pairs.is_empty() {
-                                        let first = pos_vals[0];
-                                        if first.type_name() == "NoneType" && ordered_params.is_empty() {
-                                            handled_single_dict = true;
-                                        } else if first.type_name() == "dict" {
-                                            let converted = monty_ref_to_json(first).map_err(|msg| {
-                                                MontyException::new(ExcType::ValueError, Some(msg))
-                                            })?;
-                                            if let Some(serde_json::Value::Object(obj)) = converted {
-                                                let unpack_as_kwargs = if ordered_params.is_empty()
-                                                    || !first_is_object
+                                        let mut handled_single_dict = false;
+                                        if pos_vals.len() == 1 && kw_pairs.is_empty() {
+                                            let first = pos_vals[0];
+                                            if first.type_name() == "NoneType"
+                                                && ordered_params.is_empty()
+                                            {
+                                                handled_single_dict = true;
+                                            } else if first.type_name() == "dict" {
+                                                let converted =
+                                                    monty_ref_to_json(first).map_err(|msg| {
+                                                        MontyException::new(
+                                                            ExcType::ValueError,
+                                                            Some(msg),
+                                                        )
+                                                    })?;
+                                                if let Some(serde_json::Value::Object(obj)) =
+                                                    converted
                                                 {
-                                                    true
-                                                } else {
-                                                    let first_param = &ordered_params[0];
-                                                    obj.contains_key(first_param)
-                                                        && obj
-                                                            .keys()
-                                                            .all(|k| ordered_params.contains(k))
-                                                };
-                                                if unpack_as_kwargs {
-                                                    map.extend(obj);
-                                                    handled_single_dict = true;
-                                                } else {
-                                                    map.insert(
-                                                        ordered_params[0].clone(),
-                                                        serde_json::Value::Object(obj),
-                                                    );
-                                                    handled_single_dict = true;
+                                                    let unpack_as_kwargs = if ordered_params
+                                                        .is_empty()
+                                                        || !first_is_object
+                                                    {
+                                                        true
+                                                    } else {
+                                                        let first_param = &ordered_params[0];
+                                                        obj.contains_key(first_param)
+                                                            && obj
+                                                                .keys()
+                                                                .all(|k| ordered_params.contains(k))
+                                                    };
+                                                    if unpack_as_kwargs {
+                                                        map.extend(obj);
+                                                        handled_single_dict = true;
+                                                    } else {
+                                                        map.insert(
+                                                            ordered_params[0].clone(),
+                                                            serde_json::Value::Object(obj),
+                                                        );
+                                                        handled_single_dict = true;
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
 
-                                    if !handled_single_dict {
-                                        if pos_vals.len() > ordered_params.len() {
-                                            return Err(MontyException::new(
-                                                ExcType::TypeError,
-                                                Some(format!(
-                                                    "PTC tool '{display_name}' takes at most {} positional argument(s) ({} given); pass keyword arguments or a single dict",
-                                                    ordered_params.len(),
-                                                    pos_vals.len()
-                                                )),
-                                            ));
-                                        }
-                                        for (idx, val_ref) in pos_vals.into_iter().enumerate() {
-                                            let json_val = monty_ref_to_json(val_ref)
-                                                .map_err(|msg| {
-                                                    MontyException::new(
-                                                        ExcType::ValueError,
-                                                        Some(msg),
-                                                    )
-                                                })?
-                                                .unwrap_or(serde_json::Value::Null);
-                                            map.insert(ordered_params[idx].clone(), json_val);
-                                        }
-                                    }
-
-                                    for (k, v) in kw_pairs {
-                                        if let Some(key) = k.as_str() {
-                                            if map.contains_key(key) {
+                                        if !handled_single_dict {
+                                            if pos_vals.len() > ordered_params.len() {
                                                 return Err(MontyException::new(
                                                     ExcType::TypeError,
                                                     Some(format!(
-                                                        "PTC tool '{display_name}' got multiple values for argument '{key}'"
+                                                        "PTC tool '{display_name}' takes at most {} positional argument(s) ({} given); pass keyword arguments or a single dict",
+                                                        ordered_params.len(),
+                                                        pos_vals.len()
                                                     )),
                                                 ));
                                             }
-                                            let json_val = monty_ref_to_json(v)
-                                                .map_err(|msg| {
-                                                    MontyException::new(
-                                                        ExcType::ValueError,
-                                                        Some(msg),
-                                                    )
-                                                })?
-                                                .unwrap_or(serde_json::Value::Null);
-                                            map.insert(key.to_string(), json_val);
+                                            for (idx, val_ref) in pos_vals.into_iter().enumerate() {
+                                                let json_val = monty_ref_to_json(val_ref)
+                                                    .map_err(|msg| {
+                                                        MontyException::new(
+                                                            ExcType::ValueError,
+                                                            Some(msg),
+                                                        )
+                                                    })?
+                                                    .unwrap_or(serde_json::Value::Null);
+                                                map.insert(ordered_params[idx].clone(), json_val);
+                                            }
+                                        }
+
+                                        for (k, v) in kw_pairs {
+                                            if let Some(key) = k.as_str() {
+                                                if map.contains_key(key) {
+                                                    return Err(MontyException::new(
+                                                        ExcType::TypeError,
+                                                        Some(format!(
+                                                            "PTC tool '{display_name}' got multiple values for argument '{key}'"
+                                                        )),
+                                                    ));
+                                                }
+                                                let json_val = monty_ref_to_json(v)
+                                                    .map_err(|msg| {
+                                                        MontyException::new(
+                                                            ExcType::ValueError,
+                                                            Some(msg),
+                                                        )
+                                                    })?
+                                                    .unwrap_or(serde_json::Value::Null);
+                                                map.insert(key.to_string(), json_val);
+                                            }
+                                        }
+                                        Ok(map)
+                                    });
+                                    match parsed_args {
+                                        Err(exc) => FnCallAction::Resume(exc.into()),
+                                        Ok(map) => {
+                                            let req = without_monty_tracking(|| {
+                                                if record_usage_on_dispatch && !spec.preset {
+                                                    ptc_usage.record_call(&spec.catalog_key());
+                                                }
+                                                PtcToolRequest {
+                                                    tool: spec.dispatch_name(),
+                                                    namespace: spec
+                                                        .effective_namespace()
+                                                        .to_string(),
+                                                    name: spec.name.clone(),
+                                                    args: serde_json::Value::Object(map),
+                                                    binary_input: None,
+                                                    cwd: opts.cwd.clone(),
+                                                    cancel_token: CancelToken::new(),
+                                                }
+                                            });
+                                            spawn_ptc_request(
+                                                fn_call.call_id,
+                                                req,
+                                                &mut pending_calls,
+                                                &mut spawned_handles,
+                                            )
                                         }
                                     }
-                                    Ok(map)
-                                });
-                                let map = match parsed_args {
-                                    Ok(m) => m,
-                                    Err(exc) => {
-                                        progress = match fn_call
-                                            .resume(exc, PrintWriter::Callback(&mut writer))
-                                        {
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                break classify_exc(
-                                                    e,
-                                                    &stderr_cap,
-                                                    &abort_flag,
-                                                    &aborted_hit,
-                                                    &timed_out_hit,
-                                                    deadline,
-                                                );
-                                            }
-                                        };
-                                        continue;
-                                    }
-                                };
-                                let call_id = fn_call.call_id;
-                                let spec_clone = spec.clone();
-                                let jh = without_monty_tracking(|| {
-                                    if record_usage_on_dispatch && !spec_clone.preset {
-                                        ptc_usage.record_call(&spec_clone.catalog_key());
-                                    }
-                                    let tx = reply_tx.clone();
-                                    let dispatch_tool = spec_clone.dispatch_name();
-                                    let req = PtcToolRequest {
-                                        tool: dispatch_tool.clone(),
-                                        namespace: spec_clone.effective_namespace().to_string(),
-                                        name: spec_clone.name.clone(),
-                                        args: serde_json::Value::Object(map),
-                                        binary_input: None,
-                                        cwd: opts.cwd.clone(),
-                                        cancel_token: CancelToken::new(),
-                                    };
-                                    let h_opt = opts.ptc_handler.clone();
-                                    tokio_handle.spawn(async move {
-                                        let response = match h_opt {
-                                            Some(h) => h(req).await,
-                                            None => None,
-                                        };
-                                        let _ = tx.send(MontyHostReply::Ptc {
-                                            call_id,
-                                            tool: dispatch_tool,
-                                            response,
-                                        });
-                                    })
-                                });
-                                spawned_handles.0.push(jh);
-                                pending_calls += 1;
-                                progress = match fn_call
-                                    .resume_pending(PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                                }
                             }
-                            _ => {
-                                let exc =
-                                    ExtFunctionResult::not_found_exception(&fn_call.function_name);
-                                progress = match fn_call
-                                    .resume(exc, PrintWriter::Callback(&mut writer))
-                                {
-                                    Ok(p) => p,
-                                    Err(exc) => {
-                                        break classify_exc(
-                                            exc,
-                                            &stderr_cap,
-                                            &abort_flag,
-                                            &aborted_hit,
-                                            &timed_out_hit,
-                                            deadline,
-                                        );
-                                    }
-                                };
+                            _ => FnCallAction::Resume(
+                                ExtFunctionResult::not_found_exception(&fn_call.function_name)
+                                    .into(),
+                            ),
+                        };
+
+                        let next = match action {
+                            FnCallAction::Resume(res) => {
+                                fn_call.resume(res, PrintWriter::Callback(&mut writer))
                             }
-                        }
+                            FnCallAction::Pending => {
+                                fn_call.resume_pending(PrintWriter::Callback(&mut writer))
+                            }
+                            FnCallAction::Break(out) => break out,
+                        };
+                        progress = match next {
+                            Ok(p) => p,
+                            Err(exc) => {
+                                break classify_exc(
+                                    exc,
+                                    &stderr_cap,
+                                    &abort_flag,
+                                    &aborted_hit,
+                                    &timed_out_hit,
+                                    deadline,
+                                );
+                            }
+                        };
                     }
                     RunProgress::ResolveFutures(fut) => {
                         if pending_calls == 0 {
@@ -1769,6 +1501,9 @@ pub async fn exec_monty(
                                     tool,
                                     response,
                                 } => {
+                                    without_monty_tracking(|| {
+                                        spawned_handles.0.remove(&call_id);
+                                    });
                                     let converted = match response {
                                         None => ExtFunctionResult::Error(MontyException::new(
                                             ExcType::RuntimeError,
@@ -1832,16 +1567,8 @@ fn build_monty_result(
     network_blocks: &NetworkBlockTracker,
     start: Instant,
 ) -> MontyExecResult {
-    let (stdout, stdout_truncated) = Arc::try_unwrap(stdout_cap)
-        .ok()
-        .and_then(|m| m.into_inner().ok())
-        .map(ScriptOutputCapture::into_parts)
-        .unwrap_or_default();
-    let (stderr, stderr_truncated) = Arc::try_unwrap(stderr_cap)
-        .ok()
-        .and_then(|m| m.into_inner().ok())
-        .map(ScriptOutputCapture::into_parts)
-        .unwrap_or_default();
+    let (stdout, stdout_truncated) = finalize_output_capture(stdout_cap);
+    let (stderr, stderr_truncated) = finalize_output_capture(stderr_cap);
     let (network_blocked_count, network_blocked_targets) = network_blocks.snapshot();
     let escalation_hint = if exit_code != 0 && !timed_out && !aborted {
         crate::escalation::detect_monty_escalation_hint(exit_code, error.as_deref(), &stderr)
