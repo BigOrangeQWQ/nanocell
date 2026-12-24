@@ -49,4 +49,80 @@ describe('Security & PolicyVfs Symlink Escape Hardening', () => {
       vfs.close();
     }
   });
+
+  it('refcounts PolicyVfs inode access so closing one handle never drops ro enforcement on another open handle', () => {
+    const vfs = new SqliteVfs();
+    try {
+      vfs.mkdir('/readonly', { recursive: true });
+      vfs.writeFile('/readonly/spec.txt', 'immutable');
+      const policy = new PolicyVfs(vfs, {
+        rules: [{ prefix: '/readonly', access: 'ro' }],
+      });
+
+      const ino1 = policy.openInode('/readonly/spec.txt', true);
+      const ino2 = policy.openInode('/readonly/spec.txt', true);
+      expect(ino1).toBe(ino2);
+
+      // Closing the first handle must NOT clear the read-only guard while ino2 is still open
+      policy.closeInode(ino1);
+      expect(() =>
+        policy.writeInodeAt(ino2, 0, new TextEncoder().encode('hacked'))
+      ).toThrowError(/EROFS/);
+      expect(() =>
+        policy.appendInode(ino2, new TextEncoder().encode('hacked'))
+      ).toThrowError(/EROFS/);
+
+      policy.closeInode(ino2);
+      expect(vfs.readTextFile('/readonly/spec.txt')).toBe('immutable');
+    } finally {
+      vfs.close();
+    }
+  });
+
+  it('enforces PolicyVfs.assertAccess across rw/ro/list/deny and symlink targets without mutating VFS rev', () => {
+    const vfs = new SqliteVfs();
+    try {
+      vfs.mkdir('/rw', { recursive: true });
+      vfs.writeFile('/rw/ok.txt', 'ok');
+      vfs.mkdir('/ro', { recursive: true });
+      vfs.writeFile('/ro/spec.txt', 'ro');
+      vfs.mkdir('/list', { recursive: true });
+      vfs.writeFile('/list/item.txt', 'hidden');
+      vfs.mkdir('/deny', { recursive: true });
+      vfs.writeFile('/deny/secret.txt', 'secret');
+      vfs.symlink('/ro/spec.txt', '/rw/link-to-ro');
+
+      const policy = new PolicyVfs(vfs, {
+        rules: [
+          { prefix: '/ro', access: 'ro' },
+          { prefix: '/list', access: 'list' },
+          { prefix: '/deny', access: 'deny' },
+        ],
+      });
+
+      const revBefore = vfs.getRev();
+      expect(() => policy.assertAccess('/rw/ok.txt', 'read')).not.toThrow();
+      expect(() => policy.assertAccess('/rw/ok.txt', 'write')).not.toThrow();
+      expect(() => policy.assertAccess('/ro/spec.txt', 'read')).not.toThrow();
+      expect(() => policy.assertAccess('/ro/spec.txt', 'write')).toThrowError(/EROFS/);
+      expect(() => policy.assertAccess('/rw/link-to-ro', 'write')).toThrowError(/EROFS/);
+      expect(() => policy.assertAccess('/list/item.txt', 'read')).toThrowError(/EACCES/);
+      expect(() => policy.assertAccess('/list/item.txt', 'write')).toThrowError(/EROFS/);
+      expect(() => policy.assertAccess('/deny/secret.txt', 'read')).toThrowError(/EACCES/);
+      expect(vfs.getRev()).toBe(revBefore);
+
+      // Opening the same inode via a rw path and a ro symlink keeps least-privilege (non-writable)
+      vfs.symlink('/rw/ok.txt', '/ro/link-to-rw');
+      const h1 = policy.openInode('/rw/ok.txt', true);
+      const h2 = policy.openInode('/ro/link-to-rw', true);
+      expect(h1).toBe(h2);
+      policy.closeInode(h1);
+      expect(() =>
+        policy.writeInodeAt(h2, 0, new TextEncoder().encode('nope'))
+      ).toThrowError(/EROFS/);
+      policy.closeInode(h2);
+    } finally {
+      vfs.close();
+    }
+  });
 });

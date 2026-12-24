@@ -346,6 +346,43 @@ describe('OverlayVfs (Host Read-Only Lower + SQLite CoW Upper)', () => {
       fs.rmSync(outsideFile, { force: true });
     }
   });
+
+  it('performs partial lower-file readAt without full read and avoids copyUp on 0-byte writeAt probes', () => {
+    const hostDir = createTempDir('nanocell-overlay-readat-');
+    const big = Buffer.alloc(256 * 1024);
+    for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
+    fs.writeFileSync(path.join(hostDir, 'data.bin'), '0123456789abcdef');
+    fs.writeFileSync(path.join(hostDir, 'large.bin'), big);
+    try {
+      const overlay = new OverlayVfs({ lowerDir: hostDir });
+      try {
+        expect(new TextDecoder().decode(overlay.readAt('/data.bin', 4, 6))).toBe('456789');
+        expect(overlay.readAt('/data.bin', 100, 10).byteLength).toBe(0);
+        expect(overlay.readAt('/data.bin', 0, 0).byteLength).toBe(0);
+
+        // Multi-chunk partial reads across a 256 KiB lower file match exact byte ranges
+        const mid = overlay.readAt('/large.bin', 131_072, 4096);
+        expect(mid.byteLength).toBe(4096);
+        expect(Buffer.compare(Buffer.from(mid), big.subarray(131_072, 131_072 + 4096))).toBe(0);
+
+        // 0-byte writeAt validates access without copying the host file into upper SQLite
+        const revBefore = overlay.getRev();
+        expect(overlay.writeAt('/data.bin', 0, new Uint8Array(0))).toBe(0);
+        expect(overlay.getRev()).toBe(revBefore);
+        expect(overlay.diffFromLower()).toEqual([]);
+        expect(() => overlay.writeAt('/missing.bin', 0, new Uint8Array(0))).toThrowError(/ENOENT/);
+        expect(() => overlay.writeAt('/', 0, new Uint8Array(0))).toThrowError(/EISDIR/);
+
+        // After an actual non-empty writeAt, subsequent readAt reads from upper CoW layer
+        overlay.writeAt('/data.bin', 4, new TextEncoder().encode('ZZZZ'));
+        expect(new TextDecoder().decode(overlay.readAt('/data.bin', 2, 8))).toBe('23ZZZZ89');
+      } finally {
+        overlay.close();
+      }
+    } finally {
+      fs.rmSync(hostDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('MountVfs (Unified Multi-VFS Mount Table)', () => {

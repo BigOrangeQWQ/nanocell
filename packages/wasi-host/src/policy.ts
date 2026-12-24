@@ -54,7 +54,7 @@ export class PolicyVfs implements InodeVfs {
   private readonly onAudit?: AuditSink;
   private readonly inodeAccess = new Map<
     number,
-    { path: string; readable: boolean; writable: boolean }
+    { path: string; readable: boolean; writable: boolean; refCount: number }
   >();
 
   constructor(inner: Vfs, opts: PolicyVfsOptions) {
@@ -198,6 +198,15 @@ export class PolicyVfs implements InodeVfs {
     return effective;
   }
 
+  /** Validate read or write access against capability rules without mutating file metadata. */
+  assertAccess(path: string, mode: 'read' | 'write', followLast = true): void {
+    if (mode === 'write') {
+      this.assertWrite(path, 'access', followLast);
+    } else {
+      this.assertRead(path, 'access', followLast);
+    }
+  }
+
   // ==================== InodeVfs ====================
 
   openInode(path: string, followLast = true): number {
@@ -210,12 +219,26 @@ export class PolicyVfs implements InodeVfs {
     const effAccess = this.resolveAccess(effective);
     const readable = (lexAccess === 'rw' || lexAccess === 'ro') && (effAccess === 'rw' || effAccess === 'ro');
     const writable = lexAccess === 'rw' && effAccess === 'rw';
-    this.inodeAccess.set(ino, { path: effective, readable, writable });
+    const existing = this.inodeAccess.get(ino);
+    if (existing) {
+      existing.refCount += 1;
+      existing.readable = existing.readable && readable;
+      existing.writable = existing.writable && writable;
+    } else {
+      this.inodeAccess.set(ino, { path: effective, readable, writable, refCount: 1 });
+    }
     return ino;
   }
 
   closeInode(ino: number): void {
-    this.inodeAccess.delete(ino);
+    const existing = this.inodeAccess.get(ino);
+    if (existing) {
+      if (existing.refCount <= 1) {
+        this.inodeAccess.delete(ino);
+      } else {
+        existing.refCount -= 1;
+      }
+    }
     if (isInodeVfs(this.inner)) {
       this.inner.closeInode(ino);
     }

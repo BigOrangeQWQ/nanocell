@@ -8,6 +8,7 @@ import {
   OsSandboxUnavailableError,
   createNanocell,
   isOsSandboxPackageAvailable,
+  isWasmOsRuntimeSupported,
   resolveOsSandboxBackend,
 } from '../src/index.js';
 import {
@@ -196,8 +197,11 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     };
     expect(resolveOsSandboxBackend('native', { native: unavailableNative })).toBeNull();
     expect(resolveOsSandboxBackend('auto', { native: unavailableNative })).toBe(
-      isOsSandboxPackageAvailable() ? 'wasm-os' : null
+      isWasmOsRuntimeSupported() && isOsSandboxPackageAvailable() ? 'wasm-os' : null
     );
+    expect(isWasmOsRuntimeSupported('22.18.0', { Suspending: () => {}, promising: () => {} })).toBe(false);
+    expect(isWasmOsRuntimeSupported('24.0.0', {})).toBe(false);
+    expect(isWasmOsRuntimeSupported('24.0.0', { Suspending: () => {}, promising: () => {} })).toBe(true);
     if (seatbeltDetected) {
       expect(resolveOsSandboxBackend('native', { native: { driver: 'seatbelt' } })).toBe('native');
       expect(resolveOsSandboxBackend('auto', { native: { driver: 'seatbelt' } })).toBe('native');
@@ -268,4 +272,38 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     },
     20_000
   );
+
+  it('forwards host mounts outside workDir as extraMounts to the OS Sandbox runtime factory', async () => {
+    const skillsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-skills-mount-'));
+    const nestedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-nested-mount-'));
+    let capturedExtraMounts: Record<string, string> | undefined;
+    try {
+      await using cell = createNanocell({
+        workDir: '/work',
+        homeDir: '/home/agent',
+        os: {
+          factory: (_host, opts) => {
+            capturedExtraMounts = opts.extraMounts;
+            return {
+              booted: true,
+              async exec() {
+                return { exitCode: 0, signal: null, stdout: '', stderr: '', durationMs: 0 };
+              },
+              async stop() {},
+            };
+          },
+        },
+      })
+        .mount({ hostDir: skillsDir, guestPath: '/home/agent/.agents/skills', mode: 'ro' })
+        .mount({ hostDir: nestedDir, guestPath: '/work/subrepo', mode: 'cow' });
+
+      await cell.os.runtime();
+      expect(capturedExtraMounts).toEqual({
+        '/home/agent/.agents/skills': '/home/agent/.agents/skills',
+      });
+    } finally {
+      fs.rmSync(skillsDir, { recursive: true, force: true });
+      fs.rmSync(nestedDir, { recursive: true, force: true });
+    }
+  });
 });
