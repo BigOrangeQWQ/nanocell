@@ -5,6 +5,7 @@
 //! composite snapshots, capability policies, audit sinks, virtual devices, PTC tools,
 //! staged external tools, and shell commands.
 
+mod os_bridge;
 pub mod types;
 
 pub use types::{
@@ -17,14 +18,19 @@ pub use types::{
 use std::collections::{BTreeMap, HashMap};
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use nanocell_engine::{
-    AotLoadStats, DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, EngineOptions, ExecAbortHandle,
-    ExecOptions, HostCommandHandler, HostCommandRequest, NanocellEngine, NetworkPolicy,
-    OutputChunkCallback, RegisterWasmOptions, SharedVfs, build_device_policy_checker,
+    AotLoadStats, DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, EngineOptions, EscalationHint,
+    ExecAbortHandle, ExecOptions, HostCommandHandler, HostCommandRequest, NanocellEngine,
+    NetworkPolicy, OutputChunkCallback, RegisterWasmOptions, SharedVfs,
+    build_device_policy_checker,
+};
+use nanocell_os::{
+    OsCommand, OsControlAction, OsControlRequest, OsExecRequest, OsFsPolicy, OsSandboxStatus,
+    ShellRoute, has_explicit_core_directive, select_shell_route,
 };
 use nanocell_vfs::{
     CommitResult, CompiledFsPolicy, DefaultDevicesOptions, DiffEntry, FsAccessLevel, FsPolicyRule,
@@ -32,6 +38,11 @@ use nanocell_vfs::{
     SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange, VfsDirent, VfsErrorCode, VfsQuota,
     VfsResult, VfsStat, VirtualDeviceRegistry, WriteFileOptions, create_default_device_registry,
     normalize_path, types::now_ms,
+};
+
+use self::os_bridge::{
+    SessionOsManager, build_os_shell_command, collect_os_extra_mounts, is_missing_in_os_sandbox,
+    strip_leading_os_directive, uses_esm_syntax, with_posix_default_path,
 };
 
 use crate::audit::{SessionAuditEvent, SessionAuditSink, SharedAuditSink};
@@ -321,9 +332,35 @@ impl NanocellRuntime {
 
         let live_policy: SharedFsPolicy =
             Arc::new(RwLock::new(Arc::new(CompiledFsPolicy::unrestricted())));
+        let tokio_handle = self.tokio_handle();
+        let initial_network_policy = Arc::new(config.network_policy);
+        let os_manager = match config.os {
+            Some(os_cfg) if os_cfg.enabled => {
+                let default_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(
+                    PolicyVfs::with_shared_policy(
+                        SharedVfsHandle(Arc::clone(&mount_root)),
+                        Arc::clone(&live_policy),
+                        Some(audit_sink.vfs_callback()),
+                    ),
+                )));
+                let raw_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SharedVfsHandle(
+                    Arc::clone(&mount_root),
+                ))));
+                Some(Arc::new(SessionOsManager::new(
+                    os_cfg,
+                    work_dir.clone(),
+                    default_vfs,
+                    raw_vfs,
+                    Arc::clone(&initial_network_policy),
+                    tokio_handle.clone(),
+                )?))
+            }
+            _ => None,
+        };
 
         let sess = NanocellSession {
             executor: Arc::clone(&self.executor),
+            tokio_handle,
             mount_root,
             mounts,
             default_quota: config.quota,
@@ -338,7 +375,8 @@ impl NanocellRuntime {
             default_env: config.env,
             ptc_tools_dir,
             register_shell_interpreters: config.register_shell_interpreters,
-            network_policy: RwLock::new(Arc::new(config.network_policy)),
+            network_policy: RwLock::new(initial_network_policy),
+            os_manager,
             ptc_registry: Arc::new(PtcRegistry::with_limits(
                 max_concurrent_ptc,
                 max_ptc_binary_input_bytes,
@@ -401,6 +439,7 @@ struct ActiveExecEntry {
 /// An isolated sandbox workspace belonging to a single conversation/agent session.
 pub struct NanocellSession {
     executor: Arc<CoreExecutor>,
+    tokio_handle: tokio::runtime::Handle,
     mount_root: Arc<Mutex<MountVfs>>,
     mounts: SessionMounts,
     default_quota: Option<VfsQuota>,
@@ -416,6 +455,7 @@ pub struct NanocellSession {
     ptc_tools_dir: String,
     register_shell_interpreters: bool,
     network_policy: RwLock<Arc<NetworkPolicy>>,
+    os_manager: Option<Arc<SessionOsManager>>,
     ptc_registry: Arc<PtcRegistry>,
     wit_ptc_registry: Arc<WitPtcRegistry>,
     staged_registry: Arc<StagedToolRegistry>,
@@ -574,6 +614,82 @@ impl NanocellSession {
         }
     }
 
+    fn is_posix_os_available(&self) -> bool {
+        self.os_manager
+            .as_ref()
+            .is_some_and(|m| m.is_posix_available())
+    }
+
+    fn current_fs_policy(&self) -> FsPolicyConfig {
+        self.fs_policy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn collect_extra_os_mounts(&self) -> Vec<(String, String)> {
+        collect_os_extra_mounts(&self.mounts.list(), &self.work_dir, &self.ptc_tools_dir)
+    }
+
+    /// Return current OS Sandbox availability, resolved backend/driver, boot state, and JIT telemetry.
+    pub fn os_status(&self) -> OsSandboxStatus {
+        match self.os_manager.as_ref() {
+            Some(mgr) => mgr.status(),
+            None => SessionOsManager::disabled_status(),
+        }
+    }
+
+    /// Perform an OS Sandbox lifecycle control action (`status`, `boot`, `stop`, `warmup`).
+    ///
+    /// Safe to invoke from both synchronous host/FFI threads and async Tokio contexts.
+    pub fn os_control(&self, req: OsControlRequest) -> CoreResult<OsSandboxStatus> {
+        if req.action == OsControlAction::Status {
+            return Ok(self.os_status());
+        }
+        let Some(mgr) = self.os_manager.as_ref().map(Arc::clone) else {
+            return match req.action {
+                OsControlAction::Stop => Ok(SessionOsManager::disabled_status()),
+                OsControlAction::Boot | OsControlAction::Warmup => Err(CoreError::os_unavailable(
+                    "OS Sandbox is disabled for this session",
+                )),
+                OsControlAction::Status => Ok(SessionOsManager::disabled_status()),
+            };
+        };
+        let extra_mounts = self.collect_extra_os_mounts();
+        let action = req.action;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Avoid blocking a Tokio runtime thread or nesting `block_on` during artifact fetch.
+            std::thread::spawn(move || mgr.control_blocking(action, extra_mounts))
+                .join()
+                .map_err(|_| CoreError::runtime("OS Sandbox control worker thread panicked"))?
+        } else {
+            mgr.control_blocking(action, extra_mounts)
+        }
+    }
+
+    /// Async counterpart to [`Self::os_control`] running blocking lifecycle operations on the
+    /// runtime's blocking thread pool.
+    pub async fn os_control_async(&self, req: OsControlRequest) -> CoreResult<OsSandboxStatus> {
+        if req.action == OsControlAction::Status {
+            return Ok(self.os_status());
+        }
+        let Some(mgr) = self.os_manager.as_ref().map(Arc::clone) else {
+            return match req.action {
+                OsControlAction::Stop => Ok(SessionOsManager::disabled_status()),
+                OsControlAction::Boot | OsControlAction::Warmup => Err(CoreError::os_unavailable(
+                    "OS Sandbox is disabled for this session",
+                )),
+                OsControlAction::Status => Ok(SessionOsManager::disabled_status()),
+            };
+        };
+        let extra_mounts = self.collect_extra_os_mounts();
+        let action = req.action;
+        self.tokio_handle
+            .spawn_blocking(move || mgr.control_blocking(action, extra_mounts))
+            .await
+            .map_err(|e| CoreError::runtime(format!("OS Sandbox control task failed: {e}")))?
+    }
+
     fn sync_virtual_bin(&self) -> Vec<String> {
         let cli_cmds = self
             .cli_commands
@@ -587,8 +703,11 @@ impl NanocellSession {
             register_shell_interpreters: self.register_shell_interpreters,
             enable_python: self.executor.enable_python(),
             enable_js: self.executor.enable_js(),
-            os_available: false,
-            os_distro: None,
+            os_available: self.is_posix_os_available(),
+            os_distro: self
+                .os_manager
+                .as_ref()
+                .and_then(|m| m.wasm_distro_for_virtual_bin()),
         };
         let files = crate::virtual_bin::build_virtual_bin_files(&cfg);
         let commands: Vec<String> = files.keys().cloned().collect();
@@ -1194,6 +1313,103 @@ impl NanocellSession {
 
     // ==================== Execution ====================
 
+    async fn exec_in_os(&self, ctx: OsExecContext) -> CoreResult<SessionExecRawResult> {
+        let Some(mgr) = self.os_manager.as_ref().map(Arc::clone) else {
+            return Err(CoreError::os_unavailable(
+                "OS Sandbox is disabled for this session",
+            ));
+        };
+
+        self.audit_sink.emit(SessionAuditEvent::ExecStart {
+            ts: now_ms(),
+            runtime: "os".to_string(),
+            cwd: ctx.cwd.clone(),
+        });
+
+        let extra_mounts = self.collect_extra_os_mounts();
+        let cli_commands = self
+            .cli_commands
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let effective_policy = ctx
+            .fs_policy_override
+            .unwrap_or_else(|| self.current_fs_policy());
+        let os_req = OsExecRequest {
+            command: ctx.command,
+            cwd: Some(ctx.cwd),
+            env: ctx.env,
+            stdin: ctx.stdin,
+            timeout_ms: ctx.timeout_ms,
+            max_output_bytes: ctx.max_output_bytes,
+            capture_output: ctx.capture_output,
+            atomic: ctx.atomic,
+            rollback_on_non_zero_exit: ctx.rollback_on_non_zero_exit,
+            fs_policy: OsFsPolicy {
+                default_access: effective_policy.default_access,
+                rules: effective_policy.rules,
+            },
+            network_policy: ctx.network_policy,
+            abort_flag: Some(ctx.abort_flag),
+            on_stdout_chunk: ctx.on_stdout_chunk,
+            on_stderr_chunk: ctx.on_stderr_chunk,
+            cli_handler: ctx.cli_handler,
+            cli_commands,
+        };
+        let exec_vfs = ctx.exec_vfs;
+        let out = self
+            .tokio_handle
+            .spawn_blocking(move || mgr.exec_blocking(os_req, exec_vfs, extra_mounts))
+            .await
+            .map_err(|e| CoreError::runtime(format!("OS Sandbox execution task failed: {e}")))??;
+
+        self.emit_script_exec_audit(
+            "os",
+            out.exit_code,
+            out.timed_out,
+            out.aborted,
+            ctx.timeout_ms,
+            out.duration_ms,
+            out.network_blocked_count,
+            &out.network_blocked_targets,
+        );
+
+        let (stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated) = if ctx.capture_output
+        {
+            (
+                out.stdout_bytes,
+                out.stderr_bytes,
+                out.stdout_truncated,
+                out.stderr_truncated,
+            )
+        } else {
+            (Vec::new(), Vec::new(), false, false)
+        };
+
+        Ok(SessionExecRawResult {
+            meta: SessionExecMeta {
+                runtime: "os".to_string(),
+                exit_code: out.exit_code,
+                value_json: None,
+                error: None,
+                stdout_truncated,
+                stderr_truncated,
+                timed_out: out.timed_out,
+                aborted: out.aborted,
+                duration_ms: out.duration_ms,
+                peak_open_handles: 0,
+                leaked_handles_after_teardown: 0,
+                network_blocked_count: out.network_blocked_count,
+                network_blocked_targets: out.network_blocked_targets,
+                escalation_hint: None,
+                escalated_from: ctx.escalated_from,
+                signal: out.signal,
+            },
+            stdout_bytes,
+            stderr_bytes,
+        })
+    }
+
     /// Execute code or a shell script returning raw binary-safe stdout/stderr buffers and
     /// structured execution metadata, with optional live chunk streaming callbacks.
     pub async fn exec_raw(
@@ -1223,7 +1439,8 @@ impl NanocellSession {
             None => Some(60_000),
         };
 
-        let (exec_vfs, exec_device_policy) = match req.fs_policy_override.as_ref() {
+        let fs_policy_override = req.fs_policy_override;
+        let (exec_vfs, exec_device_policy) = match fs_policy_override.as_ref() {
             Some(override_policy) => self.build_scoped_vfs(override_policy)?,
             None => (self.build_live_vfs(), Some(self.build_live_device_policy())),
         };
@@ -1277,25 +1494,60 @@ impl NanocellSession {
             exec_env.insert(k, v);
         }
 
-        let runtime_label = match req.runtime {
-            ExecRuntime::Ts => "ts",
-            ExecRuntime::Js => "js",
-            ExecRuntime::Py => "py",
-            ExecRuntime::Auto | ExecRuntime::Bash => "bash",
-        };
-        self.audit_sink.emit(SessionAuditEvent::ExecStart {
-            ts: now_ms(),
-            runtime: runtime_label.to_string(),
-            cwd: cwd.clone(),
-        });
-
         match req.runtime {
+            ExecRuntime::Os => {
+                let script = strip_leading_os_directive(&req.code);
+                let command =
+                    build_os_shell_command(script, req.args, self.is_posix_os_available());
+                let res = self
+                    .exec_in_os(OsExecContext {
+                        command,
+                        cwd,
+                        env: exec_env,
+                        stdin: stdin_bytes,
+                        timeout_ms: effective_timeout_ms,
+                        max_output_bytes: max_output,
+                        capture_output,
+                        atomic: req.atomic,
+                        rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                        fs_policy_override,
+                        exec_vfs,
+                        network_policy: net_policy,
+                        abort_flag: effective_abort.script.flag(),
+                        on_stdout_chunk,
+                        on_stderr_chunk,
+                        cli_handler,
+                        escalated_from: None,
+                    })
+                    .await;
+                exec_cancel.cancel();
+                res
+            }
             ExecRuntime::Ts | ExecRuntime::Js => {
                 let lang = if req.runtime == ExecRuntime::Ts {
                     "ts"
                 } else {
                     "js"
                 };
+                self.audit_sink.emit(SessionAuditEvent::ExecStart {
+                    ts: now_ms(),
+                    runtime: lang.to_string(),
+                    cwd: cwd.clone(),
+                });
+                let allow_fallback = req.fallback_to_os && self.is_posix_os_available();
+                let os_backup = if allow_fallback {
+                    Some((
+                        req.code.clone(),
+                        cwd.clone(),
+                        exec_env.clone(),
+                        stdin_bytes.clone(),
+                    ))
+                } else {
+                    None
+                };
+                let mut esc_guard =
+                    EscalationSnapshotGuard::enter(&self.mount_root, allow_fallback)?;
+
                 let filename = req.filename.unwrap_or_else(|| format!("main.{lang}"));
                 let mut argv = Vec::with_capacity(1 + req.args.len());
                 argv.push(filename.clone());
@@ -1330,18 +1582,17 @@ impl NanocellSession {
                                 .max_stack_size_bytes
                                 .unwrap_or(DEFAULT_QUICKJS_MAX_STACK_BYTES),
                             max_output_bytes: max_output,
-                            on_stdout_chunk,
-                            on_stderr_chunk,
+                            on_stdout_chunk: on_stdout_chunk.clone(),
+                            on_stderr_chunk: on_stderr_chunk.clone(),
                             ptc_handler: Some(unified_ptc),
                             abort_handle: Some(effective_abort.script.clone()),
                             allow_network: net_policy.allow_network,
-                            network_policy: Some(net_policy),
+                            network_policy: Some(Arc::clone(&net_policy)),
                             network_blocks: None,
                             wrap_async_iife: qjs_opts.wrap_async_iife.unwrap_or(true),
                         },
                     )
                     .await;
-                exec_cancel.cancel();
                 let res = match res {
                     Ok(r) => {
                         let should_rb = r.timed_out
@@ -1352,6 +1603,7 @@ impl NanocellSession {
                     }
                     Err(e) => {
                         snap_guard.finish(true);
+                        exec_cancel.cancel();
                         return Err(CoreError::runtime(e));
                     }
                 };
@@ -1365,6 +1617,66 @@ impl NanocellSession {
                     res.network_blocked_count,
                     &res.network_blocked_targets,
                 );
+
+                if allow_fallback
+                    && !res.timed_out
+                    && !res.aborted
+                    && res.escalation_hint == Some(EscalationHint::QuickjsUnsupported)
+                    && let Some((code_os, cwd_os, env_os, stdin_os)) = os_backup
+                {
+                    esc_guard.rollback_and_delete();
+                    let command = if uses_esm_syntax(&code_os) {
+                        OsCommand::Argv(vec![
+                            "node".to_string(),
+                            "--input-type=module".to_string(),
+                            "-e".to_string(),
+                            code_os,
+                        ])
+                    } else {
+                        OsCommand::Argv(vec!["node".to_string(), "-e".to_string(), code_os])
+                    };
+                    match self
+                        .exec_in_os(OsExecContext {
+                            command,
+                            cwd: cwd_os,
+                            env: with_posix_default_path(env_os),
+                            stdin: stdin_os,
+                            timeout_ms: effective_timeout_ms,
+                            max_output_bytes: max_output,
+                            capture_output,
+                            atomic: req.atomic,
+                            rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                            fs_policy_override,
+                            exec_vfs,
+                            network_policy: net_policy,
+                            abort_flag: effective_abort.script.flag(),
+                            on_stdout_chunk,
+                            on_stderr_chunk,
+                            cli_handler,
+                            escalated_from: Some(lang.to_string()),
+                        })
+                        .await
+                    {
+                        Ok(os_res)
+                            if !is_missing_in_os_sandbox(
+                                os_res.meta.exit_code,
+                                &os_res.stdout_bytes,
+                                &os_res.stderr_bytes,
+                            ) =>
+                        {
+                            exec_cancel.cancel();
+                            return Ok(os_res);
+                        }
+                        Ok(_) => {}
+                        Err(e) if is_spawn_not_found_error(&e) => {}
+                        Err(e) => {
+                            exec_cancel.cancel();
+                            return Err(e);
+                        }
+                    }
+                }
+
+                exec_cancel.cancel();
                 let (stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated) =
                     if capture_output {
                         (
@@ -1392,12 +1704,33 @@ impl NanocellSession {
                         network_blocked_count: res.network_blocked_count,
                         network_blocked_targets: res.network_blocked_targets,
                         escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
+                        escalated_from: None,
+                        signal: None,
                     },
                     stdout_bytes,
                     stderr_bytes,
                 })
             }
             ExecRuntime::Py => {
+                self.audit_sink.emit(SessionAuditEvent::ExecStart {
+                    ts: now_ms(),
+                    runtime: "py".to_string(),
+                    cwd: cwd.clone(),
+                });
+                let allow_fallback = req.fallback_to_os && self.is_posix_os_available();
+                let os_backup = if allow_fallback {
+                    Some((
+                        req.code.clone(),
+                        cwd.clone(),
+                        exec_env.clone(),
+                        stdin_bytes.clone(),
+                    ))
+                } else {
+                    None
+                };
+                let mut esc_guard =
+                    EscalationSnapshotGuard::enter(&self.mount_root, allow_fallback)?;
+
                 let script_name = req.filename.unwrap_or_else(|| "main.py".to_string());
                 let mut argv = Vec::with_capacity(1 + req.args.len());
                 argv.push(script_name.clone());
@@ -1465,18 +1798,17 @@ impl NanocellSession {
                                 .max_recursion_depth
                                 .unwrap_or(DEFAULT_MONTY_MAX_RECURSION_DEPTH),
                             max_output_bytes: max_output,
-                            on_stdout_chunk,
-                            on_stderr_chunk,
+                            on_stdout_chunk: on_stdout_chunk.clone(),
+                            on_stderr_chunk: on_stderr_chunk.clone(),
                             ptc_handler: Some(unified_ptc),
                             subprocess_handler,
                             abort_handle: Some(effective_abort.script.clone()),
                             allow_network: net_policy.allow_network,
-                            network_policy: Some(net_policy),
+                            network_policy: Some(Arc::clone(&net_policy)),
                             network_blocks: Some(py_net_blocks),
                         },
                     )
                     .await;
-                exec_cancel.cancel();
                 let res = match res {
                     Ok(r) => {
                         let should_rb = r.timed_out
@@ -1487,6 +1819,7 @@ impl NanocellSession {
                     }
                     Err(e) => {
                         snap_guard.finish(true);
+                        exec_cancel.cancel();
                         return Err(CoreError::runtime(e));
                     }
                 };
@@ -1500,6 +1833,58 @@ impl NanocellSession {
                     res.network_blocked_count,
                     &res.network_blocked_targets,
                 );
+
+                if allow_fallback
+                    && !res.timed_out
+                    && !res.aborted
+                    && res.escalation_hint == Some(EscalationHint::MontyUnsupported)
+                    && let Some((code_os, cwd_os, env_os, stdin_os)) = os_backup
+                {
+                    esc_guard.rollback_and_delete();
+                    let command =
+                        OsCommand::Argv(vec!["python3".to_string(), "-c".to_string(), code_os]);
+                    match self
+                        .exec_in_os(OsExecContext {
+                            command,
+                            cwd: cwd_os,
+                            env: with_posix_default_path(env_os),
+                            stdin: stdin_os,
+                            timeout_ms: effective_timeout_ms,
+                            max_output_bytes: max_output,
+                            capture_output,
+                            atomic: req.atomic,
+                            rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                            fs_policy_override,
+                            exec_vfs,
+                            network_policy: net_policy,
+                            abort_flag: effective_abort.script.flag(),
+                            on_stdout_chunk,
+                            on_stderr_chunk,
+                            cli_handler,
+                            escalated_from: Some("py".to_string()),
+                        })
+                        .await
+                    {
+                        Ok(os_res)
+                            if !is_missing_in_os_sandbox(
+                                os_res.meta.exit_code,
+                                &os_res.stdout_bytes,
+                                &os_res.stderr_bytes,
+                            ) =>
+                        {
+                            exec_cancel.cancel();
+                            return Ok(os_res);
+                        }
+                        Ok(_) => {}
+                        Err(e) if is_spawn_not_found_error(&e) => {}
+                        Err(e) => {
+                            exec_cancel.cancel();
+                            return Err(e);
+                        }
+                    }
+                }
+
+                exec_cancel.cancel();
                 let (stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated) =
                     if capture_output {
                         (
@@ -1527,12 +1912,70 @@ impl NanocellSession {
                         network_blocked_count: res.network_blocked_count,
                         network_blocked_targets: res.network_blocked_targets,
                         escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
+                        escalated_from: None,
+                        signal: None,
                     },
                     stdout_bytes,
                     stderr_bytes,
                 })
             }
             ExecRuntime::Auto | ExecRuntime::Bash => {
+                let posix_os = self.is_posix_os_available();
+                if req.runtime == ExecRuntime::Auto
+                    && select_shell_route(&req.code, posix_os && req.fallback_to_os)
+                        == ShellRoute::Os
+                {
+                    let script = strip_leading_os_directive(&req.code);
+                    let command = build_os_shell_command(script, req.args, posix_os);
+                    let res = self
+                        .exec_in_os(OsExecContext {
+                            command,
+                            cwd,
+                            env: exec_env,
+                            stdin: stdin_bytes,
+                            timeout_ms: effective_timeout_ms,
+                            max_output_bytes: max_output,
+                            capture_output,
+                            atomic: req.atomic,
+                            rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                            fs_policy_override,
+                            exec_vfs,
+                            network_policy: net_policy,
+                            abort_flag: effective_abort.script.flag(),
+                            on_stdout_chunk,
+                            on_stderr_chunk,
+                            cli_handler,
+                            escalated_from: None,
+                        })
+                        .await;
+                    exec_cancel.cancel();
+                    return res;
+                }
+
+                self.audit_sink.emit(SessionAuditEvent::ExecStart {
+                    ts: now_ms(),
+                    runtime: "bash".to_string(),
+                    cwd: cwd.clone(),
+                });
+
+                let allow_fallback = req.runtime == ExecRuntime::Auto
+                    && req.fallback_to_os
+                    && posix_os
+                    && !has_explicit_core_directive(&req.code);
+                let os_backup = if allow_fallback {
+                    Some((
+                        req.code.clone(),
+                        req.args.clone(),
+                        cwd.clone(),
+                        exec_env.clone(),
+                        stdin_bytes.clone(),
+                    ))
+                } else {
+                    None
+                };
+                let mut esc_guard =
+                    EscalationSnapshotGuard::enter(&self.mount_root, allow_fallback)?;
+
                 let bridge_cfg = ShellBridgeConfig {
                     ptc_tool_names: ptc_names,
                     ptc_specs: all_specs,
@@ -1591,25 +2034,24 @@ impl NanocellSession {
                     memory_limit_bytes: req.memory_limit_bytes.or(self.default_memory_limit_bytes),
                     atomic: req.atomic,
                     rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
-                    on_stdout_chunk,
-                    on_stderr_chunk,
+                    on_stdout_chunk: on_stdout_chunk.clone(),
+                    on_stderr_chunk: on_stderr_chunk.clone(),
                     on_audit: Some(
                         self.audit_sink
                             .engine_callback("bash".to_string(), effective_timeout_ms),
                     ),
                     devices: Some(self.current_devices()),
                     device_policy: exec_device_policy,
-                    host_handler: cli_handler,
+                    host_handler: cli_handler.clone(),
                     native_commands,
-                    network_policy: Some(net_policy),
+                    network_policy: Some(Arc::clone(&net_policy)),
                     ..ExecOptions::default()
                 };
                 let res = self
                     .executor
-                    .exec_bash_raw(exec_vfs, &req.code, exec_opts, Some(bridge_cfg))
+                    .exec_bash_raw(Arc::clone(&exec_vfs), &req.code, exec_opts, Some(bridge_cfg))
                     .await
                     .map_err(|e| CoreError::runtime(format!("bash execution failed: {e}")))?;
-                exec_cancel.cancel();
 
                 if res.network_blocked_count > 0 {
                     self.audit_sink.emit(SessionAuditEvent::NetworkBlocked {
@@ -1620,6 +2062,59 @@ impl NanocellSession {
                     });
                 }
 
+                if allow_fallback
+                    && !res.timed_out
+                    && !res.aborted
+                    && let Some((fallback_on_missing, add_posix_path)) =
+                        match res.escalation_hint {
+                            Some(EscalationHint::CommandNotFound) => Some((false, false)),
+                            Some(EscalationHint::InterpreterUnsupported) => Some((true, true)),
+                            Some(EscalationHint::ToolUnsupported) => Some((true, false)),
+                            _ => None,
+                        }
+                    && let Some((code_os, args_os, cwd_os, env_os, stdin_os)) = os_backup
+                {
+                    esc_guard.rollback_and_delete();
+                    let command = build_os_shell_command(code_os, args_os, true);
+                    let env = if add_posix_path {
+                        with_posix_default_path(env_os)
+                    } else {
+                        env_os
+                    };
+                    let os_res = self
+                        .exec_in_os(OsExecContext {
+                            command,
+                            cwd: cwd_os,
+                            env,
+                            stdin: stdin_os,
+                            timeout_ms: effective_timeout_ms,
+                            max_output_bytes: max_output,
+                            capture_output,
+                            atomic: req.atomic,
+                            rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
+                            fs_policy_override,
+                            exec_vfs,
+                            network_policy: net_policy,
+                            abort_flag: effective_abort.script.flag(),
+                            on_stdout_chunk,
+                            on_stderr_chunk,
+                            cli_handler,
+                            escalated_from: Some("bash".to_string()),
+                        })
+                        .await?;
+                    if !(fallback_on_missing
+                        && is_missing_in_os_sandbox(
+                            os_res.meta.exit_code,
+                            &os_res.stdout_bytes,
+                            &os_res.stderr_bytes,
+                        ))
+                    {
+                        exec_cancel.cancel();
+                        return Ok(os_res);
+                    }
+                }
+
+                exec_cancel.cancel();
                 let (stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated) =
                     if capture_output {
                         (
@@ -1648,6 +2143,8 @@ impl NanocellSession {
                         network_blocked_count: res.network_blocked_count,
                         network_blocked_targets: res.network_blocked_targets,
                         escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
+                        escalated_from: None,
+                        signal: None,
                     },
                     stdout_bytes,
                     stderr_bytes,
@@ -1723,6 +2220,8 @@ impl NanocellSession {
             network_blocked_count: raw.meta.network_blocked_count,
             network_blocked_targets: raw.meta.network_blocked_targets,
             escalation_hint: raw.meta.escalation_hint,
+            escalated_from: raw.meta.escalated_from,
+            signal: raw.meta.signal,
         })
     }
 
@@ -2145,6 +2644,81 @@ impl Drop for AtomicSnapshotGuard {
     fn drop(&mut self) {
         self.finish(true);
     }
+}
+
+struct OsExecContext {
+    command: OsCommand,
+    cwd: String,
+    env: BTreeMap<String, String>,
+    stdin: Vec<u8>,
+    timeout_ms: Option<u64>,
+    max_output_bytes: usize,
+    capture_output: bool,
+    atomic: bool,
+    rollback_on_non_zero_exit: bool,
+    fs_policy_override: Option<FsPolicyConfig>,
+    exec_vfs: SharedVfs,
+    network_policy: Arc<NetworkPolicy>,
+    abort_flag: Arc<AtomicBool>,
+    on_stdout_chunk: Option<OutputChunkCallback>,
+    on_stderr_chunk: Option<OutputChunkCallback>,
+    cli_handler: Option<HostCommandHandler>,
+    escalated_from: Option<String>,
+}
+
+/// RAII snapshot guard taken before Core Sandbox execution when automatic Core -> OS escalation
+/// is possible. Rolls back partial Core writes only when explicitly escalating; otherwise simply
+/// deletes the temporary snapshot on drop so normal Core mutations stay intact.
+struct EscalationSnapshotGuard {
+    mount_root: Arc<Mutex<MountVfs>>,
+    snap_id: Option<String>,
+}
+
+impl EscalationSnapshotGuard {
+    fn enter(mount_root: &Arc<Mutex<MountVfs>>, enabled: bool) -> CoreResult<Self> {
+        if !enabled {
+            return Ok(Self {
+                mount_root: Arc::clone(mount_root),
+                snap_id: None,
+            });
+        }
+        let mut g = mount_root
+            .lock()
+            .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
+        let snap = g.snapshot(Some("__nanocell_os_escalation"))?;
+        Ok(Self {
+            mount_root: Arc::clone(mount_root),
+            snap_id: Some(snap.id),
+        })
+    }
+
+    fn rollback_and_delete(&mut self) {
+        let Some(id) = self.snap_id.take() else {
+            return;
+        };
+        if let Ok(mut g) = self.mount_root.lock() {
+            let _ = g.rollback(&id);
+            let _ = g.delete_snapshot(&id);
+        }
+    }
+}
+
+impl Drop for EscalationSnapshotGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.snap_id.take() else {
+            return;
+        };
+        if let Ok(mut g) = self.mount_root.lock() {
+            let _ = g.delete_snapshot(&id);
+        }
+    }
+}
+
+fn is_spawn_not_found_error(err: &CoreError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("enoent")
+        || msg.contains("not found")
+        || msg.contains("no such file")
 }
 
 #[cfg(test)]

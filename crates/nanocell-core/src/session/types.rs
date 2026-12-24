@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nanocell_engine::NetworkPolicy;
+use nanocell_os::OsSandboxConfig;
 use nanocell_vfs::{FsAccessLevel, FsPolicyRule, VfsQuota};
 use serde::{Deserialize, Serialize};
 
@@ -38,11 +39,11 @@ where
     Ok(Option::<ExecRuntime>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Target runtime requested for a Core Sandbox execution.
+/// Target runtime requested for a sandbox execution.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecRuntime {
-    /// Automatic selection (defaults to WASI Bash).
+    /// Automatic selection (defaults to WASI Bash; routes/escalates to OS Sandbox when enabled).
     #[default]
     Auto,
     /// QuickJS-NG with Oxc TypeScript type stripping.
@@ -53,6 +54,8 @@ pub enum ExecRuntime {
     Py,
     /// Wasmtime WASI 0.3 Brush Bash + Rust CLI toolbox.
     Bash,
+    /// Optional outer OS Sandbox (`wasm-os` or `native`).
+    Os,
 }
 
 /// Backing store for a session's root VFS.
@@ -295,6 +298,10 @@ pub struct SessionConfig {
     /// module extensions/overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_py_stdlib_dir: Option<PathBuf>,
+    /// Optional outer OS Sandbox configuration (`None` or `{ enabled: false }` keeps OS Sandbox
+    /// disabled with zero startup overhead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<OsSandboxConfig>,
 }
 
 impl SessionConfig {
@@ -328,6 +335,7 @@ impl Default for SessionConfig {
             preset_ptc_tools: None,
             extra_js_stdlib_dir: None,
             extra_py_stdlib_dir: None,
+            os: None,
         }
     }
 }
@@ -393,6 +401,10 @@ pub struct SessionExecRequest {
     pub quickjs: Option<SessionQuickJsOptions>,
     #[serde(default)]
     pub monty: Option<SessionMontyOptions>,
+    /// Allow automatic Core Sandbox -> OS Sandbox routing/escalation when a POSIX OS Sandbox
+    /// backend is enabled. Default: `true`.
+    #[serde(default = "default_true")]
+    pub fallback_to_os: bool,
 }
 
 impl Default for SessionExecRequest {
@@ -415,6 +427,7 @@ impl Default for SessionExecRequest {
             network_policy_override: None,
             quickjs: None,
             monty: None,
+            fallback_to_os: true,
         }
     }
 }
@@ -442,6 +455,10 @@ pub struct SessionExecMeta {
     pub network_blocked_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
 }
 
 /// Binary-safe three-channel execution result returned by [`crate::NanocellSession::exec_raw`].
@@ -452,7 +469,8 @@ pub struct SessionExecRawResult {
     pub stderr_bytes: Vec<u8>,
 }
 
-/// Unified UTF-8 execution result across Core Sandbox runtimes (`ts`, `js`, `py`, `bash`).
+/// Unified UTF-8 execution result across Core Sandbox (`ts`, `js`, `py`, `bash`) and
+/// OS Sandbox (`os`) runtimes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionExecResult {
@@ -477,6 +495,12 @@ pub struct SessionExecResult {
     /// due to an unsupported command, flag, protocol, or language feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_hint: Option<String>,
+    /// Core Sandbox runtime that triggered automatic escalation (`"bash"`, `"ts"`, `"js"`, or `"py"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<String>,
+    /// Optional POSIX termination signal number when terminated by a signal in the OS Sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
 }
 
 /// Minimal strict RFC 4648 base64 decoder (ignores ASCII whitespace) for seeded binary files.

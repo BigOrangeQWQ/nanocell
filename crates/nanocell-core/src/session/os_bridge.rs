@@ -1,0 +1,436 @@
+//! Session-scoped lazy bridge to `nanocell-os` (**Wasm-Linux Backend** and **Native OS Backend**).
+//!
+//! Keeps OS Sandbox initialization completely lazy until the first OS execution or explicit
+//! `boot`/`warmup` control call, enforces POSIX-only auto-routing rules (so Linux workloads
+//! never auto-escalate into Windows `AppContainer`), and isolates blocking OS calls off Tokio
+//! worker threads.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nanocell_engine::{NetworkPolicy, SharedVfs};
+use nanocell_os::{
+    JitStatsSnapshot, NativeOsDriver, NativeOsSandbox, OsCommand, OsControlAction, OsExecOutput,
+    OsExecRequest, OsSandboxConfig, OsSandboxStatus, ResolvedOsBackend, WasmOsSandbox,
+    WasmOsSandboxParams, detect_configured_native_driver, has_explicit_os_directive,
+    resolve_os_backend,
+};
+use nanocell_vfs::normalize_path;
+
+use crate::error::{CoreError, CoreResult};
+use crate::mount::MountInfo;
+
+/// Standard POSIX `PATH` injected when escalating JS/TS/Python or Core shell commands into
+/// a POSIX OS Sandbox so guest `node` / `python3` / system tools are discoverable.
+pub(crate) const OS_POSIX_DEFAULT_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+pub(crate) struct SessionOsManager {
+    config: OsSandboxConfig,
+    enabled: bool,
+    resolved_backend: Option<ResolvedOsBackend>,
+    native_driver: Option<NativeOsDriver>,
+    mount_path: String,
+    work_dir: String,
+    default_vfs: SharedVfs,
+    raw_vfs: SharedVfs,
+    default_network_policy: Arc<NetworkPolicy>,
+    runtime_handle: tokio::runtime::Handle,
+    wasm_slot: Mutex<Option<Arc<WasmOsSandbox>>>,
+    native_slot: Mutex<Option<NativeOsSandbox>>,
+    native_booted: AtomicBool,
+}
+
+impl SessionOsManager {
+    pub(crate) fn new(
+        config: OsSandboxConfig,
+        work_dir: String,
+        default_vfs: SharedVfs,
+        raw_vfs: SharedVfs,
+        default_network_policy: Arc<NetworkPolicy>,
+        runtime_handle: tokio::runtime::Handle,
+    ) -> CoreResult<Self> {
+        let mount_path = match config.mount_path.as_deref() {
+            Some(p) => normalize_path(p)
+                .map_err(|e| CoreError::invalid_arg(format!("invalid os.mountPath '{p}': {e}")))?,
+            None => work_dir.clone(),
+        };
+        let enabled = config.enabled;
+        let resolved_backend = if enabled {
+            resolve_os_backend(config.backend, &config.native)
+        } else {
+            None
+        };
+        let native_driver = if resolved_backend == Some(ResolvedOsBackend::Native) {
+            detect_configured_native_driver(&config.native)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            config,
+            enabled,
+            resolved_backend,
+            native_driver,
+            mount_path,
+            work_dir,
+            default_vfs,
+            raw_vfs,
+            default_network_policy,
+            runtime_handle,
+            wasm_slot: Mutex::new(None),
+            native_slot: Mutex::new(None),
+            native_booted: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn disabled_status() -> OsSandboxStatus {
+        OsSandboxStatus {
+            enabled: false,
+            available: false,
+            backend: None,
+            driver: None,
+            booted: false,
+            distro: None,
+            jit: None,
+        }
+    }
+
+    /// Returns `true` when this session has an enabled POSIX-compatible OS Sandbox backend
+    /// (`wasm-os`, Linux `bwrap`, or macOS `seatbelt`). Returns `false` for Windows `AppContainer`
+    /// so POSIX Bash/JS/Python scripts are never misrouted into `cmd.exe`.
+    pub(crate) fn is_posix_available(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.resolved_backend {
+            Some(ResolvedOsBackend::WasmOs) => true,
+            Some(ResolvedOsBackend::Native) => {
+                self.native_driver.is_some_and(NativeOsDriver::is_posix)
+            }
+            None => false,
+        }
+    }
+
+    /// Returns the effective Linux distro identifier when `wasm-os` is selected (used to
+    /// advertise lazy OS distro commands in virtual `/usr/bin`).
+    pub(crate) fn wasm_distro_for_virtual_bin(&self) -> Option<String> {
+        if self.enabled && self.resolved_backend == Some(ResolvedOsBackend::WasmOs) {
+            Some(effective_wasm_distro(&self.config))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn status(&self) -> OsSandboxStatus {
+        if !self.enabled {
+            return Self::disabled_status();
+        }
+        match self.resolved_backend {
+            None => OsSandboxStatus {
+                enabled: true,
+                available: false,
+                backend: None,
+                driver: None,
+                booted: false,
+                distro: None,
+                jit: None,
+            },
+            Some(ResolvedOsBackend::WasmOs) => {
+                let live = self.wasm_slot.lock().ok().and_then(|g| g.clone());
+                let (booted, distro, jit) = match live {
+                    Some(sb) => (
+                        sb.is_booted(),
+                        sb.distro().to_string(),
+                        sb.jit_stats(),
+                    ),
+                    None => (
+                        false,
+                        effective_wasm_distro(&self.config),
+                        JitStatsSnapshot {
+                            enabled: self.config.wasm_os.jit,
+                            ..JitStatsSnapshot::default()
+                        },
+                    ),
+                };
+                OsSandboxStatus {
+                    enabled: true,
+                    available: true,
+                    backend: Some(ResolvedOsBackend::WasmOs),
+                    driver: None,
+                    booted,
+                    distro: Some(distro),
+                    jit: Some(jit),
+                }
+            }
+            Some(ResolvedOsBackend::Native) => OsSandboxStatus {
+                enabled: true,
+                available: true,
+                backend: Some(ResolvedOsBackend::Native),
+                driver: self.native_driver,
+                booted: self.native_booted.load(Ordering::Acquire),
+                distro: None,
+                jit: None,
+            },
+        }
+    }
+
+    fn require_backend(&self) -> CoreResult<ResolvedOsBackend> {
+        if !self.enabled {
+            return Err(CoreError::os_unavailable(
+                "OS Sandbox is disabled for this session",
+            ));
+        }
+        self.resolved_backend.ok_or_else(|| {
+            CoreError::os_unavailable(format!(
+                "requested OS Sandbox backend '{}' is unavailable on this host",
+                self.config.backend.as_str()
+            ))
+        })
+    }
+
+    fn ensure_wasm_sandbox(
+        &self,
+        extra_mounts: Vec<(String, String)>,
+    ) -> CoreResult<Arc<WasmOsSandbox>> {
+        let mut slot = self
+            .wasm_slot
+            .lock()
+            .map_err(|_| CoreError::runtime("OS Sandbox wasm slot mutex poisoned"))?;
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let sandbox = Arc::new(WasmOsSandbox::new(WasmOsSandboxParams {
+            config: self.config.wasm_os.clone(),
+            mount_path: self.mount_path.clone(),
+            vfs_base_prefix: self.work_dir.clone(),
+            extra_mounts,
+            default_vfs: Arc::clone(&self.default_vfs),
+            default_network_policy: Arc::clone(&self.default_network_policy),
+            cache_dir: self.config.cache_dir.clone(),
+            data_dir: self.config.data_dir.clone(),
+            runtime_handle: self.runtime_handle.clone(),
+        })?);
+        *slot = Some(Arc::clone(&sandbox));
+        Ok(sandbox)
+    }
+
+    /// Execute a lifecycle control action (`Status`, `Boot`, `Stop`, `Warmup`) synchronously.
+    /// Must NOT be called directly on a Tokio runtime thread for `Boot`/`Warmup`/`Stop`.
+    pub(crate) fn control_blocking(
+        &self,
+        action: OsControlAction,
+        extra_mounts: Vec<(String, String)>,
+    ) -> CoreResult<OsSandboxStatus> {
+        match action {
+            OsControlAction::Status => Ok(self.status()),
+            OsControlAction::Stop => {
+                if let Ok(slot) = self.wasm_slot.lock()
+                    && let Some(sb) = slot.clone()
+                {
+                    drop(slot);
+                    sb.stop()?;
+                }
+                if let Ok(mut slot) = self.native_slot.lock()
+                    && let Some(sb) = slot.as_mut()
+                {
+                    sb.stop();
+                    self.native_booted.store(false, Ordering::Release);
+                }
+                Ok(self.status())
+            }
+            OsControlAction::Boot => {
+                let backend = self.require_backend()?;
+                match backend {
+                    ResolvedOsBackend::WasmOs => {
+                        let sb = self.ensure_wasm_sandbox(extra_mounts)?;
+                        sb.boot()?;
+                    }
+                    ResolvedOsBackend::Native => {
+                        let mut slot = self.native_slot.lock().map_err(|_| {
+                            CoreError::runtime("OS Sandbox native slot mutex poisoned")
+                        })?;
+                        if slot.is_none() {
+                            *slot = Some(NativeOsSandbox::new(
+                                &self.mount_path,
+                                &self.work_dir,
+                                self.config.native.clone(),
+                            )?);
+                        }
+                        if let Some(sb) = slot.as_mut() {
+                            sb.boot()?;
+                            self.native_booted.store(sb.booted(), Ordering::Release);
+                        }
+                    }
+                }
+                Ok(self.status())
+            }
+            OsControlAction::Warmup => {
+                let backend = self.require_backend()?;
+                if backend == ResolvedOsBackend::WasmOs {
+                    let sb = self.ensure_wasm_sandbox(extra_mounts)?;
+                    sb.warmup()?;
+                }
+                Ok(self.status())
+            }
+        }
+    }
+
+    /// Execute a command inside the configured OS Sandbox backend synchronously.
+    /// Must be invoked inside `spawn_blocking` when called from an async context.
+    pub(crate) fn exec_blocking(
+        &self,
+        req: OsExecRequest,
+        exec_vfs: SharedVfs,
+        extra_mounts: Vec<(String, String)>,
+    ) -> CoreResult<OsExecOutput> {
+        let backend = self.require_backend()?;
+        match backend {
+            ResolvedOsBackend::WasmOs => {
+                let sb = self.ensure_wasm_sandbox(extra_mounts)?;
+                Ok(sb.exec(req, Some(exec_vfs))?)
+            }
+            ResolvedOsBackend::Native => {
+                let mut slot = self
+                    .native_slot
+                    .lock()
+                    .map_err(|_| CoreError::runtime("OS Sandbox native slot mutex poisoned"))?;
+                if slot.is_none() {
+                    *slot = Some(NativeOsSandbox::new(
+                        &self.mount_path,
+                        &self.work_dir,
+                        self.config.native.clone(),
+                    )?);
+                }
+                let Some(sb) = slot.as_mut() else {
+                    return Err(CoreError::runtime(
+                        "OS Sandbox native backend failed to initialize",
+                    ));
+                };
+                let res = sb.exec(&exec_vfs, &self.raw_vfs, req);
+                self.native_booted.store(sb.booted(), Ordering::Release);
+                Ok(res?)
+            }
+        }
+    }
+}
+
+pub(crate) fn effective_wasm_distro(cfg: &OsSandboxConfig) -> String {
+    cfg.wasm_os
+        .distro
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("NANOCELL_OS_DISTRO")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "debian".to_string())
+}
+
+/// Collect active session mounts outside `work_dir` that should be mounted into the Wasm-Linux
+/// guest via 9P2000.L, skipping Core-only virtual directories and `/tmp`.
+pub(crate) fn collect_os_extra_mounts(
+    mounts: &[MountInfo],
+    work_dir: &str,
+    ptc_tools_dir: &str,
+) -> Vec<(String, String)> {
+    if work_dir == "/" {
+        return Vec::new();
+    }
+    let work_prefix = format!("{work_dir}/");
+    let mut out = Vec::new();
+    for m in mounts {
+        let gp = m.guest_path.as_str();
+        if gp == "/"
+            || gp == work_dir
+            || gp.starts_with(&work_prefix)
+            || gp == "/tmp"
+            || gp == "/usr/bin"
+            || gp == "/usr/lib/nanocell"
+            || gp.starts_with("/usr/lib/nanocell/")
+            || gp == ptc_tools_dir
+            || gp == "/dev"
+            || gp.starts_with("/dev/")
+        {
+            continue;
+        }
+        out.push((gp.to_string(), gp.to_string()));
+    }
+    out
+}
+
+/// Strip a leading `#!os` or `# @runtime os` directive line so both POSIX `/bin/sh` and
+/// Windows `cmd.exe` execute the script body cleanly.
+pub(crate) fn strip_leading_os_directive(script: &str) -> String {
+    if !has_explicit_os_directive(script) {
+        return script.to_string();
+    }
+    let trimmed = script.trim_start();
+    match trimmed.find('\n') {
+        Some(idx) => trimmed[idx + 1..].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Build an [`OsCommand`] for a shell script and optional positional arguments.
+pub(crate) fn build_os_shell_command(
+    script: String,
+    args: Vec<String>,
+    is_posix: bool,
+) -> OsCommand {
+    if !args.is_empty() && is_posix {
+        let mut argv = Vec::with_capacity(4 + args.len());
+        argv.push("/bin/sh".to_string());
+        argv.push("-c".to_string());
+        argv.push(script);
+        argv.push("sh".to_string());
+        argv.extend(args);
+        OsCommand::Argv(argv)
+    } else {
+        OsCommand::Shell(script)
+    }
+}
+
+/// Returns `true` when an escalated OS Sandbox invocation failed simply because the target
+/// runtime (`node`, `python3`, `git`, `curl`, etc.) is not installed in the guest image.
+pub(crate) fn is_missing_in_os_sandbox(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> bool {
+    if exit_code == 127 {
+        return true;
+    }
+    if exit_code != 0 && stdout.is_empty() {
+        let err = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+        if err.contains("not found") || err.contains("no such file or directory") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight check for top-level ESM `import`/`export` statements when escalating JS/TS to `node`.
+pub(crate) fn uses_esm_syntax(code: &str) -> bool {
+    code.lines().any(|line| {
+        let trimmed = line.trim_start();
+        let check_kw = |kw: &str| {
+            trimmed.strip_prefix(kw).is_some_and(|rest| {
+                rest.starts_with(char::is_whitespace)
+                    || rest.starts_with('{')
+                    || rest.starts_with('*')
+                    || rest.starts_with('"')
+                    || rest.starts_with('\'')
+            })
+        };
+        check_kw("import") || check_kw("export")
+    })
+}
+
+/// Ensure `PATH` is populated with standard POSIX directories when escalating into a POSIX OS Sandbox.
+pub(crate) fn with_posix_default_path(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.entry("PATH".to_string())
+        .or_insert_with(|| OS_POSIX_DEFAULT_PATH.to_string());
+    env
+}

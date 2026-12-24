@@ -49,6 +49,12 @@ pub use nanocell_engine::{
     WitPtcInvokeOutput, WitPtcLoadOptions, WitPtcParamSpec, WitPtcValue,
     default_toolbox_commands,
 };
+pub use nanocell_os::{
+    JitStatsSnapshot, NativeOsConfig, NativeOsDriver, NativeOsDriverSelector, OsCapabilitiesInfo,
+    OsCommand, OsControlAction, OsControlRequest, OsError, OsErrorKind, OsPersistSetting,
+    OsSandboxBackendKind, OsSandboxConfig, OsSandboxStatus, ResolvedOsBackend, WasmOsConfig,
+    detect_os_capabilities, resolve_os_backend,
+};
 pub use nanocell_vfs::{
     CommitResult, DiffEntry, FsAccessLevel, FsPolicyRule, GcResult, SnapshotInfo, VfsChange,
     VfsDirent, VfsError, VfsErrorCode, VfsQuota, VfsStat,

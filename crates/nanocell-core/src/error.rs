@@ -42,6 +42,10 @@ pub enum CoreError {
         path: Option<String>,
     },
     NotSupported(String),
+    NotSupportedWithCode {
+        code: String,
+        message: String,
+    },
     Runtime(String),
 }
 
@@ -56,6 +60,17 @@ impl CoreError {
         Self::NotSupported(msg.into())
     }
 
+    pub fn not_supported_code(code: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self::NotSupportedWithCode {
+            code: code.into(),
+            message: msg.into(),
+        }
+    }
+
+    pub fn os_unavailable(msg: impl Into<String>) -> Self {
+        Self::not_supported_code("OS_SANDBOX_UNAVAILABLE", msg)
+    }
+
     pub fn runtime(msg: impl Into<String>) -> Self {
         Self::Runtime(msg.into())
     }
@@ -66,7 +81,7 @@ impl CoreError {
             Self::Vfs(err) if is_policy_vfs_error(err) => CoreErrorKind::Policy,
             Self::Vfs(_) => CoreErrorKind::Vfs,
             Self::Policy { .. } => CoreErrorKind::Policy,
-            Self::NotSupported(_) => CoreErrorKind::NotSupported,
+            Self::NotSupported(_) | Self::NotSupportedWithCode { .. } => CoreErrorKind::NotSupported,
             Self::Runtime(_) => CoreErrorKind::Runtime,
         }
     }
@@ -110,6 +125,13 @@ impl CoreError {
                 syscall: None,
                 path: None,
             },
+            Self::NotSupportedWithCode { code, message } => StructuredError {
+                code: code.clone(),
+                kind: CoreErrorKind::NotSupported,
+                message: message.clone(),
+                syscall: None,
+                path: None,
+            },
             Self::Runtime(message) => StructuredError {
                 code: "RUNTIME_ERR".to_string(),
                 kind: CoreErrorKind::Runtime,
@@ -129,7 +151,10 @@ fn is_policy_vfs_error(err: &VfsError) -> bool {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidArg(m) | Self::NotSupported(m) | Self::Runtime(m) => f.write_str(m),
+            Self::InvalidArg(m)
+            | Self::NotSupported(m)
+            | Self::NotSupportedWithCode { message: m, .. }
+            | Self::Runtime(m) => f.write_str(m),
             Self::Vfs(err) => write!(f, "{err}"),
             Self::Policy {
                 code,
@@ -163,6 +188,18 @@ impl From<VfsError> for CoreError {
             }
         } else {
             Self::Vfs(err)
+        }
+    }
+}
+
+impl From<nanocell_os::OsError> for CoreError {
+    fn from(err: nanocell_os::OsError) -> Self {
+        match err.kind {
+            nanocell_os::OsErrorKind::Unavailable => {
+                Self::not_supported_code(err.code, err.message)
+            }
+            nanocell_os::OsErrorKind::InvalidArg => Self::InvalidArg(err.message),
+            nanocell_os::OsErrorKind::Runtime => Self::Runtime(err.message),
         }
     }
 }

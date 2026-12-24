@@ -1764,3 +1764,403 @@ fn session_ptc_full_all_include_preset_and_search_tool_schema() {
     assert_eq!(verbose_schema.name, "search_tool");
     assert!(verbose_schema.input_schema.is_object());
 }
+
+#[test]
+fn session_os_disabled_by_default_and_returns_structured_unavailable_error() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt.create_session(SessionConfig::default()).unwrap();
+
+    let st = session.os_status();
+    assert!(!st.enabled);
+    assert!(!st.available);
+    assert!(!st.booted);
+    assert!(st.backend.is_none());
+    assert!(st.driver.is_none());
+
+    // Stop is an idempotent no-op when OS Sandbox is disabled.
+    let after_stop = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Stop,
+        })
+        .unwrap();
+    assert!(!after_stop.enabled);
+
+    // Boot and Warmup reject with structured `OS_SANDBOX_UNAVAILABLE`.
+    for action in [
+        nanocell_os::OsControlAction::Boot,
+        nanocell_os::OsControlAction::Warmup,
+    ] {
+        let err = session
+            .os_control(nanocell_os::OsControlRequest { action })
+            .unwrap_err();
+        assert_eq!(err.kind(), CoreErrorKind::NotSupported);
+        assert_eq!(err.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+    }
+
+    // Explicit `runtime: "os"` and `#!os` directive both return `OS_SANDBOX_UNAVAILABLE`.
+    let err_explicit = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "echo hi".to_string(),
+                runtime: ExecRuntime::Os,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err_explicit.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err_explicit.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    let err_directive = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "#!os\necho hi".to_string(),
+                runtime: ExecRuntime::Auto,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err_directive.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err_directive.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    // Virtual `/usr/bin` must not advertise Linux OS distro commands while OS Sandbox is off.
+    let cmds = session.list_commands();
+    assert!(!cmds.iter().any(|c| c == "dmesg" || c == "apt-get"));
+}
+
+#[cfg(windows)]
+#[test]
+fn session_windows_native_appcontainer_runs_explicit_os_without_hijacking_posix_auto() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt
+        .create_session(SessionConfig {
+            os: Some(nanocell_os::OsSandboxConfig {
+                enabled: true,
+                backend: nanocell_os::OsSandboxBackendKind::Native,
+                ..nanocell_os::OsSandboxConfig::default()
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+
+    // Strictly lazy on startup and reports AppContainer driver.
+    let st0 = session.os_status();
+    assert!(st0.enabled);
+    assert!(st0.available);
+    assert_eq!(st0.backend, Some(nanocell_os::ResolvedOsBackend::Native));
+    assert_eq!(st0.driver, Some(nanocell_os::NativeOsDriver::AppContainer));
+    assert!(!st0.booted);
+
+    // Virtual `/usr/bin` must not advertise Linux distro commands for Windows AppContainer.
+    assert!(!session.list_commands().iter().any(|c| c == "apt-get"));
+
+    // Seed via Core VFS, read + write inside Windows AppContainer, read back from Core.
+    session
+        .vfs_write_file("/work/from_core.txt", b"core-data", true)
+        .unwrap();
+
+    let res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "type from_core.txt && echo native-written> from_native.txt".to_string(),
+                runtime: ExecRuntime::Os,
+                timeout_ms: Some(15_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(res.runtime, "os");
+    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+    assert!(res.stdout.contains("core-data"), "stdout: {}", res.stdout);
+    assert!(res.escalated_from.is_none());
+    assert!(session.os_status().booted);
+
+    let synced = session.vfs_read_file("/work/from_native.txt").unwrap();
+    assert!(
+        String::from_utf8_lossy(&synced).contains("native-written"),
+        "synced={:?}",
+        String::from_utf8_lossy(&synced)
+    );
+
+    // Explicit `#!os` directive strips the directive line and executes cleanly in AppContainer.
+    let directive_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "#!os\necho directive-ok".to_string(),
+                runtime: ExecRuntime::Auto,
+                timeout_ms: Some(15_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(directive_res.runtime, "os");
+    assert_eq!(directive_res.exit_code, 0, "stderr: {}", directive_res.stderr);
+    assert!(directive_res.stdout.contains("directive-ok"));
+
+    // `stop` tears down AppContainer resources cleanly.
+    let after_stop = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Stop,
+        })
+        .unwrap();
+    assert!(!after_stop.booted);
+}
+
+#[test]
+fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and_cmd_bridge() {
+    let bundle_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("runtime-wasm-os")
+        .join("node_modules")
+        .join("unkernel")
+        .join("dist")
+        .join("unkernel.wasm");
+    if !bundle_path.is_file() {
+        return;
+    }
+    let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("toolbox")
+        .join("wasm");
+    let has_brush = wasm_dir.join("brush.wasm").is_file();
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let rt = NanocellRuntime::new(RuntimeConfig {
+        wasm_dir: has_brush.then_some(wasm_dir),
+        aot_cache: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    let session = rt
+        .create_session(SessionConfig {
+            os: Some(nanocell_os::OsSandboxConfig {
+                enabled: true,
+                backend: nanocell_os::OsSandboxBackendKind::WasmOs,
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                wasm_os: nanocell_os::WasmOsConfig {
+                    distro: Some("busybox".to_string()),
+                    memory_mib: Some(128),
+                    cpus: Some(1),
+                    jit: true,
+                    persist: Some(nanocell_os::OsPersistSetting::Bool(false)),
+                    bundle_path: Some(bundle_path),
+                    distro_cache_dir: Some(cache_dir.path().to_path_buf()),
+                    offline: true,
+                    network: false,
+                    ..nanocell_os::WasmOsConfig::default()
+                },
+                ..nanocell_os::OsSandboxConfig::default()
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+
+    // 1. Lazy status & virtual `/usr/bin` advertises BusyBox OS commands.
+    let st0 = session.os_status();
+    assert!(st0.enabled);
+    assert!(st0.available);
+    assert_eq!(st0.backend, Some(nanocell_os::ResolvedOsBackend::WasmOs));
+    assert!(!st0.booted);
+    assert_eq!(st0.distro.as_deref(), Some("busybox"));
+    assert!(st0.jit.as_ref().is_some_and(|j| j.enabled && j.compiled == 0));
+
+    let cmds = session.list_commands();
+    assert!(cmds.iter().any(|c| c == "dmesg"));
+    assert!(cmds.iter().any(|c| c == "busybox"));
+
+    // 2. Warmup compiles `.cwasm` without booting the VM.
+    let st_warm = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Warmup,
+        })
+        .unwrap();
+    assert!(!st_warm.booted);
+
+    // 3. Collect audit events and register a host CLI command bridged into Wasm-Linux.
+    let events = Arc::new(Mutex::new(Vec::<SessionAuditEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    session.set_audit_handler(Some(Arc::new(move |ev| {
+        if let Ok(mut g) = events_cb.lock() {
+            g.push(ev);
+        }
+    })));
+    session.set_cli_handler_with_commands(
+        vec!["host-ping".to_string()],
+        Some(Arc::new(|req| {
+            Box::pin(async move {
+                Some(nanocell_engine::HostCommandResponse {
+                    exit_code: 0,
+                    stdout: format!("pong:{}\n", req.args.join(",")).into_bytes(),
+                    stderr: Vec::new(),
+                })
+            })
+        })),
+    );
+
+    // 4. Shared VFS: Core TS writes -> OS Sandbox reads/writes/calls host cmd -> Core Py reads.
+    let ts_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "fs.writeFile('/work/shared.txt', 'from-core-ts'); return 'ok';".to_string(),
+                runtime: ExecRuntime::Ts,
+                timeout_ms: Some(10_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(ts_res.exit_code, 0, "stderr: {}", ts_res.stderr);
+
+    // Direct auto-route (`uname -s` matches POSIX OS heuristic) + host-ping + shared VFS write.
+    let os_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "uname -s && cat /work/shared.txt && echo '' && host-ping alpha && echo from-wasm-os > /work/os_reply.txt"
+                    .to_string(),
+                runtime: ExecRuntime::Auto,
+                timeout_ms: Some(30_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(os_res.runtime, "os");
+    assert_eq!(os_res.exit_code, 0, "stderr: {}", os_res.stderr);
+    assert!(os_res.escalated_from.is_none());
+    assert!(os_res.stdout.contains("Linux"), "stdout={}", os_res.stdout);
+    assert!(os_res.stdout.contains("from-core-ts"), "stdout={}", os_res.stdout);
+    assert!(os_res.stdout.contains("pong:alpha"), "stdout={}", os_res.stdout);
+
+    let py_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "open('/work/os_reply.txt').read().strip()".to_string(),
+                runtime: ExecRuntime::Py,
+                timeout_ms: Some(10_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(py_res.exit_code, 0, "stderr: {}", py_res.stderr);
+    assert_eq!(py_res.value_json.as_deref(), Some("\"from-wasm-os\""));
+
+    // 5. Per-exec `fs_policy_override` blocks writes to `/work/locked` inside Wasm-Linux.
+    session
+        .vfs_write_file("/work/locked/keep.txt", b"safe", true)
+        .unwrap();
+    let policy_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "echo bad > /work/locked/keep.txt".to_string(),
+                runtime: ExecRuntime::Os,
+                timeout_ms: Some(15_000),
+                fs_policy_override: Some(FsPolicyConfig {
+                    default_access: FsAccessLevel::Rw,
+                    rules: vec![FsPolicyRule {
+                        prefix: "/work/locked".to_string(),
+                        access: FsAccessLevel::Ro,
+                    }],
+                }),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_ne!(policy_res.exit_code, 0);
+    assert_eq!(
+        session.vfs_read_file("/work/locked/keep.txt").unwrap(),
+        b"safe"
+    );
+
+    // 6. Core Bash -> OS Sandbox automatic escalation with pre-exec snapshot rollback.
+    if has_brush {
+        let no_fb = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: "busybox echo no-fallback".to_string(),
+                    runtime: ExecRuntime::Auto,
+                    fallback_to_os: false,
+                    timeout_ms: Some(30_000),
+                    ..SessionExecRequest::default()
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(no_fb.runtime, "bash");
+        assert_eq!(no_fb.exit_code, 127);
+        assert_eq!(
+            no_fb.escalation_hint.as_deref(),
+            Some("command-not-found")
+        );
+
+        let esc = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: "echo tick >> /work/ticks.txt; busybox echo escalated-ok".to_string(),
+                    runtime: ExecRuntime::Auto,
+                    fallback_to_os: true,
+                    timeout_ms: Some(30_000),
+                    ..SessionExecRequest::default()
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(esc.runtime, "os");
+        assert_eq!(esc.escalated_from.as_deref(), Some("bash"));
+        assert_eq!(esc.exit_code, 0, "stderr: {}", esc.stderr);
+        assert!(esc.stdout.contains("escalated-ok"), "stdout={}", esc.stdout);
+        // Pre-exec snapshot rolled back Core Bash's partial append before OS re-ran the script.
+        let ticks = String::from_utf8(session.vfs_read_file("/work/ticks.txt").unwrap()).unwrap();
+        assert_eq!(ticks.lines().count(), 1, "ticks={ticks:?}");
+    }
+
+    // 7. Audit events include OS exec + host tool call, JIT stats show compiled blocks, stop cleanly.
+    {
+        let evs = events.lock().unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, SessionAuditEvent::ExecStart { runtime, .. } if runtime == "os")),
+            "expected ExecStart for runtime=os"
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, SessionAuditEvent::ExecEnd { runtime, .. } if runtime == "os")),
+            "expected ExecEnd for runtime=os"
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, SessionAuditEvent::ToolCall { command, .. } if command == "host-ping")),
+            "expected ToolCall for host-ping"
+        );
+    }
+
+    let st_booted = session.os_status();
+    assert!(st_booted.booted);
+    assert!(st_booted.jit.as_ref().is_some_and(|j| j.enabled && j.compiled > 0));
+
+    let st_stopped = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Stop,
+        })
+        .unwrap();
+    assert!(!st_stopped.booted);
+}
