@@ -490,7 +490,7 @@ pub async fn exec_monty_with_catalog(
                                     build_ptc_module(
                                         &ptc_catalog.specs,
                                         &ptc_catalog,
-                                        &flat_ptc_aliases,
+                                        flat_ptc_aliases,
                                     )
                                 })
                                 .clone()
@@ -577,7 +577,7 @@ pub async fn exec_monty_with_catalog(
                                             build_ptc_module(
                                                 &ptc_catalog.specs,
                                                 &ptc_catalog,
-                                                &flat_ptc_aliases,
+                                                flat_ptc_aliases,
                                             )
                                         })
                                         .clone(),

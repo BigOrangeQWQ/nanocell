@@ -1059,7 +1059,7 @@ impl NativeVfs {
     ) -> Result<()> {
         let files = registry
             .inner()
-            .with_specs(|specs| nanocell_core::generate_ptc_tool_files(specs));
+            .with_specs(nanocell_core::generate_ptc_tool_files);
         self.lock_mount_root()?
             .mount_virtual_files(&ptc_tools_dir, files, 0o644)
             .map_err(vfs_err_to_napi)

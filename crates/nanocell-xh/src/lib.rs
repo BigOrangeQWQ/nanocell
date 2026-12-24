@@ -819,8 +819,7 @@ fn run_inner(
     let mut streamed_dl_bytes: Option<u64> = None;
     let mut resp = if !o.follow {
         final_url = o.download.then(|| req.url.clone());
-        if o.download {
-            let dl_url = final_url.as_ref().unwrap();
+        if let Some(dl_url) = final_url.as_ref() {
             let mut open_dl = |head: &HttpResponse| -> nanocell_curl::error::Result<Option<Box<dyn Write>>> {
                 if head.headers.get("content-encoding").is_some_and(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity")) {
                     return Ok(None);

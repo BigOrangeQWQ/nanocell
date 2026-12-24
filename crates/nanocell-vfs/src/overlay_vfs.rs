@@ -2117,11 +2117,21 @@ impl Vfs for OverlayVfs {
         let mut u_it = upper_entries.into_iter().peekable();
         while let (Some(l), Some(u)) = (l_it.peek(), u_it.peek()) {
             match l.name.cmp(&u.name) {
-                std::cmp::Ordering::Less => merged.push(l_it.next().unwrap()),
-                std::cmp::Ordering::Greater => merged.push(u_it.next().unwrap()),
+                std::cmp::Ordering::Less => {
+                    if let Some(item) = l_it.next() {
+                        merged.push(item);
+                    }
+                }
+                std::cmp::Ordering::Greater => {
+                    if let Some(item) = u_it.next() {
+                        merged.push(item);
+                    }
+                }
                 std::cmp::Ordering::Equal => {
                     l_it.next();
-                    merged.push(u_it.next().unwrap());
+                    if let Some(item) = u_it.next() {
+                        merged.push(item);
+                    }
                 }
             }
         }

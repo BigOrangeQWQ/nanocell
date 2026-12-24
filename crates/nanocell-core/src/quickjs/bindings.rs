@@ -109,15 +109,15 @@ impl<'js> TimerTable<'js> {
 
     /// Trigger a due timer by ID: reschedules intervals or removes one-shot timers in O(log T).
     pub(super) fn trigger_timer(&mut self, id: u32) -> Option<(Function<'js>, Vec<Value<'js>>)> {
-        if let Some(entry) = self.entries.get_mut(&id) {
-            if let Some(interval) = entry.interval {
-                let old_at = entry.fire_at;
-                let new_at = Instant::now() + interval;
-                entry.fire_at = new_at;
-                self.schedule.remove(&(old_at, id));
-                self.schedule.insert((new_at, id));
-                return Some((entry.callback.clone(), entry.args.clone()));
-            }
+        if let Some(entry) = self.entries.get_mut(&id)
+            && let Some(interval) = entry.interval
+        {
+            let old_at = entry.fire_at;
+            let new_at = Instant::now() + interval;
+            entry.fire_at = new_at;
+            self.schedule.remove(&(old_at, id));
+            self.schedule.insert((new_at, id));
+            return Some((entry.callback.clone(), entry.args.clone()));
         }
         self.remove(id).map(|e| (e.callback, e.args))
     }

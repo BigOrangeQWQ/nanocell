@@ -73,18 +73,25 @@ fn merge_dirents_with_extra(mut list: Vec<VfsDirent>, extra: &[String]) -> Vec<V
     let mut it_extra = extra.iter().peekable();
     while let (Some(l), Some(r)) = (it_list.peek(), it_extra.peek()) {
         match l.name.as_str().cmp(r.as_str()) {
-            std::cmp::Ordering::Less => out.push(it_list.next().unwrap()),
+            std::cmp::Ordering::Less => {
+                if let Some(item) = it_list.next() {
+                    out.push(item);
+                }
+            }
             std::cmp::Ordering::Equal => {
-                out.push(it_list.next().unwrap());
+                if let Some(item) = it_list.next() {
+                    out.push(item);
+                }
                 it_extra.next();
             }
             std::cmp::Ordering::Greater => {
-                let name = it_extra.next().unwrap();
-                out.push(VfsDirent {
-                    name: name.clone(),
-                    file_type: FileType::Dir,
-                    ino: 0,
-                });
+                if let Some(name) = it_extra.next() {
+                    out.push(VfsDirent {
+                        name: name.clone(),
+                        file_type: FileType::Dir,
+                        ino: 0,
+                    });
+                }
             }
         }
     }

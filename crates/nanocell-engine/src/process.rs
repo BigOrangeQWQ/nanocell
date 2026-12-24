@@ -1643,7 +1643,12 @@ impl ProcessDispatcher {
                     while let Some(res) = join_set.try_join_next() {
                         merge_parallel_code(&mut final_code, res);
                     }
-                    let Ok(permit) = sem.as_ref().unwrap().clone().acquire_owned().await else {
+                    let (Some(sem_arc), Some(out_lock_arc), Some(err_lock_arc)) =
+                        (sem.as_ref(), out_lock.as_ref(), err_lock.as_ref())
+                    else {
+                        break;
+                    };
+                    let Ok(permit) = Arc::clone(sem_arc).acquire_owned().await else {
                         break;
                     };
                     let disp = self.clone();
@@ -1651,8 +1656,8 @@ impl ProcessDispatcher {
                     let cmd = cmd_name.clone();
                     let out_pipe = stdout_pipe.clone();
                     let err_pipe = stderr_pipe.clone();
-                    let out_lock_c = Arc::clone(out_lock.as_ref().unwrap());
-                    let err_lock_c = Arc::clone(err_lock.as_ref().unwrap());
+                    let out_lock_c = Arc::clone(out_lock_arc);
+                    let err_lock_c = Arc::clone(err_lock_arc);
                     join_set.spawn(async move {
                         let _permit = permit;
                         if c.is_cancelled() || out_pipe.is_read_closed() || out_pipe.had_broken_pipe() {
