@@ -272,4 +272,38 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     },
     20_000
   );
+
+  it('forwards host mounts outside workDir as extraMounts to the OS Sandbox runtime factory', async () => {
+    const skillsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-skills-mount-'));
+    const nestedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-nested-mount-'));
+    let capturedExtraMounts: Record<string, string> | undefined;
+    try {
+      await using cell = createNanocell({
+        workDir: '/work',
+        homeDir: '/home/agent',
+        os: {
+          factory: (_host, opts) => {
+            capturedExtraMounts = opts.extraMounts;
+            return {
+              booted: true,
+              async exec() {
+                return { exitCode: 0, signal: null, stdout: '', stderr: '', durationMs: 0 };
+              },
+              async stop() {},
+            };
+          },
+        },
+      })
+        .mount({ hostDir: skillsDir, guestPath: '/home/agent/.agents/skills', mode: 'ro' })
+        .mount({ hostDir: nestedDir, guestPath: '/work/subrepo', mode: 'cow' });
+
+      await cell.os.runtime();
+      expect(capturedExtraMounts).toEqual({
+        '/home/agent/.agents/skills': '/home/agent/.agents/skills',
+      });
+    } finally {
+      fs.rmSync(skillsDir, { recursive: true, force: true });
+      fs.rmSync(nestedDir, { recursive: true, force: true });
+    }
+  });
 });
