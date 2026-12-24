@@ -10,7 +10,7 @@ import { handleMountSubcommand, handleUnmountSubcommand } from './cli/mount.js';
 import { handlePullSubcommand } from './cli/pull.js';
 import { handleSwapSubcommand } from './cli/swap.js';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv, VERSION);

@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/toolbox-office",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "Optional WASI 0.3 Office & PDF CLI toolbox (pdf, docx, doc, pptx, ppt, xlsx, xls, ods, office2md) for Nanocell",
   "exports": {

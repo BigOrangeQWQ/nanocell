@@ -3,7 +3,7 @@
 schema_version = 1
 id = "typst"
 name = "@nanocell/toolbox-typst"
-version = "0.3.0"
+version = "0.3.1"
 abi = "wasip3"
 title = "Typst Typesetting Engine"
 title_zh = "Typst 专业排版引擎"

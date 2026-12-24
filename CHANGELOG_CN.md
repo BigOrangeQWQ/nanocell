@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-24
+
 ### BREAKINGCHANGE:
 
 - **BREAKINGCHANGE: 精简 `@nanocell/core` 的 `NanocellOptions`（30 个平铺字段收敛至 12 个），统一核心链式方法与 `.load()` 插件加载**：

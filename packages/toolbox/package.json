@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/toolbox",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "Base WASI 0.3 sandbox CLI toolbox components (brush, coreutils, rg, sed, awk, diffutils, jaq, find, tar, strings, curl, wget, xh, git) for Nanocell",
   "exports": {

@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-24
+
 ### BREAKINGCHANGE:
 
 - **BREAKINGCHANGE: Streamline `NanocellOptions` (30 → 12 fields) and standardize chainable core methods + `.load()` plugin loading in `@nanocell/core`**:

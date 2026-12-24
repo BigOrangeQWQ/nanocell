@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/wasi-host",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "Nanocell WASI 0.3 host layer: handle state machine, stream primitives, policy guard, timeout cancellation, audit & command bus",
   "exports": {
