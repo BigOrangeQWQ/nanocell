@@ -150,7 +150,7 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         out[i * 2] = HEX[(b >> 4) as usize];
         out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
-    std::str::from_utf8(&out).unwrap().to_owned()
+    String::from_utf8(out.to_vec()).expect("hex lookup table only produces valid ASCII UTF-8")
 }
 
 fn content_digest(node: &SnapshotNodeRecord) -> Option<String> {

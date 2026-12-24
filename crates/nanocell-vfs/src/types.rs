@@ -514,31 +514,33 @@ pub(crate) fn diff_sorted_trees<T>(
     } {
         match ord {
             Ordering::Less => {
-                let (p, o) = from_it.next().unwrap();
-                push_deleted(&mut out, p, summarize(o));
+                if let Some((p, o)) = from_it.next() {
+                    push_deleted(&mut out, p, summarize(o));
+                }
             }
             Ordering::Greater => {
-                let (p, n) = to_it.next().unwrap();
-                push_added(&mut out, p, summarize(n));
+                if let Some((p, n)) = to_it.next() {
+                    push_added(&mut out, p, summarize(n));
+                }
             }
             Ordering::Equal => {
-                let (p, o) = from_it.next().unwrap();
-                let (_, n) = to_it.next().unwrap();
-                let (o, n) = (summarize(o), summarize(n));
-                if o.file_type != n.file_type
-                    || o.hash != n.hash
-                    || o.mode != n.mode
-                    || o.size != n.size
-                {
-                    out.push(DiffEntry {
-                        path: p.clone(),
-                        kind: DiffKind::Modified,
-                        file_type: n.file_type,
-                        old_size: Some(o.size),
-                        new_size: Some(n.size),
-                        old_hash: Some(o.hash),
-                        new_hash: Some(n.hash),
-                    });
+                if let (Some((p, o)), Some((_, n))) = (from_it.next(), to_it.next()) {
+                    let (o, n) = (summarize(o), summarize(n));
+                    if o.file_type != n.file_type
+                        || o.hash != n.hash
+                        || o.mode != n.mode
+                        || o.size != n.size
+                    {
+                        out.push(DiffEntry {
+                            path: p.clone(),
+                            kind: DiffKind::Modified,
+                            file_type: n.file_type,
+                            old_size: Some(o.size),
+                            new_size: Some(n.size),
+                            old_hash: Some(o.hash),
+                            new_hash: Some(n.hash),
+                        });
+                    }
                 }
             }
         }

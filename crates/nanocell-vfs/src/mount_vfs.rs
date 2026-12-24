@@ -1169,7 +1169,9 @@ impl Vfs for MountVfs {
         }
 
         // Probe the remaining path inside the deepest matching mount in one single pass.
-        let last_idx = *chain.last().unwrap();
+        let last_idx = *chain
+            .last()
+            .expect("mount chain always contains at least the root mount");
         let mp = self.mounts[last_idx].mount_point.clone();
         let inner = Self::strip_mount_prefix(norm_path, &mp);
         match self.mounts[last_idx].vfs.probe_path(&inner, follow_last)? {

@@ -616,15 +616,17 @@ impl MemoryVfs {
                     .with_syscall(syscall),
             );
         }
-        let off = usize::try_from(offset).ok();
-        let end = off.and_then(|o| o.checked_add(data.len())).ok_or_else(|| {
+        let off = usize::try_from(offset).map_err(|_| {
+            VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_syscall(syscall)
+        })?;
+        let end = off.checked_add(data.len()).ok_or_else(|| {
             VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
                 .with_syscall(syscall)
         })?;
         if data.is_empty() {
             return Ok(0);
         }
-        let off = off.unwrap();
         let now = now_ms();
         let rev = self.next_rev(change_path, VfsChangeOp::Modify, FileType::File, now);
         let node = self.node_mut(ino)?;
@@ -1404,7 +1406,9 @@ impl Vfs for MemoryVfs {
                     VfsError::new(VfsErrorCode::Enoent, format!("snapshot not found: {id}"))
                 })?
                 .tree,
-            None => current_tree.as_ref().unwrap(),
+            None => current_tree
+                .as_ref()
+                .expect("current_tree is populated when to_snapshot_id is None"),
         };
 
         Ok(diff_sorted_trees(from_tree, to_tree, |e| DiffNodeSummary {
