@@ -517,6 +517,10 @@ export class Nanocell {
       seedFiles: (files, opts) => {
         this.seedFiles(files, opts);
       },
+      bumpVfsEpoch: () => {
+        this.storage.bumpVfsEpoch();
+      },
+      getCustomDevicePaths: () => Array.from(this.devices.entries(), ([p]) => p),
     };
   }
 
@@ -573,7 +577,10 @@ export class Nanocell {
       const runtimeOpts: OsSandboxRuntimeOptions = {
         mountPath: this.workDir,
         vfsBasePrefix: this.workDir,
+        homeDir: this.homeDir,
         ...(Object.keys(extraMounts).length > 0 ? { extraMounts } : {}),
+        resolveVfsMounts: () => this.storage.listAllVfsMounts(),
+        resolveVfsEpoch: () => this.storage.vfsEpoch,
         onAudit: this.auditSink,
         ...this.osState.runtimeOpts,
       };
@@ -610,11 +617,15 @@ export class Nanocell {
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
     };
-    const res =
-      this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
-        ? await this.getNativeEngine().execJs(this.host, code, runOpts)
-        : await execNativeQuickJs(this.host, code, runOpts);
-    return { runtime: opts.language === 'js' ? 'js' : 'ts', ...res };
+    try {
+      const res =
+        this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
+          ? await this.getNativeEngine().execJs(this.host, code, runOpts)
+          : await execNativeQuickJs(this.host, code, runOpts);
+      return { runtime: opts.language === 'js' ? 'js' : 'ts', ...res };
+    } finally {
+      this.storage.bumpVfsEpoch();
+    }
   }
 
   /** Execute Python code directly via unified Rust `nanocell-core` (Monty). */
@@ -635,11 +646,15 @@ export class Nanocell {
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
     };
-    const res =
-      this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
-        ? await this.getNativeEngine().execPy(this.host, code, runOpts)
-        : await execNativeMonty(this.host, code, runOpts);
-    return { runtime: 'py', ...res };
+    try {
+      const res =
+        this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
+          ? await this.getNativeEngine().execPy(this.host, code, runOpts)
+          : await execNativeMonty(this.host, code, runOpts);
+      return { runtime: 'py', ...res };
+    } finally {
+      this.storage.bumpVfsEpoch();
+    }
   }
 
   private async execInOs(
@@ -797,6 +812,7 @@ export class Nanocell {
 
   seedFiles(files: SeedFilesMap, opts?: NanocellSeedFilesOptions): this {
     seedVfsFiles(this.vfs, this.host.vfs, this.workDir, files, opts);
+    this.storage.bumpVfsEpoch();
     return this;
   }
 
@@ -833,6 +849,7 @@ export class Nanocell {
 
   rollback(snapshotId: string): void {
     this.vfs.rollback(snapshotId);
+    this.storage.bumpVfsEpoch();
   }
 
   diff(fromSnapshotId: string, toSnapshotId?: string): DiffEntry[] {

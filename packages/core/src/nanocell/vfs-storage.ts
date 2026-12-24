@@ -39,6 +39,16 @@ export class NanocellVfsStorage {
 
   private readonly quota?: VfsQuota;
   private readonly auditSink: AuditSink;
+  private readonly extraVfsMounts = new Map<string, { readOnly: boolean }>();
+  private _vfsEpoch = 0;
+
+  get vfsEpoch(): number {
+    return this._vfsEpoch;
+  }
+
+  bumpVfsEpoch(): void {
+    this._vfsEpoch += 1;
+  }
 
   constructor(
     opts: NanocellOptions,
@@ -149,7 +159,10 @@ export class NanocellVfsStorage {
   }
 
   mountVirtualHostDir(guestPath: string, hostDir: string): void {
-    this.nativeVfs?.mountVirtualHostDir(guestPath, path.resolve(hostDir));
+    const norm = normalizePath(guestPath);
+    this.nativeVfs?.mountVirtualHostDir(norm, path.resolve(hostDir));
+    this.extraVfsMounts.set(norm, { readOnly: true });
+    this._vfsEpoch += 1;
   }
 
   diffFromHost(guestPath?: string): DiffEntry[] {
@@ -165,7 +178,9 @@ export class NanocellVfsStorage {
     if (!native.hasOverlay() && !opts?.guestPath) {
       throw new Error('commitToHost() requires at least one CoW host mount');
     }
-    return native.commitToHost(opts);
+    const res = native.commitToHost(opts);
+    this._vfsEpoch += 1;
+    return res;
   }
 
   discardOverlay(guestPath?: string): void {
@@ -174,6 +189,7 @@ export class NanocellVfsStorage {
       throw new Error('discardOverlay() requires at least one CoW host mount');
     }
     native.discardOverlay(guestPath);
+    this._vfsEpoch += 1;
   }
 
   mountMemory(guestPath: string, opts?: { quota?: VfsQuota }): void {
@@ -182,6 +198,8 @@ export class NanocellVfsStorage {
       throw new Error(`Cannot mount memory VFS at reserved path '${normGuest}'`);
     }
     this.requireNative('mountMemory').mountMemory(normGuest, opts?.quota);
+    this.extraVfsMounts.set(normGuest, { readOnly: false });
+    this._vfsEpoch += 1;
   }
 
   mountAlias(aliasGuestPath: string, existingGuestPath: string): void {
@@ -191,6 +209,9 @@ export class NanocellVfsStorage {
       throw new Error(`Cannot mount alias at reserved path '${normAlias}'`);
     }
     this.requireNative('mountAlias').mountAlias(normAlias, normExisting);
+    const targetMount = this.listMounts().find((m) => normalizePath(m.guestPath) === normExisting);
+    this.extraVfsMounts.set(normAlias, { readOnly: targetMount?.mode === 'ro' });
+    this._vfsEpoch += 1;
   }
 
   mount(cfg: NanocellMountConfig): HostMountInfo {
@@ -206,12 +227,15 @@ export class NanocellVfsStorage {
       quota: this.quota,
       validateWindowsFilenames: cfg.validateWindowsFilenames,
     });
+    this._vfsEpoch += 1;
     return { guestPath: normGuest, hostDir: absHost, mode };
   }
 
   unmount(guestPath: string): void {
     const normGuest = normalizePath(guestPath);
     this.requireNative('unmount').unmount(normGuest);
+    this.extraVfsMounts.delete(normGuest);
+    this._vfsEpoch += 1;
     this.auditSink({
       ts: Date.now(),
       kind: 'mount.unmounted',
@@ -221,6 +245,26 @@ export class NanocellVfsStorage {
 
   listMounts(): HostMountInfo[] {
     return this.nativeVfs ? this.nativeVfs.listMounts() : [];
+  }
+
+  /**
+   * Return all active VFS mount descriptors (host mounts, memory mounts, alias mounts, and
+   * virtual host directories) so OS Sandbox backends can mirror them consistently over 9p.
+   */
+  listAllVfsMounts(): Array<{ guestPath: string; readOnly: boolean }> {
+    const byPath = new Map<string, boolean>();
+    for (const m of this.listMounts()) {
+      byPath.set(normalizePath(m.guestPath), m.mode === 'ro');
+    }
+    for (const [guestPath, meta] of this.extraVfsMounts.entries()) {
+      if (!byPath.has(guestPath)) {
+        byPath.set(guestPath, meta.readOnly);
+      }
+    }
+    return Array.from(byPath.entries()).map(([guestPath, readOnly]) => ({
+      guestPath,
+      readOnly,
+    }));
   }
 
   close(): void {

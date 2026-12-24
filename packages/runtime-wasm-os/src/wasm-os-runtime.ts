@@ -16,10 +16,11 @@ import {
   type HostCommand,
   type HostCommandContext,
   type KernelHandle,
+  type Mount,
   type MountsOption,
   type Subprocess,
 } from 'unkernel';
-import { normalizePath, type Vfs } from '@nanocell/vfs';
+import { isSubpathOrEqual, normalizePath, type Vfs } from '@nanocell/vfs';
 import {
   HostAbortedError,
   HostTimeoutError,
@@ -51,7 +52,127 @@ const DEFAULT_SPAWN_TIMEOUT_MS = 30_000;
 const KILL_CLOSE_GRACE_MS = 1_000;
 /** Grace period for `vm.sync()` before `vm.stop()`. */
 const STOP_SYNC_TIMEOUT_MS = 2_000;
+const UNKERNEL_CMD_BIN_DIR = '/run/kw/bin';
+const UNKERNEL_HELPER_BIN_DIR = '/usr/lib/kw/bin';
 const textEncoder = new TextEncoder();
+
+/** Built-in Core Sandbox interpreter names excluded from host-command bridging to avoid escalation loops. */
+const OS_INTERPRETER_NAMES = new Set(['node', 'qjs', 'js', 'ts', 'tsx', 'python', 'python3']);
+
+/** Linux kernel/OS root paths that must never be shadowed by 9p mounts. */
+const OS_RESERVED_ROOT_PATHS = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/lib',
+  '/lib64',
+  '/proc',
+  '/run',
+  '/sbin',
+  '/sys',
+  '/tmp',
+  '/usr',
+  '/var',
+]);
+
+/** Kernel-owned subtrees where even nested 9p mounts are disallowed. */
+const OS_KERNEL_PREFIXES = ['/dev', '/proc', '/run', '/sys', '/tmp'] as const;
+
+/** Standard shell interpreters handled directly by the OS Sandbox shell without shebang wrapping. */
+const SHELL_INTERPRETERS = new Set([
+  'sh',
+  'bash',
+  'dash',
+  'ash',
+  'zsh',
+  'ksh',
+  'brush',
+  'nanocell',
+]);
+
+function isAllowedOsBridgeCommand(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name !== '.' &&
+    name !== '..' &&
+    !OS_INTERPRETER_NAMES.has(name) &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    !name.startsWith('host.')
+  );
+}
+
+function isMountableOsGuestPath(guestPath: string): boolean {
+  const norm = normalizePath(guestPath);
+  if (OS_RESERVED_ROOT_PATHS.has(norm)) return false;
+  for (const prefix of OS_KERNEL_PREFIXES) {
+    if (isSubpathOrEqual(norm, prefix)) return false;
+  }
+  return true;
+}
+
+/**
+ * Parse a non-shell inline shebang (`#!/usr/bin/env python3`, `#!/usr/bin/node`, etc.),
+ * matching Core Sandbox's `parse_inline_shebang` / `wrap_shebang_script` semantics.
+ */
+function wrapNonShellShebangScript(script: string): string | null {
+  if (!script.startsWith('#!')) return null;
+  const nlIdx = script.indexOf('\n');
+  const firstLine = (nlIdx === -1 ? script.slice(2) : script.slice(2, nlIdx)).trim();
+  if (!firstLine || firstLine === 'core' || firstLine === 'os') return null;
+
+  const tokens = firstLine.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+  let cmd = path.posix.basename(tokens[0]!);
+  if (cmd === 'env') {
+    let i = 1;
+    while (i < tokens.length && (tokens[i] === '-S' || tokens[i]!.startsWith('-'))) {
+      i += 1;
+    }
+    if (i >= tokens.length) return null;
+    cmd = path.posix.basename(tokens[i]!);
+  }
+  if (!cmd || SHELL_INTERPRETERS.has(cmd)) return null;
+
+  let delim = 'NANOCELL_SHEBANG_EOF';
+  while (script.includes(delim)) {
+    delim += '_X';
+  }
+  const body = script.endsWith('\n') ? script : `${script}\n`;
+  return (
+    `__nc_sb=$(mktemp "\${TMPDIR:-/tmp}/nanocell-sb-XXXXXX" </dev/null 2>/dev/null || mktemp "$PWD/.nanocell-sb-XXXXXX" </dev/null) || exit 1\n` +
+    `cat > "$__nc_sb" <<'${delim}'\n` +
+    `${body}${delim}\n` +
+    `chmod +x "$__nc_sb" </dev/null\n` +
+    `"$__nc_sb" "$@"\n` +
+    `__nc_rc=$?\n` +
+    `rm -f "$__nc_sb" </dev/null\n` +
+    `exit $__nc_rc\n`
+  );
+}
+
+function ensureUnkernelPathEntries(rawPath: string): string {
+  const segments = rawPath.split(':').filter(Boolean);
+  const out = [...segments];
+  // Append `/run/kw/bin` at the end so native OS binaries win over shims while custom HostCommandBus tools work.
+  if (!out.includes(UNKERNEL_CMD_BIN_DIR)) {
+    out.push(UNKERNEL_CMD_BIN_DIR);
+  }
+  if (!out.includes(UNKERNEL_HELPER_BIN_DIR)) {
+    out.push(UNKERNEL_HELPER_BIN_DIR);
+  }
+  return out.join(':');
+}
+
+type WithPolicyCapableVfs = Vfs & {
+  withPolicy: (opts: PolicyVfsOptions, auditSink?: AuditSink) => Vfs;
+};
+
+function hasNativeWithPolicy(vfs: Vfs): vfs is WithPolicyCapableVfs {
+  return typeof (vfs as Partial<WithPolicyCapableVfs>).withPolicy === 'function';
+}
 
 /**
  * Guest-side shim for `/usr/local/bin/git`: Debian ships `curl` but not `git`, so install it
@@ -149,13 +270,25 @@ function isDistroName(value: unknown): value is WasmOsDistroName {
   return typeof value === 'string' && (DISTRO_NAMES as readonly string[]).includes(value);
 }
 
+/** Descriptor for an additional VFS subtree to mount inside the Wasm-Linux guest via 9p. */
+export interface WasmOsVfsMount {
+  readonly guestPath: string;
+  readonly readOnly?: boolean;
+}
+
 export interface WasmOsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
   /** Guest mount point inside Linux where `@nanocell/vfs` is mounted via 9p. Default: `'/work'`. */
   mountPath?: string;
   /** VFS subtree prefix exposed at `mountPath`. Default: `'/'` (entire VFS). */
   vfsBasePrefix?: string;
+  /** Guest home directory (e.g. `'/root'` or `'/home/agent'`) mirrored via 9p and exported as `$HOME`. */
+  homeDir?: string;
   /** Additional VFS subtrees mounted via 9p inside Linux (`guestPath -> vfsPrefix`, e.g. skills directories). */
   extraMounts?: Record<string, string>;
+  /** Optional dynamic VFS mount resolver supplied by `Nanocell` (host mounts, memory mounts, aliases, skills, stdlib). */
+  resolveVfsMounts?: () => readonly WasmOsVfsMount[];
+  /** Optional monotonic mutation counter bumped on Core Sandbox execs / untracked VFS writes for 9p cache invalidation. */
+  resolveVfsEpoch?: () => number;
   /** Guest Linux RAM in MiB. Default: `256` for the named distro images, `128` for `'busybox'`. */
   memoryMiB?: number;
   /**
@@ -206,6 +339,8 @@ export interface WasmOsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
 }
 
 export interface WasmOsExecOptions {
+  /** Positional arguments (`$1`, `$2`, ...) forwarded when executing a shell script string. */
+  args?: readonly string[];
   /** Working directory inside the Linux guest. Default: `mountPath` (`'/work'`). */
   cwd?: string;
   /** Extra environment variables for the guest process. */
@@ -259,14 +394,21 @@ async function readReadableStreamToBytes(stream: ReadableStream<Uint8Array>): Pr
   return concatUint8Arrays(chunks, total);
 }
 
+interface MountedVfsEntry {
+  readonly guestPath: string;
+  readonly adapter: NanocellUnkernelFs;
+  readonly readOnly: boolean;
+  mount?: Mount;
+}
+
 /**
  * OS Sandbox runtime powered by `unkernel` (real Linux kernel compiled to WebAssembly).
  *
  * - **Lazy boot**: constructing `WasmOsRuntime` consumes 0 ms and 0 MB RAM; the Linux
  *   kernel boots on the first `exec()` or explicit `boot()`.
- * - **Direct VFS mount**: mounts `@nanocell/vfs` (including `PolicyVfs`) directly into
- *   Linux at `mountPath` (default `/work`) via 9p — zero file copying, full SQLite
- *   snapshot & rollback compatibility, and per-call `policyOverride` support.
+ * - **Direct VFS mount**: mounts `@nanocell/vfs` (including `PolicyVfs`, `homeDir`, dynamic
+ *   host/memory/alias mounts, skills, and virtual layers) directly into Linux via 9p — zero
+ *   file copying, full SQLite snapshot & rollback compatibility, and per-call `policyOverride` support.
  * - **Hardened execution**: serialized exec queue, streaming `spawn()` with guaranteed
  *   timeout/abort cancellation, SSRF-hardened networking, cross-process data-disk locking,
  *   and automatic crash recovery on unexpected kernel exit.
@@ -275,7 +417,10 @@ export class WasmOsRuntime {
   readonly host: WasiHost;
   readonly mountPath: string;
   private readonly vfsBasePrefix: string;
+  private readonly homeDir?: string;
   private readonly extraMounts: Readonly<Record<string, string>>;
+  private readonly resolveVfsMounts?: () => readonly WasmOsVfsMount[];
+  private readonly resolveVfsEpoch?: () => number;
   private readonly memoryMiB: number;
   private readonly distro: WasmOsDistroName | CreateKernelOptions['distro'];
   private readonly distroCacheDir?: string;
@@ -294,9 +439,15 @@ export class WasmOsRuntime {
   private kernelModule: WebAssembly.Module | null = null;
   private dataDisk: BlockDevice | null = null;
   private netBackend: HardenedNetBackend | null = null;
-  private vfsAdapters: NanocellUnkernelFs[] = [];
+  private readonly mountedVfs = new Map<string, MountedVfsEntry>();
+  private readonly mountDevIds = new Map<string, number>();
+  private nextMountDevId = 1;
+  private sortedDevPrefixes: Array<{ prefix: string; dev: number }> = [];
+  private activeAdapterVfs: Vfs;
+  private shellPath = '/bin/sh';
   private syncedCommands = new Set<string>();
   private lastObservedVfsRev: number | null = null;
+  private lastObservedVfsEpoch: number | null = null;
   private forceDropCachesBeforeNextExec = false;
   private jitNudgeWarned = false;
   private stopped = false;
@@ -306,7 +457,10 @@ export class WasmOsRuntime {
     const {
       mountPath = DEFAULT_MOUNT_PATH,
       vfsBasePrefix = '/',
+      homeDir,
       extraMounts,
+      resolveVfsMounts,
+      resolveVfsEpoch,
       memoryMiB,
       distro,
       distroCacheDir,
@@ -326,7 +480,11 @@ export class WasmOsRuntime {
         : new WasiHost({ vfs: vfsOrHost, ...hostOpts });
     this.mountPath = normalizePath(mountPath);
     this.vfsBasePrefix = normalizePath(vfsBasePrefix);
+    this.homeDir = homeDir ? normalizePath(homeDir) : undefined;
     this.extraMounts = extraMounts ? { ...extraMounts } : {};
+    this.resolveVfsMounts = resolveVfsMounts;
+    this.resolveVfsEpoch = resolveVfsEpoch;
+    this.activeAdapterVfs = this.host.vfs;
     const envDistro = process.env.NANOCELL_OS_DISTRO?.trim();
     this.distro = distro ?? (envDistro ? envDistro : DEFAULT_DISTRO);
     this.memoryMiB =
@@ -352,6 +510,208 @@ export class WasmOsRuntime {
 
   get booted(): boolean {
     return this.kernel !== null;
+  }
+
+  private get isOneToOneVfsMapping(): boolean {
+    return this.mountPath === this.vfsBasePrefix;
+  }
+
+  private assignDevId(prefix: string): number {
+    const norm = normalizePath(prefix);
+    const existing = this.mountDevIds.get(norm);
+    if (existing !== undefined) return existing;
+    const id = this.nextMountDevId++;
+    this.mountDevIds.set(norm, id);
+    return id;
+  }
+
+  private updateDevPrefixes(prefixes: Iterable<string>): void {
+    const seen = new Set<string>(['/']);
+    this.assignDevId('/');
+    for (const p of prefixes) {
+      const norm = normalizePath(p);
+      seen.add(norm);
+      this.assignDevId(norm);
+    }
+    this.sortedDevPrefixes = Array.from(seen)
+      .map((prefix) => ({ prefix, dev: this.mountDevIds.get(prefix)! }))
+      .sort((a, b) => b.prefix.length - a.prefix.length);
+  }
+
+  private readonly resolveDev = (fullVfsPath: string): number | undefined => {
+    const norm = normalizePath(fullVfsPath);
+    for (const entry of this.sortedDevPrefixes) {
+      if (isSubpathOrEqual(norm, entry.prefix)) {
+        return entry.dev;
+      }
+    }
+    return undefined;
+  };
+
+  private computeDesiredMounts(): Map<string, { vfsPrefix: string; readOnly: boolean }> {
+    const rawCandidates = new Map<string, { vfsPrefix: string; readOnly: boolean }>();
+    const devPrefixes = new Set<string>();
+
+    if (this.mountPath !== '/' && isMountableOsGuestPath(this.mountPath)) {
+      rawCandidates.set(this.mountPath, { vfsPrefix: this.vfsBasePrefix, readOnly: false });
+      devPrefixes.add(this.vfsBasePrefix);
+    }
+
+    for (const [guestPathRaw, vfsPrefixRaw] of Object.entries(this.extraMounts)) {
+      const guestPath = normalizePath(guestPathRaw);
+      const vfsPrefix = normalizePath(vfsPrefixRaw);
+      devPrefixes.add(vfsPrefix);
+      if (!isMountableOsGuestPath(guestPath)) continue;
+      if (!rawCandidates.has(guestPath)) {
+        rawCandidates.set(guestPath, { vfsPrefix, readOnly: false });
+      }
+    }
+
+    const explicitMounts = this.resolveVfsMounts ? this.resolveVfsMounts() : [];
+    for (const m of explicitMounts) {
+      const norm = normalizePath(m.guestPath);
+      devPrefixes.add(norm);
+      if (!isMountableOsGuestPath(norm)) continue;
+      if (!rawCandidates.has(norm)) {
+        rawCandidates.set(norm, { vfsPrefix: norm, readOnly: Boolean(m.readOnly) });
+      }
+    }
+
+    if (this.isOneToOneVfsMapping) {
+      if (this.homeDir && isMountableOsGuestPath(this.homeDir)) {
+        devPrefixes.add(this.homeDir);
+        if (!rawCandidates.has(this.homeDir) && this.host.rawVfs.exists(this.homeDir)) {
+          rawCandidates.set(this.homeDir, { vfsPrefix: this.homeDir, readOnly: false });
+        }
+      }
+
+      if (this.host.rawVfs.exists('/usr/lib/nanocell') && !rawCandidates.has('/usr/lib/nanocell')) {
+        devPrefixes.add('/usr/lib/nanocell');
+        rawCandidates.set('/usr/lib/nanocell', { vfsPrefix: '/usr/lib/nanocell', readOnly: true });
+      }
+
+      try {
+        const rootEntries = this.host.rawVfs.readdir('/');
+        for (const entry of rootEntries) {
+          if (entry.type !== 'dir') continue;
+          const topPath = `/${entry.name}`;
+          if (!isMountableOsGuestPath(topPath)) continue;
+          if (topPath === '/home') {
+            try {
+              for (const sub of this.host.rawVfs.readdir('/home')) {
+                if (sub.type !== 'dir' || sub.name === 'user') continue;
+                const subPath = `/home/${sub.name}`;
+                devPrefixes.add(subPath);
+                if (!rawCandidates.has(subPath)) {
+                  rawCandidates.set(subPath, { vfsPrefix: subPath, readOnly: false });
+                }
+              }
+            } catch {
+              // ignore unreadable /home
+            }
+            continue;
+          }
+          if (topPath === '/data' && this.dataDisk !== null && !rawCandidates.has('/data')) {
+            continue;
+          }
+          if (
+            (topPath === '/mnt' || topPath === '/media' || topPath === '/opt' || topPath === '/srv') &&
+            !rawCandidates.has(topPath)
+          ) {
+            try {
+              if (this.host.rawVfs.readdir(topPath).length === 0) continue;
+            } catch {
+              continue;
+            }
+          }
+          devPrefixes.add(topPath);
+          if (!rawCandidates.has(topPath)) {
+            rawCandidates.set(topPath, { vfsPrefix: topPath, readOnly: false });
+          }
+        }
+      } catch {
+        // ignore if root VFS cannot be listed
+      }
+    }
+
+    this.updateDevPrefixes(devPrefixes);
+
+    const sortedPaths = Array.from(rawCandidates.keys()).sort((a, b) => a.length - b.length);
+    const desired = new Map<string, { vfsPrefix: string; readOnly: boolean }>();
+    for (const guestPath of sortedPaths) {
+      let coveredByAncestor = false;
+      for (const existing of desired.keys()) {
+        if (guestPath !== existing && isSubpathOrEqual(guestPath, existing)) {
+          const ancestorSpec = desired.get(existing)!;
+          if (ancestorSpec.vfsPrefix === existing) {
+            coveredByAncestor = true;
+            break;
+          }
+        }
+      }
+      if (!coveredByAncestor) {
+        desired.set(guestPath, rawCandidates.get(guestPath)!);
+      }
+    }
+
+    return desired;
+  }
+
+  private createVfsAdapter(vfsPrefix: string): NanocellUnkernelFs {
+    return new NanocellUnkernelFs(this.activeAdapterVfs, vfsPrefix, {
+      resolveDev: this.resolveDev,
+    });
+  }
+
+  private async syncVfsMounts(vm: KernelHandle): Promise<boolean> {
+    const desired = this.computeDesiredMounts();
+    let changed = false;
+
+    const toRemove = Array.from(this.mountedVfs.keys())
+      .filter((p) => !desired.has(p))
+      .sort((a, b) => b.length - a.length);
+    for (const guestPath of toRemove) {
+      const entry = this.mountedVfs.get(guestPath);
+      this.mountedVfs.delete(guestPath);
+      const handle = entry?.mount ?? vm.mounts.get(guestPath);
+      if (handle?.mounted) {
+        try {
+          await handle.unmount();
+        } catch (err) {
+          this.onWarning?.(
+            `OS Sandbox could not unmount ${guestPath}: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+      }
+      changed = true;
+    }
+
+    const toAdd = Array.from(desired.entries())
+      .filter(([p]) => !this.mountedVfs.has(p))
+      .sort(([a], [b]) => a.length - b.length);
+    for (const [guestPath, spec] of toAdd) {
+      const adapter = this.createVfsAdapter(spec.vfsPrefix);
+      try {
+        const mount = await vm.mount(guestPath, adapter, { readOnly: spec.readOnly });
+        this.mountedVfs.set(guestPath, {
+          guestPath,
+          adapter,
+          readOnly: spec.readOnly,
+          mount,
+        });
+        changed = true;
+      } catch (err) {
+        this.onWarning?.(
+          `OS Sandbox could not mount ${guestPath} over 9p (${
+            err instanceof Error ? err.message : String(err)
+          }); continuing without this mount.`
+        );
+      }
+    }
+
+    return changed;
   }
 
   /**
@@ -448,27 +808,44 @@ export class WasmOsRuntime {
   }
 
   /**
-   * Install the lazy `git` shim and inspect `/run/kw-overlay.msg` when a persistent disk
-   * was attached so corrupted ext4 images never silently degrade to ephemeral tmpfs unnoticed.
+   * Detect whether `/bin/bash` is installed in the guest, install the lazy `git` shim on
+   * distro images, and inspect `/run/kw-overlay.msg` when a persistent disk was attached.
    */
-  private async finalizeDistroBoot(vm: KernelHandle, attachedDiskPath?: string): Promise<void> {
-    const script = [
-      'if [ -d /usr/local/bin ] && [ ! -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then',
-      '  cat > /usr/local/bin/git && chmod 0755 /usr/local/bin/git',
-      'fi',
-      'if [ -r /run/kw-overlay.msg ]; then',
-      '  printf "__KW_OVERLAY_MSG__=%s\\n" "$(cat /run/kw-overlay.msg 2>/dev/null)"',
-      'fi',
-      'true',
-    ].join('\n');
+  private async finalizeGuestBoot(
+    vm: KernelHandle,
+    isDistro: boolean,
+    attachedDiskPath?: string
+  ): Promise<void> {
+    const lines: string[] = [];
+    if (isDistro) {
+      lines.push(
+        'if [ -d /usr/local/bin ] && [ ! -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then',
+        '  cat > /usr/local/bin/git && chmod 0755 /usr/local/bin/git',
+        'fi',
+        'if [ -r /run/kw-overlay.msg ]; then',
+        '  printf "__KW_OVERLAY_MSG__=%s\\n" "$(cat /run/kw-overlay.msg 2>/dev/null)"',
+        'fi'
+      );
+    }
+    lines.push(
+      'if [ -x /bin/bash ]; then printf "__NC_SHELL__=/bin/bash\\n"',
+      'elif [ -x /usr/bin/bash ]; then printf "__NC_SHELL__=/usr/bin/bash\\n"',
+      'else printf "__NC_SHELL__=/bin/sh\\n"; fi',
+      'true'
+    );
     try {
       // `/usr/local/bin` belongs to root on the distro images, so write the shim as root.
-      const res = await vm.exec('/bin/sh', ['-c', script], {
+      const res = await vm.exec('/bin/sh', ['-c', lines.join('\n')], {
         cwd: '/',
-        input: GIT_SHIM,
+        input: isDistro ? GIT_SHIM : undefined,
         user: 'root',
         timeout: 15_000,
       });
+      const shellMatch = res.stdout.match(/^__NC_SHELL__=(.+)$/m);
+      const detected = shellMatch?.[1]?.trim();
+      this.shellPath =
+        detected === '/bin/bash' || detected === '/usr/bin/bash' ? detected : '/bin/sh';
+
       if (attachedDiskPath) {
         const match = res.stdout.match(/^__KW_OVERLAY_MSG__=(.*)$/m);
         const msg = match?.[1]?.trim();
@@ -479,7 +856,7 @@ export class WasmOsRuntime {
         }
       }
     } catch {
-      // Best-effort convenience check; never fail boot because of it.
+      this.shellPath = '/bin/sh';
     }
   }
 
@@ -506,11 +883,15 @@ export class WasmOsRuntime {
         env: { ...ctx.env },
         stdin,
       });
-      // If the host command mutated the shared VFS while the guest is mid-exec, flush the guest's
-      // 9p metadata cache immediately so subsequent commands in the same shell see fresh files.
-      if (this.host.rawVfs.getRev() !== revBefore && this.kernel) {
-        await this.dropGuestCaches(this.kernel);
-        this.lastObservedVfsRev = this.host.rawVfs.getRev();
+      // If the host command mounted new VFS dirs (e.g. `nanocell-mount`) or mutated the shared VFS
+      // while the guest is mid-exec, sync 9p mounts and flush guest caches immediately so subsequent
+      // commands in the same shell see fresh files and mounts.
+      if (this.kernel) {
+        const mountsChanged = await this.syncVfsMounts(this.kernel);
+        if (mountsChanged || this.host.rawVfs.getRev() !== revBefore) {
+          await this.dropGuestCaches(this.kernel);
+          this.lastObservedVfsRev = this.host.rawVfs.getRev();
+        }
       }
       if (!res) {
         const w = ctx.stderr.getWriter();
@@ -571,9 +952,12 @@ export class WasmOsRuntime {
     this.bootPromise = null;
     this.dataDisk = null;
     this.netBackend = null;
-    this.vfsAdapters = [];
+    this.mountedVfs.clear();
+    this.activeAdapterVfs = this.host.vfs;
+    this.shellPath = '/bin/sh';
     this.syncedCommands.clear();
     this.lastObservedVfsRev = null;
+    this.lastObservedVfsEpoch = null;
     this.forceDropCachesBeforeNextExec = false;
     this.onWarning?.(
       `OS Sandbox kernel exited unexpectedly (${reason}); state has been reset and will cold-reboot on the next exec().`
@@ -593,23 +977,22 @@ export class WasmOsRuntime {
         isDistroName(this.distro) && this.distro !== 'busybox' ? this.distro : undefined;
       const persisted = await this.prepareDataDisk(distroName);
 
-      const adapters: NanocellUnkernelFs[] = [];
-      const primaryAdapter = new NanocellUnkernelFs(this.host.vfs, this.vfsBasePrefix);
-      adapters.push(primaryAdapter);
-
-      const mounts: MountsOption = {
-        [this.mountPath]: primaryAdapter,
-      };
-      for (const [guestPathRaw, vfsPrefixRaw] of Object.entries(this.extraMounts)) {
-        const guestPath = normalizePath(guestPathRaw);
-        if (guestPath === this.mountPath || guestPath === '/') continue;
-        const extraAdapter = new NanocellUnkernelFs(this.host.vfs, normalizePath(vfsPrefixRaw));
-        adapters.push(extraAdapter);
-        mounts[guestPath] = extraAdapter;
+      const bootEntries: MountedVfsEntry[] = [];
+      const mounts: MountsOption = {};
+      if (this.mountPath !== '/' && isMountableOsGuestPath(this.mountPath)) {
+        this.updateDevPrefixes([this.vfsBasePrefix]);
+        const primaryAdapter = this.createVfsAdapter(this.vfsBasePrefix);
+        mounts[this.mountPath] = primaryAdapter;
+        bootEntries.push({
+          guestPath: this.mountPath,
+          adapter: primaryAdapter,
+          readOnly: false,
+        });
       }
 
       const initialCommands: CommandsOption = {};
       for (const name of this.host.commandBus.list()) {
+        if (!isAllowedOsBridgeCommand(name)) continue;
         initialCommands[name] = this.buildHostCommandBridge(name);
         this.syncedCommands.add(name);
       }
@@ -646,7 +1029,11 @@ export class WasmOsRuntime {
 
       this.dataDisk = persisted.disk ?? null;
       this.netBackend = netBackend;
-      this.vfsAdapters = adapters;
+      this.mountedVfs.clear();
+      for (const entry of bootEntries) {
+        entry.mount = vm.mounts.get(entry.guestPath);
+        this.mountedVfs.set(entry.guestPath, entry);
+      }
       this.kernel = vm;
 
       // Auto-recover if the Linux kernel panics, traps, or exits unexpectedly.
@@ -669,11 +1056,11 @@ export class WasmOsRuntime {
         }
       );
 
-      if (distroName) {
-        await this.finalizeDistroBoot(vm, persisted.diskPath);
-      }
+      await this.finalizeGuestBoot(vm, Boolean(distroName), persisted.diskPath);
+      await this.syncVfsMounts(vm);
 
       this.lastObservedVfsRev = this.host.rawVfs.getRev();
+      this.lastObservedVfsEpoch = this.resolveVfsEpoch ? this.resolveVfsEpoch() : null;
       return vm;
     })();
 
@@ -685,8 +1072,9 @@ export class WasmOsRuntime {
     }
   }
 
-  private async syncNewCommands(vm: KernelHandle): Promise<void> {
-    for (const name of this.host.commandBus.list()) {
+  private async syncCommands(vm: KernelHandle): Promise<void> {
+    const activeNames = new Set(this.host.commandBus.list().filter(isAllowedOsBridgeCommand));
+    for (const name of activeNames) {
       if (!this.syncedCommands.has(name)) {
         this.syncedCommands.add(name);
         try {
@@ -697,12 +1085,51 @@ export class WasmOsRuntime {
         }
       }
     }
+    for (const name of Array.from(this.syncedCommands)) {
+      if (!activeNames.has(name)) {
+        await vm.removeCommand(name).catch(() => {});
+        this.syncedCommands.delete(name);
+      }
+    }
   }
 
   private setAdaptersVfs(vfs: Vfs): void {
-    for (const adapter of this.vfsAdapters) {
-      adapter.setActiveVfs(vfs);
+    this.activeAdapterVfs = vfs;
+    for (const entry of this.mountedVfs.values()) {
+      entry.adapter.setActiveVfs(vfs);
     }
+  }
+
+  private resolveExecCwd(requestedCwd?: string): string {
+    if (!requestedCwd) {
+      return this.mountPath;
+    }
+    if (requestedCwd.startsWith('/')) {
+      return normalizePath(requestedCwd);
+    }
+    return this.mountPath === '/'
+      ? normalizePath(`/${requestedCwd}`)
+      : normalizePath(`${this.mountPath}/${requestedCwd}`);
+  }
+
+  private buildExecEnv(extraEnv?: Record<string, string>): Record<string, string> | undefined {
+    const out: Record<string, string> = {};
+    if (
+      this.homeDir &&
+      (this.mountedVfs.has(this.homeDir) ||
+        Array.from(this.mountedVfs.keys()).some((m) => isSubpathOrEqual(this.homeDir!, m)))
+    ) {
+      out.HOME = this.homeDir;
+    }
+    out.TMPDIR = '/tmp';
+
+    if (extraEnv) {
+      for (const [k, v] of Object.entries(extraEnv)) {
+        out[k] = k === 'PATH' ? ensureUnkernelPathEntries(v) : v;
+      }
+    }
+
+    return Object.keys(out).length > 0 ? out : undefined;
   }
 
   private async writeGuestTempScript(
@@ -794,8 +1221,8 @@ export class WasmOsRuntime {
     try {
       const spawnPromise = vm.spawn(file, [...args], {
         pty: false,
-        cwd: opts.cwd ?? this.mountPath,
-        env: opts.env,
+        cwd: this.resolveExecCwd(opts.cwd),
+        env: this.buildExecEnv(opts.env),
         timeout: spawnTimeoutMs,
       });
 
@@ -1008,12 +1435,20 @@ export class WasmOsRuntime {
 
     const startMs = performance.now();
     const vm = await this.boot();
-    await this.syncNewCommands(vm);
+    await this.syncCommands(vm);
+    const mountsChanged = await this.syncVfsMounts(vm);
 
     const hasPolicyOverride = Boolean(opts.policyOverride);
+    const currentEpoch = this.resolveVfsEpoch ? this.resolveVfsEpoch() : null;
+    const epochChanged =
+      this.lastObservedVfsEpoch !== null &&
+      currentEpoch !== null &&
+      currentEpoch !== this.lastObservedVfsEpoch;
     const needCacheDrop =
       this.forceDropCachesBeforeNextExec ||
       hasPolicyOverride ||
+      mountsChanged ||
+      epochChanged ||
       (this.lastObservedVfsRev !== null && this.host.rawVfs.getRev() !== this.lastObservedVfsRev);
 
     if (needCacheDrop) {
@@ -1023,10 +1458,13 @@ export class WasmOsRuntime {
 
     // Apply per-call PolicyVfs override onto all 9p adapters without restarting the kernel.
     if (opts.policyOverride) {
-      const scopedVfs = new PolicyVfs(this.host.rawVfs, {
-        ...opts.policyOverride,
-        onAudit: opts.policyOverride.onAudit ?? this.onAudit,
-      });
+      const auditSink = opts.policyOverride.onAudit ?? this.onAudit;
+      const scopedVfs: Vfs = hasNativeWithPolicy(this.host.rawVfs)
+        ? this.host.rawVfs.withPolicy(opts.policyOverride, auditSink)
+        : new PolicyVfs(this.host.rawVfs, {
+            ...opts.policyOverride,
+            onAudit: auditSink,
+          });
       this.setAdaptersVfs(scopedVfs);
     }
 
@@ -1043,20 +1481,23 @@ export class WasmOsRuntime {
     let tempScriptPath: string | null = null;
 
     if (typeof commandOrArgv === 'string') {
-      const scriptBytes = Buffer.byteLength(commandOrArgv, 'utf8');
+      const effectiveScript = wrapNonShellShebangScript(commandOrArgv) ?? commandOrArgv;
+      const scriptBytes = Buffer.byteLength(effectiveScript, 'utf8');
+      const positionalArgs = opts.args && opts.args.length > 0 ? [...opts.args] : [];
+      file = this.shellPath;
       if (scriptBytes > MAX_INLINE_SCRIPT_BYTES) {
         if (opts.stdin === undefined) {
-          file = '/bin/sh';
-          args = ['-s'];
-          effectiveStdin = commandOrArgv;
+          args = positionalArgs.length > 0 ? ['-s', '--', ...positionalArgs] : ['-s'];
+          effectiveStdin = effectiveScript;
         } else {
-          tempScriptPath = await this.writeGuestTempScript(vm, commandOrArgv, opts.signal);
-          file = '/bin/sh';
-          args = [tempScriptPath];
+          tempScriptPath = await this.writeGuestTempScript(vm, effectiveScript, opts.signal);
+          args = [tempScriptPath, ...positionalArgs];
         }
       } else {
-        file = '/bin/sh';
-        args = ['-c', commandOrArgv];
+        args =
+          positionalArgs.length > 0
+            ? ['-c', effectiveScript, path.posix.basename(this.shellPath), ...positionalArgs]
+            : ['-c', effectiveScript];
       }
     } else {
       file = commandOrArgv[0];
@@ -1145,6 +1586,9 @@ export class WasmOsRuntime {
       } else {
         this.lastObservedVfsRev = this.host.rawVfs.getRev();
       }
+      if (this.resolveVfsEpoch) {
+        this.lastObservedVfsEpoch = this.resolveVfsEpoch();
+      }
     }
   }
 
@@ -1158,9 +1602,12 @@ export class WasmOsRuntime {
     this.bootPromise = null;
     this.dataDisk = null;
     this.netBackend = null;
-    this.vfsAdapters = [];
+    this.mountedVfs.clear();
+    this.activeAdapterVfs = this.host.vfs;
+    this.shellPath = '/bin/sh';
     this.syncedCommands.clear();
     this.lastObservedVfsRev = null;
+    this.lastObservedVfsEpoch = null;
     this.forceDropCachesBeforeNextExec = false;
 
     await this.releaseKernelResources(vm, disk, netBackend, true);
