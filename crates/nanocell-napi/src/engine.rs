@@ -385,14 +385,18 @@ impl NativeEngine {
     #[napi(constructor)]
     pub fn new(opts: Option<JsEngineOptions>) -> Result<Self> {
         let o = opts.unwrap_or_default();
+        let default_mem_opt = o.default_memory_limit_bytes.map(|v| v as usize);
         let total_mem = o
             .total_memory_limit_bytes
             .map(|v| v as usize)
-            .unwrap_or(nanocell_engine::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES);
-        let default_mem = o
-            .default_memory_limit_bytes
-            .map(|v| v as usize)
-            .unwrap_or_else(|| nanocell_engine::derive_per_store_memory_limit(total_mem));
+            .unwrap_or_else(|| {
+                nanocell_engine::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES
+                    .max(default_mem_opt.unwrap_or(0))
+            })
+            .max(64 * 1024);
+        let default_mem = default_mem_opt
+            .unwrap_or_else(|| nanocell_engine::derive_per_store_memory_limit(total_mem))
+            .clamp(64 * 1024, total_mem);
         let executor = CoreExecutor::new(EngineOptions {
             wasm_dir: o.wasm_dir.map(PathBuf::from),
             aot_cache: o.aot_cache.unwrap_or(true),

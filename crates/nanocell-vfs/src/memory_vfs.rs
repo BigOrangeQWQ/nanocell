@@ -356,6 +356,43 @@ impl MemoryVfs {
     }
 }
 
+const MAX_MEMORY_FILE_BYTES: usize = 512 * 1024 * 1024;
+
+fn checked_resize_file_data(
+    data: &mut Vec<u8>,
+    target_len: usize,
+    path: Option<&str>,
+    syscall: &str,
+) -> VfsResult<()> {
+    if target_len > MAX_MEMORY_FILE_BYTES {
+        let mut err = VfsError::new(
+            VfsErrorCode::Efbig,
+            format!("file size {target_len} exceeds in-memory VFS limit {MAX_MEMORY_FILE_BYTES}"),
+        )
+        .with_syscall(syscall);
+        if let Some(p) = path {
+            err = err.with_path(p);
+        }
+        return Err(err);
+    }
+    if target_len > data.len() {
+        let additional = target_len - data.len();
+        if data.try_reserve(additional).is_err() {
+            let mut err = VfsError::new(
+                VfsErrorCode::Enospc,
+                "failed to allocate memory for in-memory VFS file",
+            )
+            .with_syscall(syscall);
+            if let Some(p) = path {
+                err = err.with_path(p);
+            }
+            return Err(err);
+        }
+    }
+    data.resize(target_len, 0);
+    Ok(())
+}
+
 impl Vfs for MemoryVfs {
     fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
         let (ino, _) = self.resolve_ino(path, true, 0)?;
@@ -475,10 +512,16 @@ impl Vfs for MemoryVfs {
                     .with_syscall("truncate"),
             );
         }
+        let target_len = usize::try_from(length).map_err(|_| {
+            VfsError::new(VfsErrorCode::Efbig, "truncate length exceeds address space")
+                .with_path(path)
+                .with_syscall("truncate")
+        })?;
         let now = now_ms();
+        let node = self.node_mut(ino)?;
+        checked_resize_file_data(&mut node.data, target_len, Some(path), "truncate")?;
         let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
         let node = self.node_mut(ino)?;
-        node.data.resize(length as usize, 0);
         node.mtime_ms = now;
         node.ctime_ms = now;
         node.rev = rev;
@@ -502,15 +545,24 @@ impl Vfs for MemoryVfs {
         if data.is_empty() {
             return Ok(0);
         }
+        let off = usize::try_from(offset).map_err(|_| {
+            VfsError::new(VfsErrorCode::Efbig, "write offset exceeds address space")
+                .with_path(path)
+                .with_syscall("writeAt")
+        })?;
+        let end = off.checked_add(data.len()).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_path(path)
+                .with_syscall("writeAt")
+        })?;
         let now = now_ms();
-        let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
         let node = self.node_mut(ino)?;
-        let off = offset as usize;
-        let end = off + data.len();
         if end > node.data.len() {
-            node.data.resize(end, 0);
+            checked_resize_file_data(&mut node.data, end, Some(path), "writeAt")?;
         }
         node.data[off..end].copy_from_slice(data);
+        let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
+        let node = self.node_mut(ino)?;
         node.mtime_ms = now;
         node.ctime_ms = now;
         node.rev = rev;
@@ -1162,11 +1214,13 @@ impl Vfs for MemoryVfs {
                 "illegal operation on a directory",
             ));
         }
-        let off = offset as usize;
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(0);
+        };
         if off >= node.data.len() || dst.is_empty() {
             return Ok(0);
         }
-        let end = (off + dst.len()).min(node.data.len());
+        let end = off.saturating_add(dst.len()).min(node.data.len());
         let n = end - off;
         dst[..n].copy_from_slice(&node.data[off..end]);
         Ok(n)
@@ -1182,11 +1236,13 @@ impl Vfs for MemoryVfs {
                 "illegal operation on a directory",
             ));
         }
-        let off = offset as usize;
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(Vec::new());
+        };
         if off >= node.data.len() || length == 0 {
             return Ok(Vec::new());
         }
-        let end = (off + length).min(node.data.len());
+        let end = off.saturating_add(length).min(node.data.len());
         Ok(node.data[off..end].to_vec())
     }
 
@@ -1203,10 +1259,16 @@ impl Vfs for MemoryVfs {
         if data.is_empty() {
             return Ok(0);
         }
-        let off = offset as usize;
-        let end = off + data.len();
+        let off = usize::try_from(offset).map_err(|_| {
+            VfsError::new(VfsErrorCode::Efbig, "write offset exceeds address space")
+                .with_syscall("writeInodeAt")
+        })?;
+        let end = off.checked_add(data.len()).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_syscall("writeInodeAt")
+        })?;
         if end > node.data.len() {
-            node.data.resize(end, 0);
+            checked_resize_file_data(&mut node.data, end, None, "writeInodeAt")?;
         }
         node.data[off..end].copy_from_slice(data);
         Ok(data.len())
@@ -1227,7 +1289,11 @@ impl Vfs for MemoryVfs {
                 "illegal operation on a directory",
             ));
         }
-        node.data.resize(length as usize, 0);
+        let target_len = usize::try_from(length).map_err(|_| {
+            VfsError::new(VfsErrorCode::Efbig, "truncate length exceeds address space")
+                .with_syscall("truncateInode")
+        })?;
+        checked_resize_file_data(&mut node.data, target_len, None, "truncateInode")?;
         Ok(())
     }
 

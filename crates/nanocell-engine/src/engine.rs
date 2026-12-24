@@ -27,7 +27,7 @@ use crate::process::{
 use crate::registry::{
     DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_TOTAL_MEMORY_LIMIT_BYTES, EngineRegistry,
     HostCommandHandler, NativeCommandHandler, RegisterWasmOptions, SharedMemoryBudget,
-    derive_per_store_memory_limit, extract_exit_code, link_base_wasi,
+    extract_exit_code, link_base_wasi,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,8 +326,7 @@ impl NanocellEngine {
         let total_mem_limit = opts.total_memory_limit_bytes.max(64 * 1024);
         let default_mem_limit = opts
             .default_memory_limit_bytes
-            .min(total_mem_limit)
-            .max(derive_per_store_memory_limit(total_mem_limit).min(opts.default_memory_limit_bytes));
+            .clamp(64 * 1024, total_mem_limit);
         let engine = build_wasmtime_engine(opts.pooling_allocator, default_mem_limit)?;
         let cache = if opts.aot_cache {
             let dir = opts

@@ -57,6 +57,7 @@ impl Default for PolicyVfsOptions {
 }
 
 struct InodeMeta {
+    lexical: String,
     path: String,
     readable: bool,
     writable: bool,
@@ -574,6 +575,7 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         self.inode_access.insert(
             ino,
             InodeMeta {
+                lexical,
                 path: effective,
                 readable,
                 writable,
@@ -590,20 +592,34 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
+        if let Some(meta) = self.inode_access.get(&ino) {
+            let lexical = meta.lexical.clone();
+            let path = meta.path.clone();
+            self.check_path_meta(&lexical, "statInode")?;
+            if path != lexical {
+                self.check_path_meta(&path, "statInode")?;
+            }
+        }
         self.inner.stat_inode(ino)
     }
 
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
         if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.readable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "readInodeAt", "list-only rule");
+            let lexical = meta.lexical.clone();
+            let path = meta.path.clone();
+            let readable = meta.readable;
+            if !readable {
+                self.emit_denied(&path, "readInodeAt", "list-only rule");
                 return Err(VfsError::new(
                     VfsErrorCode::Eacces,
                     "read access denied under list-only capability policy",
                 )
-                .with_path(p)
+                .with_path(path)
                 .with_syscall("readInodeAt"));
+            }
+            self.check_path_read(&lexical, "readInodeAt")?;
+            if path != lexical {
+                self.check_path_read(&path, "readInodeAt")?;
             }
         }
         self.inner.read_inode_at(ino, offset, length)
@@ -611,15 +627,21 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
 
     fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.readable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "readInodeAt", "list-only rule");
+            let lexical = meta.lexical.clone();
+            let path = meta.path.clone();
+            let readable = meta.readable;
+            if !readable {
+                self.emit_denied(&path, "readInodeAt", "list-only rule");
                 return Err(VfsError::new(
                     VfsErrorCode::Eacces,
                     "read access denied under list-only capability policy",
                 )
-                .with_path(p)
+                .with_path(path)
                 .with_syscall("readInodeAt"));
+            }
+            self.check_path_read(&lexical, "readInodeAt")?;
+            if path != lexical {
+                self.check_path_read(&path, "readInodeAt")?;
             }
         }
         self.inner.read_inode_at_into(ino, offset, dst)
@@ -627,15 +649,21 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
         if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.writable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "writeInodeAt", "read-only inode");
+            let lexical = meta.lexical.clone();
+            let path = meta.path.clone();
+            let writable = meta.writable;
+            if !writable {
+                self.emit_denied(&path, "writeInodeAt", "read-only inode");
                 return Err(VfsError::new(
                     VfsErrorCode::Erofs,
                     "read-only path under capability policy",
                 )
-                .with_path(p)
+                .with_path(path)
                 .with_syscall("writeInodeAt"));
+            }
+            self.check_path_write(&lexical, "writeInodeAt")?;
+            if path != lexical {
+                self.check_path_write(&path, "writeInodeAt")?;
             }
         }
         self.inner.write_inode_at(ino, offset, data)
@@ -643,15 +671,21 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
 
     fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
         if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.writable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "appendInode", "read-only inode");
+            let lexical = meta.lexical.clone();
+            let path = meta.path.clone();
+            let writable = meta.writable;
+            if !writable {
+                self.emit_denied(&path, "appendInode", "read-only inode");
                 return Err(VfsError::new(
                     VfsErrorCode::Erofs,
                     "read-only path under capability policy",
                 )
-                .with_path(p)
+                .with_path(path)
                 .with_syscall("appendInode"));
+            }
+            self.check_path_write(&lexical, "appendInode")?;
+            if path != lexical {
+                self.check_path_write(&path, "appendInode")?;
             }
         }
         self.inner.append_inode(ino, data)
@@ -659,21 +693,35 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
 
     fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
         if let Some(meta) = self.inode_access.get(&ino) {
-            if !meta.writable {
-                let p = meta.path.clone();
-                self.emit_denied(&p, "truncateInode", "read-only inode");
+            let lexical = meta.lexical.clone();
+            let path = meta.path.clone();
+            let writable = meta.writable;
+            if !writable {
+                self.emit_denied(&path, "truncateInode", "read-only inode");
                 return Err(VfsError::new(
                     VfsErrorCode::Erofs,
                     "read-only path under capability policy",
                 )
-                .with_path(p)
+                .with_path(path)
                 .with_syscall("truncateInode"));
+            }
+            self.check_path_write(&lexical, "truncateInode")?;
+            if path != lexical {
+                self.check_path_write(&path, "truncateInode")?;
             }
         }
         self.inner.truncate_inode(ino, length)
     }
 
     fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
+        if let Some(meta) = self.inode_access.get(&ino) {
+            let lexical = meta.lexical.clone();
+            let path = meta.path.clone();
+            self.check_path_meta(&lexical, "readdirInode")?;
+            if path != lexical {
+                self.check_path_meta(&path, "readdirInode")?;
+            }
+        }
         let entries = self.inner.readdir_inode(ino)?;
         let Some(meta) = self.inode_access.get(&ino) else {
             return Ok(entries);
