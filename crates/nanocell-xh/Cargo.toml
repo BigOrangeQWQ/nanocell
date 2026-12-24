@@ -10,7 +10,7 @@ nanocell-curl = { path = "../nanocell-curl" }
 lexopt = "0.3"
 serde.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }
-nanocell-wasi-init-cwd = { path = "../../wasi/init-cwd", optional = true }
+nanocell-wasi-init-cwd = { path = "../nanocell-wasi-init-cwd", optional = true }
 
 [dev-dependencies]
 flate2.workspace = true

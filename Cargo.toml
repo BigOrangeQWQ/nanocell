@@ -8,6 +8,7 @@ members = [
     "crates/nanocell-napi",
     "crates/nanocell-curl",
     "crates/nanocell-xh",
+    "crates/nanocell-wasi-init-cwd",
 ]
 exclude = [
     "wasi/archive",

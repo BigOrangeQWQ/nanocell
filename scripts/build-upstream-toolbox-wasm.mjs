@@ -200,7 +200,7 @@ async function buildUpstreamComponent(name, { toolchain, outDir, wasmOptTool, bu
   fs.rmSync(workDir, { recursive: true, force: true });
   fs.cpSync(srcDir, workDir, { recursive: true });
 
-  const initCwdPath = path.join(repoRoot, 'wasi', 'init-cwd');
+  const initCwdPath = path.join(repoRoot, 'crates', 'nanocell-wasi-init-cwd');
   const patchCrates = [];
   const cargoEnv = { ...process.env, LANG: 'C', LC_ALL: 'C' };
   if (spec.uucoreDir) {

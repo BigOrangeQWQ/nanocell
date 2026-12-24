@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-jaq"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "jaq-all",
  "lexopt",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-wasi-init-cwd"
-version = "0.1.0"
+version = "0.3.0"
 
 [[package]]
 name = "num-bigint"
