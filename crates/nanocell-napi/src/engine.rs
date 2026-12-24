@@ -396,7 +396,12 @@ impl NativeEngine {
         let executor = CoreExecutor::new(EngineOptions {
             wasm_dir: o.wasm_dir.map(PathBuf::from),
             aot_cache: o.aot_cache.unwrap_or(true),
-            aot_cache_dir: o.aot_cache_dir.map(PathBuf::from),
+            aot_cache_dir: o
+                .aot_cache_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             epoch_tick_ms: o.epoch_tick_ms.map(u64::from).unwrap_or(10),
             default_memory_limit_bytes: default_mem,
             total_memory_limit_bytes: total_mem,

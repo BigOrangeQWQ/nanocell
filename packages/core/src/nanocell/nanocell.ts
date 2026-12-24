@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import {
   NativeDeviceRegistryAdapter,
   NativeVfsAdapter,
@@ -5,6 +6,7 @@ import {
   execNativeMonty,
   execNativeQuickJs,
   getSharedNativeEngine,
+  getSharedNativeEngineOptions,
   type HostMountInfo,
   type JsAotLoadStats,
   type JsEngineOptions,
@@ -47,6 +49,13 @@ import {
   createPluginsFacade,
   type NanocellPlugins,
 } from '../plugin.js';
+import {
+  getNanocellAotCacheDir,
+  getNanocellOsDataDir,
+  getNanocellOsImageCacheDir,
+  resolveNanocellStorage,
+  type NanocellStoragePaths,
+} from '../sandbox-store.js';
 import {
   skills as createSkillsPlugin,
   type SkillsMountOptions,
@@ -119,7 +128,10 @@ interface ParsedOsState {
   initialInstance: OsSandboxRuntimeLike | null;
 }
 
-function parseOsConfig(osCfg: NanocellOsConfig | undefined): ParsedOsState {
+function parseOsConfig(
+  osCfg: NanocellOsConfig | undefined,
+  explicitStoragePaths?: NanocellStoragePaths
+): ParsedOsState {
   if (osCfg === false) {
     return {
       disabled: true,
@@ -143,13 +155,31 @@ function parseOsConfig(osCfg: NanocellOsConfig | undefined): ParsedOsState {
   const disabled = osCfg?.enabled === false;
   const moduleSpecifier = osCfg?.moduleSpecifier ?? DEFAULT_OS_SANDBOX_MODULE;
   const factory = osCfg?.factory;
+  const effectiveDistro =
+    osCfg?.distro ?? process.env.NANOCELL_OS_DISTRO?.trim() ?? 'debian';
+  const defaultPersist =
+    explicitStoragePaths &&
+    osCfg?.persist !== false &&
+    typeof osCfg?.persist !== 'string' &&
+    (effectiveDistro === 'debian' || effectiveDistro === 'alpine')
+      ? path.join(getNanocellOsDataDir(explicitStoragePaths), `${effectiveDistro}-data.img`)
+      : osCfg?.persist;
+  const envCacheDir = process.env.NANOCELL_CACHE_DIR?.trim();
+  const defaultDistroCacheDir =
+    osCfg?.distroCacheDir ??
+    (explicitStoragePaths
+      ? getNanocellOsImageCacheDir(explicitStoragePaths)
+      : envCacheDir
+        ? getNanocellOsImageCacheDir()
+        : undefined);
   const runtimeOpts: NanocellOsRuntimeOpts = {
     backend: osCfg?.backend ?? DEFAULT_OS_SANDBOX_BACKEND,
     native: osCfg?.native,
     memoryMiB: osCfg?.memoryMiB,
     distro: osCfg?.distro,
+    distroCacheDir: defaultDistroCacheDir,
     network: osCfg?.network,
-    persist: osCfg?.persist,
+    persist: defaultPersist,
     jit: osCfg?.jit,
     kernelOptions: osCfg?.kernelOptions,
   };
@@ -202,7 +232,10 @@ export class Nanocell {
   readonly homeDir: string;
   readonly timezone?: string;
   readonly ptcToolsDir: string;
+  /** Resolved host filesystem storage directories (`configDir`, `dataDir`, `stateDir`, `cacheDir`). */
+  readonly storagePaths: NanocellStoragePaths;
 
+  private readonly explicitStoragePaths?: NanocellStoragePaths;
   private readonly storage: NanocellVfsStorage;
   private readonly nativeExecVfs: NativeVfsAdapter | null;
   private readonly nativeDevices: NativeDeviceRegistryAdapter | null;
@@ -234,13 +267,15 @@ export class Nanocell {
     this.timezone = opts.timezone;
     this.defaultEnv = opts.env ? { ...opts.env } : undefined;
     this.ptcToolsDir = joinPath(this.homeDir, 'nanocell/tools');
+    this.storagePaths = resolveNanocellStorage(opts.storage);
+    this.explicitStoragePaths = opts.storage !== undefined ? this.storagePaths : undefined;
     this.audit = new MemoryAuditLog();
     this.auditSink = (event) => {
       this.audit.sink(event);
       opts.runtime?.onAudit?.(event);
     };
 
-    this.osState = parseOsConfig(opts.os);
+    this.osState = parseOsConfig(opts.os, this.explicitStoragePaths);
     this._os = this.osState.initialInstance;
     const getBooted = (): boolean => this._os?.booted ?? false;
     this.os = {
@@ -348,6 +383,7 @@ export class Nanocell {
   }
 
   private resolveEngineOptions(): JsEngineOptions | undefined {
+    const shared = getSharedNativeEngineOptions();
     const poolBytes =
       this.memoryPoolBytes !== undefined &&
       Number.isFinite(this.memoryPoolBytes) &&
@@ -360,15 +396,32 @@ export class Nanocell {
       this.memoryLimitBytes > 0
         ? Math.min(Math.floor(this.memoryLimitBytes), 0xffff_ffff)
         : undefined;
-    if (poolBytes === undefined) return undefined;
+    const aotCacheDir = this.explicitStoragePaths
+      ? getNanocellAotCacheDir(this.explicitStoragePaths)
+      : shared?.aotCacheDir;
+    if (!shared && aotCacheDir === undefined && poolBytes === undefined) {
+      return undefined;
+    }
     return {
-      totalMemoryLimitBytes: poolBytes,
+      ...(shared ?? {}),
+      ...(aotCacheDir !== undefined ? { aotCacheDir } : {}),
+      ...(poolBytes !== undefined ? { totalMemoryLimitBytes: poolBytes } : {}),
       ...(perExecBytes !== undefined ? { defaultMemoryLimitBytes: perExecBytes } : {}),
     };
   }
 
   private getNativeEngine(): NativeWasmEngine {
-    return this.customNativeEngine ?? this.isolatedNativeEngine ?? getSharedNativeEngine();
+    if (this.customNativeEngine) return this.customNativeEngine;
+    if (this.isolatedNativeEngine) return this.isolatedNativeEngine;
+    if (this.explicitStoragePaths) {
+      const targetAotDir = getNanocellAotCacheDir(this.explicitStoragePaths);
+      const sharedAotDir = getSharedNativeEngineOptions()?.aotCacheDir;
+      if (sharedAotDir !== targetAotDir) {
+        this.isolatedNativeEngine = new NativeWasmEngine(this.resolveEngineOptions());
+        return this.isolatedNativeEngine;
+      }
+    }
+    return getSharedNativeEngine();
   }
 
   private ensureMutableNativeEngine(): NativeWasmEngine {

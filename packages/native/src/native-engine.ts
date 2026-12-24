@@ -270,10 +270,11 @@ export class NativeWasmEngine {
 
   constructor(opts: JsEngineOptions = {}) {
     const binding = loadNativeBinding();
+    const cleanAotCacheDir = opts.aotCacheDir?.trim() || undefined;
     this.native = new binding.NativeEngine({
       wasmDir: opts.wasmDir ?? WASM_DIR,
       aotCache: opts.aotCache ?? true,
-      aotCacheDir: opts.aotCacheDir,
+      aotCacheDir: cleanAotCacheDir,
       epochTickMs: opts.epochTickMs ?? 10,
       defaultMemoryLimitBytes: opts.defaultMemoryLimitBytes,
       poolingAllocator: opts.poolingAllocator ?? true,
@@ -479,11 +480,37 @@ export class NativeWasmEngine {
 
 let sharedDefaultEngine: NativeWasmEngine | null = null;
 let sharedEngineOpts: JsEngineOptions | undefined;
+let sharedDefaultEngineEnvCacheDir: string | undefined;
 
-/** Process-wide shared Wasmtime 51 engine (shares mmap'd `.cwasm` AOT code + pooling slots). */
+/** Return a shallow copy of the current process-wide shared engine options (e.g. `disabledWasm`). */
+export function getSharedNativeEngineOptions(): JsEngineOptions | undefined {
+  if (!sharedEngineOpts) return undefined;
+  return {
+    ...sharedEngineOpts,
+    ...(sharedEngineOpts.disabledWasm ? { disabledWasm: [...sharedEngineOpts.disabledWasm] } : {}),
+  };
+}
+
+/**
+ * Process-wide shared Wasmtime 51 engine (shares mmap'd `.cwasm` AOT code + pooling slots).
+ *
+ * When no explicit `aotCacheDir` is configured on the shared engine, changes to
+ * `process.env.NANOCELL_CACHE_DIR` automatically refresh the shared engine on the next call.
+ */
 export function getSharedNativeEngine(opts?: JsEngineOptions): NativeWasmEngine {
+  const effectiveOpts = opts ?? sharedEngineOpts;
+  const hasExplicitAotDir = Boolean(effectiveOpts?.aotCacheDir?.trim());
+  const currentEnvCacheDir = process.env.NANOCELL_CACHE_DIR?.trim() || undefined;
+  if (
+    sharedDefaultEngine &&
+    !hasExplicitAotDir &&
+    currentEnvCacheDir !== sharedDefaultEngineEnvCacheDir
+  ) {
+    sharedDefaultEngine = null;
+  }
   if (!sharedDefaultEngine) {
-    sharedDefaultEngine = new NativeWasmEngine(opts ?? sharedEngineOpts);
+    sharedDefaultEngine = new NativeWasmEngine(effectiveOpts);
+    sharedDefaultEngineEnvCacheDir = currentEnvCacheDir;
   }
   return sharedDefaultEngine;
 }
@@ -497,6 +524,7 @@ export function configureSharedNativeEngine(opts: JsEngineOptions): void {
   if (JSON.stringify(opts) === JSON.stringify(sharedEngineOpts)) return;
   sharedEngineOpts = opts;
   sharedDefaultEngine = null;
+  sharedDefaultEngineEnvCacheDir = undefined;
 }
 
 /**
@@ -509,4 +537,5 @@ export function configureSharedNativeEngine(opts: JsEngineOptions): void {
  */
 export function resetSharedNativeEngine(): void {
   sharedDefaultEngine = null;
+  sharedDefaultEngineEnvCacheDir = undefined;
 }

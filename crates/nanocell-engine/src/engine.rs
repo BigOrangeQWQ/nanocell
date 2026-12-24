@@ -50,7 +50,7 @@ pub struct EngineOptions {
     pub wasm_dir: Option<PathBuf>,
     /// Enable on-disk AOT `.cwasm` cache. Default: `true`.
     pub aot_cache: bool,
-    /// Custom AOT cache directory (defaults to `$NANOCELL_CACHE_DIR`, `$XDG_CACHE_HOME/nanocell/aot`, `~/.cache/nanocell/aot` on Unix, or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows).
+    /// Custom AOT cache directory (defaults to `$NANOCELL_CACHE_DIR/aot`, `$XDG_CACHE_HOME/nanocell/aot`, `~/.cache/nanocell/aot` on Unix, or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows).
     pub aot_cache_dir: Option<PathBuf>,
     /// Epoch ticker interval in milliseconds for hard timeouts. Default: 10ms.
     pub epoch_tick_ms: u64,
@@ -332,6 +332,8 @@ impl NanocellEngine {
         let cache = if opts.aot_cache {
             let dir = opts
                 .aot_cache_dir
+                .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty())
+                .map(|p| AotCache::expand_tilde_path(&p))
                 .unwrap_or_else(AotCache::default_cache_dir);
             AotCache::new(Some(dir))?
         } else {

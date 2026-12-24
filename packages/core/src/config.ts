@@ -8,7 +8,12 @@ import {
   type NanocellPluginInput,
 } from './nanocell/types.js';
 import type { RequestedRuntime } from './router.js';
-import { getNanocellConfigDir } from './sandbox-store.js';
+import {
+  getNanocellConfigDir,
+  mergeNanocellStorageInputs,
+  resolveNanocellStorage,
+  type NanocellStorageInput,
+} from './sandbox-store.js';
 import { skills as skillsPlugin, type SkillsPluginOptions } from './skills.js';
 import { parseToml, type TomlTable } from './toml-parser.js';
 import { toolbox } from './toolbox-loader.js';
@@ -51,12 +56,14 @@ export interface NanocellConfigFile {
   runtime?: RequestedRuntime;
   timeoutMs?: number;
   memMiB?: number;
+  storage?: NanocellStorageInput;
   os?: {
     enabled?: boolean;
     backend?: OsSandboxBackend;
     distro?: NanocellConfigOsDistro;
+    distroCacheDir?: string;
     network?: boolean;
-    persist?: boolean;
+    persist?: boolean | string;
     memoryMiB?: number;
   };
   policy?: {
@@ -68,17 +75,25 @@ export interface NanocellConfigFile {
   toolboxes: Record<string, ToolboxConfigEntry>;
 }
 
+export interface ResolveNanocellConfigPathOptions {
+  /** Optional host storage layout whose `configDir` is checked for `config.toml`. */
+  storage?: NanocellStorageInput;
+  /** Explicit user config directory override (takes precedence over `storage.configDir`). */
+  configDir?: string;
+}
+
 /**
  * Resolve the effective `nanocell.toml` / `config.toml` path:
  *   1. Explicit `--config <path>` (throws if missing)
  *   2. `NANOCELL_CONFIG` env var (throws if missing)
  *   3. `./nanocell.toml` in current working directory (optional)
- *   4. `$XDG_CONFIG_HOME/nanocell/config.toml` (default `~/.config/nanocell/config.toml`,
- *      also respecting `NANOCELL_CONFIG_DIR` / `NANOCELL_HOME`, optional)
+ *   4. `<configDir>/config.toml` (defaults to `$XDG_CONFIG_HOME/nanocell/config.toml` /
+ *      `~/.config/nanocell/config.toml`, also respecting `NANOCELL_CONFIG_DIR` / `NANOCELL_HOME`, optional)
  */
 export function resolveNanocellConfigPath(
   explicitPath?: string,
-  cwd = process.cwd()
+  cwd = process.cwd(),
+  opts?: ResolveNanocellConfigPathOptions
 ): string | null {
   if (explicitPath) {
     const resolved = path.resolve(cwd, explicitPath);
@@ -102,7 +117,12 @@ export function resolveNanocellConfigPath(
     return localToml;
   }
 
-  const userToml = path.join(getNanocellConfigDir(), 'config.toml');
+  const userConfigDir = opts?.configDir?.trim()
+    ? path.resolve(opts.configDir.trim())
+    : opts?.storage
+      ? resolveNanocellStorage(opts.storage).configDir
+      : getNanocellConfigDir();
+  const userToml = path.join(userConfigDir, 'config.toml');
   if (fs.existsSync(userToml) && fs.statSync(userToml).isFile()) {
     return userToml;
   }
@@ -125,6 +145,15 @@ function optNum(v: unknown): number | undefined {
 function optStrArr(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+}
+
+function resolveConfigHostPath(raw: string | undefined, configDir: string): string | undefined {
+  const s = optStr(raw);
+  if (!s) return undefined;
+  if (s === '~' || s.startsWith('~/') || s.startsWith('~\\')) {
+    return s;
+  }
+  return path.resolve(configDir, s);
 }
 
 /** Parse a `config.toml` / `nanocell.toml` string into a typed {@link NanocellConfigFile}. */
@@ -174,14 +203,42 @@ export function parseNanocellConfigToml(
     if (distroRaw && distroRaw !== 'debian' && distroRaw !== 'alpine' && distroRaw !== 'busybox') {
       throw new Error(`Invalid os.distro '${distroRaw}' in config.toml`);
     }
+    const persistRaw =
+      typeof t.persist === 'boolean'
+        ? t.persist
+        : resolveConfigHostPath(optStr(t.persist), configDir);
+    const distroCacheDir = resolveConfigHostPath(
+      optStr(t.distro_cache_dir ?? t.distroCacheDir),
+      configDir
+    );
     os = {
       enabled: optBool(t.enabled),
       backend: backendRaw as OsSandboxBackend | undefined,
       distro: distroRaw as NanocellConfigOsDistro | undefined,
+      ...(distroCacheDir !== undefined ? { distroCacheDir } : {}),
       network: optBool(t.network),
-      persist: optBool(t.persist),
+      ...(persistRaw !== undefined ? { persist: persistRaw } : {}),
       memoryMiB: optNum(t.memory_mib ?? t.memoryMiB),
     };
+  }
+
+  let storage: NanocellStorageInput | undefined;
+  if (raw.storage && typeof raw.storage === 'object' && !Array.isArray(raw.storage)) {
+    const st = raw.storage as TomlTable;
+    const rootDir = resolveConfigHostPath(optStr(st.root_dir ?? st.rootDir), configDir);
+    const cfgDir = resolveConfigHostPath(optStr(st.config_dir ?? st.configDir), configDir);
+    const dataDir = resolveConfigHostPath(optStr(st.data_dir ?? st.dataDir), configDir);
+    const stateDir = resolveConfigHostPath(optStr(st.state_dir ?? st.stateDir), configDir);
+    const cacheDir = resolveConfigHostPath(optStr(st.cache_dir ?? st.cacheDir), configDir);
+    if (rootDir || cfgDir || dataDir || stateDir || cacheDir) {
+      storage = {
+        ...(rootDir !== undefined ? { rootDir } : {}),
+        ...(cfgDir !== undefined ? { configDir: cfgDir } : {}),
+        ...(dataDir !== undefined ? { dataDir } : {}),
+        ...(stateDir !== undefined ? { stateDir } : {}),
+        ...(cacheDir !== undefined ? { cacheDir } : {}),
+      };
+    }
   }
 
   let policy: NanocellConfigFile['policy'];
@@ -331,6 +388,7 @@ export function parseNanocellConfigToml(
     runtime,
     timeoutMs: optNum(raw.timeout_ms ?? raw.timeoutMs),
     memMiB: topMemMiB ?? (limitsMemoryBytes !== undefined ? limitsMemoryBytes / (1024 * 1024) : undefined),
+    ...(storage !== undefined ? { storage } : {}),
     os,
     policy,
     env,
@@ -364,6 +422,9 @@ export function configToNanocellOptions(
               ...(cfg.os.enabled !== undefined ? { enabled: cfg.os.enabled } : {}),
               ...(cfg.os.backend !== undefined ? { backend: cfg.os.backend } : {}),
               ...(cfg.os.distro !== undefined ? { distro: cfg.os.distro } : {}),
+              ...(cfg.os.distroCacheDir !== undefined
+                ? { distroCacheDir: cfg.os.distroCacheDir }
+                : {}),
               ...(cfg.os.network !== undefined ? { network: cfg.os.network } : {}),
               ...(cfg.os.persist !== undefined ? { persist: cfg.os.persist } : {}),
               ...(cfg.os.memoryMiB !== undefined ? { memoryMiB: cfg.os.memoryMiB } : {}),
@@ -408,12 +469,15 @@ export function configToNanocellOptions(
         }
       : undefined;
 
+  const mergedStorage = mergeNanocellStorageInputs(cfg.storage, overrides.storage);
+
   return {
     ...(cfg.workDir !== undefined ? { workDir: cfg.workDir } : {}),
     ...(cfg.homeDir !== undefined ? { homeDir: cfg.homeDir } : {}),
     ...(cfg.timezone !== undefined ? { timezone: cfg.timezone } : {}),
     ...(cfg.policy !== undefined ? { policy: cfg.policy } : {}),
     ...overrides,
+    ...(mergedStorage !== undefined ? { storage: mergedStorage } : {}),
     ...(osCfg !== undefined ? { os: osCfg } : {}),
     ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
     ...(mergedLimits !== undefined ? { limits: mergedLimits } : {}),
