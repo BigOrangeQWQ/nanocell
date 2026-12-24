@@ -48,6 +48,13 @@ All notable changes to this project will be documented in this file.
   - Replaced verbose empty namespace shells for cold namespaces with a compact 1-line-per-namespace directory showing tool counts, descriptions, inline tool-name previews (`PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6`), stub file paths, and pointers to `ptc.search(query)` / `ptc.list(ns)`; also added `ptc.search(...)` declarations to `index.d.ts` and `__init__.pyi`.
   - Made usage tracking loop-resilient (consecutive repeat calls in PTC loops still increment `totalCalls` without advancing `seq` or wiping out recency of other tools), switched scoring to freshness + log-compressed EMA + log frequency with fair two-pass namespace allocation, and sorted expanded tools in stable registration order per namespace for LLM prompt-cache stability.
 
+### Fixed
+
+- **Compact SQLite sparse block storage for OS Sandbox persistent data disk (`@nanocell/runtime-wasm-os`)**:
+  - Added `SqliteOverlayStore`, `SqliteCowDisk`, `openCompactDataDisk()`, `seedCompactDataDisk()`, and `isSqliteFile()` backed by Node.js 24's built-in `node:sqlite` (`DatabaseSync`) and `unkernel`'s `CowDisk` + `ZeroBase` (`F_FLUSH | F_DISCARD | F_WRITE_ZEROES`).
+  - Replaced raw 4 GiB `createImageFromKwsparse()` disk creation in `WasmOsRuntime` so newly created persistent data disks (`<distro>-data.img`) occupy ~2.4 MiB on disk instead of physically zero-filling 4 GiB on Windows NTFS / exFAT / FAT32 or inflating on file copies, while reclaiming freed blocks via `PRAGMA incremental_vacuum` and checkpointing WAL cleanly on `WasmOsRuntime.stop()`.
+  - Preserved seamless backwards compatibility by auto-detecting existing legacy raw ext4 `*-data.img` files (non-SQLite header) and falling back to `unkernel`'s `openDisk()`.
+
 ## [0.3.0] - 2026-12-23
 
 ### BREAKINGCHANGE:

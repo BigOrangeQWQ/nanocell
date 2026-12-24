@@ -6,11 +6,9 @@ import {
   bundledBoot,
   bundledKernelUrl,
   createKernel,
-  createImageFromKwsparse,
   directBackend,
   fetchDistro,
   loadKernelModule,
-  openDisk,
   type BlockDevice,
   type CommandsOption,
   type CreateKernelOptions,
@@ -27,6 +25,7 @@ import {
   type AuditSink,
   type WasiHostOptions,
 } from '@nanocell/wasi-host';
+import { openCompactDataDisk } from './sqlite-overlay-store.js';
 import { NanocellUnkernelFs } from './vfs-adapter.js';
 
 const DEFAULT_MOUNT_PATH = '/work';
@@ -311,28 +310,21 @@ export class WasmOsRuntime {
         );
         await fs.mkdir(path.dirname(diskPath), { recursive: true });
       }
-      if (!this.kernelModule) {
-        this.kernelModule = await loadKernelModule(bundledKernelUrl);
-      }
-      const kernel = this.kernelModule;
-      let exists = true;
-      try {
-        await fs.access(diskPath);
-      } catch {
-        exists = false;
-      }
-      if (!exists) {
-        const template = bundledBoot(kernel).datadisk;
-        if (!template) return { kernel };
-        try {
-          await createImageFromKwsparse(diskPath, template);
-        } catch (err) {
-          // Another process may have created the same disk concurrently.
-          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      let loadedKernel: WebAssembly.Module | undefined;
+      const disk = await openCompactDataDisk(
+        diskPath,
+        async () => {
+          if (!this.kernelModule) {
+            this.kernelModule = await loadKernelModule(bundledKernelUrl);
+          }
+          loadedKernel = this.kernelModule;
+          return bundledBoot(loadedKernel).datadisk;
+        },
+        {
+          log: (message) => this.onWarning?.(message),
         }
-      }
-      const disk = await openDisk(diskPath);
-      return { kernel, disk };
+      );
+      return { kernel: loadedKernel ?? this.kernelModule ?? undefined, disk };
     } catch (err) {
       this.onWarning?.(
         `OS Sandbox persistent disk ${diskPath} is unavailable (${
@@ -412,29 +404,39 @@ export class WasmOsRuntime {
         kernelOptions.net = directBackend();
       }
 
-      const vm = await createKernel({
-        ...(persisted.kernel ? { kernel: persisted.kernel } : {}),
-        ...(persisted.disk ? { disks: [persisted.disk] } : {}),
-        memoryMiB: this.memoryMiB,
-        cpus: 1,
-        distro,
-        jit: this.jit,
-        display: false,
-        sound: false,
-        soundIn: false,
-        camera: false,
-        mounts: {
-          [this.mountPath]: vfsAdapter,
-        },
-        commands: initialCommands,
-        ...kernelOptions,
-      });
+      let vm: KernelHandle;
+      try {
+        vm = await createKernel({
+          ...(persisted.kernel ? { kernel: persisted.kernel } : {}),
+          ...(persisted.disk ? { disks: [persisted.disk] } : {}),
+          memoryMiB: this.memoryMiB,
+          cpus: 1,
+          distro,
+          jit: this.jit,
+          display: false,
+          sound: false,
+          soundIn: false,
+          camera: false,
+          mounts: {
+            [this.mountPath]: vfsAdapter,
+          },
+          commands: initialCommands,
+          ...kernelOptions,
+        });
+      } catch (err) {
+        try {
+          await (persisted.disk as { close?: () => void | Promise<void> } | undefined)?.close?.();
+        } catch {
+          // ignore cleanup failure during failed boot
+        }
+        throw err;
+      }
 
+      this.dataDisk = persisted.disk ?? null;
       if (distroName) {
         await this.installToolShims(vm);
       }
 
-      this.dataDisk = persisted.disk ?? null;
       this.kernel = vm;
       this.lastObservedVfsRev = this.host.rawVfs.getRev();
       return vm;
@@ -588,15 +590,18 @@ export class WasmOsRuntime {
     this.bootPromise = null;
     this.syncedCommands.clear();
     this.lastObservedVfsRev = null;
-    if (vm) {
-      await vm.stop({ code: 0, reason: 'nanocell shutdown' });
-    }
     const disk = this.dataDisk;
     this.dataDisk = null;
     try {
-      (disk as { close?: () => void } | null)?.close?.();
-    } catch {
-      // unkernel may already have closed the disk with the VM.
+      if (vm) {
+        await vm.stop({ code: 0, reason: 'nanocell shutdown' });
+      }
+    } finally {
+      try {
+        await (disk as { close?: () => void | Promise<void> } | null)?.close?.();
+      } catch {
+        // unkernel may already have closed the disk with the VM.
+      }
     }
   }
 
