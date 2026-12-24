@@ -16,6 +16,11 @@
 
 ### Added
 
+- **统一跨平台宿主存储目录规范（`NanocellStoragePaths`）、`NANOCELL_CACHE_DIR` 修复与用户自定义配置（`crates/nanocell-engine`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`、`@nanocell/runtime-wasm-os`）**：
+  - 在 `@nanocell/core` 新增 `NanocellStoragePaths`（`configDir`、`dataDir`、`stateDir`、`cacheDir`）、`NanocellStorageInput`（支持逐项覆写或单根目录 `{ rootDir }`）、`resolveNanocellStorage()`、`mergeNanocellStorageInputs()` 及派生路径辅助函数（`getNanocellAotCacheDir`、`getNanocellOsDataDir`、`getNanocellOsImageCacheDir`、`getNanocellToolboxesDir`），并在 `@nanocell/native` / `@nanocell/core` 导出 `getSharedNativeEngineOptions()`。
+  - 全链路统一存储目录优先级（`显式 storage > config.toml [storage] > NANOCELL_{CONFIG,DATA,STATE,CACHE}_DIR > 宿主 Harness 默认目录 > 平台默认目录`）；在 `config.toml` / `nanocell.toml` 中新增 `[storage]`（`root_dir`、`config_dir`、`data_dir`、`state_dir`、`cache_dir`）与 `[os]` `distro_cache_dir`/路径型 `persist` 自定义配置，并在 Rust（`AotCache`）与 TypeScript（`sandbox-store`、`WasmOsRuntime`）统一支持跨平台 `~` / `~/` / `~\` 路径展开。
+  - 对齐 Rust `AotCache::default_cache_dir()` 与 TypeScript `getNanocell*Dir()` 在 Unix 与 Windows 下的默认目录与环境变量行为：设置 `NANOCELL_CACHE_DIR` 时统一将 Wasmtime AOT 缓存落至 `$NANOCELL_CACHE_DIR/aot`；Windows 默认统一使用 `%APPDATA%\nanocell\config` 与 `%LOCALAPPDATA%\nanocell\{data,state,cache}`（兼容 `%USERPROFILE%` 回退）；将 Wasm-Linux 持久化数据盘迁移至 `<dataDir>/os/<distro>-data.img`，在 `opts.storage` 与独立 `NANOCELL_CACHE_DIR` 模式下统一透传 `distroCacheDir`（`<cacheDir>/os-images`），过滤空字符串/纯空白 `aotCacheDir`，并让 `getSharedNativeEngine()` 在未设显式 `aotCacheDir` 时自动感知 `NANOCELL_CACHE_DIR` 变化。
+
 - **全局共享弹性内存池（默认 `512 MiB` 池、`256 MiB` 单工具上限）（`crates/nanocell-engine`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`、`@nanocell/harness-runtime`）**：
   - 在引擎中新增无锁 `SharedMemoryBudget` 账本与 Wasmtime `BudgetedStoreLimits`（`ResourceLimiter` + `Drop`），覆盖全部并发 WASI `Store`（`BrushState`、`ChildState`、WIT PTC）：默认全局共享池上限为 `DEFAULT_TOTAL_MEMORY_LIMIT_BYTES = 512 MiB`，单 Store 默认上限为 `DEFAULT_MEMORY_LIMIT_BYTES = 256 MiB`（通过 `derive_per_store_memory_limit` 随池子规模自动派生）。并发工具按需申请线性内存、退出 `Drop` 后立刻全额归还池子，并同步修复 `pooling_allocator` 的 `max_memory_size`。
   - 通过 N-API `execBash` 将 `memoryLimitBytes` 透传至内置 `node`/`js`/`ts`/`python3` 解释器桥接（`ShellBridgeConfig`），并在 `NativeEngine` 暴露 `totalMemoryLimitBytes` 与 `memoryUsedBytes()`。

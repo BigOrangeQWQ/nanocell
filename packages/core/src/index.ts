@@ -98,6 +98,7 @@ export {
   NativeWasmEngine,
   configureSharedNativeEngine,
   getSharedNativeEngine,
+  getSharedNativeEngineOptions,
   getToolboxMetadata,
   isNativeVfsAdapter,
   resetSharedNativeEngine,

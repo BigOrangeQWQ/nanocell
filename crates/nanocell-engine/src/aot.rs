@@ -54,27 +54,95 @@ pub struct AotCache {
 }
 
 impl AotCache {
-    /// Resolve default cache dir following the XDG Base Directory Specification:
-    ///   1. `$NANOCELL_CACHE_DIR`
+    /// Resolve default AOT cache dir:
+    ///   1. `$NANOCELL_CACHE_DIR/aot`
     ///   2. `$XDG_CACHE_HOME/nanocell/aot`
     ///   3. `$HOME/.cache/nanocell/aot` on Unix (fallback: `/tmp/nanocell-<uid>/aot-cache`)
-    ///      or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows (fallback: `%TEMP%\nanocell\aot-cache`).
+    ///      or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows (fallback: `%USERPROFILE%\.cache\nanocell\aot`,
+    ///      then `%TEMP%\nanocell\aot-cache`).
     pub fn default_cache_dir() -> PathBuf {
-        if let Ok(env_dir) = std::env::var("NANOCELL_CACHE_DIR") {
+        Self::resolve_default_cache_dir_with(
+            |key| std::env::var(key).ok(),
+            cfg!(unix),
+            || {
+                #[cfg(unix)]
+                {
+                    // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
+                    let uid = unsafe { libc::geteuid() };
+                    let tmp_root = Path::new("/tmp");
+                    let base = if tmp_root.is_dir() {
+                        tmp_root.to_path_buf()
+                    } else {
+                        std::env::temp_dir()
+                    };
+                    base.join(format!("nanocell-{uid}")).join("aot-cache")
+                }
+                #[cfg(not(unix))]
+                {
+                    std::env::temp_dir().join("nanocell").join("aot-cache")
+                }
+            },
+        )
+    }
+
+    /// Expand leading `~`, `~/`, or `~\` using `HOME` (Unix) or `USERPROFILE` (Windows).
+    pub fn expand_tilde_path(path: &Path) -> PathBuf {
+        let Some(raw) = path.to_str() else {
+            return path.to_path_buf();
+        };
+        Self::expand_tilde_with(raw, |key| std::env::var(key).ok(), cfg!(unix))
+    }
+
+    fn expand_tilde_with<F>(raw: &str, get_env: F, is_unix: bool) -> PathBuf
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = raw.trim();
+        let rest = if trimmed == "~" {
+            Some("")
+        } else {
+            trimmed
+                .strip_prefix("~/")
+                .or_else(|| trimmed.strip_prefix("~\\"))
+        };
+        if let Some(sub) = rest {
+            let home_key = if is_unix { "HOME" } else { "USERPROFILE" };
+            if let Some(home) = get_env(home_key) {
+                let home_trimmed = home.trim();
+                if !home_trimmed.is_empty() {
+                    let base = PathBuf::from(home_trimmed);
+                    return if sub.is_empty() { base } else { base.join(sub) };
+                }
+            }
+        }
+        PathBuf::from(trimmed)
+    }
+
+    fn resolve_default_cache_dir_with<F, T>(
+        get_env: F,
+        is_unix: bool,
+        fallback_temp: T,
+    ) -> PathBuf
+    where
+        F: Fn(&str) -> Option<String>,
+        T: FnOnce() -> PathBuf,
+    {
+        if let Some(env_dir) = get_env("NANOCELL_CACHE_DIR") {
             let trimmed = env_dir.trim();
             if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
+                return Self::expand_tilde_with(trimmed, &get_env, is_unix).join("aot");
             }
         }
-        if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
+        if let Some(xdg_cache) = get_env("XDG_CACHE_HOME") {
             let trimmed = xdg_cache.trim();
             if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("nanocell").join("aot");
+                return Self::expand_tilde_with(trimmed, &get_env, is_unix)
+                    .join("nanocell")
+                    .join("aot");
             }
         }
-        #[cfg(unix)]
-        {
-            if let Ok(home) = std::env::var("HOME") {
+        if is_unix {
+            if let Some(home) = get_env("HOME") {
                 let trimmed = home.trim();
                 if !trimmed.is_empty() {
                     return PathBuf::from(trimmed)
@@ -83,19 +151,8 @@ impl AotCache {
                         .join("aot");
                 }
             }
-            // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
-            let uid = unsafe { libc::geteuid() };
-            let tmp_root = Path::new("/tmp");
-            let base = if tmp_root.is_dir() {
-                tmp_root.to_path_buf()
-            } else {
-                std::env::temp_dir()
-            };
-            base.join(format!("nanocell-{uid}")).join("aot-cache")
-        }
-        #[cfg(not(unix))]
-        {
-            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        } else {
+            if let Some(local_app_data) = get_env("LOCALAPPDATA") {
                 let trimmed = local_app_data.trim();
                 if !trimmed.is_empty() {
                     return PathBuf::from(trimmed)
@@ -104,8 +161,21 @@ impl AotCache {
                         .join("aot");
                 }
             }
-            std::env::temp_dir().join("nanocell").join("aot-cache")
+            if let Some(user_profile) = get_env("USERPROFILE") {
+                let trimmed = user_profile.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed)
+                        .join(".cache")
+                        .join("nanocell")
+                        .join("aot");
+                }
+            }
         }
+        fallback_temp()
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     fn verify_owned_dir(path: &Path) -> Result<()> {
@@ -475,6 +545,131 @@ impl AotCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_cache_dir_resolves_consistently_on_unix_and_windows() {
+        let lookup = |entries: &[(&'static str, &'static str)]| {
+            let map: std::collections::HashMap<&'static str, &'static str> =
+                entries.iter().copied().collect();
+            move |key: &str| map.get(key).map(|v| (*v).to_string())
+        };
+
+        // 1. NANOCELL_CACHE_DIR always appends `aot` and wins over XDG_CACHE_HOME & LOCALAPPDATA
+        let win_override = AotCache::resolve_default_cache_dir_with(
+            lookup(&[
+                ("NANOCELL_CACHE_DIR", "  D:\\nanocell-cache  "),
+                ("XDG_CACHE_HOME", "C:\\xdg"),
+                ("LOCALAPPDATA", "C:\\Users\\alice\\AppData\\Local"),
+            ]),
+            false,
+            || PathBuf::from("C:\\Temp\\fallback"),
+        );
+        assert_eq!(win_override, PathBuf::from("D:\\nanocell-cache").join("aot"));
+
+        let unix_override = AotCache::resolve_default_cache_dir_with(
+            lookup(&[
+                ("NANOCELL_CACHE_DIR", "/custom/cache"),
+                ("XDG_CACHE_HOME", "/xdg/cache"),
+                ("HOME", "/home/alice"),
+            ]),
+            true,
+            || PathBuf::from("/tmp/fallback"),
+        );
+        assert_eq!(unix_override, PathBuf::from("/custom/cache").join("aot"));
+
+        // 2. Whitespace-only NANOCELL_CACHE_DIR falls through to XDG_CACHE_HOME
+        let xdg_fallback = AotCache::resolve_default_cache_dir_with(
+            lookup(&[
+                ("NANOCELL_CACHE_DIR", "   "),
+                ("XDG_CACHE_HOME", "/xdg/cache"),
+                ("LOCALAPPDATA", "C:\\Users\\alice\\AppData\\Local"),
+            ]),
+            false,
+            || PathBuf::from("C:\\Temp\\fallback"),
+        );
+        assert_eq!(
+            xdg_fallback,
+            PathBuf::from("/xdg/cache").join("nanocell").join("aot")
+        );
+
+        // 3. Windows default uses LOCALAPPDATA -> USERPROFILE -> temp fallback
+        let win_local = AotCache::resolve_default_cache_dir_with(
+            lookup(&[
+                ("LOCALAPPDATA", "C:\\Users\\alice\\AppData\\Local"),
+                ("USERPROFILE", "C:\\Users\\alice"),
+            ]),
+            false,
+            || PathBuf::from("C:\\Temp\\fallback"),
+        );
+        assert_eq!(
+            win_local,
+            PathBuf::from("C:\\Users\\alice\\AppData\\Local")
+                .join("nanocell")
+                .join("cache")
+                .join("aot")
+        );
+
+        let win_profile = AotCache::resolve_default_cache_dir_with(
+            lookup(&[("USERPROFILE", "C:\\Users\\alice")]),
+            false,
+            || PathBuf::from("C:\\Temp\\fallback"),
+        );
+        assert_eq!(
+            win_profile,
+            PathBuf::from("C:\\Users\\alice")
+                .join(".cache")
+                .join("nanocell")
+                .join("aot")
+        );
+
+        let win_temp = AotCache::resolve_default_cache_dir_with(
+            lookup(&[]),
+            false,
+            || PathBuf::from("C:\\Temp\\fallback"),
+        );
+        assert_eq!(win_temp, PathBuf::from("C:\\Temp\\fallback"));
+
+        // 4. Unix default uses HOME -> temp fallback
+        let unix_home = AotCache::resolve_default_cache_dir_with(
+            lookup(&[("HOME", "/home/alice")]),
+            true,
+            || PathBuf::from("/tmp/fallback"),
+        );
+        assert_eq!(
+            unix_home,
+            PathBuf::from("/home/alice")
+                .join(".cache")
+                .join("nanocell")
+                .join("aot")
+        );
+
+        // 5. Leading tilde (`~`, `~/`, `~\`) expands across Unix (HOME) and Windows (USERPROFILE)
+        let unix_tilde = AotCache::resolve_default_cache_dir_with(
+            lookup(&[
+                ("NANOCELL_CACHE_DIR", "~/my-cache"),
+                ("HOME", "/home/alice"),
+            ]),
+            true,
+            || PathBuf::from("/tmp/fallback"),
+        );
+        assert_eq!(
+            unix_tilde,
+            PathBuf::from("/home/alice").join("my-cache").join("aot")
+        );
+
+        let win_tilde = AotCache::resolve_default_cache_dir_with(
+            lookup(&[
+                ("NANOCELL_CACHE_DIR", "~\\my-cache"),
+                ("USERPROFILE", "C:\\Users\\alice"),
+            ]),
+            false,
+            || PathBuf::from("C:\\Temp\\fallback"),
+        );
+        assert_eq!(
+            win_tilde,
+            PathBuf::from("C:\\Users\\alice").join("my-cache").join("aot")
+        );
+    }
 
     #[test]
     fn aot_stat_index_fast_path_hits_and_invalidates_on_change() {

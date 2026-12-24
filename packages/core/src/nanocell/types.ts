@@ -40,6 +40,7 @@ import type {
 } from '../os-sandbox-loader.js';
 import type { ExecutionRuntime, RequestedRuntime } from '../router.js';
 import type { NanocellPlugin, NanocellPluginInput } from '../plugin.js';
+import type { NanocellStorageInput } from '../sandbox-store.js';
 import type { Nanocell } from './nanocell.js';
 
 export type { NanocellPlugin, NanocellPluginInput };
@@ -50,6 +51,7 @@ export type NanocellOsRuntimeOpts = Pick<
   | 'native'
   | 'memoryMiB'
   | 'distro'
+  | 'distroCacheDir'
   | 'network'
   | 'persist'
   | 'jit'
@@ -459,6 +461,11 @@ export interface NanocellOptions {
   timezone?: string;
   /** Optional default environment variables merged into Core Sandbox and OS Sandbox executions (per-call `opts.env` overrides). */
   env?: Record<string, string>;
+  /**
+   * Host filesystem storage directories (`configDir`, `dataDir`, `stateDir`, `cacheDir`, or
+   * `{ rootDir }`). When omitted, Nanocell falls back to XDG / platform defaults.
+   */
+  storage?: NanocellStorageInput;
   /** Capability policy enforced uniformly across Core Sandbox and OS Sandbox. */
   policy?: PolicyVfsOptions;
   /**

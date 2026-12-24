@@ -38,26 +38,58 @@ export interface SandboxSummary {
   hasVfs: boolean;
 }
 
+function expandStorageHome(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function resolveStoragePath(raw: string): string {
+  return path.resolve(expandStorageHome(raw));
+}
+
+function resolveWindowsDefaultDir(
+  slot: 'config' | 'data' | 'state' | 'cache'
+): string | undefined {
+  if (process.platform !== 'win32') return undefined;
+  if (slot === 'config') {
+    const appData = process.env.APPDATA?.trim();
+    if (appData) return path.join(resolveStoragePath(appData), 'nanocell', 'config');
+  }
+  const localAppData = process.env.LOCALAPPDATA?.trim();
+  if (localAppData) return path.join(resolveStoragePath(localAppData), 'nanocell', slot);
+  return undefined;
+}
+
 function resolveXdgSubdir(
+  slot: 'config' | 'data' | 'state',
   specificEnv: string | undefined,
   xdgEnv: string | undefined,
   fallbackRelativeSegments: readonly string[]
 ): string {
   const specific = specificEnv?.trim();
-  if (specific) return path.resolve(specific);
+  if (specific) return resolveStoragePath(specific);
   const overrideHome = process.env.NANOCELL_HOME?.trim();
-  if (overrideHome) return path.resolve(overrideHome);
+  if (overrideHome) return resolveStoragePath(overrideHome);
   const xdg = xdgEnv?.trim();
-  if (xdg) return path.join(path.resolve(xdg), 'nanocell');
+  if (xdg) return path.join(resolveStoragePath(xdg), 'nanocell');
+  const winDefault = resolveWindowsDefaultDir(slot);
+  if (winDefault) return winDefault;
   return path.join(os.homedir(), ...fallbackRelativeSegments, 'nanocell');
 }
 
 /**
- * User configuration directory (XDG Base Directory Specification):
- * `$NANOCELL_CONFIG_DIR` -> `$NANOCELL_HOME` -> `$XDG_CONFIG_HOME/nanocell` -> `~/.config/nanocell`.
+ * User configuration directory:
+ * - `$NANOCELL_CONFIG_DIR` -> `$NANOCELL_HOME` -> `$XDG_CONFIG_HOME/nanocell`
+ * - On Windows: `%APPDATA%\nanocell\config` (fallback: `%LOCALAPPDATA%\nanocell\config`, then `~/.config/nanocell`)
+ * - On Unix: `~/.config/nanocell`
  */
 export function getNanocellConfigDir(): string {
   return resolveXdgSubdir(
+    'config',
     process.env.NANOCELL_CONFIG_DIR,
     process.env.XDG_CONFIG_HOME,
     ['.config']
@@ -65,11 +97,14 @@ export function getNanocellConfigDir(): string {
 }
 
 /**
- * Persistent sandbox data directory (XDG Base Directory Specification):
- * `$NANOCELL_DATA_DIR` -> `$NANOCELL_HOME` -> `$XDG_DATA_HOME/nanocell` -> `~/.local/share/nanocell`.
+ * Persistent sandbox data directory:
+ * - `$NANOCELL_DATA_DIR` -> `$NANOCELL_HOME` -> `$XDG_DATA_HOME/nanocell`
+ * - On Windows: `%LOCALAPPDATA%\nanocell\data` (fallback: `~/.local/share/nanocell`)
+ * - On Unix: `~/.local/share/nanocell`
  */
 export function getNanocellDataDir(): string {
   return resolveXdgSubdir(
+    'data',
     process.env.NANOCELL_DATA_DIR,
     process.env.XDG_DATA_HOME,
     ['.local', 'share']
@@ -77,11 +112,14 @@ export function getNanocellDataDir(): string {
 }
 
 /**
- * Runtime state directory (XDG Base Directory Specification):
- * `$NANOCELL_STATE_DIR` -> `$NANOCELL_HOME` -> `$XDG_STATE_HOME/nanocell` -> `~/.local/state/nanocell`.
+ * Runtime state directory:
+ * - `$NANOCELL_STATE_DIR` -> `$NANOCELL_HOME` -> `$XDG_STATE_HOME/nanocell`
+ * - On Windows: `%LOCALAPPDATA%\nanocell\state` (fallback: `~/.local/state/nanocell`)
+ * - On Unix: `~/.local/state/nanocell`
  */
 export function getNanocellStateDir(): string {
   return resolveXdgSubdir(
+    'state',
     process.env.NANOCELL_STATE_DIR,
     process.env.XDG_STATE_HOME,
     ['.local', 'state']
@@ -89,14 +127,19 @@ export function getNanocellStateDir(): string {
 }
 
 /**
- * Recomputable cache directory (XDG Base Directory Specification):
- * `$NANOCELL_CACHE_DIR` -> `$XDG_CACHE_HOME/nanocell` -> `~/.cache/nanocell`.
+ * Recomputable cache directory:
+ * - `$NANOCELL_CACHE_DIR`
+ * - `$XDG_CACHE_HOME/nanocell`
+ * - On Windows: `%LOCALAPPDATA%\nanocell\cache` (fallback: `%USERPROFILE%\.cache\nanocell`)
+ * - On Unix: `~/.cache/nanocell`
  */
 export function getNanocellCacheDir(): string {
   const specific = process.env.NANOCELL_CACHE_DIR?.trim();
-  if (specific) return path.resolve(specific);
+  if (specific) return resolveStoragePath(specific);
   const xdg = process.env.XDG_CACHE_HOME?.trim();
-  if (xdg) return path.join(path.resolve(xdg), 'nanocell');
+  if (xdg) return path.join(resolveStoragePath(xdg), 'nanocell');
+  const winDefault = resolveWindowsDefaultDir('cache');
+  if (winDefault) return winDefault;
   return path.join(os.homedir(), '.cache', 'nanocell');
 }
 
@@ -106,6 +149,147 @@ export function getNanocellCacheDir(): string {
  */
 export function getNanocellHomeDir(): string {
   return getNanocellDataDir();
+}
+
+/**
+ * Host filesystem storage directories used by Nanocell.
+ *
+ * Defaults follow the XDG Base Directory Specification for standalone CLI/SDK usage,
+ * while host harnesses (such as DeepSeek Harness, Pi, or embedded apps) can inject
+ * their own directory layout (either all 4 slots or a single `{ rootDir }`).
+ */
+export interface NanocellStoragePaths {
+  /** User-editable configuration files (e.g. `config.toml`). */
+  readonly configDir: string;
+  /** Durable data whose loss loses user work or installed software (e.g. `sandboxes/`, `toolboxes/`, `os/`). */
+  readonly dataDir: string;
+  /** Runtime state across restarts (e.g. `active-sandbox`, UI state JSON). */
+  readonly stateDir: string;
+  /** Recomputable or re-downloadable caches (e.g. Wasmtime AOT `aot/`, OS images `os-images/`). */
+  readonly cacheDir: string;
+}
+
+/**
+ * Injectable host storage layout override accepted by `createNanocell`, `HarnessCellManager`,
+ * and host harness adapters. Pass either individual directory overrides or `{ rootDir }`
+ * (which derives `<rootDir>/{config,data,state,cache}`).
+ */
+export type NanocellStorageInput =
+  | Partial<NanocellStoragePaths>
+  | {
+      /** Single root directory deriving `<rootDir>/{config,data,state,cache}`. */
+      rootDir: string;
+      configDir?: string;
+      dataDir?: string;
+      stateDir?: string;
+      cacheDir?: string;
+    };
+
+function nonEmptyTrimmed(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Merge a lower-priority storage config (e.g. `config.toml`) with a higher-priority override
+ * (e.g. programmatic SDK or plugin config). An override specifying `rootDir` replaces `base`
+ * completely; slot-only overrides layer onto `base`.
+ */
+export function mergeNanocellStorageInputs(
+  base?: NanocellStorageInput,
+  override?: NanocellStorageInput
+): NanocellStorageInput | undefined {
+  if (!base) return override;
+  if (!override) return base;
+  if ('rootDir' in override && nonEmptyTrimmed(override.rootDir)) {
+    return override;
+  }
+  return { ...base, ...override };
+}
+
+/**
+ * Resolve host storage directories with precedence:
+ * 1. Explicit per-slot override (`input.{configDir,dataDir,stateDir,cacheDir}`)
+ * 2. Explicit single-root override (`input.rootDir/{config,data,state,cache}`)
+ * 3. Per-slot environment variable (`NANOCELL_{CONFIG,DATA,STATE,CACHE}_DIR`)
+ * 4. Optional harness `fallback` directories (e.g. `$DSH_HOME/{config,data,state,cache}/nanocell`)
+ * 5. XDG / platform defaults (`NANOCELL_HOME`, `XDG_*_HOME`, `%LOCALAPPDATA%\nanocell\cache` on Windows, `~/.{config,local,cache}/nanocell`)
+ */
+export function resolveNanocellStorage(
+  input?: NanocellStorageInput,
+  fallback?: Partial<NanocellStoragePaths>
+): NanocellStoragePaths {
+  const rootDir =
+    input && 'rootDir' in input ? nonEmptyTrimmed(input.rootDir) : undefined;
+  const resolvedRoot = rootDir ? resolveStoragePath(rootDir) : undefined;
+
+  const pick = (
+    explicit: string | undefined,
+    subName: 'config' | 'data' | 'state' | 'cache',
+    specificEnv: string | undefined,
+    fallbackDir: string | undefined,
+    xdgFn: () => string
+  ): string => {
+    const cleanExplicit = nonEmptyTrimmed(explicit);
+    if (cleanExplicit) return resolveStoragePath(cleanExplicit);
+    if (resolvedRoot) return path.join(resolvedRoot, subName);
+    const cleanSpecificEnv = nonEmptyTrimmed(specificEnv);
+    if (cleanSpecificEnv) return resolveStoragePath(cleanSpecificEnv);
+    const cleanFallback = nonEmptyTrimmed(fallbackDir);
+    if (cleanFallback) return resolveStoragePath(cleanFallback);
+    return xdgFn();
+  };
+
+  return {
+    configDir: pick(
+      input?.configDir,
+      'config',
+      process.env.NANOCELL_CONFIG_DIR,
+      fallback?.configDir,
+      getNanocellConfigDir
+    ),
+    dataDir: pick(
+      input?.dataDir,
+      'data',
+      process.env.NANOCELL_DATA_DIR,
+      fallback?.dataDir,
+      getNanocellDataDir
+    ),
+    stateDir: pick(
+      input?.stateDir,
+      'state',
+      process.env.NANOCELL_STATE_DIR,
+      fallback?.stateDir,
+      getNanocellStateDir
+    ),
+    cacheDir: pick(
+      input?.cacheDir,
+      'cache',
+      process.env.NANOCELL_CACHE_DIR,
+      fallback?.cacheDir,
+      getNanocellCacheDir
+    ),
+  };
+}
+
+/** Wasmtime AOT compiled component cache directory (`<cacheDir>/aot`). */
+export function getNanocellAotCacheDir(storage?: NanocellStorageInput): string {
+  return path.join(resolveNanocellStorage(storage).cacheDir, 'aot');
+}
+
+/** Durable OS Sandbox data directory holding persistent root/data disks (`<dataDir>/os`). */
+export function getNanocellOsDataDir(storage?: NanocellStorageInput): string {
+  return path.join(resolveNanocellStorage(storage).dataDir, 'os');
+}
+
+/** Re-downloadable OS Sandbox distro image cache directory (`<cacheDir>/os-images`). */
+export function getNanocellOsImageCacheDir(storage?: NanocellStorageInput): string {
+  return path.join(resolveNanocellStorage(storage).cacheDir, 'os-images');
+}
+
+/** User/harness local WASI 0.3 ToolPacks directory (`<dataDir>/toolboxes`). */
+export function getNanocellToolboxesDir(storage?: NanocellStorageInput): string {
+  return path.join(resolveNanocellStorage(storage).dataDir, 'toolboxes');
 }
 
 export function validateSandboxName(name: string): string {

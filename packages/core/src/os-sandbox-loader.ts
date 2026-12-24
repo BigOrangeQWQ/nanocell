@@ -80,6 +80,8 @@ export interface OsSandboxRuntimeOptions {
    * `NANOCELL_OS_DISTRO` overrides the default when this option is omitted.
    */
   distro?: string;
+  /** Cache directory for downloaded Wasm-Linux distro images (defaults to `<storage.cacheDir>/os-images` when `storage` is configured, `$NANOCELL_CACHE_DIR/os-images` when `NANOCELL_CACHE_DIR` is set, or unkernel's cache dir). */
+  distroCacheDir?: string;
   /** Give the OS Sandbox guest network access over host sockets (default `true`; `false` keeps it offline). */
   network?: boolean;
   /** Keep OS Sandbox userland changes across boots via unkernel's persistent data disk (default `true` for Debian/Alpine; a path or `false`). */

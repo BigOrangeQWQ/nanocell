@@ -76,16 +76,35 @@ fi
 exec /usr/bin/git "$@"
 `;
 
+function resolveHostPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.resolve(path.join(os.homedir(), trimmed.slice(2)));
+  }
+  return path.resolve(trimmed);
+}
+
+function defaultDistroCacheDir(): string | undefined {
+  const specific = process.env.NANOCELL_CACHE_DIR?.trim();
+  if (specific) return path.join(resolveHostPath(specific), 'os-images');
+  return undefined;
+}
+
 function defaultDataDiskPath(distro: WasmOsDistroName): string {
   const specific = process.env.NANOCELL_DATA_DIR?.trim();
-  if (specific) return path.join(path.resolve(specific), 'os', `${distro}-data.img`);
+  if (specific) return path.join(resolveHostPath(specific), 'os', `${distro}-data.img`);
   const overrideHome = process.env.NANOCELL_HOME?.trim();
-  if (overrideHome) return path.join(path.resolve(overrideHome), 'os', `${distro}-data.img`);
+  if (overrideHome) return path.join(resolveHostPath(overrideHome), 'os', `${distro}-data.img`);
   const xdgData = process.env.XDG_DATA_HOME?.trim();
-  const dataRoot = xdgData
-    ? path.join(path.resolve(xdgData), 'nanocell')
-    : path.join(os.homedir(), '.local', 'share', 'nanocell');
-  return path.join(dataRoot, 'os', `${distro}-data.img`);
+  if (xdgData) return path.join(resolveHostPath(xdgData), 'nanocell', 'os', `${distro}-data.img`);
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      return path.join(resolveHostPath(localAppData), 'nanocell', 'data', 'os', `${distro}-data.img`);
+    }
+  }
+  return path.join(os.homedir(), '.local', 'share', 'nanocell', 'os', `${distro}-data.img`);
 }
 
 function parseBoolEnv(raw: string | undefined): boolean | undefined {
@@ -149,7 +168,11 @@ export interface WasmOsRuntimeOptions extends Omit<WasiHostOptions, 'vfs'> {
    * When omitted, `NANOCELL_OS_DISTRO` overrides the default.
    */
   distro?: WasmOsDistroName | CreateKernelOptions['distro'];
-  /** Cache directory for downloaded distro images. Default: unkernel's (`~/.cache/unkernel`). */
+  /**
+   * Cache directory for downloaded distro images.
+   * Defaults to `$NANOCELL_CACHE_DIR/os-images` when `NANOCELL_CACHE_DIR` is set,
+   * otherwise unkernel's default (`UNKERNEL_CACHE_DIR` / `~/.cache/unkernel`).
+   */
   distroCacheDir?: string;
   /** Progress callback for the one-time distro image download. */
   onDistroProgress?: (progress: FetchDistroProgress) => void;
@@ -311,9 +334,14 @@ export class WasmOsRuntime {
       (isDistroName(this.distro) && this.distro !== 'busybox'
         ? DISTRO_MEMORY_MIB
         : DEFAULT_MEMORY_MIB);
-    this.distroCacheDir = distroCacheDir;
+    this.distroCacheDir = distroCacheDir?.trim()
+      ? resolveHostPath(distroCacheDir)
+      : defaultDistroCacheDir();
     this.onDistroProgress = onDistroProgress;
-    this.persist = persist;
+    this.persist =
+      typeof persist === 'string' && persist.trim().length > 0
+        ? resolveHostPath(persist)
+        : persist;
     this.network = network;
     this.networkPolicy = networkPolicy;
     this.onWarning = onWarning ?? ((message) => console.warn(message));

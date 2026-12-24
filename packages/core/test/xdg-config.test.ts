@@ -6,16 +6,23 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   configToNanocellOptions,
+  createNanocell,
   createNanocellFromConfig,
   getActiveSandboxPath,
+  getNanocellAotCacheDir,
   getNanocellCacheDir,
   getNanocellConfigDir,
   getNanocellDataDir,
+  getNanocellOsDataDir,
+  getNanocellOsImageCacheDir,
   getNanocellStateDir,
+  getNanocellToolboxesDir,
   getSandboxesRootDir,
   loadNanocellConfig,
   parseNanocellConfigToml,
   resolveNanocellConfigPath,
+  resolveNanocellStorage,
+  type OsSandboxRuntimeOptions,
 } from '../src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -289,4 +296,235 @@ memory_bytes = 67108864
         ?.memoryBytes
     ).toBe(32 * 1024 * 1024);
   });
+
+  it(
+    'resolves injectable NanocellStoragePaths ({ rootDir } & per-slot overrides) and forwards AOT/OS/config paths',
+    async () => {
+      const rootDir = makeTmpDir('nanocell-storage-root-');
+      const customCache = path.join(makeTmpDir('nanocell-storage-cache-'), 'fast-cache');
+      const emptyCwd = makeTmpDir('nanocell-storage-cwd-');
+
+      // 1. Single-root harness layout (`{ rootDir }`)
+      const fromRoot = resolveNanocellStorage({ rootDir });
+      expect(fromRoot).toEqual({
+        configDir: path.join(rootDir, 'config'),
+        dataDir: path.join(rootDir, 'data'),
+        stateDir: path.join(rootDir, 'state'),
+        cacheDir: path.join(rootDir, 'cache'),
+      });
+      expect(getNanocellAotCacheDir({ rootDir })).toBe(path.join(rootDir, 'cache', 'aot'));
+      expect(getNanocellOsDataDir({ rootDir })).toBe(path.join(rootDir, 'data', 'os'));
+      expect(getNanocellOsImageCacheDir({ rootDir })).toBe(
+        path.join(rootDir, 'cache', 'os-images')
+      );
+      expect(getNanocellToolboxesDir({ rootDir })).toBe(path.join(rootDir, 'data', 'toolboxes'));
+
+      // 2. Partial override layered over `{ rootDir }`
+      const overridden = resolveNanocellStorage({ rootDir, cacheDir: customCache });
+      expect(overridden.cacheDir).toBe(customCache);
+      expect(overridden.dataDir).toBe(path.join(rootDir, 'data'));
+
+      // 3. `resolveNanocellConfigPath` discovers `<storage.configDir>/config.toml`
+      const harnessCfgPath = path.join(fromRoot.configDir, 'config.toml');
+      fs.mkdirSync(fromRoot.configDir, { recursive: true });
+      fs.writeFileSync(harnessCfgPath, 'sandbox = "from-harness-storage"\n');
+      expect(resolveNanocellConfigPath(undefined, emptyCwd, { storage: { rootDir } })).toBe(
+        harnessCfgPath
+      );
+
+      // 4. `createNanocell({ storage, os })` forwards `persist` to `dataDir/os/` and `distroCacheDir` to `cacheDir/os-images`
+      let capturedOsOpts: OsSandboxRuntimeOptions | undefined;
+      const cell = createNanocell({
+        storage: { rootDir },
+        os: {
+          distro: 'debian',
+          factory: (_host, opts) => {
+            capturedOsOpts = opts;
+            return {
+              booted: true,
+              exec: async () => ({
+                exitCode: 0,
+                signal: null,
+                stdout: 'mock-os\n',
+                stderr: '',
+                durationMs: 1,
+              }),
+              stop: async () => {},
+            };
+          },
+        },
+      });
+
+      try {
+        expect(cell.storagePaths).toEqual(fromRoot);
+        await cell.os.exec('echo hi');
+        expect(capturedOsOpts?.persist).toBe(path.join(rootDir, 'data', 'os', 'debian-data.img'));
+        expect(capturedOsOpts?.distroCacheDir).toBe(path.join(rootDir, 'cache', 'os-images'));
+
+        // Executing bash materializes the AOT cache under `<storage.cacheDir>/aot`
+        const res = await cell.exec('echo storage-aot-ok', { runtime: 'bash' });
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout.trim()).toBe('storage-aot-ok');
+        expect(fs.existsSync(path.join(rootDir, 'cache', 'aot'))).toBe(true);
+      } finally {
+        await cell.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    'honors NANOCELL_CACHE_DIR over harness fallbacks, on Windows defaults, and in standalone AOT + OS distro caches',
+    async () => {
+      const envKeys = [
+        'NANOCELL_HOME',
+        'NANOCELL_CONFIG_DIR',
+        'NANOCELL_DATA_DIR',
+        'NANOCELL_STATE_DIR',
+        'NANOCELL_CACHE_DIR',
+        'XDG_CONFIG_HOME',
+        'XDG_DATA_HOME',
+        'XDG_STATE_HOME',
+        'XDG_CACHE_HOME',
+        'APPDATA',
+        'LOCALAPPDATA',
+      ] as const;
+      const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+      const originalPlatform = process.platform;
+
+      const envCacheDir = makeTmpDir('nanocell-env-cache-');
+      const fallbackRoot = makeTmpDir('nanocell-fallback-root-');
+      const explicitRoot = makeTmpDir('nanocell-explicit-root-');
+      const fakeAppData = makeTmpDir('nanocell-win-appdata-');
+      const fakeLocalAppData = makeTmpDir('nanocell-win-localappdata-');
+
+      try {
+        for (const k of envKeys) delete process.env[k];
+
+        // 1. Windows defaults align across all 4 slots (`%APPDATA%\nanocell\config`,
+        //    `%LOCALAPPDATA%\nanocell\{data,state,cache}` -> `<cacheDir>/aot`)
+        process.env.APPDATA = fakeAppData;
+        process.env.LOCALAPPDATA = fakeLocalAppData;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        expect(getNanocellConfigDir()).toBe(path.join(fakeAppData, 'nanocell', 'config'));
+        expect(getNanocellDataDir()).toBe(path.join(fakeLocalAppData, 'nanocell', 'data'));
+        expect(getNanocellStateDir()).toBe(path.join(fakeLocalAppData, 'nanocell', 'state'));
+        expect(getNanocellCacheDir()).toBe(path.join(fakeLocalAppData, 'nanocell', 'cache'));
+        expect(getNanocellAotCacheDir()).toBe(
+          path.join(fakeLocalAppData, 'nanocell', 'cache', 'aot')
+        );
+
+        // 1b. Tilde expansion (`~/...` and `~\...`) resolves against os.homedir()
+        process.env.NANOCELL_CACHE_DIR = '~\\custom-win-cache';
+        expect(getNanocellCacheDir()).toBe(path.join(os.homedir(), 'custom-win-cache'));
+
+        // 2. NANOCELL_CACHE_DIR wins over Windows LOCALAPPDATA and harness fallback
+        process.env.NANOCELL_CACHE_DIR = envCacheDir;
+        expect(getNanocellCacheDir()).toBe(envCacheDir);
+        expect(getNanocellAotCacheDir()).toBe(path.join(envCacheDir, 'aot'));
+        expect(getNanocellOsImageCacheDir()).toBe(path.join(envCacheDir, 'os-images'));
+        expect(
+          resolveNanocellStorage(undefined, {
+            configDir: path.join(fallbackRoot, 'config'),
+            dataDir: path.join(fallbackRoot, 'data'),
+            stateDir: path.join(fallbackRoot, 'state'),
+            cacheDir: path.join(fallbackRoot, 'cache'),
+          })
+        ).toEqual({
+          configDir: path.join(fallbackRoot, 'config'),
+          dataDir: path.join(fallbackRoot, 'data'),
+          stateDir: path.join(fallbackRoot, 'state'),
+          cacheDir: envCacheDir,
+        });
+
+        // Explicit storage overrides still win over NANOCELL_CACHE_DIR
+        expect(
+          resolveNanocellStorage(
+            { rootDir: explicitRoot },
+            { cacheDir: path.join(fallbackRoot, 'cache') }
+          ).cacheDir
+        ).toBe(path.join(explicitRoot, 'cache'));
+
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+
+        // 3. config.toml `[storage]` & `[os] distro_cache_dir` / `persist` support user customization
+        const cfgDir = makeTmpDir('nanocell-toml-storage-');
+        const parsedStorageCfg = parseNanocellConfigToml(
+          `
+[storage]
+root_dir = "./store"
+cache_dir = "~/nanocell-toml-cache"
+
+[os]
+distro = "debian"
+distro_cache_dir = "./os-imgs"
+persist = "./os-data/debian.img"
+`,
+          { configDir: cfgDir }
+        );
+        expect(parsedStorageCfg.storage).toEqual({
+          rootDir: path.join(cfgDir, 'store'),
+          cacheDir: '~/nanocell-toml-cache',
+        });
+        expect(parsedStorageCfg.os?.distroCacheDir).toBe(path.join(cfgDir, 'os-imgs'));
+        expect(parsedStorageCfg.os?.persist).toBe(path.join(cfgDir, 'os-data', 'debian.img'));
+
+        const fromTomlOpts = configToNanocellOptions(parsedStorageCfg);
+        expect(resolveNanocellStorage(fromTomlOpts.storage)).toEqual({
+          configDir: path.join(cfgDir, 'store', 'config'),
+          dataDir: path.join(cfgDir, 'store', 'data'),
+          stateDir: path.join(cfgDir, 'store', 'state'),
+          cacheDir: path.join(os.homedir(), 'nanocell-toml-cache'),
+        });
+        const overriddenFromToml = configToNanocellOptions(parsedStorageCfg, {
+          storage: { rootDir: explicitRoot },
+        });
+        expect(resolveNanocellStorage(overriddenFromToml.storage).cacheDir).toBe(
+          path.join(explicitRoot, 'cache')
+        );
+
+        // 4. Standalone createNanocell (no `storage` option) forwards NANOCELL_CACHE_DIR to both
+        //    OS Sandbox distroCacheDir (`<NANOCELL_CACHE_DIR>/os-images`) and AOT cache (`<NANOCELL_CACHE_DIR>/aot`)
+        let capturedOsOpts: OsSandboxRuntimeOptions | undefined;
+        const cell = createNanocell({
+          os: {
+            distro: 'debian',
+            factory: (_host, opts) => {
+              capturedOsOpts = opts;
+              return {
+                booted: true,
+                exec: async () => ({
+                  exitCode: 0,
+                  signal: null,
+                  stdout: 'mock-os\n',
+                  stderr: '',
+                  durationMs: 1,
+                }),
+                stop: async () => {},
+              };
+            },
+          },
+        });
+        try {
+          await cell.os.exec('echo hi');
+          expect(capturedOsOpts?.distroCacheDir).toBe(path.join(envCacheDir, 'os-images'));
+
+          const res = await cell.exec('echo env-cache-aot-ok', { runtime: 'bash' });
+          expect(res.exitCode).toBe(0);
+          expect(res.stdout.trim()).toBe('env-cache-aot-ok');
+          expect(fs.existsSync(path.join(envCacheDir, 'aot'))).toBe(true);
+        } finally {
+          await cell.close();
+        }
+      } finally {
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+        for (const k of envKeys) {
+          const prev = savedEnv[k];
+          if (prev === undefined) delete process.env[k];
+          else process.env[k] = prev;
+        }
+      }
+    },
+    60_000
+  );
 });
