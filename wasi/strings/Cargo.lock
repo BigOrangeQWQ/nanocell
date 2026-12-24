@@ -10,7 +10,7 @@ checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
 
 [[package]]
 name = "nanocell-strings"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "lexopt",
  "nanocell-wasi-init-cwd",
@@ -18,4 +18,4 @@ dependencies = [
 
 [[package]]
 name = "nanocell-wasi-init-cwd"
-version = "0.1.0"
+version = "0.3.0"

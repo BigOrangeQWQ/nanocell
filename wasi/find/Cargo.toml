@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2024"
 
 [dependencies]
-nanocell-wasi-init-cwd = { path = "../init-cwd" }
+nanocell-wasi-init-cwd = { path = "../../crates/nanocell-wasi-init-cwd" }
 walkdir = "2"
 
 [profile.release]

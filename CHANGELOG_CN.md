@@ -276,7 +276,7 @@
 ### Fixed
 
 - **WASI 0.3 `get-initial-cwd` 全链路适配与标准 POSIX 环境（`/tmp` tmpfs）**：
-  - 贯通 WASI 0.3 `wasi:cli/environment.get-initial-cwd`（`crates/nanocell-engine/src/registry.rs`、`fs_p3.rs`、共享零依赖 crate `wasi/init-cwd` 与全部工具箱组件），统一使用单一 `/` 根 preopen，根治非根目录 `cwd` 下混用相对/绝对路径（如 `ls / .`、`cp work/foo.txt /work/out.txt`、`diff work/foo.txt /work/foo.txt`）的碰撞问题。
+  - 贯通 WASI 0.3 `wasi:cli/environment.get-initial-cwd`（`crates/nanocell-engine/src/registry.rs`、`fs_p3.rs`、共享零依赖 crate `crates/nanocell-wasi-init-cwd` 与全部工具箱组件），统一使用单一 `/` 根 preopen，根治非根目录 `cwd` 下混用相对/绝对路径（如 `ls / .`、`cp work/foo.txt /work/out.txt`、`diff work/foo.txt /work/foo.txt`）的碰撞问题。
   - 默认自动将 `/tmp` 挂载为独立内存 `MemoryVfs`（`MountVfs::mount_tmpfs` / `NativeVfs::mountTmpfs`，配默认 `TMPDIR=/tmp`，不落盘 SQLite、不污染 `diff()`、支持 `atomic` 回滚，且遵循 `PolicyVfs` `defaultAccess: 'deny'` 隔离）。
   - 在派生子进程与解析相对 `#!` 时将逻辑 `cwd` 规范化为物理路径（保留逻辑 `$PWD`），并将 `spawn`、`env`、`xargs` 重复分发统一收敛为 `dispatch_binary_spec`。
 

@@ -276,7 +276,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **WASI 0.3 `get-initial-cwd` & Standard POSIX Environment (`/tmp` tmpfs)**:
-  - Wired WASI 0.3 `wasi:cli/environment.get-initial-cwd` end-to-end (`crates/nanocell-engine/src/registry.rs`, `fs_p3.rs`, shared zero-dependency `wasi/init-cwd` crate, and all toolbox components) using a single `/` root preopen to eliminate relative/absolute path collisions across mixed-path invocations (`ls / .`, `cp work/foo.txt /work/out.txt`, `diff work/foo.txt /work/foo.txt`) under non-root `cwd`.
+  - Wired WASI 0.3 `wasi:cli/environment.get-initial-cwd` end-to-end (`crates/nanocell-engine/src/registry.rs`, `fs_p3.rs`, shared zero-dependency `crates/nanocell-wasi-init-cwd` crate, and all toolbox components) using a single `/` root preopen to eliminate relative/absolute path collisions across mixed-path invocations (`ls / .`, `cp work/foo.txt /work/out.txt`, `diff work/foo.txt /work/foo.txt`) under non-root `cwd`.
   - Auto-mounted `/tmp` as an ephemeral in-memory `MemoryVfs` (`MountVfs::mount_tmpfs` / `NativeVfs::mountTmpfs`, `TMPDIR=/tmp`, excluded from SQLite persistence and `diff()`, atomic-rollback compatible, isolated under `PolicyVfs` `defaultAccess: 'deny'`).
   - Canonicalized logical `cwd` to physical paths on child-process spawn and relative `#!` resolution (preserving logical `$PWD`) and unified `spawn` / `env` / `xargs` command dispatch into `dispatch_binary_spec`.
 
