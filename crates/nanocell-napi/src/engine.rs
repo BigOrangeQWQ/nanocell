@@ -624,6 +624,7 @@ impl NativeEngine {
                 ptc_handler: ptc_handler_opt,
                 monty_memory_limit_bytes: None,
                 quickjs_memory_limit_bytes: None,
+                ..ShellBridgeConfig::default()
             })
         } else {
             None

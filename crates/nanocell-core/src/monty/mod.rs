@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use monty::{MontyRun, RunProgress};
 use monty_types::{
     CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject, MontyUuid,
-    NameLookupResult, OsFunctionCall, PrintWriter, ResourceLimits, ResourceTracker,
+    NameLookupResult, OsFunctionCall, OsPolicy, PrintWriter, ResourceLimits, ResourceTracker,
 };
 use nanocell_engine::{
     DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_MAX_RESPONSE_BYTES, HttpErrorKind, HttpRequest,
@@ -33,8 +33,16 @@ use crate::ptc::{
     PtcUsageTracker, is_valid_python_identifier, resolve_ptc_spec,
 };
 use http::build_native_py_http_bridge_module;
+use crate::py_subprocess::{
+    SubprocessHandler, SubprocessRequest, build_native_py_subprocess_bridge_module,
+};
 use yaml::{
     build_native_py_yaml_bridge_module, execute_py_yaml_dump, execute_py_yaml_parse_all,
+};
+use crate::py_zoneinfo::{
+    build_native_py_zoneinfo_bridge_module, execute_py_zi_available, execute_py_zi_info_local,
+    execute_py_zi_info_now, execute_py_zi_info_ts, execute_py_zi_info_utc,
+    execute_py_zi_validate, execute_py_zi_validate_tzif, resolve_monty_sandbox_timezone,
 };
 
 use convert::{
@@ -53,7 +61,26 @@ pub(super) const MAX_JSON_CONVERT_DEPTH: usize = 128;
 const MAX_INFLIGHT_TOOL_CALLS: usize = 64;
 pub(super) const MAX_URANDOM_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const PTC_MODULE_UUID: MontyUuid = MontyUuid::from_u128(0x4e414e4f_43454c4c_5054435f_4d4f4401);
+const RUNTIME_BRIDGE_UUID: MontyUuid = MontyUuid::from_u128(0x4e414e4f_43454c4c_52554e54_4d4f4401);
 pub(super) const PTC_INVOKE_PREFIX: &str = "__ptc_invoke__:";
+
+fn build_native_py_runtime_bridge_module() -> ExtFunctionResult {
+    MontyObject::module(
+        "_nanocell_runtime",
+        RUNTIME_BRIDGE_UUID,
+        [
+            (
+                MontyObject::string("argv"),
+                MontyObject::function("_nanocell_get_argv", None),
+            ),
+            (
+                MontyObject::string("stdin_text"),
+                MontyObject::function("_nanocell_get_stdin", None),
+            ),
+        ],
+    )
+    .into()
+}
 
 pub(super) fn ptc_namespace_uuid(ns: &str) -> MontyUuid {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -89,6 +116,8 @@ pub struct MontyExecOptions {
     pub on_stdout_chunk: Option<OutputChunkCallback>,
     pub on_stderr_chunk: Option<OutputChunkCallback>,
     pub ptc_handler: Option<PtcToolHandler>,
+    /// Optional sandboxed subprocess runner (backed by `NanocellEngine`) powering Python `subprocess`.
+    pub subprocess_handler: Option<SubprocessHandler>,
     pub abort_handle: Option<ScriptAbortHandle>,
     /// Allow outbound HTTP/HTTPS requests (`requests` / `urllib3` / `urllib.request`).
     /// Ignored when `network_policy` is `Some`.
@@ -121,6 +150,7 @@ impl Default for MontyExecOptions {
             on_stdout_chunk: None,
             on_stderr_chunk: None,
             ptc_handler: None,
+            subprocess_handler: None,
             abort_handle: None,
             allow_network: true,
             network_policy: None,
@@ -157,6 +187,19 @@ struct PyHttpRequestMeta {
     follow_redirects: Option<bool>,
     max_redirects: Option<u32>,
     decompress: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct PySubprocessRequestMeta {
+    args: Vec<String>,
+    #[serde(default)]
+    shell: bool,
+    cwd: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    merge_stderr: bool,
 }
 
 
@@ -333,6 +376,11 @@ pub async fn exec_monty(
                     );
                 }
             };
+            let os_policy = OsPolicy {
+                timezone: resolve_monty_sandbox_timezone(env_map.get("TZ").map(String::as_str)),
+                ..OsPolicy::default()
+            };
+            runner = runner.with_os_policy(os_policy);
             runner.set_cwd(&opts.cwd);
 
             let mut limits = ResourceLimits::default()
@@ -372,6 +420,17 @@ pub async fn exec_monty(
                         && deadline.is_some_and(|dl| Instant::now() >= dl))
                 {
                     return (1, None, None, true, false);
+                }
+                if exc.exc_type() == ExcType::SystemExit {
+                    let raw = exc.message().unwrap_or("").trim();
+                    if raw.is_empty() || raw == "None" {
+                        return (0, None, None, false, false);
+                    }
+                    if let Ok(code) = raw.parse::<i32>() {
+                        return (code, None, None, false, false);
+                    }
+                    push_capture(stderr_cap, format!("{raw}\n").as_bytes());
+                    return (1, None, Some(raw.to_string()), false, false);
                 }
                 let msg = exc.to_string();
                 push_capture(stderr_cap, format!("{msg}\n").as_bytes());
@@ -449,6 +508,18 @@ pub async fn exec_monty(
                             && imp_args.module == "_nanocell_yaml"
                         {
                             build_native_py_yaml_bridge_module()
+                        } else if let OsFunctionCall::Import(ref imp_args) = os_call.function_call
+                            && imp_args.module == "_nanocell_zoneinfo"
+                        {
+                            build_native_py_zoneinfo_bridge_module()
+                        } else if let OsFunctionCall::Import(ref imp_args) = os_call.function_call
+                            && imp_args.module == "_nanocell_runtime"
+                        {
+                            build_native_py_runtime_bridge_module()
+                        } else if let OsFunctionCall::Import(ref imp_args) = os_call.function_call
+                            && imp_args.module == "_nanocell_subprocess"
+                        {
+                            build_native_py_subprocess_bridge_module()
                         } else {
                             let eff_cwd =
                                 if matches!(os_call.function_call, OsFunctionCall::Import(_)) {
@@ -521,6 +592,36 @@ pub async fn exec_monty(
                                 "_nanocell_yaml_dump" => NameLookupResult::Value(
                                     MontyObject::function("_nanocell_yaml_dump", None),
                                 ),
+                                "_nanocell_get_argv" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_get_argv", None),
+                                ),
+                                "_nanocell_get_stdin" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_get_stdin", None),
+                                ),
+                                "_nanocell_zi_validate" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_zi_validate", None),
+                                ),
+                                "_nanocell_zi_validate_tzif" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_zi_validate_tzif", None),
+                                ),
+                                "_nanocell_zi_available" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_zi_available", None),
+                                ),
+                                "_nanocell_zi_info_local" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_zi_info_local", None),
+                                ),
+                                "_nanocell_zi_info_utc" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_zi_info_utc", None),
+                                ),
+                                "_nanocell_zi_info_now" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_zi_info_now", None),
+                                ),
+                                "_nanocell_zi_info_ts" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_zi_info_ts", None),
+                                ),
+                                "_nanocell_subprocess_run" => NameLookupResult::Value(
+                                    MontyObject::function("_nanocell_subprocess_run", None),
+                                ),
                                 other if flat_ptc_aliases.contains_key(other) => {
                                     let cat_key = &flat_ptc_aliases[other];
                                     let doc = ptc_catalog.py_tool_doc.get(cat_key).cloned();
@@ -583,6 +684,387 @@ pub async fn exec_monty(
                                 });
                                 progress = match fn_call
                                     .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_get_argv" => {
+                                let res: ExtFunctionResult = MontyObject::list(
+                                    opts.argv.iter().cloned().map(MontyObject::string),
+                                )
+                                .into();
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_get_stdin" => {
+                                let res: ExtFunctionResult =
+                                    MontyObject::string(opts.stdin.clone()).into();
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_zi_validate" => {
+                                let res = without_monty_tracking(|| {
+                                    let key = fn_call
+                                        .args
+                                        .arg(0)
+                                        .map(monty_arg_to_string)
+                                        .unwrap_or_default();
+                                    execute_py_zi_validate(&key)
+                                });
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_zi_validate_tzif" => {
+                                let res = without_monty_tracking(|| match fn_call.args.arg(0) {
+                                    Some(val) => execute_py_zi_validate_tzif(val),
+                                    None => MontyException::new(
+                                        ExcType::TypeError,
+                                        Some("missing TZif bytes argument".to_string()),
+                                    )
+                                    .into(),
+                                });
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_zi_available" => {
+                                let res = without_monty_tracking(execute_py_zi_available);
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_zi_info_local" => {
+                                let res = without_monty_tracking(|| {
+                                    let Some(key_arg) = fn_call.args.arg(0) else {
+                                        return MontyException::new(
+                                            ExcType::TypeError,
+                                            Some("missing timezone key".to_string()),
+                                        )
+                                        .into();
+                                    };
+                                    let iarg = |idx: usize| -> i64 {
+                                        fn_call.args.arg(idx).and_then(|v| v.as_int()).unwrap_or(0)
+                                    };
+                                    execute_py_zi_info_local(
+                                        key_arg,
+                                        iarg(1),
+                                        iarg(2),
+                                        iarg(3),
+                                        iarg(4),
+                                        iarg(5),
+                                        iarg(6),
+                                        iarg(7),
+                                        iarg(8),
+                                    )
+                                });
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_zi_info_utc" => {
+                                let res = without_monty_tracking(|| {
+                                    let Some(key_arg) = fn_call.args.arg(0) else {
+                                        return MontyException::new(
+                                            ExcType::TypeError,
+                                            Some("missing timezone key".to_string()),
+                                        )
+                                        .into();
+                                    };
+                                    let iarg = |idx: usize| -> i64 {
+                                        fn_call.args.arg(idx).and_then(|v| v.as_int()).unwrap_or(0)
+                                    };
+                                    execute_py_zi_info_utc(
+                                        key_arg,
+                                        iarg(1),
+                                        iarg(2),
+                                        iarg(3),
+                                        iarg(4),
+                                        iarg(5),
+                                        iarg(6),
+                                        iarg(7),
+                                    )
+                                });
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_zi_info_now" => {
+                                let res = without_monty_tracking(|| match fn_call.args.arg(0) {
+                                    Some(key_arg) => execute_py_zi_info_now(key_arg),
+                                    None => MontyException::new(
+                                        ExcType::TypeError,
+                                        Some("missing timezone key".to_string()),
+                                    )
+                                    .into(),
+                                });
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_zi_info_ts" => {
+                                let res = without_monty_tracking(|| {
+                                    let Some(key_arg) = fn_call.args.arg(0) else {
+                                        return MontyException::new(
+                                            ExcType::TypeError,
+                                            Some("missing timezone key".to_string()),
+                                        )
+                                        .into();
+                                    };
+                                    let ts_secs = fn_call
+                                        .args
+                                        .arg(1)
+                                        .and_then(|v| {
+                                            v.as_float().or_else(|| v.as_int().map(|i| i as f64))
+                                        })
+                                        .unwrap_or(0.0);
+                                    execute_py_zi_info_ts(key_arg, ts_secs)
+                                });
+                                progress = match fn_call
+                                    .resume(res, PrintWriter::Callback(&mut writer))
+                                {
+                                    Ok(p) => p,
+                                    Err(exc) => {
+                                        break classify_exc(
+                                            exc,
+                                            &stderr_cap,
+                                            &abort_flag,
+                                            &aborted_hit,
+                                            &timed_out_hit,
+                                            deadline,
+                                        );
+                                    }
+                                };
+                            }
+                            "_nanocell_subprocess_run" => {
+                                let parsed_sub = without_monty_tracking(|| {
+                                    let meta_str = fn_call
+                                        .args
+                                        .arg(0)
+                                        .map(monty_arg_to_string)
+                                        .unwrap_or_default();
+                                    let stdin_bytes = fn_call
+                                        .args
+                                        .arg(1)
+                                        .and_then(monty_arg_to_opt_bytes)
+                                        .unwrap_or_default();
+                                    let meta: PySubprocessRequestMeta =
+                                        serde_json::from_str(&meta_str).map_err(|e| {
+                                            format!("Invalid subprocess request metadata: {e}")
+                                        })?;
+                                    Ok::<_, String>(SubprocessRequest {
+                                        args: meta.args,
+                                        shell: meta.shell,
+                                        cwd: meta.cwd.unwrap_or_else(|| opts.cwd.clone()),
+                                        env: meta.env,
+                                        stdin: stdin_bytes,
+                                        timeout_ms: meta.timeout_ms,
+                                        merge_stderr: meta.merge_stderr,
+                                    })
+                                });
+                                let sub_req = match parsed_sub {
+                                    Ok(r) => r,
+                                    Err(msg) => {
+                                        let exc = MontyException::new(ExcType::ValueError, Some(msg));
+                                        progress = match fn_call
+                                            .resume(exc, PrintWriter::Callback(&mut writer))
+                                        {
+                                            Ok(p) => p,
+                                            Err(e) => {
+                                                break classify_exc(
+                                                    e,
+                                                    &stderr_cap,
+                                                    &abort_flag,
+                                                    &aborted_hit,
+                                                    &timed_out_hit,
+                                                    deadline,
+                                                );
+                                            }
+                                        };
+                                        continue;
+                                    }
+                                };
+                                let reply_obj = if let Some(ref handler) = opts.subprocess_handler {
+                                    let sub_res = without_monty_tracking(|| {
+                                        tokio_handle.block_on(handler(sub_req))
+                                    });
+                                    if abort_flag.load(Ordering::Relaxed) {
+                                        aborted_hit.store(true, Ordering::Relaxed);
+                                        break (1, None, None, false, true);
+                                    }
+                                    if let Some(dl) = deadline
+                                        && Instant::now() >= dl
+                                    {
+                                        timed_out_hit.store(true, Ordering::Relaxed);
+                                        break (1, None, None, true, false);
+                                    }
+                                    match sub_res {
+                                        Ok(resp) => {
+                                            let mut pairs = vec![
+                                                (MontyObject::string("ok"), MontyObject::bool(true)),
+                                                (
+                                                    MontyObject::string("returncode"),
+                                                    MontyObject::int(i64::from(resp.returncode)),
+                                                ),
+                                                (
+                                                    MontyObject::string("stdout"),
+                                                    MontyObject::bytes(resp.stdout),
+                                                ),
+                                                (
+                                                    MontyObject::string("stderr"),
+                                                    MontyObject::bytes(resp.stderr),
+                                                ),
+                                                (
+                                                    MontyObject::string("timed_out"),
+                                                    MontyObject::bool(resp.timed_out),
+                                                ),
+                                            ];
+                                            if let Some(nf) = resp.not_found {
+                                                pairs.push((
+                                                    MontyObject::string("not_found"),
+                                                    MontyObject::string(nf),
+                                                ));
+                                            }
+                                            if let Some(nad) = resp.not_a_dir {
+                                                pairs.push((
+                                                    MontyObject::string("not_a_dir"),
+                                                    MontyObject::string(nad),
+                                                ));
+                                            }
+                                            if let Some(pd) = resp.permission_denied {
+                                                pairs.push((
+                                                    MontyObject::string("permission_denied"),
+                                                    MontyObject::string(pd),
+                                                ));
+                                            }
+                                            MontyObject::dict(pairs)
+                                        }
+                                        Err(msg) => MontyObject::dict([
+                                            (MontyObject::string("ok"), MontyObject::bool(false)),
+                                            (MontyObject::string("error"), MontyObject::string(msg)),
+                                        ]),
+                                    }
+                                } else {
+                                    MontyObject::dict([
+                                        (MontyObject::string("ok"), MontyObject::bool(false)),
+                                        (
+                                            MontyObject::string("error"),
+                                            MontyObject::string(
+                                                "subprocess runner is not configured for this Python execution",
+                                            ),
+                                        ),
+                                    ])
+                                };
+                                progress = match fn_call
+                                    .resume(reply_obj, PrintWriter::Callback(&mut writer))
                                 {
                                     Ok(p) => p,
                                     Err(exc) => {

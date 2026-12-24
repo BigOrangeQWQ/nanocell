@@ -16,6 +16,16 @@
 
 ### Added
 
+- **扩展 Python（Monty）内置标准库（`zoneinfo`、`argparse`、`enum`、`logging`、`tempfile`、`http.client`、`email`、`subprocess`）并补齐会话时区与 `SystemExit` 语义（`crates/nanocell-core`、`crates/nanocell-napi`）**：
+  - 新增 PEP 615 **`zoneinfo`**（`ZoneInfo`、`no_cache`、`from_file`、`clear_cache`、`available_timezones`、`reset_tzpath`、`ZoneInfoNotFoundError`），底层由基于 `jiff` 内置 IANA 时区数据库的 Rust 原生桥接 `_nanocell_zoneinfo` 驱动（支持完整夏令时跳变、fold 消歧以及通过 AST polyfill 实现与原生 `datetime`/`time` 的无缝互操作），并启用 `monty-types/tzdb-bundled` 将 `TZ` / 会话 `timezone` 直连到 Monty `OsPolicy.timezone`，使 `datetime.now()`、`datetime.fromtimestamp()` 与 `time.localtime()`/`time.tzname` 自动遵循配置的时区。
+  - 新增 **`argparse`**（`ArgumentParser`、`Namespace`、子命令 `subparsers`、参数组与互斥组、`BooleanOptionalAction`、`FileType`、短选项合并、前缀缩写与 `fromfile_prefix_chars`），通过 `_nanocell_runtime` 自动读取宿主与 Bash `python3` 传入的真实 `argv`，并完善 `SystemExit` 退出码处理（`--help`/`--version` 返回 `0`，参数校验失败返回 `2`）。
+  - 新增 **`enum`**（`Enum`、`IntEnum`、`StrEnum`、`Flag`、`IntFlag`、`ReprEnum`、`EnumType`、`auto`、`unique`、`verify`、`member`、`nonmember` 及函数式 `Enum(...)` API），通过 AST 类成员捕获与 `isinstance`/`issubclass` 解包在 Monty 中完整支持标准枚举定义与运算。
+  - 新增 **`logging`**（层级 `Logger`、`LogRecord`、支持 `%`/`{`/`$` 三种风格的 `Formatter`、`Filter`、`StreamHandler`、`FileHandler`、`NullHandler`、`LoggerAdapter`、`basicConfig`）与 **`logging.handlers`**（`RotatingFileHandler`、`TimedRotatingFileHandler`、`MemoryHandler`、`BufferingHandler`、`QueueHandler`）。
+  - 新增 **`tempfile`**（`NamedTemporaryFile`、`TemporaryFile`、`SpooledTemporaryFile`、`TemporaryDirectory`、`mkstemp`、`mkdtemp`、`gettempdir`），基于 Nanocell VFS 与 `os.urandom` 实现并透明兼容 `'+'` 读写更新模式。
+  - 新增 **`http`**（`HTTPStatus`、`HTTPMethod`）与 **`http.client`**（`HTTPConnection`、`HTTPSConnection`、`HTTPResponse`、`HTTPMessage`、`parse_headers`、`responses`），底层复用 `_nanocell_http` 桥接（严格遵守 `NetworkPolicy` 并保持不自动跟随重定向的 `http.client` 语义）。
+  - 新增 **`email`**（`message_from_string`/`bytes`/`file`、`email.message.Message`/`EmailMessage`、`email.parser`、`email.header` RFC 2047 编解码、`email.utils` RFC 2822 地址与日期解析格式化、`email.policy`、`email.encoders` Base64/quoted-printable 编码，以及 `email.mime.{base,nonmultipart,multipart,text,application,image,audio}`）。
+  - 新增沙箱化 **`subprocess`**（`run`、`Popen`、`CompletedProcess`、`call`、`check_call`、`check_output`、`getoutput`、`getstatusoutput`、`PIPE`/`STDOUT`/`DEVNULL`、`CalledProcessError`、`TimeoutExpired`、`list2cmdline`），所有子命令均严格执行在 Nanocell 自身的 WASI 0.3 `NanocellEngine` 沙箱内（共享 `SharedVfs`/`PolicyVfs`、`NetworkPolicy`、超时截止时间、中断信号及嵌套深度上限，绝不拉起宿主机 OS 进程）。
+
 - **`OverlayVfs` 区间读取、Inode 句柄缓存与 `SqliteVfs`/`PolicyVfs` 快路径优化（`crates/nanocell-vfs`）**：
   - 将 `OverlayVfs::read_at()` 从每次整文件 `fs::read()` 改为真正的区间读取（Unix `pread` / Windows `seek+read`）并实现 `OverlayVfs::read_at_into()`，消除分块读宿主机文件的 $O(N^2)$ 放大及零字节探测触发的整文件读取与无谓 `copy_up`。
   - 为 `OverlayVfs` 实现完整 `open_inode`/`read_inode_at_into`/`stat_inode`/`write_inode_at`/`close_inode` 并缓存只读宿主机 OS `File` 句柄消除流式读取的重复 `open/stat/canonicalize/close`；`OverlayVfs::readdir()` 改用 `DirEntry::file_type()`/`ino()` 跳过逐项 `symlink_metadata`；非符号链接 `stat_lower()` 降为单次 stat；`commit_to_host()` 跳过冗余 `diffFromHost()` SHA-256 哈希并在无变更时 O(1) 返回。

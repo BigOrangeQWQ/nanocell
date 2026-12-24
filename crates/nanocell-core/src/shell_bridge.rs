@@ -8,11 +8,12 @@
 //! cancellation on timeout/abort).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use nanocell_engine::{
-    BytePipe, EngineRegistry, NativeCommandHandler, NativeCommandInvocation, OutputChunkCallback,
+    BytePipe, EngineRegistry, NanocellEngine, NativeCommandHandler, NativeCommandInvocation,
+    OutputChunkCallback,
 };
 use tokio::sync::mpsc;
 
@@ -24,6 +25,7 @@ use crate::monty::{
     exec_monty,
 };
 use crate::ptc::{PtcToolHandler, PtcToolSpec, PtcUsageTracker};
+use crate::py_subprocess::make_engine_subprocess_handler;
 use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_STACK_BYTES, DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions,
     exec_quickjs,
@@ -46,6 +48,11 @@ pub struct ShellBridgeConfig {
     pub ptc_handler: Option<PtcToolHandler>,
     pub monty_memory_limit_bytes: Option<usize>,
     pub quickjs_memory_limit_bytes: Option<usize>,
+    /// Weak reference to the owning `NanocellEngine` so embedded `python3` scripts can execute
+    /// sandboxed `subprocess` calls inside the same WASI engine.
+    pub engine: Option<Weak<NanocellEngine>>,
+    /// Nesting depth counter for recursive `python3 -> subprocess -> python3` calls.
+    pub subprocess_depth: usize,
 }
 
 impl Default for ShellBridgeConfig {
@@ -59,6 +66,8 @@ impl Default for ShellBridgeConfig {
             ptc_handler: None,
             monty_memory_limit_bytes: None,
             quickjs_memory_limit_bytes: None,
+            engine: None,
+            subprocess_depth: 0,
         }
     }
 }
@@ -316,6 +325,21 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
     let mem_limit = cfg
         .monty_memory_limit_bytes
         .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES);
+    let subprocess_handler = cfg.engine.as_ref().map(|eng| {
+        make_engine_subprocess_handler(
+            eng.clone(),
+            Arc::clone(&inv.ctx.vfs),
+            Arc::clone(&inv.ctx.network_policy),
+            Some(Arc::clone(&inv.ctx.network_blocks)),
+            script_abort.flag(),
+            inv.ctx.deadline,
+            inv.ctx.max_output_bytes,
+            Some(cfg.clone()),
+            true,
+            true,
+            cfg.subprocess_depth,
+        )
+    });
 
     let res = exec_monty(
         source,
@@ -340,6 +364,7 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
             on_stdout_chunk: Some(stdout_cb),
             on_stderr_chunk: Some(stderr_cb),
             ptc_handler: cfg.ptc_handler.clone(),
+            subprocess_handler,
             abort_handle: Some(script_abort),
             allow_network: inv.ctx.network_policy.allow_network,
             network_policy: Some(Arc::clone(&inv.ctx.network_policy)),

@@ -10,7 +10,8 @@ nanocell-vfs.workspace = true
 nanocell-engine.workspace = true
 rquickjs = { version = "0.15", features = ["array-buffer", "loader"] }
 monty = "1.7.0"
-monty-types = "1.7.0"
+monty-types = { version = "1.7.0", features = ["tzdb-bundled"] }
+jiff.workspace = true
 ruff_python_ast = "0.0.21"
 ruff_python_parser = "0.0.21"
 ruff_text_size = "0.0.21"

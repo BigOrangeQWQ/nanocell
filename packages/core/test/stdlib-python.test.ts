@@ -465,4 +465,323 @@ with urllib.request.urlopen(base + "/ur") as resp:
       }
     }
   );
+
+  it(
+    'tests zoneinfo (bundled IANA tzdb + DST + session timezone), enum, argparse (incl. Bash python3 CLI), logging, tempfile, email, and http.client',
+    { timeout: 60_000 },
+    async () => {
+      const server = http.createServer((req, res) => {
+        if (req.url === '/redir') {
+          res.writeHead(302, { Location: '/target' }).end();
+          return;
+        }
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'X-Reply': 'ok' }).end(
+            JSON.stringify({ method: req.method, url: req.url, body, custom: req.headers['x-custom'] ?? '' })
+          );
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const port = (server.address() as { port: number }).port;
+
+      try {
+        await using cell = createNanocell({ os: false, timezone: 'Asia/Tokyo' });
+
+        // 1. zoneinfo + session timezone + enum + logging + tempfile + email + http.client
+        const pyRes = await cell.execPy(`
+import argparse
+import email
+import email.header
+import email.message
+import email.mime.multipart
+import email.mime.text
+import email.policy
+import email.utils
+import http
+import http.client
+import io
+import json
+import logging
+import logging.handlers
+import os
+import tempfile
+import time
+from datetime import datetime, timedelta
+from enum import Enum, IntEnum, IntFlag, StrEnum, auto, unique
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+
+# zoneinfo + session timezone (Asia/Tokyo)
+assert time.tzname[0] == "JST"
+ny = ZoneInfo("America/New_York")
+sh = ZoneInfo("Asia/Shanghai")
+assert ny is ZoneInfo("America/New_York")
+assert "Asia/Shanghai" in available_timezones()
+winter = datetime(2026, 1, 15, 12, 0, tzinfo=ny)
+summer = datetime(2026, 7, 15, 12, 0, tzinfo=ny)
+assert winter.isoformat() == "2026-01-15T12:00:00-05:00" and winter.tzname() == "EST"
+assert summer.isoformat() == "2026-07-15T12:00:00-04:00" and summer.tzname() == "EDT"
+assert summer.astimezone(sh).isoformat() == "2026-07-16T00:00:00+08:00"
+assert ny.dst(datetime(2026, 7, 15, 12, 0)) == timedelta(hours=1)
+assert ny.dst(datetime(2026, 1, 15, 12, 0)) == timedelta(0)
+assert datetime.now(sh).utcoffset() == timedelta(hours=8)
+
+# enum
+@unique
+class Role(StrEnum):
+    ADMIN = auto()
+    GUEST = auto()
+
+class Perm(IntFlag):
+    READ = 4
+    WRITE = 2
+    EXEC = 1
+
+assert Role.ADMIN == "admin" and Role["GUEST"] is Role.GUEST
+assert isinstance(Role.ADMIN, Role) and issubclass(Role, StrEnum)
+assert list(Perm.READ | Perm.EXEC) == [Perm.READ, Perm.EXEC]
+
+# logging (StreamHandler + FileHandler + RotatingFileHandler)
+buf = io.StringIO()
+lg = logging.getLogger("nanocell.test")
+lg.setLevel(logging.DEBUG)
+lg.propagate = False
+h = logging.StreamHandler(buf)
+h.setFormatter(logging.Formatter("%(levelname)s|%(name)s|%(message)s"))
+lg.addHandler(h)
+fh = logging.FileHandler("/work/app.log", mode="w")
+fh.setFormatter(logging.Formatter("%(levelname)s:%(message)s"))
+lg.addHandler(fh)
+lg.info("started %d", 1)
+fh.close()
+assert buf.getvalue() == "INFO|nanocell.test|started 1\\n"
+assert open("/work/app.log").read() == "INFO:started 1\\n"
+
+# tempfile
+with tempfile.NamedTemporaryFile(mode="w+", suffix=".json", delete=True) as tf:
+    tf_name = tf.name
+    tf.write('{"ok": true}')
+    tf.seek(0)
+    assert json.loads(tf.read()) == {"ok": True}
+    assert os.path.exists(tf_name)
+assert not os.path.exists(tf_name)
+
+with tempfile.TemporaryDirectory() as td:
+    p = os.path.join(td, "note.txt")
+    open(p, "w").write("hi")
+    assert os.path.isfile(p)
+assert not os.path.exists(td)
+
+# email
+m = email.message.EmailMessage()
+m["From"] = email.utils.formataddr(("Alice", "alice@example.com"))
+m["To"] = "bob@example.com"
+m["Subject"] = email.header.Header("通知 Alert", "utf-8").encode()
+m.set_content("plain body")
+m.add_alternative("<p>html body</p>", subtype="html")
+m.add_attachment(b"PDFDATA", maintype="application", subtype="pdf", filename="doc.pdf")
+parsed = email.message_from_string(m.as_string(), policy=email.policy.default)
+assert str(email.header.make_header(email.header.decode_header(parsed["Subject"]))) == "通知 Alert"
+assert parsed.get_body(preferencelist=("html",)).get_content().strip() == "<p>html body</p>"
+atts = list(parsed.iter_attachments())
+assert len(atts) == 1 and atts[0].get_filename() == "doc.pdf" and atts[0].get_payload(decode=True) == b"PDFDATA"
+
+# http & http.client
+assert http.HTTPStatus.CREATED == 201 and http.HTTPStatus.CREATED.phrase == "Created"
+conn = http.client.HTTPConnection("127.0.0.1", ${port})
+conn.request("POST", "/api/items", body=b'{"x":7}', headers={"X-Custom": "nanocell"})
+resp = conn.getresponse()
+assert resp.status == 200 and resp.getheader("X-Reply") == "ok"
+payload = json.loads(resp.read().decode("utf-8"))
+assert payload["method"] == "POST" and payload["custom"] == "nanocell" and json.loads(payload["body"]) == {"x": 7}
+
+conn.request("GET", "/redir")
+redir = conn.getresponse()
+assert redir.status == 302 and redir.getheader("Location") == "/target"
+conn.close()
+
+"ok"
+`);
+        expect(pyRes.exitCode, pyRes.error ?? pyRes.stderr).toBe(0);
+        expect(pyRes.value).toBe('ok');
+
+        // 2. Bash `python3 cli.py ...` with argparse reading real argv + --help exit 0 + error exit 2
+        await cell.seedFiles({
+          '/work/cli.py': `import argparse, json
+p = argparse.ArgumentParser(prog="cli")
+p.add_argument("-v", "--verbose", action="count", default=0)
+p.add_argument("--name", required=True)
+p.add_argument("items", nargs="+")
+args = p.parse_args()
+print(json.dumps({"v": args.verbose, "name": args.name, "items": args.items}))
+`,
+        });
+
+        const cliOk = await cell.exec('python3 /work/cli.py -vv --name alice one two', {
+          runtime: 'bash',
+        });
+        expect(cliOk.exitCode, cliOk.stderr).toBe(0);
+        expect(JSON.parse(cliOk.stdout.trim())).toEqual({
+          v: 2,
+          name: 'alice',
+          items: ['one', 'two'],
+        });
+
+        const cliHelp = await cell.exec('python3 /work/cli.py --help', { runtime: 'bash' });
+        expect(cliHelp.exitCode, cliHelp.stderr).toBe(0);
+        expect(cliHelp.stdout).toContain('usage: cli');
+        expect(cliHelp.stdout).toContain('--name');
+
+        const cliErr = await cell.exec('python3 /work/cli.py one', { runtime: 'bash' });
+        expect(cliErr.exitCode).toBe(2);
+        expect(cliErr.stderr).toContain('--name');
+
+        // 3. http.client respects allowNetwork: false
+        const blockedHttpClient = await cell.execPy(
+          `import http.client\nc = http.client.HTTPConnection("127.0.0.1", ${port})\nc.request("GET", "/")\nc.getresponse()`,
+          { allowNetwork: false }
+        );
+        expect(blockedHttpClient.exitCode).toBe(1);
+
+        // 4. Sandboxed subprocess (execPy -> WASI Bash/tools/nested python3 & Bash python3 -> subprocess)
+        const subRes = await cell.execPy(`
+import os, subprocess
+
+os.makedirs("/work/sub", exist_ok=True)
+r = subprocess.run(
+    ["sh", "-c", "printf '%s|%s' \\"$PWD\\" \\"$TAG\\""],
+    cwd="/work/sub",
+    env={"TAG": "v3"},
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert r.stdout == "/work/sub|v3"
+
+# shell=True + input + stderr=STDOUT
+r2 = subprocess.run(
+    "tr a-z A-Z; echo warn >&2",
+    input="hello\\n",
+    shell=True,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+assert "HELLO" in r2.stdout and "warn" in r2.stdout
+
+# Popen + binary communicate
+with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+    out, _ = p.communicate(b"\\x00abc\\xff")
+    assert p.returncode == 0 and out == b"\\x00abc\\xff"
+
+# Nested python3 shares VFS
+r3 = subprocess.check_output(
+    ["python3", "-c", "open('/work/sub_child.txt','w').write('yes'); print('ok')"],
+    text=True,
+)
+assert r3.strip() == "ok" and open("/work/sub_child.txt").read() == "yes"
+
+# Missing command -> FileNotFoundError
+missing = False
+try:
+    subprocess.run(["no_such_sandbox_cmd_999"])
+except FileNotFoundError:
+    missing = True
+assert missing
+
+# Timeout -> TimeoutExpired
+timed = False
+try:
+    subprocess.run(["sleep", "5"], timeout=0.1)
+except subprocess.TimeoutExpired:
+    timed = True
+assert timed
+
+"ok"
+`);
+        expect(subRes.exitCode, subRes.error ?? subRes.stderr).toBe(0);
+        expect(subRes.value).toBe('ok');
+
+        // 5. Bash python3 -> subprocess works too!
+        const bashSub = await cell.exec(
+          `python3 -c 'import subprocess; print(subprocess.check_output(["echo", "from-bash-py"], text=True).strip())'`,
+          { runtime: 'bash' }
+        );
+        expect(bashSub.exitCode, bashSub.stderr).toBe(0);
+        expect(bashSub.stdout.trim()).toBe('from-bash-py');
+
+        // 6. Edge-case parity checks across optimized stdlib modules
+        const optRes = await cell.execPy(`
+import argparse, email, email.header, email.message, email.policy, http.client, io, logging, os, subprocess, tempfile
+from datetime import datetime as DT
+from enum import Enum
+from zoneinfo import ZoneInfo
+
+# Aliased datetime + ZoneInfo
+assert DT(2026, 7, 1, 12, 0, tzinfo=ZoneInfo("America/New_York")).isoformat() == "2026-07-01T12:00:00-04:00"
+
+# Enum bool/int separation
+class M(Enum):
+    A = 1
+    B = True
+assert M(1) is M.A and M(True) is M.B
+
+# argparse greedy nargs='+' before required positional + str default conversion
+p = argparse.ArgumentParser(prog="cp")
+p.add_argument("--port", type=int, default="9000")
+p.add_argument("srcs", nargs="+")
+p.add_argument("dst")
+ns = p.parse_args(["a", "b", "out"])
+assert ns.port == 9000 and ns.srcs == ["a", "b"] and ns.dst == "out"
+
+# logging.exception does not append literal "True"
+lb = io.StringIO()
+lg = logging.getLogger("e2e.opt")
+lg.setLevel(logging.DEBUG)
+lg.propagate = False
+lh = logging.StreamHandler(lb)
+lh.setFormatter(logging.Formatter("%(levelname)s:%(message)s"))
+lg.addHandler(lh)
+lg.exception("oops")
+assert lb.getvalue() == "ERROR:oops\\n"
+
+# email multipart/mixed wrapping multipart/alternative + iso-8859-1 header
+em = email.message.EmailMessage()
+em.set_content("plain")
+em.add_alternative("<b>html</b>", subtype="html")
+em.add_attachment(b"DATA", maintype="application", subtype="octet-stream", filename="x.bin")
+assert em.get_content_type() == "multipart/mixed"
+assert list(em.iter_parts())[0].get_content_type() == "multipart/alternative"
+assert str(email.header.make_header(email.header.decode_header("=?iso-8859-1?Q?caf=E9?="))) == "café"
+
+# http.client native open() file handle upload
+open("/work/up.txt", "wb").write(b"upload-bytes")
+c = http.client.HTTPConnection("127.0.0.1", ${port})
+with open("/work/up.txt", "rb") as uf:
+    c.request("POST", "/up", body=uf)
+r = c.getresponse()
+assert r.status == 200 and '"body":"upload-bytes"' in r.read().decode("utf-8").replace(" ", "")
+c.close()
+
+# subprocess Popen pipe streaming + native open() stdin
+ps = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+ps.stdin.write("piped-ok")
+ps.stdin.close()
+assert ps.stdout.read() == "piped-ok" and ps.wait() == 0
+
+with open("/work/up.txt", "rb") as inf:
+    rfh = subprocess.run(["cat"], stdin=inf, capture_output=True, check=True)
+assert rfh.stdout == b"upload-bytes"
+
+"ok"
+`);
+        expect(optRes.exitCode, optRes.error ?? optRes.stderr).toBe(0);
+        expect(optRes.value).toBe('ok');
+      } finally {
+        server.close();
+      }
+    }
+  );
 });

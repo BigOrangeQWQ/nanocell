@@ -724,3 +724,722 @@ ba.decode("utf-8")
     );
     assert_eq!(res.value_json.as_deref(), Some("\"你好\""));
 }
+
+#[tokio::test]
+async fn monty_supports_zoneinfo_and_tz_env_policy() {
+    let (_, vfs) = make_script_vfs();
+    let mut env = BTreeMap::new();
+    env.insert("TZ".to_string(), "Asia/Tokyo".to_string());
+
+    let res = exec_monty(
+        r#"
+import time
+from datetime import datetime, date, time as dt_time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+
+# 1. Session TZ=Asia/Tokyo wired into Monty OsPolicy
+local_dt = datetime.fromtimestamp(1766392200)  # 2025-12-22T08:30:00Z -> 17:30:00 JST
+assert (local_dt.year, local_dt.month, local_dt.day, local_dt.hour, local_dt.minute) == (2025, 12, 22, 17, 30)
+assert time.tzname[0] == "JST"
+
+# 2. ZoneInfo caching, key, repr, str, available_timezones
+ny = ZoneInfo("America/New_York")
+assert ny is ZoneInfo("America/New_York")
+assert ZoneInfo.no_cache("America/New_York") is not ny
+assert ny.key == "America/New_York"
+assert str(ny) == "America/New_York"
+assert repr(ny) == "zoneinfo.ZoneInfo(key='America/New_York')"
+avail = available_timezones()
+assert "Asia/Shanghai" in avail and "America/New_York" in avail and "UTC" in avail
+
+# 3. DST transitions (winter EST -5h vs summer EDT -4h)
+winter = datetime(2026, 1, 15, 12, 0, tzinfo=ny)
+summer = datetime(2026, 7, 15, 12, 0, tzinfo=ny)
+assert isinstance(winter, datetime)
+assert winter.isoformat() == "2026-01-15T12:00:00-05:00"
+assert summer.isoformat() == "2026-07-15T12:00:00-04:00"
+assert winter.tzname() == "EST"
+assert summer.tzname() == "EDT"
+assert ny.dst(datetime(2026, 1, 15, 12, 0)) == timedelta(0)
+assert ny.dst(datetime(2026, 7, 15, 12, 0)) == timedelta(hours=1)
+assert ny.utcoffset(datetime(2026, 7, 15, 12, 0)) == timedelta(hours=-4)
+
+# 4. astimezone, fromtimestamp, combine, replace, now
+tokyo_from_summer = summer.astimezone(ZoneInfo("Asia/Tokyo"))
+assert tokyo_from_summer.isoformat() == "2026-07-16T01:00:00+09:00"
+ts_ny = datetime.fromtimestamp(1766392200, tz=ny)
+assert ts_ny.isoformat() == "2025-12-22T03:30:00-05:00"
+comb = datetime.combine(date(2026, 7, 15), dt_time(12, 0), tzinfo=ny)
+assert comb.isoformat() == "2026-07-15T12:00:00-04:00"
+rep = datetime(2026, 7, 15, 12, 0).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+assert rep.isoformat() == "2026-07-15T12:00:00+08:00"
+now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+assert now_sh.utcoffset() == timedelta(hours=8)
+
+# 5. Errors: missing key -> ZoneInfoNotFoundError, path traversal -> ValueError
+missing_err = False
+try:
+    ZoneInfo("Mars/Olympus_Mons")
+except ZoneInfoNotFoundError:
+    missing_err = True
+assert missing_err
+
+traversal_err = False
+try:
+    ZoneInfo("../UTC")
+except ValueError:
+    traversal_err = True
+assert traversal_err
+
+"ok"
+"#
+        .to_string(),
+        Arc::clone(&vfs),
+        MontyExecOptions {
+            env,
+            ..MontyExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res.exit_code, 0,
+        "stderr: {} error: {:?}",
+        res.stderr, res.error
+    );
+    assert_eq!(res.value_json.as_deref(), Some("\"ok\""));
+}
+
+#[tokio::test]
+async fn monty_supports_enum_argparse_logging_tempfile_email_and_http_client() {
+    let (_, vfs) = make_script_vfs();
+    let (base_url, server_handle) = spawn_test_http_server().await;
+    let port: u16 = base_url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let code = format!(
+        r#"
+import argparse
+import email
+import email.header
+import email.message
+import email.mime.application
+import email.mime.multipart
+import email.mime.text
+import email.policy
+import email.utils
+import http
+import http.client
+import io
+import json
+import logging
+import logging.handlers
+import os
+import tempfile
+from enum import Enum, Flag, IntEnum, IntFlag, StrEnum, auto, unique
+
+# 1. enum: Enum, IntEnum, StrEnum, Flag, IntFlag, auto, aliases, unique, functional API
+class Color(Enum):
+    RED = 1
+    GREEN = 2
+    BLUE = 3
+    CRIMSON = 1
+
+    def label(self):
+        return f"{{self.name}}={{self.value}}"
+
+assert Color.RED.name == "RED" and Color.RED.value == 1
+assert Color.CRIMSON is Color.RED
+assert Color(2) is Color.GREEN
+assert Color["BLUE"] is Color.BLUE
+assert list(Color) == [Color.RED, Color.GREEN, Color.BLUE]
+assert Color.RED in Color
+assert isinstance(Color.RED, Color) and isinstance(Color.RED, Enum)
+assert issubclass(Color, Enum)
+assert Color.RED.label() == "RED=1"
+assert len(Color.__members__) == 4
+
+class Code(IntEnum):
+    OK = 200
+    NOT_FOUND = 404
+
+assert Code.OK == 200 and Code.OK + 1 == 201 and int(Code.OK) < int(Code.NOT_FOUND)
+
+class Mode(StrEnum):
+    READ = auto()
+    WRITE = auto()
+
+assert Mode.READ == "read" and Mode.WRITE.upper() == "WRITE"
+
+class Perm(IntFlag):
+    R = auto()
+    W = auto()
+    X = auto()
+
+rw = Perm.R | Perm.W
+assert rw == 3 and Perm.R in rw and Perm.X not in rw
+assert list(rw) == [Perm.R, Perm.W]
+
+dup_err = False
+try:
+    @unique
+    class Bad(Enum):
+        A = 1
+        B = 1
+except ValueError:
+    dup_err = True
+assert dup_err
+
+Animal = Enum("Animal", ["ANT", "BEE", "CAT"])
+assert Animal.BEE.value == 2 and list(Animal) == [Animal.ANT, Animal.BEE, Animal.CAT]
+
+# 2. argparse: flags, short bundles, subparsers, choices, mutex groups, BooleanOptionalAction, default argv
+parser = argparse.ArgumentParser(prog="tool", exit_on_error=False)
+parser.add_argument("-v", "--verbose", action="count", default=0)
+parser.add_argument("--color", action=argparse.BooleanOptionalAction, default=True)
+parser.add_argument("-n", "--num", type=int, default=1)
+parser.add_argument("--tag", action="append", default=[])
+sub = parser.add_subparsers(dest="cmd", required=True)
+run_p = sub.add_parser("run", aliases=["r"])
+run_p.add_argument("target")
+run_p.add_argument("--mode", choices=["fast", "safe"], default="safe")
+
+ns = parser.parse_args(["-vv", "--no-color", "-n42", "--tag", "a", "--tag=b", "run", "app.py", "--mode", "fast"])
+assert ns.verbose == 2 and ns.color is False and ns.num == 42
+assert ns.tag == ["a", "b"] and ns.cmd == "run" and ns.target == "app.py" and ns.mode == "fast"
+
+# Default argv from host opts.argv
+p_argv = argparse.ArgumentParser(exit_on_error=False)
+p_argv.add_argument("--who")
+p_argv.add_argument("item")
+ns_argv = p_argv.parse_args()
+assert ns_argv.who == "nanocell" and ns_argv.item == "hello"
+
+# 3. logging: hierarchy, levels, format styles (%, {{}}, $), StreamHandler, FileHandler, MemoryHandler, LoggerAdapter
+log_buf = io.StringIO()
+logger = logging.getLogger("app.worker")
+logger.setLevel(logging.DEBUG)
+logger.propagate = False
+sh = logging.StreamHandler(log_buf)
+sh.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+logger.addHandler(sh)
+logger.info("hello %s %d", "world", 7)
+assert log_buf.getvalue() == "INFO:app.worker:hello world 7\n"
+
+brace_buf = io.StringIO()
+bh = logging.StreamHandler(brace_buf)
+bh.setFormatter(logging.Formatter("{{levelname}} [{{req_id}}] {{message}}", style="{{"))
+adapter_logger = logging.getLogger("app.api")
+adapter_logger.setLevel(logging.INFO)
+adapter_logger.propagate = False
+adapter_logger.addHandler(bh)
+adapter = logging.LoggerAdapter(adapter_logger, {{"req_id": "r-99"}})
+adapter.warning("slow query")
+assert brace_buf.getvalue() == "WARNING [r-99] slow query\n"
+
+# 4. tempfile: NamedTemporaryFile, TemporaryDirectory, SpooledTemporaryFile, mkdtemp
+with tempfile.NamedTemporaryFile(mode="w+", prefix="nc_", suffix=".txt", delete=True) as tf:
+    tf_path = tf.name
+    assert os.path.exists(tf_path)
+    tf.write("temp-data")
+    tf.seek(0)
+    assert tf.read() == "temp-data"
+assert not os.path.exists(tf_path)
+
+with tempfile.TemporaryDirectory(prefix="ncdir_") as td:
+    assert os.path.isdir(td)
+    nested = os.path.join(td, "sub", "f.txt")
+    os.makedirs(os.path.dirname(nested))
+    with open(nested, "w") as f:
+        f.write("nested")
+    assert os.path.isfile(nested)
+assert not os.path.exists(td)
+
+with tempfile.SpooledTemporaryFile(max_size=4, mode="w+") as sf:
+    sf.write("abcdefgh")
+    assert sf._rolled is True
+    sf.seek(0)
+    assert sf.read() == "abcdefgh"
+
+# 5. email: EmailMessage, multipart/alternative + attachment, round-trip parsing, RFC 2047 header, RFC 2822 utils
+msg = email.message.EmailMessage()
+msg["From"] = email.utils.formataddr(("Alice", "alice@example.com"))
+msg["To"] = "bob@example.com"
+msg["Subject"] = email.header.Header("测试邮件 Subject", "utf-8").encode()
+msg.set_content("Hello plain text")
+msg.add_alternative("<b>Hello HTML</b>", subtype="html")
+msg.add_attachment(b"\x01\x02\x03\x04", maintype="application", subtype="octet-stream", filename="data.bin")
+
+raw_eml = msg.as_string()
+parsed = email.message_from_string(raw_eml, policy=email.policy.default)
+assert parsed.is_multipart()
+assert email.utils.parseaddr(parsed["From"]) == ("Alice", "alice@example.com")
+decoded_subj = str(email.header.make_header(email.header.decode_header(parsed["Subject"])))
+assert decoded_subj == "测试邮件 Subject"
+body_html = parsed.get_body(preferencelist=("html", "plain"))
+assert body_html.get_content().strip() == "<b>Hello HTML</b>"
+attachments = list(parsed.iter_attachments())
+assert len(attachments) == 1
+assert attachments[0].get_filename() == "data.bin"
+assert attachments[0].get_payload(decode=True) == b"\x01\x02\x03\x04"
+
+rfc_dt = email.utils.parsedate_to_datetime("Mon, 22 Dec 2025 08:30:00 +0000")
+assert (rfc_dt.year, rfc_dt.month, rfc_dt.day, rfc_dt.hour, rfc_dt.minute) == (2025, 12, 22, 8, 30)
+
+# 6. http & http.client: HTTPStatus, HTTPConnection GET/POST/302 (no auto-redirect!)
+assert http.HTTPStatus.OK == 200 and http.HTTPStatus.OK.phrase == "OK"
+assert http.HTTPStatus.NOT_FOUND.is_client_error is True
+assert http.client.OK == 200 and http.client.responses[404] == "Not Found"
+
+conn = http.client.HTTPConnection("127.0.0.1", {port})
+conn.request("POST", "/echo", body=b'{{"hi": 1}}', headers={{"X-Agent": "http-client"}})
+r = conn.getresponse()
+assert r.status == 200
+data = json.loads(r.read().decode("utf-8"))
+assert data["method"] == "POST" and data["agent"] == "http-client" and json.loads(data["body"]) == {{"hi": 1}}
+
+conn.request("GET", "/redirect")
+r_redir = conn.getresponse()
+assert r_redir.status == 302
+assert r_redir.getheader("Location") == "/after-redir"
+conn.close()
+
+"ok"
+"#
+    );
+
+    let res = exec_monty(
+        code,
+        Arc::clone(&vfs),
+        MontyExecOptions {
+            argv: vec![
+                "cli.py".to_string(),
+                "--who".to_string(),
+                "nanocell".to_string(),
+                "hello".to_string(),
+            ],
+            allow_network: true,
+            ..MontyExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res.exit_code, 0,
+        "stderr: {} error: {:?}",
+        res.stderr, res.error
+    );
+    assert_eq!(res.value_json.as_deref(), Some("\"ok\""));
+
+    // 7. SystemExit(0) & SystemExit(2) via argparse --help and error()
+    let help_res = exec_monty(
+        "import argparse\np = argparse.ArgumentParser(prog='demo')\np.add_argument('--foo', help='foo opt')\np.parse_args(['--help'])".to_string(),
+        Arc::clone(&vfs),
+        MontyExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(help_res.exit_code, 0, "stderr: {}", help_res.stderr);
+    assert!(help_res.stdout.contains("usage: demo"));
+    assert!(help_res.stdout.contains("--foo"));
+    assert!(help_res.error.is_none());
+
+    let err_res = exec_monty(
+        "import argparse\np = argparse.ArgumentParser(prog='demo')\np.add_argument('--req', required=True)\np.parse_args([])".to_string(),
+        Arc::clone(&vfs),
+        MontyExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(err_res.exit_code, 2);
+    assert!(err_res.stderr.contains("--req"));
+    assert!(err_res.error.is_none());
+
+    server_handle.abort();
+}
+
+#[test]
+fn monty_supports_sandboxed_subprocess_via_session() {
+    use std::path::PathBuf;
+
+    use crate::session::NanocellRuntime;
+    use crate::session::types::{ExecRuntime, RuntimeConfig, SessionConfig, SessionExecRequest};
+
+    let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("toolbox")
+        .join("wasm");
+    if !wasm_dir.join("brush.wasm").exists() {
+        return;
+    }
+
+    let rt = NanocellRuntime::new(RuntimeConfig {
+        wasm_dir: Some(wasm_dir),
+        aot_cache: false,
+        ..RuntimeConfig::default()
+    })
+    .expect("NanocellRuntime::new");
+    let sess = rt
+        .create_session(SessionConfig::default())
+        .expect("create_session");
+
+    let res = rt
+        .block_on(sess.exec(SessionExecRequest {
+            code: r#"
+import subprocess, os
+
+# 1. subprocess.run with list args + capture_output + text=True + env + cwd
+os.makedirs("/work/sub_dir", exist_ok=True)
+r1 = subprocess.run(
+    ["sh", "-c", "printf '%s:%s' \"$PWD\" \"$MY_VAR\""],
+    cwd="/work/sub_dir",
+    env={"MY_VAR": "nanocell"},
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert r1.returncode == 0
+assert r1.stdout == "/work/sub_dir:nanocell"
+
+# 2. stdin input pipe + shell=True + stderr=STDOUT
+r2 = subprocess.run(
+    "cat; echo err-line >&2",
+    input="from-stdin\n",
+    shell=True,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+assert r2.returncode == 0
+assert "from-stdin" in r2.stdout and "err-line" in r2.stdout
+
+# 3. check_output + check=True raising CalledProcessError + getstatusoutput
+out = subprocess.check_output(["echo", "hello world"], text=True)
+assert out.strip() == "hello world"
+rc, text = subprocess.getstatusoutput("echo ok && exit 0")
+assert rc == 0 and text == "ok"
+
+failed = False
+try:
+    subprocess.run(["sh", "-c", "exit 7"], check=True)
+except subprocess.CalledProcessError:
+    failed = True
+assert failed
+
+# 4. Popen + communicate with binary stdin/stdout
+with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+    b_out, _ = p.communicate(b"\x00\x01hello\xff")
+    assert p.returncode == 0
+    assert b_out == b"\x00\x01hello\xff"
+
+# 5. Missing command with shell=False raises FileNotFoundError
+not_found = False
+try:
+    subprocess.run(["definitely_nonexistent_cmd_xyz_123"])
+except FileNotFoundError:
+    not_found = True
+assert not_found
+
+# 6. Nested python3 inside subprocess shares the same VFS
+r_py = subprocess.run(
+    ["python3", "-c", "import os; open('/work/from_child.txt', 'w').write('nested-ok'); print('py-child')"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert r_py.stdout.strip() == "py-child"
+assert open("/work/from_child.txt").read() == "nested-ok"
+
+# 7. TimeoutExpired on slow command
+timed_out = False
+try:
+    subprocess.run(["sleep", "5"], timeout=0.1)
+except subprocess.TimeoutExpired:
+    timed_out = True
+assert timed_out
+
+# 8. Classic Popen pipe streaming (stdin.write -> stdin.close -> stdout.read)
+p_stream = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+p_stream.stdin.write("streamed-line\n")
+p_stream.stdin.close()
+assert p_stream.stdout.read() == "streamed-line\n"
+assert p_stream.wait() == 0
+
+# 9. Native open() file handle passed as stdin=
+open("/work/sub_in.txt", "w").write("from-file-handle")
+with open("/work/sub_in.txt", "r") as fh_in:
+    r_fh = subprocess.run(["cat"], stdin=fh_in, capture_output=True, text=True, check=True)
+assert r_fh.stdout == "from-file-handle"
+
+# 10. shell=True with list args forwards positional parameters ($0, $1, $2)
+r_pos = subprocess.run(
+    ["printf '%s|%s' \"$1\" \"$2\"", "arg0", "first", "second"],
+    shell=True,
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert r_pos.stdout == "first|second"
+
+# 11. Embedded NUL byte in args/cwd/env raises ValueError
+nul_err = False
+try:
+    subprocess.run(["echo", "bad\x00arg"])
+except ValueError:
+    nul_err = True
+assert nul_err
+
+"ok"
+"#
+            .to_string(),
+            runtime: ExecRuntime::Py,
+            ..SessionExecRequest::default()
+        }, Vec::new(), None))
+        .expect("session exec py subprocess");
+
+    assert_eq!(
+        res.exit_code, 0,
+        "stderr: {} error: {:?}",
+        res.stderr, res.error
+    );
+    assert_eq!(res.value_json.as_deref(), Some("\"ok\""));
+}
+
+#[tokio::test]
+async fn monty_stdlib_optimization_edge_cases() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_handle = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Verify polyfill skips unnecessary zoneinfo injection when only timezone.utc is used
+    let non_zi = inject_monty_builtin_polyfills(
+        "from datetime import datetime, timezone\nx = datetime(2026, 1, 1, tzinfo=timezone.utc)\n",
+        Some("main.py"),
+    );
+    assert!(!non_zi.contains("_nc_zi_call"));
+
+    // Verify polyfill handles single-line inline `if True: class X(Enum):` cleanly without syntax error
+    let inline_enum = inject_monty_builtin_polyfills(
+        "from enum import Enum\nif True: class Inline(Enum): pass\n",
+        Some("main.py"),
+    );
+    assert!(!inline_enum.contains("@_nc_enum_class"));
+
+    let (_, vfs) = make_script_vfs();
+    let code = format!(
+        r#"
+import argparse
+import email
+import email.header
+import email.message
+import email.policy
+import http.client
+import io
+import logging
+import logging.handlers
+import os
+import tempfile
+from datetime import datetime as DT
+from enum import Enum, StrEnum, auto
+from zoneinfo import ZoneInfo
+
+# 1. Aliased datetime import + ZoneInfo subclass cache isolation + oversized TZif cap
+ny = ZoneInfo("America/New_York")
+d_alias = DT(2026, 7, 1, 12, 0, tzinfo=ny)
+assert d_alias.isoformat() == "2026-07-01T12:00:00-04:00"
+
+class CustomZI(ZoneInfo):
+    pass
+
+z_base = ZoneInfo("UTC")
+z_sub = CustomZI("UTC")
+assert isinstance(z_sub, CustomZI) and z_sub is not z_base
+assert CustomZI("UTC") is z_sub
+ZoneInfo.clear_cache(["UTC"])
+assert ZoneInfo("UTC") is not z_base
+
+oversized_rejected = False
+try:
+    ZoneInfo.from_file(io.BytesIO(b"TZif2" + b"\x00" * (300 * 1024)))
+except ValueError:
+    oversized_rejected = True
+assert oversized_rejected
+
+# 2. Enum: bool/int non-aliasing, cannot extend populated Enum, expanded StrEnum methods
+class Mixed(Enum):
+    A = 1
+    B = True
+
+assert Mixed(1) is Mixed.A and Mixed(True) is Mixed.B and Mixed.A is not Mixed.B
+
+extend_failed = False
+try:
+    class BadSub(Mixed):
+        C = 2
+except TypeError:
+    extend_failed = True
+assert extend_failed
+
+class Tag(StrEnum):
+    ALPHA_ONE = auto()
+
+assert Tag.ALPHA_ONE[0] == "a"
+assert Tag.ALPHA_ONE.title() == "Alpha_One"
+assert Tag.ALPHA_ONE.removeprefix("alpha_") == "one"
+assert Tag.ALPHA_ONE.find("_") == 5
+
+# 3. argparse: greedy nargs='+'/'*' before required positional, str default type conversion, subparser set_defaults precedence, custom prefix_chars
+p_cp = argparse.ArgumentParser(prog="cp")
+p_cp.add_argument("sources", nargs="+")
+p_cp.add_argument("dest")
+ns_cp = p_cp.parse_args(["a.txt", "b.txt", "out/"])
+assert ns_cp.sources == ["a.txt", "b.txt"] and ns_cp.dest == "out/"
+
+p_star = argparse.ArgumentParser(prog="star")
+p_star.add_argument("sources", nargs="*")
+p_star.add_argument("dest")
+ns_star = p_star.parse_args(["only_dest"])
+assert ns_star.sources == [] and ns_star.dest == "only_dest"
+
+p_def = argparse.ArgumentParser(prog="def")
+p_def.add_argument("--port", type=int, default="8080")
+assert p_def.parse_args([]).port == 8080
+
+p_sub = argparse.ArgumentParser(prog="app")
+p_sub.set_defaults(handler="parent")
+sp = p_sub.add_subparsers(dest="cmd")
+s_run = sp.add_parser("run")
+s_run.set_defaults(handler="sub_run")
+ns_sub = p_sub.parse_args(["run"])
+assert ns_sub.cmd == "run" and ns_sub.handler == "sub_run"
+
+p_plus = argparse.ArgumentParser(prog="plus", prefix_chars="+")
+p_plus.add_argument("+v", action="store_true")
+p_plus.add_argument("item")
+ns_plus = p_plus.parse_args(["+v", "++", "+literal"])
+assert ns_plus.v is True and ns_plus.item == "+literal"
+
+# 4. logging: exception() must NOT append 'True', native FileHandler flush/close, TimedRotatingFileHandler
+buf = io.StringIO()
+lg = logging.getLogger("opt.test")
+lg.setLevel(logging.DEBUG)
+lg.propagate = False
+sh = logging.StreamHandler(buf)
+sh.setFormatter(logging.Formatter("%(levelname)s:%(message)s"))
+lg.addHandler(sh)
+lg.exception("boom")
+lg.error("with_exc", exc_info=ValueError("bad"))
+assert buf.getvalue() == "ERROR:boom\nERROR:with_exc\nValueError: bad\n"
+
+os.makedirs("/work/rot", exist_ok=True)
+trh = logging.handlers.TimedRotatingFileHandler("/work/rot/t.log", when="S", interval=1, backupCount=1)
+trh.setFormatter(logging.Formatter("%(message)s"))
+tlg = logging.getLogger("opt.timed")
+tlg.setLevel(logging.INFO)
+tlg.propagate = False
+tlg.addHandler(trh)
+tlg.info("first")
+trh.rolloverAt = 0
+tlg.info("second")
+trh.close()
+assert trh.stream is None
+assert open("/work/rot/t.log").read() == "second\n"
+rot_files = [f for f in os.listdir("/work/rot") if f.startswith("t.log.")]
+assert len(rot_files) == 1
+
+# 5. tempfile: delete_on_close=False, writelines + flush, native write-only flush
+with tempfile.NamedTemporaryFile(mode="w+", delete=True, delete_on_close=False) as tf:
+    tf_path = tf.name
+    tf.writelines(["line1\n", "line2\n"])
+    tf.flush()
+    tf.close()
+    assert os.path.exists(tf_path)
+    assert open(tf_path).read() == "line1\nline2\n"
+assert not os.path.exists(tf_path)
+
+with tempfile.NamedTemporaryFile(mode="w", delete=True) as tf2:
+    tf2.write("native-ok")
+    tf2.flush()
+
+# 6. email: 8bit Unicode get_payload(decode=True), multipart/mixed -> multipart/alternative nesting,
+#    set_content idempotency, iso-8859-1 RFC 2047 header, trailing LWSP boundary
+u_msg = email.message.Message()
+u_msg["Content-Type"] = 'text/plain; charset="utf-8"'
+u_msg["Content-Transfer-Encoding"] = "8bit"
+u_msg.set_payload("你好世界")
+assert u_msg.get_payload(decode=True) == "你好世界".encode("utf-8")
+
+em = email.message.EmailMessage()
+em.set_content("initial")
+em.set_content("plain v2")
+assert len(em.get_all("Content-Type")) == 1
+em.add_alternative("<p>html v2</p>", subtype="html")
+assert em.get_content_type() == "multipart/alternative"
+em.add_attachment(b"PDF", maintype="application", subtype="pdf", filename="a.pdf")
+assert em.get_content_type() == "multipart/mixed"
+top_parts = list(em.iter_parts())
+assert len(top_parts) == 2
+assert top_parts[0].get_content_type() == "multipart/alternative"
+assert top_parts[1].get_content_type() == "application/pdf"
+
+assert str(email.header.make_header(email.header.decode_header("=?iso-8859-1?Q?caf=E9?="))) == "café"
+
+raw_lwsp = 'Content-Type: multipart/mixed; boundary="B"\n\n--B   \nContent-Type: text/plain\n\nhi\n--B--  \n'
+parsed_lwsp = email.message_from_string(raw_lwsp, policy=email.policy.default)
+assert parsed_lwsp.is_multipart() and len(list(parsed_lwsp.iter_parts())) == 1
+
+# 7. http.client: native open() file handle as request body
+with open("/work/http_body.bin", "wb") as bf:
+    bf.write(b"file-body-payload")
+conn = http.client.HTTPConnection("127.0.0.1", {port})
+with open("/work/http_body.bin", "rb") as rf:
+    conn.request("POST", "/upload", body=rf)
+resp = conn.getresponse()
+assert resp.status == 200 and resp.read() == b"file-body-payload"
+conn.close()
+
+"ok"
+"#
+    );
+
+    let res = exec_monty(
+        code,
+        Arc::clone(&vfs),
+        MontyExecOptions {
+            allow_network: true,
+            ..MontyExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res.exit_code, 0,
+        "stderr: {} error: {:?}",
+        res.stderr, res.error
+    );
+    assert_eq!(res.value_json.as_deref(), Some("\"ok\""));
+
+    server_handle.abort();
+}

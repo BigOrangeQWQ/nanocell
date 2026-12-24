@@ -10,6 +10,8 @@ pub mod in_process;
 pub mod monty;
 pub mod mount;
 pub mod ptc;
+pub mod py_subprocess;
+pub mod py_zoneinfo;
 pub mod quickjs;
 pub mod session;
 pub mod shell_bridge;
@@ -33,6 +35,10 @@ pub use in_process::{
 pub use monty::{
     DEFAULT_MONTY_MAX_OUTPUT_BYTES, DEFAULT_MONTY_MAX_RECURSION_DEPTH,
     DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions, MontyExecResult, exec_monty,
+};
+pub use py_subprocess::{
+    DEFAULT_MAX_SUBPROCESS_DEPTH, SubprocessFuture, SubprocessHandler, SubprocessRequest,
+    SubprocessResponse, make_engine_subprocess_handler,
 };
 pub use mount::{HostMountMode, MountInfo, MountSpec, OverlayCommitOptions, SessionMounts};
 pub use nanocell_engine::{
