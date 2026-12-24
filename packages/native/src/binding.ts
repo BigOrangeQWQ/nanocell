@@ -125,6 +125,8 @@ export interface JsEngineOptions {
   aotCacheDir?: string;
   epochTickMs?: number;
   defaultMemoryLimitBytes?: number;
+  /** Shared elastic memory pool ceiling across all concurrent WASI stores (default 512 MiB). */
+  totalMemoryLimitBytes?: number;
   poolingAllocator?: boolean;
   /** Toolbox `.wasm` components to skip, e.g. `["git", "curl"]`. `brush` is always loaded. */
   disabledWasm?: string[];

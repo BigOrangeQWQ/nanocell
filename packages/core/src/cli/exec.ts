@@ -136,6 +136,7 @@ export async function handleExecSubcommand(
       stdin: stdinData,
       timeoutMs: effectiveTimeoutMs,
       signal: ac.signal,
+      memoryLimitBytes: effectiveMemMiB ? effectiveMemMiB * 1024 * 1024 : undefined,
       atomic: parsed.atomic,
       rollbackOnNonZeroExit: parsed.atomic,
       onStdoutChunk: parsed.json

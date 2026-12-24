@@ -25,8 +25,9 @@ use crate::process::{
     build_effective_bash_script,
 };
 use crate::registry::{
-    DEFAULT_MEMORY_LIMIT_BYTES, EngineRegistry, HostCommandHandler, NativeCommandHandler,
-    RegisterWasmOptions, extract_exit_code, link_base_wasi,
+    DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_TOTAL_MEMORY_LIMIT_BYTES, EngineRegistry,
+    HostCommandHandler, NativeCommandHandler, RegisterWasmOptions, SharedMemoryBudget,
+    derive_per_store_memory_limit, extract_exit_code, link_base_wasi,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,8 +54,11 @@ pub struct EngineOptions {
     pub aot_cache_dir: Option<PathBuf>,
     /// Epoch ticker interval in milliseconds for hard timeouts. Default: 10ms.
     pub epoch_tick_ms: u64,
-    /// Default per-store Wasm linear memory limit in bytes. Default: 128 MiB.
+    /// Default per-store Wasm linear memory limit in bytes. Default: 256 MiB.
     pub default_memory_limit_bytes: usize,
+    /// Shared elastic memory pool ceiling across all concurrent WASI stores in bytes.
+    /// Default: 512 MiB. Memory is claimed lazily on growth and returned immediately on store drop.
+    pub total_memory_limit_bytes: usize,
     /// Enable Wasmtime's `PoolingAllocationConfig` for sub-millisecond instance reuse.
     /// Default: `false` (on-demand CoW mmap allocator keeps virtual address footprint tiny).
     pub pooling_allocator: bool,
@@ -70,6 +74,7 @@ impl Default for EngineOptions {
             aot_cache_dir: None,
             epoch_tick_ms: 10,
             default_memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+            total_memory_limit_bytes: DEFAULT_TOTAL_MEMORY_LIMIT_BYTES,
             pooling_allocator: false,
             disabled_wasm: Vec::new(),
         }
@@ -262,7 +267,7 @@ pub struct ExecResult {
     pub escalation_hint: Option<crate::escalation::EscalationHint>,
 }
 
-fn build_wasmtime_engine(pooling: bool) -> Result<Engine> {
+fn build_wasmtime_engine(pooling: bool, max_store_memory_bytes: usize) -> Result<Engine> {
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.wasm_component_model_async(true);
@@ -280,7 +285,7 @@ fn build_wasmtime_engine(pooling: bool) -> Result<Engine> {
         pool.total_core_instances(96);
         pool.total_memories(32);
         pool.total_tables(48);
-        pool.max_memory_size(128 * 1024 * 1024);
+        pool.max_memory_size(max_store_memory_bytes.max(64 * 1024));
         pool.max_memories_per_component(8);
         pool.max_tables_per_component(16);
         pool.max_core_instances_per_component(64);
@@ -300,6 +305,7 @@ pub struct NanocellEngine {
     registry: Arc<EngineRegistry>,
     default_devices: Arc<VirtualDeviceRegistry>,
     default_memory_limit_bytes: usize,
+    memory_budget: Arc<SharedMemoryBudget>,
     ticker_stop: Arc<AtomicBool>,
     ticker_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -317,7 +323,12 @@ impl Drop for NanocellEngine {
 
 impl NanocellEngine {
     pub fn new(opts: EngineOptions) -> Result<Self> {
-        let engine = build_wasmtime_engine(opts.pooling_allocator)?;
+        let total_mem_limit = opts.total_memory_limit_bytes.max(64 * 1024);
+        let default_mem_limit = opts
+            .default_memory_limit_bytes
+            .min(total_mem_limit)
+            .max(derive_per_store_memory_limit(total_mem_limit).min(opts.default_memory_limit_bytes));
+        let engine = build_wasmtime_engine(opts.pooling_allocator, default_mem_limit)?;
         let cache = if opts.aot_cache {
             let dir = opts
                 .aot_cache_dir
@@ -358,7 +369,8 @@ impl NanocellEngine {
             default_devices: Arc::new(create_default_device_registry(
                 DefaultDevicesOptions::default(),
             )),
-            default_memory_limit_bytes: opts.default_memory_limit_bytes,
+            default_memory_limit_bytes: default_mem_limit,
+            memory_budget: Arc::new(SharedMemoryBudget::new(total_mem_limit)),
             ticker_stop,
             ticker_handle: std::sync::Mutex::new(Some(ticker_join)),
         };
@@ -368,6 +380,26 @@ impl NanocellEngine {
         }
 
         Ok(instance)
+    }
+
+    /// Shared elastic memory pool ledger enforced across all concurrent WASI stores.
+    pub fn memory_budget(&self) -> &Arc<SharedMemoryBudget> {
+        &self.memory_budget
+    }
+
+    /// Current shared elastic memory pool ceiling in bytes.
+    pub fn total_memory_limit_bytes(&self) -> usize {
+        self.memory_budget.limit_bytes()
+    }
+
+    /// Dynamically adjust the shared elastic memory pool ceiling in bytes.
+    pub fn set_total_memory_limit_bytes(&self, bytes: usize) {
+        self.memory_budget.set_limit_bytes(bytes.max(64 * 1024));
+    }
+
+    /// Bytes currently claimed across all live WASI stores (drops back to 0 when idle).
+    pub fn memory_used_bytes(&self) -> usize {
+        self.memory_budget.used_bytes()
     }
 
     /// Register `brush.wasm` and all available default WASI 0.3 toolbox components from `wasm_dir`.
@@ -590,6 +622,7 @@ impl NanocellEngine {
                 network_blocks: Arc::clone(&network_blocks),
                 max_output_bytes: opts.max_output_bytes,
                 memory_limit_bytes: mem_limit,
+                memory_budget: Some(Arc::clone(&self.memory_budget)),
                 deadline,
                 abort_flag,
             },
@@ -734,6 +767,7 @@ impl NanocellEngine {
             vfs,
             Arc::clone(&self.default_devices),
             self.default_memory_limit_bytes,
+            Some(Arc::clone(&self.memory_budget)),
             interface_or_ns,
             func_name,
             args,
@@ -756,6 +790,7 @@ impl NanocellEngine {
             vfs,
             Arc::clone(&self.default_devices),
             self.default_memory_limit_bytes,
+            Some(Arc::clone(&self.memory_budget)),
             interface_or_ns,
             func_name,
             params,

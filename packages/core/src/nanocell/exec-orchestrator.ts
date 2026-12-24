@@ -59,6 +59,7 @@ export interface ExecOrchestratorContext {
   readonly defaultNetwork?: boolean;
   readonly maxOpenHandles?: number;
   readonly maxOutputBytes?: number;
+  readonly memoryLimitBytes?: number;
   readonly registerShellInterpreters: boolean;
   readonly userRegisteredTools: ReadonlySet<string>;
   readonly nativeVfs: NativeVfsAdapter | null;
@@ -97,6 +98,11 @@ export function getDisabledNativeCommands(ctx: ExecOrchestratorContext): string[
   return disabled.size > 0 ? Array.from(disabled) : undefined;
 }
 
+function clampMemoryLimitBytes(bytes: number | undefined): number | undefined {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return undefined;
+  return Math.min(Math.floor(bytes), 0xffff_ffff);
+}
+
 export async function execBashScript(
   ctx: ExecOrchestratorContext,
   script: string,
@@ -110,6 +116,9 @@ export async function execBashScript(
     ...(opts.env ?? {}),
   };
   const effectiveAllowNetwork = opts.allowNetwork ?? ctx.defaultNetwork;
+  const effectiveMemoryLimitBytes = clampMemoryLimitBytes(
+    opts.memoryLimitBytes ?? ctx.memoryLimitBytes
+  );
 
   if (ctx.nativeExecVfs) {
     const res = await ctx.getNativeEngine().execBash(ctx.nativeExecVfs, script, {
@@ -121,6 +130,9 @@ export async function execBashScript(
       signal: opts.signal,
       maxOutputBytes: opts.maxOutputBytes ?? ctx.maxOutputBytes,
       maxOpenHandles: opts.maxOpenHandles ?? ctx.maxOpenHandles,
+      ...(effectiveMemoryLimitBytes !== undefined
+        ? { memoryLimitBytes: effectiveMemoryLimitBytes }
+        : {}),
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
       allowNetwork: effectiveAllowNetwork,
@@ -156,6 +168,9 @@ export async function execBashScript(
     ...opts,
     cwd: opts.cwd ?? ctx.workDir,
     allowNetwork: effectiveAllowNetwork,
+    ...(effectiveMemoryLimitBytes !== undefined
+      ? { memoryLimitBytes: effectiveMemoryLimitBytes }
+      : {}),
     env: mergedEnv,
   });
   return {
@@ -275,6 +290,9 @@ export async function execRouted(
           timeoutMs: opts.timeoutMs,
           signal: opts.signal,
           maxOutputBytes: opts.maxOutputBytes,
+          ...(opts.memoryLimitBytes !== undefined
+            ? { memoryLimitBytes: opts.memoryLimitBytes }
+            : {}),
           onStdoutChunk: opts.onStdoutChunk,
           onStderrChunk: opts.onStderrChunk,
           atomic: opts.atomic,
@@ -319,6 +337,9 @@ export async function execRouted(
           timeoutMs: opts.timeoutMs,
           signal: opts.signal,
           maxOutputBytes: opts.maxOutputBytes,
+          ...(opts.memoryLimitBytes !== undefined
+            ? { memoryLimitBytes: opts.memoryLimitBytes }
+            : {}),
           onStdoutChunk: opts.onStdoutChunk,
           onStderrChunk: opts.onStderrChunk,
           atomic: opts.atomic,
@@ -368,6 +389,7 @@ export async function execRouted(
         timeoutMs: opts.timeoutMs,
         signal: opts.signal,
         maxOutputBytes: opts.maxOutputBytes,
+        memoryLimitBytes: opts.memoryLimitBytes,
         onStdoutChunk: opts.onStdoutChunk,
         onStderrChunk: opts.onStderrChunk,
         atomic: opts.atomic,
@@ -439,6 +461,9 @@ export function createPolicyView(
       opts: BrushExecOptions = {}
     ): Promise<NanocellExecResult> => {
       const effectiveAllowNetwork = opts.allowNetwork ?? ctx.defaultNetwork;
+      const effectiveMemoryLimitBytes = clampMemoryLimitBytes(
+        opts.memoryLimitBytes ?? ctx.memoryLimitBytes
+      );
 
       if (scopedNativeVfs) {
         const res = await ctx.getNativeEngine().execBash(scopedNativeVfs, script, {
@@ -450,6 +475,9 @@ export function createPolicyView(
           signal: opts.signal,
           maxOutputBytes: opts.maxOutputBytes ?? ctx.maxOutputBytes,
           maxOpenHandles: opts.maxOpenHandles ?? ctx.maxOpenHandles,
+          ...(effectiveMemoryLimitBytes !== undefined
+            ? { memoryLimitBytes: effectiveMemoryLimitBytes }
+            : {}),
           atomic: opts.atomic,
           rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
           allowNetwork: effectiveAllowNetwork,
@@ -494,6 +522,9 @@ export function createPolicyView(
         ...opts,
         cwd: opts.cwd ?? ctx.workDir,
         allowNetwork: effectiveAllowNetwork,
+        ...(effectiveMemoryLimitBytes !== undefined
+          ? { memoryLimitBytes: effectiveMemoryLimitBytes }
+          : {}),
       });
       return {
         runtime: 'bash',

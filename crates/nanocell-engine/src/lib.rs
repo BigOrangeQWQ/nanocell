@@ -33,11 +33,12 @@ pub use pipes::{
     BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, align_utf8_boundary,
 };
 pub use registry::{
-    BinarySpec, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_TOOLBOX_WASM_FILES, EngineRegistry,
+    BinarySpec, BudgetedStoreLimits, DEFAULT_MEMORY_LIMIT_BYTES,
+    DEFAULT_TOTAL_MEMORY_LIMIT_BYTES, DEFAULT_TOOLBOX_WASM_FILES, EngineRegistry,
     HostCommandFuture, HostCommandHandler, HostCommandRequest, HostCommandResponse,
     NATIVE_BUILTIN_COMMANDS, NativeCommandFuture, NativeCommandHandler, NativeCommandInvocation,
-    RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS,
-    default_toolbox_commands,
+    RegisterWasmOptions, SharedMemoryBudget, UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS,
+    default_toolbox_commands, derive_per_store_memory_limit,
 };
 pub use wit_ptc::{
     DEFAULT_MAX_STREAM_BYTES, DEFAULT_MAX_STREAM_ITEMS, WIT_SOURCE_CUSTOM_SECTION,

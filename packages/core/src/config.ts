@@ -312,6 +312,15 @@ export function parseNanocellConfigToml(
     }
   }
 
+  let limitsMemoryBytes: number | undefined;
+  if (raw.limits && typeof raw.limits === 'object' && !Array.isArray(raw.limits)) {
+    const lt = raw.limits as TomlTable;
+    const memMb = optNum(lt.memory_mb ?? lt.memoryMb ?? lt.memory_mib ?? lt.memoryMiB);
+    const memBytes = optNum(lt.memory_bytes ?? lt.memoryBytes);
+    limitsMemoryBytes = memBytes ?? (memMb !== undefined ? Math.round(memMb * 1024 * 1024) : undefined);
+  }
+  const topMemMiB = optNum(raw.mem_mib ?? raw.memMiB ?? raw.memory_mb ?? raw.memoryMb);
+
   return {
     configPath: opts.configPath,
     configDir,
@@ -321,7 +330,7 @@ export function parseNanocellConfigToml(
     timezone: optStr(raw.timezone),
     runtime,
     timeoutMs: optNum(raw.timeout_ms ?? raw.timeoutMs),
-    memMiB: optNum(raw.mem_mib ?? raw.memMiB),
+    memMiB: topMemMiB ?? (limitsMemoryBytes !== undefined ? limitsMemoryBytes / (1024 * 1024) : undefined),
     os,
     policy,
     env,
@@ -387,6 +396,18 @@ export function configToNanocellOptions(
   const mergedEnv =
     cfg.env || overrides.env ? { ...(cfg.env ?? {}), ...(overrides.env ?? {}) } : undefined;
 
+  const cfgMemoryBytes =
+    cfg.memMiB !== undefined && cfg.memMiB > 0
+      ? Math.round(cfg.memMiB * 1024 * 1024)
+      : undefined;
+  const mergedLimits =
+    cfgMemoryBytes !== undefined || overrides.limits
+      ? {
+          ...(cfgMemoryBytes !== undefined ? { memoryBytes: cfgMemoryBytes } : {}),
+          ...(overrides.limits ?? {}),
+        }
+      : undefined;
+
   return {
     ...(cfg.workDir !== undefined ? { workDir: cfg.workDir } : {}),
     ...(cfg.homeDir !== undefined ? { homeDir: cfg.homeDir } : {}),
@@ -395,6 +416,7 @@ export function configToNanocellOptions(
     ...overrides,
     ...(osCfg !== undefined ? { os: osCfg } : {}),
     ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
+    ...(mergedLimits !== undefined ? { limits: mergedLimits } : {}),
     ...(mergedPlugins !== undefined ? { plugins: mergedPlugins } : {}),
   };
 }

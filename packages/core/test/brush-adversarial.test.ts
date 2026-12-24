@@ -4,7 +4,13 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { SqliteVfs } from '@nanocell/vfs';
 import { HostTimeoutError, MemoryAuditLog, createWasiHost } from '@nanocell/wasi-host';
-import { BrushRuntime } from '../src/index.js';
+import {
+  BrushRuntime,
+  DEFAULT_MEMORY_LIMIT_BYTES,
+  DEFAULT_MEMORY_POOL_BYTES,
+  createNanocell,
+  derivePerExecMemoryLimitBytes,
+} from '../src/index.js';
 
 describe('Adversarial Red-Team & Agent Bash Corpus Matrix', () => {
   it('#6 blocks real Bash `ln -s` symlink escape attack against PolicyVfs', async () => {
@@ -210,6 +216,48 @@ EOF
       expect(res.stdout).toContain('MERGED_OK');
     } finally {
       vfs.close();
+    }
+  });
+
+  it('enforces configurable shared elastic memory pool (default 512 MiB pool / 256 MiB per tool) across Bash embedded node & python3', async () => {
+    expect(DEFAULT_MEMORY_LIMIT_BYTES).toBe(256 * 1024 * 1024);
+    expect(DEFAULT_MEMORY_POOL_BYTES).toBe(512 * 1024 * 1024);
+    expect(derivePerExecMemoryLimitBytes(512 * 1024 * 1024)).toBe(256 * 1024 * 1024);
+    expect(derivePerExecMemoryLimitBytes(1024 * 1024 * 1024)).toBe(512 * 1024 * 1024);
+    expect(derivePerExecMemoryLimitBytes(4 * 1024 * 1024)).toBe(4 * 1024 * 1024);
+
+    const cell = createNanocell({
+      limits: { memoryBytes: 4 * 1024 * 1024 },
+      os: false,
+    });
+    try {
+      const ok = await cell.exec(`node -e "console.log('OK:' + (new Uint8Array(1024).length))"`, {
+        runtime: 'bash',
+      });
+      expect(ok.exitCode).toBe(0);
+      expect(ok.stdout.trim()).toBe('OK:1024');
+
+      const oomNode = await cell.exec(`node -e "const b = new Uint8Array(32 * 1024 * 1024); console.log(b.length)"`, {
+        runtime: 'bash',
+      });
+      expect(oomNode.exitCode).not.toBe(0);
+
+      const oomPy = await cell.exec(`python3 -c "b = bytearray(32 * 1024 * 1024); print(len(b))"`, {
+        runtime: 'bash',
+      });
+      expect(oomPy.exitCode).not.toBe(0);
+
+      const raised = await cell.exec(
+        `node -e "const b = new Uint8Array(16 * 1024 * 1024); console.log('RAISED:' + b.length)"`,
+        {
+          runtime: 'bash',
+          memoryLimitBytes: 64 * 1024 * 1024,
+        }
+      );
+      expect(raised.exitCode).toBe(0);
+      expect(raised.stdout.trim()).toBe(`RAISED:${16 * 1024 * 1024}`);
+    } finally {
+      await cell.close();
     }
   });
 });
