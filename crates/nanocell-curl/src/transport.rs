@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::error::Result;
 use crate::options::HttpVersion;
 use crate::url::Url;
-use crate::util::HeaderMap;
+use crate::util::{has_crlf, HeaderMap};
 
 /// A transport-neutral outgoing request.
 #[derive(Debug, Clone)]
@@ -14,7 +14,6 @@ pub struct HttpRequest {
     pub url: Url,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
-    pub request_target: Option<String>,
     pub allow_http09: bool,
     pub suppress_host: bool,
     pub version: HttpVersion,
@@ -37,18 +36,27 @@ impl HttpRequest {
         newline: &str,
         wire: bool,
     ) -> std::io::Result<()> {
+        let crlf_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CR/LF characters are not allowed in HTTP request head",
+            )
+        };
         let version = match self.version {
             HttpVersion::Http10 => "HTTP/1.0",
             HttpVersion::Http11 => "HTTP/1.1",
         };
-        let target = self
-            .request_target
-            .as_deref()
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(self.url.wire_target()));
+        let target = self.url.wire_target();
+        if has_crlf(&self.method) || has_crlf(&target) {
+            return Err(crlf_err());
+        }
         write!(out, "{prefix}{} {} {version}{newline}", self.method, target)?;
         if !self.suppress_host && !self.headers.contains("host") {
-            write!(out, "{prefix}Host: {}{newline}", self.url.host_header())?;
+            let host = self.url.host_header();
+            if has_crlf(&host) {
+                return Err(crlf_err());
+            }
+            write!(out, "{prefix}Host: {host}{newline}")?;
         }
         for (name, value) in self.headers.iter() {
             if wire
@@ -56,6 +64,9 @@ impl HttpRequest {
                     || name.eq_ignore_ascii_case("transfer-encoding"))
             {
                 continue;
+            }
+            if has_crlf(name) || has_crlf(value) {
+                return Err(crlf_err());
             }
             write!(out, "{prefix}{name}: {value}{newline}")?;
         }
@@ -193,22 +204,56 @@ mod std_transport {
             let remote_ip = stream.peer_addr().ok().map(|a| a.ip().to_string());
             let local = stream.local_addr().ok();
 
-            let mut wire = Vec::with_capacity(256 + request.body.len());
-            let _ = request.write_head(&mut wire, "", "\r\n", true);
-            wire.extend_from_slice(b"\r\n");
-            wire.extend_from_slice(&request.body);
-            stream
-                .write_all(&wire)
+            let mut head = Vec::with_capacity(256);
+            request
+                .write_head(&mut head, "", "\r\n", true)
+                .map_err(|e| CurlError::Send(e.to_string()))?;
+            head.extend_from_slice(b"\r\n");
+            write_all_vectored(&mut stream, &head, &request.body)
                 .and_then(|()| stream.flush())
                 .map_err(|e| map_io_error(e, CurlError::Send))?;
 
-            let mut response =
-                read_response(&mut stream, request.method == "HEAD", request.allow_http09)?;
+            let mut response = read_response(
+                &mut stream,
+                request.method == "HEAD",
+                request.allow_http09,
+                request.max_filesize,
+            )?;
             response.remote_ip = remote_ip;
             response.local_ip = local.map(|a| a.ip().to_string());
             response.local_port = local.map(|a| a.port());
             Ok(response)
         }
+    }
+
+    const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+    fn write_all_vectored(
+        stream: &mut TcpStream,
+        mut a: &[u8],
+        mut b: &[u8],
+    ) -> std::io::Result<()> {
+        while !a.is_empty() || !b.is_empty() {
+            let slices = [std::io::IoSlice::new(a), std::io::IoSlice::new(b)];
+            let n = match stream.write_vectored(&slices) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if n >= a.len() {
+                b = &b[n - a.len()..];
+                a = &[];
+            } else {
+                a = &a[n..];
+            }
+        }
+        Ok(())
     }
 
     fn map_io_error(error: std::io::Error, fallback: fn(String) -> CurlError) -> CurlError {
@@ -227,12 +272,16 @@ mod std_transport {
         status: u16,
         reason: String,
         headers: HeaderMap,
-        content_length: Option<usize>,
+        content_length: Option<u64>,
         chunked: bool,
         newline: &'static str,
     }
 
     impl ParsedHead {
+        fn is_bodyless(&self, is_head: bool) -> bool {
+            is_head || matches!(self.status, 204 | 304)
+        }
+
         fn into_response(self, body: Vec<u8>, informational: Vec<Vec<u8>>) -> HttpResponse {
             HttpResponse {
                 http_version: self.http_version,
@@ -268,11 +317,14 @@ mod std_transport {
         stream: &mut TcpStream,
         is_head: bool,
         allow_http09: bool,
+        max_filesize: Option<u64>,
     ) -> Result<HttpResponse> {
         let mut informational = Vec::new();
         let mut buf = Vec::with_capacity(8192);
         let mut tmp = [0u8; 8192];
-        let mut parsed_head: Option<(usize, ParsedHead)> = None;
+        let mut parsed_head: Option<(ParsedHead, Option<u64>)> = None;
+        let mut chunk_pos = 0usize;
+        let mut chunk_decoded = Vec::new();
         let mut is_http09 = false;
         loop {
             let n = stream
@@ -301,59 +353,136 @@ mod std_transport {
                     buf.drain(..end);
                     continue;
                 }
-                parsed_head = Some((end, head));
+                if head.is_bodyless(is_head) {
+                    return Ok(head.into_response(Vec::new(), informational));
+                }
+                let is_redirect = (300..400).contains(&head.status)
+                    && head
+                        .headers
+                        .get("location")
+                        .is_some_and(|loc| !loc.trim().is_empty());
+                let stream_limit = if is_redirect { None } else { max_filesize };
+                if let Some(length) = head.content_length {
+                    if let Some(limit) = stream_limit {
+                        if length > limit {
+                            return Err(CurlError::FileSize(limit));
+                        }
+                    }
+                    if length > MAX_RESPONSE_BYTES as u64 {
+                        return Err(CurlError::Recv("response too large".to_string()));
+                    }
+                }
+                buf.drain(..end);
+                parsed_head = Some((head, stream_limit));
             }
-            if let Some((end, ref head)) = parsed_head {
-                if is_head {
-                    if let Some((_, head)) = parsed_head.take() {
-                        return Ok(head.into_response(Vec::new(), informational));
+            if let Some((ref head, stream_limit)) = parsed_head {
+                if head.chunked {
+                    if decode_chunked_incremental(
+                        &buf,
+                        &mut chunk_pos,
+                        &mut chunk_decoded,
+                        stream_limit,
+                        false,
+                    )? {
+                        let (head, _) = parsed_head
+                            .take()
+                            .expect("parsed_head is Some inside the parsed_head branch");
+                        return Ok(head.into_response(chunk_decoded, informational));
                     }
-                } else if head.chunked {
-                    let mut decoded = Vec::new();
-                    if parse_chunked(&buf[end..], Some(&mut decoded), false)?.is_some()
-                        && let Some((_, head)) = parsed_head.take()
+                    if chunk_pos >= 64 * 1024 {
+                        buf.drain(..chunk_pos);
+                        chunk_pos = 0;
+                    }
+                    if chunk_decoded.len().saturating_add(buf.len() - chunk_pos)
+                        > MAX_RESPONSE_BYTES
                     {
-                        return Ok(head.into_response(decoded, informational));
+                        return Err(CurlError::Recv("response too large".to_string()));
                     }
-                } else if let Some(length) = head.content_length
-                    && buf.len() >= end + length
-                    && let Some((_, head)) = parsed_head.take()
-                {
-                    return Ok(head.into_response(buf[end..end + length].to_vec(), informational));
+                } else if let Some(length) = head.content_length {
+                    let length = usize::try_from(length)
+                        .map_err(|_| CurlError::Recv("Content-Length overflow".to_string()))?;
+                    if buf.len() >= length {
+                        let (head, _) = parsed_head
+                            .take()
+                            .expect("parsed_head is Some inside the parsed_head branch");
+                        buf.truncate(length);
+                        return Ok(head.into_response(buf, informational));
+                    }
+                } else {
+                    if let Some(limit) = stream_limit {
+                        if buf.len() as u64 > limit {
+                            return Err(CurlError::FileSize(limit));
+                        }
+                    }
+                    if buf.len() > MAX_RESPONSE_BYTES {
+                        return Err(CurlError::Recv("response too large".to_string()));
+                    }
+                }
+            } else {
+                if is_http09 {
+                    if let Some(limit) = max_filesize {
+                        if buf.len() as u64 > limit {
+                            return Err(CurlError::FileSize(limit));
+                        }
+                    }
+                }
+                if buf.len() > MAX_RESPONSE_BYTES {
+                    return Err(CurlError::Recv("response too large".to_string()));
                 }
             }
-            if buf.len() > 64 * 1024 * 1024 {
-                return Err(CurlError::Recv("response too large".to_string()));
-            }
+        }
+        if let Some((head, stream_limit)) = parsed_head {
+            let body = if head.chunked {
+                decode_chunked_incremental(
+                    &buf,
+                    &mut chunk_pos,
+                    &mut chunk_decoded,
+                    stream_limit,
+                    true,
+                )?;
+                chunk_decoded
+            } else {
+                finish_body(&buf, &head, is_head, stream_limit)?
+            };
+            return Ok(head.into_response(body, informational));
         }
         if buf.is_empty() {
             return Err(CurlError::EmptyReply);
         }
-        let Some((end, head)) = parsed_head else {
-            if !allow_http09 {
-                return Err(CurlError::WeirdReply(
-                    if !buf.starts_with(b"HTTP/") {
-                        "response does not start with an HTTP status line"
-                    } else {
-                        "connection closed before response headers"
-                    }
-                    .to_string(),
-                ));
-            }
-            return Ok(http09_response(buf, informational));
-        };
-        let body = finish_body(&buf[end..], &head, is_head)?;
-        Ok(head.into_response(body, informational))
+        if !allow_http09 {
+            return Err(CurlError::WeirdReply(
+                if !buf.starts_with(b"HTTP/") {
+                    "response does not start with an HTTP status line"
+                } else {
+                    "connection closed before response headers"
+                }
+                .to_string(),
+            ));
+        }
+        Ok(http09_response(buf, informational))
     }
 
-    fn finish_body(raw_body: &[u8], head: &ParsedHead, is_head: bool) -> Result<Vec<u8>> {
-        if is_head {
+    fn finish_body(
+        raw_body: &[u8],
+        head: &ParsedHead,
+        is_head: bool,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        if head.is_bodyless(is_head) {
             Ok(Vec::new())
         } else if head.chunked {
+            let mut pos = 0;
             let mut out = Vec::new();
-            parse_chunked(raw_body, Some(&mut out), true)?;
+            decode_chunked_incremental(raw_body, &mut pos, &mut out, max_bytes, true)?;
             Ok(out)
         } else if let Some(length) = head.content_length {
+            if let Some(limit) = max_bytes {
+                if length > limit {
+                    return Err(CurlError::FileSize(limit));
+                }
+            }
+            let length = usize::try_from(length)
+                .map_err(|_| CurlError::Recv("Content-Length overflow".to_string()))?;
             if raw_body.len() < length {
                 return Err(CurlError::Recv(format!(
                     "response body truncated (wanted {length} bytes)"
@@ -361,6 +490,11 @@ mod std_transport {
             }
             Ok(raw_body[..length].to_vec())
         } else {
+            if let Some(limit) = max_bytes {
+                if raw_body.len() as u64 > limit {
+                    return Err(CurlError::FileSize(limit));
+                }
+            }
             Ok(raw_body.to_vec())
         }
     }
@@ -485,62 +619,95 @@ mod std_transport {
             status,
             reason,
             headers,
-            content_length: content_length.and_then(|n| usize::try_from(n).ok()),
+            content_length,
             chunked,
             newline,
         })
     }
 
-    /// Shared chunked transfer-encoding parser. When `out` is `Some`, decoded bytes
-    /// are appended in the same pass. When `eof` is `false`, incomplete framing
-    /// returns `Ok(None)` so the caller can read more bytes from the stream.
-    fn parse_chunked(body: &[u8], mut out: Option<&mut Vec<u8>>, eof: bool) -> Result<Option<usize>> {
-        let mut pos = 0;
+    /// Incrementally decodes chunked transfer-encoding from `body[*pos..]` into `out`,
+    /// advancing `*pos` past every complete chunk consumed. Returns `Ok(true)` once
+    /// the terminating `0`-size chunk and its trailing CRLF/trailers have been consumed,
+    /// or `Ok(false)` when more bytes are needed (returning `Err` if `eof` is true).
+    fn decode_chunked_incremental(
+        body: &[u8],
+        pos: &mut usize,
+        out: &mut Vec<u8>,
+        max_bytes: Option<u64>,
+        eof: bool,
+    ) -> Result<bool> {
         loop {
-            let rest = &body[pos..];
-            if rest.first().is_some_and(|b| !b.is_ascii_hexdigit()) {
+            let rest = &body[*pos..];
+            if rest.is_empty() {
+                return if eof {
+                    Err(CurlError::Recv("truncated chunk size".into()))
+                } else {
+                    Ok(false)
+                };
+            }
+            if !rest[0].is_ascii_hexdigit() {
                 return Err(CurlError::Recv("invalid chunk size".into()));
             }
             let (consumed, size) = match httparse::parse_chunk_size(rest) {
                 Ok(httparse::Status::Complete((n, sz))) => (
                     n,
                     usize::try_from(sz)
-                        .map_err(|_| CurlError::Recv("invalid chunk size".into()))?,
+                        .map_err(|_| CurlError::Recv("chunk size overflow".into()))?,
                 ),
                 Ok(httparse::Status::Partial) => {
                     return if eof {
                         Err(CurlError::Recv("truncated chunk size".into()))
                     } else {
-                        Ok(None)
+                        Ok(false)
                     };
                 }
                 Err(_) => return Err(CurlError::Recv("invalid chunk size".into())),
             };
-            pos += consumed;
+            let data_start = pos
+                .checked_add(consumed)
+                .ok_or_else(|| CurlError::Recv("chunk size overflow".into()))?;
             if size == 0 {
-                if body[pos..].starts_with(b"\r\n") {
-                    return Ok(Some(pos + 2));
+                let tail = &body[data_start..];
+                if tail.starts_with(b"\r\n") {
+                    *pos = data_start + 2;
+                    return Ok(true);
                 }
-                if let Some(off) = body[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
-                    return Ok(Some(pos + off + 4));
+                if let Some(off) = tail.windows(4).position(|w| w == b"\r\n\r\n") {
+                    *pos = data_start + off + 4;
+                    return Ok(true);
                 }
-                return Ok(eof.then_some(pos));
+                if eof {
+                    *pos = data_start;
+                    return Ok(true);
+                }
+                return Ok(false);
             }
-            if pos + size + 2 > body.len() {
+            if let Some(limit) = max_bytes {
+                if (out.len() as u64).saturating_add(size as u64) > limit {
+                    return Err(CurlError::FileSize(limit));
+                }
+            }
+            if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
+                return Err(CurlError::Recv("response too large".into()));
+            }
+            let data_end = data_start
+                .checked_add(size)
+                .ok_or_else(|| CurlError::Recv("chunk size overflow".into()))?;
+            let chunk_end = data_end
+                .checked_add(2)
+                .ok_or_else(|| CurlError::Recv("chunk size overflow".into()))?;
+            if chunk_end > body.len() {
                 return if eof {
                     Err(CurlError::Recv("truncated chunk".into()))
                 } else {
-                    Ok(None)
+                    Ok(false)
                 };
             }
-            if let Some(buf) = out.as_deref_mut() {
-                buf.extend_from_slice(&body[pos..pos + size]);
-            }
-            pos += size;
-            if body.get(pos..pos + 2) != Some(b"\r\n") {
+            if &body[data_end..chunk_end] != b"\r\n" {
                 return Err(CurlError::Recv("malformed chunk terminator".into()));
             }
-            pos += 2;
+            out.extend_from_slice(&body[data_start..data_end]);
+            *pos = chunk_end;
         }
     }
 
@@ -572,7 +739,6 @@ mod std_transport {
                 url: Url::parse(url).unwrap(),
                 headers: HeaderMap::new(),
                 body: vec![],
-                request_target: None,
                 allow_http09: false,
                 suppress_host: false,
                 version: HttpVersion::Http11,
@@ -594,7 +760,7 @@ mod std_transport {
                 CurlError::WeirdReply("missing end of response headers".to_string())
             })?;
             let head = parse_head(&raw[..end])?;
-            let body = finish_body(&raw[end..], &head, is_head)?;
+            let body = finish_body(&raw[end..], &head, is_head, None)?;
             Ok(head.into_response(body, Vec::new()))
         }
 
@@ -659,8 +825,11 @@ mod std_transport {
         #[test]
         fn truncated_chunked_body_errors() {
             let mut out = Vec::new();
-            assert!(parse_chunked(b"5\r\nhi", Some(&mut out), true).is_err());
-            assert!(parse_chunked(b"zz\r\n", Some(&mut out), true).is_err());
+            let mut pos = 0;
+            assert!(decode_chunked_incremental(b"5\r\nhi", &mut pos, &mut out, None, true).is_err());
+            pos = 0;
+            out.clear();
+            assert!(decode_chunked_incremental(b"zz\r\n", &mut pos, &mut out, None, true).is_err());
         }
 
         #[test]
@@ -720,6 +889,114 @@ mod std_transport {
         fn https_is_rejected_by_std_transport() {
             let err = StdTransport.send(req("https://example.com/", "GET")).unwrap_err();
             assert_eq!(err.exit_code(), 1);
+        }
+
+        #[test]
+        fn write_head_rejects_crlf_injection() {
+            let mut r = req("http://example.com/", "GET");
+            r.headers.set("X-Bad", "ok\r\nInjected: yes");
+            let mut out = Vec::new();
+            assert!(r.write_head(&mut out, "", "\r\n", true).is_err());
+
+            let mut r2 = req("http://example.com/", "GET\r\nEvil: 1");
+            r2.headers = HeaderMap::new();
+            assert!(r2.write_head(&mut out, "", "\r\n", true).is_err());
+        }
+
+        #[test]
+        fn crafted_overflow_content_length_and_chunk_size_do_not_panic() {
+            let (port, handle) = serve(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nhi",
+            );
+            let err = StdTransport.send(port_req(port, "GET")).unwrap_err();
+            handle.join().unwrap();
+            assert!(matches!(err, CurlError::Recv(_)));
+
+            let mut out = Vec::new();
+            let mut pos = 0;
+            let err = decode_chunked_incremental(
+                b"ffffffffffffffff\r\nabc\r\n",
+                &mut pos,
+                &mut out,
+                None,
+                false,
+            )
+            .unwrap_err();
+            assert!(matches!(err, CurlError::Recv(_)));
+        }
+
+        #[test]
+        fn bodyless_204_and_304_return_immediately_on_keepalive() {
+            for raw in [
+                &b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n"[..],
+                &b"HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\n"[..],
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+                let handle = thread::spawn(move || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf);
+                    socket.write_all(raw).unwrap();
+                    socket.flush().unwrap();
+                    // Hold connection open until the client finishes reading!
+                    let _ = done_rx.recv_timeout(Duration::from_secs(2));
+                });
+                let mut r = port_req(port, "GET");
+                r.max_time = Some(Duration::from_millis(500));
+                let resp = StdTransport.send(r).unwrap();
+                let _ = done_tx.send(());
+                handle.join().unwrap();
+                assert!(resp.body.is_empty());
+                assert!(matches!(resp.status, 204 | 304));
+            }
+        }
+
+        #[test]
+        fn streaming_max_filesize_aborts_early() {
+            let (port, handle) =
+                serve(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabcdefghij");
+            let mut r = port_req(port, "GET");
+            r.max_filesize = Some(10);
+            let err = StdTransport.send(r).unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(err, CurlError::FileSize(10));
+
+            let (port, handle) = serve(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            );
+            let mut r = port_req(port, "GET");
+            r.max_filesize = Some(8);
+            let err = StdTransport.send(r).unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(err, CurlError::FileSize(8));
+        }
+
+        #[test]
+        fn incremental_chunked_decodes_many_chunks_across_compaction() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .unwrap();
+                // Send 200 chunks of 512 bytes each (100 KiB total > 64 KiB compaction threshold).
+                let payload = vec![b'x'; 512];
+                for _ in 0..200 {
+                    socket.write_all(b"200\r\n").unwrap();
+                    socket.write_all(&payload).unwrap();
+                    socket.write_all(b"\r\n").unwrap();
+                }
+                socket.write_all(b"0\r\n\r\n").unwrap();
+            });
+            let resp = StdTransport.send(port_req(port, "GET")).unwrap();
+            handle.join().unwrap();
+            assert_eq!(resp.body.len(), 200 * 512);
+            assert!(resp.body.iter().all(|&b| b == b'x'));
         }
     }
 }

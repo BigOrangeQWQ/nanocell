@@ -13,7 +13,7 @@ use bindings::wasi::http::types::{
 
 use crate::error::{CurlError, Result};
 use crate::transport::{HttpRequest, HttpResponse, Transport};
-use crate::util::{status_reason, HeaderMap};
+use crate::util::{has_crlf, status_reason, HeaderMap};
 
 /// WASI 0.3 `wasi:http/client` transport used by the `curl-wasi` component.
 ///
@@ -43,6 +43,9 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
 
     let (outgoing, transmission) = Request::new(headers, body, trailers, options);
 
+    if has_crlf(&request.method) {
+        return Err(CurlError::Send(format!("invalid method {}", request.method)));
+    }
     outgoing
         .set_method(&method_of(&request.method))
         .map_err(|_| CurlError::Send(format!("invalid method {}", request.method)))?;
@@ -57,9 +60,7 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
     outgoing
         .set_authority(Some(&request.url.authority()))
         .map_err(|_| CurlError::Send("invalid URL authority".to_string()))?;
-    let target = request
-        .request_target
-        .unwrap_or_else(|| request.url.wire_target());
+    let target = request.url.wire_target();
     outgoing
         .set_path_with_query(Some(&target))
         .map_err(|_| CurlError::Send("invalid request target".to_string()))?;
@@ -165,6 +166,9 @@ fn build_fields(request: &HttpRequest) -> Result<Fields> {
         if is_forbidden(name) {
             continue;
         }
+        if has_crlf(name) || has_crlf(value) {
+            return Err(CurlError::Send(format!("invalid header {name}: CR/LF not allowed")));
+        }
         fields
             .append(name, value.as_bytes())
             .map_err(|e| CurlError::Send(format!("invalid header {name}: {e:?}")))?;
@@ -202,19 +206,31 @@ fn is_forbidden(name: &str) -> bool {
 }
 
 fn build_options(request: &HttpRequest) -> Result<Option<RequestOptions>> {
-    let connect = request.connect_timeout.or(request.max_time);
-    if connect.is_none() {
+    let connect = match (request.connect_timeout, request.max_time) {
+        (Some(c), Some(m)) => Some(c.min(m)),
+        (c, m) => c.or(m),
+    };
+    let first_byte = request.max_time;
+    let between_bytes = request.max_time;
+    if connect.is_none() && first_byte.is_none() && between_bytes.is_none() {
         return Ok(None);
     }
     let options = RequestOptions::new();
+    let to_nanos = |d: std::time::Duration| d.as_nanos().min(u64::MAX as u128) as u64;
     if let Some(duration) = connect {
-        let nanos = duration.as_nanos().min(u64::MAX as u128) as u64;
         options
-            .set_connect_timeout(Some(nanos))
+            .set_connect_timeout(Some(to_nanos(duration)))
             .map_err(|e| CurlError::Usage(format!("invalid connect timeout: {e:?}")))?;
+    }
+    if let Some(duration) = first_byte {
         options
-            .set_first_byte_timeout(Some(nanos))
+            .set_first_byte_timeout(Some(to_nanos(duration)))
             .map_err(|e| CurlError::Usage(format!("invalid first-byte timeout: {e:?}")))?;
+    }
+    if let Some(duration) = between_bytes {
+        options
+            .set_between_bytes_timeout(Some(to_nanos(duration)))
+            .map_err(|e| CurlError::Usage(format!("invalid between-bytes timeout: {e:?}")))?;
     }
     Ok(Some(options))
 }
