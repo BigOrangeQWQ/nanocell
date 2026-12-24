@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::Result;
@@ -13,7 +14,7 @@ pub struct HttpRequest {
     pub method: String,
     pub url: Url,
     pub headers: HeaderMap,
-    pub body: Vec<u8>,
+    pub body: Arc<[u8]>,
     pub allow_http09: bool,
     pub suppress_host: bool,
     pub version: HttpVersion,
@@ -136,6 +137,30 @@ impl HttpResponse {
 /// Synchronous HTTP transport used by the shared client loop.
 pub trait Transport {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse>;
+
+    /// Streaming variant of [`Transport::send`]. After parsing the final response head,
+    /// invokes `on_head(&head_response)`. If `on_head` returns `Ok(Some(mut sink))`, body bytes
+    /// are streamed directly into `sink` (returning `Ok((head_response_with_empty_body, bytes_written))`)
+    /// so large downloads use O(1) memory instead of buffering the entire payload.
+    fn send_streaming(
+        &self,
+        request: HttpRequest,
+        on_head: &mut dyn FnMut(&HttpResponse) -> Result<Option<Box<dyn Write>>>,
+    ) -> Result<(HttpResponse, Option<u64>)> {
+        let mut resp = self.send(request)?;
+        if let Some(mut sink) = on_head(&resp)? {
+            let body = std::mem::take(&mut resp.body);
+            let n = body.len() as u64;
+            if !body.is_empty() {
+                sink.write_all(&body)
+                    .map_err(|e| crate::error::CurlError::Write(e.to_string()))?;
+            }
+            let _ = sink.flush();
+            Ok((resp, Some(n)))
+        } else {
+            Ok((resp, None))
+        }
+    }
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -323,7 +348,9 @@ mod std_transport {
         let mut buf = Vec::with_capacity(8192);
         let mut tmp = [0u8; 8192];
         let mut parsed_head: Option<(ParsedHead, Option<u64>)> = None;
+        let mut header_scan_from = 0usize;
         let mut chunk_pos = 0usize;
+        let mut trailer_scan_from = 0usize;
         let mut chunk_decoded = Vec::new();
         let mut is_http09 = false;
         loop {
@@ -335,7 +362,17 @@ mod std_transport {
             }
             buf.extend_from_slice(&tmp[..n]);
             while parsed_head.is_none() && !is_http09 {
-                let Some(end) = header_end(&buf) else {
+                if buf.len() >= 5 && !buf.starts_with(b"HTTP/") {
+                    if allow_http09 {
+                        is_http09 = true;
+                        break;
+                    }
+                    return Err(CurlError::WeirdReply(
+                        "response does not start with an HTTP status line".to_string(),
+                    ));
+                }
+                let Some(end) = header_end_from(&buf, header_scan_from) else {
+                    header_scan_from = buf.len();
                     break;
                 };
                 if !buf.starts_with(b"HTTP/") {
@@ -351,6 +388,7 @@ mod std_transport {
                 if (100..200).contains(&head.status) {
                     informational.push(buf[..end].to_vec());
                     buf.drain(..end);
+                    header_scan_from = 0;
                     continue;
                 }
                 if head.is_bodyless(is_head) {
@@ -373,6 +411,7 @@ mod std_transport {
                     }
                 }
                 buf.drain(..end);
+                header_scan_from = 0;
                 parsed_head = Some((head, stream_limit));
             }
             if let Some((ref head, stream_limit)) = parsed_head {
@@ -380,6 +419,7 @@ mod std_transport {
                     if decode_chunked_incremental(
                         &buf,
                         &mut chunk_pos,
+                        &mut trailer_scan_from,
                         &mut chunk_decoded,
                         stream_limit,
                         false,
@@ -391,6 +431,7 @@ mod std_transport {
                     }
                     if chunk_pos >= 64 * 1024 {
                         buf.drain(..chunk_pos);
+                        trailer_scan_from = trailer_scan_from.saturating_sub(chunk_pos);
                         chunk_pos = 0;
                     }
                     if chunk_decoded.len().saturating_add(buf.len() - chunk_pos)
@@ -436,13 +477,14 @@ mod std_transport {
                 decode_chunked_incremental(
                     &buf,
                     &mut chunk_pos,
+                    &mut trailer_scan_from,
                     &mut chunk_decoded,
                     stream_limit,
                     true,
                 )?;
                 chunk_decoded
             } else {
-                finish_body(&buf, &head, is_head, stream_limit)?
+                finish_body(buf, &head, is_head, stream_limit)?
             };
             return Ok(head.into_response(body, informational));
         }
@@ -463,7 +505,7 @@ mod std_transport {
     }
 
     fn finish_body(
-        raw_body: &[u8],
+        mut raw_body: Vec<u8>,
         head: &ParsedHead,
         is_head: bool,
         max_bytes: Option<u64>,
@@ -472,8 +514,9 @@ mod std_transport {
             Ok(Vec::new())
         } else if head.chunked {
             let mut pos = 0;
+            let mut trailer_scan = 0;
             let mut out = Vec::new();
-            decode_chunked_incremental(raw_body, &mut pos, &mut out, max_bytes, true)?;
+            decode_chunked_incremental(&raw_body, &mut pos, &mut trailer_scan, &mut out, max_bytes, true)?;
             Ok(out)
         } else if let Some(length) = head.content_length {
             if let Some(limit) = max_bytes {
@@ -488,27 +531,44 @@ mod std_transport {
                     "response body truncated (wanted {length} bytes)"
                 )));
             }
-            Ok(raw_body[..length].to_vec())
+            raw_body.truncate(length);
+            Ok(raw_body)
         } else {
             if let Some(limit) = max_bytes {
                 if raw_body.len() as u64 > limit {
                     return Err(CurlError::FileSize(limit));
                 }
             }
-            Ok(raw_body.to_vec())
+            Ok(raw_body)
         }
     }
 
-    fn header_end(buf: &[u8]) -> Option<usize> {
-        let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
-        // curl's test suite frequently sends LF-only header blocks unless the test
-        // file asks for `crlf="headers"`. Pick the earliest terminator so a
-        // chunked body's CRLF framing cannot make us swallow the headers.
-        let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2);
-        match (crlf, lf) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+    /// Single-pass incremental header terminator finder (`\r\n\r\n` or `\n\n`),
+    /// resuming from `scan_from.saturating_sub(3)` so repeated reads stay O(N) total.
+    fn header_end_from(buf: &[u8], scan_from: usize) -> Option<usize> {
+        let start = scan_from.saturating_sub(3);
+        let len = buf.len();
+        let mut i = start;
+        while i + 1 < len {
+            if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+                return Some(i + 2);
+            }
+            if i + 3 < len
+                && buf[i] == b'\r'
+                && buf[i + 1] == b'\n'
+                && buf[i + 2] == b'\r'
+                && buf[i + 3] == b'\n'
+            {
+                return Some(i + 4);
+            }
+            i += 1;
         }
+        None
+    }
+
+    #[cfg(test)]
+    fn header_end(buf: &[u8]) -> Option<usize> {
+        header_end_from(buf, 0)
     }
 
     fn parse_head(head: &[u8]) -> Result<ParsedHead> {
@@ -632,6 +692,7 @@ mod std_transport {
     fn decode_chunked_incremental(
         body: &[u8],
         pos: &mut usize,
+        trailer_scan_from: &mut usize,
         out: &mut Vec<u8>,
         max_bytes: Option<u64>,
         eof: bool,
@@ -670,12 +731,16 @@ mod std_transport {
                 let tail = &body[data_start..];
                 if tail.starts_with(b"\r\n") {
                     *pos = data_start + 2;
+                    *trailer_scan_from = *pos;
                     return Ok(true);
                 }
-                if let Some(off) = tail.windows(4).position(|w| w == b"\r\n\r\n") {
-                    *pos = data_start + off + 4;
+                let scan_abs = (*trailer_scan_from).max(data_start).saturating_sub(3).max(data_start);
+                if let Some(off) = body[scan_abs..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    *pos = scan_abs + off + 4;
+                    *trailer_scan_from = *pos;
                     return Ok(true);
                 }
+                *trailer_scan_from = body.len();
                 if eof {
                     *pos = data_start;
                     return Ok(true);
@@ -717,6 +782,7 @@ mod std_transport {
         use crate::options::HttpVersion;
         use crate::url::Url;
         use std::net::TcpListener;
+        use std::sync::Arc;
         use std::thread;
         use std::time::Duration;
 
@@ -738,7 +804,7 @@ mod std_transport {
                 method: method.into(),
                 url: Url::parse(url).unwrap(),
                 headers: HeaderMap::new(),
-                body: vec![],
+                body: Arc::from([]),
                 allow_http09: false,
                 suppress_host: false,
                 version: HttpVersion::Http11,
@@ -760,7 +826,7 @@ mod std_transport {
                 CurlError::WeirdReply("missing end of response headers".to_string())
             })?;
             let head = parse_head(&raw[..end])?;
-            let body = finish_body(&raw[end..], &head, is_head, None)?;
+            let body = finish_body(raw[end..].to_vec(), &head, is_head, None)?;
             Ok(head.into_response(body, Vec::new()))
         }
 
@@ -795,7 +861,7 @@ mod std_transport {
         fn sends_post_body_with_content_length() {
             let (port, handle) = serve(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
             let mut r = port_req(port, "POST");
-            r.body = b"a=1".to_vec();
+            r.body = Arc::from(b"a=1".as_slice());
             let resp = StdTransport.send(r).unwrap();
             let request = String::from_utf8(handle.join().unwrap()).unwrap();
             assert!(request.contains("Content-Length: 3\r\n"));
@@ -826,10 +892,32 @@ mod std_transport {
         fn truncated_chunked_body_errors() {
             let mut out = Vec::new();
             let mut pos = 0;
-            assert!(decode_chunked_incremental(b"5\r\nhi", &mut pos, &mut out, None, true).is_err());
+            let mut trailer_scan = 0;
+            assert!(
+                decode_chunked_incremental(
+                    b"5\r\nhi",
+                    &mut pos,
+                    &mut trailer_scan,
+                    &mut out,
+                    None,
+                    true,
+                )
+                .is_err()
+            );
             pos = 0;
+            trailer_scan = 0;
             out.clear();
-            assert!(decode_chunked_incremental(b"zz\r\n", &mut pos, &mut out, None, true).is_err());
+            assert!(
+                decode_chunked_incremental(
+                    b"zz\r\n",
+                    &mut pos,
+                    &mut trailer_scan,
+                    &mut out,
+                    None,
+                    true,
+                )
+                .is_err()
+            );
         }
 
         #[test]
@@ -914,9 +1002,11 @@ mod std_transport {
 
             let mut out = Vec::new();
             let mut pos = 0;
+            let mut trailer_scan = 0;
             let err = decode_chunked_incremental(
                 b"ffffffffffffffff\r\nabc\r\n",
                 &mut pos,
+                &mut trailer_scan,
                 &mut out,
                 None,
                 false,

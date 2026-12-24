@@ -6,6 +6,8 @@ pub mod bindings {
     });
 }
 
+use std::io::Write;
+
 use bindings::wasi::http::client;
 use bindings::wasi::http::types::{
     ErrorCode, Fields, Method, Request, RequestOptions, Response, Scheme,
@@ -14,6 +16,10 @@ use bindings::wasi::http::types::{
 use crate::error::{CurlError, Result};
 use crate::transport::{HttpRequest, HttpResponse, Transport};
 use crate::util::{has_crlf, status_reason, HeaderMap};
+
+/// Hard cap for buffered (non-streaming) WASI responses when `--max-filesize` is unset,
+/// matching `MAX_DECOMPRESSED_BODY_BYTES` so Wasm linear memory cannot grow unboundedly.
+const MAX_BUFFERED_WASI_RESPONSE_BYTES: u64 = crate::util::MAX_DECOMPRESSED_BODY_BYTES;
 
 /// WASI 0.3 `wasi:http/client` transport used by the `curl-wasi` component.
 ///
@@ -24,16 +30,29 @@ pub struct WasiTransport;
 
 impl Transport for WasiTransport {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
-        wit_bindgen::block_on(send_async(request))
+        let mut no_sink = |_: &HttpResponse| Ok(None);
+        let (resp, _) = wit_bindgen::block_on(send_async(request, &mut no_sink))?;
+        Ok(resp)
+    }
+
+    fn send_streaming(
+        &self,
+        request: HttpRequest,
+        on_head: &mut dyn FnMut(&HttpResponse) -> Result<Option<Box<dyn Write>>>,
+    ) -> Result<(HttpResponse, Option<u64>)> {
+        wit_bindgen::block_on(send_async(request, on_head))
     }
 }
 
-async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
+async fn send_async(
+    request: HttpRequest,
+    on_head: &mut dyn FnMut(&HttpResponse) -> Result<Option<Box<dyn Write>>>,
+) -> Result<(HttpResponse, Option<u64>)> {
     let headers = build_fields(&request)?;
     let options = build_options(&request)?;
     let (body, body_future) = if !request.body.is_empty() {
         let (writer, reader) = bindings::wit_stream::new::<u8>();
-        (Some(reader), Some((writer, request.body)))
+        (Some(reader), Some((writer, request.body.to_vec())))
     } else {
         (None, None)
     };
@@ -107,13 +126,33 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
     drop(body_result_writer);
     let (mut body_reader, trailers_reader) = Response::consume_body(response, body_result);
     const CHUNK_SIZE: usize = 64 * 1024;
-    let mut body = Vec::new();
-    let mut chunk = Vec::new();
-    loop {
-        let read_status = if let Some(limit) = stream_limit {
-            let remaining = limit.saturating_sub(body.len() as u64);
-            let want = remaining.saturating_add(1).min(CHUNK_SIZE as u64) as usize;
+
+    let mut head_resp = HttpResponse {
+        http_version: "HTTP/1.1".to_string(),
+        status,
+        reason: status_reason(status).to_string(),
+        headers,
+        body: Vec::new(),
+        remote_ip: None,
+        local_ip: None,
+        local_port: None,
+        informational: Vec::new(),
+        newline: "\r\n",
+    };
+
+    if let Some(mut sink) = on_head(&head_resp)? {
+        // True O(1)-RAM streaming download: reuse a single 64 KiB buffer directly into `sink`.
+        let mut chunk = Vec::with_capacity(CHUNK_SIZE);
+        let mut total_written = 0u64;
+        loop {
             chunk.clear();
+            let want = match stream_limit {
+                Some(limit) => limit
+                    .saturating_sub(total_written)
+                    .saturating_add(1)
+                    .min(CHUNK_SIZE as u64) as usize,
+                None => CHUNK_SIZE,
+            };
             if chunk.capacity() > want {
                 chunk = Vec::with_capacity(want);
             } else if chunk.capacity() < want {
@@ -122,23 +161,55 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
             let (read_status, buf) = body_reader.read(chunk).await;
             chunk = buf;
             if !chunk.is_empty() {
-                let new_len = (body.len() as u64).saturating_add(chunk.len() as u64);
-                if new_len > limit {
+                let next_total = total_written.saturating_add(chunk.len() as u64);
+                if let Some(limit) = stream_limit
+                    && next_total > limit
+                {
                     drop(body_reader);
                     drop(trailers_reader);
                     return Err(CurlError::FileSize(limit));
                 }
-                body.extend_from_slice(&chunk);
+                sink.write_all(&chunk)
+                    .map_err(|e| CurlError::Write(e.to_string()))?;
+                total_written = next_total;
             }
-            read_status
-        } else {
-            if body.len() == body.capacity() {
-                body.reserve(CHUNK_SIZE);
+            match read_status {
+                wit_bindgen::StreamResult::Complete(_) => {}
+                wit_bindgen::StreamResult::Dropped | wit_bindgen::StreamResult::Cancelled => break,
             }
-            let (read_status, buf) = body_reader.read(body).await;
-            body = buf;
-            read_status
-        };
+        }
+        sink.flush().map_err(|e| CurlError::Write(e.to_string()))?;
+        let _ = trailers_reader.await;
+        return Ok((head_resp, Some(total_written)));
+    }
+
+    let effective_limit = stream_limit.unwrap_or(MAX_BUFFERED_WASI_RESPONSE_BYTES);
+    let mut body = Vec::new();
+    let mut chunk = Vec::with_capacity(CHUNK_SIZE);
+    loop {
+        let remaining = effective_limit.saturating_sub(body.len() as u64);
+        let want = remaining.saturating_add(1).min(CHUNK_SIZE as u64) as usize;
+        chunk.clear();
+        if chunk.capacity() > want {
+            chunk = Vec::with_capacity(want);
+        } else if chunk.capacity() < want {
+            chunk.reserve_exact(want - chunk.capacity());
+        }
+        let (read_status, buf) = body_reader.read(chunk).await;
+        chunk = buf;
+        if !chunk.is_empty() {
+            let new_len = (body.len() as u64).saturating_add(chunk.len() as u64);
+            if new_len > effective_limit {
+                drop(body_reader);
+                drop(trailers_reader);
+                return Err(if let Some(limit) = stream_limit {
+                    CurlError::FileSize(limit)
+                } else {
+                    CurlError::Recv("response too large".to_string())
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
         match read_status {
             wit_bindgen::StreamResult::Complete(_) => {}
             wit_bindgen::StreamResult::Dropped | wit_bindgen::StreamResult::Cancelled => break,
@@ -146,18 +217,8 @@ async fn send_async(request: HttpRequest) -> Result<HttpResponse> {
     }
     let _ = trailers_reader.await;
 
-    Ok(HttpResponse {
-        http_version: "HTTP/1.1".to_string(),
-        status,
-        reason: status_reason(status).to_string(),
-        headers,
-        body,
-        remote_ip: None,
-        local_ip: None,
-        local_port: None,
-        informational: Vec::new(),
-        newline: "\r\n",
-    })
+    head_resp.body = body;
+    Ok((head_resp, None))
 }
 
 fn build_fields(request: &HttpRequest) -> Result<Fields> {

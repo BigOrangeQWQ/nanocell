@@ -44,8 +44,15 @@ impl HeaderMap {
         let name = name.into();
         let value = value.into();
         if let Some(pos) = self.position(&name) {
-            self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
-            self.entries.insert(pos, (name, value));
+            self.entries[pos] = (name, value);
+            let mut idx = pos + 1;
+            while idx < self.entries.len() {
+                if self.entries[idx].0.eq_ignore_ascii_case(&self.entries[pos].0) {
+                    self.entries.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
         } else {
             self.entries.push((name, value));
         }
@@ -185,12 +192,47 @@ pub fn status_reason(status: u16) -> &'static str {
 }
 
 /// Returns `path` if it does not exist, or the first non-existent `path{sep}N`
-/// (`N = 1, 2, ...`).
+/// (`N = 1, 2, ...`). Falls back to a single directory listing after 16 collisions
+/// to avoid O(M^2) repeated `stat` syscalls when many files share a base name.
 pub fn unique_path(path: &Path, sep: char) -> PathBuf {
     if !path.exists() {
         return path.to_path_buf();
     }
-    for n in 1u32.. {
+    const LINEAR_PROBE_LIMIT: u32 = 16;
+    for n in 1..=LINEAR_PROBE_LIMIT {
+        let candidate = PathBuf::from(format!("{}{sep}{n}", path.display()));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            let prefix = format!("{file_name}{sep}");
+            let mut used = std::collections::HashSet::new();
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Some(suffix) = name.strip_prefix(&prefix)
+                    && let Ok(n) = suffix.parse::<u32>()
+                    && n > LINEAR_PROBE_LIMIT
+                {
+                    used.insert(n);
+                }
+            }
+            for n in (LINEAR_PROBE_LIMIT + 1).. {
+                if !used.contains(&n) {
+                    let candidate = PathBuf::from(format!("{}{sep}{n}", path.display()));
+                    if !candidate.exists() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+    for n in (LINEAR_PROBE_LIMIT + 1).. {
         let candidate = PathBuf::from(format!("{}{sep}{n}", path.display()));
         if !candidate.exists() {
             return candidate;
@@ -265,22 +307,110 @@ fn write_quoted_param(out: &mut Vec<u8>, value: &str) {
     }
 }
 
+/// Single-buffer streaming `multipart/form-data` builder that appends fields and file readers
+/// directly into one `Vec<u8>` without staging an intermediate `Vec<MultipartPart>` (1x RAM).
+pub struct MultipartBuilder {
+    body: Vec<u8>,
+    boundary: String,
+}
+
+impl MultipartBuilder {
+    pub fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ SEQ
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // Match libcurl's 46-byte multipart boundary length.
+        let boundary = format!("------------------------------{seed:016x}");
+        Self {
+            body: Vec::new(),
+            boundary,
+        }
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        self.body.reserve(additional);
+    }
+
+    fn write_part_header(
+        &mut self,
+        name: &str,
+        filename: Option<&str>,
+        content_type: Option<&str>,
+    ) {
+        let _ = write!(
+            self.body,
+            "--{}\r\nContent-Disposition: form-data; name=\"",
+            self.boundary
+        );
+        write_quoted_param(&mut self.body, name);
+        self.body.push(b'"');
+        if let Some(filename) = filename {
+            self.body.extend_from_slice(b"; filename=\"");
+            write_quoted_param(&mut self.body, filename);
+            self.body.push(b'"');
+        }
+        self.body.extend_from_slice(b"\r\n");
+        if let Some(ct) = content_type {
+            self.body.extend_from_slice(b"Content-Type: ");
+            for b in ct.bytes() {
+                if b != b'\r' && b != b'\n' {
+                    self.body.push(b);
+                }
+            }
+            self.body.extend_from_slice(b"\r\n");
+        }
+        self.body.extend_from_slice(b"\r\n");
+    }
+
+    pub fn push_bytes(
+        &mut self,
+        name: &str,
+        filename: Option<&str>,
+        content_type: Option<&str>,
+        data: &[u8],
+    ) {
+        self.write_part_header(name, filename, content_type);
+        self.body.extend_from_slice(data);
+        self.body.extend_from_slice(b"\r\n");
+    }
+
+    pub fn push_reader(
+        &mut self,
+        name: &str,
+        filename: Option<&str>,
+        content_type: Option<&str>,
+        reader: &mut impl Read,
+    ) -> std::io::Result<()> {
+        self.write_part_header(name, filename, content_type);
+        std::io::copy(reader, &mut self.body)?;
+        self.body.extend_from_slice(b"\r\n");
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> (Vec<u8>, String) {
+        let _ = write!(self.body, "--{}--\r\n", self.boundary);
+        (self.body, self.boundary)
+    }
+}
+
+impl Default for MultipartBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Encodes `parts` as a `multipart/form-data` body, returning `(body, boundary)`.
 pub fn encode_multipart(parts: &[MultipartPart<'_>]) -> (Vec<u8>, String) {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ SEQ
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    // Match libcurl's 46-byte multipart boundary length.
-    let boundary = format!("------------------------------{seed:016x}");
+    let mut builder = MultipartBuilder::new();
     let estimated: usize = parts
         .iter()
         .map(|p| {
-            boundary.len()
+            builder.boundary.len()
                 + 64
                 + p.name.len()
                 + p.filename.as_deref().map_or(0, |f| f.len() + 16)
@@ -288,37 +418,18 @@ pub fn encode_multipart(parts: &[MultipartPart<'_>]) -> (Vec<u8>, String) {
                 + p.data.len()
         })
         .sum::<usize>()
-        + boundary.len()
+        + builder.boundary.len()
         + 8;
-    let mut body = Vec::with_capacity(estimated);
+    builder.reserve(estimated);
     for part in parts {
-        let _ = write!(
-            body,
-            "--{boundary}\r\nContent-Disposition: form-data; name=\""
+        builder.push_bytes(
+            &part.name,
+            part.filename.as_deref(),
+            part.content_type.as_deref(),
+            &part.data,
         );
-        write_quoted_param(&mut body, &part.name);
-        body.push(b'"');
-        if let Some(filename) = &part.filename {
-            body.extend_from_slice(b"; filename=\"");
-            write_quoted_param(&mut body, filename);
-            body.push(b'"');
-        }
-        body.extend_from_slice(b"\r\n");
-        if let Some(ct) = &part.content_type {
-            body.extend_from_slice(b"Content-Type: ");
-            for b in ct.bytes() {
-                if b != b'\r' && b != b'\n' {
-                    body.push(b);
-                }
-            }
-            body.extend_from_slice(b"\r\n");
-        }
-        body.extend_from_slice(b"\r\n");
-        body.extend_from_slice(&part.data);
-        body.extend_from_slice(b"\r\n");
     }
-    let _ = write!(body, "--{boundary}--\r\n");
-    (body, boundary)
+    builder.finish()
 }
 
 /// Default ceiling for HTTP body decompression (256 MiB) to defend against decompression bombs.
@@ -373,7 +484,7 @@ pub fn follow_redirect(
     url: &mut Url,
     method: &mut String,
     headers: &mut HeaderMap,
-    body: &mut Vec<u8>,
+    body: &mut std::sync::Arc<[u8]>,
     resp: &HttpResponse,
     hops: u32,
     max_redirects: u32,
@@ -407,7 +518,7 @@ pub fn follow_redirect(
         if !keep_method && method != "HEAD" {
             *method = "GET".to_string();
         }
-        body.clear();
+        *body = std::sync::Arc::from([]);
         headers.remove("content-type");
         headers.remove("content-length");
     }
@@ -517,7 +628,7 @@ mod tests {
         let mut method = "GET".to_string();
         let mut headers = HeaderMap::new();
         headers.set("Authorization", "Bearer secret");
-        let mut body = Vec::new();
+        let mut body: std::sync::Arc<[u8]> = std::sync::Arc::from([]);
         let mut resp_headers = HeaderMap::new();
         resp_headers.set("Location", "http://example.com:8080/next");
         let resp = HttpResponse {

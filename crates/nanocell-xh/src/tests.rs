@@ -166,7 +166,7 @@ fn basic_and_bearer_auth() {
 fn stdin_body_and_ignore_stdin() {
     let r = go("http", &["h/"], "{\"x\":1}", false, ok(""));
     assert_eq!(r.seen[0].method, "POST");
-    assert_eq!(r.seen[0].body, b"{\"x\":1}");
+    assert_eq!(r.seen[0].body.as_ref(), b"{\"x\":1}");
     let r = go("http", &["--ignore-stdin", "h/"], "{\"x\":1}", false, ok(""));
     assert_eq!(r.seen[0].method, "GET");
 }
