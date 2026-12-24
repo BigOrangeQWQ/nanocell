@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,11 @@ const CMD_ENV: u8 = 11;
 const START_HEADER_LEN: usize = 20;
 const MAX_FRAME_WRITE: usize = 16_384;
 const MAX_CMD_STDIN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CMD_ARGS: usize = 4096;
+const MAX_CMD_ENVS: usize = 1024;
+const MAX_CMD_HANDSHAKE_BYTES: usize = 1024 * 1024;
 const MAX_CMD_CONNS: usize = 16;
+const MAX_CMD_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Commands that must NEVER be shadowed inside the Linux guest by host-command shims.
 const EXCLUDED_GUEST_COMMANDS: &[&str] = &["kwcmd", "kwbox", "node", "qjs", "python", "python3"];
@@ -40,6 +45,8 @@ pub(crate) type PostCommandHook = Arc<dyn Fn() + Send + Sync>;
 /// Host-side `kwbox cmd` server listening on vsock port `1020`.
 pub(crate) struct CmdBridgeServer {
     handler: RwLock<Option<HostCommandHandler>>,
+    allowed_commands: RwLock<BTreeSet<String>>,
+    exec_abort: RwLock<Option<Arc<AtomicBool>>>,
     runtime_handle: tokio::runtime::Handle,
     synced: Mutex<BTreeSet<String>>,
     on_after_cmd: PostCommandHook,
@@ -53,6 +60,8 @@ impl CmdBridgeServer {
     ) -> Arc<Self> {
         let server = Arc::new(Self {
             handler: RwLock::new(None),
+            allowed_commands: RwLock::new(BTreeSet::new()),
+            exec_abort: RwLock::new(None),
             runtime_handle,
             synced: Mutex::new(BTreeSet::new()),
             on_after_cmd,
@@ -67,6 +76,21 @@ impl CmdBridgeServer {
     /// Update the live [`HostCommandHandler`] used for subsequent `kwbox cmd` invocations.
     pub(crate) fn set_handler(&self, handler: Option<HostCommandHandler>) {
         *write_or_recover(&self.handler) = handler;
+    }
+
+    /// Restrict the commands accepted over vsock port 1020 for the current execution.
+    pub(crate) fn set_allowed_commands(&self, commands: &[String]) {
+        let filtered: BTreeSet<String> = commands
+            .iter()
+            .filter(|name| is_valid_bridge_command(name))
+            .cloned()
+            .collect();
+        *write_or_recover(&self.allowed_commands) = filtered;
+    }
+
+    /// Bind an abort flag for the active execution so in-flight host commands cancel promptly.
+    pub(crate) fn set_abort_flag(&self, abort_flag: Option<Arc<AtomicBool>>) {
+        *write_or_recover(&self.exec_abort) = abort_flag;
     }
 
     /// Synchronize guest shims under `/usr/bin/kwbox cmd sync <names...>` whenever the
@@ -116,19 +140,32 @@ impl CmdBridgeServer {
     fn serve_connection(&self, stream: VsockStream) {
         let mut argv: Vec<String> = Vec::new();
         let mut env: Vec<(String, String)> = Vec::new();
-        let mut start_payload: Option<Vec<u8>> = None;
+        let mut handshake_bytes = 0usize;
 
         let handshake_dl = Some(Instant::now() + Duration::from_secs(10));
-        loop {
+        let start = loop {
             let Ok((ftype, flags, payload)) = read_cmd_frame(&stream, handshake_dl) else {
                 stream.reset();
                 return;
             };
+            handshake_bytes = handshake_bytes.saturating_add(payload.len() + 4);
+            if handshake_bytes > MAX_CMD_HANDSHAKE_BYTES {
+                stream.reset();
+                return;
+            }
             match ftype {
                 CMD_ARG => {
+                    if argv.len() >= MAX_CMD_ARGS {
+                        stream.reset();
+                        return;
+                    }
                     argv.push(String::from_utf8_lossy(&payload).into_owned());
                 }
                 CMD_ENV => {
+                    if env.len() >= MAX_CMD_ENVS {
+                        stream.reset();
+                        return;
+                    }
                     let kv = String::from_utf8_lossy(&payload);
                     if let Some((k, v)) = kv.split_once('=')
                         && !k.is_empty()
@@ -137,18 +174,20 @@ impl CmdBridgeServer {
                     }
                 }
                 CMD_START => {
-                    start_payload = Some(payload);
-                    break;
+                    break payload;
                 }
-                _ if (flags & 1) != 0 => break,
+                _ if (flags & 1) != 0 => {
+                    stream.reset();
+                    return;
+                }
                 _ => {}
             }
-        }
+        };
 
-        let Some(start) = start_payload.filter(|p| p.len() >= START_HEADER_LEN) else {
+        if start.len() < START_HEADER_LEN {
             stream.reset();
             return;
-        };
+        }
         let Some(name) = argv.first().cloned() else {
             stream.reset();
             return;
@@ -171,12 +210,22 @@ impl CmdBridgeServer {
             return;
         };
 
+        // Enforce host-side command allowlist so a guest connecting directly to vsock port
+        // 1020 cannot invoke commands outside the registered shim set.
+        let is_allowed = is_valid_bridge_command(&name)
+            && read_or_recover(&self.allowed_commands).contains(&name);
+        if !is_allowed {
+            send_error_and_close(&stream, &format!("{name}: command not allowed"));
+            return;
+        }
+
         // Pull all guest stdin chunks via CMD_STDIN requests until CMD_EOF.
         let mut stdin_bytes = Vec::new();
         let stdin_dl = Some(Instant::now() + Duration::from_secs(30));
         loop {
             let Ok(req_frame) = encode_frame(CMD_STDIN, 0, &[]) else {
-                break;
+                stream.reset();
+                return;
             };
             if stream.write_all_deadline(&req_frame, stdin_dl).is_err() {
                 stream.reset();
@@ -185,13 +234,24 @@ impl CmdBridgeServer {
             match read_cmd_frame(&stream, stdin_dl) {
                 Ok((CMD_EOF, _, _)) => break,
                 Ok((CMD_DATA, _, chunk)) => {
-                    let room = MAX_CMD_STDIN_BYTES.saturating_sub(stdin_bytes.len());
-                    if room > 0 {
-                        stdin_bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    if stdin_bytes.len().saturating_add(chunk.len()) > MAX_CMD_STDIN_BYTES {
+                        send_error_and_close(
+                            &stream,
+                            "host command stdin exceeds 8 MiB limit",
+                        );
+                        return;
                     }
+                    stdin_bytes.extend_from_slice(&chunk);
+                }
+                Ok((_, flags, _)) if (flags & 1) != 0 => {
+                    stream.reset();
+                    return;
                 }
                 Ok(_) => continue,
-                Err(_) => break,
+                Err(_) => {
+                    stream.reset();
+                    return;
+                }
             }
         }
 
@@ -203,12 +263,30 @@ impl CmdBridgeServer {
             stdin: stdin_bytes,
         };
 
-        let response = self.runtime_handle.block_on(handler(req));
+        let abort_flag = read_or_recover(&self.exec_abort).clone();
+        let response = self.runtime_handle.block_on(async move {
+            let fut = handler(req);
+            tokio::pin!(fut);
+            let timeout_sleep = tokio::time::sleep(MAX_CMD_EXEC_TIMEOUT);
+            tokio::pin!(timeout_sleep);
+            let mut abort_poll = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tokio::select! {
+                    res = &mut fut => return Ok(res),
+                    _ = &mut timeout_sleep => return Err("host command timed out"),
+                    _ = abort_poll.tick(), if abort_flag.is_some() => {
+                        if abort_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            return Err("host command aborted");
+                        }
+                    }
+                }
+            }
+        });
         (self.on_after_cmd)();
 
         let write_dl = Some(Instant::now() + Duration::from_secs(30));
         match response {
-            Some(res) => {
+            Ok(Some(res)) => {
                 for chunk in res.stdout.chunks(MAX_FRAME_WRITE) {
                     if let Ok(frame) = encode_frame(CMD_DATA, 0, chunk)
                         && stream.write_all_deadline(&frame, write_dl).is_err()
@@ -231,8 +309,11 @@ impl CmdBridgeServer {
                 }
                 stream.close();
             }
-            None => {
+            Ok(None) => {
                 send_error_and_close(&stream, &format!("{name}: command not found"));
+            }
+            Err(reason) => {
+                send_error_and_close(&stream, reason);
             }
         }
     }
@@ -286,5 +367,75 @@ mod tests {
         assert!(!is_valid_bridge_command("python3"));
         assert!(!is_valid_bridge_command("../escape"));
         assert!(!is_valid_bridge_command("-flag"));
+    }
+
+    #[test]
+    fn rejects_unallowlisted_command_over_vsock() {
+        use crate::wasm_os::vsock::{VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VsockHeader};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65_536);
+
+        let invoked = Arc::new(AtomicBool::new(false));
+        let invoked_clone = Arc::clone(&invoked);
+        let bridge = CmdBridgeServer::attach(&vsock, rt.handle().clone(), Arc::new(|| {}));
+        bridge.set_handler(Some(Arc::new(move |_req| {
+            invoked_clone.store(true, Ordering::SeqCst);
+            Box::pin(async { None })
+        })));
+        bridge.set_allowed_commands(&["allowed-tool".to_string()]);
+
+        let req = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 30_001,
+            dst_port: CMD_VSOCK_PORT,
+            len: 0,
+            pkt_type: 1,
+            op: 1, // OP_REQUEST
+            flags: 0,
+            buf_alloc: 262_144,
+            fwd_cnt: 0,
+        };
+        vsock.driver_send(&req.encode(&[]));
+        let _ = vsock.driver_recv().expect("OP_RESPONSE");
+
+        // Send CMD_ARG("forbidden-tool") + CMD_START(ver=1, cwd="/work")
+        let mut payload = encode_frame(CMD_ARG, 0, b"forbidden-tool").unwrap();
+        let mut start = vec![0u8; START_HEADER_LEN];
+        start[0..2].copy_from_slice(&1u16.to_le_bytes());
+        start.extend_from_slice(b"/work");
+        payload.extend_from_slice(&encode_frame(CMD_START, 0, &start).unwrap());
+        let rw = VsockHeader { op: 5, ..req };
+        vsock.driver_send(&rw.encode(&payload));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_error = None;
+        while Instant::now() < deadline {
+            if let Some(pkt) = vsock.driver_recv() {
+                let h = VsockHeader::decode(&pkt).unwrap();
+                if h.op == 5 && pkt.len() > VSOCK_HEADER_SIZE + 4 {
+                    let body = &pkt[VSOCK_HEADER_SIZE..];
+                    if body[0] == CMD_ERROR {
+                        got_error = Some(String::from_utf8_lossy(&body[4..]).into_owned());
+                        break;
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(
+            got_error
+                .as_deref()
+                .is_some_and(|m| m.contains("not allowed")),
+            "expected not allowed error, got {got_error:?}"
+        );
+        assert!(!invoked.load(Ordering::SeqCst));
+        vsock.shutdown();
     }
 }

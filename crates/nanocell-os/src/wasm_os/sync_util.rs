@@ -111,9 +111,29 @@ pub(crate) struct FrameQueue {
 impl FrameQueue {
     const MAX_FRAMES: usize = 512;
     const MAX_BYTES: usize = 2 << 20;
+    const ORDERED_CTRL_FRAME_SLACK: usize = 128;
+    const ORDERED_CTRL_BYTE_SLACK: usize = 16 * 1024;
+
+    pub(crate) fn can_push(&self, len: usize) -> bool {
+        self.frames.len() < Self::MAX_FRAMES && len <= Self::MAX_BYTES.saturating_sub(self.bytes)
+    }
 
     pub(crate) fn push(&mut self, frame: Vec<u8>) -> bool {
-        if self.frames.len() >= Self::MAX_FRAMES || frame.len() > Self::MAX_BYTES - self.bytes {
+        if !self.can_push(frame.len()) {
+            return false;
+        }
+        self.bytes += frame.len();
+        self.frames.push_back(frame);
+        true
+    }
+
+    /// Enqueue a small stream-ordered control frame (such as `OP_SHUTDOWN`) behind
+    /// pending data frames so it cannot overtake earlier `OP_RW` payloads even when
+    /// the data queue is at its regular cap.
+    pub(crate) fn push_ordered_ctrl(&mut self, frame: Vec<u8>) -> bool {
+        let max_frames = Self::MAX_FRAMES + Self::ORDERED_CTRL_FRAME_SLACK;
+        let max_bytes = Self::MAX_BYTES + Self::ORDERED_CTRL_BYTE_SLACK;
+        if self.frames.len() >= max_frames || frame.len() > max_bytes.saturating_sub(self.bytes) {
             return false;
         }
         self.bytes += frame.len();
@@ -134,5 +154,39 @@ impl FrameQueue {
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
         self.bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_queue_enforces_frame_and_byte_caps() {
+        let mut q = FrameQueue::default();
+        assert!(q.can_push(1024));
+        assert!(!q.push(vec![0u8; FrameQueue::MAX_BYTES + 1]));
+        for _ in 0..FrameQueue::MAX_FRAMES {
+            assert!(q.push(vec![1u8; 4]));
+        }
+        assert!(!q.push(vec![1u8; 4]));
+        assert_eq!(q.pop_front().unwrap().len(), 4);
+        assert!(q.push(vec![2u8; 4]));
+        q.clear();
+        assert!(q.front().is_none());
+        assert!(q.push(vec![3u8; FrameQueue::MAX_BYTES]));
+    }
+
+    #[test]
+    fn workers_enforce_limit_and_release_on_drop() {
+        let w = Arc::new(Workers::default());
+        let p1 = w.acquire(2).unwrap();
+        let p2 = w.acquire(2).unwrap();
+        assert!(w.acquire(2).is_none());
+        drop(p1);
+        let p3 = w.acquire(2).unwrap();
+        drop(p2);
+        drop(p3);
+        w.wait_zero(Duration::from_millis(100));
     }
 }

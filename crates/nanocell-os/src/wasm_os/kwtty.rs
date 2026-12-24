@@ -77,8 +77,6 @@ pub(crate) struct KwttyExecResult {
     pub signal: Option<i32>,
     pub timed_out: bool,
     pub aborted: bool,
-    #[allow(dead_code)]
-    pub pid: u32,
 }
 
 impl KwttyExecResult {
@@ -260,23 +258,32 @@ fn read_frame_interruptible(
     Ok(ReadFrameOutcome::Frame(hdr[0], hdr[1], payload))
 }
 
+enum HandshakeOutcome<T> {
+    Ready(T),
+    TimedOut,
+    Aborted,
+}
+
 fn connect_kwtty_retry(
     vsock: &Arc<VsockHost>,
     deadline: Option<Instant>,
     abort_flag: Option<&Arc<AtomicBool>>,
-) -> Result<VsockStream> {
+) -> Result<HandshakeOutcome<VsockStream>> {
     let connect_limit = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
     loop {
         if is_aborted(abort_flag) {
-            bail!("kwtty: execution aborted before connect");
+            return Ok(HandshakeOutcome::Aborted);
         }
         let now = Instant::now();
         if now >= connect_limit {
+            if deadline.is_some() {
+                return Ok(HandshakeOutcome::TimedOut);
+            }
             bail!("kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}");
         }
         let slice = (connect_limit - now).min(Duration::from_millis(250));
         match vsock.connect(TTY_PORT, slice) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => return Ok(HandshakeOutcome::Ready(stream)),
             Err(e)
                 if e.kind() == io::ErrorKind::ConnectionRefused
                     || e.kind() == io::ErrorKind::TimedOut =>
@@ -284,6 +291,9 @@ fn connect_kwtty_retry(
                 let sleep_for = Duration::from_millis(15)
                     .min(connect_limit.saturating_duration_since(Instant::now()));
                 if sleep_for.is_zero() {
+                    if deadline.is_some() {
+                        return Ok(HandshakeOutcome::TimedOut);
+                    }
                     bail!(
                         "kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}"
                     );
@@ -299,7 +309,7 @@ fn read_opened(
     stream: &VsockStream,
     deadline: Option<Instant>,
     abort_flag: Option<&Arc<AtomicBool>>,
-) -> Result<u32> {
+) -> Result<HandshakeOutcome<()>> {
     loop {
         match read_frame_interruptible(stream, deadline, abort_flag)
             .map_err(|e| format_err!("kwtty failed reading OPENED: {e}"))?
@@ -312,8 +322,7 @@ fn read_opened(
                 if ver != TTY_VERSION {
                     bail!("kwtty unsupported version {ver}");
                 }
-                let pid = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
-                return Ok(pid);
+                return Ok(HandshakeOutcome::Ready(()));
             }
             ReadFrameOutcome::Frame(FRAME_ERROR, _, payload) => {
                 bail!("kwtty: {}", sanitize_error_msg(&payload));
@@ -324,12 +333,25 @@ fn read_opened(
                 }
             }
             ReadFrameOutcome::TimedOut => {
-                bail!("kwtty: timed out waiting for OPENED handshake");
+                return Ok(HandshakeOutcome::TimedOut);
             }
             ReadFrameOutcome::Aborted => {
-                bail!("kwtty: aborted during OPENED handshake");
+                return Ok(HandshakeOutcome::Aborted);
             }
         }
+    }
+}
+
+fn cancelled_result(timed_out: bool, aborted: bool) -> KwttyExecResult {
+    KwttyExecResult {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        exit_code: Some(if aborted { 130 } else { 124 }),
+        signal: Some(9),
+        timed_out,
+        aborted,
     }
 }
 
@@ -371,20 +393,11 @@ pub(crate) fn exec_subprocess(
     };
 
     if is_aborted(opts.abort_flag.as_ref()) {
-        return Ok(KwttyExecResult {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            exit_code: Some(130),
-            signal: Some(9),
-            timed_out: false,
-            aborted: true,
-            pid: 0,
-        });
+        return Ok(cancelled_result(false, true));
     }
 
-    let stream = connect_kwtty_retry(vsock, deadline, opts.abort_flag.as_ref())?;
+    // Validate and encode the OPEN frame before dialing vsock so invalid arguments never
+    // open a throwaway connection.
     let open_payload = encode_open_payload(
         &opts.program,
         &opts.args,
@@ -393,35 +406,85 @@ pub(crate) fn exec_subprocess(
         &opts.env,
     )?;
     let open_frame = encode_frame(FRAME_OPEN, 0, &open_payload)?;
-    let open_dl = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
-    stream
-        .write_all_deadline(&open_frame, Some(open_dl))
-        .map_err(|e| format_err!("kwtty write OPEN failed: {e}"))?;
 
-    let pid = match read_opened(&stream, Some(open_dl), opts.abort_flag.as_ref()) {
-        Ok(pid) => pid,
+    let stream = match connect_kwtty_retry(vsock, deadline, opts.abort_flag.as_ref())? {
+        HandshakeOutcome::Ready(s) => s,
+        HandshakeOutcome::TimedOut => return Ok(cancelled_result(true, false)),
+        HandshakeOutcome::Aborted => return Ok(cancelled_result(false, true)),
+    };
+
+    let open_dl = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+    if let Err(e) = stream.write_all_deadline(&open_frame, Some(open_dl)) {
+        stream.reset();
+        if e.kind() == io::ErrorKind::TimedOut && deadline.is_some() {
+            return Ok(cancelled_result(true, false));
+        }
+        return Err(format_err!("kwtty write OPEN failed: {e}"));
+    }
+
+    match read_opened(&stream, Some(open_dl), opts.abort_flag.as_ref()) {
+        Ok(HandshakeOutcome::Ready(())) => {}
+        Ok(HandshakeOutcome::TimedOut) => {
+            signal_kill_and_reset(&stream);
+            if deadline.is_some() {
+                return Ok(cancelled_result(true, false));
+            }
+            bail!("kwtty: timed out waiting for OPENED handshake");
+        }
+        Ok(HandshakeOutcome::Aborted) => {
+            signal_kill_and_reset(&stream);
+            return Ok(cancelled_result(false, true));
+        }
         Err(e) => {
             stream.reset();
             return Err(e);
         }
-    };
+    }
 
+    let stop_stdin = Arc::new(AtomicBool::new(false));
+    let stop_stdin_tx = Arc::clone(&stop_stdin);
     let stdin_data = opts.stdin.clone();
     let tx_stream = stream.clone();
     let tx_handle = std::thread::Builder::new()
         .name("nanocell-kwtty-stdin".into())
         .spawn(move || {
+            let write_interruptible = |frame: &[u8]| -> bool {
+                if stop_stdin_tx.load(Ordering::Acquire) {
+                    return false;
+                }
+                let slice_dl = match deadline {
+                    Some(dl) => Some(dl.min(Instant::now() + Duration::from_millis(100))),
+                    None => Some(Instant::now() + Duration::from_millis(100)),
+                };
+                match tx_stream.write_all_deadline(frame, slice_dl) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        if stop_stdin_tx.load(Ordering::Acquire)
+                            || deadline.is_some_and(|dl| Instant::now() >= dl)
+                        {
+                            return false;
+                        }
+                        tx_stream.write_all_deadline(frame, deadline).is_ok()
+                    }
+                    Err(_) => false,
+                }
+            };
             if let Some(bytes) = stdin_data {
                 for chunk in bytes.chunks(TTY_MAX_WRITE) {
+                    if stop_stdin_tx.load(Ordering::Acquire) {
+                        return;
+                    }
                     if let Ok(frame) = encode_frame(FRAME_DATA, 0, chunk)
-                        && tx_stream.write_all_deadline(&frame, deadline).is_err()
+                        && !write_interruptible(&frame)
                     {
                         return;
                     }
                 }
             }
-            if let Ok(eof) = encode_frame(FRAME_STDIN_EOF, 0, &[]) {
-                let _ = tx_stream.write_all_deadline(&eof, deadline);
+            if !stop_stdin_tx.load(Ordering::Acquire)
+                && let Ok(eof) = encode_frame(FRAME_STDIN_EOF, 0, &[])
+            {
+                let _ = write_interruptible(&eof);
             }
         })
         .map_err(|e| {
@@ -476,12 +539,14 @@ pub(crate) fn exec_subprocess(
                     break;
                 }
                 FRAME_ERROR => {
+                    stop_stdin.store(true, Ordering::Release);
                     stream.reset();
                     loop_err = Some(format_err!("kwtty: {}", sanitize_error_msg(&payload)));
                     break;
                 }
                 _ => {
                     if (flags & 1) != 0 {
+                        stop_stdin.store(true, Ordering::Release);
                         stream.reset();
                         loop_err = Some(format_err!("kwtty unknown critical frame {ftype}"));
                         break;
@@ -492,6 +557,7 @@ pub(crate) fn exec_subprocess(
                 timed_out = true;
                 exit_code = Some(124);
                 signal = Some(9);
+                stop_stdin.store(true, Ordering::Release);
                 signal_kill_and_reset(&stream);
                 break;
             }
@@ -499,10 +565,12 @@ pub(crate) fn exec_subprocess(
                 aborted = true;
                 exit_code = Some(130);
                 signal = Some(9);
+                stop_stdin.store(true, Ordering::Release);
                 signal_kill_and_reset(&stream);
                 break;
             }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                stop_stdin.store(true, Ordering::Release);
                 stream.reset();
                 loop_err = Some(format_err!(
                     "kwtty: unexpected EOF before receiving EXIT frame"
@@ -510,6 +578,7 @@ pub(crate) fn exec_subprocess(
                 break;
             }
             Err(e) => {
+                stop_stdin.store(true, Ordering::Release);
                 stream.reset();
                 loop_err = Some(format_err!("kwtty read error: {e}"));
                 break;
@@ -517,6 +586,7 @@ pub(crate) fn exec_subprocess(
         }
     }
 
+    stop_stdin.store(true, Ordering::Release);
     if loop_err.is_none() && !timed_out && !aborted {
         stream.close();
     }
@@ -537,6 +607,74 @@ pub(crate) fn exec_subprocess(
         signal,
         timed_out,
         aborted,
-        pid,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_frame_and_open_payload_validate_limits_and_tags() {
+        assert!(encode_frame(FRAME_DATA, 0, &vec![0u8; TTY_MAX_PAYLOAD + 1]).is_err());
+        let f = encode_frame(FRAME_DATA, 0, b"hi").unwrap();
+        assert_eq!(f, vec![FRAME_DATA, 0, 2, 0, b'h', b'i']);
+
+        let mut env = BTreeMap::new();
+        env.insert("OK".to_string(), "1".to_string());
+        env.insert("BAD=KEY".to_string(), "2".to_string());
+        let p_root = encode_open_payload(
+            "/bin/sh",
+            &["-c".to_string(), "echo hi".to_string()],
+            Some("/work"),
+            Some("root"),
+            &env,
+        )
+        .unwrap();
+        // Root user uses non-critical tag 7.
+        assert!(p_root.windows(7).any(|w| w == [7, 4, 0, b'r', b'o', b'o', b't']));
+
+        let p_user = encode_open_payload(
+            "/bin/sh",
+            &[],
+            None,
+            Some("nobody"),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        // Non-root user uses critical tag 7 | 128 = 135.
+        assert!(
+            p_user
+                .windows(9)
+                .any(|w| w == [7 | 128, 6, 0, b'n', b'o', b'b', b'o', b'd', b'y'])
+        );
+
+        assert!(encode_open_payload("", &[], None, None, &BTreeMap::new()).is_err());
+        assert!(
+            encode_open_payload("/bin/sh", &["a\0b".to_string()], None, None, &BTreeMap::new())
+                .is_err()
+        );
+        assert!(encode_open_payload("/bin/sh", &[], None, Some("a:b"), &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn exec_subprocess_returns_structured_timeout_and_abort_before_connect() {
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65_536);
+
+        let abort = Arc::new(AtomicBool::new(true));
+        let mut abort_opts = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+        abort_opts.abort_flag = Some(abort);
+        let res = exec_subprocess(&vsock, &abort_opts).unwrap();
+        assert!(res.aborted);
+        assert_eq!(res.exit_code, Some(130));
+
+        let mut timeout_opts = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+        timeout_opts.timeout_ms = Some(40);
+        let res = exec_subprocess(&vsock, &timeout_opts).unwrap();
+        assert!(res.timed_out);
+        assert_eq!(res.exit_code, Some(124));
+
+        vsock.shutdown();
+    }
 }

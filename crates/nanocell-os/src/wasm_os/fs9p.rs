@@ -5,7 +5,7 @@
 //! with zero host-side file copying and live per-exec `PolicyVfs` swapping.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -121,7 +121,9 @@ struct VfsExportSpec {
 /// 9P2000.L server exposing Nanocell [`SharedVfs`] subtrees to a Linux guest over vsock.
 pub(crate) struct VfsP9Server {
     active_vfs: Arc<RwLock<SharedVfs>>,
+    vfs_epoch: Arc<AtomicU64>,
     exports: Mutex<HashMap<String, Arc<VfsExportSpec>>>,
+    guest_mounts: Mutex<HashMap<String, String>>,
     next_id: Mutex<u64>,
     unattached_conns: Arc<Workers>,
 }
@@ -130,7 +132,9 @@ impl VfsP9Server {
     pub(crate) fn attach(vsock: &Arc<VsockHost>, vfs: SharedVfs) -> Arc<Self> {
         let server = Arc::new(Self {
             active_vfs: Arc::new(RwLock::new(vfs)),
+            vfs_epoch: Arc::new(AtomicU64::new(0)),
             exports: Mutex::new(HashMap::new()),
+            guest_mounts: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
             unattached_conns: Arc::default(),
         });
@@ -145,6 +149,7 @@ impl VfsP9Server {
     /// the Linux VM or unmounting 9P.
     pub(crate) fn set_active_vfs(&self, vfs: SharedVfs) {
         *write_or_recover(&self.active_vfs) = vfs;
+        self.vfs_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn add_export(&self, vfs_prefix: &str) -> Result<Arc<VfsExportSpec>> {
@@ -210,6 +215,35 @@ impl VfsP9Server {
                 msg.trim()
             );
         }
+        lock_or_recover(&self.guest_mounts).insert(guest_path.to_string(), exp.name.clone());
+        Ok(())
+    }
+
+    /// Unmount a previously mounted 9P subtree inside the Linux guest and remove its export.
+    pub(crate) fn unmount_in_guest(
+        &self,
+        vsock: &Arc<VsockHost>,
+        guest_path: &str,
+        timeout_ms: u64,
+    ) -> Result<()> {
+        if !guest_path.starts_with('/') || guest_path == "/" || guest_path.contains('\0') {
+            bail!("invalid guest mount path {guest_path:?}");
+        }
+        let mut opts = KwttyExecOptions::simple(
+            "/bin/sh",
+            [
+                "-c",
+                "umount \"$1\" 2>/dev/null || umount -l \"$1\" 2>/dev/null || true",
+                "--",
+                guest_path,
+            ],
+        );
+        opts.user = Some("root".to_string());
+        opts.timeout_ms = Some(timeout_ms);
+        let _ = exec_subprocess(vsock, &opts);
+        if let Some(export_name) = lock_or_recover(&self.guest_mounts).remove(guest_path) {
+            lock_or_recover(&self.exports).remove(&export_name);
+        }
         Ok(())
     }
 
@@ -223,6 +257,8 @@ impl VfsP9Server {
         let mut preattach_frames = 0usize;
         let mut session = P9ConnSession {
             active_vfs: Arc::clone(&self.active_vfs),
+            vfs_epoch: Arc::clone(&self.vfs_epoch),
+            seen_vfs_epoch: self.vfs_epoch.load(Ordering::Acquire),
             msize: DEFAULT_MSIZE,
             export: None,
             fids: HashMap::new(),
@@ -234,11 +270,7 @@ impl VfsP9Server {
                 break;
             }
             let mut len_buf = [0u8; 4];
-            let deadline = Some(if attached {
-                Instant::now() + Duration::from_secs(3600)
-            } else {
-                attach_deadline
-            });
+            let deadline = (!attached).then_some(attach_deadline);
             if stream.read_exact_deadline(&mut len_buf, deadline).is_err() {
                 break;
             }
@@ -311,11 +343,14 @@ struct FidState {
     can_write: bool,
     append: bool,
     invalidated: bool,
+    unlinked: bool,
     dir_entries: Option<Vec<DirCacheEntry>>,
 }
 
 struct P9ConnSession {
     active_vfs: Arc<RwLock<SharedVfs>>,
+    vfs_epoch: Arc<AtomicU64>,
+    seen_vfs_epoch: u64,
     msize: u32,
     export: Option<Arc<VfsExportSpec>>,
     fids: HashMap<u32, FidState>,
@@ -324,6 +359,46 @@ struct P9ConnSession {
 impl P9ConnSession {
     fn current_vfs(&self) -> SharedVfs {
         Arc::clone(&*read_or_recover(&self.active_vfs))
+    }
+
+    fn sync_vfs_epoch(&mut self) {
+        let epoch = self.vfs_epoch.load(Ordering::Acquire);
+        if epoch != self.seen_vfs_epoch {
+            for state in self.fids.values_mut() {
+                state.dir_entries = None;
+            }
+            self.seen_vfs_epoch = epoch;
+        }
+    }
+
+    fn check_current_vfs_policy(
+        &self,
+        open_vfs: &SharedVfs,
+        mapped: &str,
+        need_write: bool,
+        need_read: bool,
+    ) -> std::result::Result<(), u32> {
+        let cur = self.current_vfs();
+        if Arc::ptr_eq(open_vfs, &cur) {
+            return Ok(());
+        }
+        let mut g = cur.lock().map_err(|_| EIO)?;
+        let res = if need_write {
+            g.write_at(mapped, 0, &[]).map(|_| ())
+        } else if need_read {
+            g.read_at(mapped, 0, 0).map(|_| ())
+        } else {
+            g.lstat(mapped).map(|_| ())
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if e.is_code(VfsErrorCode::Eacces) || e.is_code(VfsErrorCode::Erofs) => {
+                Err(vfs_err_to_errno(e))
+            }
+            // Non-policy errors (e.g. ENOENT on an unlinked open fd) are allowed to fall
+            // through to the retained open inode.
+            Err(_) => Ok(()),
+        }
     }
 
     fn close_fid_handle(state: &mut FidState) {
@@ -335,6 +410,7 @@ impl P9ConnSession {
         state.can_read = false;
         state.can_write = false;
         state.append = false;
+        state.unlinked = false;
         state.dir_entries = None;
     }
 
@@ -360,9 +436,15 @@ impl P9ConnSession {
         let prefix = format!("{rel_path}/");
         for state in self.fids.values_mut() {
             if state.rel_path == rel_path || state.rel_path.starts_with(&prefix) {
-                state.invalidated = true;
-                state.is_dir = false;
-                Self::close_fid_handle(state);
+                if state.open_ino.is_some() {
+                    // Preserve POSIX unlink-while-open semantics on active file handles.
+                    state.unlinked = true;
+                    state.dir_entries = None;
+                } else {
+                    state.invalidated = true;
+                    state.is_dir = false;
+                    Self::close_fid_handle(state);
+                }
             }
         }
     }
@@ -383,6 +465,7 @@ impl P9ConnSession {
         mtype: u8,
         body: &[u8],
     ) -> std::result::Result<Writer, u32> {
+        self.sync_vfs_epoch();
         let mut r = Reader::new(body);
 
         if mtype == TFLUSH {
@@ -391,7 +474,10 @@ impl P9ConnSession {
         if mtype == TVERSION {
             let req_msize = r.u32()?;
             let ver = r.str()?;
-            self.msize = req_msize.clamp(4096, DEFAULT_MSIZE);
+            if req_msize < 4096 {
+                return Err(EINVAL);
+            }
+            self.msize = req_msize.min(DEFAULT_MSIZE);
             self.close_all_fids();
             let mut w = Writer::new(32);
             w.u32(self.msize);
@@ -462,6 +548,7 @@ impl P9ConnSession {
                     can_write: false,
                     append: false,
                     invalidated: false,
+                    unlinked: false,
                     dir_entries: None,
                 },
             );
@@ -544,6 +631,7 @@ impl P9ConnSession {
                             can_write: false,
                             append: false,
                             invalidated: false,
+                            unlinked: false,
                             dir_entries: None,
                         },
                     );
@@ -618,7 +706,13 @@ impl P9ConnSession {
 
                 let (st, open_ino) = {
                     let mut g = vfs.lock().map_err(|_| EIO)?;
-                    let st = g.stat(&mapped).map_err(vfs_err_to_errno)?;
+                    // Never follow symlinks on the server side: Linux v9fs resolves symlinks
+                    // client-side via TREADLINK, and server-side following could cross out of
+                    // the exported subtree.
+                    let st = g.lstat(&mapped).map_err(vfs_err_to_errno)?;
+                    if st.file_type == FileType::Symlink {
+                        return Err(ELOOP);
+                    }
                     if st.file_type == FileType::Dir {
                         if write || truncate {
                             return Err(EISDIR);
@@ -637,7 +731,7 @@ impl P9ConnSession {
                             }
                         }
                         let ino = if g.supports_inode() {
-                            match g.open_inode(&mapped, true) {
+                            match g.open_inode(&mapped, false) {
                                 Ok(ino) => Some(ino),
                                 Err(e) if e.is_code(VfsErrorCode::Einval) => None,
                                 Err(e) => return Err(vfs_err_to_errno(e)),
@@ -647,7 +741,7 @@ impl P9ConnSession {
                         };
                         let st2 = match ino {
                             Some(i) => g.stat_inode(i).map_err(vfs_err_to_errno)?,
-                            None => g.stat(&mapped).map_err(vfs_err_to_errno)?,
+                            None => g.lstat(&mapped).map_err(vfs_err_to_errno)?,
                         };
                         (st2, ino)
                     }
@@ -662,6 +756,7 @@ impl P9ConnSession {
                     f.can_read = read;
                     f.can_write = write;
                     f.append = append;
+                    f.unlinked = false;
                 }
                 let mut w = Writer::new(32);
                 w.qid(&st, &mapped, exp.export_hash);
@@ -685,26 +780,54 @@ impl P9ConnSession {
                 let mapped = Self::map_path(&exp, &new_rel);
                 let acc = flags & O_ACCMODE;
                 let read = acc == 0 || acc == 2;
+                let write = acc == 1 || acc == 2;
                 let excl = (flags & O_EXCL) != 0;
+                let truncate = (flags & O_TRUNC) != 0;
                 let append = (flags & O_APPEND) != 0;
                 let vfs = self.current_vfs();
 
                 let (st, open_ino) = {
                     let mut g = vfs.lock().map_err(|_| EIO)?;
-                    if excl && g.exists(&mapped) {
-                        return Err(EEXIST);
+                    match g.lstat(&mapped) {
+                        Ok(existing) => {
+                            if excl {
+                                return Err(EEXIST);
+                            }
+                            if existing.file_type == FileType::Dir {
+                                return Err(EISDIR);
+                            }
+                            if existing.file_type == FileType::Symlink {
+                                return Err(ELOOP);
+                            }
+                            if read {
+                                let _ = g.read_at(&mapped, 0, 0).map_err(vfs_err_to_errno)?;
+                            }
+                            if write {
+                                if truncate {
+                                    g.truncate(&mapped, 0).map_err(vfs_err_to_errno)?;
+                                } else {
+                                    let _ =
+                                        g.write_at(&mapped, 0, &[]).map_err(vfs_err_to_errno)?;
+                                }
+                            } else if truncate {
+                                g.truncate(&mapped, 0).map_err(vfs_err_to_errno)?;
+                            }
+                        }
+                        Err(e) if e.is_code(VfsErrorCode::Enoent) => {
+                            g.write_file(
+                                &mapped,
+                                &[],
+                                WriteFileOptions {
+                                    mode: Some(mode & 0o7777),
+                                    recursive: false,
+                                },
+                            )
+                            .map_err(vfs_err_to_errno)?;
+                        }
+                        Err(e) => return Err(vfs_err_to_errno(e)),
                     }
-                    g.write_file(
-                        &mapped,
-                        &[],
-                        WriteFileOptions {
-                            mode: Some(mode & 0o7777),
-                            recursive: false,
-                        },
-                    )
-                    .map_err(vfs_err_to_errno)?;
                     let ino = if g.supports_inode() {
-                        match g.open_inode(&mapped, true) {
+                        match g.open_inode(&mapped, false) {
                             Ok(ino) => Some(ino),
                             Err(e) if e.is_code(VfsErrorCode::Einval) => None,
                             Err(e) => return Err(vfs_err_to_errno(e)),
@@ -714,7 +837,7 @@ impl P9ConnSession {
                     };
                     let st = match ino {
                         Some(i) => g.stat_inode(i).map_err(vfs_err_to_errno)?,
-                        None => g.stat(&mapped).map_err(vfs_err_to_errno)?,
+                        None => g.lstat(&mapped).map_err(vfs_err_to_errno)?,
                     };
                     (st, ino)
                 };
@@ -726,9 +849,10 @@ impl P9ConnSession {
                 f.open_ino = open_ino;
                 f.open_vfs = open_ino.map(|_| Arc::clone(&vfs));
                 f.can_read = read;
-                f.can_write = true;
+                f.can_write = write;
                 f.append = append;
                 f.invalidated = false;
+                f.unlinked = false;
 
                 let mut w = Writer::new(32);
                 w.qid(&st, &mapped, exp.export_hash);
@@ -870,32 +994,22 @@ impl P9ConnSession {
                 let from_mapped = Self::map_path(&exp, &from_rel);
                 let to_mapped = Self::map_path(&exp, &to_rel);
                 let vfs = self.current_vfs();
-                let from_is_dir = {
+                if from_rel != to_rel {
                     let mut g = vfs.lock().map_err(|_| EIO)?;
-                    let is_dir = g
-                        .lstat(&from_mapped)
-                        .is_ok_and(|s| s.file_type == FileType::Dir);
-                    if from_rel != to_rel {
-                        g.rename(&from_mapped, &to_mapped)
-                            .map_err(vfs_err_to_errno)?;
-                    }
-                    is_dir
-                };
+                    g.rename(&from_mapped, &to_mapped)
+                        .map_err(vfs_err_to_errno)?;
+                }
                 if from_rel != to_rel {
                     self.invalidate_fids_under(&to_rel);
-                    if from_is_dir {
-                        self.invalidate_fids_under(&from_rel);
-                    } else {
-                        let from_prefix = format!("{from_rel}/");
-                        for f in self.fids.values_mut() {
-                            if !f.invalidated {
-                                if f.rel_path == from_rel {
-                                    f.rel_path = to_rel.clone();
-                                    f.dir_entries = None;
-                                } else if let Some(rest) = f.rel_path.strip_prefix(&from_prefix) {
-                                    f.rel_path = format!("{to_rel}/{rest}");
-                                    f.dir_entries = None;
-                                }
+                    let from_prefix = format!("{from_rel}/");
+                    for f in self.fids.values_mut() {
+                        if !f.invalidated && !f.unlinked {
+                            if f.rel_path == from_rel {
+                                f.rel_path = to_rel.clone();
+                                f.dir_entries = None;
+                            } else if let Some(rest) = f.rel_path.strip_prefix(&from_prefix) {
+                                f.rel_path = format!("{to_rel}/{rest}");
+                                f.dir_entries = None;
                             }
                         }
                     }
@@ -911,7 +1025,12 @@ impl P9ConnSession {
                     let mut g = vfs.lock().map_err(|_| EIO)?;
                     g.readlink(&mapped).map_err(vfs_err_to_errno)?
                 };
-                let mut w = Writer::new(64);
+                if target.len() > u16::MAX as usize
+                    || HDR_LEN + 2 + target.len() > self.msize as usize
+                {
+                    return Err(ENAMETOOLONG);
+                }
+                let mut w = Writer::new(HDR_LEN + 2 + target.len());
                 w.str(&target);
                 Ok(w)
             }
@@ -924,6 +1043,7 @@ impl P9ConnSession {
                 };
                 let mapped = Self::map_path(&exp, &rel_path);
                 let st = if let (Some(ino), Some(vfs)) = (open_ino, open_vfs) {
+                    self.check_current_vfs_policy(&vfs, &mapped, false, false)?;
                     let mut g = vfs.lock().map_err(|_| EIO)?;
                     g.stat_inode(ino).map_err(vfs_err_to_errno)?
                 } else {
@@ -974,16 +1094,35 @@ impl P9ConnSession {
                 let mtime_s = r.u64()?;
                 let mtime_ns = r.u64()?;
 
-                let (rel_path, open_ino, open_vfs) = {
+                let (rel_path, open_ino, open_vfs, unlinked) = {
                     let f = self.get_valid_fid(fid)?;
-                    (f.rel_path.clone(), f.open_ino, f.open_vfs.clone())
+                    (f.rel_path.clone(), f.open_ino, f.open_vfs.clone(), f.unlinked)
                 };
+                if (valid & P9_SETATTR_SIZE) != 0 && size > i64::MAX as u64 {
+                    return Err(EFBIG);
+                }
                 let mapped = Self::map_path(&exp, &rel_path);
-                let vfs = open_vfs.unwrap_or_else(|| self.current_vfs());
+                if let Some(ref ovfs) = open_vfs {
+                    self.check_current_vfs_policy(ovfs, &mapped, true, false)?;
+                }
+                let vfs = if unlinked {
+                    open_vfs.clone().unwrap_or_else(|| self.current_vfs())
+                } else {
+                    self.current_vfs()
+                };
                 let mut g = vfs.lock().map_err(|_| EIO)?;
 
+                if open_ino.is_none() {
+                    let lst = g.lstat(&mapped).map_err(vfs_err_to_errno)?;
+                    if lst.file_type == FileType::Symlink {
+                        return Err(EOPNOTSUPP);
+                    }
+                }
+
                 if (valid & P9_SETATTR_SIZE) != 0 {
-                    if let Some(ino) = open_ino {
+                    if let Some(ino) = open_ino
+                        && open_vfs.as_ref().is_some_and(|ov| Arc::ptr_eq(&vfs, ov))
+                    {
                         g.truncate_inode(ino, size).map_err(vfs_err_to_errno)?;
                     } else {
                         g.truncate(&mapped, size).map_err(vfs_err_to_errno)?;
@@ -1145,12 +1284,13 @@ impl P9ConnSession {
                     (f.rel_path.clone(), f.open_ino, f.open_vfs.clone())
                 };
                 let mut buf = vec![0u8; count];
+                let mapped = Self::map_path(&exp, &rel_path);
                 let n = if let (Some(ino), Some(vfs)) = (open_ino, open_vfs) {
+                    self.check_current_vfs_policy(&vfs, &mapped, false, true)?;
                     let mut g = vfs.lock().map_err(|_| EIO)?;
                     g.read_inode_at_into(ino, offset, &mut buf)
                         .map_err(vfs_err_to_errno)?
                 } else {
-                    let mapped = Self::map_path(&exp, &rel_path);
                     let vfs = self.current_vfs();
                     let mut g = vfs.lock().map_err(|_| EIO)?;
                     g.read_at_into(&mapped, offset, &mut buf)
@@ -1166,6 +1306,12 @@ impl P9ConnSession {
                 let offset = r.u64()?;
                 let count = r.u32()? as usize;
                 let data = r.bytes(count)?;
+                if offset
+                    .checked_add(count as u64)
+                    .is_none_or(|end| end > i64::MAX as u64)
+                {
+                    return Err(EFBIG);
+                }
                 let (rel_path, open_ino, open_vfs, append) = {
                     let f = self.fids.get(&fid).ok_or(EBADF)?;
                     if f.is_dir {
@@ -1176,7 +1322,9 @@ impl P9ConnSession {
                     }
                     (f.rel_path.clone(), f.open_ino, f.open_vfs.clone(), f.append)
                 };
+                let mapped = Self::map_path(&exp, &rel_path);
                 let n = if let (Some(ino), Some(vfs)) = (open_ino, open_vfs) {
+                    self.check_current_vfs_policy(&vfs, &mapped, true, false)?;
                     let mut g = vfs.lock().map_err(|_| EIO)?;
                     if append {
                         g.append_inode(ino, data).map_err(vfs_err_to_errno)?
@@ -1185,7 +1333,6 @@ impl P9ConnSession {
                             .map_err(vfs_err_to_errno)?
                     }
                 } else {
-                    let mapped = Self::map_path(&exp, &rel_path);
                     let vfs = self.current_vfs();
                     let mut g = vfs.lock().map_err(|_| EIO)?;
                     if append {
@@ -1247,12 +1394,13 @@ fn fnv1a_20(s: &str) -> u64 {
 }
 
 fn compute_qid_path(file_type: FileType, ino: i64, mapped_path: &str, export_hash: u64) -> u64 {
-    // MountVfs synthesizes virtual ancestor directories with ino=1; hash their full path so
-    // Linux v9fs never aliases distinct mount ancestors onto the same inode.
-    if file_type == FileType::Dir && mapped_path != "/" && ino <= 1 {
+    // Hash the full path whenever the backend has no stable inode number (e.g. Windows
+    // OverlayVfs lower entries with ino=0, or MountVfs virtual ancestors with ino=1) so
+    // Linux v9fs never aliases distinct files or directories onto the same inode.
+    if ino <= 0 || (file_type == FileType::Dir && mapped_path != "/" && ino <= 1) {
         return (fnv1a_64(mapped_path) & 0x7fff_ffff_ffff_ffff) | (1u64 << 63) | 2;
     }
-    let lo = (ino.max(1) as u64) & 0x0000_0fff_ffff_ffff;
+    let lo = (ino as u64) & 0x0000_0fff_ffff_ffff;
     (export_hash << 44) | lo
 }
 
@@ -1528,6 +1676,8 @@ mod tests {
 
         let mut sess = P9ConnSession {
             active_vfs: active,
+            vfs_epoch: Arc::new(AtomicU64::new(0)),
+            seen_vfs_epoch: 0,
             msize: DEFAULT_MSIZE,
             export: None,
             fids: HashMap::new(),
@@ -1618,5 +1768,73 @@ mod tests {
             vfs.lock().unwrap().read_file("/work/out.txt").unwrap(),
             b"hello"
         );
+    }
+
+    #[test]
+    fn p9_enforces_symlink_eloop_qid_uniqueness_and_overflow_guards() {
+        let mut mem = MemoryVfs::new();
+        mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
+            .unwrap();
+        mem.write_file("/work/target.txt", b"ok", WriteFileOptions::default())
+            .unwrap();
+        mem.symlink("/etc/passwd", "/work/escape").unwrap();
+        let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mem)));
+        let active = Arc::new(RwLock::new(Arc::clone(&vfs)));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let exports = Mutex::new(HashMap::new());
+        let exp = Arc::new(VfsExportSpec {
+            name: "work".to_string(),
+            vfs_prefix: "/work".to_string(),
+            export_hash: fnv1a_20("/work"),
+            attach_claimed: AtomicBool::new(false),
+        });
+        exports.lock().unwrap().insert("work".to_string(), exp);
+
+        let mut sess = P9ConnSession {
+            active_vfs: active,
+            vfs_epoch: epoch,
+            seen_vfs_epoch: 0,
+            msize: DEFAULT_MSIZE,
+            export: None,
+            fids: HashMap::new(),
+        };
+
+        // Tiny msize rejected with EINVAL.
+        let mut bad_ver = Writer::new(32);
+        bad_ver.u32(128);
+        bad_ver.str(P9_VERSION);
+        assert_eq!(
+            sess.handle(&exports, TVERSION, &bad_ver.buf[HDR_LEN..]).err(),
+            Some(EINVAL)
+        );
+
+        let mut attach = Writer::new(32);
+        attach.u32(1);
+        attach.u32(u32::MAX);
+        attach.str("root");
+        attach.str("work");
+        sess.handle(&exports, TATTACH, &attach.buf[HDR_LEN..])
+            .unwrap();
+
+        // Walk symlink -> TLOPEN must return ELOOP instead of following target.
+        let mut walk_link = Writer::new(32);
+        walk_link.u32(1);
+        walk_link.u32(2);
+        walk_link.u16(1);
+        walk_link.str("escape");
+        sess.handle(&exports, TWALK, &walk_link.buf[HDR_LEN..])
+            .unwrap();
+        let mut open_link = Writer::new(16);
+        open_link.u32(2);
+        open_link.u32(0);
+        assert_eq!(
+            sess.handle(&exports, TLOPEN, &open_link.buf[HDR_LEN..]).err(),
+            Some(ELOOP)
+        );
+
+        // Distinct zero-inode files (Windows OverlayVfs lower files) must not alias qid_path.
+        let q1 = compute_qid_path(FileType::File, 0, "/work/a.txt", 7);
+        let q2 = compute_qid_path(FileType::File, 0, "/work/b.txt", 7);
+        assert_ne!(q1, q2);
     }
 }

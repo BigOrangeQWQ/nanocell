@@ -9,22 +9,24 @@
 //!   with per-exec override support and blocked-target tracking.
 //! - **Host command bridge**: registers eligible host commands over `kwbox cmd` (vsock port 1020).
 
-pub mod artifacts;
-pub mod cmd_bridge;
-pub mod disk;
-pub mod fs9p;
-pub mod jit;
-pub mod kernel_wait;
-pub mod kwpatch;
-pub mod kwtty;
-pub mod net;
-pub mod sync_util;
-pub mod vm;
-pub mod vsock;
+pub(crate) mod artifacts;
+pub(crate) mod cmd_bridge;
+pub(crate) mod disk;
+pub(crate) mod fs9p;
+pub(crate) mod jit;
+pub(crate) mod kernel_wait;
+pub(crate) mod kwpatch;
+pub(crate) mod kwtty;
+pub(crate) mod net;
+pub(crate) mod sync_util;
+pub(crate) mod vm;
+pub(crate) mod vsock;
 
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use nanocell_engine::{NetworkBlockTracker, NetworkPolicy, SharedVfs};
@@ -34,17 +36,21 @@ use crate::config::{
     JitStatsSnapshot, OsCommand, OsError, OsExecOutput, OsExecRequest, OsPersistSetting, OsResult,
     WasmOsConfig,
 };
-use crate::paths::{resolve_os_data_disk_path, resolve_os_image_cache_dir};
+use crate::paths::{expand_tilde, resolve_os_data_disk_path, resolve_os_image_cache_dir};
 use crate::wasm_os::artifacts::{ArtifactRequest, prepare_artifacts};
 use crate::wasm_os::disk::{BlockDevice, MemCowDisk, ReadOnlyFileDisk, open_persistent_data_disk};
 use crate::wasm_os::kwtty::{KwttyExecOptions, exec_subprocess};
-use crate::wasm_os::sync_util::{fill_random, lock_or_recover};
+use crate::wasm_os::sync_util::{
+    fill_random, lock_or_recover, read_or_recover, write_or_recover,
+};
 use crate::wasm_os::vm::{VmBootParams, VmInstance, shared_engine};
 
 const DEFAULT_BUSY_MEMORY_MIB: u32 = 128;
 const DEFAULT_DISTRO_MEMORY_MIB: u32 = 256;
 /// Keep inline `-c` script payload comfortably below kwtty's 65,535-byte OPEN frame ceiling.
 const MAX_INLINE_SCRIPT_BYTES: usize = 32 * 1024;
+/// Stage script to a temporary file whenever total OPEN payload approaches the 64 KiB frame limit.
+const MAX_INLINE_OPEN_PAYLOAD_BYTES: usize = 48 * 1024;
 
 /// Guest-side lazy `git` shim installed on Debian/Alpine images when `/usr/bin/git` is absent.
 const GIT_SHIM: &str = r#"#!/bin/sh
@@ -83,6 +89,7 @@ struct LiveVmSlot {
     vm: Option<Arc<VmInstance>>,
     has_persistent_disk: bool,
     last_observed_vfs_rev: Option<i64>,
+    mounted_extras: BTreeMap<String, String>,
 }
 
 /// Pure-Rust Wasm-Linux (`unkernel`) OS Sandbox lifecycle manager and executor.
@@ -90,9 +97,9 @@ pub struct WasmOsSandbox {
     config: WasmOsConfig,
     mount_path: String,
     vfs_base_prefix: String,
-    extra_mounts: Vec<(String, String)>,
+    extra_mounts: Mutex<BTreeMap<String, String>>,
     default_vfs: SharedVfs,
-    default_network_policy: Arc<NetworkPolicy>,
+    default_network_policy: RwLock<Arc<NetworkPolicy>>,
     cache_root: PathBuf,
     data_dir: Option<PathBuf>,
     runtime_handle: tokio::runtime::Handle,
@@ -109,23 +116,15 @@ impl WasmOsSandbox {
     pub fn new(params: WasmOsSandboxParams) -> OsResult<Self> {
         let mount_path = normalize_path(&params.mount_path)
             .map_err(|e| OsError::invalid_arg(format!("invalid mount_path: {e}")))?;
+        if mount_path == "/" {
+            return Err(OsError::invalid_arg(
+                "wasm-os mount_path cannot be '/'",
+            ));
+        }
         let vfs_base_prefix = normalize_path(&params.vfs_base_prefix)
             .map_err(|e| OsError::invalid_arg(format!("invalid vfs_base_prefix: {e}")))?;
 
-        let distro_effective = params
-            .config
-            .distro
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("NANOCELL_OS_DISTRO")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "debian".to_string());
+        let distro_effective = params.config.effective_distro();
 
         let is_busybox = distro_effective.eq_ignore_ascii_case("busybox")
             || distro_effective.eq_ignore_ascii_case("none");
@@ -153,14 +152,15 @@ impl WasmOsSandbox {
             params.config.distro_cache_dir.as_deref(),
             params.cache_dir.as_deref(),
         );
+        let extra_mounts = normalize_extra_mounts(&mount_path, params.extra_mounts);
 
         Ok(Self {
             config: params.config,
             mount_path,
             vfs_base_prefix,
-            extra_mounts: params.extra_mounts,
+            extra_mounts: Mutex::new(extra_mounts),
             default_vfs: params.default_vfs,
-            default_network_policy: params.default_network_policy,
+            default_network_policy: RwLock::new(params.default_network_policy),
             cache_root,
             data_dir: params.data_dir,
             runtime_handle: params.runtime_handle,
@@ -172,6 +172,7 @@ impl WasmOsSandbox {
                 vm: None,
                 has_persistent_disk: false,
                 last_observed_vfs_rev: None,
+                mounted_extras: BTreeMap::new(),
             }),
             force_drop_caches: Arc::new(AtomicBool::new(false)),
             last_cmd_rev: Arc::new(AtomicI64::new(-1)),
@@ -187,6 +188,69 @@ impl WasmOsSandbox {
             .vm
             .as_ref()
             .is_some_and(|v| v.is_alive())
+    }
+
+    /// Update the session's default [`NetworkPolicy`], immediately applying it to a live VM's
+    /// SLiRP stack when booted.
+    pub fn set_default_network_policy(&self, policy: Arc<NetworkPolicy>) {
+        *write_or_recover(&self.default_network_policy) = Arc::clone(&policy);
+        let vm = lock_or_recover(&self.live).vm.clone();
+        if let Some(vm) = vm
+            && vm.is_alive()
+            && let Some(net) = vm.net()
+        {
+            let effective = if self.config.network {
+                policy
+            } else {
+                Arc::new(NetworkPolicy {
+                    allow_network: false,
+                    ..NetworkPolicy::default()
+                })
+            };
+            net.set_policy(effective, None);
+        }
+    }
+
+    /// Synchronize extra `(guest_path, vfs_prefix)` mounts for both pre-boot and live VMs.
+    pub fn sync_extra_mounts(&self, mounts: Vec<(String, String)>) -> OsResult<()> {
+        let desired = normalize_extra_mounts(&self.mount_path, mounts);
+        *lock_or_recover(&self.extra_mounts) = desired.clone();
+
+        let _exec_guard = lock_or_recover(&self.exec_lock);
+        let (vm_opt, current) = {
+            let slot = lock_or_recover(&self.live);
+            let vm = slot.vm.as_ref().filter(|v| v.is_alive()).cloned();
+            (vm, slot.mounted_extras.clone())
+        };
+        let Some(vm) = vm_opt else {
+            return Ok(());
+        };
+        if current == desired {
+            return Ok(());
+        }
+
+        let mut updated = current.clone();
+        // Unmount removed or remapped paths first.
+        for (guest_path, old_prefix) in &current {
+            if desired.get(guest_path) != Some(old_prefix) {
+                let _ = vm.p9().unmount_in_guest(vm.vsock(), guest_path, 5_000);
+                updated.remove(guest_path);
+            }
+        }
+        // Mount newly added or remapped paths.
+        for (guest_path, vfs_prefix) in &desired {
+            if updated.get(guest_path) != Some(vfs_prefix) {
+                vm.p9()
+                    .mount_in_guest(vm.vsock(), guest_path, vfs_prefix, 15_000)
+                    .map_err(|e| {
+                        OsError::runtime(format!("dynamic 9P mount {guest_path} failed: {e}"))
+                    })?;
+                updated.insert(guest_path.clone(), vfs_prefix.clone());
+            }
+        }
+        lock_or_recover(&self.live).mounted_extras = updated;
+        vm.drop_guest_caches();
+        Ok(())
     }
 
     pub fn jit_stats(&self) -> JitStatsSnapshot {
@@ -234,6 +298,7 @@ impl WasmOsSandbox {
             let had = slot.has_persistent_disk;
             slot.has_persistent_disk = false;
             slot.last_observed_vfs_rev = None;
+            slot.mounted_extras.clear();
             (vm, had)
         };
         if let Some(vm) = vm_opt {
@@ -250,18 +315,23 @@ impl WasmOsSandbox {
     }
 
     fn ensure_booted_locked(&self) -> OsResult<Arc<VmInstance>> {
-        {
+        let dead_vm = {
             let mut slot = lock_or_recover(&self.live);
             if let Some(vm) = slot.vm.as_ref() {
                 if vm.is_alive() {
                     return Ok(Arc::clone(vm));
                 }
-                // Previous VM exited unexpectedly; drop cleanly and cold-reboot below.
-                slot.vm = None;
+                // Take the dead VM out of the lock before dropping it so readers never stall.
+                let old = slot.vm.take();
                 slot.has_persistent_disk = false;
                 slot.last_observed_vfs_rev = None;
+                slot.mounted_extras.clear();
+                old
+            } else {
+                None
             }
-        }
+        };
+        drop(dead_vm);
 
         let engine = shared_engine().map_err(|e| OsError::runtime(e.to_string()))?;
         let artifacts = prepare_artifacts(&ArtifactRequest {
@@ -278,8 +348,10 @@ impl WasmOsSandbox {
         .map_err(|e| OsError::unavailable(format!("OS Sandbox artifacts unavailable: {e}")))?;
 
         let mut disks: Vec<Arc<dyn BlockDevice>> = Vec::new();
-        if let Some(ref distro_file) = artifacts.distro_file {
-            let ro = ReadOnlyFileDisk::from_file(Arc::clone(distro_file))
+        if let Some(ref distro_path) = artifacts.distro_file_path {
+            let file = File::open(distro_path)
+                .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?;
+            let ro = ReadOnlyFileDisk::from_file(Arc::new(file))
                 .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?;
             disks.push(Arc::new(ro));
         }
@@ -294,18 +366,17 @@ impl WasmOsSandbox {
                     }
                 }
                 Some(OsPersistSetting::Path(explicit)) => {
-                    match open_persistent_data_disk(explicit, &artifacts.datadisk_template) {
-                        Ok(d) => {
-                            disks.push(d);
-                            has_persistent_disk = true;
-                        }
-                        Err(_) => {
-                            if let Ok(mem) = MemCowDisk::from_kwsparse(&artifacts.datadisk_template)
-                            {
-                                disks.push(Arc::new(mem));
-                            }
-                        }
-                    }
+                    let expanded = expand_tilde(explicit);
+                    let disk =
+                        open_persistent_data_disk(&expanded, &artifacts.datadisk_template)
+                            .map_err(|e| {
+                                OsError::runtime(format!(
+                                    "failed to open explicit persistent OS disk {}: {e}",
+                                    expanded.display()
+                                ))
+                            })?;
+                    disks.push(disk);
+                    has_persistent_disk = true;
                 }
                 None | Some(OsPersistSetting::Bool(true)) => {
                     let disk_path = resolve_os_data_disk_path(
@@ -332,17 +403,27 @@ impl WasmOsSandbox {
         let vfs_for_hook = Arc::clone(&self.default_vfs);
         let force_drop = Arc::clone(&self.force_drop_caches);
         let last_cmd_rev = Arc::clone(&self.last_cmd_rev);
+        let vm_weak_slot: Arc<Mutex<Option<Weak<VmInstance>>>> = Arc::new(Mutex::new(None));
+        let vm_weak_for_hook = Arc::clone(&vm_weak_slot);
         let on_after_host_cmd = Arc::new(move || {
             if let Ok(mut g) = vfs_for_hook.lock()
                 && let Ok(rev) = g.get_rev()
             {
                 let prev = last_cmd_rev.swap(rev, Ordering::AcqRel);
                 if prev != -1 && prev != rev {
-                    force_drop.store(true, Ordering::Release);
+                    if let Some(live_vm) = lock_or_recover(&vm_weak_for_hook)
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                    {
+                        live_vm.drop_guest_caches();
+                    } else {
+                        force_drop.store(true, Ordering::Release);
+                    }
                 }
             }
         });
 
+        let initial_net_policy = Arc::clone(&*read_or_recover(&self.default_network_policy));
         let vm = Arc::new(
             VmInstance::boot(VmBootParams {
                 artifacts,
@@ -351,13 +432,14 @@ impl WasmOsSandbox {
                 cpus: self.cpus,
                 jit: self.config.jit,
                 enable_network_device: self.config.network,
-                initial_network_policy: Arc::clone(&self.default_network_policy),
+                initial_network_policy: initial_net_policy,
                 initial_vfs: Arc::clone(&self.default_vfs),
                 runtime_handle: self.runtime_handle.clone(),
                 on_after_host_cmd,
             })
             .map_err(|e| OsError::runtime(format!("Wasm-Linux boot failed: {e}")))?,
         );
+        *lock_or_recover(&vm_weak_slot) = Some(Arc::downgrade(&vm));
 
         // Mount primary workDir VFS subtree via 9P2000.L.
         if let Err(e) = vm
@@ -369,19 +451,16 @@ impl WasmOsSandbox {
         }
 
         // Mount any extra VFS prefixes (e.g., skills or host mounts outside workDir).
-        for (guest_raw, vfs_raw) in &self.extra_mounts {
-            let Ok(guest_path) = normalize_path(guest_raw) else {
-                continue;
-            };
-            let Ok(vfs_prefix) = normalize_path(vfs_raw) else {
-                continue;
-            };
-            if guest_path == "/" || guest_path == self.mount_path {
-                continue;
-            }
-            let _ = vm
+        let extras = lock_or_recover(&self.extra_mounts).clone();
+        let mut mounted_extras = BTreeMap::new();
+        for (guest_path, vfs_prefix) in &extras {
+            if vm
                 .p9()
-                .mount_in_guest(vm.vsock(), &guest_path, &vfs_prefix, 15_000);
+                .mount_in_guest(vm.vsock(), guest_path, vfs_prefix, 15_000)
+                .is_ok()
+            {
+                mounted_extras.insert(guest_path.clone(), vfs_prefix.clone());
+            }
         }
 
         if is_named_distro {
@@ -397,6 +476,7 @@ impl WasmOsSandbox {
         slot.vm = Some(Arc::clone(&vm));
         slot.has_persistent_disk = has_persistent_disk;
         slot.last_observed_vfs_rev = rev;
+        slot.mounted_extras = mounted_extras;
         Ok(vm)
     }
 
@@ -409,12 +489,58 @@ impl WasmOsSandbox {
         req: OsExecRequest,
         exec_vfs: Option<SharedVfs>,
     ) -> OsResult<OsExecOutput> {
-        let _exec_guard = lock_or_recover(&self.exec_lock);
         let started = Instant::now();
+        // Validate command and honor pre-aborted requests before acquiring the boot lock.
+        if let OsCommand::Argv(ref argv) = req.command
+            && argv.is_empty()
+        {
+            return Err(OsError::invalid_arg("OS command argv cannot be empty"));
+        }
+        if req
+            .abort_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            return Ok(OsExecOutput {
+                exit_code: 130,
+                signal: Some(9),
+                stdout_bytes: Vec::new(),
+                stderr_bytes: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                timed_out: false,
+                aborted: true,
+                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                network_blocked_count: 0,
+                network_blocked_targets: Vec::new(),
+            });
+        }
+
+        let _exec_guard = lock_or_recover(&self.exec_lock);
         let vm = self.ensure_booted_locked()?;
 
-        // Snapshot VFS before execution when `atomic: true`.
-        let snapshot_id = if req.atomic {
+        // RAII guard ensures atomic VFS snapshots always roll back and clean up on any exit.
+        struct AtomicSnapshotGuard<'a> {
+            sandbox: &'a WasmOsSandbox,
+            vm: &'a VmInstance,
+            snap_id: Option<String>,
+        }
+        impl AtomicSnapshotGuard<'_> {
+            fn finish(&mut self, rollback: bool) {
+                if let Some(id) = self.snap_id.take() {
+                    self.sandbox.finalize_atomic(self.vm, &id, rollback);
+                }
+            }
+        }
+        impl Drop for AtomicSnapshotGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.snap_id.take() {
+                    self.sandbox.finalize_atomic(self.vm, &id, true);
+                }
+            }
+        }
+
+        let mut atomic_guard = if req.atomic {
             let mut g = self
                 .default_vfs
                 .lock()
@@ -422,9 +548,17 @@ impl WasmOsSandbox {
             let snap = g
                 .snapshot(Some("os-wasm-atomic"))
                 .map_err(|e| OsError::runtime(format!("VFS snapshot failed: {e}")))?;
-            Some(snap.id)
+            AtomicSnapshotGuard {
+                sandbox: self,
+                vm: &vm,
+                snap_id: Some(snap.id),
+            }
         } else {
-            None
+            AtomicSnapshotGuard {
+                sandbox: self,
+                vm: &vm,
+                snap_id: None,
+            }
         };
 
         // Flush guest 9P caches if Core Sandbox / host / previous host command mutated VFS.
@@ -455,53 +589,112 @@ impl WasmOsSandbox {
             net.set_policy(effective_net_policy, Some(Arc::clone(&block_tracker)));
         }
 
+        let active_cli_commands: &[String] = if req.cli_handler.is_some() {
+            &req.cli_commands
+        } else {
+            &[]
+        };
         vm.cmd_bridge().set_handler(req.cli_handler.clone());
-        if req.cli_handler.is_some() {
-            let _ = vm
-                .cmd_bridge()
-                .sync_commands(vm.vsock(), &req.cli_commands, 15_000);
-        }
+        vm.cmd_bridge().set_allowed_commands(active_cli_commands);
+        vm.cmd_bridge().set_abort_flag(req.abort_flag.clone());
+        let _ = vm
+            .cmd_bridge()
+            .sync_commands(vm.vsock(), active_cli_commands, 15_000);
 
         // RAII guard ensures per-exec VFS, NetworkPolicy, and HostCommandHandler always reset.
         struct ScopeReset<'a> {
             vm: &'a VmInstance,
             default_vfs: &'a SharedVfs,
-            default_net: &'a Arc<NetworkPolicy>,
+            default_net: &'a RwLock<Arc<NetworkPolicy>>,
+            network_enabled: bool,
         }
         impl Drop for ScopeReset<'_> {
             fn drop(&mut self) {
                 self.vm.p9().set_active_vfs(Arc::clone(self.default_vfs));
                 if let Some(net) = self.vm.net() {
-                    net.set_policy(Arc::clone(self.default_net), None);
+                    let policy = if self.network_enabled {
+                        Arc::clone(&*read_or_recover(self.default_net))
+                    } else {
+                        Arc::new(NetworkPolicy {
+                            allow_network: false,
+                            ..NetworkPolicy::default()
+                        })
+                    };
+                    net.set_policy(policy, None);
                 }
                 self.vm.cmd_bridge().set_handler(None);
+                self.vm.cmd_bridge().set_allowed_commands(&[]);
+                self.vm.cmd_bridge().set_abort_flag(None);
             }
         }
         let _reset = ScopeReset {
             vm: &vm,
             default_vfs: &self.default_vfs,
             default_net: &self.default_network_policy,
+            network_enabled: self.config.network,
         };
 
+        struct TempScriptGuard<'a> {
+            vm: &'a VmInstance,
+            path: Option<String>,
+        }
+        impl Drop for TempScriptGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(tmp) = self.path.take() {
+                    let mut rm_opts = KwttyExecOptions::simple("/bin/rm", ["-f", tmp.as_str()]);
+                    rm_opts.cwd = Some("/".to_string());
+                    rm_opts.timeout_ms = Some(2_000);
+                    let _ = exec_subprocess(self.vm.vsock(), &rm_opts);
+                }
+            }
+        }
+
         let cwd = req.cwd.unwrap_or_else(|| self.mount_path.clone());
-        let mut temp_script_path: Option<String> = None;
+        let env_and_cwd_bytes = estimate_open_overhead(&req.env, &cwd);
+        let mut temp_script = TempScriptGuard {
+            vm: &vm,
+            path: None,
+        };
 
         let (program, args) = match req.command {
             OsCommand::Shell(script) => {
-                if script.len() > MAX_INLINE_SCRIPT_BYTES {
+                if script.len() > MAX_INLINE_SCRIPT_BYTES
+                    || env_and_cwd_bytes.saturating_add(script.len() + 32)
+                        > MAX_INLINE_OPEN_PAYLOAD_BYTES
+                {
                     let path = write_guest_temp_script(&vm, &script)?;
-                    temp_script_path = Some(path.clone());
+                    temp_script.path = Some(path.clone());
                     ("/bin/sh".to_string(), vec![path])
                 } else {
                     ("/bin/sh".to_string(), vec!["-c".to_string(), script])
                 }
             }
             OsCommand::Argv(mut argv) => {
-                if argv.is_empty() {
-                    return Err(OsError::invalid_arg("OS command argv cannot be empty"));
-                }
                 let prog = argv.remove(0);
-                (prog, argv)
+                let total_args_bytes: usize =
+                    prog.len() + argv.iter().map(|a| a.len() + 4).sum::<usize>();
+                let is_shell_dash_c = matches!(
+                    prog.as_str(),
+                    "/bin/sh" | "sh" | "/bin/bash" | "bash"
+                ) && argv.len() >= 2
+                    && argv[0] == "-c";
+                if is_shell_dash_c
+                    && (argv[1].len() > MAX_INLINE_SCRIPT_BYTES
+                        || env_and_cwd_bytes.saturating_add(total_args_bytes)
+                            > MAX_INLINE_OPEN_PAYLOAD_BYTES)
+                {
+                    let script = argv[1].clone();
+                    let path = write_guest_temp_script(&vm, &script)?;
+                    temp_script.path = Some(path.clone());
+                    let mut new_args = vec![path];
+                    // Preserve positional arguments after `-c <script> <$0> <$1>...` if present.
+                    if argv.len() > 2 {
+                        new_args.extend(argv.into_iter().skip(3));
+                    }
+                    (prog, new_args)
+                } else {
+                    (prog, argv)
+                }
             }
         };
 
@@ -521,13 +714,7 @@ impl WasmOsSandbox {
         };
 
         let run_res = exec_subprocess(vm.vsock(), &kw_opts);
-
-        if let Some(tmp) = temp_script_path {
-            let mut rm_opts = KwttyExecOptions::simple("/bin/rm", ["-f", tmp.as_str()]);
-            rm_opts.cwd = Some("/".to_string());
-            rm_opts.timeout_ms = Some(2_000);
-            let _ = exec_subprocess(vm.vsock(), &rm_opts);
-        }
+        drop(temp_script);
 
         let (network_blocked_count, network_blocked_targets) = block_tracker.snapshot();
 
@@ -537,13 +724,10 @@ impl WasmOsSandbox {
                     .exit_code
                     .or_else(|| res.signal.map(|s| 128 + s))
                     .unwrap_or(1);
-                let should_rollback = snapshot_id.is_some()
-                    && (res.timed_out
-                        || res.aborted
-                        || (req.rollback_on_non_zero_exit && exit_code != 0));
-                if let Some(snap_id) = snapshot_id {
-                    self.finalize_atomic(&vm, &snap_id, should_rollback);
-                }
+                let should_rollback = res.timed_out
+                    || res.aborted
+                    || (req.rollback_on_non_zero_exit && exit_code != 0);
+                atomic_guard.finish(should_rollback);
                 lock_or_recover(&self.live).last_observed_vfs_rev = self.current_vfs_rev();
                 Ok(OsExecOutput {
                     exit_code,
@@ -560,9 +744,7 @@ impl WasmOsSandbox {
                 })
             }
             Err(err) => {
-                if let Some(snap_id) = snapshot_id {
-                    self.finalize_atomic(&vm, &snap_id, true);
-                }
+                atomic_guard.finish(true);
                 lock_or_recover(&self.live).last_observed_vfs_rev = self.current_vfs_rev();
                 Err(OsError::runtime(format!("Wasm-Linux exec failed: {err}")))
             }
@@ -586,6 +768,34 @@ impl Drop for WasmOsSandbox {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn normalize_extra_mounts(
+    primary_mount: &str,
+    raw: Vec<(String, String)>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (guest_raw, vfs_raw) in raw {
+        let Ok(guest_path) = normalize_path(&guest_raw) else {
+            continue;
+        };
+        let Ok(vfs_prefix) = normalize_path(&vfs_raw) else {
+            continue;
+        };
+        if guest_path == "/" || guest_path == primary_mount {
+            continue;
+        }
+        out.insert(guest_path, vfs_prefix);
+    }
+    out
+}
+
+fn estimate_open_overhead(env: &BTreeMap<String, String>, cwd: &str) -> usize {
+    let env_bytes: usize = env
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 4)
+        .sum();
+    env_bytes.saturating_add(cwd.len()).saturating_add(64)
 }
 
 fn install_lazy_git_shim(vm: &VmInstance) {

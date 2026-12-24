@@ -4,17 +4,18 @@
 //! telemetry).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use nanocell_engine::{NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy};
+use nanocell_engine::{
+    NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy, establish_http_connect_tunnel_sync,
+};
 
 use crate::wasm_os::sync_util::{
-    FrameQueue, WorkerPermit, Workers, fill_random, lock_or_recover, read_or_recover,
+    FrameQueue, WorkerPermit, Workers, condvar_wait, fill_random, lock_or_recover, read_or_recover,
     write_or_recover,
 };
 
@@ -69,7 +70,6 @@ struct TcpKey {
 struct DnsCacheEntry {
     ip: u32,
     domain: String,
-    domain_allowed: bool,
     expires: Instant,
 }
 
@@ -77,10 +77,11 @@ struct TcpConn {
     _permit: WorkerPermit,
     key: TcpKey,
     domain: Option<String>,
-    domain_allowed: bool,
     opened_at: Instant,
     bytes_tx: u64,
-    tx_lock: Arc<Mutex<()>>,
+    upstream_tx: VecDeque<u8>,
+    upstream_fin: bool,
+    tx_cv: Arc<Condvar>,
     irs: u32,
     rcv_nxt: u32,
     iss: u32,
@@ -111,7 +112,8 @@ impl TcpConn {
     }
 
     fn rcv_wnd(&self) -> u16 {
-        (RCVBUF >> self.rcv_wscale).min(65_535) as u16
+        let avail = RCVBUF.saturating_sub(self.upstream_tx.len());
+        (avail >> self.rcv_wscale).min(65_535) as u16
     }
 }
 
@@ -173,17 +175,42 @@ impl SlirpNetStack {
     }
 
     /// Hot-swap the active [`NetworkPolicy`] and optional per-exec [`NetworkBlockTracker`].
-    /// If networking is disabled by the new policy, all open TCP sockets are immediately closed.
+    /// Clears cached DNS entries and immediately resets any open TCP connections that violate
+    /// the new policy.
     pub(crate) fn set_policy(
         &self,
         policy: Arc<NetworkPolicy>,
         tracker: Option<Arc<NetworkBlockTracker>>,
     ) {
         let allow = policy.allow_network;
-        *write_or_recover(&self.policy) = policy;
+        *write_or_recover(&self.policy) = Arc::clone(&policy);
         *write_or_recover(&self.tracker) = tracker;
+        lock_or_recover(&self.inner).dns_cache.clear();
         if !allow {
             self.close_all_tcp();
+            return;
+        }
+        let open_conns: Vec<Arc<Mutex<TcpConn>>> = lock_or_recover(&self.inner)
+            .tcp
+            .values()
+            .cloned()
+            .collect();
+        for conn in open_conns {
+            let (key, domain) = {
+                let c = lock_or_recover(&conn);
+                if c.state == TcpState::Closed {
+                    continue;
+                }
+                (c.key, c.domain.clone())
+            };
+            if let Err(reason) =
+                self.authorize_tcp_target(&policy, key.dst_ip, key.dst_port, domain.as_deref())
+            {
+                let host_label =
+                    domain.unwrap_or_else(|| Ipv4Addr::from(key.dst_ip).to_string());
+                self.record_blocked(&format!("{host_label}:{}", key.dst_port), &reason);
+                self.reject_conn(&conn);
+            }
         }
     }
 
@@ -236,9 +263,11 @@ impl SlirpNetStack {
         for c in conns {
             let mut cg = lock_or_recover(&c);
             cg.state = TcpState::Closed;
+            cg.upstream_tx.clear();
             if let Some(s) = cg.stream.take() {
                 let _ = s.shutdown(Shutdown::Both);
             }
+            cg.tx_cv.notify_all();
         }
     }
 
@@ -249,10 +278,34 @@ impl SlirpNetStack {
             .map(|(_, c)| c)
             .collect();
         for c in conns {
-            let mut cg = lock_or_recover(&c);
-            cg.state = TcpState::Closed;
-            if let Some(s) = cg.stream.take() {
-                let _ = s.shutdown(Shutdown::Both);
+            let rst_info = {
+                let mut cg = lock_or_recover(&c);
+                if cg.state == TcpState::Closed {
+                    None
+                } else {
+                    let info = (cg.key, cg.snd_nxt, cg.rcv_nxt);
+                    cg.state = TcpState::Closed;
+                    cg.deadline = None;
+                    cg.upstream_tx.clear();
+                    if let Some(s) = cg.stream.take() {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                    cg.tx_cv.notify_all();
+                    Some(info)
+                }
+            };
+            if let Some((key, snd_nxt, rcv_nxt)) = rst_info {
+                self.send_tcp_raw(
+                    key.dst_ip,
+                    key.dst_port,
+                    key.gport,
+                    snd_nxt,
+                    rcv_nxt,
+                    TCP_RST | TCP_ACK,
+                    0,
+                    &[],
+                    &[],
+                );
             }
         }
     }
@@ -267,7 +320,7 @@ impl SlirpNetStack {
         (self.raise_irq)();
     }
 
-    fn remember_dns(&self, ip: u32, domain: &str, domain_allowed: bool) {
+    fn remember_dns(&self, ip: u32, domain: &str) {
         let now = Instant::now();
         let mut inner = lock_or_recover(&self.inner);
         inner
@@ -279,19 +332,18 @@ impl SlirpNetStack {
         inner.dns_cache.push_back(DnsCacheEntry {
             ip,
             domain: domain.to_string(),
-            domain_allowed,
             expires: now + DNS_CACHE_TTL,
         });
     }
 
-    fn lookup_dns_cache(&self, ip: u32) -> Option<(String, bool)> {
+    fn lookup_dns_cache(&self, ip: u32) -> Option<String> {
         let now = Instant::now();
         lock_or_recover(&self.inner)
             .dns_cache
             .iter()
             .rev()
             .find(|e| e.ip == ip && e.expires > now)
-            .map(|e| (e.domain.clone(), e.domain_allowed))
+            .map(|e| e.domain.clone())
     }
 
     /// Evaluate a guest outbound TCP destination against `policy`, returning the resolved host
@@ -301,7 +353,7 @@ impl SlirpNetStack {
         policy: &NetworkPolicy,
         dst_ip: u32,
         dst_port: u16,
-        cached: Option<&(String, bool)>,
+        cached_domain: Option<&str>,
     ) -> Result<Ipv4Addr, NetworkDeniedReason> {
         if !policy.allow_network {
             return Err(NetworkDeniedReason::NetworkDisabled);
@@ -317,7 +369,7 @@ impl SlirpNetStack {
             Ipv4Addr::from(dst_ip)
         };
 
-        let domain_allowed = if let Some((domain, _)) = cached {
+        let domain_allowed = if let Some(domain) = cached_domain {
             policy.check_domain(domain)?
         } else {
             false
@@ -635,12 +687,15 @@ impl SlirpNetStack {
                 return;
             }
             let len = q[i] as usize;
-            if i + 1 + len > q.len() {
+            if len == 0 || len > 63 || i + 1 + len > q.len() {
                 return;
             }
             let Ok(s) = std::str::from_utf8(&q[i + 1..i + 1 + len]) else {
                 return;
             };
+            if !is_valid_dns_label(s) {
+                return;
+            }
             labels.push(s.to_string());
             i += 1 + len;
         }
@@ -651,7 +706,7 @@ impl SlirpNetStack {
         let qclass = u16::from_be_bytes([q[i + 3], q[i + 4]]);
         let qend = i + 5;
         let name = labels.join(".").to_ascii_lowercase();
-        if name.len() > 253 {
+        if name.is_empty() || name.len() > 253 {
             return;
         }
 
@@ -686,7 +741,7 @@ impl SlirpNetStack {
                                 (5, Vec::new())
                             } else {
                                 for ip in &allowed {
-                                    self.remember_dns(u32::from(*ip), &name, domain_allowed);
+                                    self.remember_dns(u32::from(*ip), &name);
                                 }
                                 (0, allowed)
                             }
@@ -743,7 +798,7 @@ impl SlirpNetStack {
         };
         let existing = lock_or_recover(&self.inner).tcp.get(&key).cloned();
 
-        if (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN {
+        if (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN {
             if let Some(c) = existing {
                 let same_irs = lock_or_recover(&c).irs == seq;
                 if same_irs {
@@ -782,11 +837,10 @@ impl SlirpNetStack {
 
             let policy = self.current_policy();
             let cached = self.lookup_dns_cache(dst_ip);
-            if let Err(reason) = self.authorize_tcp_target(&policy, dst_ip, dport, cached.as_ref())
+            if let Err(reason) =
+                self.authorize_tcp_target(&policy, dst_ip, dport, cached.as_deref())
             {
                 let host_label = cached
-                    .as_ref()
-                    .map(|(d, _)| d.clone())
                     .unwrap_or_else(|| Ipv4Addr::from(dst_ip).to_string());
                 self.record_blocked(&format!("{host_label}:{dport}"), &reason);
                 self.send_tcp_raw(
@@ -823,19 +877,16 @@ impl SlirpNetStack {
             let iss = u32::from_le_bytes(iss_bytes);
             let rcv_wscale = if wscale.is_some() { 4 } else { 0 };
             let snd_wscale = wscale.unwrap_or(0);
-            let (domain, domain_allowed) = match cached {
-                Some((d, a)) => (Some(d), a),
-                None => (None, false),
-            };
 
             let conn = Arc::new(Mutex::new(TcpConn {
                 _permit: permit,
                 key,
-                domain,
-                domain_allowed,
+                domain: cached,
                 opened_at: Instant::now(),
                 bytes_tx: 0,
-                tx_lock: Arc::default(),
+                upstream_tx: VecDeque::new(),
+                upstream_fin: false,
+                tx_cv: Arc::new(Condvar::new()),
                 irs: seq,
                 rcv_nxt: seq.wrapping_add(1),
                 iss,
@@ -894,33 +945,34 @@ impl SlirpNetStack {
     }
 
     fn drive_tcp_connect(self: &Arc<Self>, conn: Arc<Mutex<TcpConn>>) {
-        let (key, domain, domain_allowed) = {
+        let (key, domain) = {
             let c = lock_or_recover(&conn);
-            (c.key, c.domain.clone(), c.domain_allowed)
+            (c.key, c.domain.clone())
         };
         let policy = self.current_policy();
-        let cached = domain.as_ref().map(|d| (d.clone(), domain_allowed));
-        let dial_ip = match self.authorize_tcp_target(&policy, key.dst_ip, key.dst_port, cached.as_ref()) {
-            Ok(ip) => ip,
-            Err(reason) => {
-                let host_label = domain.unwrap_or_else(|| Ipv4Addr::from(key.dst_ip).to_string());
-                self.record_blocked(&format!("{host_label}:{}", key.dst_port), &reason);
-                let rcv_nxt = lock_or_recover(&conn).rcv_nxt;
-                self.send_tcp_raw(
-                    key.dst_ip,
-                    key.dst_port,
-                    key.gport,
-                    0,
-                    rcv_nxt,
-                    TCP_RST | TCP_ACK,
-                    0,
-                    &[],
-                    &[],
-                );
-                self.close_conn(&conn);
-                return;
-            }
-        };
+        let dial_ip =
+            match self.authorize_tcp_target(&policy, key.dst_ip, key.dst_port, domain.as_deref()) {
+                Ok(ip) => ip,
+                Err(reason) => {
+                    let host_label =
+                        domain.unwrap_or_else(|| Ipv4Addr::from(key.dst_ip).to_string());
+                    self.record_blocked(&format!("{host_label}:{}", key.dst_port), &reason);
+                    let rcv_nxt = lock_or_recover(&conn).rcv_nxt;
+                    self.send_tcp_raw(
+                        key.dst_ip,
+                        key.dst_port,
+                        key.gport,
+                        0,
+                        rcv_nxt,
+                        TCP_RST | TCP_ACK,
+                        0,
+                        &[],
+                        &[],
+                    );
+                    self.close_conn(&conn);
+                    return;
+                }
+            };
 
         let stream_res = if let Some(proxy_raw) = policy
             .proxy_url
@@ -934,7 +986,7 @@ impl SlirpNetStack {
             } else {
                 format!("{target_host}:{}", key.dst_port)
             };
-            connect_via_http_proxy(proxy_raw, &authority, Duration::from_secs(15))
+            establish_http_connect_tunnel_sync(proxy_raw, &authority, Duration::from_secs(15))
         } else {
             let addr = SocketAddr::V4(SocketAddrV4::new(dial_ip, key.dst_port));
             TcpStream::connect_timeout(&addr, Duration::from_secs(15))
@@ -962,7 +1014,7 @@ impl SlirpNetStack {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-        let Ok(reader) = stream.try_clone() else {
+        let (Ok(reader), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
             self.close_conn(&conn);
             return;
         };
@@ -978,7 +1030,61 @@ impl SlirpNetStack {
             self.send_syn_ack_locked(&mut c);
         }
 
+        let tx_stack = Arc::clone(self);
+        let tx_conn = Arc::clone(&conn);
+        if std::thread::Builder::new()
+            .name(format!("nanocell-os-tcp-tx-{}", key.gport))
+            .spawn(move || tx_stack.drive_upstream_tx(tx_conn, writer))
+            .is_err()
+        {
+            self.reject_conn(&conn);
+            return;
+        }
+
         self.drive_upstream_rx(conn, reader);
+    }
+
+    fn drive_upstream_tx(&self, conn: Arc<Mutex<TcpConn>>, mut writer: TcpStream) {
+        let tx_cv = Arc::clone(&lock_or_recover(&conn).tx_cv);
+        loop {
+            let (chunk, send_fin) = {
+                let mut c = lock_or_recover(&conn);
+                while c.state != TcpState::Closed && c.upstream_tx.is_empty() && !c.upstream_fin {
+                    c = condvar_wait(&tx_cv, c);
+                }
+                if c.state == TcpState::Closed {
+                    return;
+                }
+                let take = c.upstream_tx.len().min(32_768);
+                let prev_wnd = c.rcv_wnd();
+                let data: Vec<u8> = c.upstream_tx.drain(..take).collect();
+                let new_wnd = c.rcv_wnd();
+                if take > 0 && new_wnd > prev_wnd && prev_wnd < 4096 {
+                    self.send_tcp_raw(
+                        c.key.dst_ip,
+                        c.key.dst_port,
+                        c.key.gport,
+                        c.snd_nxt,
+                        c.rcv_nxt,
+                        TCP_ACK,
+                        new_wnd,
+                        &[],
+                        &[],
+                    );
+                }
+                let fin = c.upstream_fin && c.upstream_tx.is_empty();
+                (data, fin)
+            };
+
+            if !chunk.is_empty() && writer.write_all(&chunk).is_err() {
+                self.reject_conn(&conn);
+                return;
+            }
+            if send_fin {
+                let _ = writer.shutdown(Shutdown::Write);
+                return;
+            }
+        }
     }
 
     fn drive_upstream_rx(&self, conn: Arc<Mutex<TcpConn>>, mut reader: TcpStream) {
@@ -1021,7 +1127,21 @@ impl SlirpNetStack {
                     }
                     self.flush_locked(&mut c);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if self.stop.load(Ordering::Relaxed)
+                        || lock_or_recover(&conn).state == TcpState::Closed
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 Err(_) => {
                     let c = lock_or_recover(&conn);
                     if c.state == TcpState::Closed {
@@ -1137,9 +1257,6 @@ impl SlirpNetStack {
         win: u16,
         payload: &[u8],
     ) {
-        let tx_lock = Arc::clone(&lock_or_recover(conn).tx_lock);
-        let _tx = lock_or_recover(&tx_lock);
-        let mut to_write: Option<(Vec<u8>, bool)> = None;
         let mut should_close = false;
 
         {
@@ -1187,43 +1304,11 @@ impl SlirpNetStack {
                     }
 
                     let mut need_ack = false;
+                    let mut notify_tx = false;
                     let has_fin = (flags & TCP_FIN) != 0;
                     if !payload.is_empty() || has_fin {
                         let skip = seq_diff(c.rcv_nxt, seq);
-                        if skip > 0 {
-                            let total_seg = payload.len() as i32 + i32::from(has_fin);
-                            if skip >= total_seg {
-                                let wnd = c.rcv_wnd();
-                                self.send_tcp_raw(
-                                    c.key.dst_ip,
-                                    c.key.dst_port,
-                                    c.key.gport,
-                                    c.snd_nxt,
-                                    c.rcv_nxt,
-                                    TCP_ACK,
-                                    wnd,
-                                    &[],
-                                    &[],
-                                );
-                                return;
-                            }
-                            let start = (skip as usize).min(payload.len());
-                            let slice = &payload[start..];
-                            if !slice.is_empty() && !c.guest_fin {
-                                c.rcv_nxt = c.rcv_nxt.wrapping_add(slice.len() as u32);
-                                to_write = Some((slice.to_vec(), false));
-                            }
-                            if has_fin && !c.guest_fin {
-                                c.guest_fin = true;
-                                c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
-                                if let Some((_, ref mut fin)) = to_write {
-                                    *fin = true;
-                                } else {
-                                    to_write = Some((Vec::new(), true));
-                                }
-                            }
-                            need_ack = true;
-                        } else if skip < 0 {
+                        if skip < 0 {
                             let wnd = c.rcv_wnd();
                             self.send_tcp_raw(
                                 c.key.dst_ip,
@@ -1237,22 +1322,50 @@ impl SlirpNetStack {
                                 &[],
                             );
                             return;
-                        } else {
-                            if !payload.is_empty() && !c.guest_fin {
-                                c.rcv_nxt = c.rcv_nxt.wrapping_add(payload.len() as u32);
-                                to_write = Some((payload.to_vec(), false));
-                            }
-                            if has_fin && !c.guest_fin {
-                                c.guest_fin = true;
-                                c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
-                                if let Some((_, ref mut fin)) = to_write {
-                                    *fin = true;
-                                } else {
-                                    to_write = Some((Vec::new(), true));
-                                }
-                            }
-                            need_ack = true;
                         }
+                        let total_seg = payload.len() as i32 + i32::from(has_fin);
+                        if skip > 0 && skip >= total_seg {
+                            let wnd = c.rcv_wnd();
+                            self.send_tcp_raw(
+                                c.key.dst_ip,
+                                c.key.dst_port,
+                                c.key.gport,
+                                c.snd_nxt,
+                                c.rcv_nxt,
+                                TCP_ACK,
+                                wnd,
+                                &[],
+                                &[],
+                            );
+                            return;
+                        }
+                        let start = (skip as usize).min(payload.len());
+                        let slice = &payload[start..];
+                        let mut consumed_all_payload = true;
+                        if !slice.is_empty() && !c.guest_fin {
+                            let room = RCVBUF.saturating_sub(c.upstream_tx.len());
+                            let accept = slice.len().min(room);
+                            if accept < slice.len() {
+                                consumed_all_payload = false;
+                            }
+                            if accept > 0 {
+                                c.upstream_tx.extend(&slice[..accept]);
+                                c.bytes_tx += accept as u64;
+                                c.rcv_nxt = c.rcv_nxt.wrapping_add(accept as u32);
+                                notify_tx = true;
+                            }
+                        }
+                        if has_fin && consumed_all_payload && !c.guest_fin {
+                            c.guest_fin = true;
+                            c.upstream_fin = true;
+                            c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
+                            notify_tx = true;
+                        }
+                        need_ack = true;
+                    }
+
+                    if notify_tx {
+                        c.tx_cv.notify_one();
                     }
 
                     let before = c.snd_nxt;
@@ -1278,27 +1391,6 @@ impl SlirpNetStack {
             }
         }
 
-        if let Some((data, fin)) = to_write {
-            let mut stream_opt = {
-                let mut c = lock_or_recover(conn);
-                if c.state == TcpState::Closed {
-                    None
-                } else {
-                    c.bytes_tx += data.len() as u64;
-                    c.stream.as_ref().and_then(|s| s.try_clone().ok())
-                }
-            };
-            if let Some(ref mut s) = stream_opt {
-                if !data.is_empty() && s.write_all(&data).is_err() {
-                    should_close = true;
-                }
-                if fin {
-                    let _ = s.shutdown(Shutdown::Write);
-                }
-            } else {
-                should_close = true;
-            }
-        }
         if should_close {
             self.close_conn(conn);
         }
@@ -1404,13 +1496,27 @@ impl SlirpNetStack {
             }
             c.state = TcpState::Closed;
             c.deadline = None;
+            c.upstream_tx.clear();
             if let Some(s) = c.stream.take() {
                 let _ = s.shutdown(Shutdown::Both);
             }
+            c.tx_cv.notify_all();
             c.key
         };
-        lock_or_recover(&self.inner).tcp.remove(&key);
+        let mut inner = lock_or_recover(&self.inner);
+        if inner.tcp.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, conn)) {
+            inner.tcp.remove(&key);
+        }
     }
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn resolve_ipv4_system(name: &str) -> std::io::Result<Vec<Ipv4Addr>> {
@@ -1426,67 +1532,6 @@ fn resolve_ipv4_system(name: &str) -> std::io::Result<Vec<Ipv4Addr>> {
         }
     }
     Ok(out)
-}
-
-fn connect_via_http_proxy(
-    proxy_raw: &str,
-    target_authority: &str,
-    timeout: Duration,
-) -> std::io::Result<TcpStream> {
-    let parsed = url::Url::parse(proxy_raw)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
-    if !parsed.scheme().eq_ignore_ascii_case("http") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "only http:// proxy_url is supported for TCP tunneling",
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "proxy missing host"))?;
-    let port = parsed.port().unwrap_or(8080);
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "proxy host unresolved"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    let mut req = format!(
-        "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
-    );
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        let creds = format!("{}:{}", parsed.username(), parsed.password().unwrap_or(""));
-        let encoded = base64::engine::general_purpose::STANDARD.encode(creds);
-        req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    if !(200..300).contains(&status) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("HTTP proxy CONNECT returned status {status}"),
-        ));
-    }
-    Ok(reader.into_inner())
 }
 
 fn sum16(data: &[u8], mut acc: u32) -> u32 {
@@ -1571,17 +1616,20 @@ mod tests {
         );
 
         // Denied domain cached on an otherwise-public IP is still blocked.
-        let cached = ("evil.example".to_string(), false);
         assert!(
             stack
                 .authorize_tcp_target(
                     &policy,
                     u32::from(Ipv4Addr::new(8, 8, 8, 8)),
                     443,
-                    Some(&cached)
+                    Some("evil.example")
                 )
                 .is_err()
         );
+
+        assert!(is_valid_dns_label("api-v1"));
+        assert!(!is_valid_dns_label("bad\r\nheader"));
+        assert!(!is_valid_dns_label("bad host"));
 
         stack.shutdown();
     }

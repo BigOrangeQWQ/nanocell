@@ -3,9 +3,9 @@
 //! delivery, `vsock`, `9P2000.L` VFS mounts, `kwbox cmd` host commands, SLiRP NAT, and
 //! Cranelift guest JIT.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -246,8 +246,8 @@ struct VmState {
     initrd: Arc<Vec<u8>>,
     disks: Vec<Arc<dyn BlockDevice>>,
     irq_addr: AtomicUsize,
+    jit_budget: Arc<Mutex<JitBudget>>,
     cpus: Vec<Vcpu>,
-    wake_mu: Mutex<VecDeque<u8>>,
     open_files: Mutex<HashMap<u32, OpenInitrdFile>>,
     vsock: Mutex<Option<Arc<VsockHost>>>,
     net: Mutex<Option<Arc<SlirpNetStack>>>,
@@ -255,7 +255,7 @@ struct VmState {
     workers: Mutex<Option<Arc<mpsc::Sender<()>>>>,
     workers_done: Mutex<mpsc::Receiver<()>>,
     exited: AtomicBool,
-    exit_code: AtomicI32,
+    stopped: AtomicBool,
 }
 
 struct TaskStore {
@@ -329,7 +329,7 @@ impl VmState {
                         .err()
                         .is_some_and(|e| e.root_cause().to_string() == "task_dead");
                     if !is_task_dead {
-                        vm.trigger_exit(254);
+                        vm.trigger_exit();
                     }
                 }
                 drop(vm);
@@ -353,10 +353,15 @@ impl VmState {
             off += 1;
         }
         while len - off >= 4 {
-            // SAFETY: Pointer is verified 4-byte aligned above and 4 bytes remain in `data`.
-            let word = unsafe {
-                AtomicU32::from_ptr(data[addr + off].get().cast()).load(Ordering::Relaxed)
-            };
+            // Derive pointer from the full 4-byte subslice so provenance covers all 4 bytes.
+            let word_ptr = data[addr + off..addr + off + 4]
+                .as_ptr()
+                .cast::<u32>()
+                .cast_mut();
+            // SAFETY: `word_ptr` is verified 4-byte aligned above, backed by 4 contiguous
+            // `UnsafeCell<u8>` slots in `SharedMemory`, and shared Wasm memory supports relaxed
+            // 32-bit atomic loads.
+            let word = unsafe { AtomicU32::from_ptr(word_ptr).load(Ordering::Relaxed) };
             dst[off..off + 4].copy_from_slice(&word.to_ne_bytes());
             off += 4;
         }
@@ -384,9 +389,15 @@ impl VmState {
         }
         while len - off >= 4 {
             let word = u32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
-            // SAFETY: Pointer is 4-byte aligned and 4 bytes remain within `data`.
+            // Derive pointer from the full 4-byte subslice so provenance covers all 4 bytes.
+            let word_ptr = data[addr + off..addr + off + 4]
+                .as_ptr()
+                .cast::<u32>()
+                .cast_mut();
+            // SAFETY: `word_ptr` is 4-byte aligned, backed by 4 contiguous `UnsafeCell<u8>`
+            // slots in `SharedMemory`, and shared Wasm memory supports relaxed 32-bit stores.
             unsafe {
-                AtomicU32::from_ptr(data[addr + off].get().cast()).store(word, Ordering::Relaxed);
+                AtomicU32::from_ptr(word_ptr).store(word, Ordering::Relaxed);
             }
             off += 4;
         }
@@ -443,9 +454,13 @@ impl VmState {
         if addr == 0 || !addr.is_multiple_of(4) || addr > data.len().checked_sub(4)? {
             return None;
         }
-        // SAFETY: `SharedMemory` is page-aligned, never shrinks, and `addr` is 4-byte aligned
-        // within bounds; returning `&AtomicU32` tied to `&self` is sound.
-        Some(unsafe { AtomicU32::from_ptr(data[addr].get().cast()) })
+        let word_ptr = data[addr..addr + 4].as_ptr().cast::<u32>().cast_mut();
+        if !(word_ptr as usize).is_multiple_of(4) {
+            return None;
+        }
+        // SAFETY: `word_ptr` is derived from a 4-byte `UnsafeCell<u8>` subslice of
+        // `SharedMemory` (which never shrinks), verified 4-byte aligned, and tied to `&self`.
+        Some(unsafe { AtomicU32::from_ptr(word_ptr) })
     }
 
     fn set_irq_bits(&self, bits: u32) {
@@ -465,10 +480,9 @@ impl VmState {
         })
     }
 
-    fn trigger_exit(&self, code: i32) {
+    fn trigger_exit(&self) {
         if !self.exited.swap(true, Ordering::SeqCst) {
             lock_or_recover(&self.workers).take();
-            self.exit_code.store(code, Ordering::SeqCst);
             if let Some(vsock) = lock_or_recover(&self.vsock).as_ref() {
                 vsock.shutdown();
             }
@@ -498,8 +512,11 @@ impl VmState {
         }
     }
 
-    fn stop_workers(&self, code: i32) {
-        self.trigger_exit(code);
+    fn stop_workers(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.trigger_exit();
         let _ = lock_or_recover(&self.workers_done).recv_timeout(Duration::from_secs(5));
         if let Some(vsock) = lock_or_recover(&self.vsock).as_ref() {
             vsock.wait_handlers(Duration::from_secs(2));
@@ -527,6 +544,9 @@ impl VmState {
                 .map_err(Into::into)
         };
         slot.store(NO_WAIT, Ordering::SeqCst);
+        if self.exited.load(Ordering::SeqCst) {
+            return Err(format_err!("vm_exited"));
+        }
         result
     }
 
@@ -548,6 +568,9 @@ impl VmState {
                 .map_err(Into::into)
         };
         slot.store(NO_WAIT, Ordering::SeqCst);
+        if self.exited.load(Ordering::SeqCst) {
+            return Err(format_err!("vm_exited"));
+        }
         result
     }
 }
@@ -610,7 +633,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     }
                     None => {
                         if !vm.exited.load(Ordering::SeqCst) {
-                            vm.trigger_exit(254);
+                            vm.trigger_exit();
                         }
                         return Err(format_err!("vm_exited"));
                     }
@@ -1008,7 +1031,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(net) = guard.as_ref() else {
                 return -1;
             };
-            vm.mem_write(mac_ptr as usize, &net.mac());
+            let Some(range) = vm.buffer(mac_ptr as u64, 6, 6) else {
+                return -i64::from(EIO);
+            };
+            vm.mem_write(range.start, &net.mac());
             0
         },
     )?;
@@ -1323,20 +1349,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             };
             let mut total = 0u32;
             if fd == 0 {
-                let mut q = lock_or_recover(&vm.wake_mu);
-                for range in vectors {
-                    let take = range.len().min(q.len());
-                    if take == 0 {
-                        break;
-                    }
-                    let bytes: Vec<u8> = q.drain(..take).collect();
-                    vm.mem_write(range.start, &bytes);
-                    total += take as u32;
-                    if take < range.len() {
-                        break;
-                    }
-                }
-                if total == 0 && n > 0 {
+                if n > 0 {
                     return EAGAIN;
                 }
             } else {
@@ -1539,7 +1552,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 });
             }
 
-            let collect_ready = |stdin_len: usize| -> Vec<(u64, u16, u8, u64)> {
+            let collect_ready = || -> Vec<(u64, u16, u8, u64)> {
                 let mut evs = Vec::new();
                 for s in &subs {
                     if s.tag == EVENTTYPE_CLOCK {
@@ -1552,9 +1565,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                             evs.push((s.userdata, 0, s.tag, 0));
                         }
                     } else if s.tag == EVENTTYPE_FD_READ && s.clock_or_fd == 0 {
-                        if stdin_len > 0 {
-                            evs.push((s.userdata, 0, s.tag, stdin_len as u64));
-                        }
+                        // Headless console stdin is never fed bytes.
                     } else if s.tag == EVENTTYPE_FD_WRITE
                         && (s.clock_or_fd == 1 || s.clock_or_fd == 2)
                     {
@@ -1566,7 +1577,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 evs
             };
 
-            let mut events = collect_ready(lock_or_recover(&vm.wake_mu).len());
+            let mut events = collect_ready();
             if events.is_empty() && !vm.exited.load(Ordering::SeqCst) {
                 let mut min_wait_ns = u64::MAX;
                 for s in &subs {
@@ -1588,7 +1599,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                         std::thread::sleep(wait);
                     }
                 }
-                events = collect_ready(lock_or_recover(&vm.wake_mu).len());
+                events = collect_ready();
             }
 
             if vm.exited.load(Ordering::SeqCst) {
@@ -1620,8 +1631,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "proc_exit",
-        |caller: Caller<'_, TaskStore>, code: i32| -> Result<()> {
-            caller.data().vm.trigger_exit(code);
+        |caller: Caller<'_, TaskStore>, _code: i32| -> Result<()> {
+            caller.data().vm.trigger_exit();
             Err(format_err!("vm_exited"))
         },
     )?;
@@ -1648,7 +1659,7 @@ fn instantiate_for_task(
             cpu_id,
             globals: None,
             init_flag_val: 0,
-            jit: TaskJitState::default(),
+            jit: TaskJitState::with_budget(Arc::clone(&vm.jit_budget)),
             limits,
         },
     );
@@ -1780,6 +1791,7 @@ impl VmInstance {
             initrd: params.artifacts.initrd,
             disks: params.disks,
             irq_addr: AtomicUsize::new(0),
+            jit_budget: Arc::clone(&jit_budget),
             cpus: (0..params.cpus)
                 .map(|id| Vcpu {
                     started: AtomicBool::new(id == 0),
@@ -1788,7 +1800,6 @@ impl VmInstance {
                     wait_addr: AtomicU64::new(NO_WAIT),
                 })
                 .collect(),
-            wake_mu: Mutex::new(VecDeque::new()),
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
             net: Mutex::new(None),
@@ -1796,7 +1807,7 @@ impl VmInstance {
             workers: Mutex::new(Some(Arc::new(workers_tx))),
             workers_done: Mutex::new(workers_rx),
             exited: AtomicBool::new(false),
-            exit_code: AtomicI32::new(0),
+            stopped: AtomicBool::new(false),
         });
 
         let vsock = VsockHost::new(state.irq_callback(IRQ_VSOCK_BIT));
@@ -1820,20 +1831,33 @@ impl VmInstance {
             params.on_after_host_cmd,
         );
 
-        let (init_tx, init_rx) = mpsc::sync_channel::<()>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
         state
             .spawn_worker("nanocell-os-boot".into(), 4 << 20, move |vm| {
-                let (mut store, instance, _) = instantiate_for_task(vm, 0)?;
-                let _ = init_tx.send(());
+                let (mut store, instance, _) = match instantiate_for_task(vm, 0) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e.to_string()));
+                        return Err(e);
+                    }
+                };
+                let _ = init_tx.send(Ok(()));
                 instance
                     .get_typed_func::<(), ()>(&mut store, "_start")?
                     .call(&mut store, ())
             })
-            .inspect_err(|_| state.stop_workers(254))?;
+            .inspect_err(|_| state.stop_workers())?;
 
-        if init_rx.recv_timeout(Duration::from_secs(30)).is_err() {
-            state.stop_workers(1);
-            bail!("Wasm-Linux boot instance failed to initialize");
+        match init_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                state.stop_workers();
+                bail!("Wasm-Linux boot instance failed to initialize: {msg}");
+            }
+            Err(_) => {
+                state.stop_workers();
+                bail!("Wasm-Linux boot instance failed to initialize (timed out or panicked)");
+            }
         }
 
         // Wait until guest `kwtty` responds on vsock port 1022.
@@ -1846,14 +1870,14 @@ impl VmInstance {
         let probe = match exec_subprocess(&vsock, &ready_probe) {
             Ok(p) => p,
             Err(e) => {
-                state.stop_workers(1);
+                state.stop_workers();
                 return Err(e.context("guest Linux failed to reach kwtty readiness"));
             }
         };
         if params.cpus > 1 {
             let online = probe.stdout_lossy();
             if probe.exit_code != Some(0) || online.trim() != format!("0-{}", params.cpus - 1) {
-                state.stop_workers(1);
+                state.stop_workers();
                 bail!(
                     "requested {} vCPUs, guest reports online CPUs {:?}",
                     params.cpus,
@@ -1920,7 +1944,7 @@ impl VmInstance {
     }
 
     pub(crate) fn stop(&self) {
-        self.state.stop_workers(0);
+        self.state.stop_workers();
     }
 }
 

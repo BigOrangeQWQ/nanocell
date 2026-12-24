@@ -2,9 +2,12 @@
 //! (`unkernel.kernel.smp.kwpatch`), and mutable-global exporter for multi-instance
 //! cooperative kernel task switching.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use sha2::{Digest, Sha256};
+use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
+use wasm_encoder::{ExportKind, ExportSection, Module, RawSection};
+use wasmparser::{ExternalKind, Parser, Payload, TypeRef};
 use wasmtime::{Result, bail, format_err};
 
 const MAX_MODULE_BYTES: usize = 128 << 20;
@@ -16,15 +19,6 @@ fn end_at(start: usize, len: usize, end: usize) -> Result<usize> {
         .checked_add(len)
         .filter(|&n| n <= end)
         .ok_or_else(|| format_err!("truncated kernel record"))
-}
-
-/// Parsed metadata and unpacked SMP Wasm kernel extracted from an `unkernel.wasm` bundle.
-#[derive(Debug, Clone)]
-pub struct UnpackedBundle {
-    pub smp_wasm: Vec<u8>,
-    pub initrd: Vec<u8>,
-    pub cmdline: String,
-    pub datadisk: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,19 +140,6 @@ fn parse_custom_name(wasm: &[u8], payload: usize, end: usize) -> Result<(&str, u
     let name = std::str::from_utf8(&wasm[p..name_end])
         .map_err(|_| format_err!("kernel bundle: invalid utf-8 custom section name"))?;
     Ok((name, name_end))
-}
-
-/// Extract all custom sections from a Wasm module.
-pub fn parse_custom_sections(wasm: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
-    let mut out = HashMap::new();
-    for s in parse_sections(wasm)? {
-        if s.id == 0
-            && let Ok((name, data)) = parse_custom_name(wasm, s.payload, s.end)
-        {
-            out.insert(name.to_string(), wasm[data..s.end].to_vec());
-        }
-    }
-    Ok(out)
 }
 
 struct Reader<'a> {
@@ -664,152 +645,51 @@ impl<'a> BundleParts<'a> {
     }
 }
 
-/// Unpack the SMP Wasm kernel (`unkernel.kernel.smp.kwpatch`), initrd, cmdline, and
-/// datadisk template from an unmodified `unkernel.wasm` bundle.
-pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
-    let parts = BundleParts::parse(bundle)?;
-    Ok(UnpackedBundle {
-        smp_wasm: parts.smp_kernel()?,
-        initrd: parts.initrd.to_vec(),
-        cmdline: parts.cmdline.to_owned(),
-        datadisk: parts.datadisk.to_vec(),
-    })
-}
-
 /// Ensure every mutable global in a Wasm module is exported so the multi-instance task
 /// scheduler can save and restore per-CPU Wasm globals across `wasm_switch_to` even when
 /// upstream builds omit `--export-all`.
 pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
-    let sections = parse_sections(wasm)?;
     let mut imported_globals: u32 = 0;
     let mut mut_globals: Vec<u32> = Vec::new();
+    let mut exported_globals: HashSet<u32> = HashSet::new();
+    let mut existing_export_names: HashSet<String> = HashSet::new();
 
-    for s in &sections {
-        if s.id == 2 {
-            let mut p = s.payload;
-            let count = read_uleb_slice(wasm, &mut p)?;
-            if count > MAX_RECORDS {
-                bail!("too many wasm imports");
-            }
-            for _ in 0..count {
-                let mlen = read_uleb_slice(wasm, &mut p)?;
-                p = end_at(p, mlen, s.end)?;
-                let flen = read_uleb_slice(wasm, &mut p)?;
-                p = end_at(p, flen, s.end)?;
-                let kind = *wasm
-                    .get(p)
-                    .filter(|_| p < s.end)
-                    .ok_or_else(|| format_err!("truncated import entry"))?;
-                p += 1;
-                match kind {
-                    0x00 => {
-                        let _ = read_uleb_u64(wasm, &mut p)?;
-                    }
-                    0x01 => {
-                        p = end_at(p, 1, s.end)?;
-                        let flags = *wasm
-                            .get(p)
-                            .filter(|_| p < s.end)
-                            .ok_or_else(|| format_err!("truncated import flags"))?;
-                        p += 1;
-                        let _ = read_uleb_u64(wasm, &mut p)?;
-                        if (flags & 0x01) != 0 {
-                            let _ = read_uleb_u64(wasm, &mut p)?;
-                        }
-                    }
-                    0x02 => {
-                        let flags = *wasm
-                            .get(p)
-                            .filter(|_| p < s.end)
-                            .ok_or_else(|| format_err!("truncated import flags"))?;
-                        p += 1;
-                        let _ = read_uleb_u64(wasm, &mut p)?;
-                        if (flags & 0x01) != 0 {
-                            let _ = read_uleb_u64(wasm, &mut p)?;
-                        }
-                    }
-                    0x03 => {
-                        p = end_at(p, 1, s.end)?;
-                        let mutability = *wasm
-                            .get(p)
-                            .filter(|_| p < s.end)
-                            .ok_or_else(|| format_err!("truncated import mutability"))?;
-                        p += 1;
-                        if mutability == 1 {
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload? {
+            Payload::ImportSection(reader) => {
+                for imp in reader.into_imports() {
+                    let imp = imp?;
+                    if let TypeRef::Global(gt) = imp.ty {
+                        if gt.mutable {
                             mut_globals.push(imported_globals);
                         }
-                        imported_globals += 1;
-                    }
-                    0x04 => {
-                        p = end_at(p, 1, s.end)?;
-                        let _ = read_uleb_u64(wasm, &mut p)?;
-                    }
-                    other => bail!("unsupported import kind 0x{other:02x}"),
-                }
-            }
-        } else if s.id == 6 {
-            let mut p = s.payload;
-            let count = read_uleb_slice(wasm, &mut p)?;
-            if count > MAX_RECORDS {
-                bail!("too many wasm globals");
-            }
-            for i in 0..count {
-                if p.checked_add(2).is_none_or(|e| e > s.end) {
-                    bail!("truncated global entry");
-                }
-                let mutability = wasm[p + 1];
-                p += 2;
-                loop {
-                    if p >= s.end {
-                        bail!("unterminated global init expression");
-                    }
-                    let op = wasm[p];
-                    p += 1;
-                    match op {
-                        0x0b => break,
-                        0x41 | 0x42 | 0xd0 => {
-                            let _ = read_sleb_i128(wasm, &mut p)?;
-                        }
-                        0x43 => p = end_at(p, 4, s.end)?,
-                        0x44 => p = end_at(p, 8, s.end)?,
-                        0x23 | 0xd2 => {
-                            let _ = read_uleb_u64(wasm, &mut p)?;
-                        }
-                        0x6a..=0x6c | 0x7c..=0x7e => {}
-                        other => bail!("unsupported global init opcode 0x{other:02x}"),
+                        imported_globals = imported_globals
+                            .checked_add(1)
+                            .ok_or_else(|| format_err!("global index overflow"))?;
                     }
                 }
-                if mutability == 1 {
-                    mut_globals.push(imported_globals + i as u32);
+            }
+            Payload::GlobalSection(reader) => {
+                for (i, glob) in reader.into_iter().enumerate() {
+                    let glob = glob?;
+                    if glob.ty.mutable {
+                        let idx = imported_globals
+                            .checked_add(u32::try_from(i)?)
+                            .ok_or_else(|| format_err!("global index overflow"))?;
+                        mut_globals.push(idx);
+                    }
                 }
             }
-        }
-    }
-
-    if mut_globals.is_empty() {
-        return Ok(wasm.to_vec());
-    }
-
-    let mut exported_globals = HashSet::new();
-    let export_sec = sections.iter().find(|s| s.id == 7).copied();
-    if let Some(es) = export_sec {
-        let mut p = es.payload;
-        let count = read_uleb_slice(wasm, &mut p)?;
-        if count > MAX_RECORDS {
-            bail!("too many wasm exports");
-        }
-        for _ in 0..count {
-            let nlen = read_uleb_slice(wasm, &mut p)?;
-            p = end_at(p, nlen, es.end)?;
-            let kind = *wasm
-                .get(p)
-                .filter(|_| p < es.end)
-                .ok_or_else(|| format_err!("truncated export entry"))?;
-            p += 1;
-            let idx = read_uleb_u64(wasm, &mut p)? as u32;
-            if kind == 0x03 {
-                exported_globals.insert(idx);
+            Payload::ExportSection(reader) => {
+                for exp in reader {
+                    let exp = exp?;
+                    existing_export_names.insert(exp.name.to_string());
+                    if exp.kind == ExternalKind::Global {
+                        exported_globals.insert(exp.index);
+                    }
+                }
             }
+            _ => {}
         }
     }
 
@@ -821,40 +701,71 @@ pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
         return Ok(wasm.to_vec());
     }
 
-    let mut out = Vec::with_capacity(wasm.len() + missing.len() * 32);
-    out.extend_from_slice(&wasm[0..8]);
-
-    let mut wrote_exports = false;
-    for s in &sections {
-        if s.id == 7 {
-            let mut p = s.payload;
-            let old_count = read_uleb_u64(wasm, &mut p)?;
-            let old_entries = &wasm[p..s.end];
-
-            let mut new_payload = Vec::with_capacity(old_entries.len() + missing.len() * 24 + 8);
-            write_uleb(&mut new_payload, old_count + missing.len() as u64);
-            new_payload.extend_from_slice(old_entries);
-            for idx in &missing {
-                let name = format!("__nanocell_os_mg_{idx}");
-                write_uleb(&mut new_payload, name.len() as u64);
-                new_payload.extend_from_slice(name.as_bytes());
-                new_payload.push(0x03);
-                write_uleb(&mut new_payload, u64::from(*idx));
+    let append_missing = |exports: &mut ExportSection, used: &mut HashSet<String>| {
+        for &idx in &missing {
+            let mut candidate = format!("__nanocell_os_mg_{idx}");
+            let mut suffix = 0u32;
+            while !used.insert(candidate.clone()) {
+                suffix = suffix.saturating_add(1);
+                candidate = format!("__nanocell_os_mg_{idx}_{suffix}");
             }
+            exports.export(&candidate, ExportKind::Global, idx);
+        }
+    };
 
-            out.push(7);
-            write_uleb(&mut out, new_payload.len() as u64);
-            out.extend_from_slice(&new_payload);
-            wrote_exports = true;
-        } else {
-            out.extend_from_slice(&wasm[s.start..s.end]);
+    let mut out = Module::new();
+    let mut reencoder = RoundtripReencoder;
+    let mut wrote_exports = false;
+
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload?;
+        match payload {
+            Payload::ExportSection(reader) => {
+                let mut exports = ExportSection::new();
+                for exp in reader {
+                    let exp = exp?;
+                    let kind = reencoder.export_kind(exp.kind)?;
+                    exports.export(exp.name, kind, exp.index);
+                }
+                append_missing(&mut exports, &mut existing_export_names);
+                out.section(&exports);
+                wrote_exports = true;
+            }
+            Payload::StartSection { .. }
+            | Payload::ElementSection(_)
+            | Payload::DataCountSection { .. }
+            | Payload::CodeSectionStart { .. }
+            | Payload::DataSection(_)
+            | Payload::End(_) => {
+                if !wrote_exports {
+                    let mut exports = ExportSection::new();
+                    append_missing(&mut exports, &mut existing_export_names);
+                    out.section(&exports);
+                    wrote_exports = true;
+                }
+                if let Some((id, range)) = payload.as_section() {
+                    let start = usize::try_from(range.start)?;
+                    let end = usize::try_from(range.end)?;
+                    out.section(&RawSection {
+                        id,
+                        data: &wasm[start..end],
+                    });
+                }
+            }
+            other => {
+                if let Some((id, range)) = other.as_section() {
+                    let start = usize::try_from(range.start)?;
+                    let end = usize::try_from(range.end)?;
+                    out.section(&RawSection {
+                        id,
+                        data: &wasm[start..end],
+                    });
+                }
+            }
         }
     }
 
-    if !wrote_exports {
-        bail!("wasm module has no export section");
-    }
-    Ok(out)
+    Ok(out.finish())
 }
 
 #[cfg(test)]
@@ -863,10 +774,33 @@ mod tests {
 
     #[test]
     fn rejects_invalid_wasm_header_and_bounds() {
-        assert!(unpack_smp_bundle(b"not-wasm").is_err());
+        assert!(BundleParts::parse(b"not-wasm").is_err());
         assert!(Reader::new(&[2, 0, 0]).count(3).is_err());
         assert!(Reader::new(&[0xff; 10]).uleb().is_err());
         assert!(end_at(usize::MAX, 1, 16).is_err());
+    }
+
+    #[test]
+    fn exports_mutable_globals_even_without_existing_export_section() {
+        use wasm_encoder::{ConstExpr, GlobalSection, GlobalType, ValType};
+        use wasmparser::{Validator, WasmFeatures};
+
+        let mut m = Module::new();
+        let mut globals = GlobalSection::new();
+        globals.global(
+            GlobalType {
+                val_type: ValType::V128,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::v128_const(0),
+        );
+        m.section(&globals);
+
+        let rewritten = ensure_mutable_globals_exported(&m.finish()).unwrap();
+        let mut validator =
+            Validator::new_with_features(WasmFeatures::MUTABLE_GLOBAL | WasmFeatures::SIMD);
+        validator.validate_all(&rewritten).unwrap();
     }
 
     #[test]
@@ -884,12 +818,13 @@ mod tests {
             return;
         }
         let bundle = std::fs::read(&candidate).unwrap();
-        let unpacked = unpack_smp_bundle(&bundle).unwrap();
-        assert!(!unpacked.smp_wasm.is_empty());
-        assert!(!unpacked.initrd.is_empty());
-        assert!(!unpacked.datadisk.is_empty());
-        assert!(unpacked.cmdline.contains("console=hvc0"));
-        let exported = ensure_mutable_globals_exported(&unpacked.smp_wasm).unwrap();
-        assert!(exported.len() >= unpacked.smp_wasm.len());
+        let parts = BundleParts::parse(&bundle).unwrap();
+        let smp_wasm = parts.smp_kernel().unwrap();
+        assert!(!smp_wasm.is_empty());
+        assert!(!parts.initrd.is_empty());
+        assert!(!parts.datadisk.is_empty());
+        assert!(parts.cmdline.contains("console=hvc0"));
+        let exported = ensure_mutable_globals_exported(&smp_wasm).unwrap();
+        assert!(exported.len() >= smp_wasm.len());
     }
 }

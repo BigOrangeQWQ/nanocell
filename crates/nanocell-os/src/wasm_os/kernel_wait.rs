@@ -9,7 +9,7 @@ use wasm_encoder::{
     CodeSection, EntityType, ImportSection, Instruction, MemArgTarget, Module, TypeSection, ValType,
 };
 use wasmparser::{FunctionBody, ImportSectionReader, Parser, TypeSectionReader};
-use wasmtime::Result;
+use wasmtime::{Result, bail};
 
 pub(crate) const ATOMIC_WAIT_IMPORT_MODULE: &str = "nanocell_os";
 
@@ -17,6 +17,8 @@ pub(crate) const ATOMIC_WAIT_IMPORT_MODULE: &str = "nanocell_os";
 struct KernelWaitRewriter {
     wait32_type: u32,
     wait64_type: u32,
+    saw_types: bool,
+    saw_imports: bool,
 }
 
 impl Reencode for KernelWaitRewriter {
@@ -27,6 +29,7 @@ impl Reencode for KernelWaitRewriter {
         types: &mut TypeSection,
         section: TypeSectionReader<'_>,
     ) -> std::result::Result<(), Error<Infallible>> {
+        self.saw_types = true;
         let mut count = 0u32;
         for group in section {
             let group = group?;
@@ -51,6 +54,7 @@ impl Reencode for KernelWaitRewriter {
         imports: &mut ImportSection,
         section: ImportSectionReader<'_>,
     ) -> std::result::Result<(), Error<Infallible>> {
+        self.saw_imports = true;
         imports.import(
             ATOMIC_WAIT_IMPORT_MODULE,
             "atomic_wait32",
@@ -105,7 +109,11 @@ impl Reencode for KernelWaitRewriter {
 /// to calls into `nanocell_os.{atomic_wait32,atomic_wait64}`.
 pub(crate) fn interruptible_kernel(wasm: &[u8]) -> Result<Vec<u8>> {
     let mut module = Module::new();
-    KernelWaitRewriter::default().parse_core_module(&mut module, Parser::new(0), wasm)?;
+    let mut rewriter = KernelWaitRewriter::default();
+    rewriter.parse_core_module(&mut module, Parser::new(0), wasm)?;
+    if !rewriter.saw_types || !rewriter.saw_imports {
+        bail!("kernel module is missing required type or import section for atomic wait rewrite");
+    }
     Ok(module.finish())
 }
 

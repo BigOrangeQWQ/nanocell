@@ -7,10 +7,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::bufread::GzDecoder;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use wasmtime::{Result, bail, format_err};
 
@@ -140,14 +140,60 @@ fn in_process_locks() -> &'static Mutex<HashSet<PathBuf>> {
     LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn active_lock_tokens() -> &'static Mutex<HashSet<String>> {
+    static TOKENS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    TOKENS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn process_start_ms() -> u64 {
+    static START_MS: OnceLock<u64> = OnceLock::new();
+    *START_MS.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    })
+}
+
+fn normalize_lock_key(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let canonical = match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or(abs),
+        _ => fs::canonicalize(&abs).unwrap_or(abs),
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(canonical.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        canonical
+    }
+}
+
 fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(unix)]
     {
-        // SAFETY: kill(pid, 0) only probes process existence and delivers no signal.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+        // SAFETY: kill(raw_pid, 0) with a validated positive pid_t only probes process
+        // existence and delivers no signal.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
         if rc == 0 {
             return true;
         }
@@ -157,16 +203,20 @@ fn is_process_alive(pid: u32) -> bool {
     {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
+        const STILL_ACTIVE: u32 = 259;
         // SAFETY: OpenProcess is a standard Win32 query; returned non-null handles are closed.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if !handle.is_null() {
+            let mut exit_code: u32 = 0;
+            // SAFETY: `handle` is valid and `&mut exit_code` points to writable stack storage.
+            let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
             // SAFETY: handle is valid and owned here.
             unsafe {
                 CloseHandle(handle);
             }
-            true
+            ok != 0 && exit_code == STILL_ACTIVE
         } else {
             // ERROR_ACCESS_DENIED (5) means the process exists under another token.
             io::Error::last_os_error().raw_os_error() == Some(5)
@@ -174,9 +224,14 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
+enum LockAcquireError {
+    Busy(String),
+    Fatal(wasmtime::Error),
+}
+
 /// Exclusive cross-process + in-process lockfile guard (`<path>.lock`).
 pub(crate) struct DiskLockGuard {
-    resolved_disk: PathBuf,
+    lock_key: PathBuf,
     lock_path: PathBuf,
     token: String,
     released: Mutex<bool>,
@@ -184,6 +239,36 @@ pub(crate) struct DiskLockGuard {
 
 impl DiskLockGuard {
     pub(crate) fn acquire(disk_path: &Path) -> Result<Self> {
+        match Self::try_acquire(disk_path) {
+            Ok(guard) => Ok(guard),
+            Err(LockAcquireError::Busy(msg)) => bail!("{msg}"),
+            Err(LockAcquireError::Fatal(err)) => Err(err),
+        }
+    }
+
+    /// Acquire the lock, polling briefly up to `timeout` if another thread or process
+    /// currently holds it (used for shared cache/artifact download coordination).
+    pub(crate) fn acquire_wait(disk_path: &Path, timeout: Duration) -> Result<Self> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match Self::try_acquire(disk_path) {
+                Ok(guard) => return Ok(guard),
+                Err(LockAcquireError::Fatal(err)) => return Err(err),
+                Err(LockAcquireError::Busy(msg)) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        bail!("{msg}");
+                    }
+                    std::thread::sleep(Duration::from_millis(50).min(deadline - now));
+                }
+            }
+        }
+    }
+
+    fn try_acquire(disk_path: &Path) -> std::result::Result<Self, LockAcquireError> {
+        // Initialize process start timestamp before creating any lockfile.
+        let _ = process_start_ms();
+
         let resolved = if disk_path.is_absolute() {
             disk_path.to_path_buf()
         } else {
@@ -191,38 +276,48 @@ impl DiskLockGuard {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(disk_path)
         };
+        if let Some(parent) = resolved.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| LockAcquireError::Fatal(e.into()))?;
+        }
+
+        let lock_key = normalize_lock_key(&resolved);
         let mut lock_os = resolved.as_os_str().to_os_string();
         lock_os.push(".lock");
         let lock_path = PathBuf::from(lock_os);
 
-        if let Some(parent) = lock_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-
         {
             let mut set = lock_or_recover(in_process_locks());
-            if !set.insert(resolved.clone()) {
-                bail!(
+            if !set.insert(lock_key.clone()) {
+                return Err(LockAcquireError::Busy(format!(
                     "persistent OS Sandbox disk {} is already in use in this process",
                     resolved.display()
-                );
+                )));
             }
         }
 
         let mut token_bytes = [0u8; 12];
         fill_random(&mut token_bytes);
         let token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        lock_or_recover(active_lock_tokens()).insert(token.clone());
+
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let payload = serde_json::to_string(&LockPayload {
+        let payload = match serde_json::to_string(&LockPayload {
             pid: std::process::id(),
             token: token.clone(),
             created_at,
-        })?;
+        }) {
+            Ok(p) => p,
+            Err(err) => {
+                lock_or_recover(active_lock_tokens()).remove(&token);
+                lock_or_recover(in_process_locks()).remove(&lock_key);
+                return Err(LockAcquireError::Fatal(err.into()));
+            }
+        };
 
         for _attempt in 0..2 {
             match OpenOptions::new()
@@ -234,39 +329,43 @@ impl DiskLockGuard {
                     if let Err(err) = f.write_all(payload.as_bytes()).and_then(|()| f.sync_all()) {
                         drop(f);
                         let _ = fs::remove_file(&lock_path);
-                        lock_or_recover(in_process_locks()).remove(&resolved);
-                        return Err(err.into());
+                        lock_or_recover(active_lock_tokens()).remove(&token);
+                        lock_or_recover(in_process_locks()).remove(&lock_key);
+                        return Err(LockAcquireError::Fatal(err.into()));
                     }
                     return Ok(Self {
-                        resolved_disk: resolved,
+                        lock_key,
                         lock_path,
                         token,
                         released: Mutex::new(false),
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if !try_clean_stale_lock(&lock_path, &resolved) {
-                        lock_or_recover(in_process_locks()).remove(&resolved);
-                        bail!(
+                    if !try_clean_stale_lock(&lock_path) {
+                        lock_or_recover(active_lock_tokens()).remove(&token);
+                        lock_or_recover(in_process_locks()).remove(&lock_key);
+                        return Err(LockAcquireError::Busy(format!(
                             "persistent OS Sandbox disk {} is already locked ({})",
                             resolved.display(),
                             lock_path.display()
-                        );
+                        )));
                     }
                 }
                 Err(e) => {
-                    lock_or_recover(in_process_locks()).remove(&resolved);
-                    return Err(e.into());
+                    lock_or_recover(active_lock_tokens()).remove(&token);
+                    lock_or_recover(in_process_locks()).remove(&lock_key);
+                    return Err(LockAcquireError::Fatal(e.into()));
                 }
             }
         }
 
-        lock_or_recover(in_process_locks()).remove(&resolved);
-        bail!(
+        lock_or_recover(active_lock_tokens()).remove(&token);
+        lock_or_recover(in_process_locks()).remove(&lock_key);
+        Err(LockAcquireError::Busy(format!(
             "persistent OS Sandbox disk {} is already locked ({})",
             resolved.display(),
             lock_path.display()
-        )
+        )))
     }
 
     pub(crate) fn release(&self) {
@@ -277,13 +376,14 @@ impl DiskLockGuard {
         *released = true;
         drop(released);
 
-        lock_or_recover(in_process_locks()).remove(&self.resolved_disk);
         if let Ok(raw) = fs::read_to_string(&self.lock_path)
             && let Ok(parsed) = serde_json::from_str::<LockPayload>(&raw)
             && parsed.token == self.token
         {
             let _ = fs::remove_file(&self.lock_path);
         }
+        lock_or_recover(active_lock_tokens()).remove(&self.token);
+        lock_or_recover(in_process_locks()).remove(&self.lock_key);
     }
 }
 
@@ -293,7 +393,7 @@ impl Drop for DiskLockGuard {
     }
 }
 
-fn try_clean_stale_lock(lock_path: &Path, resolved_disk: &Path) -> bool {
+fn try_clean_stale_lock(lock_path: &Path) -> bool {
     let raw = match fs::read_to_string(lock_path) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
@@ -315,12 +415,16 @@ fn try_clean_stale_lock(lock_path: &Path, resolved_disk: &Path) -> bool {
         }
     };
     if parsed.pid == std::process::id() {
-        // Our own caller already inserted `resolved_disk` into `in_process_locks()`, so if
-        // we reached this branch, a stale file from a previous PID reuse is on disk.
+        // Never remove a lock belonging to an active in-process holder or created during
+        // this process's lifetime (which could race across alias paths or symlinks).
+        if lock_or_recover(active_lock_tokens()).contains(&parsed.token)
+            || parsed.created_at >= process_start_ms()
+        {
+            return false;
+        }
         let _ = fs::remove_file(lock_path);
         return true;
     }
-    let _ = resolved_disk;
     if is_process_alive(parsed.pid) {
         return false;
     }
@@ -848,9 +952,8 @@ impl SqliteCowDisk {
             let mut stmt = conn.prepare("SELECT idx FROM blocks")?;
             let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
             for r in rows {
-                if let Ok(idx) = r
-                    && idx >= 0
-                {
+                let idx = r?;
+                if idx >= 0 {
                     stored.insert(idx as u64);
                 }
             }
@@ -869,6 +972,9 @@ impl SqliteCowDisk {
     }
 
     fn read_block_locked(inner: &SqliteDiskInner, blk: u64, dst: &mut [u8; COMPACT_BLOCK_SIZE]) -> io::Result<()> {
+        let Some(conn) = inner.conn.as_ref() else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
+        };
         if let Some(state) = inner.dirty.get(&blk) {
             match state {
                 DirtyState::Data(buf) => dst.copy_from_slice(buf.as_slice()),
@@ -880,9 +986,6 @@ impl SqliteCowDisk {
             dst.fill(0);
             return Ok(());
         }
-        let Some(conn) = inner.conn.as_ref() else {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
-        };
         let blob: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT data FROM blocks WHERE idx = ?1",
@@ -893,22 +996,31 @@ impl SqliteCowDisk {
             .map_err(|e| io::Error::other(format!("sqlite block read failed: {e}")))?;
         match blob {
             Some(b) if b.len() == COMPACT_BLOCK_SIZE => dst.copy_from_slice(&b),
-            _ => dst.fill(0),
+            Some(b) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "corrupt sqlite disk block {blk}: expected {COMPACT_BLOCK_SIZE} bytes, got {}",
+                        b.len()
+                    ),
+                ));
+            }
+            None => dst.fill(0),
         }
         Ok(())
     }
 
     fn flush_locked(inner: &mut SqliteDiskInner) -> io::Result<()> {
+        let Some(conn) = inner.conn.as_mut() else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
+        };
         if inner.dirty.is_empty() {
             return Ok(());
         }
-        let Some(conn) = inner.conn.as_mut() else {
-            return Ok(());
-        };
         let mut had_deletes = false;
         let next_gen = inner.generation.saturating_add(1);
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| io::Error::other(format!("sqlite begin tx: {e}")))?;
         {
             let mut upsert = tx
@@ -917,25 +1029,22 @@ impl SqliteCowDisk {
             let mut del = tx
                 .prepare_cached("DELETE FROM blocks WHERE idx = ?1")
                 .map_err(|e| io::Error::other(format!("sqlite prepare delete: {e}")))?;
-            for (idx, state) in inner.dirty.drain() {
+            for (&idx, state) in &inner.dirty {
                 match state {
                     DirtyState::Data(buf) => {
                         if is_zero_slice(buf.as_slice()) {
                             del.execute(params![idx as i64])
                                 .map_err(|e| io::Error::other(format!("sqlite delete: {e}")))?;
-                            inner.stored.remove(&idx);
                             had_deletes = true;
                         } else {
                             upsert
                                 .execute(params![idx as i64, buf.as_slice()])
                                 .map_err(|e| io::Error::other(format!("sqlite upsert: {e}")))?;
-                            inner.stored.insert(idx);
                         }
                     }
                     DirtyState::Deleted => {
                         del.execute(params![idx as i64])
                             .map_err(|e| io::Error::other(format!("sqlite delete: {e}")))?;
-                        inner.stored.remove(&idx);
                         had_deletes = true;
                     }
                 }
@@ -948,6 +1057,18 @@ impl SqliteCowDisk {
         .map_err(|e| io::Error::other(format!("sqlite meta gen: {e}")))?;
         tx.commit()
             .map_err(|e| io::Error::other(format!("sqlite commit: {e}")))?;
+
+        // Update in-memory dirty/stored tracking only after the SQLite transaction commits.
+        for (idx, state) in inner.dirty.drain() {
+            match state {
+                DirtyState::Data(buf) if !is_zero_slice(buf.as_slice()) => {
+                    inner.stored.insert(idx);
+                }
+                DirtyState::Data(_) | DirtyState::Deleted => {
+                    inner.stored.remove(&idx);
+                }
+            }
+        }
         inner.generation = next_gen;
 
         if had_deletes {
@@ -977,6 +1098,9 @@ impl BlockDevice for SqliteCowDisk {
             ));
         }
         let inner = lock_or_recover(&self.inner);
+        if inner.conn.is_none() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
+        }
         let mut scratch = [0u8; COMPACT_BLOCK_SIZE];
         while !dst.is_empty() {
             let blk = off / COMPACT_BLOCK_SIZE as u64;
@@ -1001,13 +1125,20 @@ impl BlockDevice for SqliteCowDisk {
             ));
         }
         let mut inner = lock_or_recover(&self.inner);
+        if inner.conn.is_none() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
+        }
         while !src.is_empty() {
             let blk = off / COMPACT_BLOCK_SIZE as u64;
             let in_blk = (off % COMPACT_BLOCK_SIZE as u64) as usize;
             let take = (COMPACT_BLOCK_SIZE - in_blk).min(src.len());
             if in_blk == 0 && take == COMPACT_BLOCK_SIZE {
                 if is_zero_slice(&src[..take]) {
-                    inner.dirty.insert(blk, DirtyState::Deleted);
+                    if inner.stored.contains(&blk) {
+                        inner.dirty.insert(blk, DirtyState::Deleted);
+                    } else {
+                        inner.dirty.remove(&blk);
+                    }
                 } else {
                     let mut buf = Box::new([0u8; COMPACT_BLOCK_SIZE]);
                     buf.copy_from_slice(&src[..take]);
@@ -1018,7 +1149,11 @@ impl BlockDevice for SqliteCowDisk {
                 Self::read_block_locked(&inner, blk, &mut buf)?;
                 buf[in_blk..in_blk + take].copy_from_slice(&src[..take]);
                 if is_zero_slice(buf.as_slice()) {
-                    inner.dirty.insert(blk, DirtyState::Deleted);
+                    if inner.stored.contains(&blk) {
+                        inner.dirty.insert(blk, DirtyState::Deleted);
+                    } else {
+                        inner.dirty.remove(&blk);
+                    }
                 } else {
                     inner.dirty.insert(blk, DirtyState::Data(buf));
                 }
@@ -1049,18 +1184,29 @@ impl BlockDevice for SqliteCowDisk {
             ));
         }
         let mut inner = lock_or_recover(&self.inner);
+        if inner.conn.is_none() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
+        }
         while len > 0 {
             let blk = off / COMPACT_BLOCK_SIZE as u64;
             let in_blk = (off % COMPACT_BLOCK_SIZE as u64) as usize;
             let take = ((COMPACT_BLOCK_SIZE - in_blk) as u64).min(len) as usize;
             if in_blk == 0 && take == COMPACT_BLOCK_SIZE {
-                inner.dirty.insert(blk, DirtyState::Deleted);
-            } else {
+                if inner.stored.contains(&blk) {
+                    inner.dirty.insert(blk, DirtyState::Deleted);
+                } else {
+                    inner.dirty.remove(&blk);
+                }
+            } else if inner.dirty.contains_key(&blk) || inner.stored.contains(&blk) {
                 let mut buf = Box::new([0u8; COMPACT_BLOCK_SIZE]);
                 Self::read_block_locked(&inner, blk, &mut buf)?;
                 buf[in_blk..in_blk + take].fill(0);
                 if is_zero_slice(buf.as_slice()) {
-                    inner.dirty.insert(blk, DirtyState::Deleted);
+                    if inner.stored.contains(&blk) {
+                        inner.dirty.insert(blk, DirtyState::Deleted);
+                    } else {
+                        inner.dirty.remove(&blk);
+                    }
                 } else {
                     inner.dirty.insert(blk, DirtyState::Data(buf));
                 }
@@ -1068,12 +1214,17 @@ impl BlockDevice for SqliteCowDisk {
             off += take as u64;
             len -= take as u64;
         }
+        if inner.dirty.len() >= DIRTY_FLUSH_THRESHOLD {
+            Self::flush_locked(&mut inner)?;
+        }
         Ok(())
     }
 
     fn close(&self) {
         let mut inner = lock_or_recover(&self.inner);
-        let _ = Self::flush_locked(&mut inner);
+        if inner.conn.is_some() {
+            let _ = Self::flush_locked(&mut inner);
+        }
         if let Some(conn) = inner.conn.take() {
             let _ = conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);");
             drop(conn);
@@ -1156,6 +1307,40 @@ mod tests {
         d2.read_at(COMPACT_BLOCK_SIZE as u64, &mut buf).unwrap();
         assert_eq!(&buf, &[0u8; 5]);
         d2.close();
+
+        // Operations on a closed SQLite disk must fail with BrokenPipe.
+        assert_eq!(
+            d2.read_at(0, &mut buf).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            d2.write_at(0, b"fail").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            d2.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn disk_lock_guard_normalizes_paths_and_waits_for_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_path = dir.path().join("shared.img");
+        let alias_path = dir.path().join(".").join("shared.img");
+
+        let g1 = DiskLockGuard::acquire(&disk_path).unwrap();
+        // Equivalent normalized path must still be rejected in-process.
+        assert!(DiskLockGuard::acquire(&alias_path).is_err());
+
+        let wait_path = disk_path.clone();
+        let waiter = std::thread::spawn(move || {
+            DiskLockGuard::acquire_wait(&wait_path, Duration::from_secs(2))
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        g1.release();
+        let g2 = waiter.join().unwrap().unwrap();
+        g2.release();
     }
 
     #[test]

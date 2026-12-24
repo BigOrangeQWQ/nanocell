@@ -35,6 +35,7 @@ const MAX_JIT_INSTANCES: usize = 65_536;
 struct JitSlotEntry {
     epoch: u64,
     module: Option<Module>,
+    native_bytes: usize,
 }
 
 struct JitInner {
@@ -68,6 +69,14 @@ impl JitBudget {
         self.instances += 1;
         true
     }
+
+    fn release_instances(&mut self, count: usize) {
+        self.instances = self.instances.saturating_sub(count);
+    }
+
+    fn release_native_bytes(&mut self, bytes: usize) {
+        self.native_bytes = self.native_bytes.saturating_sub(bytes);
+    }
 }
 
 /// Per-vCPU JIT slot table synchronized across that vCPU's kernel task `Store`s.
@@ -84,6 +93,31 @@ pub(crate) struct TaskJitState {
     pub table: Option<Table>,
     saved_originals: HashMap<u32, Ref>,
     synced_epoch: u64,
+    budget: Option<Arc<Mutex<JitBudget>>>,
+    live_instances: usize,
+}
+
+impl TaskJitState {
+    pub(crate) fn with_budget(budget: Arc<Mutex<JitBudget>>) -> Self {
+        Self {
+            table: None,
+            saved_originals: HashMap::new(),
+            synced_epoch: 0,
+            budget: Some(budget),
+            live_instances: 0,
+        }
+    }
+}
+
+impl Drop for TaskJitState {
+    fn drop(&mut self) {
+        if self.live_instances > 0
+            && let Some(ref budget) = self.budget
+        {
+            lock_or_recover(budget).release_instances(self.live_instances);
+            self.live_instances = 0;
+        }
+    }
 }
 
 impl SharedJitState {
@@ -157,15 +191,27 @@ impl SharedJitState {
                 Some(module) => {
                     // JIT is a pure speedup: if instantiation hits a Store/budget cap, fall back
                     // to the original interpreter table entry instead of trapping the kernel.
-                    if lock_or_recover(&self.budget).take_instance()
-                        && let Ok(func) = instantiate_jit_module(&mut store, memory, table, &module)
-                    {
-                        if !task_jit.saved_originals.contains_key(&slot)
-                            && let Some(orig) = table.get(&mut store, idx)
-                        {
-                            task_jit.saved_originals.insert(slot, orig);
+                    if lock_or_recover(&self.budget).take_instance() {
+                        match instantiate_jit_module(&mut store, memory, table, &module) {
+                            Ok(func) => {
+                                if !task_jit.saved_originals.contains_key(&slot)
+                                    && let Some(orig) = table.get(&mut store, idx)
+                                {
+                                    task_jit.saved_originals.insert(slot, orig);
+                                }
+                                if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                                    task_jit.live_instances += 1;
+                                } else {
+                                    lock_or_recover(&self.budget).release_instances(1);
+                                }
+                            }
+                            Err(_) => {
+                                lock_or_recover(&self.budget).release_instances(1);
+                                if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                                    let _ = table.set(&mut store, idx, orig);
+                                }
+                            }
                         }
-                        let _ = table.set(&mut store, idx, Ref::Func(Some(func)));
                     } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                         let _ = table.set(&mut store, idx, orig);
                     }
@@ -205,6 +251,8 @@ impl SharedJitState {
             budget.input_bytes += wasm_bytes.len();
         }
         let t0 = Instant::now();
+        let mut reserved_native_bytes = 0usize;
+        let mut reserved_instance = false;
         let res = (|| -> Result<()> {
             let table = task_jit
                 .table
@@ -220,7 +268,7 @@ impl SharedJitState {
             self.sync_task(&mut store, memory, task_jit)?;
             validate_jit_wasm(wasm_bytes)?;
             let module = Module::new(engine, wasm_bytes)?;
-            {
+            let native_bytes = {
                 let mut budget = lock_or_recover(&self.budget);
                 let image = module.image_range();
                 let bytes = (image.end as usize).saturating_sub(image.start as usize);
@@ -230,7 +278,10 @@ impl SharedJitState {
                     return Err(format_err!("guest JIT budget exhausted"));
                 }
                 budget.native_bytes += bytes;
-            }
+                reserved_native_bytes = bytes;
+                reserved_instance = true;
+                bytes
+            };
             let func = instantiate_jit_module(&mut store, memory, table, &module)?;
 
             if (flags & WARM_FLAG) != 0 {
@@ -256,21 +307,35 @@ impl SharedJitState {
             }
             table.set(&mut store, idx, Ref::Func(Some(func)))?;
 
+            // Ownership of the reserved instance transfers to `task_jit` once installed.
+            task_jit.live_instances += 1;
+            reserved_instance = false;
+            reserved_native_bytes = 0;
+
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let new_epoch = {
+            let (new_epoch, replaced_native_bytes) = {
                 let mut inner = lock_or_recover(&self.inner);
                 let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
-                let was_live = inner.slots.get(&slot).is_some_and(|e| e.module.is_some());
-                if was_live {
-                    inner.stats.freed += 1;
-                } else {
-                    inner.live_slots += 1;
-                }
+                let prev_bytes = inner
+                    .slots
+                    .get(&slot)
+                    .and_then(|prev| prev.module.is_some().then_some(prev.native_bytes));
+                let replaced_bytes = match prev_bytes {
+                    Some(bytes) => {
+                        inner.stats.freed += 1;
+                        bytes
+                    }
+                    None => {
+                        inner.live_slots += 1;
+                        0
+                    }
+                };
                 inner.slots.insert(
                     slot,
                     JitSlotEntry {
                         epoch: next_ep,
                         module: Some(module),
+                        native_bytes,
                     },
                 );
                 inner.stats.compiled += 1;
@@ -280,8 +345,11 @@ impl SharedJitState {
                     inner.stats.max_live = inner.stats.live;
                 }
                 self.epoch.store(next_ep, Ordering::Release);
-                next_ep
+                (next_ep, replaced_bytes)
             };
+            if replaced_native_bytes > 0 {
+                lock_or_recover(&self.budget).release_native_bytes(replaced_native_bytes);
+            }
             task_jit.synced_epoch = new_epoch;
             Ok(())
         })();
@@ -289,6 +357,13 @@ impl SharedJitState {
         match res {
             Ok(()) => 0,
             Err(_) => {
+                if reserved_native_bytes > 0 || reserved_instance {
+                    let mut budget = lock_or_recover(&self.budget);
+                    budget.release_native_bytes(reserved_native_bytes);
+                    if reserved_instance {
+                        budget.release_instances(1);
+                    }
+                }
                 lock_or_recover(&self.inner).stats.failed += 1;
                 -1
             }
@@ -310,18 +385,27 @@ impl SharedJitState {
         {
             let _ = table.set(&mut store, u64::from(slot), orig);
         }
-        let mut inner = lock_or_recover(&self.inner);
-        if let Some(entry) = inner.slots.get_mut(&slot)
-            && entry.module.is_some()
-        {
-            let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
-            entry.module = None;
-            entry.epoch = next_ep;
-            inner.live_slots = inner.live_slots.saturating_sub(1);
-            inner.stats.freed += 1;
-            inner.stats.live = inner.live_slots as u64;
-            self.epoch.store(next_ep, Ordering::Release);
-            task_jit.synced_epoch = next_ep;
+        let freed_bytes = {
+            let mut inner = lock_or_recover(&self.inner);
+            if let Some(entry) = inner.slots.get_mut(&slot)
+                && entry.module.is_some()
+            {
+                let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
+                let bytes = std::mem::take(&mut entry.native_bytes);
+                entry.module = None;
+                entry.epoch = next_ep;
+                inner.live_slots = inner.live_slots.saturating_sub(1);
+                inner.stats.freed += 1;
+                inner.stats.live = inner.live_slots as u64;
+                self.epoch.store(next_ep, Ordering::Release);
+                task_jit.synced_epoch = next_ep;
+                bytes
+            } else {
+                0
+            }
+        };
+        if freed_bytes > 0 {
+            lock_or_recover(&self.budget).release_native_bytes(freed_bytes);
         }
     }
 }
@@ -486,5 +570,22 @@ mod tests {
         code.function(&f);
         m.section(&code);
         assert!(validate_jit_wasm(&m.finish()).is_err());
+    }
+
+    #[test]
+    fn task_jit_state_drop_reclaims_instances_and_budget_releases_native_bytes() {
+        let budget = Arc::new(Mutex::new(JitBudget::default()));
+        {
+            let mut task_jit = TaskJitState::with_budget(Arc::clone(&budget));
+            assert!(budget.lock().unwrap().take_instance());
+            assert!(budget.lock().unwrap().take_instance());
+            task_jit.live_instances = 2;
+            assert_eq!(budget.lock().unwrap().instances, 2);
+        }
+        assert_eq!(budget.lock().unwrap().instances, 0);
+
+        budget.lock().unwrap().native_bytes = 4096;
+        budget.lock().unwrap().release_native_bytes(4096);
+        assert_eq!(budget.lock().unwrap().native_bytes, 0);
     }
 }

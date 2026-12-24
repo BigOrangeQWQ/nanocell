@@ -9,7 +9,6 @@ description = "Pure-Rust OS Sandbox backends for Nanocell (Native OS Sandbox wit
 default = ["wasm-os", "native"]
 native = []
 wasm-os = [
-    "dep:base64",
     "dep:bytes",
     "dep:flate2",
     "dep:getrandom",
@@ -17,27 +16,23 @@ wasm-os = [
     "dep:http-body-util",
     "dep:hyper",
     "dep:rusqlite",
-    "dep:rustls",
-    "dep:tokio-rustls",
+    "dep:serde_json",
+    "dep:tokio",
     "dep:url",
     "dep:wasm-encoder",
     "dep:wasmparser",
     "dep:wasmtime",
-    "dep:webpki-roots",
 ]
 
 [dependencies]
 nanocell-vfs.workspace = true
 nanocell-engine.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
 regex = "1"
 tempfile = "3"
 uuid.workspace = true
 
-base64 = { version = "0.22", optional = true }
 bytes = { version = "1", optional = true }
 flate2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
@@ -45,13 +40,12 @@ http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["client", "http1"], optional = true }
 rusqlite = { workspace = true, optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 url = { version = "2", optional = true }
 wasm-encoder = { version = "0.264", default-features = false, features = ["std", "wasmparser"], optional = true }
 wasmparser = { version = "0.264", optional = true }
 wasmtime = { workspace = true, optional = true }
-webpki-roots = { version = "1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

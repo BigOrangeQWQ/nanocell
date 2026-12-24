@@ -1,25 +1,29 @@
 //! Artifact resolution, SHA-256 verified HTTPS downloads (`hyper` + `tokio-rustls`),
 //! native `kwpatch` SMP unpacking, and Wasmtime 51 `.cwasm` AOT caching for `wasm-os`.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
-use base64::Engine as _;
 use bytes::Bytes;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
+use nanocell_engine::{
+    ParsedHttpProxy, build_tls_connector, establish_http_connect_tunnel, parse_http_proxy,
+    tls_server_name_from_host,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use wasmtime::{Engine, Module, Result, bail, format_err};
 
+use crate::paths::expand_tilde;
 use crate::wasm_os::disk::DiskLockGuard;
 use crate::wasm_os::kernel_wait::interruptible_kernel;
 use crate::wasm_os::kwpatch::{BundleParts, ensure_mutable_globals_exported};
@@ -37,6 +41,8 @@ const MAX_BUNDLE_BYTES: u64 = 256 << 20;
 const MAX_DISTRO_BYTES: u64 = 4 << 30;
 const MAX_INDEX_BYTES: usize = 2 << 20;
 const MAX_REDIRECTS: usize = 8;
+const MAX_MEM_CACHE_ENTRIES: usize = 8;
+const ARTIFACT_LOCK_WAIT: Duration = Duration::from_secs(180);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 const CWASM_MAGIC: &[u8; 8] = b"NCW51\0\0\x01";
 
@@ -60,7 +66,7 @@ pub(crate) struct ResolvedArtifacts {
     pub initrd: Arc<Vec<u8>>,
     pub datadisk_template: Arc<Vec<u8>>,
     pub cmdline: String,
-    pub distro_file: Option<Arc<File>>,
+    pub distro_file_path: Option<PathBuf>,
     pub distro_name: Option<String>,
 }
 
@@ -77,17 +83,102 @@ pub(crate) struct ArtifactRequest<'a> {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    mtime_nanos: u128,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct MemCacheKey {
     cache_root: PathBuf,
     bundle_path: Option<PathBuf>,
+    bundle_fp: Option<FileFingerprint>,
     distro: String,
     distro_path: Option<PathBuf>,
+    distro_fp: Option<FileFingerprint>,
     artifact_base_url: Option<String>,
 }
 
-fn memory_cache() -> &'static Mutex<HashMap<MemCacheKey, ResolvedArtifacts>> {
-    static CACHE: OnceLock<Mutex<HashMap<MemCacheKey, ResolvedArtifacts>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(FileFingerprint {
+        len: meta.len(),
+        mtime_nanos,
+    })
+}
+
+fn memory_cache() -> &'static Mutex<VecDeque<(MemCacheKey, ResolvedArtifacts)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(MemCacheKey, ResolvedArtifacts)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to use symlinked OS artifact cache directory {}",
+                dir.display()
+            );
+        }
+        if !meta.is_dir() {
+            bail!(
+                "OS artifact cache path {} is not a directory",
+                dir.display()
+            );
+        }
+    } else {
+        fs::create_dir_all(dir)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to use symlinked OS artifact cache directory {}",
+                dir.display()
+            );
+        }
+        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "OS artifact cache directory {} is owned by uid {}, expected {}",
+                dir.display(),
+                meta.uid(),
+                euid
+            );
+        }
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn verify_private_regular_file(path: &Path) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.permissions().mode() & 0o022) != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -131,6 +222,16 @@ fn validate_remote_url(raw: &str) -> Result<url::Url> {
         "http" if is_loopback_url(&parsed) => Ok(parsed),
         scheme => bail!("refusing non-HTTPS remote artifact URL scheme {scheme:?} ({raw})"),
     }
+}
+
+fn validate_redirect_url(initial_was_https: bool, raw: &str) -> Result<url::Url> {
+    let parsed = validate_remote_url(raw)?;
+    if initial_was_https && (parsed.scheme() != "https" || is_loopback_url(&parsed)) {
+        bail!(
+            "refusing insecure or loopback redirect from HTTPS artifact URL to {parsed}"
+        );
+    }
+    Ok(parsed)
 }
 
 fn resolve_artifact_base(explicit: Option<&str>) -> Result<Option<String>> {
@@ -193,24 +294,36 @@ fn upstream_unkernel_cache_dirs() -> Vec<PathBuf> {
 
 /// Prepare (resolve/download/verify/compile/cache) the kernel module and optional distro disk.
 pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArtifacts> {
+    let expanded_bundle = req.bundle_path.map(expand_tilde);
+    let expanded_distro = req.distro_path.map(expand_tilde);
     let key = MemCacheKey {
         cache_root: req.cache_root.to_path_buf(),
-        bundle_path: req.bundle_path.map(Path::to_path_buf),
+        bundle_fp: expanded_bundle.as_deref().and_then(file_fingerprint),
+        bundle_path: expanded_bundle.clone(),
         distro: req.distro.to_string(),
-        distro_path: req.distro_path.map(Path::to_path_buf),
+        distro_fp: expanded_distro.as_deref().and_then(file_fingerprint),
+        distro_path: expanded_distro.clone(),
         artifact_base_url: req.artifact_base_url.map(str::to_string),
     };
-    if let Some(hit) = lock_or_recover(memory_cache()).get(&key).cloned() {
+    if let Some(hit) = lock_or_recover(memory_cache())
+        .iter()
+        .find(|(k, _)| k == &key)
+        .map(|(_, v)| v.clone())
+    {
+        if req.cpus > 1 && hit.module.get_export("kw_secondary_entry").is_none() {
+            bail!("multiple vCPUs require an SMP kernel exporting kw_secondary_entry");
+        }
         return Ok(hit);
     }
 
     let version = DEFAULT_UNKERNEL_VERSION;
     let ver_dir = req.cache_root.join(format!("v{version}"));
-    fs::create_dir_all(&ver_dir)?;
+    ensure_private_cache_dir(req.cache_root)?;
+    ensure_private_cache_dir(&ver_dir)?;
     let base_override = resolve_artifact_base(req.artifact_base_url)?;
 
     let (bundle_file, expected_bundle_sha) = resolve_bundle_file(
-        req.bundle_path,
+        expanded_bundle.as_deref(),
         &ver_dir,
         version,
         base_override.as_deref(),
@@ -218,9 +331,9 @@ pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArt
         req.runtime_handle,
     )?;
 
-    let (distro_file, distro_name) = resolve_distro_file(
+    let (distro_file_path, distro_name) = resolve_distro_file(
         req.distro,
-        req.distro_path,
+        expanded_distro.as_deref(),
         &ver_dir,
         version,
         base_override.as_deref(),
@@ -267,11 +380,18 @@ pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArt
         initrd: Arc::new(parts.initrd.to_vec()),
         datadisk_template: Arc::new(parts.datadisk.to_vec()),
         cmdline: parts.cmdline.to_owned(),
-        distro_file,
+        distro_file_path,
         distro_name,
     };
 
-    lock_or_recover(memory_cache()).insert(key, resolved.clone());
+    {
+        let mut cache = lock_or_recover(memory_cache());
+        cache.retain(|(k, _)| k != &key);
+        while cache.len() >= MAX_MEM_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((key, resolved.clone()));
+    }
     Ok(resolved)
 }
 
@@ -293,7 +413,7 @@ fn resolve_bundle_file(
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
+                let p = expand_tilde(Path::new(trimmed));
                 if p.is_file() {
                     return Ok((p, None));
                 }
@@ -315,7 +435,7 @@ fn resolve_bundle_file(
         );
     }
 
-    let _lock = DiskLockGuard::acquire(&cached)?;
+    let _lock = DiskLockGuard::acquire_wait(&cached, ARTIFACT_LOCK_WAIT)?;
     if fs::metadata(&cached).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUNDLE_BYTES)
         && sha256_file(&cached).is_ok_and(|sha| sha == DEFAULT_BUNDLE_SHA256)
     {
@@ -350,17 +470,19 @@ fn resolve_distro_file(
     base_override: Option<&str>,
     offline: bool,
     rt: &tokio::runtime::Handle,
-) -> Result<(Option<Arc<File>>, Option<String>)> {
+) -> Result<(Option<PathBuf>, Option<String>)> {
     if let Some(p) = explicit_path {
         if !p.is_file() {
             bail!("distro image not found at {}", p.display());
         }
-        let file = File::open(p)?;
-        return Ok((Some(Arc::new(file)), Some(distro.to_string())));
+        return Ok((Some(p.to_path_buf()), Some(distro.to_string())));
     }
 
     let trimmed = distro.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("busybox") || trimmed == "none" {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("busybox")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
         return Ok((None, None));
     }
 
@@ -370,12 +492,11 @@ fn resolve_distro_file(
         || trimmed.ends_with(".erofs")
         || trimmed.ends_with(".ext4")
     {
-        let p = PathBuf::from(trimmed);
+        let p = expand_tilde(Path::new(trimmed));
         if !p.is_file() {
             bail!("distro image not found at {}", p.display());
         }
-        let file = File::open(&p)?;
-        return Ok((Some(Arc::new(file)), Some(trimmed.to_string())));
+        return Ok((Some(p), Some(trimmed.to_string())));
     }
 
     let name = trimmed.to_ascii_lowercase();
@@ -405,7 +526,7 @@ fn resolve_distro_file(
 
     for cand in &candidates {
         if distro_file_matches(cand, &entry) {
-            return Ok((Some(Arc::new(File::open(cand)?)), Some(name)));
+            return Ok((Some(cand.clone()), Some(name)));
         }
     }
 
@@ -416,9 +537,9 @@ fn resolve_distro_file(
         );
     }
 
-    let _lock = DiskLockGuard::acquire(&local_path)?;
+    let _lock = DiskLockGuard::acquire_wait(&local_path, ARTIFACT_LOCK_WAIT)?;
     if distro_file_matches(&local_path, &entry) {
-        return Ok((Some(Arc::new(File::open(&local_path)?)), Some(name)));
+        return Ok((Some(local_path), Some(name)));
     }
 
     let url = format!("{base}{}", entry.file);
@@ -429,7 +550,7 @@ fn resolve_distro_file(
         Some(entry.size),
         MAX_DISTRO_BYTES,
     ))?;
-    Ok((Some(Arc::new(File::open(&local_path)?)), Some(name)))
+    Ok((Some(local_path), Some(name)))
 }
 
 fn validate_distro_entry(entry: &DistroEntry) -> Result<()> {
@@ -478,11 +599,17 @@ fn load_or_fetch_distro_index(
             index_path.display()
         );
     }
+    let _lock = DiskLockGuard::acquire_wait(index_path, ARTIFACT_LOCK_WAIT)?;
+    if let Ok(text) = fs::read_to_string(index_path)
+        && let Ok(parsed) = serde_json::from_str::<DistroIndex>(&text)
+    {
+        return Ok(parsed);
+    }
     let url = format!("{base}distros.json");
     let text = rt.block_on(fetch_text(&url))?;
     let parsed: DistroIndex =
         serde_json::from_str(&text).map_err(|e| format_err!("parse {url}: {e}"))?;
-    let _ = write_atomic(index_path, text.as_bytes());
+    let _ = write_atomic(index_path, text.as_bytes(), false);
     Ok(parsed)
 }
 
@@ -496,6 +623,10 @@ fn load_or_compile_cwasm(
     if let Some(module) = try_load_cwasm(engine, cache_path) {
         return Ok(module);
     }
+    let _lock = DiskLockGuard::acquire_wait(cache_path, ARTIFACT_LOCK_WAIT)?;
+    if let Some(module) = try_load_cwasm(engine, cache_path) {
+        return Ok(module);
+    }
     let serialized = compile_serialized()?;
     let _ = store_cwasm(cache_path, &serialized);
     // SAFETY: `serialized` was just produced by `cold_compile_engine()` with compatible
@@ -504,6 +635,9 @@ fn load_or_compile_cwasm(
 }
 
 fn try_load_cwasm(engine: &Engine, cache_path: &Path) -> Option<Module> {
+    if !verify_private_regular_file(cache_path).unwrap_or(false) {
+        return None;
+    }
     let raw = fs::read(cache_path).ok()?;
     if raw.len() <= CWASM_MAGIC.len() + 32 || &raw[..CWASM_MAGIC.len()] != CWASM_MAGIC {
         return None;
@@ -514,8 +648,9 @@ fn try_load_cwasm(engine: &Engine, cache_path: &Path) -> Option<Module> {
         return None;
     }
     // SAFETY: `payload` was produced by `Module::serialize` for this exact Wasmtime 51 engine
-    // configuration and architecture (encoded in `cache_path` and `CWASM_MAGIC`), and its
-    // SHA-256 integrity header matched before deserialization.
+    // configuration and architecture (encoded in `cache_path` and `CWASM_MAGIC`), verified to
+    // reside in a non-symlink user-private regular file, and its SHA-256 integrity header
+    // matched before deserialization.
     unsafe { Module::deserialize(engine, payload).ok() }
 }
 
@@ -525,10 +660,10 @@ fn store_cwasm(cache_path: &Path, payload: &[u8]) -> Result<()> {
     framed.extend_from_slice(CWASM_MAGIC);
     framed.extend_from_slice(digest.as_slice());
     framed.extend_from_slice(payload);
-    write_atomic(cache_path, &framed)
+    write_atomic(cache_path, &framed, true)
 }
 
-fn write_atomic(dest: &Path, data: &[u8]) -> Result<()> {
+fn write_atomic(dest: &Path, data: &[u8], private_mode: bool) -> Result<()> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -543,6 +678,13 @@ fn write_atomic(dest: &Path, data: &[u8]) -> Result<()> {
 
     let write_res = (|| -> Result<()> {
         let mut f = File::create(&tmp_path)?;
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        let _ = private_mode;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -604,25 +746,6 @@ impl<T: AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
     }
 }
 
-fn tls_connector() -> Result<tokio_rustls::TlsConnector> {
-    static CONNECTOR: OnceLock<std::result::Result<tokio_rustls::TlsConnector, String>> =
-        OnceLock::new();
-    let cached = CONNECTOR.get_or_init(|| {
-        let root_store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-        };
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("rustls config error: {e}"))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
-    });
-    cached.clone().map_err(|e| format_err!("{e}"))
-}
-
 fn should_bypass_proxy(host: &str) -> bool {
     let raw = std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))
@@ -647,7 +770,7 @@ fn should_bypass_proxy(host: &str) -> bool {
     false
 }
 
-fn resolve_proxy_for(url: &url::Url) -> Option<url::Url> {
+fn resolve_proxy_for(url: &url::Url) -> Option<ParsedHttpProxy> {
     let host = url.host_str()?;
     if should_bypass_proxy(host) {
         return None;
@@ -663,50 +786,12 @@ fn resolve_proxy_for(url: &url::Url) -> Option<url::Url> {
             .or_else(|_| std::env::var("http_proxy"))
             .ok()
     }?;
-    url::Url::parse(raw.trim()).ok()
-}
-
-async fn establish_proxy_connect(proxy: &url::Url, authority: &str) -> Result<TcpStream> {
-    let phost = proxy
-        .host_str()
-        .ok_or_else(|| format_err!("proxy URL missing host"))?;
-    let pport = proxy.port_or_known_default().unwrap_or(8080);
-    let mut stream = TcpStream::connect((phost, pport)).await?;
-    let mut req = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
-    );
-    if !proxy.username().is_empty() || proxy.password().is_some() {
-        let creds = format!("{}:{}", proxy.username(), proxy.password().unwrap_or(""));
-        let b64 = base64::engine::general_purpose::STANDARD.encode(creds);
-        req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).await?;
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    if !(200..300).contains(&code) {
-        bail!("HTTP proxy CONNECT to {authority} failed with status {code}");
-    }
-    Ok(reader.into_inner())
+    parse_http_proxy(raw.trim()).ok()
 }
 
 async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper::body::Incoming>> {
     let mut current = validate_remote_url(raw_url)?;
+    let initial_was_https = current.scheme() == "https";
     for _redirect in 0..=MAX_REDIRECTS {
         let use_tls = current.scheme() == "https";
         let host = current
@@ -721,32 +806,39 @@ async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper::body::Inco
         let authority = format!("{host}:{port}");
         let proxy = resolve_proxy_for(&current);
 
-        let stream: Box<dyn AsyncStream> = match (&proxy, use_tls) {
-            (Some(p), true) => {
-                let tcp = establish_proxy_connect(p, &authority).await?;
-                let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-                    .map_err(|e| format_err!("invalid TLS server name {host:?}: {e}"))?;
-                Box::new(tls_connector()?.connect(server_name, tcp).await?)
-            }
-            (Some(p), false) => {
-                let phost = p
-                    .host_str()
-                    .ok_or_else(|| format_err!("proxy URL missing host"))?;
-                let pport = p.port_or_known_default().unwrap_or(8080);
-                Box::new(TcpStream::connect((phost, pport)).await?)
-            }
-            (None, true) => {
-                let tcp = TcpStream::connect((host.as_str(), port)).await?;
-                let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-                    .map_err(|e| format_err!("invalid TLS server name {host:?}: {e}"))?;
-                Box::new(tls_connector()?.connect(server_name, tcp).await?)
-            }
-            (None, false) => Box::new(TcpStream::connect((host.as_str(), port)).await?),
+        let connect_fut = async {
+            let stream: Box<dyn AsyncStream> = match (&proxy, use_tls) {
+                (Some(p), true) => {
+                    let tcp = establish_http_connect_tunnel(p, &authority)
+                        .await
+                        .map_err(|e| format_err!("HTTP proxy CONNECT to {authority} failed: {e}"))?;
+                    let connector = build_tls_connector()
+                        .map_err(|e| format_err!("TLS connector init failed: {e}"))?;
+                    let server_name = tls_server_name_from_host(&host)
+                        .map_err(|e| format_err!("invalid TLS server name {host:?}: {e}"))?;
+                    Box::new(connector.connect(server_name, tcp).await?)
+                }
+                (Some(p), false) => Box::new(TcpStream::connect((p.host.as_str(), p.port)).await?),
+                (None, true) => {
+                    let tcp = TcpStream::connect((host.as_str(), port)).await?;
+                    let connector = build_tls_connector()
+                        .map_err(|e| format_err!("TLS connector init failed: {e}"))?;
+                    let server_name = tls_server_name_from_host(&host)
+                        .map_err(|e| format_err!("invalid TLS server name {host:?}: {e}"))?;
+                    Box::new(connector.connect(server_name, tcp).await?)
+                }
+                (None, false) => Box::new(TcpStream::connect((host.as_str(), port)).await?),
+            };
+
+            let (sender, conn) = hyper::client::conn::http1::Builder::new()
+                .handshake(TokioIo(stream))
+                .await?;
+            Ok::<_, wasmtime::Error>((sender, conn))
         };
 
-        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-            .handshake(TokioIo(stream))
-            .await?;
+        let (mut sender, conn) = tokio::time::timeout(HTTP_TIMEOUT, connect_fut)
+            .await
+            .map_err(|_| format_err!("timed out connecting to {current}"))??;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -769,13 +861,8 @@ async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper::body::Inco
             .header("Host", host_header)
             .header("User-Agent", "nanocell-os/0.3")
             .header("Connection", "close");
-        if let Some(p) = &proxy
-            && !use_tls
-            && (!p.username().is_empty() || p.password().is_some())
-        {
-            let creds = format!("{}:{}", p.username(), p.password().unwrap_or(""));
-            let b64 = base64::engine::general_purpose::STANDARD.encode(creds);
-            req_builder = req_builder.header("Proxy-Authorization", format!("Basic {b64}"));
+        if let Some(auth) = proxy.as_ref().filter(|_| !use_tls).and_then(|p| p.basic_auth.as_deref()) {
+            req_builder = req_builder.header("Proxy-Authorization", auth);
         }
         let req = req_builder.body(Empty::<Bytes>::new())?;
         let resp = tokio::time::timeout(HTTP_TIMEOUT, sender.send_request(req))
@@ -792,7 +879,7 @@ async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper::body::Inco
             let next = current
                 .join(loc)
                 .map_err(|e| format_err!("invalid redirect location {loc:?}: {e}"))?;
-            current = validate_remote_url(next.as_str())?;
+            current = validate_redirect_url(initial_was_https, next.as_str())?;
             continue;
         }
         if status != StatusCode::OK {
@@ -898,5 +985,12 @@ mod tests {
         assert!(validate_remote_url("http://127.0.0.1:8080/unkernel.wasm").is_ok());
         assert!(validate_remote_url("http://remote.example.com/unkernel.wasm").is_err());
         assert!(validate_remote_url("file:///etc/passwd").is_err());
+
+        // HTTPS must never downgrade to HTTP or redirect to loopback.
+        assert!(validate_redirect_url(true, "https://mirror.example.com/a.wasm").is_ok());
+        assert!(validate_redirect_url(true, "http://127.0.0.1:8080/a.wasm").is_err());
+        assert!(validate_redirect_url(true, "https://127.0.0.1/a.wasm").is_err());
+        assert!(validate_redirect_url(true, "https://localhost/a.wasm").is_err());
+        assert!(validate_redirect_url(false, "http://127.0.0.1:9000/a.wasm").is_ok());
     }
 }
