@@ -30,7 +30,7 @@ pub use policy_vfs::{
 pub use schema::{DEFAULT_CHUNK_SIZE, ROOT_INO, SCHEMA_VERSION, VFS_SCHEMA_SQL};
 pub use sqlite_vfs::{SqliteVfs, SqliteVfsOptions};
 pub use types::{
-    CommitResult, DiffEntry, DiffKind, FileType, GcResult, MkdirOptions, RmOptions,
-    SharedVfsHandle, SnapshotInfo, Vfs, VfsChange, VfsChangeOp, VfsDirent, VfsQuota, VfsStat,
-    WhiteoutEntry, WhiteoutKind, WriteFileOptions, run_transaction,
+    CommitResult, DiffEntry, DiffKind, FileType, GcResult, MkdirOptions, PathResolveOutcome,
+    RmOptions, SharedVfsHandle, SnapshotInfo, Vfs, VfsChange, VfsChangeOp, VfsDirent, VfsQuota,
+    VfsStat, WhiteoutEntry, WhiteoutKind, WriteFileOptions, run_transaction,
 };

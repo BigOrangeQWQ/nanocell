@@ -14,7 +14,7 @@
 //!   --wasm-dir=<path>      Override WASI toolbox wasm directory
 //!   --no-aot-cache         Disable Wasmtime on-disk AOT cache
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Instant;
@@ -146,29 +146,25 @@ fn read_process_memory_bytes() -> (u64, Option<u64>) {
     let mut pss = None;
     if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("Rss:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                {
-                    rss = kb * 1024;
-                }
-            } else if let Some(rest) = line.strip_prefix("Pss:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                {
-                    pss = Some(kb * 1024);
-                }
+            if let Some(rest) = line.strip_prefix("Rss:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                rss = kb * 1024;
+            } else if let Some(rest) = line.strip_prefix("Pss:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                pss = Some(kb * 1024);
             }
         }
     }
-    if rss == 0 {
-        if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Some(kb) =
-                        rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
-                    {
-                        rss = kb * 1024;
-                    }
-                }
+    if rss == 0
+        && let Ok(text) = std::fs::read_to_string("/proc/self/status")
+    {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                rss = kb * 1024;
             }
         }
     }
@@ -780,16 +776,16 @@ fn check_thresholds(scenarios: &[ScenarioResult]) -> Vec<CheckFailure> {
                          actual: Option<f64>,
                          limit: f64,
                          unit: &str| {
-            if let Some(val) = actual {
-                if val > limit {
-                    failures.push(CheckFailure {
-                        scenario: sc.name.clone(),
-                        metric: metric.to_string(),
-                        actual: val,
-                        limit,
-                        unit: unit.to_string(),
-                    });
-                }
+            if let Some(val) = actual
+                && val > limit
+            {
+                failures.push(CheckFailure {
+                    scenario: sc.name.clone(),
+                    metric: metric.to_string(),
+                    actual: val,
+                    limit,
+                    unit: unit.to_string(),
+                });
             }
         };
 
@@ -830,7 +826,7 @@ fn check_thresholds(scenarios: &[ScenarioResult]) -> Vec<CheckFailure> {
 fn spawn_probe(
     name: &str,
     quick: bool,
-    wasm_dir: &PathBuf,
+    wasm_dir: &Path,
     aot_cache: bool,
 ) -> Result<ScenarioResult, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
