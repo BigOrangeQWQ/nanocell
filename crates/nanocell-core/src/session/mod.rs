@@ -1370,6 +1370,39 @@ impl NanocellSession {
                 let script_vfs: Arc<dyn InProcessVfsOps> =
                     Arc::new(SharedVfsInProcessAdapter(Arc::clone(&exec_vfs)));
                 let monty_opts = req.monty.unwrap_or_default();
+                let py_deadline = effective_timeout_ms
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                let py_net_blocks = Arc::new(nanocell_engine::NetworkBlockTracker::default());
+                let bridge_cfg = ShellBridgeConfig {
+                    ptc_tool_names: ptc_names.clone(),
+                    ptc_specs: all_specs.clone(),
+                    ptc_usage: Some(Arc::clone(&ptc_usage)),
+                    record_usage_on_dispatch: false,
+                    ptc_tools_display_dir: "~/nanocell/tools".to_string(),
+                    ptc_handler: Some(Arc::clone(&unified_ptc)),
+                    monty_memory_limit_bytes: req
+                        .memory_limit_bytes
+                        .or(self.default_memory_limit_bytes),
+                    quickjs_memory_limit_bytes: req
+                        .memory_limit_bytes
+                        .or(self.default_memory_limit_bytes),
+                    engine: Some(Arc::downgrade(self.executor.engine())),
+                    subprocess_depth: 0,
+                };
+                let subprocess_handler = Some(crate::py_subprocess::make_engine_subprocess_handler(
+                    Arc::downgrade(self.executor.engine()),
+                    Arc::clone(&exec_vfs),
+                    Arc::clone(&net_policy),
+                    Some(Arc::clone(&py_net_blocks)),
+                    effective_abort.script.flag(),
+                    py_deadline,
+                    max_output,
+                    Some(bridge_cfg),
+                    self.executor.enable_python(),
+                    self.executor.enable_js(),
+                    0,
+                ));
                 let res = self
                     .executor
                     .exec_py(
@@ -1399,10 +1432,11 @@ impl NanocellSession {
                             on_stdout_chunk,
                             on_stderr_chunk,
                             ptc_handler: Some(unified_ptc),
+                            subprocess_handler,
                             abort_handle: Some(effective_abort.script.clone()),
                             allow_network: net_policy.allow_network,
                             network_policy: Some(net_policy),
-                            network_blocks: None,
+                            network_blocks: Some(py_net_blocks),
                         },
                     )
                     .await;
@@ -1476,6 +1510,8 @@ impl NanocellSession {
                     quickjs_memory_limit_bytes: req
                         .memory_limit_bytes
                         .or(self.default_memory_limit_bytes),
+                    engine: Some(Arc::downgrade(self.executor.engine())),
+                    subprocess_depth: 0,
                 };
 
                 let mut native_commands = HashMap::new();

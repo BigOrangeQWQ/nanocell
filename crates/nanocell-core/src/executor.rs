@@ -47,16 +47,21 @@ impl CoreExecutor {
     pub fn new(opts: EngineOptions) -> Result<Self, String> {
         let enable_python = !is_component_disabled(&opts.disabled_wasm, "monty");
         let enable_js = !is_component_disabled(&opts.disabled_wasm, "quickjs");
-        let engine = NanocellEngine::new(opts)
-            .map_err(|e| format!("failed to initialize NanocellEngine: {e:#}"))?;
+        let engine = Arc::new(
+            NanocellEngine::new(opts)
+                .map_err(|e| format!("failed to initialize NanocellEngine: {e:#}"))?,
+        );
         register_shell_interpreters(
             engine.registry(),
-            ShellBridgeConfig::default(),
+            ShellBridgeConfig {
+                engine: Some(Arc::downgrade(&engine)),
+                ..ShellBridgeConfig::default()
+            },
             enable_python,
             enable_js,
         );
         Ok(Self {
-            engine: Arc::new(engine),
+            engine,
             enable_python,
             enable_js,
         })
@@ -104,7 +109,10 @@ impl CoreExecutor {
         mut opts: ExecOptions,
         bridge_cfg: Option<ShellBridgeConfig>,
     ) -> Result<RawExecResult, String> {
-        if let Some(cfg) = bridge_cfg {
+        if let Some(mut cfg) = bridge_cfg {
+            if cfg.engine.is_none() {
+                cfg.engine = Some(Arc::downgrade(&self.engine));
+            }
             let overrides =
                 build_shell_interpreter_overrides(cfg, self.enable_python, self.enable_js);
             for (cmd, handler) in overrides {

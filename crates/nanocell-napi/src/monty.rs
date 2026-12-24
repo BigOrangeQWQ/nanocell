@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use nanocell_core::{
     CoreExecutor, DEFAULT_MONTY_MAX_OUTPUT_BYTES, DEFAULT_MONTY_MAX_RECURSION_DEPTH,
-    DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions, exec_monty as core_exec_monty,
+    DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions, NetworkPolicy, ShellBridgeConfig,
+    exec_monty as core_exec_monty, make_engine_subprocess_handler,
 };
+use nanocell_engine::NetworkBlockTracker;
 
 use crate::engine::{JsChunkTsfn, make_batched_chunk_callback};
 use crate::in_process::{
@@ -87,6 +91,62 @@ pub(crate) async fn run_monty_exec(
     )?;
     let network_policy = parse_network_policy_json(opts.network_policy_json.as_deref())?;
 
+    let allow_network = opts.allow_network.unwrap_or(true);
+    let timeout_ms = opts.timeout_ms.map(u64::from);
+    let max_output_bytes = opts
+        .max_output_bytes
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_MONTY_MAX_OUTPUT_BYTES);
+    let memory_limit_bytes = opts
+        .memory_limit_bytes
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES);
+    let abort_inner = abort_handle.map(NativeScriptAbortHandle::inner);
+    let net_blocks = Arc::new(NetworkBlockTracker::default());
+    let subprocess_handler = match (executor, native_vfs) {
+        (Some(exec), Some(nv)) => {
+            let eff_net = network_policy
+                .clone()
+                .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(allow_network)));
+            let abort_flag = abort_inner
+                .as_ref()
+                .map(|h| h.flag())
+                .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let deadline = timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| Instant::now() + Duration::from_millis(ms));
+            let bridge_cfg = ShellBridgeConfig {
+                ptc_tool_names: ptc.tool_names.clone(),
+                ptc_specs: ptc.specs.clone(),
+                ptc_usage: ptc.usage.clone(),
+                record_usage_on_dispatch: ptc.record_usage_on_dispatch,
+                ptc_tools_display_dir: opts
+                    .ptc_tools_display_dir
+                    .clone()
+                    .unwrap_or_else(|| "~/nanocell/tools".to_string()),
+                ptc_handler: ptc_handler.clone(),
+                monty_memory_limit_bytes: Some(memory_limit_bytes),
+                quickjs_memory_limit_bytes: None,
+                engine: Some(Arc::downgrade(exec.engine())),
+                subprocess_depth: 0,
+            };
+            Some(make_engine_subprocess_handler(
+                Arc::downgrade(exec.engine()),
+                nv.shared(),
+                eff_net,
+                Some(Arc::clone(&net_blocks)),
+                abort_flag,
+                deadline,
+                max_output_bytes,
+                Some(bridge_cfg),
+                exec.enable_python(),
+                exec.enable_js(),
+                0,
+            ))
+        }
+        _ => None,
+    };
+
     let exec_opts = MontyExecOptions {
         cwd: opts.cwd.unwrap_or_else(|| "/".to_string()),
         argv: opts.argv.unwrap_or_else(|| vec![script_name.clone()]),
@@ -105,26 +165,21 @@ pub(crate) async fn run_monty_exec(
         ptc_tools_display_dir: opts
             .ptc_tools_display_dir
             .unwrap_or_else(|| "~/nanocell/tools".to_string()),
-        timeout_ms: opts.timeout_ms.map(u64::from),
-        memory_limit_bytes: opts
-            .memory_limit_bytes
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES),
+        timeout_ms,
+        memory_limit_bytes,
         max_recursion_depth: opts
             .max_recursion_depth
             .map(|v| v as usize)
             .unwrap_or(DEFAULT_MONTY_MAX_RECURSION_DEPTH),
-        max_output_bytes: opts
-            .max_output_bytes
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_MONTY_MAX_OUTPUT_BYTES),
+        max_output_bytes,
         on_stdout_chunk: stdout_cb,
         on_stderr_chunk: stderr_cb,
         ptc_handler,
-        abort_handle: abort_handle.map(NativeScriptAbortHandle::inner),
-        allow_network: opts.allow_network.unwrap_or(true),
+        subprocess_handler,
+        abort_handle: abort_inner,
+        allow_network,
         network_policy,
-        network_blocks: None,
+        network_blocks: Some(net_blocks),
     };
 
     let res = match executor {
