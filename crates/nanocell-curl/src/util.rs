@@ -127,7 +127,7 @@ pub fn parse_seconds(value: &str) -> Option<Duration> {
     if !secs.is_finite() || secs < 0.0 {
         return None;
     }
-    Some(Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 /// Formats a duration in seconds with six decimals, like curl's time variables.
@@ -254,33 +254,48 @@ pub fn encode_multipart(parts: &[MultipartPart<'_>]) -> (Vec<u8>, String) {
     (body, boundary)
 }
 
-/// Decodes `gzip`/`x-gzip`/`deflate` response bodies. Returns `None` for other
-/// encodings so callers can handle `br`/`zstd` separately (keeping those codecs
-/// out of `xh.wasm` via DCE).
-pub fn decode_gzip_deflate(body: &[u8], encoding: &str) -> Option<std::io::Result<Vec<u8>>> {
+/// Default ceiling for HTTP body decompression (256 MiB) to defend against decompression bombs.
+pub const MAX_DECOMPRESSED_BODY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read at most `max_bytes` from `reader`, returning an error if the stream exceeds the cap.
+pub fn read_bounded<R: Read>(reader: R, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    reader.take(limit).read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("decompressed response exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(out)
+}
+
+/// Decodes `gzip`/`x-gzip`/`deflate` response bodies with a maximum decompressed byte cap.
+/// Returns `None` for other encodings so callers can handle `br`/`zstd` separately.
+pub fn decode_gzip_deflate_bounded(
+    body: &[u8],
+    encoding: &str,
+    max_bytes: u64,
+) -> Option<std::io::Result<Vec<u8>>> {
     match encoding.trim().to_ascii_lowercase().as_str() {
-        "gzip" | "x-gzip" => Some(
-            flate2::read::GzDecoder::new(body)
-                .read_to_end(&mut out)
-                .map(|_| out),
-        ),
+        "gzip" | "x-gzip" => Some(read_bounded(flate2::read::GzDecoder::new(body), max_bytes)),
         "deflate" => {
-            if flate2::read::ZlibDecoder::new(body)
-                .read_to_end(&mut out)
-                .is_ok()
-            {
+            if let Ok(out) = read_bounded(flate2::read::ZlibDecoder::new(body), max_bytes) {
                 return Some(Ok(out));
             }
-            out.clear();
-            Some(
-                flate2::read::DeflateDecoder::new(body)
-                    .read_to_end(&mut out)
-                    .map(|_| out),
-            )
+            Some(read_bounded(
+                flate2::read::DeflateDecoder::new(body),
+                max_bytes,
+            ))
         }
         _ => None,
     }
+}
+
+/// Decodes `gzip`/`x-gzip`/`deflate` response bodies (bounded by [`MAX_DECOMPRESSED_BODY_BYTES`]).
+pub fn decode_gzip_deflate(body: &[u8], encoding: &str) -> Option<std::io::Result<Vec<u8>>> {
+    decode_gzip_deflate_bounded(body, encoding, MAX_DECOMPRESSED_BODY_BYTES)
 }
 
 /// Resolves an HTTP redirect from `resp` and mutates `(url, method, headers, body)`
@@ -375,6 +390,7 @@ mod tests {
         assert_eq!(parse_seconds("0.25"), Some(Duration::from_millis(250)));
         assert_eq!(parse_seconds("-1"), None);
         assert_eq!(parse_seconds("abc"), None);
+        assert_eq!(parse_seconds("1e30"), None);
         assert_eq!(format_seconds(Duration::from_millis(1250)), "1.250000");
     }
 

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, BufRead};
 use std::process::ExitCode;
 
 use gix::bstr::{BStr, ByteSlice};
@@ -10,10 +11,10 @@ use lexopt::prelude::*;
 use regex::{Regex, RegexBuilder, RegexSetBuilder};
 
 use crate::{
-    DiffOutputMode, GitErr, GitResult, TreeChange, check_color_never, collect_tree_blobs,
-    commit_subject, commit_tree_changes, diff_trees, emit_tree_change, is_binary, load_blob,
-    matches_pathspecs, next_arg, opt_maybe_val_str, opt_val_str, parse_opt_usize_arg,
-    parse_usize_arg, short_hex, split_and_normalize_args, walk_commits,
+    DiffOutputMode, GitErr, GitResult, TreeChange, check_color_never, commit_subject,
+    commit_tree_changes, diff_trees, emit_tree_change, is_binary, load_blob, matches_pathspecs,
+    next_arg, opt_maybe_val_str, opt_val_str, parse_opt_usize_arg, parse_usize_arg, short_hex,
+    split_and_normalize_args, visit_tree_blobs, walk_commits,
 };
 
 // ==================== Shared Helpers ====================
@@ -41,8 +42,20 @@ fn ref_direct_oid(r: &mut gix::Reference<'_>) -> Option<gix::ObjectId> {
 }
 
 fn peel_tag_oid(repo: &gix::Repository, oid: gix::ObjectId) -> Option<(gix::ObjectId, Kind)> {
-    let obj = repo.find_object(oid).ok()?;
-    (obj.kind == Kind::Tag).then(|| obj.peel_tags_to_end().ok().map(|p| (p.id, p.kind))).flatten()
+    if repo.find_header(oid).ok()?.kind() != Kind::Tag {
+        return None;
+    }
+    let mut cur = oid;
+    for _ in 0..64 {
+        let tag = repo.find_tag(cur).ok()?;
+        let target = tag.target_id().ok()?.detach();
+        let hdr = repo.find_header(target).ok()?;
+        if hdr.kind() != Kind::Tag {
+            return Some((target, hdr.kind()));
+        }
+        cur = target;
+    }
+    None
 }
 
 fn format_date_mode(time: gix::date::Time, mode: Option<&str>) -> Option<String> {
@@ -338,7 +351,7 @@ struct RefRecord {
     is_head: bool,
     oid: Option<gix::ObjectId>,
     kind: Option<Kind>,
-    size: usize,
+    size: u64,
     peeled_oid: Option<gix::ObjectId>,
     peeled_kind: Option<Kind>,
     commit_id: Option<gix::ObjectId>,
@@ -629,20 +642,15 @@ fn build_ref_record(
     };
 
     if need.object {
-        let obj = repo.find_object(oid).ok()?;
-        rec.kind = Some(obj.kind);
-        rec.size = obj.data.len();
-        if need.peeled {
-            if let Some((pid, pk)) = peel_tag_oid(repo, oid) {
-                rec.peeled_oid = Some(pid);
-                rec.peeled_kind = Some(pk);
-            }
-        }
-        match obj.kind {
+        let hdr = repo.find_header(oid).ok()?;
+        let kind = hdr.kind();
+        rec.kind = Some(kind);
+        rec.size = hdr.size();
+        match kind {
             Kind::Commit => {
                 rec.commit_id = Some(oid);
                 if need.body_or_actor {
-                    if let Ok(commit) = obj.try_into_commit() {
+                    if let Ok(commit) = repo.find_commit(oid) {
                         (rec.subject, rec.body, rec.contents) = split_message_parts(commit.message_raw_sloppy());
                         if let Ok(a) = commit.author() { rec.author = SigInfo::from_sig(a); }
                         if let Ok(c) = commit.committer() {
@@ -654,9 +662,17 @@ fn build_ref_record(
                 }
             }
             Kind::Tag => {
-                if rec.peeled_kind == Some(Kind::Commit) { rec.commit_id = rec.peeled_oid; }
+                if need.peeled {
+                    if let Some((pid, pk)) = peel_tag_oid(repo, oid) {
+                        rec.peeled_oid = Some(pid);
+                        rec.peeled_kind = Some(pk);
+                        if pk == Kind::Commit {
+                            rec.commit_id = Some(pid);
+                        }
+                    }
+                }
                 if need.body_or_actor {
-                    if let Ok(tag) = obj.try_into_tag() {
+                    if let Ok(tag) = repo.find_tag(oid) {
                         if let Ok(tag_ref) = tag.decode() {
                             (rec.subject, rec.body, rec.contents) = split_message_parts(tag_ref.message);
                             if let Ok(Some(t)) = tag_ref.tagger() {
@@ -918,7 +934,11 @@ pub(crate) fn cmd_shortlog(repo: &gix::Repository, args: &[String]) -> GitResult
         if let Ok(refs) = repo.references() {
             if let Ok(all) = refs.all() {
                 for mut r in all.flatten() {
-                    if let Some(id) = r.peel_to_id().ok().filter(|id| repo.find_object(id.detach()).is_ok_and(|o| o.kind == Kind::Commit)) {
+                    if let Some(id) = r
+                        .peel_to_id()
+                        .ok()
+                        .filter(|id| repo.find_header(id.detach()).is_ok_and(|h| h.kind() == Kind::Commit))
+                    {
                         extra_tips.push(id.detach());
                     }
                 }
@@ -928,16 +948,22 @@ pub(crate) fn cmd_shortlog(repo: &gix::Repository, args: &[String]) -> GitResult
         return Ok(ExitCode::SUCCESS);
     }
 
-    let commits = walk_commits(repo, &revs, extra_tips, false, None)?;
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut seen_commits = 0usize;
 
-    for cid in commits {
-        let Ok(commit) = repo.find_commit(cid) else { continue; };
+    walk_commits(repo, &revs, extra_tips, false, |cid| {
+        if limit.is_some_and(|max| seen_commits >= max) {
+            return std::ops::ControlFlow::Break(());
+        }
+        let Ok(commit) = repo.find_commit(cid) else {
+            return std::ops::ControlFlow::Continue(());
+        };
         let parents = commit.parent_ids().count();
-        if (no_merges && parents > 1) || (merges_only && parents <= 1) { continue; }
+        if (no_merges && parents > 1) || (merges_only && parents <= 1) {
+            return std::ops::ControlFlow::Continue(());
+        }
         if !pathspecs.is_empty() && commit_tree_changes(repo, &commit, &pathspecs).map_or(true, |v| v.is_empty()) {
-            continue;
+            return std::ops::ControlFlow::Continue(());
         }
         let sig = if use_committer { commit.committer().ok() } else { commit.author().ok() };
         let key = sig.map_or_else(
@@ -946,8 +972,12 @@ pub(crate) fn cmd_shortlog(repo: &gix::Repository, args: &[String]) -> GitResult
         );
         groups.entry(key).or_default().push(commit_subject(&commit));
         seen_commits += 1;
-        if limit.is_some_and(|max| seen_commits >= max) { break; }
-    }
+        if limit.is_some_and(|max| seen_commits >= max) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })?;
 
     let mut ordered: Vec<(String, Vec<String>)> = groups.into_iter().collect();
     if numbered {
@@ -1210,9 +1240,10 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> GitResult {
     let print_filename = show_filename.unwrap_or(true);
     let need_context = (before_ctx > 0 || after_ctx > 0) && !files_without_match && !files_with_matches && !count_only && !quiet && !(only_matching && !invert_match);
     let mut any_match = false;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut before_buf: VecDeque<(usize, String)> = VecDeque::with_capacity(before_ctx);
 
-    let mut visit_source = |prefix: Option<&str>, repo_path: &str, bytes: Option<Vec<u8>>| -> bool {
-        let Some(bytes) = bytes else { return false; };
+    let mut visit_reader = |prefix: Option<&str>, repo_path: &str, reader: &mut dyn BufRead| -> bool {
         let rel = if !cwd_prefix.is_empty() {
             repo_path.strip_prefix(&format!("{cwd_prefix}/")).unwrap_or(repo_path)
         } else {
@@ -1221,9 +1252,15 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> GitResult {
         let display_path = match prefix { Some(rev) => format!("{rev}:{rel}"), None => rel.to_string() };
         let is_hit = |s: &str| regex_set.is_match(s) ^ invert_match;
 
-        if is_binary(&bytes) {
+        let head = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        if is_binary(head) {
             if skip_binary { return false; }
-            let text = String::from_utf8_lossy(&bytes);
+            let mut all = Vec::new();
+            if reader.read_to_end(&mut all).is_err() { return false; }
+            let text = String::from_utf8_lossy(&all);
             if is_hit(&text) {
                 any_match = true;
                 if quiet { return true; }
@@ -1237,16 +1274,23 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> GitResult {
             return false;
         }
 
-        let text = String::from_utf8_lossy(&bytes);
-        let body = text.strip_suffix('\n').unwrap_or(&text);
-
-        // Zero-allocation streaming path for all non-context modes (`-l`, `-L`, `-c`, `-q`, `-o`, default).
+        // Streaming path for all non-context modes (`-l`, `-L`, `-c`, `-q`, `-o`, default).
         if !need_context {
             let mut match_count = 0usize;
-            let iter = (!text.is_empty()).then(|| body.split('\n')).into_iter().flatten();
-            for (idx, raw_line) in iter.enumerate() {
-                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                if !is_hit(line) { continue; }
+            let mut lineno = 0usize;
+            loop {
+                if max_count.is_some_and(|mc| match_count >= mc) { break; }
+                line_buf.clear();
+                let n = match reader.read_until(b'\n', &mut line_buf) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if n == 0 { break; }
+                lineno += 1;
+                let trimmed = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+                let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+                let line = String::from_utf8_lossy(trimmed);
+                if !is_hit(&line) { continue; }
                 match_count += 1;
                 if !files_without_match {
                     any_match = true;
@@ -1255,16 +1299,15 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> GitResult {
                     if !count_only {
                         if only_matching && !invert_match {
                             for re in &only_regexes {
-                                for m in re.find_iter(line) {
-                                    print_grep_line(&display_path, print_filename, line_number, ':', idx + 1, m.as_str());
+                                for m in re.find_iter(&line) {
+                                    print_grep_line(&display_path, print_filename, line_number, ':', lineno, m.as_str());
                                 }
                             }
                         } else {
-                            print_grep_line(&display_path, print_filename, line_number, ':', idx + 1, line);
+                            print_grep_line(&display_path, print_filename, line_number, ':', lineno, &line);
                         }
                     }
                 }
-                if max_count.is_some_and(|mc| match_count >= mc) { break; }
             }
             if files_without_match && match_count == 0 {
                 any_match = true;
@@ -1276,32 +1319,57 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> GitResult {
             return false;
         }
 
-        // Context-enabled line printing (`-A`/`-B`/`-C`).
-        let lines: Vec<&str> = if text.is_empty() { Vec::new() } else { body.split('\n').collect() };
-        let mut matching = Vec::new();
-        for (idx, raw) in lines.iter().enumerate() {
-            if is_hit(raw.strip_suffix('\r').unwrap_or(raw)) {
-                matching.push(idx);
-                if max_count.is_some_and(|mc| matching.len() >= mc) { break; }
+        // Streaming context-enabled line printing (`-A`/`-B`/`-C`) with bounded VecDeque ring buffer.
+        before_buf.clear();
+        let mut match_count = 0usize;
+        let mut after_remaining = 0usize;
+        let mut last_printed_lineno: Option<usize> = None;
+        let mut lineno = 0usize;
+        loop {
+            let at_max = max_count.is_some_and(|mc| match_count >= mc);
+            if at_max && after_remaining == 0 { break; }
+            line_buf.clear();
+            let n = match reader.read_until(b'\n', &mut line_buf) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n == 0 { break; }
+            lineno += 1;
+            let trimmed = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+            let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+            let line = String::from_utf8_lossy(trimmed);
+
+            if at_max {
+                print_grep_line(&display_path, print_filename, line_number, '-', lineno, &line);
+                last_printed_lineno = Some(lineno);
+                after_remaining -= 1;
+                continue;
             }
-        }
-        if matching.is_empty() { return false; }
-        any_match = true;
-        let match_set: HashSet<usize> = matching.iter().copied().collect();
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for &idx in &matching {
-            let (start, end) = (idx.saturating_sub(before_ctx), (idx + after_ctx).min(lines.len().saturating_sub(1)));
-            if let Some(last) = ranges.last_mut().filter(|l| start <= l.1 + 1) {
-                last.1 = last.1.max(end);
-            } else {
-                ranges.push((start, end));
-            }
-        }
-        for (r_idx, (start, end)) in ranges.iter().enumerate() {
-            if r_idx > 0 { println!("--"); }
-            for idx in *start..=*end {
-                let sep = if match_set.contains(&idx) { ':' } else { '-' };
-                print_grep_line(&display_path, print_filename, line_number, sep, idx + 1, lines[idx].strip_suffix('\r').unwrap_or(lines[idx]));
+
+            if is_hit(&line) {
+                match_count += 1;
+                any_match = true;
+                let first_to_print = before_buf.front().map_or(lineno, |(ln, _)| *ln);
+                if let Some(last) = last_printed_lineno
+                    && first_to_print > last + 1
+                {
+                    println!("--");
+                }
+                while let Some((bln, btext)) = before_buf.pop_front() {
+                    print_grep_line(&display_path, print_filename, line_number, '-', bln, &btext);
+                }
+                print_grep_line(&display_path, print_filename, line_number, ':', lineno, &line);
+                last_printed_lineno = Some(lineno);
+                after_remaining = after_ctx;
+            } else if after_remaining > 0 {
+                print_grep_line(&display_path, print_filename, line_number, '-', lineno, &line);
+                last_printed_lineno = Some(lineno);
+                after_remaining -= 1;
+            } else if before_ctx > 0 {
+                if before_buf.len() == before_ctx {
+                    before_buf.pop_front();
+                }
+                before_buf.push_back((lineno, line.into_owned()));
             }
         }
         false
@@ -1309,12 +1377,17 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> GitResult {
 
     if !tree_specs.is_empty() {
         for (rev_label, tree_id) in tree_specs {
-            let mut blobs = BTreeMap::new();
-            collect_tree_blobs(repo, tree_id, "", &mut blobs)?;
-            for (path, (oid, _)) in blobs {
-                if matches_pathspecs(&path, &effective_pathspecs) && visit_source(Some(&rev_label), &path, load_blob(repo, oid)) {
-                    return Ok(ExitCode::SUCCESS);
+            let flow = visit_tree_blobs(repo, tree_id, &effective_pathspecs, &mut |path, oid, _| {
+                if let Some(bytes) = load_blob(repo, oid) {
+                    let mut cursor = io::Cursor::new(bytes.as_slice());
+                    if visit_reader(Some(&rev_label), path, &mut cursor) {
+                        return std::ops::ControlFlow::Break(());
+                    }
                 }
+                std::ops::ControlFlow::Continue(())
+            })?;
+            if flow.is_break() {
+                return Ok(ExitCode::SUCCESS);
             }
         }
     } else {
@@ -1325,8 +1398,23 @@ pub(crate) fn cmd_grep(repo: &gix::Repository, args: &[String]) -> GitResult {
         for entry in index.entries() {
             let path = entry.path(&index).to_str_lossy();
             if !matches_pathspecs(&path, &effective_pathspecs) { continue; }
-            let bytes = match wt { Some(dir) => std::fs::read(dir.join(path.as_ref())).ok(), None => load_blob(repo, entry.id) };
-            if visit_source(None, &path, bytes) { return Ok(ExitCode::SUCCESS); }
+            let stop = match wt {
+                Some(dir) => match std::fs::File::open(dir.join(path.as_ref())) {
+                    Ok(file) => {
+                        let mut reader = io::BufReader::with_capacity(64 * 1024, file);
+                        visit_reader(None, &path, &mut reader)
+                    }
+                    Err(_) => false,
+                },
+                None => match load_blob(repo, entry.id) {
+                    Some(bytes) => {
+                        let mut cursor = io::Cursor::new(bytes.as_slice());
+                        visit_reader(None, &path, &mut cursor)
+                    }
+                    None => false,
+                },
+            };
+            if stop { return Ok(ExitCode::SUCCESS); }
         }
     }
 

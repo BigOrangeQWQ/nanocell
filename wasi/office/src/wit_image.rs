@@ -8,7 +8,7 @@ crate::define_wit_component!(
 #[cfg(target_os = "wasi")]
 use bindings::exports::nanocell::office::image as wit;
 #[cfg(target_os = "wasi")]
-use crate::util::{wit_read, wit_read_all, wit_write_len};
+use crate::util::{wit_read, wit_write_len};
 
 crate::impl_wit_from!(crate::img::ImageInfo => wit::ImageInfo | i {
     format, width, height, color_type, bytes: i.bytes as u64,
@@ -21,7 +21,8 @@ crate::impl_wit_from!(crate::img::BarcodeResult => wit::BarcodeResult | b {
 #[cfg(target_os = "wasi")]
 impl wit::Guest for ImageWitComponent {
     async fn info(path: String) -> Result<wit::ImageInfo, String> {
-        Ok(crate::img::inspect_image(&wit_read(&path)?)?.into())
+        nanocell_wasi_init_cwd::init_cwd();
+        Ok(crate::img::inspect_image_path(&path)?.into())
     }
 
     async fn resize(
@@ -49,9 +50,8 @@ impl wit::Guest for ImageWitComponent {
     }
 
     async fn images_to_pdf(inputs: Vec<String>, output: String) -> Result<u32, String> {
-        let pdf = crate::img::images_to_pdf_bytes(&wit_read_all(&inputs)?)?;
-        wit_write_len(&output, &pdf)?;
-        Ok(inputs.len() as u32)
+        nanocell_wasi_init_cwd::init_cwd();
+        crate::img::images_to_pdf_to_path(&inputs, &output)
     }
 
     async fn generate_qr(text: String, output: String, size: Option<u32>) -> Result<u64, String> {

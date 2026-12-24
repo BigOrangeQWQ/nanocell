@@ -21,7 +21,23 @@ fn detect_encoding_auto(bytes: &[u8]) -> &'static Encoding {
     if let Some((enc, _)) = Encoding::for_bom(bytes) {
         return enc;
     }
-    if std::str::from_utf8(bytes).is_ok() {
+    let sample = &bytes[..bytes.len().min(65_536)];
+    if std::str::from_utf8(sample).is_ok() {
+        return encoding_rs::UTF_8;
+    }
+    // Trim up to 3 trailing bytes in case a 64 KiB sample cut through a multi-byte char.
+    let utf8_trimmed = if sample.len() == 65_536 {
+        let mut valid_len = sample.len();
+        while valid_len > sample.len().saturating_sub(4)
+            && std::str::from_utf8(&sample[..valid_len]).is_err()
+        {
+            valid_len -= 1;
+        }
+        valid_len > sample.len().saturating_sub(4) && std::str::from_utf8(&sample[..valid_len]).is_ok()
+    } else {
+        false
+    };
+    if utf8_trimmed {
         return encoding_rs::UTF_8;
     }
     for enc in [
@@ -30,7 +46,7 @@ fn detect_encoding_auto(bytes: &[u8]) -> &'static Encoding {
         encoding_rs::BIG5,
         encoding_rs::EUC_KR,
     ] {
-        let (_, _, had_err) = enc.decode(bytes);
+        let (_, _, had_err) = enc.decode(sample);
         if !had_err {
             return enc;
         }
@@ -244,8 +260,102 @@ pub(crate) async fn run_line_ending_conv(
     };
 
     if files.is_empty() || (files.len() == 1 && files[0] == "-") {
-        let raw = stdin_pipe.drain_all_async().await;
-        let _ = stdout_pipe.write_all_async(&transform(&raw)).await;
+        // Stream 64 KiB chunks so large stdin pipes never double-buffer in RAM.
+        let mut read_buf = [0u8; 64 * 1024];
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut bom_buf: Vec<u8> = Vec::new();
+        let mut bom_done = to_dos || !strip_bom;
+        let mut pending_cr = false;
+        let mut prev_was_cr = false;
+
+        loop {
+            if ctx.is_cancelled() || stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                return Ok(141);
+            }
+            let n = match std::future::poll_fn(|cx| stdin_pipe.poll_read_slice(cx, &mut read_buf))
+                .await
+            {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            let mut slice: &[u8] = &read_buf[..n];
+            if !bom_done {
+                let need = 3usize.saturating_sub(bom_buf.len());
+                let take = need.min(slice.len());
+                bom_buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+                if bom_buf.len() == 3 || n == 0 {
+                    bom_done = true;
+                    if bom_buf.as_slice() != [0xEF, 0xBB, 0xBF] {
+                        // Emit buffered non-BOM prefix through normal dos2unix state machine.
+                        for &b in &bom_buf {
+                            if pending_cr {
+                                if b == b'\n' {
+                                    out.push(b'\n');
+                                    pending_cr = false;
+                                } else if b == b'\r' {
+                                    out.push(b'\r');
+                                } else {
+                                    out.push(b'\r');
+                                    out.push(b);
+                                    pending_cr = false;
+                                }
+                            } else if b == b'\r' {
+                                pending_cr = true;
+                            } else {
+                                out.push(b);
+                            }
+                        }
+                    }
+                    bom_buf.clear();
+                } else {
+                    continue;
+                }
+            }
+
+            if to_dos {
+                for &b in slice {
+                    if b == b'\n' && !prev_was_cr {
+                        out.push(b'\r');
+                    }
+                    out.push(b);
+                    prev_was_cr = b == b'\r';
+                }
+            } else {
+                for &b in slice {
+                    if pending_cr {
+                        if b == b'\n' {
+                            out.push(b'\n');
+                            pending_cr = false;
+                        } else if b == b'\r' {
+                            out.push(b'\r');
+                        } else {
+                            out.push(b'\r');
+                            out.push(b);
+                            pending_cr = false;
+                        }
+                    } else if b == b'\r' {
+                        pending_cr = true;
+                    } else {
+                        out.push(b);
+                    }
+                }
+                if n == 0 && pending_cr {
+                    out.push(b'\r');
+                    pending_cr = false;
+                }
+            }
+
+            if !out.is_empty() {
+                if !stdout_pipe.write_all_async(&out).await {
+                    return Ok(141);
+                }
+                out.clear();
+            }
+            if n == 0 {
+                break;
+            }
+        }
         return Ok(0);
     }
 
@@ -515,6 +625,8 @@ enum GronStep {
     Index(usize),
 }
 
+const MAX_GRON_PATH_DEPTH: usize = 128;
+
 fn parse_gron_path(lhs: &str) -> Result<Vec<GronStep>, String> {
     let s = lhs.trim();
     let mut i = 0;
@@ -525,6 +637,11 @@ fn parse_gron_path(lhs: &str) -> Result<Vec<GronStep>, String> {
     }
     let mut steps = Vec::new();
     while i < bytes.len() {
+        if steps.len() >= MAX_GRON_PATH_DEPTH {
+            return Err(format!(
+                "gron path nesting depth exceeds limit ({MAX_GRON_PATH_DEPTH})"
+            ));
+        }
         if bytes[i] == b'.' {
             i += 1;
             let start = i;

@@ -28,17 +28,17 @@ crate::impl_wit_from!(crate::email::ParsedEmail => wit::EmailSummary | p {
 #[cfg(target_os = "wasi")]
 impl wit::Guest for EmailWitComponent {
     async fn parse(path: String) -> Result<wit::EmailSummary, String> {
-        Ok(crate::email::parse_email_bytes(&wit_read(&path)?)?.into())
+        Ok(crate::email::parse_email_bytes(&wit_read(&path)?, false)?.into())
     }
 
     async fn to_markdown(path: String) -> Result<String, String> {
         Ok(crate::email::email_to_markdown(
-            &crate::email::parse_email_bytes(&wit_read(&path)?)?,
+            &crate::email::parse_email_bytes(&wit_read(&path)?, false)?,
         ))
     }
 
     async fn extract_attachments(path: String, out_dir: String) -> Result<Vec<String>, String> {
-        let parsed = crate::email::parse_email_bytes(&wit_read(&path)?)?;
+        let parsed = crate::email::parse_email_bytes(&wit_read(&path)?, true)?;
         crate::email::extract_attachments_to_dir(&parsed, &out_dir)
     }
 

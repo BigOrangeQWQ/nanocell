@@ -20,6 +20,7 @@ pub struct HttpRequest {
     pub version: HttpVersion,
     pub connect_timeout: Option<Duration>,
     pub max_time: Option<Duration>,
+    pub max_filesize: Option<u64>,
 }
 
 impl HttpRequest {
@@ -577,6 +578,7 @@ mod std_transport {
                 version: HttpVersion::Http11,
                 connect_timeout: None,
                 max_time: None,
+                max_filesize: None,
             }
         }
 

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -218,6 +218,7 @@ pub struct BrushState {
     pub max_output_bytes: usize,
     pub memory_limit_bytes: usize,
     pub deadline: Option<Instant>,
+    pub abort_flag: Arc<AtomicBool>,
     pub notifier: ProgressNotifier,
     pub progress_rx: watch::Receiver<u64>,
     pub child_abort_handles: Vec<AbortHandle>,
@@ -226,6 +227,11 @@ pub struct BrushState {
 
 impl Drop for BrushState {
     fn drop(&mut self) {
+        // Only the top-level shell owns the execution-wide abort flag; nested `sh`/`bash`
+        // invocations share the parent's `Arc<AtomicBool>` and must NOT poison it on normal exit.
+        if self.shell_depth == 0 {
+            self.abort_flag.store(true, Ordering::SeqCst);
+        }
         for h in &self.child_abort_handles {
             h.abort();
         }
@@ -335,7 +341,7 @@ fn resolve_shebang_path(
     if stat.file_type != FileType::File || stat.mode & 0o111 == 0 {
         return None;
     }
-    let bytes = guard.read_file(&full).ok()?;
+    let bytes = guard.read_at(&full, 0, 256).ok()?;
     if bytes.len() < 2 || &bytes[..2] != b"#!" {
         return None;
     }
@@ -426,6 +432,7 @@ pub(crate) struct BrushStoreParams {
     pub max_output_bytes: usize,
     pub memory_limit_bytes: usize,
     pub deadline: Option<Instant>,
+    pub abort_flag: Arc<AtomicBool>,
 }
 
 pub(crate) fn build_brush_store(
@@ -465,6 +472,7 @@ pub(crate) fn build_brush_store(
         max_output_bytes: params.max_output_bytes,
         memory_limit_bytes: params.memory_limit_bytes,
         deadline: params.deadline,
+        abort_flag: params.abort_flag,
         notifier,
         progress_rx,
         child_abort_handles: Vec::new(),
@@ -866,6 +874,7 @@ impl ProcessDispatcher {
                 max_output_bytes: ctx.max_output_bytes,
                 memory_limit_bytes: ctx.memory_limit_bytes,
                 deadline: ctx.deadline,
+                abort_flag: Arc::clone(&ctx.abort_flag),
             },
         );
 
@@ -1486,6 +1495,16 @@ impl ProcessDispatcher {
         if max_procs <= 1 || invocations.len() == 1 {
             let mut final_code = 0;
             for inv_args in invocations {
+                if ctx.is_cancelled() {
+                    return Ok(if ctx.abort_flag.load(Ordering::Relaxed) {
+                        130
+                    } else {
+                        124
+                    });
+                }
+                if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                    return Ok(141);
+                }
                 if verbose {
                     let line = if inv_args.is_empty() {
                         format!("{cmd_name}\n")
@@ -1509,6 +1528,9 @@ impl ProcessDispatcher {
                 if code == 255 {
                     return Ok(124);
                 }
+                if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                    return Ok(141);
+                }
                 if code != 0 {
                     final_code = 123;
                 }
@@ -1520,6 +1542,18 @@ impl ProcessDispatcher {
         let sem = Arc::new(tokio::sync::Semaphore::new(max_procs));
         let mut join_set = tokio::task::JoinSet::new();
         for inv_args in invocations {
+            if ctx.is_cancelled() {
+                join_set.abort_all();
+                return Ok(if ctx.abort_flag.load(Ordering::Relaxed) {
+                    130
+                } else {
+                    124
+                });
+            }
+            if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                join_set.abort_all();
+                return Ok(141);
+            }
             let Ok(permit) = sem.clone().acquire_owned().await else {
                 break;
             };
@@ -1530,6 +1564,9 @@ impl ProcessDispatcher {
             let err_pipe = stderr_pipe.clone();
             join_set.spawn(async move {
                 let _permit = permit;
+                if c.is_cancelled() || out_pipe.is_read_closed() || out_pipe.had_broken_pipe() {
+                    return 0;
+                }
                 if verbose {
                     let line = if inv_args.is_empty() {
                         format!("{cmd}\n")
@@ -1563,6 +1600,18 @@ impl ProcessDispatcher {
 
         let mut final_code = 0;
         while let Some(res) = join_set.join_next().await {
+            if ctx.is_cancelled() {
+                join_set.abort_all();
+                return Ok(if ctx.abort_flag.load(Ordering::Relaxed) {
+                    130
+                } else {
+                    124
+                });
+            }
+            if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                join_set.abort_all();
+                return Ok(141);
+            }
             match res {
                 Ok(127) => final_code = 127,
                 Ok(126) if final_code != 127 => final_code = 126,
@@ -1812,6 +1861,7 @@ impl process::Host for BrushState {
                 max_output_bytes: self.max_output_bytes,
                 memory_limit_bytes: self.memory_limit_bytes,
                 deadline: self.deadline,
+                abort_flag: Arc::clone(&self.abort_flag),
                 network_policy: Arc::clone(&self.network_policy),
                 network_blocks: Arc::clone(&self.network_blocks),
             };
@@ -1866,6 +1916,9 @@ impl process::Host for BrushState {
             })
         };
 
+        if self.child_abort_handles.len() >= 64 {
+            self.child_abort_handles.retain(|h| !h.is_finished());
+        }
         self.child_abort_handles.push(task.abort_handle());
         let res = self.table.push(HostChild {
             stdin: stdin_parent,

@@ -637,16 +637,25 @@ impl NativeEngine {
 
         // Await delivery of final micro-batched chunks and audit events on V8's main thread
         // BEFORE resolving the `execBash` Promise so callers always see complete streaming & audit state.
+        // When aborted, flush non-blocking so cancellation resolves immediately.
         if let Some(b) = stdout_batcher {
             let pending = b.lock().ok().and_then(|mut g| g.take_flush());
             if let Some((tsfn, batch)) = pending {
-                let _ = tsfn.call_async(Buffer::from(batch)).await;
+                if raw.aborted {
+                    let _ = tsfn.call(Buffer::from(batch), ThreadsafeFunctionCallMode::NonBlocking);
+                } else {
+                    let _ = tsfn.call_async(Buffer::from(batch)).await;
+                }
             }
         }
         if let Some(b) = stderr_batcher {
             let pending = b.lock().ok().and_then(|mut g| g.take_flush());
             if let Some((tsfn, batch)) = pending {
-                let _ = tsfn.call_async(Buffer::from(batch)).await;
+                if raw.aborted {
+                    let _ = tsfn.call(Buffer::from(batch), ThreadsafeFunctionCallMode::NonBlocking);
+                } else {
+                    let _ = tsfn.call_async(Buffer::from(batch)).await;
+                }
             }
         }
         if let Some((audit_tsfn, events)) = pending_audit {
@@ -655,7 +664,11 @@ impl NativeEngine {
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
             for ev in drained {
-                let _ = audit_tsfn.call_async(ev).await;
+                if raw.aborted {
+                    let _ = audit_tsfn.call(ev, ThreadsafeFunctionCallMode::NonBlocking);
+                } else {
+                    let _ = audit_tsfn.call_async(ev).await;
+                }
             }
         }
 

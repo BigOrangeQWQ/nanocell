@@ -1,12 +1,11 @@
-use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lexopt::prelude::*;
 
 use crate::common::{
-    ArgNorm, ExtractOptions, ListStyle, create_archive, extract_archive, list_archive, next_str,
-    normalize_args, print_listing,
+    ArgNorm, ExtractOptions, ListStyle, create_archive, extract_archive_file, list_archive_file,
+    next_str, normalize_args, print_listing,
 };
 
 fn print_help(prog: &str) {
@@ -100,7 +99,6 @@ pub fn run(prog: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "x" | "e" => {
-            let bytes = fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
             let opts = ExtractOptions {
                 dest_dir,
                 password,
@@ -112,13 +110,15 @@ pub fn run(prog: &str, args: &[String]) -> Result<i32, String> {
                 to_stdout: false,
                 filters: rest.to_vec(),
             };
-            extract_archive(&bytes, Some(archive_path), &opts)?;
+            extract_archive_file(Path::new(archive_path), &opts)?;
             Ok(0)
         }
         "l" => {
-            let bytes = fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
-            let (fmt, entries) =
-                list_archive(&bytes, Some(archive_path), password.as_deref(), encoding.as_deref())?;
+            let (fmt, entries) = list_archive_file(
+                Path::new(archive_path),
+                password.as_deref(),
+                encoding.as_deref(),
+            )?;
             let style = if json {
                 ListStyle::Json {
                     include_archive: false,
@@ -130,9 +130,11 @@ pub fn run(prog: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "t" => {
-            let bytes = fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
-            let (_, entries) =
-                list_archive(&bytes, Some(archive_path), password.as_deref(), encoding.as_deref())?;
+            let (_, entries) = list_archive_file(
+                Path::new(archive_path),
+                password.as_deref(),
+                encoding.as_deref(),
+            )?;
             let _ = writeln!(io::stdout(), "Everything is Ok ({} entries)", entries.len());
             Ok(0)
         }

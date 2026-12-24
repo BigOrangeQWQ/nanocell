@@ -1,13 +1,29 @@
-use std::fs;
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use lexopt::prelude::*;
 
 use crate::common::{
-    ArgNorm, StreamKind, compress_stream, decompress_stream, next_str, normalize_args,
-    write_output_file_or_stdout, write_to_stdout,
+    ArgNorm, COPY_BUF_SIZE, StreamKind, compress_reader_to_writer, decompress_reader_to_writer,
+    ensure_parent_dir, next_str, normalize_args,
 };
+
+fn run_codec<R: Read, W: Write + ?Sized>(
+    mut reader: R,
+    writer: &mut W,
+    kind: StreamKind,
+    decompress: bool,
+    level: Option<u32>,
+    ignore_broken_pipe: bool,
+) -> Result<(), String> {
+    if decompress {
+        decompress_reader_to_writer(reader, kind, writer, ignore_broken_pipe)?;
+        Ok(())
+    } else {
+        compress_reader_to_writer(&mut reader, writer, kind, level, ignore_broken_pipe)
+    }
+}
 
 pub fn run_stream(
     kind: StreamKind,
@@ -89,15 +105,19 @@ pub fn run_stream(
         files.push("-".to_string());
     }
 
+    enum Dest {
+        Sink,
+        Stdout,
+        File { path: String, remove_input: bool },
+    }
+
     let mut exit_code = 0;
     for f in &files {
-        let input = if f == "-" {
-            let mut buf = Vec::new();
-            io::stdin().read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            buf
+        let input_file = if f == "-" {
+            None
         } else {
-            match fs::read(f) {
-                Ok(b) => b,
+            match File::open(f) {
+                Ok(file) => Some(file),
                 Err(e) => {
                     exit_code = 1;
                     if !quiet {
@@ -108,69 +128,115 @@ pub fn run_stream(
             }
         };
 
-        let transformed = if decompress {
-            decompress_stream(&input, kind)
-        } else {
-            compress_stream(&input, kind, level)
-        };
-
-        let out_bytes = match transformed {
-            Ok(b) => b,
-            Err(e) => {
-                exit_code = 1;
-                if !quiet {
-                    let _ = writeln!(io::stderr(), "{name}: {f}: {e}");
-                }
-                continue;
-            }
-        };
-
-        if test_only {
-            continue;
-        }
-
-        if let Some(ref explicit_out) = output_path {
-            if explicit_out != "-" && !force && Path::new(explicit_out).exists() {
-                exit_code = 1;
-                if !quiet {
-                    let _ = writeln!(io::stderr(), "{name}: {explicit_out}: already exists");
-                }
-                continue;
-            }
-            write_output_file_or_stdout(Some(explicit_out), &out_bytes)?;
-            continue;
-        }
-
-        if to_stdout || f == "-" {
-            write_to_stdout(&out_bytes)?;
-            continue;
-        }
-
-        let dst = if decompress {
-            match kind.strip_suffix(f) {
-                Some(stripped) => stripped,
-                None => {
+        let dest = if test_only {
+            Dest::Sink
+        } else if let Some(ref explicit_out) = output_path {
+            if explicit_out == "-" {
+                Dest::Stdout
+            } else {
+                if !force && Path::new(explicit_out).exists() {
                     exit_code = 1;
                     if !quiet {
-                        let _ = writeln!(io::stderr(), "{name}: {f}: unknown suffix -- ignored");
+                        let _ = writeln!(io::stderr(), "{name}: {explicit_out}: already exists");
                     }
                     continue;
                 }
+                Dest::File {
+                    path: explicit_out.clone(),
+                    remove_input: false,
+                }
             }
+        } else if to_stdout || f == "-" {
+            Dest::Stdout
         } else {
-            format!("{f}{}", kind.primary_ext())
+            let dst = if decompress {
+                match kind.strip_suffix(f) {
+                    Some(stripped) => stripped,
+                    None => {
+                        exit_code = 1;
+                        if !quiet {
+                            let _ = writeln!(io::stderr(), "{name}: {f}: unknown suffix -- ignored");
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                format!("{f}{}", kind.primary_ext())
+            };
+            if !force && Path::new(&dst).exists() {
+                exit_code = 1;
+                if !quiet {
+                    let _ = writeln!(io::stderr(), "{name}: {dst}: already exists");
+                }
+                continue;
+            }
+            Dest::File {
+                path: dst,
+                remove_input: !keep,
+            }
         };
 
-        if !force && Path::new(&dst).exists() {
-            exit_code = 1;
-            if !quiet {
-                let _ = writeln!(io::stderr(), "{name}: {dst}: already exists");
+        let run_with_writer = |writer: &mut dyn Write, ignore_broken_pipe: bool| -> Result<(), String> {
+            match input_file {
+                Some(file) => run_codec(
+                    BufReader::with_capacity(COPY_BUF_SIZE, file),
+                    writer,
+                    kind,
+                    decompress,
+                    level,
+                    ignore_broken_pipe,
+                ),
+                None => run_codec(
+                    BufReader::with_capacity(COPY_BUF_SIZE, io::stdin().lock()),
+                    writer,
+                    kind,
+                    decompress,
+                    level,
+                    ignore_broken_pipe,
+                ),
             }
-            continue;
-        }
-        write_output_file_or_stdout(Some(&dst), &out_bytes)?;
-        if !keep {
-            let _ = fs::remove_file(f);
+        };
+
+        match dest {
+            Dest::Sink => {
+                let mut sink = io::sink();
+                if let Err(e) = run_with_writer(&mut sink, false) {
+                    exit_code = 1;
+                    if !quiet {
+                        let _ = writeln!(io::stderr(), "{name}: {f}: {e}");
+                    }
+                }
+            }
+            Dest::Stdout => {
+                let mut stdout = BufWriter::with_capacity(COPY_BUF_SIZE, io::stdout().lock());
+                if let Err(e) = run_with_writer(&mut stdout, true) {
+                    exit_code = 1;
+                    if !quiet {
+                        let _ = writeln!(io::stderr(), "{name}: {f}: {e}");
+                    }
+                }
+            }
+            Dest::File { path, remove_input } => {
+                ensure_parent_dir(Path::new(&path))?;
+                let out_file = File::create(&path).map_err(|e| format!("{path}: {e}"))?;
+                let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, out_file);
+                let res = run_with_writer(&mut writer, false);
+                drop(writer);
+                match res {
+                    Ok(()) => {
+                        if remove_input {
+                            let _ = fs::remove_file(f);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&path);
+                        exit_code = 1;
+                        if !quiet {
+                            let _ = writeln!(io::stderr(), "{name}: {f}: {e}");
+                        }
+                    }
+                }
+            }
         }
     }
 

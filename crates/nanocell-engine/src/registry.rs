@@ -3,6 +3,7 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -374,8 +375,18 @@ pub struct ChildRunContext {
     pub max_output_bytes: usize,
     pub memory_limit_bytes: usize,
     pub deadline: Option<Instant>,
+    pub abort_flag: Arc<AtomicBool>,
     pub network_policy: Arc<NetworkPolicy>,
     pub network_blocks: Arc<NetworkBlockTracker>,
+}
+
+impl ChildRunContext {
+    /// Returns `true` when the parent execution has been aborted or exceeded its deadline.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.abort_flag.load(Ordering::Relaxed)
+            || self.deadline.is_some_and(|dl| Instant::now() >= dl)
+    }
 }
 
 pub(crate) struct ChildStoreParams {

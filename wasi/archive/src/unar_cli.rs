@@ -1,12 +1,11 @@
-use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lexopt::prelude::*;
 
 use crate::common::{
-    ArgNorm, ExtractOptions, ListStyle, extract_archive, list_archive, next_str, normalize_args,
-    print_listing,
+    ArgNorm, ExtractOptions, ListStyle, extract_archive_file, list_archive_file, next_str,
+    normalize_args, print_listing,
 };
 
 pub fn run_unar(args: &[String]) -> Result<i32, String> {
@@ -60,7 +59,6 @@ pub fn run_unar(args: &[String]) -> Result<i32, String> {
         return Err("missing archive filename".to_string());
     }
     let archive_path = &positional[0];
-    let bytes = fs::read(archive_path).map_err(|e| format!("{archive_path}: {e}"))?;
     let opts = ExtractOptions {
         dest_dir,
         password,
@@ -72,7 +70,7 @@ pub fn run_unar(args: &[String]) -> Result<i32, String> {
         to_stdout: false,
         filters: positional[1..].to_vec(),
     };
-    let count = extract_archive(&bytes, Some(archive_path), &opts)?;
+    let count = extract_archive_file(Path::new(archive_path), &opts)?;
     if !quiet {
         let _ = writeln!(io::stdout(), "Successfully extracted {count} file(s).");
     }
@@ -117,9 +115,8 @@ pub fn run_lsar(args: &[String]) -> Result<i32, String> {
     }
 
     let path = archive_path.ok_or_else(|| "missing archive filename".to_string())?;
-    let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let (fmt, entries) =
-        list_archive(&bytes, Some(&path), password.as_deref(), encoding.as_deref())?;
+        list_archive_file(Path::new(&path), password.as_deref(), encoding.as_deref())?;
     let style = if json {
         ListStyle::Json {
             include_archive: true,

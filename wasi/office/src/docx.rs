@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor};
 
 use lexopt::prelude::*;
 use quick_xml::events::Event;
@@ -11,8 +11,9 @@ use crate::ooxml_common::{
     read_zip_entry, replace_placeholders_in_xml_paragraphs, transform_zip,
 };
 use crate::util::{
-    extract_zip_media, format_md_table, load_template_vars, read_input_bytes, write_bytes_output,
-    write_json_output, write_text_output, xml_attr, xml_escape, xml_event_text,
+    BoundedReader, MAX_DECOMPRESSED_BYTES, extract_zip_media, format_md_table, load_template_vars,
+    read_input_bytes, write_bytes_output, write_json_output, write_text_output, xml_attr,
+    xml_escape, xml_event_text,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,14 +140,17 @@ pub fn parse_docx(bytes: &[u8], include_revisions: bool) -> Result<DocxDocument,
         .map(|xml| parse_comments_xml(&xml))
         .unwrap_or_default();
 
-    let mut doc_xml = Vec::new();
-    archive
+    let entry = archive
         .by_name("word/document.xml")
-        .map_err(|_| "invalid docx: missing word/document.xml".to_string())?
-        .read_to_end(&mut doc_xml)
-        .map_err(|e| format!("failed to read word/document.xml: {e}"))?;
-
-    let blocks = parse_document_xml(&doc_xml, include_revisions)?;
+        .map_err(|_| "invalid docx: missing word/document.xml".to_string())?;
+    let blocks = parse_document_xml(
+        BufReader::new(BoundedReader::new(
+            entry,
+            MAX_DECOMPRESSED_BYTES,
+            "word/document.xml",
+        )),
+        include_revisions,
+    )?;
 
     Ok(DocxDocument {
         metadata,
@@ -156,8 +160,11 @@ pub fn parse_docx(bytes: &[u8], include_revisions: bool) -> Result<DocxDocument,
     })
 }
 
-fn parse_document_xml(xml: &[u8], include_revisions: bool) -> Result<Vec<DocxBlock>, String> {
-    let mut rdr = XmlReader::from_reader(xml);
+fn parse_document_xml<R: BufRead>(
+    reader: R,
+    include_revisions: bool,
+) -> Result<Vec<DocxBlock>, String> {
+    let mut rdr = XmlReader::from_reader(reader);
     let mut buf = Vec::new();
     let mut blocks = Vec::new();
 
@@ -381,11 +388,13 @@ pub fn apply_docx_template(
     docx_bytes: &[u8],
     vars: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
-    transform_zip(docx_bytes, |name, data| {
-        let is_target = name == "word/document.xml"
+    let is_target = |name: &str| {
+        name == "word/document.xml"
             || (name.starts_with("word/header") && name.ends_with(".xml"))
-            || (name.starts_with("word/footer") && name.ends_with(".xml"));
-        if is_target && let Ok(text) = std::str::from_utf8(&data) {
+            || (name.starts_with("word/footer") && name.ends_with(".xml"))
+    };
+    transform_zip(docx_bytes, is_target, |_name, data| {
+        if let Ok(text) = std::str::from_utf8(&data) {
             return Ok(
                 replace_placeholders_in_xml_paragraphs(text, "<w:p", "</w:p>", "<w:t", "</w:t>", vars)
                     .into_bytes(),
@@ -661,12 +670,8 @@ pub fn run_docx2txt(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn run_info(args: &[String]) -> Result<i32, String> {
-    crate::parse_cli!(args, "docx info", help: "Usage: docx info <file> [--json]\n",
-        pos path: req("missing input file"),
-        flag Long("json") => json,
-    );
-    let info = inspect_docx(&read_input_bytes(&path)?)?;
+pub(crate) fn run_info_from_bytes(bytes: &[u8], json: bool) -> Result<i32, String> {
+    let info = inspect_docx(bytes)?;
     if json {
         write_json_output(None, &info)?;
     } else {
@@ -692,6 +697,14 @@ fn run_info(args: &[String]) -> Result<i32, String> {
         write_text_output(None, &out)?;
     }
     Ok(0)
+}
+
+fn run_info(args: &[String]) -> Result<i32, String> {
+    crate::parse_cli!(args, "docx info", help: "Usage: docx info <file> [--json]\n",
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
+    run_info_from_bytes(&read_input_bytes(&path)?, json)
 }
 
 fn run_read(args: &[String]) -> Result<i32, String> {

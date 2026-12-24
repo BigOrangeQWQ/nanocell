@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor};
 
 use lexopt::prelude::*;
 use quick_xml::Reader as XmlReader;
@@ -12,9 +12,9 @@ use crate::ooxml_common::{
     transform_zip, write_empty_xml_el,
 };
 use crate::util::{
-    extract_zip_media, format_md_table, load_template_vars, parse_range_spec, read_input_bytes,
-    write_bytes_output, write_json_output, write_text_output, xml_attr, xml_attr_str, xml_escape,
-    xml_event_text,
+    BoundedReader, MAX_DECOMPRESSED_BYTES, extract_zip_media, format_md_table, load_template_vars,
+    parse_range_spec, read_input_bytes, write_bytes_output, write_json_output, write_text_output,
+    xml_attr, xml_attr_str, xml_escape, xml_event_text,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,8 +123,12 @@ fn ordered_slide_paths(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<V
     Ok(slides.into_iter().map(|(_, p)| p).collect())
 }
 
-fn parse_slide_xml(xml: &[u8], index: usize, notes: Option<String>) -> Result<PptxSlide, String> {
-    let mut rdr = XmlReader::from_reader(xml);
+fn parse_slide_xml<R: BufRead>(
+    reader: R,
+    index: usize,
+    notes: Option<String>,
+) -> Result<PptxSlide, String> {
+    let mut rdr = XmlReader::from_reader(reader);
     let mut buf = Vec::new();
 
     let mut title: Option<String> = None;
@@ -305,15 +309,18 @@ pub fn parse_pptx(bytes: &[u8], slide_range: Option<&str>) -> Result<PptxDocumen
     let mut slides = Vec::with_capacity(selected_indices.len());
     for idx in selected_indices {
         let slide_path = &slide_paths[idx - 1];
-        let mut slide_xml = Vec::new();
-        archive
-            .by_name(slide_path)
-            .map_err(|_| format!("missing slide XML '{slide_path}'"))?
-            .read_to_end(&mut slide_xml)
-            .map_err(|e| format!("failed to read '{slide_path}': {e}"))?;
-
-        let notes = find_slide_notes(&mut archive, slide_path);
-        slides.push(parse_slide_xml(&slide_xml, idx, notes)?);
+        let mut slide = {
+            let entry = archive
+                .by_name(slide_path)
+                .map_err(|_| format!("missing slide XML '{slide_path}'"))?;
+            parse_slide_xml(
+                BufReader::new(BoundedReader::new(entry, MAX_DECOMPRESSED_BYTES, slide_path)),
+                idx,
+                None,
+            )?
+        };
+        slide.notes = find_slide_notes(&mut archive, slide_path);
+        slides.push(slide);
     }
 
     Ok(PptxDocument {
@@ -472,16 +479,21 @@ pub fn apply_pptx_template(
         None
     };
 
-    transform_zip(pptx_bytes, |name, data| {
+    let has_keep = keep_list.is_some();
+    let should_transform = move |name: &str| {
+        (has_keep && name == "ppt/presentation.xml")
+            || ((name.starts_with("ppt/slides/slide")
+                || name.starts_with("ppt/notesSlides/notesSlide"))
+                && name.ends_with(".xml"))
+    };
+
+    transform_zip(pptx_bytes, should_transform, |name, data| {
         if name == "ppt/presentation.xml"
             && let Some(keep) = &keep_list
         {
             return filter_presentation_slides(&data, keep);
         }
-        let is_text_xml = (name.starts_with("ppt/slides/slide")
-            || name.starts_with("ppt/notesSlides/notesSlide"))
-            && name.ends_with(".xml");
-        if is_text_xml && let Ok(text) = std::str::from_utf8(&data) {
+        if let Ok(text) = std::str::from_utf8(&data) {
             return Ok(
                 replace_placeholders_in_xml_paragraphs(text, "<a:p", "</a:p>", "<a:t", "</a:t>", vars)
                     .into_bytes(),
@@ -714,12 +726,8 @@ pub fn run_pptx2txt(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn run_info(args: &[String]) -> Result<i32, String> {
-    crate::parse_cli!(args, "pptx info", help: "Usage: pptx info <file> [--json]\n",
-        pos path: req("missing input file"),
-        flag Long("json") => json,
-    );
-    let info = inspect_pptx(&read_input_bytes(&path)?)?;
+pub(crate) fn run_info_from_bytes(bytes: &[u8], json: bool) -> Result<i32, String> {
+    let info = inspect_pptx(bytes)?;
     if json {
         write_json_output(None, &info)?;
     } else {
@@ -739,6 +747,14 @@ fn run_info(args: &[String]) -> Result<i32, String> {
         write_text_output(None, &out)?;
     }
     Ok(0)
+}
+
+fn run_info(args: &[String]) -> Result<i32, String> {
+    crate::parse_cli!(args, "pptx info", help: "Usage: pptx info <file> [--json]\n",
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
+    run_info_from_bytes(&read_input_bytes(&path)?, json)
 }
 
 fn run_read(args: &[String]) -> Result<i32, String> {

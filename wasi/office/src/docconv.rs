@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 #[cfg(feature = "docconv")]
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor};
 
 #[cfg(feature = "docconv")]
 use quick_xml::Reader as XmlReader;
@@ -8,7 +8,10 @@ use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
 
 #[cfg(feature = "docconv")]
-use crate::util::{collapse_blank_lines, format_md_table, xml_attr, xml_event_text};
+use crate::util::{
+    BoundedReader, MAX_DECOMPRESSED_BYTES, collapse_blank_lines, format_md_table, xml_attr,
+    xml_event_text,
+};
 
 // ==================== HTML -> Markdown ====================
 
@@ -150,14 +153,15 @@ pub fn rtf_to_markdown(bytes: &[u8]) -> Result<String, String> {
 pub fn odt_to_markdown(bytes: &[u8]) -> Result<String, String> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("invalid ODT archive: {e}"))?;
-    let mut xml = Vec::new();
-    archive
+    let entry = archive
         .by_name("content.xml")
-        .map_err(|e| format!("ODT missing content.xml: {e}"))?
-        .read_to_end(&mut xml)
-        .map_err(|e| format!("failed to read ODT content.xml: {e}"))?;
+        .map_err(|e| format!("ODT missing content.xml: {e}"))?;
 
-    let mut rdr = XmlReader::from_reader(xml.as_slice());
+    let mut rdr = XmlReader::from_reader(BufReader::new(BoundedReader::new(
+        entry,
+        MAX_DECOMPRESSED_BYTES,
+        "ODT content.xml",
+    )));
     let mut buf = Vec::new();
     let mut out = String::new();
 

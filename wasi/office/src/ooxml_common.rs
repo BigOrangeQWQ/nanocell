@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::{Reader as XmlReader, Writer as XmlWriter};
@@ -41,15 +41,13 @@ pub fn parse_rels(xml: &[u8]) -> Result<HashMap<String, (String, String)>, Strin
     Ok(map)
 }
 
-/// Read an optional entry by exact name from an open ZIP archive.
+/// Read an optional entry by exact name from an open ZIP archive (bounded against zip bombs).
 pub fn read_zip_entry(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     name: &str,
 ) -> Option<Vec<u8>> {
-    let mut f = archive.by_name(name).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let f = archive.by_name(name).ok()?;
+    crate::util::read_bounded(f, crate::util::MAX_DECOMPRESSED_BYTES, name).ok()
 }
 
 /// List sorted media filenames inside an OOXML archive under `prefix` (e.g. `"word/media/"`).
@@ -75,9 +73,12 @@ pub fn load_core_metadata(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Ooxml
         .unwrap_or_default()
 }
 
-/// Rewrite all non-directory entries of a ZIP archive through `transform(name, bytes)`.
+/// Rewrite selected non-directory entries of a ZIP archive through `transform(name, bytes)`.
+/// Entries for which `should_transform(name)` returns `false` (e.g. `word/media/*`, `ppt/media/*`)
+/// are raw-copied directly without decompressing or re-compressing.
 pub fn transform_zip(
     zip_bytes: &[u8],
+    mut should_transform: impl FnMut(&str) -> bool,
     mut transform: impl FnMut(&str, Vec<u8>) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
@@ -88,13 +89,18 @@ pub fn transform_zip(
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
         for i in 0..archive.len() {
-            let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
-            if f.is_dir() {
+            let raw = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+            if raw.is_dir() {
                 continue;
             }
-            let name = f.name().map(|c| c.into_owned()).unwrap_or_default();
-            let mut data = Vec::new();
-            f.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            let name = raw.name().map(|c| c.into_owned()).unwrap_or_default();
+            if !should_transform(&name) {
+                zw.raw_copy_file(raw).map_err(|e| e.to_string())?;
+                continue;
+            }
+            drop(raw);
+            let f = archive.by_index(i).map_err(|e| e.to_string())?;
+            let data = crate::util::read_bounded(f, crate::util::MAX_DECOMPRESSED_BYTES, &name)?;
             let out_data = transform(&name, data)?;
             zw.start_file(name, options).map_err(|e| e.to_string())?;
             zw.write_all(&out_data).map_err(|e| e.to_string())?;
@@ -109,14 +115,16 @@ pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, S
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| format!("failed to open archive: {e}"))?;
     let mut entries = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
     for i in 0..archive.len() {
-        let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
+        let f = archive.by_index(i).map_err(|e| e.to_string())?;
         if f.is_dir() {
             continue;
         }
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
         let name = f.name().map(|c| c.into_owned()).unwrap_or_default();
+        let remaining = crate::util::MAX_DECOMPRESSED_BYTES.saturating_sub(total_bytes);
+        let buf = crate::util::read_bounded(f, remaining, &name)?;
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
         entries.insert(name, buf);
     }
     Ok(entries)

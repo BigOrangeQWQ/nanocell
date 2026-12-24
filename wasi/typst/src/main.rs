@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use typst::diag::{FileError, FileResult};
 use typst::foundations::{Bytes, Datetime, Duration};
@@ -31,11 +31,44 @@ pub mod bindings {
     });
 }
 
+enum FontSource {
+    Static(&'static [u8]),
+    File(PathBuf),
+}
+
+struct FontSlot {
+    source: FontSource,
+    face_index: u32,
+    font: OnceLock<Option<Font>>,
+}
+
+impl FontSlot {
+    fn new(source: FontSource, face_index: u32) -> Self {
+        Self {
+            source,
+            face_index,
+            font: OnceLock::new(),
+        }
+    }
+
+    fn load(&self) -> Option<Font> {
+        self.font
+            .get_or_init(|| match &self.source {
+                FontSource::Static(data) => Font::new(Bytes::new(*data), self.face_index),
+                FontSource::File(path) => {
+                    let raw = fs::read(path).ok()?;
+                    Font::new(Bytes::new(raw), self.face_index)
+                }
+            })
+            .clone()
+    }
+}
+
 struct NanocellTypstWorld {
     root: PathBuf,
     library: LazyHash<Library>,
     book: LazyHash<FontBook>,
-    fonts: Vec<Font>,
+    fonts: Vec<FontSlot>,
     main_id: FileId,
     main_source: Source,
     sources: Mutex<HashMap<FileId, Source>>,
@@ -47,16 +80,17 @@ impl NanocellTypstWorld {
         let mut book = FontBook::new();
         let mut fonts = Vec::new();
 
-        // 1. Load bundled Typst fonts (Libertinus Serif, New Computer Modern, DejaVu Sans Mono)
+        // 1. Index bundled Typst fonts (Libertinus Serif, New Computer Modern, DejaVu Sans Mono)
         for data in typst_assets::fonts() {
             let bytes = Bytes::new(data);
             for font in Font::iter(bytes) {
                 book.push(font.info().clone());
-                fonts.push(font);
+                fonts.push(FontSlot::new(FontSource::Static(data), font.index()));
             }
         }
 
-        // 2. Load custom fonts (e.g. CJK .ttf/.otf/.ttc) from requested VFS font directories
+        // 2. Index custom fonts (e.g. CJK .ttf/.otf/.ttc) from requested VFS font directories;
+        //    drop raw font bytes immediately after header parsing and load lazily in `World::font`.
         for dir in font_dirs {
             load_fonts_recursive(Path::new(dir), &mut book, &mut fonts);
         }
@@ -86,14 +120,29 @@ impl NanocellTypstWorld {
     }
 }
 
-fn load_fonts_recursive(dir: &Path, book: &mut FontBook, fonts: &mut Vec<Font>) {
+const MAX_FONT_DIR_DEPTH: usize = 16;
+
+fn load_fonts_recursive(dir: &Path, book: &mut FontBook, fonts: &mut Vec<FontSlot>) {
+    load_fonts_depth(dir, 0, book, fonts);
+}
+
+fn load_fonts_depth(dir: &Path, depth: usize, book: &mut FontBook, fonts: &mut Vec<FontSlot>) {
+    if depth > MAX_FONT_DIR_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for ent in entries.flatten() {
         let path = ent.path();
-        if path.is_dir() {
-            load_fonts_recursive(&path, book, fonts);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            load_fonts_depth(&path, depth + 1, book, fonts);
         } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
             let lower = ext.to_ascii_lowercase();
             if matches!(lower.as_str(), "ttf" | "otf" | "ttc" | "otc") {
@@ -101,7 +150,10 @@ fn load_fonts_recursive(dir: &Path, book: &mut FontBook, fonts: &mut Vec<Font>) 
                     let bytes = Bytes::new(raw);
                     for font in Font::iter(bytes) {
                         book.push(font.info().clone());
-                        fonts.push(font);
+                        fonts.push(FontSlot::new(
+                            FontSource::File(path.clone()),
+                            font.index(),
+                        ));
                     }
                 }
             }
@@ -150,7 +202,7 @@ impl World for NanocellTypstWorld {
     }
 
     fn font(&self, index: usize) -> Option<Font> {
-        self.fonts.get(index).cloned()
+        self.fonts.get(index).and_then(FontSlot::load)
     }
 
     fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
@@ -202,6 +254,7 @@ fn render_pdf_bytes(
     Ok((pdf, pages))
 }
 
+#[cfg(target_os = "wasi")]
 fn render_svg_pages(
     source: String,
     root: PathBuf,
@@ -252,19 +305,33 @@ fn compile_and_write(
 ) -> Result<u32, String> {
     let is_svg = format == Some("svg") || out_path.to_ascii_lowercase().ends_with(".svg");
     if is_svg {
-        let svgs = render_svg_pages(source, root_dir, font_dirs)?;
-        let count = svgs.len() as u32;
+        let doc = compile_document(source, root_dir, font_dirs)?;
+        let pages = doc.pages();
+        let count = pages.len() as u32;
+        let opts = SvgOptions::default();
         if out_path == "-" {
-            let mut stdout = io::stdout().lock();
-            for svg in &svgs {
-                stdout.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
+            let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+            for page in pages {
+                let svg = typst_svg::svg(page, &opts);
+                if let Err(e) = stdout.write_all(svg.as_bytes()) {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(count);
+                    }
+                    return Err(e.to_string());
+                }
             }
-            stdout.flush().map_err(|e| e.to_string())?;
-        } else if svgs.len() <= 1 || !out_path.contains("{n}") {
-            let body = svgs.first().map(String::as_bytes).unwrap_or(&[]);
+            if let Err(e) = stdout.flush()
+                && e.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(e.to_string());
+            }
+        } else if pages.len() <= 1 || !out_path.contains("{n}") {
+            let svg = pages.first().map(|p| typst_svg::svg(p, &opts));
+            let body = svg.as_deref().map(str::as_bytes).unwrap_or(&[]);
             write_output_bytes(out_path, body)?;
         } else {
-            for (idx, svg) in svgs.iter().enumerate() {
+            for (idx, page) in pages.iter().enumerate() {
+                let svg = typst_svg::svg(page, &opts);
                 let page_out = out_path.replace("{n}", &(idx + 1).to_string());
                 write_output_bytes(&page_out, svg.as_bytes())?;
             }
@@ -342,7 +409,8 @@ fn next_arg_str(parser: &mut lexopt::Parser, flag: &str, expect: &str) -> Result
 }
 
 fn print_help() {
-    println!(
+    let _ = writeln!(
+        io::stdout(),
         "Usage: typst <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 compile, c <in.typ|-> [out.pdf|out.svg] [--root <dir>] [--font-path <dir>] [--format pdf|svg]\n\
@@ -357,7 +425,7 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     if matches!(args[0].as_str(), "-V" | "--version") {
-        println!("typst 0.15.1 (nanocell-wasi)");
+        let _ = writeln!(io::stdout(), "typst 0.15.1 (nanocell-wasi)");
         return Ok(0);
     }
 
@@ -448,8 +516,19 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
                 .collect();
             families.sort();
             families.dedup();
+            let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
             for fam in families {
-                println!("{fam}");
+                if let Err(e) = writeln!(stdout, "{fam}") {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(0);
+                    }
+                    return Err(e.to_string());
+                }
+            }
+            if let Err(e) = stdout.flush()
+                && e.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(e.to_string());
             }
             Ok(0)
         }

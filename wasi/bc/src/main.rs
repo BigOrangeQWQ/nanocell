@@ -28,6 +28,10 @@ fn bc_bool(b: bool) -> BigDecimal {
     if b { BigDecimal::one() } else { BigDecimal::zero() }
 }
 
+const MAX_BC_DIGITS: u64 = 100_000;
+const MAX_BC_REDUCE_ITERS: u32 = 256;
+const MAX_BC_EXPR_DEPTH: usize = 256;
+
 fn bc_div(a: &BigDecimal, b: &BigDecimal, scale: i64) -> Result<BigDecimal, String> {
     if b.is_zero() {
         return Err("Divide by zero".to_string());
@@ -35,12 +39,15 @@ fn bc_div(a: &BigDecimal, b: &BigDecimal, scale: i64) -> Result<BigDecimal, Stri
     let scale = scale.max(0);
     let (a_int, a_exp) = a.as_bigint_and_exponent();
     let (b_int, b_exp) = b.as_bigint_and_exponent();
-    let shift = scale - a_exp + b_exp;
+    let shift = scale.saturating_sub(a_exp).saturating_add(b_exp);
+    if shift.unsigned_abs() > MAX_BC_DIGITS {
+        return Err("Divide scale/exponent overflow".to_string());
+    }
     let q_int = if shift >= 0 {
         let pow10 = BigInt::from(10u32).pow(shift as u32);
         (a_int * pow10) / b_int
     } else {
-        let pow10 = BigInt::from(10u32).pow((-shift) as u32);
+        let pow10 = BigInt::from(10u32).pow(shift.unsigned_abs() as u32);
         a_int / (b_int * pow10)
     };
     Ok(BigDecimal::from_bigint(q_int, scale))
@@ -67,19 +74,29 @@ fn bc_pow(a: &BigDecimal, exp: i64, scale: i64) -> Result<BigDecimal, String> {
         if a.is_zero() {
             return Err("Divide by zero".to_string());
         }
-        let pos = bc_pow(a, -exp, scale.max(bc_scale(a)))?;
+        let pos_exp = exp
+            .checked_neg()
+            .ok_or_else(|| "Exponent overflow".to_string())?;
+        let pos = bc_pow(a, pos_exp, scale.max(bc_scale(a)))?;
         return bc_div(&BigDecimal::one(), &pos, scale);
     }
     let target_scale = (bc_scale(a).saturating_mul(exp)).min(scale.max(bc_scale(a)));
     if a.is_zero() {
         return Ok(BigDecimal::from_bigint(BigInt::zero(), target_scale));
     }
+    if a.is_one() {
+        return Ok(bc_trunc(&BigDecimal::one(), target_scale));
+    }
     let int_digits = (a.digits() as i64 - bc_scale(a)).max(1) as u64;
-    let prec = int_digits
+    let est_digits = int_digits
         .saturating_mul(exp as u64)
-        .saturating_add(target_scale as u64)
-        .saturating_add(16)
-        .max(64);
+        .saturating_add(target_scale as u64);
+    if est_digits > MAX_BC_DIGITS {
+        return Err(format!(
+            "Exponent result exceeds maximum precision ({MAX_BC_DIGITS} digits)"
+        ));
+    }
+    let prec = est_digits.saturating_add(16).max(64);
     let res = a.powi_with_context(exp, &bc_context(prec));
     Ok(bc_trunc(&res, target_scale))
 }
@@ -214,6 +231,9 @@ fn bc_ln(x: &BigDecimal, scale: i64) -> Result<BigDecimal, String> {
     let hi = BigDecimal::from_str("1.5").unwrap();
     let lo = BigDecimal::from_str("0.5").unwrap();
     while m > hi || m < lo {
+        if roots >= MAX_BC_REDUCE_ITERS {
+            return Err("ln: argument out of range".to_string());
+        }
         m = bc_sqrt(&m, work)?;
         roots += 1;
     }
@@ -245,6 +265,9 @@ fn bc_atan(x: &BigDecimal, scale: i64) -> Result<BigDecimal, String> {
     let mut halves = 0u32;
     let limit = BigDecimal::from_str("0.25").unwrap();
     while reduced.abs() > limit {
+        if halves >= MAX_BC_REDUCE_ITERS {
+            return Err("atan: argument reduction limit exceeded".to_string());
+        }
         let sq = bc_trunc(&(&reduced * &reduced), work);
         let root = bc_sqrt(&(&one + sq), work)?;
         reduced = bc_div(&reduced, &(&one + root), work)?;
@@ -371,91 +394,100 @@ fn infix_prec(tok: &Tok) -> Option<(u8, u8)> {
 
 fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     let mut toks = Vec::new();
-    let chars: Vec<char> = src.chars().collect();
+    let bytes = src.as_bytes();
     let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == ' ' || ch == '\t' || ch == '\r' {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' || b == b'\r' {
             i += 1;
             continue;
         }
-        if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '\n' {
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
             i += 2;
             continue;
         }
-        if ch == '#' {
-            while i < chars.len() && chars[i] != '\n' {
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            i = (i + 2).min(chars.len());
+            i = (i + 2).min(bytes.len());
             continue;
         }
-        if ch == '\n' {
+        if b == b'\n' {
             toks.push(Tok::Newline);
             i += 1;
             continue;
         }
-        if ch == '"' {
+        if b == b'"' {
             i += 1;
             let mut s = String::new();
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    i += 1;
-                    match chars[i] {
-                        'n' => s.push('\n'),
-                        't' => s.push('\t'),
-                        'r' => s.push('\r'),
-                        other => s.push(other),
+            let mut chunk_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if chunk_start < i {
+                        s.push_str(&src[chunk_start..i]);
                     }
+                    i += 1;
+                    match bytes[i] {
+                        b'n' => { s.push('\n'); i += 1; }
+                        b't' => { s.push('\t'); i += 1; }
+                        b'r' => { s.push('\r'); i += 1; }
+                        _ => {
+                            let ch = src[i..].chars().next().unwrap();
+                            s.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                    chunk_start = i;
                 } else {
-                    s.push(chars[i]);
+                    i += 1;
                 }
-                i += 1;
             }
-            if i < chars.len() {
+            if chunk_start < i {
+                s.push_str(&src[chunk_start..i]);
+            }
+            if i < bytes.len() {
                 i += 1;
             }
             toks.push(Tok::Str(s));
             continue;
         }
-        if ch.is_ascii_digit()
-            || (ch == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
-            || matches!(ch, 'A'..='F')
+        if b.is_ascii_digit()
+            || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+            || matches!(b, b'A'..=b'F')
         {
-            let mut s = String::new();
+            let start = i;
             let mut seen_dot = false;
-            while i < chars.len() {
-                let c = chars[i];
-                if c.is_ascii_digit() || matches!(c, 'A'..='F') {
-                    s.push(c);
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c.is_ascii_digit() || matches!(c, b'A'..=b'F') {
                     i += 1;
-                } else if c == '.' && !seen_dot {
+                } else if c == b'.' && !seen_dot {
                     seen_dot = true;
-                    s.push(c);
                     i += 1;
                 } else {
                     break;
                 }
             }
-            toks.push(Tok::Num(s));
+            toks.push(Tok::Num(src[start..i].to_string()));
             continue;
         }
-        if ch.is_ascii_lowercase() || ch == '_' {
-            let mut id = String::new();
-            while i < chars.len()
-                && (chars[i].is_ascii_lowercase() || chars[i].is_ascii_digit() || chars[i] == '_')
+        if b.is_ascii_lowercase() || b == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit() || bytes[i] == b'_')
             {
-                id.push(chars[i]);
                 i += 1;
             }
-            toks.push(match id.as_str() {
+            let id = &src[start..i];
+            toks.push(match id {
                 "if" => Tok::If,
                 "else" => Tok::Else,
                 "while" => Tok::While,
@@ -467,45 +499,48 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 "define" => Tok::Define,
                 "auto" => Tok::Auto,
                 "return" => Tok::Return,
-                _ => Tok::Ident(id),
+                _ => Tok::Ident(id.to_string()),
             });
             continue;
         }
-        let next = chars.get(i + 1).copied();
-        let tok = match (ch, next) {
-            ('+', Some('+')) => { i += 2; Tok::PlusPlus }
-            ('-', Some('-')) => { i += 2; Tok::MinusMinus }
-            ('+', Some('=')) => { i += 2; Tok::PlusEq }
-            ('-', Some('=')) => { i += 2; Tok::MinusEq }
-            ('*', Some('=')) => { i += 2; Tok::StarEq }
-            ('/', Some('=')) => { i += 2; Tok::SlashEq }
-            ('%', Some('=')) => { i += 2; Tok::PercentEq }
-            ('^', Some('=')) => { i += 2; Tok::CaretEq }
-            ('=', Some('=')) => { i += 2; Tok::Eq }
-            ('!', Some('=')) => { i += 2; Tok::Ne }
-            ('<', Some('=')) => { i += 2; Tok::Le }
-            ('>', Some('=')) => { i += 2; Tok::Ge }
-            ('&', Some('&')) => { i += 2; Tok::And }
-            ('|', Some('|')) => { i += 2; Tok::Or }
-            ('+', _) => { i += 1; Tok::Plus }
-            ('-', _) => { i += 1; Tok::Minus }
-            ('*', _) => { i += 1; Tok::Star }
-            ('/', _) => { i += 1; Tok::Slash }
-            ('%', _) => { i += 1; Tok::Percent }
-            ('^', _) => { i += 1; Tok::Caret }
-            ('=', _) => { i += 1; Tok::Assign }
-            ('<', _) => { i += 1; Tok::Lt }
-            ('>', _) => { i += 1; Tok::Gt }
-            ('!', _) => { i += 1; Tok::Not }
-            ('(', _) => { i += 1; Tok::LParen }
-            (')', _) => { i += 1; Tok::RParen }
-            ('{', _) => { i += 1; Tok::LBrace }
-            ('}', _) => { i += 1; Tok::RBrace }
-            ('[', _) => { i += 1; Tok::LBracket }
-            (']', _) => { i += 1; Tok::RBracket }
-            (',', _) => { i += 1; Tok::Comma }
-            (';', _) => { i += 1; Tok::Semi }
-            _ => return Err(format!("unexpected character '{ch}'")),
+        let next = bytes.get(i + 1).copied();
+        let tok = match (b, next) {
+            (b'+', Some(b'+')) => { i += 2; Tok::PlusPlus }
+            (b'-', Some(b'-')) => { i += 2; Tok::MinusMinus }
+            (b'+', Some(b'=')) => { i += 2; Tok::PlusEq }
+            (b'-', Some(b'=')) => { i += 2; Tok::MinusEq }
+            (b'*', Some(b'=')) => { i += 2; Tok::StarEq }
+            (b'/', Some(b'=')) => { i += 2; Tok::SlashEq }
+            (b'%', Some(b'=')) => { i += 2; Tok::PercentEq }
+            (b'^', Some(b'=')) => { i += 2; Tok::CaretEq }
+            (b'=', Some(b'=')) => { i += 2; Tok::Eq }
+            (b'!', Some(b'=')) => { i += 2; Tok::Ne }
+            (b'<', Some(b'=')) => { i += 2; Tok::Le }
+            (b'>', Some(b'=')) => { i += 2; Tok::Ge }
+            (b'&', Some(b'&')) => { i += 2; Tok::And }
+            (b'|', Some(b'|')) => { i += 2; Tok::Or }
+            (b'+', _) => { i += 1; Tok::Plus }
+            (b'-', _) => { i += 1; Tok::Minus }
+            (b'*', _) => { i += 1; Tok::Star }
+            (b'/', _) => { i += 1; Tok::Slash }
+            (b'%', _) => { i += 1; Tok::Percent }
+            (b'^', _) => { i += 1; Tok::Caret }
+            (b'=', _) => { i += 1; Tok::Assign }
+            (b'<', _) => { i += 1; Tok::Lt }
+            (b'>', _) => { i += 1; Tok::Gt }
+            (b'!', _) => { i += 1; Tok::Not }
+            (b'(', _) => { i += 1; Tok::LParen }
+            (b')', _) => { i += 1; Tok::RParen }
+            (b'{', _) => { i += 1; Tok::LBrace }
+            (b'}', _) => { i += 1; Tok::RBrace }
+            (b'[', _) => { i += 1; Tok::LBracket }
+            (b']', _) => { i += 1; Tok::RBracket }
+            (b',', _) => { i += 1; Tok::Comma }
+            (b';', _) => { i += 1; Tok::Semi }
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or('\0');
+                return Err(format!("unexpected character '{ch}'"));
+            }
         };
         toks.push(tok);
     }
@@ -529,7 +564,7 @@ struct BcFunc {
     body_pos: usize,
 }
 
-struct BcEval {
+struct BcEval<W: Write> {
     toks: Vec<Tok>,
     pos: usize,
     vars: HashMap<String, BigDecimal>,
@@ -540,13 +575,15 @@ struct BcEval {
     obase: u32,
     last: BigDecimal,
     mathlib: bool,
-    out: String,
+    out: W,
+    broken_pipe: bool,
     steps: usize,
     call_depth: usize,
+    expr_depth: usize,
 }
 
-impl BcEval {
-    fn new(toks: Vec<Tok>, mathlib: bool) -> Self {
+impl<W: Write> BcEval<W> {
+    fn new(toks: Vec<Tok>, mathlib: bool, out: W) -> Self {
         Self {
             toks,
             pos: 0,
@@ -558,10 +595,26 @@ impl BcEval {
             obase: 10,
             last: BigDecimal::zero(),
             mathlib,
-            out: String::new(),
+            out,
+            broken_pipe: false,
             steps: 0,
             call_depth: 0,
+            expr_depth: 0,
         }
+    }
+
+    fn write_out(&mut self, s: &str) -> Result<bool, String> {
+        if self.broken_pipe {
+            return Ok(false);
+        }
+        if let Err(e) = self.out.write_all(s.as_bytes()) {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                self.broken_pipe = true;
+                return Ok(false);
+            }
+            return Err(e.to_string());
+        }
+        Ok(true)
     }
 
     fn peek(&self) -> &Tok {
@@ -654,6 +707,9 @@ impl BcEval {
     }
 
     fn exec_stmt(&mut self) -> Result<Flow, String> {
+        if self.broken_pipe {
+            return Ok(Flow::Quit);
+        }
         self.tick()?;
         match self.peek().clone() {
             Tok::Quit => {
@@ -706,7 +762,9 @@ impl BcEval {
             }
             Tok::Str(s) => {
                 self.bump();
-                self.out.push_str(&s);
+                if !self.write_out(&s)? {
+                    return Ok(Flow::Quit);
+                }
                 Ok(Flow::Normal)
             }
             Tok::Print => {
@@ -714,10 +772,15 @@ impl BcEval {
                 loop {
                     if let Tok::Str(s) = self.peek().clone() {
                         self.bump();
-                        self.out.push_str(&s);
+                        if !self.write_out(&s)? {
+                            return Ok(Flow::Quit);
+                        }
                     } else {
                         let (val, _) = self.eval_expr()?;
-                        self.out.push_str(&format_bc_number(&val, self.obase));
+                        let formatted = format_bc_number(&val, self.obase);
+                        if !self.write_out(&formatted)? {
+                            return Ok(Flow::Quit);
+                        }
                     }
                     if *self.peek() == Tok::Comma {
                         self.bump();
@@ -855,8 +918,10 @@ impl BcEval {
                 let (val, was_assign) = self.eval_expr()?;
                 self.last = val.clone();
                 if !was_assign {
-                    self.out.push_str(&format_bc_number(&val, self.obase));
-                    self.out.push('\n');
+                    let formatted = format_bc_number(&val, self.obase);
+                    if !self.write_out(&formatted)? || !self.write_out("\n")? {
+                        return Ok(Flow::Quit);
+                    }
                 }
                 Ok(Flow::Normal)
             }
@@ -895,7 +960,15 @@ impl BcEval {
     }
 
     fn eval_expr(&mut self) -> Result<(BigDecimal, bool), String> {
-        self.eval_assign()
+        if self.expr_depth >= MAX_BC_EXPR_DEPTH {
+            return Err(format!(
+                "expression nesting depth exceeded ({MAX_BC_EXPR_DEPTH})"
+            ));
+        }
+        self.expr_depth += 1;
+        let res = self.eval_assign();
+        self.expr_depth -= 1;
+        res
     }
 
     fn eval_assign(&mut self) -> Result<(BigDecimal, bool), String> {
@@ -1182,14 +1255,16 @@ fn run() -> Result<(), String> {
     }
 
     let toks = tokenize(&script)?;
-    let mut eval = BcEval::new(toks, mathlib);
+    drop(script);
+    let stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+    let mut eval = BcEval::new(toks, mathlib, stdout);
     eval.run()?;
-    if !eval.out.is_empty() {
-        let mut stdout = io::stdout().lock();
-        stdout
-            .write_all(eval.out.as_bytes())
-            .map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
+    if !eval.broken_pipe {
+        match eval.out.flush() {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
     }
     Ok(())
 }

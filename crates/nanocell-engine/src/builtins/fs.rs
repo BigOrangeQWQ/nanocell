@@ -226,6 +226,8 @@ fn du_node_size(st: &VfsStat, apparent: bool) -> u64 {
     }
 }
 
+const MAX_DU_DEPTH: usize = 512;
+
 #[allow(clippy::too_many_arguments)]
 fn du_walk(
     ctx: &ChildRunContext,
@@ -234,9 +236,14 @@ fn du_walk(
     depth: usize,
     opts: &DuOpts,
     seen_inodes: &mut HashSet<i64>,
+    active_dirs: &mut HashSet<String>,
+    stdout_pipe: &BytePipe,
     out: &mut String,
     err: &mut String,
 ) -> Option<u64> {
+    if ctx.is_cancelled() || stdout_pipe.is_read_closed() || depth > MAX_DU_DEPTH {
+        return None;
+    }
     let st = match stat_vfs_path(ctx, vfs_path, opts.dereference) {
         Ok(s) => s,
         Err(e) => {
@@ -261,9 +268,24 @@ fn du_walk(
         return Some(sz);
     }
 
+    let dir_key = if opts.dereference {
+        let canon = crate::lock_vfs(&ctx.vfs)
+            .and_then(|mut g| g.realpath(vfs_path))
+            .unwrap_or_else(|_| vfs_path.to_string());
+        if !active_dirs.insert(canon.clone()) {
+            return Some(0);
+        }
+        Some(canon)
+    } else {
+        None
+    };
+
     let entries = match read_sorted_dir(ctx, vfs_path) {
         Ok(list) => list,
         Err(e) => {
+            if let Some(k) = dir_key {
+                active_dirs.remove(&k);
+            }
             err.push_str(&format!(
                 "du: cannot read directory '{display_path}': {}\n",
                 e.message
@@ -278,6 +300,12 @@ fn du_walk(
         0
     };
     for ent in entries {
+        if ctx.is_cancelled() || stdout_pipe.is_read_closed() {
+            if let Some(k) = dir_key {
+                active_dirs.remove(&k);
+            }
+            return None;
+        }
         let child_vfs = join_child_path(vfs_path, &ent.name);
         let child_disp = join_child_path(display_path, &ent.name);
         if let Some(sub) = du_walk(
@@ -287,11 +315,17 @@ fn du_walk(
             depth + 1,
             opts,
             seen_inodes,
+            active_dirs,
+            stdout_pipe,
             out,
             err,
         ) {
             total = total.saturating_add(sub);
         }
+    }
+
+    if let Some(k) = dir_key {
+        active_dirs.remove(&k);
     }
 
     let should_print =
@@ -376,10 +410,14 @@ pub(crate) async fn run_du(
     let mut out = String::new();
     let mut err = String::new();
     let mut seen_inodes = HashSet::new();
+    let mut active_dirs = HashSet::new();
     let mut grand_total: u64 = 0;
     let mut had_err = false;
 
     for target in &targets {
+        if ctx.is_cancelled() || stdout_pipe.is_read_closed() {
+            break;
+        }
         let full = resolve_path(&ctx.cwd, target);
         match du_walk(
             ctx,
@@ -388,6 +426,8 @@ pub(crate) async fn run_du(
             0,
             &opts,
             &mut seen_inodes,
+            &mut active_dirs,
+            stdout_pipe,
             &mut out,
             &mut err,
         ) {
@@ -808,6 +848,9 @@ fn chmod_apply_path(
     out: &mut String,
     err: &mut String,
 ) -> bool {
+    if ctx.is_cancelled() {
+        return false;
+    }
     let st = crate::lock_vfs(&ctx.vfs).and_then(|mut vfs| vfs.stat(vfs_path));
     let st = match st {
         Ok(s) => s,
@@ -852,6 +895,9 @@ fn chmod_apply_path(
         match read_sorted_dir(ctx, vfs_path) {
             Ok(list) => {
                 for ent in list {
+                    if ctx.is_cancelled() {
+                        return false;
+                    }
                     if ent.file_type == FileType::Symlink {
                         continue;
                     }
@@ -1120,11 +1166,15 @@ fn tree_walk_text(
     prefix: &str,
     depth: usize,
     opts: &TreeOpts,
+    stdout_pipe: &BytePipe,
     dir_count: &mut usize,
     file_count: &mut usize,
     out: &mut String,
 ) {
-    if opts.max_level.is_some_and(|ml| depth >= ml) {
+    if ctx.is_cancelled()
+        || stdout_pipe.is_read_closed()
+        || opts.max_level.is_some_and(|ml| depth >= ml)
+    {
         return;
     }
     let Some(entries) = read_filtered_tree_entries(ctx, vfs_path, opts, true) else {
@@ -1133,6 +1183,9 @@ fn tree_walk_text(
 
     let total = entries.len();
     for (idx, ent) in entries.into_iter().enumerate() {
+        if ctx.is_cancelled() || stdout_pipe.is_read_closed() {
+            return;
+        }
         let is_last = idx + 1 == total;
         let child_vfs = join_child_path(vfs_path, &ent.name);
         let child_disp = join_child_path(disp_prefix, &ent.name);
@@ -1166,6 +1219,7 @@ fn tree_walk_text(
                 &next_prefix,
                 depth + 1,
                 opts,
+                stdout_pipe,
                 dir_count,
                 file_count,
                 out,
@@ -1186,10 +1240,14 @@ fn tree_walk_json(
     file_count: &mut usize,
 ) -> serde_json::Value {
     let mut children = Vec::new();
-    if opts.max_level.is_none_or(|ml| depth < ml)
+    if !ctx.is_cancelled()
+        && opts.max_level.is_none_or(|ml| depth < ml)
         && let Some(entries) = read_filtered_tree_entries(ctx, vfs_path, opts, false)
     {
         for ent in entries {
+            if ctx.is_cancelled() {
+                break;
+            }
             let child_vfs = join_child_path(vfs_path, &ent.name);
             if ent.file_type == FileType::Dir {
                 *dir_count += 1;
@@ -1328,6 +1386,7 @@ pub(crate) async fn run_tree(
                     "",
                     0,
                     &opts,
+                    stdout_pipe,
                     &mut dir_count,
                     &mut file_count,
                     &mut out,

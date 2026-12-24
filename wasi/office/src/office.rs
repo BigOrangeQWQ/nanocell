@@ -74,23 +74,12 @@ pub fn run_office_info(args: &[String]) -> Result<i32, String> {
     let bytes = read_input_bytes(&path)?;
     let fmt = detect_format(&bytes, Some(&path));
 
-    let forward_args = |sub: &str| {
-        let mut a = vec![sub.to_string(), path.clone()];
-        if json {
-            a.push("--json".to_string());
-        }
-        a
-    };
-
     match fmt {
-        OfficeFormat::Pdf => {
-            let a = if json { vec![path, "--json".to_string()] } else { vec![path] };
-            crate::pdf::run_pdfinfo(&a)
-        }
-        OfficeFormat::Docx => crate::docx::run_docx(&forward_args("info")),
-        OfficeFormat::Pptx => crate::pptx::run_pptx(&forward_args("info")),
+        OfficeFormat::Pdf => crate::pdf::run_info_from_bytes(&bytes, json),
+        OfficeFormat::Docx => crate::docx::run_info_from_bytes(&bytes, json),
+        OfficeFormat::Pptx => crate::pptx::run_info_from_bytes(&bytes, json),
         OfficeFormat::Xlsx | OfficeFormat::Xls | OfficeFormat::Ods => {
-            crate::excel::run_xlsx(&forward_args("info"))
+            crate::excel::run_info_from_bytes(&bytes, fmt.as_str(), json)
         }
         OfficeFormat::Doc => {
             let info = crate::legacy::inspect_legacy_doc(&bytes)?;
@@ -161,12 +150,9 @@ pub fn run_office2md(args: &[String]) -> Result<i32, String> {
     if let Some(dir) = extract_images.as_deref() {
         match fmt {
             OfficeFormat::Pdf => {
-                let mut img_args = vec!["images".to_string(), path.clone(), "-o".to_string(), dir.to_string()];
-                if let Some(p) = &pages {
-                    img_args.push("--pages".to_string());
-                    img_args.push(p.clone());
+                if let Ok(imgs) = crate::pdf::extract_pdf_images(&bytes, dir, pages.as_deref()) {
+                    extracted_images = imgs;
                 }
-                let _ = crate::pdf::run_pdf(&img_args);
             }
             OfficeFormat::Docx => extracted_images = extract_zip_media(&bytes, "word/media/", dir)?,
             OfficeFormat::Pptx => extracted_images = extract_zip_media(&bytes, "ppt/media/", dir)?,

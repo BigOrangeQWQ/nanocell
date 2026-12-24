@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -113,7 +114,107 @@ fn match_char_class(p: &[char], mut i: usize, ch: char, ci: bool) -> Option<(boo
     None
 }
 
+#[inline]
+fn fold_byte(b: u8, ci: bool) -> u8 {
+    if ci { b.to_ascii_lowercase() } else { b }
+}
+
+fn match_char_class_ascii(p: &[u8], mut i: usize, ch: u8, ci: bool) -> Option<(bool, usize)> {
+    let ch = fold_byte(ch, ci);
+    let negate = matches!(p.get(i), Some(b'!' | b'^'));
+    if negate {
+        i += 1;
+    }
+    let start = i;
+    let mut matched = false;
+    while i < p.len() {
+        if p[i] == b']' && i > start {
+            return Some((matched ^ negate, i + 1));
+        }
+        let lo = if p[i] == b'\\' && i + 1 < p.len() {
+            i += 1;
+            p[i]
+        } else {
+            p[i]
+        };
+        i += 1;
+        if i + 1 < p.len() && p[i] == b'-' && p[i + 1] != b']' {
+            i += 1;
+            let hi = if p[i] == b'\\' && i + 1 < p.len() {
+                i += 1;
+                p[i]
+            } else {
+                p[i]
+            };
+            i += 1;
+            if ch >= fold_byte(lo, ci) && ch <= fold_byte(hi, ci) {
+                matched = true;
+            }
+        } else if fold_byte(lo, ci) == ch {
+            matched = true;
+        }
+    }
+    None
+}
+
+fn wildmatch_ascii(p: &[u8], t: &[u8], case_insensitive: bool) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+            continue;
+        }
+        if pi < p.len() && p[pi] == b'?' {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if pi < p.len() && p[pi] == b'[' {
+            if let Some((ok, next_pi)) = match_char_class_ascii(p, pi + 1, t[ti], case_insensitive)
+            {
+                if ok {
+                    pi = next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if t[ti] == b'[' {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        } else if pi < p.len() {
+            let (pc, step) = if p[pi] == b'\\' && pi + 1 < p.len() {
+                (p[pi + 1], 2)
+            } else {
+                (p[pi], 1)
+            };
+            if fold_byte(pc, case_insensitive) == fold_byte(t[ti], case_insensitive) {
+                pi += step;
+                ti += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 fn wildmatch(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildmatch_ascii(pattern.as_bytes(), text.as_bytes(), case_insensitive);
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -403,11 +504,11 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     })
 }
 
-fn entry_basename(path: &Path) -> String {
+fn entry_basename(path: &Path) -> Cow<'_, str> {
     if let Some(name) = path.file_name() {
-        name.to_string_lossy().into_owned()
+        name.to_string_lossy()
     } else {
-        path.to_string_lossy().into_owned()
+        path.to_string_lossy()
     }
 }
 
@@ -416,11 +517,15 @@ struct EvalCtx<'a> {
     display_path: &'a str,
     stdout: &'a mut dyn Write,
     pruned: bool,
+    broken_pipe: bool,
     had_err: &'a mut bool,
 }
 
 impl EvalCtx<'_> {
     fn eval(&mut self, expr: &Expr) -> bool {
+        if self.broken_pipe {
+            return false;
+        }
         match expr {
             Expr::True => true,
             Expr::False => false,
@@ -458,11 +563,25 @@ impl EvalCtx<'_> {
                 }
             }
             Expr::Print => {
-                let _ = writeln!(self.stdout, "{}", self.display_path);
+                if let Err(e) = writeln!(self.stdout, "{}", self.display_path) {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        self.broken_pipe = true;
+                    } else {
+                        *self.had_err = true;
+                    }
+                    return false;
+                }
                 true
             }
             Expr::Print0 => {
-                let _ = write!(self.stdout, "{}\0", self.display_path);
+                if let Err(e) = write!(self.stdout, "{}\0", self.display_path) {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        self.broken_pipe = true;
+                    } else {
+                        *self.had_err = true;
+                    }
+                    return false;
+                }
                 true
             }
             Expr::Prune => {
@@ -504,10 +623,11 @@ fn run() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = parse_args(&args)?;
 
-    let mut stdout = io::stdout().lock();
+    let mut stdout = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     let mut had_err = false;
+    let mut broken_pipe = false;
 
-    for root in &opts.paths {
+    'outer: for root in &opts.paths {
         let mut walker = WalkDir::new(root)
             .follow_links(opts.follow_links)
             .contents_first(opts.depth_first);
@@ -524,15 +644,20 @@ fn run() -> Result<i32, String> {
                             continue;
                         }
                     }
-                    let display_path = entry.path().to_string_lossy().into_owned();
+                    let display_path = entry.path().to_string_lossy();
                     let mut ctx = EvalCtx {
                         entry: &entry,
                         display_path: &display_path,
                         stdout: &mut stdout,
                         pruned: false,
+                        broken_pipe: false,
                         had_err: &mut had_err,
                     };
                     let _ = ctx.eval(&opts.expr);
+                    if ctx.broken_pipe {
+                        broken_pipe = true;
+                        break 'outer;
+                    }
                     if ctx.pruned && !opts.depth_first {
                         iter.skip_current_dir();
                     }
@@ -545,6 +670,13 @@ fn run() -> Result<i32, String> {
         }
     }
 
-    stdout.flush().map_err(|e| e.to_string())?;
+    if broken_pipe {
+        return Ok(0);
+    }
+    match stdout.flush() {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    }
     Ok(if had_err { 1 } else { 0 })
 }

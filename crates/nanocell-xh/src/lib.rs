@@ -402,12 +402,12 @@ fn pretty_json(body: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_body(resp: &HttpResponse) -> Vec<u8> {
-    resp.headers
+fn decode_body(headers: &HeaderMap, body: Vec<u8>) -> Vec<u8> {
+    headers
         .get("content-encoding")
-        .and_then(|enc| decode_gzip_deflate(&resp.body, enc))
+        .and_then(|enc| decode_gzip_deflate(&body, enc))
         .and_then(Result::ok)
-        .unwrap_or_else(|| resp.body.clone())
+        .unwrap_or(body)
 }
 
 fn render_body<'a>(b: &'a [u8], ct: Option<&str>, pretty: bool) -> Cow<'a, [u8]> {
@@ -420,37 +420,110 @@ fn render_body<'a>(b: &'a [u8], ct: Option<&str>, pretty: bool) -> Cow<'a, [u8]>
     Cow::Borrowed(b)
 }
 
-fn push_section(
-    buf: &mut Vec<u8>,
-    only_body: bool,
-    write_head: Option<&dyn Fn(&mut Vec<u8>)>,
-    body: Option<&[u8]>,
-) {
-    let body = body.filter(|b| !b.is_empty());
-    if write_head.is_none() && body.is_none() {
-        return;
-    }
-    if !buf.is_empty() {
-        buf.push(b'\n');
-    }
-    if let Some(f) = write_head {
-        f(buf);
-    }
-    if let Some(b) = body {
-        if write_head.is_some() {
-            buf.push(b'\n');
+struct SectionWriter<'a, 'b, W: Write + ?Sized> {
+    sink: &'a mut W,
+    has_written: bool,
+    last_byte_nl: bool,
+    broken_pipe: bool,
+    ignore_broken_pipe: bool,
+    err_prefix: Option<&'b str>,
+}
+
+impl<'a, 'b, W: Write + ?Sized> SectionWriter<'a, 'b, W> {
+    fn new(sink: &'a mut W, ignore_broken_pipe: bool, err_prefix: Option<&'b str>) -> Self {
+        Self {
+            sink,
+            has_written: false,
+            last_byte_nl: false,
+            broken_pipe: false,
+            ignore_broken_pipe,
+            err_prefix,
         }
-        buf.extend_from_slice(b);
     }
-    if !only_body && !buf.ends_with(b"\n") {
-        buf.push(b'\n');
+
+    fn format_err(&self, e: io::Error) -> Fail {
+        match self.err_prefix {
+            Some(path) => Fail::new(format!("cannot write '{path}': {e}")),
+            None => Fail::new(format!("write failed: {e}")),
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Res<()> {
+        if self.broken_pipe || bytes.is_empty() {
+            return Ok(());
+        }
+        match self.sink.write_all(bytes) {
+            Ok(()) => {
+                self.has_written = true;
+                self.last_byte_nl = bytes.last() == Some(&b'\n');
+                Ok(())
+            }
+            Err(e) if self.ignore_broken_pipe && e.kind() == io::ErrorKind::BrokenPipe => {
+                self.broken_pipe = true;
+                Ok(())
+            }
+            Err(e) => Err(self.format_err(e)),
+        }
+    }
+
+    fn write_section(
+        &mut self,
+        only_body: bool,
+        head: Option<&[u8]>,
+        body: Option<&[u8]>,
+    ) -> Res<()> {
+        let body = body.filter(|b| !b.is_empty());
+        if head.is_none() && body.is_none() {
+            return Ok(());
+        }
+        if self.has_written {
+            self.write_bytes(b"\n")?;
+        }
+        if let Some(h) = head {
+            self.write_bytes(h)?;
+        }
+        if let Some(b) = body {
+            if head.is_some() {
+                self.write_bytes(b"\n")?;
+            }
+            self.write_bytes(b)?;
+        }
+        if !only_body && !self.last_byte_nl {
+            self.write_bytes(b"\n")?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Res<()> {
+        if self.broken_pipe {
+            return Ok(());
+        }
+        match self.sink.flush() {
+            Ok(()) => Ok(()),
+            Err(e) if self.ignore_broken_pipe && e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            Err(e) => Err(self.format_err(e)),
+        }
     }
 }
 
-fn flush_buf(buf: &[u8], sink: &mut dyn Write) -> Res<()> {
-    sink.write_all(buf)
-        .and_then(|_| sink.flush())
-        .map_err(|e| Fail::new(format!("write failed: {e}")))
+fn write_all_sections<W: Write + ?Sized>(
+    sw: &mut SectionWriter<'_, '_, W>,
+    only_body: bool,
+    req_head: Option<&[u8]>,
+    req_body: Option<&[u8]>,
+    resp_head: Option<&[u8]>,
+    resp_body: Option<&[u8]>,
+    elapsed_line: Option<&str>,
+) -> Res<()> {
+    sw.write_section(only_body, req_head, req_body)?;
+    sw.write_section(only_body, resp_head, resp_body)?;
+    if let Some(line) = elapsed_line {
+        if sw.has_written {
+            sw.write_bytes(b"\n")?;
+        }
+        sw.write_bytes(line.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn download_name(url: &Url, resp: &HttpResponse) -> String {
@@ -593,6 +666,7 @@ fn run_inner(
         version: HttpVersion::Http11,
         connect_timeout: o.timeout,
         max_time: o.timeout,
+        max_filesize: None,
     };
 
     // Output selection
@@ -615,72 +689,89 @@ fn run_inner(
         Some(p) => return Err(Fail::new(format!("invalid --pretty '{p}' (all, format, none)"))),
     };
     let only_body = print == "b";
-    let mut output_buf = Vec::new();
-    let req_body = print.contains('B').then(|| render_body(&req.body, req.headers.get("content-type"), pretty));
-    let write_req_head = |buf: &mut Vec<u8>| { let _ = req.write_head(buf, "", "\n", false); };
-    push_section(
-        &mut output_buf,
-        only_body,
-        print.contains('H').then_some(&write_req_head as &dyn Fn(&mut Vec<u8>)),
-        req_body.as_deref(),
-    );
+    let req_head = print.contains('H').then(|| {
+        let mut h = Vec::new();
+        let _ = req.write_head(&mut h, "", "\n", false);
+        h
+    });
 
     if o.offline {
         if !o.quiet {
-            flush_buf(&output_buf, out)?;
+            let req_body = print
+                .contains('B')
+                .then(|| render_body(&req.body, req.headers.get("content-type"), pretty));
+            let mut sw = SectionWriter::new(out, true, None);
+            sw.write_section(only_body, req_head.as_deref(), req_body.as_deref())?;
+            sw.finish()?;
         }
         return Ok(0);
     }
 
+    // Capture rendered request body before `req` is moved into `transport.send` (only when `B` is requested).
+    let req_body_owned = (!o.quiet && print.contains('B'))
+        .then(|| render_body(&req.body, req.headers.get("content-type"), pretty).into_owned());
+
     // Send, following redirects when asked.
-    let max = o.max_redirects.unwrap_or(10);
-    let mut hops = 0u32;
-    let resp = loop {
-        let resp = transport.send(req.clone())?;
-        let downgrade =
-            resp.status == 303 || matches!(resp.status, 301 | 302) && req.method == "POST";
-        if o.follow
-            && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
-            && follow_redirect(
-                &mut req.url,
-                &mut req.method,
-                &mut req.headers,
-                &mut req.body,
-                &resp,
-                hops,
-                max,
-                downgrade,
-                false,
-                false,
-            )?
-        {
-            hops += 1;
-            continue;
-        }
-        break resp;
+    let final_url;
+    let mut resp = if !o.follow {
+        final_url = o.download.then(|| req.url.clone());
+        transport.send(req)?
+    } else {
+        let max = o.max_redirects.unwrap_or(10);
+        let mut hops = 0u32;
+        let r = loop {
+            let resp = transport.send(req.clone())?;
+            let downgrade =
+                resp.status == 303 || matches!(resp.status, 301 | 302) && req.method == "POST";
+            if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+                && follow_redirect(
+                    &mut req.url,
+                    &mut req.method,
+                    &mut req.headers,
+                    &mut req.body,
+                    &resp,
+                    hops,
+                    max,
+                    downgrade,
+                    false,
+                    false,
+                )?
+            {
+                hops += 1;
+                continue;
+            }
+            break resp;
+        };
+        final_url = o.download.then_some(req.url);
+        r
     };
 
-    let body = decode_body(&resp);
-    let shown_body = (print.contains('b') && !o.download)
+    let body = decode_body(&resp.headers, std::mem::take(&mut resp.body));
+    let shown_body = (!o.quiet && print.contains('b') && !o.download)
         .then(|| render_body(&body, resp.headers.get("content-type"), pretty));
-    let write_resp_head = |buf: &mut Vec<u8>| { let _ = resp.write_head(buf, "", "\n"); };
-    push_section(
-        &mut output_buf,
-        only_body,
-        print.contains('h').then_some(&write_resp_head as &dyn Fn(&mut Vec<u8>)),
-        shown_body.as_deref(),
-    );
-    if print.contains('m') {
-        if !output_buf.is_empty() {
-            output_buf.push(b'\n');
-        }
-        let _ = writeln!(output_buf, "Elapsed time: {:.9}s", start.elapsed().as_secs_f64());
-    }
+    let resp_head = (!o.quiet && print.contains('h')).then(|| {
+        let mut h = Vec::new();
+        let _ = resp.write_head(&mut h, "", "\n");
+        h
+    });
+    let elapsed_line = (!o.quiet && print.contains('m'))
+        .then(|| format!("Elapsed time: {:.9}s\n", start.elapsed().as_secs_f64()));
 
     if !o.quiet {
         if o.download {
-            flush_buf(&output_buf, err)?;
-            let base = o.output.clone().unwrap_or_else(|| download_name(&req.url, &resp));
+            let mut sw = SectionWriter::new(err, true, None);
+            write_all_sections(
+                &mut sw,
+                only_body,
+                req_head.as_deref(),
+                req_body_owned.as_deref(),
+                resp_head.as_deref(),
+                shown_body.as_deref(),
+                elapsed_line.as_deref(),
+            )?;
+            sw.finish()?;
+            let dl_url = final_url.as_ref().expect("download URL captured");
+            let base = o.output.clone().unwrap_or_else(|| download_name(dl_url, &resp));
             let path = unique_path(Path::new(&base), '-');
             std::fs::write(&path, &body)
                 .map_err(|e| Fail::new(format!("cannot write '{}': {e}", path.display())))?;
@@ -692,10 +783,32 @@ fn run_inner(
                 start.elapsed().as_secs_f64()
             );
         } else if let Some(path) = &o.output {
-            std::fs::write(path, &output_buf)
+            let file = std::fs::File::create(path)
                 .map_err(|e| Fail::new(format!("cannot write '{path}': {e}")))?;
+            let mut bw = io::BufWriter::with_capacity(64 * 1024, file);
+            let mut sw = SectionWriter::new(&mut bw, false, Some(path.as_str()));
+            write_all_sections(
+                &mut sw,
+                only_body,
+                req_head.as_deref(),
+                req_body_owned.as_deref(),
+                resp_head.as_deref(),
+                shown_body.as_deref(),
+                elapsed_line.as_deref(),
+            )?;
+            sw.finish()?;
         } else {
-            flush_buf(&output_buf, out)?;
+            let mut sw = SectionWriter::new(out, true, None);
+            write_all_sections(
+                &mut sw,
+                only_body,
+                req_head.as_deref(),
+                req_body_owned.as_deref(),
+                resp_head.as_deref(),
+                shown_body.as_deref(),
+                elapsed_line.as_deref(),
+            )?;
+            sw.finish()?;
         }
     }
 

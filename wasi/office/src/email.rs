@@ -54,7 +54,7 @@ fn format_address_list(list: Option<AddressList<'_>>) -> String {
     parts.join(", ")
 }
 
-fn parse_eml(bytes: &[u8]) -> Result<ParsedEmail, String> {
+fn parse_eml(bytes: &[u8], include_attachment_data: bool) -> Result<ParsedEmail, String> {
     let msg = MessageParser::default()
         .parse(bytes)
         .ok_or_else(|| "failed to parse .eml message".to_string())?;
@@ -94,7 +94,12 @@ fn parse_eml(bytes: &[u8]) -> Result<ParsedEmail, String> {
 
     let mut attachments = Vec::new();
     for part in msg.attachments() {
-        let data = part.decoded().into_owned();
+        let (size, data) = if include_attachment_data {
+            let decoded = part.decoded().into_owned();
+            (decoded.len(), decoded)
+        } else {
+            (part.decoded_len(), Vec::new())
+        };
         let content_type = part
             .content_type()
             .map(|ct| match ct.subtype() {
@@ -109,7 +114,7 @@ fn parse_eml(bytes: &[u8]) -> Result<ParsedEmail, String> {
         attachments.push(EmailAttachment {
             filename,
             content_type,
-            size: data.len(),
+            size,
             data,
         });
     }
@@ -159,7 +164,7 @@ fn read_cfb_prop_str(
     None
 }
 
-fn parse_msg(bytes: &[u8]) -> Result<ParsedEmail, String> {
+fn parse_msg(bytes: &[u8], include_attachment_data: bool) -> Result<ParsedEmail, String> {
     let mut comp = cfb::CompoundFile::open(Cursor::new(bytes))
         .map_err(|e| format!("invalid Outlook .msg file: {e}"))?;
 
@@ -196,12 +201,22 @@ fn parse_msg(bytes: &[u8]) -> Result<ParsedEmail, String> {
         let fname = read_cfb_prop_str(&mut comp, &prefix, "3707")
             .or_else(|| read_cfb_prop_str(&mut comp, &prefix, "3704"))
             .unwrap_or_else(|| format!("attachment_{}.bin", attachments.len() + 1));
-        if let Some(data) = read_cfb_stream(&mut comp, &format!("{prefix}__substg1.0_37010102")) {
+        let stream_path = format!("{prefix}__substg1.0_37010102");
+        if include_attachment_data {
+            if let Some(data) = read_cfb_stream(&mut comp, &stream_path) {
+                attachments.push(EmailAttachment {
+                    filename: fname,
+                    content_type: "application/octet-stream".to_string(),
+                    size: data.len(),
+                    data,
+                });
+            }
+        } else if let Ok(entry) = comp.entry(&stream_path) {
             attachments.push(EmailAttachment {
                 filename: fname,
                 content_type: "application/octet-stream".to_string(),
-                size: data.len(),
-                data,
+                size: entry.len() as usize,
+                data: Vec::new(),
             });
         }
     }
@@ -220,11 +235,14 @@ fn parse_msg(bytes: &[u8]) -> Result<ParsedEmail, String> {
     })
 }
 
-pub fn parse_email_bytes(bytes: &[u8]) -> Result<ParsedEmail, String> {
+pub fn parse_email_bytes(
+    bytes: &[u8],
+    include_attachment_data: bool,
+) -> Result<ParsedEmail, String> {
     if bytes.len() >= 8 && bytes[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
-        parse_msg(bytes)
+        parse_msg(bytes, include_attachment_data)
     } else {
-        parse_eml(bytes)
+        parse_eml(bytes, include_attachment_data)
     }
 }
 
@@ -376,7 +394,7 @@ fn run_info(args: &[String]) -> Result<i32, String> {
         pos path: req("missing input file"),
         flag Long("json") => json,
     );
-    let parsed = parse_email_bytes(&read_input_bytes(&path)?)?;
+    let parsed = parse_email_bytes(&read_input_bytes(&path)?, false)?;
     if json {
         write_json_output(None, &parsed)?;
     } else {
@@ -401,7 +419,7 @@ fn run_read(args: &[String]) -> Result<i32, String> {
         opt Short('f') | Long("format") => fmt: lower = "md",
         opt Short('o') | Long("output") => out: opt,
     );
-    let parsed = parse_email_bytes(&read_input_bytes(&path)?)?;
+    let parsed = parse_email_bytes(&read_input_bytes(&path)?, false)?;
     let rendered = match fmt.as_str() {
         "md" | "markdown" => email_to_markdown(&parsed),
         "text" | "txt" => format!("{}\n", parsed.text_body),
@@ -420,7 +438,7 @@ fn run_attachments(args: &[String]) -> Result<i32, String> {
         pos path: req("missing input file"),
         opt Short('o') | Long("output") => dir: req("missing -o <output>"),
     );
-    let parsed = parse_email_bytes(&read_input_bytes(&path)?)?;
+    let parsed = parse_email_bytes(&read_input_bytes(&path)?, true)?;
     let written = extract_attachments_to_dir(&parsed, &dir)?;
     let listing = written.iter().map(|p| format!("{p}\n")).collect::<String>();
     write_text_output(None, &listing)?;

@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use crate::util::{
     add_flate_image_xobject, add_pdf_page, decode_utf16le, finalize_pdf_document,
-    load_template_vars, parse_range_spec, read_all_inputs, read_input_bytes, write_bytes_output,
-    write_json_output, write_text_output,
+    finalize_pdf_to_path, load_template_vars, parse_jpeg_dimensions, parse_range_spec,
+    read_input_bytes, save_pdf_to_path, write_json_output, write_text_output,
 };
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -336,117 +336,153 @@ pub fn to_markdown(bytes: &[u8], page_range: Option<&str>) -> Result<String, Str
     Ok(out)
 }
 
-pub fn merge_pdfs(inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
-    if inputs.is_empty() {
-        return Err("pdf merge: at least one input PDF is required".to_string());
-    }
-    let mut max_id = 1u32;
-    let mut documents_pages: BTreeMap<ObjectId, Object> = BTreeMap::new();
-    let mut documents_objects: BTreeMap<ObjectId, Object> = BTreeMap::new();
-    let mut final_doc = Document::with_version("1.5");
+struct PdfMerger {
+    max_id: u32,
+    documents_pages: Vec<(ObjectId, Object)>,
+    documents_objects: BTreeMap<ObjectId, Object>,
+    final_doc: Document,
+}
 
-    for (idx, bytes) in inputs.iter().enumerate() {
-        let mut doc = load_pdf(bytes)
-            .map_err(|e| format!("pdf merge: input #{} failed: {e}", idx + 1))?;
-        doc.renumber_objects_with(max_id);
-        max_id = doc.max_id + 1;
+impl PdfMerger {
+    fn new() -> Self {
+        Self {
+            max_id: 1,
+            documents_pages: Vec::new(),
+            documents_objects: BTreeMap::new(),
+            final_doc: Document::with_version("1.5"),
+        }
+    }
+
+    fn add_document(&mut self, mut doc: Document) {
+        doc.renumber_objects_with(self.max_id);
+        self.max_id = doc.max_id + 1;
 
         for (_, object_id) in doc.get_pages() {
-            if let Ok(obj) = doc.get_object(object_id) {
-                documents_pages.insert(object_id, obj.clone());
+            if let Some(obj) = doc.objects.remove(&object_id) {
+                self.documents_pages.push((object_id, obj));
             }
         }
-        documents_objects.extend(doc.objects);
+        self.documents_objects.extend(doc.objects);
     }
 
-    let mut catalog_object: Option<(ObjectId, Object)> = None;
-    let mut pages_object: Option<(ObjectId, Object)> = None;
+    fn finish(mut self) -> Result<(Document, usize), String> {
+        let mut catalog_object: Option<(ObjectId, Object)> = None;
+        let mut pages_object: Option<(ObjectId, Object)> = None;
 
-    for (object_id, object) in documents_objects {
-        match object.type_name().unwrap_or(b"") {
-            b"Catalog" => {
-                catalog_object = Some((
-                    if let Some((id, _)) = catalog_object {
-                        id
-                    } else {
-                        object_id
-                    },
-                    object,
-                ));
-            }
-            b"Pages" => {
-                if let Ok(dictionary) = object.as_dict() {
-                    let mut dictionary = dictionary.clone();
-                    if let Some((_, ref old_obj)) = pages_object
-                        && let Ok(old_dict) = old_obj.as_dict()
-                    {
-                        dictionary.extend(old_dict);
-                    }
-                    pages_object = Some((
-                        if let Some((id, _)) = pages_object {
+        for (object_id, object) in self.documents_objects {
+            match object.type_name().unwrap_or(b"") {
+                b"Catalog" => {
+                    catalog_object = Some((
+                        if let Some((id, _)) = catalog_object {
                             id
                         } else {
                             object_id
                         },
-                        Object::Dictionary(dictionary),
+                        object,
                     ));
                 }
-            }
-            b"Page" | b"Outlines" | b"Outline" => {}
-            _ => {
-                final_doc.objects.insert(object_id, object);
+                b"Pages" => {
+                    if let Object::Dictionary(mut dictionary) = object {
+                        if let Some((_, ref old_obj)) = pages_object
+                            && let Ok(old_dict) = old_obj.as_dict()
+                        {
+                            dictionary.extend(old_dict);
+                        }
+                        pages_object = Some((
+                            if let Some((id, _)) = pages_object {
+                                id
+                            } else {
+                                object_id
+                            },
+                            Object::Dictionary(dictionary),
+                        ));
+                    }
+                }
+                b"Page" | b"Outlines" | b"Outline" => {}
+                _ => {
+                    self.final_doc.objects.insert(object_id, object);
+                }
             }
         }
-    }
 
-    let (pages_id, pages_obj) =
-        pages_object.ok_or_else(|| "pdf merge: no Pages root found".to_string())?;
-    let (catalog_id, catalog_obj) =
-        catalog_object.ok_or_else(|| "pdf merge: no Catalog found".to_string())?;
+        let (pages_id, pages_obj) =
+            pages_object.ok_or_else(|| "pdf merge: no Pages root found".to_string())?;
+        let (catalog_id, catalog_obj) =
+            catalog_object.ok_or_else(|| "pdf merge: no Catalog found".to_string())?;
 
-    for (object_id, mut object) in documents_pages.clone() {
-        if let Ok(dict) = object.as_dict_mut() {
-            dict.set("Parent", pages_id);
-            final_doc.objects.insert(object_id, object);
+        let mut kids = Vec::with_capacity(self.documents_pages.len());
+        for (object_id, mut object) in self.documents_pages {
+            if let Ok(dict) = object.as_dict_mut() {
+                dict.set("Parent", pages_id);
+                self.final_doc.objects.insert(object_id, object);
+                kids.push(Object::Reference(object_id));
+            }
         }
+        let page_count = kids.len();
+
+        let mut pages_dict = match pages_obj {
+            Object::Dictionary(d) => d,
+            _ => return Err("pdf merge: invalid Pages dictionary".to_string()),
+        };
+        pages_dict.set("Count", page_count as u32);
+        pages_dict.set("Kids", kids);
+        self.final_doc
+            .objects
+            .insert(pages_id, Object::Dictionary(pages_dict));
+
+        let mut catalog_dict = match catalog_obj {
+            Object::Dictionary(d) => d,
+            _ => return Err("pdf merge: invalid Catalog dictionary".to_string()),
+        };
+        catalog_dict.set("Pages", pages_id);
+        catalog_dict.remove(b"Outlines");
+        self.final_doc
+            .objects
+            .insert(catalog_id, Object::Dictionary(catalog_dict));
+
+        self.final_doc.trailer.set("Root", catalog_id);
+        self.final_doc.max_id = self.final_doc.objects.len() as u32;
+        self.final_doc.renumber_objects();
+        self.final_doc.compress();
+        Ok((self.final_doc, page_count))
     }
+}
 
-    let mut pages_dict = pages_obj
-        .as_dict()
-        .map_err(|_| "pdf merge: invalid Pages dictionary".to_string())?
-        .clone();
-    pages_dict.set("Count", documents_pages.len() as u32);
-    pages_dict.set(
-        "Kids",
-        documents_pages
-            .keys()
-            .map(|&id| Object::Reference(id))
-            .collect::<Vec<_>>(),
-    );
-    final_doc
-        .objects
-        .insert(pages_id, Object::Dictionary(pages_dict));
-
-    let mut catalog_dict = catalog_obj
-        .as_dict()
-        .map_err(|_| "pdf merge: invalid Catalog dictionary".to_string())?
-        .clone();
-    catalog_dict.set("Pages", pages_id);
-    catalog_dict.remove(b"Outlines");
-    final_doc
-        .objects
-        .insert(catalog_id, Object::Dictionary(catalog_dict));
-
-    final_doc.trailer.set("Root", catalog_id);
-    final_doc.max_id = final_doc.objects.len() as u32;
-    final_doc.renumber_objects();
-    final_doc.compress();
+pub fn merge_pdfs(inputs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    if inputs.is_empty() {
+        return Err("pdf merge: at least one input PDF is required".to_string());
+    }
+    let mut merger = PdfMerger::new();
+    for (idx, bytes) in inputs.iter().enumerate() {
+        let doc = load_pdf(bytes)
+            .map_err(|e| format!("pdf merge: input #{} failed: {e}", idx + 1))?;
+        merger.add_document(doc);
+    }
+    let (mut final_doc, _page_count) = merger.finish()?;
     save_pdf_bytes(&mut final_doc)
 }
 
-fn keep_only_pages(bytes: &[u8], keep_1based: &[usize]) -> Result<Vec<u8>, String> {
-    let mut doc = load_pdf(bytes)?;
-    let total = doc.get_pages().len();
+/// Merge PDF files one at a time (dropping raw bytes + parsed doc per file), stream the result
+/// directly to `output`, and return the merged page count without re-parsing the output.
+pub fn merge_pdf_files_to_path(inputs: &[String], output: &str) -> Result<u32, String> {
+    if inputs.is_empty() {
+        return Err("pdf merge: at least one input PDF is required".to_string());
+    }
+    let mut merger = PdfMerger::new();
+    for (idx, path) in inputs.iter().enumerate() {
+        let doc = {
+            let bytes = read_input_bytes(path)?;
+            load_pdf(&bytes)
+                .map_err(|e| format!("pdf merge: input #{} failed: {e}", idx + 1))?
+        };
+        merger.add_document(doc);
+    }
+    let (mut final_doc, page_count) = merger.finish()?;
+    save_pdf_to_path(&mut final_doc, output)?;
+    Ok(page_count as u32)
+}
+
+fn keep_only_pages_in_doc(doc: &mut Document, total: usize, keep_1based: &[usize]) {
     let keep_set: std::collections::HashSet<u32> = keep_1based.iter().map(|&p| p as u32).collect();
     let to_delete: Vec<u32> = (1..=total as u32)
         .filter(|p| !keep_set.contains(p))
@@ -456,27 +492,24 @@ fn keep_only_pages(bytes: &[u8], keep_1based: &[usize]) -> Result<Vec<u8>, Strin
     }
     doc.prune_objects();
     doc.renumber_objects();
-    save_pdf_bytes(&mut doc)
 }
 
-fn rotate_pdf_pages(bytes: &[u8], pages_spec: Option<&str>, angle: i64) -> Result<Vec<u8>, String> {
+fn rotate_pdf_doc(doc: &mut Document, pages_spec: Option<&str>, angle: i64) -> Result<(), String> {
     if angle % 90 != 0 {
         return Err(format!("pdf rotate: angle must be a multiple of 90, got {angle}"));
     }
-    let mut doc = load_pdf(bytes)?;
-    for (_, page_id) in select_pages(&doc, pages_spec, false)? {
+    for (_, page_id) in select_pages(doc, pages_spec, false)? {
         if let Ok(dict) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
             let cur = dict.get(b"Rotate").ok().and_then(|o| o.as_i64().ok()).unwrap_or(0);
             dict.set("Rotate", Object::Integer((cur + angle).rem_euclid(360)));
         }
     }
-    save_pdf_bytes(&mut doc)
+    Ok(())
 }
 
-fn delete_pdf_pages(bytes: &[u8], pages_spec: &str) -> Result<Vec<u8>, String> {
-    let mut doc = load_pdf(bytes)?;
+fn delete_pdf_doc(doc: &mut Document, pages_spec: &str) -> Result<(), String> {
     let total = doc.get_pages().len();
-    let to_delete: Vec<u32> = select_pages(&doc, Some(pages_spec), false)?
+    let to_delete: Vec<u32> = select_pages(doc, Some(pages_spec), false)?
         .into_iter()
         .map(|(p, _)| p)
         .collect();
@@ -486,11 +519,10 @@ fn delete_pdf_pages(bytes: &[u8], pages_spec: &str) -> Result<Vec<u8>, String> {
     doc.delete_pages(&to_delete);
     doc.prune_objects();
     doc.renumber_objects();
-    save_pdf_bytes(&mut doc)
+    Ok(())
 }
 
-fn update_pdf_meta(bytes: &[u8], updates: &[(String, String)]) -> Result<Vec<u8>, String> {
-    let mut doc = load_pdf(bytes)?;
+fn update_pdf_meta_doc(doc: &mut Document, updates: &[(String, String)]) -> Result<(), String> {
     let info_id = match doc.trailer.get(b"Info") {
         Ok(Object::Reference(id)) => *id,
         _ => {
@@ -515,7 +547,7 @@ fn update_pdf_meta(bytes: &[u8], updates: &[(String, String)]) -> Result<Vec<u8>
         };
         dict.set(canonical, text_string(v));
     }
-    save_pdf_bytes(&mut doc)
+    Ok(())
 }
 
 fn encode_png(
@@ -539,7 +571,7 @@ fn encode_png(
     Ok(out)
 }
 
-fn extract_pdf_images(
+pub(crate) fn extract_pdf_images(
     bytes: &[u8],
     out_dir: &str,
     pages_spec: Option<&str>,
@@ -563,9 +595,19 @@ fn extract_pdf_images(
                 .as_deref()
                 .and_then(|f| f.first())
                 .map(String::as_str);
-            let (ext, data): (&str, Vec<u8>) = match first_filter {
-                Some("DCTDecode") => ("jpg", img.content.to_vec()),
-                Some("JPXDecode") => ("jp2", img.content.to_vec()),
+            let fname = match first_filter {
+                Some("DCTDecode") => {
+                    let name = format!("page{p}_img{img_seq}.jpg");
+                    fs::write(Path::new(out_dir).join(&name), img.content)
+                        .map_err(|e| e.to_string())?;
+                    name
+                }
+                Some("JPXDecode") => {
+                    let name = format!("page{p}_img{img_seq}.jp2");
+                    fs::write(Path::new(out_dir).join(&name), img.content)
+                        .map_err(|e| e.to_string())?;
+                    name
+                }
                 _ => {
                     let color_type = match img.color_space.as_deref() {
                         Some("DeviceGray") => png::ColorType::Grayscale,
@@ -580,14 +622,18 @@ fn extract_pdf_images(
                         && img.height > 0
                         && let Ok(png) = encode_png(img.width as u32, img.height as u32, color_type, &raw)
                     {
-                        ("png", png)
+                        let name = format!("page{p}_img{img_seq}.png");
+                        fs::write(Path::new(out_dir).join(&name), &png)
+                            .map_err(|e| e.to_string())?;
+                        name
                     } else {
-                        ("bin", img.content.to_vec())
+                        let name = format!("page{p}_img{img_seq}.bin");
+                        fs::write(Path::new(out_dir).join(&name), img.content)
+                            .map_err(|e| e.to_string())?;
+                        name
                     }
                 }
             };
-            let fname = format!("page{p}_img{img_seq}.{ext}");
-            fs::write(Path::new(out_dir).join(&fname), &data).map_err(|e| e.to_string())?;
             written.push(fname);
         }
     }
@@ -661,9 +707,7 @@ fn format_metadata_lines(meta: &PdfMetadata, aligned: bool) -> String {
     out
 }
 
-/// Create a clean multi-page PDF from Markdown or plain text using standard PDF fonts
-/// (Helvetica / Helvetica-Bold / Courier) with automatic word wrapping and pagination.
-pub fn create_pdf_from_text(input: &str, title: Option<&str>) -> Result<Vec<u8>, String> {
+fn build_pdf_from_text(input: &str) -> Result<(Document, ObjectId, Vec<Object>), String> {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
 
@@ -769,6 +813,13 @@ pub fn create_pdf_from_text(input: &str, title: Option<&str>) -> Result<Vec<u8>,
         flush_page(&mut doc, &mut ops, &mut page_ids)?;
     }
 
+    Ok((doc, pages_id, page_ids))
+}
+
+/// Create a clean multi-page PDF from Markdown or plain text using standard PDF fonts
+/// (Helvetica / Helvetica-Bold / Courier) with automatic word wrapping and pagination.
+pub fn create_pdf_from_text(input: &str, title: Option<&str>) -> Result<Vec<u8>, String> {
+    let (mut doc, pages_id, page_ids) = build_pdf_from_text(input)?;
     finalize_pdf_document(&mut doc, pages_id, page_ids, title, true, true)
 }
 
@@ -892,12 +943,8 @@ pub fn run_pdfsplit(args: &[String]) -> Result<i32, String> {
     run_split(args)
 }
 
-fn run_info(args: &[String]) -> Result<i32, String> {
-    crate::parse_cli!(args, "pdf info", help: "Usage: pdfinfo <file.pdf> [--json]\n",
-        pos path: req("missing input file"),
-        flag Long("json") => json,
-    );
-    let info = inspect_pdf(&read_input_bytes(&path)?)?;
+pub(crate) fn run_info_from_bytes(bytes: &[u8], json: bool) -> Result<i32, String> {
+    let info = inspect_pdf(bytes)?;
     if json {
         write_json_output(None, &info)?;
     } else {
@@ -918,6 +965,14 @@ fn run_info(args: &[String]) -> Result<i32, String> {
         write_text_output(None, &out)?;
     }
     Ok(0)
+}
+
+fn run_info(args: &[String]) -> Result<i32, String> {
+    crate::parse_cli!(args, "pdf info", help: "Usage: pdfinfo <file.pdf> [--json]\n",
+        pos path: req("missing input file"),
+        flag Long("json") => json,
+    );
+    run_info_from_bytes(&read_input_bytes(&path)?, json)
 }
 
 fn run_text(args: &[String]) -> Result<i32, String> {
@@ -962,8 +1017,7 @@ fn run_merge(args: &[String]) -> Result<i32, String> {
         pos inputs: multi("missing input files"),
         opt Short('o') | Long("output") => output: req("missing -o <output>"),
     );
-    let merged = merge_pdfs(&read_all_inputs(&inputs)?)?;
-    write_bytes_output(Some(&output), &merged)?;
+    merge_pdf_files_to_path(&inputs, &output)?;
     Ok(0)
 }
 
@@ -978,8 +1032,11 @@ fn run_split(args: &[String]) -> Result<i32, String> {
     if every == Some(0) {
         return Err("pdf split: invalid --every '0'".to_string());
     }
-    let bytes = read_input_bytes(&src)?;
-    let total = load_pdf(&bytes)?.get_pages().len();
+    let base_doc = {
+        let bytes = read_input_bytes(&src)?;
+        load_pdf(&bytes)?
+    };
+    let total = base_doc.get_pages().len();
     if total == 0 {
         return Err("pdf split: input PDF has 0 pages".to_string());
     }
@@ -1007,11 +1064,17 @@ fn run_split(args: &[String]) -> Result<i32, String> {
 
     fs::create_dir_all(&dir)
         .map_err(|e| format!("pdf split: failed to create '{dir}': {e}"))?;
+    let mut base_opt = Some(base_doc);
+    let chunk_count = chunks.len();
     for (idx, chunk) in chunks.iter().enumerate() {
-        let part_bytes = keep_only_pages(&bytes, chunk)?;
+        let mut doc = if idx + 1 == chunk_count {
+            base_opt.take().unwrap()
+        } else {
+            base_opt.as_ref().unwrap().clone()
+        };
+        keep_only_pages_in_doc(&mut doc, total, chunk);
         let out_file = Path::new(&dir).join(format!("part_{:03}.pdf", idx + 1));
-        fs::write(&out_file, &part_bytes)
-            .map_err(|e| format!("pdf split: failed to write '{}': {e}", out_file.display()))?;
+        save_pdf_to_path(&mut doc, &out_file.to_string_lossy())?;
     }
     Ok(0)
 }
@@ -1025,8 +1088,12 @@ fn run_rotate(args: &[String]) -> Result<i32, String> {
         opt Long("angle") => angle: parse_req(i64, "missing --angle <90|180|270>"),
     );
     let dest = out_path.unwrap_or_else(|| src.clone());
-    let rotated = rotate_pdf_pages(&read_input_bytes(&src)?, pages.as_deref(), angle)?;
-    write_bytes_output(Some(&dest), &rotated)?;
+    let mut doc = {
+        let bytes = read_input_bytes(&src)?;
+        load_pdf(&bytes)?
+    };
+    rotate_pdf_doc(&mut doc, pages.as_deref(), angle)?;
+    save_pdf_to_path(&mut doc, &dest)?;
     Ok(0)
 }
 
@@ -1038,8 +1105,12 @@ fn run_delete(args: &[String]) -> Result<i32, String> {
         opt Long("pages") => spec: req("missing --pages"),
     );
     let dest = out_path.unwrap_or_else(|| src.clone());
-    let updated = delete_pdf_pages(&read_input_bytes(&src)?, &spec)?;
-    write_bytes_output(Some(&dest), &updated)?;
+    let mut doc = {
+        let bytes = read_input_bytes(&src)?;
+        load_pdf(&bytes)?
+    };
+    delete_pdf_doc(&mut doc, &spec)?;
+    save_pdf_to_path(&mut doc, &dest)?;
     Ok(0)
 }
 
@@ -1051,9 +1122,11 @@ fn run_meta(args: &[String]) -> Result<i32, String> {
         opt Short('o') | Long("output") => out_path: opt,
         opt Long("set") => raw_sets: multi,
     );
-    let bytes = read_input_bytes(&src)?;
+    let mut doc = {
+        let bytes = read_input_bytes(&src)?;
+        load_pdf(&bytes)?
+    };
     if raw_sets.is_empty() {
-        let doc = load_pdf(&bytes)?;
         let meta = extract_metadata(&doc);
         if json {
             write_json_output(None, &meta)?;
@@ -1070,7 +1143,8 @@ fn run_meta(args: &[String]) -> Result<i32, String> {
             })
             .collect::<Result<_, _>>()?;
         let dest = out_path.unwrap_or_else(|| src.clone());
-        write_bytes_output(Some(&dest), &update_pdf_meta(&bytes, &sets)?)?;
+        update_pdf_meta_doc(&mut doc, &sets)?;
+        save_pdf_to_path(&mut doc, &dest)?;
     }
     Ok(0)
 }
@@ -1084,11 +1158,13 @@ fn run_form(args: &[String]) -> Result<i32, String> {
         opt Long("fill") => fill_path: opt,
         opt Short('o') | Long("output") => out_path: opt,
     );
-    let bytes = read_input_bytes(&src)?;
+    let mut doc = {
+        let bytes = read_input_bytes(&src)?;
+        load_pdf(&bytes)?
+    };
     if let Some(fp) = fill_path {
         let dest = out_path.ok_or_else(|| "pdf form --fill: missing -o <out.pdf>".to_string())?;
         let map = load_template_vars(Some(&fp), &[])?;
-        let mut doc = load_pdf(&bytes)?;
         if let Some((acro_id, fields)) = acroform_root(&doc) {
             let root_ids = fields.iter().filter_map(|o| o.as_reference().ok()).collect();
             let mut filled = 0usize;
@@ -1099,9 +1175,8 @@ fn run_form(args: &[String]) -> Result<i32, String> {
                 acro_dict.set("NeedAppearances", Object::Boolean(true));
             }
         }
-        write_bytes_output(Some(&dest), &save_pdf_bytes(&mut doc)?)?;
+        save_pdf_to_path(&mut doc, &dest)?;
     } else {
-        let doc = load_pdf(&bytes)?;
         let fields = list_form_fields(&doc);
         if json {
             write_json_output(None, &fields)?;
@@ -1147,8 +1222,9 @@ fn run_create(args: &[String]) -> Result<i32, String> {
     let src = from_path.as_deref().unwrap_or("-");
     let text = String::from_utf8(read_input_bytes(src)?)
         .map_err(|e| format!("pdf create: input must be UTF-8: {e}"))?;
-    let pdf_bytes = create_pdf_from_text(&text, title.as_deref())?;
-    write_bytes_output(Some(&dest), &pdf_bytes)?;
+    let (mut doc, pages_id, page_ids) = build_pdf_from_text(&text)?;
+    drop(text);
+    finalize_pdf_to_path(&mut doc, pages_id, page_ids, title.as_deref(), true, true, &dest)?;
     Ok(0)
 }
 
@@ -1190,8 +1266,7 @@ fn page_media_box(doc: &Document, page_id: ObjectId) -> (f32, f32) {
     (595.0, 842.0)
 }
 
-/// Overlay a semi-transparent rotated text watermark onto selected pages of a PDF.
-pub fn watermark_pdf(
+fn watermark_pdf_doc(
     bytes: &[u8],
     text: &str,
     pages_spec: Option<&str>,
@@ -1199,7 +1274,7 @@ pub fn watermark_pdf(
     angle_deg: f32,
     font_size: f32,
     color_hex: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Document, String> {
     let mut doc = load_pdf(bytes)?;
     let selected = select_pages(&doc, pages_spec, false)?;
     let font_id = add_type1_font(&mut doc, b"Helvetica-Bold");
@@ -1235,37 +1310,38 @@ pub fn watermark_pdf(
     }
 
     doc.compress();
+    Ok(doc)
+}
+
+/// Overlay a semi-transparent rotated text watermark onto selected pages of a PDF.
+pub fn watermark_pdf(
+    bytes: &[u8],
+    text: &str,
+    pages_spec: Option<&str>,
+    opacity: f32,
+    angle_deg: f32,
+    font_size: f32,
+    color_hex: &str,
+) -> Result<Vec<u8>, String> {
+    let mut doc = watermark_pdf_doc(bytes, text, pages_spec, opacity, angle_deg, font_size, color_hex)?;
     save_pdf_bytes(&mut doc)
 }
 
-fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32, u8)> {
-    let mut i = 2usize;
-    while i + 9 < bytes.len() {
-        if bytes[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        let marker = bytes[i + 1];
-        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
-            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
-            let comps = bytes[i + 9];
-            return Some((w, h, comps));
-        }
-        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            i += 2;
-            continue;
-        }
-        if i + 4 > bytes.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-        if seg_len < 2 {
-            break;
-        }
-        i += 2 + seg_len;
-    }
-    None
+pub fn watermark_pdf_to_path(
+    src_path: &str,
+    out_path: &str,
+    text: &str,
+    pages_spec: Option<&str>,
+    opacity: f32,
+    angle_deg: f32,
+    font_size: f32,
+    color_hex: &str,
+) -> Result<u64, String> {
+    let mut doc = {
+        let bytes = read_input_bytes(src_path)?;
+        watermark_pdf_doc(&bytes, text, pages_spec, opacity, angle_deg, font_size, color_hex)?
+    };
+    save_pdf_to_path(&mut doc, out_path)
 }
 
 fn embed_image_xobject(doc: &mut Document, img_bytes: &[u8]) -> Result<(ObjectId, u32, u32), String> {
@@ -1300,7 +1376,22 @@ fn embed_image_xobject(doc: &mut Document, img_bytes: &[u8]) -> Result<(ObjectId
         let mut reader = decoder
             .read_info()
             .map_err(|e| format!("pdf stamp: failed to decode PNG: {e}"))?;
-        let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
+        const MAX_STAMP_PIXELS: u64 = 64_000_000;
+        let info_hdr = reader.info();
+        let pixel_count = (info_hdr.width as u64).saturating_mul(info_hdr.height as u64);
+        if pixel_count == 0 || pixel_count > MAX_STAMP_PIXELS {
+            return Err(format!(
+                "pdf stamp: PNG dimensions {}x{} exceed maximum allowed ({MAX_STAMP_PIXELS} pixels)",
+                info_hdr.width, info_hdr.height
+            ));
+        }
+        let buf_size = reader
+            .output_buffer_size()
+            .ok_or_else(|| "pdf stamp: PNG buffer size overflow".to_string())?;
+        if buf_size > (MAX_STAMP_PIXELS as usize).saturating_mul(4) {
+            return Err(format!("pdf stamp: PNG frame buffer ({buf_size} bytes) too large"));
+        }
+        let mut buf = vec![0; buf_size];
         let info = reader
             .next_frame(&mut buf)
             .map_err(|e| format!("pdf stamp: failed to read PNG frame: {e}"))?;
@@ -1308,13 +1399,19 @@ fn embed_image_xobject(doc: &mut Document, img_bytes: &[u8]) -> Result<(ObjectId
         let w = info.width;
         let h = info.height;
 
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        let px_total = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| "pdf stamp: PNG dimensions overflow".to_string())?;
+        let rgb_cap = px_total
+            .checked_mul(3)
+            .ok_or_else(|| "pdf stamp: PNG RGB buffer overflow".to_string())?;
+        let mut rgb = Vec::with_capacity(rgb_cap);
         let mut alpha: Option<Vec<u8>> = None;
 
         match info.color_type {
             png::ColorType::Rgb => rgb.extend_from_slice(raw),
             png::ColorType::Rgba => {
-                let mut a = Vec::with_capacity((w * h) as usize);
+                let mut a = Vec::with_capacity(px_total);
                 for px in raw.chunks_exact(4) {
                     rgb.extend_from_slice(&px[..3]);
                     a.push(px[3]);
@@ -1327,7 +1424,7 @@ fn embed_image_xobject(doc: &mut Document, img_bytes: &[u8]) -> Result<(ObjectId
                 }
             }
             png::ColorType::GrayscaleAlpha => {
-                let mut a = Vec::with_capacity((w * h) as usize);
+                let mut a = Vec::with_capacity(px_total);
                 for px in raw.chunks_exact(2) {
                     rgb.extend_from_slice(&[px[0], px[0], px[0]]);
                     a.push(px[1]);
@@ -1338,16 +1435,14 @@ fn embed_image_xobject(doc: &mut Document, img_bytes: &[u8]) -> Result<(ObjectId
                 return Err(format!("pdf stamp: unsupported PNG color type {other:?}"));
             }
         }
+        drop(buf);
 
         let smask_id = match alpha {
-            Some(a_bytes) => Some(add_flate_image_xobject(
-                doc,
-                w,
-                h,
-                b"DeviceGray",
-                &a_bytes,
-                None,
-            )?),
+            Some(a_bytes) => {
+                let id = add_flate_image_xobject(doc, w, h, b"DeviceGray", &a_bytes, None)?;
+                drop(a_bytes);
+                Some(id)
+            }
             None => None,
         };
         let id = add_flate_image_xobject(doc, w, h, b"DeviceRGB", &rgb, smask_id)?;
@@ -1357,8 +1452,7 @@ fn embed_image_xobject(doc: &mut Document, img_bytes: &[u8]) -> Result<(ObjectId
     Err("pdf stamp: image must be PNG or JPEG".to_string())
 }
 
-/// Overlay a PNG (preserving alpha transparency) or JPEG stamp/signature onto PDF page(s).
-pub fn stamp_pdf(
+fn stamp_pdf_doc(
     pdf_bytes: &[u8],
     img_bytes: &[u8],
     pages_spec: Option<&str>,
@@ -1367,7 +1461,7 @@ pub fn stamp_pdf(
     width: Option<f32>,
     height: Option<f32>,
     opacity: f32,
-) -> Result<Vec<u8>, String> {
+) -> Result<Document, String> {
     let mut doc = load_pdf(pdf_bytes)?;
     let (img_id, iw, ih) = embed_image_xobject(&mut doc, img_bytes)?;
     let aspect = (ih as f32) / (iw.max(1) as f32);
@@ -1395,7 +1489,42 @@ pub fn stamp_pdf(
     }
 
     doc.compress();
+    Ok(doc)
+}
+
+/// Overlay a PNG (preserving alpha transparency) or JPEG stamp/signature onto PDF page(s).
+pub fn stamp_pdf(
+    pdf_bytes: &[u8],
+    img_bytes: &[u8],
+    pages_spec: Option<&str>,
+    x: f32,
+    y: f32,
+    width: Option<f32>,
+    height: Option<f32>,
+    opacity: f32,
+) -> Result<Vec<u8>, String> {
+    let mut doc = stamp_pdf_doc(pdf_bytes, img_bytes, pages_spec, x, y, width, height, opacity)?;
     save_pdf_bytes(&mut doc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_pdf_to_path(
+    src_path: &str,
+    img_path: &str,
+    out_path: &str,
+    pages_spec: Option<&str>,
+    x: f32,
+    y: f32,
+    width: Option<f32>,
+    height: Option<f32>,
+    opacity: f32,
+) -> Result<u64, String> {
+    let mut doc = {
+        let pdf_bytes = read_input_bytes(src_path)?;
+        let img_bytes = read_input_bytes(img_path)?;
+        stamp_pdf_doc(&pdf_bytes, &img_bytes, pages_spec, x, y, width, height, opacity)?
+    };
+    save_pdf_to_path(&mut doc, out_path)
 }
 
 fn run_watermark(args: &[String]) -> Result<i32, String> {
@@ -1410,8 +1539,7 @@ fn run_watermark(args: &[String]) -> Result<i32, String> {
         opt Long("size") => size: parse(f32) = 48.0,
         opt Long("color") => color: str = "#888888",
     );
-    let out = watermark_pdf(&read_input_bytes(&src)?, &wm_text, pages.as_deref(), opacity, angle, size, &color)?;
-    write_bytes_output(Some(&dest), &out)?;
+    watermark_pdf_to_path(&src, &dest, &wm_text, pages.as_deref(), opacity, angle, size, &color)?;
     Ok(0)
 }
 
@@ -1428,9 +1556,6 @@ fn run_stamp(args: &[String]) -> Result<i32, String> {
         opt Long("height") => height: parse_opt(f32),
         opt Long("opacity") => opacity: parse(f32) = 0.95,
     );
-    let pdf_bytes = read_input_bytes(&src)?;
-    let img_bytes = read_input_bytes(&img)?;
-    let out = stamp_pdf(&pdf_bytes, &img_bytes, pages.as_deref(), x, y, width, height, opacity)?;
-    write_bytes_output(Some(&dest), &out)?;
+    stamp_pdf_to_path(&src, &img, &dest, pages.as_deref(), x, y, width, height, opacity)?;
     Ok(0)
 }

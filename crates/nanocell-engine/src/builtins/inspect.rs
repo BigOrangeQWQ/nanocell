@@ -303,7 +303,12 @@ pub(crate) async fn run_file(
     for f in &files {
         let label = if f == "-" { "/dev/stdin" } else { f.as_str() };
         let det = if f == "-" {
-            let bytes = crate::builtins::drain_stdin_once(stdin_pipe, &mut stdin_used).await;
+            let bytes = if stdin_used {
+                Vec::new()
+            } else {
+                stdin_used = true;
+                stdin_pipe.drain_bounded_async(65536).await
+            };
             detect_bytes(&bytes)
         } else {
             let full = resolve_path(&ctx.cwd, f);
@@ -329,7 +334,7 @@ pub(crate) async fn run_file(
                         FileDetection::binary(format!("symbolic link to {target}"), "inode/symlink")
                     }
                     FileType::File => match crate::lock_vfs(&ctx.vfs)
-                        .and_then(|mut g| g.read_file(&full))
+                        .and_then(|mut g| g.read_at(&full, 0, 65536))
                     {
                         Ok(bytes) => detect_bytes(&bytes),
                         Err(e) => {
@@ -399,7 +404,9 @@ fn xxd_reverse_plain(input: &[u8]) -> Vec<u8> {
     out
 }
 
-fn xxd_reverse_dump(input: &[u8]) -> Vec<u8> {
+const MAX_XXD_REVERSE_BYTES: usize = 64 * 1024 * 1024;
+
+fn xxd_reverse_dump(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, BuiltinErr> {
     let text = String::from_utf8_lossy(input);
     let mut out: Vec<u8> = Vec::new();
     for line in text.lines() {
@@ -415,6 +422,12 @@ fn xxd_reverse_dump(input: &[u8]) -> Vec<u8> {
         };
         let hex_section = rest.find("  ").map_or(rest, |idx| &rest[..idx]);
         let bytes = xxd_reverse_plain(hex_section.as_bytes());
+        let end = offset.saturating_add(bytes.len());
+        if end > max_bytes {
+            return Err(BuiltinErr::msg(format!(
+                "xxd: reverse target offset {offset:#x} exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
         if offset > out.len() {
             out.resize(offset, 0);
         }
@@ -427,7 +440,7 @@ fn xxd_reverse_dump(input: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 pub(crate) async fn run_xxd(
@@ -487,9 +500,179 @@ pub(crate) async fn run_xxd(
         }
     }
 
-    // Read input bytes
+    let fmt_byte = |out: &mut String, b: u8| {
+        const HEX_LO: &[u8; 16] = b"0123456789abcdef";
+        const HEX_UP: &[u8; 16] = b"0123456789ABCDEF";
+        let tbl = if uppercase { HEX_UP } else { HEX_LO };
+        out.push(tbl[(b >> 4) as usize] as char);
+        out.push(tbl[(b & 0x0F) as usize] as char);
+    };
+
+    // Streaming fast path: `!reverse`, VFS file input, writing directly to stdout.
+    // Formats in 64 KiB aligned chunks so `xxd big.bin | head -n 5` uses < 128 KiB RAM
+    // instead of reading the entire file and allocating a 4x output String.
     let input_name = positional.first().map(|s| s.as_str()).unwrap_or("-");
+    let is_pipe_input = input_name == "-"
+        || resolve_path(&ctx.cwd, input_name)
+            .strip_prefix("/dev/fd/")
+            .is_some();
+    if !reverse && positional.get(1).is_none() && !is_pipe_input {
+        let full = resolve_path(&ctx.cwd, input_name);
+        let mut reader =
+            crate::builtins::VfsChunkReader::open_with_seek(ctx, &full, seek, max_len)
+                .map_err(|e| BuiltinErr::msg(format!("{input_name}: {}", e.message)))?;
+        let addr_base = reader.start_offset();
+        let line_cols = if plain {
+            cols.unwrap_or(30)
+        } else if c_include {
+            cols.unwrap_or(12)
+        } else if bits_mode {
+            cols.unwrap_or(6)
+        } else {
+            cols.unwrap_or(16)
+        };
+        let grp = group.unwrap_or(2);
+        let chunk_cap = if line_cols > 0 {
+            ((64 * 1024) / line_cols).max(1) * line_cols
+        } else {
+            64 * 1024
+        };
+        let mut read_buf = vec![0u8; chunk_cap];
+        let mut s = String::with_capacity(32 * 1024);
+        let mut written_bytes: u64 = 0;
+
+        let c_var_name = if c_include {
+            let var_name: String = input_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            s.push_str(&format!("unsigned char {var_name}[] = {{\n"));
+            Some(var_name)
+        } else {
+            None
+        };
+        let expected_total = reader.expected_total_bytes();
+        let mut plain_col_idx: usize = 0;
+        let mut carry: Vec<u8> = Vec::new();
+
+        loop {
+            if ctx.is_cancelled() || stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                return Ok(141);
+            }
+            let n = reader
+                .read_chunk(&mut read_buf)
+                .map_err(|e| BuiltinErr::msg(format!("{input_name}: {}", e.message)))?;
+            let eof = n == 0;
+            if n > 0 {
+                carry.extend_from_slice(&read_buf[..n]);
+            }
+            let process_len = if eof || line_cols == 0 {
+                carry.len()
+            } else {
+                (carry.len() / line_cols) * line_cols
+            };
+            let slice = &carry[..process_len];
+            if !slice.is_empty() {
+                if plain {
+                    for &b in slice {
+                        fmt_byte(&mut s, b);
+                        plain_col_idx += 1;
+                        if line_cols > 0 && plain_col_idx % line_cols == 0 {
+                            s.push('\n');
+                        }
+                    }
+                    written_bytes += slice.len() as u64;
+                } else if c_include {
+                    for chunk in slice.chunks(line_cols) {
+                        s.push_str("  ");
+                        for (bi, &b) in chunk.iter().enumerate() {
+                            if bi > 0 {
+                                s.push_str(", ");
+                            }
+                            s.push_str("0x");
+                            fmt_byte(&mut s, b);
+                        }
+                        written_bytes += chunk.len() as u64;
+                        if written_bytes < expected_total {
+                            s.push(',');
+                        }
+                        s.push('\n');
+                    }
+                } else if bits_mode {
+                    for chunk in slice.chunks(line_cols) {
+                        let addr = display_offset + addr_base + written_bytes;
+                        use std::fmt::Write as _;
+                        let _ = write!(s, "{addr:08x}: ");
+                        for j in 0..line_cols {
+                            if j > 0 {
+                                s.push(' ');
+                            }
+                            if j < chunk.len() {
+                                let _ = write!(s, "{:08b}", chunk[j]);
+                            } else {
+                                s.push_str("        ");
+                            }
+                        }
+                        s.push_str("  ");
+                        for &b in chunk {
+                            s.push(if (0x20..0x7F).contains(&b) { b as char } else { '.' });
+                        }
+                        s.push('\n');
+                        written_bytes += chunk.len() as u64;
+                    }
+                } else {
+                    for chunk in slice.chunks(line_cols) {
+                        let addr = display_offset + addr_base + written_bytes;
+                        use std::fmt::Write as _;
+                        let _ = write!(s, "{addr:08x}: ");
+                        for j in 0..line_cols {
+                            if j < chunk.len() {
+                                fmt_byte(&mut s, chunk[j]);
+                            } else {
+                                s.push_str("  ");
+                            }
+                            if grp > 0 && (j + 1) % grp == 0 {
+                                s.push(' ');
+                            }
+                        }
+                        s.push(' ');
+                        for &b in chunk {
+                            s.push(if (0x20..0x7F).contains(&b) { b as char } else { '.' });
+                        }
+                        s.push('\n');
+                        written_bytes += chunk.len() as u64;
+                    }
+                }
+                carry.drain(..process_len);
+            }
+            if s.len() >= 32 * 1024 {
+                if !stdout_pipe.write_all_async(s.as_bytes()).await {
+                    return Ok(141);
+                }
+                s.clear();
+            }
+            if eof {
+                if plain && written_bytes > 0 && (line_cols == 0 || plain_col_idx % line_cols != 0)
+                {
+                    s.push('\n');
+                }
+                if let Some(var_name) = c_var_name {
+                    s.push_str(&format!(
+                        "}};\nunsigned int {var_name}_len = {written_bytes};\n"
+                    ));
+                }
+                if !s.is_empty() && !stdout_pipe.write_all_async(s.as_bytes()).await {
+                    return Ok(141);
+                }
+                break;
+            }
+        }
+        return Ok(0);
+    }
+
+    // Read input bytes (use ranged VFS read when `!reverse` and `-l` is specified)
     let mut stdin_used = false;
+    let mut pre_sliced_start: Option<u64> = None;
     let raw_data = if let Some(b) = try_read_pipe_source(
         &ctx.cwd,
         input_name,
@@ -505,41 +688,55 @@ pub(crate) async fn run_xxd(
             return Err(format!("{input_name}: Bad file descriptor").into());
         }
         return Err(format!("{input_name}: No such file or directory").into());
+    } else if !reverse && let Some(limit) = max_len {
+        let full = resolve_path(&ctx.cwd, input_name);
+        let (off, bytes) = crate::lock_vfs(&ctx.vfs)
+            .and_then(|mut g| {
+                let off = if seek >= 0 {
+                    seek as u64
+                } else {
+                    let st = g.stat(&full)?;
+                    st.size.saturating_sub(seek.unsigned_abs())
+                };
+                let data = g.read_at(&full, off, limit)?;
+                Ok((off, data))
+            })
+            .map_err(|e| BuiltinErr::msg(format!("{input_name}: {}", e.message)))?;
+        pre_sliced_start = Some(off);
+        bytes
     } else {
         vfs_read_bytes(ctx, input_name)?
-    };
-
-    let fmt_byte = |b: u8| {
-        if uppercase {
-            format!("{b:02X}")
-        } else {
-            format!("{b:02x}")
-        }
     };
 
     let output_bytes: Vec<u8> = if reverse {
         if plain {
             xxd_reverse_plain(&raw_data)
         } else {
-            xxd_reverse_dump(&raw_data)
+            let max_rev = (ctx.memory_limit_bytes / 2).clamp(1024 * 1024, MAX_XXD_REVERSE_BYTES);
+            xxd_reverse_dump(&raw_data, max_rev)?
         }
     } else {
-        let start = if seek >= 0 {
-            (seek as usize).min(raw_data.len())
+        let (addr_base, slice): (u64, &[u8]) = if let Some(off) = pre_sliced_start {
+            (off, &raw_data[..])
         } else {
-            raw_data.len().saturating_sub((-seek) as usize)
+            let start = if seek >= 0 {
+                (seek as usize).min(raw_data.len())
+            } else {
+                let back = usize::try_from(seek.unsigned_abs()).unwrap_or(usize::MAX);
+                raw_data.len().saturating_sub(back)
+            };
+            let end = match max_len {
+                Some(l) => start.saturating_add(l).min(raw_data.len()),
+                None => raw_data.len(),
+            };
+            (start as u64, &raw_data[start..end])
         };
-        let end = match max_len {
-            Some(l) => (start + l).min(raw_data.len()),
-            None => raw_data.len(),
-        };
-        let slice = &raw_data[start..end];
         let mut s = String::new();
 
         if plain {
             let line_cols = cols.unwrap_or(30);
             for (idx, &b) in slice.iter().enumerate() {
-                s.push_str(&fmt_byte(b));
+                fmt_byte(&mut s, b);
                 if line_cols > 0 && (idx + 1) % line_cols == 0 {
                     s.push('\n');
                 }
@@ -565,7 +762,7 @@ pub(crate) async fn run_xxd(
                         s.push_str(", ");
                     }
                     s.push_str("0x");
-                    s.push_str(&fmt_byte(b));
+                    fmt_byte(&mut s, b);
                 }
                 if (ci + 1) * line_cols < slice.len() {
                     s.push(',');
@@ -579,7 +776,7 @@ pub(crate) async fn run_xxd(
         } else if bits_mode {
             let line_cols = cols.unwrap_or(6);
             for (ci, chunk) in slice.chunks(line_cols).enumerate() {
-                let addr = display_offset + (start + ci * line_cols) as u64;
+                let addr = display_offset + addr_base + (ci * line_cols) as u64;
                 s.push_str(&format!("{addr:08x}: "));
                 for j in 0..line_cols {
                     if j > 0 {
@@ -601,11 +798,11 @@ pub(crate) async fn run_xxd(
             let line_cols = cols.unwrap_or(16);
             let grp = group.unwrap_or(2);
             for (ci, chunk) in slice.chunks(line_cols).enumerate() {
-                let addr = display_offset + (start + ci * line_cols) as u64;
+                let addr = display_offset + addr_base + (ci * line_cols) as u64;
                 s.push_str(&format!("{addr:08x}: "));
                 for j in 0..line_cols {
                     if j < chunk.len() {
-                        s.push_str(&fmt_byte(chunk[j]));
+                        fmt_byte(&mut s, chunk[j]);
                     } else {
                         s.push_str("  ");
                     }
@@ -630,4 +827,17 @@ pub(crate) async fn run_xxd(
     }
 
     Ok(0)
+}
+
+#[cfg(test)]
+mod xxd_tests {
+    use super::*;
+
+    #[test]
+    fn xxd_reverse_dump_rejects_huge_offsets_without_panicking() {
+        assert!(xxd_reverse_dump(b"ffffffffffffffff: 41", MAX_XXD_REVERSE_BYTES).is_err());
+        assert!(xxd_reverse_dump(b"10000000: 41", MAX_XXD_REVERSE_BYTES).is_err());
+        let ok = xxd_reverse_dump(b"00000000: 4865 6c6c 6f  Hello\n", MAX_XXD_REVERSE_BYTES).unwrap();
+        assert_eq!(ok, b"Hello");
+    }
 }

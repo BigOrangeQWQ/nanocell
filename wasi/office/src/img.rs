@@ -1,9 +1,10 @@
-use std::io::{self, Cursor, Read};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use lexopt::prelude::*;
-use lopdf::{Document, Object, dictionary};
+use lopdf::{Document, Object, Stream, dictionary};
 use qrcode::QrCode;
 use qrcode::render::svg as qr_svg;
 use rxing::common::HybridBinarizer;
@@ -14,8 +15,9 @@ use rxing::{
 use serde::Serialize;
 
 use crate::util::{
-    add_flate_image_xobject, add_pdf_page, finalize_pdf_document, read_all_inputs,
-    read_input_bytes, write_bytes_output, write_json_output, write_text_output,
+    add_flate_image_xobject, add_pdf_page, finalize_pdf_document, finalize_pdf_to_path,
+    parse_jpeg_dimensions, read_input_bytes, write_bytes_output, write_json_output,
+    write_text_output,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,7 +59,7 @@ fn zbar_format_name(fmt: BarcodeFormat) -> String {
 pub fn decode_barcodes_from_bytes(bytes: &[u8]) -> Result<Vec<BarcodeResult>, String> {
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("failed to decode image for barcode scan: {e}"))?;
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     let mut pixels = Vec::with_capacity((w as usize).saturating_mul(h as usize));
     for px in rgba.pixels() {
@@ -70,6 +72,7 @@ pub fn decode_barcodes_from_bytes(bytes: &[u8]) -> Result<Vec<BarcodeResult>, St
         let bb = (b as u32 * alpha + 255 * inv) / 255;
         pixels.push((rr << 16) | (gg << 8) | bb);
     }
+    drop(rgba);
 
     let hints = DecodeHints {
         TryHarder: Some(true),
@@ -145,15 +148,67 @@ fn infer_output_format(path: &str) -> Result<ImageFormat, String> {
     }
 }
 
-pub fn inspect_image(bytes: &[u8]) -> Result<ImageInfo, String> {
-    let fmt = image::guess_format(bytes).map_err(|e| format!("unrecognized image format: {e}"))?;
-    let img = image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
-    let (w, h) = img.dimensions();
+fn is_compressed_wrapper(header: &[u8]) -> bool {
+    (header.len() >= 4 && header[..4] == [0x28, 0xB5, 0x2F, 0xFD])
+        || (header.len() >= 4 && &header[..3] == b"BZh" && (b'1'..=b'9').contains(&header[3]))
+        || (header.len() >= 3 && header[..3] == [0x1F, 0x8B, 0x08])
+}
+
+/// Inspect image metadata from a local file path using header-only decoding (no full-file read),
+/// falling back to `read_input_bytes` only for stdin (`"-"`) or transparently compressed wrappers.
+pub fn inspect_image_path(path: &str) -> Result<ImageInfo, String> {
+    if path == "-" {
+        return inspect_image(&read_input_bytes(path)?);
+    }
+    let file_len = fs::metadata(path)
+        .map_err(|e| format!("failed to read '{path}': {e}"))?
+        .len() as usize;
+    let file = fs::File::open(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    let mut buf_reader = BufReader::new(file);
+    let head = buf_reader
+        .fill_buf()
+        .map_err(|e| format!("failed to read '{path}': {e}"))?;
+    if is_compressed_wrapper(head) {
+        drop(buf_reader);
+        return inspect_image(&read_input_bytes(path)?);
+    }
+    let reader = image::ImageReader::new(buf_reader)
+        .with_guessed_format()
+        .map_err(|e| format!("unrecognized image format: {e}"))?;
+    let fmt = reader
+        .format()
+        .ok_or_else(|| "unrecognized image format".to_string())?;
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("failed to read image header: {e}"))?;
+    let (w, h) = image::ImageDecoder::dimensions(&decoder);
+    let color = image::ImageDecoder::color_type(&decoder);
     Ok(ImageInfo {
         format: format_name(fmt).to_string(),
         width: w,
         height: h,
-        color_type: format!("{:?}", img.color()),
+        color_type: format!("{color:?}"),
+        bytes: file_len,
+    })
+}
+
+pub fn inspect_image(bytes: &[u8]) -> Result<ImageInfo, String> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("unrecognized image format: {e}"))?;
+    let fmt = reader
+        .format()
+        .ok_or_else(|| "unrecognized image format".to_string())?;
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("failed to read image header: {e}"))?;
+    let (w, h) = image::ImageDecoder::dimensions(&decoder);
+    let color = image::ImageDecoder::color_type(&decoder);
+    Ok(ImageInfo {
+        format: format_name(fmt).to_string(),
+        width: w,
+        height: h,
+        color_type: format!("{color:?}"),
         bytes: bytes.len(),
     })
 }
@@ -282,6 +337,71 @@ pub fn generate_qr_png(content: &str, size: u32) -> Result<Vec<u8>, String> {
     encode_image(&dyn_img, ImageFormat::Png, 90)
 }
 
+fn append_image_page(
+    doc: &mut Document,
+    pages_id: lopdf::ObjectId,
+    img_bytes: Vec<u8>,
+) -> Result<Object, String> {
+    // Fast path: embed JPEG directly with /Filter /DCTDecode without decoding to RGB + Flate.
+    let (img_id, w, h) = if img_bytes.len() >= 4
+        && img_bytes[0] == 0xFF
+        && img_bytes[1] == 0xD8
+        && let Some((w, h, comps)) = parse_jpeg_dimensions(&img_bytes)
+        && w > 0
+        && h > 0
+        && matches!(comps, 1 | 3 | 4)
+    {
+        let cs = match comps {
+            1 => b"DeviceGray".to_vec(),
+            4 => b"DeviceCMYK".to_vec(),
+            _ => b"DeviceRGB".to_vec(),
+        };
+        let dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => w as i64,
+            "Height" => h as i64,
+            "ColorSpace" => Object::Name(cs),
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        };
+        let id = doc.add_object(Stream::new(dict, img_bytes));
+        (id, w, h)
+    } else {
+        let decoded = image::load_from_memory(&img_bytes)
+            .map_err(|e| format!("img2pdf: failed to decode image: {e}"))?;
+        drop(img_bytes);
+        let rgb = decoded.into_rgb8();
+        let (w, h) = rgb.dimensions();
+        let id = add_flate_image_xobject(doc, w, h, b"DeviceRGB", rgb.as_raw(), None)?;
+        (id, w, h)
+    };
+
+    // Fit image onto A4 (595x842 pt) or landscape A4 with 24pt margin
+    let (page_w, page_h) = if w > h { (842.0f32, 595.0f32) } else { (595.0f32, 842.0f32) };
+    let margin = 24.0f32;
+    let avail_w = page_w - 2.0 * margin;
+    let avail_h = page_h - 2.0 * margin;
+    let scale = (avail_w / (w.max(1) as f32)).min(avail_h / (h.max(1) as f32));
+    let draw_w = (w as f32) * scale;
+    let draw_h = (h as f32) * scale;
+    let ox = (page_w - draw_w) * 0.5;
+    let oy = (page_h - draw_h) * 0.5;
+
+    let ops = format!("q {draw_w:.2} 0 0 {draw_h:.2} {ox:.2} {oy:.2} cm /Im0 Do Q\n");
+    let resources = Object::Dictionary(dictionary! {
+        "XObject" => dictionary! { "Im0" => img_id },
+    });
+    Ok(add_pdf_page(
+        doc,
+        pages_id,
+        page_w as f64,
+        page_h as f64,
+        resources,
+        ops.into_bytes(),
+    ))
+}
+
 /// Combine one or more images (PNG/JPEG/WebP/BMP/GIF) into a multi-page PDF (one page per image).
 pub fn images_to_pdf_bytes(images: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if images.is_empty() {
@@ -292,38 +412,29 @@ pub fn images_to_pdf_bytes(images: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     let mut page_ids = Vec::with_capacity(images.len());
 
     for img_bytes in images {
-        let decoded = image::load_from_memory(img_bytes)
-            .map_err(|e| format!("img2pdf: failed to decode image: {e}"))?;
-        let rgb = decoded.to_rgb8();
-        let (w, h) = rgb.dimensions();
-        let img_id = add_flate_image_xobject(&mut doc, w, h, b"DeviceRGB", rgb.as_raw(), None)?;
-
-        // Fit image onto A4 (595x842 pt) or landscape A4 with 24pt margin
-        let (page_w, page_h) = if w > h { (842.0f32, 595.0f32) } else { (595.0f32, 842.0f32) };
-        let margin = 24.0f32;
-        let avail_w = page_w - 2.0 * margin;
-        let avail_h = page_h - 2.0 * margin;
-        let scale = (avail_w / (w.max(1) as f32)).min(avail_h / (h.max(1) as f32));
-        let draw_w = (w as f32) * scale;
-        let draw_h = (h as f32) * scale;
-        let ox = (page_w - draw_w) * 0.5;
-        let oy = (page_h - draw_h) * 0.5;
-
-        let ops = format!("q {draw_w:.2} 0 0 {draw_h:.2} {ox:.2} {oy:.2} cm /Im0 Do Q\n");
-        let resources = Object::Dictionary(dictionary! {
-            "XObject" => dictionary! { "Im0" => img_id },
-        });
-        page_ids.push(add_pdf_page(
-            &mut doc,
-            pages_id,
-            page_w as f64,
-            page_h as f64,
-            resources,
-            ops.into_bytes(),
-        ));
+        page_ids.push(append_image_page(&mut doc, pages_id, img_bytes.clone())?);
     }
 
     finalize_pdf_document(&mut doc, pages_id, page_ids, None, false, false)
+}
+
+/// Process image files one at a time into a multi-page PDF and stream directly to `output`.
+pub fn images_to_pdf_to_path(inputs: &[String], output: &str) -> Result<u32, String> {
+    if inputs.is_empty() {
+        return Err("img2pdf: at least one input image is required".to_string());
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut page_ids = Vec::with_capacity(inputs.len());
+
+    for path in inputs {
+        let img_bytes = read_input_bytes(path)?;
+        page_ids.push(append_image_page(&mut doc, pages_id, img_bytes)?);
+    }
+
+    let count = page_ids.len() as u32;
+    finalize_pdf_to_path(&mut doc, pages_id, page_ids, None, false, false, output)?;
+    Ok(count)
 }
 
 const HELP_TEXT: &str = "Usage: img <subcommand> [options]\n\n\
@@ -353,7 +464,7 @@ pub fn run_img(args: &[String]) -> Result<i32, String> {
                 pos path: req("missing input file"),
                 flag Long("json") => json,
             );
-            let info = inspect_image(&read_input_bytes(&path)?)?;
+            let info = inspect_image_path(&path)?;
             if json {
                 write_json_output(None, &info)?;
             } else {
@@ -427,8 +538,7 @@ pub fn run_img2pdf(args: &[String]) -> Result<i32, String> {
         pos inputs: multi("missing input files"),
         opt Short('o') | Long("output") => output: req("missing -o <output>"),
     );
-    let pdf = images_to_pdf_bytes(&read_all_inputs(&inputs)?)?;
-    write_bytes_output(Some(&output), &pdf)?;
+    images_to_pdf_to_path(&inputs, &output)?;
     Ok(0)
 }
 

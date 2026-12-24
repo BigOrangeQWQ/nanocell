@@ -96,8 +96,29 @@ pub fn parse_css_color(spec: &str) -> Result<Option<Color>, String> {
     Err(format!("unsupported color '{spec}' (use transparent, white, black, #RRGGBB, or rgb(r,g,b))"))
 }
 
+const MAX_FONT_DIR_DEPTH: usize = 16;
+
 fn load_fonts_from_path(db: &mut fontdb::Database, path: &Path) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("font path '{}': {e}", path.display()))?;
+    load_fonts_from_path_depth(db, path, 0)
+}
+
+fn load_fonts_from_path_depth(
+    db: &mut fontdb::Database,
+    path: &Path,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_FONT_DIR_DEPTH {
+        return Ok(());
+    }
+    let meta = if depth == 0 {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+    .map_err(|e| format!("font path '{}': {e}", path.display()))?;
+    if depth > 0 && meta.file_type().is_symlink() {
+        return Ok(());
+    }
     if meta.is_file() {
         let data = fs::read(path).map_err(|e| format!("read font '{}': {e}", path.display()))?;
         db.load_font_data(data);
@@ -107,8 +128,14 @@ fn load_fonts_from_path(db: &mut fontdb::Database, path: &Path) -> Result<(), St
         let entries = fs::read_dir(path).map_err(|e| format!("read font dir '{}': {e}", path.display()))?;
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
-                load_fonts_from_path(db, &p)?;
+            let Ok(child_meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if child_meta.is_dir() {
+                load_fonts_from_path_depth(db, &p, depth + 1)?;
             } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                 let lower = ext.to_ascii_lowercase();
                 if matches!(lower.as_str(), "ttf" | "otf" | "ttc" | "otc") {
@@ -128,8 +155,8 @@ pub fn build_fontdb(font_paths: &[String]) -> Result<Arc<fontdb::Database>, Stri
     for fp in font_paths {
         load_fonts_from_path(&mut db, Path::new(fp))?;
     }
-    db.load_font_data(dejavu::sans::regular().to_vec());
-    db.load_font_data(dejavu::sans_mono::regular().to_vec());
+    db.load_font_source(fontdb::Source::Binary(Arc::new(dejavu::sans::regular())));
+    db.load_font_source(fontdb::Source::Binary(Arc::new(dejavu::sans_mono::regular())));
     db.set_sans_serif_family("DejaVu Sans");
     db.set_serif_family("DejaVu Sans");
     db.set_monospace_family("DejaVu Sans Mono");
