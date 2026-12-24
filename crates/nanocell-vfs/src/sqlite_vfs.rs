@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ const DEFAULT_FILE_MODE: u32 = 0o644;
 const DEFAULT_DIR_MODE: u32 = 0o755;
 const DEFAULT_SYMLINK_MODE: u32 = 0o777;
 const MAX_SAFE_OFFSET: u64 = (1u64 << 53) - 1;
+const CACHE_UNKNOWN: u8 = 0;
+const CACHE_FALSE: u8 = 1;
+const CACHE_TRUE: u8 = 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct SqliteVfsOptions {
@@ -165,10 +169,16 @@ fn content_digest(node: &SnapshotNodeRecord) -> Option<String> {
 
 pub struct SqliteVfs {
     conn: Connection,
+    is_memory: bool,
     chunk_size: usize,
     quota: VfsQuota,
     open_inode_refs: HashMap<i64, usize>,
     tx_depth: usize,
+    /// Fast-path empty-state hints (used only when `is_memory == true`, where no external handle can mutate the DB).
+    non_root_nodes_cache: AtomicU8,
+    whiteouts_cache: AtomicU8,
+    /// Zero-SQL in-memory snapshots taken while an in-memory DB has no non-root nodes and no whiteouts.
+    empty_snapshots: HashMap<String, SnapshotInfo>,
 }
 
 impl SqliteVfs {
@@ -188,10 +198,14 @@ impl SqliteVfs {
 
         let mut vfs = Self {
             conn,
+            is_memory,
             chunk_size: DEFAULT_CHUNK_SIZE,
             quota: opts.quota,
             open_inode_refs: HashMap::new(),
             tx_depth: 0,
+            non_root_nodes_cache: AtomicU8::new(if is_memory { CACHE_FALSE } else { CACHE_UNKNOWN }),
+            whiteouts_cache: AtomicU8::new(if is_memory { CACHE_FALSE } else { CACHE_UNKNOWN }),
+            empty_snapshots: HashMap::new(),
         };
 
         if let Some(existing) = vfs.get_meta("chunk_size")? {
@@ -222,6 +236,43 @@ impl SqliteVfs {
 
     pub fn chunk_size(&self) -> usize {
         self.chunk_size
+    }
+
+    #[inline]
+    fn invalidate_nodes_cache(&self) {
+        self.non_root_nodes_cache
+            .store(CACHE_UNKNOWN, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn invalidate_whiteouts_cache(&self) {
+        self.whiteouts_cache.store(CACHE_UNKNOWN, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if any node other than the root directory (`/`) exists in this SQLite VFS.
+    /// Zero-SQL O(1) fast path for in-memory databases (e.g. `OverlayVfs` upper layers).
+    pub fn has_non_root_nodes(&self) -> VfsResult<bool> {
+        if self.is_memory {
+            match self.non_root_nodes_cache.load(Ordering::Relaxed) {
+                CACHE_FALSE => return Ok(false),
+                CACHE_TRUE => return Ok(true),
+                _ => {}
+            }
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM vfs_nodes WHERE ino != ?1 LIMIT 1")?;
+        let exists = stmt
+            .query_row(params![ROOT_INO], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some();
+        if self.is_memory {
+            self.non_root_nodes_cache.store(
+                if exists { CACHE_TRUE } else { CACHE_FALSE },
+                Ordering::Relaxed,
+            );
+        }
+        Ok(exists)
     }
 
     fn get_meta(&self, key: &str) -> VfsResult<Option<String>> {
@@ -519,6 +570,10 @@ impl SqliteVfs {
             now,
             rev
         ])?;
+        if self.is_memory {
+            self.non_root_nodes_cache
+                .store(CACHE_TRUE, Ordering::Relaxed);
+        }
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -538,6 +593,7 @@ impl SqliteVfs {
                     .conn
                     .prepare_cached("DELETE FROM vfs_nodes WHERE ino = ?1")?;
                 stmt.execute(params![ino])?;
+                self.invalidate_nodes_cache();
             }
             return Ok(());
         }
@@ -547,6 +603,7 @@ impl SqliteVfs {
                 .conn
                 .prepare_cached("DELETE FROM vfs_nodes WHERE ino = ?1")?;
             stmt.execute(params![ino])?;
+            self.invalidate_nodes_cache();
         } else {
             let mut stmt = self
                 .conn
@@ -828,6 +885,12 @@ impl SqliteVfs {
     }
 
     fn load_snapshot_payload(&self, snapshot_id: &str) -> VfsResult<SnapshotPayload> {
+        if self.empty_snapshots.contains_key(snapshot_id) {
+            return Ok(SnapshotPayload {
+                nodes: BTreeMap::new(),
+                whiteouts: Vec::new(),
+            });
+        }
         let mut stmt = self
             .conn
             .prepare_cached("SELECT tree_json FROM vfs_snapshots WHERE id = ?1")?;
@@ -865,6 +928,9 @@ impl SqliteVfs {
              ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, rev = excluded.rev, created_at = excluded.created_at",
         )?;
         stmt.execute(params![norm, kind.as_str(), rev, now])?;
+        if self.is_memory {
+            self.whiteouts_cache.store(CACHE_TRUE, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -874,6 +940,7 @@ impl SqliteVfs {
             .conn
             .prepare_cached("DELETE FROM vfs_whiteouts WHERE path = ?1")?;
         stmt.execute(params![norm])?;
+        self.invalidate_whiteouts_cache();
         Ok(())
     }
 
@@ -881,6 +948,9 @@ impl SqliteVfs {
         let norm = normalize_path(prefix)?;
         if norm == "/" {
             self.conn.execute("DELETE FROM vfs_whiteouts", [])?;
+            if self.is_memory {
+                self.whiteouts_cache.store(CACHE_FALSE, Ordering::Relaxed);
+            }
             return Ok(());
         }
         let like_pattern = format!("{norm}/%");
@@ -888,10 +958,14 @@ impl SqliteVfs {
             .conn
             .prepare_cached("DELETE FROM vfs_whiteouts WHERE path = ?1 OR path LIKE ?2")?;
         stmt.execute(params![norm, like_pattern])?;
+        self.invalidate_whiteouts_cache();
         Ok(())
     }
 
     pub fn get_whiteout(&self, path: &str) -> VfsResult<Option<WhiteoutEntry>> {
+        if !self.has_whiteouts()? {
+            return Ok(None);
+        }
         let norm = normalize_path(path)?;
         let mut stmt = self.conn.prepare_cached(
             "SELECT path, kind, rev, created_at FROM vfs_whiteouts WHERE path = ?1",
@@ -908,6 +982,52 @@ impl SqliteVfs {
             })
             .optional()?;
         Ok(row)
+    }
+
+    pub fn has_whiteouts(&self) -> VfsResult<bool> {
+        if self.is_memory {
+            match self.whiteouts_cache.load(Ordering::Relaxed) {
+                CACHE_FALSE => return Ok(false),
+                CACHE_TRUE => return Ok(true),
+                _ => {}
+            }
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM vfs_whiteouts LIMIT 1")?;
+        let exists = stmt.query_row([], |r| r.get::<_, i64>(0)).optional()?.is_some();
+        if self.is_memory {
+            self.whiteouts_cache.store(
+                if exists { CACHE_TRUE } else { CACHE_FALSE },
+                Ordering::Relaxed,
+            );
+        }
+        Ok(exists)
+    }
+
+    /// Return the direct child names under `dir_path` that have a `Whiteout` tombstone.
+    pub fn list_child_whiteout_names(&self, dir_path: &str) -> VfsResult<HashSet<String>> {
+        let norm = normalize_path(dir_path)?;
+        let (like_pattern, prefix_len) = if norm == "/" {
+            ("/%".to_string(), 1usize)
+        } else {
+            (format!("{norm}/%"), norm.len() + 1)
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT path FROM vfs_whiteouts WHERE kind = 'whiteout' AND path LIKE ?1",
+        )?;
+        let mut names = HashSet::new();
+        let rows = stmt.query_map(params![like_pattern], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let p = row?;
+            if let Some(rest) = p.get(prefix_len..)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                names.insert(rest.to_string());
+            }
+        }
+        Ok(names)
     }
 
     pub fn list_whiteouts(&self) -> VfsResult<Vec<WhiteoutEntry>> {
@@ -1682,10 +1802,25 @@ impl Vfs for SqliteVfs {
                 "ROLLBACK TO SAVEPOINT vfs_sp_{depth}; RELEASE SAVEPOINT vfs_sp_{depth}"
             ))?;
         }
+        self.invalidate_nodes_cache();
+        self.invalidate_whiteouts_cache();
         Ok(())
     }
 
     fn snapshot(&mut self, name: Option<&str>) -> VfsResult<SnapshotInfo> {
+        if self.is_memory && !self.has_non_root_nodes()? && !self.has_whiteouts()? {
+            let id = Uuid::new_v4().to_string();
+            let rev = self.get_rev()?;
+            let info = SnapshotInfo {
+                id: id.clone(),
+                name: name.map(|s| s.to_string()),
+                rev,
+                created_at: now_ms(),
+                node_count: 0,
+            };
+            self.empty_snapshots.insert(id, info.clone());
+            return Ok(info);
+        }
         run_transaction(self, |this| {
             let id = Uuid::new_v4().to_string();
             let rev = this.get_rev()?;
@@ -1719,7 +1854,7 @@ impl Vfs for SqliteVfs {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, rev, created_at, node_count FROM vfs_snapshots ORDER BY created_at ASC, rev ASC",
         )?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], |r| {
                 Ok(SnapshotInfo {
                     id: r.get(0)?,
@@ -1730,10 +1865,21 @@ impl Vfs for SqliteVfs {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        if !self.empty_snapshots.is_empty() {
+            rows.extend(self.empty_snapshots.values().cloned());
+            rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.rev.cmp(&b.rev)));
+        }
         Ok(rows)
     }
 
     fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        if self.is_memory
+            && self.empty_snapshots.contains_key(snapshot_id)
+            && !self.has_non_root_nodes()?
+            && !self.has_whiteouts()?
+        {
+            return Ok(());
+        }
         run_transaction(self, |this| {
             let payload = this.load_snapshot_payload(snapshot_id)?;
             let now = now_ms();
@@ -1825,6 +1971,8 @@ impl Vfs for SqliteVfs {
                     ins_w.execute(params![w.path, w.kind.as_str(), rev, now])?;
                 }
             }
+            this.invalidate_nodes_cache();
+            this.invalidate_whiteouts_cache();
             Ok(())
         })
     }
@@ -1896,6 +2044,9 @@ impl Vfs for SqliteVfs {
     }
 
     fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        if self.empty_snapshots.remove(snapshot_id).is_some() {
+            return Ok(());
+        }
         let changes = self
             .conn
             .execute("DELETE FROM vfs_snapshots WHERE id = ?1", params![snapshot_id])?;
@@ -2019,6 +2170,7 @@ impl Vfs for SqliteVfs {
                     let _ = self
                         .conn
                         .execute("DELETE FROM vfs_nodes WHERE ino = ?1", params![ino]);
+                    self.invalidate_nodes_cache();
                 }
             }
         } else {

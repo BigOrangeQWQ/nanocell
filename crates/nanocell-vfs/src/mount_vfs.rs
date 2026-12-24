@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::memory_vfs::MemoryVfs;
 use crate::path::{
-    is_host_namespace_path, is_subpath_or_equal, join_path, normalize_path,
+    is_host_namespace_path, is_normalized_subpath_or_equal, join_path, normalize_path,
     resolve_symlink_target, split_path,
 };
 use crate::policy_vfs::{FsAccessLevel, PolicyVfs, PolicyVfsOptions};
@@ -225,7 +225,7 @@ impl MountVfs {
 
     fn route_direct_idx(&self, norm_path: &str) -> VfsResult<(usize, String)> {
         for (idx, entry) in self.mounts.iter().enumerate() {
-            if is_subpath_or_equal(norm_path, &entry.mount_point)? {
+            if is_normalized_subpath_or_equal(norm_path, &entry.mount_point) {
                 let inner_path = if entry.mount_point == "/" {
                     norm_path.to_string()
                 } else if norm_path == entry.mount_point {
@@ -248,7 +248,7 @@ impl MountVfs {
         for m in &self.mounts {
             if m.mount_point != "/"
                 && m.mount_point != norm_path
-                && is_subpath_or_equal(&m.mount_point, norm_path)?
+                && is_normalized_subpath_or_equal(&m.mount_point, norm_path)
             {
                 return Ok(true);
             }
@@ -330,7 +330,7 @@ impl MountVfs {
             if entry.mount_point == "/" || entry.mount_point == norm_dir {
                 continue;
             }
-            if !is_subpath_or_equal(&entry.mount_point, norm_dir)? {
+            if !is_normalized_subpath_or_equal(&entry.mount_point, norm_dir) {
                 continue;
             }
             let rel = if norm_dir == "/" {

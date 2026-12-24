@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::path::{
-    is_subpath_or_equal, join_path, normalize_path, resolve_symlink_target, split_path,
+    is_normalized_subpath_or_equal, join_path, normalize_path, resolve_symlink_target, split_path,
 };
 use crate::types::{
     DiffEntry, FileType, GcResult, MkdirOptions, RmOptions, SnapshotInfo, Vfs, VfsChange,
@@ -98,7 +98,7 @@ impl CompiledFsPolicy {
 
     pub fn resolve_access(&self, norm_path: &str) -> VfsResult<FsAccessLevel> {
         for rule in &self.rules {
-            if is_subpath_or_equal(norm_path, &rule.prefix)? {
+            if is_normalized_subpath_or_equal(norm_path, &rule.prefix) {
                 return Ok(rule.access);
             }
         }
@@ -107,7 +107,7 @@ impl CompiledFsPolicy {
 
     pub fn resolve_explicit_access(&self, norm_path: &str) -> VfsResult<Option<FsAccessLevel>> {
         for rule in &self.rules {
-            if is_subpath_or_equal(norm_path, &rule.prefix)? {
+            if is_normalized_subpath_or_equal(norm_path, &rule.prefix) {
                 return Ok(Some(rule.access));
             }
         }
