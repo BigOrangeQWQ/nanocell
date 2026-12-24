@@ -552,48 +552,186 @@ fn split_next_sql_stmt(sql: &str) -> (&str, &str) {
     (stmt, tail)
 }
 
-fn is_only_sql_ws_or_comments(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 >= bytes.len() {
-                return false; // unclosed block comment
-            }
-            i += 2;
-        } else {
-            return false;
-        }
-    }
-    true
+/// Incremental O(B) SQL statement completeness scanner fed line-by-line by
+/// `execute_script_lines`, eliminating O(L * B) full-buffer rescanning on multi-line statements.
+#[derive(Default)]
+struct SqlStmtScanner {
+    in_single: bool,
+    in_double: bool,
+    in_backtick: bool,
+    in_bracket: bool,
+    in_block_comment: bool,
+    leading_words: Vec<String>,
+    is_trigger: bool,
+    seen_begin: bool,
+    block_depth: usize,
+    saw_complete_stmt: bool,
+    has_pending_tokens: bool,
 }
 
-/// Returns `true` when `sql_buf` contains at least one complete `;`-terminated statement
-/// and only whitespace/comments after the final terminating `;`.
-fn sql_buf_has_only_complete_stmts(sql_buf: &str) -> bool {
-    let mut rest = sql_buf;
-    let mut saw_stmt = false;
-    loop {
-        if is_only_sql_ws_or_comments(rest) {
-            return saw_stmt;
+impl SqlStmtScanner {
+    fn reset(&mut self) {
+        self.in_single = false;
+        self.in_double = false;
+        self.in_backtick = false;
+        self.in_bracket = false;
+        self.in_block_comment = false;
+        self.leading_words.clear();
+        self.is_trigger = false;
+        self.seen_begin = false;
+        self.block_depth = 0;
+        self.saw_complete_stmt = false;
+        self.has_pending_tokens = false;
+    }
+
+    #[inline]
+    fn is_only_ws_or_comments(&self) -> bool {
+        !self.saw_complete_stmt && !self.has_pending_tokens && !self.in_block_comment
+    }
+
+    #[inline]
+    fn has_only_complete_stmts(&self) -> bool {
+        self.saw_complete_stmt && !self.has_pending_tokens && !self.in_block_comment
+    }
+
+    fn feed_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if self.in_block_comment {
+                if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    self.in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if self.in_single {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    self.in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if self.in_double {
+                if b == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    self.in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if self.in_backtick {
+                if b == b'`' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    self.in_backtick = false;
+                }
+                i += 1;
+                continue;
+            }
+            if self.in_bracket {
+                if b == b']' {
+                    self.in_bracket = false;
+                }
+                i += 1;
+                continue;
+            }
+
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                // Rest of this line is a line comment.
+                break;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                self.in_block_comment = true;
+                i += 2;
+                continue;
+            }
+
+            self.has_pending_tokens = true;
+            if b == b'\'' {
+                self.in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                self.in_double = true;
+                i += 1;
+                continue;
+            }
+            if b == b'`' {
+                self.in_backtick = true;
+                i += 1;
+                continue;
+            }
+            if b == b'[' {
+                self.in_bracket = true;
+                i += 1;
+                continue;
+            }
+
+            if is_sql_ident_byte(b) {
+                let start = i;
+                while i < bytes.len() && is_sql_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                if self.leading_words.len() < 3 {
+                    self.leading_words.push(word.to_string());
+                    if self.leading_words.len() == 2
+                        && self.leading_words[0].eq_ignore_ascii_case("CREATE")
+                        && self.leading_words[1].eq_ignore_ascii_case("TRIGGER")
+                    {
+                        self.is_trigger = true;
+                    } else if self.leading_words.len() == 3
+                        && self.leading_words[0].eq_ignore_ascii_case("CREATE")
+                        && (self.leading_words[1].eq_ignore_ascii_case("TEMP")
+                            || self.leading_words[1].eq_ignore_ascii_case("TEMPORARY"))
+                        && self.leading_words[2].eq_ignore_ascii_case("TRIGGER")
+                    {
+                        self.is_trigger = true;
+                    }
+                }
+                if self.is_trigger {
+                    if word.eq_ignore_ascii_case("BEGIN") {
+                        self.seen_begin = true;
+                        self.block_depth += 1;
+                    } else if self.seen_begin && word.eq_ignore_ascii_case("CASE") {
+                        self.block_depth += 1;
+                    } else if self.seen_begin && word.eq_ignore_ascii_case("END") {
+                        self.block_depth = self.block_depth.saturating_sub(1);
+                    }
+                }
+                continue;
+            }
+
+            if b == b';' {
+                if !self.is_trigger || (self.seen_begin && self.block_depth == 0) {
+                    self.saw_complete_stmt = true;
+                    self.has_pending_tokens = false;
+                    self.leading_words.clear();
+                    self.is_trigger = false;
+                    self.seen_begin = false;
+                    self.block_depth = 0;
+                }
+            }
+            i += 1;
         }
-        let (_, tail, complete) = split_next_sql_stmt_inner(rest);
-        if !complete {
-            return false;
-        }
-        saw_stmt = true;
-        rest = tail;
     }
 }
 
@@ -683,10 +821,6 @@ fn run_dot_command(
                 OutputMode::Csv => ',',
                 _ => opts.separator.chars().next().unwrap_or(','),
             };
-            let rows = parse_csv_rows(clean, delim);
-            if rows.is_empty() {
-                return Ok(false);
-            }
             let table_exists: bool = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -695,52 +829,128 @@ fn run_dot_command(
                 )
                 .unwrap_or(0)
                 > 0;
-            let (col_count, data_rows): (usize, &[Vec<String>]) = if !table_exists {
-                let hdr = &rows[0];
-                let cols_ddl: Vec<String> = hdr
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, c)| {
-                        let cname = if c.trim().is_empty() {
-                            format!("col{}", idx + 1)
-                        } else {
-                            c.trim().to_string()
-                        };
-                        format!("{} TEXT", quote_ident(&cname))
-                    })
-                    .collect();
-                let ddl = format!(
-                    "CREATE TABLE {} ({})",
-                    quote_ident(table_name),
-                    cols_ddl.join(", ")
-                );
-                conn.execute(&ddl, []).map_err(|e| e.to_string())?;
-                (hdr.len(), &rows[1..])
-            } else {
-                (rows[0].len(), &rows[..])
-            };
-            let placeholders: Vec<&str> = (0..col_count).map(|_| "?").collect();
-            let ins_sql = format!(
-                "INSERT INTO {} VALUES ({})",
-                quote_ident(table_name),
-                placeholders.join(", ")
-            );
-            conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-            {
-                let mut stmt = conn.prepare(&ins_sql).map_err(|e| e.to_string())?;
-                for r in data_rows {
-                    if r.len() == 1 && r[0].is_empty() && col_count > 1 {
+
+            if delim.is_ascii() {
+                // Streaming CSV import: reads one `StringRecord` at a time into SQLite instead of
+                // materializing the entire CSV into `Vec<Vec<String>>` (3x -> 1x RAM).
+                let mut reader = csv::ReaderBuilder::new()
+                    .has_headers(false)
+                    .flexible(true)
+                    .delimiter(delim as u8)
+                    .from_reader(clean.as_bytes());
+                let mut rec = csv::StringRecord::new();
+                let mut first_row: Option<Vec<String>> = None;
+                while reader.read_record(&mut rec).unwrap_or(false) {
+                    if rec.len() == 1 && rec.get(0).is_some_and(str::is_empty) {
                         continue;
                     }
-                    let mut vals: Vec<&str> = Vec::with_capacity(col_count);
-                    for ci in 0..col_count {
-                        vals.push(r.get(ci).map(|s| s.as_str()).unwrap_or(""));
-                    }
-                    stmt.execute(rusqlite::params_from_iter(vals))
-                        .map_err(|e| e.to_string())?;
+                    first_row = Some(rec.iter().map(str::to_string).collect());
+                    break;
                 }
+                let Some(first) = first_row else {
+                    return Ok(false);
+                };
+                let (col_count, insert_first) = if !table_exists {
+                    let cols_ddl: Vec<String> = first
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, c)| {
+                            let cname = if c.trim().is_empty() {
+                                format!("col{}", idx + 1)
+                            } else {
+                                c.trim().to_string()
+                            };
+                            format!("{} TEXT", quote_ident(&cname))
+                        })
+                        .collect();
+                    let ddl = format!(
+                        "CREATE TABLE {} ({})",
+                        quote_ident(table_name),
+                        cols_ddl.join(", ")
+                    );
+                    conn.execute(&ddl, []).map_err(|e| e.to_string())?;
+                    (first.len(), false)
+                } else {
+                    (first.len(), true)
+                };
+                let placeholders: Vec<&str> = (0..col_count).map(|_| "?").collect();
+                let ins_sql = format!(
+                    "INSERT INTO {} VALUES ({})",
+                    quote_ident(table_name),
+                    placeholders.join(", ")
+                );
+                conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+                {
+                    let mut stmt = conn.prepare(&ins_sql).map_err(|e| e.to_string())?;
+                    if insert_first {
+                        stmt.execute(rusqlite::params_from_iter(
+                            (0..col_count).map(|ci| first.get(ci).map(String::as_str).unwrap_or("")),
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    }
+                    while reader.read_record(&mut rec).unwrap_or(false) {
+                        if rec.len() == 1 && rec.get(0).is_some_and(str::is_empty) && col_count > 1 {
+                            continue;
+                        }
+                        stmt.execute(rusqlite::params_from_iter(
+                            (0..col_count).map(|ci| rec.get(ci).unwrap_or("")),
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+                conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            } else {
+                let rows = parse_csv_rows(clean, delim);
+                if rows.is_empty() {
+                    return Ok(false);
+                }
+                let (col_count, data_rows): (usize, &[Vec<String>]) = if !table_exists {
+                    let hdr = &rows[0];
+                    let cols_ddl: Vec<String> = hdr
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, c)| {
+                            let cname = if c.trim().is_empty() {
+                                format!("col{}", idx + 1)
+                            } else {
+                                c.trim().to_string()
+                            };
+                            format!("{} TEXT", quote_ident(&cname))
+                        })
+                        .collect();
+                    let ddl = format!(
+                        "CREATE TABLE {} ({})",
+                        quote_ident(table_name),
+                        cols_ddl.join(", ")
+                    );
+                    conn.execute(&ddl, []).map_err(|e| e.to_string())?;
+                    (hdr.len(), &rows[1..])
+                } else {
+                    (rows[0].len(), &rows[..])
+                };
+                let placeholders: Vec<&str> = (0..col_count).map(|_| "?").collect();
+                let ins_sql = format!(
+                    "INSERT INTO {} VALUES ({})",
+                    quote_ident(table_name),
+                    placeholders.join(", ")
+                );
+                conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+                {
+                    let mut stmt = conn.prepare(&ins_sql).map_err(|e| e.to_string())?;
+                    for r in data_rows {
+                        if r.len() == 1 && r[0].is_empty() && col_count > 1 {
+                            continue;
+                        }
+                        let mut vals: Vec<&str> = Vec::with_capacity(col_count);
+                        for ci in 0..col_count {
+                            vals.push(r.get(ci).map(|s| s.as_str()).unwrap_or(""));
+                        }
+                        stmt.execute(rusqlite::params_from_iter(vals))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
             }
-            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
             *modified = true;
         }
         ".read" => {
@@ -795,15 +1005,17 @@ fn execute_script_lines(
     depth: usize,
 ) -> Result<(), String> {
     let mut sql_buf = String::new();
+    let mut scanner = SqlStmtScanner::default();
     for raw_line in script.lines() {
         if ctx.is_cancelled() {
             return Err("interrupted".to_string());
         }
         let trimmed = raw_line.trim();
         if trimmed.starts_with('.')
-            && (is_only_sql_ws_or_comments(&sql_buf) || sql_buf_has_only_complete_stmts(&sql_buf))
+            && (scanner.is_only_ws_or_comments() || scanner.has_only_complete_stmts())
         {
             flush_sql_buf(ctx, conn, &mut sql_buf, opts, out, modified)?;
+            scanner.reset();
             if run_dot_command(ctx, conn, trimmed, opts, out, modified, depth)? {
                 return Ok(());
             }
@@ -811,8 +1023,10 @@ fn execute_script_lines(
         }
         sql_buf.push_str(raw_line);
         sql_buf.push('\n');
-        if sql_buf_has_only_complete_stmts(&sql_buf) {
+        scanner.feed_line(raw_line);
+        if scanner.has_only_complete_stmts() {
             flush_sql_buf(ctx, conn, &mut sql_buf, opts, out, modified)?;
+            scanner.reset();
         }
     }
     flush_sql_buf(ctx, conn, &mut sql_buf, opts, out, modified)?;
@@ -980,7 +1194,10 @@ pub(crate) async fn run_sqlite3(
     let (out, exec_err) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), BuiltinErr> {
         let mut opts = opts;
         let mut temp_guard: Option<TempDbGuard> = None;
-        let mut initial_bytes: Option<Vec<u8>> = None;
+        // Keep only a 32-byte SHA-256 baseline + initial `(len, mtime)` instead of retaining
+        // `initial_bytes: Vec<u8>` (1x instead of 2x DB RAM during query execution).
+        let mut initial_digest: Option<[u8; 32]> = None;
+        let mut initial_meta: Option<(u64, Option<std::time::SystemTime>)> = None;
         let mut db_existed = false;
 
         let conn = if let Some(ref vfs_path) = vfs_db_path {
@@ -999,7 +1216,15 @@ pub(crate) async fn run_sqlite3(
                 let bytes =
                     read_res.map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
                 let g = create_private_temp_db(Some(&bytes))?;
-                initial_bytes = Some(bytes);
+                if !opts.readonly {
+                    use sha2::{Digest, Sha256};
+                    let hash: [u8; 32] = Sha256::digest(&bytes).into();
+                    initial_digest = Some(hash);
+                    if let Ok(m) = std::fs::metadata(&g.path) {
+                        initial_meta = Some((m.len(), m.modified().ok()));
+                    }
+                }
+                drop(bytes);
                 g
             } else if opts.readonly {
                 return Err(format!("{db_arg}: No such file or directory").into());
@@ -1075,35 +1300,45 @@ pub(crate) async fn run_sqlite3(
             && let (Some(vfs_path), Some(guard)) = (vfs_db_path, temp_guard)
         {
             if !opts.readonly && guard.path.exists() {
-                let final_bytes = std::fs::read(&guard.path)
-                    .map_err(|e| BuiltinErr::msg(format!("temp db read failed: {e}")))?;
-                let changed = modified
-                    || !db_existed
-                    || initial_bytes.as_deref() != Some(final_bytes.as_slice());
-                if changed {
-                    let parent = dirname(&vfs_path).unwrap_or_else(|_| "/".to_string());
-                    let mut vfs = crate::lock_vfs(&ctx_owned.vfs)
-                        .map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
-                    if parent != "/" {
-                        let _ = vfs.mkdir(
-                            &parent,
-                            MkdirOptions {
+                let stat_unchanged = !modified
+                    && db_existed
+                    && initial_meta.is_some()
+                    && std::fs::metadata(&guard.path).ok().is_some_and(|m| {
+                        initial_meta == Some((m.len(), m.modified().ok()))
+                    });
+                if !stat_unchanged {
+                    let final_bytes = std::fs::read(&guard.path)
+                        .map_err(|e| BuiltinErr::msg(format!("temp db read failed: {e}")))?;
+                    let changed = modified || !db_existed || {
+                        use sha2::{Digest, Sha256};
+                        let final_digest: [u8; 32] = Sha256::digest(&final_bytes).into();
+                        initial_digest != Some(final_digest)
+                    };
+                    if changed {
+                        let parent = dirname(&vfs_path).unwrap_or_else(|_| "/".to_string());
+                        let mut vfs = crate::lock_vfs(&ctx_owned.vfs)
+                            .map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
+                        if parent != "/" {
+                            let _ = vfs.mkdir(
+                                &parent,
+                                MkdirOptions {
+                                    recursive: true,
+                                    mode: None,
+                                },
+                            );
+                        }
+                        vfs.write_file(
+                            &vfs_path,
+                            &final_bytes,
+                            WriteFileOptions {
                                 recursive: true,
                                 mode: None,
                             },
-                        );
+                        )
+                        .map_err(|e| {
+                            BuiltinErr::msg(format!("failed to save '{db_arg}': {}", e.message))
+                        })?;
                     }
-                    vfs.write_file(
-                        &vfs_path,
-                        &final_bytes,
-                        WriteFileOptions {
-                            recursive: true,
-                            mode: None,
-                        },
-                    )
-                    .map_err(|e| {
-                        BuiltinErr::msg(format!("failed to save '{db_arg}': {}", e.message))
-                    })?;
                 }
             }
             drop(guard);
@@ -1270,5 +1505,37 @@ SELECT msg FROM log ORDER BY rowid;
             let mode = std::fs::metadata(&guard.path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn incremental_sql_stmt_scanner_handles_large_multiline_and_triggers_in_linear_time() {
+        let mut scanner = SqlStmtScanner::default();
+        scanner.feed_line("-- leading comment");
+        assert!(scanner.is_only_ws_or_comments());
+        scanner.feed_line("/* multi-line");
+        assert!(!scanner.is_only_ws_or_comments());
+        assert!(!scanner.has_only_complete_stmts());
+        scanner.feed_line("   block comment */");
+        assert!(scanner.is_only_ws_or_comments());
+
+        scanner.feed_line("INSERT INTO t VALUES");
+        for i in 0..5_000 {
+            let line = if i + 1 == 5_000 {
+                format!("({i});")
+            } else {
+                format!("({i}),")
+            };
+            scanner.feed_line(&line);
+            assert_eq!(scanner.has_only_complete_stmts(), i + 1 == 5_000);
+        }
+        scanner.reset();
+
+        // Trigger with nested CASE ... END; and string containing `.dot`
+        scanner.feed_line("CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN");
+        assert!(!scanner.has_only_complete_stmts());
+        scanner.feed_line("  INSERT INTO log VALUES (CASE WHEN NEW.v > 0 THEN '.dot' ELSE 'x' END);");
+        assert!(!scanner.has_only_complete_stmts());
+        scanner.feed_line("END;");
+        assert!(scanner.has_only_complete_stmts());
     }
 }

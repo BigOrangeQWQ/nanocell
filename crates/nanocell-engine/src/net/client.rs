@@ -5,13 +5,11 @@
 //! IPv6 SSRF protection, proxy tunneling, and [`NetworkBlockTracker`] telemetry as WASI HTTP.
 
 use std::fmt;
-use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
@@ -174,52 +172,286 @@ fn parse_http_url(raw: &str) -> Result<Url, HttpClientError> {
     Ok(url)
 }
 
-fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, HttpClientError> {
-    let mut out = Vec::new();
-    reader
-        .take((limit + 1) as u64)
-        .read_to_end(&mut out)
-        .map_err(|e| {
-            HttpClientError::new(
-                HttpErrorKind::Protocol,
-                format!("Failed to decompress HTTP response body: {e}"),
-            )
-        })?;
-    if out.len() > limit {
-        return Err(HttpClientError::new(
-            HttpErrorKind::BodyTooLarge,
-            format!("Decompressed HTTP response body exceeded limit of {limit} bytes"),
-        ));
-    }
-    Ok(out)
+/// Bounded `io::Write` sink used by streaming HTTP decompressors so decompression bombs
+/// abort mid-download on the exact frame that exceeds `max_body` with 1x peak RAM.
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
 }
 
+impl BoundedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("decompressed body exceeded limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum StreamingBodyCollector {
+    Raw {
+        buf: Vec<u8>,
+        limit: usize,
+    },
+    Gzip {
+        decoder: flate2::write::GzDecoder<BoundedVecWriter>,
+        limit: usize,
+        saw_any: bool,
+    },
+    /// For `Content-Encoding: deflate`, peek the first bytes to choose zlib vs raw deflate.
+    DeflateInit {
+        probe: Vec<u8>,
+        limit: usize,
+    },
+    Zlib {
+        decoder: flate2::write::ZlibDecoder<BoundedVecWriter>,
+        limit: usize,
+    },
+    RawDeflate {
+        decoder: flate2::write::DeflateDecoder<BoundedVecWriter>,
+        limit: usize,
+    },
+}
+
+impl StreamingBodyCollector {
+    fn new(encoding: Option<&str>, decompress: bool, limit: usize) -> Self {
+        if !decompress {
+            return Self::Raw {
+                buf: Vec::new(),
+                limit,
+            };
+        }
+        let enc = encoding
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if enc == "gzip" || enc == "x-gzip" {
+            Self::Gzip {
+                decoder: flate2::write::GzDecoder::new(BoundedVecWriter::new(limit)),
+                limit,
+                saw_any: false,
+            }
+        } else if enc == "deflate" {
+            Self::DeflateInit {
+                probe: Vec::new(),
+                limit,
+            }
+        } else {
+            Self::Raw {
+                buf: Vec::new(),
+                limit,
+            }
+        }
+    }
+
+    fn map_io_err(exceeded: bool, limit: usize, err: std::io::Error) -> HttpClientError {
+        if exceeded {
+            HttpClientError::new(
+                HttpErrorKind::BodyTooLarge,
+                format!("Decompressed HTTP response body exceeded limit of {limit} bytes"),
+            )
+        } else {
+            HttpClientError::new(
+                HttpErrorKind::Protocol,
+                format!("Failed to decompress HTTP response body: {err}"),
+            )
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8], url_str: &str) -> Result<(), HttpClientError> {
+        use std::io::Write as _;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Raw { buf, limit } => {
+                if buf.len().saturating_add(chunk.len()) > *limit {
+                    return Err(HttpClientError::new(
+                        HttpErrorKind::BodyTooLarge,
+                        format!(
+                            "HTTP response body from '{url_str}' exceeded limit of {limit} bytes"
+                        ),
+                    ));
+                }
+                buf.extend_from_slice(chunk);
+                Ok(())
+            }
+            Self::Gzip {
+                decoder,
+                limit,
+                saw_any,
+            } => {
+                *saw_any = true;
+                decoder
+                    .write_all(chunk)
+                    .map_err(|e| Self::map_io_err(decoder.get_ref().exceeded, *limit, e))
+            }
+            Self::DeflateInit { probe, limit } => {
+                let lim = *limit;
+                probe.extend_from_slice(chunk);
+                if probe.len() < 2 {
+                    return Ok(());
+                }
+                // RFC 1950 zlib header check: CM == 8 (deflate) and (CMF*256 + FLG) % 31 == 0.
+                let is_zlib = (probe[0] & 0x0F) == 8
+                    && (u16::from(probe[0]) * 256 + u16::from(probe[1])) % 31 == 0;
+                let data = std::mem::take(probe);
+                if is_zlib {
+                    let mut dec = flate2::write::ZlibDecoder::new(BoundedVecWriter::new(lim));
+                    match dec.write_all(&data) {
+                        Ok(()) => {
+                            *self = Self::Zlib {
+                                decoder: dec,
+                                limit: lim,
+                            };
+                            Ok(())
+                        }
+                        Err(e) if dec.get_ref().exceeded => {
+                            Err(Self::map_io_err(true, lim, e))
+                        }
+                        Err(_) => {
+                            let mut raw =
+                                flate2::write::DeflateDecoder::new(BoundedVecWriter::new(lim));
+                            raw.write_all(&data)
+                                .map_err(|e| Self::map_io_err(raw.get_ref().exceeded, lim, e))?;
+                            *self = Self::RawDeflate {
+                                decoder: raw,
+                                limit: lim,
+                            };
+                            Ok(())
+                        }
+                    }
+                } else {
+                    let mut raw = flate2::write::DeflateDecoder::new(BoundedVecWriter::new(lim));
+                    raw.write_all(&data)
+                        .map_err(|e| Self::map_io_err(raw.get_ref().exceeded, lim, e))?;
+                    *self = Self::RawDeflate {
+                        decoder: raw,
+                        limit: lim,
+                    };
+                    Ok(())
+                }
+            }
+            Self::Zlib { decoder, limit } => decoder
+                .write_all(chunk)
+                .map_err(|e| Self::map_io_err(decoder.get_ref().exceeded, *limit, e)),
+            Self::RawDeflate { decoder, limit } => decoder
+                .write_all(chunk)
+                .map_err(|e| Self::map_io_err(decoder.get_ref().exceeded, *limit, e)),
+        }
+    }
+
+    fn finish(self) -> Result<(Vec<u8>, bool), HttpClientError> {
+        use std::io::Write as _;
+        match self {
+            Self::Raw { buf, .. } => Ok((buf, false)),
+            Self::Gzip {
+                mut decoder,
+                limit,
+                saw_any,
+            } => {
+                if !saw_any {
+                    return Ok((Vec::new(), false));
+                }
+                decoder
+                    .try_finish()
+                    .map_err(|e| Self::map_io_err(decoder.get_ref().exceeded, limit, e))?;
+                let writer = decoder.finish().map_err(|e| {
+                    HttpClientError::new(
+                        HttpErrorKind::Protocol,
+                        format!("Failed to decompress HTTP response body: {e}"),
+                    )
+                })?;
+                if writer.exceeded {
+                    return Err(HttpClientError::new(
+                        HttpErrorKind::BodyTooLarge,
+                        format!("Decompressed HTTP response body exceeded limit of {limit} bytes"),
+                    ));
+                }
+                Ok((writer.buf, true))
+            }
+            Self::DeflateInit { probe, limit } => {
+                if probe.is_empty() {
+                    return Ok((Vec::new(), false));
+                }
+                let mut raw = flate2::write::DeflateDecoder::new(BoundedVecWriter::new(limit));
+                raw.write_all(&probe)
+                    .map_err(|e| Self::map_io_err(raw.get_ref().exceeded, limit, e))?;
+                raw.try_finish()
+                    .map_err(|e| Self::map_io_err(raw.get_ref().exceeded, limit, e))?;
+                let writer = raw.finish().map_err(|e| {
+                    HttpClientError::new(
+                        HttpErrorKind::Protocol,
+                        format!("Failed to decompress HTTP response body: {e}"),
+                    )
+                })?;
+                Ok((writer.buf, true))
+            }
+            Self::Zlib { mut decoder, limit } => {
+                decoder
+                    .try_finish()
+                    .map_err(|e| Self::map_io_err(decoder.get_ref().exceeded, limit, e))?;
+                let writer = decoder.finish().map_err(|e| {
+                    HttpClientError::new(
+                        HttpErrorKind::Protocol,
+                        format!("Failed to decompress HTTP response body: {e}"),
+                    )
+                })?;
+                if writer.exceeded {
+                    return Err(HttpClientError::new(
+                        HttpErrorKind::BodyTooLarge,
+                        format!("Decompressed HTTP response body exceeded limit of {limit} bytes"),
+                    ));
+                }
+                Ok((writer.buf, true))
+            }
+            Self::RawDeflate { mut decoder, limit } => {
+                decoder
+                    .try_finish()
+                    .map_err(|e| Self::map_io_err(decoder.get_ref().exceeded, limit, e))?;
+                let writer = decoder.finish().map_err(|e| {
+                    HttpClientError::new(
+                        HttpErrorKind::Protocol,
+                        format!("Failed to decompress HTTP response body: {e}"),
+                    )
+                })?;
+                if writer.exceeded {
+                    return Err(HttpClientError::new(
+                        HttpErrorKind::BodyTooLarge,
+                        format!("Decompressed HTTP response body exceeded limit of {limit} bytes"),
+                    ));
+                }
+                Ok((writer.buf, true))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn decompress_body_if_needed(
     encoding: Option<&str>,
     raw: Vec<u8>,
     limit: usize,
 ) -> Result<(Vec<u8>, bool), HttpClientError> {
-    let Some(enc_raw) = encoding else {
-        return Ok((raw, false));
-    };
-    let enc = enc_raw.trim().to_ascii_lowercase();
-    if enc.is_empty() || enc == "identity" || raw.is_empty() {
-        return Ok((raw, false));
-    }
-    if enc == "gzip" || enc == "x-gzip" {
-        let decoded = read_bounded(GzDecoder::new(&raw[..]), limit)?;
-        return Ok((decoded, true));
-    }
-    if enc == "deflate" {
-        match read_bounded(ZlibDecoder::new(&raw[..]), limit) {
-            Ok(decoded) => return Ok((decoded, true)),
-            Err(e) if e.kind == HttpErrorKind::BodyTooLarge => return Err(e),
-            Err(_) => {}
-        }
-        let decoded = read_bounded(DeflateDecoder::new(&raw[..]), limit)?;
-        return Ok((decoded, true));
-    }
-    Ok((raw, false))
+    let mut collector = StreamingBodyCollector::new(encoding, true, limit);
+    collector.write_chunk(&raw, "<test>")?;
+    collector.finish()
 }
 
 fn check_abort_and_deadline(
@@ -518,9 +750,13 @@ pub async fn execute_http_request(
             continue;
         }
 
-        // Read bounded response body while monitoring abort & deadline.
+        // Read & incrementally decompress bounded response body while monitoring abort & deadline.
         let mut resp_body = res.into_body();
-        let mut collected = Vec::new();
+        let mut collector = StreamingBodyCollector::new(
+            content_encoding.as_deref(),
+            req.decompress && current_method != Method::HEAD,
+            max_body,
+        );
         while let Some(frame_res) = {
             let rem =
                 check_abort_and_deadline(abort_flag.as_deref(), effective_deadline, url_str)?;
@@ -531,23 +767,11 @@ pub async fn execute_http_request(
         } {
             let frame = frame_res.map_err(|e| map_wasi_http_error(e, url_str))?;
             if let Ok(chunk) = frame.into_data() {
-                if collected.len().saturating_add(chunk.len()) > max_body {
-                    return Err(HttpClientError::new(
-                        HttpErrorKind::BodyTooLarge,
-                        format!(
-                            "HTTP response body from '{url_str}' exceeded limit of {max_body} bytes"
-                        ),
-                    ));
-                }
-                collected.extend_from_slice(&chunk);
+                collector.write_chunk(&chunk, url_str)?;
             }
         }
 
-        let (final_body, was_decompressed) = if req.decompress && current_method != Method::HEAD {
-            decompress_body_if_needed(content_encoding.as_deref(), collected, max_body)?
-        } else {
-            (collected, false)
-        };
+        let (final_body, was_decompressed) = collector.finish()?;
         if was_decompressed {
             resp_headers.retain(|(k, _)| {
                 !k.eq_ignore_ascii_case("content-encoding")

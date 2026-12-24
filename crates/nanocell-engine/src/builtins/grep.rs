@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use lexopt::prelude::*;
+use memchr::memmem;
 use nanocell_vfs::FileType;
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -273,18 +275,86 @@ fn bre_to_ere(pat: &str) -> String {
     out
 }
 
-struct CompiledGrepRegex {
-    /// Primary match regex (already incorporates `-x` and `-w` when enabled).
-    re: Regex,
-    /// Secondary `-ow` helper matching non-BOL word boundaries at offset `pos == 1`
-    /// where `^` in `re` would otherwise re-match at offset 0.
-    word_non_bol: Option<Regex>,
+enum CompiledGrepRegex {
+    /// Fast SIMD path for a single case-sensitive fixed literal without `-w`/`-x`.
+    SingleLiteral {
+        finder: memmem::Finder<'static>,
+        pat_len: usize,
+    },
+    /// Exact full-line match for `-F -x` in O(|line|).
+    FixedExactLines {
+        exact: HashSet<Vec<u8>>,
+        ignore_case: bool,
+    },
+    /// Multi-literal Aho-Corasick for `-F` (bypasses regex's 10 MiB DFA limit).
+    MultiLiteral {
+        ac: AhoCorasick,
+    },
+    /// Multi-literal Aho-Corasick with word-boundary filtering for `-F -w`.
+    MultiLiteralWord {
+        ac: AhoCorasick,
+    },
+    /// Full regex engine fallback for BRE/ERE and non-ASCII `-F -i`.
+    Regex {
+        re: Regex,
+        /// Secondary `-ow` helper matching non-BOL word boundaries at offset `pos == 1`
+        /// where `^` in `re` would otherwise re-match at offset 0.
+        word_non_bol: Option<Regex>,
+    },
 }
 
 fn compile_patterns(opts: &GrepOptions) -> Result<Option<CompiledGrepRegex>, BuiltinErr> {
     if opts.patterns.is_empty() {
         // Empty `-f` pattern file matches nothing.
         return Ok(None);
+    }
+
+    // Fast literal paths for `-F` (fixed strings): SIMD `memmem` or linear-compile `AhoCorasick`.
+    if opts.mode == PatternMode::Fixed {
+        let all_ascii_if_icase = !opts.ignore_case || opts.patterns.iter().all(|p| p.is_ascii());
+        if all_ascii_if_icase {
+            if opts.line_regexp {
+                let exact: HashSet<Vec<u8>> = opts
+                    .patterns
+                    .iter()
+                    .map(|p| {
+                        if opts.ignore_case {
+                            p.as_bytes().to_ascii_lowercase()
+                        } else {
+                            p.as_bytes().to_vec()
+                        }
+                    })
+                    .collect();
+                return Ok(Some(CompiledGrepRegex::FixedExactLines {
+                    exact,
+                    ignore_case: opts.ignore_case,
+                }));
+            }
+            let all_non_empty = opts.patterns.iter().all(|p| !p.is_empty());
+            if all_non_empty {
+                if opts.patterns.len() == 1 && !opts.ignore_case && !opts.word_regexp {
+                    let bytes = opts.patterns[0].as_bytes();
+                    return Ok(Some(CompiledGrepRegex::SingleLiteral {
+                        finder: memmem::Finder::new(bytes).into_owned(),
+                        pat_len: bytes.len(),
+                    }));
+                }
+                if opts.word_regexp {
+                    let ac = AhoCorasickBuilder::new()
+                        .ascii_case_insensitive(opts.ignore_case)
+                        .match_kind(MatchKind::Standard)
+                        .build(&opts.patterns)
+                        .map_err(|e| BuiltinErr::code(2, format!("invalid pattern: {e}")))?;
+                    return Ok(Some(CompiledGrepRegex::MultiLiteralWord { ac }));
+                }
+                let ac = AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(opts.ignore_case)
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&opts.patterns)
+                    .map_err(|e| BuiltinErr::code(2, format!("invalid pattern: {e}")))?;
+                return Ok(Some(CompiledGrepRegex::MultiLiteral { ac }));
+            }
+        }
     }
 
     let mut parts = Vec::with_capacity(opts.patterns.len());
@@ -322,9 +392,9 @@ fn compile_patterns(opts: &GrepOptions) -> Result<Option<CompiledGrepRegex>, Bui
         } else {
             None
         };
-        Ok(Some(CompiledGrepRegex { re, word_non_bol }))
+        Ok(Some(CompiledGrepRegex::Regex { re, word_non_bol }))
     } else {
-        Ok(Some(CompiledGrepRegex {
+        Ok(Some(CompiledGrepRegex::Regex {
             re: build(&combined)?,
             word_non_bol: None,
         }))
@@ -336,24 +406,31 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn find_word_matches(compiled: &CompiledGrepRegex, line: &[u8]) -> Vec<(usize, usize)> {
+#[inline]
+fn has_word_boundaries(line: &[u8], start: usize, end: usize) -> bool {
+    let left_ok = start == 0 || !is_word_byte(line[start - 1]);
+    let right_ok = end == line.len() || !is_word_byte(line[end]);
+    left_ok && right_ok
+}
+
+fn find_word_matches_regex(
+    re: &Regex,
+    word_non_bol: Option<&Regex>,
+    line: &[u8],
+) -> Vec<(usize, usize)> {
     let mut matches = Vec::new();
     let mut pos = 0usize;
     while pos <= line.len() {
         let caps = if pos == 0 {
-            compiled.re.captures_at(line, 0)
+            re.captures_at(line, 0)
         } else if is_word_byte(line[pos - 1]) {
-            compiled.re.captures_at(line, pos)
+            re.captures_at(line, pos)
         } else if pos == 1 {
-            compiled
-                .word_non_bol
-                .as_ref()
-                .unwrap_or(&compiled.re)
-                .captures_at(line, 0)
+            word_non_bol.unwrap_or(re).captures_at(line, 0)
         } else {
             // `pos >= 2` -> `search_from = pos - 1 >= 1`, so `^` cannot match and group 1
             // is guaranteed to start at `>= pos`.
-            compiled.re.captures_at(line, pos - 1)
+            re.captures_at(line, pos - 1)
         };
         let Some(caps) = caps else {
             break;
@@ -372,7 +449,21 @@ fn find_word_matches(compiled: &CompiledGrepRegex, line: &[u8]) -> Vec<(usize, u
 }
 
 fn line_matches(re: Option<&CompiledGrepRegex>, line: &[u8], opts: &GrepOptions) -> bool {
-    let raw_match = re.is_some_and(|r| r.re.is_match(line));
+    let raw_match = re.is_some_and(|r| match r {
+        CompiledGrepRegex::SingleLiteral { finder, .. } => finder.find(line).is_some(),
+        CompiledGrepRegex::FixedExactLines { exact, ignore_case } => {
+            if *ignore_case {
+                exact.contains(&line.to_ascii_lowercase())
+            } else {
+                exact.contains(line)
+            }
+        }
+        CompiledGrepRegex::MultiLiteral { ac } => ac.is_match(line),
+        CompiledGrepRegex::MultiLiteralWord { ac } => ac
+            .find_overlapping_iter(line)
+            .any(|m| has_word_boundaries(line, m.start(), m.end())),
+        CompiledGrepRegex::Regex { re, .. } => re.is_match(line),
+    });
     if opts.invert_match {
         !raw_match
     } else {
@@ -388,13 +479,55 @@ fn line_only_matches(
     let Some(r) = re else {
         return Vec::new();
     };
-    if opts.word_regexp && !opts.line_regexp {
-        find_word_matches(r, line)
-    } else {
-        r.re.find_iter(line)
+    match r {
+        CompiledGrepRegex::SingleLiteral { finder, pat_len } => finder
+            .find_iter(line)
+            .map(|start| (start, start + *pat_len))
+            .collect(),
+        CompiledGrepRegex::FixedExactLines { exact, ignore_case } => {
+            let matched = if *ignore_case {
+                exact.contains(&line.to_ascii_lowercase())
+            } else {
+                exact.contains(line)
+            };
+            if matched && !line.is_empty() {
+                vec![(0, line.len())]
+            } else {
+                Vec::new()
+            }
+        }
+        CompiledGrepRegex::MultiLiteral { ac } => ac
+            .find_iter(line)
             .filter(|m| m.end() > m.start())
             .map(|m| (m.start(), m.end()))
-            .collect()
+            .collect(),
+        CompiledGrepRegex::MultiLiteralWord { ac } => {
+            let mut candidates: Vec<(usize, usize)> = ac
+                .find_overlapping_iter(line)
+                .filter(|m| m.end() > m.start() && has_word_boundaries(line, m.start(), m.end()))
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let mut out = Vec::new();
+            let mut cur_end = 0usize;
+            for (s, e) in candidates {
+                if s >= cur_end {
+                    out.push((s, e));
+                    cur_end = e;
+                }
+            }
+            out
+        }
+        CompiledGrepRegex::Regex { re, word_non_bol } => {
+            if opts.word_regexp && !opts.line_regexp {
+                find_word_matches_regex(re, word_non_bol.as_ref(), line)
+            } else {
+                re.find_iter(line)
+                    .filter(|m| m.end() > m.start())
+                    .map(|m| (m.start(), m.end()))
+                    .collect()
+            }
+        }
     }
 }
 
@@ -826,6 +959,7 @@ async fn search_stream(
 
     let flush_threshold = source.flush_threshold();
     let mut pending: Vec<u8> = Vec::new();
+    let mut scan_from = 0usize;
     let mut first_chunk = Some(first_n);
 
     loop {
@@ -855,10 +989,12 @@ async fn search_stream(
         }
 
         let mut consumed = 0usize;
-        while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
-            let line = &pending[consumed..consumed + rel];
-            let raw_len = rel + 1;
-            consumed += raw_len;
+        while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+            let nl_pos = scan_from + rel;
+            let line = &pending[consumed..nl_pos];
+            let raw_len = nl_pos - consumed + 1;
+            consumed = nl_pos + 1;
+            scan_from = consumed;
             scanner.feed_line(line, raw_len, state, out_buf);
             if scanner.is_stopped() {
                 break;
@@ -867,6 +1003,7 @@ async fn search_stream(
         if consumed > 0 {
             pending.drain(..consumed);
         }
+        scan_from = pending.len();
         if scanner.quit_zero() {
             return StreamSearchOutcome::QuitZero;
         }
@@ -1114,30 +1251,39 @@ async fn run_grep_inner(
             continue;
         }
 
-        if let Some(data) = try_read_pipe_source(
-            &ctx.cwd,
-            op,
-            stdin_pipe,
-            &mut stdin_consumed,
-            Some(extra_fds),
-        )
-        .await
+        // Stream `/dev/fd/<n>` pipes directly instead of draining all bytes into RAM first.
+        let full = resolve_path(&ctx.cwd, op);
+        if let Some(rest) = full.strip_prefix("/dev/fd/")
+            && let Ok(fd_num) = rest.parse::<u32>()
+            && let Some((pipe, _)) = extra_fds.get(&fd_num)
         {
-            if search_buffer(
-                &data,
+            match search_stream(
+                ctx,
+                GrepStreamSource::Pipe(pipe),
                 op,
                 regex.as_ref(),
                 &opts,
                 show_filename,
                 &mut state,
                 &mut out_buf,
-            ) {
-                return Ok(0);
+                &mut err_buf,
+                stdout_pipe,
+            )
+            .await
+            {
+                StreamSearchOutcome::QuitZero => {
+                    pipe.close_read();
+                    return Ok(0);
+                }
+                StreamSearchOutcome::BrokenPipe | StreamSearchOutcome::Cancelled => {
+                    pipe.close_read();
+                    break;
+                }
+                StreamSearchOutcome::Continue => {}
             }
             continue;
         }
 
-        let full = resolve_path(&ctx.cwd, op);
         let stat_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
         match stat_res {
             Err(e) => {

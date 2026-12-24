@@ -456,9 +456,12 @@ struct XxdFormatter {
     line_cols: usize,
     uppercase: bool,
     addr_base: u64,
-    expected_total: u64,
+    expected_total: Option<u64>,
     written_bytes: u64,
     plain_col_idx: usize,
+    /// Used in streaming `CInclude` mode when `expected_total` is unknown (`None`):
+    /// defers emitting `,\n` until we observe the next chunk, or `\n` on `finish`.
+    c_include_pending_eol: bool,
 }
 
 impl XxdFormatter {
@@ -470,7 +473,7 @@ impl XxdFormatter {
         group: Option<usize>,
         uppercase: bool,
         addr_base: u64,
-        expected_total: u64,
+        expected_total: Option<u64>,
     ) -> Self {
         let (mode, line_cols) = if plain {
             // `-p -c 0` explicitly disables line wrapping (single-line hex).
@@ -495,6 +498,7 @@ impl XxdFormatter {
             expected_total,
             written_bytes: 0,
             plain_col_idx: 0,
+            c_include_pending_eol: false,
         }
     }
 
@@ -525,6 +529,10 @@ impl XxdFormatter {
             }
             XxdMode::CInclude => {
                 for chunk in slice.chunks(self.line_cols) {
+                    if self.c_include_pending_eol {
+                        out.push_str(",\n");
+                        self.c_include_pending_eol = false;
+                    }
                     out.push_str("  ");
                     for (bi, &b) in chunk.iter().enumerate() {
                         if bi > 0 {
@@ -534,10 +542,17 @@ impl XxdFormatter {
                         self.push_hex(out, b);
                     }
                     self.written_bytes += chunk.len() as u64;
-                    if self.written_bytes < self.expected_total {
-                        out.push(',');
+                    match self.expected_total {
+                        Some(total) => {
+                            if self.written_bytes < total {
+                                out.push(',');
+                            }
+                            out.push('\n');
+                        }
+                        None => {
+                            self.c_include_pending_eol = true;
+                        }
                     }
-                    out.push('\n');
                 }
             }
             XxdMode::Bits => {
@@ -588,6 +603,9 @@ impl XxdFormatter {
     }
 
     fn finish(&self, c_var_name: Option<&str>, out: &mut String) {
+        if self.c_include_pending_eol {
+            out.push('\n');
+        }
         if matches!(self.mode, XxdMode::Plain)
             && self.written_bytes > 0
             && (self.line_cols == 0 || !self.plain_col_idx.is_multiple_of(self.line_cols))
@@ -677,15 +695,53 @@ pub(crate) async fn run_xxd(
     // Formats in 64 KiB aligned chunks so `xxd big.bin | head -n 5` uses < 128 KiB RAM
     // instead of reading the entire file and allocating a 4x output String.
     let input_name = positional.first().map(|s| s.as_str()).unwrap_or("-");
-    let is_pipe_input = input_name == "-"
-        || resolve_path(&ctx.cwd, input_name)
-            .strip_prefix("/dev/fd/")
-            .is_some();
-    if !reverse && positional.get(1).is_none() && !is_pipe_input {
-        let full = resolve_path(&ctx.cwd, input_name);
-        let mut reader =
-            crate::builtins::VfsChunkReader::open_with_seek(ctx, &full, seek, max_len)
-                .map_err(|e| BuiltinErr::msg(format!("{input_name}: {}", e.message)))?;
+    // Streaming fast path for forward dump to stdout (supports both VFS files and non-negative-seek pipes).
+    let pipe_source: Option<&BytePipe> = if input_name == "-" {
+        Some(stdin_pipe)
+    } else if let Some(rest) = resolve_path(&ctx.cwd, input_name).strip_prefix("/dev/fd/") {
+        if let Ok(fd_num) = rest.parse::<u32>() {
+            if let Some((pipe, _)) = extra_fds.get(&fd_num) {
+                Some(pipe)
+            } else {
+                return Err(format!("{input_name}: Bad file descriptor").into());
+            }
+        } else {
+            return Err(format!("{input_name}: No such file or directory").into());
+        }
+    } else {
+        None
+    };
+
+    if !reverse && positional.get(1).is_none() && (pipe_source.is_none() || seek >= 0) {
+        enum XxdStreamSrc<'a> {
+            Vfs(crate::builtins::VfsChunkReader),
+            Pipe {
+                pipe: &'a BytePipe,
+                skip_rem: u64,
+                max_rem: Option<usize>,
+            },
+        }
+        let (mut src, start_offset, expected_total) = match pipe_source {
+            Some(pipe) => (
+                XxdStreamSrc::Pipe {
+                    pipe,
+                    skip_rem: seek as u64,
+                    max_rem: max_len,
+                },
+                seek as u64,
+                None,
+            ),
+            None => {
+                let full = resolve_path(&ctx.cwd, input_name);
+                let reader =
+                    crate::builtins::VfsChunkReader::open_with_seek(ctx, &full, seek, max_len)
+                        .map_err(|e| BuiltinErr::msg(format!("{input_name}: {}", e.message)))?;
+                let start_off = reader.start_offset();
+                let total = reader.expected_total_bytes();
+                (XxdStreamSrc::Vfs(reader), start_off, Some(total))
+            }
+        };
+
         let mut fmt = XxdFormatter::new(
             plain,
             c_include,
@@ -693,8 +749,8 @@ pub(crate) async fn run_xxd(
             cols,
             group,
             uppercase,
-            display_offset + reader.start_offset(),
-            reader.expected_total_bytes(),
+            display_offset + start_offset,
+            expected_total,
         );
         let chunk_cap = if fmt.line_cols > 0 {
             ((64 * 1024) / fmt.line_cols).max(1) * fmt.line_cols
@@ -715,11 +771,65 @@ pub(crate) async fn run_xxd(
 
         loop {
             if ctx.is_cancelled() || stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                if let XxdStreamSrc::Pipe { pipe, .. } = &src {
+                    pipe.close_read();
+                }
                 return Ok(141);
             }
-            let n = reader
-                .read_chunk(&mut read_buf)
-                .map_err(|e| BuiltinErr::msg(format!("{input_name}: {}", e.message)))?;
+            let n = match &mut src {
+                XxdStreamSrc::Vfs(reader) => reader
+                    .read_chunk(&mut read_buf)
+                    .map_err(|e| BuiltinErr::msg(format!("{input_name}: {}", e.message)))?,
+                XxdStreamSrc::Pipe {
+                    pipe,
+                    skip_rem,
+                    max_rem,
+                } => {
+                    if *max_rem == Some(0) {
+                        pipe.close_read();
+                        0
+                    } else {
+                        let mut got = 0usize;
+                        loop {
+                            let want = match *max_rem {
+                                Some(rem) if *skip_rem == 0 => read_buf.len().min(rem),
+                                _ => read_buf.len(),
+                            };
+                            if want == 0 {
+                                break;
+                            }
+                            let rn = std::future::poll_fn(|cx| {
+                                pipe.poll_read_slice(cx, &mut read_buf[..want])
+                            })
+                            .await
+                            .unwrap_or(0);
+                            if rn == 0 {
+                                break;
+                            }
+                            if *skip_rem > 0 {
+                                let skip = (*skip_rem).min(rn as u64) as usize;
+                                *skip_rem -= skip as u64;
+                                let remain = rn - skip;
+                                if remain == 0 {
+                                    continue;
+                                }
+                                read_buf.copy_within(skip..rn, 0);
+                                got = remain;
+                            } else {
+                                got = rn;
+                            }
+                            if let Some(rem) = max_rem.as_mut() {
+                                if got > *rem {
+                                    got = *rem;
+                                }
+                                *rem -= got;
+                            }
+                            break;
+                        }
+                        got
+                    }
+                }
+            };
             let eof = n == 0;
             if n > 0 {
                 carry.extend_from_slice(&read_buf[..n]);
@@ -735,6 +845,9 @@ pub(crate) async fn run_xxd(
             }
             if s.len() >= 32 * 1024 {
                 if !stdout_pipe.write_all_async(s.as_bytes()).await {
+                    if let XxdStreamSrc::Pipe { pipe, .. } = &src {
+                        pipe.close_read();
+                    }
                     return Ok(141);
                 }
                 s.clear();
@@ -827,7 +940,7 @@ pub(crate) async fn run_xxd(
             group,
             uppercase,
             display_offset + addr_base,
-            slice.len() as u64,
+            Some(slice.len() as u64),
         );
         fmt.format_slice(slice, &mut s);
         fmt.finish(c_var_name.as_deref(), &mut s);

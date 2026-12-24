@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -223,6 +223,7 @@ pub struct BrushState {
     pub notifier: ProgressNotifier,
     pub progress_rx: watch::Receiver<u64>,
     pub child_abort_handles: Vec<AbortHandle>,
+    pub next_child_prune_at: usize,
     pub host_pipes: Arc<Mutex<HostPipeTable>>,
 }
 
@@ -510,6 +511,7 @@ pub(crate) fn build_brush_store(
         notifier,
         progress_rx,
         child_abort_handles: Vec::new(),
+        next_child_prune_at: 64,
         host_pipes: Arc::new(Mutex::new(HostPipeTable::default())),
     };
 
@@ -1532,97 +1534,66 @@ impl ProcessDispatcher {
 
         let (cmd_name, base_args) = cmd_and_args.unwrap_or_else(|| ("echo".to_string(), Vec::new()));
 
-        let stdin_bytes = stdin_pipe.drain_all_async().await;
-
-        let mut invocations: Vec<Vec<String>> = Vec::new();
-        if let Some(repl) = replace_str {
-            let items = if null_delim {
-                parse_xargs_delim_items(&stdin_bytes, 0)
+        // Stream stdin in 64 KiB chunks and dispatch invocations incrementally (O(batch_size) RAM
+        // instead of buffering 3x entire stdin before launching the first command).
+        enum XargsInputMode {
+            Delim(u8),
+            Lines,
+            DefaultWhitespace,
+        }
+        let input_mode = if replace_str.is_some() {
+            if null_delim {
+                XargsInputMode::Delim(0)
             } else if let Some(d) = custom_delim {
-                parse_xargs_delim_items(&stdin_bytes, d)
+                XargsInputMode::Delim(d)
             } else {
-                parse_xargs_line_items(&stdin_bytes)
-            };
-            for item in items {
-                if let Some(eof) = &eof_str
-                    && &item == eof
-                {
-                    break;
-                }
-                let replaced: Vec<String> = base_args
-                    .iter()
-                    .map(|arg| arg.replace(&repl, &item))
-                    .collect();
-                invocations.push(replaced);
+                XargsInputMode::Lines
             }
-        } else if let Some(lines_per) = max_lines {
-            let lines = parse_xargs_line_items(&stdin_bytes);
-            let mut batch_args: Vec<String> = Vec::new();
-            let mut line_count = 0;
-            for line in lines {
-                if let Some(eof) = &eof_str
-                    && &line == eof
-                {
-                    break;
-                }
-                let mut toks =
-                    parse_xargs_default_items(line.as_bytes()).map_err(|m| BuiltinErr::raw(1, m))?;
-                batch_args.append(&mut toks);
-                line_count += 1;
-                if line_count >= lines_per {
-                    let mut full = base_args.clone();
-                    full.append(&mut batch_args);
-                    invocations.push(full);
-                    line_count = 0;
-                }
-            }
-            if !batch_args.is_empty() {
-                let mut full = base_args.clone();
-                full.append(&mut batch_args);
-                invocations.push(full);
-            }
+        } else if max_lines.is_some() {
+            XargsInputMode::Lines
+        } else if null_delim {
+            XargsInputMode::Delim(0)
+        } else if let Some(d) = custom_delim {
+            XargsInputMode::Delim(d)
         } else {
-            let raw_items = if null_delim {
-                parse_xargs_delim_items(&stdin_bytes, 0)
-            } else if let Some(d) = custom_delim {
-                parse_xargs_delim_items(&stdin_bytes, d)
-            } else {
-                parse_xargs_default_items(&stdin_bytes).map_err(|m| BuiltinErr::raw(1, m))?
-            };
+            XargsInputMode::DefaultWhitespace
+        };
 
-            let mut items = Vec::with_capacity(raw_items.len());
-            for item in raw_items {
-                if let Some(eof) = &eof_str
-                    && &item == eof
-                {
-                    break;
-                }
-                items.push(item);
+        let chunk_size = max_args.unwrap_or(4096);
+        let mut read_buf = vec![0u8; 64 * 1024];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut scan_from = 0usize;
+        let mut stdin_eof = false;
+        let mut hit_eof_marker = false;
+        let mut saw_any_item = false;
+        let mut ready_invocations: VecDeque<Vec<String>> = VecDeque::new();
+        let mut batch_args: Vec<String> = Vec::new();
+        let mut line_count = 0usize;
+
+        let sem = (max_procs > 1).then(|| Arc::new(tokio::sync::Semaphore::new(max_procs)));
+        let out_lock = (max_procs > 1).then(|| Arc::new(tokio::sync::Mutex::new(())));
+        let err_lock = (max_procs > 1).then(|| Arc::new(tokio::sync::Mutex::new(())));
+        let mut join_set: tokio::task::JoinSet<i32> = tokio::task::JoinSet::new();
+        let mut final_code = 0i32;
+
+        let merge_parallel_code = |final_code: &mut i32, res: Result<i32, tokio::task::JoinError>| {
+            match res {
+                Ok(127) => *final_code = 127,
+                Ok(126) if *final_code != 127 => *final_code = 126,
+                Ok(255) if *final_code < 124 => *final_code = 124,
+                Ok(c) if c != 0 && *final_code == 0 => *final_code = 123,
+                Ok(_) => {}
+                Err(_) if *final_code == 0 => *final_code = 123,
+                Err(_) => {}
             }
+        };
 
-            if items.is_empty() {
-                if !no_run_if_empty {
-                    invocations.push(base_args.clone());
-                }
-            } else {
-                let chunk_size = max_args.unwrap_or(4096);
-                for chunk in items.chunks(chunk_size) {
-                    let mut full = Vec::with_capacity(base_args.len() + chunk.len());
-                    full.extend(base_args.iter().cloned());
-                    full.extend(chunk.iter().cloned());
-                    invocations.push(full);
-                }
-            }
-        }
-
-        if invocations.is_empty() {
-            return Ok(0);
-        }
-
-        if max_procs <= 1 || invocations.len() == 1 {
-            let mut final_code = 0;
-            for inv_args in invocations {
+        loop {
+            // 1. Drain any ready invocations immediately before reading more stdin.
+            while let Some(inv_args) = ready_invocations.pop_front() {
                 if ctx.is_cancelled() {
+                    stdin_pipe.close_read();
+                    join_set.abort_all();
                     return Ok(if ctx.abort_flag.load(Ordering::Relaxed) {
                         130
                     } else {
@@ -1630,48 +1601,99 @@ impl ProcessDispatcher {
                     });
                 }
                 if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                    stdin_pipe.close_read();
+                    join_set.abort_all();
                     return Ok(141);
                 }
-                if verbose {
-                    let line = if inv_args.is_empty() {
-                        format!("{cmd_name}\n")
-                    } else {
-                        format!("{cmd_name} {}\n", inv_args.join(" "))
+
+                if max_procs <= 1 {
+                    if verbose {
+                        let line = if inv_args.is_empty() {
+                            format!("{cmd_name}\n")
+                        } else {
+                            format!("{cmd_name} {}\n", inv_args.join(" "))
+                        };
+                        let _ = stderr_pipe.write_all_async(line.as_bytes()).await;
+                    }
+                    let code = self
+                        .run_xargs_invocation(
+                            ctx,
+                            &cmd_name,
+                            &inv_args,
+                            stdout_pipe.clone(),
+                            stderr_pipe.clone(),
+                        )
+                        .await;
+                    if code == 127 || code == 126 {
+                        stdin_pipe.close_read();
+                        return Ok(code);
+                    }
+                    if code == 255 {
+                        stdin_pipe.close_read();
+                        return Ok(124);
+                    }
+                    if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                        stdin_pipe.close_read();
+                        return Ok(141);
+                    }
+                    if code != 0 {
+                        final_code = 123;
+                    }
+                } else {
+                    while let Some(res) = join_set.try_join_next() {
+                        merge_parallel_code(&mut final_code, res);
+                    }
+                    let Ok(permit) = sem.as_ref().unwrap().clone().acquire_owned().await else {
+                        break;
                     };
-                    let _ = stderr_pipe.write_all_async(line.as_bytes()).await;
-                }
-                let code = self
-                    .run_xargs_invocation(
-                        ctx,
-                        &cmd_name,
-                        &inv_args,
-                        stdout_pipe.clone(),
-                        stderr_pipe.clone(),
-                    )
-                    .await;
-                if code == 127 || code == 126 {
-                    return Ok(code);
-                }
-                if code == 255 {
-                    return Ok(124);
-                }
-                if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
-                    return Ok(141);
-                }
-                if code != 0 {
-                    final_code = 123;
+                    let disp = self.clone();
+                    let c = ctx.clone();
+                    let cmd = cmd_name.clone();
+                    let out_pipe = stdout_pipe.clone();
+                    let err_pipe = stderr_pipe.clone();
+                    let out_lock_c = Arc::clone(out_lock.as_ref().unwrap());
+                    let err_lock_c = Arc::clone(err_lock.as_ref().unwrap());
+                    join_set.spawn(async move {
+                        let _permit = permit;
+                        if c.is_cancelled() || out_pipe.is_read_closed() || out_pipe.had_broken_pipe() {
+                            return 0;
+                        }
+                        if verbose {
+                            let line = if inv_args.is_empty() {
+                                format!("{cmd}\n")
+                            } else {
+                                format!("{cmd} {}\n", inv_args.join(" "))
+                            };
+                            let _g = err_lock_c.lock().await;
+                            let _ = err_pipe.write_all_async(line.as_bytes()).await;
+                        }
+                        let cap_out = BytePipe::new(None);
+                        let cap_err = BytePipe::new(None);
+                        let out_drain = PipeDrainGuard::spawn(cap_out.clone());
+                        let err_drain = PipeDrainGuard::spawn(cap_err.clone());
+                        let code = disp
+                            .run_xargs_invocation(&c, &cmd, &inv_args, cap_out, cap_err)
+                            .await;
+                        let ob = out_drain.finish().await;
+                        let eb = err_drain.finish().await;
+                        if !ob.is_empty() {
+                            let _g = out_lock_c.lock().await;
+                            let _ = out_pipe.write_all_async(&ob).await;
+                        }
+                        if !eb.is_empty() {
+                            let _g = err_lock_c.lock().await;
+                            let _ = err_pipe.write_all_async(&eb).await;
+                        }
+                        code
+                    });
                 }
             }
-            return Ok(final_code);
-        }
 
-        // Parallel execution (`-P N`): bound concurrency with Semaphore and flush outputs atomically
-        let sem = Arc::new(tokio::sync::Semaphore::new(max_procs));
-        let out_lock = Arc::new(tokio::sync::Mutex::new(()));
-        let err_lock = Arc::new(tokio::sync::Mutex::new(()));
-        let mut join_set = tokio::task::JoinSet::new();
-        for inv_args in invocations {
+            if stdin_eof || hit_eof_marker {
+                break;
+            }
             if ctx.is_cancelled() {
+                stdin_pipe.close_read();
                 join_set.abort_all();
                 return Ok(if ctx.abort_flag.load(Ordering::Relaxed) {
                     130
@@ -1680,55 +1702,245 @@ impl ProcessDispatcher {
                 });
             }
             if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                stdin_pipe.close_read();
                 join_set.abort_all();
                 return Ok(141);
             }
-            let Ok(permit) = sem.clone().acquire_owned().await else {
-                break;
+
+            // 2. Read next 64 KiB chunk from stdin.
+            let n = std::future::poll_fn(|cx| stdin_pipe.poll_read_slice(cx, &mut read_buf))
+                .await
+                .unwrap_or(0);
+            if n == 0 {
+                stdin_eof = true;
+            } else {
+                pending.extend_from_slice(&read_buf[..n]);
+            }
+
+            // 3. Extract complete items/lines from `pending` into `ready_invocations`.
+            let push_item = |item: String,
+                             hit_eof_marker: &mut bool,
+                             saw_any_item: &mut bool,
+                             batch_args: &mut Vec<String>,
+                             ready_invocations: &mut VecDeque<Vec<String>>| {
+                if let Some(eof) = &eof_str
+                    && &item == eof
+                {
+                    *hit_eof_marker = true;
+                    return;
+                }
+                *saw_any_item = true;
+                if let Some(repl) = &replace_str {
+                    let replaced: Vec<String> = base_args
+                        .iter()
+                        .map(|arg| arg.replace(repl, &item))
+                        .collect();
+                    ready_invocations.push_back(replaced);
+                } else {
+                    batch_args.push(item);
+                    if batch_args.len() >= chunk_size {
+                        let mut full = Vec::with_capacity(base_args.len() + batch_args.len());
+                        full.extend(base_args.iter().cloned());
+                        full.append(batch_args);
+                        ready_invocations.push_back(full);
+                    }
+                }
             };
-            let disp = self.clone();
-            let c = ctx.clone();
-            let cmd = cmd_name.clone();
-            let out_pipe = stdout_pipe.clone();
-            let err_pipe = stderr_pipe.clone();
-            let out_lock = Arc::clone(&out_lock);
-            let err_lock = Arc::clone(&err_lock);
-            join_set.spawn(async move {
-                let _permit = permit;
-                if c.is_cancelled() || out_pipe.is_read_closed() || out_pipe.had_broken_pipe() {
-                    return 0;
+
+            match input_mode {
+                XargsInputMode::Delim(delim) => {
+                    let mut consumed = 0usize;
+                    while let Some(rel) = memchr::memchr(delim, &pending[scan_from..]) {
+                        let pos = scan_from + rel;
+                        let item = String::from_utf8_lossy(&pending[consumed..pos]).into_owned();
+                        consumed = pos + 1;
+                        scan_from = consumed;
+                        push_item(
+                            item,
+                            &mut hit_eof_marker,
+                            &mut saw_any_item,
+                            &mut batch_args,
+                            &mut ready_invocations,
+                        );
+                        if hit_eof_marker {
+                            stdin_pipe.close_read();
+                            break;
+                        }
+                    }
+                    if consumed > 0 {
+                        pending.drain(..consumed);
+                    }
+                    scan_from = pending.len();
+                    if stdin_eof && !hit_eof_marker && !pending.is_empty() {
+                        let item = String::from_utf8_lossy(&pending).into_owned();
+                        pending.clear();
+                        push_item(
+                            item,
+                            &mut hit_eof_marker,
+                            &mut saw_any_item,
+                            &mut batch_args,
+                            &mut ready_invocations,
+                        );
+                    }
                 }
-                if verbose {
-                    let line = if inv_args.is_empty() {
-                        format!("{cmd}\n")
-                    } else {
-                        format!("{cmd} {}\n", inv_args.join(" "))
-                    };
-                    let _g = err_lock.lock().await;
-                    let _ = err_pipe.write_all_async(line.as_bytes()).await;
+                XargsInputMode::Lines => {
+                    let mut consumed = 0usize;
+                    while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+                        let pos = scan_from + rel;
+                        let raw_line = &pending[consumed..pos];
+                        let trimmed_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                        let line_str = String::from_utf8_lossy(trimmed_cr);
+                        let line = line_str.trim_start_matches([' ', '\t']);
+                        consumed = pos + 1;
+                        scan_from = consumed;
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some(eof) = &eof_str
+                            && line == eof
+                        {
+                            hit_eof_marker = true;
+                            stdin_pipe.close_read();
+                            break;
+                        }
+                        if let Some(lines_per) = max_lines {
+                            saw_any_item = true;
+                            let mut toks = parse_xargs_default_items(line.as_bytes())
+                                .map_err(|m| BuiltinErr::raw(1, m))?;
+                            batch_args.append(&mut toks);
+                            line_count += 1;
+                            if line_count >= lines_per {
+                                let mut full = base_args.clone();
+                                full.append(&mut batch_args);
+                                ready_invocations.push_back(full);
+                                line_count = 0;
+                            }
+                        } else {
+                            push_item(
+                                line.to_string(),
+                                &mut hit_eof_marker,
+                                &mut saw_any_item,
+                                &mut batch_args,
+                                &mut ready_invocations,
+                            );
+                            if hit_eof_marker {
+                                stdin_pipe.close_read();
+                                break;
+                            }
+                        }
+                    }
+                    if consumed > 0 {
+                        pending.drain(..consumed);
+                    }
+                    scan_from = pending.len();
+                    if stdin_eof && !hit_eof_marker && !pending.is_empty() {
+                        let trimmed_cr = pending.strip_suffix(b"\r").unwrap_or(&pending);
+                        let line_str = String::from_utf8_lossy(trimmed_cr);
+                        let line = line_str.trim_start_matches([' ', '\t']);
+                        if !line.is_empty() {
+                            if let Some(eof) = &eof_str
+                                && line == eof
+                            {
+                                hit_eof_marker = true;
+                            } else if let Some(_lines_per) = max_lines {
+                                saw_any_item = true;
+                                let mut toks = parse_xargs_default_items(line.as_bytes())
+                                    .map_err(|m| BuiltinErr::raw(1, m))?;
+                                batch_args.append(&mut toks);
+                            } else {
+                                push_item(
+                                    line.to_string(),
+                                    &mut hit_eof_marker,
+                                    &mut saw_any_item,
+                                    &mut batch_args,
+                                    &mut ready_invocations,
+                                );
+                            }
+                        }
+                        pending.clear();
+                    }
                 }
-                let cap_out = BytePipe::new(None);
-                let cap_err = BytePipe::new(None);
-                let out_drain = PipeDrainGuard::spawn(cap_out.clone());
-                let err_drain = PipeDrainGuard::spawn(cap_err.clone());
-                let code = disp
-                    .run_xargs_invocation(&c, &cmd, &inv_args, cap_out, cap_err)
-                    .await;
-                let ob = out_drain.finish().await;
-                let eb = err_drain.finish().await;
-                if !ob.is_empty() {
-                    let _g = out_lock.lock().await;
-                    let _ = out_pipe.write_all_async(&ob).await;
+                XargsInputMode::DefaultWhitespace => {
+                    // Quotes cannot span newlines in xargs default mode; only a trailing
+                    // unescaped `\` before `\n` joins two lines, so we process line-by-line
+                    // whenever a `\n` is NOT escaped by an odd run of backslashes.
+                    let mut consumed = 0usize;
+                    while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+                        let pos = scan_from + rel;
+                        let mut bs_count = 0usize;
+                        let mut k = pos;
+                        while k > consumed && pending[k - 1] == b'\\' {
+                            bs_count += 1;
+                            k -= 1;
+                        }
+                        if bs_count % 2 == 1 {
+                            // Escaped newline: keep buffering until an unescaped newline or EOF.
+                            scan_from = pos + 1;
+                            continue;
+                        }
+                        let toks = parse_xargs_default_items(&pending[consumed..=pos])
+                            .map_err(|m| BuiltinErr::raw(1, m))?;
+                        consumed = pos + 1;
+                        scan_from = consumed;
+                        for tok in toks {
+                            push_item(
+                                tok,
+                                &mut hit_eof_marker,
+                                &mut saw_any_item,
+                                &mut batch_args,
+                                &mut ready_invocations,
+                            );
+                            if hit_eof_marker {
+                                stdin_pipe.close_read();
+                                break;
+                            }
+                        }
+                        if hit_eof_marker {
+                            break;
+                        }
+                    }
+                    if consumed > 0 {
+                        pending.drain(..consumed);
+                    }
+                    scan_from = pending.len();
+                    if stdin_eof && !hit_eof_marker && !pending.is_empty() {
+                        let toks = parse_xargs_default_items(&pending)
+                            .map_err(|m| BuiltinErr::raw(1, m))?;
+                        pending.clear();
+                        for tok in toks {
+                            push_item(
+                                tok,
+                                &mut hit_eof_marker,
+                                &mut saw_any_item,
+                                &mut batch_args,
+                                &mut ready_invocations,
+                            );
+                            if hit_eof_marker {
+                                break;
+                            }
+                        }
+                    }
                 }
-                if !eb.is_empty() {
-                    let _g = err_lock.lock().await;
-                    let _ = err_pipe.write_all_async(&eb).await;
+            }
+
+            // On EOF / EOF-marker, flush any partial trailing batch or empty-input invocation.
+            if stdin_eof || hit_eof_marker {
+                if !batch_args.is_empty() {
+                    let mut full = Vec::with_capacity(base_args.len() + batch_args.len());
+                    full.extend(base_args.iter().cloned());
+                    full.append(&mut batch_args);
+                    ready_invocations.push_back(full);
+                } else if !saw_any_item
+                    && replace_str.is_none()
+                    && max_lines.is_none()
+                    && !no_run_if_empty
+                {
+                    ready_invocations.push_back(base_args.clone());
                 }
-                code
-            });
+            }
         }
 
-        let mut final_code = 0;
+        // Wait for any in-flight `-P N` tasks.
         while let Some(res) = join_set.join_next().await {
             if ctx.is_cancelled() {
                 join_set.abort_all();
@@ -1742,15 +1954,7 @@ impl ProcessDispatcher {
                 join_set.abort_all();
                 return Ok(141);
             }
-            match res {
-                Ok(127) => final_code = 127,
-                Ok(126) if final_code != 127 => final_code = 126,
-                Ok(255) if final_code < 124 => final_code = 124,
-                Ok(c) if c != 0 && final_code == 0 => final_code = 123,
-                Ok(_) => {}
-                Err(_) if final_code == 0 => final_code = 123,
-                Err(_) => {}
-            }
+            merge_parallel_code(&mut final_code, res);
         }
         Ok(final_code)
     }
@@ -1830,31 +2034,6 @@ fn parse_xargs_default_items(input: &[u8]) -> Result<Vec<String>, String> {
         items.push(cur);
     }
     Ok(items)
-}
-
-fn parse_xargs_delim_items(input: &[u8], delim: u8) -> Vec<String> {
-    if input.is_empty() {
-        return Vec::new();
-    }
-    let trimmed = if input.last() == Some(&delim) {
-        &input[..input.len() - 1]
-    } else {
-        input
-    };
-    trimmed
-        .split(|&b| b == delim)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
-}
-
-fn parse_xargs_line_items(input: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(input);
-    text.split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .map(|line| line.trim_start_matches([' ', '\t']))
-        .filter(|line| !line.is_empty())
-        .map(ToString::to_string)
-        .collect()
 }
 
 fn attach_or_create_stdio_pipe(
@@ -2052,8 +2231,9 @@ impl process::Host for BrushState {
             })
         };
 
-        if self.child_abort_handles.len() >= 64 {
+        if self.child_abort_handles.len() >= self.next_child_prune_at {
             self.child_abort_handles.retain(|h| !h.is_finished());
+            self.next_child_prune_at = (self.child_abort_handles.len() * 2).max(64);
         }
         self.child_abort_handles.push(task.abort_handle());
         let res = self.table.push(HostChild {

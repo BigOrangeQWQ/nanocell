@@ -63,9 +63,12 @@ pub fn build_device_policy_checker(
     rules: Vec<FsPolicyRule>,
     on_audit: Option<AuditCallback>,
 ) -> DevicePolicyChecker {
+    // Keep only rules that can match `/dev/*` so typical policies with no `/dev` rules
+    // hit the O(1) empty fast path instead of scanning all VFS rules per device access.
     let mut normalized_rules: Vec<(String, FsAccessLevel)> = rules
         .into_iter()
         .filter_map(|rule| normalize_path(&rule.prefix).ok().map(|rp| (rp, rule.access)))
+        .filter(|(rp, _)| rp == "/" || rp == "/dev" || rp.starts_with("/dev/"))
         .collect();
     // Stable sort descending by normalized prefix length so the first match is longest-prefix.
     normalized_rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));

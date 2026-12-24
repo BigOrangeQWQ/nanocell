@@ -32,6 +32,7 @@ jiff.workspace = true
 diffy.workspace = true
 csv.workspace = true
 lexopt = "0.3.2"
+aho-corasick = "1"
 memchr = "2"
 regex = "1.13.2"
 url = "2"
