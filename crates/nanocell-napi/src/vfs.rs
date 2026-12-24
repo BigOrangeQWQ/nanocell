@@ -336,7 +336,8 @@ pub struct NativeVfs {
     mount_root: Arc<Mutex<MountVfs>>,
     overlays: Arc<Mutex<HashMap<String, OverlayMountRecord>>>,
     primary_mount: Arc<Mutex<Option<String>>>,
-    device_policy: Option<DevicePolicyChecker>,
+    device_policy: Mutex<Option<DevicePolicyChecker>>,
+    is_policy_view: bool,
 }
 
 impl NativeVfs {
@@ -345,7 +346,10 @@ impl NativeVfs {
     }
 
     pub(crate) fn device_policy(&self) -> Option<DevicePolicyChecker> {
-        self.device_policy.clone()
+        self.device_policy
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn lock_vfs(&self) -> Result<MutexGuard<'_, Box<dyn Vfs>>> {
@@ -387,7 +391,8 @@ impl NativeVfs {
             mount_root,
             overlays: Arc::new(Mutex::new(overlays)),
             primary_mount: Arc::new(Mutex::new(primary_mount)),
-            device_policy: None,
+            device_policy: Mutex::new(None),
+            is_policy_view: false,
         }
     }
 
@@ -571,7 +576,8 @@ impl NativeVfs {
             mount_root: Arc::clone(&base.mount_root),
             overlays: Arc::clone(&base.overlays),
             primary_mount: Arc::clone(&base.primary_mount),
-            device_policy: Some(dev_checker),
+            device_policy: Mutex::new(Some(dev_checker)),
+            is_policy_view: true,
         })
     }
 
@@ -1248,6 +1254,32 @@ impl NativeVfs {
             .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
             .discard_overlay()
             .map_err(vfs_err_to_napi)
+    }
+
+    /// Deterministically release Rust-side VFS resources (SQLite connections, mount tables,
+    /// overlays, and policy audit `ThreadsafeFunction` callbacks) without waiting for V8 GC.
+    ///
+    /// Policy views created via `withPolicy` only drop their own `PolicyVfs` wrapper and audit
+    /// callback without disturbing the underlying root storage.
+    #[napi]
+    pub fn close(&self) {
+        if let Ok(mut dp) = self.device_policy.lock() {
+            *dp = None;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            *inner = Box::new(MemoryVfs::new());
+        }
+        if !self.is_policy_view {
+            if let Ok(mut ovs) = self.overlays.lock() {
+                ovs.clear();
+            }
+            if let Ok(mut pm) = self.primary_mount.lock() {
+                *pm = None;
+            }
+            if let Ok(mut mount) = self.mount_root.lock() {
+                *mount = MountVfs::new(Box::new(MemoryVfs::new()));
+            }
+        }
     }
 }
 

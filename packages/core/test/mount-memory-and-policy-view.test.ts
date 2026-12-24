@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createNanocell, type AuditEvent } from '../src/index.js';
+import { createNanocell, NativeVfsAdapter, type AuditEvent } from '../src/index.js';
 
 const tempDirs: string[] = [];
 
@@ -238,5 +238,37 @@ describe('Nanocell mountMemory, discardOverlay, and withPolicy', () => {
     const bashSpace = await cell.exec('echo ok > "/work/dir with space.txt" && cat "/work/dir with space.txt"');
     expect(bashSpace.exitCode).toBe(0);
     expect(bashSpace.stdout.trim()).toBe('ok');
+  });
+
+  it('closes policy views without disturbing the underlying NativeVfsAdapter and releases root storage on close', async () => {
+    const base = NativeVfsAdapter.sqlite();
+    base.mkdir('/work', { recursive: true });
+    base.writeFile('/work/data.txt', 'persisted');
+
+    const policyView = base.withPolicy({
+      defaultAccess: 'deny',
+      rules: [{ prefix: '/work', access: 'ro' }],
+    });
+    expect(policyView.readTextFile('/work/data.txt')).toBe('persisted');
+
+    // Closing a policy view must only release the view wrapper, keeping the base VFS intact
+    policyView.close();
+    policyView.close(); // idempotent
+    expect(base.readTextFile('/work/data.txt')).toBe('persisted');
+
+    // Closing the owning root VFS drops underlying storage and is idempotent
+    base.close();
+    base.close();
+    expect(base.exists('/work/data.txt')).toBe(false);
+
+    // Full Nanocell with policy + shared builtin stdlib tears down cleanly on repeated close()
+    const cell = createNanocell({
+      os: false,
+      policy: { defaultAccess: 'deny', rules: [{ prefix: '/work', access: 'rw' }] },
+    });
+    const pyRes = await cell.execPy('import json; json.dumps({"ok": True})');
+    expect(pyRes.exitCode).toBe(0);
+    await cell.close();
+    await cell.close();
   });
 });

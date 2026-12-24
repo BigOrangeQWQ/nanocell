@@ -193,4 +193,12 @@ impl NativeDeviceRegistry {
             .unregister(&device_path)
             .map_err(crate::vfs::vfs_err_to_napi)
     }
+
+    /// Deterministically drop all registered devices (including JS `ThreadsafeFunction` handlers).
+    #[napi]
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = VirtualDeviceRegistry::new();
+        }
+    }
 }

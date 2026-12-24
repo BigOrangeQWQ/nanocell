@@ -16,6 +16,11 @@
 
 ### Added
 
+- **内存占用与增长基准测试、纯 Rust 内存回归测试与沙箱释放/标准库内存优化（`scripts/bench.mjs`、`crates/nanocell-core`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`）**：
+  - **整合内存占用与增长基准（`pnpm bench`、`pnpm bench:memory`、`pnpm bench:memory:rust`）**：在 `scripts/bench.mjs` 中新增独立子进程（`--expose-gc`）驱动的长跑、大 payload I/O 抖动、VFS 快照 GC 抖动、多沙箱并发扩展、生命周期创建释放抖动、WASI 工具链渐进加载与可选 OS Sandbox 长跑共 9 个场景，采集真实物理脏内存（`physicalMiB`）、`RSS`、V8 `heapUsed`/`external`/`arrayBuffers`、最小二乘增长斜率（`KiB/op`）、单沙箱边际开销与 `close()` 后残留，支持 `--memory-only`、`--speed-only`、`--no-growth`、`--quick`、`--scenario=<csv>`、`--with-rust`、`--check`、`--json`，并同步将 OS Sandbox 探测迁移至 Style 1 `cell.os.available` / `cell.os.exec(...)`。
+  - **纯 Rust 侧内存基准与回归测试（`crates/nanocell-core`）**：新增 `examples/mem_bench.rs`（基于 `proc_pid_rusage`/`smaps_rollup` 与独立子进程采样，支持在 `--with-rust` 模式下与 Node/N-API 侧直出增量二分对比）以及 `tests/memory_growth_tests.rs`（覆盖混合长跑、生命周期高频抖动、多会话扩展与 SQLite VFS 快照回滚 GC）。
+  - **确定性 N-API 资源释放与内置 stdlib 进程级共享（`crates/nanocell-core`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`）**：将不可变只读 `/usr/lib/nanocell`（约 864 KiB）改为进程级 `OnceLock` 共享只读树，消除每沙箱重复拷贝；同时补齐 `NativeVfs.close()`（区分策略视图与根 VFS，避免误清空底层存储）与 `NativeDeviceRegistry.close()` 并接入 `Nanocell.close()`，关闭沙箱时立即释放 SQLite 连接、挂载表、overlay 及策略/设备 `ThreadsafeFunction` 回调，不再堆积等待 V8 GC finalizer。
+
 - **Rust 全仓 Crate 安全加固、高频热路径性能优化与代码去重瘦身（`crates/nanocell-{vfs,engine,core,ffi,napi,curl,xh}`）**：
   - **安全与沙箱隔离修复**：
     - `nanocell-vfs`：阻断 `OverlayVfs::{lstat_lower,open_inode,readlink,commit_to_host}` 经由宿主机符号链接逃逸读写（提交前先解除已有宿主机符号链接）；修复 `PolicyVfs::link` 的 `RO → RW` 硬链接提权，为递归 `rm`/`rmdir`/`mkdir`/`write_file`/`rename` 补齐子树与缺失祖先策略校验，为 `inode_access` 补齐引用计数与 fail-closed，阻断中间 `Deny` 跳转；限制 `write_file`/`copy_file` 符号链接递归深度；将 SQLite whiteout `LIKE` 查询替换为精确 B-Tree 范围查询。
