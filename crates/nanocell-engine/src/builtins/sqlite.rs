@@ -1,27 +1,131 @@
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
-use std::io::Write as _;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::Ordering;
 
 use lexopt::prelude::*;
-use nanocell_vfs::{MkdirOptions, WriteFileOptions, dirname};
+use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
+use crate::builtins::sqlite_vfs_bridge::{NANOCELL_SQLITE_VFS_NAME, SqliteVfsSession};
 use crate::builtins::{
     ArgAction, BuiltinErr, BuiltinResult, lexopt_os, lexopt_str, normalize_cli_args, resolve_path,
 };
 use crate::pipes::BytePipe;
 use crate::registry::ChildRunContext;
 
-static TEMP_DB_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Hard upper bound on a single SQLite DB file / in-memory journal (64 MiB default, capped by `memory_limit_bytes / 2`).
+const MAX_SQLITE_DB_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard upper bound on a single SQLite string/blob value (`SQLITE_LIMIT_LENGTH`, 16 MiB default).
+const MAX_SQLITE_VALUE_BYTES: i32 = 16 * 1024 * 1024;
+const MAX_SQLITE_SQL_LENGTH: i32 = 1024 * 1024; // 1 MiB
+const MAX_SQLITE_EXPR_DEPTH: i32 = 200;
+const MAX_SQLITE_COMPOUND_SELECT: i32 = 100;
+const MAX_SQLITE_COLUMN: i32 = 2_000;
+const MAX_SQLITE_VARIABLE_NUMBER: i32 = 1_000;
+
+fn effective_sqlite_db_limit(memory_limit_bytes: usize) -> u64 {
+    let half_mem = (memory_limit_bytes as u64) / 2;
+    if half_mem == 0 {
+        MAX_SQLITE_DB_BYTES
+    } else {
+        half_mem.clamp(4 * 1024 * 1024, MAX_SQLITE_DB_BYTES)
+    }
+}
+
+fn is_allowed_pragma(pragma_name: &str, pragma_value: Option<&str>) -> bool {
+    let name = pragma_name.to_ascii_lowercase();
+    // Safe read/write or parameterized inspection PRAGMAs (never touch host paths, WAL, or schema corruption).
+    if matches!(
+        name.as_str(),
+        "table_info"
+            | "table_xinfo"
+            | "table_list"
+            | "index_list"
+            | "index_info"
+            | "index_xinfo"
+            | "foreign_key_list"
+            | "foreign_key_check"
+            | "integrity_check"
+            | "quick_check"
+            | "foreign_keys"
+            | "user_version"
+            | "application_id"
+            | "busy_timeout"
+            | "case_sensitive_like"
+            | "recursive_triggers"
+            | "defer_foreign_keys"
+            | "ignore_check_constraints"
+            | "legacy_alter_table"
+            | "query_only"
+            | "reverse_unordered_selects"
+            | "automatic_index"
+            | "encoding"
+    ) {
+        return true;
+    }
+    // Read-only introspection PRAGMAs: allow queries (`PRAGMA foo;`) but deny mutations (`PRAGMA foo = ...;`).
+    pragma_value.is_none()
+        && matches!(
+            name.as_str(),
+            "schema_version"
+                | "data_version"
+                | "page_size"
+                | "page_count"
+                | "freelist_count"
+                | "max_page_count"
+                | "compile_options"
+                | "collation_list"
+                | "function_list"
+                | "module_list"
+                | "pragma_list"
+                | "journal_mode"
+                | "synchronous"
+                | "temp_store"
+                | "cache_size"
+                | "trusted_schema"
+        )
+}
+
+/// Apply strict defense-in-depth SQLite configuration, resource limits, and PRAGMA/ATTACH authorizer.
+fn apply_sqlite_hardening(conn: &Connection, max_db_bytes: u64, readonly: bool) {
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+    let val_limit = (max_db_bytes / 4)
+        .clamp(1024 * 1024, MAX_SQLITE_VALUE_BYTES as u64) as i32;
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, val_limit);
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQLITE_SQL_LENGTH);
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, MAX_SQLITE_EXPR_DEPTH);
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT, MAX_SQLITE_COMPOUND_SELECT);
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, MAX_SQLITE_COLUMN);
+    let _ = conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, MAX_SQLITE_VARIABLE_NUMBER);
+
+    let max_pages = (max_db_bytes / 4096).max(256);
+    if !readonly {
+        let _ = conn.execute_batch(&format!(
+            "PRAGMA journal_mode=DELETE; PRAGMA max_page_count={max_pages};"
+        ));
+    } else {
+        let _ = conn.execute_batch("PRAGMA query_only=ON;");
+    }
+
+    conn.authorizer(Some(|auth: AuthContext<'_>| match auth.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => {
+            if is_allowed_pragma(pragma_name, pragma_value) {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }
+        _ => Authorization::Allow,
+    }));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
@@ -75,20 +179,6 @@ impl SqliteOptions {
             other => return Err(format!("unknown mode '{other}'")),
         }
         Ok(())
-    }
-}
-
-struct TempDbGuard {
-    path: PathBuf,
-}
-
-impl Drop for TempDbGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let wal = PathBuf::from(format!("{}-wal", self.path.display()));
-        let shm = PathBuf::from(format!("{}-shm", self.path.display()));
-        let _ = std::fs::remove_file(&wal);
-        let _ = std::fs::remove_file(&shm);
     }
 }
 
@@ -151,35 +241,6 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn create_private_temp_db(initial_bytes: Option<&[u8]>) -> Result<TempDbGuard, BuiltinErr> {
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = TEMP_DB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut rnd = [0u8; 8];
-        let _ = getrandom::fill(&mut rnd);
-        let rand_hex = u64::from_ne_bytes(rnd);
-        let tmp_path = dir.join(format!("nanocell-sqlite3-{pid}-{seq}-{rand_hex:016x}.db"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        match opts.open(&tmp_path) {
-            Ok(mut file) => {
-                let guard = TempDbGuard { path: tmp_path };
-                if let Some(bytes) = initial_bytes {
-                    file.write_all(bytes)
-                        .map_err(|e| BuiltinErr::msg(format!("temp db write failed: {e}")))?;
-                }
-                return Ok(guard);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(BuiltinErr::msg(format!("temp db create failed: {e}"))),
-        }
-    }
-    Err(BuiltinErr::msg("temp db create failed: too many collisions"))
-}
-
 fn format_column_rows(
     col_names: &[String],
     rows_str: &[Vec<String>],
@@ -228,6 +289,10 @@ fn format_column_rows(
     out
 }
 
+fn output_limit_reached(ctx: &ChildRunContext, out: &str) -> bool {
+    ctx.max_output_bytes > 0 && out.len() > ctx.max_output_bytes
+}
+
 fn execute_sql_batch(
     ctx: &ChildRunContext,
     conn: &Connection,
@@ -263,16 +328,24 @@ fn execute_sql_batch(
                 OutputMode::Column => {
                     // Column mode needs full-column width calculation before formatting.
                     let mut rows_str = Vec::new();
+                    let mut est_bytes = out.len();
                     while let Some(row) = rows.next().map_err(|e| format!("Runtime error: {e}"))? {
                         if ctx.is_cancelled() {
                             return Err("interrupted".to_string());
                         }
                         let mut line = Vec::with_capacity(col_count);
                         for ci in 0..col_count {
-                            let v = row.get_ref_unwrap(ci);
-                            line.push(value_ref_to_string(v, &opts.null_value));
+                            let v = row
+                                .get_ref(ci)
+                                .map_err(|e| format!("Runtime error: {e}"))?;
+                            let s = value_ref_to_string(v, &opts.null_value);
+                            est_bytes = est_bytes.saturating_add(s.len() + 2);
+                            line.push(s);
                         }
                         rows_str.push(line);
+                        if ctx.max_output_bytes > 0 && est_bytes > ctx.max_output_bytes {
+                            break;
+                        }
                     }
                     out.push_str(&format_column_rows(&col_names, &rows_str, opts.headers));
                 }
@@ -290,13 +363,18 @@ fn execute_sql_batch(
                         }
                         map.clear();
                         for (ci, cname) in col_names.iter().enumerate() {
-                            let v = row.get_ref_unwrap(ci);
+                            let v = row
+                                .get_ref(ci)
+                                .map_err(|e| format!("Runtime error: {e}"))?;
                             map.insert(cname.clone(), value_ref_to_json(v));
                         }
                         if let Ok(encoded) = serde_json::to_string(&map) {
                             out.push_str(&encoded);
                         }
                         row_idx += 1;
+                        if output_limit_reached(ctx, out) {
+                            break;
+                        }
                     }
                     out.push_str("]\n");
                 }
@@ -313,10 +391,15 @@ fn execute_sql_batch(
                             if ci > 0 {
                                 out.push_str(&opts.separator);
                             }
-                            let v = row.get_ref_unwrap(ci);
+                            let v = row
+                                .get_ref(ci)
+                                .map_err(|e| format!("Runtime error: {e}"))?;
                             out.push_str(&value_ref_to_string(v, &opts.null_value));
                         }
                         out.push('\n');
+                        if output_limit_reached(ctx, out) {
+                            break;
+                        }
                     }
                 }
                 OutputMode::Csv => {
@@ -337,11 +420,16 @@ fn execute_sql_batch(
                             if ci > 0 {
                                 out.push(',');
                             }
-                            let v = row.get_ref_unwrap(ci);
+                            let v = row
+                                .get_ref(ci)
+                                .map_err(|e| format!("Runtime error: {e}"))?;
                             let s = value_ref_to_string(v, &opts.null_value);
                             out.push_str(&csv_escape(&s));
                         }
                         out.push('\n');
+                        if output_limit_reached(ctx, out) {
+                            break;
+                        }
                     }
                 }
                 OutputMode::Line => {
@@ -355,11 +443,16 @@ fn execute_sql_batch(
                             out.push('\n');
                         }
                         for (ci, cname) in col_names.iter().enumerate() {
-                            let v = row.get_ref_unwrap(ci);
+                            let v = row
+                                .get_ref(ci)
+                                .map_err(|e| format!("Runtime error: {e}"))?;
                             let val = value_ref_to_string(v, &opts.null_value);
                             let _ = writeln!(out, "{cname:>width$} = {val}");
                         }
                         ri += 1;
+                        if output_limit_reached(ctx, out) {
+                            break;
+                        }
                     }
                 }
                 OutputMode::Markdown => {
@@ -385,7 +478,9 @@ fn execute_sql_batch(
                                 if ci > 0 {
                                     out.push_str(" | ");
                                 }
-                                let v = row.get_ref_unwrap(ci);
+                                let v = row
+                                .get_ref(ci)
+                                .map_err(|e| format!("Runtime error: {e}"))?;
                                 let val = value_ref_to_string(v, &opts.null_value);
                                 if val.contains('|') {
                                     out.push_str(&val.replace('|', "\\|"));
@@ -394,6 +489,9 @@ fn execute_sql_batch(
                                 }
                             }
                             out.push_str(" |\n");
+                            if output_limit_reached(ctx, out) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -765,21 +863,27 @@ fn run_dot_command(
             }
         }
         ".schema" => {
-            let sql = if let Some(tbl) = parts.get(1) {
-                format!(
-                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name = '{}' ORDER BY tbl_name, type DESC",
-                    tbl.replace('\'', "''")
-                )
+            let defs: Vec<String> = if let Some(tbl) = parts.get(1) {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name = ?1 ORDER BY tbl_name, type DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                stmt.query_map([*tbl], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|r| r.ok())
+                    .collect()
             } else {
-                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY tbl_name, type DESC"
-                    .to_string()
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY tbl_name, type DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|r| r.ok())
+                    .collect()
             };
-            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let defs: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| e.to_string())?
-                .filter_map(|r| r.ok())
-                .collect();
             for d in defs {
                 out.push_str(&d);
                 out.push_str(";\n");
@@ -806,6 +910,9 @@ fn run_dot_command(
             }
         }
         ".import" => {
+            if opts.readonly {
+                return Err("attempt to write a readonly database".to_string());
+            }
             if parts.len() < 3 {
                 return Err("Usage: .import <FILE> <TABLE>".to_string());
             }
@@ -880,7 +987,7 @@ fn run_dot_command(
                     placeholders.join(", ")
                 );
                 conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-                {
+                let import_res: Result<(), String> = (|| {
                     let mut stmt = conn.prepare(&ins_sql).map_err(|e| e.to_string())?;
                     if insert_first {
                         stmt.execute(rusqlite::params_from_iter(
@@ -889,6 +996,9 @@ fn run_dot_command(
                         .map_err(|e| e.to_string())?;
                     }
                     while reader.read_record(&mut rec).unwrap_or(false) {
+                        if ctx.is_cancelled() {
+                            return Err("interrupted".to_string());
+                        }
                         if rec.len() == 1 && rec.get(0).is_some_and(str::is_empty) && col_count > 1 {
                             continue;
                         }
@@ -897,6 +1007,11 @@ fn run_dot_command(
                         ))
                         .map_err(|e| e.to_string())?;
                     }
+                    Ok(())
+                })();
+                if let Err(e) = import_res {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
                 }
                 conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
             } else {
@@ -935,9 +1050,12 @@ fn run_dot_command(
                     placeholders.join(", ")
                 );
                 conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-                {
+                let import_res: Result<(), String> = (|| {
                     let mut stmt = conn.prepare(&ins_sql).map_err(|e| e.to_string())?;
                     for r in data_rows {
+                        if ctx.is_cancelled() {
+                            return Err("interrupted".to_string());
+                        }
                         if r.len() == 1 && r[0].is_empty() && col_count > 1 {
                             continue;
                         }
@@ -948,6 +1066,11 @@ fn run_dot_command(
                         stmt.execute(rusqlite::params_from_iter(vals))
                             .map_err(|e| e.to_string())?;
                     }
+                    Ok(())
+                })();
+                if let Err(e) = import_res {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
                 }
                 conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
             }
@@ -1193,46 +1316,23 @@ pub(crate) async fn run_sqlite3(
     let ctx_owned = ctx.clone();
     let (out, exec_err) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), BuiltinErr> {
         let mut opts = opts;
-        let mut temp_guard: Option<TempDbGuard> = None;
-        // Keep only a 32-byte SHA-256 baseline + initial `(len, mtime)` instead of retaining
-        // `initial_bytes: Vec<u8>` (1x instead of 2x DB RAM during query execution).
-        let mut initial_digest: Option<[u8; 32]> = None;
-        let mut initial_meta: Option<(u64, Option<std::time::SystemTime>)> = None;
-        let mut db_existed = false;
+        let max_db_bytes = effective_sqlite_db_limit(ctx_owned.memory_limit_bytes);
+        let mut _vfs_session: Option<SqliteVfsSession> = None;
 
         let conn = if let Some(ref vfs_path) = vfs_db_path {
-            let existing_bytes = {
-                let mut vfs = crate::lock_vfs(&ctx_owned.vfs)
-                    .map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
-                if vfs.exists(vfs_path) {
-                    db_existed = true;
-                    Some(vfs.read_file(vfs_path))
-                } else {
-                    None
+            if opts.readonly {
+                let exists = crate::lock_vfs(&ctx_owned.vfs)
+                    .map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?
+                    .exists(vfs_path);
+                if !exists {
+                    return Err(format!("{db_arg}: No such file or directory").into());
                 }
-            };
-
-            let guard = if let Some(read_res) = existing_bytes {
-                let bytes =
-                    read_res.map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
-                let g = create_private_temp_db(Some(&bytes))?;
-                if !opts.readonly {
-                    use sha2::{Digest, Sha256};
-                    let hash: [u8; 32] = Sha256::digest(&bytes).into();
-                    initial_digest = Some(hash);
-                    if let Ok(m) = std::fs::metadata(&g.path) {
-                        initial_meta = Some((m.len(), m.modified().ok()));
-                    }
-                }
-                drop(bytes);
-                g
-            } else if opts.readonly {
-                return Err(format!("{db_arg}: No such file or directory").into());
-            } else {
-                create_private_temp_db(None)?
-            };
-            let tmp_path = guard.path.clone();
-            temp_guard = Some(guard);
+            }
+            let session = SqliteVfsSession::register(
+                Arc::clone(&ctx_owned.vfs),
+                vfs_path,
+                max_db_bytes,
+            );
             let flags = if opts.readonly {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
             } else {
@@ -1240,24 +1340,21 @@ pub(crate) async fn run_sqlite3(
                     | OpenFlags::SQLITE_OPEN_CREATE
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
             };
-            Connection::open_with_flags(&tmp_path, flags)
-                .map_err(|e| BuiltinErr::msg(format!("failed to open '{db_arg}': {e}")))?
+            let conn = Connection::open_with_flags_and_vfs(
+                session.encoded_path(),
+                flags,
+                NANOCELL_SQLITE_VFS_NAME,
+            )
+            .map_err(|e| BuiltinErr::msg(format!("failed to open '{db_arg}': {e}")))?;
+            _vfs_session = Some(session);
+            conn
         } else {
             Connection::open_in_memory()
                 .map_err(|e| BuiltinErr::msg(format!("failed to open memory db: {e}")))?
         };
 
-        // Keep journal in DELETE mode so all changes flush cleanly into the single `.db` file.
-        if !opts.readonly {
-            let _ = conn.execute_batch("PRAGMA journal_mode=DELETE;");
-        }
-
-        // Security hardening: block host filesystem escape via `ATTACH DATABASE` and `VACUUM INTO`.
-        let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
-        conn.authorizer(Some(|auth: AuthContext<'_>| match auth.action {
-            AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }));
+        // Security hardening: defensive config, strict value/SQL/page limits, and PRAGMA/ATTACH allowlist.
+        apply_sqlite_hardening(&conn, max_db_bytes, opts.readonly);
 
         // Cancellation hardening: interrupt long-running / infinite recursive CTE queries promptly.
         let abort_flag = Arc::clone(&ctx_owned.abort_flag);
@@ -1293,56 +1390,9 @@ pub(crate) async fn run_sqlite3(
         )
         .err();
 
-        // Close connection explicitly before reading temp file back into VFS.
+        // Close connection explicitly before `_vfs_session` drops so VFS inode handles flush cleanly.
         drop(conn);
-
-        if exec_err.is_none()
-            && let (Some(vfs_path), Some(guard)) = (vfs_db_path, temp_guard)
-        {
-            if !opts.readonly && guard.path.exists() {
-                let stat_unchanged = !modified
-                    && db_existed
-                    && initial_meta.is_some()
-                    && std::fs::metadata(&guard.path).ok().is_some_and(|m| {
-                        initial_meta == Some((m.len(), m.modified().ok()))
-                    });
-                if !stat_unchanged {
-                    let final_bytes = std::fs::read(&guard.path)
-                        .map_err(|e| BuiltinErr::msg(format!("temp db read failed: {e}")))?;
-                    let changed = modified || !db_existed || {
-                        use sha2::{Digest, Sha256};
-                        let final_digest: [u8; 32] = Sha256::digest(&final_bytes).into();
-                        initial_digest != Some(final_digest)
-                    };
-                    if changed {
-                        let parent = dirname(&vfs_path).unwrap_or_else(|_| "/".to_string());
-                        let mut vfs = crate::lock_vfs(&ctx_owned.vfs)
-                            .map_err(|e| BuiltinErr::msg(format!("{db_arg}: {}", e.message)))?;
-                        if parent != "/" {
-                            let _ = vfs.mkdir(
-                                &parent,
-                                MkdirOptions {
-                                    recursive: true,
-                                    mode: None,
-                                },
-                            );
-                        }
-                        vfs.write_file(
-                            &vfs_path,
-                            &final_bytes,
-                            WriteFileOptions {
-                                recursive: true,
-                                mode: None,
-                            },
-                        )
-                        .map_err(|e| {
-                            BuiltinErr::msg(format!("failed to save '{db_arg}': {}", e.message))
-                        })?;
-                    }
-                }
-            }
-            drop(guard);
-        }
+        drop(_vfs_session);
 
         Ok((out, exec_err))
     })
@@ -1497,14 +1547,65 @@ SELECT msg FROM log ORDER BY rowid;
         let out2 = String::from_utf8(stdout2.drain_all_async().await).unwrap();
         assert_eq!(out2.trim(), "7");
 
-        // 3. Verify `create_private_temp_db` sets 0o600 on Unix.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let guard = create_private_temp_db(Some(b"test")).unwrap();
-            let mode = std::fs::metadata(&guard.path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
+        // 3. Verify rollback journals work cleanly in-memory without polluting VFS with `-journal` files.
+        let stdin3 = BytePipe::from_bytes(b"BEGIN; INSERT INTO items VALUES (99, 999); ROLLBACK; SELECT count(*) FROM items;\n");
+        let stdout3 = BytePipe::new(None);
+        let code3 = run_sqlite3(&ctx, &["/app.db".to_string()], &stdin3, &stdout3)
+            .await
+            .unwrap();
+        assert_eq!(code3, 0);
+        stdout3.close_write();
+        let out3 = String::from_utf8(stdout3.drain_all_async().await).unwrap();
+        assert_eq!(out3.trim(), "1");
+        assert!(!vfs.lock().unwrap().exists("/app.db-journal"));
+
+        // 4. Verify security hardening: `PRAGMA database_list`, `writable_schema`, `journal_mode = WAL`,
+        //    `max_page_count` mutation, and oversized `zeroblob` are all blocked!
+        for bad_sql in [
+            "PRAGMA database_list;\n",
+            "PRAGMA writable_schema = ON;\n",
+            "PRAGMA journal_mode = WAL;\n",
+            "PRAGMA max_page_count = 99999999;\n",
+            "SELECT hex(zeroblob(500000000));\n",
+        ] {
+            let sin = BytePipe::from_bytes(bad_sql.as_bytes());
+            let sout = BytePipe::new(None);
+            let res = run_sqlite3(&ctx, &["/app.db".to_string()], &sin, &sout).await;
+            assert!(res.is_err(), "expected hardening error for SQL: {bad_sql}");
         }
+
+        // 5. Verify `-readonly` blocks `.import` and writes.
+        let sin_ro = BytePipe::from_bytes(b"INSERT INTO items VALUES (2, 20);\n");
+        let sout_ro = BytePipe::new(None);
+        assert!(
+            run_sqlite3(
+                &ctx,
+                &["-readonly".to_string(), "/app.db".to_string()],
+                &sin_ro,
+                &sout_ro
+            )
+            .await
+            .is_err()
+        );
+
+        // 6. Verify large query output stops early near `max_output_bytes` instead of OOMing.
+        let mut small_ctx = ctx.clone();
+        small_ctx.max_output_bytes = 1024;
+        let sin_big = BytePipe::from_bytes(
+            b"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 100000) SELECT x, printf('%0100d', x) FROM c;\n",
+        );
+        let sout_big = BytePipe::new(None);
+        let code_big = run_sqlite3(&small_ctx, &[":memory:".to_string()], &sin_big, &sout_big)
+            .await
+            .unwrap();
+        assert_eq!(code_big, 0);
+        sout_big.close_write();
+        let out_big = sout_big.drain_all_async().await;
+        assert!(
+            out_big.len() < 4096,
+            "expected output to stop early near 1024 bytes, got {} bytes",
+            out_big.len()
+        );
     }
 
     #[test]

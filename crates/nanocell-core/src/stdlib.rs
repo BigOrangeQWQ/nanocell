@@ -12,9 +12,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nanocell_vfs::{
-    FsAccessLevel, MemoryVfs, MountVfs, OverlayVfs, OverlayVfsOptions, PolicyVfs,
-    PolicyVfsOptions, SharedVfsHandle, Vfs, VfsError, VfsErrorCode, VfsResult, WriteFileOptions,
-    normalize_path,
+    FsAccessLevel, HostRoVfs, MemoryVfs, MountVfs, PolicyVfs, PolicyVfsOptions, SharedVfsHandle,
+    Vfs, VfsError, VfsErrorCode, VfsResult, WriteFileOptions, normalize_path,
 };
 
 include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
@@ -143,14 +142,6 @@ pub fn mount_external_stdlib_dir(
             format!("external stdlib host directory does not exist: {}", host_dir.display()),
         ));
     }
-    let overlay = OverlayVfs::new(OverlayVfsOptions::new(host_dir))?;
-    let ro = PolicyVfs::new(
-        overlay,
-        PolicyVfsOptions {
-            rules: Vec::new(),
-            default_access: FsAccessLevel::Ro,
-            on_audit: None,
-        },
-    )?;
+    let ro = HostRoVfs::new(host_dir)?;
     mount.mount_virtual(&norm, Box::new(ro))
 }

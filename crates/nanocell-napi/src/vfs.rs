@@ -7,10 +7,10 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use nanocell_engine::{DevicePolicyChecker, SharedVfs, build_device_policy_checker};
 use nanocell_vfs::{
-    CommitResult, DiffEntry, FsAccessLevel, FsAuditEvent, FsPolicyRule, GcResult, MemoryVfs,
-    MkdirOptions, MountVfs, OverlayVfs, OverlayVfsOptions, PolicyVfs, PolicyVfsOptions, RmOptions,
-    SharedVfsHandle, SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange, VfsDirent,
-    VfsError, VfsQuota, VfsStat, WriteFileOptions,
+    CommitResult, DiffEntry, FsAccessLevel, FsAuditEvent, FsPolicyRule, GcResult, HostRoVfs,
+    MemoryVfs, MkdirOptions, MountVfs, OverlayVfs, OverlayVfsOptions, PolicyVfs, PolicyVfsOptions,
+    RmOptions, SharedVfsHandle, SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange,
+    VfsDirent, VfsError, VfsQuota, VfsStat, WriteFileOptions,
 };
 
 use crate::engine::NativeEngine;
@@ -305,20 +305,18 @@ fn validate_mount_path(guest_path: &str, kind: &str) -> Result<String> {
     Ok(norm)
 }
 
-fn wrap_overlay_for_mode(overlay: Arc<Mutex<OverlayVfs>>, mode: &str) -> Result<Box<dyn Vfs>> {
-    if mode == "ro" {
-        let ro_policy = PolicyVfs::new(
-            SharedVfsHandle(overlay),
-            PolicyVfsOptions {
-                rules: Vec::new(),
-                default_access: FsAccessLevel::Ro,
-                on_audit: None,
-            },
-        )
-        .map_err(vfs_err_to_napi)?;
-        Ok(Box::new(ro_policy))
-    } else {
-        Ok(Box::new(SharedVfsHandle(overlay)))
+#[derive(Clone)]
+enum HostMountBacking {
+    Cow(Arc<Mutex<OverlayVfs>>),
+    Ro(Arc<Mutex<HostRoVfs>>),
+}
+
+impl HostMountBacking {
+    fn to_mounted_vfs(&self) -> Box<dyn Vfs> {
+        match self {
+            Self::Cow(overlay) => Box::new(SharedVfsHandle(Arc::clone(overlay))),
+            Self::Ro(ro) => Box::new(SharedVfsHandle(Arc::clone(ro))),
+        }
     }
 }
 
@@ -326,7 +324,7 @@ fn wrap_overlay_for_mode(overlay: Arc<Mutex<OverlayVfs>>, mode: &str) -> Result<
 struct OverlayMountRecord {
     host_dir: String,
     mode: String,
-    overlay: Arc<Mutex<OverlayVfs>>,
+    backing: HostMountBacking,
 }
 
 /// Rust-resident VFS handle shared zero-copy between the Core Sandbox (`SharedVfs`) and Node.js/TS.
@@ -500,7 +498,7 @@ impl NativeVfs {
             OverlayMountRecord {
                 host_dir: lower_dir,
                 mode: "cow".to_string(),
-                overlay: shared_overlay,
+                backing: HostMountBacking::Cow(shared_overlay),
             },
         );
         let initial_primary = if nanocell_vfs::is_host_namespace_path(&mp) {
@@ -959,19 +957,24 @@ impl NativeVfs {
             }
         };
 
-        let overlay = OverlayVfs::new(OverlayVfsOptions {
-            lower_dir: PathBuf::from(&host_dir),
-            upper: None,
-            upper_options: SqliteVfsOptions {
-                filename: parse_optional_sqlite_path(upper_filename.as_deref()),
-                quota: quota.map(Into::into).unwrap_or_default(),
-                ..Default::default()
-            },
-            validate_windows_filenames: validate_windows_filenames.unwrap_or(cfg!(windows)),
-        })
-        .map_err(vfs_err_to_napi)?;
-        let shared_overlay = Arc::new(Mutex::new(overlay));
-        let mounted_vfs = wrap_overlay_for_mode(Arc::clone(&shared_overlay), effective_mode)?;
+        let backing = if effective_mode == "ro" {
+            let ro = HostRoVfs::new(&host_dir).map_err(vfs_err_to_napi)?;
+            HostMountBacking::Ro(Arc::new(Mutex::new(ro)))
+        } else {
+            let overlay = OverlayVfs::new(OverlayVfsOptions {
+                lower_dir: PathBuf::from(&host_dir),
+                upper: None,
+                upper_options: SqliteVfsOptions {
+                    filename: parse_optional_sqlite_path(upper_filename.as_deref()),
+                    quota: quota.map(Into::into).unwrap_or_default(),
+                    ..Default::default()
+                },
+                validate_windows_filenames: validate_windows_filenames.unwrap_or(cfg!(windows)),
+            })
+            .map_err(vfs_err_to_napi)?;
+            HostMountBacking::Cow(Arc::new(Mutex::new(overlay)))
+        };
+        let mounted_vfs = backing.to_mounted_vfs();
 
         self.lock_mount_root()?
             .mount(&norm_guest, mounted_vfs)
@@ -984,7 +987,7 @@ impl NativeVfs {
                 OverlayMountRecord {
                     host_dir,
                     mode: effective_mode.to_string(),
-                    overlay: shared_overlay,
+                    backing,
                 },
             );
         }
@@ -1130,7 +1133,7 @@ impl NativeVfs {
             })?
         };
 
-        let mounted_vfs = wrap_overlay_for_mode(Arc::clone(&rec.overlay), &rec.mode)?;
+        let mounted_vfs = rec.backing.to_mounted_vfs();
 
         self.lock_mount_root()?
             .mount(&norm_alias, mounted_vfs)
@@ -1181,7 +1184,7 @@ impl NativeVfs {
         &self,
         guest_path: Option<String>,
         require_cow: bool,
-    ) -> Result<Arc<Mutex<OverlayVfs>>> {
+    ) -> Result<HostMountBacking> {
         let ovs = self.lock_overlays()?;
         let target_key = match guest_path {
             Some(gp) => nanocell_vfs::normalize_path(&gp).map_err(vfs_err_to_napi)?,
@@ -1207,7 +1210,7 @@ impl NativeVfs {
                 ),
             ));
         }
-        Ok(Arc::clone(&rec.overlay))
+        Ok(rec.backing.clone())
     }
 
     #[napi]
@@ -1223,13 +1226,19 @@ impl NativeVfs {
 
     #[napi]
     pub fn diff_from_host(&self, guest_path: Option<String>) -> Result<Vec<JsDiffEntry>> {
-        let ov = self.resolve_overlay_for(guest_path, false)?;
-        let list = ov
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
-            .diff_from_lower()
-            .map_err(vfs_err_to_napi)?;
-        Ok(list.into_iter().map(Into::into).collect())
+        match self.resolve_overlay_for(guest_path, false)? {
+            HostMountBacking::Ro(_) => Ok(Vec::new()),
+            HostMountBacking::Cow(ov) => {
+                let list = ov
+                    .lock()
+                    .map_err(|_| {
+                        Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned")
+                    })?
+                    .diff_from_lower()
+                    .map_err(vfs_err_to_napi)?;
+                Ok(list.into_iter().map(Into::into).collect())
+            }
+        }
     }
 
     #[napi]
@@ -1238,22 +1247,34 @@ impl NativeVfs {
         check_case_conflicts: Option<bool>,
         guest_path: Option<String>,
     ) -> Result<JsCommitResult> {
-        let ov = self.resolve_overlay_for(guest_path, true)?;
-        ov.lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
-            .commit_to_host(check_case_conflicts)
-            .map(Into::into)
-            .map_err(vfs_err_to_napi)
+        match self.resolve_overlay_for(guest_path, true)? {
+            HostMountBacking::Ro(_) => Err(Error::new(
+                Status::InvalidArg,
+                "host mount is read-only ('ro'); operation requires a 'cow' mount",
+            )),
+            HostMountBacking::Cow(ov) => ov
+                .lock()
+                .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
+                .commit_to_host(check_case_conflicts)
+                .map(Into::into)
+                .map_err(vfs_err_to_napi),
+        }
     }
 
     /// Discard all staged CoW changes on a mounted host overlay without touching the host directory.
     #[napi]
     pub fn discard_overlay(&self, guest_path: Option<String>) -> Result<()> {
-        let ov = self.resolve_overlay_for(guest_path, true)?;
-        ov.lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
-            .discard_overlay()
-            .map_err(vfs_err_to_napi)
+        match self.resolve_overlay_for(guest_path, true)? {
+            HostMountBacking::Ro(_) => Err(Error::new(
+                Status::InvalidArg,
+                "host mount is read-only ('ro'); operation requires a 'cow' mount",
+            )),
+            HostMountBacking::Cow(ov) => ov
+                .lock()
+                .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
+                .discard_overlay()
+                .map_err(vfs_err_to_napi),
+        }
     }
 
     /// Deterministically release Rust-side VFS resources (SQLite connections, mount tables,

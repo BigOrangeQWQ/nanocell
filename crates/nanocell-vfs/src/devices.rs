@@ -122,6 +122,8 @@ pub trait VirtualDeviceSpec: Send + Sync {
 pub struct VirtualDeviceRegistry {
     parent: Option<Arc<VirtualDeviceRegistry>>,
     specs: BTreeMap<String, Arc<dyn VirtualDeviceSpec>>,
+    /// Fast-path flag: `false` while every registered device (including parents) lives under `/dev`.
+    has_non_dev_paths: bool,
 }
 
 impl Default for VirtualDeviceRegistry {
@@ -135,14 +137,27 @@ impl VirtualDeviceRegistry {
         Self {
             parent: None,
             specs: BTreeMap::new(),
+            has_non_dev_paths: false,
         }
     }
 
     pub fn with_parent(parent: Arc<VirtualDeviceRegistry>) -> Self {
+        let has_non_dev_paths = parent.has_non_dev_paths;
         Self {
             parent: Some(parent),
             specs: BTreeMap::new(),
+            has_non_dev_paths,
         }
+    }
+
+    #[inline]
+    pub fn has_non_dev_paths(&self) -> bool {
+        self.has_non_dev_paths
+    }
+
+    #[inline]
+    fn is_under_dev(norm: &str) -> bool {
+        norm == "/dev" || norm.starts_with("/dev/")
     }
 
     pub fn register(
@@ -157,13 +172,24 @@ impl VirtualDeviceRegistry {
                 "Cannot register a virtual device at root \"/\"",
             ));
         }
+        if !Self::is_under_dev(&norm) {
+            self.has_non_dev_paths = true;
+        }
         self.specs.insert(norm, spec);
         Ok(self)
     }
 
     pub fn unregister(&mut self, device_path: &str) -> VfsResult<bool> {
         let norm = normalize_path_cow(device_path)?;
-        Ok(self.specs.remove(norm.as_ref()).is_some())
+        let removed = self.specs.remove(norm.as_ref()).is_some();
+        if removed && self.has_non_dev_paths {
+            self.has_non_dev_paths = self
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.has_non_dev_paths)
+                || self.specs.keys().any(|k| !Self::is_under_dev(k));
+        }
+        Ok(removed)
     }
 
     fn get_normalized(&self, norm: &str) -> Option<Arc<dyn VirtualDeviceSpec>> {
@@ -174,7 +200,19 @@ impl VirtualDeviceRegistry {
     }
 
     pub fn get(&self, device_path: &str) -> Option<Arc<dyn VirtualDeviceSpec>> {
+        if !self.has_non_dev_paths
+            && device_path.starts_with('/')
+            && !device_path.starts_with("/dev/")
+            && device_path != "/dev"
+            && !device_path.contains("..")
+            && !device_path.contains("//")
+        {
+            return None;
+        }
         let norm = normalize_path_cow(device_path).ok()?;
+        if !self.has_non_dev_paths && !Self::is_under_dev(&norm) {
+            return None;
+        }
         self.get_normalized(&norm)
     }
 
@@ -200,10 +238,19 @@ impl VirtualDeviceRegistry {
 
     /// True if `dir_path` is a virtual ancestor directory of at least one registered device (e.g. `/dev`, `/dev/fd`).
     pub fn is_directory(&self, dir_path: &str) -> bool {
+        if !self.has_non_dev_paths
+            && dir_path.starts_with('/')
+            && !dir_path.starts_with("/dev/")
+            && dir_path != "/dev"
+            && !dir_path.contains("..")
+            && !dir_path.contains("//")
+        {
+            return false;
+        }
         let Ok(norm) = normalize_path_cow(dir_path) else {
             return false;
         };
-        if norm == "/" {
+        if norm == "/" || (!self.has_non_dev_paths && !Self::is_under_dev(&norm)) {
             return false;
         }
         let prefix = format!("{norm}/");
@@ -281,9 +328,22 @@ impl VirtualDeviceRegistry {
     /// List direct children (virtual subdirectories + devices) under `dir_path`.
     /// Fast-exits with zero allocations when no registered device lies under `dir_path`.
     pub fn list_directory(&self, dir_path: &str) -> Vec<VirtualDirEntry> {
+        if !self.has_non_dev_paths
+            && dir_path != "/"
+            && dir_path != "/dev"
+            && !dir_path.starts_with("/dev/")
+            && dir_path.starts_with('/')
+            && !dir_path.contains("..")
+            && !dir_path.contains("//")
+        {
+            return Vec::new();
+        }
         let Ok(norm) = normalize_path_cow(dir_path) else {
             return Vec::new();
         };
+        if !self.has_non_dev_paths && norm != "/" && !Self::is_under_dev(&norm) {
+            return Vec::new();
+        }
         let prefix = if norm == "/" {
             "/".to_string()
         } else {

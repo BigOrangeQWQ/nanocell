@@ -1,5 +1,6 @@
 pub mod devices;
 pub mod error;
+pub mod host_ro_vfs;
 pub mod memory_vfs;
 pub mod mount_vfs;
 pub mod overlay_vfs;
@@ -15,6 +16,7 @@ pub use devices::{
     VirtualDirEntry, VirtualDirEntryType, create_default_device_registry, register_default_devices,
 };
 pub use error::{VfsError, VfsErrorCode, VfsResult};
+pub use host_ro_vfs::HostRoVfs;
 pub use memory_vfs::MemoryVfs;
 pub use mount_vfs::{MountVfs, SharedMountVfs};
 pub use overlay_vfs::{OverlayVfs, OverlayVfsOptions};
