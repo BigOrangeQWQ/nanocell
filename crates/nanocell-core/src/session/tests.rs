@@ -176,9 +176,9 @@ fn bash_isolates_ptc_mounts_virtual_stubs_and_enforces_network_policy() {
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("packages")
-        .join("toolbox")
-        .join("wasm");
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
     if !wasm_dir.join("brush.wasm").exists() || !wasm_dir.join("curl.wasm").exists() {
         return;
     }
@@ -367,9 +367,9 @@ async fn runtime_drop_inside_async_context_and_session_policy_and_cli_fallback()
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("packages")
-        .join("toolbox")
-        .join("wasm");
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
     let rt = NanocellRuntime::new(RuntimeConfig {
         wasm_dir: wasm_dir.join("brush.wasm").exists().then_some(wasm_dir.clone()),
         aot_cache: false,
@@ -1958,9 +1958,9 @@ fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("packages")
-        .join("toolbox")
-        .join("wasm");
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
     let has_brush = wasm_dir.join("brush.wasm").is_file();
 
     let cache_dir = tempfile::tempdir().unwrap();
@@ -2381,9 +2381,9 @@ fn subprocess_propagates_device_policy_disabled_interpreters_and_shell_bridge_ed
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("packages")
-        .join("toolbox")
-        .join("wasm");
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
     if !wasm_dir.join("brush.wasm").exists() || !wasm_dir.join("coreutils.wasm").exists() {
         return;
     }

@@ -2152,7 +2152,7 @@ fn c_abi_v4_runtime_stats_session_env_ptc_inspect_and_wit_ptc_validation() {
 
         // Live WIT PTC registration if optional `typst.wasm` component is available locally.
         let typst_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/toolbox-typst/wasm/typst.wasm");
+            .join("../../dist/toolbox-wasm/typst/typst.wasm");
         if typst_wasm.is_file() {
             let path_s = typst_wasm.to_string_lossy();
             let reg_opts = br#"{"componentName":"typst_ffi_test","namespace":"typst_ffi"}"#;

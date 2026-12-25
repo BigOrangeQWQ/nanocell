@@ -1072,9 +1072,9 @@ fn monty_supports_sandboxed_subprocess_via_session() {
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("packages")
-        .join("toolbox")
-        .join("wasm");
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
     if !wasm_dir.join("brush.wasm").exists() {
         return;
     }
