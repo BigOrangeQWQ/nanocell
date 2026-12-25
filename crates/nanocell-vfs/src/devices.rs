@@ -226,10 +226,9 @@ impl VirtualDeviceRegistry {
             .specs
             .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
             .next()
+            && k.starts_with(prefix)
         {
-            if k.starts_with(prefix) {
-                return true;
-            }
+            return true;
         }
         self.parent
             .as_ref()

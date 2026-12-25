@@ -209,8 +209,9 @@ fn layered_vfs_stack_resolves_deep_paths_in_single_pass() {
     let data = policy.read_file(&deep_path).unwrap();
     assert_eq!(data, b"deep-ok");
     assert_eq!(lstat_calls.load(Ordering::Relaxed), 0);
-    // 1 probe from PolicyVfs::assert_access + 1 probe from MountVfs::route_target (never D^2..D^5!)
-    assert_eq!(probe_calls.load(Ordering::Relaxed), 3);
+    // 1 probe from PolicyVfs::stat + 1 probe from PolicyVfs::read_file (MountVfs::last_probe_route
+    // reuses PolicyVfs's probe without a second route_target probe).
+    assert_eq!(probe_calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -578,4 +579,243 @@ fn policy_trie_and_mount_trie_semantics_and_sqlite_bulk_rm_gc() {
         .unwrap();
     ov.copy_file("/u1.bin", "/u2.bin").unwrap();
     assert_eq!(ov.read_file("/u2.bin").unwrap().len(), 70 * 1024);
+}
+
+#[test]
+fn optimized_fast_paths_preserve_posix_and_security_invariants() {
+    use nanocell_vfs::{FileType, HostRoVfs};
+
+    // 1. HostRoVfs & OverlayVfs: open_inode_with_stat(follow_last = false) handles files, dirs, and symlinks.
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("src/sub")).unwrap();
+    fs::create_dir_all(tmp.path().join("other")).unwrap();
+    fs::write(tmp.path().join("src/sub/a.txt"), b"lower-a").unwrap();
+    fs::write(tmp.path().join("src/sub/b.txt"), b"lower-b").unwrap();
+    fs::write(tmp.path().join("other/c.txt"), b"lower-c").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::set_permissions(
+            tmp.path().join("src/sub/a.txt"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        symlink("a.txt", tmp.path().join("src/sub/link.txt")).unwrap();
+    }
+
+    let mut ro = HostRoVfs::new(tmp.path()).unwrap();
+    ro.enter_dir_cache_scope();
+    let (ino_f, st_f) = ro
+        .open_inode_with_stat("/src/sub/a.txt", false, true, false)
+        .unwrap();
+    assert_eq!(st_f.file_type, FileType::File);
+    assert_eq!(ro.read_inode_at(ino_f, 0, 16).unwrap(), b"lower-a");
+    ro.close_inode(ino_f);
+    let (ino_d, st_d) = ro
+        .open_inode_with_stat("/src/sub", false, true, false)
+        .unwrap();
+    assert_eq!(st_d.file_type, FileType::Dir);
+    ro.close_inode(ino_d);
+    #[cfg(unix)]
+    {
+        let (ino_l, st_l) = ro
+            .open_inode_with_stat("/src/sub/link.txt", false, true, false)
+            .unwrap();
+        assert_eq!(st_l.file_type, FileType::Symlink);
+        ro.close_inode(ino_l);
+    }
+    ro.exit_dir_cache_scope();
+
+    // 2. OverlayVfs: dir_cache works across untouched subtrees/siblings after upper writes,
+    //    never serves stale lower entries behind whiteout/opaque/upper overrides, and
+    //    write_file preserves lower mode & rejects directories.
+    let mut ov = OverlayVfs::new(OverlayVfsOptions::new(tmp.path())).unwrap();
+    ov.enter_dir_cache_scope();
+    // Populate dir_cache for /src/sub and /other
+    let _ = ov.readdir("/src/sub").unwrap();
+    let _ = ov.readdir("/other").unwrap();
+    // Stage an upper write in /src/sub/new.txt and /other/c.txt
+    ov.write_file("/src/sub/new.txt", b"upper-new", WriteFileOptions::default())
+        .unwrap();
+    // Untouched sibling /src/sub/b.txt and untouched lower file /other/c.txt stay readable via fast path
+    let (ino_b, st_b) = ov
+        .open_inode_with_stat("/src/sub/b.txt", false, true, false)
+        .unwrap();
+    assert_eq!(st_b.file_type, FileType::File);
+    assert_eq!(ov.read_inode_at(ino_b, 0, 16).unwrap(), b"lower-b");
+    ov.close_inode(ino_b);
+    // Overwrite /src/sub/a.txt without explicit mode -> preserves lower 0o755 mode on Unix
+    ov.write_file(
+        "/src/sub/a.txt",
+        b"upper-a-edited",
+        WriteFileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(ov.read_file("/src/sub/a.txt").unwrap(), b"upper-a-edited");
+    #[cfg(unix)]
+    assert_eq!(ov.stat("/src/sub/a.txt").unwrap().mode & 0o777, 0o755);
+    // Lower host file remains untouched (CoW isolation)
+    assert_eq!(
+        fs::read(tmp.path().join("src/sub/a.txt")).unwrap(),
+        b"lower-a"
+    );
+    // Writing to a lower or upper directory returns EISDIR
+    assert_eq!(
+        ov.write_file("/src/sub", b"nope", WriteFileOptions::default())
+            .unwrap_err()
+            .code,
+        VfsErrorCode::Eisdir
+    );
+    // Deleting lower file /other/c.txt creates a whiteout; dir_cache MUST NOT serve stale lower c.txt
+    ov.unlink("/other/c.txt").unwrap();
+    assert!(!ov.exists("/other/c.txt"));
+    assert_eq!(
+        ov.open_inode_with_stat("/other/c.txt", false, true, false)
+            .unwrap_err()
+            .code,
+        VfsErrorCode::Enoent
+    );
+    // Recreating /other as opaque dir hides any lower children
+    ov.rm(
+        "/other",
+        RmOptions {
+            recursive: true,
+            force: false,
+        },
+    )
+    .unwrap();
+    ov.mkdir("/other", MkdirOptions::default()).unwrap();
+    assert!(!ov.exists("/other/c.txt"));
+    ov.exit_dir_cache_scope();
+
+    // 3. MountVfs + PolicyVfs: virtual mount ancestor returns virtual_dir_stat on probe_path,
+    //    missing path returns definitive ENOENT without re-calling lstat, and parent mount
+    //    symlinks / NotDir are never bypassed by try_route_direct.
+    let lstat_calls = Arc::new(AtomicUsize::new(0));
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let root_counting = CountingVfs {
+        inner: MemoryVfs::new(),
+        lstat_calls: Arc::clone(&lstat_calls),
+        probe_calls: Arc::clone(&probe_calls),
+    };
+    let mut sub = MemoryVfs::new();
+    sub.write_file("/hello.txt", b"hi", WriteFileOptions::default())
+        .unwrap();
+    let mut mount = MountVfs::new(Box::new(root_counting));
+    mount.mount("/home/agent/work", Box::new(sub)).unwrap();
+    let mut pol = PolicyVfs::new(
+        mount,
+        PolicyVfsOptions {
+            rules: vec![
+                FsPolicyRule {
+                    prefix: "/home".to_string(),
+                    access: FsAccessLevel::Rw,
+                },
+                FsPolicyRule {
+                    prefix: "/secret".to_string(),
+                    access: FsAccessLevel::Deny,
+                },
+            ],
+            default_access: FsAccessLevel::Deny,
+            on_audit: None,
+        },
+    )
+    .unwrap();
+
+    // Virtual mount ancestor `/home/agent` succeeds via probe_path without extra lstat.
+    lstat_calls.store(0, Ordering::Relaxed);
+    let st_anc = pol.stat("/home/agent").unwrap();
+    assert_eq!(st_anc.file_type, FileType::Dir);
+    assert!(pol.exists("/home/agent"));
+    assert_eq!(lstat_calls.load(Ordering::Relaxed), 0);
+
+    // Missing path under `/home` returns definitive ENOENT in stat/lstat/exists without lstat fallback.
+    lstat_calls.store(0, Ordering::Relaxed);
+    assert_eq!(pol.stat("/home/nope").unwrap_err().code, VfsErrorCode::Enoent);
+    assert_eq!(pol.lstat("/home/nope").unwrap_err().code, VfsErrorCode::Enoent);
+    assert!(!pol.exists("/home/nope"));
+    assert_eq!(lstat_calls.load(Ordering::Relaxed), 0);
+
+    // Deny rule still returns EACCES without probing inner VFS (no-oracle).
+    probe_calls.store(0, Ordering::Relaxed);
+    assert_eq!(pol.stat("/secret/x").unwrap_err().code, VfsErrorCode::Eacces);
+    assert_eq!(probe_calls.load(Ordering::Relaxed), 0);
+
+    // Parent mount symlink is NEVER bypassed by try_route_direct.
+    let mut root_sym = MemoryVfs::new();
+    root_sym
+        .mkdir("/real", MkdirOptions::default())
+        .unwrap();
+    root_sym
+        .write_file("/real/work", b"redirected", WriteFileOptions::default())
+        .unwrap();
+    root_sym.symlink("/real", "/linkdir").unwrap();
+    let mut sub_behind_sym = MemoryVfs::new();
+    sub_behind_sym
+        .write_file("/inside.txt", b"mounted", WriteFileOptions::default())
+        .unwrap();
+    let mut m_sym = MountVfs::new(Box::new(root_sym));
+    m_sym.mount("/linkdir/sub", Box::new(sub_behind_sym)).unwrap();
+    assert_eq!(m_sym.read_file("/linkdir/work").unwrap(), b"redirected");
+    assert_eq!(
+        m_sym.stat("/linkdir/sub/inside.txt").unwrap_err().code,
+        VfsErrorCode::Enoent
+    );
+
+    // 4. SqliteVfs: dirent_cache consistency on data-only writes + hardlinks + sparse read_at_into.
+    let mut sq = SqliteVfs::new(SqliteVfsOptions {
+        chunk_size: Some(512),
+        ..Default::default()
+    })
+    .unwrap();
+    sq.write_file("/f.bin", b"0123456789", WriteFileOptions::default())
+        .unwrap();
+    sq.link("/f.bin", "/f_hard.bin").unwrap();
+    // Populate dirent_cache for both names
+    assert_eq!(sq.stat("/f.bin").unwrap().size, 10);
+    assert_eq!(sq.stat("/f_hard.bin").unwrap().size, 10);
+    // Data-only write via inode handle updates BOTH cached dirent entries
+    let ino = sq.open_inode("/f.bin", true).unwrap();
+    sq.write_inode_at(ino, 1024, b"TAIL").unwrap(); // creates leading/middle sparse hole
+    sq.close_inode(ino);
+    assert_eq!(sq.stat("/f.bin").unwrap().size, 1028);
+    assert_eq!(sq.stat("/f_hard.bin").unwrap().size, 1028);
+    // Read into a dirty 0xFF buffer to verify every sparse hole byte is zero-filled
+    let mut dirty = vec![0xFFu8; 1028];
+    let n = sq.read_at_into("/f.bin", 0, &mut dirty).unwrap();
+    assert_eq!(n, 1028);
+    assert_eq!(&dirty[..10], b"0123456789");
+    assert!(dirty[10..1024].iter().all(|&b| b == 0));
+    assert_eq!(&dirty[1024..1028], b"TAIL");
+    // Truncate extends with trailing hole, read into dirty buffer verifies trailing zero-fill
+    sq.truncate("/f.bin", 1600).unwrap();
+    assert_eq!(sq.stat("/f_hard.bin").unwrap().size, 1600);
+    let mut dirty2 = vec![0xEEu8; 1600];
+    let n2 = sq.read_at_into("/f.bin", 0, &mut dirty2).unwrap();
+    assert_eq!(n2, 1600);
+    assert!(dirty2[1028..1600].iter().all(|&b| b == 0));
+    // chmod & utimes update cached dirent metadata
+    sq.chmod("/f.bin", 0o700).unwrap();
+    assert_eq!(sq.stat("/f_hard.bin").unwrap().mode, 0o700);
+    sq.utimes("/f.bin", 1111, 2222).unwrap();
+    let st_u = sq.stat("/f_hard.bin").unwrap();
+    assert_eq!(st_u.atime_ms, 1111);
+    assert_eq!(st_u.mtime_ms, 2222);
+
+    // 5. MemoryVfs: full-chunk overwrite reuses buffer when unique & preserves snapshot CoW when shared.
+    let mut mem = MemoryVfs::new();
+    let chunk_a = vec![0x11u8; 64 * 1024];
+    let chunk_b = vec![0x22u8; 64 * 1024];
+    let chunk_c = vec![0x33u8; 64 * 1024];
+    mem.write_file("/m.bin", &chunk_a, WriteFileOptions::default())
+        .unwrap();
+    // Uniquely owned full-chunk overwrite
+    mem.write_at("/m.bin", 0, &chunk_b).unwrap();
+    assert_eq!(mem.read_file("/m.bin").unwrap(), chunk_b);
+    // Snapshot shares Arc<Vec<u8>>; full-chunk overwrite must NOT mutate snapshot
+    let snap = mem.snapshot(Some("s")).unwrap();
+    mem.write_at("/m.bin", 0, &chunk_c).unwrap();
+    assert_eq!(mem.read_file("/m.bin").unwrap(), chunk_c);
+    mem.rollback(&snap.id).unwrap();
+    assert_eq!(mem.read_file("/m.bin").unwrap(), chunk_b);
 }

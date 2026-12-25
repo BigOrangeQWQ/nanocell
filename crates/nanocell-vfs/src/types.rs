@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    Arc, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -259,7 +261,7 @@ pub enum PathResolveOutcome {
 }
 
 /// Synchronous POSIX-oriented VFS contract.
-pub trait Vfs: Send {
+pub trait Vfs: Send + Sync {
     // File I/O
     fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>>;
     fn read_text_file(&mut self, path: &str) -> VfsResult<String> {
@@ -334,6 +336,24 @@ pub trait Vfs: Send {
         true
     }
 
+    /// Returns `true` if this VFS backend may contain ANY symlinks (including mount-local
+    /// host symlinks in `HostRoVfs` / `OverlayVfs`). Backends that accurately track zero
+    /// symlinks (`MemoryVfs`, `SqliteVfs`) return `false` when no symlinks exist so
+    /// `MountVfs` can safely skip probing clean virtual ancestor spans.
+    #[inline]
+    fn may_have_any_symlinks(&self) -> bool {
+        true
+    }
+
+    /// Returns `true` when this VFS guarantees that neither any ancestor of `norm_prefix`
+    /// nor any symlink reachable under `norm_prefix` can resolve outside `norm_prefix`
+    /// (and no ancestor segment above `norm_prefix` can produce a `NotDir` error).
+    /// Allows `PolicyVfs` to skip redundant `probe_path` walks on uniform policy subtrees.
+    #[inline]
+    fn is_symlink_confined_to_prefix(&self, _norm_prefix: &str) -> bool {
+        false
+    }
+
     // Inode-level POSIX operations (open-unlink / rename-while-open)
     fn supports_inode(&self) -> bool {
         false
@@ -390,6 +410,55 @@ pub trait Vfs: Send {
         let n = data.len().min(dst.len());
         dst[..n].copy_from_slice(&data[..n]);
         Ok(n)
+    }
+    /// Concurrent read-only inode read callable under a shared `&self` (`RwLock` read lock).
+    /// Returns `Ok(Some(n))` when served concurrently without requiring `&mut self`,
+    /// or `Ok(None)` if the backend requires an exclusive `&mut self` fallback.
+    fn read_inode_at_into_shared(
+        &self,
+        _ino: i64,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        Ok(None)
+    }
+    /// Concurrent read-only inode stat callable under a shared `&self` (`RwLock` read lock).
+    fn stat_inode_shared(&self, _ino: i64) -> VfsResult<Option<VfsStat>> {
+        Ok(None)
+    }
+    /// Concurrent read-only path `stat` callable under a shared `&self` (`RwLock` read lock).
+    /// Returns `Ok(Some(stat))` when served concurrently, or `Ok(None)` to fall back to `&mut self`.
+    fn stat_shared(&self, _path: &str) -> VfsResult<Option<VfsStat>> {
+        Ok(None)
+    }
+    /// Concurrent read-only path `lstat` callable under a shared `&self` (`RwLock` read lock).
+    fn lstat_shared(&self, _path: &str) -> VfsResult<Option<VfsStat>> {
+        Ok(None)
+    }
+    /// Concurrent read-only path `exists` callable under a shared `&self` (`RwLock` read lock).
+    fn exists_shared(&self, _path: &str) -> Option<bool> {
+        None
+    }
+    /// Concurrent read-only `readdir` callable under a shared `&self` (`RwLock` read lock).
+    fn readdir_shared(&self, _path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        Ok(None)
+    }
+    /// Concurrent read-only `readlink` callable under a shared `&self` (`RwLock` read lock).
+    fn readlink_shared(&self, _path: &str) -> VfsResult<Option<String>> {
+        Ok(None)
+    }
+    /// Concurrent read-only `read_at_into` callable under a shared `&self` (`RwLock` read lock).
+    fn read_at_into_shared(
+        &self,
+        _path: &str,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        Ok(None)
+    }
+    /// Concurrent read-only `read_file` callable under a shared `&self` (`RwLock` read lock).
+    fn read_file_shared(&self, _path: &str) -> VfsResult<Option<Vec<u8>>> {
+        Ok(None)
     }
     fn write_inode_at(&mut self, _ino: i64, _offset: u64, _data: &[u8]) -> VfsResult<usize> {
         Err(crate::error::VfsError::new(
@@ -765,11 +834,54 @@ impl Vfs for Box<dyn Vfs> {
     fn may_have_cross_mount_symlinks(&self) -> bool {
         (**self).may_have_cross_mount_symlinks()
     }
+    fn may_have_any_symlinks(&self) -> bool {
+        (**self).may_have_any_symlinks()
+    }
+    fn is_symlink_confined_to_prefix(&self, norm_prefix: &str) -> bool {
+        (**self).is_symlink_confined_to_prefix(norm_prefix)
+    }
     fn exists(&mut self, path: &str) -> bool {
         (**self).exists(path)
     }
     fn supports_inode(&self) -> bool {
         (**self).supports_inode()
+    }
+    fn read_inode_at_into_shared(
+        &self,
+        ino: i64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        (**self).read_inode_at_into_shared(ino, offset, dst)
+    }
+    fn stat_inode_shared(&self, ino: i64) -> VfsResult<Option<VfsStat>> {
+        (**self).stat_inode_shared(ino)
+    }
+    fn stat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        (**self).stat_shared(path)
+    }
+    fn lstat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        (**self).lstat_shared(path)
+    }
+    fn exists_shared(&self, path: &str) -> Option<bool> {
+        (**self).exists_shared(path)
+    }
+    fn readdir_shared(&self, path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        (**self).readdir_shared(path)
+    }
+    fn readlink_shared(&self, path: &str) -> VfsResult<Option<String>> {
+        (**self).readlink_shared(path)
+    }
+    fn read_at_into_shared(
+        &self,
+        path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        (**self).read_at_into_shared(path, offset, dst)
+    }
+    fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
+        (**self).read_file_shared(path)
     }
     fn close_inode(&mut self, ino: i64) {
         (**self).close_inode(ino)
@@ -812,11 +924,61 @@ impl<V: Vfs> Vfs for SharedVfsHandle<V> {
             .map(|g| g.may_have_cross_mount_symlinks())
             .unwrap_or(true)
     }
+    fn may_have_any_symlinks(&self) -> bool {
+        self.0
+            .lock()
+            .map(|g| g.may_have_any_symlinks())
+            .unwrap_or(true)
+    }
+    fn is_symlink_confined_to_prefix(&self, norm_prefix: &str) -> bool {
+        self.0
+            .lock()
+            .map(|g| g.is_symlink_confined_to_prefix(norm_prefix))
+            .unwrap_or(false)
+    }
     fn exists(&mut self, path: &str) -> bool {
         self.0.lock().map(|mut g| g.exists(path)).unwrap_or(false)
     }
     fn supports_inode(&self) -> bool {
         self.0.lock().map(|g| g.supports_inode()).unwrap_or(false)
+    }
+    fn read_inode_at_into_shared(
+        &self,
+        ino: i64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        self.lock_inner()?
+            .read_inode_at_into_shared(ino, offset, dst)
+    }
+    fn stat_inode_shared(&self, ino: i64) -> VfsResult<Option<VfsStat>> {
+        self.lock_inner()?.stat_inode_shared(ino)
+    }
+    fn stat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        self.lock_inner()?.stat_shared(path)
+    }
+    fn lstat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        self.lock_inner()?.lstat_shared(path)
+    }
+    fn exists_shared(&self, path: &str) -> Option<bool> {
+        self.0.lock().ok().and_then(|g| g.exists_shared(path))
+    }
+    fn readdir_shared(&self, path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        self.lock_inner()?.readdir_shared(path)
+    }
+    fn readlink_shared(&self, path: &str) -> VfsResult<Option<String>> {
+        self.lock_inner()?.readlink_shared(path)
+    }
+    fn read_at_into_shared(
+        &self,
+        path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        self.lock_inner()?.read_at_into_shared(path, offset, dst)
+    }
+    fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
+        self.lock_inner()?.read_file_shared(path)
     }
     fn close_inode(&mut self, ino: i64) {
         if let Ok(mut g) = self.0.lock() {
@@ -835,6 +997,149 @@ impl<V: Vfs> Vfs for SharedVfsHandle<V> {
     }
     fn exit_dir_cache_scope(&mut self) {
         if let Ok(mut g) = self.0.lock() {
+            g.exit_dir_cache_scope();
+        }
+    }
+}
+
+/// `RwLock`-backed synchronization wrapper for VFS handles exposing `.lock()` (delegating to
+/// `.write()` for 100% source compatibility with `Mutex::lock()`), plus `.read()` and `.write()`
+/// for concurrent multi-core shared reads.
+pub struct VfsRwLock<T: ?Sized>(RwLock<T>);
+
+impl<T> VfsRwLock<T> {
+    #[inline]
+    pub fn new(inner: T) -> Self {
+        Self(RwLock::new(inner))
+    }
+}
+
+impl<T: ?Sized> VfsRwLock<T> {
+    /// Acquire an exclusive write lock (source-compatible with `Mutex::lock()`).
+    #[inline]
+    pub fn lock(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
+        self.0.write()
+    }
+
+    /// Acquire an exclusive write lock.
+    #[inline]
+    pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
+        self.0.write()
+    }
+
+    /// Acquire a shared read lock allowing concurrent multi-core reads.
+    #[inline]
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
+        self.0.read()
+    }
+}
+
+/// Panic-free shared `Arc<VfsRwLock<V>>` adapter implementing [`Vfs`] with concurrent
+/// read-locked fast paths for [`Vfs::read_inode_at_into_shared`] and [`Vfs::stat_inode_shared`].
+pub struct SharedRwVfsHandle<V: Vfs>(pub Arc<VfsRwLock<V>>);
+
+impl<V: Vfs> Clone for SharedRwVfsHandle<V> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<V: Vfs> SharedRwVfsHandle<V> {
+    fn read_inner(&self) -> VfsResult<RwLockReadGuard<'_, V>> {
+        self.0
+            .read()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "shared VFS rwlock poisoned"))
+    }
+
+    fn write_inner(&self) -> VfsResult<RwLockWriteGuard<'_, V>> {
+        self.0
+            .write()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "shared VFS rwlock poisoned"))
+    }
+}
+
+impl<V: Vfs> Vfs for SharedRwVfsHandle<V> {
+    delegate_vfs_methods!(self => self.write_inner()?);
+
+    fn may_have_cross_mount_symlinks(&self) -> bool {
+        self.0
+            .read()
+            .map(|g| g.may_have_cross_mount_symlinks())
+            .unwrap_or(true)
+    }
+    fn may_have_any_symlinks(&self) -> bool {
+        self.0
+            .read()
+            .map(|g| g.may_have_any_symlinks())
+            .unwrap_or(true)
+    }
+    fn is_symlink_confined_to_prefix(&self, norm_prefix: &str) -> bool {
+        self.0
+            .read()
+            .map(|g| g.is_symlink_confined_to_prefix(norm_prefix))
+            .unwrap_or(false)
+    }
+    fn exists(&mut self, path: &str) -> bool {
+        self.0.write().map(|mut g| g.exists(path)).unwrap_or(false)
+    }
+    fn supports_inode(&self) -> bool {
+        self.0.read().map(|g| g.supports_inode()).unwrap_or(false)
+    }
+    fn read_inode_at_into_shared(
+        &self,
+        ino: i64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        self.read_inner()?
+            .read_inode_at_into_shared(ino, offset, dst)
+    }
+    fn stat_inode_shared(&self, ino: i64) -> VfsResult<Option<VfsStat>> {
+        self.read_inner()?.stat_inode_shared(ino)
+    }
+    fn stat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        self.read_inner()?.stat_shared(path)
+    }
+    fn lstat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        self.read_inner()?.lstat_shared(path)
+    }
+    fn exists_shared(&self, path: &str) -> Option<bool> {
+        self.0.read().ok().and_then(|g| g.exists_shared(path))
+    }
+    fn readdir_shared(&self, path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        self.read_inner()?.readdir_shared(path)
+    }
+    fn readlink_shared(&self, path: &str) -> VfsResult<Option<String>> {
+        self.read_inner()?.readlink_shared(path)
+    }
+    fn read_at_into_shared(
+        &self,
+        path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        self.read_inner()?.read_at_into_shared(path, offset, dst)
+    }
+    fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
+        self.read_inner()?.read_file_shared(path)
+    }
+    fn close_inode(&mut self, ino: i64) {
+        if let Ok(mut g) = self.0.write() {
+            g.close_inode(ino);
+        }
+    }
+    fn reset_probe_hint(&mut self) {
+        if let Ok(mut g) = self.0.write() {
+            g.reset_probe_hint();
+        }
+    }
+    fn enter_dir_cache_scope(&mut self) {
+        if let Ok(mut g) = self.0.write() {
+            g.enter_dir_cache_scope();
+        }
+    }
+    fn exit_dir_cache_scope(&mut self) {
+        if let Ok(mut g) = self.0.write() {
             g.exit_dir_cache_scope();
         }
     }

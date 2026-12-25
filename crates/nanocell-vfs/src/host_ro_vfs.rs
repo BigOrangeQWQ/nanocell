@@ -13,7 +13,7 @@ use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::overlay_vfs::{
     ScopedDirFdCache, host_meta_to_file_type, host_meta_to_vfs_stat, is_supported_host_meta,
     lexical_resolve_abs, open_host_file_safe, path_starts_with_root, read_host_file_safe,
-    read_os_file_at_into,
+    read_os_file_at_into, read_os_file_at_into_shared,
 };
 #[cfg(unix)]
 use crate::overlay_vfs::{
@@ -55,6 +55,8 @@ struct OpenRoInode {
     file: Option<fs::File>,
 }
 
+type LastRoProbe = (String, bool, Option<(PathBuf, Metadata)>);
+
 /// Zero-SQLite, zero-PolicyVfs lightweight read-only host directory VFS.
 ///
 /// Enforces identical host-symlink confinement and special-file rejection as `OverlayVfs`,
@@ -68,7 +70,7 @@ pub struct HostRoVfs {
     /// Single-use path-resolution hint populated by `probe_path` and immediately consumed by the
     /// following operation (or cleared via `reset_probe_hint`) to eliminate redundant `lstat`
     /// walks under rule-based `PolicyVfs`.
-    last_probe: Option<(String, bool, Option<(PathBuf, Metadata)>)>,
+    last_probe: Option<LastRoProbe>,
     /// Scoped transient `dir_fd` cache active only during WASI command execution (`enter_dir_cache_scope`).
     dir_cache: ScopedDirFdCache,
 }
@@ -794,6 +796,10 @@ impl Vfs for HostRoVfs {
         false
     }
 
+    fn is_symlink_confined_to_prefix(&self, norm_prefix: &str) -> bool {
+        norm_prefix == "/"
+    }
+
     fn supports_inode(&self) -> bool {
         true
     }
@@ -803,15 +809,30 @@ impl Vfs for HostRoVfs {
         Ok(ino)
     }
 
+    fn open_inode_with_mode(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        read: bool,
+        write: bool,
+    ) -> VfsResult<i64> {
+        let (ino, _) = self.open_inode_with_stat(path, follow_last, read, write)?;
+        Ok(ino)
+    }
+
     fn open_inode_with_stat(
         &mut self,
         path: &str,
         follow_last: bool,
         _read: bool,
-        _write: bool,
+        write: bool,
     ) -> VfsResult<(i64, VfsStat)> {
+        if write {
+            self.last_probe = None;
+            return Err(Self::ro_err(path, "openInode"));
+        }
         #[cfg(unix)]
-        if follow_last && self.last_probe.is_none() {
+        if self.last_probe.is_none() {
             let norm = normalize_path_cow(path)?;
             if let Some(attempt) = self.try_open_direct_fast(&norm, path)? {
                 match attempt {
@@ -902,6 +923,19 @@ impl Vfs for HostRoVfs {
         }
     }
 
+    fn stat_inode_shared(&self, ino: i64) -> VfsResult<Option<VfsStat>> {
+        let entry = self.get_open_inode(ino).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, format!("invalid ro inode: {ino}"))
+                .with_syscall("statInode")
+        })?;
+        if let Some(f) = entry.file.as_ref() {
+            let meta = f.metadata()?;
+            Ok(Some(host_meta_to_vfs_stat(&meta)))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
         if length == 0 {
             return Ok(Vec::new());
@@ -933,6 +967,197 @@ impl Vfs for HostRoVfs {
         }
         let p = entry.path.clone().unwrap_or_default();
         self.read_at_into(&p, offset, dst)
+    }
+
+    fn read_inode_at_into_shared(
+        &self,
+        ino: i64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        let entry = self.get_open_inode(ino).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, format!("invalid ro inode: {ino}"))
+                .with_syscall("readInodeAt")
+        })?;
+        if let Some(f) = entry.file.as_ref() {
+            return Ok(Some(read_os_file_at_into_shared(f, offset, dst)?));
+        }
+        Ok(None)
+    }
+
+    fn stat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        #[cfg(unix)]
+        if self.dir_cache.is_active() {
+            let norm = normalize_path_cow(path)?;
+            if norm != "/" {
+                let (parent_vfs, leaf_name) = split_normalized_parent(&norm);
+                if let Some(dir_fd) = self.dir_cache.get(parent_vfs) {
+                    match fstatat_host_direct(dir_fd, leaf_name, true, path)? {
+                        HostStatAttempt::Stat(st) => return Ok(Some(st)),
+                        HostStatAttempt::NotFound => {
+                            return Err(VfsError::new(
+                                VfsErrorCode::Enoent,
+                                "no such file or directory",
+                            )
+                            .with_path(path)
+                            .with_syscall("stat"));
+                        }
+                        HostStatAttempt::Fallback => {}
+                    }
+                }
+            }
+        }
+        let (_, entry) = self.resolve_entry(path, true)?;
+        let (_, meta) = entry.ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                .with_path(path)
+                .with_syscall("stat")
+        })?;
+        Ok(Some(host_meta_to_vfs_stat(&meta)))
+    }
+
+    fn lstat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        #[cfg(unix)]
+        if self.dir_cache.is_active() {
+            let norm = normalize_path_cow(path)?;
+            if norm != "/" {
+                let (parent_vfs, leaf_name) = split_normalized_parent(&norm);
+                if let Some(dir_fd) = self.dir_cache.get(parent_vfs) {
+                    match fstatat_host_direct(dir_fd, leaf_name, false, path)? {
+                        HostStatAttempt::Stat(st) => return Ok(Some(st)),
+                        HostStatAttempt::NotFound => {
+                            return Err(VfsError::new(
+                                VfsErrorCode::Enoent,
+                                "no such file or directory",
+                            )
+                            .with_path(path)
+                            .with_syscall("lstat"));
+                        }
+                        HostStatAttempt::Fallback => {}
+                    }
+                }
+            }
+        }
+        let (_, entry) = self.resolve_entry(path, false)?;
+        let (_, meta) = entry.ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                .with_path(path)
+                .with_syscall("lstat")
+        })?;
+        Ok(Some(host_meta_to_vfs_stat(&meta)))
+    }
+
+    fn exists_shared(&self, path: &str) -> Option<bool> {
+        Some(
+            self.resolve_entry(path, true)
+                .map(|(_, e)| e.is_some())
+                .unwrap_or(false),
+        )
+    }
+
+    fn readdir_shared(&self, path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        let (_, entry) = self.resolve_entry(path, true)?;
+        let (host_path, meta) = entry.ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                .with_path(path)
+                .with_syscall("readdir")
+        })?;
+        if !meta.is_dir() {
+            return Err(VfsError::new(VfsErrorCode::Enotdir, "not a directory")
+                .with_path(path)
+                .with_syscall("readdir"));
+        }
+        let mut out = Vec::new();
+        for dent in fs::read_dir(&host_path)? {
+            let Ok(dent) = dent else { continue };
+            let name = match dent.file_name().into_string() {
+                Ok(s) => s,
+                Err(os) => os.to_string_lossy().into_owned(),
+            };
+            let ft = match dent.file_type() {
+                Ok(t) if t.is_symlink() => FileType::Symlink,
+                Ok(t) if t.is_dir() => FileType::Dir,
+                Ok(t) if t.is_file() => FileType::File,
+                Ok(_) => continue,
+                Err(_) => match fs::symlink_metadata(dent.path()) {
+                    Ok(m) if is_supported_host_meta(&m) => host_meta_to_file_type(&m),
+                    _ => continue,
+                },
+            };
+            #[cfg(unix)]
+            let ino = dent.ino() as i64;
+            #[cfg(not(unix))]
+            let ino = 0i64;
+            out.push(VfsDirent {
+                name,
+                file_type: ft,
+                ino,
+            });
+        }
+        out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(out))
+    }
+
+    fn readlink_shared(&self, path: &str) -> VfsResult<Option<String>> {
+        let (norm, entry) = self.resolve_entry(path, false)?;
+        let (host_path, meta) = entry.ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                .with_path(path)
+                .with_syscall("readlink")
+        })?;
+        if !meta.file_type().is_symlink() {
+            return Err(
+                VfsError::new(VfsErrorCode::Einval, "invalid argument (not a symlink)")
+                    .with_path(path)
+                    .with_syscall("readlink"),
+            );
+        }
+        let target = fs::read_link(&host_path)?;
+        let _ = self.resolve_lower_symlink_to_vfs(&host_path, &norm)?;
+        Ok(Some(target.to_string_lossy().into_owned()))
+    }
+
+    fn read_at_into_shared(
+        &self,
+        path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        let (_, entry) = self.resolve_entry(path, true)?;
+        let (host_path, meta) = entry.ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                .with_path(path)
+                .with_syscall("readAt")
+        })?;
+        if meta.is_dir() {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_path(path)
+                    .with_syscall("readAt"),
+            );
+        }
+        if dst.is_empty() || offset >= meta.len() {
+            return Ok(Some(0));
+        }
+        let (f, _) = open_host_file_safe(&host_path, path)?;
+        Ok(Some(read_os_file_at_into_shared(&f, offset, dst)?))
+    }
+
+    fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
+        let (_, entry) = self.resolve_entry(path, true)?;
+        let (host_path, meta) = entry.ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                .with_path(path)
+                .with_syscall("readFile")
+        })?;
+        if meta.is_dir() {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_path(path)
+                    .with_syscall("readFile"),
+            );
+        }
+        Ok(Some(read_host_file_safe(&host_path, path)?))
     }
 
     fn write_inode_at(&mut self, ino: i64, _offset: u64, _data: &[u8]) -> VfsResult<usize> {
@@ -1019,5 +1244,34 @@ impl Vfs for HostRoVfs {
     #[inline]
     fn exit_dir_cache_scope(&mut self) {
         self.dir_cache.exit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_inode_rejects_write_mode_with_erofs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("note.txt"), b"readonly").unwrap();
+        let mut vfs = HostRoVfs::new(dir.path()).unwrap();
+
+        let err_stat = vfs
+            .open_inode_with_stat("/note.txt", false, false, true)
+            .unwrap_err();
+        assert_eq!(err_stat.code, VfsErrorCode::Erofs);
+
+        let err_mode = vfs
+            .open_inode_with_mode("/note.txt", false, true, true)
+            .unwrap_err();
+        assert_eq!(err_mode.code, VfsErrorCode::Erofs);
+
+        let (ino, st) = vfs
+            .open_inode_with_stat("/note.txt", false, true, false)
+            .unwrap();
+        assert_eq!(st.size, 8);
+        assert_eq!(vfs.read_inode_at(ino, 0, 16).unwrap(), b"readonly");
+        vfs.close_inode(ino);
     }
 }

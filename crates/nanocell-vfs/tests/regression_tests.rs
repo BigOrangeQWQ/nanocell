@@ -1170,3 +1170,68 @@ fn scoped_dir_fd_cache_accelerates_reads_enforces_confinement_and_clears_on_exit
         );
     }
 }
+
+#[test]
+fn overlay_lazy_lower_open_preserves_unlink_overwrite_and_rename_semantics() {
+    let tmp = TempDir::new().unwrap();
+    let lower = tmp.path().join("lower");
+    fs::create_dir_all(lower.join("dir")).unwrap();
+    fs::write(lower.join("dir/uwo.txt"), b"original-lower-uwo").unwrap();
+    fs::write(lower.join("dir/overwrite.txt"), b"original-lower-ow").unwrap();
+    fs::write(lower.join("dir/rename.txt"), b"original-lower-ren").unwrap();
+
+    let mut overlay = OverlayVfs::new(OverlayVfsOptions::new(&lower)).unwrap();
+    overlay.enter_dir_cache_scope();
+    let _ = overlay.readdir("/dir").unwrap();
+
+    // 1. Open lower file read-only (deferred host open), unlink BEFORE first read,
+    //    then read & stat from the open inode -> must still see original lower content.
+    let (ino_uwo, st_uwo) = overlay
+        .open_inode_with_stat("/dir/uwo.txt", true, true, false)
+        .unwrap();
+    assert_eq!(st_uwo.size, 18);
+    overlay.unlink("/dir/uwo.txt").unwrap();
+    assert!(!overlay.exists("/dir/uwo.txt"));
+    assert_eq!(overlay.stat_inode(ino_uwo).unwrap().size, 18);
+    assert_eq!(
+        overlay.read_inode_at(ino_uwo, 0, 64).unwrap(),
+        b"original-lower-uwo"
+    );
+    overlay.close_inode(ino_uwo);
+
+    // 2. Open lower file read-only (deferred), overwrite via CoW `write_file` BEFORE first read,
+    //    then verify old fd still reads original lower content while path reads new upper content.
+    let (ino_ow, _) = overlay
+        .open_inode_with_stat("/dir/overwrite.txt", true, true, false)
+        .unwrap();
+    overlay
+        .write_file("/dir/overwrite.txt", b"new-upper", WriteFileOptions::default())
+        .unwrap();
+    assert_eq!(
+        overlay.read_inode_at(ino_ow, 0, 64).unwrap(),
+        b"original-lower-ow"
+    );
+    assert_eq!(overlay.read_file("/dir/overwrite.txt").unwrap(), b"new-upper");
+    overlay.close_inode(ino_ow);
+
+    // 3. Open lower file read-only (deferred), rename parent dir BEFORE first read,
+    //    then verify open fd still reads original lower content.
+    let (ino_ren, _) = overlay
+        .open_inode_with_stat("/dir/rename.txt", true, true, false)
+        .unwrap();
+    overlay.rename("/dir", "/dir_moved").unwrap();
+    assert_eq!(
+        overlay.read_inode_at(ino_ren, 0, 64).unwrap(),
+        b"original-lower-ren"
+    );
+    overlay.close_inode(ino_ren);
+
+    // 4. Unread lazy open + close works with zero errors and no leaked counter.
+    let (ino_noop, st_noop) = overlay
+        .open_inode_with_stat("/dir_moved/rename.txt", true, true, false)
+        .unwrap();
+    assert_eq!(st_noop.size, 18);
+    overlay.close_inode(ino_noop);
+
+    overlay.exit_dir_cache_scope();
+}

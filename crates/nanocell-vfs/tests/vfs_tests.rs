@@ -473,11 +473,11 @@ fn overlay_isolates_edits_whiteouts_opaque_dirs_diffs_and_commits() {
         .into_iter()
         .map(|d| format!("{}:{}", d.kind.as_str(), d.path))
         .collect();
-    assert!(summary.contains(&"modified:/README.md".to_string()));
-    assert!(summary.contains(&"deleted:/src/b.ts".to_string()));
-    assert!(summary.contains(&"added:/src/c.ts".to_string()));
-    assert!(summary.contains(&"deleted:/legacy/old.txt".to_string()));
-    assert!(summary.contains(&"added:/legacy/fresh.txt".to_string()));
+    assert!(summary.iter().any(|i| i == "modified:/README.md"));
+    assert!(summary.iter().any(|i| i == "deleted:/src/b.ts"));
+    assert!(summary.iter().any(|i| i == "added:/src/c.ts"));
+    assert!(summary.iter().any(|i| i == "deleted:/legacy/old.txt"));
+    assert!(summary.iter().any(|i| i == "added:/legacy/fresh.txt"));
 
     let commit_res = overlay.commit_to_host(None).unwrap();
     assert!(commit_res.added >= 2);
@@ -723,7 +723,7 @@ fn mount_vfs_tmpfs_excluded_from_diff_and_virtual_points_but_rolls_back() {
             .iter()
             .any(|e| e.name == "tmp" && e.file_type == nanocell_vfs::FileType::Dir)
     );
-    assert!(!mount.virtual_mount_points().contains(&"/tmp".to_string()));
+    assert!(!mount.virtual_mount_points().iter().any(|i| i == "/tmp"));
 
     let snap = mount.snapshot(Some("before")).unwrap();
     mount
