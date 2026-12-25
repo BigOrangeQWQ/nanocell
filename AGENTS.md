@@ -29,7 +29,7 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
 - `packages/vfs`, `packages/wasi-host` — TS VFS, policy guard, audit log, and host command bus.
 - `packages/runtime-wasm-os` — Optional OS Sandbox Wasm-Linux (`unkernel`, Node.js 24+ JSPI) peer dependency.
 - `packages/core` — Unified `@nanocell/core` SDK (`createNanocell`, `QuickJsRuntime`, `MontyRuntime`, `BrushRuntime`, `NativeOsSandboxRuntime`, `DockerRuntime`), Core/OS router, and persistent-sandbox `nanocell` CLI.
-- `harnesses/` — First-party agent harness adapters (`@nanocell/harness-runtime`, `@nanocell/dsh-nanocell`, `@nanocell/ai-sdk`, and private `@nanocell/agent-e2e`).
+- `e2e/` — Private simulated-agent end-to-end test suite (`@nanocell/agent-e2e`). First-party framework adapters and plugins now live in dedicated repositories (`nanocell-labs/dsh-nanocell` for `@nanocell/dsh-nanocell` and `nanocell-labs/nanocell-integrations` for `@nanocell/harness-runtime` and `@nanocell/ai-sdk`).
 - `scripts/` — FFI SDK packaging (`build-ffi.mjs`), C-ABI verification & smoke tests (`verify-ffi-header.mjs`, `test-ffi-smoke.mjs`, `test-napi-smoke.mjs`), WASI toolbox build/optimization/packaging (`build-toolbox-wasm.mjs`, `build-upstream-toolbox-wasm.mjs`, `optimize-toolbox-wasm.mjs`, `package-toolbox.mjs`), release checksums (`generate-checksums.mjs`), version sync (`set-version.mjs`), and benchmarks (`bench.mjs`).
 
 ## Build, Test & Release Commands
@@ -55,7 +55,7 @@ pnpm test:ffi:smoke            # Compile and run crates/nanocell-ffi/tests/c_smo
 pnpm test:napi:smoke           # Run zero-pnpm N-API smoke test against freshly built .node binary
 
 # Tests
-pnpm test                      # Run all Vitest suites across packages/* and harnesses/*
+pnpm test                      # Run all Vitest suites across packages/* and e2e/*
 cargo test --release --workspace   # Run Rust VFS & engine tests (requires @nanocell/vfs built)
 
 # Local CLI & benchmarks

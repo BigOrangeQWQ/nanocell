@@ -19,6 +19,13 @@
     - 将 `HostRoVfs`/`OverlayVfs`/`MountVfs`/`PolicyVfs` 句柄表升级为 O(1) 槽位表并消除普通文件冗余 `path: String` 分配；在 `VirtualDeviceRegistry` 增加 O(1) `/dev` 前缀短路；宿主机 `readdir` 改为零拷贝 `OsString::into_string()`；`fs_p3` 支持 `<= 64 KiB` 只读小文件单次往返内联 `read_via_stream`、`Vec` 直出 `read_directory`、缓存 `file_type` 与 512B 栈缓冲路径解析。
     - 新增 [`crates/nanocell-vfs/examples/vfs_profile.rs`](./crates/nanocell-vfs/examples/vfs_profile.rs) 用于延迟、精确堆分配与经验复杂度（Big-O）剖析。
 
+### Changed
+
+- **将官方宿主插件与生态适配包拆分至独立仓库**：
+  - 将 `@nanocell/dsh-nanocell`（`harnesses/dsh`）与 `.github/workflows/dsh.yml` 迁移至独立仓库 [`nanocell-labs/dsh-nanocell`](https://github.com/nanocell-labs/dsh-nanocell)。
+  - 将 `@nanocell/harness-runtime`（`harnesses/runtime`）与 `@nanocell/ai-sdk`（`harnesses/ai-sdk`）迁移至独立 Monorepo [`nanocell-labs/nanocell-integrations`](https://github.com/nanocell-labs/nanocell-integrations)。
+  - 将私有模拟 Agent 端到端测试套件（`@nanocell/agent-e2e`）从 `harnesses/agent-e2e` 移至 `e2e/agent-e2e`，并移除 `harnesses/` 工作区目录。
+
 ## [0.3.1] - 2026-12-24
 
 ### BREAKINGCHANGE:
