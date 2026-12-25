@@ -9,9 +9,17 @@ import {
   resolveToolboxWasmPath,
 } from '../src/index.js';
 
-const STRINGS_WASM_PATH = process.env.NANOCELL_WASM_DIR?.trim()
-  ? path.join(process.env.NANOCELL_WASM_DIR.trim(), 'strings.wasm')
-  : resolveToolboxWasmPath('strings.wasm');
+function resolveStringsWasm(): { wasmPath: string; argvPrefix?: string[] } {
+  const resolve = (name: string) =>
+    process.env.NANOCELL_WASM_DIR?.trim()
+      ? path.join(process.env.NANOCELL_WASM_DIR.trim(), name)
+      : resolveToolboxWasmPath(name);
+  const legacy = resolve('strings.wasm');
+  if (fs.existsSync(legacy)) {
+    return { wasmPath: legacy };
+  }
+  return { wasmPath: resolve('utils.wasm'), argvPrefix: ['strings'] };
+}
 
 describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   it('streams 2 MiB pinned stdin zero-copy (>4KiB path) and small stdin (<=4KiB path), returning zero-copy external Buffer stdoutBytes with lazy stdout', async () => {
@@ -104,8 +112,13 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
 
   it('dynamically compiles & registers third-party .wasm bytes asynchronously (zero-copy pinned Buffer)', async () => {
     await using cell = createNanocell({ os: false });
-    const wasmBytes = fs.readFileSync(STRINGS_WASM_PATH);
-    const stats = await cell.registerWasip3Bytes('dyn-strings-napi', wasmBytes);
+    const { wasmPath, argvPrefix } = resolveStringsWasm();
+    const wasmBytes = fs.readFileSync(wasmPath);
+    const stats = await cell.registerWasip3Bytes(
+      'dyn-strings-napi',
+      wasmBytes,
+      argvPrefix ? { argvPrefix } : undefined
+    );
     expect(stats.name).toBe('dyn-strings-napi');
     expect(stats.cwasmBytes).toBeGreaterThan(0);
 

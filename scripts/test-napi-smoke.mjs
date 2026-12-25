@@ -79,7 +79,7 @@ function assert(cond, msg) {
 }
 
 async function main() {
-  const meta = binding.getToolboxMetadata();
+  const meta = binding.getToolboxMetadata(wasmDir);
   assert(
     Array.isArray(meta?.wasmFiles) && meta.wasmFiles.length > 0,
     `expected non-empty toolbox wasmFiles list, got ${JSON.stringify(meta?.wasmFiles)}`

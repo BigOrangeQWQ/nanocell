@@ -48,14 +48,14 @@ const SUITES = {
     assetPattern: /^nanocell-toolbox-(?!office-|typst-).+\.tar\.gz$/,
     destDir: path.join(repoRoot, 'dist/toolbox-wasm/base'),
     manifestPath: null,
-    expectedCount: 16,
+    expectedCount: 13,
   },
   office: {
     assetPrefix: 'nanocell-toolbox-office-',
     assetPattern: /^nanocell-toolbox-office-.+\.tar\.gz$/,
     destDir: path.join(repoRoot, 'dist/toolbox-wasm/office'),
     manifestPath: null,
-    expectedCount: 11,
+    expectedCount: 10,
   },
   typst: {
     assetPrefix: 'nanocell-toolbox-typst-',
@@ -299,6 +299,12 @@ function installFromArchive(archivePath, destDir, stampSha) {
     fs.mkdirSync(destDir, { recursive: true });
     for (const file of wasmFiles) {
       fs.copyFileSync(path.join(wasmSrcDir, file), path.join(destDir, file));
+    }
+    for (const manifestFile of ['nanocell-toolbox.toml', 'toolbox-manifest.json']) {
+      const manifestSrc = path.join(extractedRoot, manifestFile);
+      if (fs.existsSync(manifestSrc)) {
+        fs.copyFileSync(manifestSrc, path.join(destDir, manifestFile));
+      }
     }
     if (stampSha) {
       fs.writeFileSync(path.join(destDir, STAMP_FILE), `${stampSha}\n`, 'utf8');

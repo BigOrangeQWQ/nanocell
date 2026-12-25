@@ -349,12 +349,19 @@ async fn dynamic_register_wasm_and_host_command_callback() {
         .unwrap();
 
     // Register a `.wasm` dynamically at runtime under a brand new command name!
-    engine
-        .register_wasm_file(
-            "my-strings",
-            &wasm_dir().join("strings.wasm"),
-            RegisterWasmOptions::default(),
+    let (dyn_wasm, dyn_opts) = if wasm_dir().join("strings.wasm").exists() {
+        (wasm_dir().join("strings.wasm"), RegisterWasmOptions::default())
+    } else {
+        (
+            wasm_dir().join("utils.wasm"),
+            RegisterWasmOptions {
+                argv_prefix: Some(vec!["strings".to_string()]),
+                ..RegisterWasmOptions::default()
+            },
         )
+    };
+    engine
+        .register_wasm_file("my-strings", &dyn_wasm, dyn_opts)
         .unwrap();
 
     // Also attach a host command callback (equivalent to JS HostCommandBus)
@@ -1789,4 +1796,70 @@ echo "RG_FSTDIN=$(printf 'alpha_two\n' | rg -f - -l)"
         "ls --help still contains raw Fluent key: {}",
         ls_help.stdout
     );
+}
+
+#[tokio::test]
+async fn manifest_autodiscovery_runs_real_toolbox_components() {
+    let dir = wasm_dir();
+    if !dir.join("brush.wasm").exists()
+        || nanocell_engine::discover_toolbox_manifest(&dir).is_none()
+    {
+        return;
+    }
+
+    let meta = nanocell_engine::discover_toolbox_metadata(Some(&dir));
+    assert!(meta.wasm_files.contains(&"utils.wasm".to_string()));
+    assert!(meta.wasm_files.contains(&"xml.wasm".to_string()));
+    assert!(meta.wasm_files.contains(&"curl.wasm".to_string()));
+
+    let engine = NanocellEngine::new(EngineOptions {
+        wasm_dir: Some(dir),
+        aot_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(nanocell_vfs::MemoryVfs::new())));
+    vfs.lock()
+        .unwrap()
+        .mkdir(
+            "/work",
+            nanocell_vfs::MkdirOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .unwrap();
+
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            r#"
+set -e
+NAME=nanocell envsubst <<< 'hello $NAME'
+uuidgen | wc -c
+ulid | wc -c
+urlencode 'a b&c=1'
+urldecode 'a%20b%26c%3D1'
+semver compare 1.2.0 1.3.0
+printf '\x00hello-auto\x00' | strings
+printf '<div><h1>Title</h1><p>Body</p></div>' | htmlq -t h1
+printf '<h1>Title</h1><p>Hello <b>World</b></p>' | html2md
+wget --version | head -n 1
+xh --version | head -n 1
+"#,
+            ExecOptions {
+                cwd: "/work".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.exit_code, 0, "stdout={} stderr={}", res.stdout, res.stderr);
+    assert!(res.stdout.contains("hello nanocell"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("a%20b%26c%3D1"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("a b&c=1"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("hello-auto"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("Title"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("**World**"), "stdout={}", res.stdout);
 }

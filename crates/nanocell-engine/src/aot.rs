@@ -724,14 +724,18 @@ mod tests {
 
     #[test]
     fn aot_stat_index_fast_path_hits_and_invalidates_on_change() {
-        let wasm_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../dist/toolbox-wasm/base/strings.wasm");
-        if !wasm_src.exists() {
+        let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dist/toolbox-wasm/base");
+        let wasm_src = ["utils.wasm", "strings.wasm", "bc.wasm"]
+            .into_iter()
+            .map(|f| base_dir.join(f))
+            .find(|p| p.exists());
+        let Some(wasm_src) = wasm_src else {
             return;
-        }
+        };
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().join("aot-cache");
-        let wasm_copy = tmp.path().join("strings.wasm");
+        let wasm_copy = tmp.path().join("test-comp.wasm");
         fs::copy(&wasm_src, &wasm_copy).unwrap();
 
         let mut cfg = wasmtime::Config::new();
