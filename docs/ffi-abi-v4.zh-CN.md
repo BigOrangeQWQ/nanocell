@@ -264,7 +264,7 @@ typedef void (*NanocellCliCallback)(
 
 **PTC 工具与 WIT PTC 工具（7）**：
 - `nanocell_session_ptc_set_tools(session, req_json, out_error) -> int32_t`（`{ mode?: "upsert"|"replace"（默认 "upsert"）, parseOptions?: { defaultNamespace?, defaultNamespaceDescription?, preset? }, tools?: <任意受支持的 JSON/MCP/OpenAI/Anthropic/Nanocell 定义> }`；仅管理宿主回调 PTC 工具定义，不会移除已注册的 **WIT PTC Tools**）
-- `nanocell_session_ptc_register_wasip3_file(session, wasm_path, opts_json, out_error) -> NanocellBuffer`（加载并反射 WASI 0.3 `.wasm` **WIT PTC Tool** 组件文件；空 `wasm_path` 返回 `NANOCELL_ERR_INVALID_ARG`；`opts_json`: `{ componentName?（默认 "wit-component"）, namespace?, interfaceFilter?, witSource?, preset?, maxBinaryInputBytes? }`；返回 `{ tools: PtcToolSpec[], stats: AotLoadStats }`）
+- `nanocell_session_ptc_register_wasip3_file(session, wasm_path, opts_json, out_error) -> NanocellBuffer`（加载并反射 WASI 0.3 `.wasm` **WIT PTC Tool** 组件文件，完整支持类型化 `stream<T>` 载荷——含 `stream<u8>`、`stream<string>`、`stream<list<string>>`、`stream<list<u8>>` 及标量流——以及定长列表与映射；空 `wasm_path` 返回 `NANOCELL_ERR_INVALID_ARG`；`opts_json`: `{ componentName?（默认 "wit-component"）, namespace?, interfaceFilter?, witSource?, preset?, maxBinaryInputBytes? }`；返回 `{ tools: PtcToolSpec[], stats: AotLoadStats }`）
 - `nanocell_session_ptc_register_wasip3_bytes(session, wasm_bytes, opts_json, out_error) -> NanocellBuffer`（同上，直接传入原始 `.wasm` 字节；空 `wasm_bytes` 返回 `NANOCELL_ERR_INVALID_ARG`）
 - `nanocell_session_ptc_remove_tools(session, req_json, out_error) -> int32_t`（`{ names?: string[], namespaces?: string[], witComponents?: string[], witNamespaces?: string[], clearAll?: bool, resetUsage?: bool }`；`clearAll: true` 会同时清空宿主 PTC 工具与 **WIT PTC Tools**）
 - `nanocell_session_ptc_inspect(session, req_json, out_error) -> NanocellBuffer`（`{ action: "list"|"listNamespaces"|"listSpecs"|"renderAll"|"renderNamespace"|"generateStubs"|"generateFiles"|"usageSnapshot"|"search"|"renderSearch"|"schemas"|"searchToolSchema", namespace?: string, language?: "ts"|"py", full?: bool, query?: string, limit?: usize, includePreset?: bool, format?: "agent"|"ts"|"py", strict?: bool, includeSearchTool?: bool }`）
@@ -442,7 +442,7 @@ typedef void (*NanocellCliCallback)(
 ```
 
 - **`backend`**：
-  - `"wasm-os"`（默认）：可移植纯 Rust **Wasm-Linux Backend**，在 Wasmtime 51 上运行完整 Linux 微虚拟机（`unkernel`），默认开启 Cranelift Guest JIT（`jit: true`），通过 9P2000.L 直连 Nanocell `SharedVfs`/`PolicyVfs`、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 稀疏盘持久化（`persist`）以及 vsock `kwbox cmd` 宿主命令桥接。外部 `unkernel.wasm`（GPL-2.0-only）与 Linux rootfs 镜像绝不静态打包进 MIT 发布二进制，支持通过 `bundlePath`/`distroPath`（`offline: true`）本地加载，或按需下载并校验 SHA-256 缓存至 `<cacheDir>/os-images`。
+  - `"wasm-os"`（默认）：可移植纯 Rust **Wasm-Linux Backend**，在 Wasmtime 51 上运行完整 Linux 微虚拟机（`unkernel`），默认开启 Cranelift Guest JIT（`jit: true`），通过 9P2000.L 直连 Nanocell `SharedVfs`/`PolicyVfs`（自动镜像 `homeDir`、`/usr/lib/nanocell`、动态挂载与非系统顶层 VFS 目录，并在覆写 `PATH` 时保留 `/run/kw/bin`）、优先使用 `/bin/bash` 并支持非 Shell 内联 Shebang 包装、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 稀疏盘持久化（`persist`）以及 vsock `kwbox cmd` 宿主命令桥接（支持回调中重入 `nanocell_session_mount` 零死锁实时同步 9P 挂载）。外部 `unkernel.wasm`（GPL-2.0-only）与 Linux rootfs 镜像绝不静态打包进 MIT 发布二进制，支持通过 `bundlePath`/`distroPath`（`offline: true`）本地加载，或按需下载并校验 SHA-256 缓存至 `<cacheDir>/os-images`。
   - `"native"`：宿主进程级 **Native OS Backend** —— Linux `bwrap`、macOS `seatbelt`（`/usr/bin/sandbox-exec`）或零驱动用户态 Windows `AppContainer` + `Job Object` + NTFS ACL（无需管理员权限或内核驱动签名）。
   - `"auto"`：Linux/macOS 优先选择 `native`（不可用时回退 `wasm-os`），Windows 默认选择 `wasm-os` 以保持 POSIX/Linux 脚本跨平台一致。
 - **配置校验与后端专属字段**：
@@ -451,7 +451,7 @@ typedef void (*NanocellCliCallback)(
   - `wasmOs.cpus`：虚拟 CPU 核数（范围 `1..=16`，默认 `1`），创建 Session 时即校验。
   - `wasmOs.persist`：`bool | string | null`（`true` 或省略时使用 `<dataDir>/os` 下按发行版划分的默认 SQLite 稀疏盘；`false` 禁用持久化；非空字符串显式指定磁盘文件路径，路径不可用时直接报错，不静默回退）。
   - `native.maxProcesses` 与 `native.memoryLimitBytes`：仅在 Windows 通过 Job Object 生效，Unix（`bwrap` / `seatbelt`）忽略这两个字段。
-- **POSIX 自动路由保护**：仅当实际解析的 OS 后端兼容 POSIX（`wasm-os`、`bwrap`、`seatbelt`）时才启用 Core → OS 自动路由与失败升级；Windows `AppContainer`（`driver: "appcontainer"`）仅承接显式 `runtime: "os"` / `#!os` 执行，绝不误拦截 POSIX Bash/JS/Python 脚本。
+- **POSIX 自动路由保护**：Core → OS 自动路由采用 Shell 词法命令位解析（自动跳过注释、引号字面量与 heredoc），且仅当实际解析的 OS 后端兼容 POSIX（`wasm-os`、`bwrap`、`seatbelt`）时才启用；Windows `AppContainer`（`driver: "appcontainer"`）仅承接显式 `runtime: "os"` / `#!os` 执行，绝不误拦截 POSIX Bash/JS/Python 脚本。
 - **`nanocell_session_os_control` 响应（`OsSandboxStatus`）**：
 
 ```json

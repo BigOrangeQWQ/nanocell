@@ -1661,6 +1661,11 @@ int32_t nanocell_session_ptc_set_tools(
  *        exporting typed WIT interfaces as native Core Sandbox PTC tools on
  *        `session`, refreshing `<homeDir>/nanocell/tools`.
  *
+ * Reflected WIT functions support typed WASI 0.3 `stream<T>` payloads
+ * (`stream<u8>`, `stream<string>`, `stream<list<string>>`, `stream<list<u8>>`,
+ * and primitive scalar streams), fixed-length lists, and maps with automatic
+ * backpressure.
+ *
  * Optional `opts_json` schema (`WitPtcRegisterOptions`, camelCase):
  * `{ "componentName"?: string (default "wit-component"), "namespace"?: string, "interfaceFilter"?: string[], "witSource"?: string, "preset"?: bool, "maxBinaryInputBytes"?: usize }`.
  * Passing an empty `wasm_path` returns an empty buffer with `INVALID_ARG` in `out_error`.
@@ -1846,12 +1851,16 @@ int32_t nanocell_session_staged_set_handler(
  * @brief Installs or clears the host Shell Command callback on `session`,
  *        synchronizes declared command names into the read-only virtual `/usr/bin`,
  *        and bridges those allowlisted commands into the Wasm-Linux OS Sandbox
- *        (`wasm-os`) via `kwbox cmd` over vsock.
+ *        (`wasm-os`) via `kwbox cmd` over vsock (excluding interpreter/internal
+ *        names such as `node`/`python3`/`js`/`ts`/`tsx`/`host.*`).
  *
  * When `callback == NULL`, drains in-flight invocations and removes previously
  * declared Shell Command stubs from `/usr/bin` and the guest shim set. Declared
  * Shell Commands take precedence over built-in embedded shell interpreters of the
- * same name.
+ * same name. Calls to `nanocell_session_mount` / `nanocell_session_unmount` inside
+ * a `NanocellCliCallback` running under `wasm-os` dynamically synchronize 9P
+ * mounts and flush guest caches before returning so subsequent commands observe
+ * the new mounts immediately without deadlock.
  *
  * @param session            Live session handle.
  * @param commands_json_ptr  Optional UTF-8 JSON `string[]` of command names to expose
