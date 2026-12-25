@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
-use nanocell_engine::{EngineOptions, ExecOptions, NanocellEngine, SharedVfs};
+use nanocell_engine::{EngineOptions, ExecOptions, NanocellEngine, SharedVfs, new_shared_vfs};
 use nanocell_vfs::{MkdirOptions, SqliteVfs, Vfs, WriteFileOptions, dirname};
 use serde_json::Value;
 
@@ -286,7 +286,7 @@ async fn run_just_bash(
         let raw = fs::read_to_string(path).unwrap();
         let data: BTreeMap<String, Value> = serde_json::from_str(&raw).unwrap();
 
-        let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+        let vfs: SharedVfs = new_shared_vfs(Box::new(SqliteVfs::in_memory().unwrap()));
         {
             let mut g = vfs.lock().unwrap();
             g.mkdir(
@@ -484,7 +484,7 @@ async fn run_oils_spec(
         let raw = fs::read_to_string(&full).unwrap();
         let cases = parse_oils_spec(&raw);
 
-        let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+        let vfs: SharedVfs = new_shared_vfs(Box::new(SqliteVfs::in_memory().unwrap()));
         vfs.lock()
             .unwrap()
             .mkdir(

@@ -18,9 +18,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use nanocell_engine::{EngineOptions, ExecOptions, ExecResult, NanocellEngine, SharedVfs};
+use nanocell_engine::{
+    EngineOptions, ExecOptions, ExecResult, NanocellEngine, SharedVfs, new_shared_vfs,
+};
 use nanocell_vfs::{MountVfs, OverlayVfs, OverlayVfsOptions, SqliteVfs};
 use tempfile::TempDir;
 
@@ -109,7 +111,7 @@ impl Repo {
         let overlay = OverlayVfs::new(OverlayVfsOptions::new(self.path())).unwrap();
         let mut mount_vfs = MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
         mount_vfs.mount("/work", Box::new(overlay)).unwrap();
-        Arc::new(Mutex::new(Box::new(mount_vfs)))
+        new_shared_vfs(Box::new(mount_vfs))
     }
 }
 
@@ -445,7 +447,7 @@ async fn git_invalid_revision_and_non_repository_exit_codes_are_stable() {
     let overlay = OverlayVfs::new(OverlayVfsOptions::new(empty.path())).unwrap();
     let mut mount_vfs = MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
     mount_vfs.mount("/work", Box::new(overlay)).unwrap();
-    let empty_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mount_vfs)));
+    let empty_vfs: SharedVfs = new_shared_vfs(Box::new(mount_vfs));
     let res = run_bash(&engine, &empty_vfs, "git status --short").await;
     assert_eq!(res.exit_code, 128, "stderr={}", res.stderr);
     assert!(

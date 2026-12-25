@@ -3,10 +3,11 @@
 //! `PolicyVfs` enforcement, and `ExecAbortHandle` cancellation against dual-export `pdf.wasm`.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nanocell_engine::{
     EngineOptions, NanocellEngine, SharedVfs, WitPtcInvokeOptions, WitPtcLoadOptions, WitPtcValue,
+    new_shared_vfs,
 };
 use nanocell_vfs::{
     FsAccessLevel, FsPolicyRule, MkdirOptions, PolicyVfs, PolicyVfsOptions, SqliteVfs, Vfs,
@@ -82,7 +83,7 @@ async fn wit_ptc_reflects_embedded_docs_and_invokes_values_and_streams() {
     vfs_inner
         .mkdir("/work", MkdirOptions { recursive: true, ..Default::default() })
         .unwrap();
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(vfs_inner)));
+    let vfs: SharedVfs = new_shared_vfs(Box::new(vfs_inner));
 
     let base_opts = WitPtcInvokeOptions {
         cwd: "/work".to_string(),
@@ -248,7 +249,7 @@ async fn wit_ptc_enforces_policy_vfs_and_abort_handle() {
             MkdirOptions { recursive: true, ..Default::default() },
         )
         .unwrap();
-    let tmp_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+    let tmp_vfs: SharedVfs = new_shared_vfs(Box::new(SqliteVfs::in_memory().unwrap()));
     let pdf_res = engine
         .invoke_wit_ptc(
             &comp,
@@ -280,7 +281,7 @@ async fn wit_ptc_enforces_policy_vfs_and_abort_handle() {
         },
     )
     .unwrap();
-    let shared_policy_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(policy_vfs)));
+    let shared_policy_vfs: SharedVfs = new_shared_vfs(Box::new(policy_vfs));
 
     let denied = engine
         .invoke_wit_ptc(

@@ -26,7 +26,7 @@ use nanocell_engine::{
     AotLoadStats, DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, EngineOptions, EscalationHint,
     ExecAbortHandle, ExecOptions, HostCommandHandler, HostCommandRequest, NanocellEngine,
     NetworkPolicy, OutputChunkCallback, RegisterWasmOptions, SharedVfs,
-    build_device_policy_checker,
+    build_device_policy_checker, new_shared_vfs,
 };
 use nanocell_os::{
     OsCommand, OsControlAction, OsControlRequest, OsExecRequest, OsFsPolicy, OsSandboxStatus,
@@ -34,10 +34,10 @@ use nanocell_os::{
 };
 use nanocell_vfs::{
     CommitResult, CompiledFsPolicy, DefaultDevicesOptions, DiffEntry, FsAccessLevel, FsPolicyRule,
-    GcResult, MkdirOptions, MountVfs, PolicyVfs, RmOptions, SharedFsPolicy, SharedVfsHandle,
+    GcResult, MkdirOptions, MountVfs, PolicyVfs, RmOptions, SharedFsPolicy, SharedRwVfsHandle,
     SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange, VfsDirent, VfsErrorCode, VfsQuota,
-    VfsResult, VfsStat, VirtualDeviceRegistry, WriteFileOptions, create_default_device_registry,
-    normalize_path, types::now_ms,
+    VfsResult, VfsRwLock, VfsStat, VirtualDeviceRegistry, WriteFileOptions,
+    create_default_device_registry, normalize_path, types::now_ms,
 };
 
 use self::os_bridge::{
@@ -281,7 +281,7 @@ impl NanocellRuntime {
             mount_external_stdlib_dir(&mut mount_vfs, PY_EXT_STDLIB_DIR, py_dir)?;
         }
 
-        let mount_root = Arc::new(Mutex::new(mount_vfs));
+        let mount_root = Arc::new(VfsRwLock::new(mount_vfs));
         let mounts = SessionMounts::new();
 
         for spec in config.mounts.clone() {
@@ -343,16 +343,16 @@ impl NanocellRuntime {
         let initial_network_policy = Arc::new(config.network_policy);
         let os_manager = match config.os {
             Some(os_cfg) if os_cfg.enabled => {
-                let default_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(
+                let default_vfs: SharedVfs = new_shared_vfs(Box::new(
                     PolicyVfs::with_shared_policy(
-                        SharedVfsHandle(Arc::clone(&mount_root)),
+                        SharedRwVfsHandle(Arc::clone(&mount_root)),
                         Arc::clone(&live_policy),
                         Some(audit_sink.vfs_callback()),
                     ),
-                )));
-                let raw_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SharedVfsHandle(
+                ));
+                let raw_vfs: SharedVfs = new_shared_vfs(Box::new(SharedRwVfsHandle(
                     Arc::clone(&mount_root),
-                ))));
+                )));
                 Some(Arc::new(SessionOsManager::new(
                     os_cfg,
                     work_dir.clone(),
@@ -450,7 +450,7 @@ struct ActiveExecEntry {
 pub struct NanocellSession {
     executor: Arc<CoreExecutor>,
     tokio_handle: tokio::runtime::Handle,
-    mount_root: Arc<Mutex<MountVfs>>,
+    mount_root: Arc<VfsRwLock<MountVfs>>,
     mounts: SessionMounts,
     default_quota: Option<VfsQuota>,
     fs_policy: RwLock<FsPolicyConfig>,
@@ -499,11 +499,11 @@ impl NanocellSession {
 
     fn build_live_vfs(&self) -> SharedVfs {
         let pvfs = PolicyVfs::with_shared_policy(
-            SharedVfsHandle(Arc::clone(&self.mount_root)),
+            SharedRwVfsHandle(Arc::clone(&self.mount_root)),
             Arc::clone(&self.live_policy),
             Some(Arc::clone(&self.vfs_audit_cb)),
         );
-        Arc::new(Mutex::new(Box::new(pvfs)))
+        new_shared_vfs(Box::new(pvfs))
     }
 
     fn build_live_device_policy(&self) -> DevicePolicyChecker {
@@ -577,11 +577,11 @@ impl NanocellSession {
         let (compiled, dev_checker) = self.compile_effective_policy(policy)?;
         let shared = Arc::new(RwLock::new(Arc::new(compiled)));
         let pvfs = PolicyVfs::with_shared_policy(
-            SharedVfsHandle(Arc::clone(&self.mount_root)),
+            SharedRwVfsHandle(Arc::clone(&self.mount_root)),
             shared,
             Some(Arc::clone(&self.vfs_audit_cb)),
         );
-        Ok((Arc::new(Mutex::new(Box::new(pvfs))), dev_checker))
+        Ok((new_shared_vfs(Box::new(pvfs)), dev_checker))
     }
 
     /// Hot-update the session's default filesystem capability policy and `/dev/*` policy checker.
@@ -2333,7 +2333,7 @@ impl NanocellSession {
 
     fn with_policy_vfs_raw<T>(&self, f: impl FnOnce(&mut dyn Vfs) -> VfsResult<T>) -> VfsResult<T> {
         let mut pvfs = PolicyVfs::with_shared_policy(
-            SharedVfsHandle(Arc::clone(&self.mount_root)),
+            SharedRwVfsHandle(Arc::clone(&self.mount_root)),
             Arc::clone(&self.live_policy),
             Some(Arc::clone(&self.vfs_audit_cb)),
         );
@@ -2792,12 +2792,12 @@ struct OsExecContext {
 /// is possible. Rolls back partial Core writes only when explicitly escalating; otherwise simply
 /// deletes the temporary snapshot on drop so normal Core mutations stay intact.
 struct EscalationSnapshotGuard {
-    mount_root: Arc<Mutex<MountVfs>>,
+    mount_root: Arc<VfsRwLock<MountVfs>>,
     snap_id: Option<String>,
 }
 
 impl EscalationSnapshotGuard {
-    fn enter(mount_root: &Arc<Mutex<MountVfs>>, enabled: bool) -> CoreResult<Self> {
+    fn enter(mount_root: &Arc<VfsRwLock<MountVfs>>, enabled: bool) -> CoreResult<Self> {
         if !enabled {
             return Ok(Self {
                 mount_root: Arc::clone(mount_root),

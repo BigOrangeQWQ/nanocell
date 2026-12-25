@@ -235,8 +235,8 @@ impl CoreExecutor {
 mod tests {
     use super::*;
     use crate::in_process::SharedVfsInProcessAdapter;
+    use nanocell_engine::new_shared_vfs;
     use nanocell_vfs::MemoryVfs;
-    use std::sync::Mutex;
 
     #[tokio::test]
     async fn core_executor_runs_js_and_py_with_shared_vfs() {
@@ -245,7 +245,7 @@ mod tests {
             ..EngineOptions::default()
         })
         .expect("CoreExecutor::new");
-        let shared_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
+        let shared_vfs: SharedVfs = new_shared_vfs(Box::new(MemoryVfs::new()));
         let script_vfs: Arc<dyn InProcessVfsOps> =
             Arc::new(SharedVfsInProcessAdapter(Arc::clone(&shared_vfs)));
 

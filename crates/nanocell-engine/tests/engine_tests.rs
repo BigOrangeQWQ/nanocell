@@ -1,9 +1,9 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nanocell_engine::{
     EngineOptions, ExecOptions, HostCommandHandler, HostCommandResponse, NanocellEngine,
-    RegisterWasmOptions, SharedVfs, align_utf8_boundary,
+    RegisterWasmOptions, SharedVfs, align_utf8_boundary, new_shared_vfs,
 };
 use nanocell_vfs::{
     DefaultDevicesOptions, FsAccessLevel, FsPolicyRule, PolicyVfs, PolicyVfsOptions, SqliteVfs,
@@ -30,7 +30,7 @@ fn make_engine() -> NanocellEngine {
 }
 
 fn make_vfs() -> SharedVfs {
-    Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())))
+    new_shared_vfs(Box::new(SqliteVfs::in_memory().unwrap()))
 }
 
 #[tokio::test]
@@ -295,7 +295,7 @@ async fn policy_vfs_and_explicit_dev_rules_and_touch_times() {
         },
     )
     .unwrap();
-    let shared: SharedVfs = Arc::new(Mutex::new(Box::new(policy)));
+    let shared: SharedVfs = new_shared_vfs(Box::new(policy));
 
     let device_policy = Arc::new(|path: &str, _write: bool| {
         if path == "/dev/urandom" {
@@ -497,7 +497,7 @@ async fn native_command_override_in_pipelines_and_masking() {
         .register_native_command("custom-native", "test-native", Arc::clone(&handler));
     assert!(engine.registry().has("custom-native"));
 
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+    let vfs: SharedVfs = new_shared_vfs(Box::new(SqliteVfs::in_memory().unwrap()));
     vfs.lock()
         .unwrap()
         .mkdir("/work", nanocell_vfs::MkdirOptions { recursive: true, mode: None })
@@ -545,7 +545,7 @@ async fn native_command_override_in_pipelines_and_masking() {
 #[tokio::test]
 async fn advanced_pipes_coproc_exec_psub_sigpipe_xargs_and_gzip() {
     let engine = make_engine();
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+    let vfs: SharedVfs = new_shared_vfs(Box::new(SqliteVfs::in_memory().unwrap()));
     vfs.lock()
         .unwrap()
         .mkdir(
@@ -1156,7 +1156,7 @@ async fn git_wasm_gitoxide_readonly_and_os_fallback_sentinel() {
         .unwrap();
     let mut mount_vfs = nanocell_vfs::MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
     mount_vfs.mount("/work", Box::new(overlay)).unwrap();
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mount_vfs)));
+    let vfs: SharedVfs = new_shared_vfs(Box::new(mount_vfs));
 
     let res = engine
         .exec_bash(
@@ -1288,7 +1288,7 @@ async fn git_wasm_gitoxide_reads_sha256_repositories() {
         .unwrap();
     let mut mount_vfs = nanocell_vfs::MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
     mount_vfs.mount("/work", Box::new(overlay)).unwrap();
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mount_vfs)));
+    let vfs: SharedVfs = new_shared_vfs(Box::new(mount_vfs));
 
     let res = engine
         .exec_bash(
@@ -1417,7 +1417,7 @@ async fn git_wasm_readonly_extended_subcommands() {
         .unwrap();
     let mut mount_vfs = nanocell_vfs::MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
     mount_vfs.mount("/work", Box::new(overlay)).unwrap();
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mount_vfs)));
+    let vfs: SharedVfs = new_shared_vfs(Box::new(mount_vfs));
 
     let res = engine
         .exec_bash(
@@ -1587,7 +1587,7 @@ async fn register_wasip3_supports_wasi_http_aliases_and_rejects_core_modules() {
         }
     });
 
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(SqliteVfs::in_memory().unwrap())));
+    let vfs: SharedVfs = new_shared_vfs(Box::new(SqliteVfs::in_memory().unwrap()));
     let ok = engine
         .exec_bash(
             Arc::clone(&vfs),
@@ -1818,7 +1818,7 @@ async fn manifest_autodiscovery_runs_real_toolbox_components() {
         ..Default::default()
     })
     .unwrap();
-    let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(nanocell_vfs::MemoryVfs::new())));
+    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(nanocell_vfs::MemoryVfs::new()));
     vfs.lock()
         .unwrap()
         .mkdir(

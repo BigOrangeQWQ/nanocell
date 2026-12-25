@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use nanocell_vfs::{
     CommitResult, DiffEntry, HostRoVfs, MemoryVfs, MountVfs, OverlayVfs, OverlayVfsOptions,
-    SharedVfsHandle, SqliteVfs, SqliteVfsOptions, Vfs, VfsError, VfsErrorCode, VfsQuota,
-    VfsResult, normalize_path,
+    SharedRwVfsHandle, SqliteVfs, SqliteVfsOptions, Vfs, VfsError, VfsErrorCode, VfsQuota,
+    VfsResult, VfsRwLock, normalize_path,
 };
 use serde::{Deserialize, Serialize};
 
@@ -111,8 +111,8 @@ pub struct OverlayCommitOptions {
 
 #[derive(Clone)]
 enum HostMountBacking {
-    Cow(Arc<Mutex<OverlayVfs>>),
-    Ro(Arc<Mutex<HostRoVfs>>),
+    Cow(Arc<VfsRwLock<OverlayVfs>>),
+    Ro(Arc<VfsRwLock<HostRoVfs>>),
 }
 
 #[derive(Clone)]
@@ -157,8 +157,8 @@ fn validate_mount_target(guest_path: &str) -> CoreResult<String> {
 
 fn wrap_host_backing(backing: &HostMountBacking) -> Box<dyn Vfs> {
     match backing {
-        HostMountBacking::Cow(overlay) => Box::new(SharedVfsHandle(Arc::clone(overlay))),
-        HostMountBacking::Ro(ro) => Box::new(SharedVfsHandle(Arc::clone(ro))),
+        HostMountBacking::Cow(overlay) => Box::new(SharedRwVfsHandle(Arc::clone(overlay))),
+        HostMountBacking::Ro(ro) => Box::new(SharedRwVfsHandle(Arc::clone(ro))),
     }
 }
 
@@ -222,7 +222,7 @@ impl SessionMounts {
     /// Mount a branch onto `mount_root` and record its metadata atomically.
     pub fn mount(
         &self,
-        mount_root: &Arc<Mutex<MountVfs>>,
+        mount_root: &Arc<VfsRwLock<MountVfs>>,
         spec: MountSpec,
         default_quota: Option<VfsQuota>,
     ) -> CoreResult<MountInfo> {
@@ -246,7 +246,7 @@ impl SessionMounts {
                     HostMountMode::Ro => {
                         let ro = HostRoVfs::new(&host_dir)?;
                         let canonical = ro.lower_dir().to_string_lossy().into_owned();
-                        (canonical, HostMountBacking::Ro(Arc::new(Mutex::new(ro))))
+                        (canonical, HostMountBacking::Ro(Arc::new(VfsRwLock::new(ro))))
                     }
                     HostMountMode::Cow => {
                         let upper_path = upper_db_filename
@@ -267,7 +267,10 @@ impl SessionMounts {
                                 .unwrap_or(cfg!(windows)),
                         })?;
                         let canonical = overlay.lower_dir().to_string_lossy().into_owned();
-                        (canonical, HostMountBacking::Cow(Arc::new(Mutex::new(overlay))))
+                        (
+                            canonical,
+                            HostMountBacking::Cow(Arc::new(VfsRwLock::new(overlay))),
+                        )
                     }
                 };
                 let mounted = wrap_host_backing(&backing);
@@ -411,7 +414,7 @@ impl SessionMounts {
     /// Unmount a previously mounted guest path. Rejects `"/"` and targets still referenced by aliases.
     pub fn unmount(
         &self,
-        mount_root: &Arc<Mutex<MountVfs>>,
+        mount_root: &Arc<VfsRwLock<MountVfs>>,
         guest_path: &str,
     ) -> CoreResult<String> {
         let trimmed = guest_path.trim();
@@ -446,7 +449,7 @@ impl SessionMounts {
             .unwrap_or_default()
     }
 
-    fn resolve_cow_overlay(&self, guest_path: &str, op: &str) -> CoreResult<Arc<Mutex<OverlayVfs>>> {
+    fn resolve_cow_overlay(&self, guest_path: &str, op: &str) -> CoreResult<Arc<VfsRwLock<OverlayVfs>>> {
         let trimmed = guest_path.trim();
         if trimmed.is_empty() {
             return Err(CoreError::invalid_arg(format!(

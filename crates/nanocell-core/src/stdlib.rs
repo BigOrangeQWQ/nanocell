@@ -9,11 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use nanocell_vfs::{
-    FsAccessLevel, HostRoVfs, MemoryVfs, MountVfs, PolicyVfs, PolicyVfsOptions, SharedVfsHandle,
-    Vfs, VfsError, VfsErrorCode, VfsResult, WriteFileOptions, normalize_path,
+    FsAccessLevel, HostRoVfs, MemoryVfs, MountVfs, PolicyVfs, PolicyVfsOptions, SharedRwVfsHandle,
+    Vfs, VfsError, VfsErrorCode, VfsResult, VfsRwLock, WriteFileOptions, normalize_path,
 };
 
 include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
@@ -75,8 +75,8 @@ pub fn is_builtin_stdlib_dir(abs_vfs_path: &str) -> bool {
 
 /// Process-wide shared read-only VFS backing `/usr/lib/nanocell` so creating many sandboxes
 /// never duplicates the ~864 KiB built-in Python/JS stdlib tree per session.
-fn shared_builtin_stdlib() -> VfsResult<Arc<Mutex<PolicyVfs<MemoryVfs>>>> {
-    static SHARED_STDLIB: OnceLock<Arc<Mutex<PolicyVfs<MemoryVfs>>>> = OnceLock::new();
+fn shared_builtin_stdlib() -> VfsResult<Arc<VfsRwLock<PolicyVfs<MemoryVfs>>>> {
+    static SHARED_STDLIB: OnceLock<Arc<VfsRwLock<PolicyVfs<MemoryVfs>>>> = OnceLock::new();
     if let Some(existing) = SHARED_STDLIB.get() {
         return Ok(Arc::clone(existing));
     }
@@ -105,7 +105,7 @@ fn shared_builtin_stdlib() -> VfsResult<Arc<Mutex<PolicyVfs<MemoryVfs>>>> {
             on_audit: None,
         },
     )?;
-    let shared = Arc::new(Mutex::new(ro_policy));
+    let shared = Arc::new(VfsRwLock::new(ro_policy));
     Ok(Arc::clone(SHARED_STDLIB.get_or_init(|| shared)))
 }
 
@@ -116,7 +116,7 @@ fn shared_builtin_stdlib() -> VfsResult<Arc<Mutex<PolicyVfs<MemoryVfs>>>> {
 /// excluded from snapshots, diffs, revisions, and SQLite persistence.
 pub fn mount_builtin_stdlib(mount: &mut MountVfs) -> VfsResult<()> {
     let shared = shared_builtin_stdlib()?;
-    mount.mount_virtual(STDLIB_MOUNT_POINT, Box::new(SharedVfsHandle(shared)))
+    mount.mount_virtual(STDLIB_MOUNT_POINT, Box::new(SharedRwVfsHandle(shared)))
 }
 
 /// Mount an external host directory as a read-only virtual stdlib overlay (Option B).

@@ -3,10 +3,11 @@
 //! `image`, `diagram`) and `typst` components.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nanocell_engine::{
     EngineOptions, NanocellEngine, SharedVfs, WitPtcInvokeOptions, WitPtcLoadOptions, WitPtcValue,
+    new_shared_vfs,
 };
 use nanocell_vfs::{MkdirOptions, SqliteVfs, Vfs};
 use serde_json::{Value, json};
@@ -50,7 +51,7 @@ fn make_vfs() -> SharedVfs {
         },
     )
     .expect("mkdir /work");
-    Arc::new(Mutex::new(Box::new(vfs)))
+    new_shared_vfs(Box::new(vfs))
 }
 
 #[tokio::test]

@@ -236,10 +236,13 @@ impl VfsChunkReader {
         if want == 0 {
             return Ok(0);
         }
-        let n = crate::lock_vfs(&self.vfs).and_then(|mut g| match self.open_ino {
-            Some(ino) => g.read_inode_at_into(ino, self.offset, &mut buf[..want]),
-            None => g.read_at_into(&self.full_path, self.offset, &mut buf[..want]),
-        })?;
+        let n = crate::vfs_read_inode_or_path(
+            &self.vfs,
+            self.open_ino,
+            &self.full_path,
+            self.offset,
+            &mut buf[..want],
+        )?;
         self.offset += n as u64;
         if let Some(rem) = &mut self.remaining {
             *rem = rem.saturating_sub(n);

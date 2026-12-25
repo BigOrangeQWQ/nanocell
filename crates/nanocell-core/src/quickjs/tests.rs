@@ -1,8 +1,9 @@
 use super::*;
 use crate::in_process::SharedVfsInProcessAdapter;
+use nanocell_engine::{SharedVfs, new_shared_vfs};
 use nanocell_vfs::{MkdirOptions, MountVfs, SqliteVfs, Vfs, WriteFileOptions};
 
-type TestVfs = Arc<Mutex<Box<dyn Vfs>>>;
+type TestVfs = SharedVfs;
 
 fn make_script_vfs() -> (TestVfs, Arc<dyn InProcessVfsOps>) {
     let mut sqlite = SqliteVfs::in_memory().unwrap();
@@ -20,7 +21,7 @@ fn make_script_vfs() -> (TestVfs, Arc<dyn InProcessVfsOps>) {
         .unwrap();
     let mut mount = MountVfs::new(Box::new(sqlite));
     crate::stdlib::mount_builtin_stdlib(&mut mount).unwrap();
-    let shared: Arc<Mutex<Box<dyn Vfs>>> = Arc::new(Mutex::new(Box::new(mount)));
+    let shared: SharedVfs = new_shared_vfs(Box::new(mount));
     let ops: Arc<dyn InProcessVfsOps> = Arc::new(SharedVfsInProcessAdapter(Arc::clone(&shared)));
     (shared, ops)
 }

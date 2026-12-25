@@ -2313,7 +2313,7 @@ fn os_bridge_helpers_translate_cwd_strip_ts_and_forward_args() {
             assert_eq!(argv[0], "node");
             assert_eq!(argv[1], "-e");
             assert!(!argv[2].contains(": number"), "TS type not stripped: {}", argv[2]);
-            assert_eq!(&argv[3..], &["--", "arg1", "arg2"]);
+            assert_eq!(&argv[3..], &["--", "main.ts", "arg1", "arg2"]);
         }
         other => panic!("expected Argv, got {other:?}"),
     }
