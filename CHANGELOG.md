@@ -19,6 +19,13 @@ All notable changes to this project will be documented in this file.
     - Replaced per-handle `HashMap` tables in `HostRoVfs`/`OverlayVfs`/`MountVfs`/`PolicyVfs` with O(1) slab slots and eliminated redundant per-file `path: String` allocations, added O(1) `/dev` prefix gating in `VirtualDeviceRegistry`, switched host `readdir` to zero-copy `OsString::into_string()`, and optimized `fs_p3` with single-shot inline `read_via_stream` for small read-only files (`<= 64 KiB`), `Vec`-backed `read_directory`, cached `file_type`, and 512B stack-buffer path resolution.
     - Added [`crates/nanocell-vfs/examples/vfs_profile.rs`](./crates/nanocell-vfs/examples/vfs_profile.rs) for per-operation latency, exact heap-allocation, and empirical Big-O complexity auditing.
 
+### Changed
+
+- **Extract first-party harness plugins and integrations into dedicated repositories**:
+  - Moved `@nanocell/dsh-nanocell` (`harnesses/dsh`) and `.github/workflows/dsh.yml` to [`nanocell-labs/dsh-nanocell`](https://github.com/nanocell-labs/dsh-nanocell).
+  - Moved `@nanocell/harness-runtime` (`harnesses/runtime`) and `@nanocell/ai-sdk` (`harnesses/ai-sdk`) to [`nanocell-labs/nanocell-integrations`](https://github.com/nanocell-labs/nanocell-integrations).
+  - Relocated the private simulated-agent E2E test suite (`@nanocell/agent-e2e`) from `harnesses/agent-e2e` to `e2e/agent-e2e` and removed the `harnesses/` workspace directory.
+
 ## [0.3.1] - 2026-12-24
 
 ### BREAKINGCHANGE:
