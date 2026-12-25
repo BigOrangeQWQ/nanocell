@@ -19,7 +19,6 @@
     "verify:toolbox": "node scripts/package-toolbox.mjs --verify-only",
     "verify:toolbox:all": "node scripts/package-toolbox.mjs --verify-only && pnpm --filter @nanocell/toolbox-office verify:wasm && pnpm --filter @nanocell/toolbox-typst verify:wasm",
     "test": "pnpm -r test",
-    "test:dsh": "pnpm --filter @nanocell/dsh-nanocell test",
     "test:ffi:smoke": "node scripts/test-ffi-smoke.mjs --from-dist",
     "test:napi:smoke": "node scripts/test-napi-smoke.mjs",
     "nanocell": "node packages/core/dist/cli.js",

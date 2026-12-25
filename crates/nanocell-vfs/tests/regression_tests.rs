@@ -4,8 +4,8 @@ use std::sync::Arc;
 use nanocell_vfs::{
     DiffKind, FileType, FsAccessLevel, FsPolicyRule, MemoryVfs, MkdirOptions, MountVfs,
     OverlayVfs, OverlayVfsOptions, PolicyVfs, PolicyVfsOptions, RmOptions, SqliteVfs,
-    StaticDeviceSpec, Vfs, VfsError, VfsErrorCode, VirtualDeviceOpenFlags, VirtualDeviceSpec,
-    VirtualDeviceType, WriteFileOptions,
+    SqliteVfsOptions, StaticDeviceSpec, Vfs, VfsError, VfsErrorCode, VfsQuota,
+    VirtualDeviceOpenFlags, VirtualDeviceSpec, VirtualDeviceType, WriteFileOptions,
 };
 use tempfile::TempDir;
 
@@ -806,4 +806,367 @@ fn static_device_supports_seeking_back_to_zero_and_huge_offsets() {
     // Overflow-safe bounds
     assert!(dev.read_chunk(u64::MAX, usize::MAX).unwrap().is_empty());
     assert_eq!(dev.read_chunk(2, usize::MAX).unwrap(), b"cdef");
+}
+
+#[test]
+fn sqlite_vfs_rejects_corrupt_metadata_and_bounds_orphan_blobs_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("corrupt.db");
+
+    // 1. Corrupt `chunk_size = 0` in `vfs_meta` must be rejected on open instead of panicking on div-by-zero.
+    {
+        let mut vfs = SqliteVfs::new(SqliteVfsOptions {
+            filename: Some(db_path.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        vfs.write_file("/ok.txt", b"hello", WriteFileOptions::default())
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE vfs_meta SET v = '0' WHERE k = 'chunk_size'", [])
+            .unwrap();
+    }
+    let err = SqliteVfs::new(SqliteVfsOptions {
+        filename: Some(db_path.clone()),
+        ..Default::default()
+    })
+    .err()
+    .expect("chunk_size=0 must fail cleanly");
+    assert_eq!(err.code, VfsErrorCode::Einval);
+
+    // 2. Restore valid `chunk_size`, corrupt `size = -5` -> reading node must fail cleanly instead of wrapping to u64::MAX.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE vfs_meta SET v = '65536' WHERE k = 'chunk_size'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE vfs_nodes SET size = -5 WHERE type = 'file'", [])
+            .unwrap();
+    }
+    {
+        let mut vfs = SqliteVfs::new(SqliteVfsOptions {
+            filename: Some(db_path.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(vfs.stat("/ok.txt").is_err(), "negative node size must error");
+    }
+
+    // 3. Repeatedly overwriting a file under `max_total_size` auto-reclaims orphan CAS blobs
+    //    so physical `vfs_blobs` storage stays bounded (closing the CAS quota bypass).
+    let quota_db = tmp.path().join("quota-orphan.db");
+    {
+        let mut vfs = SqliteVfs::new(SqliteVfsOptions {
+            filename: Some(quota_db.clone()),
+            quota: VfsQuota {
+                max_file_size: Some(4096),
+                max_total_size: Some(4096),
+                max_nodes: None,
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        for i in 0..80u32 {
+            let mut payload = vec![(i & 0xff) as u8; 2048];
+            payload[0..4].copy_from_slice(&i.to_le_bytes());
+            vfs.write_file("/churn.bin", &payload, WriteFileOptions::default())
+                .unwrap();
+        }
+        // Oversized symlink target (> 64 KiB) is rejected.
+        let huge_target = "a".repeat(70_000);
+        assert_eq!(
+            vfs.symlink(&huge_target, "/bad-link").unwrap_err().code,
+            VfsErrorCode::Enametoolong
+        );
+    }
+    {
+        let conn = rusqlite::Connection::open(&quota_db).unwrap();
+        let total_blob_bytes: i64 = conn
+            .query_row("SELECT COALESCE(SUM(size), 0) FROM vfs_blobs", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // Without inline orphan GC, 80 * 2048 = 163_840 bytes would remain in `vfs_blobs`.
+        assert!(
+            total_blob_bytes <= 8192,
+            "expected physical vfs_blobs to stay bounded near max_total_size, got {total_blob_bytes}"
+        );
+    }
+
+    // 4. Sparse file with huge logical size must fail cleanly on single-shot `read_file` instead of OOMing.
+    let mut mem = SqliteVfs::in_memory().unwrap();
+    mem.write_file("/sparse.bin", b"", WriteFileOptions::default())
+        .unwrap();
+    mem.truncate("/sparse.bin", 10 * 1024 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(
+        mem.read_file("/sparse.bin").unwrap_err().code,
+        VfsErrorCode::Efbig
+    );
+}
+
+#[test]
+fn host_ro_vfs_enforces_read_only_symlink_confinement_and_streaming_reads() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ro-root");
+    let outside = tmp.path().join("secret.txt");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/hello.txt"), b"hello-ro-vfs").unwrap();
+    fs::write(&outside, b"top-secret").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("escape-abs")).unwrap();
+        std::os::unix::fs::symlink("../../secret.txt", root.join("sub/escape-rel")).unwrap();
+        std::os::unix::fs::symlink("hello.txt", root.join("sub/inside-link")).unwrap();
+    }
+
+    let mut ro = nanocell_vfs::HostRoVfs::new(&root).unwrap();
+    assert_eq!(ro.read_file("/sub/hello.txt").unwrap(), b"hello-ro-vfs");
+    assert_eq!(ro.stat("/sub/hello.txt").unwrap().size, 12);
+
+    // Streaming open_inode read
+    let ino = ro.open_inode("/sub/hello.txt", true).unwrap();
+    let mut buf = [0u8; 5];
+    assert_eq!(ro.read_inode_at_into(ino, 6, &mut buf).unwrap(), 5);
+    assert_eq!(&buf, b"ro-vf");
+    ro.close_inode(ino);
+
+    // Every mutating operation returns EROFS
+    assert_eq!(
+        ro.write_file("/new.txt", b"x", WriteFileOptions::default())
+            .unwrap_err()
+            .code,
+        VfsErrorCode::Erofs
+    );
+    assert_eq!(
+        ro.mkdir("/newdir", MkdirOptions::default())
+            .unwrap_err()
+            .code,
+        VfsErrorCode::Erofs
+    );
+    assert_eq!(ro.unlink("/sub/hello.txt").unwrap_err().code, VfsErrorCode::Erofs);
+
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            ro.read_file("/sub/inside-link").unwrap(),
+            b"hello-ro-vfs"
+        );
+        assert_eq!(
+            ro.read_file("/escape-abs").unwrap_err().code,
+            VfsErrorCode::Eacces
+        );
+        assert_eq!(
+            ro.read_file("/sub/escape-rel").unwrap_err().code,
+            VfsErrorCode::Eacces
+        );
+    }
+}
+
+#[test]
+fn file_backed_overlay_empty_caches_invalidate_on_same_connection_writes() {
+    let tmp = TempDir::new().unwrap();
+    let lower = tmp.path().join("repo");
+    fs::create_dir_all(&lower).unwrap();
+    fs::write(lower.join("orig.txt"), b"orig").unwrap();
+
+    let upper_db = tmp.path().join("upper.db");
+    let mut ov = OverlayVfs::new(OverlayVfsOptions {
+        lower_dir: lower,
+        upper: None,
+        upper_options: SqliteVfsOptions {
+            filename: Some(upper_db),
+            ..Default::default()
+        },
+        validate_windows_filenames: false,
+    })
+    .unwrap();
+
+    // Prime empty caches on the file-backed upper DB.
+    assert_eq!(ov.read_file("/orig.txt").unwrap(), b"orig");
+    assert!(!ov.exists("/new.txt"));
+
+    // Create empty file then immediately open & write via inode (same connection as Bash `echo fresh > /work/new.txt`).
+    ov.write_file("/new.txt", b"", WriteFileOptions::default())
+        .unwrap();
+    let ino = ov.open_inode("/new.txt", true).unwrap();
+    ov.write_inode_at(ino, 0, b"fresh\n").unwrap();
+    ov.close_inode(ino);
+    assert_eq!(ov.read_file("/new.txt").unwrap(), b"fresh\n");
+
+    // Delete lower file (sets whiteout) and verify whiteout cache updates immediately on same connection.
+    ov.unlink("/orig.txt").unwrap();
+    assert!(!ov.exists("/orig.txt"));
+}
+
+#[test]
+fn policy_rules_probe_hint_is_single_use_and_never_serves_stale_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let lower = tmp.path().join("repo");
+    fs::create_dir_all(lower.join("ro")).unwrap();
+    fs::write(lower.join("a.txt"), b"v1").unwrap();
+    fs::write(lower.join("ro/secret.txt"), b"ro-data").unwrap();
+
+    let ov = OverlayVfs::new(OverlayVfsOptions::new(&lower)).unwrap();
+    let mut mount = MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
+    mount.mount("/workspace", Box::new(ov)).unwrap();
+
+    let mut pvfs = PolicyVfs::new(
+        mount,
+        PolicyVfsOptions {
+            rules: vec![
+                FsPolicyRule {
+                    prefix: "/workspace".to_string(),
+                    access: FsAccessLevel::Rw,
+                },
+                FsPolicyRule {
+                    prefix: "/workspace/ro".to_string(),
+                    access: FsAccessLevel::Ro,
+                },
+            ],
+            default_access: FsAccessLevel::Deny,
+            on_audit: None,
+        },
+    )
+    .unwrap();
+
+    // 1. `stat` returns early from `probe_path` and must reset the hint so external host edits
+    //    are observed immediately on the subsequent `read_file` / `stat`.
+    assert_eq!(pvfs.stat("/workspace/a.txt").unwrap().size, 2);
+    fs::write(lower.join("a.txt"), b"v2-longer").unwrap();
+    assert_eq!(pvfs.stat("/workspace/a.txt").unwrap().size, 9);
+    assert_eq!(pvfs.read_file("/workspace/a.txt").unwrap(), b"v2-longer");
+
+    // 2. Snapshot -> upper overwrite -> rollback must clear any hint and reflect rolled-back data.
+    let snap = pvfs.snapshot(Some("before-edit")).unwrap();
+    pvfs.write_file("/workspace/a.txt", b"upper-v3", WriteFileOptions::default())
+        .unwrap();
+    assert_eq!(pvfs.read_file("/workspace/a.txt").unwrap(), b"upper-v3");
+    pvfs.rollback(&snap.id).unwrap();
+    assert_eq!(pvfs.read_file("/workspace/a.txt").unwrap(), b"v2-longer");
+
+    // 3. Denied write to read-only rule clears hint; subsequent read still succeeds cleanly.
+    assert_eq!(
+        pvfs.write_file(
+            "/workspace/ro/secret.txt",
+            b"bad",
+            WriteFileOptions::default()
+        )
+        .unwrap_err()
+        .code,
+        VfsErrorCode::Erofs
+    );
+    assert_eq!(
+        pvfs.read_file("/workspace/ro/secret.txt").unwrap(),
+        b"ro-data"
+    );
+
+    // 4. `open_inode_with_stat` + `read_inode_at_into` works cleanly through single-pass probe hint.
+    let (ino, st) = pvfs
+        .open_inode_with_stat("/workspace/a.txt", true, true, false)
+        .unwrap();
+    assert_eq!(st.size, 9);
+    let mut buf = [0u8; 16];
+    let n = pvfs.read_inode_at_into(ino, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"v2-longer");
+    pvfs.close_inode(ino);
+}
+
+#[test]
+fn scoped_dir_fd_cache_accelerates_reads_enforces_confinement_and_clears_on_exit() {
+    let tmp = TempDir::new().unwrap();
+    let lower = tmp.path().join("repo");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(lower.join("sub")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(lower.join("sub/a.txt"), b"alpha").unwrap();
+    fs::write(lower.join("sub/b.txt"), b"beta").unwrap();
+    fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.txt"), lower.join("sub/escape.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink("a.txt", lower.join("sub/local-link.txt")).unwrap();
+    }
+
+    let mut mount = MountVfs::new(Box::new(SqliteVfs::in_memory().unwrap()));
+    mount
+        .mount("/ro", Box::new(nanocell_vfs::HostRoVfs::new(&lower).unwrap()))
+        .unwrap();
+    mount
+        .mount("/cow", Box::new(OverlayVfs::new(OverlayVfsOptions::new(&lower)).unwrap()))
+        .unwrap();
+
+    // Enter nested scopes (simulating brush -> rg)
+    mount.enter_dir_cache_scope();
+    mount.enter_dir_cache_scope();
+
+    for prefix in ["/ro", "/cow"] {
+        // Warm dir cache via readdir + open_inode_with_stat
+        let entries = mount.readdir(&format!("{prefix}/sub")).unwrap();
+        assert!(entries.iter().any(|e| e.name == "a.txt"));
+
+        assert_eq!(mount.read_file(&format!("{prefix}/sub/a.txt")).unwrap(), b"alpha");
+        let (ino, st) = mount
+            .open_inode_with_stat(&format!("{prefix}/sub/b.txt"), true, true, false)
+            .unwrap();
+        assert_eq!(st.size, 4);
+        let mut buf = [0u8; 8];
+        let n = mount.read_inode_at_into(ino, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"beta");
+        mount.close_inode(ino);
+
+        assert_eq!(mount.stat(&format!("{prefix}/sub/a.txt")).unwrap().size, 5);
+        assert!(mount.stat(&format!("{prefix}/sub/missing.txt")).is_err());
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                mount
+                    .read_file(&format!("{prefix}/sub/local-link.txt"))
+                    .unwrap(),
+                b"alpha"
+            );
+            assert_eq!(
+                mount
+                    .read_file(&format!("{prefix}/sub/escape.txt"))
+                    .unwrap_err()
+                    .code,
+                VfsErrorCode::Eacces
+            );
+            assert_eq!(
+                mount
+                    .open_inode_with_stat(&format!("{prefix}/sub/escape.txt"), true, true, false)
+                    .unwrap_err()
+                    .code,
+                VfsErrorCode::Eacces
+            );
+        }
+    }
+
+    // Exit nested scopes completely -> all cached dir fds must be closed immediately.
+    mount.exit_dir_cache_scope();
+    mount.exit_dir_cache_scope();
+
+    // External host replaces `sub/` with a symlink pointing outside `lower`:
+    // because the scope exited, subsequent access MUST detect the escape with EACCES.
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(lower.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, lower.join("sub")).unwrap();
+        assert_eq!(
+            mount.read_file("/ro/sub/secret.txt").unwrap_err().code,
+            VfsErrorCode::Eacces
+        );
+        assert_eq!(
+            mount.read_file("/cow/sub/secret.txt").unwrap_err().code,
+            VfsErrorCode::Eacces
+        );
+    }
 }

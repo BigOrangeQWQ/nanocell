@@ -24,7 +24,6 @@ const require = createRequire(import.meta.url);
 const esbuild = (() => {
   const candidates = [
     path.join(repoRoot, 'node_modules', '.pnpm', 'node_modules', 'esbuild'),
-    path.join(repoRoot, 'harnesses', 'dsh', 'node_modules', 'esbuild'),
     'esbuild',
   ];
   for (const c of candidates) {

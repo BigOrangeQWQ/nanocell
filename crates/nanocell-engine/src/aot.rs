@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -13,7 +14,7 @@ use wasmtime::{Engine, Result};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-pub const ENGINE_CONFIG_TAG: &str = "wasmtime-51.0.1-p3-cow-epoch-size-nogc-v3";
+pub const ENGINE_CONFIG_TAG: &str = "wasmtime-51.0.1-p3-cow-epoch-size-nogc-v2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WasmStatFingerprint {
@@ -44,6 +45,21 @@ pub struct AotLoadStats {
     pub cache_hit: bool,
     pub compile_ms: Option<f64>,
     pub load_ms: f64,
+}
+
+/// Deterministic `std::hash::Hasher` adapter feeding directly into SHA-256 so Wasmtime's
+/// `Engine::precompile_compatibility_hash()` (which encodes exact host CPU features such as
+/// AVX-VNNI, AVX2, NEON, target triple, and engine settings) produces stable cross-process keys.
+struct Sha256StdHasher<'a>(&'a mut Sha256);
+
+impl Hasher for Sha256StdHasher<'_> {
+    fn finish(&self) -> u64 {
+        0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
 }
 
 #[derive(Clone)]
@@ -237,38 +253,17 @@ impl AotCache {
         }
     }
 
-    fn engine_compat_hex(engine: &Engine) -> String {
-        struct Sha256Hasher(Sha256);
-        impl std::hash::Hasher for Sha256Hasher {
-            fn finish(&self) -> u64 {
-                0
-            }
-            fn write(&mut self, bytes: &[u8]) {
-                self.0.update(bytes);
-            }
-        }
-        let mut hasher = Sha256Hasher(Sha256::new());
-        std::hash::Hash::hash(&engine.precompile_compatibility_hash(), &mut hasher);
-        let digest = hasher.0.finalize();
-        let mut hex = String::with_capacity(16);
-        for b in &digest[..8] {
-            use std::fmt::Write;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        hex
-    }
-
-    fn effective_config_tag(&self, engine: &Engine) -> String {
-        format!("{}|{}", self.config_tag, Self::engine_compat_hex(engine))
-    }
-
-    fn finish_hash(mut hasher: Sha256, effective_tag: &str) -> String {
+    fn finish_hash(&self, engine: &Engine, mut hasher: Sha256) -> String {
         hasher.update(b"|");
         hasher.update(std::env::consts::ARCH.as_bytes());
         hasher.update(b"-");
         hasher.update(std::env::consts::OS.as_bytes());
         hasher.update(b"|");
-        hasher.update(effective_tag.as_bytes());
+        hasher.update(self.config_tag.as_bytes());
+        hasher.update(b"|");
+        engine
+            .precompile_compatibility_hash()
+            .hash(&mut Sha256StdHasher(&mut hasher));
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(64);
         for b in digest {
@@ -278,10 +273,10 @@ impl AotCache {
         hex
     }
 
-    fn cache_key_from_bytes(wasm_bytes: &[u8], effective_tag: &str) -> String {
+    fn cache_key_from_bytes(&self, engine: &Engine, wasm_bytes: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(wasm_bytes);
-        Self::finish_hash(hasher, effective_tag)
+        self.finish_hash(engine, hasher)
     }
 
     fn is_trusted_cache_file(path: &Path) -> bool {
@@ -328,23 +323,24 @@ impl AotCache {
         })
     }
 
-    fn stat_index_path(cache_dir: &Path, wasm_path: &Path, effective_tag: &str) -> PathBuf {
+    fn stat_index_path(&self, engine: &Engine, cache_dir: &Path, wasm_path: &Path) -> PathBuf {
         let canon = fs::canonicalize(wasm_path).unwrap_or_else(|_| wasm_path.to_path_buf());
         let mut hasher = Sha256::new();
         hasher.update(canon.to_string_lossy().as_bytes());
-        let hex = Self::finish_hash(hasher, effective_tag);
+        let hex = self.finish_hash(engine, hasher);
         cache_dir.join(format!("idx-{hex}.meta"))
     }
 
     fn try_fast_stat_key(
+        &self,
+        engine: &Engine,
         cache_dir: &Path,
         wasm_path: &Path,
-        effective_tag: &str,
     ) -> (Option<WasmStatFingerprint>, Option<(String, usize)>) {
         let Some(fp) = Self::stat_fingerprint(wasm_path) else {
             return (None, None);
         };
-        let idx_path = Self::stat_index_path(cache_dir, wasm_path, effective_tag);
+        let idx_path = self.stat_index_path(engine, cache_dir, wasm_path);
         if !Self::is_trusted_cache_file(&idx_path) {
             return (Some(fp), None);
         }
@@ -359,7 +355,7 @@ impl AotCache {
             && entry.mtime_nsec == fp.mtime_nsec
             && entry.dev == fp.dev
             && entry.ino == fp.ino
-            && entry.config_tag == effective_tag
+            && entry.config_tag == self.config_tag
         {
             let cwasm_path = cache_dir.join(format!("{}.cwasm", entry.key));
             if Self::is_trusted_cache_file(&cwasm_path) {
@@ -415,20 +411,21 @@ impl AotCache {
     }
 
     fn write_stat_index(
+        &self,
+        engine: &Engine,
         cache_dir: &Path,
         wasm_path: &Path,
         fp: &WasmStatFingerprint,
-        effective_tag: &str,
         key: &str,
     ) {
-        let idx_path = Self::stat_index_path(cache_dir, wasm_path, effective_tag);
+        let idx_path = self.stat_index_path(engine, cache_dir, wasm_path);
         let entry = WasmStatIndexEntry {
             len: fp.len,
             mtime_sec: fp.mtime_sec,
             mtime_nsec: fp.mtime_nsec,
             dev: fp.dev,
             ino: fp.ino,
-            config_tag: effective_tag.to_string(),
+            config_tag: self.config_tag.clone(),
             key: key.to_string(),
         };
         if let Ok(json) = serde_json::to_vec(&entry) {
@@ -459,6 +456,7 @@ impl AotCache {
     }
 
     fn load_or_compile_cached<'a>(
+        &self,
         engine: &Engine,
         cache_dir: &Path,
         name: &str,
@@ -467,17 +465,16 @@ impl AotCache {
         read_wasm: impl FnOnce() -> Result<Cow<'a, [u8]>>,
     ) -> Result<(Component, AotLoadStats)> {
         let cwasm_path = cache_dir.join(format!("{key}.cwasm"));
-        let mut replacing_stale = false;
 
         if Self::is_trusted_cache_file(&cwasm_path) {
             let t_load = Instant::now();
             // SAFETY: `cwasm_path` resides in our 0700 private cache dir owned by the current UID,
-            // and is keyed by SHA-256 of wasm bytes + target + Wasmtime engine compatibility hash.
+            // and is keyed by SHA-256 of wasm bytes + wasmtime precompile compatibility hash + config_tag.
             if let Ok(component) = unsafe { Component::deserialize_file(engine, &cwasm_path) } {
-                let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
                 let cwasm_bytes = fs::metadata(&cwasm_path)
                     .map(|m| m.len() as usize)
                     .unwrap_or(0);
+                let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
                 return Ok((
                     component,
                     AotLoadStats {
@@ -490,8 +487,7 @@ impl AotCache {
                     },
                 ));
             }
-            // Stale, corrupted, or engine-incompatible `.cwasm` on disk: remove and recompile.
-            replacing_stale = true;
+            // Cached `.cwasm` is incompatible with this host CPU or corrupted: remove and recompile.
             let _ = fs::remove_file(&cwasm_path);
         }
 
@@ -501,44 +497,32 @@ impl AotCache {
             .precompile_component(&wasm_bytes)
             .with_context(|| format!("precompile component {name}"))?;
         let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let write_ok =
+            Self::atomic_write_private(&cwasm_path, &format!("{key}.cwasm"), &compiled, false)
+                .is_ok();
 
         let t_load = Instant::now();
-        let (component, cwasm_bytes) = match Self::atomic_write_private(
-            &cwasm_path,
-            &format!("{key}.cwasm"),
-            &compiled,
-            !replacing_stale,
-        ) {
-                Ok(()) => {
-                    let size = fs::metadata(&cwasm_path)
-                        .map(|m| m.len() as usize)
-                        .unwrap_or(compiled.len());
-                    // SAFETY: `cwasm_path` was just written atomically inside our 0700 private
-                    // cache dir from `engine.precompile_component` output (or an identical
-                    // content-addressed `.cwasm` written concurrently by another process).
-                    let comp = unsafe { Component::deserialize_file(engine, &cwasm_path) }
-                        .or_else(|_| {
-                            // SAFETY: `compiled` was just produced in-memory by `engine.precompile_component`.
-                            unsafe { Component::deserialize(engine, &compiled) }
-                        })
-                        .with_context(|| format!("deserialize_file {cwasm_path:?}"))?;
-                    (comp, size)
-                }
-                Err(_) => {
-                    // SAFETY: `compiled` was just produced in-memory by `engine.precompile_component`.
-                    let comp = unsafe { Component::deserialize(engine, &compiled) }
-                        .with_context(|| format!("deserialize precompiled {name}"))?;
-                    (comp, compiled.len())
-                }
-            };
+        let component = if write_ok {
+            // SAFETY: `cwasm_path` was just atomically written by us from `engine.precompile_component`.
+            unsafe { Component::deserialize_file(engine, &cwasm_path) }
+                .or_else(|_| {
+                    // SAFETY: `compiled` was just produced by `engine.precompile_component`.
+                    unsafe { Component::deserialize(engine, &compiled) }
+                })
+                .with_context(|| format!("deserialize_file {cwasm_path:?}"))?
+        } else {
+            // SAFETY: `compiled` was just produced by `engine.precompile_component`.
+            unsafe { Component::deserialize(engine, &compiled) }
+                .with_context(|| format!("deserialize precompiled component {name}"))?
+        };
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
         Ok((
             component,
             AotLoadStats {
                 name: name.to_string(),
-                wasm_bytes: wasm_bytes_len,
-                cwasm_bytes,
+                wasm_bytes: wasm_bytes.len(),
+                cwasm_bytes: compiled.len(),
                 cache_hit: false,
                 compile_ms: Some(compile_ms),
                 load_ms,
@@ -557,21 +541,19 @@ impl AotCache {
             return Self::compile_uncached(engine, name, &bytes);
         };
 
-        let effective_tag = self.effective_config_tag(engine);
-
         // Fast path: 1 stat syscall against our 0700 UID-trusted stat index (zero .wasm file reads!).
-        let (fp_opt, fast_hit) = Self::try_fast_stat_key(cache_dir, wasm_path, &effective_tag);
+        let (fp_opt, fast_hit) = self.try_fast_stat_key(engine, cache_dir, wasm_path);
         let (key, wasm_bytes_len, used_fast_path, preloaded_bytes) = if let Some((k, len)) = fast_hit
         {
             (k, len, true, None)
         } else {
             let bytes = fs::read(wasm_path).with_context(|| format!("read wasm {wasm_path:?}"))?;
-            let k = Self::cache_key_from_bytes(&bytes, &effective_tag);
+            let k = self.cache_key_from_bytes(engine, &bytes);
             let len = bytes.len();
             (k, len, false, Some(bytes))
         };
 
-        let res = Self::load_or_compile_cached(
+        let res = self.load_or_compile_cached(
             engine,
             cache_dir,
             name,
@@ -588,7 +570,7 @@ impl AotCache {
         if !used_fast_path
             && let Some(fp) = fp_opt.or_else(|| Self::stat_fingerprint(wasm_path))
         {
-            Self::write_stat_index(cache_dir, wasm_path, &fp, &effective_tag, &key);
+            self.write_stat_index(engine, cache_dir, wasm_path, &fp, &key);
         }
 
         Ok(res)
@@ -604,9 +586,8 @@ impl AotCache {
             return Self::compile_uncached(engine, name, wasm_bytes);
         };
 
-        let effective_tag = self.effective_config_tag(engine);
-        let key = Self::cache_key_from_bytes(wasm_bytes, &effective_tag);
-        Self::load_or_compile_cached(engine, cache_dir, name, &key, wasm_bytes.len(), || {
+        let key = self.cache_key_from_bytes(engine, wasm_bytes);
+        self.load_or_compile_cached(engine, cache_dir, name, &key, wasm_bytes.len(), || {
             Ok(Cow::Borrowed(wasm_bytes))
         })
     }
@@ -758,64 +739,47 @@ mod tests {
         cfg.wasm_component_model_async(true);
         let engine = Engine::new(&cfg).unwrap();
         let cache = AotCache::new(Some(cache_dir.clone())).unwrap();
-        let effective_tag = cache.effective_config_tag(&engine);
 
         // 1. Cold load compiles .cwasm and populates stat-index .meta
         let (_, s1) = cache.load_from_file(&engine, "strings", &wasm_copy).unwrap();
         assert!(!s1.cache_hit);
         assert!(s1.compile_ms.is_some());
-        let idx_path = AotCache::stat_index_path(&cache_dir, &wasm_copy, &effective_tag);
+        let idx_path = cache.stat_index_path(&engine, &cache_dir, &wasm_copy);
         assert!(idx_path.exists(), "stat index .meta must be written");
 
         // 2. Warm load hits stat-index fast path (zero .wasm read)
-        let (_, fast_key) = AotCache::try_fast_stat_key(&cache_dir, &wasm_copy, &effective_tag);
+        let (_, fast_key) = cache.try_fast_stat_key(&engine, &cache_dir, &wasm_copy);
         assert!(fast_key.is_some(), "expected fast stat-index hit");
         let (_, s2) = cache.load_from_file(&engine, "strings", &wasm_copy).unwrap();
         assert!(s2.cache_hit);
         assert!(s2.compile_ms.is_none());
 
-        // 3. Modifying file contents/size invalidates the fast stat-index lookup
+        // 3. Corrupted or CPU-incompatible .cwasm self-heals by recompiling instead of failing
+        let (key_str, _) = fast_key.unwrap();
+        let cwasm_path = cache_dir.join(format!("{key_str}.cwasm"));
+        fs::write(&cwasm_path, b"corrupt-or-incompatible-cwasm").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&cwasm_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, s_heal) = cache.load_from_file(&engine, "strings", &wasm_copy).unwrap();
+        assert!(!s_heal.cache_hit);
+        assert!(s_heal.compile_ms.is_some());
+        let (_, s_after_heal) = cache.load_from_file(&engine, "strings", &wasm_copy).unwrap();
+        assert!(s_after_heal.cache_hit);
+
+        // 4. Modifying file contents/size invalidates the fast stat-index lookup
         let mut altered = fs::read(&wasm_copy).unwrap();
         // Append a valid empty custom section (id=0, len=1, name_len=0) so it stays a valid component
         altered.extend_from_slice(&[0x00, 0x01, 0x00]);
         fs::write(&wasm_copy, &altered).unwrap();
-        let (_, fast_after_edit) =
-            AotCache::try_fast_stat_key(&cache_dir, &wasm_copy, &effective_tag);
+        let (_, fast_after_edit) = cache.try_fast_stat_key(&engine, &cache_dir, &wasm_copy);
         assert!(
             fast_after_edit.is_none(),
             "modified .wasm must miss fast stat-index and re-hash"
         );
         let (_, s3) = cache.load_from_file(&engine, "strings", &wasm_copy).unwrap();
         assert!(!s3.cache_hit);
-        let (_, fast_after_recompile) =
-            AotCache::try_fast_stat_key(&cache_dir, &wasm_copy, &effective_tag);
+        let (_, fast_after_recompile) = cache.try_fast_stat_key(&engine, &cache_dir, &wasm_copy);
         assert!(fast_after_recompile.is_some());
-
-        // 4. Corrupted `.cwasm` on disk self-heals via recompile instead of failing deserialize_file
-        let (key_after_edit, _) = fast_after_recompile.unwrap();
-        let cwasm_path = cache_dir.join(format!("{key_after_edit}.cwasm"));
-        fs::write(&cwasm_path, b"corrupted-cwasm-payload").unwrap();
-        let (_, s4) = cache.load_from_file(&engine, "strings", &wasm_copy).unwrap();
-        assert!(!s4.cache_hit, "corrupted cache file must trigger recompile");
-        assert!(s4.compile_ms.is_some());
-        let (_, s5) = cache.load_from_file(&engine, "strings", &wasm_copy).unwrap();
-        assert!(s5.cache_hit, "repaired cache file must hit on next load");
-
-        // 5. Engines with different compilation settings produce distinct cache keys and never collide
-        let mut cfg_alt = wasmtime::Config::new();
-        cfg_alt.wasm_component_model(true);
-        cfg_alt.wasm_component_model_async(true);
-        cfg_alt.wasm_threads(false);
-        let engine_alt = Engine::new(&cfg_alt).unwrap();
-        assert_ne!(
-            cache.effective_config_tag(&engine),
-            cache.effective_config_tag(&engine_alt),
-            "different Wasmtime engine features must yield distinct AOT config tags"
-        );
-        let (_, s_alt) = cache
-            .load_from_file(&engine_alt, "strings", &wasm_copy)
-            .unwrap();
-        assert!(!s_alt.cache_hit);
     }
 
     #[test]
@@ -841,11 +805,11 @@ mod tests {
         let engine_off = Engine::new(&cfg_threads_off).unwrap();
 
         let cache = AotCache::new(Some(cache_dir.clone())).unwrap();
-        let tag_on = cache.effective_config_tag(&engine_on);
-        let tag_off = cache.effective_config_tag(&engine_off);
+        let key_on = cache.cache_key_from_bytes(&engine_on, EMPTY_COMPONENT);
+        let key_off = cache.cache_key_from_bytes(&engine_off, EMPTY_COMPONENT);
         assert_ne!(
-            tag_on, tag_off,
-            "different Wasmtime engine features must produce distinct AOT config tags"
+            key_on, key_off,
+            "different Wasmtime engine features must produce distinct AOT cache keys"
         );
 
         // 1. Cold load with engine_on populates cache + stat index, then warm load hits.
@@ -857,9 +821,10 @@ mod tests {
         assert!(s2.compile_ms.is_none());
 
         // 2. Corrupting the cached `.cwasm` on disk self-heals instead of failing deserialize_file.
-        let key_on = AotCache::cache_key_from_bytes(EMPTY_COMPONENT, &tag_on);
         let cwasm_on = cache_dir.join(format!("{key_on}.cwasm"));
         fs::write(&cwasm_on, b"corrupted-cwasm-payload").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&cwasm_on, fs::Permissions::from_mode(0o600)).unwrap();
         let (_, healed) = cache.load_from_file(&engine_on, "empty", &wasm_path).unwrap();
         assert!(!healed.cache_hit, "corrupted .cwasm must trigger recompile");
         assert!(healed.compile_ms.is_some());

@@ -22,6 +22,24 @@
   - 将 `nanocell-os` 懒加载集成至 `crates/nanocell-core`（`SessionConfig.os`、`ExecRuntime::Os`、`SessionExecRequest.fallback_to_os`、`NanocellSession::os_status` / `os_control`、`SessionExecMeta.escalated_from` / `signal`、`CoreError::os_unavailable` -> `OS_SANDBOX_UNAVAILABLE`），支持 Shell 词法命令位 POSIX 自动路由、优先 `/bin/bash` 与非 Shell 内联 Shebang 包装、`$HOME`/额外挂载 9P 镜像、`PATH` 覆写保留 `/run/kw/bin`、宿主 CLI 回调内零死锁重入 9P 动态挂载同步以及升级前快照回滚。
   - 全面对齐纯 Rust `nanocell-core` 与 C-ABI v4 `nanocell-ffi`（70 个导出符号）：补齐 `RuntimeConfig.totalMemoryLimitBytes` 与 `nanocell_runtime_stats`、`SessionConfig.env` 与 `timezone`、`nanocell_session_os_control`（`status`/`boot`/`stop`/`warmup`）、`nanocell_session_ptc_register_wasip3_{file,bytes}`、`nanocell_session_ptc_remove_tools` 的 WIT PTC 卸载字段（`witComponents`/`witNamespaces`/`clearAll`）以及 `nanocell_session_ptc_inspect` 全部 12 种查询动作（含 `full`、`includePreset`、`searchToolSchema`）。
 
+- **Rust 核心 Crates 集体性能优化与 SQLite/VFS 安全加固（`crates/nanocell-{vfs,engine,core,napi}`）**：
+  - **`HostRoVfs` 只读宿主机目录直通挂载**：新增零 SQLite、零额外 `PolicyVfs` 的 `HostRoVfs`（`crates/nanocell-vfs/src/host_ro_vfs.rs`，接入 `nanocell-core` 与 `nanocell-napi`）服务于 `mode: 'ro'` 宿主机挂载与外部只读 stdlib 目录，保持同等宿主机符号链接边界隔离、`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` 防 TOCTOU/特殊设备文件护栏与 `EROFS` 写拒绝，彻底消除 `ro` 慢于 `cow` 的多层转发损耗。
+  - **`SqliteVfs` 与 `sqlite3` 内建命令安全及性能加固**：
+    - 全仓升级 `sha2` 至 `0.11`（启用 ARMv8 SHA2 / x86 SHA-NI 硬件加速）；新增有界 `dirent_cache`、`:memory:`/WAL PRAGMA 调优、基于 `PRAGMA data_version` 同步（每次路径解析仅同步 1 次）的文件型空表/whiteout/symlink 缓存，以及 `MemoryVfs`/`SqliteVfs` 零分配 `stat`/`lstat`/`read_file` 路径解析。
+    - 加固 `SqliteVfs` 防护：校验损坏 `chunk_size`/`size`、限制稀疏文件单次整读（`MAX_UNBOUNDED_READ_BYTES`）、超长符号链接（`MAX_SYMLINK_TARGET_LEN`）、递归删除深度（`MAX_RECURSIVE_RM_DEPTH`）、变更日志行数（`MAX_CHANGES_ROWS`），并新增孤儿 CAS Blob 内联 GC 堵住 `maxTotalSize` 配额绕过。
+    - 为 `sqlite3` 内建命令实现直连 `SharedVfs` 的自定义 `"nanocell_vfs"` `sqlite3_vfs` 桥接（彻底消除宿主机 `/tmp` 临时文件与双倍 SHA-256），叠加 `SQLITE_DBCONFIG_DEFENSIVE`、严格 `SQLITE_LIMIT_*` + `PRAGMA max_page_count`、`PRAGMA` authorizer 白名单、输出预算早停及 `.schema`/`.import` 加固。
+  - **小文件与深层目录遍历 WASI 0.3 / VFS 热路径优化**：
+    - 新增单遍 `Vfs::open_inode_with_stat`、`MountVfs::try_route_direct`、一次性 `last_probe` hint + `reset_probe_hint()`（消除多规则 `PolicyVfs` 双重 `lstat`）、宿主机打开省去叶子 `lstat`，以及单次命令作用域受控 `ScopedDirFdCache`（`openat`/`fstatat`，命令退出即关闭全部 fd）。
+    - 将 `HostRoVfs`/`OverlayVfs`/`MountVfs`/`PolicyVfs` 句柄表升级为 O(1) 槽位表并消除普通文件冗余 `path: String` 分配；在 `VirtualDeviceRegistry` 增加 O(1) `/dev` 前缀短路；宿主机 `readdir` 改为零拷贝 `OsString::into_string()`；`fs_p3` 支持 `<= 64 KiB` 只读小文件单次往返内联 `read_via_stream`、`Vec` 直出 `read_directory`、缓存 `file_type` 与 512B 栈缓冲路径解析。
+    - 新增 [`crates/nanocell-vfs/examples/vfs_profile.rs`](./crates/nanocell-vfs/examples/vfs_profile.rs) 用于延迟、精确堆分配与经验复杂度（Big-O）剖析。
+
+### Changed
+
+- **将官方宿主插件与生态适配包拆分至独立仓库**：
+  - 将 `@nanocell/dsh-nanocell`（`harnesses/dsh`）与 `.github/workflows/dsh.yml` 迁移至独立仓库 [`nanocell-labs/dsh-nanocell`](https://github.com/nanocell-labs/dsh-nanocell)。
+  - 将 `@nanocell/harness-runtime`（`harnesses/runtime`）与 `@nanocell/ai-sdk`（`harnesses/ai-sdk`）迁移至独立 Monorepo [`nanocell-labs/nanocell-integrations`](https://github.com/nanocell-labs/nanocell-integrations)。
+  - 将私有模拟 Agent 端到端测试套件（`@nanocell/agent-e2e`）从 `harnesses/agent-e2e` 移至 `e2e/agent-e2e`，并移除 `harnesses/` 工作区目录。
+
 ## [0.3.1] - 2026-12-24
 
 ### BREAKINGCHANGE:

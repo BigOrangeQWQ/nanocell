@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nanocell_vfs::{
-    CommitResult, DiffEntry, FsAccessLevel, MemoryVfs, MountVfs, OverlayVfs, OverlayVfsOptions,
-    PolicyVfs, PolicyVfsOptions, SharedVfsHandle, SqliteVfs, SqliteVfsOptions, Vfs, VfsError,
-    VfsErrorCode, VfsQuota, VfsResult, normalize_path,
+    CommitResult, DiffEntry, HostRoVfs, MemoryVfs, MountVfs, OverlayVfs, OverlayVfsOptions,
+    SharedVfsHandle, SqliteVfs, SqliteVfsOptions, Vfs, VfsError, VfsErrorCode, VfsQuota,
+    VfsResult, normalize_path,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,9 +110,15 @@ pub struct OverlayCommitOptions {
 }
 
 #[derive(Clone)]
+enum HostMountBacking {
+    Cow(Arc<Mutex<OverlayVfs>>),
+    Ro(Arc<Mutex<HostRoVfs>>),
+}
+
+#[derive(Clone)]
 struct OverlayMountRecord {
     mode: HostMountMode,
-    overlay: Arc<Mutex<OverlayVfs>>,
+    backing: HostMountBacking,
 }
 
 /// Create an in-memory VFS backend, switching to in-memory [`SqliteVfs`] whenever a storage
@@ -149,23 +155,10 @@ fn validate_mount_target(guest_path: &str) -> CoreResult<String> {
     Ok(norm)
 }
 
-fn wrap_overlay_for_mode(
-    overlay: Arc<Mutex<OverlayVfs>>,
-    mode: HostMountMode,
-) -> CoreResult<Box<dyn Vfs>> {
-    match mode {
-        HostMountMode::Cow => Ok(Box::new(SharedVfsHandle(overlay))),
-        HostMountMode::Ro => {
-            let ro = PolicyVfs::new(
-                SharedVfsHandle(overlay),
-                PolicyVfsOptions {
-                    rules: Vec::new(),
-                    default_access: FsAccessLevel::Ro,
-                    on_audit: None,
-                },
-            )?;
-            Ok(Box::new(ro))
-        }
+fn wrap_host_backing(backing: &HostMountBacking) -> Box<dyn Vfs> {
+    match backing {
+        HostMountBacking::Cow(overlay) => Box::new(SharedVfsHandle(Arc::clone(overlay))),
+        HostMountBacking::Ro(ro) => Box::new(SharedVfsHandle(Arc::clone(ro))),
     }
 }
 
@@ -249,25 +242,35 @@ impl SessionMounts {
             } => {
                 let norm_guest = validate_mount_target(&guest_path)?;
                 Self::ensure_no_dependent_aliases_locked(&state.mounts, &norm_guest, "replace mount")?;
-                let upper_path = upper_db_filename
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != ":memory:")
-                    .map(PathBuf::from);
-                let effective_quota = quota.or(default_quota).unwrap_or_default();
-                let overlay = OverlayVfs::new(OverlayVfsOptions {
-                    lower_dir: host_dir,
-                    upper: None,
-                    upper_options: SqliteVfsOptions {
-                        filename: upper_path,
-                        quota: effective_quota,
-                        ..SqliteVfsOptions::default()
-                    },
-                    validate_windows_filenames: validate_windows_filenames.unwrap_or(cfg!(windows)),
-                })?;
-                let canonical_host = overlay.lower_dir().to_string_lossy().into_owned();
-                let shared_overlay = Arc::new(Mutex::new(overlay));
-                let mounted = wrap_overlay_for_mode(Arc::clone(&shared_overlay), mode)?;
+                let (canonical_host, backing) = match mode {
+                    HostMountMode::Ro => {
+                        let ro = HostRoVfs::new(&host_dir)?;
+                        let canonical = ro.lower_dir().to_string_lossy().into_owned();
+                        (canonical, HostMountBacking::Ro(Arc::new(Mutex::new(ro))))
+                    }
+                    HostMountMode::Cow => {
+                        let upper_path = upper_db_filename
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != ":memory:")
+                            .map(PathBuf::from);
+                        let effective_quota = quota.or(default_quota).unwrap_or_default();
+                        let overlay = OverlayVfs::new(OverlayVfsOptions {
+                            lower_dir: host_dir,
+                            upper: None,
+                            upper_options: SqliteVfsOptions {
+                                filename: upper_path,
+                                quota: effective_quota,
+                                ..SqliteVfsOptions::default()
+                            },
+                            validate_windows_filenames: validate_windows_filenames
+                                .unwrap_or(cfg!(windows)),
+                        })?;
+                        let canonical = overlay.lower_dir().to_string_lossy().into_owned();
+                        (canonical, HostMountBacking::Cow(Arc::new(Mutex::new(overlay))))
+                    }
+                };
+                let mounted = wrap_host_backing(&backing);
 
                 {
                     let mut root = mount_root
@@ -286,10 +289,7 @@ impl SessionMounts {
                 Ok(Self::record_mount_locked(
                     &mut state,
                     norm_guest,
-                    Some(OverlayMountRecord {
-                        mode,
-                        overlay: shared_overlay,
-                    }),
+                    Some(OverlayMountRecord { mode, backing }),
                     info,
                 ))
             }
@@ -341,7 +341,7 @@ impl SessionMounts {
                         .with_path(&norm_target),
                     )
                 })?;
-                let mounted = wrap_overlay_for_mode(Arc::clone(&rec.overlay), rec.mode)?;
+                let mounted = wrap_host_backing(&rec.backing);
                 {
                     let mut root = mount_root
                         .lock()
@@ -459,12 +459,12 @@ impl SessionMounts {
             .lock()
             .map_err(|_| CoreError::runtime("mount registry mutex poisoned"))?;
         if let Some(rec) = state.overlays.get(&norm) {
-            if rec.mode != HostMountMode::Cow {
-                return Err(CoreError::not_supported(format!(
+            return match &rec.backing {
+                HostMountBacking::Cow(overlay) => Ok(Arc::clone(overlay)),
+                HostMountBacking::Ro(_) => Err(CoreError::not_supported(format!(
                     "{op} is not supported on read-only host mount '{norm}'"
-                )));
-            }
-            return Ok(Arc::clone(&rec.overlay));
+                ))),
+            };
         }
         if state.mounts.contains_key(&norm) {
             return Err(CoreError::not_supported(format!(

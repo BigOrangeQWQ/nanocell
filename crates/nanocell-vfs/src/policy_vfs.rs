@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +11,8 @@ use crate::path::{
     normalize_path, normalize_path_cow, resolve_symlink_with_remaining, split_normalized_parent,
 };
 use crate::types::{
-    MkdirOptions, PathResolveOutcome, RmOptions, Vfs, VfsDirent, VfsStat, WriteFileOptions, now_ms,
+    FileType, MkdirOptions, PathResolveOutcome, RmOptions, Vfs, VfsDirent, VfsStat,
+    WriteFileOptions, now_ms,
 };
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -64,12 +67,22 @@ enum AccessMode {
 }
 
 struct InodeMeta {
-    lexical: String,
-    path: String,
+    /// Stored when needed for directory `direct_denied_children` filtering, audit-denial paths,
+    /// or live `SharedFsPolicy` hot-update re-evaluation.
+    path: Option<String>,
+    /// Distinct lexical path when opened through a symlink so directory filtering and live
+    /// `SharedFsPolicy` hot-updates re-evaluate both lexical and target paths.
+    lexical: Option<String>,
+    /// Generation of the [`CompiledFsPolicy`] snapshot active when this handle was opened.
+    opened_policy_gen: u64,
     readable: bool,
     writable: bool,
     ref_count: usize,
 }
+
+static NEXT_POLICY_GEN: AtomicU64 = AtomicU64::new(1);
+
+const SMALL_INODE_SLOTS: usize = 256;
 
 #[derive(Debug, Clone, Default)]
 struct PolicyTrieNode {
@@ -97,6 +110,7 @@ impl PolicyTrieNode {
 /// Pre-normalized, longest-prefix-sorted filesystem capability policy snapshot.
 #[derive(Debug, Clone)]
 pub struct CompiledFsPolicy {
+    generation: u64,
     rules: Vec<FsPolicyRule>,
     trie: PolicyTrieNode,
     default_access: FsAccessLevel,
@@ -130,6 +144,7 @@ impl CompiledFsPolicy {
         }
         trie.populate_direct_denied();
         Ok(Self {
+            generation: NEXT_POLICY_GEN.fetch_add(1, Ordering::Relaxed),
             rules: normalized,
             trie,
             default_access,
@@ -138,6 +153,7 @@ impl CompiledFsPolicy {
 
     pub fn unrestricted() -> Self {
         Self {
+            generation: NEXT_POLICY_GEN.fetch_add(1, Ordering::Relaxed),
             rules: Vec::new(),
             trie: PolicyTrieNode::default(),
             default_access: FsAccessLevel::Rw,
@@ -267,7 +283,11 @@ pub type SharedFsPolicy = Arc<RwLock<Arc<CompiledFsPolicy>>>;
 pub struct PolicyVfs<V: Vfs = Box<dyn Vfs>> {
     inner: V,
     policy: SharedFsPolicy,
+    is_shared_policy: bool,
     on_audit: Option<AuditCallback>,
+    /// O(1) array-indexed fast-path table for compact inner inode handles `1..=SMALL_INODE_SLOTS`
+    /// (zero SipHash on `MountVfs` / `HostRoVfs` / `OverlayVfs` slab handles).
+    small_inodes: Vec<Option<InodeMeta>>,
     inode_access: HashMap<i64, InodeMeta>,
 }
 
@@ -277,7 +297,9 @@ impl<V: Vfs> PolicyVfs<V> {
         Ok(Self {
             inner,
             policy: Arc::new(RwLock::new(Arc::new(compiled))),
+            is_shared_policy: false,
             on_audit: opts.on_audit,
+            small_inodes: Vec::new(),
             inode_access: HashMap::new(),
         })
     }
@@ -292,8 +314,84 @@ impl<V: Vfs> PolicyVfs<V> {
         Self {
             inner,
             policy,
+            is_shared_policy: true,
             on_audit,
+            small_inodes: Vec::new(),
             inode_access: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn get_inode_meta(&self, ino: i64) -> Option<&InodeMeta> {
+        if ino >= 1 && (ino as usize) <= SMALL_INODE_SLOTS {
+            self.small_inodes.get((ino as usize) - 1)?.as_ref()
+        } else {
+            self.inode_access.get(&ino)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_open_inode(
+        &mut self,
+        ino: i64,
+        path: Option<String>,
+        lexical: Option<String>,
+        opened_policy_gen: u64,
+        readable: bool,
+        writable: bool,
+    ) {
+        if ino >= 1 && (ino as usize) <= SMALL_INODE_SLOTS {
+            let idx = (ino as usize) - 1;
+            if self.small_inodes.len() <= idx {
+                self.small_inodes.resize_with(idx + 1, || None);
+            }
+            if let Some(meta) = self.small_inodes[idx].as_mut() {
+                meta.ref_count += 1;
+                meta.readable &= readable;
+                meta.writable &= writable;
+                meta.opened_policy_gen = opened_policy_gen;
+                if meta.path.is_none() {
+                    meta.path = path;
+                }
+                if meta.lexical.is_none() {
+                    meta.lexical = lexical;
+                }
+            } else {
+                self.small_inodes[idx] = Some(InodeMeta {
+                    path,
+                    lexical,
+                    opened_policy_gen,
+                    readable,
+                    writable,
+                    ref_count: 1,
+                });
+            }
+            return;
+        }
+        match self.inode_access.entry(ino) {
+            Entry::Occupied(mut e) => {
+                let meta = e.get_mut();
+                meta.ref_count += 1;
+                meta.readable &= readable;
+                meta.writable &= writable;
+                meta.opened_policy_gen = opened_policy_gen;
+                if meta.path.is_none() {
+                    meta.path = path;
+                }
+                if meta.lexical.is_none() {
+                    meta.lexical = lexical;
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(InodeMeta {
+                    path,
+                    lexical,
+                    opened_policy_gen,
+                    readable,
+                    writable,
+                    ref_count: 1,
+                });
+            }
         }
     }
 
@@ -386,14 +484,16 @@ impl<V: Vfs> PolicyVfs<V> {
 
     /// Resolve symlinks in $O(D)$ per hop via `self.inner.probe_path`, rejecting intermediate
     /// `Deny` symlink hops, dangling-symlink write escapes, and `ENOTDIR` existence oracles.
-    fn resolve_effective_path_with_stat(
+    /// Returns `(effective_path, probed_stat, followed_symlink)` with zero allocations when
+    /// `lexical` is borrowed and no symlinks are traversed.
+    fn resolve_effective_path_with_stat<'a>(
         &mut self,
         policy: &CompiledFsPolicy,
-        input_path: &str,
+        lexical: Cow<'a, str>,
         follow_last: bool,
         op: &str,
-    ) -> VfsResult<(String, Option<VfsStat>)> {
-        let mut cur = normalize_path_cow(input_path)?.into_owned();
+    ) -> VfsResult<(Cow<'a, str>, Option<VfsStat>, bool)> {
+        let mut cur = lexical;
         for depth in 0..=MAX_SYMLINK_DEPTH {
             // On every symlink hop, reject `Deny` targets BEFORE probing `self.inner`
             // so neither intermediate symlink chains (`/rw/l1 -> /deny/l2 -> /rw/t`) nor
@@ -408,11 +508,11 @@ impl<V: Vfs> PolicyVfs<V> {
                 ));
             }
             if cur == "/" {
-                return Ok((cur, None));
+                return Ok((cur, None, depth > 0));
             }
             match self.inner.probe_path(&cur, follow_last)? {
                 PathResolveOutcome::Direct { stat } => {
-                    return Ok((cur, stat));
+                    return Ok((cur, stat, depth > 0));
                 }
                 PathResolveOutcome::Symlink {
                     link_path,
@@ -429,7 +529,11 @@ impl<V: Vfs> PolicyVfs<V> {
                             "access denied by capability policy",
                         ));
                     }
-                    cur = resolve_symlink_with_remaining(&link_path, &target, &remaining)?;
+                    cur = Cow::Owned(resolve_symlink_with_remaining(
+                        &link_path,
+                        &target,
+                        &remaining,
+                    )?);
                 }
                 PathResolveOutcome::NotDir { at_path } => {
                     if policy.resolve_access_infallible(&at_path) == FsAccessLevel::Deny
@@ -451,42 +555,45 @@ impl<V: Vfs> PolicyVfs<V> {
         }
         Err(
             VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
-                .with_path(input_path),
+                .with_path(cur.as_ref()),
         )
     }
 
-    fn assert_access_with_stat(
+    fn assert_access_with_stat<'a>(
         &mut self,
-        path: &str,
+        path: &'a str,
         op: &str,
         mode: AccessMode,
         follow_last: bool,
-    ) -> VfsResult<(Arc<CompiledFsPolicy>, String, Option<VfsStat>)> {
+    ) -> VfsResult<(Arc<CompiledFsPolicy>, Cow<'a, str>, Option<VfsStat>)> {
         let policy = self.current_policy();
         if policy.is_unrestricted() {
-            return Ok((policy, path.to_string(), None));
+            return Ok((policy, Cow::Borrowed(path), None));
         }
         if policy.is_uniform() {
             self.check_path_access(&policy, path, op, mode)?;
-            return Ok((policy, path.to_string(), None));
+            return Ok((policy, Cow::Borrowed(path), None));
         }
         let lexical = normalize_path_cow(path)?;
         self.check_path_access(&policy, &lexical, op, mode)?;
-        let (effective, stat) =
-            self.resolve_effective_path_with_stat(&policy, &lexical, follow_last, op)?;
-        if effective != lexical.as_ref() {
-            self.check_path_access(&policy, &effective, op, mode)?;
+        let (effective, stat, followed_symlink) =
+            self.resolve_effective_path_with_stat(&policy, lexical, follow_last, op)?;
+        if followed_symlink
+            && let Err(e) = self.check_path_access(&policy, &effective, op, mode)
+        {
+            self.inner.reset_probe_hint();
+            return Err(e);
         }
         Ok((policy, effective, stat))
     }
 
-    fn assert_access(
+    fn assert_access<'a>(
         &mut self,
-        path: &str,
+        path: &'a str,
         op: &str,
         mode: AccessMode,
         follow_last: bool,
-    ) -> VfsResult<(Arc<CompiledFsPolicy>, String)> {
+    ) -> VfsResult<(Arc<CompiledFsPolicy>, Cow<'a, str>)> {
         let (policy, eff, _) = self.assert_access_with_stat(path, op, mode, follow_last)?;
         Ok((policy, eff))
     }
@@ -541,7 +648,7 @@ impl<V: Vfs> PolicyVfs<V> {
         op: &str,
         mode: AccessMode,
     ) -> VfsResult<&InodeMeta> {
-        let meta = self.inode_access.get(&ino).ok_or_else(|| {
+        let meta = self.get_inode_meta(ino).ok_or_else(|| {
             VfsError::new(
                 VfsErrorCode::Ebadf,
                 format!("untracked or closed inode handle: {ino}"),
@@ -553,7 +660,7 @@ impl<V: Vfs> PolicyVfs<V> {
             AccessMode::Read => {
                 if !meta.readable {
                     return Err(self.deny_err(
-                        &meta.path,
+                        meta.path.as_deref().unwrap_or("<inode>"),
                         op,
                         VfsErrorCode::Eacces,
                         "list-only rule",
@@ -564,7 +671,7 @@ impl<V: Vfs> PolicyVfs<V> {
             AccessMode::Write => {
                 if !meta.writable {
                     return Err(self.deny_err(
-                        &meta.path,
+                        meta.path.as_deref().unwrap_or("<inode>"),
                         op,
                         VfsErrorCode::Erofs,
                         "read-only inode",
@@ -573,13 +680,17 @@ impl<V: Vfs> PolicyVfs<V> {
                 }
             }
         }
-        // Re-evaluate live SharedFsPolicy so policy hot-updates take effect immediately
-        // even for already-open inode handles.
-        let policy = self.current_policy();
-        if !policy.is_unrestricted() {
-            self.check_path_access(&policy, &meta.lexical, op, mode)?;
-            if meta.path != meta.lexical {
-                self.check_path_access(&policy, &meta.path, op, mode)?;
+        // Re-evaluate live SharedFsPolicy when its generation changed after this handle opened,
+        // so policy hot-updates take effect immediately even on already-open inode handles.
+        if self.is_shared_policy {
+            let policy = self.current_policy();
+            if policy.generation != meta.opened_policy_gen && !policy.is_unrestricted() {
+                if let Some(ref lex) = meta.lexical {
+                    self.check_path_access(&policy, lex, op, mode)?;
+                }
+                if let Some(ref eff) = meta.path {
+                    self.check_path_access(&policy, eff, op, mode)?;
+                }
             }
         }
         Ok(meta)
@@ -597,31 +708,44 @@ impl<V: Vfs> PolicyVfs<V> {
             AccessMode::Meta => "openInode",
         };
         let policy = self.current_policy();
-        let (lexical, effective, readable, writable) = if policy.is_unrestricted() {
-            let norm = normalize_path(path)?;
-            (norm.clone(), norm, true, true)
+        let policy_gen = policy.generation;
+        let (distinct_lexical, effective, readable, writable) = if policy.is_unrestricted() {
+            (None, normalize_path(path)?, true, true)
         } else if policy.is_uniform() {
             let norm = normalize_path(path)?;
             let level = self.check_path_access(&policy, &norm, audit_op, required_mode)?;
             let readable = matches!(level, FsAccessLevel::Rw | FsAccessLevel::Ro);
             let writable = level == FsAccessLevel::Rw;
-            (norm.clone(), norm, readable, writable)
+            (None, norm, readable, writable)
         } else {
-            let lexical = normalize_path(path)?;
+            let lexical = normalize_path_cow(path)?;
+            let lex_saved = lexical.clone();
             let lex_access = self.check_path_access(&policy, &lexical, audit_op, required_mode)?;
-            let (effective, _) =
-                self.resolve_effective_path_with_stat(&policy, &lexical, follow_last, audit_op)?;
-            let eff_access = if effective != lexical {
-                self.check_path_access(&policy, &effective, audit_op, required_mode)?
+            let (effective, _, followed_symlink) =
+                self.resolve_effective_path_with_stat(&policy, lexical, follow_last, audit_op)?;
+            let eff_access = if followed_symlink {
+                match self.check_path_access(&policy, &effective, audit_op, required_mode) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.inner.reset_probe_hint();
+                        return Err(e);
+                    }
+                }
             } else {
                 lex_access
             };
             let readable = matches!(lex_access, FsAccessLevel::Rw | FsAccessLevel::Ro)
                 && matches!(eff_access, FsAccessLevel::Rw | FsAccessLevel::Ro);
             let writable = lex_access == FsAccessLevel::Rw && eff_access == FsAccessLevel::Rw;
-            (lexical, effective, readable, writable)
+            let distinct_lex = if followed_symlink && effective.as_ref() != lex_saved.as_ref() {
+                Some(lex_saved.into_owned())
+            } else {
+                None
+            };
+            (distinct_lex, effective.into_owned(), readable, writable)
         };
         if !self.inner.supports_inode() {
+            self.inner.reset_probe_hint();
             return Err(VfsError::new(
                 VfsErrorCode::Einval,
                 "inner VFS does not support inode handles",
@@ -629,23 +753,14 @@ impl<V: Vfs> PolicyVfs<V> {
             .with_path(path));
         }
         let ino = self.inner.open_inode(&effective, follow_last)?;
-        match self.inode_access.entry(ino) {
-            Entry::Occupied(mut e) => {
-                let meta = e.get_mut();
-                meta.ref_count += 1;
-                meta.readable &= readable;
-                meta.writable &= writable;
-            }
-            Entry::Vacant(e) => {
-                e.insert(InodeMeta {
-                    lexical,
-                    path: effective,
-                    readable,
-                    writable,
-                    ref_count: 1,
-                });
-            }
-        }
+        self.record_open_inode(
+            ino,
+            Some(effective),
+            distinct_lexical,
+            policy_gen,
+            readable,
+            writable,
+        );
         Ok(ino)
     }
 }
@@ -717,6 +832,7 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
         let (_, eff, stat) = self.assert_access_with_stat(path, "stat", AccessMode::Meta, true)?;
         if let Some(st) = stat {
+            self.inner.reset_probe_hint();
             return Ok(st);
         }
         self.inner.stat(&eff)
@@ -726,6 +842,7 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         let (_, eff, stat) =
             self.assert_access_with_stat(path, "lstat", AccessMode::Meta, false)?;
         if let Some(st) = stat {
+            self.inner.reset_probe_hint();
             return Ok(st);
         }
         self.inner.lstat(&eff)
@@ -742,15 +859,17 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         if policy.resolve_access_infallible(&lexical) == FsAccessLevel::Deny {
             return false;
         }
-        let Ok((effective, stat)) =
-            self.resolve_effective_path_with_stat(&policy, &lexical, true, "exists")
+        let Ok((effective, stat, followed_symlink)) =
+            self.resolve_effective_path_with_stat(&policy, lexical, true, "exists")
         else {
             return false;
         };
-        if policy.resolve_access_infallible(&effective) == FsAccessLevel::Deny {
+        if followed_symlink && policy.resolve_access_infallible(&effective) == FsAccessLevel::Deny {
+            self.inner.reset_probe_hint();
             return false;
         }
         if stat.is_some() {
+            self.inner.reset_probe_hint();
             return true;
         }
         self.inner.exists(&effective)
@@ -823,6 +942,10 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
 
     // ==================== InodeVfs ====================
 
+    fn may_have_cross_mount_symlinks(&self) -> bool {
+        self.inner.may_have_cross_mount_symlinks()
+    }
+
     fn supports_inode(&self) -> bool {
         self.inner.supports_inode()
     }
@@ -848,8 +971,115 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         self.open_inode_inner(path, follow_last, mode)
     }
 
+    fn open_inode_with_stat(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        read: bool,
+        write: bool,
+    ) -> VfsResult<(i64, VfsStat)> {
+        let policy = self.current_policy();
+        let policy_gen = policy.generation;
+        let audit_op = if write {
+            "writeAt"
+        } else if read {
+            "readAt"
+        } else {
+            "openInode"
+        };
+        let initial_mode = if write {
+            AccessMode::Write
+        } else {
+            AccessMode::Meta
+        };
+        let (distinct_lexical, effective, readable, writable, needs_file_read_check) =
+            if policy.is_unrestricted() {
+                (None, normalize_path_cow(path)?, true, true, false)
+            } else if policy.is_uniform() {
+                let norm = normalize_path_cow(path)?;
+                let level = self.check_path_access(&policy, &norm, audit_op, initial_mode)?;
+                let readable = matches!(level, FsAccessLevel::Rw | FsAccessLevel::Ro);
+                let writable = level == FsAccessLevel::Rw;
+                (None, norm, readable, writable, read && !readable)
+            } else {
+                let lexical = normalize_path_cow(path)?;
+                let lex_saved = lexical.clone();
+                let lex_access =
+                    self.check_path_access(&policy, &lexical, audit_op, initial_mode)?;
+                let (eff, _, followed_symlink) =
+                    self.resolve_effective_path_with_stat(&policy, lexical, follow_last, audit_op)?;
+                let eff_access = if followed_symlink {
+                    match self.check_path_access(&policy, &eff, audit_op, initial_mode) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            self.inner.reset_probe_hint();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    lex_access
+                };
+                let readable = matches!(lex_access, FsAccessLevel::Rw | FsAccessLevel::Ro)
+                    && matches!(eff_access, FsAccessLevel::Rw | FsAccessLevel::Ro);
+                let writable = lex_access == FsAccessLevel::Rw && eff_access == FsAccessLevel::Rw;
+                let distinct_lex = if followed_symlink && eff.as_ref() != lex_saved.as_ref() {
+                    Some(lex_saved.into_owned())
+                } else {
+                    None
+                };
+                (distinct_lex, eff, readable, writable, read && !readable)
+            };
+        if !self.inner.supports_inode() {
+            self.inner.reset_probe_hint();
+            return Err(VfsError::new(
+                VfsErrorCode::Einval,
+                "inner VFS does not support inode handles",
+            )
+            .with_path(path));
+        }
+        let (ino, st) = self
+            .inner
+            .open_inode_with_stat(&effective, follow_last, read && readable, write)?;
+        if needs_file_read_check && st.file_type != FileType::Dir {
+            self.inner.close_inode(ino);
+            return Err(self.deny_err(
+                &effective,
+                "readAt",
+                VfsErrorCode::Eacces,
+                "list-only rule",
+                "read access denied under list-only capability policy",
+            ));
+        }
+        let store_path =
+            if self.is_shared_policy || st.file_type == FileType::Dir || !readable || !writable {
+                Some(effective.into_owned())
+            } else {
+                None
+            };
+        self.record_open_inode(
+            ino,
+            store_path,
+            distinct_lexical,
+            policy_gen,
+            readable,
+            writable,
+        );
+        Ok((ino, st))
+    }
+
     fn close_inode(&mut self, ino: i64) {
-        if let Some(meta) = self.inode_access.get_mut(&ino) {
+        if ino >= 1 && (ino as usize) <= SMALL_INODE_SLOTS {
+            let idx = (ino as usize) - 1;
+            if let Some(slot) = self.small_inodes.get_mut(idx)
+                && let Some(meta) = slot.as_mut()
+            {
+                if meta.ref_count <= 1 {
+                    *slot = None;
+                } else {
+                    meta.ref_count -= 1;
+                }
+            }
+        } else if let Some(meta) = self.inode_access.get_mut(&ino) {
             if meta.ref_count <= 1 {
                 self.inode_access.remove(&ino);
             } else {
@@ -897,14 +1127,19 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
             (meta.lexical.clone(), meta.path.clone())
         };
         let mut entries = self.inner.readdir_inode(ino)?;
-        let policy = self.current_policy();
-        if let Some(denied) = policy.direct_denied_children(&base_path) {
-            entries.retain(|entry| !denied.contains(&entry.name));
-        }
-        if lexical != base_path
-            && let Some(denied) = policy.direct_denied_children(&lexical)
-        {
-            entries.retain(|entry| !denied.contains(&entry.name));
+        if base_path.is_some() || lexical.is_some() {
+            let policy = self.current_policy();
+            if let Some(ref base_path) = base_path
+                && let Some(denied) = policy.direct_denied_children(base_path)
+            {
+                entries.retain(|entry| !denied.contains(&entry.name));
+            }
+            if let Some(ref lexical) = lexical
+                && Some(lexical) != base_path.as_ref()
+                && let Some(denied) = policy.direct_denied_children(lexical)
+            {
+                entries.retain(|entry| !denied.contains(&entry.name));
+            }
         }
         Ok(entries)
     }
@@ -959,5 +1194,20 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
             _ => {}
         }
         Ok(outcome)
+    }
+
+    #[inline]
+    fn reset_probe_hint(&mut self) {
+        self.inner.reset_probe_hint();
+    }
+
+    #[inline]
+    fn enter_dir_cache_scope(&mut self) {
+        self.inner.enter_dir_cache_scope();
+    }
+
+    #[inline]
+    fn exit_dir_cache_scope(&mut self) {
+        self.inner.exit_dir_cache_scope();
     }
 }

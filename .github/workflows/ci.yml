@@ -15,21 +15,25 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # PR CI uses Thin LTO + parallel codegen to keep check latency fast;
+  # PR/main CI disables LTO and symbol stripping and maximizes parallel codegen for fast checks;
   # official Release workflows use Cargo.toml's canonical Fat LTO [profile.release].
-  CARGO_PROFILE_RELEASE_LTO: thin
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+  CARGO_PROFILE_RELEASE_STRIP: "none"
   NANOCELL_TOOLBOX_REPO: ${{ github.repository }}
 
 jobs:
   detect-wasi:
-    name: Detect Affected WASI Components
+    name: Detect Affected Components
     runs-on: ubuntu-latest
     outputs:
       base_components: ${{ steps.plan.outputs.base_components }}
       office_components: ${{ steps.plan.outputs.office_components }}
       build_typst: ${{ steps.plan.outputs.build_typst }}
       has_wasi_changes: ${{ steps.plan.outputs.has_wasi_changes }}
+      has_rust_changes: ${{ steps.plan.outputs.has_rust_changes }}
+      has_ffi_changes: ${{ steps.plan.outputs.has_ffi_changes }}
+      has_conformance_changes: ${{ steps.plan.outputs.has_conformance_changes }}
       toolchain: ${{ steps.plan.outputs.toolchain }}
     steps:
       - name: Checkout
@@ -212,26 +216,37 @@ jobs:
       ${{
         !failure() && !cancelled() &&
         needs.detect-wasi.result == 'success' &&
+        needs.detect-wasi.outputs.has_rust_changes == 'true' &&
         (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped') &&
         (needs.build-wasi-office.result == 'success' || needs.build-wasi-office.result == 'skipped') &&
         (needs.build-wasi-typst.result == 'success' || needs.build-wasi-typst.result == 'skipped')
       }}
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         env:
           GIT_DEFAULT_HASH: sha256
 
+      - name: Install lld linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-rust-test
+          shared-key: ci-rust-linux-opt2-lld
+          cache-on-failure: true
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -249,6 +264,15 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Cache Wasmtime AOT cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nanocell/aot
+          key: wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm', 'packages/toolbox-office/wasm/*.wasm', 'packages/toolbox-typst/wasm/*.wasm') }}
+          restore-keys: |
+            wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            wasmtime-aot-${{ runner.os }}-
+
       - name: Build @nanocell/vfs for Rust-TS interop test
         run: |
           pnpm install --frozen-lockfile
@@ -259,8 +283,10 @@ jobs:
           cargo clippy -p nanocell-os -p nanocell-core -p nanocell-ffi -p nanocell-napi --all-targets --no-deps -- -D warnings
           cargo clippy --workspace --lib --bins --no-deps -- -A clippy::all -D clippy::unwrap_used
 
-      - name: Run cargo test
-        run: cargo test --workspace --release
+      - name: Run cargo nextest (release)
+        run: |
+          cargo nextest run --workspace --release --no-fail-fast
+          cargo test --workspace --doc --release
 
   ffi-smoke:
     name: C-ABI FFI Smoke (${{ matrix.os }})
@@ -269,6 +295,7 @@ jobs:
       ${{
         !failure() && !cancelled() &&
         needs.detect-wasi.result == 'success' &&
+        needs.detect-wasi.outputs.has_ffi_changes == 'true' &&
         (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped')
       }}
     runs-on: ${{ matrix.os }}
@@ -282,13 +309,20 @@ jobs:
         env:
           GIT_DEFAULT_HASH: sha256
 
+      - name: Install lld linker (Linux)
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq lld
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-ffi-smoke-${{ matrix.os }}
+          shared-key: ci-rust-${{ matrix.os }}-v2
+          cache-on-failure: true
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -305,6 +339,16 @@ jobs:
           suite: base
           has_overrides: ${{ needs.detect-wasi.outputs.base_components != '' }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Wasmtime AOT cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/nanocell/aot
+            ~/AppData/Local/nanocell/cache/aot
+          key: wasmtime-aot-base-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm') }}
+          restore-keys: |
+            wasmtime-aot-base-${{ runner.os }}-
 
       - name: Build and package nanocell-ffi SDK
         run: node scripts/build-ffi.mjs --archive
@@ -329,14 +373,20 @@ jobs:
       ${{
         !failure() && !cancelled() &&
         needs.detect-wasi.result == 'success' &&
+        needs.detect-wasi.outputs.has_conformance_changes == 'true' &&
         (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped')
       }}
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         env:
           GIT_DEFAULT_HASH: sha256
+
+      - name: Install lld linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -344,7 +394,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-conformance
+          shared-key: ci-rust-ubuntu-latest-v2
+          cache-on-failure: true
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -357,6 +408,16 @@ jobs:
           suite: base
           has_overrides: ${{ needs.detect-wasi.outputs.base_components != '' }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache Wasmtime AOT cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/nanocell/aot
+            ~/AppData/Local/nanocell/cache/aot
+          key: wasmtime-aot-base-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm') }}
+          restore-keys: |
+            wasmtime-aot-base-${{ runner.os }}-
 
       - name: Fetch vercel-labs/just-bash fixtures
         run: |
@@ -403,19 +464,37 @@ jobs:
         (needs.build-wasi-typst.result == 'success' || needs.build-wasi-typst.result == 'skipped')
       }}
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         env:
           GIT_DEFAULT_HASH: sha256
 
+      - name: Cache prebuilt Linux N-API binary
+        id: napi-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            packages/native/native/nanocell.linux-x64-gnu.node
+            packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node
+          key: ci-napi-linux-x64-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**', 'packages/native/scripts/build-native.mjs') }}
+
+      - name: Install lld linker
+        if: steps.napi-cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld
+
       - name: Setup Rust toolchain
+        if: steps.napi-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo artifacts
+        if: steps.napi-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-node-test
+          shared-key: ci-rust-ubuntu-latest-v2
+          cache-on-failure: true
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -433,10 +512,20 @@ jobs:
           has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
           gh_token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Cache Wasmtime AOT cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nanocell/aot
+          key: wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm', 'packages/toolbox-office/wasm/*.wasm', 'packages/toolbox-typst/wasm/*.wasm') }}
+          restore-keys: |
+            wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            wasmtime-aot-${{ runner.os }}-
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build native N-API addon
+        if: steps.napi-cache.outputs.cache-hit != 'true'
         run: pnpm --filter @nanocell/native build:native
 
       - name: Upload N-API addon for Node 22 compatibility test

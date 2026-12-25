@@ -447,6 +447,8 @@ pub struct MemoryVfs {
     snapshots: HashMap<String, MemSnapshot>,
     open_inode_refs: HashMap<i64, usize>,
     tx_stack: Vec<TxUndoFrame>,
+    /// Fast-path hint: `false` while no symlink has been created in this in-memory tree.
+    has_symlinks: bool,
 }
 
 impl Default for MemoryVfs {
@@ -488,6 +490,7 @@ impl MemoryVfs {
             snapshots: HashMap::new(),
             open_inode_refs: HashMap::new(),
             tx_stack: Vec::new(),
+            has_symlinks: false,
         }
     }
 
@@ -622,6 +625,64 @@ impl MemoryVfs {
             rest = remaining;
         }
         Ok((cur_ino, cur_path))
+    }
+
+    /// Zero-allocation fast path for read-only metadata/content lookups that only need
+    /// the resolved inode number and not the canonical path string.
+    fn resolve_ino_only(
+        &self,
+        input_path: &str,
+        follow_last: bool,
+        depth: usize,
+    ) -> VfsResult<i64> {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(
+                VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
+                    .with_path(input_path),
+            );
+        }
+        let norm = normalize_path_cow(input_path)?;
+        if norm == "/" {
+            return Ok(ROOT_INO);
+        }
+        let mut cur_ino = ROOT_INO;
+        let mut acc_end = 0usize;
+        let mut rest = &norm[1..];
+
+        while !rest.is_empty() {
+            let (part, remaining) = next_segment(rest);
+            let is_last = remaining.is_empty();
+            let parent = self.state.nodes.get(&cur_ino).ok_or_else(|| {
+                VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                    .with_path(input_path)
+            })?;
+            if parent.file_type != FileType::Dir {
+                let err_path = if acc_end == 0 { "/" } else { &norm[..acc_end] };
+                return Err(
+                    VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(err_path),
+                );
+            }
+            let &child_ino = parent.children.get(part).ok_or_else(|| {
+                VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                    .with_path(input_path)
+            })?;
+            let child = self.state.nodes.get(&child_ino).ok_or_else(|| {
+                VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                    .with_path(input_path)
+            })?;
+            acc_end += 1 + part.len();
+
+            if child.file_type == FileType::Symlink && (!is_last || follow_last) {
+                let target = child.target.as_deref().unwrap_or("");
+                let next_input =
+                    resolve_symlink_with_remaining(&norm[..acc_end], target, remaining)?;
+                return self.resolve_ino_only(&next_input, follow_last, depth + 1);
+            }
+
+            cur_ino = child_ino;
+            rest = remaining;
+        }
+        Ok(cur_ino)
     }
 
     fn node(&self, ino: i64) -> VfsResult<&MemNode> {
@@ -1002,7 +1063,7 @@ impl MemoryVfs {
 
 impl Vfs for MemoryVfs {
     fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
-        let (ino, _) = self.resolve_ino(path, true, 0)?;
+        let ino = self.resolve_ino_only(path, true, 0)?;
         let node = &self.state.nodes[&ino];
         if node.file_type == FileType::Dir {
             return Err(
@@ -1046,8 +1107,13 @@ impl Vfs for MemoryVfs {
     }
 
     fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        let (ino, _) = self.resolve_ino(path, true, 0)?;
+        let ino = self.resolve_ino_only(path, true, 0)?;
         self.read_inode_at(ino, offset, length)
+    }
+
+    fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+        let ino = self.resolve_ino_only(path, true, 0)?;
+        self.read_inode_at_into(ino, offset, dst)
     }
 
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
@@ -1108,7 +1174,7 @@ impl Vfs for MemoryVfs {
     }
 
     fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        let (ino, _) = self.resolve_ino(path, true, 0)?;
+        let ino = self.resolve_ino_only(path, true, 0)?;
         self.readdir_inode(ino)
     }
 
@@ -1159,17 +1225,17 @@ impl Vfs for MemoryVfs {
     }
 
     fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        let (ino, _) = self.resolve_ino(path, true, 0)?;
+        let ino = self.resolve_ino_only(path, true, 0)?;
         Ok(self.state.nodes[&ino].to_stat())
     }
 
     fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        let (ino, _) = self.resolve_ino(path, false, 0)?;
+        let ino = self.resolve_ino_only(path, false, 0)?;
         Ok(self.state.nodes[&ino].to_stat())
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        self.resolve_ino(path, true, 0).is_ok()
+        self.resolve_ino_only(path, true, 0).is_ok()
     }
 
     fn unlink(&mut self, path: &str) -> VfsResult<()> {
@@ -1469,6 +1535,7 @@ impl Vfs for MemoryVfs {
             children: BTreeMap::new(),
         });
         self.set_child(parent_ino, name, ino)?;
+        self.has_symlinks = true;
         Ok(())
     }
 
@@ -1711,6 +1778,11 @@ impl Vfs for MemoryVfs {
                 parent.children.insert(name.to_string(), ino);
             }
         }
+        self.has_symlinks = self
+            .state
+            .nodes
+            .values()
+            .any(|n| n.file_type == FileType::Symlink);
         Ok(())
     }
 
@@ -1776,14 +1848,31 @@ impl Vfs for MemoryVfs {
         Ok(GcResult::default())
     }
 
+    fn may_have_cross_mount_symlinks(&self) -> bool {
+        self.has_symlinks
+    }
+
     fn supports_inode(&self) -> bool {
         true
     }
 
     fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        let (ino, _) = self.resolve_ino(path, follow_last, 0)?;
+        let ino = self.resolve_ino_only(path, follow_last, 0)?;
         *self.open_inode_refs.entry(ino).or_insert(0) += 1;
         Ok(ino)
+    }
+
+    fn open_inode_with_stat(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        _read: bool,
+        _write: bool,
+    ) -> VfsResult<(i64, VfsStat)> {
+        let ino = self.resolve_ino_only(path, follow_last, 0)?;
+        let st = self.state.nodes[&ino].to_stat();
+        *self.open_inode_refs.entry(ino).or_insert(0) += 1;
+        Ok((ino, st))
     }
 
     fn close_inode(&mut self, ino: i64) {
@@ -1881,7 +1970,7 @@ impl Vfs for MemoryVfs {
             });
         }
         let mut cur_ino = ROOT_INO;
-        let mut cur_path = String::with_capacity(norm_path.len());
+        let mut acc_end = 0usize;
         let mut rest = &norm_path[1..];
         while !rest.is_empty() {
             let (part, remaining) = next_segment(rest);
@@ -1891,10 +1980,10 @@ impl Vfs for MemoryVfs {
             };
             if parent.file_type != FileType::Dir {
                 return Ok(PathResolveOutcome::NotDir {
-                    at_path: if cur_path.is_empty() {
+                    at_path: if acc_end == 0 {
                         "/".to_string()
                     } else {
-                        cur_path
+                        norm_path[..acc_end].to_string()
                     },
                 });
             }
@@ -1904,11 +1993,10 @@ impl Vfs for MemoryVfs {
             let Some(child) = self.state.nodes.get(&child_ino) else {
                 return Ok(PathResolveOutcome::Direct { stat: None });
             };
-            cur_path.push('/');
-            cur_path.push_str(part);
+            acc_end += 1 + part.len();
             if child.file_type == FileType::Symlink && (!is_last || follow_last) {
                 return Ok(PathResolveOutcome::Symlink {
-                    link_path: cur_path,
+                    link_path: norm_path[..acc_end].to_string(),
                     target: child.target.clone().unwrap_or_default(),
                     remaining: remaining.to_string(),
                     mount_local: false,
