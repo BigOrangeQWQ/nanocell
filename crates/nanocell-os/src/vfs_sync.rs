@@ -25,6 +25,7 @@ enum EntryKind {
     Dir,
     File { hash: [u8; 32] },
     Symlink { target: String },
+    Skipped,
     Other,
 }
 
@@ -278,6 +279,10 @@ impl VfsStageMirror {
             }
         }
 
+        // 0. Temporarily make existing stage directories writable so pruning and child
+        //    updates inside read-only (`0o555` / `0o500`) directories succeed.
+        ensure_stage_dirs_writable(&self.stage_dir, 0);
+
         let on_disk = scan_host_dir(&self.stage_dir);
 
         // 1. Prune removed paths (deepest first), including unexpected special files (FIFOs).
@@ -292,14 +297,15 @@ impl VfsStageMirror {
                 .map_err(|e| OsError::runtime(format!("remove stale stage path {full:?}: {e}")))?;
         }
 
-        // 2. Materialize directories (shallowest first).
+        // 2. Materialize directories (shallowest first) with writable permissions so child
+        //    entries can be created before restrictive directory modes are applied in Step 4.
         let mut dirs: Vec<(&String, &EntryMeta)> = desired
             .iter()
             .filter(|(_, (m, _))| matches!(m.kind, EntryKind::Dir))
             .map(|(k, (m, _))| (k, m))
             .collect();
         dirs.sort_by_key(|(k, _)| k.len());
-        for (rel, meta) in dirs {
+        for &(rel, meta) in &dirs {
             let full = join_host_rel(&self.stage_dir, rel)?;
             ensure_no_reparse_ancestors(&self.stage_dir, rel)?;
             if let Some(prev) = on_disk.get(rel)
@@ -311,7 +317,12 @@ impl VfsStageMirror {
             }
             fs::create_dir_all(&full)
                 .map_err(|e| OsError::runtime(format!("create stage dir {full:?}: {e}")))?;
-            set_host_mode(&full, if meta.mode == 0 { 0o755 } else { meta.mode });
+            let temp_mode = if meta.mode == 0 {
+                0o755
+            } else {
+                meta.mode | 0o700
+            };
+            set_host_mode(&full, temp_mode);
         }
 
         // 3. Materialize files and symlinks.
@@ -324,7 +335,7 @@ impl VfsStageMirror {
 
         for (rel, (meta, content)) in &desired {
             match &meta.kind {
-                EntryKind::Dir | EntryKind::Other => {}
+                EntryKind::Dir | EntryKind::Skipped | EntryKind::Other => {}
                 EntryKind::Symlink { target } => {
                     let full = join_host_rel(&self.stage_dir, rel)?;
                     ensure_no_reparse_ancestors(&self.stage_dir, rel)?;
@@ -402,6 +413,12 @@ impl VfsStageMirror {
             }
         }
 
+        // 4. Apply final directory modes (deepest first) after all children exist.
+        for &(rel, meta) in dirs.iter().rev() {
+            let full = join_host_rel(&self.stage_dir, rel)?;
+            set_host_mode(&full, if meta.mode == 0 { 0o755 } else { meta.mode });
+        }
+
         self.last_snapshot = next_snapshot;
         Ok(())
     }
@@ -412,10 +429,24 @@ impl VfsStageMirror {
         let after = scan_host_dir(&self.stage_dir);
         let before = &self.last_snapshot;
 
-        let mut deleted: Vec<&String> = before
-            .keys()
-            .filter(|rel| !after.contains_key(*rel))
-            .collect();
+        let mut deleted: Vec<&String> = Vec::new();
+        let mut retained_from_before: BTreeMap<String, EntryMeta> = BTreeMap::new();
+        for (rel, prev_meta) in before {
+            if !after.contains_key(rel) {
+                let confirmed_not_found = match join_host_rel(&self.stage_dir, rel) {
+                    Ok(full) => matches!(
+                        fs::symlink_metadata(&full),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    ),
+                    Err(_) => false,
+                };
+                if confirmed_not_found {
+                    deleted.push(rel);
+                } else {
+                    retained_from_before.insert(rel.clone(), prev_meta.clone());
+                }
+            }
+        }
         deleted.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
         let mut dirs: Vec<(&String, &EntryMeta)> = after
@@ -472,7 +503,7 @@ impl VfsStageMirror {
             let guest = join_guest(&self.vfs_base_prefix, rel);
             let prev = before.get(rel);
             match &meta.kind {
-                EntryKind::Dir | EntryKind::Other => {}
+                EntryKind::Dir | EntryKind::Skipped | EntryKind::Other => {}
                 EntryKind::Symlink { target } => {
                     if let Some(p) = prev
                         && matches!(&p.kind, EntryKind::Symlink { target: t } if t == target)
@@ -516,12 +547,20 @@ impl VfsStageMirror {
                             .is_ok_and(|m| m.is_file() && m.len() <= MAX_STAGE_FILE_BYTES)
                         && let Ok(bytes) = fs::read(&full)
                     {
+                        #[cfg(unix)]
+                        let write_mode = Some(meta.mode & 0o7777);
+                        #[cfg(not(unix))]
+                        let write_mode = if prev.is_some() {
+                            None
+                        } else {
+                            Some(meta.mode & 0o7777)
+                        };
                         let _ = guard.write_file(
                             &guest,
                             &bytes,
                             WriteFileOptions {
                                 recursive: true,
-                                mode: Some(meta.mode & 0o7777),
+                                mode: write_mode,
                             },
                         );
                     }
@@ -530,7 +569,27 @@ impl VfsStageMirror {
         }
 
         drop(guard);
-        self.last_snapshot = after;
+        let mut next_snapshot = BTreeMap::new();
+        for (rel, meta) in after {
+            if matches!(meta.kind, EntryKind::Skipped) {
+                if let Some(prev) = before.get(&rel) {
+                    next_snapshot.insert(rel, prev.clone());
+                }
+            } else {
+                next_snapshot.insert(rel, meta);
+            }
+        }
+        for (rel, prev) in retained_from_before {
+            let ancestor_is_non_dir = rel.match_indices('/').any(|(idx, _)| {
+                next_snapshot
+                    .get(&rel[..idx])
+                    .is_some_and(|m| !matches!(m.kind, EntryKind::Dir))
+            });
+            if !ancestor_is_non_dir {
+                next_snapshot.entry(rel).or_insert(prev);
+            }
+        }
+        self.last_snapshot = next_snapshot;
         Ok(())
     }
 
@@ -692,14 +751,27 @@ fn scan_host_dir_rec(
             );
             scan_host_dir_rec(&abs, &rel, depth + 1, out);
         } else if ft.is_file() {
-            if let Ok(Some(hash)) = sha256_file_bounded(&abs) {
-                out.insert(
-                    rel,
-                    EntryMeta {
-                        kind: EntryKind::File { hash },
-                        mode: host_mode(&meta, 0o644),
-                    },
-                );
+            match sha256_file_bounded(&abs) {
+                Ok(Some(hash)) => {
+                    out.insert(
+                        rel,
+                        EntryMeta {
+                            kind: EntryKind::File { hash },
+                            mode: host_mode(&meta, 0o644),
+                        },
+                    );
+                }
+                Ok(None) | Err(_) => {
+                    // Explicitly mark oversized (>MAX_STAGE_FILE_BYTES) or unreadable
+                    // regular files so `sync_in` never treats them as deleted.
+                    out.insert(
+                        rel,
+                        EntryMeta {
+                            kind: EntryKind::Skipped,
+                            mode: host_mode(&meta, 0o644),
+                        },
+                    );
+                }
             }
         } else {
             // Track FIFOs / sockets / special nodes so `sync_out` unlinks them before writing.
@@ -749,6 +821,30 @@ fn clear_readonly_attr(path: &Path) {
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+}
+
+fn ensure_stage_dirs_writable(dir: &Path, depth: usize) {
+    if depth >= MAX_STAGE_DEPTH {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && !is_symlink_or_reparse(&meta)
+        && meta.is_dir()
+    {
+        clear_readonly_attr(dir);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(child_meta) = fs::symlink_metadata(&p)
+                && !is_symlink_or_reparse(&child_meta)
+                && child_meta.is_dir()
+            {
+                ensure_stage_dirs_writable(&p, depth + 1);
             }
         }
     }
@@ -876,7 +972,7 @@ pub(crate) fn canonicalize_clean(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use nanocell_vfs::{MemoryVfs, Vfs};
-    use std::sync::{Arc, Mutex};
+    use nanocell_engine::new_shared_vfs;
 
     #[test]
     fn derives_host_policy_paths_correctly() {
@@ -929,7 +1025,7 @@ mod tests {
             },
         )
         .unwrap();
-        let shared: SharedVfs = Arc::new(Mutex::new(Box::new(mem)));
+        let shared: SharedVfs = new_shared_vfs(Box::new(mem));
 
         let mut mirror = VfsStageMirror::new("/work").unwrap();
         mirror.sync_out(&shared).unwrap();
@@ -992,5 +1088,125 @@ mod tests {
                 (host.join("a").join("sub"), FsAccessLevel::Rw),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_out_handles_readonly_directories_updates_and_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut mem = MemoryVfs::new();
+        mem.mkdir(
+            "/work/ro_dir/nested",
+            MkdirOptions {
+                recursive: true,
+                mode: Some(0o755),
+            },
+        )
+        .unwrap();
+        mem.write_file(
+            "/work/ro_dir/nested/file.txt",
+            b"v1",
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o444),
+            },
+        )
+        .unwrap();
+        mem.chmod("/work/ro_dir/nested", 0o555).unwrap();
+        mem.chmod("/work/ro_dir", 0o555).unwrap();
+        let shared: SharedVfs = new_shared_vfs(Box::new(mem));
+
+        let mut mirror = VfsStageMirror::new("/work").unwrap();
+        let stage_path = mirror.stage_dir().to_path_buf();
+        mirror.sync_out(&shared).unwrap();
+
+        let nested_file = stage_path.join("ro_dir/nested/file.txt");
+        assert_eq!(fs::read(&nested_file).unwrap(), b"v1");
+        assert_eq!(
+            fs::symlink_metadata(stage_path.join("ro_dir"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::symlink_metadata(stage_path.join("ro_dir/nested"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+
+        // Update file inside read-only dir in VFS and re-sync out without EACCES.
+        shared
+            .lock()
+            .unwrap()
+            .write_file(
+                "/work/ro_dir/nested/file.txt",
+                b"v2",
+                WriteFileOptions {
+                    recursive: false,
+                    mode: Some(0o444),
+                },
+            )
+            .unwrap();
+        mirror.sync_out(&shared).unwrap();
+        assert_eq!(fs::read(&nested_file).unwrap(), b"v2");
+        assert_eq!(
+            fs::symlink_metadata(stage_path.join("ro_dir"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+
+        mirror.cleanup();
+        assert!(!stage_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_in_does_not_delete_unreadable_chmod_000_file_from_vfs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: `libc::geteuid` is an infallible POSIX query.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let mut mem = MemoryVfs::new();
+        mem.write_file(
+            "/work/secret.txt",
+            b"keep-me",
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o644),
+            },
+        )
+        .unwrap();
+        let shared: SharedVfs = new_shared_vfs(Box::new(mem));
+
+        let mut mirror = VfsStageMirror::new("/work").unwrap();
+        mirror.sync_out(&shared).unwrap();
+
+        let host_file = mirror.stage_dir().join("secret.txt");
+        fs::set_permissions(&host_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // File became unreadable on disk (`chmod 000`) -> must NOT be deleted from VFS.
+        mirror.sync_in(&shared).unwrap();
+        assert_eq!(
+            shared.lock().unwrap().read_file("/work/secret.txt").unwrap(),
+            b"keep-me"
+        );
+
+        // Once actually removed from disk, subsequent `sync_in` deletes it from VFS.
+        fs::set_permissions(&host_file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&host_file).unwrap();
+        mirror.sync_in(&shared).unwrap();
+        assert!(!shared.lock().unwrap().exists("/work/secret.txt"));
     }
 }

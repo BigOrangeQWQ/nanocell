@@ -1,6 +1,6 @@
 //! Cross-platform host storage path resolution aligned with Nanocell's unified XDG/Windows layout.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -29,7 +29,26 @@ where
             let home_trimmed = home.trim();
             if !home_trimmed.is_empty() {
                 let base = PathBuf::from(home_trimmed);
-                return if sub.is_empty() { base } else { base.join(sub) };
+                let trimmed = if is_unix {
+                    sub.trim_start_matches('/')
+                } else {
+                    sub.trim_start_matches(['/', '\\'])
+                };
+                if trimmed.is_empty() {
+                    return base;
+                }
+                let has_windows_drive_prefix = !is_unix
+                    && trimmed.len() >= 2
+                    && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                    && trimmed.as_bytes()[1] == b':';
+                if !has_windows_drive_prefix
+                    && matches!(
+                        Path::new(trimmed).components().next(),
+                        None | Some(Component::Normal(_))
+                    )
+                {
+                    return base.join(trimmed);
+                }
             }
         }
     }
@@ -254,5 +273,40 @@ mod tests {
         let disk = resolve_os_data_disk_path(&long_distro, Some(Path::new("/tmp/data")));
         let fname = disk.file_name().unwrap().to_string_lossy();
         assert!(fname.len() < 96, "filename too long: {fname}");
+    }
+
+    #[test]
+    fn expand_tilde_strips_repeated_separators_and_rejects_drive_prefix() {
+        let unix_home = |k: &str| (k == "HOME").then(|| "/home/alice".to_string());
+        assert_eq!(
+            expand_tilde_with("~//cache", unix_home, true),
+            PathBuf::from("/home/alice/cache")
+        );
+        assert_eq!(
+            expand_tilde_with("~///a/b", unix_home, true),
+            PathBuf::from("/home/alice/a/b")
+        );
+        assert_eq!(
+            expand_tilde_with("~///", unix_home, true),
+            PathBuf::from("/home/alice")
+        );
+
+        let win_home = |k: &str| (k == "USERPROFILE").then(|| r"C:\Users\dev".to_string());
+        assert_eq!(
+            expand_tilde_with("~//cache", win_home, false),
+            PathBuf::from(r"C:\Users\dev").join("cache")
+        );
+        assert_eq!(
+            expand_tilde_with(r"~\\\a\b", win_home, false),
+            PathBuf::from(r"C:\Users\dev").join(r"a\b")
+        );
+        assert_eq!(
+            expand_tilde_with(r"~/C:\Windows", win_home, false),
+            PathBuf::from(r"~/C:\Windows")
+        );
+        assert_eq!(
+            expand_tilde_with(r"~\D:foo", win_home, false),
+            PathBuf::from(r"~\D:foo")
+        );
     }
 }

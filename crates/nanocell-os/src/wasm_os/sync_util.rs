@@ -41,9 +41,16 @@ pub(crate) fn condvar_wait_timeout<'a, T>(
     }
 }
 
-/// Fill `dst` with cryptographically strong random bytes, falling back to an atomic
-/// time-mixed PRNG only if the OS entropy source transiently fails.
-pub(crate) fn fill_random(dst: &mut [u8]) {
+/// Fill `dst` with cryptographically strong random bytes from the OS CSPRNG.
+/// Returns an error if the OS entropy source fails (never falls back to a weak PRNG).
+pub(crate) fn fill_random_strict(dst: &mut [u8]) -> std::io::Result<()> {
+    getrandom::fill(dst).map_err(|e| std::io::Error::other(format!("OS CSPRNG unavailable: {e}")))
+}
+
+/// Fill `dst` with best-effort random bytes for non-security uses (temp filenames,
+/// non-cryptographic IDs, TCP ISS fallback), falling back to an atomic time-mixed
+/// PRNG if the OS entropy source transiently fails.
+pub(crate) fn fill_random_best_effort(dst: &mut [u8]) {
     if getrandom::fill(dst).is_ok() {
         return;
     }

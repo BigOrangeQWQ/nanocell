@@ -34,7 +34,7 @@ pub use router::{
 };
 pub use vfs_sync::{DerivedHostPolicyPaths, VfsStageMirror, derive_host_policy_paths};
 #[cfg(feature = "wasm-os")]
-pub use wasm_os::{WasmOsSandbox, WasmOsSandboxParams};
+pub use wasm_os::{P9ProfileSnapshot, WasmOsSandbox, WasmOsSandboxParams};
 
 /// Detect whether the Wasm-Linux (`wasm-os`) backend is compiled into this binary.
 pub fn is_wasm_os_compiled() -> bool {

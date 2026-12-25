@@ -13,7 +13,7 @@ use wasmtime::{Result, bail};
 
 use crate::wasm_os::kwtty::{KwttyExecOptions, encode_frame, exec_subprocess};
 use crate::wasm_os::sync_util::{lock_or_recover, read_or_recover, write_or_recover};
-use crate::wasm_os::vsock::{VsockHost, VsockStream};
+use crate::wasm_os::vsock::{VsockHost, VsockStream, WriteInterruptibleOutcome};
 
 pub(crate) const CMD_VSOCK_PORT: u32 = 1020;
 const CMD_START: u8 = 1;
@@ -34,6 +34,7 @@ const MAX_CMD_ENVS: usize = 1024;
 const MAX_CMD_HANDSHAKE_BYTES: usize = 1024 * 1024;
 const MAX_CMD_CONNS: usize = 16;
 const MAX_CMD_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
+const CMD_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Commands that must NEVER be shadowed inside the Linux guest by host-command shims.
 const EXCLUDED_GUEST_COMMANDS: &[&str] = &[
@@ -49,6 +50,7 @@ pub(crate) struct CmdBridgeServer {
     handler: RwLock<Option<HostCommandHandler>>,
     allowed_commands: RwLock<BTreeSet<String>>,
     exec_abort: RwLock<Option<Arc<AtomicBool>>>,
+    exec_deadline: RwLock<Option<Instant>>,
     runtime_handle: tokio::runtime::Handle,
     synced: Mutex<BTreeSet<String>>,
     on_after_cmd: PostCommandHook,
@@ -64,6 +66,7 @@ impl CmdBridgeServer {
             handler: RwLock::new(None),
             allowed_commands: RwLock::new(BTreeSet::new()),
             exec_abort: RwLock::new(None),
+            exec_deadline: RwLock::new(None),
             runtime_handle,
             synced: Mutex::new(BTreeSet::new()),
             on_after_cmd,
@@ -95,6 +98,12 @@ impl CmdBridgeServer {
         *write_or_recover(&self.exec_abort) = abort_flag;
     }
 
+    /// Bind an execution deadline for the active execution so in-flight host commands and
+    /// stdin reads honor the active timeout.
+    pub(crate) fn set_exec_deadline(&self, deadline: Option<Instant>) {
+        *write_or_recover(&self.exec_deadline) = deadline;
+    }
+
     /// Synchronize guest shims under `/usr/bin/kwbox cmd sync <names...>` whenever the
     /// allowed command set changes.
     pub(crate) fn sync_commands(
@@ -102,6 +111,7 @@ impl CmdBridgeServer {
         vsock: &Arc<VsockHost>,
         commands: &[String],
         timeout_ms: u64,
+        abort_flag: Option<&Arc<AtomicBool>>,
     ) -> Result<()> {
         let filtered: BTreeSet<String> = commands
             .iter()
@@ -121,8 +131,15 @@ impl CmdBridgeServer {
         let mut opts = KwttyExecOptions::simple("/usr/bin/kwbox", args);
         opts.user = Some("root".to_string());
         opts.timeout_ms = Some(timeout_ms);
+        opts.abort_flag = abort_flag.cloned();
 
         let res = exec_subprocess(vsock, &opts)?;
+        if res.aborted {
+            bail!("kwbox cmd sync aborted");
+        }
+        if res.timed_out {
+            bail!("kwbox cmd sync timed out");
+        }
         if res.exit_code != Some(0) {
             let msg = format!(
                 "{} {}",
@@ -144,12 +161,23 @@ impl CmdBridgeServer {
         let mut env: Vec<(String, String)> = Vec::new();
         let mut handshake_bytes = 0usize;
 
-        let handshake_dl = Some(Instant::now() + Duration::from_secs(10));
+        let abort_flag = read_or_recover(&self.exec_abort).clone();
+        let active_exec_deadline = *read_or_recover(&self.exec_deadline);
+
+        let default_handshake_dl = Instant::now() + Duration::from_secs(10);
+        let handshake_dl = Some(match active_exec_deadline {
+            Some(dl) => dl.min(default_handshake_dl),
+            None => default_handshake_dl,
+        });
         let start = loop {
-            let Ok((ftype, flags, payload)) = read_cmd_frame(&stream, handshake_dl) else {
-                stream.reset();
-                return;
-            };
+            let (ftype, flags, payload) =
+                match read_cmd_frame_interruptible(&stream, handshake_dl, abort_flag.as_ref()) {
+                    Ok(CmdFrameOutcome::Frame(ftype, flags, payload)) => (ftype, flags, payload),
+                    Ok(CmdFrameOutcome::Aborted | CmdFrameOutcome::TimedOut) | Err(_) => {
+                        stream.reset();
+                        return;
+                    }
+                };
             handshake_bytes = handshake_bytes.saturating_add(payload.len() + 4);
             if handshake_bytes > MAX_CMD_HANDSHAKE_BYTES {
                 stream.reset();
@@ -217,25 +245,30 @@ impl CmdBridgeServer {
         let is_allowed = is_valid_bridge_command(&name)
             && read_or_recover(&self.allowed_commands).contains(&name);
         if !is_allowed {
-            send_error_and_close(&stream, &format!("{name}: command not allowed"));
+            send_error_and_close(&stream, "command not allowed");
             return;
         }
 
         // Pull all guest stdin chunks via CMD_STDIN requests until CMD_EOF.
         let mut stdin_bytes = Vec::new();
-        let stdin_dl = Some(Instant::now() + Duration::from_secs(30));
+        let stdin_dl = Some(
+            active_exec_deadline.unwrap_or_else(|| Instant::now() + MAX_CMD_EXEC_TIMEOUT),
+        );
         loop {
             let Ok(req_frame) = encode_frame(CMD_STDIN, 0, &[]) else {
                 stream.reset();
                 return;
             };
-            if stream.write_all_deadline(&req_frame, stdin_dl).is_err() {
-                stream.reset();
-                return;
+            match stream.write_all_interruptible(&req_frame, stdin_dl, abort_flag.as_ref()) {
+                Ok(WriteInterruptibleOutcome::Completed) => {}
+                _ => {
+                    stream.reset();
+                    return;
+                }
             }
-            match read_cmd_frame(&stream, stdin_dl) {
-                Ok((CMD_EOF, _, _)) => break,
-                Ok((CMD_DATA, _, chunk)) => {
+            match read_cmd_frame_interruptible(&stream, stdin_dl, abort_flag.as_ref()) {
+                Ok(CmdFrameOutcome::Frame(CMD_EOF, _, _)) => break,
+                Ok(CmdFrameOutcome::Frame(CMD_DATA, _, chunk)) => {
                     if stdin_bytes.len().saturating_add(chunk.len()) > MAX_CMD_STDIN_BYTES {
                         send_error_and_close(
                             &stream,
@@ -245,12 +278,12 @@ impl CmdBridgeServer {
                     }
                     stdin_bytes.extend_from_slice(&chunk);
                 }
-                Ok((_, flags, _)) if (flags & 1) != 0 => {
+                Ok(CmdFrameOutcome::Frame(_, flags, _)) if (flags & 1) != 0 => {
                     stream.reset();
                     return;
                 }
-                Ok(_) => continue,
-                Err(_) => {
+                Ok(CmdFrameOutcome::Frame(_, _, _)) => continue,
+                Ok(CmdFrameOutcome::Aborted | CmdFrameOutcome::TimedOut) | Err(_) => {
                     stream.reset();
                     return;
                 }
@@ -265,30 +298,48 @@ impl CmdBridgeServer {
             stdin: stdin_bytes,
         };
 
-        let abort_flag = read_or_recover(&self.exec_abort).clone();
+        let exec_timeout = active_exec_deadline
+            .map(|dl| dl.saturating_duration_since(Instant::now()))
+            .unwrap_or(MAX_CMD_EXEC_TIMEOUT);
+        let peer_stream = stream.clone();
         let response = self.runtime_handle.block_on(async move {
+            if abort_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+            {
+                return Err("host command aborted");
+            }
+            if peer_stream.is_peer_closed() {
+                return Err("guest disconnected");
+            }
+            if active_exec_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err("host command timed out");
+            }
             let fut = handler(req);
             tokio::pin!(fut);
-            let timeout_sleep = tokio::time::sleep(MAX_CMD_EXEC_TIMEOUT);
+            let timeout_sleep = tokio::time::sleep(exec_timeout);
             tokio::pin!(timeout_sleep);
-            let mut abort_poll = tokio::time::interval(Duration::from_millis(25));
+            let mut poll_tick = tokio::time::interval(Duration::from_millis(25));
             loop {
                 tokio::select! {
                     res = &mut fut => return Ok(res),
                     _ = &mut timeout_sleep => return Err("host command timed out"),
-                    _ = abort_poll.tick(), if abort_flag.is_some() => {
+                    _ = poll_tick.tick() => {
                         if abort_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
                             return Err("host command aborted");
+                        }
+                        if peer_stream.is_peer_closed() {
+                            return Err("guest disconnected");
                         }
                     }
                 }
             }
         });
-        (self.on_after_cmd)();
 
         let write_dl = Some(Instant::now() + Duration::from_secs(30));
         match response {
             Ok(Some(res)) => {
+                (self.on_after_cmd)();
                 for chunk in res.stdout.chunks(MAX_FRAME_WRITE) {
                     if let Ok(frame) = encode_frame(CMD_DATA, 0, chunk)
                         && stream.write_all_deadline(&frame, write_dl).is_err()
@@ -312,10 +363,14 @@ impl CmdBridgeServer {
                 stream.close();
             }
             Ok(None) => {
-                send_error_and_close(&stream, &format!("{name}: command not found"));
+                send_error_and_close(&stream, "the host does not provide this command");
             }
             Err(reason) => {
-                send_error_and_close(&stream, reason);
+                if stream.is_peer_closed() {
+                    stream.reset();
+                } else {
+                    send_error_and_close(&stream, reason);
+                }
             }
         }
     }
@@ -337,15 +392,70 @@ pub(crate) fn is_valid_bridge_command(name: &str) -> bool {
     first_ok && rest_ok
 }
 
-fn read_cmd_frame(stream: &VsockStream, deadline: Option<Instant>) -> io::Result<(u8, u8, Vec<u8>)> {
+enum CmdFrameOutcome {
+    Frame(u8, u8, Vec<u8>),
+    TimedOut,
+    Aborted,
+}
+
+fn read_exact_interruptible(
+    stream: &VsockStream,
+    mut buf: &mut [u8],
+    deadline: Option<Instant>,
+    abort_flag: Option<&Arc<AtomicBool>>,
+) -> io::Result<Result<(), bool>> {
+    while !buf.is_empty() {
+        if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Ok(Err(true));
+        }
+        let now = Instant::now();
+        if let Some(dl) = deadline
+            && now >= dl
+        {
+            return Ok(Err(false));
+        }
+        let slice_dl = match (deadline, abort_flag) {
+            (Some(dl), Some(_)) => Some(dl.min(now + CMD_POLL_SLICE)),
+            (Some(dl), None) => Some(dl),
+            (None, Some(_)) => Some(now + CMD_POLL_SLICE),
+            (None, None) => None,
+        };
+        match stream.read_chunk(buf, slice_dl) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "vsock unexpected EOF",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn read_cmd_frame_interruptible(
+    stream: &VsockStream,
+    deadline: Option<Instant>,
+    abort_flag: Option<&Arc<AtomicBool>>,
+) -> io::Result<CmdFrameOutcome> {
     let mut hdr = [0u8; 4];
-    stream.read_exact_deadline(&mut hdr, deadline)?;
+    match read_exact_interruptible(stream, &mut hdr, deadline, abort_flag)? {
+        Ok(()) => {}
+        Err(true) => return Ok(CmdFrameOutcome::Aborted),
+        Err(false) => return Ok(CmdFrameOutcome::TimedOut),
+    }
     let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
     let mut payload = vec![0u8; len];
     if len > 0 {
-        stream.read_exact_deadline(&mut payload, deadline)?;
+        match read_exact_interruptible(stream, &mut payload, deadline, abort_flag)? {
+            Ok(()) => {}
+            Err(true) => return Ok(CmdFrameOutcome::Aborted),
+            Err(false) => return Ok(CmdFrameOutcome::TimedOut),
+        }
     }
-    Ok((hdr[0], hdr[1], payload))
+    Ok(CmdFrameOutcome::Frame(hdr[0], hdr[1], payload))
 }
 
 fn send_error_and_close(stream: &VsockStream, msg: &str) {
@@ -439,13 +549,271 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        assert!(
-            got_error
-                .as_deref()
-                .is_some_and(|m| m.contains("not allowed")),
-            "expected not allowed error, got {got_error:?}"
+        assert_eq!(
+            got_error.as_deref(),
+            Some("command not allowed"),
+            "expected unprefixed 'command not allowed' error, got {got_error:?}"
         );
         assert!(!invoked.load(Ordering::SeqCst));
+        vsock.shutdown();
+    }
+
+    #[test]
+    fn abort_cancels_handshake_and_stdin_loops_promptly() {
+        use crate::wasm_os::vsock::{
+            VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VsockHeader,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65_536);
+
+        let invoked = Arc::new(AtomicBool::new(false));
+        let invoked_clone = Arc::clone(&invoked);
+        let bridge = CmdBridgeServer::attach(&vsock, rt.handle().clone(), Arc::new(|| {}));
+        bridge.set_handler(Some(Arc::new(move |_req| {
+            invoked_clone.store(true, Ordering::SeqCst);
+            Box::pin(async { None })
+        })));
+        bridge.set_allowed_commands(&["allowed-tool".to_string()]);
+
+        // 1. Abort during handshake must reset promptly (well under 10s handshake timeout).
+        let abort_hs = Arc::new(AtomicBool::new(false));
+        bridge.set_abort_flag(Some(Arc::clone(&abort_hs)));
+        let req1 = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 31_001,
+            dst_port: CMD_VSOCK_PORT,
+            len: 0,
+            pkt_type: 1,
+            op: 1,
+            flags: 0,
+            buf_alloc: 262_144,
+            fwd_cnt: 0,
+        };
+        vsock.driver_send(&req1.encode(&[]));
+        let _ = vsock.driver_recv().expect("OP_RESPONSE");
+
+        let started = Instant::now();
+        abort_hs.store(true, Ordering::Release);
+        let mut saw_rst = false;
+        let dl = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl {
+            if let Some(pkt) = vsock.driver_recv()
+                && VsockHeader::decode(&pkt).is_some_and(|h| h.op == 3)
+            {
+                saw_rst = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_rst, "expected OP_RST on handshake abort");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 2. Abort during stdin loop must reset promptly and never invoke handler.
+        let abort_stdin = Arc::new(AtomicBool::new(false));
+        bridge.set_abort_flag(Some(Arc::clone(&abort_stdin)));
+        let req2 = VsockHeader {
+            src_port: 31_002,
+            ..req1
+        };
+        vsock.driver_send(&req2.encode(&[]));
+        let _ = vsock.driver_recv().expect("OP_RESPONSE");
+
+        let mut payload = encode_frame(CMD_ARG, 0, b"allowed-tool").unwrap();
+        let mut start = vec![0u8; START_HEADER_LEN];
+        start[0..2].copy_from_slice(&1u16.to_le_bytes());
+        start.extend_from_slice(b"/work");
+        payload.extend_from_slice(&encode_frame(CMD_START, 0, &start).unwrap());
+        let rw = VsockHeader { op: 5, ..req2 };
+        vsock.driver_send(&rw.encode(&payload));
+
+        // Wait for CMD_STDIN prompt, then abort without sending CMD_EOF.
+        let dl = Instant::now() + Duration::from_secs(1);
+        let mut got_stdin_req = false;
+        while Instant::now() < dl {
+            if let Some(pkt) = vsock.driver_recv() {
+                let h = VsockHeader::decode(&pkt).unwrap();
+                if h.op == 5 && pkt.len() >= VSOCK_HEADER_SIZE + 4 && pkt[VSOCK_HEADER_SIZE] == CMD_STDIN {
+                    got_stdin_req = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(got_stdin_req);
+
+        let started_stdin = Instant::now();
+        abort_stdin.store(true, Ordering::Release);
+        let mut saw_rst2 = false;
+        let dl2 = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl2 {
+            if let Some(pkt) = vsock.driver_recv()
+                && VsockHeader::decode(&pkt).is_some_and(|h| h.op == 3)
+            {
+                saw_rst2 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_rst2, "expected OP_RST on stdin abort");
+        assert!(started_stdin.elapsed() < Duration::from_secs(1));
+        assert!(!invoked.load(Ordering::SeqCst));
+
+        // 3. Active exec_deadline is honored during stdin drain.
+        bridge.set_abort_flag(None);
+        bridge.set_exec_deadline(Some(Instant::now() + Duration::from_millis(80)));
+        let req3 = VsockHeader {
+            src_port: 31_003,
+            ..req1
+        };
+        vsock.driver_send(&req3.encode(&[]));
+        let _ = vsock.driver_recv().expect("OP_RESPONSE");
+        let rw3 = VsockHeader { op: 5, ..req3 };
+        vsock.driver_send(&rw3.encode(&payload));
+
+        let started_dl = Instant::now();
+        let mut saw_rst3 = false;
+        let dl3 = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl3 {
+            if let Some(pkt) = vsock.driver_recv()
+                && VsockHeader::decode(&pkt).is_some_and(|h| h.op == 3)
+            {
+                saw_rst3 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_rst3, "expected OP_RST when exec_deadline expires during stdin");
+        assert!(started_dl.elapsed() < Duration::from_secs(1));
+        assert!(!invoked.load(Ordering::SeqCst));
+
+        vsock.shutdown();
+    }
+
+    #[test]
+    fn guest_disconnect_aborts_inflight_handler_and_skips_on_after_cmd() {
+        use crate::wasm_os::vsock::{
+            VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VsockHeader,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65_536);
+
+        let after_calls = Arc::new(AtomicUsize::new(0));
+        let after_clone = Arc::clone(&after_calls);
+        let started_handler = Arc::new(AtomicBool::new(false));
+        let started_clone = Arc::clone(&started_handler);
+        let dropped_handler = Arc::new(AtomicBool::new(false));
+        let dropped_clone = Arc::clone(&dropped_handler);
+
+        let bridge = CmdBridgeServer::attach(
+            &vsock,
+            rt.handle().clone(),
+            Arc::new(move || {
+                after_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        bridge.set_handler(Some(Arc::new(move |_req| {
+            let started = Arc::clone(&started_clone);
+            let dropped = Arc::clone(&dropped_clone);
+            Box::pin(async move {
+                struct DropFlag(Arc<AtomicBool>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _guard = DropFlag(dropped);
+                started.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                None
+            })
+        })));
+        bridge.set_allowed_commands(&["slow-tool".to_string()]);
+        // Explicitly leave abort_flag as None to verify peer-close polling runs unconditionally.
+        bridge.set_abort_flag(None);
+
+        let req = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 32_001,
+            dst_port: CMD_VSOCK_PORT,
+            len: 0,
+            pkt_type: 1,
+            op: 1,
+            flags: 0,
+            buf_alloc: 262_144,
+            fwd_cnt: 0,
+        };
+        vsock.driver_send(&req.encode(&[]));
+        let _ = vsock.driver_recv().expect("OP_RESPONSE");
+
+        let mut payload = encode_frame(CMD_ARG, 0, b"slow-tool").unwrap();
+        let mut start = vec![0u8; START_HEADER_LEN];
+        start[0..2].copy_from_slice(&1u16.to_le_bytes());
+        start.extend_from_slice(b"/work");
+        payload.extend_from_slice(&encode_frame(CMD_START, 0, &start).unwrap());
+        let rw = VsockHeader { op: 5, ..req };
+        vsock.driver_send(&rw.encode(&payload));
+
+        // Wait for CMD_STDIN prompt, then send CMD_EOF so handler starts running.
+        let dl = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl {
+            if let Some(pkt) = vsock.driver_recv() {
+                let h = VsockHeader::decode(&pkt).unwrap();
+                if h.op == 5
+                    && pkt.len() >= VSOCK_HEADER_SIZE + 4
+                    && pkt[VSOCK_HEADER_SIZE] == CMD_STDIN
+                {
+                    let eof = encode_frame(CMD_EOF, 0, &[]).unwrap();
+                    vsock.driver_send(&rw.encode(&eof));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Wait until handler future is running, then simulate `kill $!` (guest OP_SHUTDOWN).
+        let dl2 = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl2 && !started_handler.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(started_handler.load(Ordering::SeqCst));
+
+        let killed = Instant::now();
+        let shut = VsockHeader {
+            op: 4, // OP_SHUTDOWN
+            flags: 3, // SHUTDOWN_RCV | SHUTDOWN_SEND
+            ..req
+        };
+        vsock.driver_send(&shut.encode(&[]));
+
+        let dl3 = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl3 && !dropped_handler.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            dropped_handler.load(Ordering::SeqCst),
+            "in-flight host handler must be aborted promptly on guest kill"
+        );
+        assert!(killed.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            after_calls.load(Ordering::SeqCst),
+            0,
+            "on_after_cmd must not run when handler was aborted"
+        );
+
         vsock.shutdown();
     }
 }
