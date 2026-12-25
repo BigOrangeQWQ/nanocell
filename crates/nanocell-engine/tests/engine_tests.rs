@@ -1830,23 +1830,55 @@ async fn manifest_autodiscovery_runs_real_toolbox_components() {
         )
         .unwrap();
 
-    let res = engine
-        .exec_bash(
-            Arc::clone(&vfs),
-            r#"
+    let has_cmd = |cmd: &str| meta.wasm_toolbox_commands.iter().any(|c| c == cmd);
+
+    let mut script = String::from(
+        r#"
 set -e
+printf '\x00hello-auto\x00' | strings
+printf 'abcd\n' | rev
+jo greeting=nanocell
+printf '<root><item>xml-ok</item></root>\n' | xmllint --xpath 'string(/root/item)' -
+echo
+wget --version | head -n 1
+xh --version | head -n 1
+"#,
+    );
+
+    // Extended commands introduced in consolidated toolbox manifests (v0.3.14+).
+    let has_extended_utils = has_cmd("envsubst")
+        && has_cmd("uuidgen")
+        && has_cmd("ulid")
+        && has_cmd("urlencode")
+        && has_cmd("urldecode")
+        && has_cmd("semver");
+    if has_extended_utils {
+        script.push_str(
+            r#"
 NAME=nanocell envsubst <<< 'hello $NAME'
 uuidgen | wc -c
 ulid | wc -c
 urlencode 'a b&c=1'
 urldecode 'a%20b%26c%3D1'
 semver compare 1.2.0 1.3.0
-printf '\x00hello-auto\x00' | strings
+"#,
+        );
+    }
+
+    let has_extended_xml = has_cmd("htmlq") && has_cmd("html2md");
+    if has_extended_xml {
+        script.push_str(
+            r#"
 printf '<div><h1>Title</h1><p>Body</p></div>' | htmlq -t h1
 printf '<h1>Title</h1><p>Hello <b>World</b></p>' | html2md
-wget --version | head -n 1
-xh --version | head -n 1
 "#,
+        );
+    }
+
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            &script,
             ExecOptions {
                 cwd: "/work".to_string(),
                 ..Default::default()
@@ -1856,10 +1888,17 @@ xh --version | head -n 1
         .unwrap();
 
     assert_eq!(res.exit_code, 0, "stdout={} stderr={}", res.stdout, res.stderr);
-    assert!(res.stdout.contains("hello nanocell"), "stdout={}", res.stdout);
-    assert!(res.stdout.contains("a%20b%26c%3D1"), "stdout={}", res.stdout);
-    assert!(res.stdout.contains("a b&c=1"), "stdout={}", res.stdout);
     assert!(res.stdout.contains("hello-auto"), "stdout={}", res.stdout);
-    assert!(res.stdout.contains("Title"), "stdout={}", res.stdout);
-    assert!(res.stdout.contains("**World**"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("dcba"), "stdout={}", res.stdout);
+    assert!(res.stdout.contains(r#"{"greeting":"nanocell"}"#), "stdout={}", res.stdout);
+    assert!(res.stdout.contains("xml-ok"), "stdout={}", res.stdout);
+    if has_extended_utils {
+        assert!(res.stdout.contains("hello nanocell"), "stdout={}", res.stdout);
+        assert!(res.stdout.contains("a%20b%26c%3D1"), "stdout={}", res.stdout);
+        assert!(res.stdout.contains("a b&c=1"), "stdout={}", res.stdout);
+    }
+    if has_extended_xml {
+        assert!(res.stdout.contains("Title"), "stdout={}", res.stdout);
+        assert!(res.stdout.contains("**World**"), "stdout={}", res.stdout);
+    }
 }
