@@ -247,24 +247,29 @@ export type ToolboxMetadata = Readonly<{
   defaultCommands: readonly string[];
 }>;
 
-let cachedToolboxMetadata: ToolboxMetadata | null = null;
+const cachedToolboxMetadataByDir = new Map<string, ToolboxMetadata>();
 
 /**
  * Return the authoritative WASI 0.3 toolbox component filenames and command lists
- * directly from Rust `nanocell-engine` (cached after first lookup, zero static TS duplication).
+ * directly from Rust `nanocell-engine` (auto-discovered from `nanocell-toolbox.toml`
+ * or `toolbox-manifest.json` in `wasmDir` / its parent package root when present,
+ * cached per resolved directory).
  */
-export function getToolboxMetadata(): ToolboxMetadata {
-  if (!cachedToolboxMetadata) {
-    const raw: JsToolboxMetadata = loadNativeBinding().getToolboxMetadata();
-    cachedToolboxMetadata = Object.freeze({
+export function getToolboxMetadata(wasmDir?: string): ToolboxMetadata {
+  const resolvedWasmDir = wasmDir?.trim() || process.env.NANOCELL_WASM_DIR?.trim() || WASM_DIR;
+  let cached = cachedToolboxMetadataByDir.get(resolvedWasmDir);
+  if (!cached) {
+    const raw: JsToolboxMetadata = loadNativeBinding().getToolboxMetadata(resolvedWasmDir);
+    cached = Object.freeze({
       wasmFiles: Object.freeze([...raw.wasmFiles]),
       coreutilsCommands: Object.freeze([...raw.coreutilsCommands]),
       nativeBuiltinCommands: Object.freeze([...raw.nativeBuiltinCommands]),
       wasmToolboxCommands: Object.freeze([...raw.wasmToolboxCommands]),
       defaultCommands: Object.freeze([...raw.defaultCommands]),
     });
+    cachedToolboxMetadataByDir.set(resolvedWasmDir, cached);
   }
-  return cachedToolboxMetadata;
+  return cached;
 }
 
 function toZeroCopyBuffer(data: Uint8Array | string): Buffer | string {

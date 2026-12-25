@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,10 +8,9 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use nanocell_core::{CoreExecutor, ShellBridgeConfig, ShellBridgeExtra};
 use nanocell_engine::{
-    AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, EngineAuditEvent, EngineOptions, ExecAbortHandle,
-    ExecOptions, ExecStats, HostCommandHandler, HostCommandRequest, HostCommandResponse,
-    NATIVE_BUILTIN_COMMANDS, NanocellEngine, OutputChunkCallback, RegisterWasmOptions,
-    UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS, default_toolbox_commands,
+    AotLoadStats, EngineAuditEvent, EngineOptions, ExecAbortHandle, ExecOptions, ExecStats,
+    HostCommandHandler, HostCommandRequest, HostCommandResponse, NanocellEngine,
+    OutputChunkCallback, RegisterWasmOptions, discover_toolbox_metadata,
 };
 
 use crate::devices::NativeDeviceRegistry;
@@ -181,27 +180,22 @@ pub struct JsToolboxMetadata {
 }
 
 /// Return the authoritative WASI 0.3 toolbox component filenames and command catalogs
-/// directly from Rust `nanocell-engine`.
+/// directly from Rust `nanocell-engine`, discovering from `nanocell-toolbox.toml` or
+/// `toolbox-manifest.json` inside `wasm_dir` (or its parent package root) when available.
 #[napi]
-pub fn get_toolbox_metadata() -> JsToolboxMetadata {
+pub fn get_toolbox_metadata(wasm_dir: Option<String>) -> JsToolboxMetadata {
+    let dir_path = wasm_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let meta = discover_toolbox_metadata(dir_path);
     JsToolboxMetadata {
-        wasm_files: DEFAULT_TOOLBOX_WASM_FILES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-        coreutils_commands: UUTILS_COREUTILS_COMMANDS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-        native_builtin_commands: NATIVE_BUILTIN_COMMANDS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-        wasm_toolbox_commands: WASM_TOOLBOX_COMMANDS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-        default_commands: default_toolbox_commands(),
+        wasm_files: meta.wasm_files,
+        coreutils_commands: meta.coreutils_commands,
+        native_builtin_commands: meta.native_builtin_commands,
+        wasm_toolbox_commands: meta.wasm_toolbox_commands,
+        default_commands: meta.default_commands,
     }
 }
 

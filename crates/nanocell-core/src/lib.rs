@@ -44,12 +44,13 @@ pub use py_subprocess::{
 };
 pub use mount::{HostMountMode, MountInfo, MountSpec, OverlayCommitOptions, SessionMounts};
 pub use nanocell_engine::{
-    AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, DomainPattern, EscalationHint, HostCommandHandler,
-    HostCommandRequest, HostCommandResponse, IpCidr, NATIVE_BUILTIN_COMMANDS, NetworkDeniedReason,
-    NetworkPolicy, OutputChunkCallback, RegisterWasmOptions, UUTILS_COREUTILS_COMMANDS,
-    WASM_TOOLBOX_COMMANDS, WitPtcComponent, WitPtcFuncSpec, WitPtcInvokeOptions,
-    WitPtcInvokeOutput, WitPtcLoadOptions, WitPtcParamSpec, WitPtcValue,
-    default_toolbox_commands,
+    AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, DiscoveredToolboxComponent, DomainPattern,
+    EscalationHint, HostCommandHandler, HostCommandRequest, HostCommandResponse, IpCidr,
+    NATIVE_BUILTIN_COMMANDS, NetworkDeniedReason, NetworkPolicy, OutputChunkCallback,
+    RegisterWasmOptions, ToolboxMetadata, UUTILS_COREUTILS_COMMANDS, WASM_TOOLBOX_COMMANDS,
+    WitPtcComponent, WitPtcFuncSpec, WitPtcInvokeOptions, WitPtcInvokeOutput, WitPtcLoadOptions,
+    WitPtcParamSpec, WitPtcValue, default_toolbox_commands, discover_toolbox_manifest,
+    discover_toolbox_metadata, static_toolbox_metadata,
 };
 pub use nanocell_os::{
     JitStatsSnapshot, NativeOsConfig, NativeOsDriver, NativeOsDriverSelector, OsCapabilitiesInfo,

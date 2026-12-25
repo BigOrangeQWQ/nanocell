@@ -3,6 +3,7 @@ pub mod builtins;
 pub mod engine;
 pub mod escalation;
 pub mod fs_p3;
+pub mod manifest;
 pub mod net;
 pub mod pipes;
 pub mod process;
@@ -33,6 +34,10 @@ pub use net::{
 };
 pub use pipes::{
     BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, align_utf8_boundary,
+};
+pub use manifest::{
+    DiscoveredToolboxComponent, ToolboxMetadata, discover_toolbox_manifest,
+    discover_toolbox_metadata, static_toolbox_metadata,
 };
 pub use registry::{
     BinarySpec, BudgetedStoreLimits, DEFAULT_MEMORY_LIMIT_BYTES,
