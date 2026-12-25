@@ -186,7 +186,14 @@ jobs:
         run: node scripts/test-ffi-smoke.mjs --from-dist
 
       - name: Run Node N-API smoke test
-        run: node scripts/test-napi-smoke.mjs
+        env:
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
+        run: |
+          if [[ "$PLATFORM_TAG" == "linux-arm64-gnu" ]]; then
+            node scripts/test-napi-smoke.mjs --rounds 10
+          else
+            node scripts/test-napi-smoke.mjs
+          fi
 
       - name: Upload native N-API binary artifact
         uses: actions/upload-artifact@v4
