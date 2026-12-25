@@ -1,9 +1,6 @@
-//! Host-process **Native OS Backend** supporting Linux `bwrap`, macOS `seatbelt`, and
-//! zero-driver user-mode Windows `AppContainer` + `Job Object`.
+//! **Native OS Backend** supporting Linux `bwrap` and macOS `seatbelt`.
 
 pub mod unix;
-#[cfg(windows)]
-pub mod windows;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +8,7 @@ use std::path::{Path, PathBuf};
 use nanocell_engine::SharedVfs;
 use nanocell_vfs::{FsAccessLevel, normalize_path};
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use crate::config::OsCommand;
 use crate::config::{
     NativeOsConfig, NativeOsDriver, NativeOsDriverSelector, OsError, OsExecOutput, OsExecRequest,
@@ -19,16 +16,17 @@ use crate::config::{
 };
 #[cfg(unix)]
 use crate::router::wrap_non_shell_shebang_script;
+#[cfg(unix)]
+use crate::vfs_sync::{join_host_rel, rel_from_prefix};
 use crate::vfs_sync::{
-    VfsStageMirror, canonicalize_clean, derive_host_policy_paths, join_host_rel, rel_from_prefix,
-    remove_dir_with_retries,
+    VfsStageMirror, canonicalize_clean, derive_host_policy_paths, remove_dir_with_retries,
 };
 
 #[cfg(unix)]
 use self::unix::{BwrapArgsSpec, SeatbeltProfileSpec, build_bwrap_args, build_seatbelt_profile};
 
-/// Detect whether a native OS sandbox driver (`bwrap` on Linux, `seatbelt` on macOS,
-/// `appcontainer` on Windows) is available on the current host.
+/// Detect whether a native OS sandbox driver (`bwrap` on Linux, `seatbelt` on macOS) is
+/// available on the current host.
 pub fn detect_native_driver(
     selector: NativeOsDriverSelector,
     bwrap_binary: Option<&Path>,
@@ -60,25 +58,14 @@ pub fn detect_native_driver(
         };
     }
 
-    #[cfg(windows)]
-    {
-        let has_ac = windows::is_windows_appcontainer_available();
-        match selector {
-            NativeOsDriverSelector::Auto | NativeOsDriverSelector::AppContainer if has_ac => {
-                Some(NativeOsDriver::AppContainer)
-            }
-            _ => None,
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = selector;
         None
     }
 }
 
-/// Host-process Native OS Sandbox instance bound to one session workspace.
+/// Native OS Sandbox instance bound to one session workspace.
 pub struct NativeOsSandbox {
     driver: NativeOsDriver,
     mount_path: String,
@@ -87,8 +74,6 @@ pub struct NativeOsSandbox {
     direct_host_work_dir: Option<PathBuf>,
     stage_mirror: Option<VfsStageMirror>,
     sandbox_tmp_dir: Option<PathBuf>,
-    #[cfg(windows)]
-    appcontainer: Option<windows::AppContainerProfile>,
     booted: bool,
 }
 
@@ -138,8 +123,6 @@ impl NativeOsSandbox {
             direct_host_work_dir,
             stage_mirror: None,
             sandbox_tmp_dir: None,
-            #[cfg(windows)]
-            appcontainer: None,
             booted: false,
         })
     }
@@ -152,7 +135,7 @@ impl NativeOsSandbox {
         self.booted
     }
 
-    /// Initialize temporary staging/scratch directories and platform isolation profiles.
+    /// Initialize temporary staging/scratch directories.
     pub fn boot(&mut self) -> OsResult<()> {
         if self.booted {
             return Ok(());
@@ -168,21 +151,13 @@ impl NativeOsSandbox {
         if self.direct_host_work_dir.is_none() && self.stage_mirror.is_none() {
             self.stage_mirror = Some(VfsStageMirror::new(&self.vfs_base_prefix)?);
         }
-        #[cfg(windows)]
-        if self.driver == NativeOsDriver::AppContainer && self.appcontainer.is_none() {
-            self.appcontainer = Some(windows::AppContainerProfile::create()?);
-        }
         self.booted = true;
         Ok(())
     }
 
-    /// Stop the native sandbox and release temporary directories, profiles, and external ACLs.
+    /// Stop the native sandbox and release temporary staging directories.
     pub fn stop(&mut self) {
         self.booted = false;
-        #[cfg(windows)]
-        if let Some(mut ac) = self.appcontainer.take() {
-            ac.cleanup();
-        }
         if let Some(mut mirror) = self.stage_mirror.take() {
             mirror.cleanup();
         }
@@ -191,6 +166,7 @@ impl NativeOsSandbox {
         }
     }
 
+    #[cfg(unix)]
     fn resolve_host_cwd(&self, requested_cwd: Option<&str>, host_work_dir: &Path) -> PathBuf {
         let Some(raw) = requested_cwd else {
             return host_work_dir.to_path_buf();
@@ -293,7 +269,6 @@ impl NativeOsSandbox {
             && req.network_policy.allow_cidrs.is_empty();
         let effective_network =
             self.config.network && req.network_policy.allow_network && !default_deny_blocks_all;
-        let allow_private_networks = !req.network_policy.block_private_networks;
 
         // Merge config-level extra paths + derived policy rules sorted shallowest-to-deepest.
         let mut ordered_rules: Vec<(PathBuf, FsAccessLevel)> = Vec::new();
@@ -314,7 +289,6 @@ impl NativeOsSandbox {
             &tmp_dir,
             derived.workspace_access,
             effective_network,
-            allow_private_networks,
             &ordered_rules,
             req,
         );
@@ -349,14 +323,12 @@ impl NativeOsSandbox {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_platform_exec(
         &mut self,
         host_work_dir: &Path,
         tmp_dir: &Path,
         workspace_access: FsAccessLevel,
         effective_network: bool,
-        allow_private_networks: bool,
         ordered_rules: &[(PathBuf, FsAccessLevel)],
         req: OsExecRequest,
     ) -> OsResult<(OsExecOutput, bool)> {
@@ -364,7 +336,6 @@ impl NativeOsSandbox {
 
         #[cfg(unix)]
         {
-            let _ = allow_private_networks;
             let shell_path = detect_posix_shell();
             let shell_name = shell_path.rsplit('/').next().unwrap_or("sh");
             let command_argv = match req.command {
@@ -483,91 +454,23 @@ impl NativeOsSandbox {
                     )?;
                     Ok((out, rollback_on_nonzero))
                 }
-                NativeOsDriver::AppContainer => Err(OsError::unavailable(
-                    "Windows AppContainer driver is unavailable on Unix hosts",
-                )),
             }
         }
 
-        #[cfg(windows)]
-        {
-            let cwd = self.resolve_host_cwd(req.cwd.as_deref(), host_work_dir);
-            let profile = self
-                .appcontainer
-                .as_mut()
-                .ok_or_else(|| OsError::runtime("Windows AppContainer profile not initialized"))?;
-
-            // Reset prior exec's SID ACEs and restore any protection we added so tightening or
-            // relaxing per-exec policy never leaks stale permissions across sequential calls.
-            profile.revoke_tracked_acls();
-
-            // Always grant the sandbox SID access to its private tmpDir.
-            profile.grant_read_write(tmp_dir, true)?;
-
-            // Apply workspace baseline access.
-            match workspace_access {
-                FsAccessLevel::Rw => profile.grant_read_write(host_work_dir, true)?,
-                FsAccessLevel::Ro => profile.grant_read_only(host_work_dir, false, true)?,
-                FsAccessLevel::Deny | FsAccessLevel::List => profile.deny_all(host_work_dir, true)?,
-            }
-
-            // Apply ordered rules shallowest-to-deepest so child rules override parents cleanly.
-            for (p, access) in ordered_rules {
-                match access {
-                    FsAccessLevel::Rw => profile.grant_read_write(p, true)?,
-                    FsAccessLevel::Ro => {
-                        // Break parent inheritance whenever `p` may inherit broader write access
-                        // (e.g., inside a writable workspace or inside a writable parent rule).
-                        let inside_ws = path_is_within(p, host_work_dir);
-                        let break_inherit = inside_ws
-                            && (workspace_access == FsAccessLevel::Rw
-                                || ordered_rules.iter().any(|(anc, acc)| {
-                                    *acc == FsAccessLevel::Rw
-                                        && anc != p
-                                        && path_is_within(p, anc)
-                                }));
-                        profile.grant_read_only(p, break_inherit, true)?;
-                    }
-                    FsAccessLevel::Deny | FsAccessLevel::List => profile.deny_all(p, true)?,
-                }
-            }
-
-            let out = windows::run_windows_appcontainer(windows::WindowsSandboxExecParams {
-                profile,
-                command: &req.command,
-                work_dir: host_work_dir,
-                cwd: &cwd,
-                tmp_dir,
-                env: &req.env,
-                network: effective_network,
-                allow_private_networks,
-                max_processes: self.config.max_processes,
-                memory_limit_bytes: self.config.memory_limit_bytes,
-                stdin_bytes: req.stdin,
-                timeout_ms: req.timeout_ms,
-                max_output_bytes: req.max_output_bytes,
-                capture_output: req.capture_output,
-                abort_flag: req.abort_flag,
-                on_stdout_chunk: req.on_stdout_chunk,
-                on_stderr_chunk: req.on_stderr_chunk,
-            })?;
-            Ok((out, rollback_on_nonzero))
-        }
-
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(unix))]
         {
             let _ = (
+                &self.mount_path,
                 host_work_dir,
                 tmp_dir,
                 workspace_access,
                 effective_network,
-                allow_private_networks,
                 ordered_rules,
                 req,
                 rollback_on_nonzero,
             );
             Err(OsError::unavailable(
-                "native OS sandbox is unsupported on this target platform",
+                "native OS sandbox is unavailable on this host platform",
             ))
         }
     }
@@ -588,26 +491,9 @@ fn detect_posix_shell() -> &'static str {
     "/bin/sh"
 }
 
+#[cfg(unix)]
 fn path_is_within(candidate: &Path, root: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let c = canonicalize_clean(candidate)
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let r = canonicalize_clean(root)
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let r_trimmed = r.trim_end_matches('\\');
-        c == r_trimmed
-            || c.strip_prefix(r_trimmed)
-                .is_some_and(|rest| rest.starts_with('\\'))
-    }
-    #[cfg(not(windows))]
-    {
-        candidate == root || candidate.starts_with(root)
-    }
+    candidate == root || candidate.starts_with(root)
 }
 
 impl Drop for NativeOsSandbox {
@@ -619,266 +505,44 @@ impl Drop for NativeOsSandbox {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use crate::config::OsFsPolicy;
-    use nanocell_engine::NetworkPolicy;
-    use nanocell_vfs::{
-        FsAccessLevel, FsPolicyRule, MemoryVfs, PolicyVfs, PolicyVfsOptions, Vfs, WriteFileOptions,
-    };
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
-
-    fn make_req(cmd: &str) -> OsExecRequest {
-        OsExecRequest {
-            command: OsCommand::Shell(cmd.to_string()),
-            cwd: None,
-            env: BTreeMap::new(),
-            stdin: Vec::new(),
-            timeout_ms: Some(15_000),
-            max_output_bytes: 256 * 1024,
-            capture_output: true,
-            atomic: false,
-            rollback_on_non_zero_exit: false,
-            fs_policy: OsFsPolicy::default(),
-            network_policy: Arc::new(NetworkPolicy::default()),
-            abort_flag: None,
-            on_stdout_chunk: None,
-            on_stderr_chunk: None,
-            cli_handler: None,
-            cli_commands: Vec::new(),
-        }
-    }
+    use crate::config::{OsErrorKind, OsSandboxBackendKind, ResolvedOsBackend};
 
     #[test]
-    fn windows_appcontainer_reads_and_writes_workspace_and_syncs_vfs() {
-        let mut mem = MemoryVfs::new();
-        mem.write_file(
-            "/work/input.txt",
-            b"hello-appcontainer",
-            WriteFileOptions {
-                recursive: true,
-                mode: None,
-            },
-        )
-        .unwrap();
-        let shared: SharedVfs = Arc::new(Mutex::new(Box::new(mem)));
-
-        let mut sb = NativeOsSandbox::new("/work", "/work", NativeOsConfig::default()).unwrap();
-        assert_eq!(sb.driver(), NativeOsDriver::AppContainer);
-
-        let streamed = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let streamed_cb = Arc::clone(&streamed);
-        let mut req = make_req("type input.txt && echo written-from-ac> output.txt");
-        req.on_stdout_chunk = Some(Arc::new(move |chunk: &[u8]| {
-            if let Ok(mut g) = streamed_cb.lock() {
-                g.extend_from_slice(chunk);
-            }
-        }));
-
-        let out = sb.exec(&shared, &shared, req).unwrap();
+    fn windows_native_driver_is_unavailable_and_auto_falls_back_to_wasm_os() {
         assert_eq!(
-            out.exit_code,
-            0,
-            "stderr={}",
-            String::from_utf8_lossy(&out.stderr_bytes)
-        );
-        let stdout_str = String::from_utf8_lossy(&out.stdout_bytes);
-        assert!(stdout_str.contains("hello-appcontainer"), "stdout={stdout_str}");
-        assert_eq!(*streamed.lock().unwrap(), out.stdout_bytes);
-
-        let written = shared.lock().unwrap().read_file("/work/output.txt").unwrap();
-        assert!(
-            String::from_utf8_lossy(&written).contains("written-from-ac"),
-            "written={:?}",
-            String::from_utf8_lossy(&written)
-        );
-        sb.stop();
-        assert!(!sb.booted());
-    }
-
-    #[test]
-    fn windows_appcontainer_enforces_readonly_deny_and_outside_isolation() {
-        let mut mem = MemoryVfs::new();
-        mem.write_file(
-            "/work/ro/locked.txt",
-            b"immutable",
-            WriteFileOptions {
-                recursive: true,
-                mode: None,
-            },
-        )
-        .unwrap();
-        mem.write_file(
-            "/work/secret/key.txt",
-            b"top-secret",
-            WriteFileOptions {
-                recursive: true,
-                mode: None,
-            },
-        )
-        .unwrap();
-        let raw_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(mem)));
-
-        let rules = vec![
-            FsPolicyRule {
-                prefix: "/work/ro".to_string(),
-                access: FsAccessLevel::Ro,
-            },
-            FsPolicyRule {
-                prefix: "/work/secret".to_string(),
-                access: FsAccessLevel::Deny,
-            },
-        ];
-        let pvfs = PolicyVfs::new(
-            nanocell_vfs::SharedVfsHandle(Arc::clone(&raw_vfs)),
-            PolicyVfsOptions {
-                rules: rules.clone(),
-                default_access: FsAccessLevel::Rw,
-                on_audit: None,
-            },
-        )
-        .unwrap();
-        let policy_vfs: SharedVfs = Arc::new(Mutex::new(Box::new(pvfs)));
-
-        // Also create an unauthorized host file outside the sandbox workspace.
-        let outside_dir = tempfile::tempdir().unwrap();
-        let outside_file = outside_dir.path().join("private.txt");
-        fs::write(&outside_file, b"host-private").unwrap();
-
-        let mut sb = NativeOsSandbox::new(
-            "/work",
-            "/work",
-            NativeOsConfig {
-                network: false,
-                ..NativeOsConfig::default()
-            },
-        )
-        .unwrap();
-
-        // 1. Reading ro works, writing to ro fails inside AppContainer.
-        let mut req_ro = make_req(r"type ro\locked.txt && (echo hacked> ro\locked.txt)");
-        req_ro.fs_policy = OsFsPolicy {
-            default_access: FsAccessLevel::Rw,
-            rules: rules.clone(),
-        };
-        let res_ro = sb.exec(&policy_vfs, &raw_vfs, req_ro).unwrap();
-        assert_ne!(
-            res_ro.exit_code,
-            0,
-            "write into ro subdir must fail; stdout={:?} stderr={:?}",
-            String::from_utf8_lossy(&res_ro.stdout_bytes),
-            String::from_utf8_lossy(&res_ro.stderr_bytes)
-        );
-        assert!(String::from_utf8_lossy(&res_ro.stdout_bytes).contains("immutable"));
-        assert_eq!(
-            raw_vfs.lock().unwrap().read_file("/work/ro/locked.txt").unwrap(),
-            b"immutable"
-        );
-
-        // 2. Reading an unauthorized host file outside workspace is blocked by AppContainer.
-        let mut req_outside = make_req(&format!("type \"{}\"", outside_file.display()));
-        req_outside.fs_policy = OsFsPolicy {
-            default_access: FsAccessLevel::Rw,
-            rules,
-        };
-        let res_outside = sb.exec(&policy_vfs, &raw_vfs, req_outside).unwrap();
-        assert_ne!(
-            res_outside.exit_code,
-            0,
-            "AppContainer must block reading outside host files; stdout={:?} stderr={:?}",
-            String::from_utf8_lossy(&res_outside.stdout_bytes),
-            String::from_utf8_lossy(&res_outside.stderr_bytes)
-        );
-        assert!(!String::from_utf8_lossy(&res_outside.stdout_bytes).contains("host-private"));
-    }
-
-    #[test]
-    fn windows_appcontainer_kills_process_tree_on_timeout_and_rolls_back_atomic() {
-        let mut mem = MemoryVfs::new();
-        mem.write_file(
-            "/work/state.txt",
-            b"before",
-            WriteFileOptions {
-                recursive: true,
-                mode: None,
-            },
-        )
-        .unwrap();
-        let shared: SharedVfs = Arc::new(Mutex::new(Box::new(mem)));
-
-        let mut sb = NativeOsSandbox::new("/work", "/work", NativeOsConfig::default()).unwrap();
-        let mut req = make_req("echo dirty> state.txt && for /L %i in (1,1,100000000) do @cd .");
-        req.timeout_ms = Some(400);
-        req.atomic = true;
-
-        let out = sb.exec(&shared, &shared, req).unwrap();
-        assert!(
-            out.timed_out,
-            "expected timeout, got exit={} stderr={:?}",
-            out.exit_code,
-            String::from_utf8_lossy(&out.stderr_bytes)
+            detect_native_driver(NativeOsDriverSelector::Auto, None, None),
+            None
         );
         assert_eq!(
-            shared.lock().unwrap().read_file("/work/state.txt").unwrap(),
-            b"before",
-            "atomic rollback must restore state.txt after timeout"
+            detect_native_driver(NativeOsDriverSelector::Bwrap, None, None),
+            None
         );
-    }
-
-    #[test]
-    fn windows_appcontainer_blocks_tcp_network_when_disabled_and_supports_direct_host_dir() {
-        // Bind a real local TCP listener on loopback; AppContainer with `network: false` must fail to connect.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        let direct_ws = tempfile::tempdir().unwrap();
-        fs::write(direct_ws.path().join("seed.txt"), b"direct-host").unwrap();
-
-        let shared: SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
-        let mut sb = NativeOsSandbox::new(
-            "/work",
-            "/work",
-            NativeOsConfig {
-                host_work_dir: Some(direct_ws.path().to_path_buf()),
-                network: false,
-                ..NativeOsConfig::default()
-            },
-        )
-        .unwrap();
-
-        // Direct host_work_dir read/write works without staging mirror.
-        let out_rw = sb
-            .exec(
-                &shared,
-                &shared,
-                make_req("type seed.txt && echo direct-out> created.txt"),
-            )
-            .unwrap();
-        assert_eq!(out_rw.exit_code, 0);
-        assert!(String::from_utf8_lossy(&out_rw.stdout_bytes).contains("direct-host"));
-        assert!(
-            fs::read_to_string(direct_ws.path().join("created.txt"))
-                .unwrap()
-                .contains("direct-out")
+        assert_eq!(
+            detect_native_driver(NativeOsDriverSelector::Seatbelt, None, None),
+            None
         );
 
-        // Outbound TCP connection via inbox `curl.exe` is kernel-blocked when `network: false`.
-        let curl_path = Path::new(r"C:\Windows\System32\curl.exe");
-        if curl_path.exists() {
-            let mut req_net = make_req(&format!(
-                "curl.exe -sS --max-time 2 http://127.0.0.1:{port}/"
-            ));
-            req_net.network_policy = Arc::new(NetworkPolicy {
-                allow_network: false,
-                ..NetworkPolicy::default()
-            });
-            let out_net = sb.exec(&shared, &shared, req_net).unwrap();
-            assert_ne!(
-                out_net.exit_code, 0,
-                "AppContainer with network=false must block TCP connect to 127.0.0.1:{port}"
+        let err = NativeOsSandbox::new("/work", "/work", NativeOsConfig::default())
+            .err()
+            .expect("Windows native backend must report unavailable");
+        assert_eq!(err.kind, OsErrorKind::Unavailable);
+        assert_eq!(err.code, "OS_SANDBOX_UNAVAILABLE");
+
+        let cfg = NativeOsConfig::default();
+        assert_eq!(
+            crate::resolve_os_backend(OsSandboxBackendKind::Native, &cfg),
+            None
+        );
+
+        let caps = crate::detect_os_capabilities();
+        assert!(caps.native_driver.is_none());
+        #[cfg(feature = "wasm-os")]
+        {
+            assert_eq!(
+                crate::resolve_os_backend(OsSandboxBackendKind::Auto, &cfg),
+                Some(ResolvedOsBackend::WasmOs)
             );
+            assert_eq!(caps.backends, vec!["wasm-os".to_string()]);
         }
-
-        sb.stop();
-        drop(listener);
     }
 }

@@ -612,7 +612,7 @@ pub fn select_shell_route_with_devices(
 ///   clear `OS_SANDBOX_UNAVAILABLE` error when OS Sandbox is disabled.
 /// - Explicit `#!core` / `# @runtime core` always stays on `ShellRoute::Bash`.
 /// - Heuristic POSIX command matching only runs when `posix_os_available` is `true`
-///   (so Windows `native` AppContainer never intercepts Linux bash scripts).
+///   (i.e. an OS Sandbox backend is enabled and available).
 pub fn select_shell_route(script: &str, posix_os_available: bool) -> ShellRoute {
     select_shell_route_with_devices(script, posix_os_available, &[])
 }

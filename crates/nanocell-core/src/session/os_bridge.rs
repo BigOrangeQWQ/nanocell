@@ -1,9 +1,8 @@
 //! Session-scoped lazy bridge to `nanocell-os` (**Wasm-Linux Backend** and **Native OS Backend**).
 //!
 //! Keeps OS Sandbox initialization completely lazy until the first OS execution or explicit
-//! `boot`/`warmup` control call, enforces POSIX-only auto-routing rules (so Linux workloads
-//! never auto-escalate into Windows `AppContainer`), and isolates blocking OS calls off Tokio
-//! worker threads.
+//! `boot`/`warmup` control call, enforces POSIX auto-routing rules, and isolates blocking OS calls
+//! off Tokio worker threads.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -185,20 +184,10 @@ impl SessionOsManager {
         }
     }
 
-    /// Returns `true` when this session has an enabled POSIX-compatible OS Sandbox backend
-    /// (`wasm-os`, Linux `bwrap`, or macOS `seatbelt`). Returns `false` for Windows `AppContainer`
-    /// so POSIX Bash/JS/Python scripts are never misrouted into `cmd.exe`.
+    /// Returns `true` when this session has an enabled and available OS Sandbox backend
+    /// (`wasm-os`, Linux `bwrap`, or macOS `seatbelt`).
     pub(crate) fn is_posix_available(&self) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        match self.resolved_backend {
-            Some(ResolvedOsBackend::WasmOs) => true,
-            Some(ResolvedOsBackend::Native) => {
-                self.native_driver.is_some_and(NativeOsDriver::is_posix)
-            }
-            None => false,
-        }
+        self.enabled && self.resolved_backend.is_some()
     }
 
     /// Returns the effective Linux distro identifier when `wasm-os` is selected (used to
@@ -566,8 +555,8 @@ pub(crate) fn collect_os_extra_mounts(
     out
 }
 
-/// Strip a leading `#!os` or `# @runtime os` directive line so both POSIX shells and
-/// Windows `cmd.exe` execute the script body cleanly.
+/// Strip a leading `#!os` or `# @runtime os` directive line so the guest shell executes the
+/// script body cleanly.
 pub(crate) fn strip_leading_os_directive(script: &str) -> String {
     if !has_explicit_os_directive(script) {
         return script.to_string();
@@ -579,13 +568,9 @@ pub(crate) fn strip_leading_os_directive(script: &str) -> String {
     }
 }
 
-/// Build an [`OsCommand`] for a shell script and optional positional arguments.
-pub(crate) fn build_os_shell_command(
-    script: String,
-    args: Vec<String>,
-    is_posix: bool,
-) -> OsCommand {
-    if !args.is_empty() && is_posix {
+/// Build an [`OsCommand`] for a POSIX shell script and optional positional arguments.
+pub(crate) fn build_os_shell_command(script: String, args: Vec<String>) -> OsCommand {
+    if !args.is_empty() {
         OsCommand::ShellWithArgs { script, args }
     } else {
         OsCommand::Shell(script)

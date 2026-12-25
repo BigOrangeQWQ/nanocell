@@ -1,8 +1,7 @@
 //! Pure-Rust **OS Sandbox** backends for Nanocell.
 //!
 //! Provides:
-//! - **Native OS Backend** (`native` feature): Linux `bwrap`, macOS `seatbelt`, and zero-driver
-//!   user-mode Windows `AppContainer` + `Job Object`.
+//! - **Native OS Backend** (`native` feature): Linux `bwrap` and macOS `seatbelt`.
 //! - **Wasm-Linux Backend** (`wasm-os` feature): Portable Linux 7.x micro-VM (`unkernel`) running
 //!   directly on Wasmtime 51 with Cranelift guest JIT enabled by default.
 //! - Shared shell routing (`router`), unified cross-platform storage resolution (`paths`), and
@@ -46,8 +45,7 @@ pub fn is_wasm_os_compiled() -> bool {
 ///
 /// - `"wasm-os"`: selects `WasmOs` when the `wasm-os` feature is enabled.
 /// - `"native"`: selects `Native` when a platform native driver is available.
-/// - `"auto"`: prefers `Native` on Unix (falling back to `WasmOs`), and prefers `WasmOs` on
-///   Windows so POSIX/Linux agent scripts remain portable by default.
+/// - `"auto"`: prefers `Native` when available, otherwise falls back to `WasmOs`.
 pub fn resolve_os_backend(
     requested: OsSandboxBackendKind,
     native_cfg: &NativeOsConfig,
@@ -59,15 +57,7 @@ pub fn resolve_os_backend(
         OsSandboxBackendKind::WasmOs => wasm_ok.then_some(ResolvedOsBackend::WasmOs),
         OsSandboxBackendKind::Native => native_ok.then_some(ResolvedOsBackend::Native),
         OsSandboxBackendKind::Auto => {
-            if cfg!(windows) {
-                if wasm_ok {
-                    Some(ResolvedOsBackend::WasmOs)
-                } else if native_ok {
-                    Some(ResolvedOsBackend::Native)
-                } else {
-                    None
-                }
-            } else if native_ok {
+            if native_ok {
                 Some(ResolvedOsBackend::Native)
             } else if wasm_ok {
                 Some(ResolvedOsBackend::WasmOs)

@@ -20,11 +20,11 @@ pub enum OsSandboxBackendKind {
     #[default]
     #[serde(rename = "wasm-os")]
     WasmOs,
-    /// Host-process Native OS Backend (`bwrap` on Linux, `seatbelt` on macOS, `appcontainer` on Windows).
+    /// Native OS Backend (`bwrap` on Linux, `seatbelt` on macOS).
     #[serde(rename = "native")]
     Native,
-    /// Automatic selection: prefers `native` on Linux/macOS (falling back to `wasm-os`),
-    /// and prefers `wasm-os` on Windows so POSIX/Linux workloads remain portable.
+    /// Automatic selection: prefers `native` when a host driver is available, falling back to
+    /// `wasm-os`.
     #[serde(rename = "auto")]
     Auto,
 }
@@ -65,8 +65,6 @@ pub enum NativeOsDriver {
     Bwrap,
     /// macOS Seatbelt (`/usr/bin/sandbox-exec`) deny-by-default SBPL profile.
     Seatbelt,
-    /// Windows user-mode `AppContainer` + `Job Object` + NTFS ACL isolation (zero kernel driver).
-    AppContainer,
 }
 
 impl NativeOsDriver {
@@ -74,14 +72,7 @@ impl NativeOsDriver {
         match self {
             Self::Bwrap => "bwrap",
             Self::Seatbelt => "seatbelt",
-            Self::AppContainer => "appcontainer",
         }
-    }
-
-    /// Returns `true` when this native driver runs a POSIX shell environment suitable for
-    /// automatic escalation from Core Sandbox Bash/QuickJS/Monty workloads.
-    pub fn is_posix(self) -> bool {
-        matches!(self, Self::Bwrap | Self::Seatbelt)
     }
 }
 
@@ -93,7 +84,6 @@ pub enum NativeOsDriverSelector {
     Auto,
     Bwrap,
     Seatbelt,
-    AppContainer,
 }
 
 /// Persistent overlay disk setting for the Wasm-Linux (`wasm-os`) backend.
@@ -186,11 +176,11 @@ impl Default for WasmOsConfig {
     }
 }
 
-/// Configuration for the host-process Native OS Backend (`bwrap` / `seatbelt` / Windows `AppContainer`).
+/// Configuration for the Native OS Backend (`bwrap` / `seatbelt`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeOsConfig {
-    /// Driver selection (`"auto"`, `"bwrap"`, `"seatbelt"`, or `"appcontainer"`). Default: `"auto"`.
+    /// Driver selection (`"auto"`, `"bwrap"`, or `"seatbelt"`). Default: `"auto"`.
     #[serde(default)]
     pub driver: NativeOsDriverSelector,
     /// Optional direct host directory to bind instead of staging VFS into a private temp mirror.
@@ -214,12 +204,6 @@ pub struct NativeOsConfig {
     /// Override path to the `sandbox-exec` binary on macOS (default `"/usr/bin/sandbox-exec"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seatbelt_binary: Option<PathBuf>,
-    /// Maximum active child processes inside the sandbox Job Object on Windows (default `64`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_processes: Option<u32>,
-    /// Optional aggregate memory limit in bytes for the sandbox Job Object on Windows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_limit_bytes: Option<usize>,
 }
 
 impl Default for NativeOsConfig {
@@ -233,8 +217,6 @@ impl Default for NativeOsConfig {
             deny_paths: Vec::new(),
             bwrap_binary: None,
             seatbelt_binary: None,
-            max_processes: None,
-            memory_limit_bytes: None,
         }
     }
 }
@@ -261,7 +243,7 @@ pub struct OsSandboxConfig {
     /// Wasm-Linux (`unkernel`) backend options.
     #[serde(default)]
     pub wasm_os: WasmOsConfig,
-    /// Native OS (`bwrap` / `seatbelt` / Windows `AppContainer`) backend options.
+    /// Native OS (`bwrap` / `seatbelt`) backend options.
     #[serde(default)]
     pub native: NativeOsConfig,
 }
@@ -356,8 +338,7 @@ impl Default for OsFsPolicy {
 /// Command input for an OS Sandbox execution.
 #[derive(Debug, Clone)]
 pub enum OsCommand {
-    /// Raw shell script string (executed via `/bin/bash -c` or `/bin/sh -c` on POSIX,
-    /// or `cmd.exe /d /s /c` on Windows).
+    /// Raw shell script string (executed via `/bin/bash -c` or `/bin/sh -c`).
     Shell(String),
     /// Raw shell script string together with POSIX positional arguments (`$1`, `$2`, ...).
     ShellWithArgs { script: String, args: Vec<String> },

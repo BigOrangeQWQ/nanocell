@@ -1647,8 +1647,7 @@ impl NanocellSession {
         match req.runtime {
             ExecRuntime::Os => {
                 let script = strip_leading_os_directive(&req.code);
-                let command =
-                    build_os_shell_command(script, req.args, self.is_posix_os_available());
+                let command = build_os_shell_command(script, req.args);
                 let res = self
                     .exec_in_os(OsExecContext {
                         command,
@@ -1965,7 +1964,7 @@ impl NanocellSession {
                         == ShellRoute::Os
                 {
                     let script = strip_leading_os_directive(&req.code);
-                    let command = build_os_shell_command(script, req.args, posix_os);
+                    let command = build_os_shell_command(script, req.args);
                     let res = self
                         .exec_in_os(OsExecContext {
                             command,
@@ -2125,7 +2124,7 @@ impl NanocellSession {
                         }
                     && let Some((code_os, args_os, cwd_os, env_os, stdin_os)) = os_backup
                 {
-                    let command = build_os_shell_command(code_os, args_os, true);
+                    let command = build_os_shell_command(code_os, args_os);
                     let shared = OsExecShared {
                         cwd: cwd_os,
                         env: env_os,

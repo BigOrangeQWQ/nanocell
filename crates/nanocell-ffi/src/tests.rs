@@ -246,6 +246,11 @@ fn c_abi_v4_capabilities_errors_full_vfs_and_ptc_reentrancy() {
     assert_eq!(caps["witPtc"], true);
     assert!(caps["osSandbox"].is_object());
     assert!(caps["osSandbox"]["backends"].is_array());
+    #[cfg(windows)]
+    {
+        assert_eq!(caps["osSandbox"]["backends"], serde_json::json!(["wasm-os"]));
+        assert!(caps["osSandbox"]["nativeDriver"].is_null());
+    }
     assert_eq!(caps["hostMounts"], true);
     assert_eq!(caps["overlayCow"], true);
     assert_eq!(caps["snapshots"], true);
@@ -2218,7 +2223,7 @@ fn c_abi_v4_os_control_disabled_native_and_live_wasm_os() {
 
         nanocell_session_destroy(disabled_sess);
 
-        // 2. Windows Native OS Backend (`AppContainer`) over C-ABI v4.
+        // 2. Windows Native OS Backend unavailability and `auto` -> `wasm-os` fallback over C-ABI v4.
         #[cfg(windows)]
         {
             let native_cfg = br#"{"os":{"enabled":true,"backend":"native"}}"#;
@@ -2233,14 +2238,26 @@ fn c_abi_v4_os_control_disabled_native_and_live_wasm_os() {
                 0,
                 &mut err,
             ));
+            assert!(err.ptr.is_null());
             assert_eq!(st0["enabled"], true);
-            assert_eq!(st0["available"], true);
-            assert_eq!(st0["backend"], "native");
-            assert_eq!(st0["driver"], "appcontainer");
+            assert_eq!(st0["available"], false);
+            assert!(st0.get("backend").is_none());
+            assert!(st0.get("driver").is_none());
             assert_eq!(st0["booted"], false);
 
-            let exec_req =
-                br#"{"code":"echo ffi-appcontainer-ok","runtime":"os","timeoutMs":15000}"#;
+            let boot_req = br#"{"action":"boot"}"#;
+            let boot_buf = nanocell_session_os_control(
+                native_sess,
+                boot_req.as_ptr(),
+                boot_req.len(),
+                &mut err,
+            );
+            assert!(boot_buf.ptr.is_null());
+            let boot_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            assert_eq!(boot_err["code"], "OS_SANDBOX_UNAVAILABLE");
+            assert_eq!(boot_err["kind"], "not_supported");
+
+            let exec_req = br#"{"code":"echo native-unavail","runtime":"os","timeoutMs":15000}"#;
             let mut out = NanocellExecOutput::empty();
             assert_eq!(
                 nanocell_session_exec(
@@ -2256,14 +2273,34 @@ fn c_abi_v4_os_control_disabled_native_and_live_wasm_os() {
                     &mut out,
                     &mut err
                 ),
-                NANOCELL_OK
+                NANOCELL_ERR_NOT_SUPPORTED
             );
-            let meta = parse_buf_json(std::mem::replace(&mut out.meta_json, NanocellBuffer::empty()));
-            assert_eq!(meta["runtime"], "os");
-            assert_eq!(meta["exitCode"], 0);
-            let stdout = str_from_raw(out.stdout_bytes.ptr, out.stdout_bytes.len).unwrap();
-            assert!(stdout.contains("ffi-appcontainer-ok"), "stdout={stdout}");
+            let exec_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            assert_eq!(exec_err["code"], "OS_SANDBOX_UNAVAILABLE");
             nanocell_exec_output_free(out);
+
+            let directive_req =
+                br##"{"code":"#!os\necho native-directive","runtime":"auto","timeoutMs":15000}"##;
+            let mut directive_out = NanocellExecOutput::empty();
+            assert_eq!(
+                nanocell_session_exec(
+                    rt,
+                    native_sess,
+                    directive_req.as_ptr(),
+                    directive_req.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut directive_out,
+                    &mut err
+                ),
+                NANOCELL_ERR_NOT_SUPPORTED
+            );
+            let dir_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            assert_eq!(dir_err["code"], "OS_SANDBOX_UNAVAILABLE");
+            nanocell_exec_output_free(directive_out);
 
             let stop_req = br#"{"action":"stop"}"#;
             let st_stop = parse_buf_json(nanocell_session_os_control(
@@ -2272,8 +2309,30 @@ fn c_abi_v4_os_control_disabled_native_and_live_wasm_os() {
                 stop_req.len(),
                 &mut err,
             ));
+            assert!(err.ptr.is_null());
             assert_eq!(st_stop["booted"], false);
+            assert_eq!(st_stop["available"], false);
             nanocell_session_destroy(native_sess);
+
+            // `backend: "auto"` falls back to `wasm-os` on Windows.
+            let auto_cfg = br#"{"os":{"enabled":true,"backend":"auto"}}"#;
+            let auto_sess =
+                nanocell_session_create(rt, auto_cfg.as_ptr(), auto_cfg.len(), &mut err);
+            assert!(!auto_sess.is_null());
+            nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            let st_auto = parse_buf_json(nanocell_session_os_control(
+                auto_sess,
+                std::ptr::null(),
+                0,
+                &mut err,
+            ));
+            assert!(err.ptr.is_null());
+            assert_eq!(st_auto["enabled"], true);
+            assert_eq!(st_auto["available"], true);
+            assert_eq!(st_auto["backend"], "wasm-os");
+            assert!(st_auto.get("driver").is_none());
+            assert_eq!(st_auto["booted"], false);
+            nanocell_session_destroy(auto_sess);
         }
 
         // 3. Live Wasm-Linux (`wasm-os` + Cranelift JIT) over C-ABI v4 when local unkernel.wasm exists.

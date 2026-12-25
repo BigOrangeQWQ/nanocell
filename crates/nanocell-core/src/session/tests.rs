@@ -1833,7 +1833,7 @@ fn session_os_disabled_by_default_and_returns_structured_unavailable_error() {
 
 #[cfg(windows)]
 #[test]
-fn session_windows_native_appcontainer_runs_explicit_os_without_hijacking_posix_auto() {
+fn session_windows_native_reports_unavailable_and_auto_selects_wasm_os() {
     let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
     let session = rt
         .create_session(SessionConfig {
@@ -1846,71 +1846,99 @@ fn session_windows_native_appcontainer_runs_explicit_os_without_hijacking_posix_
         })
         .unwrap();
 
-    // Strictly lazy on startup and reports AppContainer driver.
+    // Native OS Backend is unavailable on Windows -> status reports enabled=true, available=false.
     let st0 = session.os_status();
     assert!(st0.enabled);
-    assert!(st0.available);
-    assert_eq!(st0.backend, Some(nanocell_os::ResolvedOsBackend::Native));
-    assert_eq!(st0.driver, Some(nanocell_os::NativeOsDriver::AppContainer));
+    assert!(!st0.available);
+    assert_eq!(st0.backend, None);
+    assert_eq!(st0.driver, None);
     assert!(!st0.booted);
 
-    // Virtual `/usr/bin` must not advertise Linux distro commands for Windows AppContainer.
+    // Virtual `/usr/bin` must not advertise Linux distro commands when `wasm-os` is not active.
     assert!(!session.list_commands().iter().any(|c| c == "apt-get"));
 
-    // Seed via Core VFS, read + write inside Windows AppContainer, read back from Core.
-    session
-        .vfs_write_file("/work/from_core.txt", b"core-data", true)
-        .unwrap();
+    // `boot` and `warmup` return OS_SANDBOX_UNAVAILABLE; `stop` is an idempotent no-op.
+    let boot_err = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Boot,
+        })
+        .unwrap_err();
+    assert_eq!(boot_err.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(boot_err.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
 
-    let res = rt
-        .block_on(session.exec(
-            SessionExecRequest {
-                code: "type from_core.txt && echo native-written> from_native.txt".to_string(),
-                runtime: ExecRuntime::Os,
-                timeout_ms: Some(15_000),
-                ..SessionExecRequest::default()
-            },
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-    assert_eq!(res.runtime, "os");
-    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
-    assert!(res.stdout.contains("core-data"), "stdout: {}", res.stdout);
-    assert!(res.escalated_from.is_none());
-    assert!(session.os_status().booted);
-
-    let synced = session.vfs_read_file("/work/from_native.txt").unwrap();
-    assert!(
-        String::from_utf8_lossy(&synced).contains("native-written"),
-        "synced={:?}",
-        String::from_utf8_lossy(&synced)
-    );
-
-    // Explicit `#!os` directive strips the directive line and executes cleanly in AppContainer.
-    let directive_res = rt
-        .block_on(session.exec(
-            SessionExecRequest {
-                code: "#!os\necho directive-ok".to_string(),
-                runtime: ExecRuntime::Auto,
-                timeout_ms: Some(15_000),
-                ..SessionExecRequest::default()
-            },
-            Vec::new(),
-            None,
-        ))
-        .unwrap();
-    assert_eq!(directive_res.runtime, "os");
-    assert_eq!(directive_res.exit_code, 0, "stderr: {}", directive_res.stderr);
-    assert!(directive_res.stdout.contains("directive-ok"));
-
-    // `stop` tears down AppContainer resources cleanly.
     let after_stop = session
         .os_control(nanocell_os::OsControlRequest {
             action: nanocell_os::OsControlAction::Stop,
         })
         .unwrap();
     assert!(!after_stop.booted);
+    assert!(!after_stop.available);
+
+    // Explicit `runtime: "os"` and `#!os` both return OS_SANDBOX_UNAVAILABLE.
+    let err_os = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "echo hello".to_string(),
+                runtime: ExecRuntime::Os,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err_os.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err_os.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    let err_directive = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "#!os\necho directive".to_string(),
+                runtime: ExecRuntime::Auto,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err_directive.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err_directive.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    // Non-OS Core Sandbox execution continues normally without failing on unavailable native OS.
+    let core_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "console.log(1 + 2);".to_string(),
+                runtime: ExecRuntime::Js,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(core_res.runtime, "js");
+    assert_eq!(core_res.exit_code, 0);
+    assert_eq!(core_res.stdout.trim(), "3");
+
+    // `backend: "auto"` falls back cleanly to `wasm-os` on Windows while remaining strictly lazy.
+    let auto_session = rt
+        .create_session(SessionConfig {
+            os: Some(nanocell_os::OsSandboxConfig {
+                enabled: true,
+                backend: nanocell_os::OsSandboxBackendKind::Auto,
+                ..nanocell_os::OsSandboxConfig::default()
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+    let st_auto = auto_session.os_status();
+    assert!(st_auto.enabled);
+    assert!(st_auto.available);
+    assert_eq!(
+        st_auto.backend,
+        Some(nanocell_os::ResolvedOsBackend::WasmOs)
+    );
+    assert_eq!(st_auto.driver, None);
+    assert!(!st_auto.booted);
 }
 
 #[test]

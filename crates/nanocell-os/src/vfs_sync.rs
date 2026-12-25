@@ -858,8 +858,8 @@ pub(crate) fn remove_dir_with_retries(dir: &Path) {
     }
 }
 
-/// Canonicalize `path` while stripping the Windows `\\?\` extended verbatim prefix so child
-/// processes like `cmd.exe` and `bwrap`/`sandbox-exec` receive standard paths.
+/// Canonicalize `path` while stripping the Windows `\\?\` extended verbatim prefix so host tools
+/// and sandbox runners receive standard paths.
 pub(crate) fn canonicalize_clean(path: &Path) -> PathBuf {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
