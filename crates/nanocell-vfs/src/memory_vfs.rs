@@ -263,7 +263,13 @@ impl ChunkedBytes {
             self.chunks.push(Arc::new(Vec::new()));
         }
 
-        for cidx in start_chunk..=end_chunk {
+        for (cidx, slot) in self
+            .chunks
+            .iter_mut()
+            .enumerate()
+            .take(end_chunk + 1)
+            .skip(start_chunk)
+        {
             let chunk_base = cidx * MEM_CHUNK_SIZE;
             let target_len = (new_len - chunk_base).min(MEM_CHUNK_SIZE);
             let w_start = off.saturating_sub(chunk_base);
@@ -272,15 +278,26 @@ impl ChunkedBytes {
             let copy_len = w_end - w_start;
 
             if w_start == 0 && w_end == target_len {
-                // Full-chunk overwrite: replace directly without copying previous chunk bytes.
-                let mut fresh = Vec::new();
-                fresh
-                    .try_reserve_exact(copy_len)
-                    .map_err(|_| err_mem_oom(path, syscall))?;
-                fresh.extend_from_slice(&data[src_start..src_start + copy_len]);
-                self.chunks[cidx] = Arc::new(fresh);
+                // Full-chunk overwrite: reuse existing Vec allocation when uniquely owned,
+                // otherwise allocate a fresh chunk without copying previous chunk bytes.
+                let src = &data[src_start..src_start + copy_len];
+                if let Some(buf) = Arc::get_mut(slot) {
+                    if copy_len > buf.capacity() {
+                        buf.try_reserve(copy_len - buf.len())
+                            .map_err(|_| err_mem_oom(path, syscall))?;
+                    }
+                    buf.clear();
+                    buf.extend_from_slice(src);
+                } else {
+                    let mut fresh = Vec::new();
+                    fresh
+                        .try_reserve_exact(copy_len)
+                        .map_err(|_| err_mem_oom(path, syscall))?;
+                    fresh.extend_from_slice(src);
+                    *slot = Arc::new(fresh);
+                }
             } else {
-                let buf = make_chunk_mut_fallible(&mut self.chunks[cidx], target_len, path, syscall)?;
+                let buf = make_chunk_mut_fallible(slot, target_len, path, syscall)?;
                 if buf.len() < target_len {
                     buf.resize(target_len, 0);
                 }
@@ -1797,12 +1814,11 @@ impl Vfs for MemoryVfs {
                 format!("snapshot not found: {from_snapshot_id}"),
             ));
         }
-        let current_tree;
-        if to_snapshot_id.is_none() {
-            current_tree = Some(self.capture_tree());
+        let current_tree = if to_snapshot_id.is_none() {
+            Some(self.capture_tree())
         } else {
-            current_tree = None;
-        }
+            None
+        };
         let from_tree = &self.snapshots[from_snapshot_id].tree;
         let to_tree = match to_snapshot_id {
             Some(id) => &self
@@ -1852,6 +1868,14 @@ impl Vfs for MemoryVfs {
         self.has_symlinks
     }
 
+    fn may_have_any_symlinks(&self) -> bool {
+        self.has_symlinks
+    }
+
+    fn is_symlink_confined_to_prefix(&self, _norm_prefix: &str) -> bool {
+        !self.has_symlinks
+    }
+
     fn supports_inode(&self) -> bool {
         true
     }
@@ -1895,6 +1919,13 @@ impl Vfs for MemoryVfs {
         Ok(node.to_stat())
     }
 
+    fn stat_inode_shared(&self, ino: i64) -> VfsResult<Option<VfsStat>> {
+        let node = self.state.nodes.get(&ino).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
+        })?;
+        Ok(Some(node.to_stat()))
+    }
+
     fn read_inode_at_into(&mut self, ino: i64, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
         let node = self.state.nodes.get(&ino).ok_or_else(|| {
             VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
@@ -1909,6 +1940,98 @@ impl Vfs for MemoryVfs {
             return Ok(0);
         };
         Ok(node.data.read_at_into(off, dst))
+    }
+
+    fn read_inode_at_into_shared(
+        &self,
+        ino: i64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        let node = self.state.nodes.get(&ino).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
+        })?;
+        if node.file_type == FileType::Dir {
+            return Err(VfsError::new(
+                VfsErrorCode::Eisdir,
+                "illegal operation on a directory",
+            ));
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(Some(0));
+        };
+        Ok(Some(node.data.read_at_into(off, dst)))
+    }
+
+    fn stat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        let ino = self.resolve_ino_only(path, true, 0)?;
+        Ok(Some(self.state.nodes[&ino].to_stat()))
+    }
+
+    fn lstat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+        let ino = self.resolve_ino_only(path, false, 0)?;
+        Ok(Some(self.state.nodes[&ino].to_stat()))
+    }
+
+    fn exists_shared(&self, path: &str) -> Option<bool> {
+        Some(self.resolve_ino_only(path, true, 0).is_ok())
+    }
+
+    fn readdir_shared(&self, path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        let ino = self.resolve_ino_only(path, true, 0)?;
+        let node = self.state.nodes.get(&ino).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
+        })?;
+        if node.file_type != FileType::Dir {
+            return Err(VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(path));
+        }
+        let mut out = Vec::with_capacity(node.children.len());
+        for (name, &child_ino) in &node.children {
+            if let Some(child) = self.state.nodes.get(&child_ino) {
+                out.push(VfsDirent {
+                    name: name.clone(),
+                    file_type: child.file_type,
+                    ino: child_ino,
+                });
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn readlink_shared(&self, path: &str) -> VfsResult<Option<String>> {
+        let ino = self.resolve_ino_only(path, false, 0)?;
+        let node = &self.state.nodes[&ino];
+        if node.file_type != FileType::Symlink {
+            return Err(
+                VfsError::new(VfsErrorCode::Einval, "invalid argument (not a symlink)")
+                    .with_path(path)
+                    .with_syscall("readlink"),
+            );
+        }
+        Ok(Some(node.target.clone().unwrap_or_default()))
+    }
+
+    fn read_at_into_shared(
+        &self,
+        path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        let ino = self.resolve_ino_only(path, true, 0)?;
+        self.read_inode_at_into_shared(ino, offset, dst)
+    }
+
+    fn read_file_shared(&self, path: &str) -> VfsResult<Option<Vec<u8>>> {
+        let ino = self.resolve_ino_only(path, true, 0)?;
+        let node = &self.state.nodes[&ino];
+        if node.file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_path(path)
+                    .with_syscall("readFile"),
+            );
+        }
+        Ok(Some(node.data.to_vec()))
     }
 
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {

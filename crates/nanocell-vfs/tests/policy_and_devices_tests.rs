@@ -135,9 +135,9 @@ fn policy_vfs_blocks_symlink_and_hardlink_escapes() {
         .into_iter()
         .map(|d| d.name)
         .collect();
-    assert!(!root_names.contains(&"secrets".to_string()));
-    assert!(root_names.contains(&"public".to_string()));
-    assert!(root_names.contains(&"readonly".to_string()));
+    assert!(!root_names.iter().any(|i| i == "secrets"));
+    assert!(root_names.iter().any(|i| i == "public"));
+    assert!(root_names.iter().any(|i| i == "readonly"));
 
     // Read-only inode write is rejected with EROFS
     let ro_ino = policy.open_inode("/readonly/config.json", true).unwrap();
@@ -167,7 +167,7 @@ fn devfs_1_registers_standard_devices_and_virtual_directories() {
     for expected in [
         "fd", "full", "null", "random", "stderr", "stdin", "stdout", "tty", "urandom", "zero",
     ] {
-        assert!(names.contains(&expected.to_string()), "missing /dev/{expected}");
+        assert!(names.iter().any(|i| i == expected), "missing /dev/{expected}");
     }
 
     let fd_names: Vec<String> = devfs
@@ -315,8 +315,8 @@ fn devfs_4_child_overlay_isolates_per_child_fd_devices() {
         .into_iter()
         .map(|e| e.name)
         .collect();
-    assert!(child_fds.contains(&"63".to_string()));
-    assert!(!parent_fds.contains(&"63".to_string()));
+    assert!(child_fds.iter().any(|i| i == "63"));
+    assert!(!parent_fds.iter().any(|i| i == "63"));
 
     let mut custom = VirtualDeviceRegistry::new();
     custom
@@ -395,8 +395,8 @@ fn policy_vfs_list_level_allows_metadata_but_blocks_content_reads_and_writes() {
         .into_iter()
         .map(|e| e.name)
         .collect();
-    assert!(names.contains(&"secret.txt".to_string()));
-    assert!(names.contains(&"approved".to_string()));
+    assert!(names.iter().any(|i| i == "secret.txt"));
+    assert!(names.iter().any(|i| i == "approved"));
     let st = policy.stat("/host/docs/secret.txt").unwrap();
     assert_eq!(st.size, 11);
 
