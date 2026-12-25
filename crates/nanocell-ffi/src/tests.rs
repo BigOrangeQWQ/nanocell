@@ -233,13 +233,24 @@ fn parse_buf_json(buf: NanocellBuffer) -> serde_json::Value {
 }
 
 #[test]
-fn c_abi_v3_capabilities_errors_full_vfs_and_ptc_reentrancy() {
-    assert_eq!(nanocell_ffi_abi_version(), 3);
+fn c_abi_v4_capabilities_errors_full_vfs_and_ptc_reentrancy() {
+    assert_eq!(nanocell_ffi_abi_version(), 4);
     let caps = parse_buf_json(nanocell_ffi_capabilities_json());
-    assert_eq!(caps["abiVersion"], 3);
-    assert_eq!(caps["runtimes"], serde_json::json!(["ts", "js", "py", "bash"]));
+    assert_eq!(caps["abiVersion"], 4);
+    assert_eq!(
+        caps["runtimes"],
+        serde_json::json!(["ts", "js", "py", "bash", "os"])
+    );
     assert!(caps.get("l3Available").is_none());
     assert!(caps.get("tiers").is_none());
+    assert_eq!(caps["witPtc"], true);
+    assert!(caps["osSandbox"].is_object());
+    assert!(caps["osSandbox"]["backends"].is_array());
+    #[cfg(windows)]
+    {
+        assert_eq!(caps["osSandbox"]["backends"], serde_json::json!(["wasm-os"]));
+        assert!(caps["osSandbox"]["nativeDriver"].is_null());
+    }
     assert_eq!(caps["hostMounts"], true);
     assert_eq!(caps["overlayCow"], true);
     assert_eq!(caps["snapshots"], true);
@@ -1765,7 +1776,7 @@ fn c_abi_v3_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
 }
 
 #[test]
-fn c_abi_v3_runtime_validation_audit_schema_and_streaming_escalation_hint() {
+fn c_abi_v4_runtime_validation_audit_schema_and_streaming_escalation_hint() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../dist/toolbox-wasm/base");
     if !wasm_dir.join("brush.wasm").exists() {
@@ -1773,10 +1784,13 @@ fn c_abi_v3_runtime_validation_audit_schema_and_streaming_escalation_hint() {
     }
 
     unsafe {
-        assert_eq!(nanocell_ffi_abi_version(), 3);
+        assert_eq!(nanocell_ffi_abi_version(), 4);
         let caps = parse_buf_json(nanocell_ffi_capabilities_json());
-        assert_eq!(caps["abiVersion"], 3);
-        assert_eq!(caps["runtimes"], serde_json::json!(["ts", "js", "py", "bash"]));
+        assert_eq!(caps["abiVersion"], 4);
+        assert_eq!(
+            caps["runtimes"],
+            serde_json::json!(["ts", "js", "py", "bash", "os"])
+        );
         assert!(caps.get("tiers").is_none());
         assert!(caps.get("l3Available").is_none());
 
@@ -1794,10 +1808,10 @@ fn c_abi_v3_runtime_validation_audit_schema_and_streaming_escalation_hint() {
             NANOCELL_OK
         );
 
-        // 1. Legacy `"tier"` field is strictly rejected (deny_unknown_fields), as are invalid runtimes.
+        // 1. Legacy `"tier"` field and unknown runtimes are strictly rejected (`INVALID_ARG`).
         for bad_req in [
             r#"{"code":"return 1","tier":"ts"}"#,
-            r#"{"code":"echo hi","runtime":"os"}"#,
+            r#"{"code":"echo hi","runtime":"unknown"}"#,
             r#"{"code":"echo hi","runtime":""}"#,
         ] {
             let mut out = NanocellExecOutput::empty();
@@ -1819,6 +1833,33 @@ fn c_abi_v3_runtime_validation_audit_schema_and_streaming_escalation_hint() {
                 "expected INVALID_ARG for {bad_req}"
             );
             nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            nanocell_exec_output_free(out);
+        }
+
+        // Requesting `runtime: "os"` while OS Sandbox is disabled returns `NOT_SUPPORTED`
+        // with structured error code `OS_SANDBOX_UNAVAILABLE`.
+        {
+            let os_req = br#"{"code":"echo hi","runtime":"os"}"#;
+            let mut out = NanocellExecOutput::empty();
+            assert_eq!(
+                nanocell_session_exec(
+                    rt,
+                    sess,
+                    os_req.as_ptr(),
+                    os_req.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut out,
+                    &mut err
+                ),
+                NANOCELL_ERR_NOT_SUPPORTED
+            );
+            let err_json = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            assert_eq!(err_json["code"], "OS_SANDBOX_UNAVAILABLE");
+            assert_eq!(err_json["kind"], "not_supported");
             nanocell_exec_output_free(out);
         }
 
@@ -1938,6 +1979,480 @@ fn c_abi_v3_runtime_validation_audit_schema_and_streaming_escalation_hint() {
         }
 
         nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn c_abi_v4_runtime_stats_session_env_ptc_inspect_and_wit_ptc_validation() {
+    unsafe {
+        let mut err = NanocellBuffer::empty();
+        let rt_cfg = br#"{"totalMemoryLimitBytes":134217728}"#;
+        let rt = nanocell_runtime_create(rt_cfg.as_ptr(), rt_cfg.len(), &mut err);
+        assert!(!rt.is_null());
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        // 1. `nanocell_runtime_stats` reports configured elastic pool and derived per-store cap.
+        let stats = parse_buf_json(nanocell_runtime_stats(rt, &mut err));
+        assert!(err.ptr.is_null());
+        assert_eq!(stats["totalMemoryLimitBytes"], 134_217_728);
+        assert_eq!(stats["defaultMemoryLimitBytes"], 134_217_728);
+        assert_eq!(stats["memoryUsedBytes"], 0);
+
+        // Null runtime returns structured `INVALID_ARG`.
+        let bad_stats = nanocell_runtime_stats(std::ptr::null(), &mut err);
+        assert!(bad_stats.ptr.is_null());
+        let bad_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(bad_err["kind"], "invalid_arg");
+
+        // 2. `SessionConfig.env` + `timezone` propagate to executions and respect per-exec overrides.
+        let sess_cfg = br#"{"timezone":"Asia/Shanghai","env":{"APP_ENV":"ffi-v4","SHARED":"base"}}"#;
+        let sess = nanocell_session_create(rt, sess_cfg.as_ptr(), sess_cfg.len(), &mut err);
+        assert!(!sess.is_null());
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        let js_req = br#"{"code":"return [env.APP_ENV, env.SHARED, env.TZ];","runtime":"js","env":{"SHARED":"override"}}"#;
+        let mut js_out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                js_req.as_ptr(),
+                js_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut js_out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let js_meta = parse_buf_json(std::mem::replace(
+            &mut js_out.meta_json,
+            NanocellBuffer::empty(),
+        ));
+        assert_eq!(
+            js_meta["valueJson"],
+            r#"["ffi-v4","override","Asia/Shanghai"]"#
+        );
+        nanocell_exec_output_free(js_out);
+
+        // 3. `ptc_inspect`: `renderAll` with `full: true`, `search`/`renderSearch` with
+        //    `includePreset: false`, and `searchToolSchema` (`strict: true`).
+        let mut tools = vec![serde_json::json!({
+            "name": "read_ticket",
+            "namespace": "preset_ns",
+            "description": "Read a preset support ticket",
+            "preset": true
+        })];
+        for i in 0..20 {
+            tools.push(serde_json::json!({
+                "name": format!("item_{i:02}"),
+                "namespace": format!("ns_{}", i % 5),
+                "description": format!("Dynamic item {i}")
+            }));
+        }
+        let set_req = serde_json::json!({ "mode": "replace", "tools": tools }).to_string();
+        assert_eq!(
+            nanocell_session_ptc_set_tools(sess, set_req.as_ptr(), set_req.len(), &mut err),
+            NANOCELL_OK
+        );
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        let compact_req = br#"{"action":"renderAll","language":"ts","full":false}"#;
+        let compact_buf =
+            nanocell_session_ptc_inspect(sess, compact_req.as_ptr(), compact_req.len(), &mut err);
+        let compact = str_from_raw(compact_buf.ptr, compact_buf.len)
+            .unwrap()
+            .to_string();
+        nanocell_buffer_free(compact_buf);
+
+        let full_req = br#"{"action":"renderAll","language":"ts","full":true}"#;
+        let full_buf =
+            nanocell_session_ptc_inspect(sess, full_req.as_ptr(), full_req.len(), &mut err);
+        let full = str_from_raw(full_buf.ptr, full_buf.len)
+            .unwrap()
+            .to_string();
+        nanocell_buffer_free(full_buf);
+        assert!(full.len() > compact.len());
+        assert!(full.contains("item_19"));
+
+        let search_excl_req =
+            br#"{"action":"search","query":"ticket","includePreset":false}"#;
+        let hits_excl = parse_buf_json(nanocell_session_ptc_inspect(
+            sess,
+            search_excl_req.as_ptr(),
+            search_excl_req.len(),
+            &mut err,
+        ));
+        assert!(hits_excl.as_array().unwrap().is_empty());
+
+        let search_incl_req =
+            br#"{"action":"search","query":"ticket","includePreset":true}"#;
+        let hits_incl = parse_buf_json(nanocell_session_ptc_inspect(
+            sess,
+            search_incl_req.as_ptr(),
+            search_incl_req.len(),
+            &mut err,
+        ));
+        assert!(
+            hits_incl
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["tool_name"] == "read_ticket")
+        );
+
+        let schema_req = br#"{"action":"searchToolSchema","strict":true}"#;
+        let search_schema = parse_buf_json(nanocell_session_ptc_inspect(
+            sess,
+            schema_req.as_ptr(),
+            schema_req.len(),
+            &mut err,
+        ));
+        assert_eq!(search_schema["name"], "search_tool");
+
+        // 4. WIT PTC registration validates empty inputs and invalid bytes cleanly, and
+        //    `ptc_remove_tools` accepts `witComponents` / `witNamespaces` / `clearAll`.
+        let empty_file = nanocell_session_ptc_register_wasip3_file(
+            sess,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut err,
+        );
+        assert!(empty_file.ptr.is_null());
+        let empty_file_err =
+            parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(empty_file_err["kind"], "invalid_arg");
+
+        let bad_wasm = b"not-a-wasm-component";
+        let bad_bytes = nanocell_session_ptc_register_wasip3_bytes(
+            sess,
+            bad_wasm.as_ptr(),
+            bad_wasm.len(),
+            std::ptr::null(),
+            0,
+            &mut err,
+        );
+        assert!(bad_bytes.ptr.is_null());
+        let bad_bytes_err =
+            parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(bad_bytes_err["kind"], "runtime");
+
+        let rm_wit = br#"{"witComponents":["missing_comp"],"witNamespaces":["missing_ns"]}"#;
+        assert_eq!(
+            nanocell_session_ptc_remove_tools(sess, rm_wit.as_ptr(), rm_wit.len(), &mut err),
+            NANOCELL_OK
+        );
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        // Live WIT PTC registration if optional `typst.wasm` component is available locally.
+        let typst_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dist/toolbox-wasm/typst/typst.wasm");
+        if typst_wasm.is_file() {
+            let path_s = typst_wasm.to_string_lossy();
+            let reg_opts = br#"{"componentName":"typst_ffi_test","namespace":"typst_ffi"}"#;
+            let reg_json = parse_buf_json(nanocell_session_ptc_register_wasip3_file(
+                sess,
+                path_s.as_ptr(),
+                path_s.len(),
+                reg_opts.as_ptr(),
+                reg_opts.len(),
+                &mut err,
+            ));
+            assert!(err.ptr.is_null());
+            assert!(!reg_json["tools"].as_array().unwrap().is_empty());
+            assert!(reg_json["stats"]["wasmBytes"].as_u64().unwrap() > 0);
+
+            let rm_comp = br#"{"witComponents":["typst_ffi_test"]}"#;
+            assert_eq!(
+                nanocell_session_ptc_remove_tools(
+                    sess,
+                    rm_comp.as_ptr(),
+                    rm_comp.len(),
+                    &mut err
+                ),
+                NANOCELL_OK
+            );
+            nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        }
+
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn c_abi_v4_os_control_disabled_native_and_live_wasm_os() {
+    unsafe {
+        let mut err = NanocellBuffer::empty();
+        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+        assert!(!rt.is_null());
+        nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+        // 1. Default session: OS Sandbox disabled -> status ok, stop ok, boot/warmup -> OS_SANDBOX_UNAVAILABLE.
+        let disabled_sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!disabled_sess.is_null());
+
+        let st_default = parse_buf_json(nanocell_session_os_control(
+            disabled_sess,
+            std::ptr::null(),
+            0,
+            &mut err,
+        ));
+        assert!(err.ptr.is_null());
+        assert_eq!(st_default["enabled"], false);
+        assert_eq!(st_default["available"], false);
+        assert_eq!(st_default["booted"], false);
+
+        let boot_req = br#"{"action":"boot"}"#;
+        let boot_buf = nanocell_session_os_control(
+            disabled_sess,
+            boot_req.as_ptr(),
+            boot_req.len(),
+            &mut err,
+        );
+        assert!(boot_buf.ptr.is_null());
+        let boot_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+        assert_eq!(boot_err["code"], "OS_SANDBOX_UNAVAILABLE");
+        assert_eq!(boot_err["kind"], "not_supported");
+
+        nanocell_session_destroy(disabled_sess);
+
+        // 2. Windows Native OS Backend unavailability and `auto` -> `wasm-os` fallback over C-ABI v4.
+        #[cfg(windows)]
+        {
+            let native_cfg = br#"{"os":{"enabled":true,"backend":"native"}}"#;
+            let native_sess =
+                nanocell_session_create(rt, native_cfg.as_ptr(), native_cfg.len(), &mut err);
+            assert!(!native_sess.is_null());
+            nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+
+            let st0 = parse_buf_json(nanocell_session_os_control(
+                native_sess,
+                std::ptr::null(),
+                0,
+                &mut err,
+            ));
+            assert!(err.ptr.is_null());
+            assert_eq!(st0["enabled"], true);
+            assert_eq!(st0["available"], false);
+            assert!(st0.get("backend").is_none());
+            assert!(st0.get("driver").is_none());
+            assert_eq!(st0["booted"], false);
+
+            let boot_req = br#"{"action":"boot"}"#;
+            let boot_buf = nanocell_session_os_control(
+                native_sess,
+                boot_req.as_ptr(),
+                boot_req.len(),
+                &mut err,
+            );
+            assert!(boot_buf.ptr.is_null());
+            let boot_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            assert_eq!(boot_err["code"], "OS_SANDBOX_UNAVAILABLE");
+            assert_eq!(boot_err["kind"], "not_supported");
+
+            let exec_req = br#"{"code":"echo native-unavail","runtime":"os","timeoutMs":15000}"#;
+            let mut out = NanocellExecOutput::empty();
+            assert_eq!(
+                nanocell_session_exec(
+                    rt,
+                    native_sess,
+                    exec_req.as_ptr(),
+                    exec_req.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut out,
+                    &mut err
+                ),
+                NANOCELL_ERR_NOT_SUPPORTED
+            );
+            let exec_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            assert_eq!(exec_err["code"], "OS_SANDBOX_UNAVAILABLE");
+            nanocell_exec_output_free(out);
+
+            let directive_req =
+                br##"{"code":"#!os\necho native-directive","runtime":"auto","timeoutMs":15000}"##;
+            let mut directive_out = NanocellExecOutput::empty();
+            assert_eq!(
+                nanocell_session_exec(
+                    rt,
+                    native_sess,
+                    directive_req.as_ptr(),
+                    directive_req.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut directive_out,
+                    &mut err
+                ),
+                NANOCELL_ERR_NOT_SUPPORTED
+            );
+            let dir_err = parse_buf_json(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            assert_eq!(dir_err["code"], "OS_SANDBOX_UNAVAILABLE");
+            nanocell_exec_output_free(directive_out);
+
+            let stop_req = br#"{"action":"stop"}"#;
+            let st_stop = parse_buf_json(nanocell_session_os_control(
+                native_sess,
+                stop_req.as_ptr(),
+                stop_req.len(),
+                &mut err,
+            ));
+            assert!(err.ptr.is_null());
+            assert_eq!(st_stop["booted"], false);
+            assert_eq!(st_stop["available"], false);
+            nanocell_session_destroy(native_sess);
+
+            // `backend: "auto"` falls back to `wasm-os` on Windows.
+            let auto_cfg = br#"{"os":{"enabled":true,"backend":"auto"}}"#;
+            let auto_sess =
+                nanocell_session_create(rt, auto_cfg.as_ptr(), auto_cfg.len(), &mut err);
+            assert!(!auto_sess.is_null());
+            nanocell_buffer_free(std::mem::replace(&mut err, NanocellBuffer::empty()));
+            let st_auto = parse_buf_json(nanocell_session_os_control(
+                auto_sess,
+                std::ptr::null(),
+                0,
+                &mut err,
+            ));
+            assert!(err.ptr.is_null());
+            assert_eq!(st_auto["enabled"], true);
+            assert_eq!(st_auto["available"], true);
+            assert_eq!(st_auto["backend"], "wasm-os");
+            assert!(st_auto.get("driver").is_none());
+            assert_eq!(st_auto["booted"], false);
+            nanocell_session_destroy(auto_sess);
+        }
+
+        // 3. Live Wasm-Linux (`wasm-os` + Cranelift JIT) over C-ABI v4 when local unkernel.wasm exists.
+        let bundle_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/runtime-wasm-os/node_modules/unkernel/dist/unkernel.wasm");
+        if bundle_path.is_file() {
+            let cache_dir = tempfile::tempdir().unwrap();
+            let os_cfg = serde_json::json!({
+                "os": {
+                    "enabled": true,
+                    "backend": "wasm-os",
+                    "cacheDir": cache_dir.path(),
+                    "wasmOs": {
+                        "distro": "busybox",
+                        "memoryMib": 128,
+                        "cpus": 1,
+                        "jit": true,
+                        "persist": false,
+                        "bundlePath": bundle_path,
+                        "distroCacheDir": cache_dir.path(),
+                        "offline": true,
+                        "network": false
+                    }
+                }
+            })
+            .to_string();
+            let wasm_sess = nanocell_session_create(rt, os_cfg.as_ptr(), os_cfg.len(), &mut err);
+            assert!(!wasm_sess.is_null(), "err={:?}", err.len);
+
+            // Lazy before boot; warmup compiles AOT without booting.
+            let warm_req = br#"{"action":"warmup"}"#;
+            let st_warm = parse_buf_json(nanocell_session_os_control(
+                wasm_sess,
+                warm_req.as_ptr(),
+                warm_req.len(),
+                &mut err,
+            ));
+            assert!(err.ptr.is_null());
+            assert_eq!(st_warm["backend"], "wasm-os");
+            assert_eq!(st_warm["distro"], "busybox");
+            assert_eq!(st_warm["booted"], false);
+
+            // Write via VFS -> execute inside Linux guest via `runtime: "os"` -> read back via VFS.
+            let path = b"/work/ffi_in.txt";
+            let body = b"from-ffi-v4";
+            assert_eq!(
+                nanocell_session_vfs_write(
+                    wasm_sess,
+                    path.as_ptr(),
+                    path.len(),
+                    body.as_ptr(),
+                    body.len(),
+                    0,
+                    NANOCELL_VFS_FLAG_RECURSIVE,
+                    &mut err
+                ),
+                NANOCELL_OK
+            );
+
+            let exec_req = br#"{"code":"uname -s && cat /work/ffi_in.txt && echo '' && echo linux-reply > /work/ffi_out.txt","runtime":"os","timeoutMs":30000}"#;
+            let mut out = NanocellExecOutput::empty();
+            assert_eq!(
+                nanocell_session_exec(
+                    rt,
+                    wasm_sess,
+                    exec_req.as_ptr(),
+                    exec_req.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut out,
+                    &mut err
+                ),
+                NANOCELL_OK
+            );
+            let meta = parse_buf_json(std::mem::replace(&mut out.meta_json, NanocellBuffer::empty()));
+            assert_eq!(meta["runtime"], "os");
+            assert_eq!(meta["exitCode"], 0);
+            let stdout = str_from_raw(out.stdout_bytes.ptr, out.stdout_bytes.len).unwrap();
+            assert!(stdout.contains("Linux"), "stdout={stdout}");
+            assert!(stdout.contains("from-ffi-v4"), "stdout={stdout}");
+            nanocell_exec_output_free(out);
+
+            let out_path = b"/work/ffi_out.txt";
+            let read_back = nanocell_session_vfs_read(
+                wasm_sess,
+                out_path.as_ptr(),
+                out_path.len(),
+                0,
+                &mut err,
+            );
+            assert!(err.ptr.is_null());
+            let reply = str_from_raw(read_back.ptr, read_back.len).unwrap();
+            assert_eq!(reply.trim(), "linux-reply");
+            nanocell_buffer_free(read_back);
+
+            let st_live = parse_buf_json(nanocell_session_os_control(
+                wasm_sess,
+                std::ptr::null(),
+                0,
+                &mut err,
+            ));
+            assert_eq!(st_live["booted"], true);
+            assert_eq!(st_live["jit"]["enabled"], true);
+            assert!(st_live["jit"]["compiled"].as_u64().unwrap() > 0);
+
+            let stop_req = br#"{"action":"stop"}"#;
+            let st_stop = parse_buf_json(nanocell_session_os_control(
+                wasm_sess,
+                stop_req.as_ptr(),
+                stop_req.len(),
+                &mut err,
+            ));
+            assert_eq!(st_stop["booted"], false);
+
+            nanocell_session_destroy(wasm_sess);
+        }
+
         nanocell_runtime_destroy(rt);
     }
 }

@@ -1657,6 +1657,7 @@ dependencies = [
  "monty",
  "monty-types",
  "nanocell-engine",
+ "nanocell-os",
  "nanocell-vfs",
  "oxc_allocator",
  "oxc_ast",
@@ -1738,6 +1739,33 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nanocell-os"
+version = "0.3.1"
+dependencies = [
+ "bytes",
+ "flate2",
+ "getrandom 0.3.4",
+ "http",
+ "http-body-util",
+ "hyper",
+ "libc",
+ "nanocell-engine",
+ "nanocell-vfs",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "wasm-encoder 0.264.0",
+ "wasmparser 0.264.0",
+ "wasmtime",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3697,6 +3725,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasm-encoder"
+version = "0.264.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "574848c680febb315739f766586b322da8ef271572c495ff5504c780d5de40ad"
+dependencies = [
+ "leb128fmt",
+ "wasmparser 0.264.0",
+]
+
+[[package]]
 name = "wasm-metadata"
 version = "0.263.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3704,7 +3742,7 @@ checksum = "8997a297f42413bee775d73a750def062ee1ec4a6d904703cb08046c0296774d"
 dependencies = [
  "anyhow",
  "indexmap",
- "wasm-encoder",
+ "wasm-encoder 0.263.0",
  "wasmparser 0.263.0",
 ]
 
@@ -3812,7 +3850,7 @@ dependencies = [
  "serde_derive",
  "smallvec",
  "target-lexicon",
- "wasm-encoder",
+ "wasm-encoder 0.263.0",
  "wasmparser 0.263.0",
  "wasmprinter",
  "wasmtime-internal-component-util",
@@ -4155,7 +4193,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "wasm-encoder",
+ "wasm-encoder 0.263.0",
  "wasm-metadata",
  "wasmparser 0.263.0",
  "wit-parser",

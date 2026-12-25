@@ -137,16 +137,36 @@ impl WitPtcRegistry {
         0
     }
 
-    /// Remove all bindings belonging to `namespace`. Returns the count of removed tools.
+    /// Remove all bindings belonging to `namespace` (or its sanitized identifier alias).
+    /// Returns the count of removed tools.
     pub fn unregister_namespace(&self, namespace: &str) -> usize {
+        let target = namespace.trim();
+        if target.is_empty() {
+            return 0;
+        }
         if let Ok(mut tbl) = self.table.write() {
             let before = tbl.bindings.len();
-            tbl.bindings
-                .retain(|b| b.spec.effective_namespace() != namespace);
+            tbl.bindings.retain(|b| {
+                let eff = b.spec.effective_namespace();
+                eff != target && sanitize_identifier_alias(eff) != target
+            });
             let removed = before - tbl.bindings.len();
             if removed > 0 {
                 let WitPtcTable { bindings, by_key } = &mut *tbl;
                 rebuild_index(bindings, by_key);
+            }
+            return removed;
+        }
+        0
+    }
+
+    /// Remove all registered WIT-backed bindings. Returns the count of removed tools.
+    pub fn clear(&self) -> usize {
+        if let Ok(mut tbl) = self.table.write() {
+            let removed = tbl.bindings.len();
+            if removed > 0 {
+                tbl.bindings.clear();
+                tbl.by_key.clear();
             }
             return removed;
         }

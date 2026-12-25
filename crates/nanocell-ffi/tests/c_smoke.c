@@ -221,15 +221,17 @@ int main(int argc, char** argv) {
     const char* aot_cache_dir = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : NULL;
 
     uint32_t abi = nanocell_ffi_abi_version();
-    if (abi != NANOCELL_FFI_ABI_VERSION || abi != 3u) {
+    if (abi != NANOCELL_FFI_ABI_VERSION || abi != 4u) {
         fprintf(stderr, "[c_smoke] unexpected ABI version: %u (expected %u)\n", abi, NANOCELL_FFI_ABI_VERSION);
         return 1;
     }
 
     NanocellBuffer caps = nanocell_ffi_capabilities_json();
-    if (!buf_contains(caps, "\"abiVersion\":3") ||
-        !buf_contains(caps, "\"runtimes\":[\"ts\",\"js\",\"py\",\"bash\"]") ||
+    if (!buf_contains(caps, "\"abiVersion\":4") ||
+        !buf_contains(caps, "\"runtimes\":[\"ts\",\"js\",\"py\",\"bash\",\"os\"]") ||
         buf_contains(caps, "\"l3Available\"") ||
+        !buf_contains(caps, "\"witPtc\":true") ||
+        !buf_contains(caps, "\"osSandbox\":{") ||
         !buf_contains(caps, "\"hostMounts\":true") ||
         !buf_contains(caps, "\"overlayCow\":true") ||
         !buf_contains(caps, "\"snapshots\":true") ||
@@ -240,7 +242,7 @@ int main(int argc, char** argv) {
         !buf_contains(caps, "\"customDevices\":false") ||
         !buf_contains(caps, "\"toolbox\":{") ||
         !buf_contains(caps, "\"brush.wasm\"")) {
-        fprintf(stderr, "[c_smoke] capabilities JSON missing v3 fields: ");
+        fprintf(stderr, "[c_smoke] capabilities JSON missing v4 fields: ");
         print_buf_snippet(stderr, caps);
         fprintf(stderr, "\n");
         nanocell_buffer_free(caps);
@@ -275,10 +277,127 @@ int main(int argc, char** argv) {
     }
     nanocell_buffer_free(err);
 
-    NanocellSessionHandle* sess = nanocell_session_create(rt, NULL, 0, &err);
+    NanocellBuffer rt_stats = nanocell_runtime_stats(rt, &err);
+    if (err.ptr != NULL ||
+        !buf_contains(rt_stats, "\"totalMemoryLimitBytes\":") ||
+        !buf_contains(rt_stats, "\"defaultMemoryLimitBytes\":") ||
+        !buf_contains(rt_stats, "\"memoryUsedBytes\":0")) {
+        nanocell_buffer_free(rt_stats);
+        fail_with_buf("nanocell_runtime_stats", err);
+    }
+    nanocell_buffer_free(rt_stats);
+    nanocell_buffer_free(err);
+
+    const char* sess_cfg = "{\"env\":{\"SMOKE_ENV\":\"v4_ok\"},\"timezone\":\"UTC\"}";
+    NanocellSessionHandle* sess = nanocell_session_create(
+        rt,
+        (const uint8_t*)sess_cfg,
+        strlen(sess_cfg),
+        &err
+    );
     if (sess == NULL) {
         nanocell_runtime_destroy(rt);
         fail_with_buf("nanocell_session_create", err);
+    }
+    nanocell_buffer_free(err);
+
+    /* Verify OS Sandbox defaults to disabled, stop is idempotent, boot & exec(os) return OS_SANDBOX_UNAVAILABLE. */
+    NanocellBuffer os_st = nanocell_session_os_control(sess, NULL, 0, &err);
+    if (err.ptr != NULL || !buf_contains(os_st, "\"enabled\":false")) {
+        nanocell_buffer_free(os_st);
+        fail_with_buf("nanocell_session_os_control(status)", err);
+    }
+    nanocell_buffer_free(os_st);
+    nanocell_buffer_free(err);
+
+    const char* os_stop = "{\"action\":\"stop\"}";
+    NanocellBuffer os_stop_res = nanocell_session_os_control(
+        sess,
+        (const uint8_t*)os_stop,
+        strlen(os_stop),
+        &err
+    );
+    if (err.ptr != NULL || !buf_contains(os_stop_res, "\"enabled\":false")) {
+        nanocell_buffer_free(os_stop_res);
+        fail_with_buf("nanocell_session_os_control(stop disabled)", err);
+    }
+    nanocell_buffer_free(os_stop_res);
+    nanocell_buffer_free(err);
+
+    const char* os_boot = "{\"action\":\"boot\"}";
+    NanocellBuffer os_boot_res = nanocell_session_os_control(
+        sess,
+        (const uint8_t*)os_boot,
+        strlen(os_boot),
+        &err
+    );
+    if (os_boot_res.ptr != NULL || !buf_contains(err, "\"code\":\"OS_SANDBOX_UNAVAILABLE\"")) {
+        nanocell_buffer_free(os_boot_res);
+        fail_with_buf("nanocell_session_os_control(boot disabled)", err);
+    }
+    nanocell_buffer_free(err);
+
+    NanocellExecOutput os_exec_out = { { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
+    const char* os_exec_req = "{\"code\":\"echo hi\",\"runtime\":\"os\"}";
+    int32_t os_exec_rc = nanocell_session_exec(
+        rt,
+        sess,
+        (const uint8_t*)os_exec_req,
+        strlen(os_exec_req),
+        NULL,
+        0,
+        NULL,
+        NULL,
+        NULL,
+        &os_exec_out,
+        &err
+    );
+    nanocell_exec_output_free(os_exec_out);
+    if (os_exec_rc != NANOCELL_ERR_NOT_SUPPORTED ||
+        !buf_contains(err, "\"code\":\"OS_SANDBOX_UNAVAILABLE\"")) {
+        fail_with_buf("session_exec(os disabled)", err);
+    }
+    nanocell_buffer_free(err);
+
+    /* Verify WIT PTC registration argument & invalid-bytes validation. */
+    NanocellBuffer bad_wit_file = nanocell_session_ptc_register_wasip3_file(
+        sess,
+        (const uint8_t*)"",
+        0,
+        NULL,
+        0,
+        &err
+    );
+    if (bad_wit_file.ptr != NULL || !buf_contains(err, "\"code\":\"INVALID_ARG\"")) {
+        nanocell_buffer_free(bad_wit_file);
+        fail_with_buf("ptc_register_wasip3_file(empty)", err);
+    }
+    nanocell_buffer_free(err);
+
+    const uint8_t bad_wasm[4] = { 0x00, 0x01, 0x02, 0x03 };
+    NanocellBuffer bad_wit_bytes = nanocell_session_ptc_register_wasip3_bytes(
+        sess,
+        bad_wasm,
+        sizeof(bad_wasm),
+        NULL,
+        0,
+        &err
+    );
+    if (bad_wit_bytes.ptr != NULL || !buf_contains(err, "\"kind\":\"runtime\"")) {
+        nanocell_buffer_free(bad_wit_bytes);
+        fail_with_buf("ptc_register_wasip3_bytes(invalid)", err);
+    }
+    nanocell_buffer_free(err);
+
+    const char* wit_remove =
+        "{\"witComponents\":[\"none\"],\"witNamespaces\":[\"none\"],\"clearAll\":false}";
+    if (nanocell_session_ptc_remove_tools(
+            sess,
+            (const uint8_t*)wit_remove,
+            strlen(wit_remove),
+            &err
+        ) != NANOCELL_OK) {
+        fail_with_buf("ptc_remove_tools(wit fields)", err);
     }
     nanocell_buffer_free(err);
 
@@ -328,7 +447,7 @@ int main(int argc, char** argv) {
 
     const char* path = "/work/input.txt";
     const char* part1 = "hello ";
-    const char* part2 = "nanocell v3\n";
+    const char* part2 = "nanocell v4\n";
     if (nanocell_session_vfs_write(
             sess,
             (const uint8_t*)path,
@@ -357,7 +476,7 @@ int main(int argc, char** argv) {
     nanocell_buffer_free(err);
 
     size_t written = 0;
-    const char* patch = "V3";
+    const char* patch = "V4";
     if (nanocell_session_vfs_write_range(
             sess,
             (const uint8_t*)path,
@@ -382,7 +501,7 @@ int main(int argc, char** argv) {
         NANOCELL_VFS_FLAG_NONE,
         &err
     );
-    if (err.ptr != NULL || range_buf.len != 11 || memcmp(range_buf.ptr, "nanocell V3", 11) != 0) {
+    if (err.ptr != NULL || range_buf.len != 11 || memcmp(range_buf.ptr, "nanocell V4", 11) != 0) {
         nanocell_buffer_free(range_buf);
         fail_with_buf("vfs_read_range", err);
     }
@@ -579,10 +698,24 @@ int main(int argc, char** argv) {
     nanocell_buffer_free(usage_snap);
     nanocell_buffer_free(err);
 
+    const char* search_schema_req = "{\"action\":\"searchToolSchema\",\"strict\":true}";
+    NanocellBuffer search_schema = nanocell_session_ptc_inspect(
+        sess,
+        (const uint8_t*)search_schema_req,
+        strlen(search_schema_req),
+        &err
+    );
+    if (err.ptr != NULL || !buf_contains(search_schema, "\"name\":\"search_tool\"")) {
+        nanocell_buffer_free(search_schema);
+        fail_with_buf("ptc_inspect(searchToolSchema)", err);
+    }
+    nanocell_buffer_free(search_schema);
+    nanocell_buffer_free(err);
+
     SmokeStreamState stream_st = { 0, 0 };
     NanocellExecOutput ts_out = { { NULL, 0, 0 }, { NULL, 0, 0 }, { NULL, 0, 0 } };
     const char* ts_req =
-        "{\"code\":\"const r = await ptc.ping_host({}); await ptc.mount_virtual({}); console.log(fs.readFile('/approved/note.txt')); return r.data.answer;\",\"runtime\":\"ts\"}";
+        "{\"code\":\"const r = await ptc.ping_host({}); await ptc.mount_virtual({}); console.log(fs.readFile('/approved/note.txt'), process.env.SMOKE_ENV, process.env.TZ); return r.data.answer;\",\"runtime\":\"ts\"}";
     if (nanocell_session_exec(
             rt,
             sess,
@@ -602,6 +735,8 @@ int main(int argc, char** argv) {
     if (!buf_contains(ts_out.meta_json, "\"exitCode\":0") ||
         !buf_contains(ts_out.meta_json, "\"valueJson\":\"42\"") ||
         !buf_contains(ts_out.stdout_bytes, "granted-by-host") ||
+        !buf_contains(ts_out.stdout_bytes, "v4_ok") ||
+        !buf_contains(ts_out.stdout_bytes, "UTC") ||
         stream_st.stdout_bytes == 0) {
         fprintf(stderr, "[c_smoke] unexpected TS output meta=");
         print_buf_snippet(stderr, ts_out.meta_json);

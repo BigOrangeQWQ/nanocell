@@ -73,6 +73,30 @@ pub unsafe extern "C" fn nanocell_runtime_destroy(runtime: *mut NanocellRuntimeH
     }));
 }
 
+/// Returns a UTF-8 JSON `RuntimeStats` telemetry snapshot for `runtime`
+/// (`totalMemoryLimitBytes`, `defaultMemoryLimitBytes`, `memoryUsedBytes`).
+///
+/// # Safety
+/// `runtime` must be a live [`NanocellRuntimeHandle`]; `out_error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanocell_runtime_stats(
+    runtime: *const NanocellRuntimeHandle,
+    out_error: *mut NanocellBuffer,
+) -> NanocellBuffer {
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { clear_error(out_error) };
+    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
+        if runtime.is_null() {
+            return Err(CoreError::invalid_arg("runtime handle is null"));
+        }
+        // SAFETY: Caller provides a live `NanocellRuntimeHandle`.
+        let rt = unsafe { &*runtime };
+        to_json_buffer(&rt.inner.stats(), "RuntimeStats")
+    }));
+    // SAFETY: Caller guarantees `out_error` is null or writable.
+    unsafe { finish_buffer(res, out_error, "nanocell_runtime_stats") }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RegisterWasip3OptsDto {
@@ -96,7 +120,7 @@ impl From<RegisterWasip3OptsDto> for RegisterWasmOptions {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AotLoadStatsDto<'a> {
+pub(crate) struct AotLoadStatsDto<'a> {
     name: &'a str,
     wasm_bytes: usize,
     cwasm_bytes: usize,
@@ -105,18 +129,21 @@ struct AotLoadStatsDto<'a> {
     load_ms: f64,
 }
 
-pub(crate) fn serialize_aot_stats(stats: &AotLoadStats) -> CoreResult<NanocellBuffer> {
-    to_json_buffer(
-        &AotLoadStatsDto {
+impl<'a> From<&'a AotLoadStats> for AotLoadStatsDto<'a> {
+    fn from(stats: &'a AotLoadStats) -> Self {
+        Self {
             name: &stats.name,
             wasm_bytes: stats.wasm_bytes,
             cwasm_bytes: stats.cwasm_bytes,
             cache_hit: stats.cache_hit,
             compile_ms: stats.compile_ms,
             load_ms: stats.load_ms,
-        },
-        "AotLoadStats",
-    )
+        }
+    }
+}
+
+pub(crate) fn serialize_aot_stats(stats: &AotLoadStats) -> CoreResult<NanocellBuffer> {
+    to_json_buffer(&AotLoadStatsDto::from(stats), "AotLoadStats")
 }
 
 unsafe fn register_wasip3_with<F>(
@@ -176,6 +203,9 @@ pub unsafe extern "C" fn nanocell_runtime_register_wasip3_file(
             "nanocell_runtime_register_wasip3_file",
             |rt, cmd_name, opts| {
                 let wasm_path = str_from_raw(wasm_path_ptr, wasm_path_len)?;
+                if wasm_path.trim().is_empty() {
+                    return Err(CoreError::invalid_arg("wasmPath cannot be empty"));
+                }
                 rt.register_wasip3_file(cmd_name, Path::new(wasm_path), opts)
             },
         )
@@ -209,6 +239,9 @@ pub unsafe extern "C" fn nanocell_runtime_register_wasip3_bytes(
             "nanocell_runtime_register_wasip3_bytes",
             |rt, cmd_name, opts| {
                 let wasm_bytes = bytes_from_raw(wasm_bytes_ptr, wasm_bytes_len)?;
+                if wasm_bytes.is_empty() {
+                    return Err(CoreError::invalid_arg("wasmBytes cannot be empty"));
+                }
                 rt.register_wasip3_bytes(cmd_name, wasm_bytes, opts)
             },
         )

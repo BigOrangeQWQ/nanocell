@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -66,12 +67,20 @@ enum AccessMode {
 }
 
 struct InodeMeta {
-    /// Stored when needed for directory `direct_denied_children` filtering or audit-denial paths.
+    /// Stored when needed for directory `direct_denied_children` filtering, audit-denial paths,
+    /// or live `SharedFsPolicy` hot-update re-evaluation.
     path: Option<String>,
+    /// Distinct lexical path when opened through a symlink so directory filtering and live
+    /// `SharedFsPolicy` hot-updates re-evaluate both lexical and target paths.
+    lexical: Option<String>,
+    /// Generation of the [`CompiledFsPolicy`] snapshot active when this handle was opened.
+    opened_policy_gen: u64,
     readable: bool,
     writable: bool,
     ref_count: usize,
 }
+
+static NEXT_POLICY_GEN: AtomicU64 = AtomicU64::new(1);
 
 const SMALL_INODE_SLOTS: usize = 256;
 
@@ -101,6 +110,7 @@ impl PolicyTrieNode {
 /// Pre-normalized, longest-prefix-sorted filesystem capability policy snapshot.
 #[derive(Debug, Clone)]
 pub struct CompiledFsPolicy {
+    generation: u64,
     rules: Vec<FsPolicyRule>,
     trie: PolicyTrieNode,
     default_access: FsAccessLevel,
@@ -134,6 +144,7 @@ impl CompiledFsPolicy {
         }
         trie.populate_direct_denied();
         Ok(Self {
+            generation: NEXT_POLICY_GEN.fetch_add(1, Ordering::Relaxed),
             rules: normalized,
             trie,
             default_access,
@@ -142,6 +153,7 @@ impl CompiledFsPolicy {
 
     pub fn unrestricted() -> Self {
         Self {
+            generation: NEXT_POLICY_GEN.fetch_add(1, Ordering::Relaxed),
             rules: Vec::new(),
             trie: PolicyTrieNode::default(),
             default_access: FsAccessLevel::Rw,
@@ -271,6 +283,7 @@ pub type SharedFsPolicy = Arc<RwLock<Arc<CompiledFsPolicy>>>;
 pub struct PolicyVfs<V: Vfs = Box<dyn Vfs>> {
     inner: V,
     policy: SharedFsPolicy,
+    is_shared_policy: bool,
     on_audit: Option<AuditCallback>,
     /// O(1) array-indexed fast-path table for compact inner inode handles `1..=SMALL_INODE_SLOTS`
     /// (zero SipHash on `MountVfs` / `HostRoVfs` / `OverlayVfs` slab handles).
@@ -284,6 +297,7 @@ impl<V: Vfs> PolicyVfs<V> {
         Ok(Self {
             inner,
             policy: Arc::new(RwLock::new(Arc::new(compiled))),
+            is_shared_policy: false,
             on_audit: opts.on_audit,
             small_inodes: Vec::new(),
             inode_access: HashMap::new(),
@@ -300,6 +314,7 @@ impl<V: Vfs> PolicyVfs<V> {
         Self {
             inner,
             policy,
+            is_shared_policy: true,
             on_audit,
             small_inodes: Vec::new(),
             inode_access: HashMap::new(),
@@ -315,10 +330,13 @@ impl<V: Vfs> PolicyVfs<V> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_open_inode(
         &mut self,
         ino: i64,
         path: Option<String>,
+        lexical: Option<String>,
+        opened_policy_gen: u64,
         readable: bool,
         writable: bool,
     ) {
@@ -331,12 +349,18 @@ impl<V: Vfs> PolicyVfs<V> {
                 meta.ref_count += 1;
                 meta.readable &= readable;
                 meta.writable &= writable;
+                meta.opened_policy_gen = opened_policy_gen;
                 if meta.path.is_none() {
                     meta.path = path;
+                }
+                if meta.lexical.is_none() {
+                    meta.lexical = lexical;
                 }
             } else {
                 self.small_inodes[idx] = Some(InodeMeta {
                     path,
+                    lexical,
+                    opened_policy_gen,
                     readable,
                     writable,
                     ref_count: 1,
@@ -350,13 +374,19 @@ impl<V: Vfs> PolicyVfs<V> {
                 meta.ref_count += 1;
                 meta.readable &= readable;
                 meta.writable &= writable;
+                meta.opened_policy_gen = opened_policy_gen;
                 if meta.path.is_none() {
                     meta.path = path;
+                }
+                if meta.lexical.is_none() {
+                    meta.lexical = lexical;
                 }
             }
             Entry::Vacant(e) => {
                 e.insert(InodeMeta {
                     path,
+                    lexical,
+                    opened_policy_gen,
                     readable,
                     writable,
                     ref_count: 1,
@@ -626,7 +656,7 @@ impl<V: Vfs> PolicyVfs<V> {
             .with_syscall(op)
         })?;
         match mode {
-            AccessMode::Meta => Ok(meta),
+            AccessMode::Meta => {}
             AccessMode::Read => {
                 if !meta.readable {
                     return Err(self.deny_err(
@@ -637,7 +667,6 @@ impl<V: Vfs> PolicyVfs<V> {
                         "read access denied under list-only capability policy",
                     ));
                 }
-                Ok(meta)
             }
             AccessMode::Write => {
                 if !meta.writable {
@@ -649,9 +678,22 @@ impl<V: Vfs> PolicyVfs<V> {
                         "read-only path under capability policy",
                     ));
                 }
-                Ok(meta)
             }
         }
+        // Re-evaluate live SharedFsPolicy when its generation changed after this handle opened,
+        // so policy hot-updates take effect immediately even on already-open inode handles.
+        if self.is_shared_policy {
+            let policy = self.current_policy();
+            if policy.generation != meta.opened_policy_gen && !policy.is_unrestricted() {
+                if let Some(ref lex) = meta.lexical {
+                    self.check_path_access(&policy, lex, op, mode)?;
+                }
+                if let Some(ref eff) = meta.path {
+                    self.check_path_access(&policy, eff, op, mode)?;
+                }
+            }
+        }
+        Ok(meta)
     }
 
     fn open_inode_inner(
@@ -666,16 +708,18 @@ impl<V: Vfs> PolicyVfs<V> {
             AccessMode::Meta => "openInode",
         };
         let policy = self.current_policy();
-        let (effective, readable, writable) = if policy.is_unrestricted() {
-            (normalize_path(path)?, true, true)
+        let policy_gen = policy.generation;
+        let (distinct_lexical, effective, readable, writable) = if policy.is_unrestricted() {
+            (None, normalize_path(path)?, true, true)
         } else if policy.is_uniform() {
             let norm = normalize_path(path)?;
             let level = self.check_path_access(&policy, &norm, audit_op, required_mode)?;
             let readable = matches!(level, FsAccessLevel::Rw | FsAccessLevel::Ro);
             let writable = level == FsAccessLevel::Rw;
-            (norm, readable, writable)
+            (None, norm, readable, writable)
         } else {
             let lexical = normalize_path_cow(path)?;
+            let lex_saved = lexical.clone();
             let lex_access = self.check_path_access(&policy, &lexical, audit_op, required_mode)?;
             let (effective, _, followed_symlink) =
                 self.resolve_effective_path_with_stat(&policy, lexical, follow_last, audit_op)?;
@@ -693,7 +737,12 @@ impl<V: Vfs> PolicyVfs<V> {
             let readable = matches!(lex_access, FsAccessLevel::Rw | FsAccessLevel::Ro)
                 && matches!(eff_access, FsAccessLevel::Rw | FsAccessLevel::Ro);
             let writable = lex_access == FsAccessLevel::Rw && eff_access == FsAccessLevel::Rw;
-            (effective.into_owned(), readable, writable)
+            let distinct_lex = if followed_symlink && effective.as_ref() != lex_saved.as_ref() {
+                Some(lex_saved.into_owned())
+            } else {
+                None
+            };
+            (distinct_lex, effective.into_owned(), readable, writable)
         };
         if !self.inner.supports_inode() {
             self.inner.reset_probe_hint();
@@ -704,7 +753,14 @@ impl<V: Vfs> PolicyVfs<V> {
             .with_path(path));
         }
         let ino = self.inner.open_inode(&effective, follow_last)?;
-        self.record_open_inode(ino, Some(effective), readable, writable);
+        self.record_open_inode(
+            ino,
+            Some(effective),
+            distinct_lexical,
+            policy_gen,
+            readable,
+            writable,
+        );
         Ok(ino)
     }
 }
@@ -923,6 +979,7 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         write: bool,
     ) -> VfsResult<(i64, VfsStat)> {
         let policy = self.current_policy();
+        let policy_gen = policy.generation;
         let audit_op = if write {
             "writeAt"
         } else if read {
@@ -935,35 +992,43 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
         } else {
             AccessMode::Meta
         };
-        let (effective, readable, writable, needs_file_read_check) = if policy.is_unrestricted() {
-            (normalize_path_cow(path)?, true, true, false)
-        } else if policy.is_uniform() {
-            let norm = normalize_path_cow(path)?;
-            let level = self.check_path_access(&policy, &norm, audit_op, initial_mode)?;
-            let readable = matches!(level, FsAccessLevel::Rw | FsAccessLevel::Ro);
-            let writable = level == FsAccessLevel::Rw;
-            (norm, readable, writable, read && !readable)
-        } else {
-            let lexical = normalize_path_cow(path)?;
-            let lex_access = self.check_path_access(&policy, &lexical, audit_op, initial_mode)?;
-            let (eff, _, followed_symlink) =
-                self.resolve_effective_path_with_stat(&policy, lexical, follow_last, audit_op)?;
-            let eff_access = if followed_symlink {
-                match self.check_path_access(&policy, &eff, audit_op, initial_mode) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        self.inner.reset_probe_hint();
-                        return Err(e);
-                    }
-                }
+        let (distinct_lexical, effective, readable, writable, needs_file_read_check) =
+            if policy.is_unrestricted() {
+                (None, normalize_path_cow(path)?, true, true, false)
+            } else if policy.is_uniform() {
+                let norm = normalize_path_cow(path)?;
+                let level = self.check_path_access(&policy, &norm, audit_op, initial_mode)?;
+                let readable = matches!(level, FsAccessLevel::Rw | FsAccessLevel::Ro);
+                let writable = level == FsAccessLevel::Rw;
+                (None, norm, readable, writable, read && !readable)
             } else {
-                lex_access
+                let lexical = normalize_path_cow(path)?;
+                let lex_saved = lexical.clone();
+                let lex_access =
+                    self.check_path_access(&policy, &lexical, audit_op, initial_mode)?;
+                let (eff, _, followed_symlink) =
+                    self.resolve_effective_path_with_stat(&policy, lexical, follow_last, audit_op)?;
+                let eff_access = if followed_symlink {
+                    match self.check_path_access(&policy, &eff, audit_op, initial_mode) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            self.inner.reset_probe_hint();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    lex_access
+                };
+                let readable = matches!(lex_access, FsAccessLevel::Rw | FsAccessLevel::Ro)
+                    && matches!(eff_access, FsAccessLevel::Rw | FsAccessLevel::Ro);
+                let writable = lex_access == FsAccessLevel::Rw && eff_access == FsAccessLevel::Rw;
+                let distinct_lex = if followed_symlink && eff.as_ref() != lex_saved.as_ref() {
+                    Some(lex_saved.into_owned())
+                } else {
+                    None
+                };
+                (distinct_lex, eff, readable, writable, read && !readable)
             };
-            let readable = matches!(lex_access, FsAccessLevel::Rw | FsAccessLevel::Ro)
-                && matches!(eff_access, FsAccessLevel::Rw | FsAccessLevel::Ro);
-            let writable = lex_access == FsAccessLevel::Rw && eff_access == FsAccessLevel::Rw;
-            (eff, readable, writable, read && !readable)
-        };
         if !self.inner.supports_inode() {
             self.inner.reset_probe_hint();
             return Err(VfsError::new(
@@ -986,12 +1051,19 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
             ));
         }
         let store_path =
-            if st.file_type == FileType::Dir || !readable || !writable {
+            if self.is_shared_policy || st.file_type == FileType::Dir || !readable || !writable {
                 Some(effective.into_owned())
             } else {
                 None
             };
-        self.record_open_inode(ino, store_path, readable, writable);
+        self.record_open_inode(
+            ino,
+            store_path,
+            distinct_lexical,
+            policy_gen,
+            readable,
+            writable,
+        );
         Ok((ino, st))
     }
 
@@ -1050,14 +1122,22 @@ impl<V: Vfs> Vfs for PolicyVfs<V> {
     }
 
     fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
-        let base_path = self
-            .check_inode_access(ino, "readdirInode", AccessMode::Meta)?
-            .path
-            .clone();
+        let (lexical, base_path) = {
+            let meta = self.check_inode_access(ino, "readdirInode", AccessMode::Meta)?;
+            (meta.lexical.clone(), meta.path.clone())
+        };
         let mut entries = self.inner.readdir_inode(ino)?;
-        if let Some(base_path) = base_path {
+        if base_path.is_some() || lexical.is_some() {
             let policy = self.current_policy();
-            if let Some(denied) = policy.direct_denied_children(&base_path) {
+            if let Some(ref base_path) = base_path
+                && let Some(denied) = policy.direct_denied_children(base_path)
+            {
+                entries.retain(|entry| !denied.contains(&entry.name));
+            }
+            if let Some(ref lexical) = lexical
+                && Some(lexical) != base_path.as_ref()
+                && let Some(denied) = policy.direct_denied_children(lexical)
+            {
                 entries.retain(|entry| !denied.contains(&entry.name));
             }
         }

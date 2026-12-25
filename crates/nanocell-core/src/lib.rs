@@ -51,6 +51,12 @@ pub use nanocell_engine::{
     WitPtcInvokeOutput, WitPtcLoadOptions, WitPtcParamSpec, WitPtcValue,
     default_toolbox_commands,
 };
+pub use nanocell_os::{
+    JitStatsSnapshot, NativeOsConfig, NativeOsDriver, NativeOsDriverSelector, OsCapabilitiesInfo,
+    OsCommand, OsControlAction, OsControlRequest, OsError, OsErrorKind, OsPersistSetting,
+    OsSandboxBackendKind, OsSandboxConfig, OsSandboxStatus, ResolvedOsBackend, WasmOsConfig,
+    detect_os_capabilities, resolve_os_backend,
+};
 pub use nanocell_vfs::{
     CommitResult, DiffEntry, FsAccessLevel, FsPolicyRule, GcResult, SnapshotInfo, VfsChange,
     VfsDirent, VfsError, VfsErrorCode, VfsQuota, VfsStat,
@@ -77,7 +83,7 @@ pub use quickjs::{
 };
 pub use session::{
     CombinedAbortHandle, ExecRuntime, FsPolicyConfig, NanocellRuntime, NanocellSession,
-    RuntimeConfig, SeedEncoding, SeedFileInput, SeedFilesRequest, SessionConfig,
+    RuntimeConfig, RuntimeStats, SeedEncoding, SeedFileInput, SeedFilesRequest, SessionConfig,
     SessionDevicesConfig, SessionExecMeta, SessionExecRawResult, SessionExecRequest,
     SessionExecResult, SessionMontyOptions, SessionQuickJsOptions, VfsBackend, decode_base64,
 };

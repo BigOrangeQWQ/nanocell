@@ -6,7 +6,21 @@
 
 ## [Unreleased]
 
+### BREAKINGCHANGE:
+
+- **BREAKINGCHANGE: 将 `crates/nanocell-ffi` 从 C-ABI v3 升级至 C-ABI v4（`NANOCELL_FFI_ABI_VERSION = 4`，共 70 个导出符号），全面接入纯 Rust OS Sandbox 并对齐核心库能力**：
+  - 将 `NANOCELL_FFI_ABI_VERSION` 由 `3` 升级为 `4`，以 `docs/ffi-abi-v4{,.zh-CN}.md` 替代 `docs/ffi-abi-v3{,.zh-CN}.md`。校验 `nanocell_ffi_abi_version()` 的外部语言绑定需同步更新期望版本号为 `4`。
+  - `nanocell_session_exec` 现将 `"runtime": "os"` 视为合法运行时：当 `SessionConfig.os` 未启用或后端不可用时，请求 `"os"`（或 `#!os`）将返回 `NANOCELL_ERR_NOT_SUPPORTED`（结构化错误码 `OS_SANDBOX_UNAVAILABLE`），而非先前的 `NANOCELL_ERR_INVALID_ARG`。
+  - 新增 4 个导出符号（`nanocell_runtime_stats`、`nanocell_session_os_control`、`nanocell_session_ptc_register_wasip3_file`、`nanocell_session_ptc_register_wasip3_bytes`），扩展 `nanocell_ffi_capabilities_json`（`runtimes` 包含 `"os"`，新增 `witPtc: true` 与 `osSandbox`），并扩展 `nanocell_session_ptc_remove_tools` 与 `nanocell_session_ptc_inspect`。
+
 ### Added
+
+- **纯 Rust OS Sandbox（`crates/nanocell-os`）、`nanocell-core` 深度集成与 C-ABI v4 核心能力对齐（`crates/nanocell-os`、`crates/nanocell-core`、`crates/nanocell-ffi`）**：
+  - 新增 `crates/nanocell-os`，默认启用两套纯 Rust OS Sandbox 后端（`wasm-os` 与 `native`）：
+    - **Wasm-Linux 后端（`wasm-os`）**：基于仓库唯一 `wasmtime 51` 运行时直接承载 `unkernel` Linux 微虚拟机，默认开启 Cranelift Guest JIT（`jit: true`），零 Node.js / JSPI 依赖；通过 9P2000.L 直连 `SharedVfs`/`PolicyVfs`、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 4 KiB 稀疏数据盘持久化、vsock `kwbox cmd` 宿主命令桥接，并采用外部按需 SHA-256 加载机制（绝不将 GPL-2.0 `unkernel.wasm` 打包进 MIT 发布二进制）。
+    - **Native OS 后端（`native`）**：支持 Linux `bwrap` 与 macOS `seatbelt`，配合增量 VFS 暂存同步与 `atomic` 快照回滚（Windows 现阶段统一使用 `wasm-os`，后续规划以 WSL2 实现 Windows 原生后端）。
+  - 将 `nanocell-os` 懒加载集成至 `crates/nanocell-core`（`SessionConfig.os`、`ExecRuntime::Os`、`SessionExecRequest.fallback_to_os`、`NanocellSession::os_status` / `os_control`、`SessionExecMeta.escalated_from` / `signal`、`CoreError::os_unavailable` -> `OS_SANDBOX_UNAVAILABLE`），支持 Shell 词法命令位 POSIX 自动路由、优先 `/bin/bash` 与非 Shell 内联 Shebang 包装、`$HOME`/额外挂载 9P 镜像、`PATH` 覆写保留 `/run/kw/bin`、宿主 CLI 回调内零死锁重入 9P 动态挂载同步以及升级前快照回滚。
+  - 全面对齐纯 Rust `nanocell-core` 与 C-ABI v4 `nanocell-ffi`（70 个导出符号）：补齐 `RuntimeConfig.totalMemoryLimitBytes` 与 `nanocell_runtime_stats`、`SessionConfig.env` 与 `timezone`、`nanocell_session_os_control`（`status`/`boot`/`stop`/`warmup`）、`nanocell_session_ptc_register_wasip3_{file,bytes}`、`nanocell_session_ptc_remove_tools` 的 WIT PTC 卸载字段（`witComponents`/`witNamespaces`/`clearAll`）以及 `nanocell_session_ptc_inspect` 全部 12 种查询动作（含 `full`、`includePreset`、`searchToolSchema`）。
 
 - **Rust 核心 Crates 集体性能优化与 SQLite/VFS 安全加固（`crates/nanocell-{vfs,engine,core,napi}`）**：
   - **`HostRoVfs` 只读宿主机目录直通挂载**：新增零 SQLite、零额外 `PolicyVfs` 的 `HostRoVfs`（`crates/nanocell-vfs/src/host_ro_vfs.rs`，接入 `nanocell-core` 与 `nanocell-napi`）服务于 `mode: 'ro'` 宿主机挂载与外部只读 stdlib 目录，保持同等宿主机符号链接边界隔离、`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` 防 TOCTOU/特殊设备文件护栏与 `EROFS` 写拒绝，彻底消除 `ro` 慢于 `cow` 的多层转发损耗。

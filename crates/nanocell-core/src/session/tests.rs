@@ -176,9 +176,9 @@ fn bash_isolates_ptc_mounts_virtual_stubs_and_enforces_network_policy() {
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("packages")
-        .join("toolbox")
-        .join("wasm");
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
     if !wasm_dir.join("brush.wasm").exists() || !wasm_dir.join("curl.wasm").exists() {
         return;
     }
@@ -367,9 +367,9 @@ async fn runtime_drop_inside_async_context_and_session_policy_and_cli_fallback()
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("packages")
-        .join("toolbox")
-        .join("wasm");
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
     let rt = NanocellRuntime::new(RuntimeConfig {
         wasm_dir: wasm_dir.join("brush.wasm").exists().then_some(wasm_dir.clone()),
         aot_cache: false,
@@ -1607,13 +1607,783 @@ fn restore_ptc_usage_and_memory_tmpfs_exclude_from_diff() {
 }
 
 #[test]
+fn runtime_elastic_memory_pool_config_and_stats() {
+    let default_rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let default_stats = default_rt.stats();
+    assert_eq!(
+        default_stats.total_memory_limit_bytes,
+        nanocell_engine::DEFAULT_TOTAL_MEMORY_LIMIT_BYTES
+    );
+    assert_eq!(
+        default_stats.default_memory_limit_bytes,
+        nanocell_engine::DEFAULT_MEMORY_LIMIT_BYTES
+    );
+    assert_eq!(default_stats.memory_used_bytes, 0);
+
+    let custom_pool = 128 * 1024 * 1024;
+    let custom_rt = NanocellRuntime::new(RuntimeConfig {
+        total_memory_limit_bytes: Some(custom_pool),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let custom_stats = custom_rt.stats();
+    assert_eq!(custom_stats.total_memory_limit_bytes, custom_pool);
+    assert_eq!(
+        custom_stats.default_memory_limit_bytes,
+        nanocell_engine::derive_per_store_memory_limit(custom_pool)
+    );
+    assert_eq!(custom_stats.memory_used_bytes, 0);
+
+    // Raising default_memory_limit_bytes above the 512 MiB default expands the pool automatically.
+    let large_store = 640 * 1024 * 1024;
+    let expanded_rt = NanocellRuntime::new(RuntimeConfig {
+        default_memory_limit_bytes: Some(large_store),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let expanded_stats = expanded_rt.stats();
+    assert_eq!(expanded_stats.total_memory_limit_bytes, large_store);
+    assert_eq!(expanded_stats.default_memory_limit_bytes, large_store);
+}
+
+#[test]
+fn session_default_env_merges_with_timezone_and_per_exec_override() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let mut default_env = BTreeMap::new();
+    default_env.insert("APP_MODE".to_string(), "staging".to_string());
+    default_env.insert("SHARED_KEY".to_string(), "from_session".to_string());
+    default_env.insert("TZ".to_string(), "America/New_York".to_string());
+
+    let session = rt
+        .create_session(SessionConfig {
+            timezone: Some("Asia/Shanghai".to_string()),
+            env: default_env,
+            ..SessionConfig::default()
+        })
+        .unwrap();
+
+    let mut per_exec = BTreeMap::new();
+    per_exec.insert("SHARED_KEY".to_string(), "from_exec".to_string());
+
+    let py_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: r#"
+import os
+[os.environ.get("APP_MODE"), os.environ.get("SHARED_KEY"), os.environ.get("TZ")]
+"#
+                .to_string(),
+                runtime: ExecRuntime::Py,
+                env: per_exec,
+                timeout_ms: Some(10_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(py_res.exit_code, 0, "stderr: {}", py_res.stderr);
+    assert_eq!(
+        py_res.value_json.as_deref(),
+        Some(r#"["staging","from_exec","Asia/Shanghai"]"#)
+    );
+
+    let js_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "return [env.APP_MODE, env.SHARED_KEY, env.TZ];".to_string(),
+                runtime: ExecRuntime::Js,
+                env: BTreeMap::from([("TZ".to_string(), "UTC".to_string())]),
+                timeout_ms: Some(10_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(js_res.exit_code, 0, "stderr: {}", js_res.stderr);
+    assert_eq!(
+        js_res.value_json.as_deref(),
+        Some(r#"["staging","from_session","UTC"]"#)
+    );
+}
+
+#[test]
+fn session_ptc_full_all_include_preset_and_search_tool_schema() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt.create_session(SessionConfig::default()).unwrap();
+
+    let mut specs = Vec::new();
+    specs.push(PtcToolSpec {
+        name: "read_issue".to_string(),
+        namespace: Some("preset_ns".to_string()),
+        description: "Read a preset issue".to_string(),
+        parameters_schema: serde_json::json!({ "type": "object" }),
+        preset: true,
+        ..PtcToolSpec::default()
+    });
+    for i in 0..20 {
+        specs.push(PtcToolSpec {
+            name: format!("op_{i:02}"),
+            namespace: Some(format!("ns_{}", i % 5)),
+            description: format!("Dynamic operation {i}"),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            ..PtcToolSpec::default()
+        });
+    }
+    session.register_ptc_tools(specs);
+
+    let compact = session.ptc_all("ts", false);
+    let expanded = session.ptc_all("ts", true);
+    assert!(expanded.len() > compact.len());
+    assert!(expanded.contains("op_19"));
+
+    let with_preset = session.ptc_search_tools(
+        "issue",
+        &crate::ptc::PtcSearchOptions {
+            include_preset: true,
+            ..Default::default()
+        },
+    );
+    assert!(with_preset.iter().any(|h| h.tool_name == "read_issue"));
+
+    let without_preset = session.ptc_search_tools(
+        "issue",
+        &crate::ptc::PtcSearchOptions {
+            include_preset: false,
+            ..Default::default()
+        },
+    );
+    assert!(!without_preset.iter().any(|h| h.tool_name == "read_issue"));
+
+    let strict_schema = session.ptc_search_tool_schema(true);
+    assert_eq!(strict_schema.name, "search_tool");
+    assert!(strict_schema.namespace.is_none());
+
+    let verbose_schema = session.ptc_search_tool_schema(false);
+    assert_eq!(verbose_schema.name, "search_tool");
+    assert!(verbose_schema.input_schema.is_object());
+}
+
+#[test]
+fn session_os_disabled_by_default_and_returns_structured_unavailable_error() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt.create_session(SessionConfig::default()).unwrap();
+
+    let st = session.os_status();
+    assert!(!st.enabled);
+    assert!(!st.available);
+    assert!(!st.booted);
+    assert!(st.backend.is_none());
+    assert!(st.driver.is_none());
+
+    // Stop is an idempotent no-op when OS Sandbox is disabled.
+    let after_stop = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Stop,
+        })
+        .unwrap();
+    assert!(!after_stop.enabled);
+
+    // Boot and Warmup reject with structured `OS_SANDBOX_UNAVAILABLE`.
+    for action in [
+        nanocell_os::OsControlAction::Boot,
+        nanocell_os::OsControlAction::Warmup,
+    ] {
+        let err = session
+            .os_control(nanocell_os::OsControlRequest { action })
+            .unwrap_err();
+        assert_eq!(err.kind(), CoreErrorKind::NotSupported);
+        assert_eq!(err.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+    }
+
+    // Explicit `runtime: "os"` and `#!os` directive both return `OS_SANDBOX_UNAVAILABLE`.
+    let err_explicit = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "echo hi".to_string(),
+                runtime: ExecRuntime::Os,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err_explicit.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err_explicit.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    let err_directive = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "#!os\necho hi".to_string(),
+                runtime: ExecRuntime::Auto,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err_directive.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err_directive.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    // Virtual `/usr/bin` must not advertise Linux OS distro commands while OS Sandbox is off.
+    let cmds = session.list_commands();
+    assert!(!cmds.iter().any(|c| c == "dmesg" || c == "apt-get"));
+}
+
+#[cfg(windows)]
+#[test]
+fn session_windows_native_reports_unavailable_and_auto_selects_wasm_os() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt
+        .create_session(SessionConfig {
+            os: Some(nanocell_os::OsSandboxConfig {
+                enabled: true,
+                backend: nanocell_os::OsSandboxBackendKind::Native,
+                ..nanocell_os::OsSandboxConfig::default()
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+
+    // Native OS Backend is unavailable on Windows -> status reports enabled=true, available=false.
+    let st0 = session.os_status();
+    assert!(st0.enabled);
+    assert!(!st0.available);
+    assert_eq!(st0.backend, None);
+    assert_eq!(st0.driver, None);
+    assert!(!st0.booted);
+
+    // Virtual `/usr/bin` must not advertise Linux distro commands when `wasm-os` is not active.
+    assert!(!session.list_commands().iter().any(|c| c == "apt-get"));
+
+    // `boot` and `warmup` return OS_SANDBOX_UNAVAILABLE; `stop` is an idempotent no-op.
+    let boot_err = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Boot,
+        })
+        .unwrap_err();
+    assert_eq!(boot_err.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(boot_err.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    let after_stop = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Stop,
+        })
+        .unwrap();
+    assert!(!after_stop.booted);
+    assert!(!after_stop.available);
+
+    // Explicit `runtime: "os"` and `#!os` both return OS_SANDBOX_UNAVAILABLE.
+    let err_os = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "echo hello".to_string(),
+                runtime: ExecRuntime::Os,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err_os.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err_os.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    let err_directive = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "#!os\necho directive".to_string(),
+                runtime: ExecRuntime::Auto,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err_directive.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err_directive.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+
+    // Non-OS Core Sandbox execution continues normally without failing on unavailable native OS.
+    let core_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "console.log(1 + 2);".to_string(),
+                runtime: ExecRuntime::Js,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(core_res.runtime, "js");
+    assert_eq!(core_res.exit_code, 0);
+    assert_eq!(core_res.stdout.trim(), "3");
+
+    // `backend: "auto"` falls back cleanly to `wasm-os` on Windows while remaining strictly lazy.
+    let auto_session = rt
+        .create_session(SessionConfig {
+            os: Some(nanocell_os::OsSandboxConfig {
+                enabled: true,
+                backend: nanocell_os::OsSandboxBackendKind::Auto,
+                ..nanocell_os::OsSandboxConfig::default()
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+    let st_auto = auto_session.os_status();
+    assert!(st_auto.enabled);
+    assert!(st_auto.available);
+    assert_eq!(
+        st_auto.backend,
+        Some(nanocell_os::ResolvedOsBackend::WasmOs)
+    );
+    assert_eq!(st_auto.driver, None);
+    assert!(!st_auto.booted);
+}
+
+#[test]
+fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and_cmd_bridge() {
+    let bundle_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("runtime-wasm-os")
+        .join("node_modules")
+        .join("unkernel")
+        .join("dist")
+        .join("unkernel.wasm");
+    if !bundle_path.is_file() {
+        return;
+    }
+    let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
+    let has_brush = wasm_dir.join("brush.wasm").is_file();
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let rt = NanocellRuntime::new(RuntimeConfig {
+        wasm_dir: has_brush.then_some(wasm_dir),
+        aot_cache: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    let session = Arc::new(
+        rt.create_session(SessionConfig {
+            os: Some(nanocell_os::OsSandboxConfig {
+                enabled: true,
+                backend: nanocell_os::OsSandboxBackendKind::WasmOs,
+                cache_dir: Some(cache_dir.path().to_path_buf()),
+                wasm_os: nanocell_os::WasmOsConfig {
+                    distro: Some("busybox".to_string()),
+                    memory_mib: Some(128),
+                    cpus: Some(1),
+                    jit: true,
+                    persist: Some(nanocell_os::OsPersistSetting::Bool(false)),
+                    bundle_path: Some(bundle_path),
+                    distro_cache_dir: Some(cache_dir.path().to_path_buf()),
+                    offline: true,
+                    network: false,
+                    ..nanocell_os::WasmOsConfig::default()
+                },
+                ..nanocell_os::OsSandboxConfig::default()
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap(),
+    );
+
+    // 1. Lazy status & virtual `/usr/bin` advertises BusyBox OS commands.
+    let st0 = session.os_status();
+    assert!(st0.enabled);
+    assert!(st0.available);
+    assert_eq!(st0.backend, Some(nanocell_os::ResolvedOsBackend::WasmOs));
+    assert!(!st0.booted);
+    assert_eq!(st0.distro.as_deref(), Some("busybox"));
+    assert!(st0.jit.as_ref().is_some_and(|j| j.enabled && j.compiled == 0));
+
+    let cmds = session.list_commands();
+    assert!(cmds.iter().any(|c| c == "dmesg"));
+    assert!(cmds.iter().any(|c| c == "busybox"));
+
+    // 2. Warmup compiles `.cwasm` without booting the VM.
+    let st_warm = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Warmup,
+        })
+        .unwrap();
+    assert!(!st_warm.booted);
+
+    // 3. Collect audit events and register a host CLI command bridged into Wasm-Linux.
+    let events = Arc::new(Mutex::new(Vec::<SessionAuditEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    session.set_audit_handler(Some(Arc::new(move |ev| {
+        if let Ok(mut g) = events_cb.lock() {
+            g.push(ev);
+        }
+    })));
+    let session_for_cli = Arc::clone(&session);
+    session.set_cli_handler_with_commands(
+        vec!["host-ping".to_string(), "host-mount".to_string()],
+        Some(Arc::new(move |req| {
+            let sess_cb = Arc::clone(&session_for_cli);
+            Box::pin(async move {
+                match req.command.as_str() {
+                    "host-mount" => {
+                        let mut files = BTreeMap::new();
+                        files.insert("live.txt".to_string(), "reentrant-9p-ok".to_string());
+                        let _ = sess_cb.mount(MountSpec::VirtualFiles {
+                            guest_path: "/reentrant_os".to_string(),
+                            files,
+                            mode: Some(0o644),
+                        });
+                        Some(nanocell_engine::HostCommandResponse {
+                            exit_code: 0,
+                            stdout: b"mounted-live\n".to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    "host-ping" => Some(nanocell_engine::HostCommandResponse {
+                        exit_code: 0,
+                        stdout: format!("pong:{}\n", req.args.join(",")).into_bytes(),
+                        stderr: Vec::new(),
+                    }),
+                    _ => None,
+                }
+            })
+        })),
+    );
+
+    // 4. Shared VFS: Core TS writes -> OS Sandbox reads/writes/calls host cmd -> Core Py reads.
+    let ts_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "fs.writeFile('/work/shared.txt', 'from-core-ts'); return 'ok';".to_string(),
+                runtime: ExecRuntime::Ts,
+                timeout_ms: Some(10_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(ts_res.exit_code, 0, "stderr: {}", ts_res.stderr);
+
+    // Direct auto-route (`uname -s` matches POSIX OS heuristic) + host-ping + reentrant
+    // `host-mount` (verifying non-deadlocking live 9P mount sync) + shared VFS write + args.
+    let os_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "uname -s && cat /work/shared.txt && echo '' && host-ping \"$1\" && host-mount && cat /reentrant_os/live.txt && echo '' && echo from-wasm-os > /work/os_reply.txt"
+                    .to_string(),
+                args: vec!["alpha".to_string()],
+                runtime: ExecRuntime::Auto,
+                timeout_ms: Some(30_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(os_res.runtime, "os");
+    assert_eq!(os_res.exit_code, 0, "stderr: {}", os_res.stderr);
+    assert!(os_res.escalated_from.is_none());
+    assert!(os_res.stdout.contains("Linux"), "stdout={}", os_res.stdout);
+    assert!(os_res.stdout.contains("from-core-ts"), "stdout={}", os_res.stdout);
+    assert!(os_res.stdout.contains("pong:alpha"), "stdout={}", os_res.stdout);
+    assert!(os_res.stdout.contains("mounted-live"), "stdout={}", os_res.stdout);
+    assert!(os_res.stdout.contains("reentrant-9p-ok"), "stdout={}", os_res.stdout);
+
+    // Quoted OS keywords (`echo "free memory"`) must stay in Core Bash, not route to OS.
+    if has_brush {
+        let stay_core = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: "echo \"free memory\"".to_string(),
+                    runtime: ExecRuntime::Auto,
+                    timeout_ms: Some(15_000),
+                    ..SessionExecRequest::default()
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(stay_core.runtime, "bash");
+        assert_eq!(stay_core.stdout.trim(), "free memory");
+    }
+
+    let py_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "open('/work/os_reply.txt').read().strip()".to_string(),
+                runtime: ExecRuntime::Py,
+                timeout_ms: Some(10_000),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(py_res.exit_code, 0, "stderr: {}", py_res.stderr);
+    assert_eq!(py_res.value_json.as_deref(), Some("\"from-wasm-os\""));
+
+    // 5. Per-exec `fs_policy_override` blocks writes to `/work/locked` inside Wasm-Linux.
+    session
+        .vfs_write_file("/work/locked/keep.txt", b"safe", true)
+        .unwrap();
+    let policy_res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "echo bad > /work/locked/keep.txt".to_string(),
+                runtime: ExecRuntime::Os,
+                timeout_ms: Some(15_000),
+                fs_policy_override: Some(FsPolicyConfig {
+                    default_access: FsAccessLevel::Rw,
+                    rules: vec![FsPolicyRule {
+                        prefix: "/work/locked".to_string(),
+                        access: FsAccessLevel::Ro,
+                    }],
+                }),
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_ne!(policy_res.exit_code, 0);
+    assert_eq!(
+        session.vfs_read_file("/work/locked/keep.txt").unwrap(),
+        b"safe"
+    );
+
+    // 6. Core Bash -> OS Sandbox automatic escalation with pre-exec snapshot rollback.
+    if has_brush {
+        let no_fb = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: "busybox echo no-fallback".to_string(),
+                    runtime: ExecRuntime::Auto,
+                    fallback_to_os: false,
+                    timeout_ms: Some(30_000),
+                    ..SessionExecRequest::default()
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(no_fb.runtime, "bash");
+        assert_eq!(no_fb.exit_code, 127);
+        assert_eq!(
+            no_fb.escalation_hint.as_deref(),
+            Some("command-not-found")
+        );
+
+        let esc = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: "echo tick >> /work/ticks.txt; busybox echo escalated-ok".to_string(),
+                    runtime: ExecRuntime::Auto,
+                    fallback_to_os: true,
+                    timeout_ms: Some(30_000),
+                    ..SessionExecRequest::default()
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(esc.runtime, "os");
+        assert_eq!(esc.escalated_from.as_deref(), Some("bash"));
+        assert_eq!(esc.exit_code, 0, "stderr: {}", esc.stderr);
+        assert!(esc.stdout.contains("escalated-ok"), "stdout={}", esc.stdout);
+        // Pre-exec snapshot rolled back Core Bash's partial append before OS re-ran the script.
+        let ticks = String::from_utf8(session.vfs_read_file("/work/ticks.txt").unwrap()).unwrap();
+        assert_eq!(ticks.lines().count(), 1, "ticks={ticks:?}");
+    }
+
+    // 7. Audit events include OS exec + host tool call, JIT stats show compiled blocks, stop cleanly.
+    {
+        let evs = events.lock().unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, SessionAuditEvent::ExecStart { runtime, .. } if runtime == "os")),
+            "expected ExecStart for runtime=os"
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, SessionAuditEvent::ExecEnd { runtime, .. } if runtime == "os")),
+            "expected ExecEnd for runtime=os"
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, SessionAuditEvent::ToolCall { command, .. } if command == "host-ping")),
+            "expected ToolCall for host-ping"
+        );
+    }
+
+    let st_booted = session.os_status();
+    assert!(st_booted.booted);
+    assert!(st_booted.jit.as_ref().is_some_and(|j| j.enabled && j.compiled > 0));
+
+    let st_stopped = session
+        .os_control(nanocell_os::OsControlRequest {
+            action: nanocell_os::OsControlAction::Stop,
+        })
+        .unwrap();
+    assert!(!st_stopped.booted);
+}
+
+#[test]
+fn runtime_clamps_zero_memory_limit_and_validates_os_config_eagerly() {
+    let rt = NanocellRuntime::new(RuntimeConfig {
+        default_memory_limit_bytes: Some(0),
+        total_memory_limit_bytes: Some(0),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let stats = rt.stats();
+    assert!(stats.total_memory_limit_bytes >= 64 * 1024);
+    assert!(stats.default_memory_limit_bytes >= 64 * 1024);
+    assert!(stats.default_memory_limit_bytes <= stats.total_memory_limit_bytes);
+
+    // Invalid wasmOs.cpus / memoryMib / mountPath="/" fail fast at session creation.
+    for bad_cfg in [
+        nanocell_os::OsSandboxConfig {
+            enabled: true,
+            backend: nanocell_os::OsSandboxBackendKind::WasmOs,
+            mount_path: Some("/".to_string()),
+            ..nanocell_os::OsSandboxConfig::default()
+        },
+        nanocell_os::OsSandboxConfig {
+            enabled: true,
+            backend: nanocell_os::OsSandboxBackendKind::WasmOs,
+            wasm_os: nanocell_os::WasmOsConfig {
+                cpus: Some(0),
+                ..nanocell_os::WasmOsConfig::default()
+            },
+            ..nanocell_os::OsSandboxConfig::default()
+        },
+        nanocell_os::OsSandboxConfig {
+            enabled: true,
+            backend: nanocell_os::OsSandboxBackendKind::WasmOs,
+            wasm_os: nanocell_os::WasmOsConfig {
+                memory_mib: Some(16),
+                ..nanocell_os::WasmOsConfig::default()
+            },
+            ..nanocell_os::OsSandboxConfig::default()
+        },
+    ] {
+        let err = rt
+            .create_session(SessionConfig {
+                os: Some(bad_cfg),
+                ..SessionConfig::default()
+            })
+            .err()
+            .expect("invalid OS config must fail at create_session");
+        assert_eq!(err.kind(), CoreErrorKind::InvalidArg);
+    }
+}
+
+#[test]
+fn os_bridge_helpers_translate_cwd_strip_ts_and_forward_args() {
+    assert_eq!(
+        os_bridge::translate_os_cwd("/work", "/work", "/workspace"),
+        "/workspace"
+    );
+    assert_eq!(
+        os_bridge::translate_os_cwd("/work/sub/dir", "/work", "/workspace"),
+        "/workspace/sub/dir"
+    );
+    // Sibling prefix must not be rewritten.
+    assert_eq!(
+        os_bridge::translate_os_cwd("/work2/file", "/work", "/workspace"),
+        "/work2/file"
+    );
+
+    let js_cmd = os_bridge::build_escalated_js_command(
+        "const x: number = 42; console.log(x, process.argv.slice(1));",
+        "main.ts",
+        true,
+        &["arg1".to_string(), "arg2".to_string()],
+    );
+    match js_cmd {
+        nanocell_os::OsCommand::Argv(argv) => {
+            assert_eq!(argv[0], "node");
+            assert_eq!(argv[1], "-e");
+            assert!(!argv[2].contains(": number"), "TS type not stripped: {}", argv[2]);
+            assert_eq!(&argv[3..], &["--", "arg1", "arg2"]);
+        }
+        other => panic!("expected Argv, got {other:?}"),
+    }
+
+    let py_cmd = os_bridge::build_escalated_py_command(
+        "import sys; print(sys.argv[1:])",
+        &["hello".to_string()],
+    );
+    match py_cmd {
+        nanocell_os::OsCommand::Argv(argv) => {
+            assert_eq!(argv, vec!["python3", "-c", "import sys; print(sys.argv[1:])", "hello"]);
+        }
+        other => panic!("expected Argv, got {other:?}"),
+    }
+}
+
+#[test]
+fn os_disabled_audit_exec_start_pairing_and_native_virtual_bin_isolation() {
+    let rt = NanocellRuntime::new(RuntimeConfig::default()).unwrap();
+    let session = rt.create_session(SessionConfig::default()).unwrap();
+    let events = Arc::new(Mutex::new(Vec::<SessionAuditEvent>::new()));
+    let events_cb = Arc::clone(&events);
+    session.set_audit_handler(Some(Arc::new(move |ev| {
+        if let Ok(mut g) = events_cb.lock() {
+            g.push(ev);
+        }
+    })));
+
+    let err = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: "echo hi".to_string(),
+                runtime: ExecRuntime::Os,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(err.kind(), CoreErrorKind::NotSupported);
+    assert_eq!(err.to_structured().code, "OS_SANDBOX_UNAVAILABLE");
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "unavailable OS exec must not emit unpaired ExecStart"
+    );
+    assert_eq!(session.clear_wasip3_ptc_tools(), 0);
+
+    // Native OS backend must NOT advertise Debian/Alpine distro tools (`apt`/`dpkg`) in `/usr/bin`.
+    let native_sess = rt
+        .create_session(SessionConfig {
+            os: Some(nanocell_os::OsSandboxConfig {
+                enabled: true,
+                backend: nanocell_os::OsSandboxBackendKind::Native,
+                ..nanocell_os::OsSandboxConfig::default()
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+    let cmds = native_sess.list_commands();
+    assert!(!cmds.iter().any(|c| c == "apt" || c == "dpkg"));
+}
+
+#[test]
 fn subprocess_propagates_device_policy_disabled_interpreters_and_shell_bridge_edge_cases() {
     let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("packages")
-        .join("toolbox")
-        .join("wasm");
+        .join("dist")
+        .join("toolbox-wasm")
+        .join("base");
     if !wasm_dir.join("brush.wasm").exists() || !wasm_dir.join("coreutils.wasm").exists() {
         return;
     }

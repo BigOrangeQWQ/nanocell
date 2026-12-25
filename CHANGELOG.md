@@ -6,7 +6,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### BREAKINGCHANGE:
+
+- **BREAKINGCHANGE: Upgrade `crates/nanocell-ffi` from C-ABI v3 to C-ABI v4 (`NANOCELL_FFI_ABI_VERSION = 4`, 70 exports) with Pure-Rust OS Sandbox & Core Library Alignment**:
+  - Bumped `NANOCELL_FFI_ABI_VERSION` from `3` to `4` and replaced `docs/ffi-abi-v3{,.zh-CN}.md` with `docs/ffi-abi-v4{,.zh-CN}.md`. Foreign host bindings checking `nanocell_ffi_abi_version()` must update their expected ABI version to `4`.
+  - `nanocell_session_exec` now accepts `"runtime": "os"` as a valid runtime selector: requesting `"os"` (or `#!os`) when `SessionConfig.os` is disabled/unavailable returns `NANOCELL_ERR_NOT_SUPPORTED` (`code: "OS_SANDBOX_UNAVAILABLE"`) instead of `NANOCELL_ERR_INVALID_ARG`.
+  - Added 4 new exported symbols (`nanocell_runtime_stats`, `nanocell_session_os_control`, `nanocell_session_ptc_register_wasip3_file`, `nanocell_session_ptc_register_wasip3_bytes`), extended `nanocell_ffi_capabilities_json` (`runtimes` includes `"os"`, adds `witPtc: true` and `osSandbox`), and extended `nanocell_session_ptc_remove_tools` / `nanocell_session_ptc_inspect`.
+
 ### Added
+
+- **Pure-Rust OS Sandbox (`crates/nanocell-os`), `nanocell-core` Integration & C-ABI v4 Parity (`crates/nanocell-os`, `crates/nanocell-core`, `crates/nanocell-ffi`)**:
+  - Added `crates/nanocell-os` with two pure-Rust OS Sandbox backends enabled by default (`wasm-os` and `native`):
+    - **Wasm-Linux Backend (`wasm-os`)**: Pure-Rust `unkernel` Linux micro-VM host on the workspace's single `wasmtime 51` runtime with Cranelift guest JIT enabled by default (`jit: true`), zero Node.js/JSPI dependency, direct 9P2000.L onto `SharedVfs`/`PolicyVfs`, policy-enforced SLiRP NAT onto `NetworkPolicy`, compact SQLite sparse 4 KiB persistent data disk, `kwbox cmd` host CLI bridge over vsock, and external on-demand SHA-256 artifact loading (never bundling GPL-2.0 `unkernel.wasm` into MIT binaries).
+    - **Native OS Backend (`native`)**: Linux `bwrap` and macOS `seatbelt`, with incremental VFS staging and `atomic` snapshot rollback (Windows uses `wasm-os` until a future WSL2 native driver is introduced).
+  - Integrated `nanocell-os` lazily into `crates/nanocell-core` (`SessionConfig.os`, `ExecRuntime::Os`, `SessionExecRequest.fallback_to_os`, `NanocellSession::os_status` / `os_control`, `SessionExecMeta.escalated_from` / `signal`, `CoreError::os_unavailable` -> `OS_SANDBOX_UNAVAILABLE`), with shell-aware command-position POSIX auto-routing, `/bin/bash` preference & non-shell inline shebang wrapping, `$HOME`/extra-mount 9P mirroring, `PATH` preservation of `/run/kw/bin`, deadlock-free reentrant 9P mount sync from host CLI callbacks, and pre-exec snapshot rollback.
+  - Aligned pure-Rust `nanocell-core` and C-ABI v4 `nanocell-ffi` (70 exports): added `RuntimeConfig.totalMemoryLimitBytes` & `nanocell_runtime_stats`, `SessionConfig.env` & `timezone`, `nanocell_session_os_control` (`status`/`boot`/`stop`/`warmup`), `nanocell_session_ptc_register_wasip3_{file,bytes}`, WIT PTC removal in `nanocell_session_ptc_remove_tools` (`witComponents`, `witNamespaces`, `clearAll`), and full `nanocell_session_ptc_inspect` parity (`full`, `includePreset`, `searchToolSchema`).
 
 - **Collective Rust Crate Performance & SQLite/VFS Security Optimizations (`crates/nanocell-{vfs,engine,core,napi}`)**:
   - **`HostRoVfs` direct read-only host mounts**: Added zero-SQLite, zero-`PolicyVfs` `HostRoVfs` for `mode: 'ro'` host mounts and external stdlib directories (`crates/nanocell-vfs/src/host_ro_vfs.rs`, wired into `nanocell-core` and `nanocell-napi`), enforcing identical host-symlink confinement, `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` TOCTOU/special-file defense, and `EROFS` write rejection while eliminating the `ro` vs `cow` multi-layer dispatch overhead.

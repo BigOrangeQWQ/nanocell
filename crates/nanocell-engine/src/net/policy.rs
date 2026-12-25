@@ -6,7 +6,8 @@
 
 use std::fmt;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,7 +21,7 @@ use http::{Request, Response};
 use http_body::Body;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use wasmtime_wasi_http::io::TokioIo;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody};
@@ -430,8 +431,13 @@ fn denied_to_http_error(reason: NetworkDeniedReason) -> HttpError {
     }
 }
 
-fn strip_brackets(host: &str) -> &str {
+/// Strip surrounding IPv6 square brackets (e.g. `"[::1]"` -> `"::1"`).
+pub fn strip_host_brackets(host: &str) -> &str {
     host.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
+fn strip_brackets(host: &str) -> &str {
+    strip_host_brackets(host)
 }
 
 /// Return a shared cached [`NetworkPolicy`] for legacy `allow_network: bool` callers.
@@ -541,13 +547,16 @@ trait TokioStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {
 }
 impl<T> TokioStream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
 
-struct ParsedProxy {
-    host: String,
-    port: u16,
-    basic_auth: Option<String>,
+/// Parsed `http://` proxy endpoint with optional Basic auth header value.
+#[derive(Debug, Clone)]
+pub struct ParsedHttpProxy {
+    pub host: String,
+    pub port: u16,
+    pub basic_auth: Option<String>,
 }
 
-fn parse_http_proxy(raw: &str) -> Result<ParsedProxy, HttpError> {
+/// Parse an `http://` proxy URL into host, port, and optional `Basic ...` authorization header.
+pub fn parse_http_proxy(raw: &str) -> Result<ParsedHttpProxy, HttpError> {
     let uri: http::Uri = raw.trim().parse().map_err(|_| HttpError::HttpRequestDenied)?;
     let scheme = uri.scheme_str().unwrap_or("http");
     if !scheme.eq_ignore_ascii_case("http") {
@@ -555,6 +564,9 @@ fn parse_http_proxy(raw: &str) -> Result<ParsedProxy, HttpError> {
     }
     let authority = uri.authority().ok_or(HttpError::HttpRequestDenied)?;
     let host = strip_brackets(authority.host()).to_string();
+    if host.is_empty() {
+        return Err(HttpError::HttpRequestDenied);
+    }
     let port = authority.port_u16().unwrap_or(8080);
     let basic_auth = authority
         .as_str()
@@ -562,7 +574,7 @@ fn parse_http_proxy(raw: &str) -> Result<ParsedProxy, HttpError> {
         .map(|(u, _)| u)
         .filter(|u| !u.is_empty())
         .map(|u| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(u)));
-    Ok(ParsedProxy {
+    Ok(ParsedHttpProxy {
         host,
         port,
         basic_auth,
@@ -582,13 +594,10 @@ async fn connect_any(addrs: &[SocketAddr]) -> Result<TcpStream, HttpError> {
     })))
 }
 
-async fn establish_http_connect_tunnel(
-    proxy: &ParsedProxy,
-    target_authority: &str,
-) -> Result<TcpStream, HttpError> {
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
-        .await
-        .map_err(HttpError::Connect)?;
+const MAX_PROXY_HEADER_LINES: usize = 128;
+const MAX_PROXY_LINE_BYTES: usize = 8 * 1024;
+
+fn format_connect_request(proxy: &ParsedHttpProxy, target_authority: &str) -> String {
     let mut req = format!(
         "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
     );
@@ -598,33 +607,87 @@ async fn establish_http_connect_tunnel(
         req.push_str("\r\n");
     }
     req.push_str("\r\n");
+    req
+}
+
+async fn read_bounded_line_exact_async(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+) -> Result<String, HttpError> {
+    // Read one byte at a time so no post-header server-first bytes are buffered and dropped.
+    let mut buf = Vec::with_capacity(64);
+    let mut b = [0u8; 1];
+    loop {
+        let n = stream.read(&mut b).await.map_err(HttpError::Connect)?;
+        if n == 0 {
+            break;
+        }
+        buf.push(b[0]);
+        if b[0] == b'\n' {
+            break;
+        }
+        if buf.len() >= max_bytes {
+            return Err(HttpError::HttpProtocolError);
+        }
+    }
+    String::from_utf8(buf).map_err(|_| HttpError::HttpProtocolError)
+}
+
+fn read_bounded_line_exact_sync(
+    stream: &mut std::net::TcpStream,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    let mut buf = Vec::with_capacity(64);
+    let mut b = [0u8; 1];
+    loop {
+        match stream.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => {
+                buf.push(b[0]);
+                if b[0] == b'\n' {
+                    break;
+                }
+                if buf.len() >= max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "HTTP proxy header line exceeded maximum length",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP proxy header contained invalid UTF-8",
+        )
+    })
+}
+
+/// Establish an async HTTP `CONNECT` tunnel through `proxy` without over-reading post-header bytes.
+pub async fn establish_http_connect_tunnel(
+    proxy: &ParsedHttpProxy,
+    target_authority: &str,
+) -> Result<TcpStream, HttpError> {
+    if target_authority
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(HttpError::HttpRequestDenied);
+    }
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .map_err(HttpError::Connect)?;
+    let req = format_connect_request(proxy, target_authority);
     stream
         .write_all(req.as_bytes())
         .await
         .map_err(HttpError::Connect)?;
     stream.flush().await.map_err(HttpError::Connect)?;
 
-    const MAX_PROXY_HEADER_LINES: usize = 128;
-    const MAX_PROXY_LINE_BYTES: usize = 8 * 1024;
-
-    async fn read_bounded_line(
-        reader: &mut BufReader<TcpStream>,
-        max_bytes: usize,
-    ) -> Result<String, HttpError> {
-        let mut buf = Vec::new();
-        (&mut *reader)
-            .take((max_bytes + 1) as u64)
-            .read_until(b'\n', &mut buf)
-            .await
-            .map_err(HttpError::Connect)?;
-        if buf.len() > max_bytes {
-            return Err(HttpError::HttpProtocolError);
-        }
-        String::from_utf8(buf).map_err(|_| HttpError::HttpProtocolError)
-    }
-
-    let mut reader = BufReader::new(stream);
-    let status_line = read_bounded_line(&mut reader, MAX_PROXY_LINE_BYTES).await?;
+    let status_line = read_bounded_line_exact_async(&mut stream, MAX_PROXY_LINE_BYTES).await?;
     if status_line.is_empty() {
         return Err(HttpError::ConnectionTerminated);
     }
@@ -633,14 +696,13 @@ async fn establish_http_connect_tunnel(
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    // Drain remaining response headers until empty line.
     let mut header_count = 0usize;
     loop {
         header_count += 1;
         if header_count > MAX_PROXY_HEADER_LINES {
             return Err(HttpError::HttpProtocolError);
         }
-        let line = read_bounded_line(&mut reader, MAX_PROXY_LINE_BYTES).await?;
+        let line = read_bounded_line_exact_async(&mut stream, MAX_PROXY_LINE_BYTES).await?;
         if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
         }
@@ -648,10 +710,98 @@ async fn establish_http_connect_tunnel(
     if !(200..300).contains(&code) {
         return Err(HttpError::HttpRequestDenied);
     }
-    Ok(reader.into_inner())
+    Ok(stream)
 }
 
-fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, HttpError> {
+/// Establish a blocking HTTP `CONNECT` tunnel through `proxy_raw` trying all resolved proxy
+/// addresses and reading response headers without buffering past `\r\n\r\n`.
+pub fn establish_http_connect_tunnel_sync(
+    proxy_raw: &str,
+    target_authority: &str,
+    timeout: Duration,
+) -> std::io::Result<std::net::TcpStream> {
+    if target_authority
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid proxy CONNECT target authority",
+        ));
+    }
+    let proxy = parse_http_proxy(proxy_raw).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "invalid or unsupported proxy_url (only http:// is supported)",
+        )
+    })?;
+    let addrs: Vec<SocketAddr> = (proxy.host.as_str(), proxy.port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "proxy host unresolved",
+        ));
+    }
+    let mut stream = None;
+    let mut last_err = None;
+    for addr in addrs {
+        match std::net::TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "proxy host unreachable")
+        })
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = format_connect_request(&proxy, target_authority);
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let status_line = read_bounded_line_exact_sync(&mut stream, MAX_PROXY_LINE_BYTES)?;
+    if status_line.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "HTTP proxy closed connection before status line",
+        ));
+    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut header_count = 0usize;
+    loop {
+        header_count += 1;
+        if header_count > MAX_PROXY_HEADER_LINES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP proxy response exceeded maximum header lines",
+            ));
+        }
+        let line = read_bounded_line_exact_sync(&mut stream, MAX_PROXY_LINE_BYTES)?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    if !(200..300).contains(&status) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("HTTP proxy CONNECT returned status {status}"),
+        ));
+    }
+    Ok(stream)
+}
+
+/// Build (and cache process-wide) the shared `tokio_rustls::TlsConnector` using Mozilla roots.
+pub fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, HttpError> {
     static TLS_CONNECTOR: OnceLock<Result<tokio_rustls::TlsConnector, ()>> = OnceLock::new();
     let cached = TLS_CONNECTOR.get_or_init(|| {
         let root_cert_store = rustls::RootCertStore {
@@ -670,7 +820,8 @@ fn build_tls_connector() -> Result<tokio_rustls::TlsConnector, HttpError> {
     cached.clone().map_err(|_| HttpError::TlsProtocolError)
 }
 
-fn tls_server_name_from_host(
+/// Convert a hostname or bracketed IPv4/IPv6 literal into a rustls `ServerName`.
+pub fn tls_server_name_from_host(
     host: &str,
 ) -> Result<rustls::pki_types::ServerName<'static>, HttpError> {
     let clean = strip_brackets(host);

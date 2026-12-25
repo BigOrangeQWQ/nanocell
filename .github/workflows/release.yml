@@ -67,7 +67,22 @@ jobs:
           echo "Resolved release version: $VER"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Verify C-ABI v3 header & CHANGELOG (EN/CN)
+      - name: Fetch prebuilt WASI 0.3 toolboxes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TOOLBOX_TAG: ${{ inputs.toolbox_tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if [[ -n "$INPUT_TOOLBOX_TAG" ]]; then
+            echo "Fetching prebuilt WASI 0.3 toolboxes from explicit tag: $INPUT_TOOLBOX_TAG"
+            node scripts/fetch-toolbox.mjs --suite all --tag "$INPUT_TOOLBOX_TAG"
+          else
+            MINOR_TRACK=$(node -p "const m = /^(\d+\.\d+)/.exec(process.env.RELEASE_VERSION); if (!m) process.exit(1); m[1]")
+            echo "Fetching latest prebuilt WASI 0.3 toolboxes in track v${MINOR_TRACK}.x (with fallback)"
+            node scripts/fetch-toolbox.mjs --suite all --track "$MINOR_TRACK" --fallback-previous
+          fi
+
+      - name: Verify C-ABI v4 header, all WASI toolboxes & CHANGELOG (EN/CN)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
