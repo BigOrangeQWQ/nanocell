@@ -1913,7 +1913,7 @@ mod tests {
             .collect();
         assert_eq!(params.len(), 2);
 
-        let vfs: SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
+        let vfs: SharedVfs = crate::fs_p3::new_shared_vfs(Box::new(MemoryVfs::new()));
         let mut store = build_child_store(
             &engine,
             ChildStoreParams {

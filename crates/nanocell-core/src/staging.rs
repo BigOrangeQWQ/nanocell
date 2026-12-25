@@ -1298,7 +1298,7 @@ mod tests {
             },
         )
         .unwrap();
-        Arc::new(Mutex::new(Box::new(policy)))
+        nanocell_engine::new_shared_vfs(Box::new(policy))
     }
 
     #[tokio::test]
@@ -1582,7 +1582,7 @@ mod tests {
 
     #[tokio::test]
     async fn staged_tool_deduplicates_repeated_input_paths_across_fields_and_arrays() {
-        let vfs: SharedVfs = Arc::new(std::sync::Mutex::new(Box::new(nanocell_vfs::MemoryVfs::new())));
+        let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(nanocell_vfs::MemoryVfs::new()));
         {
             let mut g = vfs.lock().unwrap();
             g.write_file(

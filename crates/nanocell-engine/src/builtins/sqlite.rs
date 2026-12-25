@@ -1487,10 +1487,9 @@ mod security_tests {
         use crate::net::{NetworkBlockTracker, NetworkPolicy};
         use crate::registry::DEFAULT_MEMORY_LIMIT_BYTES;
         use nanocell_vfs::{DefaultDevicesOptions, MemoryVfs, create_default_device_registry};
-        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
 
-        let vfs: crate::fs_p3::SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
+        let vfs: crate::fs_p3::SharedVfs = crate::fs_p3::new_shared_vfs(Box::new(MemoryVfs::new()));
         let mut config = wasmtime::Config::new();
         config.wasm_component_model(true);
         let engine = wasmtime::Engine::new(&config).unwrap();

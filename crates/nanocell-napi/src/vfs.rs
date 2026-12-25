@@ -1,16 +1,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use nanocell_engine::{DevicePolicyChecker, SharedVfs, build_device_policy_checker};
+use nanocell_engine::{
+    DevicePolicyChecker, SharedVfs, build_device_policy_checker, new_shared_vfs,
+};
 use nanocell_vfs::{
     CommitResult, DiffEntry, FsAccessLevel, FsAuditEvent, FsPolicyRule, GcResult, HostRoVfs,
     MemoryVfs, MkdirOptions, MountVfs, OverlayVfs, OverlayVfsOptions, PolicyVfs, PolicyVfsOptions,
-    RmOptions, SharedVfsHandle, SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange,
-    VfsDirent, VfsError, VfsQuota, VfsStat, WriteFileOptions,
+    RmOptions, SharedRwVfsHandle, SnapshotInfo, SqliteVfs, SqliteVfsOptions, Vfs, VfsChange,
+    VfsDirent, VfsError, VfsQuota, VfsRwLock, VfsStat, WriteFileOptions,
 };
 
 use crate::engine::NativeEngine;
@@ -307,15 +309,15 @@ fn validate_mount_path(guest_path: &str, kind: &str) -> Result<String> {
 
 #[derive(Clone)]
 enum HostMountBacking {
-    Cow(Arc<Mutex<OverlayVfs>>),
-    Ro(Arc<Mutex<HostRoVfs>>),
+    Cow(Arc<VfsRwLock<OverlayVfs>>),
+    Ro(Arc<VfsRwLock<HostRoVfs>>),
 }
 
 impl HostMountBacking {
     fn to_mounted_vfs(&self) -> Box<dyn Vfs> {
         match self {
-            Self::Cow(overlay) => Box::new(SharedVfsHandle(Arc::clone(overlay))),
-            Self::Ro(ro) => Box::new(SharedVfsHandle(Arc::clone(ro))),
+            Self::Cow(overlay) => Box::new(SharedRwVfsHandle(Arc::clone(overlay))),
+            Self::Ro(ro) => Box::new(SharedRwVfsHandle(Arc::clone(ro))),
         }
     }
 }
@@ -331,7 +333,7 @@ struct OverlayMountRecord {
 #[napi]
 pub struct NativeVfs {
     pub(crate) inner: SharedVfs,
-    mount_root: Arc<Mutex<MountVfs>>,
+    mount_root: Arc<VfsRwLock<MountVfs>>,
     overlays: Arc<Mutex<HashMap<String, OverlayMountRecord>>>,
     primary_mount: Arc<Mutex<Option<String>>>,
     device_policy: Mutex<Option<DevicePolicyChecker>>,
@@ -350,13 +352,19 @@ impl NativeVfs {
             .and_then(|guard| guard.clone())
     }
 
-    fn lock_vfs(&self) -> Result<MutexGuard<'_, Box<dyn Vfs>>> {
+    fn lock_vfs(&self) -> Result<RwLockWriteGuard<'_, Box<dyn Vfs>>> {
         self.inner
             .lock()
             .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs lock poisoned"))
     }
 
-    fn lock_mount_root(&self) -> Result<MutexGuard<'_, MountVfs>> {
+    fn read_vfs(&self) -> Result<RwLockReadGuard<'_, Box<dyn Vfs>>> {
+        self.inner
+            .read()
+            .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs lock poisoned"))
+    }
+
+    fn lock_mount_root(&self) -> Result<RwLockWriteGuard<'_, MountVfs>> {
         self.mount_root
             .lock()
             .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs mount lock poisoned"))
@@ -378,14 +386,14 @@ impl NativeVfs {
     }
 
     fn from_mount_root(
-        mount_root: Arc<Mutex<MountVfs>>,
+        mount_root: Arc<VfsRwLock<MountVfs>>,
         overlays: HashMap<String, OverlayMountRecord>,
         primary_mount: Option<String>,
     ) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Box::new(SharedVfsHandle(Arc::clone(
+            inner: new_shared_vfs(Box::new(SharedRwVfsHandle(Arc::clone(
                 &mount_root,
-            ))))),
+            )))),
             mount_root,
             overlays: Arc::new(Mutex::new(overlays)),
             primary_mount: Arc::new(Mutex::new(primary_mount)),
@@ -443,14 +451,14 @@ impl NativeVfs {
             ..Default::default()
         })
         .map_err(vfs_err_to_napi)?;
-        let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(vfs))));
+        let mount_root = Arc::new(VfsRwLock::new(MountVfs::new(Box::new(vfs))));
         Ok(Self::from_mount_root(mount_root, HashMap::new(), None))
     }
 
     /// Create a pure in-memory VFS.
     #[napi(factory)]
     pub fn memory() -> Result<Self> {
-        let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(MemoryVfs::new()))));
+        let mount_root = Arc::new(VfsRwLock::new(MountVfs::new(Box::new(MemoryVfs::new()))));
         Ok(Self::from_mount_root(mount_root, HashMap::new(), None))
     }
 
@@ -475,21 +483,21 @@ impl NativeVfs {
             validate_windows_filenames: validate_windows_filenames.unwrap_or(cfg!(windows)),
         })
         .map_err(vfs_err_to_napi)?;
-        let shared_overlay = Arc::new(Mutex::new(overlay));
+        let shared_overlay = Arc::new(VfsRwLock::new(overlay));
 
         let raw_mp = mount_point.unwrap_or_else(|| "/".to_string());
         let mp = nanocell_vfs::normalize_path(&raw_mp).map_err(vfs_err_to_napi)?;
         let mount_root = if mp == "/" {
-            Arc::new(Mutex::new(MountVfs::new(Box::new(SharedVfsHandle(
+            Arc::new(VfsRwLock::new(MountVfs::new(Box::new(SharedRwVfsHandle(
                 Arc::clone(&shared_overlay),
             )))))
         } else {
             let root_mem = SqliteVfs::in_memory().map_err(vfs_err_to_napi)?;
             let mut mount = MountVfs::new(Box::new(root_mem));
             mount
-                .mount(&mp, Box::new(SharedVfsHandle(Arc::clone(&shared_overlay))))
+                .mount(&mp, Box::new(SharedRwVfsHandle(Arc::clone(&shared_overlay))))
                 .map_err(vfs_err_to_napi)?;
-            Arc::new(Mutex::new(mount))
+            Arc::new(VfsRwLock::new(mount))
         };
 
         let mut overlays = HashMap::new();
@@ -559,7 +567,7 @@ impl NativeVfs {
         let dev_checker = build_device_policy_checker(parsed_rules.clone(), audit_cb.clone());
 
         let policy_vfs = PolicyVfs::new(
-            SharedVfsHandle(Arc::clone(&base.inner)),
+            SharedRwVfsHandle(Arc::clone(&base.inner)),
             PolicyVfsOptions {
                 rules: parsed_rules,
                 default_access: default_level,
@@ -569,7 +577,7 @@ impl NativeVfs {
         .map_err(vfs_err_to_napi)?;
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(Box::new(policy_vfs))),
+            inner: new_shared_vfs(Box::new(policy_vfs)),
             mount_root: Arc::clone(&base.mount_root),
             overlays: Arc::clone(&base.overlays),
             primary_mount: Arc::clone(&base.primary_mount),
@@ -583,7 +591,14 @@ impl NativeVfs {
     /// Zero-copy read: transfers Rust `Vec<u8>` directly to V8 via `napi_create_external_buffer`.
     #[napi]
     pub fn read_file(&self, path: String) -> Result<Buffer> {
-        let bytes = self.lock_vfs()?.read_file(&path).map_err(vfs_err_to_napi)?;
+        let shared = {
+            let g = self.read_vfs()?;
+            g.read_file_shared(&path).map_err(vfs_err_to_napi)?
+        };
+        let bytes = match shared {
+            Some(bytes) => bytes,
+            None => self.lock_vfs()?.read_file(&path).map_err(vfs_err_to_napi)?,
+        };
         Ok(Buffer::from(bytes))
     }
 
@@ -656,10 +671,19 @@ impl NativeVfs {
         // SAFETY: `dst` is a valid JS TypedArray slice borrowed synchronously on the main JS
         // thread for the duration of this call; no JS re-entry occurs while writing into it.
         let slice: &mut [u8] = unsafe { dst.as_mut() };
-        let n = self
-            .lock_vfs()?
-            .read_at_into(&path, offset.max(0) as u64, slice)
-            .map_err(vfs_err_to_napi)?;
+        let off = offset.max(0) as u64;
+        let shared = {
+            let g = self.read_vfs()?;
+            g.read_at_into_shared(&path, off, slice)
+                .map_err(vfs_err_to_napi)?
+        };
+        let n = match shared {
+            Some(n) => n,
+            None => self
+                .lock_vfs()?
+                .read_at_into(&path, off, slice)
+                .map_err(vfs_err_to_napi)?,
+        };
         Ok(n as u32)
     }
 
@@ -688,7 +712,14 @@ impl NativeVfs {
 
     #[napi]
     pub fn readdir(&self, path: String) -> Result<Vec<JsVfsDirent>> {
-        let list = self.lock_vfs()?.readdir(&path).map_err(vfs_err_to_napi)?;
+        let shared = {
+            let g = self.read_vfs()?;
+            g.readdir_shared(&path).map_err(vfs_err_to_napi)?
+        };
+        let list = match shared {
+            Some(list) => list,
+            None => self.lock_vfs()?.readdir(&path).map_err(vfs_err_to_napi)?,
+        };
         Ok(list.into_iter().map(Into::into).collect())
     }
 
@@ -701,22 +732,35 @@ impl NativeVfs {
 
     #[napi]
     pub fn stat(&self, path: String) -> Result<JsVfsStat> {
-        self.lock_vfs()?
-            .stat(&path)
-            .map(Into::into)
-            .map_err(vfs_err_to_napi)
+        let shared = {
+            let g = self.read_vfs()?;
+            g.stat_shared(&path).map_err(vfs_err_to_napi)?
+        };
+        let st = match shared {
+            Some(st) => st,
+            None => self.lock_vfs()?.stat(&path).map_err(vfs_err_to_napi)?,
+        };
+        Ok(st.into())
     }
 
     #[napi]
     pub fn lstat(&self, path: String) -> Result<JsVfsStat> {
-        self.lock_vfs()?
-            .lstat(&path)
-            .map(Into::into)
-            .map_err(vfs_err_to_napi)
+        let shared = {
+            let g = self.read_vfs()?;
+            g.lstat_shared(&path).map_err(vfs_err_to_napi)?
+        };
+        let st = match shared {
+            Some(st) => st,
+            None => self.lock_vfs()?.lstat(&path).map_err(vfs_err_to_napi)?,
+        };
+        Ok(st.into())
     }
 
     #[napi]
     pub fn exists(&self, path: String) -> bool {
+        if let Some(exists) = self.inner.read().ok().and_then(|g| g.exists_shared(&path)) {
+            return exists;
+        }
         self.inner.lock().map(|mut g| g.exists(&path)).unwrap_or(false)
     }
 
@@ -771,7 +815,14 @@ impl NativeVfs {
 
     #[napi]
     pub fn readlink(&self, path: String) -> Result<String> {
-        self.lock_vfs()?.readlink(&path).map_err(vfs_err_to_napi)
+        let shared = {
+            let g = self.read_vfs()?;
+            g.readlink_shared(&path).map_err(vfs_err_to_napi)?
+        };
+        match shared {
+            Some(target) => Ok(target),
+            None => self.lock_vfs()?.readlink(&path).map_err(vfs_err_to_napi),
+        }
     }
 
     #[napi]
@@ -959,7 +1010,7 @@ impl NativeVfs {
 
         let backing = if effective_mode == "ro" {
             let ro = HostRoVfs::new(&host_dir).map_err(vfs_err_to_napi)?;
-            HostMountBacking::Ro(Arc::new(Mutex::new(ro)))
+            HostMountBacking::Ro(Arc::new(VfsRwLock::new(ro)))
         } else {
             let overlay = OverlayVfs::new(OverlayVfsOptions {
                 lower_dir: PathBuf::from(&host_dir),
@@ -972,7 +1023,7 @@ impl NativeVfs {
                 validate_windows_filenames: validate_windows_filenames.unwrap_or(cfg!(windows)),
             })
             .map_err(vfs_err_to_napi)?;
-            HostMountBacking::Cow(Arc::new(Mutex::new(overlay)))
+            HostMountBacking::Cow(Arc::new(VfsRwLock::new(overlay)))
         };
         let mounted_vfs = backing.to_mounted_vfs();
 

@@ -27,11 +27,10 @@ pub(crate) fn stat_vfs_path(
     vfs_path: &str,
     follow_symlinks: bool,
 ) -> Result<VfsStat, VfsError> {
-    let mut vfs = crate::lock_vfs(&ctx.vfs)?;
     if follow_symlinks {
-        vfs.stat(vfs_path)
+        crate::vfs_stat(&ctx.vfs, vfs_path)
     } else {
-        vfs.lstat(vfs_path)
+        crate::vfs_lstat(&ctx.vfs, vfs_path)
     }
 }
 
@@ -40,7 +39,7 @@ pub(crate) fn read_sorted_dir(
     ctx: &ChildRunContext,
     vfs_path: &str,
 ) -> Result<Vec<VfsDirent>, VfsError> {
-    let mut entries = crate::lock_vfs(&ctx.vfs)?.readdir(vfs_path)?;
+    let mut entries = crate::vfs_readdir(&ctx.vfs, vfs_path)?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
 }

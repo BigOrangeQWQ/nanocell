@@ -15,7 +15,9 @@ use nanocell_os::{
     WasmOsSandboxParams, detect_configured_native_driver, has_explicit_os_directive,
     resolve_os_backend,
 };
-use nanocell_vfs::{FileType, MountVfs, Vfs, is_normalized_subpath_or_equal, normalize_path};
+use nanocell_vfs::{
+    FileType, MountVfs, Vfs, VfsRwLock, is_normalized_subpath_or_equal, normalize_path,
+};
 
 use crate::error::{CoreError, CoreResult};
 use crate::mount::MountInfo;
@@ -329,7 +331,8 @@ impl SessionOsManager {
                 let backend = self.require_backend()?;
                 match backend {
                     ResolvedOsBackend::WasmOs => {
-                        let sb = self.ensure_wasm_sandbox(extra_mounts)?;
+                        let sb = self.ensure_wasm_sandbox(extra_mounts.clone())?;
+                        let _ = sb.sync_extra_mounts(extra_mounts);
                         sb.boot()?;
                     }
                     ResolvedOsBackend::Native => {
@@ -474,7 +477,7 @@ fn is_mountable_os_path(path: &str) -> bool {
 /// Collect active session mounts, `$HOME`, `/usr/lib/nanocell`, and user-created non-OS
 /// top-level VFS directories that should be mirrored into the Wasm-Linux guest via 9P2000.L.
 pub(crate) fn collect_os_extra_mounts(
-    mount_root: &Arc<Mutex<MountVfs>>,
+    mount_root: &Arc<VfsRwLock<MountVfs>>,
     mounts: &[MountInfo],
     work_dir: &str,
     mount_path: &str,
@@ -585,7 +588,15 @@ pub(crate) fn is_missing_in_os_sandbox(exit_code: i32, stdout: &[u8], stderr: &[
     }
     if exit_code != 0 && stdout.is_empty() {
         let err = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-        if err.contains("not found") || err.contains("no such file or directory") {
+        const MISSING_SIGNATURES: &[&str] = &[
+            "command not found",
+            "applet not found",
+            "bwrap: execvp",
+            "sandbox-exec:",
+            "kwtty:",
+            "execvp",
+        ];
+        if MISSING_SIGNATURES.iter().any(|sig| err.contains(sig)) {
             return true;
         }
     }
@@ -593,7 +604,7 @@ pub(crate) fn is_missing_in_os_sandbox(exit_code: i32, stdout: &[u8], stderr: &[
 }
 
 /// Build a `node -e` [`OsCommand`] for escalated JS/TS snippets, stripping TypeScript types
-/// via Oxc when `is_ts` is `true` and forwarding any positional `args`.
+/// via Oxc when `is_ts` is `true` and forwarding `filename` + any positional `args`.
 pub(crate) fn build_escalated_js_command(
     code: &str,
     filename: &str,
@@ -606,17 +617,16 @@ pub(crate) fn build_escalated_js_command(
     } else {
         code.to_string()
     };
-    let mut argv = Vec::with_capacity(4 + args.len());
+    let mut argv = Vec::with_capacity(6 + args.len());
     argv.push("node".to_string());
     if is_esm {
         argv.push("--input-type=module".to_string());
     }
     argv.push("-e".to_string());
     argv.push(runnable);
-    if !args.is_empty() {
-        argv.push("--".to_string());
-        argv.extend(args.iter().cloned());
-    }
+    argv.push("--".to_string());
+    argv.push(filename.to_string());
+    argv.extend(args.iter().cloned());
     OsCommand::Argv(argv)
 }
 
@@ -635,4 +645,65 @@ pub(crate) fn with_posix_default_path(mut env: BTreeMap<String, String>) -> BTre
     env.entry("PATH".to_string())
         .or_insert_with(|| OS_POSIX_DEFAULT_PATH.to_string());
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_missing_in_os_sandbox_rejects_app_errors_and_matches_launcher_failures() {
+        assert!(is_missing_in_os_sandbox(127, b"", b""));
+        assert!(is_missing_in_os_sandbox(1, b"", b"/bin/sh: node: command not found\n"));
+        assert!(is_missing_in_os_sandbox(1, b"", b"python3: applet not found\n"));
+        assert!(is_missing_in_os_sandbox(1, b"", b"bwrap: execvp node: No such file or directory"));
+        assert!(is_missing_in_os_sandbox(1, b"", b"sandbox-exec: execvp failed"));
+        assert!(is_missing_in_os_sandbox(1, b"", b"kwtty: exec failed"));
+        assert!(is_missing_in_os_sandbox(1, b"", b"execvp: permission denied"));
+
+        // Must NOT false-positive on user application errors.
+        assert!(!is_missing_in_os_sandbox(
+            1,
+            b"",
+            b"FileNotFoundError: [Errno 2] No such file or directory: 'missing.txt'\n"
+        ));
+        assert!(!is_missing_in_os_sandbox(
+            1,
+            b"",
+            b"Error: ENOENT: no such file or directory, open '/work/foo'\n"
+        ));
+        assert!(!is_missing_in_os_sandbox(
+            22,
+            b"",
+            b"curl: (22) The requested URL returned error: 404 Not Found\n"
+        ));
+        assert!(!is_missing_in_os_sandbox(0, b"", b"command not found"));
+    }
+
+    #[test]
+    fn build_escalated_js_command_always_preserves_filename_as_argv1() {
+        // Empty args still pass `-- <filename>`.
+        match build_escalated_js_command("console.log(process.argv)", "app.js", false, &[]) {
+            OsCommand::Argv(argv) => {
+                assert_eq!(argv, vec!["node", "-e", "console.log(process.argv)", "--", "app.js"]);
+            }
+            other => panic!("expected Argv, got {other:?}"),
+        }
+
+        // Non-empty args place filename at argv[1] and user args at argv[2..].
+        match build_escalated_js_command(
+            "import fs from 'fs'; console.log(fs);",
+            "mod.ts",
+            true,
+            &["a".to_string(), "b".to_string()],
+        ) {
+            OsCommand::Argv(argv) => {
+                assert_eq!(argv[0], "node");
+                assert_eq!(argv[1], "--input-type=module");
+                assert_eq!(argv[2], "-e");
+                assert_eq!(&argv[4..], &["--", "mod.ts", "a", "b"]);
+            }
+            other => panic!("expected Argv, got {other:?}"),
+        }
+    }
 }

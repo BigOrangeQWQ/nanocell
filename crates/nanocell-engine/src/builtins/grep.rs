@@ -1142,15 +1142,13 @@ async fn run_grep_inner(
             b
         } else {
             let full = resolve_path(&ctx.cwd, &pf);
-            crate::lock_vfs(&ctx.vfs)
-                .and_then(|mut g| g.read_file(&full))
-                .map_err(|e| {
-                    if opts.no_messages {
-                        BuiltinErr::raw(2, "")
-                    } else {
-                        BuiltinErr::code(2, format!("{pf}: {}", e.message))
-                    }
-                })?
+            crate::vfs_read_file(&ctx.vfs, &full).map_err(|e| {
+                if opts.no_messages {
+                    BuiltinErr::raw(2, "")
+                } else {
+                    BuiltinErr::code(2, format!("{pf}: {}", e.message))
+                }
+            })?
         };
         let text = String::from_utf8_lossy(&bytes);
         let trimmed = text.strip_suffix('\n').unwrap_or(&text);
@@ -1284,7 +1282,7 @@ async fn run_grep_inner(
             continue;
         }
 
-        let stat_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
+        let stat_res = crate::vfs_stat(&ctx.vfs, &full);
         match stat_res {
             Err(e) => {
                 state.had_error = true;
@@ -1349,15 +1347,12 @@ async fn run_grep_inner(
                             let child_disp = join_child_path(&dir_disp, &entry.name);
                             let ftype = if entry.file_type == FileType::Symlink {
                                 if opts.dereference_recursive {
-                                    crate::lock_vfs(&ctx.vfs)
-                                        .and_then(|mut g| g.stat(&child_vfs))
+                                    crate::vfs_stat(&ctx.vfs, &child_vfs)
                                         .map(|s| s.file_type)
                                         .unwrap_or(FileType::Symlink)
                                 } else {
                                     // `-r` does not follow symlinked directories, but follows symlinked files.
-                                    match crate::lock_vfs(&ctx.vfs)
-                                        .and_then(|mut g| g.stat(&child_vfs))
-                                    {
+                                    match crate::vfs_stat(&ctx.vfs, &child_vfs) {
                                         Ok(s) if s.file_type == FileType::File => FileType::File,
                                         _ => continue,
                                     }
@@ -1576,10 +1571,10 @@ mod tests {
         use nanocell_vfs::{
             DefaultDevicesOptions, MemoryVfs, WriteFileOptions, create_default_device_registry,
         };
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
-        let vfs: crate::fs_p3::SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
+        let vfs: crate::fs_p3::SharedVfs = crate::fs_p3::new_shared_vfs(Box::new(MemoryVfs::new()));
         vfs.lock()
             .unwrap()
             .write_file("/file2.txt", b"hello foo world\n", WriteFileOptions::default())

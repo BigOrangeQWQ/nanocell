@@ -7,9 +7,10 @@ use super::convert::VfsScanSource;
 use super::polyfill::inject_monty_builtin_polyfills;
 use super::*;
 use crate::in_process::SharedVfsInProcessAdapter;
+use nanocell_engine::{SharedVfs, new_shared_vfs};
 use nanocell_vfs::{MkdirOptions, SqliteVfs, Vfs, WriteFileOptions};
 
-type TestVfs = Arc<Mutex<Box<dyn Vfs>>>;
+type TestVfs = SharedVfs;
 
 fn make_script_vfs() -> (TestVfs, Arc<dyn InProcessVfsOps>) {
     let mut sqlite = SqliteVfs::in_memory().unwrap();
@@ -28,7 +29,7 @@ fn make_script_vfs() -> (TestVfs, Arc<dyn InProcessVfsOps>) {
     sqlite
         .symlink("/work/missing_target", "/work/dangling_link")
         .unwrap();
-    let shared: Arc<Mutex<Box<dyn Vfs>>> = Arc::new(Mutex::new(Box::new(sqlite)));
+    let shared: SharedVfs = new_shared_vfs(Box::new(sqlite));
     let ops: Arc<dyn InProcessVfsOps> = Arc::new(SharedVfsInProcessAdapter(Arc::clone(&shared)));
     (shared, ops)
 }
