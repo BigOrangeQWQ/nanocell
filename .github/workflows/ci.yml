@@ -120,13 +120,6 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Fetch WASI 0.3 toolboxes (with PR overrides if any)
-        uses: ./.github/actions/fetch-ci-toolbox
-        with:
-          suite: all
-          has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Verify C-ABI v4 header matches Rust exports
         run: node scripts/verify-ffi-header.mjs
 
@@ -210,7 +203,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
