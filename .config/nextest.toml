@@ -1,0 +1,17 @@
+[test-groups.wasm-os-live]
+# Live Wasm-Linux tests boot full unkernel.wasm VMs (128+ MiB guest RAM,
+# Wasmtime shared memory, and Cranelift JIT). Serialize them under nextest
+# so 4-vCPU / 16 GiB CI runners never OOM from parallel VM boots/compiles.
+max-threads = 1
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
+filter = '''
+  (package(nanocell-os) & (binary(live_os_sandbox) | binary(unkernel_e2e_conformance) | binary(perf_benchmark)))
+  | test(live_wasm_linux)
+  | test(c_abi_v4_os_control)
+  | test(session_wasm_os_integrates)
+'''
+test-group = "wasm-os-live"
