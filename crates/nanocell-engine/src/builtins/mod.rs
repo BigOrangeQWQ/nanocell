@@ -1,10 +1,7 @@
 pub mod fs;
 pub mod grep;
-pub mod inspect;
-pub mod patch;
 pub mod sqlite;
 mod sqlite_vfs_bridge;
-pub mod text_util;
 pub mod time;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -190,13 +187,6 @@ pub(crate) fn resolve_path(cwd: &str, p: &str) -> String {
     }
 }
 
-pub(crate) fn vfs_read_bytes(ctx: &ChildRunContext, path: &str) -> Result<Vec<u8>, BuiltinErr> {
-    let full = resolve_path(&ctx.cwd, path);
-    crate::lock_vfs(&ctx.vfs)
-        .and_then(|mut g| g.read_file(&full))
-        .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))
-}
-
 /// Streaming VFS file reader that opens an inode handle once (avoiding repeated
 /// `open/stat/canonicalize/close` per chunk on `OverlayVfs`), holds no VFS mutex across
 /// `.await` points, and guarantees inode release on `Drop`.
@@ -205,19 +195,17 @@ pub(crate) struct VfsChunkReader {
     full_path: String,
     open_ino: Option<i64>,
     offset: u64,
-    start_offset: u64,
     remaining: Option<usize>,
-    file_size: u64,
 }
 
 impl VfsChunkReader {
-    fn open_inner(
+    pub(crate) fn open(
         ctx: &ChildRunContext,
         full_path: &str,
+        start_offset: u64,
         max_bytes: Option<usize>,
-        compute_start: impl FnOnce(u64) -> u64,
     ) -> Result<Self, VfsError> {
-        let (file_size, open_ino) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
+        let open_ino = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
             let st = g.stat(full_path)?;
             if st.file_type == FileType::Dir {
                 return Err(VfsError::new(VfsErrorCode::Eisdir, "Is a directory")
@@ -228,56 +216,15 @@ impl VfsChunkReader {
             } else {
                 None
             };
-            Ok((st.size, ino))
+            Ok(ino)
         })?;
-        let start_offset = compute_start(file_size);
         Ok(Self {
             vfs: Arc::clone(&ctx.vfs),
             full_path: full_path.to_string(),
             open_ino,
             offset: start_offset,
-            start_offset,
             remaining: max_bytes,
-            file_size,
         })
-    }
-
-    pub(crate) fn open(
-        ctx: &ChildRunContext,
-        full_path: &str,
-        start_offset: u64,
-        max_bytes: Option<usize>,
-    ) -> Result<Self, VfsError> {
-        Self::open_inner(ctx, full_path, max_bytes, |_| start_offset)
-    }
-
-    pub(crate) fn open_with_seek(
-        ctx: &ChildRunContext,
-        full_path: &str,
-        seek: i64,
-        max_bytes: Option<usize>,
-    ) -> Result<Self, VfsError> {
-        Self::open_inner(ctx, full_path, max_bytes, |file_size| {
-            if seek >= 0 {
-                seek as u64
-            } else {
-                file_size.saturating_sub(seek.unsigned_abs())
-            }
-        })
-    }
-
-    #[inline]
-    pub(crate) fn start_offset(&self) -> u64 {
-        self.start_offset
-    }
-
-    #[inline]
-    pub(crate) fn expected_total_bytes(&self) -> u64 {
-        let avail = self.file_size.saturating_sub(self.start_offset);
-        match self.remaining {
-            Some(lim) => avail.min(lim as u64),
-            None => avail,
-        }
     }
 
     pub(crate) fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -311,18 +258,6 @@ impl Drop for VfsChunkReader {
     }
 }
 
-pub(crate) fn vfs_write_bytes(
-    ctx: &ChildRunContext,
-    path: &str,
-    data: &[u8],
-    opts: WriteFileOptions,
-) -> Result<(), BuiltinErr> {
-    let full = resolve_path(&ctx.cwd, path);
-    crate::lock_vfs(&ctx.vfs)
-        .and_then(|mut g| g.write_file(&full, data, opts))
-        .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))
-}
-
 pub(crate) async fn drain_stdin_once(stdin_pipe: &BytePipe, stdin_used: &mut bool) -> Vec<u8> {
     if *stdin_used {
         Vec::new()
@@ -352,47 +287,6 @@ pub(crate) async fn try_read_pipe_source(
         }
     }
     None
-}
-
-pub(crate) async fn read_one_input(
-    ctx: &ChildRunContext,
-    path: &str,
-    stdin_pipe: &BytePipe,
-    stdin_used: &mut bool,
-    extra_fds: Option<&BTreeMap<u32, (BytePipe, bool)>>,
-) -> Result<(Vec<u8>, bool), BuiltinErr> {
-    if let Some(bytes) =
-        try_read_pipe_source(&ctx.cwd, path, stdin_pipe, stdin_used, extra_fds).await
-    {
-        return Ok((bytes, true));
-    }
-    Ok((vfs_read_bytes(ctx, path)?, false))
-}
-
-pub(crate) fn resolve_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
-    let cleaned = name
-        .trim()
-        .trim_end_matches("//IGNORE")
-        .trim_end_matches("//TRANSLIT")
-        .trim_end_matches("//ignore")
-        .trim_end_matches("//translit")
-        .to_ascii_lowercase();
-    match cleaned.as_str() {
-        "utf8-bom" => Some(encoding_rs::UTF_8),
-        "utf16" | "utf-16" | "utf16le" => Some(encoding_rs::UTF_16LE),
-        "utf16be" => Some(encoding_rs::UTF_16BE),
-        "gbk" | "gb2312" | "gb18030" | "cp936" | "zh" | "chinese" => Some(encoding_rs::GB18030),
-        "cp950" => Some(encoding_rs::BIG5),
-        "cp932" | "jp" => Some(encoding_rs::SHIFT_JIS),
-        "eucjp" => Some(encoding_rs::EUC_JP),
-        "euckr" | "cp949" | "kr" => Some(encoding_rs::EUC_KR),
-        "cp1252" => Some(encoding_rs::WINDOWS_1252),
-        "cp1250" => Some(encoding_rs::WINDOWS_1250),
-        "cp1251" => Some(encoding_rs::WINDOWS_1251),
-        "koi8r" => Some(encoding_rs::KOI8_R),
-        "cp866" => Some(encoding_rs::IBM866),
-        _ => encoding_rs::Encoding::for_label(cleaned.as_bytes()),
-    }
 }
 
 pub(crate) struct BuiltinIo<'a> {
@@ -438,8 +332,6 @@ macro_rules! define_native_builtins {
 }
 
 define_native_builtins! {
-    Column   => "column"   : |ctx, args, io| run_column(ctx, args, io).await,
-    Rev      => "rev"      : |ctx, args, io| run_rev(ctx, args, io).await,
     Stat     => "stat"     : |ctx, args, io| run_stat(ctx, args, io.stdout, io.stderr).await,
     Mktemp   => "mktemp"   : |ctx, args, io| run_mktemp(ctx, args, io.stdout, io.stderr).await,
     Nl       => "nl"       : |ctx, args, io| run_nl(ctx, args, io).await,
@@ -448,50 +340,15 @@ define_native_builtins! {
     Df       => "df"       : |ctx, args, io| fs::run_df(ctx, args, io.stdout, io.stderr).await,
     Chmod    => "chmod"    : |ctx, args, io| fs::run_chmod(ctx, args, io.stdout, io.stderr).await,
     Tree     => "tree"     : |ctx, args, io| fs::run_tree(ctx, args, io.stdout, io.stderr).await,
-    File     => "file"     : |ctx, args, io| inspect::run_file(ctx, args, io.stdin, io.stdout).await,
-    Xxd      => "xxd"      : |ctx, args, io| inspect::run_xxd(ctx, args, io.stdin, io.stdout, io.extra_fds).await,
     Date     => "date"     : |ctx, args, io| time::run_date(ctx, args, io.stdout).await,
     Cal      => "cal"      : |ctx, args, io| time::run_cal(ctx, args, io.stdout).await,
     Dadd     => "dadd"     : |ctx, args, io| time::run_dadd(ctx, args, io.stdin, io.stdout).await,
     Ddiff    => "ddiff"    : |ctx, args, io| time::run_ddiff(ctx, args, io.stdout).await,
     Sleep    => "sleep"    : |_ctx, args, io| time::run_sleep(args, io.stdout).await,
-    Iconv    => "iconv"    : |ctx, args, io| text_util::run_iconv(ctx, args, io.stdin, io.stdout).await,
-    Dos2Unix => "dos2unix" : |ctx, args, io| text_util::run_line_ending_conv(false, ctx, args, io.stdin, io.stdout, io.stderr).await,
-    Unix2Dos => "unix2dos" : |ctx, args, io| text_util::run_line_ending_conv(true, ctx, args, io.stdin, io.stdout, io.stderr).await,
-    Jo       => "jo"       : |ctx, args, io| text_util::run_jo(ctx, args, io.stdin, io.stdout).await,
-    Gron     => "gron"     : |ctx, args, io| text_util::run_gron(ctx, args, io.stdin, io.stdout).await,
-    Patch    => "patch"    : |ctx, args, io| patch::run_patch(ctx, args, io.stdin, io.stdout, io.stderr).await,
     Sqlite3  => "sqlite3"  : |ctx, args, io| sqlite::run_sqlite3(ctx, args, io.stdin, io.stdout).await,
     Pwd      => "pwd"      : |ctx, args, io| run_pwd(ctx, args, io.stdout).await,
     Readlink => "readlink" : |ctx, args, io| run_readlink(ctx, args, io.stdout, io.stderr).await,
     Realpath => "realpath" : |ctx, args, io| run_realpath(ctx, args, io.stdout, io.stderr).await,
-}
-
-async fn read_input_sources(
-    ctx: &ChildRunContext,
-    files: &[String],
-    io: &BuiltinIo<'_>,
-    cmd_name: &str,
-) -> (Vec<Vec<u8>>, bool) {
-    if files.is_empty() {
-        return (vec![io.stdin.drain_all_async().await], false);
-    }
-    let mut outputs = Vec::with_capacity(files.len());
-    let mut had_err = false;
-    let mut stdin_used = false;
-    for f in files {
-        match read_one_input(ctx, f, io.stdin, &mut stdin_used, Some(io.extra_fds)).await {
-            Ok((bytes, _)) => outputs.push(bytes),
-            Err(e) => {
-                had_err = true;
-                let _ = io
-                    .stderr
-                    .write_all_async(format!("{cmd_name}: {}\n", e.msg).as_bytes())
-                    .await;
-            }
-        }
-    }
-    (outputs, had_err)
 }
 
 pub async fn run_native_builtin(
@@ -513,214 +370,7 @@ pub async fn run_native_builtin(
     finish_builtin_result(kind.err_prefix(), res, &stderr_pipe).await
 }
 
-// ==================== `column` ====================
-
-async fn run_column(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
-    let mut table_mode = false;
-    let mut sep_chars: Option<String> = None;
-    let mut out_sep = "  ".to_string();
-    let mut files = Vec::new();
-
-    let mut parser = lexopt::Parser::from_args(args.iter());
-    while let Some(arg) = parser.next()? {
-        match arg {
-            Short('t') | Long("table") => table_mode = true,
-            Short('s') | Long("separator") => sep_chars = Some(lexopt_str(&mut parser)?),
-            Short('o') | Long("output-separator") => out_sep = lexopt_str(&mut parser)?,
-            Value(val) => files.push(lexopt_os(val)?),
-            other => return Err(other.unexpected().into()),
-        }
-    }
-
-    if !table_mode {
-        // Non-table passthrough: stream chunks directly without buffering entire inputs.
-        let targets: Vec<String> = if files.is_empty() {
-            vec!["-".to_string()]
-        } else {
-            files
-        };
-        let mut stdin_used = false;
-        let mut had_err = false;
-        let mut buf = vec![0u8; 64 * 1024];
-        for path in &targets {
-            if ctx.is_cancelled() || io.stdout.is_read_closed() || io.stdout.had_broken_pipe() {
-                break;
-            }
-            let pipe_opt = if path == "-" {
-                if stdin_used {
-                    None
-                } else {
-                    stdin_used = true;
-                    Some(io.stdin)
-                }
-            } else {
-                let full = resolve_path(&ctx.cwd, path);
-                full.strip_prefix("/dev/fd/")
-                    .and_then(|r| r.parse::<u32>().ok())
-                    .and_then(|fd| io.extra_fds.get(&fd).map(|(p, _)| p))
-            };
-            if let Some(pipe) = pipe_opt {
-                loop {
-                    if ctx.is_cancelled() || io.stdout.is_read_closed() {
-                        pipe.close_read();
-                        break;
-                    }
-                    let n = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf))
-                        .await
-                        .unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    if !io.stdout.write_all_async(&buf[..n]).await {
-                        pipe.close_read();
-                        break;
-                    }
-                }
-                continue;
-            }
-            if path == "-" {
-                continue;
-            }
-            let full = resolve_path(&ctx.cwd, path);
-            let mut reader = match VfsChunkReader::open(ctx, &full, 0, None) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = io
-                        .stderr
-                        .write_all_async(format!("column: {path}: {}\n", e.message).as_bytes())
-                        .await;
-                    had_err = true;
-                    continue;
-                }
-            };
-            loop {
-                if ctx.is_cancelled() || io.stdout.is_read_closed() {
-                    break;
-                }
-                match reader.read_chunk(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if !io.stdout.write_all_async(&buf[..n]).await {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = io
-                            .stderr
-                            .write_all_async(format!("column: {path}: {}\n", e.message).as_bytes())
-                            .await;
-                        had_err = true;
-                        break;
-                    }
-                }
-            }
-        }
-        return Ok(if had_err { 1 } else { 0 });
-    }
-
-    let (inputs, had_err) = read_input_sources(ctx, &files, io, "column").await;
-    let total_bytes: usize = inputs.iter().map(|b| b.len()).sum();
-    if total_bytes == 0 {
-        return Ok(if had_err { 1 } else { 0 });
-    }
-    let mut combined = String::with_capacity(total_bytes);
-    for bytes in inputs {
-        combined.push_str(&String::from_utf8_lossy(&bytes));
-    }
-
-    // Build O(1) ASCII bitmap + small non-ASCII fallback for `-s` separator matching.
-    struct SepMatcher {
-        ascii: [bool; 128],
-        non_ascii: Vec<char>,
-    }
-    impl SepMatcher {
-        fn new(seps: &str) -> Self {
-            let mut ascii = [false; 128];
-            let mut non_ascii = Vec::new();
-            for c in seps.chars() {
-                if (c as u32) < 128 {
-                    ascii[c as usize] = true;
-                } else if !non_ascii.contains(&c) {
-                    non_ascii.push(c);
-                }
-            }
-            Self { ascii, non_ascii }
-        }
-        #[inline]
-        fn contains(&self, c: char) -> bool {
-            let cp = c as u32;
-            if cp < 128 {
-                self.ascii[cp as usize]
-            } else {
-                self.non_ascii.contains(&c)
-            }
-        }
-    }
-    let sep_matcher = sep_chars.as_deref().map(SepMatcher::new);
-
-    // Borrow `&str` slices directly from `combined` and cache each cell's char width once.
-    let mut rows: Vec<Vec<(&str, usize)>> = Vec::new();
-    let mut widths: Vec<usize> = Vec::new();
-    for line in combined.lines() {
-        let mut cols: Vec<(&str, usize)> = Vec::new();
-        match &sep_matcher {
-            Some(matcher) => {
-                for cell in line.split(|c| matcher.contains(c)).filter(|s| !s.is_empty()) {
-                    let w = cell.chars().count();
-                    let idx = cols.len();
-                    if idx == widths.len() {
-                        widths.push(w);
-                    } else if w > widths[idx] {
-                        widths[idx] = w;
-                    }
-                    cols.push((cell, w));
-                }
-            }
-            None => {
-                for cell in line.split_whitespace() {
-                    let w = cell.chars().count();
-                    let idx = cols.len();
-                    if idx == widths.len() {
-                        widths.push(w);
-                    } else if w > widths[idx] {
-                        widths[idx] = w;
-                    }
-                    cols.push((cell, w));
-                }
-            }
-        }
-        if !cols.is_empty() {
-            rows.push(cols);
-        }
-    }
-
-    let mut out = String::with_capacity(32 * 1024);
-    for row in &rows {
-        for (idx, &(cell, cell_w)) in row.iter().enumerate() {
-            out.push_str(cell);
-            if idx + 1 < row.len() {
-                let pad = widths[idx].saturating_sub(cell_w);
-                for _ in 0..pad {
-                    out.push(' ');
-                }
-                out.push_str(&out_sep);
-            }
-        }
-        out.push('\n');
-        if out.len() >= 32 * 1024 {
-            if !io.stdout.write_all_async(out.as_bytes()).await {
-                return Ok(if had_err { 1 } else { 0 });
-            }
-            out.clear();
-        }
-    }
-    if !out.is_empty() {
-        let _ = io.stdout.write_all_async(out.as_bytes()).await;
-    }
-    Ok(if had_err { 1 } else { 0 })
-}
-
-// ==================== Shared chunked line streamer (`rev`, `nl`) ====================
+// ==================== Shared chunked line streamer (`nl`) ====================
 
 enum LineSource<'a> {
     Pipe(&'a BytePipe),
@@ -888,37 +538,6 @@ async fn run_line_streaming_builtin(
         }
     }
     Ok(if had_err { 1 } else { 0 })
-}
-
-// ==================== `rev` ====================
-
-async fn run_rev(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
-    let mut files = Vec::new();
-    let mut parser = lexopt::Parser::from_args(args.iter());
-    while let Some(arg) = parser.next()? {
-        match arg {
-            Value(val) => files.push(lexopt_os(val)?),
-            other => return Err(other.unexpected().into()),
-        }
-    }
-
-    run_line_streaming_builtin("rev", ctx, &files, io, |line_bytes, had_nl, out| {
-        let text = String::from_utf8_lossy(line_bytes);
-        if had_nl {
-            let (core, has_cr) = match text.strip_suffix('\r') {
-                Some(c) => (c, true),
-                None => (text.as_ref(), false),
-            };
-            out.extend(core.chars().rev());
-            if has_cr {
-                out.push('\r');
-            }
-            out.push('\n');
-        } else {
-            out.extend(text.chars().rev());
-        }
-    })
-    .await
 }
 
 // ==================== `stat` ====================

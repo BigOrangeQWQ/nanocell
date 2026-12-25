@@ -242,6 +242,8 @@ pub const DEFAULT_TOOLBOX_WASM_FILES: &[&str] = &[
     "archive.wasm",
     "bc.wasm",
     "strings.wasm",
+    "utils.wasm",
+    "xml.wasm",
     "curl.wasm",
     "git.wasm",
     "wget.wasm",
@@ -262,18 +264,18 @@ pub const UUTILS_COREUTILS_COMMANDS: &[&str] = &[
 
 /// Engine-native Rust builtins (0 Wasm instantiation overhead, exact GNU/POSIX parity).
 pub const NATIVE_BUILTIN_COMMANDS: &[&str] = &[
-    "bash", "brush", "cal", "chmod", "column", "dadd", "date", "ddiff", "df", "dos2unix", "du",
-    "env", "file", "grep", "gron", "iconv", "jo", "mktemp", "nl", "patch", "pwd", "readlink",
-    "realpath", "rev", "sh", "sleep", "sqlite3", "stat", "timeout", "tree", "unix2dos", "wc",
-    "which", "xargs", "xxd",
+    "bash", "brush", "cal", "chmod", "dadd", "date", "ddiff", "df", "du", "env", "grep", "mktemp",
+    "nl", "pwd", "readlink", "realpath", "sh", "sleep", "sqlite3", "stat", "timeout", "tree", "wc",
+    "which", "xargs",
 ];
 
 /// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
 pub const WASM_TOOLBOX_COMMANDS: &[&str] = &[
-    "7z", "7za", "awk", "bc", "bunzip2", "bzcat", "bzip2", "cmp", "curl", "diff", "find", "git",
-    "gunzip", "gzip", "http", "https", "jaq", "jq", "lsar", "ouch", "rg", "sed", "strings", "tar",
-    "tomlq", "unar", "unxz", "unzip", "unzstd", "wget", "xh", "xq", "xz", "xzcat", "yq", "zcat",
-    "zip", "zstd", "zstdcat",
+    "7z", "7za", "awk", "bc", "bunzip2", "bzcat", "bzip2", "cmp", "column", "curl", "diff",
+    "dos2unix", "file", "find", "git", "gron", "gunzip", "gzip", "http", "https", "iconv", "jaq",
+    "jo", "jq", "lsar", "ouch", "patch", "rev", "rg", "sed", "strings", "tar", "tomlq", "unar",
+    "unix2dos", "unxz", "unzip", "unzstd", "wget", "xh", "xmllint", "xmlstarlet", "xq", "xxd",
+    "xz", "xzcat", "yq", "zcat", "zip", "zstd", "zstdcat",
 ];
 
 /// Sorted deduplicated union of all default toolbox commands.
@@ -1074,6 +1076,22 @@ const TOOLBOX_SPECS: &[ToolboxSpec] = &[
         component_name: "nanocell-strings",
         multicall_argv0: None,
         commands: &["strings"],
+        needs_http: false,
+    },
+    ToolboxSpec {
+        file: "utils.wasm",
+        component_name: "nanocell-utils",
+        multicall_argv0: None,
+        commands: &[
+            "iconv", "dos2unix", "unix2dos", "jo", "gron", "patch", "file", "xxd", "column", "rev",
+        ],
+        needs_http: false,
+    },
+    ToolboxSpec {
+        file: "xml.wasm",
+        component_name: "nanocell-xml",
+        multicall_argv0: None,
+        commands: &["xmllint", "xmlstarlet"],
         needs_http: false,
     },
     ToolboxSpec {

@@ -5,7 +5,7 @@
  * Designed to run directly inside platform release jobs (manylinux_2_28, macOS arm64, Windows x64)
  * without requiring `pnpm install` or TypeScript compilation. Verifies:
  *   1. Native `.node` binary loads cleanly on the host Node.js runtime.
- *   2. `getToolboxMetadata()` reports all 15 bundled WASI 0.3 `.wasm` components.
+ *   2. `getToolboxMetadata()` reports all bundled WASI 0.3 `.wasm` components and each exists in `wasmDir`.
  *   3. `NativeVfs.sqlite()` + built-in stdlib + tmpfs mount + file I/O work.
  *   4. `NativeEngine` executes QuickJS (TS), Monty (Python), and Brush Bash pipelines
  *      including WASI toolbox (`jq`, `sort`, `tr`) and shell-to-interpreter bridges (`python3`, `node`).
@@ -74,8 +74,17 @@ function assert(cond, msg) {
 async function main() {
   const meta = binding.getToolboxMetadata();
   assert(
-    Array.isArray(meta?.wasmFiles) && meta.wasmFiles.length === 15,
-    `expected 15 toolbox wasm files, got ${meta?.wasmFiles?.length}`
+    Array.isArray(meta?.wasmFiles) && meta.wasmFiles.length > 0,
+    `expected non-empty toolbox wasmFiles list, got ${JSON.stringify(meta?.wasmFiles)}`
+  );
+  assert(
+    meta.wasmFiles.includes('brush.wasm') && meta.wasmFiles.includes('coreutils.wasm'),
+    'missing core components (brush.wasm / coreutils.wasm) in toolbox metadata'
+  );
+  const missingWasm = meta.wasmFiles.filter((f) => !fs.existsSync(path.join(wasmDir, f)));
+  assert(
+    missingWasm.length === 0,
+    `missing toolbox wasm files in ${wasmDir}: ${missingWasm.join(', ')}`
   );
 
   const vfs = binding.NativeVfs.sqlite();

@@ -15,6 +15,14 @@
 
 ### Added
 
+- **WASI 0.3 `wkg` OCI 分发与 `wac` 静态组件编排适配（`wasi/`、`scripts/`、`.github/workflows/toolbox.yml`）**：
+  - **标准 `wkg` WIT 包与 OCI 组件分发（`wasi/wkg-config.toml`、`scripts/publish-toolbox-oci.mjs`、`pnpm verify:wit`、`pnpm publish:toolbox:oci`）**：新增 `nanocell:office@0.1.0` 与 `nanocell:typst@0.1.0` WIT 包构建（`ghcr.io/<owner>/nanocell/{office,typst}`）及全部 26 个标准 `wasi:*@0.3.0` 组件的 GHCR OCI 推送（`ghcr.io/<owner>/nanocell-wasm/<name>`），并接入 `.github/workflows/toolbox.yml` 自动执行 `wasm-tools validate` 校验与发布。
+  - **可运行的 `wac` 组件编排示例与端到端校验（`wasi/examples/wac-compose/`、`scripts/verify-wac-compose.mjs`、`pnpm verify:wac`、`docs/wasi-wkg-wac.md`）**：新增独立的 WASI 0.3 Rust 消费端组件，跨组件调用 `nanocell:office/chart@0.1.0` 与 `nanocell:office/diagram@0.1.0`（含原生异步 `stream<u8>` PNG 字节流），端到端跑通 `wkg fetch`、`wac plug`、`wac compose`、`wasm-tools validate` 与 Wasmtime 51 实机运行。
+
+- **WASI 0.3 XML 与独立 CLI 工具链迁移（`xml.wasm`、`utils.wasm`、`crates/nanocell-engine`）**：
+  - **新增 WASI 0.3 XML 工具组件（`xml.wasm`，含 `xmllint` 与 `xmlstarlet`）**：在 `nanocell-labs/wasi-toolbox`（`wasi/xml`）中构建并接入基于 `quick-xml`、`sxd-document` 与 `sxd-xpath` 的纯 Rust 防 XXE XML 命令行工具，服务于 `.docx`/`.xlsx`/`.pptx`/`.odt`/`.epub`/`.svg`/`.plist`/`.vsdx` 等 ZIP+XML 复合文档及常规 XML 任务——支持 `--noout` 良构性校验与 `file:line:col` 诊断、`--format`/`fo` 格式化（保留 `xml:space="preserve"`）、`--xpath`/`sel` XPath 1.0 查询（自动绑定根元素 `xmlns:*` 及默认命名空间 `_`）、`el` 结构骨架列出、`ed` 原地 DOM 编辑、`esc`/`unesc`，并强制拦截 `<!ENTITY`（XXE/十亿笑声）、超深嵌套（`> 512`）与超大输入。
+  - **将 10 个零引擎依赖的 CLI 工具从 `nanocell-engine` 迁移至 `utils.wasm`（`nanocell-labs/wasi-toolbox` 的 `wasi/utils`）**：将 `iconv`、`dos2unix`、`unix2dos`、`jo`、`gron`、`patch`、`file`、`xxd`、`column`、`rev` 从 `crates/nanocell-engine/src/builtins/` 迁出为独立 WASI 0.3 multicall 组件 `utils.wasm`，从 `nanocell-engine` 彻底移除 `encoding_rs`、`diffy` 与 `builtins/{inspect,patch,text_util}.rs` 等约 3,900 行代码；强依赖引擎/VFS 元数据/宿主机本地时区的内建命令（`bash`/`sh`/`env`/`timeout`/`xargs`/`which`/`sleep`、`date`/`cal`/`dadd`/`ddiff`、`chmod`/`df`/`du`/`stat`/`tree`、`grep`/`wc`/`nl`/`pwd`/`readlink`/`realpath`/`mktemp`、`sqlite3`）继续保留为原生内建。
+
 - **纯 Rust OS Sandbox（`crates/nanocell-os`）、`nanocell-core` 深度集成与 C-ABI v4 核心能力对齐（`crates/nanocell-os`、`crates/nanocell-core`、`crates/nanocell-ffi`）**：
   - 新增 `crates/nanocell-os`，默认启用两套纯 Rust OS Sandbox 后端（`wasm-os` 与 `native`）：
     - **Wasm-Linux 后端（`wasm-os`）**：基于仓库唯一 `wasmtime 51` 运行时直接承载 `unkernel` Linux 微虚拟机，默认开启 Cranelift Guest JIT（`jit: true`），零 Node.js / JSPI 依赖；通过 9P2000.L 直连 `SharedVfs`/`PolicyVfs`、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 4 KiB 稀疏数据盘持久化、vsock `kwbox cmd` 宿主命令桥接，并采用外部按需 SHA-256 加载机制（绝不将 GPL-2.0 `unkernel.wasm` 打包进 MIT 发布二进制）。
