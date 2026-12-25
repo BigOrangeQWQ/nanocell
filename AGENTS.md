@@ -8,7 +8,7 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
 
 - **Core Sandbox (`core`)**: Unified pure-Rust in-process sandbox (`crates/nanocell-core`, `crates/nanocell-engine`, exposed via `@nanocell/native`, `@nanocell/core`, and C-ABI v3 `crates/nanocell-ffi`):
   - In-process TypeScript/JavaScript via QuickJS-NG + Oxc (`runtime: 'ts' | 'js'`) and Python 3 via Pydantic Monty (`runtime: 'py'`), with memory limits, CPU preemption, binary-safe PTC, and VFS stdlib (`/usr/lib/nanocell`).
-  - Native WASI 0.3 Bash 5 shell (`Brush`) + pure-Rust WASI 0.3 CLI components (`coreutils`, `rg`, `sed`, `awk`, `diffutils`, `jaq`, `find`, `tar`, `strings`, `curl`, `wget`, `xh`, `git`, plus engine-native builtins and direct Rust shell-to-interpreter bridges for `python3`/`python` & `node`/`qjs`/`js`/`ts`/`tsx`) shipped in `@nanocell/toolbox` (`packages/toolbox/wasm/`, guest Rust crates under `wasi/`) and executed on Wasmtime 51 (`runtime: 'bash'`).
+  - Native WASI 0.3 Bash 5 shell (`crates/nanocell-brush`) + pure-Rust WASI 0.3 CLI components (`coreutils`, `rg`, `sed`, `awk`, `diffutils`, `jaq`, `find`, `archive`/`tar`, `bc`, `strings`, `curl`, `wget`, `xh`, `git`, plus engine-native builtins and direct Rust shell-to-interpreter bridges for `python3`/`python` & `node`/`qjs`/`js`/`ts`/`tsx`) shipped via `@nanocell/toolbox` (`nanocell-labs/wasi-toolbox`) and executed on Wasmtime 51 (`runtime: 'bash'`).
 - **OS Sandbox (`os`, optional outer fallback)**: Lazy on-demand OS/Linux fallback (`runtime: 'os'`) for workloads unsupported by the Core Sandbox:
   - Default backend `'wasm-os'`: `@nanocell/runtime-wasm-os` (`unkernel`, optional peer dependency, Node.js 24+ with JSPI). Defaults to a cached Debian slim userland (`curl`/`apt`) with host networking on and a persistent data disk under `~/.cache/nanocell/os/`; a preinstalled `git` shim apt-installs git on first use. Pass `os: { distro: 'alpine' | 'busybox' }` (or `NANOCELL_OS_DISTRO`), `os: { network: false }`, or `os: { persist: false }` to customize.
   - Native backend `'native'`: `NativeOsSandboxRuntime` (macOS Seatbelt `sandbox-exec`, Linux `bwrap`), or `'auto'` to prefer native when available; see `packages/core/src/os-sandbox-loader.ts`. Also exports `DockerRuntime` for explicit container sidecars.
@@ -21,16 +21,16 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
 - `crates/nanocell-core` — Pure-Rust Core Sandbox orchestrator (QuickJS/Monty + Wasmtime Bash/WASI, binary-safe PTC, staged external tools, network policy).
 - `crates/nanocell-ffi` — Panic-safe C-ABI v3 dynamic library (`nanocell_ffi.{dll,so,dylib}`) and header (`include/nanocell_ffi.h`) for non-Node hosts (C#, C/C++, Go, Python).
 - `crates/nanocell-napi` — N-API v3 bindings exposed as `@nanocell/native`.
-- `crates/nanocell-curl` — Lightweight curl/wget-compatible HTTP client (`curl.wasm`, `wget.wasm`).
-- `crates/nanocell-xh` — Lightweight xh-compatible HTTP client (`xh.wasm`).
-- `wasi/` — Standalone WASI 0.3 (`wasm32-wasip3`) guest Rust crates (`brush`, `find`, `git`, `jaq`, `strings`, `tar`).
+- `crates/nanocell-brush` — Core WASI 0.3 Bash 5 base shell component (`brush.wasm`, excluded from host workspace; built via `pnpm build:brush:wasm`).
 - `packages/native` — JS wrapper & platform optionalDependencies (`packages/native/npm/*`).
-- `packages/toolbox` — Base WASI 0.3 `.wasm` sandbox tools (`packages/toolbox/wasm/*.wasm`, built by CI into versioned `toolbox-v<ver>` pre-releases and fetched via `pnpm toolbox:fetch`).
 - `packages/vfs`, `packages/wasi-host` — TS VFS, policy guard, audit log, and host command bus.
 - `packages/runtime-wasm-os` — Optional OS Sandbox Wasm-Linux (`unkernel`, Node.js 24+ JSPI) peer dependency.
 - `packages/core` — Unified `@nanocell/core` SDK (`createNanocell`, `QuickJsRuntime`, `MontyRuntime`, `BrushRuntime`, `NativeOsSandboxRuntime`, `DockerRuntime`), Core/OS router, and persistent-sandbox `nanocell` CLI.
-- `e2e/` — Private simulated-agent end-to-end test suite (`@nanocell/agent-e2e`). First-party framework adapters and plugins now live in dedicated repositories (`nanocell-labs/dsh-nanocell` for `@nanocell/dsh-nanocell` and `nanocell-labs/nanocell-integrations` for `@nanocell/harness-runtime` and `@nanocell/ai-sdk`).
-- `scripts/` — FFI SDK packaging (`build-ffi.mjs`), C-ABI verification & smoke tests (`verify-ffi-header.mjs`, `test-ffi-smoke.mjs`, `test-napi-smoke.mjs`), WASI toolbox build/optimization/packaging (`build-toolbox-wasm.mjs`, `build-upstream-toolbox-wasm.mjs`, `optimize-toolbox-wasm.mjs`, `package-toolbox.mjs`), release checksums (`generate-checksums.mjs`), version sync (`set-version.mjs`), and benchmarks (`bench.mjs`).
+- `e2e/` — Private simulated-agent end-to-end test suite (`@nanocell/agent-e2e`). Companion packages live in dedicated repositories:
+  - [`nanocell-labs/wasi-toolbox`](https://github.com/nanocell-labs/wasi-toolbox) — WASI 0.3 CLI toolbox (`@nanocell/toolbox`) and optional Office/Typst ToolPacks (`@nanocell/toolbox-office`, `@nanocell/toolbox-typst`).
+  - [`nanocell-labs/nanocell-integrations`](https://github.com/nanocell-labs/nanocell-integrations) — Lightweight adapters & runtime helpers (`@nanocell/harness-runtime`, `@nanocell/ai-sdk`).
+  - [`nanocell-labs/dsh-nanocell`](https://github.com/nanocell-labs/dsh-nanocell) — DeepSeek Harness plugin (`@nanocell/dsh-nanocell`).
+- `scripts/` — FFI SDK packaging (`build-ffi.mjs`), C-ABI verification & smoke tests (`verify-ffi-header.mjs`, `test-ffi-smoke.mjs`, `test-napi-smoke.mjs`), `brush.wasm` build (`build-brush-wasm.mjs`), toolbox fetch (`fetch-toolbox.mjs`), release checksums (`generate-checksums.mjs`), version sync (`set-version.mjs`), and benchmarks (`bench.mjs`).
 
 ## Build, Test & Release Commands
 
@@ -44,27 +44,24 @@ pnpm --filter @nanocell/native build:native   # Rebuild Rust N-API addon after e
 pnpm build                     # Build all workspace TS packages
 pnpm typecheck                 # Typecheck all workspace packages
 
-# Cross-language C-ABI v3 FFI SDK & WASI toolbox bundles
+# Cross-language C-ABI v3 FFI SDK & smoke tests
 pnpm verify:ffi                # Verify crates/nanocell-ffi exports match include/nanocell_ffi.h
-pnpm verify:toolbox            # Verify all 15 base WASI .wasm components match Rust registries
-pnpm verify:toolbox:all        # Verify base, office, and typst WASI .wasm components
 pnpm verify:changelog          # Verify CHANGELOG.md release notes format
 pnpm build:ffi                 # Build and archive nanocell-ffi SDK bundle into dist/ffi/
-pnpm package:toolbox           # Package platform-independent WASI toolbox into dist/toolbox/
+pnpm build:brush:wasm          # Rebuild crates/nanocell-brush -> brush.wasm
 pnpm test:ffi:smoke            # Compile and run crates/nanocell-ffi/tests/c_smoke.c against dist/ bundles
 pnpm test:napi:smoke           # Run zero-pnpm N-API smoke test against freshly built .node binary
 
 # Tests
 pnpm test                      # Run all Vitest suites across packages/* and e2e/*
-cargo test --release --workspace   # Run Rust VFS & engine tests (requires @nanocell/vfs built)
+cargo test --release --workspace   # Run Rust VFS & engine tests (requires @nanocell/vfs built & pnpm toolbox:fetch)
 
 # Local CLI & benchmarks
 pnpm nanocell -- --help        # Run local CLI build
 pnpm bench                     # Run execution speed & memory benchmarks
 
 # Versioning
-pnpm version:set <semver>      # Sync all package.json files, Cargo.toml workspace version, CLI VERSION, and wasi/* on x.y changes
-pnpm version:wasi [patch|<ver>|--list|--check]  # Inspect or bump standalone wasi/*/Cargo.toml patch versions independently
+pnpm version:set <semver>      # Sync all package.json files, Cargo.toml workspace version, and CLI VERSION
 ```
 
 ## Engineering Conventions

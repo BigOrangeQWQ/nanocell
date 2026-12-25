@@ -21,6 +21,9 @@
 
 ### Changed
 
+- **将 WASI 0.3 基础 CLI 工具链与可选 ToolPacks 拆分至 `nanocell-labs/wasi-toolbox`**：
+  - 将 `crates/nanocell-{curl,xh,wasi-init-cwd}`、`wasi/{archive,bc,find,git,jaq,strings,office,typst}`、`packages/toolbox{,-office,-typst}` 以及 WASI 工具链构建与发布流水线迁移至独立仓库 [`nanocell-labs/wasi-toolbox`](https://github.com/nanocell-labs/wasi-toolbox)。
+  - 将核心 base shell 组件 `wasi/brush` 移入 `crates/nanocell-brush`，`@nanocell/core` 与 `@nanocell/native` 改为直接依赖 npm 上的 `@nanocell/toolbox`，并同步更新 `THIRD_PARTY_NOTICES.md`。
 - **将官方宿主插件与生态适配包拆分至独立仓库**：
   - 将 `@nanocell/dsh-nanocell`（`harnesses/dsh`）与 `.github/workflows/dsh.yml` 迁移至独立仓库 [`nanocell-labs/dsh-nanocell`](https://github.com/nanocell-labs/dsh-nanocell)。
   - 将 `@nanocell/harness-runtime`（`harnesses/runtime`）与 `@nanocell/ai-sdk`（`harnesses/ai-sdk`）迁移至独立 Monorepo [`nanocell-labs/nanocell-integrations`](https://github.com/nanocell-labs/nanocell-integrations)。

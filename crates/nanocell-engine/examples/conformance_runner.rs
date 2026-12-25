@@ -50,7 +50,7 @@ fn wasm_dir() -> PathBuf {
         .unwrap()
         .parent()
         .unwrap()
-        .join("packages/toolbox/wasm")
+        .join("dist/toolbox-wasm/base")
 }
 
 #[derive(Default)]

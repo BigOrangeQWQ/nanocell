@@ -23,7 +23,7 @@
   },
   "dependencies": {
     "@nanocell/native": "workspace:*",
-    "@nanocell/toolbox": "workspace:*",
+    "@nanocell/toolbox": "^0.3.1",
     "@nanocell/vfs": "workspace:*",
     "@nanocell/wasi-host": "workspace:*"
   },
@@ -36,7 +36,9 @@
     }
   },
   "devDependencies": {
-    "@nanocell/runtime-wasm-os": "workspace:*"
+    "@nanocell/runtime-wasm-os": "workspace:*",
+    "@nanocell/toolbox-office": "^0.3.1",
+    "@nanocell/toolbox-typst": "^0.3.1"
   },
   "engines": {
     "node": ">=22.18.0"

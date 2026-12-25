@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createNanocell,
@@ -11,9 +11,8 @@ import {
   type NanocellPluginObject,
 } from '../src/index.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, '../../..');
-const OFFICE_PKG_DIR = path.join(REPO_ROOT, 'packages/toolbox-office');
+const _require = createRequire(import.meta.url);
+const OFFICE_PKG_DIR = path.dirname(_require.resolve('@nanocell/toolbox-office/package.json'));
 
 const tmpDirs: string[] = [];
 

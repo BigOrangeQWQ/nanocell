@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn aot_stat_index_fast_path_hits_and_invalidates_on_change() {
         let wasm_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/toolbox/wasm/strings.wasm");
+            .join("../../dist/toolbox-wasm/base/strings.wasm");
         if !wasm_src.exists() {
             return;
         }

@@ -9,15 +9,11 @@
   },
   "scripts": {
     "build": "pnpm -r build",
+    "build:brush:wasm": "node scripts/build-brush-wasm.mjs",
     "build:ffi": "node scripts/build-ffi.mjs --archive",
-    "build:toolbox:wasm": "node scripts/build-toolbox-wasm.mjs --all",
-    "optimize:wasm": "node scripts/optimize-toolbox-wasm.mjs",
-    "package:toolbox": "node scripts/package-toolbox.mjs",
     "toolbox:fetch": "node scripts/fetch-toolbox.mjs",
     "verify:changelog": "node scripts/extract-changelog.mjs --allow-unreleased --verify-only",
     "verify:ffi": "node scripts/verify-ffi-header.mjs",
-    "verify:toolbox": "node scripts/package-toolbox.mjs --verify-only",
-    "verify:toolbox:all": "node scripts/package-toolbox.mjs --verify-only && pnpm --filter @nanocell/toolbox-office verify:wasm && pnpm --filter @nanocell/toolbox-typst verify:wasm",
     "test": "pnpm -r test",
     "test:ffi:smoke": "node scripts/test-ffi-smoke.mjs --from-dist",
     "test:napi:smoke": "node scripts/test-napi-smoke.mjs",
@@ -28,7 +24,6 @@
     "bench:vfs": "pnpm --filter @nanocell/vfs bench",
     "typecheck": "pnpm -r typecheck",
     "version:set": "node scripts/set-version.mjs",
-    "version:wasi": "node scripts/set-wasi-version.mjs",
     "e2e:agent": "pnpm --filter @nanocell/agent-e2e build && pnpm --filter @nanocell/agent-e2e e2e"
   },
   "devDependencies": {

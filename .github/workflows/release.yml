@@ -7,17 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Build all native/FFI/toolbox artifacts and run pnpm publish --dry-run without publishing'
+        description: 'Build all native/FFI artifacts and run pnpm publish --dry-run without publishing'
         required: false
         type: boolean
         default: true
       version:
-        description: 'Optional semver override for manual dispatch (e.g. 0.3.0)'
+        description: 'Optional semver override for manual dispatch (e.g. 0.3.2)'
         required: false
         type: string
         default: ''
       toolbox_tag:
-        description: 'Optional exact GitHub Release tag (e.g. toolbox-v0.3.2); defaults to latest toolbox-v<x>.<y>.* for this release'
+        description: 'Optional exact GitHub Release tag (e.g. toolbox-v0.3.0) for smoke tests'
         required: false
         type: string
         default: ''
@@ -27,11 +27,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  NANOCELL_TOOLBOX_REPO: ${{ github.repository }}
+  NANOCELL_TOOLBOX_REPO: nanocell-labs/wasi-toolbox
 
 jobs:
   prepare:
-    name: Resolve Version, Lock Toolbox & Verify ABI
+    name: Resolve Version & Verify ABI
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -67,59 +67,12 @@ jobs:
           echo "Resolved release version: $VER"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch prebuilt WASI 0.3 toolboxes
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TOOLBOX_TAG: ${{ inputs.toolbox_tag }}
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          if [[ -n "$INPUT_TOOLBOX_TAG" ]]; then
-            echo "Fetching prebuilt WASI 0.3 toolboxes from explicit tag: $INPUT_TOOLBOX_TAG"
-            node scripts/fetch-toolbox.mjs --suite all --tag "$INPUT_TOOLBOX_TAG"
-          else
-            MINOR_TRACK=$(node -p "const m = /^(\d+\.\d+)/.exec(process.env.RELEASE_VERSION); if (!m) process.exit(1); m[1]")
-            echo "Fetching latest prebuilt WASI 0.3 toolboxes in track v${MINOR_TRACK}.x (with fallback)"
-            node scripts/fetch-toolbox.mjs --suite all --track "$MINOR_TRACK" --fallback-previous
-          fi
-
-      - name: Verify C-ABI v3 header, all WASI toolboxes & CHANGELOG (EN/CN)
+      - name: Verify C-ABI v3 header & CHANGELOG (EN/CN)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           node scripts/verify-ffi-header.mjs
-          node scripts/package-toolbox.mjs --verify-only
-          node packages/toolbox-office/scripts/build-wasm.mjs --verify-only
-          node packages/toolbox-typst/scripts/build-wasm.mjs --verify-only
           node scripts/extract-changelog.mjs --version "$RELEASE_VERSION" --allow-unreleased --verify-only
-
-      - name: Package locked WASI toolbox release bundles
-        env:
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          node scripts/package-toolbox.mjs \
-            --version "$RELEASE_VERSION" \
-            --include-optional \
-            --out-dir dist/toolbox
-          unzip -t "dist/toolbox/nanocell-toolbox-${RELEASE_VERSION}.zip"
-
-      - name: Upload locked base WASI toolbox artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: toolbox
-          path: |
-            dist/toolbox/nanocell-toolbox-${{ steps.meta.outputs.version }}.tar.gz
-            dist/toolbox/nanocell-toolbox-${{ steps.meta.outputs.version }}.zip
-            dist/toolbox/toolbox-manifest.json
-          if-no-files-found: error
-
-      - name: Upload locked optional WASI toolbox artifacts (office, typst)
-        uses: actions/upload-artifact@v4
-        with:
-          name: toolbox-optional
-          path: |
-            dist/toolbox/nanocell-toolbox-office-${{ steps.meta.outputs.version }}.tar.gz
-            dist/toolbox/nanocell-toolbox-typst-${{ steps.meta.outputs.version }}.tar.gz
-          if-no-files-found: error
 
   build-native-linux:
     name: Build Linux (${{ matrix.platform_tag }}, glibc 2.28)
@@ -158,14 +111,16 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Download locked WASI toolbox bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: toolbox
-          path: dist/toolbox
-
-      - name: Extract base WASI toolbox for smoke tests
-        run: node scripts/fetch-toolbox.mjs --from-dir dist/toolbox --suite base --no-verify-checksums
+      - name: Fetch base WASI toolbox for smoke tests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TOOLBOX_TAG: ${{ inputs.toolbox_tag }}
+        run: |
+          if [[ -n "$INPUT_TOOLBOX_TAG" ]]; then
+            node scripts/fetch-toolbox.mjs --suite base --tag "$INPUT_TOOLBOX_TAG"
+          else
+            node scripts/fetch-toolbox.mjs --suite base --fallback-previous
+          fi
 
       - name: Sync Cargo workspace version
         shell: bash
@@ -269,14 +224,16 @@ jobs:
         if: ${{ runner.os == 'Windows' }}
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Download locked WASI toolbox bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: toolbox
-          path: dist/toolbox
-
-      - name: Extract base WASI toolbox for smoke tests
-        run: node scripts/fetch-toolbox.mjs --from-dir dist/toolbox --suite base --no-verify-checksums
+      - name: Fetch base WASI toolbox for smoke tests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TOOLBOX_TAG: ${{ inputs.toolbox_tag }}
+        run: |
+          if [[ -n "$INPUT_TOOLBOX_TAG" ]]; then
+            node scripts/fetch-toolbox.mjs --suite base --tag "$INPUT_TOOLBOX_TAG"
+          else
+            node scripts/fetch-toolbox.mjs --suite base --fallback-previous
+          fi
 
       - name: Sync Cargo workspace version
         shell: bash
@@ -372,24 +329,7 @@ jobs:
           merge-multiple: true
           path: dist/release-assets
 
-      - name: Download locked base WASI toolbox bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: toolbox
-          path: dist/release-assets
-
-      - name: Download locked optional WASI toolbox bundles (office, typst)
-        uses: actions/download-artifact@v4
-        with:
-          name: toolbox-optional
-          path: dist/toolbox-optional
-
-      - name: Restore locked WASI .wasm components & stamp ToolPack manifests
-        run: |
-          node scripts/fetch-toolbox.mjs --from-dir dist/release-assets --suite base --no-verify-checksums
-          node scripts/fetch-toolbox.mjs --from-dir dist/toolbox-optional --suite office,typst --no-verify-checksums --sync-manifests
-
-      - name: Stage standalone header, verify 10-file release matrix & compute SHA256SUMS.txt
+      - name: Stage standalone header, verify FFI release matrix & compute SHA256SUMS.txt
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
@@ -407,10 +347,7 @@ jobs:
               `nanocell-ffi-${ver}-linux-x64-gnu.tar.gz`,
               `nanocell-ffi-${ver}-win32-x64-msvc-symbols.zip`,
               `nanocell-ffi-${ver}-win32-x64-msvc.zip`,
-              `nanocell-toolbox-${ver}.tar.gz`,
-              `nanocell-toolbox-${ver}.zip`,
               "nanocell_ffi.h",
-              "toolbox-manifest.json",
             ].sort();
             const actual = fs.readdirSync("dist/release-assets").sort();
             if (JSON.stringify(actual) !== JSON.stringify(expected)) {

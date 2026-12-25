@@ -10,7 +10,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { syncWasiCrateVersions } from './set-wasi-version.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -28,7 +27,6 @@ if (!versionMatch) {
   console.error(`Invalid semver version: ${rawArg}`);
   process.exit(2);
 }
-const wasiMinorVersion = `${versionMatch[1]}.${versionMatch[2]}.0`;
 
 const packageJsonPaths = [
   'package.json',
@@ -36,9 +34,6 @@ const packageJsonPaths = [
   'packages/native/package.json',
   'packages/vfs/package.json',
   'packages/wasi-host/package.json',
-  'packages/toolbox/package.json',
-  'packages/toolbox-office/package.json',
-  'packages/toolbox-typst/package.json',
   'packages/runtime-wasm-os/package.json',
   'packages/native/npm/darwin-arm64/package.json',
   'packages/native/npm/linux-x64-gnu/package.json',
@@ -51,20 +46,6 @@ for (const rel of packageJsonPaths) {
   const pkg = JSON.parse(fs.readFileSync(full, 'utf8'));
   pkg.version = version;
   fs.writeFileSync(full, JSON.stringify(pkg, null, 2) + '\n');
-}
-
-for (const rel of [
-  'packages/toolbox-office/nanocell-toolbox.toml',
-  'packages/toolbox-typst/nanocell-toolbox.toml',
-]) {
-  const full = path.join(repoRoot, rel);
-  if (fs.existsSync(full)) {
-    const src = fs.readFileSync(full, 'utf8');
-    const updated = src.replace(/^version\s*=\s*"[^"]+"/m, `version = "${version}"`);
-    if (updated !== src) {
-      fs.writeFileSync(full, updated, 'utf8');
-    }
-  }
 }
 
 const cliPath = path.join(repoRoot, 'packages/core/src/cli.ts');
@@ -87,12 +68,6 @@ if (updatedCargo === cargoSrc && !cargoSrc.includes(`version = "${version}"`)) {
 if (updatedCargo !== cargoSrc) {
   fs.writeFileSync(cargoTomlPath, updatedCargo);
 }
-
-// Sync standalone WASI 0.3 guest crates (`wasi/*/Cargo.toml`) only on major.minor changes
-// (patch `z` bumps keep `x.y.*` so host patch releases don't needlessly trigger WASI rebuilds).
-const updatedWasiCount = syncWasiCrateVersions(wasiMinorVersion, {
-  onlyIfMajorMinorDiffers: true,
-}).length;
 
 function promoteChangelog(fileName) {
   const filePath = path.join(repoRoot, fileName);
@@ -118,5 +93,5 @@ const changelogStatus = promoteChangelog('CHANGELOG.md');
 const changelogCnStatus = promoteChangelog('CHANGELOG_CN.md');
 
 console.log(
-  `Updated ${packageJsonPaths.length} package.json files, CLI version, Cargo.toml workspace version to ${version}, and ${updatedWasiCount} wasi/* crate(s) to ${wasiMinorVersion} (CHANGELOG.md: ${changelogStatus}, CHANGELOG_CN.md: ${changelogCnStatus})`,
+  `Updated ${packageJsonPaths.length} package.json files, CLI version, and Cargo.toml workspace version to ${version} (CHANGELOG.md: ${changelogStatus}, CHANGELOG_CN.md: ${changelogCnStatus})`,
 );

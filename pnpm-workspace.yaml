@@ -7,3 +7,8 @@ allowBuilds:
   esbuild: true
   '@mongodb-js/zstd': false
   node-liblzma: false
+
+minimumReleaseAgeExclude:
+  - '@nanocell/toolbox-office@0.3.1'
+  - '@nanocell/toolbox-typst@0.3.1'
+  - '@nanocell/toolbox@0.3.1'
