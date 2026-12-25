@@ -30,7 +30,7 @@ fn wasm_dir() -> PathBuf {
         .unwrap()
         .parent()
         .unwrap()
-        .join("packages/toolbox/wasm")
+        .join("dist/toolbox-wasm/base")
 }
 
 fn make_engine() -> NanocellEngine {

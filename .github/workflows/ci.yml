@@ -20,21 +20,16 @@ env:
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
   CARGO_PROFILE_RELEASE_STRIP: "none"
-  NANOCELL_TOOLBOX_REPO: ${{ github.repository }}
+  NANOCELL_TOOLBOX_REPO: nanocell-labs/wasi-toolbox
 
 jobs:
-  detect-wasi:
-    name: Detect Affected Components
+  detect:
+    name: Detect Affected Scope
     runs-on: ubuntu-latest
     outputs:
-      base_components: ${{ steps.plan.outputs.base_components }}
-      office_components: ${{ steps.plan.outputs.office_components }}
-      build_typst: ${{ steps.plan.outputs.build_typst }}
-      has_wasi_changes: ${{ steps.plan.outputs.has_wasi_changes }}
       has_rust_changes: ${{ steps.plan.outputs.has_rust_changes }}
       has_ffi_changes: ${{ steps.plan.outputs.has_ffi_changes }}
       has_conformance_changes: ${{ steps.plan.outputs.has_conformance_changes }}
-      toolchain: ${{ steps.plan.outputs.toolchain }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -48,138 +43,71 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Plan incremental WASI overrides for CI
+      - name: Plan CI test scope
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
-        run: node scripts/plan-toolbox-build.mjs --mode ci --github-output "$GITHUB_OUTPUT"
-
-  build-wasi-base:
-    name: Build WASI Base Overrides
-    needs: [detect-wasi]
-    if: ${{ needs.detect-wasi.outputs.base_components != '' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        env:
-          GIT_DEFAULT_HASH: sha256
-
-      - name: Setup WASI 0.3 toolchain
-        uses: ./.github/actions/setup-wasi-toolchain
-        with:
-          toolchain: ${{ needs.detect-wasi.outputs.toolchain }}
-          cache-key: toolbox-base
-          workspaces: |
-            .
-            wasi/find
-            wasi/jaq
-            wasi/archive
-            wasi/bc
-            wasi/strings
-            wasi/git
-
-      - name: Cross-compile & optimize affected base components
-        env:
-          COMPONENTS: ${{ needs.detect-wasi.outputs.base_components }}
-          NIGHTLY_TOOLCHAIN: ${{ needs.detect-wasi.outputs.toolchain }}
         run: |
-          node scripts/build-toolbox-wasm.mjs \
-            --component "$COMPONENTS" \
-            --toolchain "$NIGHTLY_TOOLCHAIN" \
-            --out-dir dist/ci-wasi-overrides/base
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const eventName = process.env.EVENT_NAME;
+            let hasRust = false, hasFfi = false, hasConf = false;
+            if (eventName !== "pull_request") {
+              hasRust = hasFfi = hasConf = true;
+            } else {
+              let changed = [];
+              try {
+                const range = `origin/${process.env.BASE_REF}...HEAD`;
+                changed = execFileSync("git", ["diff", "--name-only", range], { encoding: "utf8" })
+                  .split(/\r?\n/)
+                  .filter(Boolean);
+              } catch {
+                hasRust = hasFfi = hasConf = true;
+              }
+              for (const f of changed) {
+                const isInfra =
+                  f === ".github/workflows/ci.yml" ||
+                  f === "Cargo.toml" ||
+                  f === "Cargo.lock" ||
+                  f === "scripts/fetch-toolbox.mjs";
+                if (isInfra || f.startsWith("crates/") || f.startsWith("packages/vfs/")) {
+                  hasRust = true;
+                }
+                if (
+                  isInfra ||
+                  f.startsWith("crates/nanocell-ffi/") ||
+                  f.startsWith("crates/nanocell-core/") ||
+                  f.startsWith("crates/nanocell-engine/") ||
+                  f.startsWith("crates/nanocell-vfs/") ||
+                  f === "scripts/build-ffi.mjs" ||
+                  f === "scripts/verify-ffi-header.mjs" ||
+                  f === "scripts/test-ffi-smoke.mjs"
+                ) {
+                  hasFfi = true;
+                }
+                if (
+                  isInfra ||
+                  f.startsWith("crates/nanocell-engine/") ||
+                  f.startsWith("crates/nanocell-vfs/") ||
+                  f.startsWith("crates/nanocell-brush/")
+                ) {
+                  hasConf = true;
+                }
+              }
+            }
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `has_rust_changes=${hasRust}\n`);
+            fs.appendFileSync(out, `has_ffi_changes=${hasFfi}\n`);
+            fs.appendFileSync(out, `has_conformance_changes=${hasConf}\n`);
+            console.log({ hasRust, hasFfi, hasConf });
+          '
 
-      - name: Upload base WASI overrides
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-wasi-overrides-base
-          path: dist/ci-wasi-overrides/base/*.wasm
-          if-no-files-found: error
-
-  build-wasi-office:
-    name: Build WASI Office Overrides
-    needs: [detect-wasi]
-    if: ${{ needs.detect-wasi.outputs.office_components != '' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        env:
-          GIT_DEFAULT_HASH: sha256
-
-      - name: Setup WASI 0.3 toolchain
-        uses: ./.github/actions/setup-wasi-toolchain
-        with:
-          toolchain: ${{ needs.detect-wasi.outputs.toolchain }}
-          cache-key: toolbox-office
-          workspaces: wasi/office
-
-      - name: Cross-compile & optimize affected office components
-        env:
-          COMPONENTS: ${{ needs.detect-wasi.outputs.office_components }}
-          NIGHTLY_TOOLCHAIN: ${{ needs.detect-wasi.outputs.toolchain }}
-        run: |
-          node packages/toolbox-office/scripts/build-wasm.mjs \
-            --component "$COMPONENTS" \
-            --toolchain "$NIGHTLY_TOOLCHAIN" \
-            --minify \
-            --out-dir dist/ci-wasi-overrides/office
-
-      - name: Upload office WASI overrides
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-wasi-overrides-office
-          path: dist/ci-wasi-overrides/office/*.wasm
-          if-no-files-found: error
-
-  build-wasi-typst:
-    name: Build WASI Typst Override
-    needs: [detect-wasi]
-    if: ${{ needs.detect-wasi.outputs.build_typst == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        env:
-          GIT_DEFAULT_HASH: sha256
-
-      - name: Setup WASI 0.3 toolchain
-        uses: ./.github/actions/setup-wasi-toolchain
-        with:
-          toolchain: ${{ needs.detect-wasi.outputs.toolchain }}
-          cache-key: toolbox-typst
-          workspaces: wasi/typst
-
-      - name: Cross-compile & optimize typst.wasm
-        env:
-          NIGHTLY_TOOLCHAIN: ${{ needs.detect-wasi.outputs.toolchain }}
-        run: |
-          node packages/toolbox-typst/scripts/build-wasm.mjs \
-            --toolchain "$NIGHTLY_TOOLCHAIN" \
-            --minify \
-            --out-dir dist/ci-wasi-overrides/typst
-
-      - name: Upload typst WASI override
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-wasi-overrides-typst
-          path: dist/ci-wasi-overrides/typst/typst.wasm
-          if-no-files-found: error
-
-  toolbox-and-abi-check:
-    name: FFI Header & WASI Toolbox Check
-    needs: [detect-wasi, build-wasi-base, build-wasi-office, build-wasi-typst]
-    if: >-
-      ${{
-        !failure() && !cancelled() &&
-        needs.detect-wasi.result == 'success' &&
-        (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped') &&
-        (needs.build-wasi-office.result == 'success' || needs.build-wasi-office.result == 'skipped') &&
-        (needs.build-wasi-typst.result == 'success' || needs.build-wasi-typst.result == 'skipped')
-      }}
+  abi-and-changelog-check:
+    name: FFI Header & Changelog Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -202,25 +130,13 @@ jobs:
       - name: Verify C-ABI v4 header matches Rust exports
         run: node scripts/verify-ffi-header.mjs
 
-      - name: Verify WASI 0.3 toolbox integrity (base, office, typst) & crate track
-        run: |
-          node scripts/set-wasi-version.mjs --check
-          node scripts/package-toolbox.mjs --verify-only
-          node packages/toolbox-office/scripts/build-wasm.mjs --verify-only
-          node packages/toolbox-typst/scripts/build-wasm.mjs --verify-only
+      - name: Verify CHANGELOG format (EN & CN)
+        run: node scripts/extract-changelog.mjs --allow-unreleased --verify-only
 
   rust-test:
     name: Rust Workspace Tests
-    needs: [detect-wasi, build-wasi-base, build-wasi-office, build-wasi-typst]
-    if: >-
-      ${{
-        !failure() && !cancelled() &&
-        needs.detect-wasi.result == 'success' &&
-        needs.detect-wasi.outputs.has_rust_changes == 'true' &&
-        (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped') &&
-        (needs.build-wasi-office.result == 'success' || needs.build-wasi-office.result == 'skipped') &&
-        (needs.build-wasi-typst.result == 'success' || needs.build-wasi-typst.result == 'skipped')
-      }}
+    needs: [detect]
+    if: ${{ needs.detect.outputs.has_rust_changes == 'true' }}
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
@@ -257,18 +173,16 @@ jobs:
           node-version: "22"
           cache: pnpm
 
-      - name: Fetch WASI 0.3 toolboxes (with PR overrides if any)
-        uses: ./.github/actions/fetch-ci-toolbox
-        with:
-          suite: all
-          has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch prebuilt WASI 0.3 toolboxes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite all
 
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/nanocell/aot
-          key: wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm', 'packages/toolbox-office/wasm/*.wasm', 'packages/toolbox-typst/wasm/*.wasm') }}
+          key: wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dist/toolbox-wasm/**/*.wasm') }}
           restore-keys: |
             wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
             wasmtime-aot-${{ runner.os }}-
@@ -290,14 +204,8 @@ jobs:
 
   ffi-smoke:
     name: C-ABI FFI Smoke (${{ matrix.os }})
-    needs: [detect-wasi, build-wasi-base]
-    if: >-
-      ${{
-        !failure() && !cancelled() &&
-        needs.detect-wasi.result == 'success' &&
-        needs.detect-wasi.outputs.has_ffi_changes == 'true' &&
-        (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped')
-      }}
+    needs: [detect]
+    if: ${{ needs.detect.outputs.has_ffi_changes == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -333,12 +241,10 @@ jobs:
         if: ${{ runner.os == 'Windows' }}
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Fetch base WASI 0.3 toolbox (with PR overrides if any)
-        uses: ./.github/actions/fetch-ci-toolbox
-        with:
-          suite: base
-          has_overrides: ${{ needs.detect-wasi.outputs.base_components != '' }}
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch base WASI 0.3 toolbox
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite base
 
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
@@ -346,7 +252,7 @@ jobs:
           path: |
             ~/.cache/nanocell/aot
             ~/AppData/Local/nanocell/cache/aot
-          key: wasmtime-aot-base-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm') }}
+          key: wasmtime-aot-base-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dist/toolbox-wasm/base/*.wasm') }}
           restore-keys: |
             wasmtime-aot-base-${{ runner.os }}-
 
@@ -356,26 +262,13 @@ jobs:
       - name: Run Rust FFI unit tests
         run: cargo test -p nanocell-ffi --lib --release
 
-      - name: Package WASI 0.3 toolbox
-        run: node scripts/package-toolbox.mjs
-
-      - name: Verify WASI toolbox ZIP archive integrity (Linux)
-        if: ${{ runner.os == 'Linux' }}
-        run: unzip -t dist/toolbox/nanocell-toolbox-*.zip
-
       - name: Run standalone C11 FFI smoke test
         run: node scripts/test-ffi-smoke.mjs --from-dist
 
   conformance:
     name: Shell Conformance (just-bash & oils/spec)
-    needs: [detect-wasi, build-wasi-base]
-    if: >-
-      ${{
-        !failure() && !cancelled() &&
-        needs.detect-wasi.result == 'success' &&
-        needs.detect-wasi.outputs.has_conformance_changes == 'true' &&
-        (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped')
-      }}
+    needs: [detect]
+    if: ${{ needs.detect.outputs.has_conformance_changes == 'true' }}
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -402,12 +295,10 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Fetch base WASI 0.3 toolbox (with PR overrides if any)
-        uses: ./.github/actions/fetch-ci-toolbox
-        with:
-          suite: base
-          has_overrides: ${{ needs.detect-wasi.outputs.base_components != '' }}
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch base WASI 0.3 toolbox
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite base
 
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
@@ -415,7 +306,7 @@ jobs:
           path: |
             ~/.cache/nanocell/aot
             ~/AppData/Local/nanocell/cache/aot
-          key: wasmtime-aot-base-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm') }}
+          key: wasmtime-aot-base-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dist/toolbox-wasm/base/*.wasm') }}
           restore-keys: |
             wasmtime-aot-base-${{ runner.os }}-
 
@@ -454,15 +345,6 @@ jobs:
 
   node-test:
     name: Node 24 (ubuntu-latest)
-    needs: [detect-wasi, build-wasi-base, build-wasi-office, build-wasi-typst]
-    if: >-
-      ${{
-        !failure() && !cancelled() &&
-        needs.detect-wasi.result == 'success' &&
-        (needs.build-wasi-base.result == 'success' || needs.build-wasi-base.result == 'skipped') &&
-        (needs.build-wasi-office.result == 'success' || needs.build-wasi-office.result == 'skipped') &&
-        (needs.build-wasi-typst.result == 'success' || needs.build-wasi-typst.result == 'skipped')
-      }}
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -505,21 +387,18 @@ jobs:
           node-version: "24"
           cache: pnpm
 
-      - name: Fetch WASI 0.3 toolboxes (with PR overrides if any)
-        uses: ./.github/actions/fetch-ci-toolbox
-        with:
-          suite: all
-          has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch base WASI 0.3 toolbox for N-API smoke test
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite base
 
       - name: Cache Wasmtime AOT cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/nanocell/aot
-          key: wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packages/toolbox/wasm/*.wasm', 'packages/toolbox-office/wasm/*.wasm', 'packages/toolbox-typst/wasm/*.wasm') }}
+          key: wasmtime-aot-node-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dist/toolbox-wasm/base/*.wasm', 'pnpm-lock.yaml') }}
           restore-keys: |
-            wasmtime-aot-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            wasmtime-aot-${{ runner.os }}-
+            wasmtime-aot-node-${{ runner.os }}-
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -545,17 +424,14 @@ jobs:
         run: pnpm typecheck
 
       - name: Run test suite
+        env:
+          NANOCELL_WASM_DIR: ${{ github.workspace }}/dist/toolbox-wasm/base
         run: pnpm test
 
   node-22-compat:
     name: Node 22 Compat (ubuntu-latest)
-    needs: [detect-wasi, node-test]
-    if: >-
-      ${{
-        !failure() && !cancelled() &&
-        needs.detect-wasi.result == 'success' &&
-        needs.node-test.result == 'success'
-      }}
+    needs: [node-test]
+    if: ${{ needs.node-test.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -583,12 +459,10 @@ jobs:
           mkdir -p packages/native/native
           cp packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node packages/native/native/
 
-      - name: Fetch WASI 0.3 toolboxes (with PR overrides if any)
-        uses: ./.github/actions/fetch-ci-toolbox
-        with:
-          suite: all
-          has_overrides: ${{ needs.detect-wasi.outputs.has_wasi_changes }}
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch base WASI 0.3 toolbox for N-API smoke test
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/fetch-toolbox.mjs --suite base
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -600,4 +474,6 @@ jobs:
         run: pnpm build
 
       - name: Run test suite
+        env:
+          NANOCELL_WASM_DIR: ${{ github.workspace }}/dist/toolbox-wasm/base
         run: pnpm test

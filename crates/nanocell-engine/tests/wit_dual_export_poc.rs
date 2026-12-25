@@ -21,7 +21,7 @@ fn pdf_wasm_path() -> PathBuf {
         .unwrap()
         .parent()
         .unwrap()
-        .join("packages/toolbox-office/wasm/pdf.wasm")
+        .join("dist/toolbox-wasm/office/pdf.wasm")
 }
 
 fn make_engine() -> NanocellEngine {

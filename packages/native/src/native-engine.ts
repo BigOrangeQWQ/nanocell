@@ -284,7 +284,7 @@ export class NativeWasmEngine {
     const binding = loadNativeBinding();
     const cleanAotCacheDir = opts.aotCacheDir?.trim() || undefined;
     this.native = new binding.NativeEngine({
-      wasmDir: opts.wasmDir ?? WASM_DIR,
+      wasmDir: opts.wasmDir ?? (process.env.NANOCELL_WASM_DIR?.trim() || WASM_DIR),
       aotCache: opts.aotCache ?? true,
       aotCacheDir: cleanAotCacheDir,
       epochTickMs: opts.epochTickMs ?? 10,

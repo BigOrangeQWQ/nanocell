@@ -22,12 +22,12 @@ fn repo_root() -> PathBuf {
 
 fn office_wasm(name: &str) -> PathBuf {
     repo_root()
-        .join("packages/toolbox-office/wasm")
+        .join("dist/toolbox-wasm/office")
         .join(format!("{name}.wasm"))
 }
 
 fn typst_wasm() -> PathBuf {
-    repo_root().join("packages/toolbox-typst/wasm/typst.wasm")
+    repo_root().join("dist/toolbox-wasm/typst/typst.wasm")
 }
 
 fn make_engine() -> NanocellEngine {

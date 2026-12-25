@@ -707,7 +707,7 @@ fn replace_tools_and_vfs_read_range_and_startup_staging_clean() {
 #[test]
 fn bash_routes_python_and_quickjs_in_process_with_ptc_policy_and_timeout() {
     let wasm_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/toolbox/wasm");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/toolbox-wasm/base");
     if !wasm_dir.join("brush.wasm").exists() {
         return;
     }

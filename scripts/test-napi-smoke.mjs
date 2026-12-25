@@ -13,7 +13,7 @@
  * Usage:
  *   node scripts/test-napi-smoke.mjs
  *   node scripts/test-napi-smoke.mjs --native-path packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node
- *   node scripts/test-napi-smoke.mjs --wasm-dir packages/toolbox/wasm
+ *   node scripts/test-napi-smoke.mjs --wasm-dir dist/toolbox-wasm/base
  */
 
 import * as fs from 'node:fs';
@@ -23,7 +23,7 @@ import { TARGET_MAP, detectHostTarget, repoRoot } from './_lib.mjs';
 
 const argv = process.argv.slice(2);
 let nativePathArg = process.env.NANOCELL_NATIVE_PATH?.trim() || null;
-let wasmDir = path.join(repoRoot, 'packages/toolbox/wasm');
+let wasmDir = path.join(repoRoot, 'dist/toolbox-wasm/base');
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];

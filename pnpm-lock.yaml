@@ -30,8 +30,8 @@ importers:
         specifier: workspace:*
         version: link:../native
       '@nanocell/toolbox':
-        specifier: workspace:*
-        version: link:../toolbox
+        specifier: ^0.3.1
+        version: 0.3.1
       '@nanocell/vfs':
         specifier: workspace:*
         version: link:../vfs
@@ -42,12 +42,18 @@ importers:
       '@nanocell/runtime-wasm-os':
         specifier: workspace:*
         version: link:../runtime-wasm-os
+      '@nanocell/toolbox-office':
+        specifier: ^0.3.1
+        version: 0.3.1
+      '@nanocell/toolbox-typst':
+        specifier: ^0.3.1
+        version: 0.3.1
 
   packages/native:
     dependencies:
       '@nanocell/toolbox':
-        specifier: workspace:*
-        version: link:../toolbox
+        specifier: ^0.3.1
+        version: 0.3.1
       '@nanocell/vfs':
         specifier: workspace:*
         version: link:../vfs
@@ -87,12 +93,6 @@ importers:
       unkernel:
         specifier: ^0.3.0-261211-8c60aa6
         version: 0.3.0-261211-8c60aa6
-
-  packages/toolbox: {}
-
-  packages/toolbox-office: {}
-
-  packages/toolbox-typst: {}
 
   packages/vfs: {}
 
@@ -262,6 +262,18 @@ packages:
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
+
+  '@nanocell/toolbox-office@0.3.1':
+    resolution: {integrity: sha512-0S7Mr+Hgg/TzA2r2mlezhOh3nNugr/u9SIMb52kcYlORRk4QSL4RxQ1R/hBuq+HEEwIss3mNqwLE5gn4JS4+tg==}
+    engines: {node: '>=22.18.0'}
+
+  '@nanocell/toolbox-typst@0.3.1':
+    resolution: {integrity: sha512-JbM6nOhxB5y+p/oCnGhc3NgzcMTWDZETedGG/3OZOj0FQGOQsavun2PgkwmCJULZo6Cb+GhZRVPaqYmss75rDw==}
+    engines: {node: '>=22.18.0'}
+
+  '@nanocell/toolbox@0.3.1':
+    resolution: {integrity: sha512-rd+fjF+zHXD7kZFXKGG0vmAwLSoxRI7R54mywmSre634s/mszNjuu4gxxbrTvhqqG7neOlFQjTiurEJdSCZlwg==}
+    engines: {node: '>=22.18.0'}
 
   '@rollup/rollup-android-arm-eabi@4.70.2':
     resolution: {integrity: sha512-t2ZuK7AkeKqvSJFy2O48RnHVSCap7dx8B6F4WX31qNixIzjA5W/6y8biD/TYzQIUS1RGXULS9aN/QTladNYvBg==}
@@ -760,6 +772,12 @@ snapshots:
     optional: true
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
+
+  '@nanocell/toolbox-office@0.3.1': {}
+
+  '@nanocell/toolbox-typst@0.3.1': {}
+
+  '@nanocell/toolbox@0.3.1': {}
 
   '@rollup/rollup-android-arm-eabi@4.70.2':
     optional: true

@@ -128,7 +128,7 @@ try {
       );
       resolvedWasmDir = path.join(extractedToolbox, 'wasm');
     } else {
-      resolvedWasmDir = wasmDir ?? path.join(repoRoot, 'packages/toolbox/wasm');
+      resolvedWasmDir = wasmDir ?? path.join(repoRoot, 'dist/toolbox-wasm/base');
     }
     if (!fs.existsSync(path.join(resolvedWasmDir, 'brush.wasm'))) {
       throw new Error(`Missing brush.wasm in ${resolvedWasmDir}`);

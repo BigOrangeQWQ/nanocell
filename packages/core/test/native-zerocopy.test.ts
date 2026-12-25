@@ -1,16 +1,17 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   HostAbortedError,
   NativeVfsAdapter,
   VfsError,
   createNanocell,
+  resolveToolboxWasmPath,
 } from '../src/index.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const STRINGS_WASM_PATH = path.resolve(__dirname, '../../toolbox/wasm/strings.wasm');
+const STRINGS_WASM_PATH = process.env.NANOCELL_WASM_DIR?.trim()
+  ? path.join(process.env.NANOCELL_WASM_DIR.trim(), 'strings.wasm')
+  : resolveToolboxWasmPath('strings.wasm');
 
 describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
   it('streams 2 MiB pinned stdin zero-copy (>4KiB path) and small stdin (<=4KiB path), returning zero-copy external Buffer stdoutBytes with lazy stdout', async () => {

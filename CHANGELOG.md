@@ -35,6 +35,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Extract WASI 0.3 CLI toolbox and optional ToolPacks into `nanocell-labs/wasi-toolbox`**:
+  - Moved `crates/nanocell-{curl,xh,wasi-init-cwd}`, `wasi/{archive,bc,find,git,jaq,strings,office,typst}`, `packages/toolbox{,-office,-typst}`, and the WASI toolbox build/release pipeline into [`nanocell-labs/wasi-toolbox`](https://github.com/nanocell-labs/wasi-toolbox).
+  - Relocated `wasi/brush` into `crates/nanocell-brush` as the core base shell component, switched `@nanocell/core` and `@nanocell/native` to consume `@nanocell/toolbox` from npm, and updated `THIRD_PARTY_NOTICES.md`.
 - **Extract first-party harness plugins and integrations into dedicated repositories**:
   - Moved `@nanocell/dsh-nanocell` (`harnesses/dsh`) and `.github/workflows/dsh.yml` to [`nanocell-labs/dsh-nanocell`](https://github.com/nanocell-labs/dsh-nanocell).
   - Moved `@nanocell/harness-runtime` (`harnesses/runtime`) and `@nanocell/ai-sdk` (`harnesses/ai-sdk`) to [`nanocell-labs/nanocell-integrations`](https://github.com/nanocell-labs/nanocell-integrations).
