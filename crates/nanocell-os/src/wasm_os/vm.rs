@@ -647,11 +647,22 @@ impl VmState {
                 }
                 off += 4;
             }
-            while len - off >= 32 {
-                let w0 = u64::from_ne_bytes(src[off..off + 8].try_into().unwrap());
-                let w1 = u64::from_ne_bytes(src[off + 8..off + 16].try_into().unwrap());
-                let w2 = u64::from_ne_bytes(src[off + 16..off + 24].try_into().unwrap());
-                let w3 = u64::from_ne_bytes(src[off + 24..off + 32].try_into().unwrap());
+            while let Some(chunk) = src[off..].first_chunk::<32>() {
+                let w0 = u64::from_ne_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                let w1 = u64::from_ne_bytes([
+                    chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                    chunk[15],
+                ]);
+                let w2 = u64::from_ne_bytes([
+                    chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
+                    chunk[23],
+                ]);
+                let w3 = u64::from_ne_bytes([
+                    chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30],
+                    chunk[31],
+                ]);
                 let base = slice[off..off + 32].as_ptr().cast::<u64>().cast_mut();
                 // SAFETY: `base` is 8-byte aligned and backed by 32 contiguous `UnsafeCell<u8>` slots.
                 unsafe {
@@ -662,8 +673,8 @@ impl VmState {
                 }
                 off += 32;
             }
-            while len - off >= 8 {
-                let word = u64::from_ne_bytes(src[off..off + 8].try_into().unwrap());
+            while let Some(chunk) = src[off..].first_chunk::<8>() {
+                let word = u64::from_ne_bytes(*chunk);
                 let word_ptr = slice[off..off + 8].as_ptr().cast::<u64>().cast_mut();
                 // SAFETY: `word_ptr` is 8-byte aligned and backed by 8 contiguous `UnsafeCell<u8>` slots.
                 unsafe {

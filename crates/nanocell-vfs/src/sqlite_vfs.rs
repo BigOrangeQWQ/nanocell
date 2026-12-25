@@ -207,9 +207,9 @@ fn fast_hash128_hex_bytes(data: &[u8]) -> [u8; 32] {
     }
     let mut tail0 = 0u64;
     let mut tail1 = 0u64;
-    if rem.len() >= 8 {
-        tail0 = u64::from_le_bytes(rem[0..8].try_into().unwrap());
-        for (i, &b) in rem[8..].iter().enumerate() {
+    if let Some((first8, rest)) = rem.split_first_chunk::<8>() {
+        tail0 = u64::from_le_bytes(*first8);
+        for (i, &b) in rest.iter().enumerate() {
             tail1 |= (b as u64) << (i * 8);
         }
     } else {
