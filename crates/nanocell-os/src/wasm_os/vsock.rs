@@ -265,6 +265,10 @@ struct HostState {
     probed: bool,
     closed: bool,
     next_port: u32,
+    /// Packet already peeked by `driver_rx_len()` and pinned for the matching
+    /// `driver_recv_into()` call so concurrent `ctrl_to_guest` arrivals cannot
+    /// change the packet length between `wasm_driver_vsock_rx_len` and `recv`.
+    staged_rx: Option<Vec<u8>>,
     ctrl_to_guest: VecDeque<Vec<u8>>,
     to_guest: FrameQueue,
     tx_waiters: u32,
@@ -301,6 +305,7 @@ impl VsockHost {
                 probed: false,
                 closed: false,
                 next_port: FIRST_HOST_PORT,
+                staged_rx: None,
                 ctrl_to_guest: VecDeque::new(),
                 to_guest: FrameQueue::default(),
                 tx_waiters: 0,
@@ -318,8 +323,9 @@ impl VsockHost {
     #[inline]
     fn sync_rx_len(&self, st: &HostState) {
         let len = st
-            .ctrl_to_guest
-            .front()
+            .staged_rx
+            .as_ref()
+            .or_else(|| st.ctrl_to_guest.front())
             .or_else(|| st.to_guest.front())
             .map(|p| p.len() as i32)
             .unwrap_or(0);
@@ -374,7 +380,8 @@ impl VsockHost {
 
     pub(crate) fn has_inflight_for_snapshot(&self) -> bool {
         let st = lock_or_recover(&self.state);
-        if !st.ctrl_to_guest.is_empty()
+        if st.staged_rx.is_some()
+            || !st.ctrl_to_guest.is_empty()
             || st.to_guest.front().is_some()
             || !st.inline_tx_backlog.is_empty()
         {
@@ -390,7 +397,30 @@ impl VsockHost {
 
     #[inline]
     pub(crate) fn driver_rx_len(&self) -> i32 {
-        self.next_rx_len.load(Ordering::Acquire)
+        if self.next_rx_len.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let mut st = lock_or_recover(&self.state);
+        if let Some(ref staged) = st.staged_rx {
+            return staged.len() as i32;
+        }
+        let pkt = if let Some(ctrl) = st.ctrl_to_guest.pop_front() {
+            ctrl
+        } else if let Some(data) = st.to_guest.pop_front() {
+            if st.tx_waiters == 1 {
+                self.tx_cv.notify_one();
+            } else if st.tx_waiters > 1 {
+                self.tx_cv.notify_all();
+            }
+            data
+        } else {
+            self.sync_rx_len(&st);
+            return 0;
+        };
+        let len = pkt.len() as i32;
+        st.staged_rx = Some(pkt);
+        self.sync_rx_len(&st);
+        len
     }
 
     #[cfg(test)]
@@ -407,7 +437,9 @@ impl VsockHost {
     pub(crate) fn driver_recv_into(&self, max: usize, write_pkt: impl FnOnce(&[u8])) -> i32 {
         let (pkt, backlog) = {
             let mut st = lock_or_recover(&self.state);
-            let mut pkt = if let Some(ctrl) = st.ctrl_to_guest.pop_front() {
+            let mut pkt = if let Some(staged) = st.staged_rx.take() {
+                staged
+            } else if let Some(ctrl) = st.ctrl_to_guest.pop_front() {
                 ctrl
             } else {
                 let Some(data) = st.to_guest.pop_front() else {
@@ -777,6 +809,7 @@ impl VsockHost {
         let conns: Vec<Arc<ConnHandle>> = {
             let mut st = lock_or_recover(&self.state);
             st.closed = true;
+            st.staged_rx = None;
             st.ctrl_to_guest.clear();
             st.to_guest.clear();
             st.listeners.clear();
@@ -2670,6 +2703,71 @@ mod tests {
         host.driver_send(&rw2.encode(&second_req_payload));
         assert_eq!(received_chunks.lock().unwrap().len(), 2);
         assert_eq!(received_chunks.lock().unwrap()[1], second_req_payload);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn driver_rx_len_pins_front_packet_against_concurrent_ctrl_preemption() {
+        let host = VsockHost::new(Arc::new(|| {}));
+        host.driver_init(3, 65_536);
+
+        let conn_slot = Arc::new(Mutex::new(None::<VsockStream>));
+        let conn_slot_clone = Arc::clone(&conn_slot);
+        host.listen_with_limit(2010, 4, move |stream| {
+            *conn_slot_clone.lock().unwrap() = Some(stream);
+        });
+
+        let req = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 30_010,
+            dst_port: 2010,
+            len: 0,
+            pkt_type: TYPE_STREAM,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: 65_536,
+            fwd_cnt: 0,
+        };
+        host.driver_send(&req.encode(&[]));
+        let _ = host.driver_recv().expect("OP_RESPONSE");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = loop {
+            if let Some(s) = conn_slot.lock().unwrap().take() {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+
+        // Queue a 1024-byte OP_RW payload in `to_guest` and peek its length via `driver_rx_len()`.
+        let data = vec![0x5Au8; 1024];
+        stream.write_all_timeout(&data, Some(Duration::from_secs(1))).unwrap();
+        let promised_len = host.driver_rx_len();
+        assert_eq!(promised_len, (VSOCK_HEADER_SIZE + data.len()) as i32);
+
+        // Before `driver_recv_into()` runs, enqueue a 44-byte control packet in `ctrl_to_guest`.
+        host.send_rst(VSOCK_GUEST_CID, 49_999, 1022, TYPE_STREAM);
+
+        // `driver_recv_into()` MUST still return the pinned 1024-byte OP_RW whose length was
+        // promised by `driver_rx_len()`, so guest `kwvsock` never drops packets on length mismatch.
+        let mut first = Vec::new();
+        let first_len = host.driver_recv_into(promised_len as usize, |slice| {
+            first.extend_from_slice(slice);
+        });
+        assert_eq!(first_len, promised_len);
+        let h1 = VsockHeader::decode(&first).unwrap();
+        assert_eq!(h1.op, OP_RW);
+        assert_eq!(h1.len as usize, data.len());
+
+        // The control packet is delivered immediately on the very next `driver_rx_len()` + `recv`.
+        assert_eq!(host.driver_rx_len(), VSOCK_HEADER_SIZE as i32);
+        let second = host.driver_recv().expect("queued OP_RST");
+        let h2 = VsockHeader::decode(&second).unwrap();
+        assert_eq!(h2.op, OP_RST);
+        assert_eq!(h2.len, 0);
 
         host.shutdown();
     }

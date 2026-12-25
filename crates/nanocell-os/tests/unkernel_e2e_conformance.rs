@@ -49,10 +49,7 @@ fn local_unkernel_bundle() -> Option<PathBuf> {
 }
 
 fn shared_e2e_cache_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "nanocell-os-unkernel-e2e-cache-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join("nanocell-os-live-test-cache");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
