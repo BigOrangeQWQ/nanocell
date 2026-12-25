@@ -69,7 +69,17 @@ fn saturating_sub_live(sz: usize) {
 
 // SAFETY: Delegates directly to `std::alloc::System` with identical layout invariants and
 // updates thread-local / relaxed atomic counters without performing allocations.
+//
+// IMPORTANT: All `GlobalAlloc` methods MUST be `#[inline(never)]`. Under LTO on
+// `aarch64-unknown-linux-gnu` cdylibs (`nanocell-napi` / `nanocell-ffi`), inlining
+// `TRACK_MONTY_ALLOC` / `THREAD_MONTY_BYTES` TLS accesses into Wasmtime's async fiber
+// functions (e.g. `ConcurrentInstance::run_on_worker`, `BlockingContext::block_on`) allows
+// LLVM to hoist `mrs xN, tpidr_el0` across `wasmtime_fiber_switch`. When Tokio resumes the
+// fiber on another OS thread, `_dl_tlsdesc_dynamic` returns an offset relative to the new
+// thread's `TPIDR_EL0`, which added to the stale cached `TPIDR_EL0` causes an immediate
+// `SIGSEGV`.
 unsafe impl GlobalAlloc for MontyTrackingAllocator {
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if !MONTY_ALLOCATOR_INSTALLED.load(Ordering::Relaxed) {
             MONTY_ALLOCATOR_INSTALLED.store(true, Ordering::Relaxed);
@@ -84,6 +94,7 @@ unsafe impl GlobalAlloc for MontyTrackingAllocator {
         ptr
     }
 
+    #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if TRACK_MONTY_ALLOC.with(Cell::get) {
             let sz = layout.size();
@@ -94,6 +105,7 @@ unsafe impl GlobalAlloc for MontyTrackingAllocator {
         unsafe { System.dealloc(ptr, layout) };
     }
 
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: Forwarded directly to the system allocator with caller-verified layout.
         let ptr = unsafe { System.alloc_zeroed(layout) };
@@ -105,6 +117,7 @@ unsafe impl GlobalAlloc for MontyTrackingAllocator {
         ptr
     }
 
+    #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: Forwarded directly to the system allocator with caller-verified pointer and sizes.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };

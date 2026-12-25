@@ -12,6 +12,7 @@
  *
  * Usage:
  *   node scripts/test-napi-smoke.mjs
+ *   node scripts/test-napi-smoke.mjs --rounds 10
  *   node scripts/test-napi-smoke.mjs --native-path packages/native/npm/linux-x64-gnu/nanocell.linux-x64-gnu.node
  *   node scripts/test-napi-smoke.mjs --wasm-dir dist/toolbox-wasm/base
  */
@@ -24,6 +25,7 @@ import { TARGET_MAP, detectHostTarget, repoRoot } from './_lib.mjs';
 const argv = process.argv.slice(2);
 let nativePathArg = process.env.NANOCELL_NATIVE_PATH?.trim() || null;
 let wasmDir = path.join(repoRoot, 'dist/toolbox-wasm/base');
+let rounds = 1;
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -31,9 +33,14 @@ for (let i = 0; i < argv.length; i++) {
     nativePathArg = argv[++i];
   } else if (arg === '--wasm-dir' && i + 1 < argv.length) {
     wasmDir = path.resolve(repoRoot, argv[++i]);
+  } else if (arg === '--rounds' && i + 1 < argv.length) {
+    rounds = Number.parseInt(argv[++i], 10);
+    if (!Number.isInteger(rounds) || rounds < 1) {
+      throw new Error(`Invalid --rounds value: ${argv[i]}`);
+    }
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/test-napi-smoke.mjs [--native-path <path/to/nanocell.node>] [--wasm-dir <dir>]'
+      'Usage: node scripts/test-napi-smoke.mjs [--rounds <n>] [--native-path <path/to/nanocell.node>] [--wasm-dir <dir>]'
     );
     process.exit(0);
   } else {
@@ -98,37 +105,51 @@ async function main() {
     aotCache: false,
   });
 
-  // 1. In-process QuickJS (TypeScript)
-  const jsRes = await engine.execJs(
-    'const n: number = 21 * 2; fs.writeFile("/work/from-js.txt", String(n)); return n;',
-    { language: 'ts', cwd: '/work' },
-    vfs
-  );
-  assert(jsRes.exitCode === 0, `QuickJS failed: ${jsRes.error ?? jsRes.stderr}`);
-  assert(JSON.parse(jsRes.valueJson) === 42, `unexpected QuickJS value: ${jsRes.valueJson}`);
+  for (let round = 1; round <= rounds; round++) {
+    // 1. In-process QuickJS (TypeScript)
+    const jsRes = await engine.execJs(
+      'const n: number = 21 * 2; fs.writeFile("/work/from-js.txt", String(n)); return n;',
+      { language: 'ts', cwd: '/work' },
+      vfs
+    );
+    assert(jsRes.exitCode === 0, `round ${round}: QuickJS failed: ${jsRes.error ?? jsRes.stderr}`);
+    assert(
+      JSON.parse(jsRes.valueJson) === 42,
+      `round ${round}: unexpected QuickJS value: ${jsRes.valueJson}`
+    );
 
-  // 2. In-process Monty (Python 3) reading the file written by QuickJS
-  const pyRes = await engine.execPy(
-    'from pathlib import Path\nint(Path("/work/from-js.txt").read_text()) + 8',
-    { cwd: '/work' },
-    vfs
-  );
-  assert(pyRes.exitCode === 0, `Monty failed: ${pyRes.error ?? pyRes.stderr}`);
-  assert(JSON.parse(pyRes.valueJson) === 50, `unexpected Monty value: ${pyRes.valueJson}`);
+    // 2. In-process Monty (Python 3) reading the file written by QuickJS
+    const pyRes = await engine.execPy(
+      'from pathlib import Path\nint(Path("/work/from-js.txt").read_text()) + 8',
+      { cwd: '/work' },
+      vfs
+    );
+    assert(pyRes.exitCode === 0, `round ${round}: Monty failed: ${pyRes.error ?? pyRes.stderr}`);
+    assert(
+      JSON.parse(pyRes.valueJson) === 50,
+      `round ${round}: unexpected Monty value: ${pyRes.valueJson}`
+    );
 
-  // 3. Wasmtime Brush + WASI toolbox (`jq`, `sort`, `tr`) + shell-to-interpreter bridges (`python3`, `node`)
-  const bashRes = await engine.execBash(
-    vfs,
-    `jq -r '.items[]' /work/items.json | sort -n | tr '\\n' ','; echo; python3 -c 'print(6*7)'; node -p '21*2'`,
-    { cwd: '/work' }
-  );
-  const stdout = bashRes.stdoutBytes.toString('utf8');
-  const stderr = bashRes.stderrBytes.toString('utf8');
-  assert(bashRes.exitCode === 0, `Bash failed (exit ${bashRes.exitCode}): ${stderr}`);
-  assert(stdout === '1,2,3,\n42\n42\n', `unexpected Bash stdout: ${JSON.stringify(stdout)}`);
+    // 3. Wasmtime Brush + WASI toolbox (`jq`, `sort`, `tr`) + shell-to-interpreter bridges (`python3`, `node`)
+    const bashRes = await engine.execBash(
+      vfs,
+      `jq -r '.items[]' /work/items.json | sort -n | tr '\\n' ','; echo; python3 -c 'print(6*7)'; node -p '21*2'`,
+      { cwd: '/work' }
+    );
+    const stdout = bashRes.stdoutBytes.toString('utf8');
+    const stderr = bashRes.stderrBytes.toString('utf8');
+    assert(
+      bashRes.exitCode === 0,
+      `round ${round}: Bash failed (exit ${bashRes.exitCode}): ${stderr}`
+    );
+    assert(
+      stdout === '1,2,3,\n42\n42\n',
+      `round ${round}: unexpected Bash stdout: ${JSON.stringify(stdout)}`
+    );
+  }
 
   console.log(
-    `[test-napi-smoke] OK (${tag}): loaded ${path.relative(repoRoot, binaryPath)} (${meta.wasmFiles.length} toolbox components, QuickJS + Monty + Brush/WASI verified)`
+    `[test-napi-smoke] OK (${tag}, ${rounds} round${rounds === 1 ? '' : 's'}): loaded ${path.relative(repoRoot, binaryPath)} (${meta.wasmFiles.length} toolbox components, QuickJS + Monty + Brush/WASI verified)`
   );
 }
 
