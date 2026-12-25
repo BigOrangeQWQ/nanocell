@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Collective Rust Crate Performance & SQLite/VFS Security Optimizations (`crates/nanocell-{vfs,engine,core,napi}`)**:
+  - **`HostRoVfs` direct read-only host mounts**: Added zero-SQLite, zero-`PolicyVfs` `HostRoVfs` for `mode: 'ro'` host mounts and external stdlib directories (`crates/nanocell-vfs/src/host_ro_vfs.rs`, wired into `nanocell-core` and `nanocell-napi`), enforcing identical host-symlink confinement, `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` TOCTOU/special-file defense, and `EROFS` write rejection while eliminating the `ro` vs `cow` multi-layer dispatch overhead.
+  - **`SqliteVfs` & `sqlite3` builtin security and performance hardening**:
+    - Upgraded workspace `sha2` to `0.11` (hardware ARMv8 SHA2 / x86 SHA-NI acceleration); added bounded `dirent_cache`, `:memory:` / WAL PRAGMA tuning, `PRAGMA data_version`-synced file-backed empty/whiteout/symlink caches (single sync per path walk), and zero-allocation `MemoryVfs`/`SqliteVfs` `stat`/`lstat`/`read_file` path resolution.
+    - Hardened `SqliteVfs` against corrupt `chunk_size`/`size`, unbounded sparse reads (`MAX_UNBOUNDED_READ_BYTES`), oversized symlinks (`MAX_SYMLINK_TARGET_LEN`), deep recursive deletion (`MAX_RECURSIVE_RM_DEPTH`), unbounded change-log growth (`MAX_CHANGES_ROWS`), and orphan CAS blob quota bypasses (inline orphan GC under `maxTotalSize`).
+    - Replaced host `/tmp` staging in the `sqlite3` builtin with a custom `"nanocell_vfs"` `sqlite3_vfs` bridge backed directly by `SharedVfs` (eliminating host temp files and double SHA-256), plus `SQLITE_DBCONFIG_DEFENSIVE`, strict `SQLITE_LIMIT_*` + `PRAGMA max_page_count`, `PRAGMA` authorizer allowlist, output-budget early stop, and hardened `.schema`/`.import`.
+  - **Small-file & deep-directory WASI 0.3 / VFS hot-path optimizations**:
+    - Added single-pass `Vfs::open_inode_with_stat`, `MountVfs::try_route_direct`, single-use `last_probe` hint + `reset_probe_hint()` eliminating double `lstat` walks under multi-rule `PolicyVfs`, leaf-`lstat`-free host opens, and RAII-scoped `ScopedDirFdCache` (`openat`/`fstatat` closed immediately on command exit).
+    - Replaced per-handle `HashMap` tables in `HostRoVfs`/`OverlayVfs`/`MountVfs`/`PolicyVfs` with O(1) slab slots and eliminated redundant per-file `path: String` allocations, added O(1) `/dev` prefix gating in `VirtualDeviceRegistry`, switched host `readdir` to zero-copy `OsString::into_string()`, and optimized `fs_p3` with single-shot inline `read_via_stream` for small read-only files (`<= 64 KiB`), `Vec`-backed `read_directory`, cached `file_type`, and 512B stack-buffer path resolution.
+    - Added [`crates/nanocell-vfs/examples/vfs_profile.rs`](./crates/nanocell-vfs/examples/vfs_profile.rs) for per-operation latency, exact heap-allocation, and empirical Big-O complexity auditing.
+
 ## [0.3.1] - 2026-12-24
 
 ### BREAKINGCHANGE:

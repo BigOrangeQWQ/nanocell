@@ -324,6 +324,16 @@ pub trait Vfs: Send {
     fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>>;
     fn gc(&mut self) -> VfsResult<GcResult>;
 
+    /// Returns `true` if this VFS backend may contain symlinks that resolve outside its own
+    /// mount root (requiring `MountVfs` to run a cross-mount `probe_path` pass before dispatching).
+    /// Backends whose symlinks are strictly mount-local (`HostRoVfs`, untouched `OverlayVfs`) or
+    /// that currently contain zero symlinks (`MemoryVfs`, `SqliteVfs`) return `false` to skip
+    /// redundant double path traversal in `MountVfs`.
+    #[inline]
+    fn may_have_cross_mount_symlinks(&self) -> bool {
+        true
+    }
+
     // Inode-level POSIX operations (open-unlink / rename-while-open)
     fn supports_inode(&self) -> bool {
         false
@@ -344,6 +354,23 @@ pub trait Vfs: Send {
         _write: bool,
     ) -> VfsResult<i64> {
         self.open_inode(path, follow_last)
+    }
+    /// Open an inode and return `(ino, VfsStat)` in a single path resolution pass.
+    fn open_inode_with_stat(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        read: bool,
+        write: bool,
+    ) -> VfsResult<(i64, VfsStat)> {
+        let ino = self.open_inode_with_mode(path, follow_last, read, write)?;
+        match self.stat_inode(ino) {
+            Ok(st) => Ok((ino, st)),
+            Err(e) => {
+                self.close_inode(ino);
+                Err(e)
+            }
+        }
     }
     fn close_inode(&mut self, _ino: i64) {}
     fn stat_inode(&mut self, _ino: i64) -> VfsResult<VfsStat> {
@@ -446,6 +473,24 @@ pub trait Vfs: Send {
         }
         Ok(PathResolveOutcome::Direct { stat: last_stat })
     }
+
+    /// Clear any single-use path-resolution hint cached by the most recent `probe_path` call.
+    /// Wrappers (`PolicyVfs`, `MountVfs`) call this whenever a `probe_path` result is consumed
+    /// early (e.g. `stat`/`lstat`/`exists` returning the probed `VfsStat`, or a denied check)
+    /// so no hint ever persists across independent VFS operations.
+    #[inline]
+    fn reset_probe_hint(&mut self) {}
+
+    /// Enter a transient scoped OS directory-fd cache (reference-counted, e.g. for the duration
+    /// of one WASI command invocation). Allows host-backed VFS layers to use `openat` / `fstatat`
+    /// on recently verified parent directories without repeating O(D) ancestor `lstat` syscalls.
+    #[inline]
+    fn enter_dir_cache_scope(&mut self) {}
+
+    /// Exit a transient scoped OS directory-fd cache. When the outermost scope exits, all cached
+    /// directory file descriptors are immediately closed so zero OS fds leak across idle periods.
+    #[inline]
+    fn exit_dir_cache_scope(&mut self) {}
 }
 
 /// Helper to execute a closure inside a VFS transaction (with automatic rollback on error).
@@ -678,6 +723,15 @@ macro_rules! delegate_vfs_methods {
         ) -> VfsResult<i64> {
             ($target).open_inode_with_mode(path, follow_last, read, write)
         }
+        fn open_inode_with_stat(
+            &mut $self_ident,
+            path: &str,
+            follow_last: bool,
+            read: bool,
+            write: bool,
+        ) -> VfsResult<(i64, VfsStat)> {
+            ($target).open_inode_with_stat(path, follow_last, read, write)
+        }
         fn stat_inode(&mut $self_ident, ino: i64) -> VfsResult<VfsStat> {
             ($target).stat_inode(ino)
         }
@@ -708,6 +762,9 @@ macro_rules! delegate_vfs_methods {
 impl Vfs for Box<dyn Vfs> {
     delegate_vfs_methods!(self => **self);
 
+    fn may_have_cross_mount_symlinks(&self) -> bool {
+        (**self).may_have_cross_mount_symlinks()
+    }
     fn exists(&mut self, path: &str) -> bool {
         (**self).exists(path)
     }
@@ -716,6 +773,15 @@ impl Vfs for Box<dyn Vfs> {
     }
     fn close_inode(&mut self, ino: i64) {
         (**self).close_inode(ino)
+    }
+    fn reset_probe_hint(&mut self) {
+        (**self).reset_probe_hint()
+    }
+    fn enter_dir_cache_scope(&mut self) {
+        (**self).enter_dir_cache_scope()
+    }
+    fn exit_dir_cache_scope(&mut self) {
+        (**self).exit_dir_cache_scope()
     }
 }
 
@@ -740,6 +806,12 @@ impl<V: Vfs> SharedVfsHandle<V> {
 impl<V: Vfs> Vfs for SharedVfsHandle<V> {
     delegate_vfs_methods!(self => self.lock_inner()?);
 
+    fn may_have_cross_mount_symlinks(&self) -> bool {
+        self.0
+            .lock()
+            .map(|g| g.may_have_cross_mount_symlinks())
+            .unwrap_or(true)
+    }
     fn exists(&mut self, path: &str) -> bool {
         self.0.lock().map(|mut g| g.exists(path)).unwrap_or(false)
     }
@@ -749,6 +821,21 @@ impl<V: Vfs> Vfs for SharedVfsHandle<V> {
     fn close_inode(&mut self, ino: i64) {
         if let Ok(mut g) = self.0.lock() {
             g.close_inode(ino);
+        }
+    }
+    fn reset_probe_hint(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.reset_probe_hint();
+        }
+    }
+    fn enter_dir_cache_scope(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.enter_dir_cache_scope();
+        }
+    }
+    fn exit_dir_cache_scope(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.exit_dir_cache_scope();
         }
     }
 }

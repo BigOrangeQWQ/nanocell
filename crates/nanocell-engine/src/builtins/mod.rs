@@ -3,6 +3,7 @@ pub mod grep;
 pub mod inspect;
 pub mod patch;
 pub mod sqlite;
+mod sqlite_vfs_bridge;
 pub mod text_util;
 pub mod time;
 

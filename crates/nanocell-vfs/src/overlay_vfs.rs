@@ -6,7 +6,11 @@ use std::path::{Component, Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt, PermissionsExt, symlink as unix_symlink};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::fs::{
+    DirEntryExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink as unix_symlink,
+};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
 
@@ -48,12 +52,12 @@ impl OverlayVfsOptions {
     }
 }
 
-fn is_supported_host_meta(meta: &Metadata) -> bool {
+pub(crate) fn is_supported_host_meta(meta: &Metadata) -> bool {
     let ft = meta.file_type();
     ft.is_file() || ft.is_dir() || ft.is_symlink()
 }
 
-fn host_meta_to_file_type(meta: &Metadata) -> FileType {
+pub(crate) fn host_meta_to_file_type(meta: &Metadata) -> FileType {
     let ft = meta.file_type();
     if ft.is_symlink() {
         FileType::Symlink
@@ -64,7 +68,7 @@ fn host_meta_to_file_type(meta: &Metadata) -> FileType {
     }
 }
 
-fn host_meta_to_vfs_stat(meta: &Metadata) -> VfsStat {
+pub(crate) fn host_meta_to_vfs_stat(meta: &Metadata) -> VfsStat {
     #[cfg(unix)]
     let (ino, mode, uid, gid, nlink, atime_ms, mtime_ms, ctime_ms) = (
         meta.ino() as i64,
@@ -114,11 +118,11 @@ fn host_mode(meta: &Metadata) -> u32 {
     }
 }
 
-fn path_starts_with_root(candidate: &Path, root: &Path) -> bool {
+pub(crate) fn path_starts_with_root(candidate: &Path, root: &Path) -> bool {
     candidate == root || candidate.starts_with(root)
 }
 
-fn lexical_resolve(base: &Path, rel: &str) -> PathBuf {
+pub(crate) fn lexical_resolve(base: &Path, rel: &str) -> PathBuf {
     let mut out = base.to_path_buf();
     for comp in Path::new(rel).components() {
         match comp {
@@ -133,7 +137,7 @@ fn lexical_resolve(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
-fn lexical_resolve_abs(path: &Path) -> PathBuf {
+pub(crate) fn lexical_resolve_abs(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -192,7 +196,7 @@ enum OpenOverlayInode {
     },
 }
 
-fn read_os_file_at_into(file: &mut fs::File, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+pub(crate) fn read_os_file_at_into(file: &mut fs::File, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
     if dst.is_empty() {
         return Ok(0);
     }
@@ -223,6 +227,332 @@ fn read_os_file_at_into(file: &mut fs::File, offset: u64, dst: &mut [u8]) -> Vfs
     Ok(total)
 }
 
+/// Open a regular host file with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix so a
+/// concurrent host symlink swap cannot escape `lower_dir` (leaf TOCTOU defense) and a
+/// swapped FIFO cannot block the thread. Verifies `fstat` metadata on the opened handle.
+pub(crate) fn open_host_file_safe(host_path: &Path, vfs_path: &str) -> VfsResult<(fs::File, Metadata)> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(host_path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    VfsError::new(
+                        VfsErrorCode::Eacces,
+                        "host symlink swapped during open (O_NOFOLLOW)",
+                    )
+                    .with_path(vfs_path)
+                } else {
+                    e.into()
+                }
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(host_path)?;
+    let meta = file.metadata()?;
+    if !is_supported_host_meta(&meta) {
+        return Err(VfsError::new(
+            VfsErrorCode::Eacces,
+            "unsupported host special file (FIFO/socket/device)",
+        )
+        .with_path(vfs_path));
+    }
+    if meta.is_dir() {
+        return Err(
+            VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                .with_path(vfs_path),
+        );
+    }
+    Ok((file, meta))
+}
+
+pub(crate) fn read_host_file_safe(host_path: &Path, vfs_path: &str) -> VfsResult<Vec<u8>> {
+    let (mut file, meta) = open_host_file_safe(host_path, vfs_path)?;
+    read_opened_host_file(&mut file, &meta)
+}
+
+pub(crate) fn read_opened_host_file(file: &mut fs::File, meta: &Metadata) -> VfsResult<Vec<u8>> {
+    let len = meta.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = (len as usize).min(256 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Bounded, reference-counted transient OS directory-fd cache active only inside an explicit
+/// `enter_dir_cache_scope` / `exit_dir_cache_scope` window (e.g. a single WASI `exec`).
+/// Every cached `OwnedFd` is opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// after verifying all ancestor components stay inside `lower_dir_real`, and all descriptors
+/// are dropped immediately when the outermost scope exits.
+pub(crate) struct ScopedDirFdCache {
+    scope_depth: usize,
+    #[cfg(unix)]
+    entries: Vec<(String, OwnedFd)>,
+}
+
+impl ScopedDirFdCache {
+    #[cfg(unix)]
+    const MAX_ENTRIES: usize = 16;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            scope_depth: 0,
+            #[cfg(unix)]
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn enter(&mut self) {
+        self.scope_depth += 1;
+    }
+
+    #[inline]
+    pub(crate) fn exit(&mut self) {
+        self.scope_depth = self.scope_depth.saturating_sub(1);
+        if self.scope_depth == 0 {
+            self.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.scope_depth > 0
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        #[cfg(unix)]
+        self.entries.clear();
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    pub(crate) fn get(&self, vfs_dir: &str) -> Option<BorrowedFd<'_>> {
+        if self.scope_depth == 0 {
+            return None;
+        }
+        // Reverse scan hits the most-recently-visited directory on iteration 0 during `rg`/`find`.
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|(k, fd)| (k == vfs_dir).then(|| fd.as_fd()))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn insert(&mut self, vfs_dir: String, fd: OwnedFd) {
+        if self.scope_depth == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &vfs_dir) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((vfs_dir, fd));
+    }
+}
+
+#[cfg(unix)]
+use std::os::fd::AsFd;
+
+#[cfg(unix)]
+pub(crate) enum HostOpenAttempt {
+    Opened(fs::File, Metadata),
+    NotFound,
+    /// Symlink (`ELOOP`), Unix domain socket (`EOPNOTSUPP`/`ENXIO`), or other edge case
+    /// requiring fallback to full `probe_single_pass` symlink/confinement handling.
+    Fallback,
+}
+
+#[cfg(unix)]
+pub(crate) enum HostStatAttempt {
+    Stat(VfsStat),
+    NotFound,
+    Fallback,
+}
+
+#[cfg(unix)]
+#[inline]
+fn with_stack_cstr<R>(name: &str, vfs_path: &str, f: impl FnOnce(*const libc::c_char) -> R) -> VfsResult<R> {
+    if name.is_empty() || name == "." || name == ".." || name.as_bytes().contains(&b'/') {
+        return Err(VfsError::new(VfsErrorCode::Einval, "invalid single-segment name").with_path(vfs_path));
+    }
+    let mut stack_buf = [0u8; 256];
+    if name.len() < stack_buf.len() && !name.as_bytes().contains(&0) {
+        stack_buf[..name.len()].copy_from_slice(name.as_bytes());
+        stack_buf[name.len()] = 0;
+        Ok(f(stack_buf.as_ptr().cast()))
+    } else {
+        let cs = std::ffi::CString::new(name)
+            .map_err(|_| VfsError::new(VfsErrorCode::Einval, "NUL byte in filename").with_path(vfs_path))?;
+        Ok(f(cs.as_ptr()))
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn open_host_dir_fd_safe(host_dir: &Path) -> std::io::Result<OwnedFd> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(host_dir)?;
+    Ok(f.into())
+}
+
+#[cfg(unix)]
+pub(crate) fn open_host_entry_direct(host_path: &Path, vfs_path: &str) -> VfsResult<HostOpenAttempt> {
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(host_path)
+    {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !is_supported_host_meta(&meta) {
+                return Err(VfsError::new(
+                    VfsErrorCode::Eacces,
+                    "unsupported host special file (FIFO/socket/device)",
+                )
+                .with_path(vfs_path));
+            }
+            Ok(HostOpenAttempt::Opened(file, meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostOpenAttempt::NotFound),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ELOOP | libc::EOPNOTSUPP | libc::ENXIO)
+            ) =>
+        {
+            Ok(HostOpenAttempt::Fallback)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn openat_host_entry_direct(
+    dir_fd: BorrowedFd<'_>,
+    name: &str,
+    vfs_path: &str,
+) -> VfsResult<HostOpenAttempt> {
+    let raw_fd = with_stack_cstr(name, vfs_path, |c_name| unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    })?;
+    if raw_fd >= 0 {
+        // SAFETY: `openat` returned a newly owned valid file descriptor.
+        let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let meta = file.metadata()?;
+        if !is_supported_host_meta(&meta) {
+            return Err(VfsError::new(
+                VfsErrorCode::Eacces,
+                "unsupported host special file (FIFO/socket/device)",
+            )
+            .with_path(vfs_path));
+        }
+        return Ok(HostOpenAttempt::Opened(file, meta));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::NotFound {
+        Ok(HostOpenAttempt::NotFound)
+    } else if matches!(
+        e.raw_os_error(),
+        Some(libc::ELOOP | libc::EOPNOTSUPP | libc::ENXIO)
+    ) {
+        Ok(HostOpenAttempt::Fallback)
+    } else {
+        Err(e.into())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn fstatat_host_direct(
+    dir_fd: BorrowedFd<'_>,
+    name: &str,
+    follow_last: bool,
+    vfs_path: &str,
+) -> VfsResult<HostStatAttempt> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = with_stack_cstr(name, vfs_path, |c_name| unsafe {
+        libc::fstatat(dir_fd.as_raw_fd(), c_name, &mut st, libc::AT_SYMLINK_NOFOLLOW)
+    })?;
+    if rc == 0 {
+        let fmt = st.st_mode & libc::S_IFMT;
+        let file_type = if fmt == libc::S_IFREG {
+            FileType::File
+        } else if fmt == libc::S_IFDIR {
+            FileType::Dir
+        } else if fmt == libc::S_IFLNK {
+            if follow_last {
+                return Ok(HostStatAttempt::Fallback);
+            }
+            FileType::Symlink
+        } else {
+            return Err(VfsError::new(
+                VfsErrorCode::Eacces,
+                "unsupported host special file (FIFO/socket/device)",
+            )
+            .with_path(vfs_path));
+        };
+        return Ok(HostStatAttempt::Stat(VfsStat {
+            ino: st.st_ino as i64,
+            file_type,
+            mode: (st.st_mode as u32) & 0o7777,
+            size: st.st_size as u64,
+            uid: st.st_uid,
+            gid: st.st_gid,
+            nlink: st.st_nlink as u32,
+            atime_ms: (st.st_atime as i64) * 1000 + (st.st_atime_nsec as i64) / 1_000_000,
+            mtime_ms: (st.st_mtime as i64) * 1000 + (st.st_mtime_nsec as i64) / 1_000_000,
+            ctime_ms: (st.st_ctime as i64) * 1000 + (st.st_ctime_nsec as i64) / 1_000_000,
+            rev: 0,
+        }));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::NotFound {
+        Ok(HostStatAttempt::NotFound)
+    } else {
+        Err(e.into())
+    }
+}
+
+/// Verify that every segment of normalized `parent_vfs` is a real non-symlink directory inside
+/// `lower_dir_real`. Returns `Some(host_dir)` on the common symlink-free fast path, or `None`
+/// if any segment is a symlink, missing, or non-directory (caller falls back to full resolution).
+#[cfg(unix)]
+pub(crate) fn verify_plain_host_parent_dir(
+    lower_dir_real: &Path,
+    parent_vfs: &str,
+) -> Option<PathBuf> {
+    if parent_vfs == "/" {
+        return Some(lower_dir_real.to_path_buf());
+    }
+    let mut host_cur =
+        PathBuf::with_capacity(lower_dir_real.as_os_str().len() + parent_vfs.len() + 1);
+    host_cur.push(lower_dir_real);
+    let mut rest = &parent_vfs[1..];
+    while !rest.is_empty() {
+        let (part, remaining) = next_segment(rest);
+        host_cur.push(part);
+        let meta = fs::symlink_metadata(&host_cur).ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+        rest = remaining;
+    }
+    Some(host_cur)
+}
+
 /// Copy-on-Write Overlay VFS:
 /// - Lower layer: real host directory (strictly read-only until explicit `commit_to_host`)
 /// - Upper layer: `SqliteVfs` storing all mutations + POSIX whiteout/opaque tombstones
@@ -230,8 +560,14 @@ pub struct OverlayVfs {
     lower_dir_real: PathBuf,
     upper: SqliteVfs,
     validate_windows_filenames: bool,
-    next_open_ino: i64,
-    open_inodes: HashMap<i64, OpenOverlayInode>,
+    open_inodes: Vec<Option<OpenOverlayInode>>,
+    free_inode_slots: Vec<usize>,
+    /// Single-use path-resolution hint populated by `probe_path` and immediately consumed by the
+    /// following operation (or cleared on any mutation / `reset_probe_hint`) to eliminate double
+    /// `lstat` + SQLite walks under rule-based `PolicyVfs`.
+    last_probe: Option<(String, bool, ResolvedOverlayEntry)>,
+    /// Scoped transient `dir_fd` cache active only during WASI command execution (`enter_dir_cache_scope`).
+    dir_cache: ScopedDirFdCache,
 }
 
 impl OverlayVfs {
@@ -258,14 +594,68 @@ impl OverlayVfs {
             lower_dir_real,
             upper,
             validate_windows_filenames: opts.validate_windows_filenames,
-            next_open_ino: 1,
-            open_inodes: HashMap::new(),
+            open_inodes: Vec::new(),
+            free_inode_slots: Vec::new(),
+            last_probe: None,
+            dir_cache: ScopedDirFdCache::new(),
         })
+    }
+
+    #[inline]
+    fn alloc_open_inode(&mut self, entry: OpenOverlayInode) -> i64 {
+        if let Some(slot) = self.free_inode_slots.pop() {
+            self.open_inodes[slot] = Some(entry);
+            (slot as i64) + 1
+        } else {
+            let slot = self.open_inodes.len();
+            self.open_inodes.push(Some(entry));
+            (slot as i64) + 1
+        }
+    }
+
+    #[inline]
+    fn get_open_inode(&self, ino: i64) -> Option<&OpenOverlayInode> {
+        let idx = usize::try_from(ino.checked_sub(1)?).ok()?;
+        self.open_inodes.get(idx)?.as_ref()
+    }
+
+    #[inline]
+    fn get_open_inode_mut(&mut self, ino: i64) -> Option<&mut OpenOverlayInode> {
+        let idx = usize::try_from(ino.checked_sub(1)?).ok()?;
+        self.open_inodes.get_mut(idx)?.as_mut()
     }
 
     /// O(1) check for whether this overlay has any staged upper-layer nodes or whiteouts.
     pub fn has_staged_changes(&self) -> VfsResult<bool> {
         Ok(self.upper.has_non_root_nodes()? || self.upper.has_whiteouts()?)
+    }
+
+    #[cfg(unix)]
+    fn try_open_clean_lower_fast(
+        &mut self,
+        norm: &str,
+        orig_path: &str,
+    ) -> VfsResult<Option<HostOpenAttempt>> {
+        if norm == "/" || self.has_staged_changes()? {
+            return Ok(None);
+        }
+        let (parent_vfs, leaf_name) = split_normalized_parent(norm);
+        if let Some(dir_fd) = self.dir_cache.get(parent_vfs) {
+            return Ok(Some(openat_host_entry_direct(dir_fd, leaf_name, orig_path)?));
+        }
+        let Some(mut parent_host) = verify_plain_host_parent_dir(&self.lower_dir_real, parent_vfs)
+        else {
+            return Ok(None);
+        };
+        if self.dir_cache.is_active()
+            && let Ok(dir_fd) = open_host_dir_fd_safe(&parent_host)
+        {
+            let attempt = openat_host_entry_direct(dir_fd.as_fd(), leaf_name, orig_path)?;
+            self.dir_cache.insert(parent_vfs.to_string(), dir_fd);
+            return Ok(Some(attempt));
+        }
+        parent_host.push(leaf_name);
+        Ok(Some(open_host_entry_direct(&parent_host, orig_path)?))
     }
 
     fn check_target_path(&self, norm_path: &str, syscall: &str) -> VfsResult<()> {
@@ -634,28 +1024,32 @@ impl OverlayVfs {
         let mut upper_cur_ino: Option<i64> = if has_upper { Some(ROOT_INO) } else { None };
         let mut lower_hidden = false;
         let mut lower_alive = true;
-        let mut host_cur = self.lower_dir_real.clone();
-        let mut acc = String::with_capacity(norm_path.len());
+        let mut host_cur =
+            PathBuf::with_capacity(self.lower_dir_real.as_os_str().len() + norm_path.len() + 1);
+        host_cur.push(&self.lower_dir_real);
+        let mut acc_end = 0usize;
         let mut rest = &norm_path[1..];
 
         while !rest.is_empty() {
             let (part, remaining) = next_segment(rest);
             let is_last = remaining.is_empty();
-            acc.push('/');
-            acc.push_str(part);
+            acc_end += 1 + part.len();
+            let acc = &norm_path[..acc_end];
 
             if let Some(u_ino) = upper_cur_ino {
-                if let Some(u_node) = self.upper.lookup_child_node(u_ino, part)? {
+                if let Some(u_node) = self.upper.lookup_child_node_synced(u_ino, part)? {
                     if u_node.file_type == FileType::Symlink && (!is_last || follow_last) {
                         return Ok(OverlayProbeResult::Symlink {
-                            link_path: acc,
+                            link_path: acc.to_string(),
                             target: u_node.target.unwrap_or_default(),
                             remaining: remaining.to_string(),
                             mount_local: false,
                         });
                     }
                     if u_node.file_type != FileType::Dir && !is_last {
-                        return Ok(OverlayProbeResult::NotDir { at_path: acc });
+                        return Ok(OverlayProbeResult::NotDir {
+                            at_path: acc.to_string(),
+                        });
                     }
                     if is_last {
                         return Ok(OverlayProbeResult::Upper(u_node));
@@ -664,7 +1058,7 @@ impl OverlayVfs {
                     if !lower_hidden
                         && has_whiteouts
                         && matches!(
-                            self.upper.get_whiteout_kind(&acc)?,
+                            self.upper.get_whiteout_kind(acc)?,
                             Some(WhiteoutKind::Whiteout | WhiteoutKind::Opaque)
                         )
                     {
@@ -675,7 +1069,7 @@ impl OverlayVfs {
                         match fs::symlink_metadata(&host_cur) {
                             Ok(meta) if meta.is_dir() => {}
                             Ok(meta) if meta.file_type().is_symlink() => {
-                                self.assert_lower_target_inside_root(&host_cur, &acc)?;
+                                self.assert_lower_target_inside_root(&host_cur, acc)?;
                                 if !fs::metadata(&host_cur).is_ok_and(|m| m.is_dir()) {
                                     lower_alive = false;
                                 }
@@ -693,7 +1087,7 @@ impl OverlayVfs {
 
             // Not present in upper: check whiteout at `acc`, then lower layer.
             if !lower_hidden && has_whiteouts {
-                if let Some(wk) = self.upper.get_whiteout_kind(&acc)? {
+                if let Some(wk) = self.upper.get_whiteout_kind(acc)? {
                     if wk == WhiteoutKind::Whiteout {
                         return Ok(OverlayProbeResult::Missing);
                     }
@@ -711,19 +1105,21 @@ impl OverlayVfs {
                             VfsErrorCode::Eacces,
                             "unsupported host special file (FIFO/socket/device)",
                         )
-                        .with_path(&acc));
+                        .with_path(acc));
                     }
                     if meta.file_type().is_symlink() && (!is_last || follow_last) {
-                        let resolved_target = self.resolve_lower_symlink_to_vfs(&host_cur, &acc)?;
+                        let resolved_target = self.resolve_lower_symlink_to_vfs(&host_cur, acc)?;
                         return Ok(OverlayProbeResult::Symlink {
-                            link_path: acc,
+                            link_path: acc.to_string(),
                             target: resolved_target,
                             remaining: remaining.to_string(),
                             mount_local: true,
                         });
                     }
                     if !meta.is_dir() && !meta.file_type().is_symlink() && !is_last {
-                        return Ok(OverlayProbeResult::NotDir { at_path: acc });
+                        return Ok(OverlayProbeResult::NotDir {
+                            at_path: acc.to_string(),
+                        });
                     }
                     if is_last {
                         return Ok(OverlayProbeResult::Lower {
@@ -732,7 +1128,7 @@ impl OverlayVfs {
                         });
                     }
                     if has_whiteouts
-                        && self.upper.get_whiteout_kind(&acc)? == Some(WhiteoutKind::Opaque)
+                        && self.upper.get_whiteout_kind(acc)? == Some(WhiteoutKind::Opaque)
                     {
                         return Ok(OverlayProbeResult::Missing);
                     }
@@ -792,13 +1188,27 @@ impl OverlayVfs {
         )
     }
 
+    fn resolve_overlay_entry_fast(
+        &mut self,
+        input_path: &str,
+        follow_last: bool,
+    ) -> VfsResult<(String, ResolvedOverlayEntry)> {
+        if let Some((cached_path, cached_follow, cached_entry)) = self.last_probe.take()
+            && cached_follow == follow_last
+            && cached_path == input_path
+        {
+            return Ok((cached_path, cached_entry));
+        }
+        self.resolve_overlay_entry(input_path, follow_last)
+    }
+
     fn resolve_overlay_path(
         &mut self,
         input_path: &str,
         follow_last: bool,
         _depth: usize,
     ) -> VfsResult<String> {
-        let (resolved, _) = self.resolve_overlay_entry(input_path, follow_last)?;
+        let (resolved, _) = self.resolve_overlay_entry_fast(input_path, follow_last)?;
         Ok(resolved)
     }
 
@@ -1655,20 +2065,18 @@ impl OverlayVfs {
     }
 
     pub fn discard_overlay(&mut self) -> VfsResult<()> {
+        self.last_probe = None;
+        self.dir_cache.clear();
         if !self.has_staged_changes()? {
             return Ok(());
         }
         // Release any open upper-layer handles before clearing upper nodes.
-        let upper_inos: Vec<i64> = self
-            .open_inodes
-            .iter()
-            .filter_map(|(&id, entry)| match entry {
-                OpenOverlayInode::Upper { .. } => Some(id),
-                OpenOverlayInode::Lower { .. } => None,
-            })
-            .collect();
-        for id in upper_inos {
-            if let Some(OpenOverlayInode::Upper { upper_ino, .. }) = self.open_inodes.remove(&id) {
+        for idx in 0..self.open_inodes.len() {
+            if matches!(self.open_inodes[idx], Some(OpenOverlayInode::Upper { .. }))
+                && let Some(OpenOverlayInode::Upper { upper_ino, .. }) =
+                    self.open_inodes[idx].take()
+            {
+                self.free_inode_slots.push(idx);
                 self.upper.close_inode(upper_ino);
             }
         }
@@ -1676,7 +2084,7 @@ impl OverlayVfs {
     }
 
     fn promote_open_inode_to_upper(&mut self, ino: i64) -> VfsResult<i64> {
-        let path = match self.open_inodes.get(&ino) {
+        let path = match self.get_open_inode(ino) {
             Some(OpenOverlayInode::Upper { upper_ino, .. }) => return Ok(*upper_ino),
             Some(OpenOverlayInode::Lower { path, .. }) => path.clone(),
             None => {
@@ -1690,15 +2098,48 @@ impl OverlayVfs {
             self.copy_up(&path)?;
         }
         let upper_ino = self.upper.open_inode(&path, true)?;
-        self.open_inodes
-            .insert(ino, OpenOverlayInode::Upper { path, upper_ino });
+        if let Some(slot) = ino
+            .checked_sub(1)
+            .and_then(|v| usize::try_from(v).ok())
+            .and_then(|i| self.open_inodes.get_mut(i))
+        {
+            *slot = Some(OpenOverlayInode::Upper { path, upper_ino });
+        }
         Ok(upper_ino)
     }
 }
 
 impl Vfs for OverlayVfs {
     fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
-        let (_, entry) = self.resolve_overlay_entry(path, true)?;
+        #[cfg(unix)]
+        if self.last_probe.is_none() {
+            let norm = normalize_path_cow(path)?;
+            if let Some(attempt) = self.try_open_clean_lower_fast(&norm, path)? {
+                match attempt {
+                    HostOpenAttempt::Opened(mut file, meta) => {
+                        if meta.is_dir() {
+                            return Err(VfsError::new(
+                                VfsErrorCode::Eisdir,
+                                "illegal operation on a directory",
+                            )
+                            .with_path(path)
+                            .with_syscall("readFile"));
+                        }
+                        return read_opened_host_file(&mut file, &meta);
+                    }
+                    HostOpenAttempt::NotFound => {
+                        return Err(VfsError::new(
+                            VfsErrorCode::Enoent,
+                            "no such file or directory",
+                        )
+                        .with_path(path)
+                        .with_syscall("readFile"));
+                    }
+                    HostOpenAttempt::Fallback => {}
+                }
+            }
+        }
+        let (_, entry) = self.resolve_overlay_entry_fast(path, true)?;
         match entry {
             ResolvedOverlayEntry::Upper(node) => {
                 if node.file_type == FileType::Dir {
@@ -1721,7 +2162,7 @@ impl Vfs for OverlayVfs {
                             .with_syscall("readFile"),
                     );
                 }
-                Ok(fs::read(&host_path)?)
+                read_host_file_safe(&host_path, path)
             }
             ResolvedOverlayEntry::Missing => Err(VfsError::new(
                 VfsErrorCode::Enoent,
@@ -1800,7 +2241,7 @@ impl Vfs for OverlayVfs {
     }
 
     fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
-        let (_, entry) = self.resolve_overlay_entry(path, true)?;
+        let (_, entry) = self.resolve_overlay_entry_fast(path, true)?;
         match entry {
             ResolvedOverlayEntry::Upper(node) => {
                 if node.file_type == FileType::Dir {
@@ -1826,7 +2267,7 @@ impl Vfs for OverlayVfs {
                 }
                 let cap = length.min(usize::try_from(file_len - offset).unwrap_or(usize::MAX));
                 let mut buf = vec![0u8; cap];
-                let mut file = fs::File::open(&host_path)?;
+                let (mut file, _) = open_host_file_safe(&host_path, path)?;
                 let n = read_os_file_at_into(&mut file, offset, &mut buf)?;
                 buf.truncate(n);
                 Ok(buf)
@@ -1841,7 +2282,7 @@ impl Vfs for OverlayVfs {
     }
 
     fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
-        let (_, entry) = self.resolve_overlay_entry(path, true)?;
+        let (_, entry) = self.resolve_overlay_entry_fast(path, true)?;
         match entry {
             ResolvedOverlayEntry::Upper(node) => {
                 if node.file_type == FileType::Dir {
@@ -1868,7 +2309,7 @@ impl Vfs for OverlayVfs {
                 let max_len = dst
                     .len()
                     .min(usize::try_from(file_len - offset).unwrap_or(usize::MAX));
-                let mut file = fs::File::open(&host_path)?;
+                let (mut file, _) = open_host_file_safe(&host_path, path)?;
                 read_os_file_at_into(&mut file, offset, &mut dst[..max_len])
             }
             ResolvedOverlayEntry::Missing => Err(VfsError::new(
@@ -2017,7 +2458,7 @@ impl Vfs for OverlayVfs {
     }
 
     fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        let (norm, entry) = self.resolve_overlay_entry(path, true)?;
+        let (norm, entry) = self.resolve_overlay_entry_fast(path, true)?;
         let (upper_ino_opt, lower_host_opt) = match entry {
             ResolvedOverlayEntry::Upper(node) => {
                 if node.file_type != FileType::Dir {
@@ -2058,12 +2499,23 @@ impl Vfs for OverlayVfs {
                 }
             };
             if host_dir.is_dir() {
+                #[cfg(unix)]
+                if self.dir_cache.is_active()
+                    && !self.has_staged_changes()?
+                    && self.dir_cache.get(&norm).is_none()
+                    && let Ok(dir_fd) = open_host_dir_fd_safe(&host_dir)
+                {
+                    self.dir_cache.insert(norm.clone(), dir_fd);
+                }
                 let read_dir = fs::read_dir(&host_dir)?;
                 self.upper
                     .with_child_whiteout_names(&norm, |child_whiteouts| -> VfsResult<()> {
                         for entry in read_dir {
                             let entry = entry?;
-                            let name = entry.file_name().to_string_lossy().into_owned();
+                            let name = match entry.file_name().into_string() {
+                                Ok(s) => s,
+                                Err(os) => os.to_string_lossy().into_owned(),
+                            };
                             if child_whiteouts.is_some_and(|set| set.contains(&name)) {
                                 continue;
                             }
@@ -2189,7 +2641,28 @@ impl Vfs for OverlayVfs {
     }
 
     fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        let (_, entry) = self.resolve_overlay_entry(path, true)?;
+        #[cfg(unix)]
+        if self.last_probe.is_none() && self.dir_cache.is_active() && !self.has_staged_changes()? {
+            let norm = normalize_path_cow(path)?;
+            if norm != "/" {
+                let (parent_vfs, leaf_name) = split_normalized_parent(&norm);
+                if let Some(dir_fd) = self.dir_cache.get(parent_vfs) {
+                    match fstatat_host_direct(dir_fd, leaf_name, true, path)? {
+                        HostStatAttempt::Stat(st) => return Ok(st),
+                        HostStatAttempt::NotFound => {
+                            return Err(VfsError::new(
+                                VfsErrorCode::Enoent,
+                                "no such file or directory",
+                            )
+                            .with_path(path)
+                            .with_syscall("stat"));
+                        }
+                        HostStatAttempt::Fallback => {}
+                    }
+                }
+            }
+        }
+        let (_, entry) = self.resolve_overlay_entry_fast(path, true)?;
         match entry {
             ResolvedOverlayEntry::Upper(node) => Ok(node.to_stat()),
             ResolvedOverlayEntry::Lower { meta, .. } => Ok(host_meta_to_vfs_stat(&meta)),
@@ -2203,7 +2676,28 @@ impl Vfs for OverlayVfs {
     }
 
     fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
-        let (_, entry) = self.resolve_overlay_entry(path, false)?;
+        #[cfg(unix)]
+        if self.last_probe.is_none() && self.dir_cache.is_active() && !self.has_staged_changes()? {
+            let norm = normalize_path_cow(path)?;
+            if norm != "/" {
+                let (parent_vfs, leaf_name) = split_normalized_parent(&norm);
+                if let Some(dir_fd) = self.dir_cache.get(parent_vfs) {
+                    match fstatat_host_direct(dir_fd, leaf_name, false, path)? {
+                        HostStatAttempt::Stat(st) => return Ok(st),
+                        HostStatAttempt::NotFound => {
+                            return Err(VfsError::new(
+                                VfsErrorCode::Enoent,
+                                "no such file or directory",
+                            )
+                            .with_path(path)
+                            .with_syscall("lstat"));
+                        }
+                        HostStatAttempt::Fallback => {}
+                    }
+                }
+            }
+        }
+        let (_, entry) = self.resolve_overlay_entry_fast(path, false)?;
         match entry {
             ResolvedOverlayEntry::Upper(node) => Ok(node.to_stat()),
             ResolvedOverlayEntry::Lower { meta, .. } => Ok(host_meta_to_vfs_stat(&meta)),
@@ -2375,7 +2869,7 @@ impl Vfs for OverlayVfs {
     }
 
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        let (src_norm, src_entry) = self.resolve_overlay_entry(src, true)?;
+        let (src_norm, src_entry) = self.resolve_overlay_entry_fast(src, true)?;
         match src_entry {
             ResolvedOverlayEntry::Upper(node) => {
                 if node.file_type == FileType::Dir {
@@ -2412,7 +2906,7 @@ impl Vfs for OverlayVfs {
                             .with_syscall("copyFile"),
                     );
                 }
-                let bytes = fs::read(&host_path)?;
+                let bytes = read_host_file_safe(&host_path, src)?;
                 self.write_file(
                     dst,
                     &bytes,
@@ -2467,7 +2961,7 @@ impl Vfs for OverlayVfs {
     }
 
     fn readlink(&mut self, path: &str) -> VfsResult<String> {
-        let (_, entry) = self.resolve_overlay_entry(path, false)?;
+        let (_, entry) = self.resolve_overlay_entry_fast(path, false)?;
         match entry {
             ResolvedOverlayEntry::Upper(node) => {
                 if node.file_type != FileType::Symlink {
@@ -2495,7 +2989,7 @@ impl Vfs for OverlayVfs {
     }
 
     fn realpath(&mut self, path: &str) -> VfsResult<String> {
-        let (resolved, entry) = self.resolve_overlay_entry(path, true)?;
+        let (resolved, entry) = self.resolve_overlay_entry_fast(path, true)?;
         match entry {
             ResolvedOverlayEntry::Upper(_) | ResolvedOverlayEntry::Lower { .. } => Ok(resolved),
             ResolvedOverlayEntry::Missing => Err(VfsError::new(
@@ -2526,58 +3020,152 @@ impl Vfs for OverlayVfs {
         })
     }
 
-    crate::delegate_vfs_tx_and_snapshot!(self => self.upper);
+    fn begin_tx(&mut self) -> VfsResult<()> {
+        self.upper.begin_tx()
+    }
+    fn commit_tx(&mut self) -> VfsResult<()> {
+        self.upper.commit_tx()
+    }
+    fn rollback_tx(&mut self) -> VfsResult<()> {
+        self.last_probe = None;
+        self.dir_cache.clear();
+        self.upper.rollback_tx()
+    }
+    fn snapshot(&mut self, name: Option<&str>) -> VfsResult<crate::types::SnapshotInfo> {
+        self.upper.snapshot(name)
+    }
+    fn list_snapshots(&mut self) -> VfsResult<Vec<crate::types::SnapshotInfo>> {
+        self.upper.list_snapshots()
+    }
+    fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.last_probe = None;
+        self.dir_cache.clear();
+        self.upper.rollback(snapshot_id)
+    }
+    fn diff(
+        &mut self,
+        from_snapshot_id: &str,
+        to_snapshot_id: Option<&str>,
+    ) -> VfsResult<Vec<DiffEntry>> {
+        self.upper.diff(from_snapshot_id, to_snapshot_id)
+    }
+    fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
+        self.upper.delete_snapshot(snapshot_id)
+    }
+    fn get_rev(&mut self) -> VfsResult<i64> {
+        self.upper.get_rev()
+    }
+    fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<crate::types::VfsChange>> {
+        self.upper.get_changes_since(rev)
+    }
+    fn gc(&mut self) -> VfsResult<crate::types::GcResult> {
+        self.upper.gc()
+    }
+
+    fn may_have_cross_mount_symlinks(&self) -> bool {
+        // Lower-layer host symlinks are strictly mount-local (confined to `lower_dir_real`);
+        // only upper-layer symlinks can resolve outside this mount.
+        self.upper.has_symlinks().unwrap_or(true)
+    }
 
     fn supports_inode(&self) -> bool {
         true
     }
 
     fn open_inode(&mut self, path: &str, follow_last: bool) -> VfsResult<i64> {
-        let (norm, entry) = self.resolve_overlay_entry(path, follow_last)?;
+        let (ino, _) = self.open_inode_with_stat(path, follow_last, false, false)?;
+        Ok(ino)
+    }
+
+    fn open_inode_with_stat(
+        &mut self,
+        path: &str,
+        follow_last: bool,
+        _read: bool,
+        _write: bool,
+    ) -> VfsResult<(i64, VfsStat)> {
+        #[cfg(unix)]
+        if follow_last && self.last_probe.is_none() {
+            let norm = normalize_path_cow(path)?;
+            if let Some(attempt) = self.try_open_clean_lower_fast(&norm, path)? {
+                match attempt {
+                    HostOpenAttempt::Opened(file, meta) => {
+                        let st = host_meta_to_vfs_stat(&meta);
+                        let norm_owned = norm.into_owned();
+                        let file_opt = if meta.is_dir() {
+                            if self.dir_cache.is_active() {
+                                self.dir_cache.insert(norm_owned.clone(), file.into());
+                            }
+                            None
+                        } else {
+                            Some(file)
+                        };
+                        let id = self.alloc_open_inode(OpenOverlayInode::Lower {
+                            path: norm_owned,
+                            follow_last,
+                            file: file_opt,
+                        });
+                        return Ok((id, st));
+                    }
+                    HostOpenAttempt::NotFound => {
+                        return Err(VfsError::new(
+                            VfsErrorCode::Enoent,
+                            "no such file or directory",
+                        )
+                        .with_path(path)
+                        .with_syscall("openInode"));
+                    }
+                    HostOpenAttempt::Fallback => {}
+                }
+            }
+        }
+        let (norm, entry) = self.resolve_overlay_entry_fast(path, follow_last)?;
         if norm == "/" {
-            let id = self.next_open_ino;
-            self.next_open_ino += 1;
-            self.open_inodes.insert(
-                id,
-                OpenOverlayInode::Lower {
-                    path: norm,
-                    follow_last,
-                    file: None,
-                },
-            );
-            return Ok(id);
+            let st = match entry {
+                ResolvedOverlayEntry::Upper(node) => node.to_stat(),
+                ResolvedOverlayEntry::Lower { meta, .. } => host_meta_to_vfs_stat(&meta),
+                ResolvedOverlayEntry::Missing => self.stat("/")?,
+            };
+            let id = self.alloc_open_inode(OpenOverlayInode::Lower {
+                path: norm,
+                follow_last,
+                file: None,
+            });
+            return Ok((id, st));
         }
         match entry {
             ResolvedOverlayEntry::Upper(node) => {
+                let st = node.to_stat();
                 let upper_ino = self.upper.open_existing_inode(node.ino);
-                let id = self.next_open_ino;
-                self.next_open_ino += 1;
-                self.open_inodes.insert(
-                    id,
-                    OpenOverlayInode::Upper {
-                        path: norm,
-                        upper_ino,
-                    },
-                );
-                Ok(id)
+                let id = self.alloc_open_inode(OpenOverlayInode::Upper {
+                    path: norm,
+                    upper_ino,
+                });
+                Ok((id, st))
             }
             ResolvedOverlayEntry::Lower { host_path, meta } => {
-                let file = if meta.is_file() {
-                    Some(fs::File::open(&host_path)?)
+                let (file, final_meta) = if meta.is_file() {
+                    let (f, m) = open_host_file_safe(&host_path, path)?;
+                    (Some(f), m)
                 } else {
-                    None
+                    #[cfg(unix)]
+                    if meta.is_dir()
+                        && self.dir_cache.is_active()
+                        && !self.has_staged_changes()?
+                        && self.dir_cache.get(&norm).is_none()
+                        && let Ok(dir_fd) = open_host_dir_fd_safe(&host_path)
+                    {
+                        self.dir_cache.insert(norm.clone(), dir_fd);
+                    }
+                    (None, meta)
                 };
-                let id = self.next_open_ino;
-                self.next_open_ino += 1;
-                self.open_inodes.insert(
-                    id,
-                    OpenOverlayInode::Lower {
-                        path: norm,
-                        follow_last,
-                        file,
-                    },
-                );
-                Ok(id)
+                let st = host_meta_to_vfs_stat(&final_meta);
+                let id = self.alloc_open_inode(OpenOverlayInode::Lower {
+                    path: norm,
+                    follow_last,
+                    file,
+                });
+                Ok((id, st))
             }
             ResolvedOverlayEntry::Missing => Err(VfsError::new(
                 VfsErrorCode::Enoent,
@@ -2589,13 +3177,19 @@ impl Vfs for OverlayVfs {
     }
 
     fn close_inode(&mut self, ino: i64) {
-        if let Some(OpenOverlayInode::Upper { upper_ino, .. }) = self.open_inodes.remove(&ino) {
-            self.upper.close_inode(upper_ino);
+        if let Some(idx) = ino.checked_sub(1).and_then(|v| usize::try_from(v).ok())
+            && let Some(slot) = self.open_inodes.get_mut(idx)
+            && let Some(entry) = slot.take()
+        {
+            self.free_inode_slots.push(idx);
+            if let OpenOverlayInode::Upper { upper_ino, .. } = entry {
+                self.upper.close_inode(upper_ino);
+            }
         }
     }
 
     fn stat_inode(&mut self, ino: i64) -> VfsResult<VfsStat> {
-        let entry = self.open_inodes.get(&ino).ok_or_else(|| {
+        let entry = self.get_open_inode(ino).ok_or_else(|| {
             VfsError::new(VfsErrorCode::Enoent, format!("invalid overlay inode: {ino}"))
                 .with_syscall("statInode")
         })?;
@@ -2655,7 +3249,7 @@ impl Vfs for OverlayVfs {
         }
 
         let target = {
-            let entry = self.open_inodes.get_mut(&ino).ok_or_else(|| {
+            let entry = self.get_open_inode_mut(ino).ok_or_else(|| {
                 VfsError::new(VfsErrorCode::Enoent, format!("invalid overlay inode: {ino}"))
                     .with_syscall("readInodeAt")
             })?;
@@ -2679,6 +3273,7 @@ impl Vfs for OverlayVfs {
     }
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.last_probe = None;
         if data.is_empty() {
             let _ = self.stat_inode(ino)?;
             return Ok(0);
@@ -2688,6 +3283,7 @@ impl Vfs for OverlayVfs {
     }
 
     fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
+        self.last_probe = None;
         if data.is_empty() {
             let _ = self.stat_inode(ino)?;
             return Ok(0);
@@ -2697,12 +3293,13 @@ impl Vfs for OverlayVfs {
     }
 
     fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
+        self.last_probe = None;
         let upper_ino = self.promote_open_inode_to_upper(ino)?;
         self.upper.truncate_inode(upper_ino, length)
     }
 
     fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
-        let (path, upper_ino) = match self.open_inodes.get(&ino) {
+        let (path, upper_ino) = match self.get_open_inode(ino) {
             Some(OpenOverlayInode::Upper { path, upper_ino }) => (path.clone(), Some(*upper_ino)),
             Some(OpenOverlayInode::Lower { path, .. }) => (path.clone(), None),
             None => {
@@ -2723,26 +3320,85 @@ impl Vfs for OverlayVfs {
     }
 
     fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
+        #[cfg(unix)]
+        if norm_path != "/" && self.dir_cache.is_active() && !self.has_staged_changes()? {
+            let (parent_vfs, leaf_name) = split_normalized_parent(norm_path);
+            if let Some(dir_fd) = self.dir_cache.get(parent_vfs) {
+                match fstatat_host_direct(dir_fd, leaf_name, follow_last, norm_path)? {
+                    HostStatAttempt::Stat(st) => {
+                        // Leave `last_probe = None` so the immediate follow-up `open_inode_with_stat`
+                        // / `read_file` takes the zero-alloc `openat(dir_fd, leaf_name)` fast path.
+                        self.last_probe = None;
+                        return Ok(PathResolveOutcome::Direct { stat: Some(st) });
+                    }
+                    HostStatAttempt::NotFound => {
+                        self.last_probe = None;
+                        return Ok(PathResolveOutcome::Direct { stat: None });
+                    }
+                    HostStatAttempt::Fallback => {}
+                }
+            }
+        }
         match self.probe_overlay_single_pass(norm_path, follow_last)? {
-            OverlayProbeResult::Upper(node) => Ok(PathResolveOutcome::Direct {
-                stat: Some(node.to_stat()),
-            }),
-            OverlayProbeResult::Lower { meta, .. } => Ok(PathResolveOutcome::Direct {
-                stat: Some(host_meta_to_vfs_stat(&meta)),
-            }),
-            OverlayProbeResult::Missing => Ok(PathResolveOutcome::Direct { stat: None }),
+            OverlayProbeResult::Upper(node) => {
+                let st = node.to_stat();
+                self.last_probe = Some((
+                    norm_path.to_string(),
+                    follow_last,
+                    ResolvedOverlayEntry::Upper(node),
+                ));
+                Ok(PathResolveOutcome::Direct { stat: Some(st) })
+            }
+            OverlayProbeResult::Lower { host_path, meta } => {
+                let st = host_meta_to_vfs_stat(&meta);
+                self.last_probe = Some((
+                    norm_path.to_string(),
+                    follow_last,
+                    ResolvedOverlayEntry::Lower { host_path, meta },
+                ));
+                Ok(PathResolveOutcome::Direct { stat: Some(st) })
+            }
+            OverlayProbeResult::Missing => {
+                self.last_probe = Some((
+                    norm_path.to_string(),
+                    follow_last,
+                    ResolvedOverlayEntry::Missing,
+                ));
+                Ok(PathResolveOutcome::Direct { stat: None })
+            }
             OverlayProbeResult::Symlink {
                 link_path,
                 target,
                 remaining,
                 mount_local,
-            } => Ok(PathResolveOutcome::Symlink {
-                link_path,
-                target,
-                remaining,
-                mount_local,
-            }),
-            OverlayProbeResult::NotDir { at_path } => Ok(PathResolveOutcome::NotDir { at_path }),
+            } => {
+                self.last_probe = None;
+                Ok(PathResolveOutcome::Symlink {
+                    link_path,
+                    target,
+                    remaining,
+                    mount_local,
+                })
+            }
+            OverlayProbeResult::NotDir { at_path } => {
+                self.last_probe = None;
+                Ok(PathResolveOutcome::NotDir { at_path })
+            }
         }
+    }
+
+    #[inline]
+    fn reset_probe_hint(&mut self) {
+        self.last_probe = None;
+    }
+
+    #[inline]
+    fn enter_dir_cache_scope(&mut self) {
+        self.dir_cache.enter();
+    }
+
+    #[inline]
+    fn exit_dir_cache_scope(&mut self) {
+        self.dir_cache.exit();
     }
 }
