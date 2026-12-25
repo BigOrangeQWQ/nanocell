@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
-use crate::path::normalize_path;
+use crate::path::{normalize_path, normalize_path_cow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -162,51 +162,126 @@ impl VirtualDeviceRegistry {
     }
 
     pub fn unregister(&mut self, device_path: &str) -> VfsResult<bool> {
-        let norm = normalize_path(device_path)?;
-        Ok(self.specs.remove(&norm).is_some())
+        let norm = normalize_path_cow(device_path)?;
+        Ok(self.specs.remove(norm.as_ref()).is_some())
+    }
+
+    fn get_normalized(&self, norm: &str) -> Option<Arc<dyn VirtualDeviceSpec>> {
+        if let Some(spec) = self.specs.get(norm) {
+            return Some(spec.clone());
+        }
+        self.parent.as_ref().and_then(|p| p.get_normalized(norm))
     }
 
     pub fn get(&self, device_path: &str) -> Option<Arc<dyn VirtualDeviceSpec>> {
-        let norm = normalize_path(device_path).ok()?;
-        if let Some(spec) = self.specs.get(&norm) {
-            return Some(spec.clone());
-        }
-        self.parent.as_ref().and_then(|p| p.get(&norm))
+        let norm = normalize_path_cow(device_path).ok()?;
+        self.get_normalized(&norm)
     }
 
     pub fn has(&self, device_path: &str) -> bool {
         self.get(device_path).is_some()
     }
 
-    fn collect_all_paths(&self, out: &mut BTreeMap<String, Arc<dyn VirtualDeviceSpec>>) {
-        if let Some(parent) = &self.parent {
-            parent.collect_all_paths(out);
+    fn is_directory_prefix(&self, prefix: &str) -> bool {
+        use std::ops::Bound;
+        if let Some((k, _)) = self
+            .specs
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .next()
+        {
+            if k.starts_with(prefix) {
+                return true;
+            }
         }
-        for (p, spec) in &self.specs {
-            out.insert(p.clone(), spec.clone());
-        }
+        self.parent
+            .as_ref()
+            .is_some_and(|p| p.is_directory_prefix(prefix))
     }
 
     /// True if `dir_path` is a virtual ancestor directory of at least one registered device (e.g. `/dev`, `/dev/fd`).
     pub fn is_directory(&self, dir_path: &str) -> bool {
-        let Ok(norm) = normalize_path(dir_path) else {
+        let Ok(norm) = normalize_path_cow(dir_path) else {
             return false;
         };
         if norm == "/" {
             return false;
         }
         let prefix = format!("{norm}/");
-        if self.specs.keys().any(|p| p.starts_with(&prefix)) {
-            return true;
+        self.is_directory_prefix(&prefix)
+    }
+
+    fn collect_directory_children(
+        &self,
+        prefix: &str,
+        children: &mut BTreeMap<String, VirtualDirEntryType>,
+    ) {
+        use std::ops::Bound;
+        if let Some(parent) = &self.parent {
+            parent.collect_directory_children(prefix, children);
         }
-        self.parent
-            .as_ref()
-            .is_some_and(|p| p.is_directory(&norm))
+        // Seek past discovered subdirectories in O(log N) instead of scanning every descendant
+        // (e.g. skipping all `/dev/fd/*` entries in one jump when listing `/dev`).
+        let mut cursor = Bound::Included(prefix.to_string());
+        loop {
+            let next_entry = {
+                let mut range = self
+                    .specs
+                    .range::<str, _>((cursor.as_ref().map(String::as_str), Bound::Unbounded));
+                range.next()
+            };
+            let Some((p, spec)) = next_entry else {
+                break;
+            };
+            let Some(rest) = p.strip_prefix(prefix) else {
+                break;
+            };
+            if rest.is_empty() {
+                cursor = Bound::Excluded(p.clone());
+                continue;
+            }
+            if let Some(slash_idx) = rest.find('/') {
+                let sub_dir = &rest[..slash_idx];
+                children.insert(sub_dir.to_string(), VirtualDirEntryType::Directory);
+                // Jump past all keys under `{prefix}{sub_dir}/` since `'/'` (0x2F) < `'0'` (0x30).
+                cursor = Bound::Included(format!("{prefix}{sub_dir}0"));
+            } else {
+                children.insert(rest.to_string(), spec.device_type().into());
+                cursor = Bound::Excluded(p.clone());
+            }
+        }
+    }
+
+    fn collect_top_level_dirs(&self, tops: &mut BTreeSet<String>) {
+        use std::ops::Bound;
+        if let Some(parent) = &self.parent {
+            parent.collect_top_level_dirs(tops);
+        }
+        let mut cursor: Bound<String> = Bound::Unbounded;
+        loop {
+            let next_key = self
+                .specs
+                .range::<str, _>((cursor.as_ref().map(String::as_str), Bound::Unbounded))
+                .next()
+                .map(|(k, _)| k.as_str());
+            let Some(p) = next_key else {
+                break;
+            };
+            let trimmed = p.trim_start_matches('/');
+            if let Some(seg) = trimmed.split('/').next()
+                && !seg.is_empty()
+            {
+                tops.insert(format!("/{seg}"));
+                cursor = Bound::Included(format!("/{seg}0"));
+            } else {
+                cursor = Bound::Excluded(p.to_string());
+            }
+        }
     }
 
     /// List direct children (virtual subdirectories + devices) under `dir_path`.
+    /// Fast-exits with zero allocations when no registered device lies under `dir_path`.
     pub fn list_directory(&self, dir_path: &str) -> Vec<VirtualDirEntry> {
-        let Ok(norm) = normalize_path(dir_path) else {
+        let Ok(norm) = normalize_path_cow(dir_path) else {
             return Vec::new();
         };
         let prefix = if norm == "/" {
@@ -214,24 +289,11 @@ impl VirtualDeviceRegistry {
         } else {
             format!("{norm}/")
         };
-        let mut all = BTreeMap::new();
-        self.collect_all_paths(&mut all);
-
-        let mut children: BTreeMap<String, VirtualDirEntryType> = BTreeMap::new();
-        for (p, spec) in all {
-            let Some(rest) = p.strip_prefix(&prefix) else {
-                continue;
-            };
-            if rest.is_empty() {
-                continue;
-            }
-            if let Some(slash_idx) = rest.find('/') {
-                let sub_dir = &rest[..slash_idx];
-                children.insert(sub_dir.to_string(), VirtualDirEntryType::Directory);
-            } else {
-                children.insert(rest.to_string(), spec.device_type().into());
-            }
+        if !self.is_directory_prefix(&prefix) {
+            return Vec::new();
         }
+        let mut children: BTreeMap<String, VirtualDirEntryType> = BTreeMap::new();
+        self.collect_directory_children(&prefix, &mut children);
         children
             .into_iter()
             .map(|(name, entry_type)| VirtualDirEntry { name, entry_type })
@@ -240,16 +302,8 @@ impl VirtualDeviceRegistry {
 
     /// Top-level virtual directories (e.g. `["/dev"]`) for preopen exposure when `cwd != "/"`.
     pub fn top_level_dirs(&self) -> Vec<String> {
-        let mut all = BTreeMap::new();
-        self.collect_all_paths(&mut all);
         let mut tops = BTreeSet::new();
-        for p in all.keys() {
-            if let Some(seg) = p.trim_start_matches('/').split('/').next() {
-                if !seg.is_empty() {
-                    tops.insert(format!("/{seg}"));
-                }
-            }
-        }
+        self.collect_top_level_dirs(&mut tops);
         tops.into_iter().collect()
     }
 
@@ -473,7 +527,6 @@ pub struct StaticDeviceSpec {
 struct StaticDeviceInstance {
     device_type: VirtualDeviceType,
     content: Vec<u8>,
-    eof: bool,
 }
 
 impl VirtualDeviceInstance for StaticDeviceInstance {
@@ -484,20 +537,14 @@ impl VirtualDeviceInstance for StaticDeviceInstance {
         self.content.len() as u64
     }
     fn read_chunk(&mut self, offset: u64, max_bytes: usize) -> VfsResult<Vec<u8>> {
-        if self.eof {
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(Vec::new());
+        };
+        if off >= self.content.len() || max_bytes == 0 {
             return Ok(Vec::new());
         }
-        let off = offset as usize;
-        if off >= self.content.len() {
-            self.eof = true;
-            return Ok(Vec::new());
-        }
-        let end = (off + max_bytes).min(self.content.len());
-        let out = self.content[off..end].to_vec();
-        if end >= self.content.len() {
-            self.eof = true;
-        }
-        Ok(out)
+        let end = off.saturating_add(max_bytes).min(self.content.len());
+        Ok(self.content[off..end].to_vec())
     }
     fn write_chunk(&mut self, _chunk: &[u8]) -> VfsResult<()> {
         Ok(())
@@ -515,7 +562,6 @@ impl VirtualDeviceSpec for StaticDeviceSpec {
         Ok(Box::new(StaticDeviceInstance {
             device_type: self.device_type,
             content: self.content.clone(),
-            eof: false,
         }))
     }
 }

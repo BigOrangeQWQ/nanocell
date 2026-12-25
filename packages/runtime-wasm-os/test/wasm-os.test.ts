@@ -56,6 +56,23 @@ describe('@nanocell/runtime-wasm-os (OS Sandbox unkernel Wasm-Linux)', () => {
       expect(err).toBeInstanceOf(FsError);
       expect(['EACCES', 'EROFS']).toContain((err as FsError).code);
     }
+
+    // Dangling symlink causes create() to fail with EEXIST instead of following symlink target
+    vfs.symlink('/nonexistent-target.txt', '/dangling-link');
+    try {
+      fs9p.create('/dangling-link', 0o644);
+      expect.unreachable('create() on dangling symlink should throw EEXIST');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsError);
+      expect((err as FsError).code).toBe('EEXIST');
+    }
+    expect(vfs.exists('/nonexistent-target.txt')).toBe(false);
+
+    // Custom resolveDev option assigns distinct dev IDs across sub-mount prefixes (for Rust NativeVfs)
+    const devFs = new NanocellUnkernelFs(host.vfs, '/', {
+      resolveDev: (p) => (p.startsWith('/ro') ? 2 : 1),
+    });
+    expect(devFs.getattr('/ro/spec.txt').dev).toBe(2);
   });
 
   it.runIf(supportsOs)(

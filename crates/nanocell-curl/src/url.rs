@@ -114,50 +114,25 @@ impl Url {
         self.authority()
     }
 
-    fn format_target(&self, wire: bool) -> String {
-        let mut target = match &self.raw_path {
-            Some(path) if wire => path.replace(' ', "%20"),
-            Some(path) => path.clone(),
-            None => self.path().to_string(),
-        };
-        if let Some(query) = self.query().filter(|q| !q.is_empty()) {
-            target.push('?');
-            if wire {
-                target.push_str(&query.replace("%20", "+"));
-            } else {
-                target.push_str(query);
-            }
-        }
-        target
-    }
-
-    /// Path plus query, as serialized by `url` (already percent-encoded).
-    pub fn request_target(&self) -> String {
-        self.format_target(false)
-    }
-
     /// Request target with curl's on-the-wire encoding.
     ///
     /// The `url` crate correctly turns spaces in the path into `%20`; curl's
     /// query writer uses `+` for spaces, so mirror that here.
     pub fn wire_target(&self) -> String {
-        self.format_target(true)
+        let mut target = match &self.raw_path {
+            Some(path) => path.replace(' ', "%20"),
+            None => self.path().to_string(),
+        };
+        if let Some(query) = self.query().filter(|q| !q.is_empty()) {
+            target.push('?');
+            target.push_str(&query.replace("%20", "+"));
+        }
+        target
     }
 
     /// The URL as shown by `%{url_effective}` and verbose output.
     pub fn effective(&self) -> String {
         self.inner[..Position::AfterQuery].to_string()
-    }
-
-    pub fn remote_name(&self) -> String {
-        let last = self
-            .inner
-            .path_segments()
-            .and_then(|segments| segments.filter(|s| !s.is_empty()).next_back());
-        match last {
-            Some(segment) => percent_decode(segment),
-            None => "curl_response".to_string(),
-        }
     }
 
     /// Resolves an HTTP `Location` value against this URL.
@@ -238,7 +213,7 @@ mod tests {
         assert_eq!(u.port(), 80);
         assert_eq!(u.path(), "/a/b");
         assert_eq!(u.query(), Some("x=1"));
-        assert_eq!(u.request_target(), "/a/b?x=1");
+        assert_eq!(u.wire_target(), "/a/b?x=1");
         assert_eq!(u.effective(), "http://example.com/a/b?x=1");
     }
 
@@ -325,13 +300,5 @@ mod tests {
         assert_eq!(u.wire_target(), "/%2F?x=%2F");
         let u = Url::parse("http://example.com/we/want/[]/page/1290").unwrap();
         assert_eq!(u.wire_target(), "/we/want/[]/page/1290");
-    }
-
-    #[test]
-    fn remote_name_handles_trailing_slash() {
-        let u = Url::parse("http://example.com/a/file.txt").unwrap();
-        assert_eq!(u.remote_name(), "file.txt");
-        let u = Url::parse("http://example.com/a/").unwrap();
-        assert_eq!(u.remote_name(), "a");
     }
 }

@@ -12,8 +12,8 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use nanocell_engine::{
-    BytePipe, EngineRegistry, NanocellEngine, NativeCommandHandler, NativeCommandInvocation,
-    OutputChunkCallback,
+    BytePipe, EngineRegistry, HostCommandHandler, NanocellEngine, NativeCommandHandler,
+    NativeCommandInvocation, OutputChunkCallback,
 };
 use tokio::sync::mpsc;
 
@@ -22,13 +22,13 @@ use crate::in_process::{
 };
 use crate::monty::{
     DEFAULT_MONTY_MAX_RECURSION_DEPTH, DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions,
-    exec_monty,
+    exec_monty_with_catalog,
 };
-use crate::ptc::{PtcToolHandler, PtcToolSpec, PtcUsageTracker};
-use crate::py_subprocess::make_engine_subprocess_handler;
+use crate::ptc::{PtcRenderedCatalog, PtcToolHandler, PtcToolSpec, PtcUsageTracker};
+use crate::py_subprocess::{EngineSubprocessContext, make_engine_subprocess_handler_with_context};
 use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_STACK_BYTES, DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions,
-    exec_quickjs,
+    exec_quickjs_with_catalog,
 };
 
 /// Shell commands routed directly to in-process Monty Python 3.
@@ -130,21 +130,65 @@ fn spawn_pipe_streamer(pipe: BytePipe) -> (OutputChunkCallback, tokio::task::Joi
     (cb, pump)
 }
 
+/// Extended policy, handler, and catalog propagation options alongside [`ShellBridgeConfig`].
+#[derive(Clone)]
+pub struct ShellBridgeExtra {
+    pub enable_python: bool,
+    pub enable_js: bool,
+    pub register_shell_interpreters: bool,
+    pub host_handler: Option<HostCommandHandler>,
+    pub cli_commands: Vec<String>,
+    pub ptc_catalog: Option<Arc<PtcRenderedCatalog>>,
+}
+
+impl Default for ShellBridgeExtra {
+    fn default() -> Self {
+        Self {
+            enable_python: true,
+            enable_js: true,
+            register_shell_interpreters: true,
+            host_handler: None,
+            cli_commands: Vec::new(),
+            ptc_catalog: None,
+        }
+    }
+}
+
 /// Create a `NativeCommandHandler` executing `python3` / `python` directly on in-process Monty.
 pub fn create_monty_native_command(cfg: ShellBridgeConfig) -> NativeCommandHandler {
+    create_monty_native_command_with_extra(cfg, ShellBridgeExtra::default())
+}
+
+/// Create a `NativeCommandHandler` executing `python3` / `python` with extended policy propagation.
+pub fn create_monty_native_command_with_extra(
+    cfg: ShellBridgeConfig,
+    extra: ShellBridgeExtra,
+) -> NativeCommandHandler {
     let cfg = Arc::new(cfg);
+    let extra = Arc::new(extra);
     Arc::new(move |inv: NativeCommandInvocation| {
         let cfg = Arc::clone(&cfg);
-        Box::pin(async move { run_monty_command(inv, &cfg).await })
+        let extra = Arc::clone(&extra);
+        Box::pin(async move { run_monty_command(inv, &cfg, &extra).await })
     })
 }
 
 /// Create a `NativeCommandHandler` executing `node` / `qjs` / `js` / `ts` / `tsx` directly on QuickJS.
 pub fn create_quickjs_native_command(cfg: ShellBridgeConfig) -> NativeCommandHandler {
+    create_quickjs_native_command_with_extra(cfg, ShellBridgeExtra::default())
+}
+
+/// Create a `NativeCommandHandler` executing `node` / `qjs` / `js` / `ts` / `tsx` with extended propagation.
+pub fn create_quickjs_native_command_with_extra(
+    cfg: ShellBridgeConfig,
+    extra: ShellBridgeExtra,
+) -> NativeCommandHandler {
     let cfg = Arc::new(cfg);
+    let extra = Arc::new(extra);
     Arc::new(move |inv: NativeCommandInvocation| {
         let cfg = Arc::clone(&cfg);
-        Box::pin(async move { run_quickjs_command(inv, &cfg).await })
+        let extra = Arc::clone(&extra);
+        Box::pin(async move { run_quickjs_command(inv, &cfg, &extra).await })
     })
 }
 
@@ -156,14 +200,19 @@ pub fn register_shell_interpreters(
     enable_python: bool,
     enable_js: bool,
 ) {
+    let extra = ShellBridgeExtra {
+        enable_python,
+        enable_js,
+        ..ShellBridgeExtra::default()
+    };
     if enable_python {
-        let py_handler = create_monty_native_command(cfg.clone());
+        let py_handler = create_monty_native_command_with_extra(cfg.clone(), extra.clone());
         for &cmd in PYTHON_BRIDGE_COMMANDS {
             registry.register_native_command(cmd, "nanocell-monty", Arc::clone(&py_handler));
         }
     }
     if enable_js {
-        let js_handler = create_quickjs_native_command(cfg);
+        let js_handler = create_quickjs_native_command_with_extra(cfg, extra);
         for &cmd in QUICKJS_BRIDGE_COMMANDS {
             registry.register_native_command(cmd, "nanocell-quickjs", Arc::clone(&js_handler));
         }
@@ -176,15 +225,31 @@ pub fn build_shell_interpreter_overrides(
     enable_python: bool,
     enable_js: bool,
 ) -> HashMap<String, Option<NativeCommandHandler>> {
+    build_shell_interpreter_overrides_with_extra(
+        cfg,
+        ShellBridgeExtra {
+            enable_python,
+            enable_js,
+            ..ShellBridgeExtra::default()
+        },
+    )
+}
+
+/// Build per-execution `ExecOptions::native_commands` overrides propagating extended session policy,
+/// interpreter disable masks, host CLI handlers, and prebuilt PTC catalog.
+pub fn build_shell_interpreter_overrides_with_extra(
+    cfg: ShellBridgeConfig,
+    extra: ShellBridgeExtra,
+) -> HashMap<String, Option<NativeCommandHandler>> {
     let mut map = HashMap::new();
-    if enable_python {
-        let py_handler = create_monty_native_command(cfg.clone());
+    if extra.register_shell_interpreters && extra.enable_python {
+        let py_handler = create_monty_native_command_with_extra(cfg.clone(), extra.clone());
         for &cmd in PYTHON_BRIDGE_COMMANDS {
             map.insert(cmd.to_string(), Some(Arc::clone(&py_handler)));
         }
     }
-    if enable_js {
-        let js_handler = create_quickjs_native_command(cfg);
+    if extra.register_shell_interpreters && extra.enable_js {
+        let js_handler = create_quickjs_native_command_with_extra(cfg, extra);
         for &cmd in QUICKJS_BRIDGE_COMMANDS {
             map.insert(cmd.to_string(), Some(Arc::clone(&js_handler)));
         }
@@ -192,7 +257,11 @@ pub fn build_shell_interpreter_overrides(
     map
 }
 
-async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig) -> i32 {
+async fn run_monty_command(
+    inv: NativeCommandInvocation,
+    cfg: &ShellBridgeConfig,
+    extra: &ShellBridgeExtra,
+) -> i32 {
     let args = &inv.args;
     let prog = &inv.command;
     let cwd = if inv.ctx.cwd.is_empty() {
@@ -216,18 +285,18 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
             return 0;
         }
         if a == "-c" {
-            inline_code = Some(args.get(i + 1).cloned().unwrap_or_default());
+            let Some(code_arg) = args.get(i + 1) else {
+                let _ = inv
+                    .stderr
+                    .write_all_async(format!("{prog}: option '-c' requires an argument\n").as_bytes())
+                    .await;
+                return 2;
+            };
+            inline_code = Some(code_arg.clone());
             if i + 2 <= args.len() {
                 script_args = args[i + 2..].to_vec();
             }
             break;
-        }
-        if matches!(
-            a.as_str(),
-            "-u" | "-B" | "-s" | "-E" | "-I" | "-O" | "-OO"
-        ) {
-            i += 1;
-            continue;
         }
         if a == "-" {
             script_args = args[i + 1..].to_vec();
@@ -239,6 +308,65 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
                 script_args = args[i + 2..].to_vec();
             }
             break;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+            // Support single and combined short flags (e.g. `-u`, `-OO`, `-uB`, `-uBc 'print(1)'`, `-cprint(1)`).
+            let mut matched_c = false;
+            let bytes = a.as_bytes();
+            let mut pos = 1usize;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'V' => {
+                        let _ = inv
+                            .stdout
+                            .write_all_async(b"Python 3.12.0 (nanocell-monty)\n")
+                            .await;
+                        return 0;
+                    }
+                    b'u' | b'B' | b's' | b'E' | b'I' | b'O' => {
+                        pos += 1;
+                    }
+                    b'c' => {
+                        let rest = &a[pos + 1..];
+                        if !rest.is_empty() {
+                            inline_code = Some(rest.to_string());
+                            if i < args.len() {
+                                script_args = args[i + 1..].to_vec();
+                            }
+                        } else if let Some(code_arg) = args.get(i + 1) {
+                            inline_code = Some(code_arg.clone());
+                            if i + 2 <= args.len() {
+                                script_args = args[i + 2..].to_vec();
+                            }
+                        } else {
+                            let _ = inv
+                                .stderr
+                                .write_all_async(
+                                    format!("{prog}: option '-c' requires an argument\n").as_bytes(),
+                                )
+                                .await;
+                            return 2;
+                        }
+                        matched_c = true;
+                        break;
+                    }
+                    other => {
+                        let _ = inv
+                            .stderr
+                            .write_all_async(
+                                format!("{prog}: unsupported option '-{}'\n", other as char)
+                                    .as_bytes(),
+                            )
+                            .await;
+                        return 2;
+                    }
+                }
+            }
+            if matched_c {
+                break;
+            }
+            i += 1;
+            continue;
         }
         if a.starts_with('-') {
             let _ = inv
@@ -326,22 +454,31 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
         .monty_memory_limit_bytes
         .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES);
     let subprocess_handler = cfg.engine.as_ref().map(|eng| {
-        make_engine_subprocess_handler(
-            eng.clone(),
-            Arc::clone(&inv.ctx.vfs),
-            Arc::clone(&inv.ctx.network_policy),
-            Some(Arc::clone(&inv.ctx.network_blocks)),
-            script_abort.flag(),
-            inv.ctx.deadline,
-            inv.ctx.max_output_bytes,
-            Some(cfg.clone()),
-            true,
-            true,
-            cfg.subprocess_depth,
-        )
+        make_engine_subprocess_handler_with_context(EngineSubprocessContext {
+            engine: eng.clone(),
+            vfs: Arc::clone(&inv.ctx.vfs),
+            network_policy: Arc::clone(&inv.ctx.network_policy),
+            network_blocks: Some(Arc::clone(&inv.ctx.network_blocks)),
+            parent_abort: script_abort.flag(),
+            parent_abort_handle: Some(script_abort.clone()),
+            parent_deadline: inv.ctx.deadline,
+            max_output_bytes: inv.ctx.max_output_bytes,
+            max_open_handles: Some(inv.ctx.max_open_handles),
+            memory_limit_bytes: Some(inv.ctx.memory_limit_bytes),
+            device_policy: inv.ctx.device_policy.clone(),
+            devices: Some(Arc::clone(&inv.ctx.devices)),
+            host_handler: extra.host_handler.clone(),
+            cli_commands: extra.cli_commands.clone(),
+            bridge_cfg: Some(cfg.clone()),
+            ptc_catalog: extra.ptc_catalog.clone(),
+            enable_python: extra.enable_python,
+            enable_js: extra.enable_js,
+            register_shell_interpreters: extra.register_shell_interpreters,
+            depth: cfg.subprocess_depth,
+        })
     });
 
-    let res = exec_monty(
+    let res = exec_monty_with_catalog(
         source,
         script_vfs,
         MontyExecOptions {
@@ -351,8 +488,16 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
             stdin: guest_stdin,
             argv,
             inputs_json: None,
-            ptc_tool_names: cfg.ptc_tool_names.clone(),
-            ptc_specs: cfg.ptc_specs.clone(),
+            ptc_tool_names: if extra.ptc_catalog.is_some() {
+                Vec::new()
+            } else {
+                cfg.ptc_tool_names.clone()
+            },
+            ptc_specs: if extra.ptc_catalog.is_some() {
+                Vec::new()
+            } else {
+                cfg.ptc_specs.clone()
+            },
             ptc_usage: cfg.ptc_usage.clone(),
             record_usage_on_dispatch: cfg.record_usage_on_dispatch,
             ptc_tools_display_dir: cfg.ptc_tools_display_dir.clone(),
@@ -370,6 +515,7 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
             network_policy: Some(Arc::clone(&inv.ctx.network_policy)),
             network_blocks: Some(Arc::clone(&inv.ctx.network_blocks)),
         },
+        extra.ptc_catalog.clone(),
     )
     .await;
 
@@ -398,7 +544,11 @@ async fn run_monty_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig
     }
 }
 
-async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConfig) -> i32 {
+async fn run_quickjs_command(
+    inv: NativeCommandInvocation,
+    cfg: &ShellBridgeConfig,
+    extra: &ShellBridgeExtra,
+) -> i32 {
     let args = &inv.args;
     let prog = &inv.command;
     let cwd = if inv.ctx.cwd.is_empty() {
@@ -423,14 +573,28 @@ async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConf
             return 0;
         }
         if a == "-e" || a == "--eval" {
-            eval_code = Some(args.get(i + 1).cloned().unwrap_or_default());
+            let Some(code_arg) = args.get(i + 1) else {
+                let _ = inv
+                    .stderr
+                    .write_all_async(format!("{prog}: option '{a}' requires an argument\n").as_bytes())
+                    .await;
+                return 2;
+            };
+            eval_code = Some(code_arg.clone());
             if i + 2 <= args.len() {
                 script_args = args[i + 2..].to_vec();
             }
             break;
         }
         if a == "-p" || a == "--print" {
-            eval_code = Some(args.get(i + 1).cloned().unwrap_or_default());
+            let Some(code_arg) = args.get(i + 1) else {
+                let _ = inv
+                    .stderr
+                    .write_all_async(format!("{prog}: option '{a}' requires an argument\n").as_bytes())
+                    .await;
+                return 2;
+            };
+            eval_code = Some(code_arg.clone());
             print_expr = true;
             if i + 2 <= args.len() {
                 script_args = args[i + 2..].to_vec();
@@ -449,6 +613,15 @@ async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConf
             continue;
         }
         if a == "--input-type" {
+            if args.get(i + 1).is_none() {
+                let _ = inv
+                    .stderr
+                    .write_all_async(
+                        format!("{prog}: option '--input-type' requires an argument\n").as_bytes(),
+                    )
+                    .await;
+                return 2;
+            }
             i += 2;
             continue;
         }
@@ -480,7 +653,7 @@ async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConf
 
     let (source, filename, argv, guest_stdin) = if let Some(code) = eval_code {
         let src = if print_expr {
-            format!("console.log({code});")
+            format!("console.log(\n{code}\n);")
         } else {
             code
         };
@@ -568,7 +741,7 @@ async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConf
         .quickjs_memory_limit_bytes
         .unwrap_or(DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES);
 
-    let res = exec_quickjs(
+    let res = exec_quickjs_with_catalog(
         source,
         script_vfs,
         QuickJsExecOptions {
@@ -578,8 +751,16 @@ async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConf
             env: env_map,
             stdin: guest_stdin,
             argv,
-            ptc_tool_names: cfg.ptc_tool_names.clone(),
-            ptc_specs: cfg.ptc_specs.clone(),
+            ptc_tool_names: if extra.ptc_catalog.is_some() {
+                Vec::new()
+            } else {
+                cfg.ptc_tool_names.clone()
+            },
+            ptc_specs: if extra.ptc_catalog.is_some() {
+                Vec::new()
+            } else {
+                cfg.ptc_specs.clone()
+            },
             ptc_usage: cfg.ptc_usage.clone(),
             record_usage_on_dispatch: cfg.record_usage_on_dispatch,
             ptc_tools_display_dir: cfg.ptc_tools_display_dir.clone(),
@@ -597,6 +778,7 @@ async fn run_quickjs_command(inv: NativeCommandInvocation, cfg: &ShellBridgeConf
             network_blocks: Some(Arc::clone(&inv.ctx.network_blocks)),
             wrap_async_iife: true,
         },
+        extra.ptc_catalog.clone(),
     )
     .await;
 

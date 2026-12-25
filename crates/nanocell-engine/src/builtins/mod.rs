@@ -210,11 +210,11 @@ pub(crate) struct VfsChunkReader {
 }
 
 impl VfsChunkReader {
-    pub(crate) fn open(
+    fn open_inner(
         ctx: &ChildRunContext,
         full_path: &str,
-        start_offset: u64,
         max_bytes: Option<usize>,
+        compute_start: impl FnOnce(u64) -> u64,
     ) -> Result<Self, VfsError> {
         let (file_size, open_ino) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
             let st = g.stat(full_path)?;
@@ -229,6 +229,7 @@ impl VfsChunkReader {
             };
             Ok((st.size, ino))
         })?;
+        let start_offset = compute_start(file_size);
         Ok(Self {
             vfs: Arc::clone(&ctx.vfs),
             full_path: full_path.to_string(),
@@ -240,38 +241,27 @@ impl VfsChunkReader {
         })
     }
 
+    pub(crate) fn open(
+        ctx: &ChildRunContext,
+        full_path: &str,
+        start_offset: u64,
+        max_bytes: Option<usize>,
+    ) -> Result<Self, VfsError> {
+        Self::open_inner(ctx, full_path, max_bytes, |_| start_offset)
+    }
+
     pub(crate) fn open_with_seek(
         ctx: &ChildRunContext,
         full_path: &str,
         seek: i64,
         max_bytes: Option<usize>,
     ) -> Result<Self, VfsError> {
-        let (file_size, open_ino) = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
-            let st = g.stat(full_path)?;
-            if st.file_type == FileType::Dir {
-                return Err(VfsError::new(VfsErrorCode::Eisdir, "Is a directory")
-                    .with_path(full_path));
-            }
-            let ino = if g.supports_inode() {
-                g.open_inode(full_path, true).ok()
+        Self::open_inner(ctx, full_path, max_bytes, |file_size| {
+            if seek >= 0 {
+                seek as u64
             } else {
-                None
-            };
-            Ok((st.size, ino))
-        })?;
-        let start_offset = if seek >= 0 {
-            seek as u64
-        } else {
-            file_size.saturating_sub(seek.unsigned_abs())
-        };
-        Ok(Self {
-            vfs: Arc::clone(&ctx.vfs),
-            full_path: full_path.to_string(),
-            open_ino,
-            offset: start_offset,
-            start_offset,
-            remaining: max_bytes,
-            file_size,
+                file_size.saturating_sub(seek.unsigned_abs())
+            }
         })
     }
 
@@ -531,71 +521,184 @@ async fn run_column(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) 
     let mut files = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    while let Ok(Some(arg)) = parser.next() {
+    while let Some(arg) = parser.next()? {
         match arg {
             Short('t') | Long("table") => table_mode = true,
-            Short('s') | Long("separator") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    sep_chars = Some(v);
-                }
-            }
-            Short('o') | Long("output-separator") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    out_sep = v;
-                }
-            }
-            Value(val) => {
-                if let Ok(s) = lexopt_val_str(val) {
-                    files.push(s);
-                }
-            }
-            _ => {}
+            Short('s') | Long("separator") => sep_chars = Some(lexopt_str(&mut parser)?),
+            Short('o') | Long("output-separator") => out_sep = lexopt_str(&mut parser)?,
+            Value(val) => files.push(lexopt_os(val)?),
+            other => return Err(other.unexpected().into()),
         }
     }
 
+    if !table_mode {
+        // Non-table passthrough: stream chunks directly without buffering entire inputs.
+        let targets: Vec<String> = if files.is_empty() {
+            vec!["-".to_string()]
+        } else {
+            files
+        };
+        let mut stdin_used = false;
+        let mut had_err = false;
+        let mut buf = vec![0u8; 64 * 1024];
+        for path in &targets {
+            if ctx.is_cancelled() || io.stdout.is_read_closed() || io.stdout.had_broken_pipe() {
+                break;
+            }
+            let pipe_opt = if path == "-" {
+                if stdin_used {
+                    None
+                } else {
+                    stdin_used = true;
+                    Some(io.stdin)
+                }
+            } else {
+                let full = resolve_path(&ctx.cwd, path);
+                full.strip_prefix("/dev/fd/")
+                    .and_then(|r| r.parse::<u32>().ok())
+                    .and_then(|fd| io.extra_fds.get(&fd).map(|(p, _)| p))
+            };
+            if let Some(pipe) = pipe_opt {
+                loop {
+                    if ctx.is_cancelled() || io.stdout.is_read_closed() {
+                        pipe.close_read();
+                        break;
+                    }
+                    let n = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf))
+                        .await
+                        .unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    if !io.stdout.write_all_async(&buf[..n]).await {
+                        pipe.close_read();
+                        break;
+                    }
+                }
+                continue;
+            }
+            if path == "-" {
+                continue;
+            }
+            let full = resolve_path(&ctx.cwd, path);
+            let mut reader = match VfsChunkReader::open(ctx, &full, 0, None) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = io
+                        .stderr
+                        .write_all_async(format!("column: {path}: {}\n", e.message).as_bytes())
+                        .await;
+                    had_err = true;
+                    continue;
+                }
+            };
+            loop {
+                if ctx.is_cancelled() || io.stdout.is_read_closed() {
+                    break;
+                }
+                match reader.read_chunk(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !io.stdout.write_all_async(&buf[..n]).await {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = io
+                            .stderr
+                            .write_all_async(format!("column: {path}: {}\n", e.message).as_bytes())
+                            .await;
+                        had_err = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(if had_err { 1 } else { 0 });
+    }
+
     let (inputs, had_err) = read_input_sources(ctx, &files, io, "column").await;
-    let mut combined = String::new();
+    let total_bytes: usize = inputs.iter().map(|b| b.len()).sum();
+    if total_bytes == 0 {
+        return Ok(if had_err { 1 } else { 0 });
+    }
+    let mut combined = String::with_capacity(total_bytes);
     for bytes in inputs {
         combined.push_str(&String::from_utf8_lossy(&bytes));
     }
-    if combined.is_empty() {
-        return Ok(if had_err { 1 } else { 0 });
-    }
 
-    if !table_mode {
-        let _ = io.stdout.write_all_async(combined.as_bytes()).await;
-        return Ok(if had_err { 1 } else { 0 });
+    // Build O(1) ASCII bitmap + small non-ASCII fallback for `-s` separator matching.
+    struct SepMatcher {
+        ascii: [bool; 128],
+        non_ascii: Vec<char>,
     }
+    impl SepMatcher {
+        fn new(seps: &str) -> Self {
+            let mut ascii = [false; 128];
+            let mut non_ascii = Vec::new();
+            for c in seps.chars() {
+                if (c as u32) < 128 {
+                    ascii[c as usize] = true;
+                } else if !non_ascii.contains(&c) {
+                    non_ascii.push(c);
+                }
+            }
+            Self { ascii, non_ascii }
+        }
+        #[inline]
+        fn contains(&self, c: char) -> bool {
+            let cp = c as u32;
+            if cp < 128 {
+                self.ascii[cp as usize]
+            } else {
+                self.non_ascii.contains(&c)
+            }
+        }
+    }
+    let sep_matcher = sep_chars.as_deref().map(SepMatcher::new);
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
+    // Borrow `&str` slices directly from `combined` and cache each cell's char width once.
+    let mut rows: Vec<Vec<(&str, usize)>> = Vec::new();
+    let mut widths: Vec<usize> = Vec::new();
     for line in combined.lines() {
-        let cols: Vec<String> = match &sep_chars {
-            Some(seps) => line
-                .split(|c| seps.contains(c))
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect(),
-            None => line.split_whitespace().map(|s| s.to_string()).collect(),
-        };
+        let mut cols: Vec<(&str, usize)> = Vec::new();
+        match &sep_matcher {
+            Some(matcher) => {
+                for cell in line.split(|c| matcher.contains(c)).filter(|s| !s.is_empty()) {
+                    let w = cell.chars().count();
+                    let idx = cols.len();
+                    if idx == widths.len() {
+                        widths.push(w);
+                    } else if w > widths[idx] {
+                        widths[idx] = w;
+                    }
+                    cols.push((cell, w));
+                }
+            }
+            None => {
+                for cell in line.split_whitespace() {
+                    let w = cell.chars().count();
+                    let idx = cols.len();
+                    if idx == widths.len() {
+                        widths.push(w);
+                    } else if w > widths[idx] {
+                        widths[idx] = w;
+                    }
+                    cols.push((cell, w));
+                }
+            }
+        }
         if !cols.is_empty() {
             rows.push(cols);
         }
     }
 
-    let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    let mut widths = vec![0usize; max_cols];
+    let mut out = String::with_capacity(32 * 1024);
     for row in &rows {
-        for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.chars().count());
-        }
-    }
-
-    let mut out = String::new();
-    for row in &rows {
-        for (idx, cell) in row.iter().enumerate() {
+        for (idx, &(cell, cell_w)) in row.iter().enumerate() {
             out.push_str(cell);
             if idx + 1 < row.len() {
-                let pad = widths[idx].saturating_sub(cell.chars().count());
+                let pad = widths[idx].saturating_sub(cell_w);
                 for _ in 0..pad {
                     out.push(' ');
                 }
@@ -603,67 +706,190 @@ async fn run_column(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) 
             }
         }
         out.push('\n');
+        if out.len() >= 32 * 1024 {
+            if !io.stdout.write_all_async(out.as_bytes()).await {
+                return Ok(if had_err { 1 } else { 0 });
+            }
+            out.clear();
+        }
     }
-    let _ = io.stdout.write_all_async(out.as_bytes()).await;
+    if !out.is_empty() {
+        let _ = io.stdout.write_all_async(out.as_bytes()).await;
+    }
     Ok(if had_err { 1 } else { 0 })
 }
 
-// ==================== `rev` ====================
+// ==================== Shared chunked line streamer (`rev`, `nl`) ====================
 
-async fn stream_rev_pipe(
+enum LineSource<'a> {
+    Pipe(&'a BytePipe),
+    Vfs(VfsChunkReader),
+}
+
+enum StreamLinesOutcome {
+    Eof,
+    BrokenPipe,
+    ReadErr(VfsError),
+}
+
+/// Stream `\n`-delimited lines from either a `BytePipe` or a `VfsChunkReader` using a heap-allocated
+/// 64 KiB read buffer (keeping the `Future` state machine tiny) and incremental stdout flushing.
+async fn stream_lines_source(
     ctx: &ChildRunContext,
-    pipe: &BytePipe,
+    mut source: LineSource<'_>,
     stdout: &BytePipe,
-) -> bool {
-    let mut buf = [0u8; 64 * 1024];
+    out: &mut String,
+    mut on_line: impl FnMut(&[u8], bool, &mut String),
+) -> StreamLinesOutcome {
+    let flush_threshold = match source {
+        LineSource::Pipe(_) => 1,
+        LineSource::Vfs(_) => 32 * 1024,
+    };
+    let mut buf = vec![0u8; 64 * 1024];
     let mut pending: Vec<u8> = Vec::new();
-    let mut out = String::new();
+    let mut scan_from = 0usize;
     loop {
         if ctx.is_cancelled() || stdout.is_read_closed() || stdout.had_broken_pipe() {
-            return false;
+            return StreamLinesOutcome::BrokenPipe;
         }
-        let res = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf)).await;
-        let n = match res {
-            Ok(0) | Err(_) => 0,
-            Ok(n) => n,
+        let n = match &mut source {
+            LineSource::Pipe(pipe) => {
+                match std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf)).await {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                }
+            }
+            LineSource::Vfs(reader) => match reader.read_chunk(&mut buf) {
+                Ok(n) => n,
+                Err(e) => return StreamLinesOutcome::ReadErr(e),
+            },
         };
         if n > 0 {
             pending.extend_from_slice(&buf[..n]);
         }
         let mut consumed = 0usize;
-        while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
-            let line_bytes = &pending[consumed..consumed + rel];
-            let text = String::from_utf8_lossy(line_bytes);
-            let (core, has_cr) = match text.strip_suffix('\r') {
-                Some(c) => (c, true),
-                None => (text.as_ref(), false),
-            };
-            out.extend(core.chars().rev());
-            if has_cr {
-                out.push('\r');
+        while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+            let nl_pos = scan_from + rel;
+            on_line(&pending[consumed..nl_pos], true, out);
+            consumed = nl_pos + 1;
+            scan_from = consumed;
+            if out.len() >= 32 * 1024 {
+                if !stdout.write_all_async(out.as_bytes()).await {
+                    out.clear();
+                    return StreamLinesOutcome::BrokenPipe;
+                }
+                out.clear();
             }
-            out.push('\n');
-            consumed += rel + 1;
         }
         if consumed > 0 {
             pending.drain(..consumed);
         }
-        if !out.is_empty() {
+        scan_from = pending.len();
+        if out.len() >= flush_threshold {
             if !stdout.write_all_async(out.as_bytes()).await {
-                return false;
+                out.clear();
+                return StreamLinesOutcome::BrokenPipe;
             }
             out.clear();
         }
         if n == 0 {
             if !pending.is_empty() {
-                let text = String::from_utf8_lossy(&pending);
-                out.extend(text.chars().rev());
-                let _ = stdout.write_all_async(out.as_bytes()).await;
+                on_line(&pending, false, out);
+                pending.clear();
             }
-            return true;
+            if !out.is_empty() {
+                if !stdout.write_all_async(out.as_bytes()).await {
+                    out.clear();
+                    return StreamLinesOutcome::BrokenPipe;
+                }
+                out.clear();
+            }
+            return StreamLinesOutcome::Eof;
         }
     }
 }
+
+async fn run_line_streaming_builtin(
+    cmd_name: &str,
+    ctx: &ChildRunContext,
+    files: &[String],
+    io: &BuiltinIo<'_>,
+    mut on_line: impl FnMut(&[u8], bool, &mut String),
+) -> BuiltinResult {
+    let mut out = String::new();
+    if files.is_empty() {
+        return Ok(
+            match stream_lines_source(ctx, LineSource::Pipe(io.stdin), io.stdout, &mut out, on_line)
+                .await
+            {
+                StreamLinesOutcome::Eof => 0,
+                StreamLinesOutcome::BrokenPipe => 141,
+                StreamLinesOutcome::ReadErr(_) => 1,
+            },
+        );
+    }
+
+    let mut had_err = false;
+    let mut stdin_used = false;
+    for f in files {
+        if ctx.is_cancelled() || io.stdout.is_read_closed() || io.stdout.had_broken_pipe() {
+            break;
+        }
+        if f == "-" {
+            if !stdin_used {
+                stdin_used = true;
+                if matches!(
+                    stream_lines_source(
+                        ctx,
+                        LineSource::Pipe(io.stdin),
+                        io.stdout,
+                        &mut out,
+                        &mut on_line,
+                    )
+                    .await,
+                    StreamLinesOutcome::BrokenPipe
+                ) {
+                    return Ok(141);
+                }
+            }
+            continue;
+        }
+        let full = resolve_path(&ctx.cwd, f);
+        let reader = match VfsChunkReader::open(ctx, &full, 0, None) {
+            Ok(r) => r,
+            Err(e) => {
+                had_err = true;
+                let _ = io
+                    .stderr
+                    .write_all_async(format!("{cmd_name}: {f}: {}\n", e.message).as_bytes())
+                    .await;
+                continue;
+            }
+        };
+        match stream_lines_source(
+            ctx,
+            LineSource::Vfs(reader),
+            io.stdout,
+            &mut out,
+            &mut on_line,
+        )
+        .await
+        {
+            StreamLinesOutcome::Eof => {}
+            StreamLinesOutcome::BrokenPipe => return Ok(141),
+            StreamLinesOutcome::ReadErr(e) => {
+                had_err = true;
+                let _ = io
+                    .stderr
+                    .write_all_async(format!("{cmd_name}: {f}: {}\n", e.message).as_bytes())
+                    .await;
+            }
+        }
+    }
+    Ok(if had_err { 1 } else { 0 })
+}
+
+// ==================== `rev` ====================
 
 async fn run_rev(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut files = Vec::new();
@@ -675,100 +901,23 @@ async fn run_rev(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> 
         }
     }
 
-    if files.is_empty() {
-        let ok = stream_rev_pipe(ctx, io.stdin, io.stdout).await;
-        return Ok(if ok { 0 } else { 141 });
-    }
-
-    let mut had_err = false;
-    let mut stdin_used = false;
-    let mut out = String::new();
-    for f in &files {
-        if ctx.is_cancelled() || io.stdout.is_read_closed() || io.stdout.had_broken_pipe() {
-            break;
-        }
-        if f == "-" {
-            if !stdin_used {
-                stdin_used = true;
-                if !stream_rev_pipe(ctx, io.stdin, io.stdout).await {
-                    return Ok(141);
-                }
-            }
-            continue;
-        }
-        let full = resolve_path(&ctx.cwd, f);
-        let mut reader = match VfsChunkReader::open(ctx, &full, 0, None) {
-            Ok(r) => r,
-            Err(e) => {
-                had_err = true;
-                let _ = io
-                    .stderr
-                    .write_all_async(format!("rev: {f}: {}\n", e.message).as_bytes())
-                    .await;
-                continue;
-            }
-        };
-        let mut buf = [0u8; 64 * 1024];
-        let mut pending: Vec<u8> = Vec::new();
-        loop {
-            if ctx.is_cancelled() || io.stdout.is_read_closed() || io.stdout.had_broken_pipe() {
-                return Ok(141);
-            }
-            let n = match reader.read_chunk(&mut buf) {
-                Ok(n) => n,
-                Err(e) => {
-                    had_err = true;
-                    let _ = io
-                        .stderr
-                        .write_all_async(format!("rev: {f}: {}\n", e.message).as_bytes())
-                        .await;
-                    break;
-                }
+    run_line_streaming_builtin("rev", ctx, &files, io, |line_bytes, had_nl, out| {
+        let text = String::from_utf8_lossy(line_bytes);
+        if had_nl {
+            let (core, has_cr) = match text.strip_suffix('\r') {
+                Some(c) => (c, true),
+                None => (text.as_ref(), false),
             };
-            if n > 0 {
-                pending.extend_from_slice(&buf[..n]);
+            out.extend(core.chars().rev());
+            if has_cr {
+                out.push('\r');
             }
-            let mut consumed = 0usize;
-            while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
-                let line_bytes = &pending[consumed..consumed + rel];
-                let text = String::from_utf8_lossy(line_bytes);
-                let (core, has_cr) = match text.strip_suffix('\r') {
-                    Some(c) => (c, true),
-                    None => (text.as_ref(), false),
-                };
-                out.extend(core.chars().rev());
-                if has_cr {
-                    out.push('\r');
-                }
-                out.push('\n');
-                consumed += rel + 1;
-                if out.len() >= 32 * 1024 {
-                    if !io.stdout.write_all_async(out.as_bytes()).await {
-                        return Ok(141);
-                    }
-                    out.clear();
-                }
-            }
-            if consumed > 0 {
-                pending.drain(..consumed);
-            }
-            if n == 0 {
-                if !pending.is_empty() {
-                    let text = String::from_utf8_lossy(&pending);
-                    out.extend(text.chars().rev());
-                    pending.clear();
-                }
-                if !out.is_empty() {
-                    if !io.stdout.write_all_async(out.as_bytes()).await {
-                        return Ok(141);
-                    }
-                    out.clear();
-                }
-                break;
-            }
+            out.push('\n');
+        } else {
+            out.extend(text.chars().rev());
         }
-    }
-    Ok(if had_err { 1 } else { 0 })
+    })
+    .await
 }
 
 // ==================== `stat` ====================
@@ -843,27 +992,19 @@ async fn run_stat(
     let mut files = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    while let Ok(Some(arg)) = parser.next() {
+    while let Some(arg) = parser.next()? {
         match arg {
             Short('L') | Long("dereference") => dereference = true,
             Short('c') | Long("format") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    format = Some(v);
-                    trailing_newline = true;
-                }
+                format = Some(lexopt_str(&mut parser)?);
+                trailing_newline = true;
             }
             Long("printf") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    format = Some(v);
-                    trailing_newline = false;
-                }
+                format = Some(lexopt_str(&mut parser)?);
+                trailing_newline = false;
             }
-            Value(val) => {
-                if let Ok(s) = lexopt_val_str(val) {
-                    files.push(s);
-                }
-            }
-            _ => {}
+            Value(val) => files.push(lexopt_os(val)?),
+            other => return Err(other.unexpected().into()),
         }
     }
 
@@ -898,11 +1039,11 @@ async fn run_stat(
                     ));
                 }
             }
-            Err(_) => {
+            Err(e) => {
                 had_err = true;
                 let _ = stderr_pipe
                     .write_all_async(
-                        format!("stat: cannot statx '{f}': No such file or directory\n").as_bytes(),
+                        format!("stat: cannot statx '{f}': {}\n", e.message).as_bytes(),
                     )
                     .await;
             }
@@ -958,7 +1099,7 @@ async fn run_mktemp(
     let mut template_arg: Option<String> = None;
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    while let Ok(Some(arg)) = parser.next() {
+    while let Some(arg) = parser.next()? {
         match arg {
             Short('d') | Long("directory") => make_dir = true,
             Short('u') | Long("dry-run") => dry_run = true,
@@ -969,7 +1110,7 @@ async fn run_mktemp(
                 }
             }
             Short('p') => {
-                let val = lexopt_next_str(&mut parser).unwrap_or_default();
+                let val = lexopt_str(&mut parser)?;
                 tmpdir_opt = Some((!val.is_empty()).then_some(val));
             }
             Long("tmpdir") => {
@@ -979,21 +1120,16 @@ async fn run_mktemp(
                     .filter(|s| !s.is_empty());
                 tmpdir_opt = Some(val);
             }
-            Long("suffix") => {
-                if let Ok(val) = lexopt_next_str(&mut parser) {
-                    suffix_opt = Some(val);
-                }
-            }
+            Long("suffix") => suffix_opt = Some(lexopt_str(&mut parser)?),
             Value(val) => {
-                if let Ok(s) = lexopt_val_str(val) {
-                    if template_arg.is_none() {
-                        template_arg = Some(s);
-                    } else {
-                        return Err("too many templates".into());
-                    }
+                let s = lexopt_os(val)?;
+                if template_arg.is_none() {
+                    template_arg = Some(s);
+                } else {
+                    return Err("too many templates".into());
                 }
             }
-            _ => {}
+            other => return Err(other.unexpected().into()),
         }
     }
 
@@ -1197,59 +1333,6 @@ fn format_nl_line(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_nl_pipe(
-    ctx: &ChildRunContext,
-    pipe: &BytePipe,
-    stdout: &BytePipe,
-    body_style: char,
-    width: usize,
-    sep: &str,
-    format: &str,
-    line_no: &mut i64,
-    incr: i64,
-) -> bool {
-    let mut buf = [0u8; 64 * 1024];
-    let mut pending: Vec<u8> = Vec::new();
-    let mut out = String::new();
-    loop {
-        if ctx.is_cancelled() || stdout.is_read_closed() || stdout.had_broken_pipe() {
-            return false;
-        }
-        let res = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf)).await;
-        let n = match res {
-            Ok(0) | Err(_) => 0,
-            Ok(n) => n,
-        };
-        if n > 0 {
-            pending.extend_from_slice(&buf[..n]);
-        }
-        let mut consumed = 0usize;
-        while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
-            let line = String::from_utf8_lossy(&pending[consumed..consumed + rel]);
-            format_nl_line(&mut out, &line, body_style, width, sep, format, line_no, incr);
-            consumed += rel + 1;
-        }
-        if consumed > 0 {
-            pending.drain(..consumed);
-        }
-        if !out.is_empty() {
-            if !stdout.write_all_async(out.as_bytes()).await {
-                return false;
-            }
-            out.clear();
-        }
-        if n == 0 {
-            if !pending.is_empty() {
-                let line = String::from_utf8_lossy(&pending);
-                format_nl_line(&mut out, &line, body_style, width, sep, format, line_no, incr);
-                let _ = stdout.write_all_async(out.as_bytes()).await;
-            }
-            return true;
-        }
-    }
-}
-
 async fn run_nl(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> BuiltinResult {
     let mut body_style = 't';
     let mut width = 6usize;
@@ -1260,174 +1343,44 @@ async fn run_nl(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> B
     let mut files = Vec::new();
 
     let mut parser = lexopt::Parser::from_args(args.iter());
-    while let Ok(Some(arg)) = parser.next() {
+    while let Some(arg) = parser.next()? {
         match arg {
             Short('b') | Long("body-numbering") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    body_style = v.chars().next().unwrap_or('t');
-                }
+                let v = lexopt_str(&mut parser)?;
+                body_style = v.chars().next().unwrap_or('t');
             }
             Short('w') | Long("number-width") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    width = v.parse::<usize>().unwrap_or(6).min(MAX_NL_WIDTH);
-                }
+                let v = lexopt_str(&mut parser)?;
+                width = v
+                    .parse::<usize>()
+                    .map_err(|_| BuiltinErr::msg(format!("invalid line number field width: '{v}'")))?
+                    .min(MAX_NL_WIDTH);
             }
-            Short('s') | Long("number-separator") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    sep = v;
-                }
-            }
+            Short('s') | Long("number-separator") => sep = lexopt_str(&mut parser)?,
             Short('v') | Long("starting-line-number") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    start_num = v.parse().unwrap_or(1);
-                }
+                let v = lexopt_str(&mut parser)?;
+                start_num = v
+                    .parse()
+                    .map_err(|_| BuiltinErr::msg(format!("invalid starting line number: '{v}'")))?;
             }
             Short('i') | Long("line-increment") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    incr = v.parse().unwrap_or(1);
-                }
+                let v = lexopt_str(&mut parser)?;
+                incr = v
+                    .parse()
+                    .map_err(|_| BuiltinErr::msg(format!("invalid line number increment: '{v}'")))?;
             }
-            Short('n') | Long("number-format") => {
-                if let Ok(v) = lexopt_next_str(&mut parser) {
-                    format = v;
-                }
-            }
-            Value(val) => {
-                if let Ok(s) = lexopt_val_str(val) {
-                    files.push(s);
-                }
-            }
-            _ => {}
+            Short('n') | Long("number-format") => format = lexopt_str(&mut parser)?,
+            Value(val) => files.push(lexopt_os(val)?),
+            other => return Err(other.unexpected().into()),
         }
     }
 
     let mut line_no = start_num;
-    if files.is_empty() {
-        let ok = stream_nl_pipe(
-            ctx,
-            io.stdin,
-            io.stdout,
-            body_style,
-            width,
-            &sep,
-            &format,
-            &mut line_no,
-            incr,
-        )
-        .await;
-        return Ok(if ok { 0 } else { 141 });
-    }
-
-    let mut had_err = false;
-    let mut stdin_used = false;
-    let mut out = String::new();
-    for f in &files {
-        if ctx.is_cancelled() || io.stdout.is_read_closed() || io.stdout.had_broken_pipe() {
-            break;
-        }
-        if f == "-" {
-            if !stdin_used {
-                stdin_used = true;
-                if !stream_nl_pipe(
-                    ctx,
-                    io.stdin,
-                    io.stdout,
-                    body_style,
-                    width,
-                    &sep,
-                    &format,
-                    &mut line_no,
-                    incr,
-                )
-                .await
-                {
-                    return Ok(141);
-                }
-            }
-            continue;
-        }
-        let full = resolve_path(&ctx.cwd, f);
-        let mut reader = match VfsChunkReader::open(ctx, &full, 0, None) {
-            Ok(r) => r,
-            Err(e) => {
-                had_err = true;
-                let _ = io
-                    .stderr
-                    .write_all_async(format!("nl: {f}: {}\n", e.message).as_bytes())
-                    .await;
-                continue;
-            }
-        };
-        let mut buf = [0u8; 64 * 1024];
-        let mut pending: Vec<u8> = Vec::new();
-        loop {
-            if ctx.is_cancelled() || io.stdout.is_read_closed() || io.stdout.had_broken_pipe() {
-                return Ok(141);
-            }
-            let n = match reader.read_chunk(&mut buf) {
-                Ok(n) => n,
-                Err(e) => {
-                    had_err = true;
-                    let _ = io
-                        .stderr
-                        .write_all_async(format!("nl: {f}: {}\n", e.message).as_bytes())
-                        .await;
-                    break;
-                }
-            };
-            if n > 0 {
-                pending.extend_from_slice(&buf[..n]);
-            }
-            let mut consumed = 0usize;
-            while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
-                let line = String::from_utf8_lossy(&pending[consumed..consumed + rel]);
-                format_nl_line(
-                    &mut out,
-                    &line,
-                    body_style,
-                    width,
-                    &sep,
-                    &format,
-                    &mut line_no,
-                    incr,
-                );
-                consumed += rel + 1;
-                if out.len() >= 32 * 1024 {
-                    if !io.stdout.write_all_async(out.as_bytes()).await {
-                        return Ok(141);
-                    }
-                    out.clear();
-                }
-            }
-            if consumed > 0 {
-                pending.drain(..consumed);
-            }
-            if n == 0 {
-                if !pending.is_empty() {
-                    let line = String::from_utf8_lossy(&pending);
-                    format_nl_line(
-                        &mut out,
-                        &line,
-                        body_style,
-                        width,
-                        &sep,
-                        &format,
-                        &mut line_no,
-                        incr,
-                    );
-                    pending.clear();
-                }
-                if !out.is_empty() {
-                    if !io.stdout.write_all_async(out.as_bytes()).await {
-                        return Ok(141);
-                    }
-                    out.clear();
-                }
-                break;
-            }
-        }
-    }
-    Ok(if had_err { 1 } else { 0 })
+    run_line_streaming_builtin("nl", ctx, &files, io, |line_bytes, _had_nl, out| {
+        let line = String::from_utf8_lossy(line_bytes);
+        format_nl_line(out, &line, body_style, width, &sep, &format, &mut line_no, incr);
+    })
+    .await
 }
 
 // ==================== `wc` (fast native GNU coreutils parity) ====================
@@ -1576,41 +1529,129 @@ impl StreamingWc {
     }
 }
 
-async fn count_wc_pipe(ctx: &ChildRunContext, pipe: &BytePipe) -> WcCounts {
-    let mut wc = StreamingWc::default();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        if ctx.is_cancelled() {
-            break;
-        }
-        let res = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf)).await;
-        match res {
-            Ok(0) | Err(_) => break,
-            Ok(n) => wc.push_bytes(&buf[..n]),
-        }
-    }
-    wc.finish()
+#[derive(Clone, Copy)]
+enum WcMode {
+    BytesOnly,
+    LinesAndBytes,
+    Full,
 }
 
-fn count_wc_vfs_file(ctx: &ChildRunContext, path: &str) -> Result<WcCounts, BuiltinErr> {
+async fn count_wc_pipe(ctx: &ChildRunContext, pipe: &BytePipe, mode: WcMode) -> WcCounts {
+    let mut buf = vec![0u8; 64 * 1024];
+    match mode {
+        WcMode::BytesOnly => {
+            let mut counts = WcCounts::default();
+            loop {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                let res = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf)).await;
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => counts.bytes += n as u64,
+                }
+            }
+            counts
+        }
+        WcMode::LinesAndBytes => {
+            let mut counts = WcCounts::default();
+            loop {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                let res = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf)).await;
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        counts.bytes += n as u64;
+                        counts.lines += memchr::memchr_iter(b'\n', &buf[..n]).count() as u64;
+                    }
+                }
+            }
+            counts
+        }
+        WcMode::Full => {
+            let mut wc = StreamingWc::default();
+            loop {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                let res = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, &mut buf)).await;
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => wc.push_bytes(&buf[..n]),
+                }
+            }
+            wc.finish()
+        }
+    }
+}
+
+fn count_wc_vfs_file(ctx: &ChildRunContext, path: &str, mode: WcMode) -> Result<WcCounts, BuiltinErr> {
     let full = resolve_path(&ctx.cwd, path);
+    if matches!(mode, WcMode::BytesOnly) {
+        let size = crate::lock_vfs(&ctx.vfs)
+            .and_then(|mut g| {
+                let st = g.stat(&full)?;
+                if st.file_type == FileType::Dir {
+                    return Err(
+                        VfsError::new(VfsErrorCode::Eisdir, "Is a directory").with_path(&full)
+                    );
+                }
+                // Enforce PolicyVfs content-read permission without reading file contents.
+                if g.supports_inode() {
+                    let ino = g.open_inode_with_mode(&full, true, true, false)?;
+                    g.close_inode(ino);
+                } else {
+                    let _ = g.read_at(&full, 0, 0)?;
+                }
+                Ok(st.size)
+            })
+            .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))?;
+        return Ok(WcCounts {
+            bytes: size,
+            ..WcCounts::default()
+        });
+    }
+
     let mut reader = VfsChunkReader::open(ctx, &full, 0, None)
         .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))?;
-    let mut wc = StreamingWc::default();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        if ctx.is_cancelled() {
-            break;
+    let mut buf = vec![0u8; 64 * 1024];
+    match mode {
+        WcMode::LinesAndBytes => {
+            let mut counts = WcCounts::default();
+            loop {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                let n = reader
+                    .read_chunk(&mut buf)
+                    .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))?;
+                if n == 0 {
+                    break;
+                }
+                counts.bytes += n as u64;
+                counts.lines += memchr::memchr_iter(b'\n', &buf[..n]).count() as u64;
+            }
+            Ok(counts)
         }
-        let n = reader
-            .read_chunk(&mut buf)
-            .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))?;
-        if n == 0 {
-            break;
+        WcMode::Full | WcMode::BytesOnly => {
+            let mut wc = StreamingWc::default();
+            loop {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                let n = reader
+                    .read_chunk(&mut buf)
+                    .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))?;
+                if n == 0 {
+                    break;
+                }
+                wc.push_bytes(&buf[..n]);
+            }
+            Ok(wc.finish())
         }
-        wc.push_bytes(&buf[..n]);
     }
-    Ok(wc.finish())
 }
 
 fn num_digits(n: u64) -> usize {
@@ -1659,6 +1700,16 @@ async fn run_wc(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> B
         .filter(|&&b| b)
         .count();
 
+    let wc_mode = if !show_words && !show_chars && !show_max_len {
+        if !show_lines && show_bytes {
+            WcMode::BytesOnly
+        } else {
+            WcMode::LinesAndBytes
+        }
+    } else {
+        WcMode::Full
+    };
+
     let mut entries: Vec<(Option<String>, WcCounts)> = Vec::new();
     let mut total = WcCounts::default();
     let mut had_err = false;
@@ -1666,7 +1717,7 @@ async fn run_wc(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> B
 
     if files.is_empty() {
         any_non_regular = true;
-        let c = count_wc_pipe(ctx, io.stdin).await;
+        let c = count_wc_pipe(ctx, io.stdin, wc_mode).await;
         total = c;
         entries.push((None, c));
     } else {
@@ -1680,7 +1731,7 @@ async fn run_wc(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> B
                     WcCounts::default()
                 } else {
                     stdin_used = true;
-                    count_wc_pipe(ctx, io.stdin).await
+                    count_wc_pipe(ctx, io.stdin, wc_mode).await
                 };
                 Ok((c, true))
             } else {
@@ -1689,9 +1740,9 @@ async fn run_wc(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> B
                     && let Ok(fd_num) = rest.parse::<u32>()
                     && let Some((pipe, _)) = io.extra_fds.get(&fd_num)
                 {
-                    Ok((count_wc_pipe(ctx, pipe).await, true))
+                    Ok((count_wc_pipe(ctx, pipe, wc_mode).await, true))
                 } else {
-                    count_wc_vfs_file(ctx, f).map(|c| (c, false))
+                    count_wc_vfs_file(ctx, f, wc_mode).map(|c| (c, false))
                 }
             };
             match res {
@@ -1817,7 +1868,9 @@ fn canonicalize_vfs_path(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-    let mut resolved: Vec<String> = Vec::new();
+    // Single reusable path buffer + segment-start stack: O(|path|) instead of O(D^2).
+    let mut resolved_path = String::with_capacity(start_abs.len().max(16));
+    let mut seg_starts: Vec<usize> = Vec::new();
     let mut hops: usize = 0;
     let mut missing_tail = false;
 
@@ -1827,21 +1880,20 @@ fn canonicalize_vfs_path(
             continue;
         }
         if seg == ".." {
-            resolved.pop();
+            if let Some(prev_len) = seg_starts.pop() {
+                resolved_path.truncate(prev_len);
+            }
             continue;
         }
+        let saved_len = resolved_path.len();
+        resolved_path.push('/');
+        resolved_path.push_str(&seg);
         if missing_tail {
-            resolved.push(seg);
+            seg_starts.push(saved_len);
             continue;
         }
-        let mut candidate = String::from("/");
-        for part in &resolved {
-            candidate.push_str(part);
-            candidate.push('/');
-        }
-        candidate.push_str(&seg);
 
-        match vfs.lstat(&candidate) {
+        match vfs.lstat(&resolved_path) {
             Ok(st) if st.file_type == FileType::Symlink => {
                 hops += 1;
                 if hops > 40 {
@@ -1850,29 +1902,26 @@ fn canonicalize_vfs_path(
                         "Too many levels of symbolic links",
                     ));
                 }
-                let target = vfs.readlink(&candidate)?;
+                let target = vfs.readlink(&resolved_path)?;
+                resolved_path.truncate(saved_len);
                 if target.starts_with('/') {
-                    resolved.clear();
+                    resolved_path.clear();
+                    seg_starts.clear();
                 }
-                let target_segs: Vec<String> = target
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                for tseg in target_segs.into_iter().rev() {
-                    pending.push_front(tseg);
+                for tseg in target.rsplit('/').filter(|s| !s.is_empty()) {
+                    pending.push_front(tseg.to_string());
                 }
             }
             Ok(st) => {
                 if !pending.is_empty() && st.file_type != FileType::Dir {
                     if mode == CanonicalizeMode::Missing {
-                        resolved.push(seg);
+                        seg_starts.push(saved_len);
                         missing_tail = true;
                         continue;
                     }
                     return Err(VfsError::new(VfsErrorCode::Enotdir, "Not a directory"));
                 }
-                resolved.push(seg);
+                seg_starts.push(saved_len);
             }
             Err(e) if e.is_code(VfsErrorCode::Enoent) => match mode {
                 CanonicalizeMode::Existing => return Err(e),
@@ -1880,10 +1929,10 @@ fn canonicalize_vfs_path(
                     if !pending.is_empty() {
                         return Err(e);
                     }
-                    resolved.push(seg);
+                    seg_starts.push(saved_len);
                 }
                 CanonicalizeMode::Missing => {
-                    resolved.push(seg);
+                    seg_starts.push(saved_len);
                     missing_tail = true;
                 }
                 CanonicalizeMode::NoSymlinks => unreachable!(),
@@ -1892,10 +1941,10 @@ fn canonicalize_vfs_path(
         }
     }
 
-    if resolved.is_empty() {
+    if resolved_path.is_empty() {
         Ok("/".to_string())
     } else {
-        Ok(format!("/{}", resolved.join("/")))
+        Ok(resolved_path)
     }
 }
 

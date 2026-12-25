@@ -41,8 +41,29 @@ struct PipeInner {
     closed_write: bool,
     closed_read: bool,
     broken_pipe: bool,
-    read_waker: Option<Waker>,
-    write_waker: Option<Waker>,
+    read_wakers: Vec<Waker>,
+    write_wakers: Vec<Waker>,
+}
+
+#[inline]
+fn register_waker(wakers: &mut Vec<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|w| w.will_wake(waker)) {
+        wakers.push(waker.clone());
+    }
+}
+
+#[inline]
+fn wake_all(wakers: Vec<Waker>) {
+    for w in wakers {
+        w.wake();
+    }
+}
+
+#[inline]
+fn maybe_shrink_empty_buf(buf: &mut VecDeque<u8>, high_water: usize) {
+    if buf.is_empty() && buf.capacity() > high_water.saturating_mul(2) {
+        buf.shrink_to_fit();
+    }
 }
 
 /// Bounded in-memory async byte pipe shared between Wasmtime components,
@@ -67,8 +88,8 @@ impl BytePipe {
                 closed_write: false,
                 closed_read: false,
                 broken_pipe: false,
-                read_waker: None,
-                write_waker: None,
+                read_wakers: Vec::new(),
+                write_wakers: Vec::new(),
             })),
             notifier,
         }
@@ -86,8 +107,8 @@ impl BytePipe {
                 closed_write: true,
                 closed_read: false,
                 broken_pipe: false,
-                read_waker: None,
-                write_waker: None,
+                read_wakers: Vec::new(),
+                write_wakers: Vec::new(),
             })),
             notifier: None,
         }
@@ -127,10 +148,9 @@ impl BytePipe {
             return Ok(false);
         }
         g.buf.extend(data);
-        if let Some(w) = g.read_waker.take() {
-            w.wake();
-        }
+        let wakers = std::mem::take(&mut g.read_wakers);
         drop(g);
+        wake_all(wakers);
         self.notify_progress();
         Ok(true)
     }
@@ -149,10 +169,9 @@ impl BytePipe {
             return Err("ENOMEM: host pipe buffer limit exceeded".to_string());
         }
         g.buf.extend(data);
-        if let Some(w) = g.read_waker.take() {
-            w.wake();
-        }
+        let wakers = std::mem::take(&mut g.read_wakers);
         drop(g);
+        wake_all(wakers);
         self.notify_progress();
         Ok(())
     }
@@ -161,10 +180,9 @@ impl BytePipe {
         let mut g = crate::lock_or_recover(&self.inner);
         if !g.closed_write {
             g.closed_write = true;
-            if let Some(w) = g.read_waker.take() {
-                w.wake();
-            }
+            let wakers = std::mem::take(&mut g.read_wakers);
             drop(g);
+            wake_all(wakers);
             self.notify_progress();
         }
     }
@@ -172,12 +190,13 @@ impl BytePipe {
     pub fn close_read(&self) {
         let mut g = crate::lock_or_recover(&self.inner);
         g.shared_read = None;
+        g.buf.clear();
+        g.buf.shrink_to_fit();
         if !g.closed_read {
             g.closed_read = true;
-            if let Some(w) = g.write_waker.take() {
-                w.wake();
-            }
+            let wakers = std::mem::take(&mut g.write_wakers);
             drop(g);
+            wake_all(wakers);
             self.notify_progress();
         }
     }
@@ -185,15 +204,15 @@ impl BytePipe {
     pub fn abort(&self) {
         let mut g = crate::lock_or_recover(&self.inner);
         g.shared_read = None;
+        g.buf.clear();
+        g.buf.shrink_to_fit();
         g.closed_write = true;
         g.closed_read = true;
-        if let Some(w) = g.read_waker.take() {
-            w.wake();
-        }
-        if let Some(w) = g.write_waker.take() {
-            w.wake();
-        }
+        let rw = std::mem::take(&mut g.read_wakers);
+        let ww = std::mem::take(&mut g.write_wakers);
         drop(g);
+        wake_all(rw);
+        wake_all(ww);
         self.notify_progress();
     }
 
@@ -216,21 +235,24 @@ impl BytePipe {
         }
         if !g.buf.is_empty() {
             let n = g.buf.len().min(max_bytes.max(1));
-            let mut out = vec![0u8; n];
+            let mut out = Vec::with_capacity(n);
             let (front, back) = g.buf.as_slices();
             let n1 = front.len().min(n);
-            out[..n1].copy_from_slice(&front[..n1]);
+            out.extend_from_slice(&front[..n1]);
             let rem = n - n1;
             if rem > 0 {
-                out[n1..n].copy_from_slice(&back[..rem]);
+                out.extend_from_slice(&back[..rem]);
             }
             g.buf.drain(..n);
-            if g.buf.len() < g.high_water {
-                if let Some(w) = g.write_waker.take() {
-                    w.wake();
-                }
-            }
+            let hw = g.high_water;
+            maybe_shrink_empty_buf(&mut g.buf, hw);
+            let wakers = if g.buf.len() < hw {
+                std::mem::take(&mut g.write_wakers)
+            } else {
+                Vec::new()
+            };
             drop(g);
+            wake_all(wakers);
             self.notify_progress();
             return PipeReadState::Data(out);
         }
@@ -269,19 +291,22 @@ impl BytePipe {
                 dst[n1..to_read].copy_from_slice(&back[..rem]);
             }
             g.buf.drain(..to_read);
-            if g.buf.len() < g.high_water {
-                if let Some(w) = g.write_waker.take() {
-                    w.wake();
-                }
-            }
+            let hw = g.high_water;
+            maybe_shrink_empty_buf(&mut g.buf, hw);
+            let wakers = if g.buf.len() < hw {
+                std::mem::take(&mut g.write_wakers)
+            } else {
+                Vec::new()
+            };
             drop(g);
+            wake_all(wakers);
             self.notify_progress();
             return Poll::Ready(Ok(to_read));
         }
         if g.closed_write {
             return Poll::Ready(Ok(0));
         }
-        g.read_waker = Some(cx.waker().clone());
+        register_waker(&mut g.read_wakers, cx.waker());
         Poll::Pending
     }
 
@@ -296,16 +321,15 @@ impl BytePipe {
             )));
         }
         if g.buf.len() >= g.high_water {
-            g.write_waker = Some(cx.waker().clone());
+            register_waker(&mut g.write_wakers, cx.waker());
             return Poll::Pending;
         }
         let avail = (g.high_water - g.buf.len()).max(1);
         let n = data.len().min(avail);
         g.buf.extend(&data[..n]);
-        if let Some(w) = g.read_waker.take() {
-            w.wake();
-        }
+        let wakers = std::mem::take(&mut g.read_wakers);
         drop(g);
+        wake_all(wakers);
         self.notify_progress();
         Poll::Ready(Ok(n))
     }
@@ -339,7 +363,7 @@ impl BytePipe {
             if g.closed_write {
                 return Poll::Ready(false);
             }
-            g.read_waker = Some(cx.waker().clone());
+            register_waker(&mut g.read_wakers, cx.waker());
             Poll::Pending
         })
         .await
@@ -349,7 +373,7 @@ impl BytePipe {
     /// receives `EPIPE` rather than exhausting host memory.
     pub async fn drain_bounded_async(&self, max_bytes: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             if out.len() >= max_bytes {
                 self.close_read();
@@ -487,7 +511,7 @@ impl BoundedCapture {
         }
         let cb = {
             let mut g = crate::lock_or_recover(&self.inner);
-            if g.buf.len() < g.max_bytes {
+            if !g.truncated && g.buf.len() < g.max_bytes {
                 let remaining = g.max_bytes - g.buf.len();
                 if data.len() <= remaining {
                     g.buf.extend_from_slice(data);
@@ -563,5 +587,78 @@ mod pipe_tests {
         let drained = pipe2.drain_bounded_async(512).await;
         assert_eq!(drained.len(), 512);
         assert!(pipe2.is_read_closed());
+    }
+
+    #[tokio::test]
+    async fn concurrent_writers_never_deadlock_on_full_pipe() {
+        let pipe = BytePipe::with_capacity(1024, None);
+        let mut writers = Vec::new();
+        for i in 0..6u8 {
+            let p = pipe.clone();
+            writers.push(tokio::spawn(async move {
+                let payload = vec![b'a' + i; 4096];
+                assert!(p.write_all_async(&payload).await);
+            }));
+        }
+        let reader_pipe = pipe.clone();
+        let reader = tokio::spawn(async move { reader_pipe.drain_all_async().await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for w in writers {
+                w.await.unwrap();
+            }
+            pipe.close_write();
+            let all = reader.await.unwrap();
+            assert_eq!(all.len(), 6 * 4096);
+        })
+        .await
+        .expect("concurrent pipe writers must not deadlock");
+    }
+
+    #[tokio::test]
+    async fn close_read_and_abort_reclaim_buffer_and_wake_blocked_writers() {
+        let pipe = BytePipe::with_capacity(1024, None);
+        pipe.try_write_guest_pipe(&vec![b'z'; 512 * 1024]).unwrap();
+        let w1 = {
+            let p = pipe.clone();
+            tokio::spawn(async move { p.write_all_async(&vec![b'y'; 4096]).await })
+        };
+        let w2 = {
+            let p = pipe.clone();
+            tokio::spawn(async move { p.write_all_async(&vec![b'x'; 4096]).await })
+        };
+        tokio::task::yield_now().await;
+        pipe.close_read();
+        let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            (w1.await.unwrap(), w2.await.unwrap())
+        })
+        .await
+        .expect("blocked writers must wake immediately on close_read");
+        assert!(!r1 && !r2);
+        assert!(pipe.had_broken_pipe());
+        let cap = crate::lock_or_recover(&pipe.inner).buf.capacity();
+        assert_eq!(cap, 0, "close_read must release buffered memory immediately");
+    }
+
+    #[test]
+    fn bounded_capture_does_not_append_after_utf8_boundary_truncation() {
+        let cap = BoundedCapture::new(5, None);
+        // "ab" (2 bytes) + "中" (3 bytes) + "文" (3 bytes) = 8 bytes.
+        // Max 5 bytes -> "ab中" fits (5 bytes)? Let's test max 4 bytes:
+        // "ab" (2 bytes) + "中" (3 bytes) -> boundary aligns back to 2 bytes ("ab"), truncated = true!
+        let cap4 = BoundedCapture::new(4, None);
+        cap4.push("ab中文".as_bytes());
+        // Even though buf.len() == 2 < 4, a subsequent small chunk MUST NOT be appended out of order!
+        cap4.push(b"XY");
+        let (bytes, truncated) = cap4.take_bytes();
+        assert!(truncated);
+        assert_eq!(bytes, b"ab");
+
+        // Exact fit without truncation still accepts no further bytes once full.
+        cap.push("ab中".as_bytes());
+        cap.push(b"Z");
+        let (bytes2, truncated2) = cap.take_bytes();
+        assert!(truncated2);
+        assert_eq!(bytes2, "ab中".as_bytes());
     }
 }

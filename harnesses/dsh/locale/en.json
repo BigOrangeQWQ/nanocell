@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Nanocell Sandbox",
-    "description": "Run agent file operations and shell commands in a lightweight Nanocell sandbox, delivering a consistent cross-platform Linux Bash environment and core CLI toolchain across macOS, Linux, and Windows with on-demand host folder permissions."
+    "description": "Run agent file operations, shell commands, and QuickJS PTC programs in a lightweight Nanocell Core Sandbox with automatic OS Sandbox fallback, optional WASI ToolPacks (Office/Typst), and on-demand host folder permissions."
   },
   "panel": {
     "title": "Host Access",

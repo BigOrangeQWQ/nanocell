@@ -121,8 +121,11 @@ function planFromChangedFiles(changed) {
       baseSet.add('wget');
     } else if (f.startsWith('crates/nanocell-xh/')) {
       baseSet.add('xh');
+    } else if (f.startsWith('crates/nanocell-wasi-init-cwd/')) {
+      ALL_BASE.forEach((c) => baseSet.add(c));
+      ALL_OFFICE.forEach((c) => officeSet.add(c));
+      buildTypst = true;
     } else if (
-      f.startsWith('wasi/init-cwd/') ||
       f === 'scripts/build-toolbox-wasm.mjs' ||
       f === 'scripts/optimize-toolbox-wasm.mjs'
     ) {

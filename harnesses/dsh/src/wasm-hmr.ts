@@ -24,13 +24,18 @@ export function isWasmHmrChangeUrl(url: string): boolean {
 }
 
 /**
- * Reset the shared native engine when `url` points at a rebuilt WASM component.
+ * Reset the shared native engine (and optionally reload isolated per-cell engines used by
+ * dynamically loaded ToolPacks such as `@nanocell/toolbox-office` / `@nanocell/toolbox-typst`)
+ * when `url` points at a rebuilt WASM component.
  *
  * The dynamic import keeps a live dev HMR upgrade loadable when the cached
  * `@nanocell/core` module predates the `resetSharedNativeEngine` export.
- * @returns `true` when the URL was a WASM change and the engine was reset.
+ * @returns `true` when the URL was a WASM change and engines were refreshed.
  */
-export async function applyWasmHmrChange(url: string): Promise<boolean> {
+export async function applyWasmHmrChange(
+  url: string,
+  reloadCells?: Iterable<{ reloadWasmEngine?(): boolean }>
+): Promise<boolean> {
   if (!isWasmHmrChangeUrl(url)) return false;
   const core = await import('@nanocell/core');
   const reset: unknown = core.resetSharedNativeEngine;
@@ -40,5 +45,14 @@ export async function applyWasmHmrChange(url: string): Promise<boolean> {
     );
   }
   reset();
+  if (reloadCells) {
+    for (const cell of reloadCells) {
+      try {
+        cell.reloadWasmEngine?.();
+      } catch {
+        // Best-effort isolated cell reload; next acquisition or retry will surface build errors
+      }
+    }
+  }
   return true;
 }

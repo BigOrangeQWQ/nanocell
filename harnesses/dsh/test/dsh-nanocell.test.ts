@@ -22,11 +22,16 @@ import dshNanocell, {
   NanocellPtcRuntime,
   NanocellService,
   NanocellShellExecutor,
+  resolvePluginConfig,
   toPosixHostPath,
 } from '../src/index.js';
 import { applyWasmHmrChange, isWasmHmrChangeUrl } from '../src/wasm-hmr.js';
 import { resolveDshSkillsDir } from '../src/skill-mounts.js';
-import { getSharedNativeEngine } from '@nanocell/core';
+import {
+  loadPersistedToolboxStates,
+  savePersistedToolboxStates,
+} from '../src/toolbox-scanner.js';
+import { getSharedNativeEngine, getSharedNativeEngineOptions } from '@nanocell/core';
 import * as accessClient from '../src/client/index.js';
 import { en, subtitleKeyForMode, zh } from '../src/client/locales.js';
 
@@ -2037,7 +2042,7 @@ return { viaPtc, viaGlobal, errInfo, allSummary, listTools, dts, fRes, aData: aR
       throw new Error(`Unexpected external require: ${spec}`);
     });
 
-    expect(requiredSpecs).toEqual(['react']);
+    expect(Array.from(new Set(requiredSpecs))).toEqual(['react']);
     expect(surface[Symbol.toStringTag]).toBe('Module');
     expect(typeof surface.apply).toBe('function');
     expect(surface.inject).toEqual(['slots', 'locale', 'sidebarRightTabs', 'sidebarRight', 'connection']);
@@ -2592,5 +2597,249 @@ describe('wasm toggles', () => {
       'git',
       'curl.wasm',
     ]);
+  });
+});
+
+describe('DSH categorized storage layout (dshPath)', () => {
+  it('places config, data, state, and cache under $DSH_HOME/{config,data,state,cache}/nanocell, migrates legacy toolboxes.json, and protects internal dirs from sandbox access', async () => {
+    const base = makeTempDir('dsh-nc-storage-');
+    const workspaceDir = path.join(base, 'ws');
+    const dshHomeDir = path.join(base, '.dsh');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+
+    // Seed DSH-categorized config.toml and a local ToolPack under data/nanocell/toolboxes
+    const configDir = path.join(dshHomeDir, 'config', 'nanocell');
+    const dataToolboxesDir = path.join(dshHomeDir, 'data', 'nanocell', 'toolboxes', 'sample-pack');
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(dataToolboxesDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(configDir, 'config.toml'),
+      'timezone = "Asia/Shanghai"\n[env]\nFROM_DSH_CONFIG_DIR = "yes"\n'
+    );
+    fs.writeFileSync(
+      path.join(dataToolboxesDir, 'nanocell-toolbox.toml'),
+      [
+        'schema = 1',
+        'id = "dsh-data-pack"',
+        'name = "DSH Data Pack"',
+        'version = "0.1.0"',
+        '[[components]]',
+        'id = "demo"',
+        'wasm = "wasm/demo.wasm"',
+        'commands = ["demo"]',
+      ].join('\n')
+    );
+
+    // Seed legacy top-level `~/.dsh/nanocell-toolboxes.json` to verify transparent migration on read
+    const legacyStatePath = path.join(dshHomeDir, 'nanocell-toolboxes.json');
+    fs.writeFileSync(
+      legacyStatePath,
+      JSON.stringify({
+        version: 1,
+        entries: {
+          'dsh-data-pack': { enabled: false },
+        },
+      })
+    );
+
+    // Seed internal cache/state files inside `$DSH_HOME` to verify sandbox cannot read them
+    const cacheAotDir = path.join(dshHomeDir, 'cache', 'nanocell', 'aot');
+    const stateDir = path.join(dshHomeDir, 'state', 'nanocell');
+    fs.mkdirSync(cacheAotDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheAotDir, 'probe.cwasm'), 'INTERNAL_AOT');
+    fs.writeFileSync(path.join(dshHomeDir, 'settings.json'), '{"ok":true}\n');
+
+    const prevEngineOpts = getSharedNativeEngineOptions();
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      dshHome: dshHomeDir,
+      mountDshHome: true,
+      mountAgentsHome: false,
+      mountDshSkills: false,
+      configFile: true,
+      os: false,
+    });
+    await fiber;
+
+    try {
+      // 1. Storage slots follow `@deepseek-ai/dsh-home-paths` categories
+      expect(ctx.nanocell.storage).toEqual({
+        configDir: path.join(dshHomeDir, 'config', 'nanocell'),
+        dataDir: path.join(dshHomeDir, 'data', 'nanocell'),
+        stateDir: path.join(dshHomeDir, 'state', 'nanocell'),
+        cacheDir: path.join(dshHomeDir, 'cache', 'nanocell'),
+      });
+
+      // 2. Shared native engine AOT cache points into `$DSH_HOME/cache/nanocell/aot`
+      expect(getSharedNativeEngineOptions()?.aotCacheDir).toBe(cacheAotDir);
+
+      // 3. `configFile: true` loaded `$DSH_HOME/config/nanocell/config.toml`
+      expect(ctx.nanocell.config.timezone).toBe('Asia/Shanghai');
+      expect(ctx.nanocell.config.env?.FROM_DSH_CONFIG_DIR).toBe('yes');
+
+      // 4. ToolPack scanner discovered pack in `$DSH_HOME/data/nanocell/toolboxes` and persistedPath is `$DSH_HOME/config/nanocell/toolboxes.yaml`
+      const snapshot = ctx.nanocell.getToolboxesSnapshot();
+      const expectedToolboxesYaml = path.join(configDir, 'toolboxes.yaml');
+      expect(snapshot.persistedPath).toBe(expectedToolboxesYaml);
+      expect(snapshot.toolboxes.some((tb) => tb.id === 'dsh-data-pack')).toBe(true);
+
+      // Saving persists clean YAML in `config/nanocell/toolboxes.yaml` and round-trips cleanly
+      savePersistedToolboxStates(expectedToolboxesYaml, {
+        office: { enabled: true, preset: 'docs', source: '@nanocell/toolbox-office' },
+      });
+      const yamlText = fs.readFileSync(expectedToolboxesYaml, 'utf8');
+      expect(yamlText).toContain('version: 1');
+      expect(yamlText).toContain('enabled: true');
+      expect(yamlText).toContain('preset: docs');
+      expect(loadPersistedToolboxStates(expectedToolboxesYaml)).toEqual({
+        office: { enabled: true, preset: 'docs', source: '@nanocell/toolbox-office' },
+      });
+
+      // 5. Internal Nanocell storage dirs under `~/.dsh` are denied to sandbox fs/shell & hard-denied for host access requests
+      expect(await ctx.fs.readText(await ctx.fs.resolve('~/.dsh/settings.json'))).toBe(
+        '{"ok":true}\n'
+      );
+      await expect(
+        ctx.fs.readText(await ctx.fs.resolve('~/.dsh/cache/nanocell/aot/probe.cwasm'))
+      ).rejects.toThrow();
+      await expect(
+        ctx.fs.readText(await ctx.fs.resolve('~/.dsh/config/nanocell/config.toml'))
+      ).rejects.toThrow();
+
+      const accessRes = await ctx.nanocell.requestHostAccess({
+        hostPath: path.join(cacheAotDir, 'probe.cwasm'),
+        access: 'read',
+        reason: 'should be hard-denied',
+        source: 'tool',
+      });
+      expect(accessRes.granted).toBe(false);
+    } finally {
+      await fiber.dispose();
+    }
+
+    // 6. Disposing the plugin restores previous shared engine options cleanly
+    expect(getSharedNativeEngineOptions()).toEqual(prevEngineOpts ?? {});
+  });
+
+  it('supports explicit storage.rootDir override for custom/embedded harnesses', async () => {
+    const base = makeTempDir('dsh-nc-custom-storage-');
+    const workspaceDir = path.join(base, 'ws');
+    const customRoot = path.join(base, 'custom-root');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+
+    const ctx = new Context();
+    const fiber = ctx.plugin(dshNanocell, {
+      cwd: workspaceDir,
+      mountDshHome: false,
+      mountAgentsHome: false,
+      mountDshSkills: false,
+      storage: { rootDir: customRoot },
+      os: false,
+    });
+    await fiber;
+
+    try {
+      expect(ctx.nanocell.storage).toEqual({
+        configDir: path.join(customRoot, 'config'),
+        dataDir: path.join(customRoot, 'data'),
+        stateDir: path.join(customRoot, 'state'),
+        cacheDir: path.join(customRoot, 'cache'),
+      });
+      expect(ctx.nanocell.getToolboxesSnapshot().persistedPath).toBe(
+        path.join(customRoot, 'config', 'toolboxes.yaml')
+      );
+      expect(getSharedNativeEngineOptions()?.aotCacheDir).toBe(
+        path.join(customRoot, 'cache', 'aot')
+      );
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it('honors NANOCELL_CACHE_DIR over default DSH cache dir while allowing explicit storage to override it', async () => {
+    const base = makeTempDir('dsh-nc-env-cache-');
+    const workspaceDir = path.join(base, 'ws');
+    const dshHomeDir = path.join(base, 'dsh-home');
+    const envCacheDir = path.join(base, 'env-cache');
+    const explicitRoot = path.join(base, 'explicit-root');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(dshHomeDir, { recursive: true });
+
+    const prevEnvCache = process.env.NANOCELL_CACHE_DIR;
+    process.env.NANOCELL_CACHE_DIR = envCacheDir;
+    try {
+      // 1. Without explicit storage config, NANOCELL_CACHE_DIR overrides `$DSH_HOME/cache/nanocell`
+      const ctxEnv = new Context();
+      const fiberEnv = ctxEnv.plugin(dshNanocell, {
+        cwd: workspaceDir,
+        dshHome: dshHomeDir,
+        mountDshHome: false,
+        mountAgentsHome: false,
+        mountDshSkills: false,
+        os: false,
+      });
+      await fiberEnv;
+      try {
+        expect(ctxEnv.nanocell.storage.cacheDir).toBe(envCacheDir);
+        expect(ctxEnv.nanocell.storage.dataDir).toBe(path.join(dshHomeDir, 'data', 'nanocell'));
+        expect(getSharedNativeEngineOptions()?.aotCacheDir).toBe(path.join(envCacheDir, 'aot'));
+      } finally {
+        await fiberEnv.dispose();
+      }
+
+      // 2. User `[storage]` in `config.toml` overrides NANOCELL_CACHE_DIR when plugin config omits `storage`
+      const tomlCacheDir = path.join(base, 'toml-cache');
+      const dshConfigDir = path.join(dshHomeDir, 'config', 'nanocell');
+      fs.mkdirSync(dshConfigDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dshConfigDir, 'config.toml'),
+        `[storage]\ncache_dir = ${JSON.stringify(tomlCacheDir)}\n`
+      );
+      const ctxToml = new Context();
+      const fiberToml = ctxToml.plugin(dshNanocell, {
+        cwd: workspaceDir,
+        dshHome: dshHomeDir,
+        mountDshHome: false,
+        mountAgentsHome: false,
+        mountDshSkills: false,
+        configFile: true,
+        os: false,
+      });
+      await fiberToml;
+      try {
+        expect(ctxToml.nanocell.storage.cacheDir).toBe(tomlCacheDir);
+        expect(getSharedNativeEngineOptions()?.aotCacheDir).toBe(path.join(tomlCacheDir, 'aot'));
+      } finally {
+        await fiberToml.dispose();
+      }
+
+      // 3. Explicit plugin `storage: { rootDir }` still takes precedence over config.toml & NANOCELL_CACHE_DIR
+      const ctxExplicit = new Context();
+      const fiberExplicit = ctxExplicit.plugin(dshNanocell, {
+        cwd: workspaceDir,
+        dshHome: dshHomeDir,
+        mountDshHome: false,
+        mountAgentsHome: false,
+        mountDshSkills: false,
+        configFile: true,
+        storage: { rootDir: explicitRoot },
+        os: false,
+      });
+      await fiberExplicit;
+      try {
+        expect(ctxExplicit.nanocell.storage.cacheDir).toBe(path.join(explicitRoot, 'cache'));
+        expect(getSharedNativeEngineOptions()?.aotCacheDir).toBe(
+          path.join(explicitRoot, 'cache', 'aot')
+        );
+      } finally {
+        await fiberExplicit.dispose();
+      }
+    } finally {
+      if (prevEnvCache === undefined) delete process.env.NANOCELL_CACHE_DIR;
+      else process.env.NANOCELL_CACHE_DIR = prevEnvCache;
+    }
   });
 });

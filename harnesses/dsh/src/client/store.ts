@@ -7,15 +7,19 @@ import {
   NANOCELL_ACCESS_CHANNEL,
   NANOCELL_ACCESS_DECIDE,
   NANOCELL_ACCESS_LIST,
+  NANOCELL_ACCESS_LIST_DIRS,
   NANOCELL_ACCESS_REVOKE,
   NANOCELL_ACCESS_SET_GRANT,
   type AccessDecideResponse,
+  type AccessListDirsResponse,
   type AccessListResponse,
   type AccessRevokeResponse,
   type AccessSandboxMode,
   type AccessSetGrantResponse,
   type AccessibleMountInfo,
+  type HostSubdirEntry,
 } from '../protocol.js';
+import { normalizePathSlashes } from './folder-tree.js';
 
 export interface ClientRpcConnection {
   readonly state: {
@@ -32,10 +36,20 @@ export interface ClientRpcConnection {
   };
 }
 
+export interface SubdirBrowseState {
+  readonly status: 'loading' | 'ready' | 'error';
+  readonly entries: readonly HostSubdirEntry[];
+  readonly truncated: boolean;
+  readonly error?: string;
+  readonly includeHidden?: boolean;
+}
+
 export interface AccessClientState {
   readonly snapshot: AccessGrantSnapshot;
   readonly mounts: readonly AccessibleMountInfo[];
   readonly mode: AccessSandboxMode | undefined;
+  /** Lazily loaded host subdirectories keyed by normalized host directory path. */
+  readonly subdirs: Readonly<Record<string, SubdirBrowseState>>;
   readonly loading: boolean;
   readonly error: string | null;
   readonly busyIds: ReadonlySet<string>;
@@ -77,6 +91,7 @@ export class AccessClientStore {
     snapshot: EMPTY_SNAPSHOT,
     mounts: [],
     mode: undefined,
+    subdirs: {},
     loading: false,
     error: null,
     busyIds: new Set(),
@@ -86,6 +101,7 @@ export class AccessClientStore {
 
   private readonly listeners = new Set<() => void>();
   private readonly seenPendingIds = new Set<string>();
+  private readonly inFlightSubdirs = new Map<string, Promise<readonly HostSubdirEntry[]>>();
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private stopConnSub: (() => void) | undefined;
   private activeSessionId: string | undefined;
@@ -227,7 +243,92 @@ export class AccessClientStore {
     }
   }
 
-  /** Optimistically glide a folder's session grant between `'read'` (RO) and `'write'` (RW). */
+  /**
+   * Lazily fetch direct host subdirectories of `dir` for interactive folder-tree expansion.
+   * Deduplicates concurrent requests and caches results keyed by normalized host path.
+   */
+  async listSubdirs(
+    dir: string,
+    opts: { force?: boolean; includeHidden?: boolean } = {}
+  ): Promise<readonly HostSubdirEntry[]> {
+    if (this.disposed) return [];
+    const key = normalizePathSlashes(dir);
+    const includeHidden = opts.includeHidden === true;
+    const existing = this.state.subdirs[key];
+    if (
+      !opts.force &&
+      existing &&
+      existing.status === 'ready' &&
+      Boolean(existing.includeHidden) === includeHidden
+    ) {
+      return existing.entries;
+    }
+
+    const inFlightKey = `${key}:${includeHidden ? '1' : '0'}`;
+    const inflight = this.inFlightSubdirs.get(inFlightKey);
+    if (inflight) return inflight;
+
+    this.updateSubdirState(key, {
+      status: 'loading',
+      entries: existing?.entries ?? [],
+      truncated: existing?.truncated ?? false,
+      includeHidden,
+    });
+
+    const task = (async (): Promise<readonly HostSubdirEntry[]> => {
+      try {
+        const res = await this.connection.rpc.call<AccessListDirsResponse>(
+          NANOCELL_ACCESS_CHANNEL,
+          NANOCELL_ACCESS_LIST_DIRS,
+          { dir, includeHidden },
+          this.abortController.signal
+        );
+        if (this.disposed) return [];
+        if (!res || !res.ok) {
+          this.updateSubdirState(key, {
+            status: 'error',
+            entries: existing?.entries ?? [],
+            truncated: false,
+            error: res && !res.ok ? res.error.message : 'Failed to list subdirectories',
+            includeHidden,
+          });
+          return existing?.entries ?? [];
+        }
+        const canonicalKey = normalizePathSlashes(res.value.dir);
+        const readyState: SubdirBrowseState = {
+          status: 'ready',
+          entries: res.value.entries,
+          truncated: res.value.truncated,
+          includeHidden,
+        };
+        this.updateSubdirState(key, readyState);
+        if (canonicalKey !== key) {
+          this.updateSubdirState(canonicalKey, readyState);
+        }
+        return res.value.entries;
+      } catch (err) {
+        if (this.disposed || this.abortController.signal.aborted) return [];
+        this.updateSubdirState(key, {
+          status: 'error',
+          entries: existing?.entries ?? [],
+          truncated: false,
+          error: err instanceof Error ? err.message : String(err),
+          includeHidden,
+        });
+        return existing?.entries ?? [];
+      }
+    })();
+
+    const done = task.finally(() => {
+      if (this.inFlightSubdirs.get(inFlightKey) === done) {
+        this.inFlightSubdirs.delete(inFlightKey);
+      }
+    });
+    this.inFlightSubdirs.set(inFlightKey, done);
+    return done;
+  }
+
+  /** Optimistically grant or glide a folder's session grant between `'read'` (RO) and `'write'` (RW). */
   async setGrant(
     sessionId: string,
     grantDir: string,
@@ -237,10 +338,27 @@ export class AccessClientStore {
     const busyKey = `${sessionId}:${grantDir}`;
     const prevSnapshot = this.state.snapshot;
 
-    // Optimistic update for instant sliding-pill response
-    const nextGrants = prevSnapshot.grants.map((g) =>
-      g.sessionId === sessionId && g.grantDir === grantDir ? { ...g, access } : g
-    );
+    // Optimistic update for instant sliding-pill response (updates existing OR inserts new grant)
+    const normGrantDir = normalizePathSlashes(grantDir);
+    let updatedExisting = false;
+    const mappedGrants = prevSnapshot.grants.map((g) => {
+      if (g.sessionId === sessionId && normalizePathSlashes(g.grantDir) === normGrantDir) {
+        updatedExisting = true;
+        return { ...g, access };
+      }
+      return g;
+    });
+    const nextGrants = updatedExisting
+      ? mappedGrants
+      : [
+          ...mappedGrants,
+          {
+            sessionId,
+            grantDir,
+            access,
+            grantedAt: Date.now(),
+          },
+        ];
     this.updateState({
       snapshot: { ...prevSnapshot, grants: nextGrants },
       error: null,
@@ -333,8 +451,18 @@ export class AccessClientStore {
     this.stopConnSub = undefined;
     this.abortController.abort();
     this.inFlightRefresh = undefined;
+    this.inFlightSubdirs.clear();
     this.seenPendingIds.clear();
     this.listeners.clear();
+  }
+
+  private updateSubdirState(key: string, next: SubdirBrowseState): void {
+    this.updateState({
+      subdirs: {
+        ...this.state.subdirs,
+        [key]: next,
+      },
+    });
   }
 
   private detectNewPending(snapshot: AccessGrantSnapshot): string | undefined {

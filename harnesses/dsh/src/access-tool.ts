@@ -65,33 +65,36 @@ export function registerHostAccessTool(ctx: Context): void {
             'Directory listings under /host are browsable without approval, while reading file contents or writing requires user approval in the Access panel. ' +
             'File paths are automatically promoted to their parent directory.',
           parameters: {
-            path: {
-              type: 'string',
-              required: true,
-              description:
-                'Absolute host path (e.g. "/Users/alice/docs/spec.md") or sandbox /host/... path to request access for.',
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+                description:
+                  'Absolute host path (e.g. "/Users/alice/docs/spec.md") or sandbox /host/... path to request access for.',
+              },
+              access: {
+                type: 'string',
+                enum: ['read', 'write'],
+                description:
+                  '"read" to read files under the directory, or "write" to read and modify files under the directory.',
+              },
+              reason: {
+                type: 'string',
+                description:
+                  'Short, clear explanation shown to the user describing why this host access is needed.',
+              },
             },
-            access: {
-              type: 'string',
-              required: true,
-              enum: ['read', 'write'],
-              description:
-                '"read" to read files under the directory, or "write" to read and modify files under the directory.',
-            },
-            reason: {
-              type: 'string',
-              required: true,
-              description:
-                'Short, clear explanation shown to the user describing why this host access is needed.',
-            },
+            required: ['path', 'access', 'reason'],
           },
           output: {
             schema: {
               type: 'object',
               additionalProperties: false,
               properties: {
-                content: { type: 'string', required: true },
+                content: { type: 'string' },
               },
+              required: ['content'],
             },
             render: (_args: unknown, value: { content: string }) => [
               { type: 'text' as const, text: value.content },
@@ -106,7 +109,7 @@ export function registerHostAccessTool(ctx: Context): void {
             const sessionId = exec?.agent?.session?.id
               ? String(exec.agent.session.id)
               : undefined;
-            const policy = svc.resolveExecutionPolicy();
+            const policy = svc.resolvePolicyForSession(sessionId);
 
             const res = await svc.requestHostAccess({
               hostPath,

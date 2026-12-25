@@ -2397,3 +2397,318 @@ fn c_abi_v4_os_control_disabled_native_and_live_wasm_os() {
         nanocell_runtime_destroy(rt);
     }
 }
+
+#[test]
+fn concurrent_handler_swap_never_deactivates_active_gate() {
+    use crate::callback::{CallbackGate, install_gated_handler};
+
+    // 1. Direct stress test of `install_gated_handler` under heavy multi-threaded contention.
+    let gate_slot: Arc<Mutex<Option<Arc<CallbackGate>>>> = Arc::new(Mutex::new(None));
+    let active_handler: Arc<Mutex<Option<Arc<CallbackGate>>>> = Arc::new(Mutex::new(None));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        let gate_slot = Arc::clone(&gate_slot);
+        let active_handler = Arc::clone(&active_handler);
+        let barrier = Arc::clone(&barrier);
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..100 {
+                let new_gate = Arc::new(CallbackGate::new());
+                let gate_for_handler = Arc::clone(&new_gate);
+                install_gated_handler(
+                    &gate_slot,
+                    Some(new_gate),
+                    Some(gate_for_handler),
+                    |h| {
+                        // Yield to widen any race window if locking were broken.
+                        std::thread::yield_now();
+                        *active_handler.lock().unwrap() = h;
+                    },
+                );
+            }
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+
+    let final_active = active_handler.lock().unwrap().clone().expect("active handler installed");
+    assert!(
+        final_active.try_enter().is_some(),
+        "currently installed handler's CallbackGate must never be deactivated by a racing swap"
+    );
+
+    // 2. End-to-end concurrent `nanocell_session_ptc_set_handler` swaps on a live session.
+    unsafe {
+        let mut err = NanocellBuffer::empty();
+        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+        assert!(!rt.is_null());
+        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!sess.is_null());
+
+        let ptc_req = br#"{
+            "mode": "replace",
+            "tools": [{ "namespace": "kb", "name": "json_echo", "description": "echo" }]
+        }"#;
+        assert_eq!(
+            nanocell_session_ptc_set_tools(sess, ptc_req.as_ptr(), ptc_req.len(), &mut err),
+            NANOCELL_OK
+        );
+
+        let sess_addr = sess as usize;
+        let b2 = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let b2 = Arc::clone(&b2);
+            handles.push(std::thread::spawn(move || {
+                b2.wait();
+                let s = sess_addr as *const NanocellSessionHandle;
+                for _ in 0..50 {
+                    assert_eq!(
+                        nanocell_session_ptc_set_handler(s, Some(test_ptc_cb), std::ptr::null_mut()),
+                        NANOCELL_OK
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // The winning installed PTC handler must still be active and callable.
+        let exec_req = br#"{"code":"return await ptc.kb.json_echo({});","runtime":"ts"}"#;
+        let mut out = NanocellExecOutput::empty();
+        assert_eq!(
+            nanocell_session_exec(
+                rt,
+                sess,
+                exec_req.as_ptr(),
+                exec_req.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+                &mut out,
+                &mut err
+            ),
+            NANOCELL_OK
+        );
+        let meta = parse_buf_json(std::mem::replace(&mut out.meta_json, NanocellBuffer::empty()));
+        assert_eq!(meta["exitCode"], 0);
+        let value: serde_json::Value =
+            serde_json::from_str(meta["valueJson"].as_str().unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({ "ok": true, "data": { "sum": 42 } }));
+        nanocell_exec_output_free(out);
+
+        nanocell_session_destroy(sess);
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn deactivate_on_drop_drains_callback_gate_on_panic_unwind() {
+    use crate::callback::{CallbackGate, DeactivateOnDrop};
+
+    let gate = Arc::new(CallbackGate::new());
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let finished = Arc::new(AtomicBool::new(false));
+
+    let gate_bg = Arc::clone(&gate);
+    let entered_bg = Arc::clone(&entered);
+    let finished_bg = Arc::clone(&finished);
+    let bg = std::thread::spawn(move || {
+        let _enter = gate_bg.try_enter().expect("gate active before unwind");
+        entered_bg.wait();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        finished_bg.store(true, Ordering::SeqCst);
+    });
+
+    let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = DeactivateOnDrop(Arc::clone(&gate));
+        entered.wait();
+        panic!("simulated panic inside block_on");
+    }));
+
+    assert!(unwind_res.is_err(), "panic should be caught");
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "DeactivateOnDrop must block during unwind until in-flight callback exits"
+    );
+    assert!(
+        gate.try_enter().is_none(),
+        "CallbackGate must reject new entries after DeactivateOnDrop unwind"
+    );
+    assert!(
+        gate.cancel_flag().load(Ordering::Acquire),
+        "CallbackGate cancel flag must be set after DeactivateOnDrop unwind"
+    );
+    bg.join().unwrap();
+}
+
+#[test]
+fn session_drop_drains_gate_even_when_mutex_poisoned() {
+    use crate::callback::CallbackGate;
+
+    unsafe {
+        let mut err = NanocellBuffer::empty();
+        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+        assert!(!rt.is_null());
+        let sess = nanocell_session_create(rt, std::ptr::null(), 0, &mut err);
+        assert!(!sess.is_null());
+
+        let gate = Arc::new(CallbackGate::new());
+        let sess_addr = sess as usize;
+        let gate_for_poison = Arc::clone(&gate);
+
+        // Poison `sess.ptc_gate` while installing a live gate inside it.
+        let poison_res = std::thread::spawn(move || {
+            let s = &*(sess_addr as *const NanocellSessionHandle);
+            let mut slot = s.ptc_gate.lock().unwrap();
+            *slot = Some(gate_for_poison);
+            panic!("intentional mutex poison");
+        })
+        .join();
+        assert!(poison_res.is_err());
+        assert!((&*sess).ptc_gate.is_poisoned());
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let finished = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(&gate);
+        let entered_bg = Arc::clone(&entered);
+        let finished_bg = Arc::clone(&finished);
+        let bg = std::thread::spawn(move || {
+            let _enter = gate_bg.try_enter().expect("gate active before destroy");
+            entered_bg.wait();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            finished_bg.store(true, Ordering::SeqCst);
+        });
+
+        entered.wait();
+        nanocell_session_destroy(sess);
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "Drop for NanocellSessionHandle must drain active gate even if slot mutex was poisoned"
+        );
+        assert!(gate.try_enter().is_none());
+
+        bg.join().unwrap();
+        nanocell_runtime_destroy(rt);
+    }
+}
+
+#[test]
+fn borrowed_dto_serialization_matches_exact_json_schema() {
+    use crate::callback::{serialize_cli_callback_req, serialize_ptc_callback_meta};
+    use crate::runtime::serialize_aot_stats;
+
+    // 1. PTC callback metadata DTO
+    let ptc_req = nanocell_core::PtcToolRequest {
+        tool: "kb.search".to_string(),
+        namespace: "kb".to_string(),
+        name: "search".to_string(),
+        args: serde_json::json!({ "q": "nanocell", "limit": 5 }),
+        binary_input: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+        cwd: "/work".to_string(),
+        cancel_token: nanocell_core::CancelToken::new(),
+    };
+    let ptc_json = serialize_ptc_callback_meta(&ptc_req).expect("serialize PTC meta");
+    let ptc_val: serde_json::Value = serde_json::from_str(&ptc_json).unwrap();
+    assert_eq!(
+        ptc_val,
+        serde_json::json!({
+            "tool": "kb.search",
+            "namespace": "kb",
+            "name": "search",
+            "args": { "q": "nanocell", "limit": 5 },
+            "cwd": "/work"
+        })
+    );
+
+    // 2. CLI callback request DTO (populated env & empty env)
+    let cli_req = nanocell_core::HostCommandRequest {
+        command: "my-cli".to_string(),
+        args: vec!["--flag".to_string(), "value".to_string()],
+        env: vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("FOO".to_string(), "bar".to_string()),
+        ],
+        cwd: "/workspace".to_string(),
+        stdin: b"ignored-in-json".to_vec(),
+    };
+    let cli_json = serialize_cli_callback_req(&cli_req).expect("serialize CLI req");
+    let cli_val: serde_json::Value = serde_json::from_str(&cli_json).unwrap();
+    assert_eq!(
+        cli_val,
+        serde_json::json!({
+            "command": "my-cli",
+            "args": ["--flag", "value"],
+            "env": { "PATH": "/usr/bin", "FOO": "bar" },
+            "cwd": "/workspace"
+        })
+    );
+
+    let cli_empty_env = nanocell_core::HostCommandRequest {
+        command: "noop".to_string(),
+        args: Vec::new(),
+        env: Vec::new(),
+        cwd: "/".to_string(),
+        stdin: Vec::new(),
+    };
+    let cli_empty_val: serde_json::Value =
+        serde_json::from_str(&serialize_cli_callback_req(&cli_empty_env).unwrap()).unwrap();
+    assert_eq!(
+        cli_empty_val,
+        serde_json::json!({
+            "command": "noop",
+            "args": [],
+            "env": {},
+            "cwd": "/"
+        })
+    );
+
+    // 3. AOT load stats DTO (both compileMs = Some and compileMs = None)
+    let stats_compiled = nanocell_core::AotLoadStats {
+        name: "rg.wasm".to_string(),
+        wasm_bytes: 1024,
+        cwasm_bytes: 2048,
+        cache_hit: false,
+        compile_ms: Some(12.5),
+        load_ms: 1.25,
+    };
+    let compiled_val = parse_buf_json(serialize_aot_stats(&stats_compiled).unwrap());
+    assert_eq!(
+        compiled_val,
+        serde_json::json!({
+            "name": "rg.wasm",
+            "wasmBytes": 1024,
+            "cwasmBytes": 2048,
+            "cacheHit": false,
+            "compileMs": 12.5,
+            "loadMs": 1.25
+        })
+    );
+
+    let stats_cached = nanocell_core::AotLoadStats {
+        name: "brush.wasm".to_string(),
+        wasm_bytes: 4096,
+        cwasm_bytes: 8192,
+        cache_hit: true,
+        compile_ms: None,
+        load_ms: 0.5,
+    };
+    let cached_val = parse_buf_json(serialize_aot_stats(&stats_cached).unwrap());
+    assert_eq!(
+        cached_val,
+        serde_json::json!({
+            "name": "brush.wasm",
+            "wasmBytes": 4096,
+            "cwasmBytes": 8192,
+            "cacheHit": true,
+            "compileMs": null,
+            "loadMs": 0.5
+        })
+    );
+}

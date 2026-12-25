@@ -420,6 +420,334 @@ struct IndexedDoc<'a> {
     len: f64,
 }
 
+#[derive(Debug, Clone)]
+struct PreIndexedDoc {
+    doc_idx: usize,
+    tf: HashMap<String, f64>,
+    len: f64,
+    catalog_key: String,
+    catalog_key_lower: String,
+    schema_lower: String,
+    call_lower: String,
+}
+
+/// Immutable pre-tokenized Okapi BM25 inverted index built once per [`PtcRenderedCatalog`],
+/// avoiding O(N * L) schema traversal & tokenization on every `ptc.search()` call.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PtcBm25Index {
+    docs: Vec<PreIndexedDoc>,
+    /// Global inverted index: term -> `[(doc_idx, weighted_tf)]`.
+    postings: HashMap<String, Vec<(usize, f64)>>,
+    total_len: f64,
+}
+
+impl PtcBm25Index {
+    pub(crate) fn build(specs: &[PtcToolSpec]) -> Self {
+        let mut docs = Vec::with_capacity(specs.len());
+        let mut postings: HashMap<String, Vec<(usize, f64)>> = HashMap::new();
+        let mut total_len = 0.0f64;
+
+        for (doc_idx, spec) in specs.iter().enumerate() {
+            let mut tf: HashMap<String, f64> = HashMap::new();
+            let mut doc_len = 0.0f64;
+
+            let mut add_tokens = |tokens: Vec<String>, weight: f64| {
+                for tok in tokens {
+                    *tf.entry(tok).or_insert(0.0) += weight;
+                    doc_len += weight;
+                }
+            };
+
+            let prefixed = spec.schema_name();
+            let prefixed_tokens = tokenize_for_bm25(&prefixed);
+            add_tokens(prefixed_tokens.clone(), WEIGHT_NAME);
+            let raw_prefixed = format!("{} {}", spec.effective_namespace(), spec.name);
+            let raw_tokens = tokenize_for_bm25(&raw_prefixed);
+            if raw_tokens != prefixed_tokens {
+                add_tokens(raw_tokens, WEIGHT_NAME * 0.5);
+            }
+
+            if !spec.description.is_empty() {
+                add_tokens(tokenize_for_bm25(&spec.description), WEIGHT_DESCRIPTION);
+            }
+            if let Some(ns_desc) = spec.namespace_description.as_deref()
+                && !ns_desc.is_empty()
+            {
+                add_tokens(tokenize_for_bm25(ns_desc), WEIGHT_DESCRIPTION * 0.75);
+            }
+
+            let mut param_text = String::new();
+            collect_schema_text(&spec.parameters_schema, &mut param_text, 0);
+            if !param_text.is_empty() {
+                add_tokens(tokenize_for_bm25(&param_text), WEIGHT_PARAMS);
+            }
+
+            for (term, &weight) in &tf {
+                postings
+                    .entry(term.clone())
+                    .or_default()
+                    .push((doc_idx, weight));
+            }
+            total_len += doc_len;
+
+            let catalog_key = spec.catalog_key();
+            let catalog_key_lower = catalog_key.to_ascii_lowercase();
+            let schema_lower = prefixed.to_ascii_lowercase();
+            let call_lower = ptc_call_expr(spec).to_ascii_lowercase();
+            docs.push(PreIndexedDoc {
+                doc_idx,
+                tf,
+                len: doc_len.max(1.0),
+                catalog_key,
+                catalog_key_lower,
+                schema_lower,
+                call_lower,
+            });
+        }
+
+        Self {
+            docs,
+            postings,
+            total_len,
+        }
+    }
+
+    pub(crate) fn search_with_total(
+        &self,
+        specs: &[PtcToolSpec],
+        ns_tool_indices: &std::collections::BTreeMap<String, Vec<usize>>,
+        namespace_aliases: &std::collections::BTreeMap<String, String>,
+        query: &str,
+        opts: &PtcSearchOptions,
+    ) -> (Vec<PtcSearchMatch>, usize) {
+        let limit = opts.limit.clamp(1, MAX_PTC_SEARCH_LIMIT);
+        let ns_filter = opts
+            .namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let unfiltered_all = ns_filter.is_none() && opts.include_preset;
+        let candidate_indices: Option<Vec<usize>> = if unfiltered_all {
+            None
+        } else if let Some(filter) = ns_filter {
+            let resolved_ns = if ns_tool_indices.contains_key(filter) {
+                Some(filter)
+            } else {
+                namespace_aliases.get(filter).map(String::as_str)
+            };
+            let Some(ns_key) = resolved_ns else {
+                return (Vec::new(), 0);
+            };
+            let list = ns_tool_indices
+                .get(ns_key)
+                .map(|v| {
+                    v.iter()
+                        .copied()
+                        .filter(|&i| opts.include_preset || !specs[i].preset)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if list.is_empty() {
+                return (Vec::new(), 0);
+            }
+            Some(list)
+        } else {
+            let list: Vec<usize> = specs
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| opts.include_preset || !s.preset)
+                .map(|(i, _)| i)
+                .collect();
+            if list.is_empty() {
+                return (Vec::new(), 0);
+            }
+            Some(list)
+        };
+
+        let n_docs = match &candidate_indices {
+            None => self.docs.len(),
+            Some(list) => list.len(),
+        };
+        if n_docs == 0 {
+            return (Vec::new(), 0);
+        }
+
+        let query_tokens = tokenize_for_bm25(query);
+        if query_tokens.is_empty() {
+            let hits = match &candidate_indices {
+                None => specs
+                    .iter()
+                    .take(limit)
+                    .map(|spec| to_search_match(spec, 0.0))
+                    .collect(),
+                Some(list) => list
+                    .iter()
+                    .take(limit)
+                    .map(|&i| to_search_match(&specs[i], 0.0))
+                    .collect(),
+            };
+            return (hits, n_docs);
+        }
+
+        let mut query_tf: HashMap<String, f64> = HashMap::new();
+        for qt in query_tokens {
+            *query_tf.entry(qt).or_insert(0.0) += 1.0;
+        }
+        let query_terms: Vec<(String, f64)> = query_tf.into_iter().collect();
+        let query_lower = query.trim().to_ascii_lowercase();
+
+        let n = n_docs as f64;
+        let avg_dl = match &candidate_indices {
+            None => (self.total_len / n).max(1.0),
+            Some(list) => {
+                let sum: f64 = list.iter().map(|&i| self.docs[i].len).sum();
+                (sum / n).max(1.0)
+            }
+        };
+
+        let mut scored: Vec<(f64, usize)> = Vec::new();
+        let mut exact_hit_docs: HashSet<usize> = HashSet::new();
+
+        if unfiltered_all {
+            // Fast inverted-index path: O(Q + sum |postings(t)|) instead of scanning all N docs.
+            let mut acc_scores: HashMap<usize, f64> = HashMap::new();
+            for (term, q_weight) in &query_terms {
+                let Some(list) = self.postings.get(term) else {
+                    continue;
+                };
+                let doc_freq = list.len() as f64;
+                let idf = (1.0 + (n - doc_freq + 0.5) / (doc_freq + 0.5)).ln();
+                for &(doc_idx, tf_val) in list {
+                    let doc_len = self.docs[doc_idx].len;
+                    let norm = 1.0 - BM25_B + BM25_B * (doc_len / avg_dl);
+                    let numer = tf_val * (BM25_K1 + 1.0);
+                    let denom = tf_val + BM25_K1 * norm;
+                    *acc_scores.entry(doc_idx).or_insert(0.0) += q_weight * idf * (numer / denom);
+                }
+            }
+            for (doc_idx, mut score) in acc_scores {
+                if score > 0.0 {
+                    exact_hit_docs.insert(doc_idx);
+                    let doc = &self.docs[doc_idx];
+                    if doc.schema_lower == query_lower
+                        || doc.call_lower == query_lower
+                        || doc.catalog_key_lower == query_lower
+                    {
+                        score += 5.0;
+                    }
+                    scored.push((score, doc_idx));
+                }
+            }
+            // Substring fallback only for docs with zero exact-token matches when query is short.
+            if query_terms.len() <= 8 {
+                let long_terms: Vec<&str> = query_terms
+                    .iter()
+                    .map(|(t, _)| t.as_str())
+                    .filter(|t| t.len() >= 3)
+                    .collect();
+                if !long_terms.is_empty() {
+                    for doc in &self.docs {
+                        if exact_hit_docs.contains(&doc.doc_idx) {
+                            continue;
+                        }
+                        let mut matched = 0usize;
+                        for &term in &long_terms {
+                            if doc.tf.keys().any(|k| k.contains(term)) {
+                                matched += 1;
+                            }
+                        }
+                        if matched > 0 {
+                            let mut score = 0.25 * (matched as f64);
+                            if doc.schema_lower == query_lower
+                                || doc.call_lower == query_lower
+                                || doc.catalog_key_lower == query_lower
+                            {
+                                score += 5.0;
+                            }
+                            scored.push((score, doc.doc_idx));
+                        }
+                    }
+                }
+            }
+        } else {
+            let list = candidate_indices.as_ref().expect("filtered candidate list");
+            let mut df: HashMap<&str, usize> = HashMap::with_capacity(query_terms.len());
+            for (term, _) in &query_terms {
+                let count = list
+                    .iter()
+                    .filter(|&&i| self.docs[i].tf.contains_key(term.as_str()))
+                    .count();
+                if count > 0 {
+                    df.insert(term.as_str(), count);
+                }
+            }
+            let long_terms: Vec<&str> = if query_terms.len() <= 8 {
+                query_terms
+                    .iter()
+                    .map(|(t, _)| t.as_str())
+                    .filter(|t| t.len() >= 3)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for &doc_idx in list {
+                let doc = &self.docs[doc_idx];
+                let mut score = 0.0f64;
+                let norm = 1.0 - BM25_B + BM25_B * (doc.len / avg_dl);
+                for (term, q_weight) in &query_terms {
+                    let Some(&tf_val) = doc.tf.get(term.as_str()) else {
+                        continue;
+                    };
+                    let doc_freq = *df.get(term.as_str()).unwrap_or(&0) as f64;
+                    let idf = (1.0 + (n - doc_freq + 0.5) / (doc_freq + 0.5)).ln();
+                    let numer = tf_val * (BM25_K1 + 1.0);
+                    let denom = tf_val + BM25_K1 * norm;
+                    score += q_weight * idf * (numer / denom);
+                }
+                if score == 0.0 && !long_terms.is_empty() {
+                    let mut matched = 0usize;
+                    for &term in &long_terms {
+                        if doc.tf.keys().any(|k| k.contains(term)) {
+                            matched += 1;
+                        }
+                    }
+                    if matched > 0 {
+                        score = 0.25 * (matched as f64);
+                    }
+                }
+                if score > 0.0 {
+                    if doc.schema_lower == query_lower
+                        || doc.call_lower == query_lower
+                        || doc.catalog_key_lower == query_lower
+                    {
+                        score += 5.0;
+                    }
+                    scored.push((score, doc_idx));
+                }
+            }
+        }
+
+        let total_matches = scored.len();
+        let cmp = |(sa, ia): &(f64, usize), (sb, ib): &(f64, usize)| {
+            sb.partial_cmp(sa)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| self.docs[*ia].catalog_key.cmp(&self.docs[*ib].catalog_key))
+        };
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit, cmp);
+            scored.truncate(limit);
+        }
+        scored.sort_by(cmp);
+
+        let hits = scored
+            .into_iter()
+            .map(|(score, doc_idx)| to_search_match(&specs[doc_idx], score))
+            .collect();
+        (hits, total_matches)
+    }
+}
+
 /// Search registered PTC tools using field-weighted Okapi BM25 over `<namespace>__<name>`,
 /// descriptions, namespace descriptions, and parameter schemas. Returns `(top_hits, total_matches)`.
 pub fn search_ptc_tools_with_total(
@@ -527,7 +855,7 @@ pub fn search_ptc_tools_with_total(
     let query_terms: Vec<(String, f64)> = query_tf.into_iter().collect();
 
     let query_lower = query.trim().to_ascii_lowercase();
-    let mut scored: Vec<(f64, &PtcToolSpec)> = Vec::new();
+    let mut scored: Vec<(f64, String, &PtcToolSpec)> = Vec::new();
 
     for doc in &docs {
         let mut score = 0.0f64;
@@ -547,12 +875,7 @@ pub fn search_ptc_tools_with_total(
         if score == 0.0 && query_terms.len() <= 8 {
             let mut matched_terms = HashSet::new();
             for (term, _) in &query_terms {
-                if term.len() >= 3
-                    && doc
-                        .tf
-                        .keys()
-                        .any(|k| k.starts_with(term.as_str()) || k.contains(term.as_str()))
-                {
+                if term.len() >= 3 && doc.tf.keys().any(|k| k.contains(term.as_str())) {
                     matched_terms.insert(term.as_str());
                 }
             }
@@ -562,29 +885,35 @@ pub fn search_ptc_tools_with_total(
         }
 
         if score > 0.0 {
+            let cat_key = doc.spec.catalog_key();
             let schema_lower = doc.spec.schema_name().to_ascii_lowercase();
             let call_lower = ptc_call_expr(doc.spec).to_ascii_lowercase();
             if schema_lower == query_lower
                 || call_lower == query_lower
-                || doc.spec.catalog_key().to_ascii_lowercase() == query_lower
+                || cat_key.to_ascii_lowercase() == query_lower
             {
                 score += 5.0;
             }
-            scored.push((score, doc.spec));
+            scored.push((score, cat_key, doc.spec));
         }
     }
 
-    scored.sort_by(|(sa, a), (sb, b)| {
+    let total_matches = scored.len();
+    let cmp = |(sa, ka, _): &(f64, String, &PtcToolSpec),
+               (sb, kb, _): &(f64, String, &PtcToolSpec)| {
         sb.partial_cmp(sa)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| a.catalog_key().cmp(&b.catalog_key()))
-    });
+            .then_with(|| ka.cmp(kb))
+    };
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_by(cmp);
 
-    let total_matches = scored.len();
     let hits = scored
         .into_iter()
-        .take(limit)
-        .map(|(score, spec)| to_search_match(spec, score))
+        .map(|(score, _, spec)| to_search_match(spec, score))
         .collect();
     (hits, total_matches)
 }
@@ -729,22 +1058,35 @@ pub fn render_ptc_search_results(
     opts: &PtcSearchOptions,
     format: &str,
 ) -> String {
-    let (hits, total_matches) = search_ptc_tools_with_total(specs, query, opts);
+    let (hits, total_matches) = match catalog {
+        Some(cat) => cat.search_with_total(query, opts),
+        None => search_ptc_tools_with_total(specs, query, opts),
+    };
     let fmt = format.trim().to_ascii_lowercase();
     let is_ts = matches!(fmt.as_str(), "ts" | "js" | "typescript" | "javascript");
     let is_py = matches!(fmt.as_str(), "py" | "python");
 
     if hits.is_empty() {
-        let mut namespaces: Vec<String> = specs
-            .iter()
-            .map(|s| s.effective_namespace().to_string())
-            .collect();
-        namespaces.sort();
-        namespaces.dedup();
-        let avail = if namespaces.is_empty() {
-            "(none)".to_string()
+        let avail = if let Some(cat) = catalog {
+            if cat.namespaces.is_empty() {
+                "(none)".to_string()
+            } else {
+                let mut sorted = cat.namespaces.clone();
+                sorted.sort();
+                sorted.join(", ")
+            }
         } else {
-            namespaces.join(", ")
+            let mut namespaces: Vec<String> = specs
+                .iter()
+                .map(|s| s.effective_namespace().to_string())
+                .collect();
+            namespaces.sort();
+            namespaces.dedup();
+            if namespaces.is_empty() {
+                "(none)".to_string()
+            } else {
+                namespaces.join(", ")
+            }
         };
         return if is_ts {
             format!("// No PTC tools matched \"{query}\". Available namespaces: {avail}\n")
@@ -802,7 +1144,6 @@ pub fn render_ptc_search_results(
             hits.len()
         ));
         for hit in &hits {
-            out.push_str(&format!("# call: await {}(...)\n", hit.ptc_call));
             if let Some(doc) = cat_ref.and_then(|c| c.py_tool_doc.get(&hit.catalog_key)) {
                 out.push_str(doc.trim_end());
                 out.push('\n');
@@ -819,10 +1160,11 @@ pub fn render_ptc_search_results(
         "Found {} matching tool(s) for \"{query}\"{trunc_note}:\n",
         total_matches
     ));
-    let spec_by_key: HashMap<String, &PtcToolSpec> = specs
-        .iter()
-        .map(|s| (s.catalog_key(), s))
-        .collect();
+    let spec_by_key: Option<HashMap<String, &PtcToolSpec>> = if catalog.is_some() {
+        None
+    } else {
+        Some(specs.iter().map(|s| (s.catalog_key(), s)).collect())
+    };
     for (idx, hit) in hits.iter().enumerate() {
         let sig = format_compact_param_sig(&hit.input_schema);
         out.push_str(&format!("\n{}. {}({})\n", idx + 1, hit.ptc_call, sig));
@@ -849,10 +1191,16 @@ pub fn render_ptc_search_results(
                 out.push('\n');
             }
         }
-        if spec_by_key
-            .get(&hit.catalog_key)
-            .is_some_and(|s| s.returns_binary)
-        {
+        let returns_binary = if let Some(cat) = catalog {
+            cat.resolve_spec(&hit.catalog_key)
+                .is_some_and(|s| s.returns_binary)
+        } else {
+            spec_by_key
+                .as_ref()
+                .and_then(|m| m.get(&hit.catalog_key))
+                .is_some_and(|s| s.returns_binary)
+        };
+        if returns_binary {
             out.push_str("   -> binary bytes\n");
         }
     }
@@ -985,5 +1333,86 @@ mod tests {
         assert!(keys.contains(&"name"));
         assert!(keys.contains(&"description"));
         assert!(keys.contains(&"input_schema"));
+    }
+
+    #[test]
+    fn cached_bm25_index_matches_uncached_search_exact_parity() {
+        let specs = vec![
+            mk_spec(
+                None,
+                "requestMount",
+                "Request host directory mount into sandbox",
+                true,
+                serde_json::json!({ "hostDir": { "type": "string" } }),
+            ),
+            mk_spec(
+                Some("pdf"),
+                "merge",
+                "Merge multiple PDF documents into one file",
+                false,
+                serde_json::json!({ "inputs": { "type": "array" }, "output": { "type": "string" } }),
+            ),
+            mk_spec(
+                Some("pdf"),
+                "watermark",
+                "Add watermark text with transparency to PDF pages",
+                false,
+                serde_json::json!({ "opacity": { "type": "number" } }),
+            ),
+            mk_spec(
+                Some("brave-search"),
+                "web_query",
+                "Run web search query and return snippets",
+                false,
+                serde_json::json!({ "q": { "type": "string" } }),
+            ),
+        ];
+        let catalog = super::super::PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
+
+        let cases = [
+            ("merge pdf", PtcSearchOptions::default()),
+            ("transparency opacity", PtcSearchOptions::default()),
+            ("mount hostDir", PtcSearchOptions::default()),
+            (
+                "mount hostDir",
+                PtcSearchOptions {
+                    include_preset: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "watermark",
+                PtcSearchOptions {
+                    namespace: Some("pdf".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "search",
+                PtcSearchOptions {
+                    namespace: Some("brave_search".to_string()),
+                    ..Default::default()
+                },
+            ),
+            ("wate", PtcSearchOptions::default()), // substring fallback
+            ("pdf.merge", PtcSearchOptions::default()), // exact call boost
+            ("", PtcSearchOptions { limit: 2, ..Default::default() }),
+        ];
+
+        for (query, opts) in cases {
+            let (uncached_hits, uncached_total) = search_ptc_tools_with_total(&specs, query, &opts);
+            let (cached_hits, cached_total) = catalog.search_with_total(query, &opts);
+            assert_eq!(cached_total, uncached_total, "total mismatch for query={query:?}");
+            assert_eq!(cached_hits.len(), uncached_hits.len(), "len mismatch for query={query:?}");
+            for (c, u) in cached_hits.iter().zip(uncached_hits.iter()) {
+                assert_eq!(c.catalog_key, u.catalog_key, "order mismatch for query={query:?}");
+                assert!(
+                    (c.score - u.score).abs() < 1e-9,
+                    "score mismatch for query={query:?}: {} vs {}",
+                    c.score,
+                    u.score
+                );
+            }
+        }
     }
 }

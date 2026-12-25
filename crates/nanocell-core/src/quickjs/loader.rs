@@ -8,9 +8,8 @@ use rquickjs::module::Declared;
 use rquickjs::{Ctx, Error as QjsError, Function, Module, Object, Value, WriteOptions};
 
 use super::module::{
-    ModuleResolveError, ResolvedJsModule, VIRTUAL_PTC_MODULE, extract_cjs_named_exports,
-    is_typescript_path, read_resolved_module_source, resolve_js_module, source_uses_esm_syntax,
-    strip_typescript_oxc,
+    ModuleResolveError, PreparedModule, ResolvedJsModule, VIRTUAL_PTC_MODULE,
+    analyze_and_prepare_module, read_resolved_module_source, resolve_js_module,
 };
 use crate::in_process::InProcessVfsOps;
 use crate::ptc::is_valid_js_property_name;
@@ -24,6 +23,9 @@ pub(super) struct VfsModuleResolver {
     pub(super) vfs: Arc<dyn InProcessVfsOps>,
     pub(super) cwd: Arc<Mutex<String>>,
     pub(super) env: Arc<BTreeMap<String, String>>,
+    /// One-shot handoff cache transferring already-read module source directly to `VfsModuleLoader`
+    /// so every ESM `import` reads the file from VFS once instead of twice.
+    pub(super) resolved_source_handoff: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Resolver for VfsModuleResolver {
@@ -41,7 +43,12 @@ impl Resolver for VfsModuleResolver {
             .unwrap_or_else(|_| "/".to_string());
         match resolve_js_module(self.vfs.as_ref(), &cur_cwd, base, name, &self.env, true) {
             Ok(ResolvedJsModule::VirtualPtc) => Ok(VIRTUAL_PTC_MODULE.to_string()),
-            Ok(ResolvedJsModule::File { path, .. }) => Ok(path),
+            Ok(ResolvedJsModule::File { path, source }) => {
+                if let Ok(mut handoff) = self.resolved_source_handoff.lock() {
+                    handoff.insert(path.clone(), source);
+                }
+                Ok(path)
+            }
             Err(ModuleResolveError::PermissionDenied(err)) => Err(throw_vfs_error(ctx, err)),
             Err(ModuleResolveError::NotFound(spec)) => Err(QjsError::new_resolving_message(
                 base,
@@ -102,6 +109,7 @@ pub(super) fn declare_esm_module_cached<'js>(
 pub(super) struct VfsModuleLoader {
     pub(super) vfs: Arc<dyn InProcessVfsOps>,
     pub(super) ptc_export_names: Arc<Vec<String>>,
+    pub(super) resolved_source_handoff: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Loader for VfsModuleLoader {
@@ -113,10 +121,10 @@ impl Loader for VfsModuleLoader {
     ) -> rquickjs::Result<Module<'js, Declared>> {
         if name == VIRTUAL_PTC_MODULE {
             let mut src = String::from(
-                "const _p = globalThis.ptc;\nexport default _p;\nexport const all = _p.all;\nexport const list = _p.list;\nexport const call = _p.call;\n",
+                "const _p = globalThis.ptc;\nexport default _p;\nexport const all = _p.all;\nexport const list = _p.list;\nexport const search = _p.search;\nexport const call = _p.call;\n",
             );
             for ident in self.ptc_export_names.iter() {
-                if !matches!(ident.as_str(), "default" | "all" | "list" | "call")
+                if !matches!(ident.as_str(), "default" | "all" | "list" | "search" | "call")
                     && is_valid_js_property_name(ident)
                 {
                     src.push_str(&format!("export const {ident} = _p.{ident};\n"));
@@ -125,63 +133,69 @@ impl Loader for VfsModuleLoader {
             return Module::declare(ctx.clone(), name, src);
         }
 
-        let source = match read_resolved_module_source(self.vfs.as_ref(), name) {
-            Ok(s) => s,
-            Err(ModuleResolveError::PermissionDenied(err)) => return Err(throw_vfs_error(ctx, err)),
-            Err(ModuleResolveError::NotFound(spec)) => {
-                return Err(QjsError::new_loading_message(
-                    name,
-                    format!("Cannot find module '{spec}'"),
-                ));
-            }
+        let handed_off = self
+            .resolved_source_handoff
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(name));
+        let source = match handed_off {
+            Some(s) => s,
+            None => match read_resolved_module_source(self.vfs.as_ref(), name) {
+                Ok(s) => s,
+                Err(ModuleResolveError::PermissionDenied(err)) => {
+                    return Err(throw_vfs_error(ctx, err));
+                }
+                Err(ModuleResolveError::NotFound(spec)) => {
+                    return Err(QjsError::new_loading_message(
+                        name,
+                        format!("Cannot find module '{spec}'"),
+                    ));
+                }
+            },
         };
 
-        // JSON module (`import data from './config.json'`)
+        // JSON module (`import data from './config.json'`): strictly validate JSON so
+        // untrusted `.json` files can never execute arbitrary JS expressions.
         if name.to_ascii_lowercase().ends_with(".json") {
-            let wrapped = format!("export default ({source});\n");
+            let parsed: serde_json::Value = serde_json::from_str(&source).map_err(|e| {
+                QjsError::new_loading_message(name, format!("Invalid JSON in '{name}': {e}"))
+            })?;
+            let normalized = serde_json::to_string(&parsed).map_err(|e| {
+                QjsError::new_loading_message(name, format!("Failed to serialize JSON '{name}': {e}"))
+            })?;
+            let escaped = serde_json::to_string(&normalized).map_err(|e| {
+                QjsError::new_loading_message(name, format!("Failed to encode JSON '{name}': {e}"))
+            })?;
+            let wrapped = format!("export default JSON.parse({escaped});\n");
             return Module::declare(ctx.clone(), name, wrapped);
         }
 
-        let lower = name.to_ascii_lowercase();
         let is_builtin_stdlib = is_immutable_builtin_js_stdlib(name, &source);
-        let is_esm_file = is_builtin_stdlib
-            || lower.ends_with(".mjs")
-            || lower.ends_with(".mts")
-            || source_uses_esm_syntax(&source, name);
-
-        if is_esm_file {
-            let js = if is_typescript_path(name) {
-                strip_typescript_oxc(&source, name, true)
-                    .map_err(|e| QjsError::new_loading_message(name, e))?
-            } else {
-                source
-            };
-            let module = declare_esm_module_cached(ctx, name, js, is_builtin_stdlib)?;
-            if let Ok(meta) = module.meta() {
-                let _ = meta.set("url", format!("file://{name}"));
-                let _ = meta.set("filename", name);
-                if let Ok(dir) = dirname(name) {
-                    let _ = meta.set("dirname", dir);
+        match analyze_and_prepare_module(&source, name, is_builtin_stdlib, true)
+            .map_err(|e| QjsError::new_loading_message(name, e))?
+        {
+            PreparedModule::Esm(js) => {
+                let module = declare_esm_module_cached(ctx, name, js, is_builtin_stdlib)?;
+                if let Ok(meta) = module.meta() {
+                    let _ = meta.set("url", format!("file://{name}"));
+                    let _ = meta.set("filename", name);
+                    if let Ok(dir) = dirname(name) {
+                        let _ = meta.set("dirname", dir);
+                    }
                 }
+                Ok(module)
             }
-            Ok(module)
-        } else {
-            // CommonJS file imported from ESM (`import lib from './helper.cjs'` or named imports)
-            let js_for_scan = if is_typescript_path(name) {
-                strip_typescript_oxc(&source, name, false)
-                    .map_err(|e| QjsError::new_loading_message(name, e))?
-            } else {
-                source
-            };
-            let named = extract_cjs_named_exports(&js_for_scan, name);
-            let path_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
-            let mut bridge = format!(
-                "const __cjs = globalThis.__nanocell_load_cjs_abs({path_json});\nexport default __cjs;\n"
-            );
-            for ident in named {
-                bridge.push_str(&format!("export const {ident} = __cjs.{ident};\n"));
+            PreparedModule::Cjs { named_exports, .. } => {
+                // CommonJS file imported from ESM (`import lib from './helper.cjs'` or named imports)
+                let path_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
+                let mut bridge = format!(
+                    "const __cjs = globalThis.__nanocell_load_cjs_abs({path_json});\nexport default __cjs;\n"
+                );
+                for ident in named_exports {
+                    bridge.push_str(&format!("export const {ident} = __cjs.{ident};\n"));
+                }
+                Module::declare(ctx.clone(), name, bridge)
             }
-            Module::declare(ctx.clone(), name, bridge)
         }
     }
 }
@@ -281,60 +295,48 @@ pub(super) fn load_abs_module_for_require<'js>(
         return Ok(parsed);
     }
 
-    let lower = abs_path.to_ascii_lowercase();
     let is_builtin_stdlib = is_immutable_builtin_js_stdlib(abs_path, &source);
-    let is_esm = is_builtin_stdlib
-        || lower.ends_with(".mjs")
-        || lower.ends_with(".mts")
-        || source_uses_esm_syntax(&source, abs_path);
+    let prepared = analyze_and_prepare_module(&source, abs_path, is_builtin_stdlib, false)
+        .map_err(|e| throw_type_error(ctx, &format!("SyntaxError in {abs_path}: {e}")))?;
 
     // 3. Synchronous `require(esm)` (supports all `/usr/lib/nanocell/js/*.js` stdlib modules & user ESM files!)
-    if is_esm {
-        let js = if is_typescript_path(abs_path) {
-            strip_typescript_oxc(&source, abs_path, true)
-                .map_err(|e| throw_type_error(ctx, &format!("SyntaxError in {abs_path}: {e}")))?
-        } else {
-            source
-        };
-        let declared = declare_esm_module_cached(ctx, abs_path, js, is_builtin_stdlib)?;
-        if let Ok(meta) = declared.meta() {
-            let _ = meta.set("url", format!("file://{abs_path}"));
-            let _ = meta.set("filename", abs_path);
-            if let Ok(dir) = dirname(abs_path) {
-                let _ = meta.set("dirname", dir);
+    let js = match prepared {
+        PreparedModule::Esm(js) => {
+            let declared = declare_esm_module_cached(ctx, abs_path, js, is_builtin_stdlib)?;
+            if let Ok(meta) = declared.meta() {
+                let _ = meta.set("url", format!("file://{abs_path}"));
+                let _ = meta.set("filename", abs_path);
+                if let Ok(dir) = dirname(abs_path) {
+                    let _ = meta.set("dirname", dir);
+                }
             }
-        }
-        let (evaluated, promise) = declared.eval()?;
-        if let Err(job_err) = ctx.drain_jobs() {
-            let _ = job_err.into_value(ctx);
-        }
-        match promise.result::<Value<'js>>() {
-            Some(Ok(_)) => {}
-            Some(Err(e)) => return Err(e),
-            None => {
-                return Err(throw_type_error(
-                    ctx,
-                    &format!(
-                        "Cannot require() ES module '{abs_path}' that uses top-level await; use dynamic import() instead"
-                    ),
-                ));
+            let (evaluated, promise) = declared.eval()?;
+            if let Err(job_err) = ctx.drain_jobs() {
+                let _ = job_err.into_value(ctx);
             }
+            match promise.result::<Value<'js>>() {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e),
+                None => {
+                    return Err(throw_type_error(
+                        ctx,
+                        &format!(
+                            "Cannot require() ES module '{abs_path}' that uses top-level await; use dynamic import() instead"
+                        ),
+                    ));
+                }
+            }
+            let ns = evaluated.namespace()?;
+            let exports_val = esm_namespace_to_cjs_exports(ctx, &ns)?;
+            let _ = mod_obj.set("exports", exports_val.clone());
+            let _ = mod_obj.set("loaded", true);
+            let _ = cache.set(abs_path, mod_obj);
+            return Ok(exports_val);
         }
-        let ns = evaluated.namespace()?;
-        let exports_val = esm_namespace_to_cjs_exports(ctx, &ns)?;
-        let _ = mod_obj.set("exports", exports_val.clone());
-        let _ = mod_obj.set("loaded", true);
-        let _ = cache.set(abs_path, mod_obj);
-        return Ok(exports_val);
-    }
+        PreparedModule::Cjs { js, .. } => js,
+    };
 
     // 4. CommonJS execution with circular dependency support
-    let js = if is_typescript_path(abs_path) {
-        strip_typescript_oxc(&source, abs_path, false)
-            .map_err(|e| throw_type_error(ctx, &format!("SyntaxError in {abs_path}: {e}")))?
-    } else {
-        source
-    };
 
     let initial_exports = Object::new(ctx.clone())?;
     let _ = mod_obj.set("exports", initial_exports.clone());

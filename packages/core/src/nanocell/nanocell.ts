@@ -241,6 +241,11 @@ export class Nanocell {
   private readonly nativeDevices: NativeDeviceRegistryAdapter | null;
   private readonly customNativeEngine?: NativeWasmEngine;
   private isolatedNativeEngine?: NativeWasmEngine;
+  private readonly registeredWasip3Files: Array<{
+    cmdName: string;
+    wasmPath: string;
+    opts?: JsRegisterWasmOptions;
+  }> = [];
   private readonly defaultEnv?: Readonly<Record<string, string>>;
   private readonly onMountRequest?: MountRequestHandler;
   private readonly maxOpenHandles?: number;
@@ -432,6 +437,37 @@ export class Nanocell {
     return this.isolatedNativeEngine;
   }
 
+  /**
+   * Drop and recreate this cell's isolated Wasmtime engine (if any) and re-register all
+   * dynamically loaded WASI 0.3 `.wasm` component files from disk.
+   * Used by dev HMR loops (e.g. `@nanocell/dsh-nanocell`) when toolbox `.wasm` files rebuild.
+   */
+  reloadWasmEngine(): boolean {
+    if (this.customNativeEngine || !this.isolatedNativeEngine) {
+      return false;
+    }
+    const fresh = new NativeWasmEngine(this.resolveEngineOptions());
+    for (const entry of this.registeredWasip3Files) {
+      fresh.registerWasip3File(entry.cmdName, entry.wasmPath, entry.opts);
+    }
+    this.isolatedNativeEngine = fresh;
+    this.refreshVirtualBin();
+    return true;
+  }
+
+  /**
+   * Clear all dynamically registered WASI 0.3 `.wasm` components on this cell, dropping
+   * its isolated Wasmtime engine and reverting to the shared base engine.
+   */
+  resetWasip3(): void {
+    if (this.customNativeEngine) return;
+    this.registeredWasip3Files.length = 0;
+    if (this.isolatedNativeEngine) {
+      this.isolatedNativeEngine = undefined;
+    }
+    this.refreshVirtualBin();
+  }
+
   private getCliCatalogContext() {
     return {
       commandBus: this.commandBus,
@@ -481,6 +517,10 @@ export class Nanocell {
       seedFiles: (files, opts) => {
         this.seedFiles(files, opts);
       },
+      bumpVfsEpoch: () => {
+        this.storage.bumpVfsEpoch();
+      },
+      getCustomDevicePaths: () => Array.from(this.devices.entries(), ([p]) => p),
     };
   }
 
@@ -537,7 +577,10 @@ export class Nanocell {
       const runtimeOpts: OsSandboxRuntimeOptions = {
         mountPath: this.workDir,
         vfsBasePrefix: this.workDir,
+        homeDir: this.homeDir,
         ...(Object.keys(extraMounts).length > 0 ? { extraMounts } : {}),
+        resolveVfsMounts: () => this.storage.listAllVfsMounts(),
+        resolveVfsEpoch: () => this.storage.vfsEpoch,
         onAudit: this.auditSink,
         ...this.osState.runtimeOpts,
       };
@@ -574,11 +617,15 @@ export class Nanocell {
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
     };
-    const res =
-      this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
-        ? await this.getNativeEngine().execJs(this.host, code, runOpts)
-        : await execNativeQuickJs(this.host, code, runOpts);
-    return { runtime: opts.language === 'js' ? 'js' : 'ts', ...res };
+    try {
+      const res =
+        this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
+          ? await this.getNativeEngine().execJs(this.host, code, runOpts)
+          : await execNativeQuickJs(this.host, code, runOpts);
+      return { runtime: opts.language === 'js' ? 'js' : 'ts', ...res };
+    } finally {
+      this.storage.bumpVfsEpoch();
+    }
   }
 
   /** Execute Python code directly via unified Rust `nanocell-core` (Monty). */
@@ -599,11 +646,15 @@ export class Nanocell {
       nativeVfs: this.nativeExecVfs ?? undefined,
       onAudit: this.auditSink,
     };
-    const res =
-      this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
-        ? await this.getNativeEngine().execPy(this.host, code, runOpts)
-        : await execNativeMonty(this.host, code, runOpts);
-    return { runtime: 'py', ...res };
+    try {
+      const res =
+        this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
+          ? await this.getNativeEngine().execPy(this.host, code, runOpts)
+          : await execNativeMonty(this.host, code, runOpts);
+      return { runtime: 'py', ...res };
+    } finally {
+      this.storage.bumpVfsEpoch();
+    }
   }
 
   private async execInOs(
@@ -705,6 +756,7 @@ export class Nanocell {
     opts?: JsRegisterWasmOptions
   ): JsAotLoadStats {
     const stats = this.ensureMutableNativeEngine().registerWasip3File(cmdName, wasmPath, opts);
+    this.registeredWasip3Files.push({ cmdName, wasmPath, opts });
     this.refreshVirtualBin();
     return stats;
   }
@@ -760,6 +812,7 @@ export class Nanocell {
 
   seedFiles(files: SeedFilesMap, opts?: NanocellSeedFilesOptions): this {
     seedVfsFiles(this.vfs, this.host.vfs, this.workDir, files, opts);
+    this.storage.bumpVfsEpoch();
     return this;
   }
 
@@ -796,6 +849,7 @@ export class Nanocell {
 
   rollback(snapshotId: string): void {
     this.vfs.rollback(snapshotId);
+    this.storage.bumpVfsEpoch();
   }
 
   diff(fromSnapshotId: string, toSnapshotId?: string): DiffEntry[] {
@@ -883,6 +937,10 @@ export class Nanocell {
     if (this._os && this.osState.ownsInstance) {
       await this._os.stop();
     }
+    if (this.nativeExecVfs && this.nativeExecVfs !== this.storage.nativeVfs) {
+      this.nativeExecVfs.close();
+    }
+    this.nativeDevices?.close();
     this.storage.close();
   }
 

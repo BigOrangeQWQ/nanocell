@@ -1,19 +1,313 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::path::{
-    basename, dirname, join_path, normalize_path, resolve_symlink_target, split_path,
+    iter_segments, join_normalized_child, next_segment, normalize_path_cow, resolve_symlink_target,
+    resolve_symlink_with_remaining, split_normalized_parent,
 };
-use crate::sqlite_vfs::sha256_hex;
 use crate::types::{
-    DiffEntry, DiffKind, FileType, GcResult, MkdirOptions, RmOptions, SnapshotInfo, Vfs,
-    VfsChange, VfsChangeOp, VfsDirent, VfsStat, WriteFileOptions, now_ms,
+    DiffEntry, DiffNodeSummary, FileType, GcResult, MkdirOptions, PathResolveOutcome, RmOptions,
+    SnapshotInfo, Vfs, VfsChange, VfsChangeOp, VfsDirent, VfsStat, WriteFileOptions,
+    diff_sorted_trees, now_ms,
 };
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 const ROOT_INO: i64 = 1;
+const MEM_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_MEMORY_FILE_BYTES: usize = 512 * 1024 * 1024;
+
+fn err_mem_file_too_large(target_len: usize, path: Option<&str>, syscall: &str) -> VfsError {
+    let mut err = VfsError::new(
+        VfsErrorCode::Efbig,
+        format!("file size {target_len} exceeds in-memory VFS limit {MAX_MEMORY_FILE_BYTES}"),
+    )
+    .with_syscall(syscall);
+    if let Some(p) = path {
+        err = err.with_path(p);
+    }
+    err
+}
+
+fn err_mem_oom(path: Option<&str>, syscall: &str) -> VfsError {
+    let mut err = VfsError::new(
+        VfsErrorCode::Enospc,
+        "failed to allocate memory for in-memory VFS file",
+    )
+    .with_syscall(syscall);
+    if let Some(p) = path {
+        err = err.with_path(p);
+    }
+    err
+}
+
+fn make_chunk_mut_fallible<'a>(
+    slot: &'a mut Arc<Vec<u8>>,
+    target_len: usize,
+    path: Option<&str>,
+    syscall: &str,
+) -> VfsResult<&'a mut Vec<u8>> {
+    if Arc::strong_count(slot) > 1 {
+        let mut cloned = Vec::new();
+        let cap = slot.len().max(target_len);
+        cloned
+            .try_reserve_exact(cap)
+            .map_err(|_| err_mem_oom(path, syscall))?;
+        cloned.extend_from_slice(slot);
+        *slot = Arc::new(cloned);
+    }
+    let buf = Arc::make_mut(slot);
+    if target_len > buf.len() {
+        buf.try_reserve(target_len - buf.len())
+            .map_err(|_| err_mem_oom(path, syscall))?;
+    }
+    Ok(buf)
+}
+
+fn zero_chunk() -> Arc<Vec<u8>> {
+    static ZERO: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    Arc::clone(ZERO.get_or_init(|| Arc::new(vec![0u8; MEM_CHUNK_SIZE])))
+}
+
+/// 64 KiB chunked Copy-on-Write byte storage for `MemoryVfs`:
+/// cloning for snapshots / transactions / `copy_file` shares all untouched chunks via `Arc`,
+/// and transactional/post-snapshot appends or random writes copy only the touched 64 KiB chunk(s)
+/// instead of deep-copying the entire file (`O(C + B)` instead of `O(S)`).
+#[derive(Debug, Clone, Default)]
+struct ChunkedBytes {
+    chunks: Vec<Arc<Vec<u8>>>,
+    len: usize,
+}
+
+impl ChunkedBytes {
+    fn try_from_slice(data: &[u8], path: Option<&str>, syscall: &str) -> VfsResult<Self> {
+        if data.len() > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(data.len(), path, syscall));
+        }
+        if data.is_empty() {
+            return Ok(Self::default());
+        }
+        let needed = data.len().div_ceil(MEM_CHUNK_SIZE);
+        let mut chunks = Vec::new();
+        chunks
+            .try_reserve_exact(needed)
+            .map_err(|_| err_mem_oom(path, syscall))?;
+        for c in data.chunks(MEM_CHUNK_SIZE) {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(c.len())
+                .map_err(|_| err_mem_oom(path, syscall))?;
+            buf.extend_from_slice(c);
+            chunks.push(Arc::new(buf));
+        }
+        Ok(Self {
+            chunks,
+            len: data.len(),
+        })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        for ch in &self.chunks {
+            out.extend_from_slice(ch);
+        }
+        out
+    }
+
+    fn sha256_hex(&self) -> String {
+        let mut hasher = Sha256::new();
+        for ch in &self.chunks {
+            hasher.update(ch.as_slice());
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+
+    fn read_at_into(&self, off: usize, dst: &mut [u8]) -> usize {
+        if off >= self.len || dst.is_empty() {
+            return 0;
+        }
+        let to_read = dst.len().min(self.len - off);
+        let mut written = 0usize;
+        let mut cur_off = off;
+        while written < to_read {
+            let cidx = cur_off / MEM_CHUNK_SIZE;
+            let in_chunk = cur_off % MEM_CHUNK_SIZE;
+            let chunk = &self.chunks[cidx];
+            let avail = chunk.len() - in_chunk;
+            let take = avail.min(to_read - written);
+            dst[written..written + take].copy_from_slice(&chunk[in_chunk..in_chunk + take]);
+            written += take;
+            cur_off += take;
+        }
+        written
+    }
+
+    fn read_at(&self, off: usize, length: usize) -> Vec<u8> {
+        if off >= self.len || length == 0 {
+            return Vec::new();
+        }
+        let to_read = length.min(self.len - off);
+        let mut out = vec![0u8; to_read];
+        let n = self.read_at_into(off, &mut out);
+        out.truncate(n);
+        out
+    }
+
+    fn try_resize(&mut self, new_len: usize, path: Option<&str>, syscall: &str) -> VfsResult<()> {
+        if new_len > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(new_len, path, syscall));
+        }
+        if new_len == self.len {
+            return Ok(());
+        }
+        if new_len == 0 {
+            self.chunks.clear();
+            self.len = 0;
+            return Ok(());
+        }
+        if new_len < self.len {
+            let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
+            self.chunks.truncate(needed_chunks);
+            let tail_len = new_len - (needed_chunks - 1) * MEM_CHUNK_SIZE;
+            if let Some(last) = self.chunks.last_mut()
+                && last.len() != tail_len
+            {
+                let buf = make_chunk_mut_fallible(last, tail_len, path, syscall)?;
+                buf.truncate(tail_len);
+            }
+            self.len = new_len;
+            return Ok(());
+        }
+        // Grow with zero bytes: reserve chunk vector capacity up front, pad existing partial
+        // tail chunk, share static zero chunks for full middle chunks, and append a zero tail.
+        let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
+        self.chunks
+            .try_reserve(needed_chunks.saturating_sub(self.chunks.len()))
+            .map_err(|_| err_mem_oom(path, syscall))?;
+        let num_chunks = self.chunks.len();
+        if let Some(last) = self.chunks.last_mut()
+            && last.len() < MEM_CHUNK_SIZE
+        {
+            let target = (new_len - (num_chunks - 1) * MEM_CHUNK_SIZE).min(MEM_CHUNK_SIZE);
+            let buf = make_chunk_mut_fallible(last, target, path, syscall)?;
+            buf.resize(target, 0);
+        }
+        while self.chunks.len() < needed_chunks {
+            let chunk_base = self.chunks.len() * MEM_CHUNK_SIZE;
+            let rem = new_len - chunk_base;
+            if rem >= MEM_CHUNK_SIZE {
+                self.chunks.push(zero_chunk());
+            } else {
+                let mut tail = Vec::new();
+                tail.try_reserve_exact(rem)
+                    .map_err(|_| err_mem_oom(path, syscall))?;
+                tail.resize(rem, 0);
+                self.chunks.push(Arc::new(tail));
+            }
+        }
+        self.len = new_len;
+        Ok(())
+    }
+
+    fn try_write_at(
+        &mut self,
+        off: usize,
+        data: &[u8],
+        path: Option<&str>,
+        syscall: &str,
+    ) -> VfsResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = off.checked_add(data.len()).ok_or_else(|| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_syscall(syscall);
+            if let Some(p) = path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        if end > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(end, path, syscall));
+        }
+        let new_len = self.len.max(end);
+        let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
+        self.chunks
+            .try_reserve(needed_chunks.saturating_sub(self.chunks.len()))
+            .map_err(|_| err_mem_oom(path, syscall))?;
+        if off > self.len {
+            self.try_resize(off, path, syscall)?;
+        }
+        let start_chunk = off / MEM_CHUNK_SIZE;
+        let end_chunk = (end - 1) / MEM_CHUNK_SIZE;
+        // Ensure chunk slots exist up to `end_chunk` (will be filled right below).
+        while self.chunks.len() <= end_chunk {
+            self.chunks.push(Arc::new(Vec::new()));
+        }
+
+        for cidx in start_chunk..=end_chunk {
+            let chunk_base = cidx * MEM_CHUNK_SIZE;
+            let target_len = (new_len - chunk_base).min(MEM_CHUNK_SIZE);
+            let w_start = off.saturating_sub(chunk_base);
+            let w_end = (end - chunk_base).min(target_len);
+            let src_start = chunk_base + w_start - off;
+            let copy_len = w_end - w_start;
+
+            if w_start == 0 && w_end == target_len {
+                // Full-chunk overwrite: replace directly without copying previous chunk bytes.
+                let mut fresh = Vec::new();
+                fresh
+                    .try_reserve_exact(copy_len)
+                    .map_err(|_| err_mem_oom(path, syscall))?;
+                fresh.extend_from_slice(&data[src_start..src_start + copy_len]);
+                self.chunks[cidx] = Arc::new(fresh);
+            } else {
+                let buf = make_chunk_mut_fallible(&mut self.chunks[cidx], target_len, path, syscall)?;
+                if buf.len() < target_len {
+                    buf.resize(target_len, 0);
+                }
+                buf[w_start..w_end].copy_from_slice(&data[src_start..src_start + copy_len]);
+            }
+        }
+        self.len = new_len;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MemNodeMeta {
+    ino: i64,
+    file_type: FileType,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    atime_ms: i64,
+    mtime_ms: i64,
+    ctime_ms: i64,
+    rev: i64,
+    data: ChunkedBytes,
+    target: Option<String>,
+    cached_hash: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 struct MemNode {
@@ -27,12 +321,66 @@ struct MemNode {
     mtime_ms: i64,
     ctime_ms: i64,
     rev: i64,
-    data: Vec<u8>,
+    data: ChunkedBytes,
     target: Option<String>,
+    cached_hash: Option<String>,
     children: BTreeMap<String, i64>,
 }
 
 impl MemNode {
+    fn meta(&self) -> MemNodeMeta {
+        MemNodeMeta {
+            ino: self.ino,
+            file_type: self.file_type,
+            mode: self.mode,
+            uid: self.uid,
+            gid: self.gid,
+            nlink: self.nlink,
+            atime_ms: self.atime_ms,
+            mtime_ms: self.mtime_ms,
+            ctime_ms: self.ctime_ms,
+            rev: self.rev,
+            data: self.data.clone(),
+            target: self.target.clone(),
+            cached_hash: self.cached_hash.clone(),
+        }
+    }
+
+    fn apply_meta(&mut self, m: MemNodeMeta) {
+        self.ino = m.ino;
+        self.file_type = m.file_type;
+        self.mode = m.mode;
+        self.uid = m.uid;
+        self.gid = m.gid;
+        self.nlink = m.nlink;
+        self.atime_ms = m.atime_ms;
+        self.mtime_ms = m.mtime_ms;
+        self.ctime_ms = m.ctime_ms;
+        self.rev = m.rev;
+        self.data = m.data;
+        self.target = m.target;
+        self.cached_hash = m.cached_hash;
+    }
+
+    fn from_meta(m: MemNodeMeta) -> Self {
+        Self {
+            ino: m.ino,
+            file_type: m.file_type,
+            mode: m.mode,
+            uid: m.uid,
+            gid: m.gid,
+            nlink: m.nlink,
+            atime_ms: m.atime_ms,
+            mtime_ms: m.mtime_ms,
+            ctime_ms: m.ctime_ms,
+            rev: m.rev,
+            data: m.data,
+            target: m.target,
+            cached_hash: m.cached_hash,
+            children: BTreeMap::new(),
+        }
+    }
+
     fn size(&self) -> u64 {
         match self.file_type {
             FileType::File => self.data.len() as u64,
@@ -64,7 +412,7 @@ struct MemSnapEntry {
     mode: u32,
     size: u64,
     hash: Option<String>,
-    data: Vec<u8>,
+    data: ChunkedBytes,
     target: Option<String>,
     mtime_ms: i64,
 }
@@ -75,7 +423,6 @@ struct MemSnapshot {
     tree: BTreeMap<String, MemSnapEntry>,
 }
 
-#[derive(Clone)]
 struct MemState {
     nodes: HashMap<i64, MemNode>,
     next_ino: i64,
@@ -83,11 +430,23 @@ struct MemState {
     changes: Vec<VfsChange>,
 }
 
+/// O(1) incremental undo frame for `MemoryVfs::begin_tx` / `commit_tx` / `rollback_tx`.
+/// Only records individual node metadata and dirent entries touched inside the transaction,
+/// avoiding O(N + H) full-state clones on every `begin_tx`.
+struct TxUndoFrame {
+    saved_next_ino: i64,
+    saved_rev: i64,
+    saved_changes_len: usize,
+    saved_node_meta: HashMap<i64, Option<MemNodeMeta>>,
+    saved_children: HashMap<(i64, String), Option<i64>>,
+    full_nodes_backup: Option<HashMap<i64, MemNode>>,
+}
+
 pub struct MemoryVfs {
     state: MemState,
     snapshots: HashMap<String, MemSnapshot>,
     open_inode_refs: HashMap<i64, usize>,
-    tx_stack: Vec<MemState>,
+    tx_stack: Vec<TxUndoFrame>,
 }
 
 impl Default for MemoryVfs {
@@ -113,8 +472,9 @@ impl MemoryVfs {
                 mtime_ms: now,
                 ctime_ms: now,
                 rev: 0,
-                data: Vec::new(),
+                data: ChunkedBytes::default(),
                 target: None,
+                cached_hash: None,
                 children: BTreeMap::new(),
             },
         );
@@ -129,6 +489,70 @@ impl MemoryVfs {
             open_inode_refs: HashMap::new(),
             tx_stack: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn record_node_meta(&mut self, ino: i64) {
+        if let Some(frame) = self.tx_stack.last_mut()
+            && frame.full_nodes_backup.is_none()
+        {
+            frame
+                .saved_node_meta
+                .entry(ino)
+                .or_insert_with(|| self.state.nodes.get(&ino).map(MemNode::meta));
+        }
+    }
+
+    #[inline]
+    fn record_child_mutation(&mut self, parent_ino: i64, name: &str) {
+        if let Some(frame) = self.tx_stack.last_mut()
+            && frame.full_nodes_backup.is_none()
+        {
+            let key = (parent_ino, name.to_string());
+            frame.saved_children.entry(key).or_insert_with(|| {
+                self.state
+                    .nodes
+                    .get(&parent_ino)
+                    .and_then(|p| p.children.get(name).copied())
+            });
+        }
+    }
+
+    fn record_full_nodes_backup(&mut self) {
+        if let Some(frame) = self.tx_stack.last_mut()
+            && frame.full_nodes_backup.is_none()
+        {
+            frame.full_nodes_backup = Some(self.state.nodes.clone());
+        }
+    }
+
+    fn insert_node(&mut self, node: MemNode) {
+        let ino = node.ino;
+        self.record_node_meta(ino);
+        self.state.nodes.insert(ino, node);
+    }
+
+    fn set_child(&mut self, parent_ino: i64, name: String, child_ino: i64) -> VfsResult<()> {
+        self.record_child_mutation(parent_ino, &name);
+        self.state
+            .nodes
+            .get_mut(&parent_ino)
+            .ok_or_else(|| VfsError::new(VfsErrorCode::Eio, format!("missing inode {parent_ino}")))?
+            .children
+            .insert(name, child_ino);
+        Ok(())
+    }
+
+    fn remove_child(&mut self, parent_ino: i64, name: &str) -> VfsResult<Option<i64>> {
+        self.record_child_mutation(parent_ino, name);
+        let removed = self
+            .state
+            .nodes
+            .get_mut(&parent_ino)
+            .ok_or_else(|| VfsError::new(VfsErrorCode::Eio, format!("missing inode {parent_ino}")))?
+            .children
+            .remove(name);
+        Ok(removed)
     }
 
     fn next_rev(&mut self, path: &str, op: VfsChangeOp, file_type: FileType, now: i64) -> i64 {
@@ -156,23 +580,25 @@ impl MemoryVfs {
                     .with_path(input_path),
             );
         }
-        let norm = normalize_path(input_path)?;
+        let norm = normalize_path_cow(input_path)?;
         if norm == "/" {
             return Ok((ROOT_INO, "/".to_string()));
         }
-        let parts = split_path(&norm)?;
         let mut cur_ino = ROOT_INO;
-        let mut cur_path = "/".to_string();
+        let mut cur_path = String::with_capacity(norm.len());
+        let mut rest = &norm[1..];
 
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
+        while !rest.is_empty() {
+            let (part, remaining) = next_segment(rest);
+            let is_last = remaining.is_empty();
             let parent = self.state.nodes.get(&cur_ino).ok_or_else(|| {
                 VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
                     .with_path(input_path)
             })?;
             if parent.file_type != FileType::Dir {
+                let err_path = if cur_path.is_empty() { "/" } else { &cur_path };
                 return Err(
-                    VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(&cur_path),
+                    VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(err_path),
                 );
             }
             let &child_ino = parent.children.get(part).ok_or_else(|| {
@@ -183,31 +609,17 @@ impl MemoryVfs {
                 VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
                     .with_path(input_path)
             })?;
-            let next_path = if cur_path == "/" {
-                format!("/{part}")
-            } else {
-                format!("{cur_path}/{part}")
-            };
+            cur_path.push('/');
+            cur_path.push_str(part);
 
             if child.file_type == FileType::Symlink && (!is_last || follow_last) {
                 let target = child.target.as_deref().unwrap_or("");
-                let resolved_target = resolve_symlink_target(&next_path, target)?;
-                let remaining = &parts[i + 1..];
-                let next_input = if remaining.is_empty() {
-                    resolved_target
-                } else {
-                    let mut segs: Vec<&str> = Vec::with_capacity(remaining.len() + 1);
-                    segs.push(&resolved_target);
-                    for r in remaining {
-                        segs.push(r.as_str());
-                    }
-                    join_path(&segs)?
-                };
+                let next_input = resolve_symlink_with_remaining(&cur_path, target, remaining)?;
                 return self.resolve_ino(&next_input, follow_last, depth + 1);
             }
 
             cur_ino = child_ino;
-            cur_path = next_path;
+            rest = remaining;
         }
         Ok((cur_ino, cur_path))
     }
@@ -220,6 +632,7 @@ impl MemoryVfs {
     }
 
     fn node_mut(&mut self, ino: i64) -> VfsResult<&mut MemNode> {
+        self.record_node_meta(ino);
         self.state
             .nodes
             .get_mut(&ino)
@@ -227,31 +640,27 @@ impl MemoryVfs {
     }
 
     fn resolve_parent(&self, input_path: &str) -> VfsResult<(i64, String, String)> {
-        let norm = normalize_path(input_path)?;
+        let norm = normalize_path_cow(input_path)?;
         if norm == "/" {
             return Err(
                 VfsError::new(VfsErrorCode::Einval, "cannot resolve parent of root")
                     .with_path("/"),
             );
         }
-        let parent_path = dirname(&norm)?;
-        let name = basename(&norm)?;
-        let (parent_ino, canonical_parent) = self.resolve_ino(&parent_path, true, 0)?;
+        let (parent_path, name) = split_normalized_parent(&norm);
+        let (parent_ino, canonical_parent) = self.resolve_ino(parent_path, true, 0)?;
         let parent = self.node(parent_ino)?;
         if parent.file_type != FileType::Dir {
             return Err(
-                VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(&parent_path),
+                VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(parent_path),
             );
         }
-        let canonical = if canonical_parent == "/" {
-            format!("/{name}")
-        } else {
-            format!("{canonical_parent}/{name}")
-        };
-        Ok((parent_ino, name, canonical))
+        let canonical = join_normalized_child(&canonical_parent, name);
+        Ok((parent_ino, name.to_string(), canonical))
     }
 
     fn decrement_and_maybe_delete(&mut self, ino: i64) {
+        self.record_node_meta(ino);
         let open_refs = self.open_inode_refs.get(&ino).copied().unwrap_or(0);
         let should_delete = if let Some(node) = self.state.nodes.get_mut(&ino) {
             if node.file_type == FileType::Dir {
@@ -269,52 +678,94 @@ impl MemoryVfs {
         }
     }
 
-    fn capture_tree(&self) -> BTreeMap<String, MemSnapEntry> {
+    fn capture_tree(&mut self) -> BTreeMap<String, MemSnapEntry> {
         let mut tree = BTreeMap::new();
         let mut queue = VecDeque::new();
         queue.push_back((ROOT_INO, "/".to_string()));
         while let Some((dir_ino, dir_path)) = queue.pop_front() {
-            if let Some(dir) = self.state.nodes.get(&dir_ino) {
-                for (name, &child_ino) in &dir.children {
-                    if let Some(child) = self.state.nodes.get(&child_ino) {
-                        let full = if dir_path == "/" {
-                            format!("/{name}")
+            let children: Vec<(String, i64)> = match self.state.nodes.get(&dir_ino) {
+                Some(dir) => dir
+                    .children
+                    .iter()
+                    .map(|(name, &cino)| (name.clone(), cino))
+                    .collect(),
+                None => continue,
+            };
+            for (name, child_ino) in children {
+                let Some(child) = self.state.nodes.get_mut(&child_ino) else {
+                    continue;
+                };
+                let full = join_normalized_child(&dir_path, &name);
+                let hash = match child.file_type {
+                    FileType::Dir => None,
+                    FileType::Symlink => {
+                        Some(format!("symlink:{}", child.target.as_deref().unwrap_or("")))
+                    }
+                    FileType::File => {
+                        if child.data.is_empty() {
+                            Some("empty".to_string())
                         } else {
-                            format!("{dir_path}/{name}")
-                        };
-                        let hash = match child.file_type {
-                            FileType::Dir => None,
-                            FileType::Symlink => {
-                                Some(format!("symlink:{}", child.target.as_deref().unwrap_or("")))
+                            if child.cached_hash.is_none() {
+                                child.cached_hash = Some(child.data.sha256_hex());
                             }
-                            FileType::File => {
-                                if child.data.is_empty() {
-                                    Some("empty".to_string())
-                                } else {
-                                    Some(sha256_hex(&child.data))
-                                }
-                            }
-                        };
-                        tree.insert(
-                            full.clone(),
-                            MemSnapEntry {
-                                file_type: child.file_type,
-                                mode: child.mode,
-                                size: child.size(),
-                                hash,
-                                data: child.data.clone(),
-                                target: child.target.clone(),
-                                mtime_ms: child.mtime_ms,
-                            },
-                        );
-                        if child.file_type == FileType::Dir {
-                            queue.push_back((child_ino, full));
+                            child.cached_hash.clone()
                         }
                     }
+                };
+                tree.insert(
+                    full.clone(),
+                    MemSnapEntry {
+                        file_type: child.file_type,
+                        mode: child.mode,
+                        size: child.size(),
+                        hash,
+                        data: child.data.clone(),
+                        target: child.target.clone(),
+                        mtime_ms: child.mtime_ms,
+                    },
+                );
+                if child.file_type == FileType::Dir {
+                    queue.push_back((child_ino, full));
                 }
             }
         }
         tree
+    }
+
+    fn mkdir_under_ino(
+        &mut self,
+        parent_ino: i64,
+        name: String,
+        canonical: &str,
+        mode: u32,
+    ) -> VfsResult<i64> {
+        let now = now_ms();
+        let rev = self.next_rev(canonical, VfsChangeOp::Create, FileType::Dir, now);
+        let ino = self.state.next_ino;
+        self.state.next_ino += 1;
+        self.insert_node(MemNode {
+            ino,
+            file_type: FileType::Dir,
+            mode,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            atime_ms: now,
+            mtime_ms: now,
+            ctime_ms: now,
+            rev,
+            data: ChunkedBytes::default(),
+            target: None,
+            cached_hash: None,
+            children: BTreeMap::new(),
+        });
+        self.set_child(parent_ino, name, ino)?;
+        let p = self.node_mut(parent_ino)?;
+        p.nlink += 1;
+        p.mtime_ms = now;
+        p.ctime_ms = now;
+        p.rev = rev;
+        Ok(ino)
     }
 
     fn mkdir_single(&mut self, norm_path: &str, mode: u32) -> VfsResult<()> {
@@ -324,73 +775,229 @@ impl MemoryVfs {
                 .with_path(norm_path)
                 .with_syscall("mkdir"));
         }
+        self.mkdir_under_ino(parent_ino, name, &canonical, mode)?;
+        Ok(())
+    }
+
+    fn write_file_inner(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        opts: WriteFileOptions,
+        depth: usize,
+    ) -> VfsResult<()> {
+        let chunked = ChunkedBytes::try_from_slice(data, Some(path), "writeFile")?;
+        self.write_file_chunked_inner(path, chunked, None, opts, depth)
+    }
+
+    fn write_file_chunked_inner(
+        &mut self,
+        path: &str,
+        data: ChunkedBytes,
+        cached_hash: Option<String>,
+        opts: WriteFileOptions,
+        depth: usize,
+    ) -> VfsResult<()> {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(
+                VfsError::new(VfsErrorCode::Eloop, "too many levels of symbolic links")
+                    .with_path(path)
+                    .with_syscall("writeFile"),
+            );
+        }
+        let norm = normalize_path_cow(path)?;
+        if norm == "/" {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "cannot write to root directory")
+                    .with_path(path)
+                    .with_syscall("writeFile"),
+            );
+        }
+        let norm_owned = norm.into_owned();
+        if opts.recursive {
+            let parent = split_normalized_parent(&norm_owned).0;
+            if parent != "/" {
+                self.mkdir(
+                    parent,
+                    MkdirOptions {
+                        recursive: true,
+                        mode: None,
+                    },
+                )?;
+            }
+        }
+        let (parent_ino, name, canonical) = self.resolve_parent(&norm_owned)?;
         let now = now_ms();
-        let rev = self.next_rev(&canonical, VfsChangeOp::Create, FileType::Dir, now);
+        if let Some(&existing_ino) = self.state.nodes[&parent_ino].children.get(&name) {
+            let ft = self.state.nodes[&existing_ino].file_type;
+            if ft == FileType::Symlink {
+                let target = self.state.nodes[&existing_ino]
+                    .target
+                    .clone()
+                    .unwrap_or_default();
+                let target_path = resolve_symlink_target(&canonical, &target)?;
+                return self.write_file_chunked_inner(
+                    &target_path,
+                    data,
+                    cached_hash,
+                    opts,
+                    depth + 1,
+                );
+            }
+            if ft == FileType::Dir {
+                return Err(
+                    VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                        .with_path(path)
+                        .with_syscall("writeFile"),
+                );
+            }
+            let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
+            let node = self.node_mut(existing_ino)?;
+            node.data = data;
+            node.cached_hash = cached_hash;
+            if let Some(m) = opts.mode {
+                node.mode = m;
+            }
+            node.mtime_ms = now;
+            node.ctime_ms = now;
+            node.rev = rev;
+            return Ok(());
+        }
+        let rev = self.next_rev(&canonical, VfsChangeOp::Create, FileType::File, now);
         let ino = self.state.next_ino;
         self.state.next_ino += 1;
-        self.state.nodes.insert(
+        self.insert_node(MemNode {
             ino,
-            MemNode {
-                ino,
-                file_type: FileType::Dir,
-                mode,
-                uid: 0,
-                gid: 0,
-                nlink: 2,
-                atime_ms: now,
-                mtime_ms: now,
-                ctime_ms: now,
-                rev,
-                data: Vec::new(),
-                target: None,
-                children: BTreeMap::new(),
-            },
-        );
+            file_type: FileType::File,
+            mode: opts.mode.unwrap_or(0o644),
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atime_ms: now,
+            mtime_ms: now,
+            ctime_ms: now,
+            rev,
+            data,
+            target: None,
+            cached_hash,
+            children: BTreeMap::new(),
+        });
+        self.set_child(parent_ino, name, ino)?;
         let p = self.node_mut(parent_ino)?;
-        p.children.insert(name, ino);
-        p.nlink += 1;
         p.mtime_ms = now;
         p.ctime_ms = now;
         p.rev = rev;
         Ok(())
     }
-}
 
-const MAX_MEMORY_FILE_BYTES: usize = 512 * 1024 * 1024;
-
-fn checked_resize_file_data(
-    data: &mut Vec<u8>,
-    target_len: usize,
-    path: Option<&str>,
-    syscall: &str,
-) -> VfsResult<()> {
-    if target_len > MAX_MEMORY_FILE_BYTES {
-        let mut err = VfsError::new(
-            VfsErrorCode::Efbig,
-            format!("file size {target_len} exceeds in-memory VFS limit {MAX_MEMORY_FILE_BYTES}"),
-        )
-        .with_syscall(syscall);
-        if let Some(p) = path {
-            err = err.with_path(p);
-        }
-        return Err(err);
-    }
-    if target_len > data.len() {
-        let additional = target_len - data.len();
-        if data.try_reserve(additional).is_err() {
-            let mut err = VfsError::new(
-                VfsErrorCode::Enospc,
-                "failed to allocate memory for in-memory VFS file",
-            )
-            .with_syscall(syscall);
-            if let Some(p) = path {
+    fn write_inode_at_named(
+        &mut self,
+        ino: i64,
+        offset: u64,
+        data: &[u8],
+        change_path: &str,
+        err_path: Option<&str>,
+        syscall: &str,
+    ) -> VfsResult<usize> {
+        let node = self.state.nodes.get(&ino).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
+                .with_syscall(syscall)
+        })?;
+        if node.file_type == FileType::Dir {
+            let mut err = VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
                 err = err.with_path(p);
             }
             return Err(err);
         }
+        let off = usize::try_from(offset).map_err(|_| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        let end = off.checked_add(data.len()).ok_or_else(|| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if end > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(end, err_path, syscall));
+        }
+        {
+            let node = self.node_mut(ino)?;
+            node.data.try_write_at(off, data, err_path, syscall)?;
+        }
+        let now = now_ms();
+        let rev = self.next_rev(change_path, VfsChangeOp::Modify, FileType::File, now);
+        let node = self.node_mut(ino)?;
+        node.cached_hash = None;
+        node.mtime_ms = now;
+        node.ctime_ms = now;
+        node.rev = rev;
+        Ok(data.len())
     }
-    data.resize(target_len, 0);
-    Ok(())
+
+    fn truncate_inode_named(
+        &mut self,
+        ino: i64,
+        length: u64,
+        change_path: &str,
+        err_path: Option<&str>,
+        syscall: &str,
+    ) -> VfsResult<()> {
+        let new_len = usize::try_from(length).map_err(|_| {
+            let mut err =
+                VfsError::new(VfsErrorCode::Efbig, "truncate length overflow").with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        let old_len = {
+            let node = self.state.nodes.get(&ino).ok_or_else(|| {
+                VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
+                    .with_syscall(syscall)
+            })?;
+            if node.file_type == FileType::Dir {
+                let mut err =
+                    VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                        .with_syscall(syscall);
+                if let Some(p) = err_path {
+                    err = err.with_path(p);
+                }
+                return Err(err);
+            }
+            node.data.len()
+        };
+        if new_len > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(new_len, err_path, syscall));
+        }
+        if new_len == old_len {
+            return Ok(());
+        }
+        {
+            let node = self.node_mut(ino)?;
+            node.data.try_resize(new_len, err_path, syscall)?;
+        }
+        let now = now_ms();
+        let rev = self.next_rev(change_path, VfsChangeOp::Modify, FileType::File, now);
+        let node = self.node_mut(ino)?;
+        node.cached_hash = None;
+        node.mtime_ms = now;
+        node.ctime_ms = now;
+        node.rev = rev;
+        Ok(())
+    }
 }
 
 impl Vfs for MemoryVfs {
@@ -404,128 +1011,38 @@ impl Vfs for MemoryVfs {
                     .with_syscall("readFile"),
             );
         }
-        Ok(node.data.clone())
+        Ok(node.data.to_vec())
     }
 
     fn write_file(&mut self, path: &str, data: &[u8], opts: WriteFileOptions) -> VfsResult<()> {
-        let norm = normalize_path(path)?;
-        if norm == "/" {
-            return Err(
-                VfsError::new(VfsErrorCode::Eisdir, "cannot write to root directory")
-                    .with_path(path)
-                    .with_syscall("writeFile"),
-            );
-        }
-        if opts.recursive {
-            let parent = dirname(&norm)?;
-            if parent != "/" {
-                self.mkdir(
-                    &parent,
-                    MkdirOptions {
-                        recursive: true,
-                        mode: None,
-                    },
-                )?;
-            }
-        }
-        let (parent_ino, name, canonical) = self.resolve_parent(&norm)?;
-        let now = now_ms();
-        if let Some(&existing_ino) = self.state.nodes[&parent_ino].children.get(&name) {
-            let ft = self.state.nodes[&existing_ino].file_type;
-            if ft == FileType::Symlink {
-                let target = self.state.nodes[&existing_ino]
-                    .target
-                    .clone()
-                    .unwrap_or_default();
-                let target_path = resolve_symlink_target(&canonical, &target)?;
-                return self.write_file(&target_path, data, opts);
-            }
-            if ft == FileType::Dir {
-                return Err(
-                    VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
-                        .with_path(path)
-                        .with_syscall("writeFile"),
-                );
-            }
-            let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
-            let node = self.node_mut(existing_ino)?;
-            node.data = data.to_vec();
-            if let Some(m) = opts.mode {
-                node.mode = m;
-            }
-            node.mtime_ms = now;
-            node.ctime_ms = now;
-            node.rev = rev;
-            return Ok(());
-        }
-        let rev = self.next_rev(&canonical, VfsChangeOp::Create, FileType::File, now);
-        let ino = self.state.next_ino;
-        self.state.next_ino += 1;
-        self.state.nodes.insert(
-            ino,
-            MemNode {
-                ino,
-                file_type: FileType::File,
-                mode: opts.mode.unwrap_or(0o644),
-                uid: 0,
-                gid: 0,
-                nlink: 1,
-                atime_ms: now,
-                mtime_ms: now,
-                ctime_ms: now,
-                rev,
-                data: data.to_vec(),
-                target: None,
-                children: BTreeMap::new(),
-            },
-        );
-        let p = self.node_mut(parent_ino)?;
-        p.children.insert(name, ino);
-        p.mtime_ms = now;
-        p.ctime_ms = now;
-        p.rev = rev;
-        Ok(())
+        self.write_file_inner(path, data, opts, 0)
     }
 
     fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
-        if !self.exists(path) {
-            return self.write_file(path, data, WriteFileOptions::default());
+        match self.resolve_ino(path, true, 0) {
+            Ok((ino, canonical)) => {
+                let node = &self.state.nodes[&ino];
+                if node.file_type == FileType::Dir {
+                    return Err(
+                        VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                            .with_path(path)
+                            .with_syscall("appendFile"),
+                    );
+                }
+                let size = node.size();
+                self.write_inode_at_named(ino, size, data, &canonical, Some(path), "appendFile")?;
+                Ok(())
+            }
+            Err(e) if e.is_code(VfsErrorCode::Enoent) => {
+                self.write_file_inner(path, data, WriteFileOptions::default(), 0)
+            }
+            Err(e) => Err(e),
         }
-        let st = self.stat(path)?;
-        if st.file_type == FileType::Dir {
-            return Err(
-                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
-                    .with_path(path)
-                    .with_syscall("appendFile"),
-            );
-        }
-        self.write_at(path, st.size, data)?;
-        Ok(())
     }
 
     fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
         let (ino, canonical) = self.resolve_ino(path, true, 0)?;
-        if self.state.nodes[&ino].file_type == FileType::Dir {
-            return Err(
-                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
-                    .with_path(path)
-                    .with_syscall("truncate"),
-            );
-        }
-        let target_len = usize::try_from(length).map_err(|_| {
-            VfsError::new(VfsErrorCode::Efbig, "truncate length exceeds address space")
-                .with_path(path)
-                .with_syscall("truncate")
-        })?;
-        let now = now_ms();
-        let node = self.node_mut(ino)?;
-        checked_resize_file_data(&mut node.data, target_len, Some(path), "truncate")?;
-        let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
-        let node = self.node_mut(ino)?;
-        node.mtime_ms = now;
-        node.ctime_ms = now;
-        node.rev = rev;
-        Ok(())
+        self.truncate_inode_named(ino, length, &canonical, Some(path), "truncate")
     }
 
     fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
@@ -535,42 +1052,11 @@ impl Vfs for MemoryVfs {
 
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
         let (ino, canonical) = self.resolve_ino(path, true, 0)?;
-        if self.state.nodes[&ino].file_type == FileType::Dir {
-            return Err(
-                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
-                    .with_path(path)
-                    .with_syscall("writeAt"),
-            );
-        }
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let off = usize::try_from(offset).map_err(|_| {
-            VfsError::new(VfsErrorCode::Efbig, "write offset exceeds address space")
-                .with_path(path)
-                .with_syscall("writeAt")
-        })?;
-        let end = off.checked_add(data.len()).ok_or_else(|| {
-            VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
-                .with_path(path)
-                .with_syscall("writeAt")
-        })?;
-        let now = now_ms();
-        let node = self.node_mut(ino)?;
-        if end > node.data.len() {
-            checked_resize_file_data(&mut node.data, end, Some(path), "writeAt")?;
-        }
-        node.data[off..end].copy_from_slice(data);
-        let rev = self.next_rev(&canonical, VfsChangeOp::Modify, FileType::File, now);
-        let node = self.node_mut(ino)?;
-        node.mtime_ms = now;
-        node.ctime_ms = now;
-        node.rev = rev;
-        Ok(data.len())
+        self.write_inode_at_named(ino, offset, data, &canonical, Some(path), "writeAt")
     }
 
     fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
-        let norm = normalize_path(path)?;
+        let norm = normalize_path_cow(path)?.into_owned();
         if norm == "/" {
             if opts.recursive {
                 return Ok(());
@@ -581,23 +1067,40 @@ impl Vfs for MemoryVfs {
         }
         let mode = opts.mode.unwrap_or(0o755);
         if opts.recursive {
-            let parts = split_path(&norm)?;
-            let mut acc = String::new();
-            for part in parts {
-                acc.push('/');
-                acc.push_str(&part);
-                if self.exists(&acc) {
-                    if self.stat(&acc)?.file_type != FileType::Dir {
+            let mut cur_ino = ROOT_INO;
+            let mut cur_path = String::with_capacity(norm.len());
+            for part in iter_segments(&norm) {
+                let next_path = if cur_path.is_empty() {
+                    format!("/{part}")
+                } else {
+                    format!("{cur_path}/{part}")
+                };
+                if let Some(&child_ino) = self.state.nodes[&cur_ino].children.get(part) {
+                    let ft = self.state.nodes[&child_ino].file_type;
+                    let (resolved_ino, resolved_path) = if ft == FileType::Symlink {
+                        let target = self.state.nodes[&child_ino]
+                            .target
+                            .clone()
+                            .unwrap_or_default();
+                        let target_path = resolve_symlink_target(&next_path, &target)?;
+                        self.resolve_ino(&target_path, true, 1)?
+                    } else {
+                        (child_ino, next_path)
+                    };
+                    if self.state.nodes[&resolved_ino].file_type != FileType::Dir {
                         return Err(VfsError::new(
                             VfsErrorCode::Eexist,
                             "non-directory exists at path",
                         )
-                        .with_path(&acc)
+                        .with_path(&resolved_path)
                         .with_syscall("mkdir"));
                     }
-                    continue;
+                    cur_ino = resolved_ino;
+                    cur_path = resolved_path;
+                } else {
+                    cur_ino = self.mkdir_under_ino(cur_ino, part.to_string(), &next_path, mode)?;
+                    cur_path = next_path;
                 }
-                self.mkdir_single(&acc, mode)?;
             }
             return Ok(());
         }
@@ -610,7 +1113,7 @@ impl Vfs for MemoryVfs {
     }
 
     fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
-        let norm = normalize_path(path)?;
+        let norm = normalize_path_cow(path)?.into_owned();
         if norm == "/" {
             return Err(
                 VfsError::new(VfsErrorCode::Einval, "cannot remove root directory")
@@ -643,9 +1146,9 @@ impl Vfs for MemoryVfs {
         let (parent_ino, name, canonical) = self.resolve_parent(&norm)?;
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Delete, FileType::Dir, now);
+        self.remove_child(parent_ino, &name)?;
         {
             let p = self.node_mut(parent_ino)?;
-            p.children.remove(&name);
             p.nlink = p.nlink.saturating_sub(1).max(2);
             p.mtime_ms = now;
             p.ctime_ms = now;
@@ -670,7 +1173,7 @@ impl Vfs for MemoryVfs {
     }
 
     fn unlink(&mut self, path: &str) -> VfsResult<()> {
-        let norm = normalize_path(path)?;
+        let norm = normalize_path_cow(path)?.into_owned();
         if norm == "/" {
             return Err(
                 VfsError::new(VfsErrorCode::Eisdir, "cannot unlink root directory")
@@ -698,9 +1201,9 @@ impl Vfs for MemoryVfs {
         }
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Delete, ft, now);
+        self.remove_child(parent_ino, &name)?;
         {
             let p = self.node_mut(parent_ino)?;
-            p.children.remove(&name);
             p.mtime_ms = now;
             p.ctime_ms = now;
             p.rev = rev;
@@ -710,7 +1213,7 @@ impl Vfs for MemoryVfs {
     }
 
     fn rm(&mut self, path: &str, opts: RmOptions) -> VfsResult<()> {
-        let norm = normalize_path(path)?;
+        let norm = normalize_path_cow(path)?.into_owned();
         if norm == "/" {
             return Err(
                 VfsError::new(VfsErrorCode::Einval, "cannot remove root directory")
@@ -718,10 +1221,21 @@ impl Vfs for MemoryVfs {
                     .with_syscall("rm"),
             );
         }
-        let ino = match self.resolve_ino(&norm, false, 0) {
-            Ok((i, _)) => i,
+        let (parent_ino, name, canonical) = match self.resolve_parent(&norm) {
+            Ok(v) => v,
             Err(e) if opts.force && e.is_code(VfsErrorCode::Enoent) => return Ok(()),
             Err(e) => return Err(e),
+        };
+        let ino = match self.state.nodes[&parent_ino].children.get(&name).copied() {
+            Some(i) => i,
+            None if opts.force => return Ok(()),
+            None => {
+                return Err(
+                    VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                        .with_path(path)
+                        .with_syscall("rm"),
+                );
+            }
         };
         if self.state.nodes[&ino].file_type != FileType::Dir {
             return self.unlink(&norm);
@@ -734,19 +1248,55 @@ impl Vfs for MemoryVfs {
             .with_path(path)
             .with_syscall("rm"));
         }
-        let mut stack = vec![(norm, false)];
-        while let Some((cur, visited)) = stack.pop() {
+        let mut stack: Vec<(i64, i64, String, String, bool)> =
+            vec![(ino, parent_ino, name, canonical, false)];
+        while let Some((dir_ino, p_ino, d_name, dir_path, visited)) = stack.pop() {
             if visited {
-                self.rmdir(&cur, false)?;
+                let now = now_ms();
+                let rev = self.next_rev(&dir_path, VfsChangeOp::Delete, FileType::Dir, now);
+                self.remove_child(p_ino, &d_name)?;
+                {
+                    let p = self.node_mut(p_ino)?;
+                    p.nlink = p.nlink.saturating_sub(1).max(2);
+                    p.mtime_ms = now;
+                    p.ctime_ms = now;
+                    p.rev = rev;
+                }
+                self.decrement_and_maybe_delete(dir_ino);
                 continue;
             }
-            stack.push((cur.clone(), true));
-            for e in self.readdir(&cur)? {
-                let child = join_path(&[&cur, &e.name])?;
-                if e.file_type == FileType::Dir {
-                    stack.push((child, false));
+            let entries: Vec<(String, i64, FileType)> = self
+                .state
+                .nodes
+                .get(&dir_ino)
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .filter_map(|(cname, &cino)| {
+                            self.state
+                                .nodes
+                                .get(&cino)
+                                .map(|cn| (cname.clone(), cino, cn.file_type))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            stack.push((dir_ino, p_ino, d_name, dir_path.clone(), true));
+            for (cname, cino, cft) in entries {
+                let child_path = join_normalized_child(&dir_path, &cname);
+                if cft == FileType::Dir {
+                    stack.push((cino, dir_ino, cname, child_path, false));
                 } else {
-                    self.unlink(&child)?;
+                    let now = now_ms();
+                    let rev = self.next_rev(&child_path, VfsChangeOp::Delete, cft, now);
+                    self.remove_child(dir_ino, &cname)?;
+                    {
+                        let p = self.node_mut(dir_ino)?;
+                        p.mtime_ms = now;
+                        p.ctime_ms = now;
+                        p.rev = rev;
+                    }
+                    self.decrement_and_maybe_delete(cino);
                 }
             }
         }
@@ -754,8 +1304,8 @@ impl Vfs for MemoryVfs {
     }
 
     fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
-        let src_norm = normalize_path(old_path)?;
-        let dst_norm = normalize_path(new_path)?;
+        let src_norm = normalize_path_cow(old_path)?.into_owned();
+        let dst_norm = normalize_path_cow(new_path)?.into_owned();
         if src_norm == "/" || dst_norm == "/" {
             return Err(
                 VfsError::new(VfsErrorCode::Einval, "cannot rename root directory")
@@ -821,15 +1371,15 @@ impl Vfs for MemoryVfs {
                 .with_path(new_path)
                 .with_syscall("rename"));
             }
-            self.node_mut(dst_parent)?.children.remove(&dst_name);
+            self.remove_child(dst_parent, &dst_name)?;
             self.decrement_and_maybe_delete(existing_dst_ino);
         }
 
         let now = now_ms();
         let rev = self.next_rev(&dst_canonical, VfsChangeOp::Rename, src_ft, now);
-        self.node_mut(src_parent)?.children.remove(&src_name);
-        self.node_mut(dst_parent)?.children.insert(dst_name, src_ino);
-        if let Some(n) = self.state.nodes.get_mut(&src_ino) {
+        self.remove_child(src_parent, &src_name)?;
+        self.set_child(dst_parent, dst_name, src_ino)?;
+        if let Ok(n) = self.node_mut(src_ino) {
             n.ctime_ms = now;
             n.rev = rev;
         }
@@ -837,15 +1387,31 @@ impl Vfs for MemoryVfs {
     }
 
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
-        let bytes = self.read_file(src)?;
-        let st = self.stat(src)?;
-        self.write_file(
+        let (src_ino, _) = self.resolve_ino(src, true, 0)?;
+        let (data, mode, cached_hash) = {
+            let node = &self.state.nodes[&src_ino];
+            if node.file_type == FileType::Dir {
+                return Err(
+                    VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                        .with_path(src)
+                        .with_syscall("copyFile"),
+                );
+            }
+            (
+                node.data.clone(),
+                node.mode,
+                node.cached_hash.clone(),
+            )
+        };
+        self.write_file_chunked_inner(
             dst,
-            &bytes,
+            data,
+            cached_hash,
             WriteFileOptions {
-                mode: Some(st.mode),
+                mode: Some(mode),
                 recursive: false,
             },
+            0,
         )
     }
 
@@ -870,7 +1436,7 @@ impl Vfs for MemoryVfs {
     }
 
     fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
-        let norm = normalize_path(link_path)?;
+        let norm = normalize_path_cow(link_path)?.into_owned();
         if norm == "/" {
             return Err(VfsError::new(VfsErrorCode::Eexist, "file already exists")
                 .with_path("/")
@@ -886,25 +1452,23 @@ impl Vfs for MemoryVfs {
         let rev = self.next_rev(&canonical, VfsChangeOp::Create, FileType::Symlink, now);
         let ino = self.state.next_ino;
         self.state.next_ino += 1;
-        self.state.nodes.insert(
+        self.insert_node(MemNode {
             ino,
-            MemNode {
-                ino,
-                file_type: FileType::Symlink,
-                mode: 0o777,
-                uid: 0,
-                gid: 0,
-                nlink: 1,
-                atime_ms: now,
-                mtime_ms: now,
-                ctime_ms: now,
-                rev,
-                data: Vec::new(),
-                target: Some(target.to_string()),
-                children: BTreeMap::new(),
-            },
-        );
-        self.node_mut(parent_ino)?.children.insert(name, ino);
+            file_type: FileType::Symlink,
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atime_ms: now,
+            mtime_ms: now,
+            ctime_ms: now,
+            rev,
+            data: ChunkedBytes::default(),
+            target: Some(target.to_string()),
+            cached_hash: None,
+            children: BTreeMap::new(),
+        });
+        self.set_child(parent_ino, name, ino)?;
         Ok(())
     }
 
@@ -945,7 +1509,7 @@ impl Vfs for MemoryVfs {
         }
         let now = now_ms();
         let rev = self.next_rev(&canonical, VfsChangeOp::Create, ft, now);
-        self.node_mut(parent_ino)?.children.insert(name, ino);
+        self.set_child(parent_ino, name, ino)?;
         let n = self.node_mut(ino)?;
         n.nlink += 1;
         n.ctime_ms = now;
@@ -954,18 +1518,99 @@ impl Vfs for MemoryVfs {
     }
 
     fn begin_tx(&mut self) -> VfsResult<()> {
-        self.tx_stack.push(self.state.clone());
+        self.tx_stack.push(TxUndoFrame {
+            saved_next_ino: self.state.next_ino,
+            saved_rev: self.state.rev,
+            saved_changes_len: self.state.changes.len(),
+            saved_node_meta: HashMap::new(),
+            saved_children: HashMap::new(),
+            full_nodes_backup: None,
+        });
         Ok(())
     }
 
     fn commit_tx(&mut self) -> VfsResult<()> {
-        self.tx_stack.pop();
+        if let Some(child) = self.tx_stack.pop()
+            && let Some(parent) = self.tx_stack.last_mut()
+            && parent.full_nodes_backup.is_none()
+        {
+            if let Some(mut backup) = child.full_nodes_backup {
+                // Child called snapshot rollback(); reconstruct pre-parent state by applying
+                // parent's undo log onto the state right before child's rollback.
+                for (ino, opt_meta) in parent.saved_node_meta.drain() {
+                    match opt_meta {
+                        None => {
+                            backup.remove(&ino);
+                        }
+                        Some(meta) => {
+                            if let Some(node) = backup.get_mut(&ino) {
+                                node.apply_meta(meta);
+                            } else {
+                                backup.insert(ino, MemNode::from_meta(meta));
+                            }
+                        }
+                    }
+                }
+                for ((parent_ino, name), opt_child) in parent.saved_children.drain() {
+                    if let Some(p) = backup.get_mut(&parent_ino) {
+                        match opt_child {
+                            Some(cino) => {
+                                p.children.insert(name, cino);
+                            }
+                            None => {
+                                p.children.remove(&name);
+                            }
+                        }
+                    }
+                }
+                parent.full_nodes_backup = Some(backup);
+            } else {
+                for (ino, opt_meta) in child.saved_node_meta {
+                    parent.saved_node_meta.entry(ino).or_insert(opt_meta);
+                }
+                for (key, opt_child) in child.saved_children {
+                    parent.saved_children.entry(key).or_insert(opt_child);
+                }
+            }
+        }
         Ok(())
     }
 
     fn rollback_tx(&mut self) -> VfsResult<()> {
-        if let Some(prev) = self.tx_stack.pop() {
-            self.state = prev;
+        if let Some(frame) = self.tx_stack.pop() {
+            self.state.next_ino = frame.saved_next_ino;
+            self.state.rev = frame.saved_rev;
+            self.state.changes.truncate(frame.saved_changes_len);
+            if let Some(nodes) = frame.full_nodes_backup {
+                self.state.nodes = nodes;
+            } else {
+                for (ino, opt_meta) in frame.saved_node_meta {
+                    match opt_meta {
+                        None => {
+                            self.state.nodes.remove(&ino);
+                        }
+                        Some(meta) => {
+                            if let Some(node) = self.state.nodes.get_mut(&ino) {
+                                node.apply_meta(meta);
+                            } else {
+                                self.state.nodes.insert(ino, MemNode::from_meta(meta));
+                            }
+                        }
+                    }
+                }
+                for ((parent_ino, name), opt_child) in frame.saved_children {
+                    if let Some(parent) = self.state.nodes.get_mut(&parent_ino) {
+                        match opt_child {
+                            Some(cino) => {
+                                parent.children.insert(name, cino);
+                            }
+                            None => {
+                                parent.children.remove(&name);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -992,14 +1637,16 @@ impl Vfs for MemoryVfs {
     }
 
     fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
-        let snap = self.snapshots.get(snapshot_id).cloned().ok_or_else(|| {
-            VfsError::new(
+        if !self.snapshots.contains_key(snapshot_id) {
+            return Err(VfsError::new(
                 VfsErrorCode::Enoent,
                 format!("snapshot not found: {snapshot_id}"),
-            )
-        })?;
+            ));
+        }
+        self.record_full_nodes_backup();
         let now = now_ms();
         let rev = self.next_rev("/", VfsChangeOp::Modify, FileType::Dir, now);
+        let snap = &self.snapshots[snapshot_id];
         self.state.nodes.clear();
         self.state.nodes.insert(
             ROOT_INO,
@@ -1014,27 +1661,21 @@ impl Vfs for MemoryVfs {
                 mtime_ms: now,
                 ctime_ms: now,
                 rev,
-                data: Vec::new(),
+                data: ChunkedBytes::default(),
                 target: None,
+                cached_hash: None,
                 children: BTreeMap::new(),
             },
         );
         self.state.next_ino = 2;
 
-        let mut path_to_ino: HashMap<String, i64> = HashMap::new();
-        path_to_ino.insert("/".to_string(), ROOT_INO);
+        let mut path_to_ino: HashMap<&str, i64> = HashMap::with_capacity(snap.tree.len() + 1);
+        path_to_ino.insert("/", ROOT_INO);
 
-        let mut paths: Vec<&String> = snap.tree.keys().collect();
-        paths.sort_by(|a, b| {
-            let da = a.split('/').count();
-            let db = b.split('/').count();
-            da.cmp(&db).then_with(|| a.cmp(b))
-        });
-
-        for p in paths {
-            let e = &snap.tree[p];
-            let parent_dir = dirname(p)?;
-            let parent_ino = path_to_ino.get(&parent_dir).copied().ok_or_else(|| {
+        // Normalized POSIX paths in `BTreeMap` are already in parent-before-child order.
+        for (p, e) in &snap.tree {
+            let (parent_dir, name) = split_normalized_parent(p);
+            let parent_ino = path_to_ino.get(parent_dir).copied().ok_or_else(|| {
                 VfsError::new(
                     VfsErrorCode::Eio,
                     format!("snapshot missing parent directory '{parent_dir}'"),
@@ -1057,11 +1698,18 @@ impl Vfs for MemoryVfs {
                     rev,
                     data: e.data.clone(),
                     target: e.target.clone(),
+                    cached_hash: if e.file_type == FileType::File && !e.data.is_empty() {
+                        e.hash.clone()
+                    } else {
+                        None
+                    },
                     children: BTreeMap::new(),
                 },
             );
-            path_to_ino.insert(p.clone(), ino);
-            self.node_mut(parent_ino)?.children.insert(basename(p)?, ino);
+            path_to_ino.insert(p.as_str(), ino);
+            if let Some(parent) = self.state.nodes.get_mut(&parent_ino) {
+                parent.children.insert(name.to_string(), ino);
+            }
         }
         Ok(())
     }
@@ -1071,17 +1719,19 @@ impl Vfs for MemoryVfs {
         from_snapshot_id: &str,
         to_snapshot_id: Option<&str>,
     ) -> VfsResult<Vec<DiffEntry>> {
-        let from_tree = &self
-            .snapshots
-            .get(from_snapshot_id)
-            .ok_or_else(|| {
-                VfsError::new(
-                    VfsErrorCode::Enoent,
-                    format!("snapshot not found: {from_snapshot_id}"),
-                )
-            })?
-            .tree;
+        if !self.snapshots.contains_key(from_snapshot_id) {
+            return Err(VfsError::new(
+                VfsErrorCode::Enoent,
+                format!("snapshot not found: {from_snapshot_id}"),
+            ));
+        }
         let current_tree;
+        if to_snapshot_id.is_none() {
+            current_tree = Some(self.capture_tree());
+        } else {
+            current_tree = None;
+        }
+        let from_tree = &self.snapshots[from_snapshot_id].tree;
         let to_tree = match to_snapshot_id {
             Some(id) => &self
                 .snapshots
@@ -1090,59 +1740,17 @@ impl Vfs for MemoryVfs {
                     VfsError::new(VfsErrorCode::Enoent, format!("snapshot not found: {id}"))
                 })?
                 .tree,
-            None => {
-                current_tree = self.capture_tree();
-                &current_tree
-            }
+            None => current_tree
+                .as_ref()
+                .expect("current_tree is populated when to_snapshot_id is None"),
         };
 
-        let mut all: Vec<String> = from_tree
-            .keys()
-            .chain(to_tree.keys())
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        all.sort();
-
-        let mut out = Vec::new();
-        for p in all {
-            match (from_tree.get(&p), to_tree.get(&p)) {
-                (None, Some(n)) => out.push(DiffEntry {
-                    path: p,
-                    kind: DiffKind::Added,
-                    file_type: n.file_type,
-                    old_size: None,
-                    new_size: Some(n.size),
-                    old_hash: None,
-                    new_hash: Some(n.hash.clone()),
-                }),
-                (Some(o), None) => out.push(DiffEntry {
-                    path: p,
-                    kind: DiffKind::Deleted,
-                    file_type: o.file_type,
-                    old_size: Some(o.size),
-                    new_size: None,
-                    old_hash: Some(o.hash.clone()),
-                    new_hash: None,
-                }),
-                (Some(o), Some(n)) => {
-                    if o.file_type != n.file_type || o.hash != n.hash || o.mode != n.mode {
-                        out.push(DiffEntry {
-                            path: p,
-                            kind: DiffKind::Modified,
-                            file_type: n.file_type,
-                            old_size: Some(o.size),
-                            new_size: Some(n.size),
-                            old_hash: Some(o.hash.clone()),
-                            new_hash: Some(n.hash.clone()),
-                        });
-                    }
-                }
-                (None, None) => {}
-            }
-        }
-        Ok(out)
+        Ok(diff_sorted_trees(from_tree, to_tree, |e| DiffNodeSummary {
+            file_type: e.file_type,
+            mode: e.mode,
+            size: e.size,
+            hash: e.hash.clone(),
+        }))
     }
 
     fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
@@ -1160,13 +1768,8 @@ impl Vfs for MemoryVfs {
     }
 
     fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
-        Ok(self
-            .state
-            .changes
-            .iter()
-            .filter(|c| c.rev > rev)
-            .cloned()
-            .collect())
+        let idx = self.state.changes.partition_point(|c| c.rev <= rev);
+        Ok(self.state.changes[idx..].to_vec())
     }
 
     fn gc(&mut self) -> VfsResult<GcResult> {
@@ -1187,10 +1790,9 @@ impl Vfs for MemoryVfs {
         let cur = self.open_inode_refs.get(&ino).copied().unwrap_or(0);
         if cur <= 1 {
             self.open_inode_refs.remove(&ino);
-            if let Some(n) = self.state.nodes.get(&ino) {
-                if n.nlink == 0 {
-                    self.state.nodes.remove(&ino);
-                }
+            if self.state.nodes.get(&ino).is_some_and(|n| n.nlink == 0) {
+                self.record_node_meta(ino);
+                self.state.nodes.remove(&ino);
             }
         } else {
             self.open_inode_refs.insert(ino, cur - 1);
@@ -1217,13 +1819,7 @@ impl Vfs for MemoryVfs {
         let Ok(off) = usize::try_from(offset) else {
             return Ok(0);
         };
-        if off >= node.data.len() || dst.is_empty() {
-            return Ok(0);
-        }
-        let end = off.saturating_add(dst.len()).min(node.data.len());
-        let n = end - off;
-        dst[..n].copy_from_slice(&node.data[off..end]);
-        Ok(n)
+        Ok(node.data.read_at_into(off, dst))
     }
 
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
@@ -1239,39 +1835,12 @@ impl Vfs for MemoryVfs {
         let Ok(off) = usize::try_from(offset) else {
             return Ok(Vec::new());
         };
-        if off >= node.data.len() || length == 0 {
-            return Ok(Vec::new());
-        }
-        let end = off.saturating_add(length).min(node.data.len());
-        Ok(node.data[off..end].to_vec())
+        Ok(node.data.read_at(off, length))
     }
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        let node = self.state.nodes.get_mut(&ino).ok_or_else(|| {
-            VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
-        })?;
-        if node.file_type == FileType::Dir {
-            return Err(VfsError::new(
-                VfsErrorCode::Eisdir,
-                "illegal operation on a directory",
-            ));
-        }
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let off = usize::try_from(offset).map_err(|_| {
-            VfsError::new(VfsErrorCode::Efbig, "write offset exceeds address space")
-                .with_syscall("writeInodeAt")
-        })?;
-        let end = off.checked_add(data.len()).ok_or_else(|| {
-            VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
-                .with_syscall("writeInodeAt")
-        })?;
-        if end > node.data.len() {
-            checked_resize_file_data(&mut node.data, end, None, "writeInodeAt")?;
-        }
-        node.data[off..end].copy_from_slice(data);
-        Ok(data.len())
+        let path = format!("<ino:{ino}>");
+        self.write_inode_at_named(ino, offset, data, &path, None, "writeInodeAt")
     }
 
     fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
@@ -1280,21 +1849,8 @@ impl Vfs for MemoryVfs {
     }
 
     fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
-        let node = self.state.nodes.get_mut(&ino).ok_or_else(|| {
-            VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
-        })?;
-        if node.file_type == FileType::Dir {
-            return Err(VfsError::new(
-                VfsErrorCode::Eisdir,
-                "illegal operation on a directory",
-            ));
-        }
-        let target_len = usize::try_from(length).map_err(|_| {
-            VfsError::new(VfsErrorCode::Efbig, "truncate length exceeds address space")
-                .with_syscall("truncateInode")
-        })?;
-        checked_resize_file_data(&mut node.data, target_len, None, "truncateInode")?;
-        Ok(())
+        let path = format!("<ino:{ino}>");
+        self.truncate_inode_named(ino, length, &path, None, "truncateInode")
     }
 
     fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {
@@ -1315,5 +1871,54 @@ impl Vfs for MemoryVfs {
             }
         }
         Ok(out)
+    }
+
+    fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
+        if norm_path == "/" {
+            let root = self.node(ROOT_INO)?;
+            return Ok(PathResolveOutcome::Direct {
+                stat: Some(root.to_stat()),
+            });
+        }
+        let mut cur_ino = ROOT_INO;
+        let mut cur_path = String::with_capacity(norm_path.len());
+        let mut rest = &norm_path[1..];
+        while !rest.is_empty() {
+            let (part, remaining) = next_segment(rest);
+            let is_last = remaining.is_empty();
+            let Some(parent) = self.state.nodes.get(&cur_ino) else {
+                return Ok(PathResolveOutcome::Direct { stat: None });
+            };
+            if parent.file_type != FileType::Dir {
+                return Ok(PathResolveOutcome::NotDir {
+                    at_path: if cur_path.is_empty() {
+                        "/".to_string()
+                    } else {
+                        cur_path
+                    },
+                });
+            }
+            let Some(&child_ino) = parent.children.get(part) else {
+                return Ok(PathResolveOutcome::Direct { stat: None });
+            };
+            let Some(child) = self.state.nodes.get(&child_ino) else {
+                return Ok(PathResolveOutcome::Direct { stat: None });
+            };
+            cur_path.push('/');
+            cur_path.push_str(part);
+            if child.file_type == FileType::Symlink && (!is_last || follow_last) {
+                return Ok(PathResolveOutcome::Symlink {
+                    link_path: cur_path,
+                    target: child.target.clone().unwrap_or_default(),
+                    remaining: remaining.to_string(),
+                    mount_local: false,
+                });
+            }
+            cur_ino = child_ino;
+            rest = remaining;
+        }
+        Ok(PathResolveOutcome::Direct {
+            stat: self.state.nodes.get(&cur_ino).map(MemNode::to_stat),
+        })
     }
 }

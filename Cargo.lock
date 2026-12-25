@@ -1720,10 +1720,12 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nanocell-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.3.4",
  "jiff",
+ "lexopt",
+ "libc",
  "monty",
  "monty-types",
  "nanocell-engine",
@@ -1749,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-curl"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -1772,8 +1774,9 @@ dependencies = [
 
 [[package]]
 name = "nanocell-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "bytes",
  "csv",
@@ -1809,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-ffi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nanocell-core",
  "serde",
@@ -1820,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-napi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "nanocell-core",
  "nanocell-engine",
@@ -1835,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-os"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "flate2",
@@ -1863,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "nanocell-vfs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.3.4",
  "rusqlite",
@@ -1876,11 +1879,11 @@ dependencies = [
 
 [[package]]
 name = "nanocell-wasi-init-cwd"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "nanocell-xh"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "lexopt",

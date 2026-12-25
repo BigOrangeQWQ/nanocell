@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -223,6 +223,7 @@ pub struct BrushState {
     pub notifier: ProgressNotifier,
     pub progress_rx: watch::Receiver<u64>,
     pub child_abort_handles: Vec<AbortHandle>,
+    pub next_child_prune_at: usize,
     pub host_pipes: Arc<Mutex<HostPipeTable>>,
 }
 
@@ -363,9 +364,9 @@ fn resolve_shebang_path(
 /// its `#!` interpreter (e.g. `./run.sh` -> `sh ./run.sh`).
 fn resolve_shebang_program(
     vfs: &SharedVfs,
+    cwd: &str,
     req: &SpawnRequest,
 ) -> Option<(String, Vec<String>)> {
-    let cwd = resolve_physical_cwd(vfs, &req.cwd);
     let mut candidates: Vec<&str> = Vec::new();
     for raw in [req.argv0.as_str(), req.program.as_str()] {
         if !raw.is_empty() && raw.contains('/') && !candidates.contains(&raw) {
@@ -374,12 +375,47 @@ fn resolve_shebang_program(
     }
 
     for raw in candidates {
-        if let Some(resolved) = resolve_shebang_path(vfs, &cwd, raw, &req.args) {
+        if let Some(resolved) = resolve_shebang_path(vfs, cwd, raw, &req.args) {
             return Some(resolved);
         }
     }
 
     None
+}
+
+/// Abort-on-drop guard for background `BytePipe::drain_all_async` tasks so cancellation/timeout
+/// never leaves an orphaned Tokio task pinned waiting on a pipe write end.
+struct PipeDrainGuard {
+    pipe: BytePipe,
+    handle: Option<tokio::task::JoinHandle<Vec<u8>>>,
+}
+
+impl PipeDrainGuard {
+    fn spawn(pipe: BytePipe) -> Self {
+        let pipe_r = pipe.clone();
+        let handle = tokio::spawn(async move { pipe_r.drain_all_async().await });
+        Self {
+            pipe,
+            handle: Some(handle),
+        }
+    }
+
+    async fn finish(mut self) -> Vec<u8> {
+        self.pipe.close_write();
+        match self.handle.take() {
+            Some(h) => h.await.unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+}
+
+impl Drop for PipeDrainGuard {
+    fn drop(&mut self) {
+        self.pipe.close_write();
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
 }
 
 const MAX_SHELL_DEPTH: usize = 16;
@@ -475,6 +511,7 @@ pub(crate) fn build_brush_store(
         notifier,
         progress_rx,
         child_abort_handles: Vec::new(),
+        next_child_prune_at: 64,
         host_pipes: Arc::new(Mutex::new(HostPipeTable::default())),
     };
 
@@ -699,93 +736,176 @@ impl ProcessDispatcher {
         let mut dash_c = false;
         let mut dash_s = false;
         let mut set_lines: Vec<String> = Vec::new();
-        let mut i = 0usize;
 
-        while i < args.len() {
-            let a = &args[i];
-            if a == "--" {
-                i += 1;
-                break;
-            }
-            if a == "--version" {
-                let _ = stdout_pipe
-                    .write_all_async(b"GNU bash, version 5.2.0(1)-release (nanocell-brush)\n")
-                    .await;
-                return 0;
-            }
-            if a == "--norc" || a == "--noprofile" || a == "--login" || a == "--posix" {
-                i += 1;
+        // Normalize POSIX/Bash shell options (`+e`, `+o opt`, `-` end-of-options, and stopping
+        // option parsing at the first positional argument) so `lexopt` handles all flag parsing.
+        let mut norm_args: Vec<String> = Vec::with_capacity(args.len() + 2);
+        let mut past_opts = false;
+        let mut expect_val = false;
+        for a in args {
+            if past_opts || expect_val {
+                expect_val = false;
+                norm_args.push(a.clone());
                 continue;
             }
-            if a == "--verbose" {
-                set_lines.push("set -v".to_string());
-                i += 1;
+            if a == "--" || a == "-" {
+                past_opts = true;
+                norm_args.push("--".to_string());
                 continue;
             }
             if a == "--rcfile" || a == "--init-file" {
-                i += 2;
+                expect_val = true;
+                norm_args.push(a.clone());
                 continue;
             }
-            if a == "-" {
-                i += 1;
-                break;
+            if a.starts_with("--") {
+                norm_args.push(a.clone());
+                continue;
             }
-            if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
-                let sign = a.as_bytes()[0] as char;
-                let chars: Vec<char> = a[1..].chars().collect();
-                let mut j = 0;
-                while j < chars.len() {
-                    let ch = chars[j];
-                    match ch {
-                        'c' if sign == '-' => dash_c = true,
-                        's' if sign == '-' => dash_s = true,
-                        'e' | 'u' | 'x' | 'f' | 'a' | 'v' | 'n' => {
-                            set_lines.push(format!("set {sign}{ch}"));
+            if let Some(rest) = a.strip_prefix('+')
+                && !rest.is_empty()
+            {
+                let mut chars = rest.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == 'o' {
+                        let tail = chars.as_str();
+                        if tail.is_empty() {
+                            norm_args.push("--plus-o".to_string());
+                            expect_val = true;
+                        } else {
+                            norm_args.push(format!("--plus-o={tail}"));
                         }
-                        'l' | 'p' | 'i' => {}
-                        'o' => {
-                            let rest: String = chars[j + 1..].iter().collect();
-                            let opt_name = if !rest.is_empty() {
-                                rest
-                            } else if i + 1 < args.len() {
-                                i += 1;
-                                args[i].clone()
-                            } else {
-                                let _ = stderr_pipe
-                                    .write_all_async(
-                                        format!("{cmd_name}: {sign}o: option requires an argument\n")
-                                            .as_bytes(),
-                                    )
-                                    .await;
-                                return 2;
-                            };
-                            if opt_name
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                            {
-                                set_lines.push(format!("set {sign}o {opt_name}"));
-                            }
-                            break;
+                        break;
+                    }
+                    norm_args.push(format!("--plus-short={ch}"));
+                }
+                continue;
+            }
+            if let Some(rest) = a.strip_prefix('-')
+                && !rest.is_empty()
+            {
+                norm_args.push(a.clone());
+                // Short flag cluster ending in `o` (e.g. `-o` or `-eo`) consumes the next arg.
+                let mut chars = rest.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == 'o' {
+                        if chars.as_str().is_empty() {
+                            expect_val = true;
                         }
+                        break;
+                    }
+                }
+                continue;
+            }
+            // First positional operand: stop shell option parsing so script args pass through.
+            past_opts = true;
+            norm_args.push("--".to_string());
+            norm_args.push(a.clone());
+        }
+
+        let mut remaining: Vec<String> = Vec::new();
+        let mut parser = lexopt::Parser::from_args(&norm_args);
+        while let Some(arg) = match parser.next() {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = stderr_pipe
+                    .write_all_async(format!("{cmd_name}: {e}\n").as_bytes())
+                    .await;
+                return 2;
+            }
+        } {
+            match arg {
+                Long("version") => {
+                    let _ = stdout_pipe
+                        .write_all_async(b"GNU bash, version 5.2.0(1)-release (nanocell-brush)\n")
+                        .await;
+                    return 0;
+                }
+                Long("norc" | "noprofile" | "login" | "posix") => {}
+                Long("verbose") => set_lines.push("set -v".to_string()),
+                Long("rcfile" | "init-file") => {
+                    let _ = parser.value();
+                }
+                Short('c') => dash_c = true,
+                Short('s') => dash_s = true,
+                Short(ch @ ('e' | 'u' | 'x' | 'f' | 'a' | 'v' | 'n')) => {
+                    set_lines.push(format!("set -{ch}"));
+                }
+                Short('l' | 'p' | 'i') => {}
+                Short('o') => {
+                    let Ok(opt_name) = lexopt_next_str(&mut parser) else {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("{cmd_name}: -o: option requires an argument\n").as_bytes(),
+                            )
+                            .await;
+                        return 2;
+                    };
+                    if opt_name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
+                        set_lines.push(format!("set -o {opt_name}"));
+                    }
+                }
+                Long("plus-short") => {
+                    let ch = lexopt_next_str(&mut parser).unwrap_or_default();
+                    match ch.as_str() {
+                        "e" | "u" | "x" | "f" | "a" | "v" | "n" => {
+                            set_lines.push(format!("set +{ch}"));
+                        }
+                        "l" | "p" | "i" => {}
                         other => {
                             let _ = stderr_pipe
                                 .write_all_async(
-                                    format!("{cmd_name}: {sign}{other}: invalid option\n")
-                                        .as_bytes(),
+                                    format!("{cmd_name}: +{other}: invalid option\n").as_bytes(),
                                 )
                                 .await;
                             return 2;
                         }
                     }
-                    j += 1;
                 }
-                i += 1;
-                continue;
+                Long("plus-o") => {
+                    let Ok(opt_name) = lexopt_next_str(&mut parser) else {
+                        let _ = stderr_pipe
+                            .write_all_async(
+                                format!("{cmd_name}: +o: option requires an argument\n").as_bytes(),
+                            )
+                            .await;
+                        return 2;
+                    };
+                    if opt_name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
+                        set_lines.push(format!("set +o {opt_name}"));
+                    }
+                }
+                Value(val) => {
+                    remaining.push(lexopt_val_str(val).unwrap_or_default());
+                    remaining.extend(drain_raw_args(&mut parser));
+                    break;
+                }
+                Short(other) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{cmd_name}: -{other}: invalid option\n").as_bytes(),
+                        )
+                        .await;
+                    return 2;
+                }
+                Long(other) => {
+                    let _ = stderr_pipe
+                        .write_all_async(
+                            format!("{cmd_name}: --{other}: invalid option\n").as_bytes(),
+                        )
+                        .await;
+                    return 2;
+                }
             }
-            break;
         }
 
-        let remaining = &args[i..];
+        let remaining = remaining.as_slice();
         let (raw_script, pos_args, child_stdin): (String, Vec<String>, BytePipe) = if dash_c {
             let Some(cmd_str) = remaining.first() else {
                 let _ = stderr_pipe
@@ -908,7 +1028,9 @@ impl ProcessDispatcher {
         Box::pin(async move {
             match spec {
                 BinarySpec::Direct {
-                    pre, argv_prefix, ..
+                    pre,
+                    argv_prefix,
+                    ..
                 } => match pre.resolve().await {
                     Ok(resolved) => {
                         let mut full_args = Vec::with_capacity(argv_prefix.len() + args.len());
@@ -1056,9 +1178,9 @@ impl ProcessDispatcher {
             match arg {
                 Short('i') | Long("ignore-environment") => env_map.clear(),
                 Short('u') | Long("unset") => {
-                    if let Ok(name) = lexopt_next_str(&mut parser) {
-                        env_map.remove(&name);
-                    }
+                    let name = lexopt_next_str(&mut parser)
+                        .map_err(|e| BuiltinErr::code(125, e))?;
+                    env_map.remove(&name);
                 }
                 Value(val) => {
                     let s = lexopt_val_str(val).unwrap_or_default();
@@ -1387,10 +1509,17 @@ impl ProcessDispatcher {
                         }
                     };
                 }
-                Short('E') | Long("eof") => {
-                    if let Ok(val) = lexopt_next_str(&mut parser) {
-                        eof_str = Some(val);
-                    }
+                Short('E') => {
+                    let val = lexopt_str(&mut parser)
+                        .map_err(|_| BuiltinErr::msg("option requires an argument -- 'E'"))?;
+                    eof_str = (!val.is_empty()).then_some(val);
+                }
+                Long("eof") => {
+                    let val = parser
+                        .optional_value()
+                        .and_then(|v| lexopt_val_str(v).ok())
+                        .unwrap_or_default();
+                    eof_str = (!val.is_empty()).then_some(val);
                 }
                 Value(val) => {
                     let first = lexopt_val_str(val).unwrap_or_default();
@@ -1405,97 +1534,66 @@ impl ProcessDispatcher {
 
         let (cmd_name, base_args) = cmd_and_args.unwrap_or_else(|| ("echo".to_string(), Vec::new()));
 
-        let stdin_bytes = stdin_pipe.drain_all_async().await;
-
-        let mut invocations: Vec<Vec<String>> = Vec::new();
-        if let Some(repl) = replace_str {
-            let items = if null_delim {
-                parse_xargs_delim_items(&stdin_bytes, 0)
+        // Stream stdin in 64 KiB chunks and dispatch invocations incrementally (O(batch_size) RAM
+        // instead of buffering 3x entire stdin before launching the first command).
+        enum XargsInputMode {
+            Delim(u8),
+            Lines,
+            DefaultWhitespace,
+        }
+        let input_mode = if replace_str.is_some() {
+            if null_delim {
+                XargsInputMode::Delim(0)
             } else if let Some(d) = custom_delim {
-                parse_xargs_delim_items(&stdin_bytes, d)
+                XargsInputMode::Delim(d)
             } else {
-                parse_xargs_line_items(&stdin_bytes)
-            };
-            for item in items {
-                if let Some(eof) = &eof_str
-                    && &item == eof
-                {
-                    break;
-                }
-                let replaced: Vec<String> = base_args
-                    .iter()
-                    .map(|arg| arg.replace(&repl, &item))
-                    .collect();
-                invocations.push(replaced);
+                XargsInputMode::Lines
             }
-        } else if let Some(lines_per) = max_lines {
-            let lines = parse_xargs_line_items(&stdin_bytes);
-            let mut batch_args: Vec<String> = Vec::new();
-            let mut line_count = 0;
-            for line in lines {
-                if let Some(eof) = &eof_str
-                    && &line == eof
-                {
-                    break;
-                }
-                let mut toks =
-                    parse_xargs_default_items(line.as_bytes()).map_err(|m| BuiltinErr::raw(1, m))?;
-                batch_args.append(&mut toks);
-                line_count += 1;
-                if line_count >= lines_per {
-                    let mut full = base_args.clone();
-                    full.append(&mut batch_args);
-                    invocations.push(full);
-                    line_count = 0;
-                }
-            }
-            if !batch_args.is_empty() {
-                let mut full = base_args.clone();
-                full.append(&mut batch_args);
-                invocations.push(full);
-            }
+        } else if max_lines.is_some() {
+            XargsInputMode::Lines
+        } else if null_delim {
+            XargsInputMode::Delim(0)
+        } else if let Some(d) = custom_delim {
+            XargsInputMode::Delim(d)
         } else {
-            let raw_items = if null_delim {
-                parse_xargs_delim_items(&stdin_bytes, 0)
-            } else if let Some(d) = custom_delim {
-                parse_xargs_delim_items(&stdin_bytes, d)
-            } else {
-                parse_xargs_default_items(&stdin_bytes).map_err(|m| BuiltinErr::raw(1, m))?
-            };
+            XargsInputMode::DefaultWhitespace
+        };
 
-            let mut items = Vec::with_capacity(raw_items.len());
-            for item in raw_items {
-                if let Some(eof) = &eof_str
-                    && &item == eof
-                {
-                    break;
-                }
-                items.push(item);
+        let chunk_size = max_args.unwrap_or(4096);
+        let mut read_buf = vec![0u8; 64 * 1024];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut scan_from = 0usize;
+        let mut stdin_eof = false;
+        let mut hit_eof_marker = false;
+        let mut saw_any_item = false;
+        let mut ready_invocations: VecDeque<Vec<String>> = VecDeque::new();
+        let mut batch_args: Vec<String> = Vec::new();
+        let mut line_count = 0usize;
+
+        let sem = (max_procs > 1).then(|| Arc::new(tokio::sync::Semaphore::new(max_procs)));
+        let out_lock = (max_procs > 1).then(|| Arc::new(tokio::sync::Mutex::new(())));
+        let err_lock = (max_procs > 1).then(|| Arc::new(tokio::sync::Mutex::new(())));
+        let mut join_set: tokio::task::JoinSet<i32> = tokio::task::JoinSet::new();
+        let mut final_code = 0i32;
+
+        let merge_parallel_code = |final_code: &mut i32, res: Result<i32, tokio::task::JoinError>| {
+            match res {
+                Ok(127) => *final_code = 127,
+                Ok(126) if *final_code != 127 => *final_code = 126,
+                Ok(255) if *final_code < 124 => *final_code = 124,
+                Ok(c) if c != 0 && *final_code == 0 => *final_code = 123,
+                Ok(_) => {}
+                Err(_) if *final_code == 0 => *final_code = 123,
+                Err(_) => {}
             }
+        };
 
-            if items.is_empty() {
-                if !no_run_if_empty {
-                    invocations.push(base_args.clone());
-                }
-            } else {
-                let chunk_size = max_args.unwrap_or(4096);
-                for chunk in items.chunks(chunk_size) {
-                    let mut full = Vec::with_capacity(base_args.len() + chunk.len());
-                    full.extend(base_args.iter().cloned());
-                    full.extend(chunk.iter().cloned());
-                    invocations.push(full);
-                }
-            }
-        }
-
-        if invocations.is_empty() {
-            return Ok(0);
-        }
-
-        if max_procs <= 1 || invocations.len() == 1 {
-            let mut final_code = 0;
-            for inv_args in invocations {
+        loop {
+            // 1. Drain any ready invocations immediately before reading more stdin.
+            while let Some(inv_args) = ready_invocations.pop_front() {
                 if ctx.is_cancelled() {
+                    stdin_pipe.close_read();
+                    join_set.abort_all();
                     return Ok(if ctx.abort_flag.load(Ordering::Relaxed) {
                         130
                     } else {
@@ -1503,46 +1601,104 @@ impl ProcessDispatcher {
                     });
                 }
                 if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                    stdin_pipe.close_read();
+                    join_set.abort_all();
                     return Ok(141);
                 }
-                if verbose {
-                    let line = if inv_args.is_empty() {
-                        format!("{cmd_name}\n")
-                    } else {
-                        format!("{cmd_name} {}\n", inv_args.join(" "))
+
+                if max_procs <= 1 {
+                    if verbose {
+                        let line = if inv_args.is_empty() {
+                            format!("{cmd_name}\n")
+                        } else {
+                            format!("{cmd_name} {}\n", inv_args.join(" "))
+                        };
+                        let _ = stderr_pipe.write_all_async(line.as_bytes()).await;
+                    }
+                    let code = self
+                        .run_xargs_invocation(
+                            ctx,
+                            &cmd_name,
+                            &inv_args,
+                            stdout_pipe.clone(),
+                            stderr_pipe.clone(),
+                        )
+                        .await;
+                    if code == 127 || code == 126 {
+                        stdin_pipe.close_read();
+                        return Ok(code);
+                    }
+                    if code == 255 {
+                        stdin_pipe.close_read();
+                        return Ok(124);
+                    }
+                    if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                        stdin_pipe.close_read();
+                        return Ok(141);
+                    }
+                    if code != 0 {
+                        final_code = 123;
+                    }
+                } else {
+                    while let Some(res) = join_set.try_join_next() {
+                        merge_parallel_code(&mut final_code, res);
+                    }
+                    let (Some(sem_arc), Some(out_lock_arc), Some(err_lock_arc)) =
+                        (sem.as_ref(), out_lock.as_ref(), err_lock.as_ref())
+                    else {
+                        break;
                     };
-                    let _ = stderr_pipe.write_all_async(line.as_bytes()).await;
-                }
-                let code = self
-                    .run_xargs_invocation(
-                        ctx,
-                        &cmd_name,
-                        &inv_args,
-                        stdout_pipe.clone(),
-                        stderr_pipe.clone(),
-                    )
-                    .await;
-                if code == 127 || code == 126 {
-                    return Ok(code);
-                }
-                if code == 255 {
-                    return Ok(124);
-                }
-                if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
-                    return Ok(141);
-                }
-                if code != 0 {
-                    final_code = 123;
+                    let Ok(permit) = Arc::clone(sem_arc).acquire_owned().await else {
+                        break;
+                    };
+                    let disp = self.clone();
+                    let c = ctx.clone();
+                    let cmd = cmd_name.clone();
+                    let out_pipe = stdout_pipe.clone();
+                    let err_pipe = stderr_pipe.clone();
+                    let out_lock_c = Arc::clone(out_lock_arc);
+                    let err_lock_c = Arc::clone(err_lock_arc);
+                    join_set.spawn(async move {
+                        let _permit = permit;
+                        if c.is_cancelled() || out_pipe.is_read_closed() || out_pipe.had_broken_pipe() {
+                            return 0;
+                        }
+                        if verbose {
+                            let line = if inv_args.is_empty() {
+                                format!("{cmd}\n")
+                            } else {
+                                format!("{cmd} {}\n", inv_args.join(" "))
+                            };
+                            let _g = err_lock_c.lock().await;
+                            let _ = err_pipe.write_all_async(line.as_bytes()).await;
+                        }
+                        let cap_out = BytePipe::new(None);
+                        let cap_err = BytePipe::new(None);
+                        let out_drain = PipeDrainGuard::spawn(cap_out.clone());
+                        let err_drain = PipeDrainGuard::spawn(cap_err.clone());
+                        let code = disp
+                            .run_xargs_invocation(&c, &cmd, &inv_args, cap_out, cap_err)
+                            .await;
+                        let ob = out_drain.finish().await;
+                        let eb = err_drain.finish().await;
+                        if !ob.is_empty() {
+                            let _g = out_lock_c.lock().await;
+                            let _ = out_pipe.write_all_async(&ob).await;
+                        }
+                        if !eb.is_empty() {
+                            let _g = err_lock_c.lock().await;
+                            let _ = err_pipe.write_all_async(&eb).await;
+                        }
+                        code
+                    });
                 }
             }
-            return Ok(final_code);
-        }
 
-        // Parallel execution (`-P N`): bound concurrency with Semaphore and flush outputs atomically
-        let sem = Arc::new(tokio::sync::Semaphore::new(max_procs));
-        let mut join_set = tokio::task::JoinSet::new();
-        for inv_args in invocations {
+            if stdin_eof || hit_eof_marker {
+                break;
+            }
             if ctx.is_cancelled() {
+                stdin_pipe.close_read();
                 join_set.abort_all();
                 return Ok(if ctx.abort_flag.load(Ordering::Relaxed) {
                     130
@@ -1551,54 +1707,245 @@ impl ProcessDispatcher {
                 });
             }
             if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+                stdin_pipe.close_read();
                 join_set.abort_all();
                 return Ok(141);
             }
-            let Ok(permit) = sem.clone().acquire_owned().await else {
-                break;
+
+            // 2. Read next 64 KiB chunk from stdin.
+            let n = std::future::poll_fn(|cx| stdin_pipe.poll_read_slice(cx, &mut read_buf))
+                .await
+                .unwrap_or(0);
+            if n == 0 {
+                stdin_eof = true;
+            } else {
+                pending.extend_from_slice(&read_buf[..n]);
+            }
+
+            // 3. Extract complete items/lines from `pending` into `ready_invocations`.
+            let push_item = |item: String,
+                             hit_eof_marker: &mut bool,
+                             saw_any_item: &mut bool,
+                             batch_args: &mut Vec<String>,
+                             ready_invocations: &mut VecDeque<Vec<String>>| {
+                if let Some(eof) = &eof_str
+                    && &item == eof
+                {
+                    *hit_eof_marker = true;
+                    return;
+                }
+                *saw_any_item = true;
+                if let Some(repl) = &replace_str {
+                    let replaced: Vec<String> = base_args
+                        .iter()
+                        .map(|arg| arg.replace(repl, &item))
+                        .collect();
+                    ready_invocations.push_back(replaced);
+                } else {
+                    batch_args.push(item);
+                    if batch_args.len() >= chunk_size {
+                        let mut full = Vec::with_capacity(base_args.len() + batch_args.len());
+                        full.extend(base_args.iter().cloned());
+                        full.append(batch_args);
+                        ready_invocations.push_back(full);
+                    }
+                }
             };
-            let disp = self.clone();
-            let c = ctx.clone();
-            let cmd = cmd_name.clone();
-            let out_pipe = stdout_pipe.clone();
-            let err_pipe = stderr_pipe.clone();
-            join_set.spawn(async move {
-                let _permit = permit;
-                if c.is_cancelled() || out_pipe.is_read_closed() || out_pipe.had_broken_pipe() {
-                    return 0;
+
+            match input_mode {
+                XargsInputMode::Delim(delim) => {
+                    let mut consumed = 0usize;
+                    while let Some(rel) = memchr::memchr(delim, &pending[scan_from..]) {
+                        let pos = scan_from + rel;
+                        let item = String::from_utf8_lossy(&pending[consumed..pos]).into_owned();
+                        consumed = pos + 1;
+                        scan_from = consumed;
+                        push_item(
+                            item,
+                            &mut hit_eof_marker,
+                            &mut saw_any_item,
+                            &mut batch_args,
+                            &mut ready_invocations,
+                        );
+                        if hit_eof_marker {
+                            stdin_pipe.close_read();
+                            break;
+                        }
+                    }
+                    if consumed > 0 {
+                        pending.drain(..consumed);
+                    }
+                    scan_from = pending.len();
+                    if stdin_eof && !hit_eof_marker && !pending.is_empty() {
+                        let item = String::from_utf8_lossy(&pending).into_owned();
+                        pending.clear();
+                        push_item(
+                            item,
+                            &mut hit_eof_marker,
+                            &mut saw_any_item,
+                            &mut batch_args,
+                            &mut ready_invocations,
+                        );
+                    }
                 }
-                if verbose {
-                    let line = if inv_args.is_empty() {
-                        format!("{cmd}\n")
-                    } else {
-                        format!("{cmd} {}\n", inv_args.join(" "))
-                    };
-                    let _ = err_pipe.write_all_async(line.as_bytes()).await;
+                XargsInputMode::Lines => {
+                    let mut consumed = 0usize;
+                    while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+                        let pos = scan_from + rel;
+                        let raw_line = &pending[consumed..pos];
+                        let trimmed_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                        let line_str = String::from_utf8_lossy(trimmed_cr);
+                        let line = line_str.trim_start_matches([' ', '\t']);
+                        consumed = pos + 1;
+                        scan_from = consumed;
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some(eof) = &eof_str
+                            && line == eof
+                        {
+                            hit_eof_marker = true;
+                            stdin_pipe.close_read();
+                            break;
+                        }
+                        if let Some(lines_per) = max_lines {
+                            saw_any_item = true;
+                            let mut toks = parse_xargs_default_items(line.as_bytes())
+                                .map_err(|m| BuiltinErr::raw(1, m))?;
+                            batch_args.append(&mut toks);
+                            line_count += 1;
+                            if line_count >= lines_per {
+                                let mut full = base_args.clone();
+                                full.append(&mut batch_args);
+                                ready_invocations.push_back(full);
+                                line_count = 0;
+                            }
+                        } else {
+                            push_item(
+                                line.to_string(),
+                                &mut hit_eof_marker,
+                                &mut saw_any_item,
+                                &mut batch_args,
+                                &mut ready_invocations,
+                            );
+                            if hit_eof_marker {
+                                stdin_pipe.close_read();
+                                break;
+                            }
+                        }
+                    }
+                    if consumed > 0 {
+                        pending.drain(..consumed);
+                    }
+                    scan_from = pending.len();
+                    if stdin_eof && !hit_eof_marker && !pending.is_empty() {
+                        let trimmed_cr = pending.strip_suffix(b"\r").unwrap_or(&pending);
+                        let line_str = String::from_utf8_lossy(trimmed_cr);
+                        let line = line_str.trim_start_matches([' ', '\t']);
+                        if !line.is_empty() {
+                            if let Some(eof) = &eof_str
+                                && line == eof
+                            {
+                                hit_eof_marker = true;
+                            } else if let Some(_lines_per) = max_lines {
+                                saw_any_item = true;
+                                let mut toks = parse_xargs_default_items(line.as_bytes())
+                                    .map_err(|m| BuiltinErr::raw(1, m))?;
+                                batch_args.append(&mut toks);
+                            } else {
+                                push_item(
+                                    line.to_string(),
+                                    &mut hit_eof_marker,
+                                    &mut saw_any_item,
+                                    &mut batch_args,
+                                    &mut ready_invocations,
+                                );
+                            }
+                        }
+                        pending.clear();
+                    }
                 }
-                let cap_out = BytePipe::new(None);
-                let cap_err = BytePipe::new(None);
-                let cap_out_r = cap_out.clone();
-                let cap_err_r = cap_err.clone();
-                let out_drain = tokio::spawn(async move { cap_out_r.drain_all_async().await });
-                let err_drain = tokio::spawn(async move { cap_err_r.drain_all_async().await });
-                let code = disp
-                    .run_xargs_invocation(&c, &cmd, &inv_args, cap_out.clone(), cap_err.clone())
-                    .await;
-                cap_out.close_write();
-                cap_err.close_write();
-                let ob = out_drain.await.unwrap_or_default();
-                let eb = err_drain.await.unwrap_or_default();
-                if !ob.is_empty() {
-                    let _ = out_pipe.write_all_async(&ob).await;
+                XargsInputMode::DefaultWhitespace => {
+                    // Quotes cannot span newlines in xargs default mode; only a trailing
+                    // unescaped `\` before `\n` joins two lines, so we process line-by-line
+                    // whenever a `\n` is NOT escaped by an odd run of backslashes.
+                    let mut consumed = 0usize;
+                    while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+                        let pos = scan_from + rel;
+                        let mut bs_count = 0usize;
+                        let mut k = pos;
+                        while k > consumed && pending[k - 1] == b'\\' {
+                            bs_count += 1;
+                            k -= 1;
+                        }
+                        if bs_count % 2 == 1 {
+                            // Escaped newline: keep buffering until an unescaped newline or EOF.
+                            scan_from = pos + 1;
+                            continue;
+                        }
+                        let toks = parse_xargs_default_items(&pending[consumed..=pos])
+                            .map_err(|m| BuiltinErr::raw(1, m))?;
+                        consumed = pos + 1;
+                        scan_from = consumed;
+                        for tok in toks {
+                            push_item(
+                                tok,
+                                &mut hit_eof_marker,
+                                &mut saw_any_item,
+                                &mut batch_args,
+                                &mut ready_invocations,
+                            );
+                            if hit_eof_marker {
+                                stdin_pipe.close_read();
+                                break;
+                            }
+                        }
+                        if hit_eof_marker {
+                            break;
+                        }
+                    }
+                    if consumed > 0 {
+                        pending.drain(..consumed);
+                    }
+                    scan_from = pending.len();
+                    if stdin_eof && !hit_eof_marker && !pending.is_empty() {
+                        let toks = parse_xargs_default_items(&pending)
+                            .map_err(|m| BuiltinErr::raw(1, m))?;
+                        pending.clear();
+                        for tok in toks {
+                            push_item(
+                                tok,
+                                &mut hit_eof_marker,
+                                &mut saw_any_item,
+                                &mut batch_args,
+                                &mut ready_invocations,
+                            );
+                            if hit_eof_marker {
+                                break;
+                            }
+                        }
+                    }
                 }
-                if !eb.is_empty() {
-                    let _ = err_pipe.write_all_async(&eb).await;
+            }
+
+            // On EOF / EOF-marker, flush any partial trailing batch or empty-input invocation.
+            if stdin_eof || hit_eof_marker {
+                if !batch_args.is_empty() {
+                    let mut full = Vec::with_capacity(base_args.len() + batch_args.len());
+                    full.extend(base_args.iter().cloned());
+                    full.append(&mut batch_args);
+                    ready_invocations.push_back(full);
+                } else if !saw_any_item
+                    && replace_str.is_none()
+                    && max_lines.is_none()
+                    && !no_run_if_empty
+                {
+                    ready_invocations.push_back(base_args.clone());
                 }
-                code
-            });
+            }
         }
 
-        let mut final_code = 0;
+        // Wait for any in-flight `-P N` tasks.
         while let Some(res) = join_set.join_next().await {
             if ctx.is_cancelled() {
                 join_set.abort_all();
@@ -1612,15 +1959,7 @@ impl ProcessDispatcher {
                 join_set.abort_all();
                 return Ok(141);
             }
-            match res {
-                Ok(127) => final_code = 127,
-                Ok(126) if final_code != 127 => final_code = 126,
-                Ok(255) if final_code < 124 => final_code = 124,
-                Ok(c) if c != 0 && final_code == 0 => final_code = 123,
-                Ok(_) => {}
-                Err(_) if final_code == 0 => final_code = 123,
-                Err(_) => {}
-            }
+            merge_parallel_code(&mut final_code, res);
         }
         Ok(final_code)
     }
@@ -1702,31 +2041,6 @@ fn parse_xargs_default_items(input: &[u8]) -> Result<Vec<String>, String> {
     Ok(items)
 }
 
-fn parse_xargs_delim_items(input: &[u8], delim: u8) -> Vec<String> {
-    if input.is_empty() {
-        return Vec::new();
-    }
-    let trimmed = if input.last() == Some(&delim) {
-        &input[..input.len() - 1]
-    } else {
-        input
-    };
-    trimmed
-        .split(|&b| b == delim)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
-}
-
-fn parse_xargs_line_items(input: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(input);
-    text.split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .map(|line| line.trim_start_matches([' ', '\t']))
-        .filter(|line| !line.is_empty())
-        .map(ToString::to_string)
-        .collect()
-}
-
 fn attach_or_create_stdio_pipe(
     host_pipes: &Arc<Mutex<HostPipeTable>>,
     notifier: &ProgressNotifier,
@@ -1759,9 +2073,14 @@ impl process::Host for BrushState {
     fn spawn(&mut self, mut req: SpawnRequest) -> wasmtime::Result<Result<Resource<HostChild>, String>> {
         let dispatcher = ProcessDispatcher::from_brush_state(self);
         let mut cmd_name = resolve_command_name(&req).to_string();
-        if let Some((interpreter, args)) = resolve_shebang_program(&self.fs.vfs, &req) {
-            cmd_name = interpreter;
-            req.args = args;
+        let mut resolved_cwd: Option<String> = None;
+        if req.argv0.contains('/') || req.program.contains('/') {
+            let cwd = resolve_physical_cwd(&self.fs.vfs, &req.cwd);
+            if let Some((interpreter, args)) = resolve_shebang_program(&self.fs.vfs, &cwd, &req) {
+                cmd_name = interpreter;
+                req.args = args;
+            }
+            resolved_cwd = Some(cwd);
         }
         let binary_spec = dispatcher.resolve(&cmd_name);
 
@@ -1841,7 +2160,7 @@ impl process::Host for BrushState {
         let exit_code = Arc::new(Mutex::new(None));
         let exit_code_task = Arc::clone(&exit_code);
         let notifier = self.notifier.clone();
-        let cwd = resolve_physical_cwd(&self.fs.vfs, &req.cwd);
+        let cwd = resolved_cwd.unwrap_or_else(|| resolve_physical_cwd(&self.fs.vfs, &req.cwd));
 
         let task = if let Some(spec) = binary_spec {
             let child_devices: Arc<VirtualDeviceRegistry> = if extra_fds_child.is_empty() {
@@ -1917,8 +2236,9 @@ impl process::Host for BrushState {
             })
         };
 
-        if self.child_abort_handles.len() >= 64 {
+        if self.child_abort_handles.len() >= self.next_child_prune_at {
             self.child_abort_handles.retain(|h| !h.is_finished());
+            self.next_child_prune_at = (self.child_abort_handles.len() * 2).max(64);
         }
         self.child_abort_handles.push(task.abort_handle());
         let res = self.table.push(HostChild {
@@ -2233,20 +2553,18 @@ async fn run_rg_wrapper(
     }
 
     let cap_stderr = BytePipe::new(None);
-    let cap_stderr_drain = cap_stderr.clone();
-    let drain_handle = tokio::spawn(async move { cap_stderr_drain.drain_all_async().await });
+    let stderr_drain = PipeDrainGuard::spawn(cap_stderr.clone());
     let raw_code = run_child_component(
         rg_pre,
         &rg_ctx,
         &full_args,
         stdin_pipe,
         stdout_pipe,
-        cap_stderr.clone(),
+        cap_stderr,
         extra_fds,
     )
     .await;
-    cap_stderr.close_write();
-    let err_bytes = drain_handle.await.unwrap_or_default();
+    let err_bytes = stderr_drain.finish().await;
     if !err_bytes.is_empty() {
         let _ = stderr_pipe.write_all_async(&err_bytes).await;
     }

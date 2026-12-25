@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/native-darwin-arm64",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Prebuilt macOS arm64 N-API v3 binary for @nanocell/native",
   "os": [
     "darwin"

@@ -31,6 +31,14 @@ interface excel {
         limit: option<u32>,
     ) -> result<sheet-rows, string>;
 
+    /// Stream rows incrementally from a worksheet as a WASI 0.3 `stream<list<string>>` without materializing the full table upfront.
+    stream-rows: async func(
+        path: string,
+        sheet: option<string>,
+        range: option<string>,
+        limit: option<u32>,
+    ) -> result<stream<list<string>>, string>;
+
     /// Convert a spreadsheet (or single sheet) to Markdown table(s).
     to-markdown: async func(path: string, sheet: option<string>) -> result<string, string>;
 

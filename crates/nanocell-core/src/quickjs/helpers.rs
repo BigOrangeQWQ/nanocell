@@ -42,22 +42,41 @@ pub(super) fn format_console_arg<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Strin
 
 pub(super) fn extract_bytes_arg<'js>(val: &Value<'js>, max_bytes: usize) -> Result<Vec<u8>, String> {
     if let Some(s) = val.as_string() {
-        return s
+        let bytes = s
             .to_string()
             .map(String::into_bytes)
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "Byte payload length ({}) exceeds limit ({max_bytes} bytes)",
+                bytes.len()
+            ));
+        }
+        return Ok(bytes);
     }
     if let Some(obj) = val.as_object() {
         if let Ok(ta) = TypedArray::<u8>::from_object(obj.clone()) {
             // SAFETY: QuickJS runs single-threaded on this blocking worker and no JS runs
             // while copying the slice into an owned `Vec<u8>`.
             if let Some(bytes) = unsafe { ta.as_bytes() } {
+                if bytes.len() > max_bytes {
+                    return Err(format!(
+                        "Byte payload length ({}) exceeds limit ({max_bytes} bytes)",
+                        bytes.len()
+                    ));
+                }
                 return Ok(bytes.to_vec());
             }
         }
         if let Some(ab) = ArrayBuffer::from_object(obj.clone()) {
             // SAFETY: Same single-threaded guarantee as above.
             if let Some(bytes) = unsafe { ab.as_bytes() } {
+                if bytes.len() > max_bytes {
+                    return Err(format!(
+                        "Byte payload length ({}) exceeds limit ({max_bytes} bytes)",
+                        bytes.len()
+                    ));
+                }
                 return Ok(bytes.to_vec());
             }
         }
@@ -120,25 +139,25 @@ pub(super) fn throw_type_error<'js>(ctx: &Ctx<'js>, msg: &str) -> QjsError {
     QjsError::Unknown
 }
 
-pub(super) fn vfs_stat_to_json(st: &VfsStat) -> serde_json::Value {
+pub(super) fn vfs_stat_to_js_object<'js>(ctx: &Ctx<'js>, st: &VfsStat) -> rquickjs::Result<Value<'js>> {
     let node_type = match st.file_type {
         FileType::File => "file",
         FileType::Dir => "dir",
         FileType::Symlink => "symlink",
     };
-    serde_json::json!({
-        "ino": st.ino,
-        "type": node_type,
-        "mode": st.mode,
-        "size": st.size,
-        "uid": st.uid,
-        "gid": st.gid,
-        "nlink": st.nlink,
-        "atimeMs": st.atime_ms,
-        "mtimeMs": st.mtime_ms,
-        "ctimeMs": st.ctime_ms,
-        "rev": st.rev,
-    })
+    let obj = Object::new(ctx.clone())?;
+    obj.set("ino", st.ino)?;
+    obj.set("type", node_type)?;
+    obj.set("mode", st.mode)?;
+    obj.set("size", st.size)?;
+    obj.set("uid", st.uid)?;
+    obj.set("gid", st.gid)?;
+    obj.set("nlink", st.nlink)?;
+    obj.set("atimeMs", st.atime_ms)?;
+    obj.set("mtimeMs", st.mtime_ms)?;
+    obj.set("ctimeMs", st.ctime_ms)?;
+    obj.set("rev", st.rev)?;
+    Ok(obj.into_value())
 }
 
 pub(super) fn format_caught_error<'js>(ctx: &Ctx<'js>) -> String {

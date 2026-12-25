@@ -13,12 +13,6 @@
   - `nanocell_session_exec` 现将 `"runtime": "os"` 视为合法运行时：当 `SessionConfig.os` 未启用或后端不可用时，请求 `"os"`（或 `#!os`）将返回 `NANOCELL_ERR_NOT_SUPPORTED`（结构化错误码 `OS_SANDBOX_UNAVAILABLE`），而非先前的 `NANOCELL_ERR_INVALID_ARG`。
   - 新增 4 个导出符号（`nanocell_runtime_stats`、`nanocell_session_os_control`、`nanocell_session_ptc_register_wasip3_file`、`nanocell_session_ptc_register_wasip3_bytes`），扩展 `nanocell_ffi_capabilities_json`（`runtimes` 包含 `"os"`，新增 `witPtc: true` 与 `osSandbox`），并扩展 `nanocell_session_ptc_remove_tools` 与 `nanocell_session_ptc_inspect`。
 
-- **BREAKINGCHANGE: 精简 `@nanocell/core` 的 `NanocellOptions`（30 个平铺字段收敛至 12 个），统一核心链式方法与 `.load()` 插件加载**：
-  - **存储与工作区配置收敛**：`sqliteFilename` 重命名为 `sqlite`；`hostDir`、`hostDirMode`、`hostDirRo`、`overlayDbFilename` 合并为 `hostDir?: string | { dir, mode?, ro?, upperDb? }`。
-  - **资源上限、挂载审批与底层注入分组**：`quota`、`maxOpenHandles`、`maxOutputBytes`、`maxConcurrentPtc`、`maxPtcBinaryInputBytes` 归入 `limits?: { ... }`；`onMountRequest`、`registerMountCommand`、`registerMountPtc` 合并为 `mountApproval?: MountRequestHandler | { handler, cli?, ptc? }`；`vfs`、`nativeEngine`、`registerShellInterpreters`（现为 `shellInterpreters`）、`devices`、`deviceOptions`、`onAudit` 归入 `runtime?: { ... }`。
-  - **用链式实例方法替代重复构造项**：从 `NanocellOptions` 中移除 `files`、`mounts`、`ptcTools`、`mcpServers`、`stdlib`，统一使用链式调用：`cell.seedFiles(...)`、`cell.mount(...)`（改为返回 `this` 并新增位置参数 `(hostDir, guestPath, opts?)` 重载）、`cell.skills(...)`、`cell.mountStdlib(...)`、`cell.mountMemory(...)`、`cell.mountAlias(...)`、`cell.unmount(...)`，以及 `cell.ptc.registerPreset(...)` / `cell.ptc.registerMcp(...)`。
-  - **可选包/插件加载与 Style 1 `cell.os` 命名空间**：插件加载统一收敛至 `cell.load(office(...), typst(), toolbox(...))`、`createNanocell({ plugins: [...] })` 与 `cell.plugins.*`；将 `cell.osAvailable`、`cell.osBooted`、`cell.getOsSandbox()`、`cell.execLinux(...)` 统一收口至 `cell.os` 命名空间（`cell.os.available`、`cell.os.booted`、`cell.os.runtime()`、`cell.os.exec(...)`）。
-
 ### Added
 
 - **纯 Rust OS Sandbox（`crates/nanocell-os`）、`nanocell-core` 深度集成与 C-ABI v4 核心能力对齐（`crates/nanocell-os`、`crates/nanocell-core`、`crates/nanocell-ffi`）**：
@@ -27,6 +21,43 @@
     - **Native OS 后端（`native`）**：支持 Linux `bwrap`、macOS `seatbelt` 及零驱动用户态 Windows `AppContainer` + `Job Object` + NTFS ACL 隔离（无需管理员权限或内核驱动签名），配合增量 VFS 暂存同步与 `atomic` 快照回滚。
   - 将 `nanocell-os` 懒加载集成至 `crates/nanocell-core`（`SessionConfig.os`、`ExecRuntime::Os`、`SessionExecRequest.fallback_to_os`、`NanocellSession::os_status` / `os_control`、`SessionExecMeta.escalated_from` / `signal`、`CoreError::os_unavailable` -> `OS_SANDBOX_UNAVAILABLE`），实现 POSIX-only 自动路由与升级前快照回滚（确保 Windows `AppContainer` 不劫持 Linux 脚本）。
   - 全面对齐纯 Rust `nanocell-core` 与 C-ABI v4 `nanocell-ffi`（70 个导出符号）：补齐 `RuntimeConfig.totalMemoryLimitBytes` 与 `nanocell_runtime_stats`、`SessionConfig.env` 与 `timezone`、`nanocell_session_os_control`（`status`/`boot`/`stop`/`warmup`）、`nanocell_session_ptc_register_wasip3_{file,bytes}`、`nanocell_session_ptc_remove_tools` 的 WIT PTC 卸载字段（`witComponents`/`witNamespaces`/`clearAll`）以及 `nanocell_session_ptc_inspect` 全部 12 种查询动作（含 `full`、`includePreset`、`searchToolSchema`）。
+
+## [0.3.1] - 2026-12-24
+
+### BREAKINGCHANGE:
+
+- **BREAKINGCHANGE: 精简 `@nanocell/core` 的 `NanocellOptions`（30 个平铺字段收敛至 12 个），统一核心链式方法与 `.load()` 插件加载**：
+  - **存储与工作区配置收敛**：`sqliteFilename` 重命名为 `sqlite`；`hostDir`、`hostDirMode`、`hostDirRo`、`overlayDbFilename` 合并为 `hostDir?: string | { dir, mode?, ro?, upperDb? }`。
+  - **资源上限、挂载审批与底层注入分组**：`quota`、`maxOpenHandles`、`maxOutputBytes`、`maxConcurrentPtc`、`maxPtcBinaryInputBytes` 归入 `limits?: { ... }`；`onMountRequest`、`registerMountCommand`、`registerMountPtc` 合并为 `mountApproval?: MountRequestHandler | { handler, cli?, ptc? }`；`vfs`、`nativeEngine`、`registerShellInterpreters`（现为 `shellInterpreters`）、`devices`、`deviceOptions`、`onAudit` 归入 `runtime?: { ... }`。
+  - **用链式实例方法替代重复构造项**：从 `NanocellOptions` 中移除 `files`、`mounts`、`ptcTools`、`mcpServers`、`stdlib`，统一使用链式调用：`cell.seedFiles(...)`、`cell.mount(...)`（改为返回 `this` 并新增位置参数 `(hostDir, guestPath, opts?)` 重载）、`cell.skills(...)`、`cell.mountStdlib(...)`、`cell.mountMemory(...)`、`cell.mountAlias(...)`、`cell.unmount(...)`，以及 `cell.ptc.registerPreset(...)` / `cell.ptc.registerMcp(...)`。
+  - **可选包/插件加载与 Style 1 `cell.os` 命名空间**：插件加载统一收敛至 `cell.load(office(...), typst(), toolbox(...))`、`createNanocell({ plugins: [...] })` 与 `cell.plugins.*`；将 `cell.osAvailable`、`cell.osBooted`、`cell.getOsSandbox()`、`cell.execLinux(...)` 统一收口至 `cell.os` 命名空间（`cell.os.available`、`cell.os.booted`、`cell.os.runtime()`、`cell.os.exec(...)`）。
+
+### Added
+
+- **内存占用与增长基准测试、纯 Rust 内存回归测试与沙箱释放/标准库内存优化（`scripts/bench.mjs`、`crates/nanocell-core`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`）**：
+  - **整合内存占用与增长基准（`pnpm bench`、`pnpm bench:memory`、`pnpm bench:memory:rust`）**：在 `scripts/bench.mjs` 中新增独立子进程（`--expose-gc`）驱动的长跑、大 payload I/O 抖动、VFS 快照 GC 抖动、多沙箱并发扩展、生命周期创建释放抖动、WASI 工具链渐进加载与可选 OS Sandbox 长跑共 9 个场景，采集真实物理脏内存（`physicalMiB`）、`RSS`、V8 `heapUsed`/`external`/`arrayBuffers`、最小二乘增长斜率（`KiB/op`）、单沙箱边际开销与 `close()` 后残留，支持 `--memory-only`、`--speed-only`、`--no-growth`、`--quick`、`--scenario=<csv>`、`--with-rust`、`--check`、`--json`，并同步将 OS Sandbox 探测迁移至 Style 1 `cell.os.available` / `cell.os.exec(...)`。
+  - **纯 Rust 侧内存基准与回归测试（`crates/nanocell-core`）**：新增 `examples/mem_bench.rs`（基于 `proc_pid_rusage`/`smaps_rollup` 与独立子进程采样，支持在 `--with-rust` 模式下与 Node/N-API 侧直出增量二分对比）以及 `tests/memory_growth_tests.rs`（覆盖混合长跑、生命周期高频抖动、多会话扩展与 SQLite VFS 快照回滚 GC）。
+  - **确定性 N-API 资源释放与内置 stdlib 进程级共享（`crates/nanocell-core`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`）**：将不可变只读 `/usr/lib/nanocell`（约 864 KiB）改为进程级 `OnceLock` 共享只读树，消除每沙箱重复拷贝；同时补齐 `NativeVfs.close()`（区分策略视图与根 VFS，避免误清空底层存储）与 `NativeDeviceRegistry.close()` 并接入 `Nanocell.close()`，关闭沙箱时立即释放 SQLite 连接、挂载表、overlay 及策略/设备 `ThreadsafeFunction` 回调，不再堆积等待 V8 GC finalizer。
+
+- **Rust 全仓 Crate 安全加固、高频热路径性能优化与代码去重瘦身（`crates/nanocell-{vfs,engine,core,ffi,napi,curl,xh}`）**：
+  - **安全与沙箱隔离修复**：
+    - `nanocell-vfs`：阻断 `OverlayVfs::{lstat_lower,open_inode,readlink,commit_to_host}` 经由宿主机符号链接逃逸读写（提交前先解除已有宿主机符号链接）；修复 `PolicyVfs::link` 的 `RO → RW` 硬链接提权，为递归 `rm`/`rmdir`/`mkdir`/`write_file`/`rename` 补齐子树与缺失祖先策略校验，为 `inode_access` 补齐引用计数与 fail-closed，阻断中间 `Deny` 跳转；限制 `write_file`/`copy_file` 符号链接递归深度；将 SQLite whiteout `LIKE` 查询替换为精确 B-Tree 范围查询。
+    - `nanocell-core`：阻断循环 `package.json` 栈溢出；将 QuickJS ESM `.json` 原始求值改为 `JSON.parse` 消除任意 JS 执行；将 `device_policy`/`devices`/内存句柄上限与禁用解释器配置完整透传至 Python `subprocess.run()`；为 `monty/yaml.rs` 增加 `MAX_YAML_NODES` 预算防别名/DAG 炸弹 OOM；在 `MontyAllocGuard` 中隔离宿主机 VFS 写入；将 `RetryingTempDir` 清理卸载至 `spawn_blocking`。
+    - `nanocell-engine`：在 `NetworkPolicy` 中补齐 IPv6 Teredo（`2001::/32`）拦截；从 HTTP `Host` 头剥离 URL `userinfo`；在 HTTP `await` 期间及时响应 `abort_flag`；解压后移除旧 `content-length` 并直接透传 zlib `BodyTooLarge`；`sqlite3` 临时文件改用 `0o600` + `create_new` 安全创建。
+    - `nanocell-curl` 与 `nanocell-xh`：对 `-O` 与 `Content-Disposition` 文件名做路径穿越过滤；为 `CookieJar` 补齐 `Domain=` 归属校验与过期删除语义；拦截 CRLF 与 multipart 头注入；修复 `wget --post-data="@..."` 误读本地文件外泄；跨协议重定向剥离 `Authorization`；修复恶意 `Content-Length`/chunk size 整数溢出 panic。
+  - **并发、FFI/N-API 健全性与功能正确性修复**：
+    - `nanocell-engine`：`BytePipe` 升级多 waker 队列消除 `xargs -P` 永久死锁；区分借用的 `/dev/stdio`/`/dev/fd` 管道避免 `Drop` 误关活管道；为后台排空任务增加中止守卫；修复 `BoundedCapture` UTF-8 截断后乱序拼接；将 `sqlite3` 移至 `spawn_blocking` 并修复 DDL/`PRAGMA` 回写、SQL+点命令混写与 `CREATE TRIGGER` 分割；补齐 `wit_ptc` 对 `FixedLengthList`、非字符串 `Map` 键及超限 `StreamResult::Dropped` 的支持。
+    - `nanocell-ffi` 与 `nanocell-napi`：修复全部 4 个 `set_*_handler` 并发替换 gate 竞态，为 `nanocell_session_exec` 的 `output_user_data` 增加 panic 展开 `DeactivateOnDrop` 守卫与中毒锁排空；统一 `execBash`/`execQuickJs`/`execMonty` 异步流式输出刷新消除 Promise 抢跑；在 `make_host_handler` 中显式返回 JS 异常；拒绝在只读挂载上执行 `commitToHost`/`discardOverlay`；消除 `JsVirtualDeviceInstance::Drop` 主线程事件循环死锁风险。
+    - `nanocell-vfs` / `nanocell-curl` / `nanocell-xh`：修复 `OverlayVfs` 跨层符号链接、opaque 子目录旧文件清理及下层重命名/链接冲突；修复 `MountVfs::realpath` 缺失返回 `ENOENT` 及按 `mount_id` 索引虚拟 inode；修复 `curl -C -`/`wget -c` 续传截断与新文件报错、204/304 keep-alive 卡死、`--url-query +` 非 ASCII UTF-8 破坏及 `xh -q -d/-o` 静默不落盘。
+  - **高频热路径性能与代码精简**：
+    - 通过单趟 `probe_path` / `open_inode_with_mode`、单条 `JOIN` 的 `SqliteVfs::resolve_node`、零分配 `path.rs` 辅助函数及 `Arc<Vec<u8>>` undo-log 事务消除跨层 VFS $O(D^3)$ 路径解析与全量拷贝。
+    - 在 `NanocellSession`、`PtcRegistry` 与 `nanocell-napi` 缓存 `Arc<PtcRenderedCatalog>` 消除每次 exec 全量 Schema 深拷贝与双份渲染；合并 QuickJS Oxc 模块解析为单趟；用 `tokio::sync::Notify` 替代 10–15ms 轮询取消任务；将 64–128 KiB 异步 `Future` 栈数组移至堆上；消除 `AotCache`/`WitPtcComponent` 重复读盘；将 `nanocell-curl` chunked 解码从 $O(N^2)$ 改为增量游标解码；`nanocell-napi` 审计事件改为单次 fence 刷新；`nanocell-ffi` 回调改为零 DOM 借用 DTO 序列化。
+    - 全仓 7 个 crate 清理重复样板与死代码（VFS 透传宏、`OverlayVfs::run_transaction`、`grep`/`rev`/`nl`/`xxd` 流式统一、`monty` resume 合并、`ptc/render` 统一、`nanocell-ffi` 守卫助手，并移除多余的 `unsafe` `PinnedJsBuffer`）。
+
+- **DSH 插件（`@nanocell/dsh-nanocell`）与 `@nanocell/harness-runtime` 全面升级至 0.3.0 / `dsh-v0.4.0-alpha.1`、分类存储适配、交互体验升级与 E2E 测试套件**：
+  - 将 `@deepseek-ai/dsh-*` 升级至 `^0.4.0-alpha.1`、`@deepseek-ai/cordis` 升级至 `~4.2.2-alpha.3`、`@deepseek-ai/schemastery` 升级至 `~3.20.2-alpha.3`，补充 `"engines": { "dsh": "^0.4.0-alpha.1" }` 与 Windows `pwsh-sandbox` 禁用补丁，完整适配 v0.4 多目录工作区（`policy.additionalWritableRoots`、`ensureHostMount()` `ro -> cow` 别名重绑、`nanocell_request_host_access` 严格 JSON Schema 及 `ConnectionState === 'connected'`）。
+  - 新增按需加载的 WASI 0.3 工具包配置（`toolboxes`、`configFile`、`skills`、`timezone`、`env`、`networkPolicy` 与带按次 `policyOverride` 的 `os: { backend: 'auto' }` 回退）、迁入新版插件设置页（`plugins.bundle.config`）的双语 WASI 工具包自动扫描配置界面、宿主机权限面板子目录展开与直接 RO/RW 授权（`NANOCELL_ACCESS_LIST_DIRS`）、`ctx.spillStore.root` 自动只读挂载（`mountSpillStore`，默认开启）及热替换/HMR 在途排空加固（`Nanocell.reloadWasmEngine()`、`Nanocell.resetWasip3()`、`mountProviderWhenSlotFree`）。
+  - 通过 `@deepseek-ai/dsh-home-paths` 将 DSH 插件目录收口至 `$DSH_HOME/{config,data,state,cache}/nanocell`（遵守 `显式 storage > config.toml [storage] > NANOCELL_*_DIR > $DSH_HOME` 优先级、将工具包开关以 YAML 持久化至 `config/nanocell/toolboxes.yaml` 并兼容旧版 JSON 迁移、通过 `computeInternalStorageDenySubpaths()` 与 `AccessGrantStore` 自动保护内部存储目录），新增命令与 PTC 执行耗时遥测（`listRecentTimings()`、`NANOCELL_EXEC_TIMING_EVENT`）、自包含 `dev-profile.mjs --template`、独立 DSH CI 工作流（`.github/workflows/dsh.yml` / `pnpm test:dsh`）以及 `harnesses/dsh/test/dsh-e2e.test.ts`。
 
 - **统一跨平台宿主存储目录规范（`NanocellStoragePaths`）、`NANOCELL_CACHE_DIR` 修复与用户自定义配置（`crates/nanocell-engine`、`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`、`@nanocell/runtime-wasm-os`）**：
   - 在 `@nanocell/core` 新增 `NanocellStoragePaths`（`configDir`、`dataDir`、`stateDir`、`cacheDir`）、`NanocellStorageInput`（支持逐项覆写或单根目录 `{ rootDir }`）、`resolveNanocellStorage()`、`mergeNanocellStorageInputs()` 及派生路径辅助函数（`getNanocellAotCacheDir`、`getNanocellOsDataDir`、`getNanocellOsImageCacheDir`、`getNanocellToolboxesDir`），并在 `@nanocell/native` / `@nanocell/core` 导出 `getSharedNativeEngineOptions()`。
@@ -76,7 +107,7 @@
 - **BM25 `search_tool` 与全量 PTC Tool Schema 导出（`crates/nanocell-core`、`crates/nanocell-napi`、`crates/nanocell-ffi`、`@nanocell/core`）**：
   - 新增字段加权 Okapi BM25 工具检索（`search_ptc_tools` / `render_ptc_search_results`，单次最多返回 8 条），在索引侧拼接 `<namespace>__<name>` 并支持下划线/驼峰/中文分词以及描述与参数 Schema 检索；面向 Agent 的文本返回采用独立紧凑格式，直接展示 `ptc.<ns>.<tool>(...)` 签名并展开 `enum`/`array` 类型（不向 Agent 暴露内部 `__` 前缀）。
   - 新增全量 PTC Tool Schema 导出（`export_ptc_tool_schemas` / `build_search_tool_schema` / `cell.ptc.schemas({ strict, includeSearchTool })` / `cell.ptc.searchToolSchema()`），忠实返回 `{ name, description, input_schema }`（含 `<namespace>__<name>` 与 `[PTC: ptc.<ns>.<tool>]` 调用提示），并让 `resolve_ptc_spec` 同时兼容 `<ns>.<tool>` 与 `<ns>__<tool>`。
-  - 在沙盒内 QuickJS（`.d.ts`）与 Monty（`.pyi`）同步暴露 `ptc.search(query, limit?, namespace?)`，在 `@nanocell/core` 暴露 `cell.ptc.search()` / `cell.ptc.renderSearch()`，并在 C-ABI v4 `nanocell_session_ptc_inspect` 新增 `search` / `renderSearch` / `schemas` / `searchToolSchema` 动作。
+  - 在沙盒内 QuickJS（`.d.ts`）与 Monty（`.pyi`）同步暴露 `ptc.search(query, limit?, namespace?)`，在 `@nanocell/core` 暴露 `cell.ptc.search()` / `cell.ptc.renderSearch()`，并在 C-ABI v3 `nanocell_session_ptc_inspect` 新增 `search` / `renderSearch` / `schemas` 动作。
 
 - **引擎原生 `timeout` 与 `sleep` 内建命令（`crates/nanocell-engine`）**：
   - 新增 `BinarySpec::TimeoutBuiltin`（`timeout`），基于 `lexopt` 解析 GNU coreutils 选项（`-s`/`--signal`、`-k`/`--kill-after`、`--preserve-status`、`--foreground`、`-v`/`--verbose`），支持 `0`/`inf` 禁用超时、VFS shebang 脚本调用，向嵌套子 Shell 及内置 QuickJS/Monty 桥接传递收紧后的截止时间并精确对齐 GNU 退出码（超时 `124`、`--preserve-status` 返回 `128+信号`、参数错误 `125`、命令不存在 `127`）。
@@ -89,12 +120,39 @@
 
 ### Changed
 
+- **全仓 Rust Crates 算法复杂度与流式内存系统性优化（`crates/nanocell-{vfs,engine,core,curl,xh,napi}`）**：
+  - **`nanocell-vfs`**：将 `CompiledFsPolicy` 与 `MountVfs` 的线性规则/挂载扫描重构为前缀树（查找降至 $O(\min(D, D_{\text{rule}}))$，`readdir` 零分配过滤、`MountVfs::readdir` 空挂载快路径与 $O(E+K)$ 有序归并）并实现跨挂载 64 KiB 流式 `copy_file`/`rename`；`MemoryVfs` 升级为 64 KiB 分块 CoW `ChunkedBytes`（事务/快照后追加仅复制触碰块 $O(C+B)$、稀疏块共享零块、`copy_file` 零拷贝）与 $O(N)$ `BTreeMap` `rollback`；`OverlayVfs` 改写自顶向下 $O(D)$ 边界校验、新增 `copy_up_truncated`（`truncate(0)` 零读盘）、$O(1)$ 早退 `is_dir_empty`、upper-to-upper `copy_file`、小写 basename $O(E_{\text{lower}})$ `detect_case_conflicts`，并将 `copy_up`/`copy_tree_to_upper`/`commit_to_host`/`summarize_lower_entry` 全面改为 64 KiB 流式读写（`commit_to_host` 免排序、免逐文件路径重查）；`SqliteVfs` 引入递归 CTE 批量删除 `remove_dir_recursive_by_ino`、单条 `INSERT ... SELECT` `copy_file_inner`、整块覆写零读盘 `write_inode_at_named`、零快照纯 SQL 与有快照流式 `TEMP TABLE` `gc`、流式多块哈希 `walk_tree_with_full_hashes`、`BTreeMap` 原地 `WhiteoutIndex::remove_under` 以及 `VirtualDeviceRegistry` 子树跳跃查询。
+  - **`nanocell-engine`**：为多行 `sqlite3` 脚本引入增量 $O(B)$ `SqlStmtScanner`、流式 CSV `.import` 与 1× DB 内存摘要比对；`grep -F` 升级为 SIMD `memchr::memmem::Finder` / 线性编译 `aho_corasick::AhoCorasick` / 整行 `HashSet`（突破 Regex 10 MiB DFA 上限），为 `grep`/`rev`/`nl` 补齐 `scan_from` 游标消除长行 $O(L^2/B)$ 重扫描并让 `grep` 对 `/dev/fd/<n>` 直连流式管道；将 `xargs`（64 KiB 分块流式派发消除 3× 全量 stdin 缓冲）、管道 `xxd`（含流式 `CInclude`）、`iconv`（64 KiB `encoding_rs` 分块转码）、`gron`、`tree`（可变前缀 + 32 KiB 刷新）、非 `-t` `column`（`-t` 用 ASCII 位图与借用切片）以及 `net::client` HTTP gzip/deflate 解压（1× 内存且下载中途即拦截解压炸弹）全面流式化；`canonicalize_vfs_path` 降至 $O(|\text{path}|)$、`BrushState::child_abort_handles` 清理改为倍增阈值均摊 $O(1)$、`build_device_policy_checker` 预过滤非 `/dev` 规则。
+  - **`nanocell-core` 与 `nanocell-napi`**：为 `PtcRegistry` 补齐 `by_catalog_key` + `lookup_index` 索引、批量 `remove_tools` 与零克隆 `with_specs`；在 `PtcRenderedCatalog` 内置预分词 `PtcBm25Index` 倒排索引（结合 Top-$K$ `select_nth_unstable_by`）以及 `py_ordered_params`/`monty_flat_aliases`/`js_ptc_export_names` 缓存；消除 `ptc/render.rs` 中 $O(G^2)$/$O(P \cdot R)$/联合类型整棵 Schema 克隆；将 QuickJS `globalThis.ptc` 改为惰性 JS `Proxy`（启动固定 $O(1)$ 闭包与堆占用）、定时器升级为 `TimerTable`（$O(T^2) \to O(T \log T)$ 与 $O(1)$ `refed_count`）并新增 ESM Resolver→Loader 单次交接缓存消除重复读盘；优化 Monty `build_ptc_module`（$O(G \cdot N) \to O(N)$）、`enum` polyfill 二分查找（$O(C \cdot T) \to O(C \log T)$）与 `VfsScanSource::list` 去冗余 `lstat`；`is_builtin_stdlib_dir` 改二分查找、`staging::allocate_unique_name` 降至 $O(K)$；`NativeDeviceRegistry::snapshot_arc` 改为 $O(1)$ CoW `Arc::clone`。
+  - **`nanocell-curl` 与 `nanocell-xh`**：将 `HttpRequest.body` 改为 `Arc<[u8]>` 消除重定向克隆，新增 `Transport::send_streaming` 在 `WasiTransport`/`curl`/`wget`/`xh --download` 实现 $O(1)$ 内存流式落盘（并为非流式 WASI 响应补齐 256 MiB 上限护栏），新增单缓冲 `MultipartBuilder::push_reader`（1× 上传内存），为 `StdTransport` 补齐响应头/chunk trailer 增量游标（$O(N^2/R) \to O(N)$）与零拷贝 `finish_body`，引入域名索引 `CookieJar`（$O(C^2) \to O(C)$）并将 `write_netscape` 移出单 URL 循环，单遍括号映射消除 URL glob 未闭合 $O(L^2)$，`unique_path` 冲突超阈值改读一次目录（$O(M^2) \to O(M)$），`HeaderMap::set` 原地更新，`xh` JSON 格式化后即时释放原始 body 并修复 `parse_cd_filename` 的 $O(L^2)$ 重扫描。
+
+- **扩展 WASI 0.3 类型化 `stream<T>` 反射、Guest 侧真增量异步流式输出与 `BytePipe` 并发加固（`crates/nanocell-engine`、`wasi/office`、`wasi/typst`）**：
+  - **扩展 `wit_ptc` 类型化流反射与背压早停（`crates/nanocell-engine/src/wit_ptc.rs`）**：将 `CollectConsumer`、`drain_stream_any`、`json_to_wit_val` 与 JSON Schema 反射从仅支持 `stream<u8>` / `stream<string>` 扩展至 `stream<list<string>>`、`stream<list<u8>>` 及全部基础标量流（`bool`、`s8..s64`、`u16..u64`、`f32`、`f64`），并在触及上限时立即返回 `StreamResult::Dropped` 触发背压早停。
+  - **Guest 侧真增量异步流式产出（`wasi/office`、`wasi/typst`）**：
+    - 重构 `pdf::stream-pages` 并新增 `typst::compile-svg-stream`（`stream<string>`），改为在 `wit_bindgen::spawn_local` 内**逐页提取/渲染并逐页推送**，消费端关闭即立刻早停，不再预先全量拼装。
+    - 新增 `excel::stream-rows`（`stream<list<string>>`），按 64 行分批异步流式推送表格行，避免大表格一次性全量实体化。
+    - 新增零 VFS 落盘流式接口：`render::render-svg-from-stream`（全双工 `stream<u8> -> stream<u8>`）、`image::info-from-stream`、`image::generate-qr-stream`、`diagram::render-mermaid-png-stream` 与 `diagram::render-dot-png-stream`。
+    - 为所有入参 `stream<u8>` 增加 64 KiB 分块有界读取 `collect_stream_bounded()`（消除 `data.collect().await` 无界 OOM 风险），并将输出字节流统一改为 64 KiB 分块异步推送 `spawn_wit_byte_stream!`（支持消费端 drop 早停）。
+  - **`BytePipe` 多唤醒防死锁与缓冲回收（`crates/nanocell-engine/src/pipes.rs`）**：将单 `Option<Waker>` 升级为去重 `Vec<Waker>`（释放锁后再唤醒）彻底消除多并发写者/读者唤醒丢失死锁，并在 `close_read()`、`abort()` 与大突发排空后即时释放 `VecDeque` 内存。
+
+- **全面消除 Rust VFS 与 WASI FS 层的超线性时间复杂度热点（`crates/nanocell-vfs`、`crates/nanocell-engine`）**：
+  - **单趟 $O(D)$ 分层路径解析（`Vfs::probe_path` / `PathResolveOutcome`）**：为 `SqliteVfs`、`MemoryVfs`、`OverlayVfs`、`MountVfs` 与 `PolicyVfs` 统一实现非递归单趟 `probe_path`，将多层叠加 VFS（如 `PolicyVfs → MountVfs → PolicyVfs(Ro) → OverlayVfs → SqliteVfs`）单次路径访问的 $O(D^3)\sim O(D^5)$ 逐前缀 `lstat` 级联压降至单趟 $O(D)$；同时为无显式规则的统一策略（如只读宿主机挂载与 `/usr/bin` 虚拟层）提供 $O(1)$ 快速路径，跳过冗余符号链接遍历。
+  - **$O(1)$ `MemoryVfs` 撤销日志事务与文件内容哈希缓存**：将 `MemoryVfs::begin_tx` 由 $O(N + H)$ 的全量节点与历史变更日志深拷贝重构为增量节点/目录项撤销日志（完整支持嵌套事务提交/回滚及事务内快照回滚），并在 `MemNode` 上缓存 SHA-256 哈希以避免 `snapshot()` / `diff()` 重复全量哈希未改动文件。
+  - **$O(1)$ `SqliteVfs` 配额计数与 whiteout 索引、批量快照采集及 $O(D)$/`O(N)` 递归操作**：引入惰性缓存的节点数/文件总大小配额计数（文件库通过 `PRAGMA data_version` 感知跨连接变更）与内存 `WhiteoutIndex`（零表结构变更，100% 兼容 TS `@nanocell/vfs` 互通）；将 `capture_tree_payload` 的 N+1 查询合并为 3 条批量 SQL；将 `mkdir(recursive)` 与 `OverlayVfs::ensure_parent_dirs_in_upper` 优化为 $O(D)$ 递进遍历、`rm(recursive)` 优化为 $O(N)$ 按 inode 递归（消除嵌套 savepoint）、`OverlayVfs::copy_tree_to_upper` 优化为 $O(N + D)$、`OverlayVfs::discard_overlay` 改为批量 `DELETE`、`walk_upper_tree` 直接复用单分块 CAS 哈希、`detect_case_conflicts` 改为 $O(1)$ 子项 whiteout 查询，并对 `collect_deleted_lower_subtree` 增加重叠子树去重。
+  - **$O(1)$ `MountVfs` / `PolicyVfs` / `VirtualDeviceRegistry` 与 `fs_p3` 热路径优化**：为 `MountVfs` 预构建挂载 ID、虚拟祖先及直接子挂载索引；为 `PolicyVfs::readdir` 增加无 `Deny` 子规则短路，并让 `check_missing_ancestors_writable` 跳过已可写祖先；将 `VirtualDeviceRegistry::list_directory` 改为基于范围索引的零分配快返；预归一化 `build_device_policy_checker` 规则；让 `fs_p3::read_directory` 在非 devfs 目录下免 `BTreeMap` 直转输出，并将 `open_at(..., O_TRUNC)` 收敛为 `open_inode_with_mode` + `truncate_inode`。
+
 - **重构 `ptc.all()` 为“轻量目录 + 小热集”渐进式披露策略（`crates/nanocell-core`、`@nanocell/wasi-host`、`@nanocell/core`）**：
   - 将渐进式披露阈值从 `50` 降至 `16`（`PTC_PROGRESSIVE_THRESHOLD = 16`），动态热工具上限收紧至全局 `12` 个（`PTC_ALL_MAX_TOOLS = 12`）、单命名空间 `4` 个（`PTC_ALL_MAX_TOOLS_PER_NAMESPACE = 4`），`preset: true` 工具改为独立全量展开，不再挤压动态热工具配额。
   - 冷命名空间不再输出冗长空壳代码块，改为每命名空间 1 行的紧凑目录（包含工具数、描述、前 6 个工具名预览 `PTC_ALL_DIRECTORY_PREVIEW_TOOLS = 6`、桩文件路径及 `ptc.search()` / `ptc.list()` 引导提示），并在 `index.d.ts` / `__init__.pyi` 补齐 `ptc.search(...)` 声明。
   - 改进调用热度算法：PTC 循环内连续重复调用同一工具不再推进 `seq` 或洗掉其他工具的新近度；评分改为新鲜度 + 对数压缩 EMA + 对数频次并采用两轮公平分配（每个活跃命名空间先保底 1 个）；同一命名空间内按注册顺序稳定输出以保护 LLM Prompt Cache。
 
 ### Fixed
+
+- **Core Sandbox（`brush`+WASI）与 OS Sandbox（`unkernel`）衔接顺畅度、动态挂载与执行语义一致性修复（`@nanocell/core`、`@nanocell/runtime-wasm-os`）**：
+  - **`WasmOsRuntime` 动态多挂载同步与 `$HOME` 对齐**：除工作目录外，通过 9p `vm.mount()`/`unmount()` 自动同步镜像 `homeDir`（默认 `/root` 或自定义 `/home/agent`）、`cell.skills()` 技能目录、动态宿主机/内存/别名挂载（`cell.mount`、`cell.mountMemory`、`cell.mountAlias`、`cell.mountStdlib`、`/usr/lib/nanocell`）、用户创建的非系统顶层 VFS 目录以及在 `unkernel` 内实时调用 `nanocell-mount` 新增的挂载（避开 Linux 系统保留路径、追踪 Core Sandbox VFS epoch 并对齐 `HOME`/`TMPDIR`）。
+  - **对齐 Shell 方言、位置参数 `args`、Shebang、`PATH`、流式透传与宿主命令桥接**：在 OS Sandbox 自动探测并优先使用 `/bin/bash`（在 Debian 及原生后端匹配 Core Sandbox Bash 5 语法而非 `dash`），在 `execRouted()` 透传位置参数 `opts.args`、`onStdoutChunk`/`onStderrChunk`、`maxOutputBytes` 与 `allowNetwork`，兼容非 Shell 内联 Shebang（如 `#!/usr/bin/env python3`），覆盖 `PATH` 时始终保留 `/run/kw/bin` 与 `/usr/lib/kw/bin`，同步过滤 `host.*`/内置解释器并通过 `vm.removeCommand()` 清理已注销命令，且 `policyOverride` 优先复用 Rust `NativeVfsAdapter.withPolicy()`。
+  - **Shell 命令位置精准路由与失败升级干净回滚**：将 `selectShellRuntime()` 中易误判的空白符正则替换为单遍 Shell 词法扫描（跳过注释、引号内字面量、heredoc 正文及自定义 `/dev/*` 设备，消除 `echo "free memory"`、`grep make README.md` 等误触发 Linux VM 启动）；当回退升级因 OS 侧缺失解释器/工具（`exit 127`）退回 Core Sandbox 结果前，重新回滚 OS 侧已产生的部分 VFS 变更。
+  - **补齐 `NanocellUnkernelFs` 9p 适配器 POSIX 与 Rust `NativeVfs` 子挂载一致性**：`create()` 改用 `lstat()`（悬空符号链接返回 `EEXIST`、拒绝路径返回 `EACCES`），在打开阶段对 Rust `NativeVfsAdapter.withPolicy` 探测读权限以在 `open()` 阶段拦截 `list`-only 策略，过滤非法 `ino <= 0`，并支持 `resolveDev` 为 Rust `NativeVfsAdapter` 下嵌套子挂载分配独立 9p `dev` 编号。
 
 - **为 OS Sandbox 持久化数据盘改用紧凑 SQLite 稀疏块存储，消除 4 GiB 原始镜像物理分配（`@nanocell/runtime-wasm-os`）**：
   - 基于 Node.js 24 内置 `node:sqlite`（`DatabaseSync`）与 `unkernel` 原生 `CowDisk` + `ZeroBase`（支持 `F_FLUSH | F_DISCARD | F_WRITE_ZEROES`），新增 `SqliteOverlayStore`、`SqliteCowDisk`、`openCompactDataDisk()`、`seedCompactDataDisk()` 与 `isSqliteFile()`。
@@ -283,7 +341,7 @@
 ### Fixed
 
 - **WASI 0.3 `get-initial-cwd` 全链路适配与标准 POSIX 环境（`/tmp` tmpfs）**：
-  - 贯通 WASI 0.3 `wasi:cli/environment.get-initial-cwd`（`crates/nanocell-engine/src/registry.rs`、`fs_p3.rs`、共享零依赖 crate `wasi/init-cwd` 与全部工具箱组件），统一使用单一 `/` 根 preopen，根治非根目录 `cwd` 下混用相对/绝对路径（如 `ls / .`、`cp work/foo.txt /work/out.txt`、`diff work/foo.txt /work/foo.txt`）的碰撞问题。
+  - 贯通 WASI 0.3 `wasi:cli/environment.get-initial-cwd`（`crates/nanocell-engine/src/registry.rs`、`fs_p3.rs`、共享零依赖 crate `crates/nanocell-wasi-init-cwd` 与全部工具箱组件），统一使用单一 `/` 根 preopen，根治非根目录 `cwd` 下混用相对/绝对路径（如 `ls / .`、`cp work/foo.txt /work/out.txt`、`diff work/foo.txt /work/foo.txt`）的碰撞问题。
   - 默认自动将 `/tmp` 挂载为独立内存 `MemoryVfs`（`MountVfs::mount_tmpfs` / `NativeVfs::mountTmpfs`，配默认 `TMPDIR=/tmp`，不落盘 SQLite、不污染 `diff()`、支持 `atomic` 回滚，且遵循 `PolicyVfs` `defaultAccess: 'deny'` 隔离）。
   - 在派生子进程与解析相对 `#!` 时将逻辑 `cwd` 规范化为物理路径（保留逻辑 `$PWD`），并将 `spawn`、`env`、`xargs` 重复分发统一收敛为 `dispatch_binary_spec`。
 

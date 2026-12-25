@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AuditSink, WasiHost } from '@nanocell/wasi-host';
+import type { AuditSink, PolicyVfsOptions, WasiHost } from '@nanocell/wasi-host';
 import {
   NativeOsSandboxRuntime,
   detectOsSandboxDriver,
@@ -35,6 +35,8 @@ export type OsSandboxNativeOptions = Pick<
 >;
 
 export interface OsSandboxExecOptions {
+  /** Positional arguments (`$1`, `$2`, ...) forwarded when executing a shell script string. */
+  args?: readonly string[];
   /** Working directory inside the Linux/OS guest. Default: `mountPath` (`'/work'`). */
   cwd?: string;
   /** Extra environment variables for the guest process. */
@@ -51,6 +53,14 @@ export interface OsSandboxExecOptions {
   atomic?: boolean;
   /** Rollback VFS on non-zero exit when `atomic: true`. */
   rollbackOnNonZeroExit?: boolean;
+  /** Optional per-call `PolicyVfsOptions` override (used by `NanocellPolicyView` for dynamic session policies). */
+  policyOverride?: PolicyVfsOptions;
+  /** Optional per-call network access override (used by native OS sandbox drivers). */
+  allowNetwork?: boolean;
+  /** Optional live streaming stdout callback. */
+  onStdoutChunk?: (chunk: Uint8Array) => void;
+  /** Optional live streaming stderr callback. */
+  onStderrChunk?: (chunk: Uint8Array) => void;
 }
 
 export interface OsSandboxExecResult {
@@ -58,7 +68,15 @@ export interface OsSandboxExecResult {
   signal: number | null;
   stdout: string;
   stderr: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
   durationMs: number;
+}
+
+/** Live VFS mount descriptor exposed to `WasmOsRuntime` for dynamic 9p mount synchronization. */
+export interface OsSandboxVfsMount {
+  readonly guestPath: string;
+  readonly readOnly?: boolean;
 }
 
 export interface OsSandboxRuntimeOptions {
@@ -70,8 +88,20 @@ export interface OsSandboxRuntimeOptions {
   mountPath?: string;
   /** VFS subtree prefix exposed at `mountPath`. Default: `'/'`. */
   vfsBasePrefix?: string;
+  /** Guest home directory (e.g. `'/root'` or `'/home/agent'`) mirrored into the OS Sandbox. */
+  homeDir?: string;
   /** Additional VFS subtrees to mount inside Wasm-Linux (`guestPath -> vfsPrefix`, e.g. skills dirs). */
   extraMounts?: Record<string, string>;
+  /**
+   * Optional live VFS-mount resolver supplied by `Nanocell` so `WasmOsRuntime` dynamically mirrors
+   * host mounts, memory mounts, alias mounts, skills, and virtual layers over 9p.
+   */
+  resolveVfsMounts?: () => readonly OsSandboxVfsMount[];
+  /**
+   * Optional monotonic counter incremented whenever Core Sandbox executes or non-tracked VFS
+   * mounts mutate, signaling `WasmOsRuntime` to flush Linux 9p caches.
+   */
+  resolveVfsEpoch?: () => number;
   /** Guest Linux RAM in MiB. Default: `256` for Debian/Alpine images, `128` for `'busybox'`. */
   memoryMiB?: number;
   /**

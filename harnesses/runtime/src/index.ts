@@ -41,6 +41,7 @@ export {
   DEFAULT_TMP_QUOTA,
   HarnessCell,
   HarnessCellManager,
+  computeInternalStorageDenySubpaths,
   type AcquireCellRequest,
   type ExtraHostMountSpec,
   type HarnessCellManagerOptions,

@@ -80,7 +80,7 @@ path = "src/bin/diagram.rs"
 required-features = ["diagram"]
 
 [dependencies]
-nanocell-wasi-init-cwd = { path = "../init-cwd" }
+nanocell-wasi-init-cwd = { path = "../../crates/nanocell-wasi-init-cwd" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ruzstd = "0.9"
 bzip2 = "0.6"

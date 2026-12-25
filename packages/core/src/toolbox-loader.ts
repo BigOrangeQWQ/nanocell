@@ -50,6 +50,10 @@ export interface ToolPackManifest {
   readonly name: string;
   readonly version: string;
   readonly abi: 'wasip3';
+  readonly title?: string;
+  readonly titleZh?: string;
+  readonly description?: string;
+  readonly descriptionZh?: string;
   readonly baseDir: string;
   readonly manifestPath: string;
   readonly presets: Readonly<Record<string, readonly string[]>>;
@@ -131,6 +135,10 @@ function normalizeManifestObject(raw: TomlTable, manifestPath: string): ToolPack
   const id = asString(raw.id, 'id');
   const name = asOptionalString(raw.name) ?? id;
   const version = asOptionalString(raw.version) ?? '0.0.0';
+  const title = asOptionalString(raw.title);
+  const titleZh = asOptionalString(raw.title_zh ?? raw.titleZh);
+  const description = asOptionalString(raw.description);
+  const descriptionZh = asOptionalString(raw.description_zh ?? raw.descriptionZh);
   const abiRaw = asOptionalString(raw.abi) ?? 'wasip3';
   if (abiRaw !== 'wasip3') {
     throw new Error(`Unsupported toolbox ABI '${abiRaw}' in '${manifestPath}' (expected 'wasip3')`);
@@ -201,6 +209,10 @@ function normalizeManifestObject(raw: TomlTable, manifestPath: string): ToolPack
     name,
     version,
     abi: 'wasip3',
+    ...(title !== undefined ? { title } : {}),
+    ...(titleZh !== undefined ? { titleZh } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(descriptionZh !== undefined ? { descriptionZh } : {}),
     baseDir: path.dirname(manifestPath),
     manifestPath,
     presets: Object.freeze(presets),
@@ -238,11 +250,26 @@ export function resolveToolboxManifestPath(source: string, resolveFromDir = proc
   try {
     pkgJsonPath = req.resolve(`${source}/package.json`);
   } catch {
+    // Walk up node_modules/<source>/package.json for packages whose `exports` omit `./package.json`
+    const pkgParts = source.split('/');
+    let cursor = path.resolve(resolveFromDir);
+    while (true) {
+      const candidate = path.join(cursor, 'node_modules', ...pkgParts, 'package.json');
+      if (fs.existsSync(candidate)) {
+        pkgJsonPath = candidate;
+        break;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
     // Also check workspace sibling `packages/<shortName>` for monorepo convenience
-    const short = source.startsWith('@nanocell/') ? source.slice('@nanocell/'.length) : source;
-    const monoPkg = path.resolve(resolveFromDir, 'packages', short, 'package.json');
-    if (fs.existsSync(monoPkg)) {
-      pkgJsonPath = monoPkg;
+    if (!pkgJsonPath) {
+      const short = source.startsWith('@nanocell/') ? source.slice('@nanocell/'.length) : source;
+      const monoPkg = path.resolve(resolveFromDir, 'packages', short, 'package.json');
+      if (fs.existsSync(monoPkg)) {
+        pkgJsonPath = monoPkg;
+      }
     }
   }
 

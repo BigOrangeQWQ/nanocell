@@ -346,9 +346,22 @@ fn compile_and_write(
 
 #[cfg(target_os = "wasi")]
 fn spawn_byte_stream(bytes: Vec<u8>) -> wit_bindgen::StreamReader<u8> {
+    const CHUNK_SIZE: usize = 64 * 1024;
     let (mut tx, rx) = bindings::wit_stream::new();
     wit_bindgen::spawn_local(async move {
-        let _ = tx.write_all(bytes).await;
+        if bytes.len() <= CHUNK_SIZE {
+            let _ = tx.write_all(bytes).await;
+            return;
+        }
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let end = (offset + CHUNK_SIZE).min(bytes.len());
+            let rem = tx.write_all(bytes[offset..end].to_vec()).await;
+            if !rem.is_empty() {
+                break;
+            }
+            offset = end;
+        }
     });
     rx
 }
@@ -383,6 +396,25 @@ impl bindings::exports::nanocell::typst::typst::Guest for TypstWitComponent {
     async fn compile_svg(source: String, font_dirs: Vec<String>) -> Result<Vec<String>, String> {
         nanocell_wasi_init_cwd::init_cwd();
         render_svg_pages(source, PathBuf::from("."), &font_dirs)
+    }
+
+    async fn compile_svg_stream(
+        source: String,
+        font_dirs: Vec<String>,
+    ) -> Result<wit_bindgen::StreamReader<String>, String> {
+        nanocell_wasi_init_cwd::init_cwd();
+        let doc = compile_document(source, PathBuf::from("."), &font_dirs)?;
+        let (mut tx, rx) = bindings::wit_stream::new();
+        wit_bindgen::spawn_local(async move {
+            let opts = SvgOptions::default();
+            for page in doc.pages() {
+                let svg = typst_svg::svg(page, &opts);
+                if tx.write_one(svg).await.is_some() {
+                    break;
+                }
+            }
+        });
+        Ok(rx)
     }
 
     async fn compile_file(

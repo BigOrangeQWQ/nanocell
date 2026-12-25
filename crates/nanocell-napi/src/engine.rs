@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use nanocell_core::{CoreExecutor, ShellBridgeConfig};
+use nanocell_core::{CoreExecutor, ShellBridgeConfig, ShellBridgeExtra};
 use nanocell_engine::{
     AotLoadStats, DEFAULT_TOOLBOX_WASM_FILES, EngineAuditEvent, EngineOptions, ExecAbortHandle,
     ExecOptions, ExecStats, HostCommandHandler, HostCommandRequest, HostCommandResponse,
@@ -16,8 +16,8 @@ use nanocell_engine::{
 
 use crate::devices::NativeDeviceRegistry;
 use crate::in_process::{
-    JsPtcTsfn, NativeScriptAbortHandle, make_ptc_handler, parse_network_policy_json,
-    resolve_ptc_exec_inputs,
+    JsPtcTsfn, NativeScriptAbortHandle, make_ptc_handler, normalize_display_tools_dir,
+    parse_network_policy_json, resolve_ptc_exec_inputs,
 };
 use crate::monty::{JsMontyExecOptions, JsMontyExecResult, run_monty_exec};
 use crate::ptc::NativePtcRegistry;
@@ -33,20 +33,6 @@ const ASYNC_ZERO_COPY_THRESHOLD_BYTES: usize = 4 * 1024;
 /// writes (e.g. `seq 100000`) do not flood Node's libuv ThreadsafeFunction queue.
 const STREAM_BATCH_BYTES: usize = 16 * 1024;
 const STREAM_BATCH_FLUSH_MS: u64 = 2;
-
-/// Thin `Send + Sync` wrapper around a pinned N-API `Buffer` for zero-copy reads on Tokio threads.
-struct PinnedJsBuffer(Buffer);
-
-// SAFETY: `napi::bindgen_prelude::Buffer` holds an owned `napi_ref` keeping the underlying V8
-// ArrayBuffer alive until dropped, and we only expose immutable `&[u8]` reads on Tokio threads.
-unsafe impl Send for PinnedJsBuffer {}
-unsafe impl Sync for PinnedJsBuffer {}
-
-impl AsRef<[u8]> for PinnedJsBuffer {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_ref()
-    }
-}
 
 #[napi(object)]
 #[derive(Clone, Default)]
@@ -87,6 +73,16 @@ pub struct JsRegisterWasmOptions {
     pub argv_prefix: Option<Vec<String>>,
     pub component_name: Option<String>,
     pub aliases: Option<Vec<String>>,
+}
+
+impl From<JsRegisterWasmOptions> for RegisterWasmOptions {
+    fn from(opts: JsRegisterWasmOptions) -> Self {
+        Self {
+            argv_prefix: opts.argv_prefix,
+            component_name: opts.component_name,
+            aliases: opts.aliases.unwrap_or_default(),
+        }
+    }
 }
 
 #[napi(object)]
@@ -213,7 +209,7 @@ pub fn get_toolbox_metadata() -> JsToolboxMetadata {
 pub struct JsExecOptions {
     pub args: Option<Vec<String>>,
     pub cwd: Option<String>,
-    pub env: Option<HashMap<String, String>>,
+    pub env: Option<BTreeMap<String, String>>,
     pub stdin: Option<Either<Buffer, String>>,
     pub timeout_ms: Option<u32>,
     pub max_output_bytes: Option<u32>,
@@ -334,6 +330,38 @@ pub(crate) fn make_batched_chunk_callback(
     }
 }
 
+pub(crate) async fn flush_chunk_batchers(
+    batchers: [Option<Arc<Mutex<MicroBatcher>>>; 2],
+    aborted: bool,
+) {
+    for b in batchers.into_iter().flatten() {
+        let pending = b.lock().ok().and_then(|mut g| g.take_flush());
+        if let Some((tsfn, batch)) = pending {
+            if aborted {
+                let _ = tsfn.call(Buffer::from(batch), ThreadsafeFunctionCallMode::NonBlocking);
+            } else {
+                let _ = tsfn.call_async(Buffer::from(batch)).await;
+            }
+        }
+    }
+}
+
+fn host_cmd_error(err: impl std::fmt::Display) -> HostCommandResponse {
+    HostCommandResponse {
+        exit_code: 1,
+        stdout: Vec::new(),
+        stderr: format!("host command error: {err}\n").into_bytes(),
+    }
+}
+
+fn either_to_bytes(val: Option<Either<Buffer, String>>) -> Vec<u8> {
+    match val {
+        Some(Either::A(buf)) => buf.as_ref().to_vec(),
+        Some(Either::B(s)) => s.into_bytes(),
+        None => Vec::new(),
+    }
+}
+
 pub(crate) fn make_host_handler(tsfn: Option<JsHostCmdTsfn>) -> Option<HostCommandHandler> {
     tsfn.map(|f| {
         let f = Arc::new(f);
@@ -348,24 +376,18 @@ pub(crate) fn make_host_handler(tsfn: Option<JsHostCmdTsfn>) -> Option<HostComma
                     // Zero-copy handoff of stdin Vec<u8> -> V8 Buffer
                     stdin: Buffer::from(req.stdin),
                 };
-                let promise = f.call_async(js_req).await.ok()?;
-                let resp_opt = promise.await.ok()?;
-                resp_opt.map(|resp| {
-                    let stdout = match resp.stdout {
-                        Some(Either::A(buf)) => buf.as_ref().to_vec(),
-                        Some(Either::B(s)) => s.into_bytes(),
-                        None => Vec::new(),
-                    };
-                    let stderr = match resp.stderr {
-                        Some(Either::A(buf)) => buf.as_ref().to_vec(),
-                        Some(Either::B(s)) => s.into_bytes(),
-                        None => Vec::new(),
-                    };
-                    HostCommandResponse {
-                        exit_code: resp.exit_code,
-                        stdout,
-                        stderr,
-                    }
+                let promise = match f.call_async(js_req).await {
+                    Ok(p) => p,
+                    Err(err) => return Some(host_cmd_error(err)),
+                };
+                let resp_opt = match promise.await {
+                    Ok(resp_opt) => resp_opt,
+                    Err(err) => return Some(host_cmd_error(err)),
+                };
+                resp_opt.map(|resp| HostCommandResponse {
+                    exit_code: resp.exit_code,
+                    stdout: either_to_bytes(resp.stdout),
+                    stderr: either_to_bytes(resp.stderr),
                 })
             })
         });
@@ -468,18 +490,14 @@ impl NativeEngine {
         wasm_path: String,
         opts: Option<JsRegisterWasmOptions>,
     ) -> Result<JsAotLoadStats> {
-        let ropts = RegisterWasmOptions {
-            argv_prefix: opts.as_ref().and_then(|o| o.argv_prefix.clone()),
-            component_name: opts.as_ref().and_then(|o| o.component_name.clone()),
-            aliases: opts
-                .as_ref()
-                .and_then(|o| o.aliases.clone())
-                .unwrap_or_default(),
-        };
         let stats = self
             .inner
             .engine()
-            .register_wasip3_file(&cmd_name, &PathBuf::from(wasm_path), ropts)
+            .register_wasip3_file(
+                &cmd_name,
+                &PathBuf::from(wasm_path),
+                opts.unwrap_or_default().into(),
+            )
             .map_err(|e| {
                 Error::new(
                     Status::GenericFailure,
@@ -499,17 +517,9 @@ impl NativeEngine {
         opts: Option<JsRegisterWasmOptions>,
     ) -> Result<JsAotLoadStats> {
         let engine = Arc::clone(self.inner.engine());
-        let pinned = PinnedJsBuffer(wasm_bytes);
-        let ropts = RegisterWasmOptions {
-            argv_prefix: opts.as_ref().and_then(|o| o.argv_prefix.clone()),
-            component_name: opts.as_ref().and_then(|o| o.component_name.clone()),
-            aliases: opts
-                .as_ref()
-                .and_then(|o| o.aliases.clone())
-                .unwrap_or_default(),
-        };
+        let ropts: RegisterWasmOptions = opts.unwrap_or_default().into();
         let stats = tokio::task::spawn_blocking(move || {
-            engine.register_wasip3_bytes(&cmd_name, pinned.as_ref(), ropts)
+            engine.register_wasip3_bytes(&cmd_name, wasm_bytes.as_ref(), ropts)
         })
         .await
         .map_err(|e| {
@@ -578,7 +588,7 @@ impl NativeEngine {
                 exec_opts.cwd = cwd;
             }
             if let Some(env) = o.env {
-                exec_opts.env = env.into_iter().collect();
+                exec_opts.env = env;
             }
             if let Some(stdin) = o.stdin {
                 match stdin {
@@ -586,7 +596,7 @@ impl NativeEngine {
                         if buf.len() <= ASYNC_ZERO_COPY_THRESHOLD_BYTES {
                             exec_opts.stdin = buf.as_ref().to_vec();
                         } else {
-                            exec_opts.stdin_shared = Some(Arc::new(PinnedJsBuffer(buf)));
+                            exec_opts.stdin_shared = Some(Arc::new(buf));
                         }
                     }
                     Either::B(s) => {
@@ -644,66 +654,60 @@ impl NativeEngine {
             pending_audit = audit_tsfn_opt.map(|tsfn| (tsfn, audit_events));
         }
 
-        let bridge_cfg = if native_ptc.is_some()
+        let display_dir = normalize_display_tools_dir(ptc_tools_display_dir.as_deref());
+        let (bridge_cfg, ptc_catalog) = if native_ptc.is_some()
             || ptc_handler_opt.is_some()
             || exec_opts.memory_limit_bytes.is_some()
         {
-            let ptc = resolve_ptc_exec_inputs(native_ptc, None, None, None)?;
-            Some(ShellBridgeConfig {
-                ptc_tool_names: ptc.tool_names,
-                ptc_specs: ptc.specs,
-                ptc_usage: ptc.usage,
-                record_usage_on_dispatch: ptc.record_usage_on_dispatch,
-                ptc_tools_display_dir: ptc_tools_display_dir
-                    .unwrap_or_else(|| "~/nanocell/tools".to_string()),
-                ptc_handler: ptc_handler_opt,
-                monty_memory_limit_bytes: exec_opts.memory_limit_bytes,
-                quickjs_memory_limit_bytes: exec_opts.memory_limit_bytes,
-                ..ShellBridgeConfig::default()
-            })
+            let ptc = resolve_ptc_exec_inputs(native_ptc, None, None, None, display_dir)?;
+            (
+                Some(ShellBridgeConfig {
+                    ptc_usage: ptc.usage,
+                    record_usage_on_dispatch: ptc.record_usage_on_dispatch,
+                    ptc_tools_display_dir: display_dir.to_string(),
+                    ptc_handler: ptc_handler_opt,
+                    monty_memory_limit_bytes: exec_opts.memory_limit_bytes,
+                    quickjs_memory_limit_bytes: exec_opts.memory_limit_bytes,
+                    ..ShellBridgeConfig::default()
+                }),
+                ptc.catalog,
+            )
         } else {
-            None
+            (None, None)
+        };
+
+        let extra = ShellBridgeExtra {
+            enable_python: executor.enable_python(),
+            enable_js: executor.enable_js(),
+            host_handler: exec_opts.host_handler.clone(),
+            ptc_catalog,
+            ..ShellBridgeExtra::default()
         };
 
         let raw = executor
-            .exec_bash_raw(shared_vfs, &script, exec_opts, bridge_cfg)
+            .exec_bash_raw_with_extra(shared_vfs, &script, exec_opts, bridge_cfg, extra)
             .await
             .map_err(|e| Error::new(Status::GenericFailure, format!("execBash failed: {e}")))?;
 
         // Await delivery of final micro-batched chunks and audit events on V8's main thread
         // BEFORE resolving the `execBash` Promise so callers always see complete streaming & audit state.
         // When aborted, flush non-blocking so cancellation resolves immediately.
-        if let Some(b) = stdout_batcher {
-            let pending = b.lock().ok().and_then(|mut g| g.take_flush());
-            if let Some((tsfn, batch)) = pending {
-                if raw.aborted {
-                    let _ = tsfn.call(Buffer::from(batch), ThreadsafeFunctionCallMode::NonBlocking);
-                } else {
-                    let _ = tsfn.call_async(Buffer::from(batch)).await;
-                }
-            }
-        }
-        if let Some(b) = stderr_batcher {
-            let pending = b.lock().ok().and_then(|mut g| g.take_flush());
-            if let Some((tsfn, batch)) = pending {
-                if raw.aborted {
-                    let _ = tsfn.call(Buffer::from(batch), ThreadsafeFunctionCallMode::NonBlocking);
-                } else {
-                    let _ = tsfn.call_async(Buffer::from(batch)).await;
-                }
-            }
-        }
+        flush_chunk_batchers([stdout_batcher, stderr_batcher], raw.aborted).await;
+
         if let Some((audit_tsfn, events)) = pending_audit {
-            let drained: Vec<JsEngineAuditEvent> = events
+            let mut drained: Vec<JsEngineAuditEvent> = events
                 .lock()
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
-            for ev in drained {
-                if raw.aborted {
+            if raw.aborted {
+                for ev in drained {
                     let _ = audit_tsfn.call(ev, ThreadsafeFunctionCallMode::NonBlocking);
-                } else {
-                    let _ = audit_tsfn.call_async(ev).await;
                 }
+            } else if let Some(last) = drained.pop() {
+                for ev in drained {
+                    let _ = audit_tsfn.call(ev, ThreadsafeFunctionCallMode::NonBlocking);
+                }
+                let _ = audit_tsfn.call_async(last).await;
             }
         }
 

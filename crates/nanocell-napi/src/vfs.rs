@@ -288,6 +288,40 @@ fn parse_access_level(s: &str) -> Result<FsAccessLevel> {
     }
 }
 
+fn parse_optional_sqlite_path(filename: Option<&str>) -> Option<PathBuf> {
+    filename
+        .filter(|s| !s.is_empty() && *s != ":memory:")
+        .map(PathBuf::from)
+}
+
+fn validate_mount_path(guest_path: &str, kind: &str) -> Result<String> {
+    let norm = nanocell_vfs::normalize_path(guest_path).map_err(vfs_err_to_napi)?;
+    if norm == "/" || norm == "/dev" || norm.starts_with("/dev/") {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("cannot mount {kind} at reserved path '{norm}'"),
+        ));
+    }
+    Ok(norm)
+}
+
+fn wrap_overlay_for_mode(overlay: Arc<Mutex<OverlayVfs>>, mode: &str) -> Result<Box<dyn Vfs>> {
+    if mode == "ro" {
+        let ro_policy = PolicyVfs::new(
+            SharedVfsHandle(overlay),
+            PolicyVfsOptions {
+                rules: Vec::new(),
+                default_access: FsAccessLevel::Ro,
+                on_audit: None,
+            },
+        )
+        .map_err(vfs_err_to_napi)?;
+        Ok(Box::new(ro_policy))
+    } else {
+        Ok(Box::new(SharedVfsHandle(overlay)))
+    }
+}
+
 #[derive(Clone)]
 struct OverlayMountRecord {
     host_dir: String,
@@ -302,7 +336,8 @@ pub struct NativeVfs {
     mount_root: Arc<Mutex<MountVfs>>,
     overlays: Arc<Mutex<HashMap<String, OverlayMountRecord>>>,
     primary_mount: Arc<Mutex<Option<String>>>,
-    device_policy: Option<DevicePolicyChecker>,
+    device_policy: Mutex<Option<DevicePolicyChecker>>,
+    is_policy_view: bool,
 }
 
 impl NativeVfs {
@@ -311,7 +346,10 @@ impl NativeVfs {
     }
 
     pub(crate) fn device_policy(&self) -> Option<DevicePolicyChecker> {
-        self.device_policy.clone()
+        self.device_policy
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn lock_vfs(&self) -> Result<MutexGuard<'_, Box<dyn Vfs>>> {
@@ -341,20 +379,31 @@ impl NativeVfs {
         })
     }
 
+    fn from_mount_root(
+        mount_root: Arc<Mutex<MountVfs>>,
+        overlays: HashMap<String, OverlayMountRecord>,
+        primary_mount: Option<String>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Box::new(SharedVfsHandle(Arc::clone(
+                &mount_root,
+            ))))),
+            mount_root,
+            overlays: Arc::new(Mutex::new(overlays)),
+            primary_mount: Arc::new(Mutex::new(primary_mount)),
+            device_policy: Mutex::new(None),
+            is_policy_view: false,
+        }
+    }
+
     fn mount_ephemeral_memory(
         &self,
         guest_path: String,
         quota: Option<JsVfsQuota>,
         tmpfs: bool,
     ) -> Result<()> {
-        let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
-        if norm_guest == "/" || norm_guest == "/dev" || norm_guest.starts_with("/dev/") {
-            let kind = if tmpfs { "tmpfs" } else { "memory VFS" };
-            return Err(Error::new(
-                Status::InvalidArg,
-                format!("cannot mount {kind} at reserved path '{norm_guest}'"),
-            ));
-        }
+        let kind = if tmpfs { "tmpfs" } else { "memory VFS" };
+        let norm_guest = validate_mount_path(&guest_path, kind)?;
 
         let has_quota = quota.as_ref().is_some_and(|q| {
             q.max_file_size.is_some() || q.max_total_size.is_some() || q.max_nodes.is_some()
@@ -390,42 +439,21 @@ impl NativeVfs {
     /// Create a SQLite-backed CAS VFS (`filename` = `undefined` or `':memory:'` for in-memory).
     #[napi(factory)]
     pub fn sqlite(filename: Option<String>, quota: Option<JsVfsQuota>) -> Result<Self> {
-        let path_opt = filename
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != ":memory:")
-            .map(PathBuf::from);
         let vfs = SqliteVfs::new(SqliteVfsOptions {
-            filename: path_opt,
+            filename: parse_optional_sqlite_path(filename.as_deref()),
             quota: quota.map(Into::into).unwrap_or_default(),
             ..Default::default()
         })
         .map_err(vfs_err_to_napi)?;
         let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(vfs))));
-        Ok(Self {
-            inner: Arc::new(Mutex::new(Box::new(SharedVfsHandle(Arc::clone(
-                &mount_root,
-            ))))),
-            mount_root,
-            overlays: Arc::new(Mutex::new(HashMap::new())),
-            primary_mount: Arc::new(Mutex::new(None)),
-            device_policy: None,
-        })
+        Ok(Self::from_mount_root(mount_root, HashMap::new(), None))
     }
 
     /// Create a pure in-memory VFS.
     #[napi(factory)]
     pub fn memory() -> Result<Self> {
-        let vfs = MemoryVfs::new();
-        let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(vfs))));
-        Ok(Self {
-            inner: Arc::new(Mutex::new(Box::new(SharedVfsHandle(Arc::clone(
-                &mount_root,
-            ))))),
-            mount_root,
-            overlays: Arc::new(Mutex::new(HashMap::new())),
-            primary_mount: Arc::new(Mutex::new(None)),
-            device_policy: None,
-        })
+        let mount_root = Arc::new(Mutex::new(MountVfs::new(Box::new(MemoryVfs::new()))));
+        Ok(Self::from_mount_root(mount_root, HashMap::new(), None))
     }
 
     /// Create a Copy-on-Write `OverlayVfs` over `lower_dir`, optionally mounted at `mount_point`
@@ -438,15 +466,11 @@ impl NativeVfs {
         mount_point: Option<String>,
         validate_windows_filenames: Option<bool>,
     ) -> Result<Self> {
-        let upper_path = upper_filename
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != ":memory:")
-            .map(PathBuf::from);
         let overlay = OverlayVfs::new(OverlayVfsOptions {
             lower_dir: PathBuf::from(&lower_dir),
             upper: None,
             upper_options: SqliteVfsOptions {
-                filename: upper_path,
+                filename: parse_optional_sqlite_path(upper_filename.as_deref()),
                 quota: quota.map(Into::into).unwrap_or_default(),
                 ..Default::default()
             },
@@ -485,15 +509,7 @@ impl NativeVfs {
             Some(mp)
         };
 
-        Ok(Self {
-            inner: Arc::new(Mutex::new(Box::new(SharedVfsHandle(Arc::clone(
-                &mount_root,
-            ))))),
-            mount_root,
-            overlays: Arc::new(Mutex::new(overlays)),
-            primary_mount: Arc::new(Mutex::new(initial_primary)),
-            device_policy: None,
-        })
+        Ok(Self::from_mount_root(mount_root, overlays, initial_primary))
     }
 
     /// Wrap an existing `NativeVfs` with a capability-enforcing `PolicyVfs` sharing the same
@@ -522,13 +538,12 @@ impl NativeVfs {
         // (e.g. `/usr/bin`, `/usr/lib/nanocell`, `<homeDir>/nanocell/tools`) unless the caller
         // explicitly configured a rule for that exact prefix.
         let virtual_dirs = base.lock_mount_root()?.virtual_mount_points();
+        let existing_prefixes: std::collections::HashSet<String> = parsed_rules
+            .iter()
+            .filter_map(|r| nanocell_vfs::normalize_path(&r.prefix).ok())
+            .collect();
         for vdir in virtual_dirs {
-            let has_explicit = parsed_rules.iter().any(|r| {
-                nanocell_vfs::normalize_path(&r.prefix)
-                    .ok()
-                    .is_some_and(|p| p == vdir)
-            });
-            if !has_explicit {
+            if !existing_prefixes.contains(&vdir) {
                 parsed_rules.push(FsPolicyRule {
                     prefix: vdir,
                     access: FsAccessLevel::Ro,
@@ -560,7 +575,8 @@ impl NativeVfs {
             mount_root: Arc::clone(&base.mount_root),
             overlays: Arc::clone(&base.overlays),
             primary_mount: Arc::clone(&base.primary_mount),
-            device_policy: Some(dev_checker),
+            device_policy: Mutex::new(Some(dev_checker)),
+            is_policy_view: true,
         })
     }
 
@@ -930,13 +946,7 @@ impl NativeVfs {
         quota: Option<JsVfsQuota>,
         validate_windows_filenames: Option<bool>,
     ) -> Result<()> {
-        let norm_guest = nanocell_vfs::normalize_path(&guest_path).map_err(vfs_err_to_napi)?;
-        if norm_guest == "/" || norm_guest == "/dev" || norm_guest.starts_with("/dev/") {
-            return Err(Error::new(
-                Status::InvalidArg,
-                format!("cannot mount host directory at reserved path '{norm_guest}'"),
-            ));
-        }
+        let norm_guest = validate_mount_path(&guest_path, "host directory")?;
 
         let effective_mode = match mode.as_deref().unwrap_or("cow") {
             "cow" => "cow",
@@ -949,15 +959,11 @@ impl NativeVfs {
             }
         };
 
-        let upper_path = upper_filename
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != ":memory:")
-            .map(PathBuf::from);
         let overlay = OverlayVfs::new(OverlayVfsOptions {
             lower_dir: PathBuf::from(&host_dir),
             upper: None,
             upper_options: SqliteVfsOptions {
-                filename: upper_path,
+                filename: parse_optional_sqlite_path(upper_filename.as_deref()),
                 quota: quota.map(Into::into).unwrap_or_default(),
                 ..Default::default()
             },
@@ -965,21 +971,7 @@ impl NativeVfs {
         })
         .map_err(vfs_err_to_napi)?;
         let shared_overlay = Arc::new(Mutex::new(overlay));
-
-        let mounted_vfs: Box<dyn Vfs> = if effective_mode == "ro" {
-            let ro_policy = PolicyVfs::new(
-                SharedVfsHandle(Arc::clone(&shared_overlay)),
-                PolicyVfsOptions {
-                    rules: Vec::new(),
-                    default_access: FsAccessLevel::Ro,
-                    on_audit: None,
-                },
-            )
-            .map_err(vfs_err_to_napi)?;
-            Box::new(ro_policy)
-        } else {
-            Box::new(SharedVfsHandle(Arc::clone(&shared_overlay)))
-        };
+        let mounted_vfs = wrap_overlay_for_mode(Arc::clone(&shared_overlay), effective_mode)?;
 
         self.lock_mount_root()?
             .mount(&norm_guest, mounted_vfs)
@@ -1071,8 +1063,9 @@ impl NativeVfs {
         ptc_tools_dir: String,
         registry: &NativePtcRegistry,
     ) -> Result<()> {
-        let specs = registry.inner().list_specs();
-        let files = nanocell_core::generate_ptc_tool_files(&specs);
+        let files = registry
+            .inner()
+            .with_specs(nanocell_core::generate_ptc_tool_files);
         self.lock_mount_root()?
             .mount_virtual_files(&ptc_tools_dir, files, 0o644)
             .map_err(vfs_err_to_napi)
@@ -1123,15 +1116,9 @@ impl NativeVfs {
     /// must share the exact same live CoW upper as `/home/agent/workspace`.
     #[napi]
     pub fn mount_alias(&self, alias_guest_path: String, existing_guest_path: String) -> Result<()> {
-        let norm_alias = nanocell_vfs::normalize_path(&alias_guest_path).map_err(vfs_err_to_napi)?;
+        let norm_alias = validate_mount_path(&alias_guest_path, "alias")?;
         let norm_existing =
             nanocell_vfs::normalize_path(&existing_guest_path).map_err(vfs_err_to_napi)?;
-        if norm_alias == "/" || norm_alias == "/dev" || norm_alias.starts_with("/dev/") {
-            return Err(Error::new(
-                Status::InvalidArg,
-                format!("cannot mount alias at reserved path '{norm_alias}'"),
-            ));
-        }
 
         let rec = {
             let ovs = self.lock_overlays()?;
@@ -1143,20 +1130,7 @@ impl NativeVfs {
             })?
         };
 
-        let mounted_vfs: Box<dyn Vfs> = if rec.mode == "ro" {
-            let ro_policy = PolicyVfs::new(
-                SharedVfsHandle(Arc::clone(&rec.overlay)),
-                PolicyVfsOptions {
-                    rules: Vec::new(),
-                    default_access: FsAccessLevel::Ro,
-                    on_audit: None,
-                },
-            )
-            .map_err(vfs_err_to_napi)?;
-            Box::new(ro_policy)
-        } else {
-            Box::new(SharedVfsHandle(Arc::clone(&rec.overlay)))
-        };
+        let mounted_vfs = wrap_overlay_for_mode(Arc::clone(&rec.overlay), &rec.mode)?;
 
         self.lock_mount_root()?
             .mount(&norm_alias, mounted_vfs)
@@ -1203,7 +1177,11 @@ impl NativeVfs {
         out
     }
 
-    fn resolve_overlay_for(&self, guest_path: Option<String>) -> Result<Arc<Mutex<OverlayVfs>>> {
+    fn resolve_overlay_for(
+        &self,
+        guest_path: Option<String>,
+        require_cow: bool,
+    ) -> Result<Arc<Mutex<OverlayVfs>>> {
         let ovs = self.lock_overlays()?;
         let target_key = match guest_path {
             Some(gp) => nanocell_vfs::normalize_path(&gp).map_err(vfs_err_to_napi)?,
@@ -1220,6 +1198,15 @@ impl NativeVfs {
                 format!("no host overlay mounted at '{target_key}'"),
             )
         })?;
+        if require_cow && rec.mode != "cow" {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "host mount at '{target_key}' is read-only ('{}'); operation requires a 'cow' mount",
+                    rec.mode
+                ),
+            ));
+        }
         Ok(Arc::clone(&rec.overlay))
     }
 
@@ -1236,7 +1223,7 @@ impl NativeVfs {
 
     #[napi]
     pub fn diff_from_host(&self, guest_path: Option<String>) -> Result<Vec<JsDiffEntry>> {
-        let ov = self.resolve_overlay_for(guest_path)?;
+        let ov = self.resolve_overlay_for(guest_path, false)?;
         let list = ov
             .lock()
             .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
@@ -1251,7 +1238,7 @@ impl NativeVfs {
         check_case_conflicts: Option<bool>,
         guest_path: Option<String>,
     ) -> Result<JsCommitResult> {
-        let ov = self.resolve_overlay_for(guest_path)?;
+        let ov = self.resolve_overlay_for(guest_path, true)?;
         ov.lock()
             .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
             .commit_to_host(check_case_conflicts)
@@ -1262,10 +1249,191 @@ impl NativeVfs {
     /// Discard all staged CoW changes on a mounted host overlay without touching the host directory.
     #[napi]
     pub fn discard_overlay(&self, guest_path: Option<String>) -> Result<()> {
-        let ov = self.resolve_overlay_for(guest_path)?;
+        let ov = self.resolve_overlay_for(guest_path, true)?;
         ov.lock()
             .map_err(|_| Error::new(Status::GenericFailure, "NativeVfs overlay lock poisoned"))?
             .discard_overlay()
             .map_err(vfs_err_to_napi)
+    }
+
+    /// Deterministically release Rust-side VFS resources (SQLite connections, mount tables,
+    /// overlays, and policy audit `ThreadsafeFunction` callbacks) without waiting for V8 GC.
+    ///
+    /// Policy views created via `withPolicy` only drop their own `PolicyVfs` wrapper and audit
+    /// callback without disturbing the underlying root storage.
+    #[napi]
+    pub fn close(&self) {
+        if let Ok(mut dp) = self.device_policy.lock() {
+            *dp = None;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            *inner = Box::new(MemoryVfs::new());
+        }
+        if !self.is_policy_view {
+            if let Ok(mut ovs) = self.overlays.lock() {
+                ovs.clear();
+            }
+            if let Ok(mut pm) = self.primary_mount.lock() {
+                *pm = None;
+            }
+            if let Ok(mut mount) = self.mount_root.lock() {
+                *mount = MountVfs::new(Box::new(MemoryVfs::new()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_host_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nanocell-napi-vfs-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ro_host_mount_rejects_commit_and_discard_while_allowing_diff() {
+        let host_dir = make_temp_host_dir("ro");
+        std::fs::write(host_dir.join("seed.txt"), "hello").unwrap();
+
+        let vfs = NativeVfs::memory().unwrap();
+        vfs.mount_host_dir(
+            "/ro-data".into(),
+            host_dir.to_string_lossy().into_owned(),
+            Some("ro".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(vfs.read_text_file("/ro-data/seed.txt".into()).unwrap(), "hello");
+        assert!(vfs.diff_from_host(Some("/ro-data".into())).unwrap().is_empty());
+
+        let commit_err = vfs
+            .commit_to_host(None, Some("/ro-data".into()))
+            .err()
+            .expect("commit_to_host must reject ro mount");
+        assert_eq!(commit_err.status, Status::InvalidArg);
+        assert!(commit_err.reason.contains("read-only"));
+
+        let discard_err = vfs
+            .discard_overlay(Some("/ro-data".into()))
+            .expect_err("discard_overlay must reject ro mount");
+        assert_eq!(discard_err.status, Status::InvalidArg);
+        assert!(discard_err.reason.contains("read-only"));
+
+        // Read-only alias also blocks writes
+        vfs.mount_alias("/ro-alias".into(), "/ro-data".into()).unwrap();
+        assert_eq!(
+            vfs.read_text_file("/ro-alias/seed.txt".into()).unwrap(),
+            "hello"
+        );
+        assert!(
+            vfs.write_file(
+                "/ro-alias/new.txt".into(),
+                Either::B("nope".into()),
+                None,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn cow_host_mount_allows_discard_and_commit_and_alias_shares_upper() {
+        let host_dir = make_temp_host_dir("cow");
+        std::fs::write(host_dir.join("base.txt"), "v1").unwrap();
+
+        let vfs = NativeVfs::memory().unwrap();
+        vfs.mount_host_dir(
+            "/work".into(),
+            host_dir.to_string_lossy().into_owned(),
+            Some("cow".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        vfs.mount_alias("/alias-work".into(), "/work".into()).unwrap();
+
+        vfs.write_file(
+            "/alias-work/staged.txt".into(),
+            Either::B("draft".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            vfs.read_text_file("/work/staged.txt".into()).unwrap(),
+            "draft"
+        );
+        assert_eq!(vfs.diff_from_host(Some("/work".into())).unwrap().len(), 1);
+
+        vfs.discard_overlay(Some("/work".into())).unwrap();
+        assert!(!vfs.exists("/work/staged.txt".into()));
+
+        vfs.write_file(
+            "/work/final.txt".into(),
+            Either::B("committed".into()),
+            None,
+        )
+        .unwrap();
+        let res = vfs.commit_to_host(None, Some("/work".into())).unwrap();
+        assert_eq!(res.added, 1);
+        assert_eq!(
+            std::fs::read_to_string(host_dir.join("final.txt")).unwrap(),
+            "committed"
+        );
+
+        let _ = std::fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn reserved_mount_paths_are_rejected_consistently() {
+        let host_dir = make_temp_host_dir("reserved");
+        let vfs = NativeVfs::memory().unwrap();
+
+        for bad in ["/", "/dev", "/dev/null", "/dev/custom"] {
+            assert_eq!(
+                vfs.mount_memory(bad.into(), None).unwrap_err().status,
+                Status::InvalidArg
+            );
+            assert_eq!(
+                vfs.mount_tmpfs(bad.into(), None).unwrap_err().status,
+                Status::InvalidArg
+            );
+            assert_eq!(
+                vfs.mount_host_dir(
+                    bad.into(),
+                    host_dir.to_string_lossy().into_owned(),
+                    Some("cow".into()),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_err()
+                .status,
+                Status::InvalidArg
+            );
+            assert_eq!(
+                vfs.mount_alias(bad.into(), "/work".into())
+                    .unwrap_err()
+                    .status,
+                Status::InvalidArg
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&host_dir);
     }
 }

@@ -101,22 +101,50 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     glob_match_single(pattern, text)
 }
 
+trait GlobAtom: Copy + Ord + PartialEq {
+    fn from_ascii(b: u8) -> Self;
+}
+
+impl GlobAtom for u8 {
+    #[inline]
+    fn from_ascii(b: u8) -> Self {
+        b
+    }
+}
+
+impl GlobAtom for char {
+    #[inline]
+    fn from_ascii(b: u8) -> Self {
+        b as char
+    }
+}
+
 pub(crate) fn glob_match_single(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_slice<T: GlobAtom>(p: &[T], t: &[T]) -> bool {
+    let qmark = T::from_ascii(b'?');
+    let star = T::from_ascii(b'*');
+    let lbrack = T::from_ascii(b'[');
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '?' {
+        if pi < p.len() && p[pi] == qmark {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
-        } else if pi < p.len() && p[pi] == '[' {
-            if let Some((matched, next_pi)) = match_char_class(&p, pi, t[ti]) {
+        } else if pi < p.len() && p[pi] == lbrack {
+            if let Some((matched, next_pi)) = match_char_class(p, pi, t[ti]) {
                 if matched {
                     pi = next_pi;
                     ti += 1;
@@ -145,28 +173,32 @@ pub(crate) fn glob_match_single(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
 }
 
-fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+fn match_char_class<T: GlobAtom>(p: &[T], start: usize, ch: T) -> Option<(bool, usize)> {
+    let bang = T::from_ascii(b'!');
+    let caret = T::from_ascii(b'^');
+    let rbrack = T::from_ascii(b']');
+    let dash = T::from_ascii(b'-');
     let mut i = start + 1;
     if i >= p.len() {
         return None;
     }
-    let negate = p[i] == '!' || p[i] == '^';
+    let negate = p[i] == bang || p[i] == caret;
     if negate {
         i += 1;
     }
     let mut matched = false;
     let first = i;
     while i < p.len() {
-        if p[i] == ']' && i > first {
+        if p[i] == rbrack && i > first {
             return Some((if negate { !matched } else { matched }, i + 1));
         }
-        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+        if i + 2 < p.len() && p[i + 1] == dash && p[i + 2] != rbrack {
             if ch >= p[i] && ch <= p[i + 2] {
                 matched = true;
             }
@@ -280,7 +312,12 @@ fn du_walk(
         None
     };
 
-    let entries = match read_sorted_dir(ctx, vfs_path) {
+    let entries = if opts.summarize {
+        crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readdir(vfs_path))
+    } else {
+        read_sorted_dir(ctx, vfs_path)
+    };
+    let entries = match entries {
         Ok(list) => list,
         Err(e) => {
             if let Some(k) = dir_key {
@@ -892,7 +929,12 @@ fn chmod_apply_path(
     }
     let mut ok = true;
     if recursive && st.file_type == FileType::Dir {
-        match read_sorted_dir(ctx, vfs_path) {
+        let dir_res = if verbose || changes {
+            read_sorted_dir(ctx, vfs_path)
+        } else {
+            crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readdir(vfs_path))
+        };
+        match dir_res {
             Ok(list) => {
                 for ent in list {
                     if ctx.is_cancelled() {
@@ -1158,76 +1200,122 @@ fn read_filtered_tree_entries(
     Some(entries)
 }
 
+/// Iterative streaming `tree` walker: uses a single mutable `prefix` buffer (O(D) instead of
+/// O(D^2)) and flushes chunks every 32 KiB so `tree / | head -n 20` terminates early in O(k).
 #[allow(clippy::too_many_arguments)]
-fn tree_walk_text(
+async fn tree_walk_text_streaming(
     ctx: &ChildRunContext,
-    vfs_path: &str,
-    disp_prefix: &str,
-    prefix: &str,
-    depth: usize,
+    root_vfs: &str,
+    root_disp: &str,
     opts: &TreeOpts,
     stdout_pipe: &BytePipe,
     dir_count: &mut usize,
     file_count: &mut usize,
     out: &mut String,
-) {
+) -> bool {
+    const FLUSH_THRESHOLD: usize = 32 * 1024;
+    struct TreeFrame {
+        vfs_path: String,
+        disp_prefix: String,
+        entries: Vec<VfsDirent>,
+        next_idx: usize,
+        depth: usize,
+        saved_prefix_len: usize,
+    }
+
     if ctx.is_cancelled()
         || stdout_pipe.is_read_closed()
-        || opts.max_level.is_some_and(|ml| depth >= ml)
+        || stdout_pipe.had_broken_pipe()
+        || opts.max_level.is_some_and(|ml| ml == 0)
     {
-        return;
+        return !stdout_pipe.is_read_closed() && !stdout_pipe.had_broken_pipe();
     }
-    let Some(entries) = read_filtered_tree_entries(ctx, vfs_path, opts, true) else {
-        return;
+    let Some(root_entries) = read_filtered_tree_entries(ctx, root_vfs, opts, true) else {
+        return true;
     };
 
-    let total = entries.len();
-    for (idx, ent) in entries.into_iter().enumerate() {
-        if ctx.is_cancelled() || stdout_pipe.is_read_closed() {
-            return;
+    let mut prefix = String::new();
+    let mut stack = vec![TreeFrame {
+        vfs_path: root_vfs.to_string(),
+        disp_prefix: root_disp.to_string(),
+        entries: root_entries,
+        next_idx: 0,
+        depth: 0,
+        saved_prefix_len: 0,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if ctx.is_cancelled() || stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
+            return false;
         }
-        let is_last = idx + 1 == total;
-        let child_vfs = join_child_path(vfs_path, &ent.name);
-        let child_disp = join_child_path(disp_prefix, &ent.name);
+        if frame.next_idx >= frame.entries.len() {
+            let saved_len = frame.saved_prefix_len;
+            stack.pop();
+            prefix.truncate(saved_len);
+            continue;
+        }
+        let idx = frame.next_idx;
+        frame.next_idx += 1;
+        let is_last = idx + 1 == frame.entries.len();
+        let ent = &frame.entries[idx];
+        let child_vfs = join_child_path(&frame.vfs_path, &ent.name);
+        let child_disp = join_child_path(&frame.disp_prefix, &ent.name);
+        let ent_ft = ent.file_type;
+        let depth = frame.depth;
 
         let shown_name = if opts.full_path {
             child_disp.as_str()
         } else {
             ent.name.as_str()
         };
-        let decorated = tree_decorate(ctx, &child_vfs, shown_name, ent.file_type, opts);
+        let decorated = tree_decorate(ctx, &child_vfs, shown_name, ent_ft, opts);
         if opts.no_indent {
-            out.push_str(&format!("{decorated}\n"));
+            out.push_str(&decorated);
+            out.push('\n');
         } else {
             let connector = if is_last { "└── " } else { "├── " };
-            out.push_str(&format!("{prefix}{connector}{decorated}\n"));
+            out.push_str(&prefix);
+            out.push_str(connector);
+            out.push_str(&decorated);
+            out.push('\n');
         }
 
-        if ent.file_type == FileType::Dir {
+        if out.len() >= FLUSH_THRESHOLD {
+            if !stdout_pipe.write_all_async(out.as_bytes()).await {
+                out.clear();
+                return false;
+            }
+            out.clear();
+        }
+
+        if ent_ft == FileType::Dir {
             *dir_count += 1;
-            let next_prefix = if opts.no_indent {
-                String::new()
-            } else if is_last {
-                format!("{prefix}    ")
-            } else {
-                format!("{prefix}│   ")
-            };
-            tree_walk_text(
-                ctx,
-                &child_vfs,
-                &child_disp,
-                &next_prefix,
-                depth + 1,
-                opts,
-                stdout_pipe,
-                dir_count,
-                file_count,
-                out,
-            );
+            let next_depth = depth + 1;
+            if opts.max_level.is_none_or(|ml| next_depth < ml)
+                && let Some(sub_entries) = read_filtered_tree_entries(ctx, &child_vfs, opts, true)
+            {
+                let saved_prefix_len = prefix.len();
+                if !opts.no_indent {
+                    if is_last {
+                        prefix.push_str("    ");
+                    } else {
+                        prefix.push_str("│   ");
+                    }
+                }
+                stack.push(TreeFrame {
+                    vfs_path: child_vfs,
+                    disp_prefix: child_disp,
+                    entries: sub_entries,
+                    next_idx: 0,
+                    depth: next_depth,
+                    saved_prefix_len,
+                });
+            }
         } else {
             *file_count += 1;
         }
     }
+    true
 }
 
 fn tree_walk_json(
@@ -1372,25 +1460,29 @@ pub(crate) async fn run_tree(
         return Ok(if had_err { 2 } else { 0 });
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(32 * 1024);
+    let mut keep_going = true;
     for t in &targets {
+        if !keep_going {
+            break;
+        }
         let full = resolve_path(&ctx.cwd, t);
         let st = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
         match st {
             Ok(s) if s.file_type == FileType::Dir => {
-                out.push_str(&format!("{t}\n"));
-                tree_walk_text(
+                out.push_str(t);
+                out.push('\n');
+                keep_going = tree_walk_text_streaming(
                     ctx,
                     &full,
                     t,
-                    "",
-                    0,
                     &opts,
                     stdout_pipe,
                     &mut dir_count,
                     &mut file_count,
                     &mut out,
-                );
+                )
+                .await;
             }
             _ => {
                 had_err = true;
@@ -1399,7 +1491,7 @@ pub(crate) async fn run_tree(
         }
     }
 
-    if !opts.no_report {
+    if keep_going && !opts.no_report {
         let d_word = if dir_count == 1 {
             "directory"
         } else {
@@ -1413,6 +1505,8 @@ pub(crate) async fn run_tree(
         }
     }
 
-    let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+    if keep_going && !out.is_empty() {
+        let _ = stdout_pipe.write_all_async(out.as_bytes()).await;
+    }
     Ok(if had_err { 2 } else { 0 })
 }

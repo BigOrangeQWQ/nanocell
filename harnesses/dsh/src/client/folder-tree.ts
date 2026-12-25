@@ -1,17 +1,25 @@
 import type { HostAccessGrant } from '@nanocell/harness-runtime';
-import type { AccessibleMountInfo } from '../protocol.js';
+import type { AccessibleMountInfo, HostSubdirEntry } from '../protocol.js';
 
 export interface CompactFolderNode {
   /** Stable key for React rendering & expand/collapse state (normalized full path). */
   readonly id: string;
   /** Full path used for tooltips/copy; honors a mount's display-only `displayPath` alias. */
   readonly fullPath: string;
+  /** Real canonical host directory path for subdirectory browsing & granting. */
+  readonly hostPath?: string;
   /** Compressed path segments (e.g. `['zz', 'a', 'b', 'target']` or `['~', 'projects', 'xx']`). */
   readonly segments: readonly string[];
   /** Dynamic session grant attached to this exact folder, if any. */
   readonly grant?: HostAccessGrant;
   /** Built-in host mount attached to this exact folder (workspace / .dsh / extra), if any. */
   readonly mount?: AccessibleMountInfo;
+  /** True when populated from host subdirectory browsing (without its own grant/mount). */
+  readonly browsed?: boolean;
+  /** Best-effort hint from host `list-dirs` on whether this directory contains subdirectories. */
+  readonly hasHostSubdirs?: boolean;
+  /** True when blocked by sandbox hard-deny policy. */
+  readonly denied?: boolean;
   /** Number of permission-bearing folders (grants or mounts) in this subtree, including self. */
   readonly activeCount: number;
   /** Child folder nodes (only folders, never files). */
@@ -39,8 +47,13 @@ export interface CompactPathDisplay {
 interface TrieNode {
   segment: string;
   fullPath: string;
+  hostPath?: string;
   grant?: HostAccessGrant;
   mount?: AccessibleMountInfo;
+  browsed?: boolean;
+  hasHostSubdirs?: boolean;
+  denied?: boolean;
+  expandedForBrowse?: boolean;
   children: Map<string, TrieNode>;
 }
 
@@ -146,25 +159,31 @@ function splitFolderSegments(
 }
 
 function compareNodes(a: CompactFolderNode, b: CompactFolderNode): number {
-  // Prioritize workspace at the top among siblings, then dynamic grants, then other mounts, then pure groups
+  // Prioritize workspace at the top among siblings, then dynamic grants, then other mounts,
+  // then pure ancestor groups with active descendants, then browsed subdirectories.
   const rank = (n: CompactFolderNode): number => {
     if (n.mount?.kind === 'workspace') return 0;
     if (n.grant) return 1;
     if (n.mount) return 2;
-    return 3;
+    if (n.activeCount > 0) return 3;
+    return 4;
   };
   const ra = rank(a);
   const rb = rank(b);
   if (ra !== rb) return ra - rb;
-  return (a.segments[0] ?? '').localeCompare(b.segments[0] ?? '');
+  return (a.segments[0] ?? '').localeCompare(b.segments[0] ?? '', undefined, {
+    sensitivity: 'base',
+    numeric: true,
+  });
 }
 
 /**
  * Post-order VS Code Compact Folders (Radix single-chain) compression:
  * - Any intermediate folder without its own grant/mount that has exactly 1 child
- *   merges into that child, accumulating `segments` into a single compact chain.
- * - Any folder that carries a grant or mount, or branches into >=2 child folders,
- *   is preserved as a distinct tree node.
+ *   merges into that child, accumulating `segments` into a single compact chain,
+ *   UNLESS the node or its child participates in interactive subdirectory browsing.
+ * - Any folder that carries a grant or mount, branches into >=2 child folders,
+ *   or was expanded for subdirectory browsing is preserved as a distinct tree node.
  */
 function compressTrieNode(node: TrieNode): CompactFolderNode {
   const compressedChildren: CompactFolderNode[] = [];
@@ -174,8 +193,10 @@ function compressTrieNode(node: TrieNode): CompactFolderNode {
   compressedChildren.sort(compareNodes);
 
   const hasPermission = node.grant !== undefined || node.mount !== undefined;
+  const keepUnmerged =
+    hasPermission || node.browsed === true || node.expandedForBrowse === true;
 
-  if (!hasPermission && compressedChildren.length === 1) {
+  if (!keepUnmerged && compressedChildren.length === 1 && compressedChildren[0]!.browsed !== true) {
     const only = compressedChildren[0]!;
     return {
       ...only,
@@ -187,22 +208,28 @@ function compressTrieNode(node: TrieNode): CompactFolderNode {
   return {
     id: node.fullPath,
     fullPath: node.fullPath,
+    ...(node.hostPath ? { hostPath: node.hostPath } : {}),
     segments: [node.segment],
     ...(node.grant ? { grant: node.grant } : {}),
     ...(node.mount ? { mount: node.mount } : {}),
+    ...(node.browsed ? { browsed: true } : {}),
+    ...(node.hasHostSubdirs !== undefined ? { hasHostSubdirs: node.hasHostSubdirs } : {}),
+    ...(node.denied ? { denied: true } : {}),
     activeCount: childActive + (hasPermission ? 1 : 0),
     children: compressedChildren,
   };
 }
 
 /**
- * Build a unified, folder-only compact tree combining dynamic session grants
- * and default host-backed mounts (workspace, `.dsh`, `extraMounts`).
+ * Build a unified, folder-only compact tree combining dynamic session grants,
+ * default host-backed mounts (workspace, `.dsh`, `extraMounts`), and optional
+ * lazily-browsed host subdirectories (`browsedSubdirs` keyed by normalized host path).
  * Purely virtual sandbox paths (`/tmp`, `/host`) are returned in `virtualMounts`.
  */
 export function buildCompactFolderTree(
   grants: readonly HostAccessGrant[],
-  mounts: readonly AccessibleMountInfo[]
+  mounts: readonly AccessibleMountInfo[],
+  browsedSubdirs?: Readonly<Record<string, readonly HostSubdirEntry[]>>
 ): CompactFolderTreeResult {
   const hostMounts: AccessibleMountInfo[] = [];
   const virtualMounts: AccessibleMountInfo[] = [];
@@ -229,7 +256,8 @@ export function buildCompactFolderTree(
 
   const insertPath = (
     rawPath: string,
-    attach: (leaf: TrieNode) => void
+    attach: (leaf: TrieNode) => void,
+    isDisplayAlias = false
   ): void => {
     const { segments, fullPaths } = splitFolderSegments(rawPath, homePrefix);
     if (segments.length === 0) return;
@@ -242,9 +270,12 @@ export function buildCompactFolderTree(
       const full = fullPaths[i]!;
       let existing = currentMap.get(seg);
       if (!existing) {
+        const inferredHostPath =
+          !isDisplayAlias && !full.startsWith('~') ? normalizePathSlashes(full) : undefined;
         existing = {
           segment: seg,
           fullPath: full,
+          ...(inferredHostPath ? { hostPath: inferredHostPath } : {}),
           children: new Map(),
         };
         currentMap.set(seg, existing);
@@ -261,18 +292,74 @@ export function buildCompactFolderTree(
   for (const mount of hostMounts) {
     // Prefer the sandbox display alias (e.g. `~/.dsh/preset-skills`) when the server supplies one;
     // hostDir stays the authoritative mount source and is never replaced.
-    insertPath(mount.displayPath ?? mount.hostDir!, (leaf) => {
-      // Keep the most specific/important mount if duplicate hostDirs appear
-      if (!leaf.mount || mount.kind === 'workspace') {
-        leaf.mount = mount;
-      }
-    });
+    const isAlias = Boolean(mount.displayPath);
+    insertPath(
+      mount.displayPath ?? mount.hostDir!,
+      (leaf) => {
+        // Keep the most specific/important mount if duplicate hostDirs appear
+        if (!leaf.mount || mount.kind === 'workspace') {
+          leaf.mount = mount;
+        }
+        leaf.hostPath = normalizePathSlashes(mount.hostDir!);
+      },
+      isAlias
+    );
   }
 
   for (const grant of grants) {
     insertPath(grant.grantDir, (leaf) => {
       leaf.grant = grant;
+      leaf.hostPath = normalizePathSlashes(grant.grantDir);
     });
+  }
+
+  // Merge lazily-browsed host subdirectories into matching Trie nodes (shallowest parent first
+  // so nested expansion chains A -> A/B -> A/B/C attach seamlessly).
+  if (browsedSubdirs) {
+    const byHostPath = new Map<string, TrieNode>();
+    const indexNode = (node: TrieNode): void => {
+      if (node.hostPath) {
+        byHostPath.set(normalizePathSlashes(node.hostPath), node);
+      }
+      for (const child of node.children.values()) {
+        indexNode(child);
+      }
+    };
+    for (const top of rootMap.values()) {
+      indexNode(top);
+    }
+
+    const sortedParents = Object.entries(browsedSubdirs)
+      .map(([rawParent, entries]) => [normalizePathSlashes(rawParent), entries] as const)
+      .sort((a, b) => a[0].length - b[0].length);
+
+    for (const [parentKey, entries] of sortedParents) {
+      const parentNode = byHostPath.get(parentKey);
+      if (!parentNode) continue;
+      parentNode.expandedForBrowse = true;
+      for (const entry of entries) {
+        const childHostPath = normalizePathSlashes(entry.path);
+        const existing = parentNode.children.get(entry.name);
+        if (existing) {
+          existing.hostPath ??= childHostPath;
+          existing.hasHostSubdirs = entry.hasChildren;
+          if (entry.denied) existing.denied = true;
+          byHostPath.set(childHostPath, existing);
+        } else {
+          const childNode: TrieNode = {
+            segment: entry.name,
+            fullPath: childHostPath,
+            hostPath: childHostPath,
+            browsed: true,
+            hasHostSubdirs: entry.hasChildren,
+            ...(entry.denied ? { denied: true } : {}),
+            children: new Map(),
+          };
+          parentNode.children.set(entry.name, childNode);
+          byHostPath.set(childHostPath, childNode);
+        }
+      }
+    }
   }
 
   const roots: CompactFolderNode[] = [];

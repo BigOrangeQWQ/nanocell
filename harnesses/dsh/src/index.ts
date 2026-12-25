@@ -24,12 +24,22 @@ export {
   NANOCELL_ACCESS_CHANNEL,
   NANOCELL_ACCESS_DECIDE,
   NANOCELL_ACCESS_LIST,
+  NANOCELL_ACCESS_LIST_DIRS,
   NANOCELL_ACCESS_REVOKE,
   NANOCELL_ACCESS_SET_GRANT,
+  NANOCELL_EXEC_TIMING_EVENT,
+  NANOCELL_TOOLBOXES_CHANGED_EVENT,
+  NANOCELL_TOOLBOXES_CHANNEL,
+  NANOCELL_TOOLBOXES_LIST,
+  NANOCELL_TOOLBOXES_RESCAN,
+  NANOCELL_TOOLBOXES_SET_ENABLED,
   isHostAccessDecision,
   isHostAccessKind,
   type AccessDecideParams,
   type AccessDecideResponse,
+  type AccessListDirsParams,
+  type AccessListDirsPayload,
+  type AccessListDirsResponse,
   type AccessListParams,
   type AccessListPayload,
   type AccessListResponse,
@@ -40,16 +50,43 @@ export {
   type AccessSetGrantParams,
   type AccessSetGrantResponse,
   type AccessibleMountInfo,
+  type HostSubdirEntry,
+  type NanocellExecTimingEvent,
+  type NanocellExecTimingStatus,
+  type ScannedToolboxInfo,
+  type ToolboxBilingualText,
+  type ToolboxComponentSummary,
+  type ToolboxOrigin,
+  type ToolboxSetEnabledParams,
+  type ToolboxesListPayload,
+  type ToolboxesListResponse,
+  type ToolboxSetEnabledResponse,
 } from './protocol.js';
+export {
+  loadPersistedToolboxStates,
+  resolveToolboxesStatePath,
+  savePersistedToolboxStates,
+  scanWasiToolboxes,
+  type DiscoveredToolboxRecord,
+  type PersistedToolboxEntry,
+  type PersistedToolboxesState,
+  type ScanToolboxesOptions,
+} from './toolbox-scanner.js';
 export {
   DEFAULT_DIFF_BASIS_MAX_BYTES,
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_MAX_TIMEOUT_MS,
   DEFAULT_TIMEOUT_MS,
   NanocellPluginConfigSchema,
+  disabledWasmFromConfig,
+  resolveDshStoragePaths,
+  resolveEffectiveOsConfig,
   resolvePluginConfig,
   type NanocellExtraMountConfig,
+  type NanocellOsPluginConfig,
   type NanocellPluginConfig,
+  type NanocellSkillMountConfig,
+  type NanocellToolboxPluginConfig,
   type ResolvedNanocellPluginConfig,
 } from './config.js';
 export { BoundedOutputCollector } from './output-buffer.js';
@@ -71,6 +108,7 @@ export {
   MountLayout,
   PathMapper,
   buildMirroredPolicy,
+  computeInternalStorageDenySubpaths,
   isSubpathOrEqual,
   promoteToGrantDirectory,
   resolvePolicyAccess,
@@ -101,19 +139,19 @@ function isServiceSlotOccupied(ctx: Context, serviceName: string): boolean {
 }
 
 /**
- * Mount a Cordis service provider (`NanocellFileSystem` or `NanocellShellExecutor`) once
- * the target service slot (`'fs'` or `'shell'`) is free.
+ * Mount a Cordis service provider (`NanocellFileSystem`, `NanocellShellExecutor`, or
+ * `NanocellPtcRuntime`) once the target service slot (`'fs'`, `'shell'`, or `'ptcRuntime'`) is free.
  *
- * During a live hot-swap (`cordis.patch.yml` disabling `fs-sandbox` / `bash-sandbox` and
- * inserting `dsh-nanocell` without restarting DSH), the outgoing provider's fiber may still
+ * During a live hot-swap (`cordis.patch.yml` disabling `fs-sandbox` / `bash-sandbox` / `ptc-runtime`
+ * and inserting `dsh-nanocell` without restarting DSH), the outgoing provider's fiber may still
  * be in `FiberState.UNLOADING` running async disposers when `dshNanocell.apply()` runs.
- * Calling `ctx.plugin(provider)` immediately would throw `service "fs" has been registered`
+ * Calling `ctx.plugin(provider)` immediately would throw `service "<name>" has been registered`
  * and leave `dsh-nanocell` permanently FAILED once the old provider finishes unloading.
  * Waiting for `internal/service` to clear the slot makes live hot-swapping seamless.
  */
 function mountProviderWhenSlotFree(
   ctx: Context,
-  serviceName: 'fs' | 'shell',
+  serviceName: 'fs' | 'shell' | 'ptcRuntime',
   plugin: Plugin
 ): void {
   if (!isServiceSlotOccupied(ctx, serviceName)) {
@@ -173,9 +211,11 @@ export const dshNanocell: Plugin.Object<NanocellPluginConfig> = {
     const resolved = resolvePluginConfig(rawConfig);
     ctx.plugin(NanocellService, rawConfig);
     // The bundle disables the shipped host-Node PTC runtime; provide the
-    // Nanocell-backed QuickJS implementation instead. Presets that inject
-    // `ptcRuntime` (notably the standard preset's workflow-ptc) still mount.
-    ctx.plugin(NanocellPtcRuntime);
+    // Nanocell-backed QuickJS implementation instead (waiting for slot release
+    // during live hot-swaps or hot-reloads).
+    if (resolved.providePtc) {
+      mountProviderWhenSlotFree(ctx, 'ptcRuntime', NanocellPtcRuntime);
+    }
     if (resolved.provideFs) {
       mountProviderWhenSlotFree(ctx, 'fs', NanocellFileSystem);
     }

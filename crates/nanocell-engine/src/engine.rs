@@ -597,7 +597,7 @@ impl NanocellEngine {
         let effective_net_policy = opts
             .network_policy
             .clone()
-            .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(opts.allow_network)));
+            .unwrap_or_else(|| crate::net::policy::legacy_network_policy(opts.allow_network));
         let network_blocks = Arc::new(NetworkBlockTracker::default());
         let deadline = opts
             .timeout_ms
@@ -649,7 +649,9 @@ impl NanocellEngine {
 
                 let out = match run_with_timeout_and_abort(
                     run_fut,
-                    opts.timeout_ms.map(Duration::from_millis),
+                    opts.timeout_ms
+                        .filter(|&ms| ms > 0)
+                        .map(Duration::from_millis),
                     opts.abort_handle.as_ref(),
                 )
                 .await

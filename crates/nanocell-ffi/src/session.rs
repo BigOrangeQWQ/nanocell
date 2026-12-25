@@ -8,18 +8,19 @@ use std::sync::{Arc, Mutex};
 
 use nanocell_core::{
     CoreError, CoreResult, FsPolicyConfig, NanocellSession, NetworkPolicy, OsControlAction,
-    OsControlRequest, OutputChunkCallback, PtcJsonParseOptions, PtcUsageSnapshot, SessionConfig,
-    SessionExecRequest, StagedToolSpec, WitPtcLoadOptions, WitPtcRegisterOptions,
+    OsControlRequest, OutputChunkCallback, PtcJsonParseOptions, PtcToolSpec, PtcUsageSnapshot,
+    SessionConfig, SessionExecRequest, StagedToolSpec, WitPtcLoadOptions, WitPtcRegisterOptions,
     parse_ptc_tools_value,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::buffer::{
-    NanocellBuffer, NanocellExecOutput, bytes_from_raw, clear_error, finish_buffer, finish_ptr,
-    finish_status, str_from_raw,
+    NanocellBuffer, NanocellExecOutput, bytes_from_raw, clear_error, ffi_session_buffer,
+    ffi_session_json, ffi_session_status, finish_ptr, parse_json_raw, parse_json_raw_or_default,
+    raw_bytes_parts, str_from_raw, to_json_buffer,
 };
-use crate::callback::{CallbackGate, NanocellOutputCallback, SendPtr};
-use crate::runtime::{NanocellAbortHandle, NanocellRuntimeHandle, serialize_aot_stats_value};
+use crate::callback::{CallbackGate, DeactivateOnDrop, NanocellOutputCallback, SendPtr};
+use crate::runtime::{AotLoadStatsDto, NanocellAbortHandle, NanocellRuntimeHandle};
 use crate::{
     NANOCELL_ERR_INVALID_ARG, NANOCELL_ERR_PANIC, NANOCELL_OK, NANOCELL_STREAM_STDERR,
     NANOCELL_STREAM_STDOUT,
@@ -74,16 +75,11 @@ pub unsafe extern "C" fn nanocell_session_create(
         if runtime.is_null() {
             return Err(CoreError::invalid_arg("runtime handle is null"));
         }
-        // SAFETY: Caller provides a live `NanocellRuntimeHandle`.
+        // SAFETY: Caller provides a live `NanocellRuntimeHandle` and readable JSON slice.
         let rt = unsafe { &*runtime };
-        let cfg = if config_json_len == 0 {
-            SessionConfig::default()
-        } else {
-            // SAFETY: Caller passes valid UTF-8 JSON buffer for this call.
-            let raw = unsafe { str_from_raw(config_json_ptr, config_json_len) }?;
-            serde_json::from_str::<SessionConfig>(raw)
-                .map_err(|e| CoreError::invalid_arg(format!("invalid SessionConfig JSON: {e}")))?
-        };
+        let cfg: SessionConfig = unsafe {
+            parse_json_raw_or_default(config_json_ptr, config_json_len, "SessionConfig")
+        }?;
         let session = rt.inner.create_session(cfg)?;
         Ok(Box::into_raw(Box::new(NanocellSessionHandle {
             inner: session,
@@ -145,26 +141,22 @@ pub unsafe extern "C" fn nanocell_session_set_fs_policy(
     policy_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let policy = if policy_json_len == 0 {
-            FsPolicyConfig::default()
-        } else {
-            // SAFETY: Caller passes valid UTF-8 JSON slice for this call.
-            let raw = unsafe { str_from_raw(policy_json_ptr, policy_json_len) }?;
-            serde_json::from_str::<FsPolicyConfig>(raw)
-                .map_err(|e| CoreError::invalid_arg(format!("invalid FsPolicyConfig JSON: {e}")))?
-        };
-        sess.inner.set_fs_policy(policy)
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_set_fs_policy") }
+    // SAFETY: Caller guarantees `session` is live, slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_set_fs_policy",
+            |sess| {
+                let policy: FsPolicyConfig = parse_json_raw_or_default(
+                    policy_json_ptr,
+                    policy_json_len,
+                    "FsPolicyConfig",
+                )?;
+                sess.inner.set_fs_policy(policy)
+            },
+        )
+    }
 }
 
 /// Hot-updates the session's outbound [`NetworkPolicy`].
@@ -179,23 +171,20 @@ pub unsafe extern "C" fn nanocell_session_set_network_policy(
     policy_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 JSON slice for this call.
-        let raw = unsafe { str_from_raw(policy_json_ptr, policy_json_len) }?;
-        let policy = serde_json::from_str::<NetworkPolicy>(raw)
-            .map_err(|e| CoreError::invalid_arg(format!("invalid NetworkPolicy JSON: {e}")))?;
-        sess.inner.set_network_policy(policy);
-        Ok(())
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_set_network_policy") }
+    // SAFETY: Caller guarantees `session` is live, slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_set_network_policy",
+            |sess| {
+                let policy: NetworkPolicy =
+                    parse_json_raw(policy_json_ptr, policy_json_len, "NetworkPolicy")?;
+                sess.inner.set_network_policy(policy);
+                Ok(())
+            },
+        )
+    }
 }
 
 /// Returns a sorted JSON string array of all commands visible in `/usr/bin`.
@@ -207,21 +196,33 @@ pub unsafe extern "C" fn nanocell_session_list_commands(
     session: *const NanocellSessionHandle,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let cmds = sess.inner.list_commands();
-        let json = serde_json::to_string(&cmds)
-            .map_err(|e| CoreError::runtime(format!("failed to serialize command list: {e}")))?;
-        Ok(NanocellBuffer::from_string(json))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_session_list_commands") }
+    // SAFETY: Caller guarantees `session` is live and `out_error` is null or writable.
+    unsafe {
+        ffi_session_json(
+            session,
+            out_error,
+            "nanocell_session_list_commands",
+            "command list",
+            |sess| Ok(sess.inner.list_commands()),
+        )
+    }
+}
+
+fn make_output_cb(
+    cb: NanocellOutputCallback,
+    user_data: *mut c_void,
+    gate: &Arc<CallbackGate>,
+    stream_id: u8,
+) -> OutputChunkCallback {
+    let ud = SendPtr(user_data);
+    let gate = Arc::clone(gate);
+    Arc::new(move |chunk: &[u8]| {
+        let Some(_enter) = gate.try_enter() else {
+            return;
+        };
+        let (ptr, len) = raw_bytes_parts(chunk);
+        cb(ud.as_ptr(), stream_id, ptr, len);
+    })
 }
 
 /// Controls or queries the optional OS Sandbox attached to `session`
@@ -239,31 +240,25 @@ pub unsafe extern "C" fn nanocell_session_os_control(
     req_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let req = if req_json_len == 0 {
-            OsControlRequest {
-                action: OsControlAction::Status,
-            }
-        } else {
-            // SAFETY: Caller passes valid UTF-8 JSON slice for this call.
-            let raw = unsafe { str_from_raw(req_json_ptr, req_json_len) }?;
-            serde_json::from_str::<OsControlRequest>(raw)
-                .map_err(|e| CoreError::invalid_arg(format!("invalid os_control JSON: {e}")))?
-        };
-        let status = sess.inner.os_control(req)?;
-        let json = serde_json::to_string(&status)
-            .map_err(|e| CoreError::runtime(format!("failed to serialize OsSandboxStatus: {e}")))?;
-        Ok(NanocellBuffer::from_string(json))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_session_os_control") }
+    // SAFETY: Caller guarantees `session` is live, slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_json(
+            session,
+            out_error,
+            "nanocell_session_os_control",
+            "OsSandboxStatus",
+            |sess| {
+                let req = if req_json_len == 0 {
+                    OsControlRequest {
+                        action: OsControlAction::Status,
+                    }
+                } else {
+                    parse_json_raw(req_json_ptr, req_json_len, "os_control")?
+                };
+                sess.inner.os_control(req)
+            },
+        )
+    }
 }
 
 /// Executes code/commands in `session` synchronously (blocking caller thread), writing
@@ -289,107 +284,70 @@ pub unsafe extern "C" fn nanocell_session_exec(
     out_result: *mut NanocellExecOutput,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
     if !out_result.is_null() {
         // SAFETY: Caller guarantees `out_result` is writable when non-null.
         unsafe {
             *out_result = NanocellExecOutput::empty();
         }
     }
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if runtime.is_null() || session.is_null() {
-            return Err(CoreError::invalid_arg("runtime or session handle is null"));
-        }
-        if out_result.is_null() {
-            return Err(CoreError::invalid_arg("out_result pointer is null"));
-        }
-        // SAFETY: Caller provides live runtime & session handles for the duration of this call.
-        let rt = unsafe { &*runtime };
-        // SAFETY: Same live handle guarantee.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 JSON request slice.
-        let raw_req = unsafe { str_from_raw(req_json_ptr, req_json_len) }?;
-        let req = serde_json::from_str::<SessionExecRequest>(raw_req)
-            .map_err(|e| CoreError::invalid_arg(format!("invalid SessionExecRequest JSON: {e}")))?;
-        // SAFETY: Caller passes valid stdin byte slice (may be empty/null when `stdin_len == 0`).
-        let stdin_bytes = unsafe { bytes_from_raw(stdin_ptr, stdin_len) }?.to_vec();
-        let abort = if abort_handle.is_null() {
-            None
-        } else {
-            // SAFETY: Caller provides a live `NanocellAbortHandle` when non-null.
-            Some(unsafe { &*abort_handle }.inner.clone())
-        };
-
-        // RAII guard ensures any active output callback gate is always deactivated and
-        // drained before returning, even if execution unwinds via panic.
-        struct OutputGateGuard(Option<Arc<CallbackGate>>);
-        impl Drop for OutputGateGuard {
-            fn drop(&mut self) {
-                if let Some(gate) = self.0.take() {
-                    gate.deactivate_and_wait();
-                }
+    // SAFETY: Caller guarantees handles are live, slices are readable, and output pointers are valid.
+    unsafe {
+        ffi_session_status(session, out_error, "nanocell_session_exec", |sess| {
+            if runtime.is_null() {
+                return Err(CoreError::invalid_arg("runtime or session handle is null"));
             }
-        }
+            if out_result.is_null() {
+                return Err(CoreError::invalid_arg("out_result pointer is null"));
+            }
+            let rt = &*runtime;
+            let req: SessionExecRequest =
+                parse_json_raw(req_json_ptr, req_json_len, "SessionExecRequest")?;
+            let stdin_bytes = bytes_from_raw(stdin_ptr, stdin_len)?.to_vec();
+            let abort = if abort_handle.is_null() {
+                None
+            } else {
+                Some((&*abort_handle).inner.clone())
+            };
 
-        let output_gate = OutputGateGuard(on_output.map(|_| Arc::new(CallbackGate::new())));
-        let (on_stdout, on_stderr): (Option<OutputChunkCallback>, Option<OutputChunkCallback>) =
-            match (on_output, output_gate.0.as_ref()) {
-                (Some(cb), Some(gate)) => {
-                    let ud = SendPtr(output_user_data);
-                    let gate_out = Arc::clone(gate);
-                    let stdout_cb: OutputChunkCallback = Arc::new(move |chunk: &[u8]| {
-                        let Some(_enter) = gate_out.try_enter() else {
-                            return;
-                        };
-                        let (ptr, len) = if chunk.is_empty() {
-                            (std::ptr::null(), 0)
-                        } else {
-                            (chunk.as_ptr(), chunk.len())
-                        };
-                        cb(ud.as_ptr(), NANOCELL_STREAM_STDOUT, ptr, len);
-                    });
-                    let gate_err = Arc::clone(gate);
-                    let stderr_cb: OutputChunkCallback = Arc::new(move |chunk: &[u8]| {
-                        let Some(_enter) = gate_err.try_enter() else {
-                            return;
-                        };
-                        let (ptr, len) = if chunk.is_empty() {
-                            (std::ptr::null(), 0)
-                        } else {
-                            (chunk.as_ptr(), chunk.len())
-                        };
-                        cb(ud.as_ptr(), NANOCELL_STREAM_STDERR, ptr, len);
-                    });
-                    (Some(stdout_cb), Some(stderr_cb))
-                }
+            // Wrap `output_gate` in an RAII guard BEFORE passing clones to stream callbacks so
+            // `deactivate_and_wait()` is guaranteed to run even if `block_on` unwinds on panic.
+            let output_guard = on_output.map(|_| DeactivateOnDrop(Arc::new(CallbackGate::new())));
+            let (on_stdout, on_stderr) = match (on_output, output_guard.as_ref()) {
+                (Some(cb), Some(guard)) => (
+                    Some(make_output_cb(
+                        cb,
+                        output_user_data,
+                        &guard.0,
+                        NANOCELL_STREAM_STDOUT,
+                    )),
+                    Some(make_output_cb(
+                        cb,
+                        output_user_data,
+                        &guard.0,
+                        NANOCELL_STREAM_STDERR,
+                    )),
+                ),
                 _ => (None, None),
             };
 
-        let exec_res =
-            rt.inner
+            let exec_res = rt
+                .inner
                 .block_on(sess.inner.exec_raw(req, stdin_bytes, abort, on_stdout, on_stderr));
 
-        // Drain any lingering background stream callbacks before returning so stack-allocated
-        // `output_user_data` in the caller can never be accessed after return.
-        drop(output_gate);
+            // Drain any lingering background stream callbacks before returning so stack-allocated
+            // `output_user_data` in the caller can never be accessed after return.
+            drop(output_guard);
 
-        let raw = exec_res?;
-        let meta_json = serde_json::to_string(&raw.meta)
-            .map_err(|e| CoreError::runtime(format!("failed to serialize SessionExecMeta: {e}")))?;
-
-        // SAFETY: `out_result` was checked non-null and caller guarantees it is writable.
-        unsafe {
+            let raw = exec_res?;
+            let meta_json = to_json_buffer(&raw.meta, "SessionExecMeta")?;
             *out_result = NanocellExecOutput {
-                meta_json: NanocellBuffer::from_string(meta_json),
+                meta_json,
                 stdout_bytes: NanocellBuffer::from_vec(raw.stdout_bytes),
                 stderr_bytes: NanocellBuffer::from_vec(raw.stderr_bytes),
             };
-        }
-        Ok(())
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_exec") }
+            Ok(())
+        })
+    }
 }
 
 fn default_upsert_mode() -> String {
@@ -432,62 +390,59 @@ pub unsafe extern "C" fn nanocell_session_ptc_set_tools(
     req_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 JSON slice.
-        let raw = unsafe { str_from_raw(req_json_ptr, req_json_len) }?;
-        let req = serde_json::from_str::<PtcSetToolsRequest>(raw)
-            .map_err(|e| CoreError::invalid_arg(format!("invalid ptc_set_tools JSON: {e}")))?;
-        let parse_opts = req
-            .parse_options
-            .map(|o| PtcJsonParseOptions {
-                default_namespace: o.default_namespace,
-                default_namespace_description: o.default_namespace_description,
-                preset: o.preset,
-            })
-            .unwrap_or_default();
+    // SAFETY: Caller guarantees `session` is live, slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_ptc_set_tools",
+            |sess| {
+                let req: PtcSetToolsRequest =
+                    parse_json_raw(req_json_ptr, req_json_len, "ptc_set_tools")?;
+                let parse_opts = req
+                    .parse_options
+                    .map(|o| PtcJsonParseOptions {
+                        default_namespace: o.default_namespace,
+                        default_namespace_description: o.default_namespace_description,
+                        preset: o.preset,
+                    })
+                    .unwrap_or_default();
 
-        match req.mode.as_str() {
-            "upsert" => {
-                let tools_val = req.tools.ok_or_else(|| {
-                    CoreError::invalid_arg("ptc_set_tools mode 'upsert' requires 'tools'")
-                })?;
-                if tools_val.is_null() {
-                    return Err(CoreError::invalid_arg(
-                        "ptc_set_tools mode 'upsert' requires non-null 'tools'",
-                    ));
+                match req.mode.as_str() {
+                    "upsert" => {
+                        let tools_val = req.tools.ok_or_else(|| {
+                            CoreError::invalid_arg("ptc_set_tools mode 'upsert' requires 'tools'")
+                        })?;
+                        if tools_val.is_null() {
+                            return Err(CoreError::invalid_arg(
+                                "ptc_set_tools mode 'upsert' requires non-null 'tools'",
+                            ));
+                        }
+                        let specs = parse_ptc_tools_value(&tools_val, &parse_opts)
+                            .map_err(CoreError::invalid_arg)?;
+                        sess.inner.register_ptc_tools(specs);
+                        Ok(())
+                    }
+                    "replace" => {
+                        let specs = match req.tools {
+                            None | Some(serde_json::Value::Null) => Vec::new(),
+                            Some(serde_json::Value::Array(arr)) if arr.is_empty() => Vec::new(),
+                            Some(val) => parse_ptc_tools_value(&val, &parse_opts)
+                                .map_err(CoreError::invalid_arg)?,
+                        };
+                        sess.inner.replace_ptc_tools(specs);
+                        Ok(())
+                    }
+                    other => Err(CoreError::invalid_arg(format!(
+                        "unsupported ptc_set_tools mode '{other}' (expected 'upsert' or 'replace')"
+                    ))),
                 }
-                let specs = parse_ptc_tools_value(&tools_val, &parse_opts)
-                    .map_err(CoreError::invalid_arg)?;
-                sess.inner.register_ptc_tools(specs);
-                Ok(())
-            }
-            "replace" => {
-                let specs = match req.tools {
-                    None | Some(serde_json::Value::Null) => Vec::new(),
-                    Some(serde_json::Value::Array(arr)) if arr.is_empty() => Vec::new(),
-                    Some(val) => parse_ptc_tools_value(&val, &parse_opts)
-                        .map_err(CoreError::invalid_arg)?,
-                };
-                sess.inner.replace_ptc_tools(specs);
-                Ok(())
-            }
-            other => Err(CoreError::invalid_arg(format!(
-                "unsupported ptc_set_tools mode '{other}' (expected 'upsert' or 'replace')"
-            ))),
-        }
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_ptc_set_tools") }
+            },
+        )
+    }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RegisterWasip3PtcOptsDto {
     #[serde(default)]
@@ -504,28 +459,25 @@ struct RegisterWasip3PtcOptsDto {
     max_binary_input_bytes: Option<usize>,
 }
 
-fn parse_register_wasip3_ptc_opts(
-    opts_json_ptr: *const u8,
-    opts_json_len: usize,
-) -> CoreResult<WitPtcRegisterOptions> {
-    if opts_json_len == 0 {
-        return Ok(WitPtcRegisterOptions::default());
+impl From<RegisterWasip3PtcOptsDto> for WitPtcRegisterOptions {
+    fn from(dto: RegisterWasip3PtcOptsDto) -> Self {
+        Self {
+            load: WitPtcLoadOptions {
+                component_name: dto.component_name,
+                namespace: dto.namespace,
+                interface_filter: dto.interface_filter.unwrap_or_default(),
+                wit_source: dto.wit_source,
+            },
+            preset: dto.preset,
+            max_binary_input_bytes: dto.max_binary_input_bytes,
+        }
     }
-    // SAFETY: Caller passes valid UTF-8 JSON slice when `opts_json_len > 0`.
-    let raw = unsafe { str_from_raw(opts_json_ptr, opts_json_len) }?;
-    let dto = serde_json::from_str::<RegisterWasip3PtcOptsDto>(raw).map_err(|e| {
-        CoreError::invalid_arg(format!("invalid register_wasip3_ptc options JSON: {e}"))
-    })?;
-    Ok(WitPtcRegisterOptions {
-        load: WitPtcLoadOptions {
-            component_name: dto.component_name,
-            namespace: dto.namespace,
-            interface_filter: dto.interface_filter.unwrap_or_default(),
-            wit_source: dto.wit_source,
-        },
-        preset: dto.preset,
-        max_binary_input_bytes: dto.max_binary_input_bytes,
-    })
+}
+
+#[derive(Serialize)]
+struct RegisterWasip3PtcResultDto<'a> {
+    tools: &'a [PtcToolSpec],
+    stats: AotLoadStatsDto<'a>,
 }
 
 /// Loads, reflects, and registers a WASI 0.3 (`.wasm`) component file exporting typed WIT
@@ -545,35 +497,34 @@ pub unsafe extern "C" fn nanocell_session_ptc_register_wasip3_file(
     opts_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle` and valid slices.
-        let sess = unsafe { &*session };
-        let wasm_path = unsafe { str_from_raw(wasm_path_ptr, wasm_path_len) }?;
-        if wasm_path.trim().is_empty() {
-            return Err(CoreError::invalid_arg("wasmPath cannot be empty"));
-        }
-        let opts = parse_register_wasip3_ptc_opts(opts_json_ptr, opts_json_len)?;
-        let (specs, stats) = sess
-            .inner
-            .register_wasip3_ptc_file(Path::new(wasm_path), opts)
-            .map_err(CoreError::runtime)?;
-        let payload = serde_json::json!({
-            "tools": specs,
-            "stats": serialize_aot_stats_value(&stats),
-        });
-        Ok(NanocellBuffer::from_string(payload.to_string()))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
+    // SAFETY: Caller guarantees `session` is live, slices are readable, and `out_error` is null or writable.
     unsafe {
-        finish_buffer(
-            res,
+        ffi_session_buffer(
+            session,
             out_error,
             "nanocell_session_ptc_register_wasip3_file",
+            |sess| {
+                let wasm_path = str_from_raw(wasm_path_ptr, wasm_path_len)?;
+                if wasm_path.trim().is_empty() {
+                    return Err(CoreError::invalid_arg("wasmPath cannot be empty"));
+                }
+                let opts: RegisterWasip3PtcOptsDto = parse_json_raw_or_default(
+                    opts_json_ptr,
+                    opts_json_len,
+                    "register_wasip3_ptc options",
+                )?;
+                let (specs, stats) = sess
+                    .inner
+                    .register_wasip3_ptc_file(Path::new(wasm_path), opts.into())
+                    .map_err(CoreError::runtime)?;
+                to_json_buffer(
+                    &RegisterWasip3PtcResultDto {
+                        tools: &specs,
+                        stats: AotLoadStatsDto::from(&stats),
+                    },
+                    "register_wasip3_ptc result",
+                )
+            },
         )
     }
 }
@@ -594,35 +545,34 @@ pub unsafe extern "C" fn nanocell_session_ptc_register_wasip3_bytes(
     opts_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle` and valid slices.
-        let sess = unsafe { &*session };
-        let wasm_bytes = unsafe { bytes_from_raw(wasm_bytes_ptr, wasm_bytes_len) }?;
-        if wasm_bytes.is_empty() {
-            return Err(CoreError::invalid_arg("wasmBytes cannot be empty"));
-        }
-        let opts = parse_register_wasip3_ptc_opts(opts_json_ptr, opts_json_len)?;
-        let (specs, stats) = sess
-            .inner
-            .register_wasip3_ptc_bytes(wasm_bytes, opts)
-            .map_err(CoreError::runtime)?;
-        let payload = serde_json::json!({
-            "tools": specs,
-            "stats": serialize_aot_stats_value(&stats),
-        });
-        Ok(NanocellBuffer::from_string(payload.to_string()))
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
+    // SAFETY: Caller guarantees `session` is live, slices are readable, and `out_error` is null or writable.
     unsafe {
-        finish_buffer(
-            res,
+        ffi_session_buffer(
+            session,
             out_error,
             "nanocell_session_ptc_register_wasip3_bytes",
+            |sess| {
+                let wasm_bytes = bytes_from_raw(wasm_bytes_ptr, wasm_bytes_len)?;
+                if wasm_bytes.is_empty() {
+                    return Err(CoreError::invalid_arg("wasmBytes cannot be empty"));
+                }
+                let opts: RegisterWasip3PtcOptsDto = parse_json_raw_or_default(
+                    opts_json_ptr,
+                    opts_json_len,
+                    "register_wasip3_ptc options",
+                )?;
+                let (specs, stats) = sess
+                    .inner
+                    .register_wasip3_ptc_bytes(wasm_bytes, opts.into())
+                    .map_err(CoreError::runtime)?;
+                to_json_buffer(
+                    &RegisterWasip3PtcResultDto {
+                        tools: &specs,
+                        stats: AotLoadStatsDto::from(&stats),
+                    },
+                    "register_wasip3_ptc result",
+                )
+            },
         )
     }
 }
@@ -657,34 +607,35 @@ pub unsafe extern "C" fn nanocell_session_ptc_remove_tools(
     req_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 JSON slice.
-        let raw = unsafe { str_from_raw(req_json_ptr, req_json_len) }?;
-        let req = serde_json::from_str::<PtcRemoveToolsRequest>(raw)
-            .map_err(|e| CoreError::invalid_arg(format!("invalid ptc_remove_tools JSON: {e}")))?;
-        sess.inner
-            .remove_ptc_tools(&req.names, &req.namespaces, req.clear_all, req.reset_usage);
-        if req.clear_all {
-            sess.inner.clear_wasip3_ptc_tools();
-        } else {
-            for comp in &req.wit_components {
-                sess.inner.unregister_wasip3_ptc_component(comp);
-            }
-            for ns in &req.wit_namespaces {
-                sess.inner.unregister_wasip3_ptc_namespace(ns);
-            }
-        }
-        Ok(())
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_ptc_remove_tools") }
+    // SAFETY: Caller guarantees `session` is live, slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_ptc_remove_tools",
+            |sess| {
+                let req: PtcRemoveToolsRequest =
+                    parse_json_raw(req_json_ptr, req_json_len, "ptc_remove_tools")?;
+                sess.inner.remove_ptc_tools(
+                    &req.names,
+                    &req.namespaces,
+                    req.clear_all,
+                    req.reset_usage,
+                );
+                if req.clear_all {
+                    sess.inner.clear_wasip3_ptc_tools();
+                } else {
+                    for comp in &req.wit_components {
+                        sess.inner.unregister_wasip3_ptc_component(comp);
+                    }
+                    for ns in &req.wit_namespaces {
+                        sess.inner.unregister_wasip3_ptc_namespace(ns);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -723,126 +674,101 @@ pub unsafe extern "C" fn nanocell_session_ptc_inspect(
     req_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> NanocellBuffer {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<NanocellBuffer> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 JSON slice.
-        let raw = unsafe { str_from_raw(req_json_ptr, req_json_len) }?;
-        let req = serde_json::from_str::<PtcInspectRequest>(raw)
-            .map_err(|e| CoreError::invalid_arg(format!("invalid ptc_inspect JSON: {e}")))?;
-        let lang = req.language.as_deref().unwrap_or("ts");
+    // SAFETY: Caller guarantees `session` is live, slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_buffer(
+            session,
+            out_error,
+            "nanocell_session_ptc_inspect",
+            |sess| {
+                let req: PtcInspectRequest =
+                    parse_json_raw(req_json_ptr, req_json_len, "ptc_inspect")?;
+                let lang = req.language.as_deref().unwrap_or("ts");
 
-        match req.action.as_str() {
-            "list" => {
-                let names = sess.inner.ptc_list_dispatch_names();
-                let json = serde_json::to_string(&names)
-                    .map_err(|e| CoreError::runtime(format!("serialize ptc list failed: {e}")))?;
-                Ok(NanocellBuffer::from_string(json))
-            }
-            "listNamespaces" => {
-                let namespaces = sess.inner.ptc_list_namespaces();
-                let json = serde_json::to_string(&namespaces).map_err(|e| {
-                    CoreError::runtime(format!("serialize ptc namespaces failed: {e}"))
-                })?;
-                Ok(NanocellBuffer::from_string(json))
-            }
-            "listSpecs" => {
-                let specs = sess.inner.ptc_list_specs(req.namespace.as_deref());
-                let json = serde_json::to_string(&specs)
-                    .map_err(|e| CoreError::runtime(format!("serialize ptc specs failed: {e}")))?;
-                Ok(NanocellBuffer::from_string(json))
-            }
-            "renderAll" => Ok(NanocellBuffer::from_string(
-                sess.inner.ptc_all(lang, req.full.unwrap_or(false)),
-            )),
-            "renderNamespace" => {
-                let ns = req
-                    .namespace
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CoreError::invalid_arg(
-                            "ptc_inspect action 'renderNamespace' requires non-empty 'namespace'",
+                match req.action.as_str() {
+                    "list" => to_json_buffer(&sess.inner.ptc_list_dispatch_names(), "ptc list"),
+                    "listNamespaces" => {
+                        to_json_buffer(&sess.inner.ptc_list_namespaces(), "ptc namespaces")
+                    }
+                    "listSpecs" => to_json_buffer(
+                        &sess.inner.ptc_list_specs(req.namespace.as_deref()),
+                        "ptc specs",
+                    ),
+                    "renderAll" => Ok(NanocellBuffer::from_string(
+                        sess.inner.ptc_all(lang, req.full.unwrap_or(false)),
+                    )),
+                    "renderNamespace" => {
+                        let ns = req
+                            .namespace
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                CoreError::invalid_arg(
+                                    "ptc_inspect action 'renderNamespace' requires non-empty 'namespace'",
+                                )
+                            })?;
+                        Ok(NanocellBuffer::from_string(
+                            sess.inner.ptc_render_namespace(ns, lang),
+                        ))
+                    }
+                    "generateStubs" => {
+                        Ok(NanocellBuffer::from_string(sess.inner.generate_stubs(lang)))
+                    }
+                    "generateFiles" => {
+                        to_json_buffer(&sess.inner.ptc_generate_files(), "ptc tool files")
+                    }
+                    "usageSnapshot" => {
+                        to_json_buffer(&sess.inner.ptc_usage_snapshot(), "ptc usage snapshot")
+                    }
+                    "search" => {
+                        let query = req.query.as_deref().unwrap_or("");
+                        let opts = nanocell_core::PtcSearchOptions {
+                            limit: req.limit.unwrap_or(nanocell_core::DEFAULT_PTC_SEARCH_LIMIT),
+                            namespace: req.namespace.clone(),
+                            include_preset: req.include_preset.unwrap_or(true),
+                        };
+                        to_json_buffer(
+                            &sess.inner.ptc_search_tools(query, &opts),
+                            "ptc search results",
                         )
-                    })?;
-                Ok(NanocellBuffer::from_string(
-                    sess.inner.ptc_render_namespace(ns, lang),
-                ))
-            }
-            "generateStubs" => Ok(NanocellBuffer::from_string(sess.inner.generate_stubs(lang))),
-            "generateFiles" => {
-                let files = sess.inner.ptc_generate_files();
-                let json = serde_json::to_string(&files).map_err(|e| {
-                    CoreError::runtime(format!("serialize ptc tool files failed: {e}"))
-                })?;
-                Ok(NanocellBuffer::from_string(json))
-            }
-            "usageSnapshot" => {
-                let snap = sess.inner.ptc_usage_snapshot();
-                let json = serde_json::to_string(&snap).map_err(|e| {
-                    CoreError::runtime(format!("serialize ptc usage snapshot failed: {e}"))
-                })?;
-                Ok(NanocellBuffer::from_string(json))
-            }
-            "search" => {
-                let query = req.query.as_deref().unwrap_or("");
-                let opts = nanocell_core::PtcSearchOptions {
-                    limit: req.limit.unwrap_or(nanocell_core::DEFAULT_PTC_SEARCH_LIMIT),
-                    namespace: req.namespace.clone(),
-                    include_preset: req.include_preset.unwrap_or(true),
-                };
-                let hits = sess.inner.ptc_search_tools(query, &opts);
-                let json = serde_json::to_string(&hits).map_err(|e| {
-                    CoreError::runtime(format!("serialize ptc search results failed: {e}"))
-                })?;
-                Ok(NanocellBuffer::from_string(json))
-            }
-            "renderSearch" => {
-                let query = req.query.as_deref().unwrap_or("");
-                let opts = nanocell_core::PtcSearchOptions {
-                    limit: req.limit.unwrap_or(nanocell_core::DEFAULT_PTC_SEARCH_LIMIT),
-                    namespace: req.namespace.clone(),
-                    include_preset: req.include_preset.unwrap_or(true),
-                };
-                let fmt = req.format.as_deref().unwrap_or("agent");
-                Ok(NanocellBuffer::from_string(
-                    sess.inner.ptc_render_search(query, &opts, fmt),
-                ))
-            }
-            "schemas" => {
-                let opts = nanocell_core::PtcSchemaExportOptions {
-                    namespace: req.namespace.clone(),
-                    strict: req.strict.unwrap_or(false),
-                    include_search_tool: req.include_search_tool.unwrap_or(false),
-                };
-                let schemas = sess.inner.ptc_export_tool_schemas(&opts);
-                let json = serde_json::to_string(&schemas).map_err(|e| {
-                    CoreError::runtime(format!("serialize ptc tool schemas failed: {e}"))
-                })?;
-                Ok(NanocellBuffer::from_string(json))
-            }
-            "searchToolSchema" => {
-                let schema = sess
-                    .inner
-                    .ptc_search_tool_schema(req.strict.unwrap_or(false));
-                let json = serde_json::to_string(&schema).map_err(|e| {
-                    CoreError::runtime(format!("serialize search tool schema failed: {e}"))
-                })?;
-                Ok(NanocellBuffer::from_string(json))
-            }
-            other => Err(CoreError::invalid_arg(format!(
-                "unsupported ptc_inspect action '{other}'"
-            ))),
-        }
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_buffer(res, out_error, "nanocell_session_ptc_inspect") }
+                    }
+                    "renderSearch" => {
+                        let query = req.query.as_deref().unwrap_or("");
+                        let opts = nanocell_core::PtcSearchOptions {
+                            limit: req.limit.unwrap_or(nanocell_core::DEFAULT_PTC_SEARCH_LIMIT),
+                            namespace: req.namespace.clone(),
+                            include_preset: req.include_preset.unwrap_or(true),
+                        };
+                        let fmt = req.format.as_deref().unwrap_or("agent");
+                        Ok(NanocellBuffer::from_string(
+                            sess.inner.ptc_render_search(query, &opts, fmt),
+                        ))
+                    }
+                    "schemas" => {
+                        let opts = nanocell_core::PtcSchemaExportOptions {
+                            namespace: req.namespace.clone(),
+                            strict: req.strict.unwrap_or(false),
+                            include_search_tool: req.include_search_tool.unwrap_or(false),
+                        };
+                        to_json_buffer(
+                            &sess.inner.ptc_export_tool_schemas(&opts),
+                            "ptc tool schemas",
+                        )
+                    }
+                    "searchToolSchema" => to_json_buffer(
+                        &sess
+                            .inner
+                            .ptc_search_tool_schema(req.strict.unwrap_or(false)),
+                        "search tool schema",
+                    ),
+                    other => Err(CoreError::invalid_arg(format!(
+                        "unsupported ptc_inspect action '{other}'"
+                    ))),
+                }
+            },
+        )
+    }
 }
 
 /// Restores progressive-disclosure PTC tool call counts and recency weights from a
@@ -859,24 +785,20 @@ pub unsafe extern "C" fn nanocell_session_ptc_restore_usage(
     snapshot_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 JSON slice.
-        let raw = unsafe { str_from_raw(snapshot_json_ptr, snapshot_json_len) }?;
-        let snapshot = serde_json::from_str::<PtcUsageSnapshot>(raw).map_err(|e| {
-            CoreError::invalid_arg(format!("invalid PtcUsageSnapshot JSON: {e}"))
-        })?;
-        sess.inner.restore_ptc_usage(snapshot);
-        Ok(())
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_ptc_restore_usage") }
+    // SAFETY: Caller guarantees `session` is live, slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_ptc_restore_usage",
+            |sess| {
+                let snapshot: PtcUsageSnapshot =
+                    parse_json_raw(snapshot_json_ptr, snapshot_json_len, "PtcUsageSnapshot")?;
+                sess.inner.restore_ptc_usage(snapshot);
+                Ok(())
+            },
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -902,40 +824,37 @@ pub unsafe extern "C" fn nanocell_session_staged_set_tools(
     req_json_len: usize,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        // SAFETY: Caller passes valid UTF-8 JSON slice.
-        let raw = unsafe { str_from_raw(req_json_ptr, req_json_len) }?;
-        let req = serde_json::from_str::<StagedSetToolsRequest>(raw)
-            .map_err(|e| CoreError::invalid_arg(format!("invalid staged_set_tools JSON: {e}")))?;
-        match req.mode.as_str() {
-            "upsert" => {
-                sess.inner.register_staged_tools(req.specs);
-                Ok(())
-            }
-            "replace" => {
-                sess.inner.replace_staged_tools(req.specs);
-                Ok(())
-            }
-            "remove" => {
-                sess.inner.remove_staged_tools(&req.names);
-                Ok(())
-            }
-            "clear" => {
-                sess.inner.clear_staged_tools();
-                Ok(())
-            }
-            other => Err(CoreError::invalid_arg(format!(
-                "unsupported staged_set_tools mode '{other}' (expected 'upsert', 'replace', 'remove', or 'clear')"
-            ))),
-        }
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_staged_set_tools") }
+    // SAFETY: Caller guarantees `session` is live, slice is readable, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_staged_set_tools",
+            |sess| {
+                let req: StagedSetToolsRequest =
+                    parse_json_raw(req_json_ptr, req_json_len, "staged_set_tools")?;
+                match req.mode.as_str() {
+                    "upsert" => {
+                        sess.inner.register_staged_tools(req.specs);
+                        Ok(())
+                    }
+                    "replace" => {
+                        sess.inner.replace_staged_tools(req.specs);
+                        Ok(())
+                    }
+                    "remove" => {
+                        sess.inner.remove_staged_tools(&req.names);
+                        Ok(())
+                    }
+                    "clear" => {
+                        sess.inner.clear_staged_tools();
+                        Ok(())
+                    }
+                    other => Err(CoreError::invalid_arg(format!(
+                        "unsupported staged_set_tools mode '{other}' (expected 'upsert', 'replace', 'remove', or 'clear')"
+                    ))),
+                }
+            },
+        )
+    }
 }

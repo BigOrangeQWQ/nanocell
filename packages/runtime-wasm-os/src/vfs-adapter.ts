@@ -51,11 +51,12 @@ function resolveMountDev(vfs: Vfs, mappedPath: string): number | undefined {
 }
 
 function toFsAttr(st: VfsStat, mappedPath?: string, dev?: number): FsAttr {
-  // MountVfs synthesizes virtual ancestor directories with ino=1 from rootMount().
-  // Omit `ino` on non-root virtual directories with ino<=1 so unkernel hashes the path
-  // instead of aliasing unrelated mount ancestors onto QID path 1.
+  // MountVfs synthesizes virtual ancestor directories with ino=1 from rootMount() (and ino=0 in Rust).
+  // Omit `ino` on non-root virtual directories with ino<=1 (or any node with ino<=0) so unkernel
+  // hashes the path instead of aliasing unrelated mount ancestors onto QID path 0 or 1.
   const isAliasedVirtualDir =
-    st.type === 'dir' && mappedPath !== undefined && mappedPath !== '/' && st.ino <= 1;
+    st.ino <= 0 ||
+    (st.type === 'dir' && mappedPath !== undefined && mappedPath !== '/' && st.ino <= 1);
   return {
     type: st.type,
     mode: st.mode & 0o7777,
@@ -67,10 +68,15 @@ function toFsAttr(st: VfsStat, mappedPath?: string, dev?: number): FsAttr {
     mtimeMs: st.mtimeMs,
     ctimeMs: st.ctimeMs,
     ...(isAliasedVirtualDir ? {} : { ino: st.ino }),
-    ...(dev !== undefined ? { dev } : {}),
+    ...(!isAliasedVirtualDir && dev !== undefined && dev > 0 ? { dev } : {}),
     // version: 0 ensures the Linux 9p client always reads fresh bytes if the Core Sandbox or host mutated the VFS
     version: 0,
   };
+}
+
+export interface NanocellUnkernelFsOptions {
+  /** Optional resolver returning a stable non-zero device ID for a full VFS path (covers Rust NativeVfs sub-mounts). */
+  resolveDev?: (fullVfsPath: string) => number | undefined;
 }
 
 function rethrowFsError(err: unknown): never {
@@ -196,7 +202,11 @@ class NanocellFsFile implements FsFile {
         this.inodeVfs && this.ino !== null
           ? this.inodeVfs.statInode(this.ino)
           : this.vfs.lstat(this.currentPath);
-      return toFsAttr(st, this.currentPath, resolveMountDev(this.vfs, this.currentPath));
+      return toFsAttr(
+        st,
+        this.currentPath,
+        this.owner.resolveDevForPath(this.vfs, this.currentPath)
+      );
     } catch (err) {
       rethrowFsError(err);
     }
@@ -267,11 +277,18 @@ class NanocellFsFile implements FsFile {
 export class NanocellUnkernelFs implements Fs {
   private activeVfs: Vfs;
   private readonly basePrefix: string;
+  private readonly resolveDev?: (fullVfsPath: string) => number | undefined;
   private readonly openFiles = new Set<NanocellFsFile>();
 
-  constructor(vfs: Vfs, basePrefix = '/') {
+  constructor(vfs: Vfs, basePrefix = '/', opts?: NanocellUnkernelFsOptions) {
     this.activeVfs = vfs;
     this.basePrefix = normalizePath(basePrefix);
+    this.resolveDev = opts?.resolveDev;
+  }
+
+  /** @internal */
+  resolveDevForPath(vfs: Vfs, mappedPath: string): number | undefined {
+    return resolveMountDev(vfs, mappedPath) ?? this.resolveDev?.(mappedPath);
   }
 
   /**
@@ -303,7 +320,7 @@ export class NanocellUnkernelFs implements Fs {
       return toFsAttr(
         this.activeVfs.lstat(mapped),
         mapped,
-        resolveMountDev(this.activeVfs, mapped)
+        this.resolveDevForPath(this.activeVfs, mapped)
       );
     } catch (err) {
       rethrowFsError(err);
@@ -316,14 +333,15 @@ export class NanocellUnkernelFs implements Fs {
       const entries = this.activeVfs.readdir(mapped);
       return entries.map((e) => {
         const childPath = mapped === '/' ? `/${e.name}` : `${mapped}/${e.name}`;
-        const isAliasedVirtualDir = e.type === 'dir' && e.ino <= 1;
+        const isAliasedVirtualDir = e.ino <= 0 || (e.type === 'dir' && e.ino <= 1);
+        const dev = !isAliasedVirtualDir
+          ? this.resolveDevForPath(this.activeVfs, childPath)
+          : undefined;
         return {
           name: e.name,
           type: e.type,
           ...(isAliasedVirtualDir ? {} : { ino: e.ino }),
-          ...(resolveMountDev(this.activeVfs, childPath) !== undefined
-            ? { dev: resolveMountDev(this.activeVfs, childPath) }
-            : {}),
+          ...(dev !== undefined && dev > 0 ? { dev } : {}),
         };
       });
     } catch (err) {
@@ -339,8 +357,13 @@ export class NanocellUnkernelFs implements Fs {
       if (st.type === 'dir') {
         throw new FsError('EISDIR', 'cannot open directory as regular file');
       }
-      if (flags.read && vfs instanceof PolicyVfs) {
-        vfs.assertAccess(p, 'read');
+      if (flags.read) {
+        if (vfs instanceof PolicyVfs) {
+          vfs.assertAccess(p, 'read');
+        } else {
+          // Probe read permission for Rust `NativeVfsAdapter.withPolicy` (`list`-only rules reject at open time).
+          vfs.readAt(p, 0, 0);
+        }
       }
       if (flags.write) {
         if (flags.truncate) {
@@ -373,7 +396,17 @@ export class NanocellUnkernelFs implements Fs {
     const vfs = this.activeVfs;
     const p = this.mapPath(path);
     try {
-      if (vfs.exists(p)) {
+      // Use lstat rather than exists() so dangling symlinks return EEXIST and denied paths return EACCES.
+      let alreadyExists = false;
+      try {
+        vfs.lstat(p);
+        alreadyExists = true;
+      } catch (err) {
+        if (!isEnoent(err)) {
+          throw err;
+        }
+      }
+      if (alreadyExists) {
         throw new FsError('EEXIST', `file already exists: ${path}`);
       }
       vfs.writeFile(p, new Uint8Array(0), { mode: mode & 0o7777 });

@@ -1,19 +1,21 @@
 //! Host callback lifetimes (`CallbackGate`), canonical callback typedefs (streaming output,
 //! audit, PTC, staged tools, and shell commands), handler registration, and reply sinks.
 
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use nanocell_core::{
-    CancelToken, CoreError, CoreResult, HostCommandHandler, HostCommandRequest,
-    HostCommandResponse, PtcToolRequest, PtcToolResponse, SessionAuditEvent, SessionAuditSink,
-    StagedInvocation,
+    CancelToken, CoreError, HostCommandHandler, HostCommandRequest, HostCommandResponse,
+    PtcToolRequest, PtcToolResponse, SessionAuditEvent, SessionAuditSink, StagedInvocation,
 };
+use serde::Serialize;
 
-use crate::buffer::{NanocellBuffer, bytes_from_raw, clear_error, finish_status, str_from_raw};
+use crate::buffer::{
+    NanocellBuffer, bytes_from_raw, ffi_session_status, parse_json_raw, raw_bytes_parts,
+    str_from_raw,
+};
 use crate::runtime::NanocellCancelToken;
 use crate::session::NanocellSessionHandle;
 use crate::{NANOCELL_ERR_INVALID_ARG, NANOCELL_ERR_PANIC, NANOCELL_OK};
@@ -79,6 +81,85 @@ impl CallbackGate {
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
+}
+
+/// RAII guard guaranteeing [`CallbackGate::deactivate_and_wait`] runs on both normal
+/// completion and unwinding panics (preventing UAF on stack-allocated `user_data`).
+pub(crate) struct DeactivateOnDrop(pub(crate) Arc<CallbackGate>);
+
+impl Drop for DeactivateOnDrop {
+    fn drop(&mut self) {
+        self.0.deactivate_and_wait();
+    }
+}
+
+/// Atomically installs a new host callback handler while holding `gate_slot`, swaps the
+/// stored [`CallbackGate`], drops the lock, and only then drains any superseded gate.
+///
+/// Serializing `install` with the gate swap prevents a concurrent-swap race where a
+/// slower thread could deactivate the gate belonging to a newer active handler.
+pub(crate) fn install_gated_handler<H>(
+    gate_slot: &Mutex<Option<Arc<CallbackGate>>>,
+    new_gate: Option<Arc<CallbackGate>>,
+    handler: Option<H>,
+    install: impl FnOnce(Option<H>),
+) {
+    let prev_gate = {
+        let mut slot = gate_slot.lock().unwrap_or_else(|e| e.into_inner());
+        install(handler);
+        std::mem::replace(&mut *slot, new_gate)
+    };
+    if let Some(old) = prev_gate {
+        old.deactivate_and_wait();
+    }
+}
+
+#[derive(Serialize)]
+struct PtcCallbackMetaDto<'a> {
+    tool: &'a str,
+    namespace: &'a str,
+    name: &'a str,
+    args: &'a serde_json::Value,
+    cwd: &'a str,
+}
+
+pub(crate) fn serialize_ptc_callback_meta(
+    req: &PtcToolRequest,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&PtcCallbackMetaDto {
+        tool: &req.tool,
+        namespace: &req.namespace,
+        name: &req.name,
+        args: &req.args,
+        cwd: &req.cwd,
+    })
+}
+
+struct EnvMapSerializer<'a>(&'a [(String, String)]);
+
+impl Serialize for EnvMapSerializer<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
+}
+
+#[derive(Serialize)]
+struct CliCallbackReqDto<'a> {
+    command: &'a str,
+    args: &'a [String],
+    env: EnvMapSerializer<'a>,
+    cwd: &'a str,
+}
+
+pub(crate) fn serialize_cli_callback_req(
+    req: &HostCommandRequest,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&CliCallbackReqDto {
+        command: &req.command,
+        args: &req.args,
+        env: EnvMapSerializer(&req.env),
+        cwd: &req.cwd,
+    })
 }
 
 /// Wrapper allowing raw `user_data` pointer to move into blocking worker threads.
@@ -153,6 +234,15 @@ pub type NanocellCliCallback = extern "C" fn(
 
 // ==================== Reply Sink Helpers ====================
 
+unsafe fn with_sink<S>(sink_ptr: *mut S, f: impl FnOnce(&mut S)) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !sink_ptr.is_null() {
+            // SAFETY: `sink_ptr` points to a stack-owned sink live for the callback duration.
+            f(unsafe { &mut *sink_ptr });
+        }
+    }));
+}
+
 /// Sets a JSON reply payload inside a PTC or staged tool callback.
 ///
 /// # Safety
@@ -164,25 +254,20 @@ pub unsafe extern "C" fn nanocell_reply_set_json(
     json_ptr: *const u8,
     json_len: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if reply_sink.is_null() {
-            return;
-        }
-        // SAFETY: `reply_sink` points to a stack-owned `NanocellReplySink` for the callback duration.
-        let sink = unsafe { &mut *reply_sink };
-        // SAFETY: Caller passes a valid UTF-8 byte slice for this call.
-        match unsafe { str_from_raw(json_ptr, json_len) } {
-            Ok(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
-                Ok(val) => sink.response = Some(PtcToolResponse::ok_json(val)),
-                Err(e) => {
-                    sink.response = Some(PtcToolResponse::err(format!(
+    // SAFETY: Caller guarantees `reply_sink` and `(json_ptr, json_len)` are valid for this call.
+    unsafe {
+        with_sink(reply_sink, |sink| {
+            sink.response = Some(match str_from_raw(json_ptr, json_len) {
+                Ok(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(val) => PtcToolResponse::ok_json(val),
+                    Err(e) => PtcToolResponse::err(format!(
                         "invalid JSON returned by host tool callback: {e}"
-                    )));
-                }
-            },
-            Err(e) => sink.response = Some(PtcToolResponse::err(e.to_string())),
-        }
-    }));
+                    )),
+                },
+                Err(e) => PtcToolResponse::err(e.to_string()),
+            });
+        });
+    }
 }
 
 /// Sets a UTF-8 text reply payload inside a PTC or staged tool callback.
@@ -196,18 +281,15 @@ pub unsafe extern "C" fn nanocell_reply_set_text(
     text_ptr: *const u8,
     text_len: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if reply_sink.is_null() {
-            return;
-        }
-        // SAFETY: `reply_sink` points to a valid `NanocellReplySink` for the callback duration.
-        let sink = unsafe { &mut *reply_sink };
-        // SAFETY: Caller passes a valid UTF-8 byte slice for this call.
-        match unsafe { str_from_raw(text_ptr, text_len) } {
-            Ok(s) => sink.response = Some(PtcToolResponse::ok_text(s)),
-            Err(e) => sink.response = Some(PtcToolResponse::err(e.to_string())),
-        }
-    }));
+    // SAFETY: Caller guarantees `reply_sink` and `(text_ptr, text_len)` are valid for this call.
+    unsafe {
+        with_sink(reply_sink, |sink| {
+            sink.response = Some(match str_from_raw(text_ptr, text_len) {
+                Ok(s) => PtcToolResponse::ok_text(s),
+                Err(e) => PtcToolResponse::err(e.to_string()),
+            });
+        });
+    }
 }
 
 /// Sets a binary reply payload inside a PTC or staged tool callback.
@@ -223,25 +305,19 @@ pub unsafe extern "C" fn nanocell_reply_set_binary(
     data_ptr: *const u8,
     data_len: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if reply_sink.is_null() {
-            return;
-        }
-        // SAFETY: `reply_sink` points to a valid `NanocellReplySink` for the callback duration.
-        let sink = unsafe { &mut *reply_sink };
-        // SAFETY: Caller passes valid media_type & data byte slices for this call.
-        let media_type = match unsafe { str_from_raw(media_type_ptr, media_type_len) } {
-            Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
-            _ => "application/octet-stream".to_string(),
-        };
-        // SAFETY: Caller passes a valid byte slice of `data_len` bytes.
-        match unsafe { bytes_from_raw(data_ptr, data_len) } {
-            Ok(bytes) => {
-                sink.response = Some(PtcToolResponse::ok_binary(media_type, bytes.to_vec()));
-            }
-            Err(e) => sink.response = Some(PtcToolResponse::err(e.to_string())),
-        }
-    }));
+    // SAFETY: Caller guarantees `reply_sink` and input slices are valid for this call.
+    unsafe {
+        with_sink(reply_sink, |sink| {
+            let media_type = match str_from_raw(media_type_ptr, media_type_len) {
+                Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => "application/octet-stream".to_string(),
+            };
+            sink.response = Some(match bytes_from_raw(data_ptr, data_len) {
+                Ok(bytes) => PtcToolResponse::ok_binary(media_type, bytes.to_vec()),
+                Err(e) => PtcToolResponse::err(e.to_string()),
+            });
+        });
+    }
 }
 
 /// Sets an error reply inside a PTC or staged tool callback.
@@ -255,26 +331,18 @@ pub unsafe extern "C" fn nanocell_reply_set_error(
     err_ptr: *const u8,
     err_len: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if reply_sink.is_null() {
-            return;
-        }
-        // SAFETY: `reply_sink` points to a valid `NanocellReplySink` for the callback duration.
-        let sink = unsafe { &mut *reply_sink };
-        // SAFETY: Caller passes a valid byte slice for this call; decode lossily to preserve message.
-        let msg = match unsafe { bytes_from_raw(err_ptr, err_len) } {
-            Ok(bytes) if !bytes.is_empty() => {
-                let decoded = String::from_utf8_lossy(bytes);
-                if decoded.trim().is_empty() {
-                    "host tool error".to_string()
-                } else {
-                    decoded.into_owned()
-                }
-            }
-            _ => "host tool error".to_string(),
-        };
-        sink.response = Some(PtcToolResponse::err(msg));
-    }));
+    // SAFETY: Caller guarantees `reply_sink` and `(err_ptr, err_len)` are valid for this call.
+    unsafe {
+        with_sink(reply_sink, |sink| {
+            let msg = bytes_from_raw(err_ptr, err_len)
+                .ok()
+                .filter(|b| !b.is_empty())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "host tool error".to_string());
+            sink.response = Some(PtcToolResponse::err(msg));
+        });
+    }
 }
 
 /// Populates the exit code, stdout bytes, and stderr bytes inside a [`NanocellCliCallback`].
@@ -292,45 +360,61 @@ pub unsafe extern "C" fn nanocell_cli_reply_set(
     stderr_ptr: *const u8,
     stderr_len: usize,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if reply_sink.is_null() {
-            return;
-        }
-        // SAFETY: `reply_sink` points to a stack-owned `NanocellCliReplySink` for this callback.
-        let sink = unsafe { &mut *reply_sink };
-        // SAFETY: Caller passes valid readable slices when lengths are non-zero.
-        let stdout = match unsafe { bytes_from_raw(stdout_ptr, stdout_len) } {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                sink.response = Some(HostCommandResponse {
-                    exit_code: 1,
-                    stdout: Vec::new(),
-                    stderr: format!("invalid stdout slice in cli reply: {e}\n").into_bytes(),
-                });
-                return;
-            }
-        };
-        // SAFETY: Caller passes valid readable slice when `stderr_len > 0`.
-        let stderr = match unsafe { bytes_from_raw(stderr_ptr, stderr_len) } {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                sink.response = Some(HostCommandResponse {
-                    exit_code: 1,
-                    stdout: Vec::new(),
-                    stderr: format!("invalid stderr slice in cli reply: {e}\n").into_bytes(),
-                });
-                return;
-            }
-        };
-        sink.response = Some(HostCommandResponse {
-            exit_code,
-            stdout,
-            stderr,
+    // SAFETY: Caller guarantees `reply_sink` and stdout/stderr slices are valid for this call.
+    unsafe {
+        with_sink(reply_sink, |sink| {
+            let cli_err = |msg: String| HostCommandResponse {
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: msg.into_bytes(),
+            };
+            let stdout = match bytes_from_raw(stdout_ptr, stdout_len) {
+                Ok(b) => b.to_vec(),
+                Err(e) => {
+                    sink.response = Some(cli_err(format!("invalid stdout slice in cli reply: {e}\n")));
+                    return;
+                }
+            };
+            let stderr = match bytes_from_raw(stderr_ptr, stderr_len) {
+                Ok(b) => b.to_vec(),
+                Err(e) => {
+                    sink.response = Some(cli_err(format!("invalid stderr slice in cli reply: {e}\n")));
+                    return;
+                }
+            };
+            sink.response = Some(HostCommandResponse { exit_code, stdout, stderr });
         });
-    }));
+    }
 }
 
 // ==================== Callback Installation ====================
+
+unsafe fn set_simple_handler<C, H>(
+    session: *const NanocellSessionHandle,
+    callback: Option<C>,
+    gate_of: impl FnOnce(&NanocellSessionHandle) -> &Mutex<Option<Arc<CallbackGate>>>,
+    build: impl FnOnce(C, Arc<CallbackGate>) -> H,
+    install: impl FnOnce(&NanocellSessionHandle, Option<H>),
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| -> i32 {
+        if session.is_null() {
+            return NANOCELL_ERR_INVALID_ARG;
+        }
+        // SAFETY: Caller provides a live `NanocellSessionHandle`.
+        let sess = unsafe { &*session };
+        let (new_gate, handler) = match callback {
+            Some(cb) => {
+                let gate = Arc::new(CallbackGate::new());
+                let h = build(cb, Arc::clone(&gate));
+                (Some(gate), Some(h))
+            }
+            None => (None, None),
+        };
+        install_gated_handler(gate_of(sess), new_gate, handler, |h| install(sess, h));
+        NANOCELL_OK
+    }))
+    .unwrap_or(NANOCELL_ERR_PANIC)
+}
 
 /// Installs or clears the real-time JSON audit callback on `session`.
 /// Passing `NULL` clears the handler and drains any in-flight invocations.
@@ -344,19 +428,15 @@ pub unsafe extern "C" fn nanocell_session_set_audit_handler(
     callback: Option<NanocellAuditCallback>,
     user_data: *mut c_void,
 ) -> i32 {
-    let res = catch_unwind(AssertUnwindSafe(|| -> i32 {
-        if session.is_null() {
-            return NANOCELL_ERR_INVALID_ARG;
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let (new_gate, sink): (Option<Arc<CallbackGate>>, Option<SessionAuditSink>) = match callback
-        {
-            Some(cb) => {
-                let gate = Arc::new(CallbackGate::new());
-                let gate_c = Arc::clone(&gate);
-                let ud = SendPtr(user_data);
-                let s: SessionAuditSink = Arc::new(move |ev: SessionAuditEvent| {
+    let ud = SendPtr(user_data);
+    // SAFETY: Caller guarantees `session` is live and `user_data` meets callback lifetime rules.
+    unsafe {
+        set_simple_handler(
+            session,
+            callback,
+            |sess| &sess.audit_gate,
+            |cb, gate_c| -> SessionAuditSink {
+                Arc::new(move |ev: SessionAuditEvent| {
                     let Some(_guard) = gate_c.try_enter() else {
                         return;
                     };
@@ -364,22 +444,11 @@ pub unsafe extern "C" fn nanocell_session_set_audit_handler(
                         let bytes = json.as_bytes();
                         cb(ud.as_ptr(), bytes.as_ptr(), bytes.len());
                     }
-                });
-                (Some(gate), Some(s))
-            }
-            None => (None, None),
-        };
-        let prev_gate = {
-            let mut slot = sess.audit_gate.lock().unwrap_or_else(|e| e.into_inner());
-            sess.inner.set_audit_handler(sink);
-            std::mem::replace(&mut *slot, new_gate)
-        };
-        if let Some(old) = prev_gate {
-            old.deactivate_and_wait();
-        }
-        NANOCELL_OK
-    }));
-    res.unwrap_or(NANOCELL_ERR_PANIC)
+                })
+            },
+            |sess, sink| sess.inner.set_audit_handler(sink),
+        )
+    }
 }
 
 /// Registers or clears the canonical PTC tool callback (with [`NanocellCancelToken`]) on `session`.
@@ -394,28 +463,25 @@ pub unsafe extern "C" fn nanocell_session_ptc_set_handler(
     callback: Option<NanocellPtcCallback>,
     user_data: *mut c_void,
 ) -> i32 {
-    let res = catch_unwind(AssertUnwindSafe(|| -> i32 {
-        if session.is_null() {
-            return NANOCELL_ERR_INVALID_ARG;
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let (new_gate, handler) = match callback {
-            Some(cb) => {
-                let gate = Arc::new(CallbackGate::new());
-                let gate_for_cb = Arc::clone(&gate);
-                let ud = SendPtr(user_data);
-                let h: nanocell_core::PtcToolHandler = Arc::new(move |req: PtcToolRequest| {
+    let ud = SendPtr(user_data);
+    // SAFETY: Caller guarantees `session` is live and `user_data` meets callback lifetime rules.
+    unsafe {
+        set_simple_handler(
+            session,
+            callback,
+            |sess| &sess.ptc_gate,
+            |cb, gate_for_cb| -> nanocell_core::PtcToolHandler {
+                Arc::new(move |req: PtcToolRequest| {
                     let gate_c = Arc::clone(&gate_for_cb);
                     Box::pin(async move {
-                        let meta_json = serde_json::json!({
-                            "tool": req.tool,
-                            "namespace": req.namespace,
-                            "name": req.name,
-                            "args": req.args,
-                            "cwd": req.cwd,
-                        })
-                        .to_string();
+                        let meta_json = match serialize_ptc_callback_meta(&req) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                return Some(PtcToolResponse::err(format!(
+                                    "failed to serialize PTC callback metadata: {e}"
+                                )));
+                            }
+                        };
                         let bin = req.binary_input.unwrap_or_default();
                         let cancel_token = req.cancel_token.with_parent_flag(gate_c.cancel_flag());
                         let out = tokio::task::spawn_blocking(move || {
@@ -425,24 +491,17 @@ pub unsafe extern "C" fn nanocell_session_ptc_set_handler(
                                 ));
                             };
                             let mut sink = NanocellReplySink { response: None };
-                            let sink_ptr = &mut sink as *mut NanocellReplySink;
                             let meta_bytes = meta_json.as_bytes();
-                            let (bin_ptr, bin_len) = if bin.is_empty() {
-                                (std::ptr::null(), 0)
-                            } else {
-                                (bin.as_ptr(), bin.len())
-                            };
-                            let tok = NanocellCancelToken {
-                                inner: cancel_token,
-                            };
+                            let (bin_ptr, bin_len) = raw_bytes_parts(&bin);
+                            let tok = NanocellCancelToken { inner: cancel_token };
                             cb(
                                 ud.as_ptr(),
                                 meta_bytes.as_ptr(),
                                 meta_bytes.len(),
                                 bin_ptr,
                                 bin_len,
-                                &tok as *const NanocellCancelToken,
-                                sink_ptr,
+                                &tok,
+                                &mut sink,
                             );
                             sink.response
                         })
@@ -454,22 +513,11 @@ pub unsafe extern "C" fn nanocell_session_ptc_set_handler(
                             ))),
                         }
                     })
-                });
-                (Some(gate), Some(h))
-            }
-            None => (None, None),
-        };
-        let prev_gate = {
-            let mut slot = sess.ptc_gate.lock().unwrap_or_else(|e| e.into_inner());
-            sess.inner.set_ptc_handler(handler);
-            std::mem::replace(&mut *slot, new_gate)
-        };
-        if let Some(old) = prev_gate {
-            old.deactivate_and_wait();
-        }
-        NANOCELL_OK
-    }));
-    res.unwrap_or(NANOCELL_ERR_PANIC)
+                })
+            },
+            |sess, handler| sess.inner.set_ptc_handler(handler),
+        )
+    }
 }
 
 /// Registers or clears the canonical staged external tool callback on `session`.
@@ -484,18 +532,15 @@ pub unsafe extern "C" fn nanocell_session_staged_set_handler(
     callback: Option<NanocellStagedCallback>,
     user_data: *mut c_void,
 ) -> i32 {
-    let res = catch_unwind(AssertUnwindSafe(|| -> i32 {
-        if session.is_null() {
-            return NANOCELL_ERR_INVALID_ARG;
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let (new_gate, handler) = match callback {
-            Some(cb) => {
-                let gate = Arc::new(CallbackGate::new());
-                let gate_for_cb = Arc::clone(&gate);
-                let ud = SendPtr(user_data);
-                let h: nanocell_core::StagedToolHandler = Arc::new(move |inv: StagedInvocation| {
+    let ud = SendPtr(user_data);
+    // SAFETY: Caller guarantees `session` is live and `user_data` meets callback lifetime rules.
+    unsafe {
+        set_simple_handler(
+            session,
+            callback,
+            |sess| &sess.staged_gate,
+            |cb, gate_for_cb| -> nanocell_core::StagedToolHandler {
+                Arc::new(move |inv: StagedInvocation| {
                     let gate_c = Arc::clone(&gate_for_cb);
                     Box::pin(async move {
                         let inv_json = match serde_json::to_string(&inv) {
@@ -514,18 +559,9 @@ pub unsafe extern "C" fn nanocell_session_staged_set_handler(
                                 );
                             };
                             let mut sink = NanocellReplySink { response: None };
-                            let sink_ptr = &mut sink as *mut NanocellReplySink;
                             let bytes = inv_json.as_bytes();
-                            let tok = NanocellCancelToken {
-                                inner: cancel_token,
-                            };
-                            cb(
-                                ud.as_ptr(),
-                                bytes.as_ptr(),
-                                bytes.len(),
-                                &tok as *const NanocellCancelToken,
-                                sink_ptr,
-                            );
+                            let tok = NanocellCancelToken { inner: cancel_token };
+                            cb(ud.as_ptr(), bytes.as_ptr(), bytes.len(), &tok, &mut sink);
                             sink.response.unwrap_or_else(|| {
                                 PtcToolResponse::err("staged tool callback returned no reply")
                             })
@@ -538,22 +574,11 @@ pub unsafe extern "C" fn nanocell_session_staged_set_handler(
                             )),
                         }
                     })
-                });
-                (Some(gate), Some(h))
-            }
-            None => (None, None),
-        };
-        let prev_gate = {
-            let mut slot = sess.staged_gate.lock().unwrap_or_else(|e| e.into_inner());
-            sess.inner.set_staged_handler(handler);
-            std::mem::replace(&mut *slot, new_gate)
-        };
-        if let Some(old) = prev_gate {
-            old.deactivate_and_wait();
-        }
-        NANOCELL_OK
-    }));
-    res.unwrap_or(NANOCELL_ERR_PANIC)
+                })
+            },
+            |sess, handler| sess.inner.set_staged_handler(handler),
+        )
+    }
 }
 
 /// Registers or clears the Bash Shell Command handler and synchronizes the declared
@@ -573,115 +598,106 @@ pub unsafe extern "C" fn nanocell_session_cli_set_handler(
     user_data: *mut c_void,
     out_error: *mut NanocellBuffer,
 ) -> i32 {
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { clear_error(out_error) };
-    let res = catch_unwind(AssertUnwindSafe(|| -> CoreResult<()> {
-        if session.is_null() {
-            return Err(CoreError::invalid_arg("session handle is null"));
-        }
-        // SAFETY: Caller provides a live `NanocellSessionHandle`.
-        let sess = unsafe { &*session };
-        let commands = if callback.is_none() || commands_json_len == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: Caller passes valid UTF-8 JSON slice for this call.
-            let raw = unsafe { str_from_raw(commands_json_ptr, commands_json_len) }?;
-            let list = serde_json::from_str::<Vec<String>>(raw)
-                .map_err(|e| CoreError::invalid_arg(format!("invalid commands JSON array: {e}")))?;
-            for cmd in &list {
-                let trimmed = cmd.trim();
-                if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\0') {
-                    return Err(CoreError::invalid_arg(format!(
-                        "invalid shell command name: '{cmd}'"
-                    )));
-                }
-            }
-            list
-        };
+    // SAFETY: Caller guarantees `session` is live, commands JSON slice is readable,
+    // `user_data` meets callback lifetime rules, and `out_error` is null or writable.
+    unsafe {
+        ffi_session_status(
+            session,
+            out_error,
+            "nanocell_session_cli_set_handler",
+            |sess| {
+                let commands = if callback.is_none() || commands_json_len == 0 {
+                    Vec::new()
+                } else {
+                    let list: Vec<String> =
+                        parse_json_raw(commands_json_ptr, commands_json_len, "commands array")?;
+                    for cmd in &list {
+                        let trimmed = cmd.trim();
+                        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\0') {
+                            return Err(CoreError::invalid_arg(format!(
+                                "invalid shell command name: '{cmd}'"
+                            )));
+                        }
+                    }
+                    list
+                };
 
-        let (new_gate, handler): (Option<Arc<CallbackGate>>, Option<HostCommandHandler>) =
-            match callback {
-                Some(cb) => {
-                    let gate = Arc::new(CallbackGate::new());
-                    let gate_for_cb = Arc::clone(&gate);
-                    let ud = SendPtr(user_data);
-                    let h: HostCommandHandler = Arc::new(move |req: HostCommandRequest| {
-                        let gate_c = Arc::clone(&gate_for_cb);
-                        Box::pin(async move {
-                            let env_map: BTreeMap<String, String> = req.env.into_iter().collect();
-                            let req_json = serde_json::json!({
-                                "command": req.command,
-                                "args": req.args,
-                                "env": env_map,
-                                "cwd": req.cwd,
-                            })
-                            .to_string();
-                            let stdin = req.stdin;
-                            let cancel_token =
-                                CancelToken::new().with_parent_flag(gate_c.cancel_flag());
-                            // Dropping this future (e.g., on timeout or abort_handle) immediately
-                            // cancels the token observed by the blocking callback thread.
-                            let _drop_cancel = CancelOnDrop(cancel_token.clone());
-                            let out = tokio::task::spawn_blocking(move || {
-                                let Some(_enter) = gate_c.try_enter() else {
-                                    return Some(HostCommandResponse {
-                                        exit_code: 125,
-                                        stdout: Vec::new(),
-                                        stderr: b"host shell command cancelled during teardown\n"
-                                            .to_vec(),
-                                    });
-                                };
-                                let mut sink = NanocellCliReplySink { response: None };
-                                let sink_ptr = &mut sink as *mut NanocellCliReplySink;
-                                let req_bytes = req_json.as_bytes();
-                                let (stdin_ptr, stdin_len) = if stdin.is_empty() {
-                                    (std::ptr::null(), 0)
-                                } else {
-                                    (stdin.as_ptr(), stdin.len())
-                                };
-                                let tok = NanocellCancelToken {
-                                    inner: cancel_token,
-                                };
-                                cb(
-                                    ud.as_ptr(),
-                                    req_bytes.as_ptr(),
-                                    req_bytes.len(),
-                                    stdin_ptr,
-                                    stdin_len,
-                                    &tok as *const NanocellCancelToken,
-                                    sink_ptr,
-                                );
-                                sink.response
-                            })
-                            .await;
-                            match out {
-                                Ok(resp) => resp,
-                                Err(e) => Some(HostCommandResponse {
-                                    exit_code: 1,
-                                    stdout: Vec::new(),
-                                    stderr: format!(
-                                        "host shell command callback worker panicked: {e}\n"
-                                    )
-                                    .into_bytes(),
-                                }),
-                            }
-                        })
-                    });
-                    (Some(gate), Some(h))
-                }
-                None => (None, None),
-            };
+                let (new_gate, handler): (Option<Arc<CallbackGate>>, Option<HostCommandHandler>) =
+                    match callback {
+                        Some(cb) => {
+                            let gate = Arc::new(CallbackGate::new());
+                            let gate_for_cb = Arc::clone(&gate);
+                            let ud = SendPtr(user_data);
+                            let h: HostCommandHandler = Arc::new(move |req: HostCommandRequest| {
+                                let gate_c = Arc::clone(&gate_for_cb);
+                                Box::pin(async move {
+                                    let req_json = match serialize_cli_callback_req(&req) {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            return Some(HostCommandResponse {
+                                                exit_code: 1,
+                                                stdout: Vec::new(),
+                                                stderr: format!(
+                                                    "failed to serialize shell command request: {e}\n"
+                                                )
+                                                .into_bytes(),
+                                            });
+                                        }
+                                    };
+                                    let stdin = req.stdin;
+                                    let cancel_token =
+                                        CancelToken::new().with_parent_flag(gate_c.cancel_flag());
+                                    // Dropping this future (e.g., on timeout or abort_handle) immediately
+                                    // cancels the token observed by the blocking callback thread.
+                                    let _drop_cancel = CancelOnDrop(cancel_token.clone());
+                                    let out = tokio::task::spawn_blocking(move || {
+                                        let Some(_enter) = gate_c.try_enter() else {
+                                            return Some(HostCommandResponse {
+                                                exit_code: 125,
+                                                stdout: Vec::new(),
+                                                stderr: b"host shell command cancelled during teardown\n"
+                                                    .to_vec(),
+                                            });
+                                        };
+                                        let mut sink = NanocellCliReplySink { response: None };
+                                        let req_bytes = req_json.as_bytes();
+                                        let (stdin_ptr, stdin_len) = raw_bytes_parts(&stdin);
+                                        let tok = NanocellCancelToken { inner: cancel_token };
+                                        cb(
+                                            ud.as_ptr(),
+                                            req_bytes.as_ptr(),
+                                            req_bytes.len(),
+                                            stdin_ptr,
+                                            stdin_len,
+                                            &tok,
+                                            &mut sink,
+                                        );
+                                        sink.response
+                                    })
+                                    .await;
+                                    match out {
+                                        Ok(resp) => resp,
+                                        Err(e) => Some(HostCommandResponse {
+                                            exit_code: 1,
+                                            stdout: Vec::new(),
+                                            stderr: format!(
+                                                "host shell command callback worker panicked: {e}\n"
+                                            )
+                                            .into_bytes(),
+                                        }),
+                                    }
+                                })
+                            });
+                            (Some(gate), Some(h))
+                        }
+                        None => (None, None),
+                    };
 
-        let prev_gate = {
-            let mut slot = sess.cli_gate.lock().unwrap_or_else(|e| e.into_inner());
-            sess.inner.set_cli_handler_with_commands(commands, handler);
-            std::mem::replace(&mut *slot, new_gate)
-        };
-        if let Some(old) = prev_gate {
-            old.deactivate_and_wait();
-        }
-        Ok(())
-    }));
-    // SAFETY: Caller guarantees `out_error` is null or writable.
-    unsafe { finish_status(res, out_error, "nanocell_session_cli_set_handler") }
+                install_gated_handler(&sess.cli_gate, new_gate, handler, |h| {
+                    sess.inner.set_cli_handler_with_commands(commands, h);
+                });
+                Ok(())
+            },
+        )
+    }
 }

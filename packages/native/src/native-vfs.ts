@@ -460,7 +460,9 @@ export class NativeVfsAdapter implements InodeVfs {
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
+    this.native.close();
   }
 
   [Symbol.dispose](): void {

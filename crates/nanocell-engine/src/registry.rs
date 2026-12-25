@@ -131,6 +131,7 @@ pub struct BudgetedStoreLimits {
     inner: StoreLimits,
     budget: Option<Arc<SharedMemoryBudget>>,
     reserved_bytes: usize,
+    last_grow_delta: usize,
 }
 
 impl BudgetedStoreLimits {
@@ -148,6 +149,7 @@ impl BudgetedStoreLimits {
             inner,
             budget,
             reserved_bytes: 0,
+            last_grow_delta: 0,
         }
     }
 
@@ -164,6 +166,7 @@ impl ResourceLimiter for BudgetedStoreLimits {
         desired: usize,
         maximum: Option<usize>,
     ) -> Result<bool> {
+        self.last_grow_delta = 0;
         if let Some(max) = maximum
             && desired > max
         {
@@ -180,8 +183,20 @@ impl ResourceLimiter for BudgetedStoreLimits {
                 return Ok(false);
             }
             self.reserved_bytes = self.reserved_bytes.saturating_add(delta);
+            self.last_grow_delta = delta;
         }
         Ok(true)
+    }
+
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> Result<()> {
+        let delta = std::mem::take(&mut self.last_grow_delta);
+        if delta > 0 {
+            self.reserved_bytes = self.reserved_bytes.saturating_sub(delta);
+            if let Some(budget) = &self.budget {
+                budget.release(delta);
+            }
+        }
+        Ok(())
     }
 
     fn table_growing(
@@ -674,7 +689,9 @@ pub async fn run_child_component(
             extract_exit_code(res)
         }
         Err(e) => {
-            let _ = stderr_pipe.try_write_chunk(format!("nanocell: instantiate error: {e}\n").as_bytes());
+            let _ = stderr_pipe
+                .write_all_async(format!("nanocell: instantiate error: {e}\n").as_bytes())
+                .await;
             126
         }
     }
@@ -1170,6 +1187,29 @@ mod tests {
         }
 
         // All stores dropped -> pool drops straight back to 0!
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn budgeted_store_limits_releases_delta_on_memory_grow_failed() {
+        let mib = 1024 * 1024;
+        let budget = Arc::new(SharedMemoryBudget::new(64 * mib));
+        let mut limits = BudgetedStoreLimits::new(32 * mib, Some(Arc::clone(&budget)));
+
+        assert!(limits.memory_growing(0, 10 * mib, None).unwrap());
+        assert_eq!(budget.used_bytes(), 10 * mib);
+        assert_eq!(limits.reserved_bytes(), 10 * mib);
+
+        // Second grow succeeds in limiter, then OS allocation fails -> must roll back only the 8 MiB delta.
+        assert!(limits.memory_growing(10 * mib, 18 * mib, None).unwrap());
+        assert_eq!(budget.used_bytes(), 18 * mib);
+        limits
+            .memory_grow_failed(wasmtime::format_err!("simulated OS mmap failure"))
+            .unwrap();
+        assert_eq!(budget.used_bytes(), 10 * mib);
+        assert_eq!(limits.reserved_bytes(), 10 * mib);
+
+        drop(limits);
         assert_eq!(budget.used_bytes(), 0);
     }
 }

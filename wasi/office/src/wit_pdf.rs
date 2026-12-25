@@ -29,7 +29,10 @@ impl wit::Guest for PdfWitComponent {
     }
 
     async fn info_from_stream(data: wit_bindgen::StreamReader<u8>) -> Result<wit::PdfInfo, String> {
-        let bytes = crate::util::maybe_decompress(data.collect().await)?;
+        let raw =
+            crate::util::collect_stream_bounded(data, crate::util::MAX_WIT_STREAM_INPUT_BYTES)
+                .await?;
+        let bytes = crate::util::maybe_decompress(raw)?;
         Ok(crate::pdf::inspect_pdf(&bytes)?.into())
     }
 
@@ -44,11 +47,18 @@ impl wit::Guest for PdfWitComponent {
     }
 
     async fn stream_pages(path: String) -> Result<wit_bindgen::StreamReader<String>, String> {
-        let texts: Vec<String> = crate::pdf::extract_pdf_pages(&wit_read(&path)?, None)?
-            .into_iter()
-            .map(|p| p.text)
-            .collect();
-        Ok(crate::spawn_wit_stream!(bindings, texts))
+        let bytes = wit_read(&path)?;
+        let (doc, pages) = crate::pdf::prepare_pdf_page_extraction(&bytes, None)?;
+        let (mut tx, rx) = bindings::wit_stream::new();
+        wit_bindgen::spawn_local(async move {
+            for p in pages {
+                let text = crate::pdf::extract_single_pdf_page_text(&doc, p);
+                if tx.write_one(text).await.is_some() {
+                    break;
+                }
+            }
+        });
+        Ok(rx)
     }
 
     async fn merge(inputs: Vec<String>, output: String) -> Result<u32, String> {
@@ -65,7 +75,7 @@ impl wit::Guest for PdfWitComponent {
         title: Option<String>,
     ) -> Result<wit_bindgen::StreamReader<u8>, String> {
         let bytes = crate::pdf::create_pdf_from_text(&markdown, title.as_deref())?;
-        Ok(crate::spawn_wit_stream!(bindings, bytes))
+        Ok(crate::spawn_wit_byte_stream!(bindings, bytes))
     }
 
     async fn watermark(

@@ -59,14 +59,16 @@ use crate::mount::{MountInfo, MountSpec, OverlayCommitOptions, SessionMounts};
 use crate::ptc::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, PtcJsonParseOptions,
     PtcRegistry, PtcRenderedCatalog, PtcToolHandler, PtcToolRequest, PtcToolSpec,
-    PtcUsageSnapshot, WitPtcRegisterOptions, WitPtcRegistry, generate_ptc_tool_files,
-    generate_python_stubs, generate_typescript_stubs, parse_ptc_tools_json, parse_ptc_tools_value,
+    PtcUsageSnapshot, WitPtcRegisterOptions, WitPtcRegistry, generate_python_stubs,
+    generate_typescript_stubs, parse_ptc_tools_json, parse_ptc_tools_value,
 };
 use crate::quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
     DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions,
 };
-use crate::shell_bridge::{PYTHON_BRIDGE_COMMANDS, QUICKJS_BRIDGE_COMMANDS, ShellBridgeConfig};
+use crate::shell_bridge::{
+    PYTHON_BRIDGE_COMMANDS, QUICKJS_BRIDGE_COMMANDS, ShellBridgeConfig, ShellBridgeExtra,
+};
 use crate::staging::{
     StagedToolHandler, StagedToolRegistry, StagedToolSpec, clean_stale_staging_dirs,
 };
@@ -321,12 +323,11 @@ impl NanocellRuntime {
         }
 
         let audit_sink = SharedAuditSink::new();
+        let vfs_audit_cb = audit_sink.vfs_callback();
         let initial_policy = config.effective_fs_policy();
-        let devices = Arc::new(RwLock::new(create_default_device_registry(
-            DefaultDevicesOptions {
-                random_seed: config.devices.random_seed,
-            },
-        )));
+        let devices = Arc::new(create_default_device_registry(DefaultDevicesOptions {
+            random_seed: config.devices.random_seed,
+        }));
 
         let max_concurrent_ptc = config
             .max_concurrent_ptc
@@ -375,6 +376,7 @@ impl NanocellRuntime {
             device_policy: Arc::new(RwLock::new(None)),
             devices,
             audit_sink,
+            vfs_audit_cb,
             work_dir,
             home_dir,
             timezone: config.timezone,
@@ -392,6 +394,7 @@ impl NanocellRuntime {
                 max_ptc_binary_input_bytes,
             )),
             staged_registry: Arc::new(StagedToolRegistry::new(self.staging_root.clone())),
+            ptc_catalog_cache: RwLock::new(None),
             cli_handler: RwLock::new(None),
             cli_commands: RwLock::new(Vec::new()),
             active_execs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -452,8 +455,9 @@ pub struct NanocellSession {
     fs_policy: RwLock<FsPolicyConfig>,
     live_policy: SharedFsPolicy,
     device_policy: Arc<RwLock<Option<DevicePolicyChecker>>>,
-    devices: Arc<RwLock<VirtualDeviceRegistry>>,
+    devices: Arc<VirtualDeviceRegistry>,
     audit_sink: SharedAuditSink,
+    vfs_audit_cb: nanocell_vfs::AuditCallback,
     work_dir: String,
     home_dir: String,
     timezone: Option<String>,
@@ -465,6 +469,7 @@ pub struct NanocellSession {
     ptc_registry: Arc<PtcRegistry>,
     wit_ptc_registry: Arc<WitPtcRegistry>,
     staged_registry: Arc<StagedToolRegistry>,
+    ptc_catalog_cache: RwLock<Option<Arc<PtcRenderedCatalog>>>,
     cli_handler: RwLock<Option<HostCommandHandler>>,
     cli_commands: RwLock<Vec<String>>,
     active_execs: Arc<Mutex<BTreeMap<u64, ActiveExecEntry>>>,
@@ -495,7 +500,7 @@ impl NanocellSession {
         let pvfs = PolicyVfs::with_shared_policy(
             SharedVfsHandle(Arc::clone(&self.mount_root)),
             Arc::clone(&self.live_policy),
-            Some(self.audit_sink.vfs_callback()),
+            Some(Arc::clone(&self.vfs_audit_cb)),
         );
         Arc::new(Mutex::new(Box::new(pvfs)))
     }
@@ -512,12 +517,7 @@ impl NanocellSession {
     }
 
     fn current_devices(&self) -> Arc<VirtualDeviceRegistry> {
-        let reg = self
-            .devices
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| create_default_device_registry(DefaultDevicesOptions::default()));
-        Arc::new(reg)
+        Arc::clone(&self.devices)
     }
 
     /// Compile effective capability policy (including automatic read-only rules for active
@@ -540,7 +540,7 @@ impl NanocellSession {
         let dev_checker = if !policy.rules.is_empty() {
             Some(build_device_policy_checker(
                 policy.rules.clone(),
-                Some(self.audit_sink.vfs_callback()),
+                Some(Arc::clone(&self.vfs_audit_cb)),
             ))
         } else {
             None
@@ -548,13 +548,12 @@ impl NanocellSession {
 
         let compiled = if !policy.rules.is_empty() || policy.default_access != FsAccessLevel::Rw {
             let mut effective_rules = policy.rules.clone();
+            let existing_prefixes: std::collections::HashSet<String> = effective_rules
+                .iter()
+                .filter_map(|r| normalize_path(&r.prefix).ok())
+                .collect();
             for ro_vdir in &auto_ro_vdirs {
-                let has_explicit = effective_rules.iter().any(|r| {
-                    normalize_path(&r.prefix)
-                        .ok()
-                        .is_some_and(|p| p == *ro_vdir)
-                });
-                if !has_explicit {
+                if !existing_prefixes.contains(ro_vdir) {
                     effective_rules.push(FsPolicyRule {
                         prefix: ro_vdir.clone(),
                         access: FsAccessLevel::Ro,
@@ -579,7 +578,7 @@ impl NanocellSession {
         let pvfs = PolicyVfs::with_shared_policy(
             SharedVfsHandle(Arc::clone(&self.mount_root)),
             shared,
-            Some(self.audit_sink.vfs_callback()),
+            Some(Arc::clone(&self.vfs_audit_cb)),
         );
         Ok((Arc::new(Mutex::new(Box::new(pvfs))), dev_checker))
     }
@@ -614,7 +613,12 @@ impl NanocellSession {
     }
 
     fn sync_ptc_virtual_dir(&self) {
-        let files = generate_ptc_tool_files(&self.all_tool_specs());
+        let specs = self.all_tool_specs();
+        let catalog = Arc::new(PtcRenderedCatalog::build(&specs, "~/nanocell/tools"));
+        let files = catalog.files.clone();
+        if let Ok(mut guard) = self.ptc_catalog_cache.write() {
+            *guard = Some(catalog);
+        }
         if let Ok(mut mount) = self.mount_root.lock() {
             let _ = mount.mount_virtual_files(&self.ptc_tools_dir, files, 0o644);
         }
@@ -677,6 +681,22 @@ impl NanocellSession {
         } else {
             mgr.control_blocking(action, extra_mounts)
         }
+    }
+
+    /// Return the cached [`PtcRenderedCatalog`] for this session in O(1) without rebuilding
+    /// or deep-cloning tool schemas.
+    pub fn cached_ptc_catalog(&self) -> Arc<PtcRenderedCatalog> {
+        if let Ok(guard) = self.ptc_catalog_cache.read()
+            && let Some(cat) = guard.as_ref()
+        {
+            return Arc::clone(cat);
+        }
+        let specs = self.all_tool_specs();
+        let built = Arc::new(PtcRenderedCatalog::build(&specs, "~/nanocell/tools"));
+        if let Ok(mut guard) = self.ptc_catalog_cache.write() {
+            *guard = Some(Arc::clone(&built));
+        }
+        built
     }
 
     fn sync_virtual_bin(&self) -> Vec<String> {
@@ -876,8 +896,7 @@ impl NanocellSession {
     /// Render the `ptc.all()` catalog for external/host callers (`"ts"` `.d.ts` or `"py"` `.pyi`).
     /// When `full` is `true`, expands every namespace and every tool without progressive-disclosure truncation.
     pub fn ptc_all(&self, language: &str, full: bool) -> String {
-        let specs = self.all_tool_specs();
-        let catalog = PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
+        let catalog = self.cached_ptc_catalog();
         let usage = self.ptc_registry.usage_snapshot();
         if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
             catalog.render_py_all_with_mode(&usage, full)
@@ -889,8 +908,7 @@ impl NanocellSession {
     /// Render the `ptc.list(namespace)` catalog for external/host callers (`"ts"` `.d.ts` or `"py"` `.pyi`).
     /// When `namespace` is `None` or empty, falls back to progressive-disclosure `ptc.all()`.
     pub fn ptc_list(&self, namespace: Option<&str>, language: &str) -> String {
-        let specs = self.all_tool_specs();
-        let catalog = PtcRenderedCatalog::build(&specs, "~/nanocell/tools");
+        let catalog = self.cached_ptc_catalog();
         let usage = self.ptc_registry.usage_snapshot();
         if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
             catalog.lookup_py_list(namespace, &usage)
@@ -928,10 +946,8 @@ impl NanocellSession {
                     changed = true;
                 }
             }
-            for name in names {
-                if self.ptc_registry.remove_tool(name).is_some() {
-                    changed = true;
-                }
+            if !self.ptc_registry.remove_tools(names).is_empty() {
+                changed = true;
             }
         }
         if reset_usage {
@@ -1084,15 +1100,15 @@ impl NanocellSession {
     /// List all PTC + WIT-backed + staged external tool specs exposed in this session.
     pub fn all_tool_specs(&self) -> Vec<PtcToolSpec> {
         let mut specs = self.ptc_registry.list_specs();
+        let mut seen: std::collections::HashSet<String> =
+            specs.iter().map(PtcToolSpec::catalog_key).collect();
         for wit in self.wit_ptc_registry.list_ptc_specs() {
-            let key = wit.catalog_key();
-            if !specs.iter().any(|s| s.catalog_key() == key) {
+            if seen.insert(wit.catalog_key()) {
                 specs.push(wit);
             }
         }
         for staged in self.staged_registry.list_ptc_specs() {
-            let key = staged.catalog_key();
-            if !specs.iter().any(|s| s.catalog_key() == key) {
+            if seen.insert(staged.catalog_key()) {
                 specs.push(staged);
             }
         }
@@ -1153,7 +1169,7 @@ impl NanocellSession {
 
     /// Generate the complete `<homeDir>/nanocell/tools` virtual file map.
     pub fn ptc_generate_files(&self) -> BTreeMap<String, String> {
-        generate_ptc_tool_files(&self.all_tool_specs())
+        self.cached_ptc_catalog().files.clone()
     }
 
     /// Search all registered PTC, WIT-backed, and staged tools via BM25 (returns at most 8 hits).
@@ -1162,7 +1178,8 @@ impl NanocellSession {
         query: &str,
         opts: &crate::ptc::PtcSearchOptions,
     ) -> Vec<crate::ptc::PtcSearchMatch> {
-        crate::ptc::search_ptc_tools(&self.all_tool_specs(), query, opts)
+        let catalog = self.cached_ptc_catalog();
+        crate::ptc::search_ptc_tools(&catalog.specs, query, opts)
     }
 
     /// Render BM25 search hits in Agent-Native (`"agent"`), TypeScript (`"ts"`), or Python (`"py"`) format.
@@ -1172,7 +1189,8 @@ impl NanocellSession {
         opts: &crate::ptc::PtcSearchOptions,
         format: &str,
     ) -> String {
-        crate::ptc::render_ptc_search_results(&self.all_tool_specs(), None, query, opts, format)
+        let catalog = self.cached_ptc_catalog();
+        crate::ptc::render_ptc_search_results(&catalog.specs, Some(&catalog), query, opts, format)
     }
 
     /// Export all registered PTC, WIT-backed, and staged tools as Claude Code `defer_loading` schemas.
@@ -1180,7 +1198,8 @@ impl NanocellSession {
         &self,
         opts: &crate::ptc::PtcSchemaExportOptions,
     ) -> Vec<crate::ptc::PtcToolSchemaEntry> {
-        crate::ptc::export_ptc_tool_schemas(&self.all_tool_specs(), opts)
+        let catalog = self.cached_ptc_catalog();
+        crate::ptc::export_ptc_tool_schemas(&catalog.specs, opts)
     }
 
     /// Build the standalone `search_tool` JSON schema definition.
@@ -1251,9 +1270,12 @@ impl NanocellSession {
                     }
                     return resp;
                 }
-                if wit_ptc.has_tool(&req.tool, &req.namespace, &req.name) {
-                    ptc.usage_tracker()
-                        .record_call(&format!("{}.{}", req.namespace, req.name));
+                if let Some((wit_cat_key, wit_preset)) =
+                    wit_ptc.resolve_spec_meta(&req.tool, &req.namespace, &req.name)
+                {
+                    if !wit_preset {
+                        ptc.usage_tracker().record_call(&wit_cat_key);
+                    }
                     req.cancel_token = cancel;
                     let abort = executor.engine().create_abort_handle();
                     let resp = wit_ptc
@@ -1558,14 +1580,13 @@ impl NanocellSession {
             None => self.network_policy(),
         };
 
-        let all_specs = self.all_tool_specs();
-        let ptc_names: Vec<String> = all_specs.iter().map(|s| s.name.clone()).collect();
+        let ptc_catalog = self.cached_ptc_catalog();
         let ptc_usage = self.ptc_registry.usage_tracker();
         let effective_abort = abort.unwrap_or_else(|| CombinedAbortHandle {
             script: ScriptAbortHandle::new(),
             engine: self.executor.engine().create_abort_handle(),
         });
-        let exec_cancel = CancelToken::new().with_parent_flag(effective_abort.script.flag());
+        let exec_cancel = CancelToken::new().with_parent_abort(&effective_abort.script);
         let exec_id = self.next_exec_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.active_execs.lock() {
             g.insert(
@@ -1588,6 +1609,11 @@ impl NanocellSession {
             exec_cancel.clone(),
         );
         let cli_handler = self.build_audited_cli_handler();
+        let cli_cmds_snapshot = self
+            .cli_commands
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         // Keep OS env free of Core virtual HOME/TMPDIR defaults so guest Linux/native hosts
         // preserve their own home and temp directories unless explicitly set by the caller.
         let mut os_env = self.default_env.clone();
@@ -1635,16 +1661,24 @@ impl NanocellSession {
                 exec_cancel.cancel();
                 res
             }
-            ExecRuntime::Ts | ExecRuntime::Js => {
-                let is_ts = req.runtime == ExecRuntime::Ts;
-                let lang = if is_ts { "ts" } else { "js" };
+            ExecRuntime::Ts | ExecRuntime::Js | ExecRuntime::Py => {
+                let runtime_label = match req.runtime {
+                    ExecRuntime::Ts => "ts",
+                    ExecRuntime::Js => "js",
+                    _ => "py",
+                };
                 self.audit_sink.emit(SessionAuditEvent::ExecStart {
                     ts: now_ms(),
-                    runtime: lang.to_string(),
+                    runtime: runtime_label.to_string(),
                     cwd: cwd.clone(),
                 });
                 let allow_fallback = req.fallback_to_os && self.is_posix_os_available();
-                let filename = req.filename.unwrap_or_else(|| format!("main.{lang}"));
+                let default_file = match req.runtime {
+                    ExecRuntime::Ts => "main.ts",
+                    ExecRuntime::Js => "main.js",
+                    _ => "main.py",
+                };
+                let filename = req.filename.unwrap_or_else(|| default_file.to_string());
                 let os_backup = if allow_fallback {
                     Some((
                         req.code.clone(),
@@ -1666,45 +1700,140 @@ impl NanocellSession {
                 let mut snap_guard = AtomicSnapshotGuard::enter(&exec_vfs, req.atomic)?;
                 let script_vfs: Arc<dyn InProcessVfsOps> =
                     Arc::new(SharedVfsInProcessAdapter(Arc::clone(&exec_vfs)));
-                let qjs_opts = req.quickjs.unwrap_or_default();
-                let res = self
-                    .executor
-                    .exec_js(
-                        req.code,
-                        script_vfs,
-                        QuickJsExecOptions {
-                            language: lang.to_string(),
-                            cwd,
-                            filename,
-                            env: core_env,
-                            stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
-                            argv,
-                            ptc_tool_names: ptc_names,
-                            ptc_specs: all_specs,
-                            ptc_usage: Some(ptc_usage),
+                let stdin_text = String::from_utf8_lossy(&stdin_bytes).into_owned();
+                let eff_mem_opt = req.memory_limit_bytes.or(self.default_memory_limit_bytes);
+
+                let script_out: Result<ScriptExecOutcome, String> = match req.runtime {
+                    ExecRuntime::Ts | ExecRuntime::Js => {
+                        let qjs_opts = req.quickjs.unwrap_or_default();
+                        self.executor
+                            .exec_js_with_catalog(
+                                req.code,
+                                script_vfs,
+                                QuickJsExecOptions {
+                                    language: runtime_label.to_string(),
+                                    cwd,
+                                    filename,
+                                    env: core_env,
+                                    stdin: stdin_text,
+                                    argv,
+                                    ptc_tool_names: Vec::new(),
+                                    ptc_specs: Vec::new(),
+                                    ptc_usage: Some(ptc_usage),
+                                    record_usage_on_dispatch: false,
+                                    ptc_tools_display_dir: "~/nanocell/tools".to_string(),
+                                    timeout_ms: effective_timeout_ms,
+                                    memory_limit_bytes: eff_mem_opt
+                                        .unwrap_or(DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES),
+                                    max_stack_size_bytes: qjs_opts
+                                        .max_stack_size_bytes
+                                        .unwrap_or(DEFAULT_QUICKJS_MAX_STACK_BYTES),
+                                    max_output_bytes: max_output,
+                                    on_stdout_chunk: on_stdout_chunk.clone(),
+                                    on_stderr_chunk: on_stderr_chunk.clone(),
+                                    ptc_handler: Some(unified_ptc),
+                                    abort_handle: Some(effective_abort.script.clone()),
+                                    allow_network: net_policy.allow_network,
+                                    network_policy: Some(Arc::clone(&net_policy)),
+                                    network_blocks: None,
+                                    wrap_async_iife: qjs_opts.wrap_async_iife.unwrap_or(true),
+                                },
+                                Some(ptc_catalog),
+                            )
+                            .await
+                            .map(ScriptExecOutcome::from_quickjs)
+                    }
+                    ExecRuntime::Py => {
+                        let monty_opts = req.monty.unwrap_or_default();
+                        let py_deadline = effective_timeout_ms
+                            .filter(|&ms| ms > 0)
+                            .map(|ms| {
+                                std::time::Instant::now() + std::time::Duration::from_millis(ms)
+                            });
+                        let py_net_blocks =
+                            Arc::new(nanocell_engine::NetworkBlockTracker::default());
+                        let bridge_cfg = ShellBridgeConfig {
+                            ptc_tool_names: Vec::new(),
+                            ptc_specs: Vec::new(),
+                            ptc_usage: Some(Arc::clone(&ptc_usage)),
                             record_usage_on_dispatch: false,
                             ptc_tools_display_dir: "~/nanocell/tools".to_string(),
-                            timeout_ms: effective_timeout_ms,
-                            memory_limit_bytes: req
-                                .memory_limit_bytes
-                                .or(self.default_memory_limit_bytes)
-                                .unwrap_or(DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES),
-                            max_stack_size_bytes: qjs_opts
-                                .max_stack_size_bytes
-                                .unwrap_or(DEFAULT_QUICKJS_MAX_STACK_BYTES),
-                            max_output_bytes: max_output,
-                            on_stdout_chunk: on_stdout_chunk.clone(),
-                            on_stderr_chunk: on_stderr_chunk.clone(),
-                            ptc_handler: Some(unified_ptc),
-                            abort_handle: Some(effective_abort.script.clone()),
-                            allow_network: net_policy.allow_network,
-                            network_policy: Some(Arc::clone(&net_policy)),
-                            network_blocks: None,
-                            wrap_async_iife: qjs_opts.wrap_async_iife.unwrap_or(true),
-                        },
-                    )
-                    .await;
-                let res = match res {
+                            ptc_handler: Some(Arc::clone(&unified_ptc)),
+                            monty_memory_limit_bytes: eff_mem_opt,
+                            quickjs_memory_limit_bytes: eff_mem_opt,
+                            engine: Some(Arc::downgrade(self.executor.engine())),
+                            subprocess_depth: 0,
+                        };
+                        let subprocess_handler = Some(
+                            crate::py_subprocess::make_engine_subprocess_handler_with_context(
+                                crate::py_subprocess::EngineSubprocessContext {
+                                    engine: Arc::downgrade(self.executor.engine()),
+                                    vfs: Arc::clone(&exec_vfs),
+                                    network_policy: Arc::clone(&net_policy),
+                                    network_blocks: Some(Arc::clone(&py_net_blocks)),
+                                    parent_abort: effective_abort.script.flag(),
+                                    parent_abort_handle: Some(effective_abort.script.clone()),
+                                    parent_deadline: py_deadline,
+                                    max_output_bytes: max_output,
+                                    max_open_handles: Some(
+                                        req.max_open_handles
+                                            .unwrap_or(self.default_max_open_handles),
+                                    ),
+                                    memory_limit_bytes: eff_mem_opt,
+                                    device_policy: exec_device_policy.clone(),
+                                    devices: Some(self.current_devices()),
+                                    host_handler: cli_handler.clone(),
+                                    cli_commands: cli_cmds_snapshot,
+                                    bridge_cfg: Some(bridge_cfg),
+                                    ptc_catalog: Some(Arc::clone(&ptc_catalog)),
+                                    enable_python: self.executor.enable_python(),
+                                    enable_js: self.executor.enable_js(),
+                                    register_shell_interpreters: self.register_shell_interpreters,
+                                    depth: 0,
+                                },
+                            ),
+                        );
+                        self.executor
+                            .exec_py_with_catalog(
+                                req.code,
+                                script_vfs,
+                                MontyExecOptions {
+                                    cwd,
+                                    script_name: filename,
+                                    env: core_env,
+                                    stdin: stdin_text,
+                                    argv,
+                                    inputs_json: monty_opts.inputs_json,
+                                    ptc_tool_names: Vec::new(),
+                                    ptc_specs: Vec::new(),
+                                    ptc_usage: Some(ptc_usage),
+                                    record_usage_on_dispatch: false,
+                                    ptc_tools_display_dir: "~/nanocell/tools".to_string(),
+                                    timeout_ms: effective_timeout_ms,
+                                    memory_limit_bytes: eff_mem_opt
+                                        .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES),
+                                    max_recursion_depth: monty_opts
+                                        .max_recursion_depth
+                                        .unwrap_or(DEFAULT_MONTY_MAX_RECURSION_DEPTH),
+                                    max_output_bytes: max_output,
+                                    on_stdout_chunk: on_stdout_chunk.clone(),
+                                    on_stderr_chunk: on_stderr_chunk.clone(),
+                                    ptc_handler: Some(unified_ptc),
+                                    subprocess_handler,
+                                    abort_handle: Some(effective_abort.script.clone()),
+                                    allow_network: net_policy.allow_network,
+                                    network_policy: Some(Arc::clone(&net_policy)),
+                                    network_blocks: Some(py_net_blocks),
+                                },
+                                Some(ptc_catalog),
+                            )
+                            .await
+                            .map(ScriptExecOutcome::from_monty)
+                    }
+                    _ => unreachable!(),
+                };
+
+                let res = match script_out {
                     Ok(r) => {
                         let should_rb = r.timed_out
                             || r.aborted
@@ -1719,7 +1848,7 @@ impl NanocellSession {
                     }
                 };
                 self.emit_script_exec_audit(
-                    lang,
+                    runtime_label,
                     res.exit_code,
                     res.timed_out,
                     res.aborted,
@@ -1729,15 +1858,24 @@ impl NanocellSession {
                     &res.network_blocked_targets,
                 );
 
+                let expected_hint = match req.runtime {
+                    ExecRuntime::Py => EscalationHint::MontyUnsupported,
+                    _ => EscalationHint::QuickjsUnsupported,
+                };
                 if allow_fallback
                     && !res.timed_out
                     && !res.aborted
-                    && res.escalation_hint == Some(EscalationHint::QuickjsUnsupported)
+                    && res.escalation_hint == Some(expected_hint)
                     && let Some((code_os, filename_os, args_os, cwd_os, env_os, stdin_os)) =
                         os_backup
                 {
-                    let command =
-                        build_escalated_js_command(&code_os, &filename_os, is_ts, &args_os);
+                    let command = match req.runtime {
+                        ExecRuntime::Py => build_escalated_py_command(&code_os, &args_os),
+                        ExecRuntime::Ts => {
+                            build_escalated_js_command(&code_os, &filename_os, true, &args_os)
+                        }
+                        _ => build_escalated_js_command(&code_os, &filename_os, false, &args_os),
+                    };
                     let shared = OsExecShared {
                         cwd: cwd_os,
                         env: env_os,
@@ -1757,7 +1895,14 @@ impl NanocellSession {
                         cli_handler,
                     };
                     if let Some(os_res) = self
-                        .try_escalate_to_os(&mut esc_guard, shared, command, lang, true, true)
+                        .try_escalate_to_os(
+                            &mut esc_guard,
+                            shared,
+                            command,
+                            runtime_label,
+                            true,
+                            true,
+                        )
                         .await?
                     {
                         exec_cancel.cancel();
@@ -1779,200 +1924,7 @@ impl NanocellSession {
                     };
                 Ok(SessionExecRawResult {
                     meta: SessionExecMeta {
-                        runtime: lang.to_string(),
-                        exit_code: res.exit_code,
-                        value_json: res.value_json,
-                        error: res.error,
-                        stdout_truncated,
-                        stderr_truncated,
-                        timed_out: res.timed_out,
-                        aborted: res.aborted,
-                        duration_ms: res.duration_ms,
-                        peak_open_handles: 0,
-                        leaked_handles_after_teardown: 0,
-                        network_blocked_count: res.network_blocked_count,
-                        network_blocked_targets: res.network_blocked_targets,
-                        escalation_hint: res.escalation_hint.map(|h| h.as_str().to_string()),
-                        escalated_from: None,
-                        signal: None,
-                    },
-                    stdout_bytes,
-                    stderr_bytes,
-                })
-            }
-            ExecRuntime::Py => {
-                self.audit_sink.emit(SessionAuditEvent::ExecStart {
-                    ts: now_ms(),
-                    runtime: "py".to_string(),
-                    cwd: cwd.clone(),
-                });
-                let allow_fallback = req.fallback_to_os && self.is_posix_os_available();
-                let os_backup = if allow_fallback {
-                    Some((
-                        req.code.clone(),
-                        req.args.clone(),
-                        cwd.clone(),
-                        os_env,
-                        stdin_bytes.clone(),
-                    ))
-                } else {
-                    None
-                };
-                let mut esc_guard =
-                    EscalationSnapshotGuard::enter(&self.mount_root, allow_fallback)?;
-
-                let script_name = req.filename.unwrap_or_else(|| "main.py".to_string());
-                let mut argv = Vec::with_capacity(1 + req.args.len());
-                argv.push(script_name.clone());
-                argv.extend(req.args);
-                let mut snap_guard = AtomicSnapshotGuard::enter(&exec_vfs, req.atomic)?;
-                let script_vfs: Arc<dyn InProcessVfsOps> =
-                    Arc::new(SharedVfsInProcessAdapter(Arc::clone(&exec_vfs)));
-                let monty_opts = req.monty.unwrap_or_default();
-                let py_deadline = effective_timeout_ms
-                    .filter(|&ms| ms > 0)
-                    .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-                let py_net_blocks = Arc::new(nanocell_engine::NetworkBlockTracker::default());
-                let bridge_cfg = ShellBridgeConfig {
-                    ptc_tool_names: ptc_names.clone(),
-                    ptc_specs: all_specs.clone(),
-                    ptc_usage: Some(Arc::clone(&ptc_usage)),
-                    record_usage_on_dispatch: false,
-                    ptc_tools_display_dir: "~/nanocell/tools".to_string(),
-                    ptc_handler: Some(Arc::clone(&unified_ptc)),
-                    monty_memory_limit_bytes: req
-                        .memory_limit_bytes
-                        .or(self.default_memory_limit_bytes),
-                    quickjs_memory_limit_bytes: req
-                        .memory_limit_bytes
-                        .or(self.default_memory_limit_bytes),
-                    engine: Some(Arc::downgrade(self.executor.engine())),
-                    subprocess_depth: 0,
-                };
-                let subprocess_handler = Some(crate::py_subprocess::make_engine_subprocess_handler(
-                    Arc::downgrade(self.executor.engine()),
-                    Arc::clone(&exec_vfs),
-                    Arc::clone(&net_policy),
-                    Some(Arc::clone(&py_net_blocks)),
-                    effective_abort.script.flag(),
-                    py_deadline,
-                    max_output,
-                    Some(bridge_cfg),
-                    self.executor.enable_python(),
-                    self.executor.enable_js(),
-                    0,
-                ));
-                let res = self
-                    .executor
-                    .exec_py(
-                        req.code,
-                        script_vfs,
-                        MontyExecOptions {
-                            cwd,
-                            script_name,
-                            env: core_env,
-                            stdin: String::from_utf8_lossy(&stdin_bytes).into_owned(),
-                            argv,
-                            inputs_json: monty_opts.inputs_json,
-                            ptc_tool_names: ptc_names,
-                            ptc_specs: all_specs,
-                            ptc_usage: Some(ptc_usage),
-                            record_usage_on_dispatch: false,
-                            ptc_tools_display_dir: "~/nanocell/tools".to_string(),
-                            timeout_ms: effective_timeout_ms,
-                            memory_limit_bytes: req
-                                .memory_limit_bytes
-                                .or(self.default_memory_limit_bytes)
-                                .unwrap_or(DEFAULT_MONTY_MEMORY_LIMIT_BYTES),
-                            max_recursion_depth: monty_opts
-                                .max_recursion_depth
-                                .unwrap_or(DEFAULT_MONTY_MAX_RECURSION_DEPTH),
-                            max_output_bytes: max_output,
-                            on_stdout_chunk: on_stdout_chunk.clone(),
-                            on_stderr_chunk: on_stderr_chunk.clone(),
-                            ptc_handler: Some(unified_ptc),
-                            subprocess_handler,
-                            abort_handle: Some(effective_abort.script.clone()),
-                            allow_network: net_policy.allow_network,
-                            network_policy: Some(Arc::clone(&net_policy)),
-                            network_blocks: Some(py_net_blocks),
-                        },
-                    )
-                    .await;
-                let res = match res {
-                    Ok(r) => {
-                        let should_rb = r.timed_out
-                            || r.aborted
-                            || (req.rollback_on_non_zero_exit && r.exit_code != 0);
-                        snap_guard.finish(should_rb);
-                        r
-                    }
-                    Err(e) => {
-                        snap_guard.finish(true);
-                        exec_cancel.cancel();
-                        return Err(CoreError::runtime(e));
-                    }
-                };
-                self.emit_script_exec_audit(
-                    "py",
-                    res.exit_code,
-                    res.timed_out,
-                    res.aborted,
-                    effective_timeout_ms,
-                    res.duration_ms,
-                    res.network_blocked_count,
-                    &res.network_blocked_targets,
-                );
-
-                if allow_fallback
-                    && !res.timed_out
-                    && !res.aborted
-                    && res.escalation_hint == Some(EscalationHint::MontyUnsupported)
-                    && let Some((code_os, args_os, cwd_os, env_os, stdin_os)) = os_backup
-                {
-                    let command = build_escalated_py_command(&code_os, &args_os);
-                    let shared = OsExecShared {
-                        cwd: cwd_os,
-                        env: env_os,
-                        stdin: stdin_os,
-                        timeout_ms: effective_timeout_ms,
-                        exec_started,
-                        max_output_bytes: max_output,
-                        capture_output,
-                        atomic: req.atomic,
-                        rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
-                        fs_policy_override,
-                        exec_vfs,
-                        network_policy: net_policy,
-                        abort_flag: effective_abort.script.flag(),
-                        on_stdout_chunk,
-                        on_stderr_chunk,
-                        cli_handler,
-                    };
-                    if let Some(os_res) = self
-                        .try_escalate_to_os(&mut esc_guard, shared, command, "py", true, true)
-                        .await?
-                    {
-                        exec_cancel.cancel();
-                        return Ok(os_res);
-                    }
-                }
-
-                exec_cancel.cancel();
-                let (stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated) =
-                    if capture_output {
-                        (
-                            res.stdout.into_bytes(),
-                            res.stderr.into_bytes(),
-                            res.stdout_truncated,
-                            res.stderr_truncated,
-                        )
-                    } else {
-                        (Vec::new(), Vec::new(), false, false)
-                    };
-                Ok(SessionExecRawResult {
-                    meta: SessionExecMeta {
-                        runtime: "py".to_string(),
+                        runtime: runtime_label.to_string(),
                         exit_code: res.exit_code,
                         value_json: res.value_json,
                         error: res.error,
@@ -2051,21 +2003,26 @@ impl NanocellSession {
                 let mut esc_guard =
                     EscalationSnapshotGuard::enter(&self.mount_root, allow_fallback)?;
 
+                let eff_mem_opt = req.memory_limit_bytes.or(self.default_memory_limit_bytes);
                 let bridge_cfg = ShellBridgeConfig {
-                    ptc_tool_names: ptc_names,
-                    ptc_specs: all_specs,
+                    ptc_tool_names: Vec::new(),
+                    ptc_specs: Vec::new(),
                     ptc_usage: Some(ptc_usage),
                     record_usage_on_dispatch: false,
                     ptc_tools_display_dir: "~/nanocell/tools".to_string(),
                     ptc_handler: Some(unified_ptc),
-                    monty_memory_limit_bytes: req
-                        .memory_limit_bytes
-                        .or(self.default_memory_limit_bytes),
-                    quickjs_memory_limit_bytes: req
-                        .memory_limit_bytes
-                        .or(self.default_memory_limit_bytes),
+                    monty_memory_limit_bytes: eff_mem_opt,
+                    quickjs_memory_limit_bytes: eff_mem_opt,
                     engine: Some(Arc::downgrade(self.executor.engine())),
                     subprocess_depth: 0,
+                };
+                let bridge_extra = ShellBridgeExtra {
+                    enable_python: self.executor.enable_python(),
+                    enable_js: self.executor.enable_js(),
+                    register_shell_interpreters: self.register_shell_interpreters,
+                    host_handler: cli_handler.clone(),
+                    cli_commands: cli_cmds_snapshot.clone(),
+                    ptc_catalog: Some(ptc_catalog),
                 };
 
                 let mut native_commands = HashMap::new();
@@ -2076,9 +2033,9 @@ impl NanocellSession {
                     {
                         native_commands.insert(cmd.to_string(), None);
                     }
-                } else if let Ok(cli_cmds) = self.cli_commands.read() {
+                } else {
                     // Host-registered Shell Commands override built-in interpreter names.
-                    for cmd in cli_cmds.iter() {
+                    for cmd in &cli_cmds_snapshot {
                         if PYTHON_BRIDGE_COMMANDS.contains(&cmd.as_str())
                             || QUICKJS_BRIDGE_COMMANDS.contains(&cmd.as_str())
                         {
@@ -2106,7 +2063,7 @@ impl NanocellSession {
                     max_open_handles: req
                         .max_open_handles
                         .unwrap_or(self.default_max_open_handles),
-                    memory_limit_bytes: req.memory_limit_bytes.or(self.default_memory_limit_bytes),
+                    memory_limit_bytes: eff_mem_opt,
                     atomic: req.atomic,
                     rollback_on_non_zero_exit: req.rollback_on_non_zero_exit,
                     on_stdout_chunk: on_stdout_chunk.clone(),
@@ -2124,7 +2081,13 @@ impl NanocellSession {
                 };
                 let res = self
                     .executor
-                    .exec_bash_raw(Arc::clone(&exec_vfs), &req.code, exec_opts, Some(bridge_cfg))
+                    .exec_bash_raw_with_extra(
+                        Arc::clone(&exec_vfs),
+                        &req.code,
+                        exec_opts,
+                        Some(bridge_cfg),
+                        bridge_extra,
+                    )
                     .await
                     .map_err(|e| CoreError::runtime(format!("bash execution failed: {e}")))?;
 
@@ -2360,9 +2323,18 @@ impl NanocellSession {
         let mut pvfs = PolicyVfs::with_shared_policy(
             SharedVfsHandle(Arc::clone(&self.mount_root)),
             Arc::clone(&self.live_policy),
-            Some(self.audit_sink.vfs_callback()),
+            Some(Arc::clone(&self.vfs_audit_cb)),
         );
         f(&mut pvfs)
+    }
+
+    fn with_policy_path<T>(
+        &self,
+        path: &str,
+        f: impl FnOnce(&mut dyn Vfs, &str) -> VfsResult<T>,
+    ) -> VfsResult<T> {
+        let full = resolve_vfs_path(&self.work_dir, path)?;
+        self.with_policy_vfs_raw(|vfs| f(vfs, &full))
     }
 
     fn with_vfs<T>(
@@ -2618,42 +2590,91 @@ impl NanocellSession {
     // Policy-enforced convenience VFS helpers for direct Rust callers.
 
     pub fn vfs_write_file(&self, path: &str, data: &[u8], recursive: bool) -> VfsResult<()> {
-        let full = resolve_vfs_path(&self.work_dir, path)?;
-        self.with_policy_vfs_raw(|vfs| {
-            vfs.write_file(&full, data, WriteFileOptions { recursive, mode: None })
+        self.with_policy_path(path, |vfs, full| {
+            vfs.write_file(full, data, WriteFileOptions { recursive, mode: None })
         })
     }
 
     pub fn vfs_read_file(&self, path: &str) -> VfsResult<Vec<u8>> {
-        let full = resolve_vfs_path(&self.work_dir, path)?;
-        self.with_policy_vfs_raw(|vfs| vfs.read_file(&full))
+        self.with_policy_path(path, |vfs, full| vfs.read_file(full))
     }
 
     /// Read at most `max_len` bytes starting at `offset` from a VFS file without loading the
     /// entire file into memory. Returns an empty `Vec` when `offset >= file_size` or `max_len == 0`.
     pub fn vfs_read_range(&self, path: &str, offset: u64, max_len: usize) -> VfsResult<Vec<u8>> {
-        let full = resolve_vfs_path(&self.work_dir, path)?;
-        self.with_policy_vfs_raw(|vfs| vfs.read_at(&full, offset, max_len))
+        self.with_policy_path(path, |vfs, full| vfs.read_at(full, offset, max_len))
     }
 
     pub fn vfs_stat(&self, path: &str) -> VfsResult<VfsStat> {
-        let full = resolve_vfs_path(&self.work_dir, path)?;
-        self.with_policy_vfs_raw(|vfs| vfs.stat(&full))
+        self.with_policy_path(path, |vfs, full| vfs.stat(full))
     }
 
     pub fn vfs_list_dir(&self, path: &str) -> VfsResult<Vec<VfsDirent>> {
-        let full = resolve_vfs_path(&self.work_dir, path)?;
-        self.with_policy_vfs_raw(|vfs| vfs.readdir(&full))
+        self.with_policy_path(path, |vfs, full| vfs.readdir(full))
     }
 
     pub fn vfs_mkdir(&self, path: &str, recursive: bool) -> VfsResult<()> {
-        let full = resolve_vfs_path(&self.work_dir, path)?;
-        self.with_policy_vfs_raw(|vfs| vfs.mkdir(&full, MkdirOptions { recursive, mode: None }))
+        self.with_policy_path(path, |vfs, full| {
+            vfs.mkdir(full, MkdirOptions { recursive, mode: None })
+        })
     }
 
     pub fn vfs_rm(&self, path: &str, recursive: bool, force: bool) -> VfsResult<()> {
-        let full = resolve_vfs_path(&self.work_dir, path)?;
-        self.with_policy_vfs_raw(|vfs| vfs.rm(&full, RmOptions { recursive, force }))
+        self.with_policy_path(path, |vfs, full| vfs.rm(full, RmOptions { recursive, force }))
+    }
+}
+
+struct ScriptExecOutcome {
+    exit_code: i32,
+    value_json: Option<String>,
+    error: Option<String>,
+    stdout: String,
+    stderr: String,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    timed_out: bool,
+    aborted: bool,
+    duration_ms: f64,
+    network_blocked_count: usize,
+    network_blocked_targets: Vec<String>,
+    escalation_hint: Option<nanocell_engine::EscalationHint>,
+}
+
+impl ScriptExecOutcome {
+    fn from_quickjs(r: crate::quickjs::QuickJsExecResult) -> Self {
+        Self {
+            exit_code: r.exit_code,
+            value_json: r.value_json,
+            error: r.error,
+            stdout: r.stdout,
+            stderr: r.stderr,
+            stdout_truncated: r.stdout_truncated,
+            stderr_truncated: r.stderr_truncated,
+            timed_out: r.timed_out,
+            aborted: r.aborted,
+            duration_ms: r.duration_ms,
+            network_blocked_count: r.network_blocked_count,
+            network_blocked_targets: r.network_blocked_targets,
+            escalation_hint: r.escalation_hint,
+        }
+    }
+
+    fn from_monty(r: crate::monty::MontyExecResult) -> Self {
+        Self {
+            exit_code: r.exit_code,
+            value_json: r.value_json,
+            error: r.error,
+            stdout: r.stdout,
+            stderr: r.stderr,
+            stdout_truncated: r.stdout_truncated,
+            stderr_truncated: r.stderr_truncated,
+            timed_out: r.timed_out,
+            aborted: r.aborted,
+            duration_ms: r.duration_ms,
+            network_blocked_count: r.network_blocked_count,
+            network_blocked_targets: r.network_blocked_targets,
+            escalation_hint: r.escalation_hint,
+        }
     }
 }
 

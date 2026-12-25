@@ -6,6 +6,7 @@ on:
     paths:
       - 'crates/nanocell-curl/**'
       - 'crates/nanocell-xh/**'
+      - 'crates/nanocell-wasi-init-cwd/**'
       - 'wasi/**'
       - 'scripts/build-toolbox-wasm.mjs'
       - 'scripts/build-upstream-toolbox-wasm.mjs'
@@ -243,7 +244,7 @@ jobs:
         with:
           toolchain: ${{ needs.detect.outputs.toolchain }}
           cache-key: toolbox-upstream
-          workspaces: wasi/init-cwd
+          workspaces: .
 
       - name: Pre-fetch & build requested upstream crates
         env:

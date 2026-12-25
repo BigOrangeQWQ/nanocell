@@ -1,12 +1,15 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::registry::build_ptc_lookup_index;
+use super::search::PtcBm25Index;
 use super::{
     DEFAULT_PTC_NAMESPACE, PRESET_PTC_NAMESPACE, PTC_ALL_DIRECTORY_PREVIEW_TOOLS,
-    PTC_PROGRESSIVE_THRESHOLD, PtcToolSpec, PtcUsageSnapshot, is_valid_identifier,
-    is_valid_js_property_name, is_valid_python_identifier, sanitize_identifier_alias,
-    select_tools_for_all,
+    PTC_PROGRESSIVE_THRESHOLD, PtcSearchMatch, PtcSearchOptions, PtcToolSpec, PtcUsageSnapshot,
+    is_valid_identifier, is_valid_js_property_name, is_valid_python_identifier,
+    sanitize_identifier_alias, select_tools_for_all,
 };
 
 /// Progressive-disclosure code artifacts and runtime introspection metadata built from [`PtcToolSpec`]s.
@@ -34,8 +37,18 @@ pub struct PtcRenderedCatalog {
     pub py_by_namespace: BTreeMap<String, String>,
     /// Single-tool Python `.pyi` declaration attached as `__doc__` in Monty (keyed by `catalog_key`).
     pub py_tool_doc: BTreeMap<String, String>,
-    /// Runtime builtin type hints for `typing.get_type_hints(...)` in Monty (keyed by `catalog_key`).
-    pub py_tool_type_hints: BTreeMap<String, Vec<(String, &'static str)>>,
+    /// Pre-indexed tool positions per namespace for O(1) namespace lookup during progressive rendering.
+    ns_tool_indices: BTreeMap<String, Vec<usize>>,
+    /// Pre-built O(1) tool lookup index (`catalog_key` / `dispatch_name` / `schema_name` / alias -> spec idx).
+    lookup_index: HashMap<String, usize>,
+    /// Pre-tokenized BM25 inverted index reused across `ptc.search()` queries.
+    bm25_index: PtcBm25Index,
+    /// Cached `ordered_py_params()` per spec index for O(1) Monty tool dispatch.
+    py_ordered_params: Vec<(Vec<String>, bool)>,
+    /// Cached flat Python tool alias map (`tool_name -> catalog_key`) for O(1) Monty startup.
+    monty_flat_aliases: BTreeMap<String, String>,
+    /// Cached sorted `nanocell:ptc` ESM export names for O(1) QuickJS startup.
+    js_ptc_export_names: Arc<Vec<String>>,
 }
 
 impl Default for PtcRenderedCatalog {
@@ -45,6 +58,59 @@ impl Default for PtcRenderedCatalog {
 }
 
 impl PtcRenderedCatalog {
+    #[inline]
+    pub fn has_namespace(&self, ns: &str) -> bool {
+        self.ns_tool_indices.contains_key(ns)
+    }
+
+    #[inline]
+    pub fn ns_tool_indices(&self, ns: &str) -> &[usize] {
+        self.ns_tool_indices
+            .get(ns)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub fn resolve_spec_index(&self, requested: &str) -> Option<usize> {
+        self.lookup_index.get(requested).copied()
+    }
+
+    #[inline]
+    pub fn resolve_spec(&self, requested: &str) -> Option<&PtcToolSpec> {
+        self.resolve_spec_index(requested)
+            .and_then(|idx| self.specs.get(idx))
+    }
+
+    #[inline]
+    pub(crate) fn py_ordered_params(&self, spec_idx: usize) -> &(Vec<String>, bool) {
+        &self.py_ordered_params[spec_idx]
+    }
+
+    #[inline]
+    pub(crate) fn monty_flat_aliases(&self) -> &BTreeMap<String, String> {
+        &self.monty_flat_aliases
+    }
+
+    #[inline]
+    pub(crate) fn js_ptc_export_names(&self) -> Arc<Vec<String>> {
+        Arc::clone(&self.js_ptc_export_names)
+    }
+
+    pub fn search_with_total(
+        &self,
+        query: &str,
+        opts: &PtcSearchOptions,
+    ) -> (Vec<PtcSearchMatch>, usize) {
+        self.bm25_index.search_with_total(
+            &self.specs,
+            &self.ns_tool_indices,
+            &self.namespace_aliases,
+            query,
+            opts,
+        )
+    }
+
     fn resolve_ns_key<'a>(&'a self, raw_ns: &'a str) -> Option<&'a str> {
         let trimmed = raw_ns.trim();
         if trimmed.is_empty() {
@@ -56,17 +122,21 @@ impl PtcRenderedCatalog {
         self.namespace_aliases.get(trimmed).map(String::as_str)
     }
 
-    /// Format the response for `ptc.list(ns)` in QuickJS (`.d.ts`).
-    /// When `namespace` is `None` or empty, falls back to `render_ts_all(usage)`.
-    pub fn lookup_ts_list(&self, namespace: Option<&str>, usage: &PtcUsageSnapshot) -> String {
+    fn lookup_list(&self, namespace: Option<&str>, usage: &PtcUsageSnapshot, is_py: bool) -> String {
         let Some(raw) = namespace.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.render_ts_all(usage);
+            return self.render_all_with_mode(usage, false, is_py);
+        };
+        let by_ns = if is_py {
+            &self.py_by_namespace
+        } else {
+            &self.ts_by_namespace
         };
         if let Some(canonical) = self.resolve_ns_key(raw)
-            && let Some(code) = self.ts_by_namespace.get(canonical)
+            && let Some(code) = by_ns.get(canonical)
         {
             return code.clone();
         }
+        let comment = if is_py { "#" } else { "//" };
         let avail = if self.namespaces.is_empty() {
             "(none)".to_string()
         } else {
@@ -76,220 +146,39 @@ impl PtcRenderedCatalog {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        format!("// Unknown namespace \"{raw}\". Available namespaces: {avail}\n")
+        format!("{comment} Unknown namespace \"{raw}\". Available namespaces: {avail}\n")
+    }
+
+    /// Format the response for `ptc.list(ns)` in QuickJS (`.d.ts`).
+    /// When `namespace` is `None` or empty, falls back to `render_ts_all(usage)`.
+    pub fn lookup_ts_list(&self, namespace: Option<&str>, usage: &PtcUsageSnapshot) -> String {
+        self.lookup_list(namespace, usage, false)
     }
 
     /// Format the response for `ptc.list(ns)` in Monty (`.pyi`).
     /// When `namespace` is `None` or empty, falls back to `render_py_all(usage)`.
     pub fn lookup_py_list(&self, namespace: Option<&str>, usage: &PtcUsageSnapshot) -> String {
-        let Some(raw) = namespace.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.render_py_all(usage);
-        };
-        if let Some(canonical) = self.resolve_ns_key(raw)
-            && let Some(code) = self.py_by_namespace.get(canonical)
-        {
-            return code.clone();
-        }
-        let avail = if self.namespaces.is_empty() {
-            "(none)".to_string()
-        } else {
-            self.namespaces
-                .iter()
-                .map(|n| format!("\"{n}\""))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        format!("# Unknown namespace \"{raw}\". Available namespaces: {avail}\n")
+        self.lookup_list(namespace, usage, true)
     }
 
-    fn all_tools_by_namespace(&self) -> BTreeMap<String, Vec<usize>> {
-        let mut by_ns: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (idx, spec) in self.specs.iter().enumerate() {
-            by_ns
-                .entry(spec.effective_namespace().to_string())
-                .or_default()
-                .push(idx);
-        }
-        by_ns
-    }
-
-    /// Render `ptc.all()` in Python `.pyi` syntax according to live usage counts:
-    /// - `<= 16` total tools: expands all tools in every namespace.
-    /// - `> 16` total tools: lightweight directory + small hot working set (all `preset` tools +
-    ///   up to `12` hot dynamic/MCP tools, `<= 4` per namespace; cold namespaces appear as a
-    ///   compact 1-line directory with tool-name previews and `ptc.search()`/`ptc.list()` hints).
-    pub fn render_py_all(&self, usage: &PtcUsageSnapshot) -> String {
-        self.render_py_all_with_mode(usage, false)
-    }
-
-    /// Render `ptc.all(full=True)` in Python `.pyi` syntax, expanding every namespace and every tool
-    /// without progressive-disclosure truncation.
-    pub fn render_py_all_full(&self) -> String {
-        self.render_py_all_with_mode(&PtcUsageSnapshot::default(), true)
-    }
-
-    /// Render `ptc.all(full=...)` in Python `.pyi` syntax.
-    /// When `full` is `true`, expands all namespaces and all tools unconditionally.
-    pub fn render_py_all_with_mode(&self, usage: &PtcUsageSnapshot, full: bool) -> String {
+    fn render_all_with_mode(&self, usage: &PtcUsageSnapshot, full: bool, is_py: bool) -> String {
+        let comment = if is_py { "#" } else { "//" };
         if self.namespaces.is_empty() {
-            return "# No PTC tools registered.\n".to_string();
+            return format!("{comment} No PTC tools registered.\n");
         }
         let progressive = !full && self.specs.len() > PTC_PROGRESSIVE_THRESHOLD;
-        let selected = if full {
-            self.all_tools_by_namespace()
+        let selected_owned;
+        let selected: &BTreeMap<String, Vec<usize>> = if full {
+            &self.ns_tool_indices
         } else {
-            select_tools_for_all(&self.specs, usage)
+            selected_owned = select_tools_for_all(&self.specs, usage);
+            &selected_owned
         };
         let dir_display = self.display_tools_dir.trim_end_matches('/');
+        let ext = if is_py { "pyi" } else { "d.ts" };
 
         let mut all_td_defs = Vec::<String>::new();
         let mut used_td_names = HashSet::<String>::new();
-        let mut classes_out = Vec::<String>::new();
-        let mut cold_lines = Vec::<String>::new();
-        let mut preset_shown = 0usize;
-        let mut hot_shown = 0usize;
-
-        for ns in &self.namespaces {
-            let stem = &self.namespace_stems[ns];
-            let py_path = format!("{dir_display}/{stem}.pyi");
-            let desc = &self.namespace_descriptions[ns];
-            let shown_indices = selected.get(ns).cloned().unwrap_or_default();
-            let py_cls_ident = sanitize_identifier_alias(ns);
-            let ns_indices: Vec<usize> = self
-                .specs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| (s.effective_namespace() == ns).then_some(i))
-                .collect();
-
-            if progressive && shown_indices.is_empty() {
-                let ns_names: Vec<&str> = ns_indices
-                    .iter()
-                    .map(|&i| self.specs[i].name.as_str())
-                    .collect();
-                cold_lines.push(format_cold_directory_line(
-                    "#",
-                    ns,
-                    &py_cls_ident,
-                    desc,
-                    &ns_names,
-                    &py_path,
-                ));
-                continue;
-            }
-
-            let mut cls = String::new();
-            if py_cls_ident != *ns {
-                cls.push_str(&format!("# namespace: \"{ns}\"\n"));
-            }
-            cls.push_str(&format!("class {py_cls_ident}:\n"));
-            write_py_namespace_docstring(&mut cls, desc, &py_path, "    ");
-
-            let shown_set: HashSet<usize> = shown_indices.iter().copied().collect();
-            for &idx in &shown_indices {
-                let spec = &self.specs[idx];
-                if spec.preset {
-                    preset_shown += 1;
-                } else {
-                    hot_shown += 1;
-                }
-                let prefix = pascal_case(&format!("{ns}_{}", spec.name));
-                let (sig, _) = schema_to_py_params(
-                    &spec.parameters_schema,
-                    &prefix,
-                    &mut Some(&mut all_td_defs),
-                    &mut used_td_names,
-                );
-                let (ret_py, _) = tool_return_py_type(
-                    spec,
-                    &prefix,
-                    &mut Some(&mut all_td_defs),
-                    &mut used_td_names,
-                );
-                write_py_tool_method(&mut cls, spec, &sig, &ret_py, "    ", false);
-            }
-
-            if shown_indices.len() < ns_indices.len() {
-                let hidden_names: Vec<&str> = ns_indices
-                    .iter()
-                    .filter(|i| !shown_set.contains(i))
-                    .map(|&i| self.specs[i].name.as_str())
-                    .collect();
-                let preview =
-                    format_tool_name_preview(&hidden_names, PTC_ALL_DIRECTORY_PREVIEW_TOOLS);
-                cls.push_str(&format!(
-                    "    # +{} more: {preview} — call ptc.list({}) or ptc.search(query)\n",
-                    hidden_names.len(),
-                    py_string_literal(ns)
-                ));
-            }
-            classes_out.push(cls.trim_end().to_string());
-        }
-
-        let mut out = String::new();
-        let total_shown = preset_shown + hot_shown;
-        if progressive && total_shown < self.specs.len() {
-            out.push_str(&format_progressive_header(
-                "#",
-                self.specs.len(),
-                preset_shown,
-                hot_shown,
-            ));
-            if !all_td_defs.is_empty() || !classes_out.is_empty() {
-                out.push('\n');
-            }
-        }
-        for td in &all_td_defs {
-            out.push_str(td.trim_end());
-            out.push_str("\n\n");
-        }
-        if !classes_out.is_empty() {
-            out.push_str(&classes_out.join("\n\n"));
-            out.push('\n');
-        }
-        if !cold_lines.is_empty() {
-            if !classes_out.is_empty() {
-                out.push('\n');
-            }
-            let dir_heading = if classes_out.is_empty() {
-                "# Namespaces (use ptc.search(\"<query>\") or ptc.list(\"<namespace>\")):\n"
-            } else {
-                "# Other namespaces (use ptc.search(\"<query>\") or ptc.list(\"<namespace>\")):\n"
-            };
-            out.push_str(dir_heading);
-            for line in &cold_lines {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        out
-    }
-
-    /// Render `ptc.all()` in TypeScript `.d.ts` syntax according to live usage counts.
-    pub fn render_ts_all(&self, usage: &PtcUsageSnapshot) -> String {
-        self.render_ts_all_with_mode(usage, false)
-    }
-
-    /// Render `ptc.all({ full: true })` in TypeScript `.d.ts` syntax, expanding every namespace and
-    /// every tool without progressive-disclosure truncation.
-    pub fn render_ts_all_full(&self) -> String {
-        self.render_ts_all_with_mode(&PtcUsageSnapshot::default(), true)
-    }
-
-    /// Render `ptc.all(full)` in TypeScript `.d.ts` syntax.
-    /// When `full` is `true`, expands all namespaces and all tools unconditionally.
-    pub fn render_ts_all_with_mode(&self, usage: &PtcUsageSnapshot, full: bool) -> String {
-        if self.namespaces.is_empty() {
-            return "// No PTC tools registered.\n".to_string();
-        }
-        let progressive = !full && self.specs.len() > PTC_PROGRESSIVE_THRESHOLD;
-        let selected = if full {
-            self.all_tools_by_namespace()
-        } else {
-            select_tools_for_all(&self.specs, usage)
-        };
-        let dir_display = self.display_tools_dir.trim_end_matches('/');
-
         let mut blocks = Vec::<String>::new();
         let mut cold_lines = Vec::<String>::new();
         let mut preset_shown = 0usize;
@@ -297,16 +186,15 @@ impl PtcRenderedCatalog {
 
         for ns in &self.namespaces {
             let stem = &self.namespace_stems[ns];
-            let ts_path = format!("{dir_display}/{stem}.d.ts");
+            let stub_path = format!("{dir_display}/{stem}.{ext}");
             let desc = &self.namespace_descriptions[ns];
-            let shown_indices = selected.get(ns).cloned().unwrap_or_default();
-            let ts_ns_ident = sanitize_identifier_alias(ns);
-            let ns_indices: Vec<usize> = self
-                .specs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| (s.effective_namespace() == ns).then_some(i))
-                .collect();
+            let shown_indices: &[usize] = selected.get(ns).map(Vec::as_slice).unwrap_or(&[]);
+            let ns_ident = sanitize_identifier_alias(ns);
+            let ns_indices: &[usize] = self
+                .ns_tool_indices
+                .get(ns)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             if progressive && shown_indices.is_empty() {
                 let ns_names: Vec<&str> = ns_indices
@@ -314,35 +202,57 @@ impl PtcRenderedCatalog {
                     .map(|&i| self.specs[i].name.as_str())
                     .collect();
                 cold_lines.push(format_cold_directory_line(
-                    "//",
-                    ns,
-                    &ts_ns_ident,
-                    desc,
-                    &ns_names,
-                    &ts_path,
+                    comment, ns, &ns_ident, desc, &ns_names, &stub_path,
                 ));
                 continue;
             }
 
             let mut blk = String::new();
-            write_ts_namespace_jsdoc(&mut blk, desc, &ts_path, "");
-            if ts_ns_ident != *ns {
-                blk.push_str(&format!(
-                    "// Access via ptc[{}] or ptc.{ts_ns_ident}\n",
-                    serde_json::to_string(ns).unwrap_or_else(|_| format!("\"{ns}\""))
-                ));
+            if is_py {
+                if ns_ident != *ns {
+                    blk.push_str(&format!("# namespace: \"{ns}\"\n"));
+                }
+                blk.push_str(&format!("class {ns_ident}:\n"));
+                write_py_namespace_docstring(&mut blk, desc, &stub_path, "    ");
+            } else {
+                write_ts_namespace_jsdoc(&mut blk, desc, &stub_path, "");
+                if ns_ident != *ns {
+                    blk.push_str(&format!(
+                        "// Access via ptc[{}] or ptc.{ns_ident}\n",
+                        serde_json::to_string(ns).unwrap_or_else(|_| format!("\"{ns}\""))
+                    ));
+                }
+                blk.push_str(&format!("declare namespace ptc.{ns_ident} {{\n"));
             }
-            blk.push_str(&format!("declare namespace ptc.{ts_ns_ident} {{\n"));
+
             let shown_set: HashSet<usize> = shown_indices.iter().copied().collect();
-            for &idx in &shown_indices {
+            for &idx in shown_indices {
                 let spec = &self.specs[idx];
                 if spec.preset {
                     preset_shown += 1;
                 } else {
                     hot_shown += 1;
                 }
-                write_ts_tool_member(&mut blk, spec, "  ", false);
+                if is_py {
+                    let prefix = pascal_case(&format!("{ns}_{}", spec.name));
+                    let (sig, _) = schema_to_py_params(
+                        &spec.parameters_schema,
+                        &prefix,
+                        &mut Some(&mut all_td_defs),
+                        &mut used_td_names,
+                    );
+                    let (ret_py, _) = tool_return_py_type(
+                        spec,
+                        &prefix,
+                        &mut Some(&mut all_td_defs),
+                        &mut used_td_names,
+                    );
+                    write_py_tool_method(&mut blk, spec, &sig, &ret_py, "    ", false);
+                } else {
+                    write_ts_tool_member(&mut blk, spec, "  ", false);
+                }
             }
+
             if shown_indices.len() < ns_indices.len() {
                 let hidden_names: Vec<&str> = ns_indices
                     .iter()
@@ -351,28 +261,45 @@ impl PtcRenderedCatalog {
                     .collect();
                 let preview =
                     format_tool_name_preview(&hidden_names, PTC_ALL_DIRECTORY_PREVIEW_TOOLS);
-                blk.push_str(&format!(
-                    "  // +{} more: {preview} — call ptc.list({}) or ptc.search(query)\n",
-                    hidden_names.len(),
-                    serde_json::to_string(ns).unwrap_or_else(|_| format!("\"{ns}\""))
-                ));
+                if is_py {
+                    blk.push_str(&format!(
+                        "    # +{} more: {preview} — call ptc.list({}) or ptc.search(query)\n",
+                        hidden_names.len(),
+                        py_string_literal(ns)
+                    ));
+                } else {
+                    blk.push_str(&format!(
+                        "  // +{} more: {preview} — call ptc.list({}) or ptc.search(query)\n",
+                        hidden_names.len(),
+                        serde_json::to_string(ns).unwrap_or_else(|_| format!("\"{ns}\""))
+                    ));
+                }
             }
-            blk.push('}');
-            blocks.push(blk);
+
+            if is_py {
+                blocks.push(blk.trim_end().to_string());
+            } else {
+                blk.push('}');
+                blocks.push(blk);
+            }
         }
 
         let mut out = String::new();
         let total_shown = preset_shown + hot_shown;
         if progressive && total_shown < self.specs.len() {
             out.push_str(&format_progressive_header(
-                "//",
+                comment,
                 self.specs.len(),
                 preset_shown,
                 hot_shown,
             ));
-            if !blocks.is_empty() {
+            if !all_td_defs.is_empty() || !blocks.is_empty() {
                 out.push('\n');
             }
+        }
+        for td in &all_td_defs {
+            out.push_str(td.trim_end());
+            out.push_str("\n\n");
         }
         if !blocks.is_empty() {
             out.push_str(&blocks.join("\n\n"));
@@ -383,11 +310,11 @@ impl PtcRenderedCatalog {
                 out.push('\n');
             }
             let dir_heading = if blocks.is_empty() {
-                "// Namespaces (use ptc.search(\"<query>\") or ptc.list(\"<namespace>\")):\n"
+                format!("{comment} Namespaces (use ptc.search(\"<query>\") or ptc.list(\"<namespace>\")):\n")
             } else {
-                "// Other namespaces (use ptc.search(\"<query>\") or ptc.list(\"<namespace>\")):\n"
+                format!("{comment} Other namespaces (use ptc.search(\"<query>\") or ptc.list(\"<namespace>\")):\n")
             };
-            out.push_str(dir_heading);
+            out.push_str(&dir_heading);
             for line in &cold_lines {
                 out.push_str(line);
                 out.push('\n');
@@ -396,15 +323,54 @@ impl PtcRenderedCatalog {
         out
     }
 
+    /// Render `ptc.all()` in Python `.pyi` syntax according to live usage counts:
+    /// - `<= 16` total tools: expands all tools in every namespace.
+    /// - `> 16` total tools: lightweight directory + small hot working set (all `preset` tools +
+    ///   up to `12` hot dynamic/MCP tools, `<= 4` per namespace; cold namespaces appear as a
+    ///   compact 1-line directory with tool-name previews and `ptc.search()`/`ptc.list()` hints).
+    pub fn render_py_all(&self, usage: &PtcUsageSnapshot) -> String {
+        self.render_all_with_mode(usage, false, true)
+    }
+
+    /// Render `ptc.all(full=True)` in Python `.pyi` syntax, expanding every namespace and every tool
+    /// without progressive-disclosure truncation.
+    pub fn render_py_all_full(&self) -> String {
+        self.render_all_with_mode(&PtcUsageSnapshot::default(), true, true)
+    }
+
+    /// Render `ptc.all(full=...)` in Python `.pyi` syntax.
+    /// When `full` is `true`, expands all namespaces and all tools unconditionally.
+    pub fn render_py_all_with_mode(&self, usage: &PtcUsageSnapshot, full: bool) -> String {
+        self.render_all_with_mode(usage, full, true)
+    }
+
+    /// Render `ptc.all()` in TypeScript `.d.ts` syntax according to live usage counts.
+    pub fn render_ts_all(&self, usage: &PtcUsageSnapshot) -> String {
+        self.render_all_with_mode(usage, false, false)
+    }
+
+    /// Render `ptc.all({ full: true })` in TypeScript `.d.ts` syntax, expanding every namespace and
+    /// every tool without progressive-disclosure truncation.
+    pub fn render_ts_all_full(&self) -> String {
+        self.render_all_with_mode(&PtcUsageSnapshot::default(), true, false)
+    }
+
+    /// Render `ptc.all(full)` in TypeScript `.d.ts` syntax.
+    /// When `full` is `true`, expands all namespaces and all tools unconditionally.
+    pub fn render_ts_all_with_mode(&self, usage: &PtcUsageSnapshot, full: bool) -> String {
+        self.render_all_with_mode(usage, full, false)
+    }
+
     /// Build the complete virtual file map (`~/nanocell/tools/<ns>.{pyi,d.ts}`, `index.d.ts`,
     /// `__init__.pyi`) and per-namespace `ptc.list(ns)` catalogs.
     pub fn build(specs: &[PtcToolSpec], display_tools_dir: &str) -> Self {
         let dir_display = display_tools_dir.trim_end_matches('/');
         let mut namespaces: Vec<String> = Vec::new();
         let mut grouped: BTreeMap<String, Vec<&PtcToolSpec>> = BTreeMap::new();
+        let mut ns_tool_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut explicit_ns_desc: BTreeMap<String, String> = BTreeMap::new();
 
-        for spec in specs {
+        for (idx, spec) in specs.iter().enumerate() {
             let ns = spec.effective_namespace().to_string();
             if !grouped.contains_key(&ns) {
                 namespaces.push(ns.clone());
@@ -418,6 +384,7 @@ impl PtcRenderedCatalog {
             {
                 explicit_ns_desc.insert(ns.clone(), d.to_string());
             }
+            ns_tool_indices.entry(ns.clone()).or_default().push(idx);
             grouped.entry(ns).or_default().push(spec);
         }
 
@@ -446,7 +413,7 @@ impl PtcRenderedCatalog {
             let stem = sanitize_group_file_stem(ns, &mut used_stems);
             namespace_stems.insert(ns.clone(), stem);
             let alias = sanitize_identifier_alias(ns);
-            if alias != *ns && !namespaces.contains(&alias) {
+            if alias != *ns && !grouped.contains_key(&alias) {
                 namespace_aliases.entry(alias).or_insert_with(|| ns.clone());
             }
         }
@@ -456,7 +423,6 @@ impl PtcRenderedCatalog {
         let mut ts_tool_code = BTreeMap::new();
         let mut py_by_namespace = BTreeMap::new();
         let mut py_tool_doc = BTreeMap::new();
-        let mut py_tool_type_hints = BTreeMap::new();
 
         for ns in &namespaces {
             let ns_specs = &grouped[ns];
@@ -543,10 +509,6 @@ impl PtcRenderedCatalog {
                 ));
                 write_py_tool_method(&mut single_py, spec, &full_sig, &ret_py, "", true);
                 py_tool_doc.insert(spec.catalog_key(), single_py.trim_end().to_string());
-                py_tool_type_hints.insert(
-                    spec.catalog_key(),
-                    schema_to_monty_type_hints(&spec.parameters_schema),
-                );
 
                 py_defs.extend(single_defs);
             }
@@ -709,6 +671,52 @@ impl PtcRenderedCatalog {
         files.insert("index.d.ts".to_string(), ts_index);
         files.insert("__init__.pyi".to_string(), py_index);
 
+        let lookup_index = build_ptc_lookup_index(specs);
+        let bm25_index = PtcBm25Index::build(specs);
+        let py_ordered_params: Vec<(Vec<String>, bool)> =
+            specs.iter().map(PtcToolSpec::ordered_py_params).collect();
+
+        const MONTY_BUILTIN_NAMES: &[&str] = &[
+            "stdin_text",
+            "argv",
+            "ptc",
+            "ptc_all",
+            "ptc_list",
+            "ptc_search",
+            "ptc_call",
+            "_nanocell_http_request",
+        ];
+        let mut monty_flat_aliases: BTreeMap<String, String> = BTreeMap::new();
+        for spec in specs {
+            if !spec.allow_flat_alias()
+                || !is_valid_python_identifier(&spec.name)
+                || MONTY_BUILTIN_NAMES.contains(&spec.name.as_str())
+            {
+                continue;
+            }
+            if spec.preset || !monty_flat_aliases.contains_key(&spec.name) {
+                monty_flat_aliases.insert(spec.name.clone(), spec.catalog_key());
+            }
+        }
+
+        let mut js_export_names: Vec<String> = Vec::new();
+        for ns in &namespaces {
+            if is_valid_js_property_name(ns) {
+                js_export_names.push(ns.clone());
+            }
+            let alias = sanitize_identifier_alias(ns);
+            if alias != *ns && is_valid_js_property_name(&alias) {
+                js_export_names.push(alias);
+            }
+        }
+        for spec in specs {
+            if spec.allow_flat_alias() && is_valid_js_property_name(&spec.name) {
+                js_export_names.push(spec.name.clone());
+            }
+        }
+        js_export_names.sort();
+        js_export_names.dedup();
+
         Self {
             specs: specs.to_vec(),
             display_tools_dir: dir_display.to_string(),
@@ -721,7 +729,12 @@ impl PtcRenderedCatalog {
             ts_tool_code,
             py_by_namespace,
             py_tool_doc,
-            py_tool_type_hints,
+            ns_tool_indices,
+            lookup_index,
+            bm25_index,
+            py_ordered_params,
+            monty_flat_aliases,
+            js_ptc_export_names: Arc::new(js_export_names),
         }
     }
 }
@@ -1137,8 +1150,9 @@ fn sanitize_group_file_stem(name: &str, used: &mut HashSet<String>) -> String {
             }
         })
         .collect();
-    while stem.starts_with('-') {
-        stem.remove(0);
+    let trimmed = stem.trim_start_matches('-');
+    if trimmed.len() != stem.len() {
+        stem = trimmed.to_string();
     }
     if stem.is_empty() || stem == "index" || stem == "__init__" {
         stem = format!("ns_{stem}");
@@ -1217,7 +1231,7 @@ fn schema_to_ts_type(schema: &Value) -> String {
             }
             return "Record<string, never>".to_string();
         }
-        let required: Vec<&str> = obj
+        let required: HashSet<&str> = obj
             .get("required")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -1225,7 +1239,7 @@ fn schema_to_ts_type(schema: &Value) -> String {
 
         let mut fields = Vec::with_capacity(props.len());
         for (k, v) in props {
-            let opt = if required.iter().any(|r| r == k) {
+            let opt = if required.contains(k.as_str()) {
                 ""
             } else {
                 "?"
@@ -1248,6 +1262,10 @@ fn schema_to_ts_type(schema: &Value) -> String {
 }
 
 fn json_schema_field_to_ts(schema: &Value) -> String {
+    json_schema_field_to_ts_inner(schema, None)
+}
+
+fn json_schema_field_to_ts_inner(schema: &Value, type_override: Option<&str>) -> String {
     let Some(obj) = schema.as_object() else {
         return "unknown".to_string();
     };
@@ -1276,12 +1294,12 @@ fn json_schema_field_to_ts(schema: &Value) -> String {
             return parts.join(" | ");
         }
     }
-    if let Some(type_arr) = obj.get("type").and_then(Value::as_array) {
+    if type_override.is_none()
+        && let Some(type_arr) = obj.get("type").and_then(Value::as_array)
+    {
         let mut parts = Vec::new();
         for t in type_arr.iter().filter_map(Value::as_str) {
-            let mut single = obj.clone();
-            single.insert("type".to_string(), Value::String(t.to_string()));
-            let rendered = json_schema_field_to_ts(&Value::Object(single));
+            let rendered = json_schema_field_to_ts_inner(schema, Some(t));
             if !parts.contains(&rendered) {
                 parts.push(rendered);
             }
@@ -1290,7 +1308,7 @@ fn json_schema_field_to_ts(schema: &Value) -> String {
             return parts.join(" | ");
         }
     }
-    match obj.get("type").and_then(Value::as_str) {
+    match type_override.or_else(|| obj.get("type").and_then(Value::as_str)) {
         Some("string") => "string".to_string(),
         Some("integer" | "number") => "number".to_string(),
         Some("boolean") => "boolean".to_string(),
@@ -1334,7 +1352,7 @@ fn schema_to_py_params(
     if props.is_empty() {
         return (String::new(), false);
     }
-    let required: Vec<&str> = obj
+    let required: HashSet<&str> = obj
         .get("required")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -1350,7 +1368,7 @@ fn schema_to_py_params(
         let nested_name = format!("{type_prefix}{}", pascal_case(k));
         let (py_ty, field_lit) = json_schema_field_to_py(v, &nested_name, td_out, used_td_names);
         uses_literal |= field_lit;
-        if required.iter().any(|r| r == k) {
+        if required.contains(k.as_str()) {
             req_parts.push(format!("{k}: {py_ty}"));
         } else if py_ty.contains("None") {
             opt_parts.push(format!("{k}: {py_ty} = None"));
@@ -1364,6 +1382,16 @@ fn schema_to_py_params(
 
 fn json_schema_field_to_py(
     schema: &Value,
+    suggested_td_name: &str,
+    td_out: &mut Option<&mut Vec<String>>,
+    used_td_names: &mut HashSet<String>,
+) -> (String, bool) {
+    json_schema_field_to_py_inner(schema, None, suggested_td_name, td_out, used_td_names)
+}
+
+fn json_schema_field_to_py_inner(
+    schema: &Value,
+    type_override: Option<&str>,
     suggested_td_name: &str,
     td_out: &mut Option<&mut Vec<String>>,
     used_td_names: &mut HashSet<String>,
@@ -1407,14 +1435,19 @@ fn json_schema_field_to_py(
             return (parts.join(" | "), uses_lit);
         }
     }
-    if let Some(type_arr) = obj.get("type").and_then(Value::as_array) {
+    if type_override.is_none()
+        && let Some(type_arr) = obj.get("type").and_then(Value::as_array)
+    {
         let mut parts = Vec::new();
         let mut uses_lit = false;
         for t in type_arr.iter().filter_map(Value::as_str) {
-            let mut single = obj.clone();
-            single.insert("type".to_string(), Value::String(t.to_string()));
-            let (ty, lit) =
-                json_schema_field_to_py(&Value::Object(single), suggested_td_name, td_out, used_td_names);
+            let (ty, lit) = json_schema_field_to_py_inner(
+                schema,
+                Some(t),
+                suggested_td_name,
+                td_out,
+                used_td_names,
+            );
             uses_lit |= lit;
             if !parts.contains(&ty) {
                 parts.push(ty);
@@ -1424,7 +1457,7 @@ fn json_schema_field_to_py(
             return (parts.join(" | "), uses_lit);
         }
     }
-    match obj.get("type").and_then(Value::as_str) {
+    match type_override.or_else(|| obj.get("type").and_then(Value::as_str)) {
         Some("string") => ("str".to_string(), false),
         Some("integer") => ("int".to_string(), false),
         Some("number") => ("float".to_string(), false),
@@ -1484,7 +1517,7 @@ fn render_py_object_schema(
                 idx += 1;
             }
         }
-        let required: Vec<&str> = obj
+        let required: HashSet<&str> = obj
             .get("required")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -1492,7 +1525,7 @@ fn render_py_object_schema(
         let all_required = props
             .keys()
             .filter(|k| is_valid_python_identifier(k))
-            .all(|k| required.iter().any(|r| r == k));
+            .all(|k| required.contains(k.as_str()));
 
         let mut nested_defs = Vec::<String>::new();
         let mut uses_lit = false;
@@ -1517,7 +1550,7 @@ fn render_py_object_schema(
                 .filter(|s| !s.is_empty())
                 .map(|d| format!("  # {}", d.replace('\n', " ")))
                 .unwrap_or_default();
-            let is_req = required.iter().any(|r| r == k);
+            let is_req = required.contains(k.as_str());
             if !all_required && !is_req && !fty.contains("None") {
                 fields.push_str(&format!("    {k}: {fty} | None{desc_comment}\n"));
             } else {
@@ -1543,31 +1576,4 @@ fn render_py_object_schema(
         return (format!("dict[str, {val_ty}]"), lit);
     }
     ("dict[str, Any]".to_string(), false)
-}
-
-fn schema_to_monty_type_hints(schema: &Value) -> Vec<(String, &'static str)> {
-    let mut out = Vec::new();
-    if let Some(props) = schema
-        .as_object()
-        .and_then(|o| o.get("properties"))
-        .and_then(Value::as_object)
-    {
-        for (k, v) in props {
-            if !is_valid_python_identifier(k) {
-                continue;
-            }
-            let ty = match v.as_object().and_then(|o| o.get("type")).and_then(Value::as_str) {
-                Some("string") => "str",
-                Some("integer") => "int",
-                Some("number") => "float",
-                Some("boolean") => "bool",
-                Some("array") => "list",
-                Some("object") => "dict",
-                _ => "object",
-            };
-            out.push((k.clone(), ty));
-        }
-    }
-    out.push(("return".to_string(), "dict"));
-    out
 }

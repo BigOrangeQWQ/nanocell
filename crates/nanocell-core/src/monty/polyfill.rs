@@ -219,13 +219,11 @@ fn find_python_prelude_insert_point(parsed: &Parsed<ModModule>) -> Option<(usize
         return Some((offset, false));
     }
 
-    // Advance past the last prelude statement's terminator (`Newline` or `;`).
+    // Advance past the last prelude statement's terminator (`Newline` or `;`) via O(log T) binary search.
     let prev_end = body[idx - 1].end();
-    let mut tokens = parsed
-        .tokens()
-        .iter()
-        .skip_while(|t| t.start() < prev_end)
-        .peekable();
+    let all_tokens = parsed.tokens();
+    let start_idx = all_tokens.partition_point(|t| t.start() < prev_end);
+    let mut tokens = all_tokens[start_idx..].iter().peekable();
 
     while let Some(tok) = tokens.next() {
         match tok.kind() {
@@ -266,22 +264,26 @@ struct SourceEdit {
     replacement: String,
 }
 
-fn collect_assigned_names(target: &Expr, out: &mut Vec<String>) {
+fn collect_assigned_names<'a>(
+    target: &'a Expr,
+    seen: &mut std::collections::HashSet<&'a str>,
+    out: &mut Vec<String>,
+) {
     match target {
         Expr::Name(n) => {
             let s = n.id.as_str();
-            if !(s.starts_with("__") && s.ends_with("__")) && !out.iter().any(|x| x == s) {
+            if !(s.starts_with("__") && s.ends_with("__")) && seen.insert(s) {
                 out.push(s.to_string());
             }
         }
         Expr::Tuple(t) => {
             for elt in &t.elts {
-                collect_assigned_names(elt, out);
+                collect_assigned_names(elt, seen, out);
             }
         }
         Expr::List(l) => {
             for elt in &l.elts {
-                collect_assigned_names(elt, out);
+                collect_assigned_names(elt, seen, out);
             }
         }
         _ => {}
@@ -324,24 +326,25 @@ fn collect_enum_class_edits(
                     .decorator_list
                     .last()
                     .map_or(cls.range.start(), |d| d.range.end());
-                if let Some(class_tok) = self
-                    .parsed
-                    .tokens()
+                let tokens = self.parsed.tokens();
+                let start_idx = tokens.partition_point(|t| t.start() < search_from);
+                if let Some(class_tok) = tokens[start_idx..]
                     .iter()
-                    .find(|t| t.kind() == TokenKind::Class && t.start() >= search_from)
+                    .find(|t| t.kind() == TokenKind::Class)
                     && let Some(indent) =
                         leading_line_indent_at(self.source, class_tok.start().to_usize())
                 {
                     let mut member_names = Vec::new();
+                    let mut seen_names = std::collections::HashSet::new();
                     for body_stmt in &cls.body {
                         match body_stmt {
                             Stmt::Assign(a) => {
                                 for target in &a.targets {
-                                    collect_assigned_names(target, &mut member_names);
+                                    collect_assigned_names(target, &mut seen_names, &mut member_names);
                                 }
                             }
                             Stmt::AnnAssign(a) if a.value.is_some() => {
-                                collect_assigned_names(&a.target, &mut member_names);
+                                collect_assigned_names(&a.target, &mut seen_names, &mut member_names);
                             }
                             _ => {}
                         }

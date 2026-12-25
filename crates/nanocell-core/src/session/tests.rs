@@ -2305,3 +2305,114 @@ fn os_disabled_audit_exec_start_pairing_and_native_virtual_bin_isolation() {
     let cmds = native_sess.list_commands();
     assert!(!cmds.iter().any(|c| c == "apt" || c == "dpkg"));
 }
+
+#[test]
+fn subprocess_propagates_device_policy_disabled_interpreters_and_shell_bridge_edge_cases() {
+    let wasm_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("toolbox")
+        .join("wasm");
+    if !wasm_dir.join("brush.wasm").exists() || !wasm_dir.join("coreutils.wasm").exists() {
+        return;
+    }
+
+    // 1. Disabled QuickJS (`disabled_wasm: ["quickjs"]`) must NOT be bypassed via Python subprocess
+    //    AND device_policy denying `/dev/urandom` must apply inside Python subprocess!
+    let rt = NanocellRuntime::new(RuntimeConfig {
+        wasm_dir: Some(wasm_dir.clone()),
+        aot_cache: false,
+        disabled_wasm: vec!["quickjs".to_string()],
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let sess = rt
+        .create_session(SessionConfig {
+            fs_policy: Some(FsPolicyConfig {
+                rules: vec![
+                    FsPolicyRule {
+                        prefix: "/work".to_string(),
+                        access: FsAccessLevel::Rw,
+                    },
+                    FsPolicyRule {
+                        prefix: "/dev/urandom".to_string(),
+                        access: FsAccessLevel::Deny,
+                    },
+                ],
+                default_access: FsAccessLevel::Ro,
+            }),
+            ..SessionConfig::default()
+        })
+        .unwrap();
+
+    let py_check = rt
+        .block_on(sess.exec(
+            SessionExecRequest {
+                code: r#"
+import subprocess
+r_node = subprocess.run("node -e 'console.log(123)'", shell=True, capture_output=True, text=True)
+r_dev = subprocess.run("head -c 4 /dev/urandom", shell=True, capture_output=True)
+r_bs = subprocess.run("echo trail\\", shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+{
+    "node_rc": r_node.returncode,
+    "node_out": r_node.stdout.strip(),
+    "dev_rc": r_dev.returncode,
+    "bs_rc": r_bs.returncode,
+    "bs_out": r_bs.stdout.strip(),
+}
+"#
+                .to_string(),
+                runtime: ExecRuntime::Py,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(py_check.exit_code, 0, "stderr: {} err: {:?}", py_check.stderr, py_check.error);
+    let val: serde_json::Value =
+        serde_json::from_str(py_check.value_json.as_deref().unwrap()).unwrap();
+    assert_ne!(val["node_rc"], 0, "disabled quickjs must not execute inside Python subprocess");
+    assert_ne!(val["node_out"], "123");
+    assert_ne!(val["dev_rc"], 0, "denied /dev/urandom must be blocked inside Python subprocess");
+    assert_eq!(val["bs_rc"], 0, "merge_stderr with trailing backslash must not be a syntax error");
+    assert_eq!(val["bs_out"], "trail");
+
+    // 2. Shell bridge edge cases: `node -p` with trailing comment, missing arg exit code 2, combined `-uB`
+    let rt2 = NanocellRuntime::new(RuntimeConfig {
+        wasm_dir: Some(wasm_dir),
+        aot_cache: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let sess2 = rt2.create_session(SessionConfig::default()).unwrap();
+
+    let bash_check = rt2
+        .block_on(sess2.exec(
+            SessionExecRequest {
+                code: r#"
+set +e
+p_out=$(node -p "1 + 1 // trailing comment")
+p_rc=$?
+py_flags=$(python3 -uB -c "print('flags-ok')")
+py_flags_rc=$?
+python3 -c 2>/dev/null
+py_missing_rc=$?
+node -e 2>/dev/null
+node_e_rc=$?
+node -p 2>/dev/null
+node_p_rc=$?
+echo "$p_rc|$p_out|$py_flags_rc|$py_flags|$py_missing_rc|$node_e_rc|$node_p_rc"
+"#
+                .to_string(),
+                runtime: ExecRuntime::Bash,
+                ..SessionExecRequest::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(bash_check.exit_code, 0, "stderr: {}", bash_check.stderr);
+    assert_eq!(bash_check.stdout.trim(), "0|2|0|flags-ok|2|2|2");
+}

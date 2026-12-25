@@ -3,8 +3,12 @@
 schema_version = 1
 id = "typst"
 name = "@nanocell/toolbox-typst"
-version = "0.3.0"
+version = "0.3.1"
 abi = "wasip3"
+title = "Typst Typesetting Engine"
+title_zh = "Typst 专业排版引擎"
+description = "Pure-Rust Typst 0.15 typesetting compiler for generating publication-grade PDF and SVG documents with bundled fonts and custom VFS font paths."
+description_zh = "纯 Rust Typst 0.15 排版编译器，内置字体并支持自定义 VFS 字体路径，可将 .typ 源码编译为出版级 PDF 与 SVG 文档。"
 
 [presets]
 all = ["typst"]

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -10,7 +10,7 @@ use crate::in_process::CancelToken;
 
 use super::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_NAMESPACE,
-    PRESET_PTC_NAMESPACE, PtcToolSpec, PtcUsageSnapshot, PtcUsageTracker,
+    PRESET_PTC_NAMESPACE, PtcRenderedCatalog, PtcToolSpec, PtcUsageSnapshot, PtcUsageTracker,
 };
 
 /// Binary-safe return payload from a PTC tool invocation.
@@ -104,13 +104,35 @@ impl PtcToolResponse {
 pub type PtcToolFuture = Pin<Box<dyn Future<Output = Option<PtcToolResponse>> + Send>>;
 pub type PtcToolHandler = Arc<dyn Fn(PtcToolRequest) -> PtcToolFuture + Send + Sync>;
 
+#[inline]
+fn matches_qualified(ns: &str, name: &str, sep: &str, target: &str) -> bool {
+    target.len() == ns.len() + sep.len() + name.len()
+        && target.starts_with(ns)
+        && target[ns.len()..].starts_with(sep)
+        && target.ends_with(name)
+}
+
+#[inline]
+fn matches_dispatch_name(spec: &PtcToolSpec, target: &str) -> bool {
+    match spec
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some(PRESET_PTC_NAMESPACE) | Some(DEFAULT_PTC_NAMESPACE) => spec.name == target,
+        Some(ns) => matches_qualified(ns, &spec.name, ".", target),
+    }
+}
+
 /// Resolve a requested tool key (e.g. `"github.search"`, `"github__search"`,
 /// `"preset.search_docs"`, `"default.echo"`, or flat `"echo"`) against a slice of [`PtcToolSpec`]s.
 pub fn resolve_ptc_spec<'a>(specs: &'a [PtcToolSpec], requested: &str) -> Option<&'a PtcToolSpec> {
+    let has_dunder = requested.contains("__");
     if let Some(exact) = specs.iter().find(|s| {
-        s.catalog_key() == requested
-            || s.dispatch_name() == requested
-            || s.schema_name() == requested
+        matches_qualified(s.effective_namespace(), &s.name, ".", requested)
+            || matches_dispatch_name(s, requested)
+            || (has_dunder && s.schema_name() == requested)
     }) {
         return Some(exact);
     }
@@ -148,9 +170,81 @@ pub fn resolve_ptc_spec<'a>(specs: &'a [PtcToolSpec], requested: &str) -> Option
     None
 }
 
+/// Build an O(1) lookup index matching the exact precedence rules of [`resolve_ptc_spec`].
+pub(crate) fn build_ptc_lookup_index(specs: &[PtcToolSpec]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(specs.len() * 4);
+    // 1. Exact qualified (`ns.tool`), dispatch name, and schema name (`ns__tool`) — spec order wins.
+    for (idx, s) in specs.iter().enumerate() {
+        index.entry(s.catalog_key()).or_insert(idx);
+        index.entry(s.dispatch_name()).or_insert(idx);
+        index.entry(s.schema_name()).or_insert(idx);
+    }
+    // 2. Dunder fallback (`ns__tool` or `sanitized_ns__tool`).
+    for (idx, s) in specs.iter().enumerate() {
+        let eff = s.effective_namespace();
+        let alias = sanitize_identifier_alias(eff);
+        if alias != eff {
+            index
+                .entry(format!("{alias}__{}", s.name))
+                .or_insert(idx);
+        }
+    }
+    // 3. Flat lookup for `preset` first, then `default`.
+    for (idx, s) in specs.iter().enumerate() {
+        if s.effective_namespace() == PRESET_PTC_NAMESPACE {
+            index.entry(s.name.clone()).or_insert(idx);
+        }
+    }
+    for (idx, s) in specs.iter().enumerate() {
+        if s.effective_namespace() == DEFAULT_PTC_NAMESPACE {
+            index.entry(s.name.clone()).or_insert(idx);
+        }
+    }
+    // 4. Sanitized dotted alias (`brave_search.search` -> `brave-search.search`).
+    for (idx, s) in specs.iter().enumerate() {
+        let eff = s.effective_namespace();
+        let alias = sanitize_identifier_alias(eff);
+        if alias != eff {
+            index.entry(format!("{alias}.{}", s.name)).or_insert(idx);
+        }
+    }
+    index
+}
+
+#[derive(Default)]
+struct PtcSpecTable {
+    specs: Vec<PtcToolSpec>,
+    by_catalog_key: HashMap<String, usize>,
+    lookup_index: HashMap<String, usize>,
+}
+
+impl PtcSpecTable {
+    fn rebuild_indices(&mut self) {
+        self.by_catalog_key.clear();
+        self.by_catalog_key.reserve(self.specs.len());
+        for (idx, s) in self.specs.iter().enumerate() {
+            self.by_catalog_key.insert(s.catalog_key(), idx);
+        }
+        self.lookup_index = build_ptc_lookup_index(&self.specs);
+    }
+
+    #[inline]
+    fn resolve(&self, requested: &str) -> Option<&PtcToolSpec> {
+        self.lookup_index
+            .get(requested)
+            .and_then(|&idx| self.specs.get(idx))
+    }
+
+    #[inline]
+    fn resolve_index(&self, requested: &str) -> Option<usize> {
+        self.lookup_index.get(requested).copied()
+    }
+}
+
 /// Registry storing PTC tool specifications, live usage tracker, dispatch handler, and concurrency limiter.
 pub struct PtcRegistry {
-    specs: RwLock<Vec<PtcToolSpec>>,
+    specs: RwLock<PtcSpecTable>,
+    catalog_cache: RwLock<Option<(String, Arc<PtcRenderedCatalog>)>>,
     usage: Arc<PtcUsageTracker>,
     handler: RwLock<Option<PtcToolHandler>>,
     semaphore: Arc<Semaphore>,
@@ -177,12 +271,44 @@ impl PtcRegistry {
 
     pub fn with_limits(max_concurrent: usize, default_max_binary_input_bytes: usize) -> Self {
         Self {
-            specs: RwLock::new(Vec::new()),
+            specs: RwLock::new(PtcSpecTable::default()),
+            catalog_cache: RwLock::new(None),
             usage: Arc::new(PtcUsageTracker::new()),
             handler: RwLock::new(None),
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             default_max_binary_input_bytes,
         }
+    }
+
+    fn invalidate_catalog_cache(&self) {
+        if let Ok(mut guard) = self.catalog_cache.write() {
+            *guard = None;
+        }
+    }
+
+    /// Borrow registered specs without cloning all tool schemas.
+    pub fn with_specs<R>(&self, f: impl FnOnce(&[PtcToolSpec]) -> R) -> R {
+        match self.specs.read() {
+            Ok(guard) => f(&guard.specs),
+            Err(poisoned) => f(&poisoned.into_inner().specs),
+        }
+    }
+
+    /// Return a cached [`PtcRenderedCatalog`] for `display_tools_dir`, rebuilding only when
+    /// registered specs change or a different `display_tools_dir` is requested.
+    pub fn rendered_catalog(&self, display_tools_dir: &str) -> Arc<PtcRenderedCatalog> {
+        let dir_key = display_tools_dir.trim_end_matches('/');
+        if let Ok(guard) = self.catalog_cache.read()
+            && let Some((cached_dir, cat)) = guard.as_ref()
+            && cached_dir == dir_key
+        {
+            return Arc::clone(cat);
+        }
+        let built = self.with_specs(|specs| Arc::new(PtcRenderedCatalog::build(specs, display_tools_dir)));
+        if let Ok(mut guard) = self.catalog_cache.write() {
+            *guard = Some((dir_key.to_string(), Arc::clone(&built)));
+        }
+        built
     }
 
     pub fn usage_tracker(&self) -> Arc<PtcUsageTracker> {
@@ -195,7 +321,7 @@ impl PtcRegistry {
 
     pub fn record_tool_call(&self, requested_tool: &str) {
         let key_opt = self.specs.read().ok().and_then(|g| {
-            resolve_ptc_spec(&g, requested_tool)
+            g.resolve(requested_tool)
                 .filter(|s| !s.preset)
                 .map(PtcToolSpec::catalog_key)
         });
@@ -209,35 +335,47 @@ impl PtcRegistry {
         if let Ok(mut guard) = self.specs.write() {
             for spec in new_specs {
                 let key = spec.catalog_key();
-                if let Some(existing) = guard.iter_mut().find(|s| s.catalog_key() == key) {
-                    *existing = spec;
+                if let Some(&idx) = guard.by_catalog_key.get(&key) {
+                    guard.specs[idx] = spec;
                 } else {
-                    guard.push(spec);
+                    let idx = guard.specs.len();
+                    guard.specs.push(spec);
+                    guard.by_catalog_key.insert(key, idx);
                 }
             }
+            guard.lookup_index = build_ptc_lookup_index(&guard.specs);
         }
+        self.invalidate_catalog_cache();
     }
 
     /// Atomically replace the entire registered PTC tool table (pass an empty `Vec` to clear).
     pub fn replace_specs(&self, new_specs: Vec<PtcToolSpec>) {
-        let mut deduped: Vec<PtcToolSpec> = Vec::with_capacity(new_specs.len());
+        let mut table = PtcSpecTable {
+            specs: Vec::with_capacity(new_specs.len()),
+            by_catalog_key: HashMap::with_capacity(new_specs.len()),
+            lookup_index: HashMap::new(),
+        };
         for spec in new_specs {
             let key = spec.catalog_key();
-            if let Some(existing) = deduped.iter_mut().find(|s| s.catalog_key() == key) {
-                *existing = spec;
+            if let Some(&idx) = table.by_catalog_key.get(&key) {
+                table.specs[idx] = spec;
             } else {
-                deduped.push(spec);
+                let idx = table.specs.len();
+                table.specs.push(spec);
+                table.by_catalog_key.insert(key, idx);
             }
         }
+        table.lookup_index = build_ptc_lookup_index(&table.specs);
         if let Ok(mut guard) = self.specs.write() {
-            *guard = deduped;
+            *guard = table;
         }
+        self.invalidate_catalog_cache();
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
         self.specs
             .read()
-            .map(|g| resolve_ptc_spec(&g, name).is_some())
+            .map(|g| g.resolve(name).is_some())
             .unwrap_or(false)
     }
 
@@ -245,20 +383,59 @@ impl PtcRegistry {
         self.specs
             .read()
             .ok()
-            .and_then(|g| resolve_ptc_spec(&g, name).cloned())
+            .and_then(|g| g.resolve(name).cloned())
     }
 
     /// Remove a single PTC tool by name or qualified identifier, returning its `catalog_key`.
     pub fn remove_tool(&self, name_or_qualified: &str) -> Option<String> {
-        let mut guard = self.specs.write().ok()?;
-        let key = resolve_ptc_spec(&guard, name_or_qualified)?.catalog_key();
-        let before = guard.len();
-        guard.retain(|s| s.catalog_key() != key);
-        if guard.len() < before {
+        let removed = {
+            let mut guard = self.specs.write().ok()?;
+            let idx = guard.resolve_index(name_or_qualified)?;
+            let key = guard.specs.remove(idx).catalog_key();
+            guard.rebuild_indices();
             Some(key)
-        } else {
-            None
+        };
+        if removed.is_some() {
+            self.invalidate_catalog_cache();
         }
+        removed
+    }
+
+    /// Remove a batch of PTC tools by name or qualified identifier in O(K + N) time.
+    pub fn remove_tools(&self, names: &[String]) -> Vec<String> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let removed = {
+            let Ok(mut guard) = self.specs.write() else {
+                return Vec::new();
+            };
+            let mut to_remove: HashSet<usize> = HashSet::with_capacity(names.len());
+            for name in names {
+                if let Some(idx) = guard.resolve_index(name) {
+                    to_remove.insert(idx);
+                }
+            }
+            if to_remove.is_empty() {
+                return Vec::new();
+            }
+            let mut removed = Vec::with_capacity(to_remove.len());
+            let mut idx = 0usize;
+            guard.specs.retain(|s| {
+                let keep = !to_remove.contains(&idx);
+                if !keep {
+                    removed.push(s.catalog_key());
+                }
+                idx += 1;
+                keep
+            });
+            guard.rebuild_indices();
+            removed
+        };
+        if !removed.is_empty() {
+            self.invalidate_catalog_cache();
+        }
+        removed
     }
 
     /// Remove all registered PTC tools belonging to `namespace` (or its sanitized alias).
@@ -268,40 +445,57 @@ impl PtcRegistry {
         if target.is_empty() {
             return Vec::new();
         }
-        let Ok(mut guard) = self.specs.write() else {
-            return Vec::new();
-        };
-        let mut removed = Vec::new();
-        guard.retain(|s| {
-            let eff = s.effective_namespace();
-            let matches = eff == target || sanitize_identifier_alias(eff) == target;
-            if matches {
-                removed.push(s.catalog_key());
-                false
-            } else {
-                true
+        let removed = {
+            let Ok(mut guard) = self.specs.write() else {
+                return Vec::new();
+            };
+            let mut removed = Vec::new();
+            guard.specs.retain(|s| {
+                let eff = s.effective_namespace();
+                let matches = eff == target || sanitize_identifier_alias(eff) == target;
+                if matches {
+                    removed.push(s.catalog_key());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed.is_empty() {
+                guard.rebuild_indices();
             }
-        });
+            removed
+        };
+        if !removed.is_empty() {
+            self.invalidate_catalog_cache();
+        }
         removed
     }
 
     /// Clear all registered PTC tool specifications. Returns `true` if any were removed.
     pub fn clear_specs(&self) -> bool {
-        let Ok(mut guard) = self.specs.write() else {
-            return false;
+        let cleared = {
+            let Ok(mut guard) = self.specs.write() else {
+                return false;
+            };
+            if guard.specs.is_empty() {
+                return false;
+            }
+            guard.specs.clear();
+            guard.by_catalog_key.clear();
+            guard.lookup_index.clear();
+            true
         };
-        if guard.is_empty() {
-            return false;
+        if cleared {
+            self.invalidate_catalog_cache();
         }
-        guard.clear();
-        true
+        cleared
     }
 
     /// List registered tool dispatch identifiers (`"<namespace>.<name>"` or flat `"<name>"`).
     pub fn list_dispatch_names(&self) -> Vec<String> {
         self.specs
             .read()
-            .map(|g| g.iter().map(PtcToolSpec::dispatch_name).collect())
+            .map(|g| g.specs.iter().map(PtcToolSpec::dispatch_name).collect())
             .unwrap_or_default()
     }
 
@@ -312,7 +506,7 @@ impl PtcRegistry {
         };
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for s in guard.iter() {
+        for s in guard.specs.iter() {
             let eff = s.effective_namespace();
             if seen.insert(eff.to_string()) {
                 out.push(eff.to_string());
@@ -328,8 +522,9 @@ impl PtcRegistry {
             return Vec::new();
         };
         match filter {
-            None => guard.clone(),
+            None => guard.specs.clone(),
             Some(ns) => guard
+                .specs
                 .iter()
                 .filter(|s| {
                     let eff = s.effective_namespace();
@@ -351,18 +546,18 @@ impl PtcRegistry {
     pub fn list_specs(&self) -> Vec<PtcToolSpec> {
         self.specs
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.specs.clone())
             .unwrap_or_default()
     }
 
-    /// Search registered PTC tools using BM25 over `<namespace>__<name>`, descriptions, and params.
+    /// Search registered PTC tools using cached BM25 over `<namespace>__<name>`, descriptions, and params.
     pub fn search_tools(
         &self,
         query: &str,
         opts: &super::PtcSearchOptions,
     ) -> Vec<super::PtcSearchMatch> {
-        let specs = self.list_specs();
-        super::search_ptc_tools(&specs, query, opts)
+        let catalog = self.rendered_catalog("~/nanocell/tools");
+        catalog.search_with_total(query, opts).0
     }
 
     /// Render BM25 search hits in Agent-Native (`"agent"`), QuickJS (`"ts"`), or Monty (`"py"`) format.
@@ -372,8 +567,8 @@ impl PtcRegistry {
         opts: &super::PtcSearchOptions,
         format: &str,
     ) -> String {
-        let specs = self.list_specs();
-        super::render_ptc_search_results(&specs, None, query, opts, format)
+        let catalog = self.rendered_catalog("~/nanocell/tools");
+        super::render_ptc_search_results(&catalog.specs, Some(&catalog), query, opts, format)
     }
 
     /// Export all (or namespace-filtered) registered PTC tool schemas for Claude Code `defer_loading`.
@@ -381,8 +576,7 @@ impl PtcRegistry {
         &self,
         opts: &super::PtcSchemaExportOptions,
     ) -> Vec<super::PtcToolSchemaEntry> {
-        let specs = self.list_specs();
-        super::export_ptc_tool_schemas(&specs, opts)
+        self.with_specs(|specs| super::export_ptc_tool_schemas(specs, opts))
     }
 
     pub fn set_handler(&self, handler: Option<PtcToolHandler>) {
@@ -402,15 +596,12 @@ impl PtcRegistry {
             .specs
             .read()
             .ok()
-            .and_then(|g| resolve_ptc_spec(&g, &req.tool).cloned())?;
+            .and_then(|g| g.resolve(&req.tool).cloned())?;
 
-        // Normalize request fields for the host callback and record call stats for non-preset tools.
+        // Normalize request fields for the host callback.
         req.tool = spec.dispatch_name();
         req.namespace = spec.effective_namespace().to_string();
         req.name = spec.name.clone();
-        if !spec.preset {
-            self.usage.record_call(&spec.catalog_key());
-        }
 
         if let Some(bin) = req.binary_input.as_ref()
             && !bin.is_empty()
@@ -461,6 +652,9 @@ impl PtcRegistry {
                 "PTC tool '{}' cancelled while queued",
                 req.tool
             )));
+        }
+        if !spec.preset {
+            self.usage.record_call(&spec.catalog_key());
         }
         let tool_name = req.tool.clone();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();

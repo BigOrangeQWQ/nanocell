@@ -11,7 +11,7 @@
 //! 6. Verifying outputs (rejecting symlinks, enforcing file count & size quotas) and
 //!    atomically committing outputs back into VFS via snapshot rollback protection.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -410,6 +410,7 @@ impl StagedToolRegistry {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(_)) => {
                     tool_cancel.cancel();
+                    drop_temp_dir_blocking(temp_dir);
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' handler terminated unexpectedly",
                         spec.name
@@ -418,6 +419,7 @@ impl StagedToolRegistry {
                 Err(_) => {
                     // Signal cancellation immediately so the host callback can kill child processes.
                     tool_cancel.cancel();
+                    drop_temp_dir_blocking(temp_dir);
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' timed out after {} ms",
                         spec.name, spec.limits.timeout_ms
@@ -429,6 +431,7 @@ impl StagedToolRegistry {
                 Ok(resp) => resp,
                 Err(_) => {
                     tool_cancel.cancel();
+                    drop_temp_dir_blocking(temp_dir);
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' handler terminated unexpectedly",
                         spec.name
@@ -553,6 +556,12 @@ impl Drop for RetryingTempDir {
     }
 }
 
+/// Offload `Arc<RetryingTempDir>` drop onto Tokio's blocking pool so async worker threads
+/// never block on `remove_dir_all` + retry sleeps if this was the last strong reference.
+fn drop_temp_dir_blocking(temp_dir: Arc<RetryingTempDir>) {
+    tokio::task::spawn_blocking(move || drop(temp_dir));
+}
+
 struct PreparedStaging {
     temp_dir: RetryingTempDir,
     invocation: StagedInvocation,
@@ -586,6 +595,8 @@ fn prepare_staging(
     let mut input_mappings = BTreeMap::new();
     let mut output_mappings = BTreeMap::new();
     let mut output_specs: Vec<(StagedPathRole, String, PathBuf)> = Vec::new();
+    let mut exported_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut exported_dirs: HashMap<String, PathBuf> = HashMap::new();
     let mut total_input_bytes = 0u64;
     let mut counter = 0usize;
 
@@ -613,17 +624,23 @@ fn prepare_staging(
                     .as_str()
                     .ok_or_else(|| format!("field '{}' must be a VFS file path string", pf.field))?;
                 let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
-                let staged_file = export_vfs_file(
-                    vfs,
-                    &vfs_path,
-                    &staging_path,
-                    counter,
-                    spec.limits.max_input_file_bytes,
-                    spec.limits.max_total_input_bytes,
-                    &mut total_input_bytes,
-                )?;
-                counter += 1;
-                input_mappings.insert(vfs_path, staged_file.clone());
+                let staged_file = if let Some(existing) = exported_files.get(&vfs_path) {
+                    existing.clone()
+                } else {
+                    let f = export_vfs_file(
+                        vfs,
+                        &vfs_path,
+                        &staging_path,
+                        counter,
+                        spec.limits.max_input_file_bytes,
+                        spec.limits.max_total_input_bytes,
+                        &mut total_input_bytes,
+                    )?;
+                    counter += 1;
+                    exported_files.insert(vfs_path.clone(), f.clone());
+                    input_mappings.insert(vfs_path, f.clone());
+                    f
+                };
                 let _ = set_json_path(
                     &mut staged_args,
                     &pf.field,
@@ -635,17 +652,23 @@ fn prepare_staging(
                     format!("field '{}' must be a VFS directory path string", pf.field)
                 })?;
                 let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
-                let staged_dir = export_vfs_dir(
-                    vfs,
-                    &vfs_path,
-                    &staging_path,
-                    counter,
-                    spec.limits.max_input_file_bytes,
-                    spec.limits.max_total_input_bytes,
-                    &mut total_input_bytes,
-                )?;
-                counter += 1;
-                input_mappings.insert(vfs_path, staged_dir.clone());
+                let staged_dir = if let Some(existing) = exported_dirs.get(&vfs_path) {
+                    existing.clone()
+                } else {
+                    let d = export_vfs_dir(
+                        vfs,
+                        &vfs_path,
+                        &staging_path,
+                        counter,
+                        spec.limits.max_input_file_bytes,
+                        spec.limits.max_total_input_bytes,
+                        &mut total_input_bytes,
+                    )?;
+                    counter += 1;
+                    exported_dirs.insert(vfs_path.clone(), d.clone());
+                    input_mappings.insert(vfs_path, d.clone());
+                    d
+                };
                 let _ = set_json_path(
                     &mut staged_args,
                     &pf.field,
@@ -662,17 +685,23 @@ fn prepare_staging(
                         format!("every element of '{}' must be a VFS file path string", pf.field)
                     })?;
                     let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
-                    let staged_file = export_vfs_file(
-                        vfs,
-                        &vfs_path,
-                        &staging_path,
-                        counter,
-                        spec.limits.max_input_file_bytes,
-                        spec.limits.max_total_input_bytes,
-                        &mut total_input_bytes,
-                    )?;
-                    counter += 1;
-                    input_mappings.insert(vfs_path, staged_file.clone());
+                    let staged_file = if let Some(existing) = exported_files.get(&vfs_path) {
+                        existing.clone()
+                    } else {
+                        let f = export_vfs_file(
+                            vfs,
+                            &vfs_path,
+                            &staging_path,
+                            counter,
+                            spec.limits.max_input_file_bytes,
+                            spec.limits.max_total_input_bytes,
+                            &mut total_input_bytes,
+                        )?;
+                        counter += 1;
+                        exported_files.insert(vfs_path.clone(), f.clone());
+                        input_mappings.insert(vfs_path, f.clone());
+                        f
+                    };
                     rewritten.push(Value::String(staged_file.to_string_lossy().into_owned()));
                 }
                 let _ = set_json_path(&mut staged_args, &pf.field, Value::Array(rewritten));
@@ -823,15 +852,23 @@ fn sanitize_filename(vfs_path: &str, fallback: &str) -> String {
     }
 }
 
-fn allocate_unique_name(base: String, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_ascii_lowercase()) {
+fn allocate_unique_name(
+    base: String,
+    used: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, usize>,
+) -> String {
+    let base_lower = base.to_ascii_lowercase();
+    if used.insert(base_lower.clone()) {
         return base;
     }
     let (stem, ext) = match base.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, Some(e)),
         _ => (base.as_str(), None),
     };
-    for idx in 1usize.. {
+    let counter = next_suffix.entry(base_lower).or_insert(1);
+    loop {
+        let idx = *counter;
+        *counter += 1;
         let candidate = match ext {
             Some(e) => format!("{stem}_{idx}.{e}"),
             None => format!("{stem}_{idx}"),
@@ -840,18 +877,16 @@ fn allocate_unique_name(base: String, used: &mut HashSet<String>) -> String {
             return candidate;
         }
     }
-    unreachable!()
 }
 
-fn export_vfs_file(
+fn export_single_vfs_file_to_path(
     vfs: &SharedVfs,
     vfs_path: &str,
-    staging_dir: &Path,
-    idx: usize,
+    dest_path: &Path,
     max_file_bytes: u64,
     max_total_bytes: u64,
     running_total: &mut u64,
-) -> Result<PathBuf, String> {
+) -> Result<(), String> {
     let bytes = {
         let mut guard = vfs
             .lock()
@@ -887,10 +922,29 @@ fn export_vfs_file(
         ));
     }
 
+    std::fs::write(dest_path, &bytes)
+        .map_err(|e| format!("failed to stage input '{vfs_path}': {e}"))
+}
+
+fn export_vfs_file(
+    vfs: &SharedVfs,
+    vfs_path: &str,
+    staging_dir: &Path,
+    idx: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    running_total: &mut u64,
+) -> Result<PathBuf, String> {
     let safe_name = sanitize_filename(vfs_path, "input.bin");
     let dest = staging_dir.join(format!("in_{idx}_{safe_name}"));
-    std::fs::write(&dest, &bytes)
-        .map_err(|e| format!("failed to stage input '{vfs_path}': {e}"))?;
+    export_single_vfs_file_to_path(
+        vfs,
+        vfs_path,
+        &dest,
+        max_file_bytes,
+        max_total_bytes,
+        running_total,
+    )?;
     Ok(dest)
 }
 
@@ -926,6 +980,7 @@ fn export_vfs_dir(
                 .map_err(|e| format!("cannot list VFS input directory '{cur_vfs}': {e}"))?
         };
         let mut used_names = HashSet::with_capacity(entries.len());
+        let mut next_suffix = HashMap::new();
 
         for entry in entries {
             let child_vfs = if cur_vfs == "/" {
@@ -933,8 +988,11 @@ fn export_vfs_dir(
             } else {
                 format!("{cur_vfs}/{}", entry.name)
             };
-            let safe_name =
-                allocate_unique_name(sanitize_filename(&entry.name, "entry"), &mut used_names);
+            let safe_name = allocate_unique_name(
+                sanitize_filename(&entry.name, "entry"),
+                &mut used_names,
+                &mut next_suffix,
+            );
             let child_host = cur_host.join(&safe_name);
             match entry.file_type {
                 nanocell_vfs::FileType::Dir => {
@@ -955,41 +1013,14 @@ fn export_vfs_dir(
                             "staged input directory '{vfs_dir}' exceeds max file limit ({MAX_INPUT_FILES})"
                         ));
                     }
-                    let bytes = {
-                        let mut guard = vfs
-                            .lock()
-                            .map_err(|_| "VFS mutex poisoned while staging input dir".to_string())?;
-                        let st = guard
-                            .stat(&child_vfs)
-                            .map_err(|e| format!("cannot stat VFS input '{child_vfs}': {e}"))?;
-                        if st.size > max_file_bytes {
-                            return Err(format!(
-                                "VFS input '{child_vfs}' ({} bytes) exceeds max input file limit ({max_file_bytes} bytes)",
-                                st.size
-                            ));
-                        }
-                        if running_total.saturating_add(st.size) > max_total_bytes {
-                            return Err(format!(
-                                "total staged input size exceeds limit ({max_total_bytes} bytes)"
-                            ));
-                        }
-                        guard
-                            .read_file(&child_vfs)
-                            .map_err(|e| format!("failed to read VFS input '{child_vfs}': {e}"))?
-                    };
-                    if (bytes.len() as u64) > max_file_bytes {
-                        return Err(format!(
-                            "VFS input '{child_vfs}' exceeds max input file limit ({max_file_bytes} bytes)"
-                        ));
-                    }
-                    *running_total = running_total.saturating_add(bytes.len() as u64);
-                    if *running_total > max_total_bytes {
-                        return Err(format!(
-                            "total staged input size exceeds limit ({max_total_bytes} bytes)"
-                        ));
-                    }
-                    std::fs::write(&child_host, &bytes)
-                        .map_err(|e| format!("failed to write staged input '{child_vfs}': {e}"))?;
+                    export_single_vfs_file_to_path(
+                        vfs,
+                        &child_vfs,
+                        &child_host,
+                        max_file_bytes,
+                        max_total_bytes,
+                        running_total,
+                    )?;
                 }
                 nanocell_vfs::FileType::Symlink => {
                     return Err(format!(
@@ -1547,5 +1578,85 @@ mod tests {
         assert!(!stale.exists(), "stale nanocell-stage-* subdir must be removed");
         assert!(keep_dir.join("keep.txt").exists(), "unrelated dir must be untouched");
         assert!(keep_file.exists(), "regular file must be untouched");
+    }
+
+    #[tokio::test]
+    async fn staged_tool_deduplicates_repeated_input_paths_across_fields_and_arrays() {
+        let vfs: SharedVfs = Arc::new(std::sync::Mutex::new(Box::new(nanocell_vfs::MemoryVfs::new())));
+        {
+            let mut g = vfs.lock().unwrap();
+            g.write_file(
+                "/work/shared.bin",
+                &[b'A'; 600],
+                WriteFileOptions {
+                    recursive: true,
+                    mode: None,
+                },
+            )
+            .unwrap();
+        }
+        let registry = StagedToolRegistry::new(None);
+        registry.upsert_specs(vec![StagedToolSpec {
+            name: "dup_inputs".to_string(),
+            namespace: Some("media".to_string()),
+            description: "Test input dedup".to_string(),
+            parameters_schema: serde_json::json!({ "type": "object" }),
+            path_fields: vec![
+                StagedPathField {
+                    field: "primary".to_string(),
+                    role: StagedPathRole::InputFile,
+                    required: true,
+                },
+                StagedPathField {
+                    field: "list".to_string(),
+                    role: StagedPathRole::InputFileArray,
+                    required: true,
+                },
+            ],
+            // Total input limit is 1000 bytes; exporting the 600-byte file twice would exceed it!
+            limits: StagingLimits {
+                max_input_file_bytes: 1000,
+                max_total_input_bytes: 1000,
+                ..StagingLimits::default()
+            },
+        }]);
+        registry.set_handler(Some(Arc::new(|inv| {
+            Box::pin(async move {
+                let p = inv.staged_args["primary"].as_str().unwrap().to_string();
+                let arr: Vec<String> = inv.staged_args["list"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                PtcToolResponse::ok_json(serde_json::json!({
+                    "primary": p,
+                    "list": arr,
+                    "mapping_count": inv.input_mappings.len(),
+                }))
+            })
+        })));
+
+        let resp = registry
+            .try_execute(
+                &vfs,
+                "dup_inputs",
+                serde_json::json!({
+                    "primary": "/work/shared.bin",
+                    "list": ["/work/shared.bin", "shared.bin"],
+                }),
+                "/work",
+            )
+            .await
+            .unwrap();
+        assert!(resp.ok, "duplicate VFS paths must not double-count quota: {:?}", resp.error);
+        let PtcPayload::Json(val) = resp.payload else {
+            panic!("expected JSON payload");
+        };
+        let p = val["primary"].as_str().unwrap();
+        let arr = val["list"].as_array().unwrap();
+        assert_eq!(arr[0].as_str().unwrap(), p);
+        assert_eq!(arr[1].as_str().unwrap(), p);
+        assert_eq!(val["mapping_count"], 1);
     }
 }

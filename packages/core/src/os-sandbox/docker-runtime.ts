@@ -410,7 +410,11 @@ export class DockerRuntime implements OsSandboxRuntimeLike {
     this.bridge?.syncShims();
 
     const commandArgv: readonly string[] =
-      typeof commandOrArgv === 'string' ? ['/bin/sh', '-c', commandOrArgv] : commandOrArgv;
+      typeof commandOrArgv === 'string'
+        ? opts.args && opts.args.length > 0
+          ? ['/bin/sh', '-c', commandOrArgv, 'sh', ...opts.args]
+          : ['/bin/sh', '-c', commandOrArgv]
+        : commandOrArgv;
 
     const basePath =
       opts.env?.PATH ?? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';

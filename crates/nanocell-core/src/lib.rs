@@ -35,10 +35,12 @@ pub use in_process::{
 pub use monty::{
     DEFAULT_MONTY_MAX_OUTPUT_BYTES, DEFAULT_MONTY_MAX_RECURSION_DEPTH,
     DEFAULT_MONTY_MEMORY_LIMIT_BYTES, MontyExecOptions, MontyExecResult, exec_monty,
+    exec_monty_with_catalog,
 };
 pub use py_subprocess::{
-    DEFAULT_MAX_SUBPROCESS_DEPTH, SubprocessFuture, SubprocessHandler, SubprocessRequest,
-    SubprocessResponse, make_engine_subprocess_handler,
+    DEFAULT_MAX_SUBPROCESS_DEPTH, EngineSubprocessContext, SubprocessFuture, SubprocessHandler,
+    SubprocessRequest, SubprocessResponse, make_engine_subprocess_handler,
+    make_engine_subprocess_handler_with_context,
 };
 pub use mount::{HostMountMode, MountInfo, MountSpec, OverlayCommitOptions, SessionMounts};
 pub use nanocell_engine::{
@@ -77,6 +79,7 @@ pub use ptc::{
 pub use quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,
     DEFAULT_QUICKJS_MEMORY_LIMIT_BYTES, QuickJsExecOptions, QuickJsExecResult, exec_quickjs,
+    exec_quickjs_with_catalog,
 };
 pub use session::{
     CombinedAbortHandle, ExecRuntime, FsPolicyConfig, NanocellRuntime, NanocellSession,
@@ -85,8 +88,10 @@ pub use session::{
     SessionExecResult, SessionMontyOptions, SessionQuickJsOptions, VfsBackend, decode_base64,
 };
 pub use shell_bridge::{
-    PYTHON_BRIDGE_COMMANDS, QUICKJS_BRIDGE_COMMANDS, ShellBridgeConfig,
-    build_shell_interpreter_overrides, create_monty_native_command, create_quickjs_native_command,
+    PYTHON_BRIDGE_COMMANDS, QUICKJS_BRIDGE_COMMANDS, ShellBridgeConfig, ShellBridgeExtra,
+    build_shell_interpreter_overrides, build_shell_interpreter_overrides_with_extra,
+    create_monty_native_command, create_monty_native_command_with_extra,
+    create_quickjs_native_command, create_quickjs_native_command_with_extra,
     register_shell_interpreters,
 };
 pub use staging::{

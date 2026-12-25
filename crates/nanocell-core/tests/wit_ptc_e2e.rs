@@ -255,3 +255,52 @@ fn wit_ptc_enforces_session_policy_vfs_and_unregister() {
     assert_eq!(removed, 9);
     assert!(session.all_tool_specs().is_empty());
 }
+
+#[test]
+fn wit_ptc_supports_dunder_schema_name_call_and_skips_usage_when_preset() {
+    let rt = make_runtime();
+    let session = rt
+        .create_session(SessionConfig::default())
+        .expect("create session");
+
+    session
+        .register_wasip3_ptc_file(
+            &pdf_wasm_path(),
+            WitPtcRegisterOptions {
+                preset: true,
+                ..Default::default()
+            },
+        )
+        .expect("register preset pdf.wasm WIT PTC tools");
+
+    let res = rt
+        .block_on(session.exec(
+            SessionExecRequest {
+                code: r##"
+                    const r = await ptc.call("pdf__create_pdf_stream", {
+                        markdown: "# Preset Dunder Test",
+                        title: "Dunder",
+                    });
+                    return { ok: r.ok, len: r.binary ? r.binary.length : 0 };
+                "##
+                .to_string(),
+                runtime: ExecRuntime::Ts,
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        ))
+        .expect("exec QuickJS");
+    assert_eq!(res.exit_code, 0, "stderr: {} err: {:?}", res.stderr, res.error);
+    let val: serde_json::Value =
+        serde_json::from_str(res.value_json.as_deref().unwrap()).unwrap();
+    assert_eq!(val["ok"], true);
+    assert!(val["len"].as_u64().unwrap() > 100);
+
+    // Preset WIT tools must NOT be recorded in usage_tracker!
+    let usage = session.ptc_usage_snapshot();
+    assert_eq!(
+        usage.seq, 0,
+        "preset WIT tool must not record usage, got {usage:?}"
+    );
+}

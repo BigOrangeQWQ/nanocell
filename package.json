@@ -1,7 +1,7 @@
 {
   "name": "nanocell",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "packageManager": "pnpm@11.5.1",
   "engines": {
@@ -19,10 +19,13 @@
     "verify:toolbox": "node scripts/package-toolbox.mjs --verify-only",
     "verify:toolbox:all": "node scripts/package-toolbox.mjs --verify-only && pnpm --filter @nanocell/toolbox-office verify:wasm && pnpm --filter @nanocell/toolbox-typst verify:wasm",
     "test": "pnpm -r test",
+    "test:dsh": "pnpm --filter @nanocell/dsh-nanocell test",
     "test:ffi:smoke": "node scripts/test-ffi-smoke.mjs --from-dist",
     "test:napi:smoke": "node scripts/test-napi-smoke.mjs",
     "nanocell": "node packages/core/dist/cli.js",
     "bench": "node scripts/bench.mjs",
+    "bench:memory": "node scripts/bench.mjs --memory-only",
+    "bench:memory:rust": "cargo run --release -p nanocell-core --example mem_bench --",
     "bench:vfs": "pnpm --filter @nanocell/vfs bench",
     "typecheck": "pnpm -r typecheck",
     "version:set": "node scripts/set-version.mjs",

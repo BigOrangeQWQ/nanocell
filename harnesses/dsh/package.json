@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/dsh-nanocell",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "DeepSeek Harness (Cordis) plugin providing a consistent cross-platform Linux Bash environment and sandboxed filesystem powered by Nanocell",
   "keywords": [
@@ -41,6 +41,7 @@
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-ui-tool"
@@ -59,24 +60,27 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@deepseek-ai/dsh-fs-patch": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-timeout": "^0.3.0-rc.1",
-    "@deepseek-ai/schemastery": "~3.20.0",
+    "@deepseek-ai/dsh-fs-patch": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-home-paths": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-timeout": "^0.4.0-alpha.1",
+    "@deepseek-ai/schemastery": "~3.20.2-alpha.3",
     "@nanocell/core": "workspace:*",
-    "@nanocell/harness-runtime": "workspace:*"
+    "@nanocell/harness-runtime": "workspace:*",
+    "yaml": "^2.9.1"
   },
   "optionalDependencies": {
-    "@nanocell/runtime-wasm-os": "workspace:*"
+    "@nanocell/runtime-wasm-os": "workspace:*",
+    "@nanocell/toolbox-office": "workspace:*",
+    "@nanocell/toolbox-typst": "workspace:*"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/dsh-fs": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-ptc-runtime": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-sandbox": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-sandbox-policy": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-shell": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-subprocess": "^0.3.0-rc.1",
+    "@deepseek-ai/cordis": "~4.2.2-alpha.3",
+    "@deepseek-ai/dsh-fs": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-ptc-runtime": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-sandbox": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-sandbox-policy": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-shell": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-subprocess": "^0.4.0-alpha.1",
     "react": "^19.0.0"
   },
   "peerDependenciesMeta": {
@@ -91,21 +95,23 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/dsh-brand": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-error": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-fs": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-ptc-runtime": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-sandbox": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-sandbox-policy": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-session": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-shell": "^0.3.0-rc.1",
-    "@deepseek-ai/dsh-subprocess": "^0.3.0-rc.1",
+    "@deepseek-ai/cordis": "~4.2.2-alpha.3",
+    "@deepseek-ai/dsh-brand": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-error": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-fs": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-ptc-runtime": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-sandbox": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-sandbox-policy": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-session": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-shell": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-subprocess": "^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-tools": "^0.4.0-alpha.1",
     "@types/react": "^19.0.0",
     "esbuild": "^0.28.2",
     "react": "^19.0.0"
   },
   "engines": {
+    "dsh": "^0.4.0-alpha.1",
     "node": ">=22.18.0"
   },
   "license": "MIT",

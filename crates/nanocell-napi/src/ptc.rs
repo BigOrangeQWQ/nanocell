@@ -5,12 +5,15 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use nanocell_core::{
     DEFAULT_MAX_CONCURRENT_PTC, DEFAULT_MAX_PTC_BINARY_INPUT_BYTES, DEFAULT_PTC_SEARCH_LIMIT,
-    PtcRegistry, PtcRenderedCatalog, PtcSchemaExportOptions, PtcSearchOptions, PtcUsageSnapshot,
+    PtcRegistry, PtcSchemaExportOptions, PtcSearchOptions, PtcUsageSnapshot,
     build_search_tool_schema, generate_ptc_tool_files, generate_python_stubs,
     generate_typescript_stubs,
 };
 
-use crate::in_process::{JsPtcToolSpec, core_spec_to_js, js_specs_to_core};
+use crate::in_process::{
+    JsPtcToolSpec, core_spec_to_js, is_python_language, js_specs_to_core,
+    normalize_display_tools_dir, render_catalog_all, render_catalog_namespace,
+};
 
 #[napi(object)]
 #[derive(Clone)]
@@ -152,19 +155,10 @@ impl NativePtcRegistry {
         display_tools_dir: Option<String>,
         full: Option<bool>,
     ) -> String {
-        let specs = self.inner.list_specs();
-        let dir = display_tools_dir
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("~/nanocell/tools");
-        let catalog = PtcRenderedCatalog::build(&specs, dir);
+        let dir = normalize_display_tools_dir(display_tools_dir.as_deref());
+        let catalog = self.inner.rendered_catalog(dir);
         let usage = self.inner.usage_snapshot();
-        let expand_all = full.unwrap_or(false);
-        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-            catalog.render_py_all_with_mode(&usage, expand_all)
-        } else {
-            catalog.render_ts_all_with_mode(&usage, expand_all)
-        }
+        render_catalog_all(&catalog, &language, &usage, full.unwrap_or(false))
     }
 
     #[napi]
@@ -174,34 +168,26 @@ impl NativePtcRegistry {
         language: String,
         display_tools_dir: Option<String>,
     ) -> String {
-        let specs = self.inner.list_specs();
-        let dir = display_tools_dir
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("~/nanocell/tools");
-        let catalog = PtcRenderedCatalog::build(&specs, dir);
-        let usage = PtcUsageSnapshot::default();
-        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-            catalog.lookup_py_list(Some(&namespace), &usage)
-        } else {
-            catalog.lookup_ts_list(Some(&namespace), &usage)
-        }
+        let dir = normalize_display_tools_dir(display_tools_dir.as_deref());
+        let catalog = self.inner.rendered_catalog(dir);
+        render_catalog_namespace(&catalog, &namespace, &language)
     }
 
     #[napi]
     pub fn generate_stubs(&self, language: String) -> String {
-        let specs = self.inner.list_specs();
-        if language.eq_ignore_ascii_case("py") || language.eq_ignore_ascii_case("python") {
-            generate_python_stubs(&specs)
-        } else {
-            generate_typescript_stubs(&specs)
-        }
+        self.inner.with_specs(|specs| {
+            if is_python_language(&language) {
+                generate_python_stubs(specs)
+            } else {
+                generate_typescript_stubs(specs)
+            }
+        })
     }
 
     #[napi]
     pub fn generate_files(&self) -> HashMap<String, String> {
-        let specs = self.inner.list_specs();
-        generate_ptc_tool_files(&specs).into_iter().collect()
+        self.inner
+            .with_specs(|specs| generate_ptc_tool_files(specs).into_iter().collect())
     }
 
     #[napi]

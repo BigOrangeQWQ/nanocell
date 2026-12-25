@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use lexopt::prelude::*;
+use memchr::memmem;
 use nanocell_vfs::FileType;
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::builtins::{
-    BuiltinErr, BuiltinResult, VfsChunkReader, drain_stdin_once, finish_builtin_result, lexopt_os,
-    lexopt_str, resolve_path, try_read_pipe_source,
+    BuiltinErr, BuiltinResult, VfsChunkReader, finish_builtin_result, lexopt_os, lexopt_str,
+    resolve_path, try_read_pipe_source,
 };
 use super::fs::{glob_match_single as glob_match, join_child_path, read_sorted_dir};
 use crate::pipes::BytePipe;
@@ -273,10 +275,86 @@ fn bre_to_ere(pat: &str) -> String {
     out
 }
 
-fn compile_patterns(opts: &GrepOptions) -> Result<Option<Regex>, BuiltinErr> {
+enum CompiledGrepRegex {
+    /// Fast SIMD path for a single case-sensitive fixed literal without `-w`/`-x`.
+    SingleLiteral {
+        finder: memmem::Finder<'static>,
+        pat_len: usize,
+    },
+    /// Exact full-line match for `-F -x` in O(|line|).
+    FixedExactLines {
+        exact: HashSet<Vec<u8>>,
+        ignore_case: bool,
+    },
+    /// Multi-literal Aho-Corasick for `-F` (bypasses regex's 10 MiB DFA limit).
+    MultiLiteral {
+        ac: AhoCorasick,
+    },
+    /// Multi-literal Aho-Corasick with word-boundary filtering for `-F -w`.
+    MultiLiteralWord {
+        ac: AhoCorasick,
+    },
+    /// Full regex engine fallback for BRE/ERE and non-ASCII `-F -i`.
+    Regex {
+        re: Regex,
+        /// Secondary `-ow` helper matching non-BOL word boundaries at offset `pos == 1`
+        /// where `^` in `re` would otherwise re-match at offset 0.
+        word_non_bol: Option<Regex>,
+    },
+}
+
+fn compile_patterns(opts: &GrepOptions) -> Result<Option<CompiledGrepRegex>, BuiltinErr> {
     if opts.patterns.is_empty() {
         // Empty `-f` pattern file matches nothing.
         return Ok(None);
+    }
+
+    // Fast literal paths for `-F` (fixed strings): SIMD `memmem` or linear-compile `AhoCorasick`.
+    if opts.mode == PatternMode::Fixed {
+        let all_ascii_if_icase = !opts.ignore_case || opts.patterns.iter().all(|p| p.is_ascii());
+        if all_ascii_if_icase {
+            if opts.line_regexp {
+                let exact: HashSet<Vec<u8>> = opts
+                    .patterns
+                    .iter()
+                    .map(|p| {
+                        if opts.ignore_case {
+                            p.as_bytes().to_ascii_lowercase()
+                        } else {
+                            p.as_bytes().to_vec()
+                        }
+                    })
+                    .collect();
+                return Ok(Some(CompiledGrepRegex::FixedExactLines {
+                    exact,
+                    ignore_case: opts.ignore_case,
+                }));
+            }
+            let all_non_empty = opts.patterns.iter().all(|p| !p.is_empty());
+            if all_non_empty {
+                if opts.patterns.len() == 1 && !opts.ignore_case && !opts.word_regexp {
+                    let bytes = opts.patterns[0].as_bytes();
+                    return Ok(Some(CompiledGrepRegex::SingleLiteral {
+                        finder: memmem::Finder::new(bytes).into_owned(),
+                        pat_len: bytes.len(),
+                    }));
+                }
+                if opts.word_regexp {
+                    let ac = AhoCorasickBuilder::new()
+                        .ascii_case_insensitive(opts.ignore_case)
+                        .match_kind(MatchKind::Standard)
+                        .build(&opts.patterns)
+                        .map_err(|e| BuiltinErr::code(2, format!("invalid pattern: {e}")))?;
+                    return Ok(Some(CompiledGrepRegex::MultiLiteralWord { ac }));
+                }
+                let ac = AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(opts.ignore_case)
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&opts.patterns)
+                    .map_err(|e| BuiltinErr::code(2, format!("invalid pattern: {e}")))?;
+                return Ok(Some(CompiledGrepRegex::MultiLiteral { ac }));
+            }
+        }
     }
 
     let mut parts = Vec::with_capacity(opts.patterns.len());
@@ -293,12 +371,34 @@ fn compile_patterns(opts: &GrepOptions) -> Result<Option<Regex>, BuiltinErr> {
     }
 
     let combined = parts.join("|");
-    let re = RegexBuilder::new(&combined)
-        .case_insensitive(opts.ignore_case)
-        .unicode(true)
-        .build()
-        .map_err(|e| BuiltinErr::code(2, format!("invalid pattern: {e}")))?;
-    Ok(Some(re))
+    let build = |pat: &str| {
+        RegexBuilder::new(pat)
+            .case_insensitive(opts.ignore_case)
+            .unicode(true)
+            .build()
+            .map_err(|e| BuiltinErr::code(2, format!("invalid pattern: {e}")))
+    };
+
+    if opts.word_regexp && !opts.line_regexp {
+        // Wrap with explicit non-word / line-boundary assertions so alternating patterns like
+        // `grep -w 'fo|foo'` backtrack across alternatives at the same start offset instead of
+        // letting a shorter prefix match fail the boundary check and skip the longer match.
+        let word_pat = format!("(?:^|(?-u:[^0-9A-Za-z_]))((?:{combined}))(?:$|(?-u:[^0-9A-Za-z_]))");
+        let re = build(&word_pat)?;
+        let word_non_bol = if opts.only_matching {
+            let non_bol_pat =
+                format!("(?-u:[^0-9A-Za-z_])((?:{combined}))(?:$|(?-u:[^0-9A-Za-z_]))");
+            Some(build(&non_bol_pat)?)
+        } else {
+            None
+        };
+        Ok(Some(CompiledGrepRegex::Regex { re, word_non_bol }))
+    } else {
+        Ok(Some(CompiledGrepRegex::Regex {
+            re: build(&combined)?,
+            word_non_bol: None,
+        }))
+    }
 }
 
 #[inline]
@@ -306,40 +406,64 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn find_word_matches(re: &Regex, line: &[u8]) -> Vec<(usize, usize)> {
+#[inline]
+fn has_word_boundaries(line: &[u8], start: usize, end: usize) -> bool {
+    let left_ok = start == 0 || !is_word_byte(line[start - 1]);
+    let right_ok = end == line.len() || !is_word_byte(line[end]);
+    left_ok && right_ok
+}
+
+fn find_word_matches_regex(
+    re: &Regex,
+    word_non_bol: Option<&Regex>,
+    line: &[u8],
+) -> Vec<(usize, usize)> {
     let mut matches = Vec::new();
-    let mut pos = 0;
+    let mut pos = 0usize;
     while pos <= line.len() {
-        let Some(m) = re.find_at(line, pos) else {
+        let caps = if pos == 0 {
+            re.captures_at(line, 0)
+        } else if is_word_byte(line[pos - 1]) {
+            re.captures_at(line, pos)
+        } else if pos == 1 {
+            word_non_bol.unwrap_or(re).captures_at(line, 0)
+        } else {
+            // `pos >= 2` -> `search_from = pos - 1 >= 1`, so `^` cannot match and group 1
+            // is guaranteed to start at `>= pos`.
+            re.captures_at(line, pos - 1)
+        };
+        let Some(caps) = caps else {
             break;
         };
-        let left_ok = m.start() == 0 || !is_word_byte(line[m.start() - 1]);
-        let right_ok = m.end() == line.len() || !is_word_byte(line[m.end()]);
-        if left_ok && right_ok {
+        let Some(m) = caps.get(1) else {
+            break;
+        };
+        if m.end() > m.start() {
             matches.push((m.start(), m.end()));
-            pos = if m.end() > m.start() {
-                m.end()
-            } else {
-                m.end() + 1
-            };
+            pos = m.end();
         } else {
-            pos = m.start() + 1;
+            pos = m.end() + 1;
         }
     }
     matches
 }
 
-fn line_matches(re: Option<&Regex>, line: &[u8], opts: &GrepOptions) -> bool {
-    let raw_match = match re {
-        None => false,
-        Some(r) => {
-            if opts.word_regexp {
-                !find_word_matches(r, line).is_empty()
+fn line_matches(re: Option<&CompiledGrepRegex>, line: &[u8], opts: &GrepOptions) -> bool {
+    let raw_match = re.is_some_and(|r| match r {
+        CompiledGrepRegex::SingleLiteral { finder, .. } => finder.find(line).is_some(),
+        CompiledGrepRegex::FixedExactLines { exact, ignore_case } => {
+            if *ignore_case {
+                exact.contains(&line.to_ascii_lowercase())
             } else {
-                r.is_match(line)
+                exact.contains(line)
             }
         }
-    };
+        CompiledGrepRegex::MultiLiteral { ac } => ac.is_match(line),
+        CompiledGrepRegex::MultiLiteralWord { ac } => ac
+            .find_overlapping_iter(line)
+            .any(|m| has_word_boundaries(line, m.start(), m.end())),
+        CompiledGrepRegex::Regex { re, .. } => re.is_match(line),
+    });
     if opts.invert_match {
         !raw_match
     } else {
@@ -347,20 +471,63 @@ fn line_matches(re: Option<&Regex>, line: &[u8], opts: &GrepOptions) -> bool {
     }
 }
 
-fn line_only_matches(re: Option<&Regex>, line: &[u8], opts: &GrepOptions) -> Vec<(usize, usize)> {
+fn line_only_matches(
+    re: Option<&CompiledGrepRegex>,
+    line: &[u8],
+    opts: &GrepOptions,
+) -> Vec<(usize, usize)> {
     let Some(r) = re else {
         return Vec::new();
     };
-    if opts.word_regexp {
-        find_word_matches(r, line)
-            .into_iter()
-            .filter(|(s, e)| e > s)
-            .collect()
-    } else {
-        r.find_iter(line)
+    match r {
+        CompiledGrepRegex::SingleLiteral { finder, pat_len } => finder
+            .find_iter(line)
+            .map(|start| (start, start + *pat_len))
+            .collect(),
+        CompiledGrepRegex::FixedExactLines { exact, ignore_case } => {
+            let matched = if *ignore_case {
+                exact.contains(&line.to_ascii_lowercase())
+            } else {
+                exact.contains(line)
+            };
+            if matched && !line.is_empty() {
+                vec![(0, line.len())]
+            } else {
+                Vec::new()
+            }
+        }
+        CompiledGrepRegex::MultiLiteral { ac } => ac
+            .find_iter(line)
             .filter(|m| m.end() > m.start())
             .map(|m| (m.start(), m.end()))
-            .collect()
+            .collect(),
+        CompiledGrepRegex::MultiLiteralWord { ac } => {
+            let mut candidates: Vec<(usize, usize)> = ac
+                .find_overlapping_iter(line)
+                .filter(|m| m.end() > m.start() && has_word_boundaries(line, m.start(), m.end()))
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let mut out = Vec::new();
+            let mut cur_end = 0usize;
+            for (s, e) in candidates {
+                if s >= cur_end {
+                    out.push((s, e));
+                    cur_end = e;
+                }
+            }
+            out
+        }
+        CompiledGrepRegex::Regex { re, word_non_bol } => {
+            if opts.word_regexp && !opts.line_regexp {
+                find_word_matches_regex(re, word_non_bol.as_ref(), line)
+            } else {
+                re.find_iter(line)
+                    .filter(|m| m.end() > m.start())
+                    .map(|m| (m.start(), m.end()))
+                    .collect()
+            }
+        }
     }
 }
 
@@ -381,6 +548,21 @@ fn basename_of(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+#[inline]
+fn push_usize_ascii(out: &mut Vec<u8>, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
 fn write_prefix(
     out: &mut Vec<u8>,
     display_name: &str,
@@ -395,18 +577,18 @@ fn write_prefix(
         out.push(if null_after_filename { 0 } else { sep });
     }
     if let Some(n) = line_no {
-        out.extend_from_slice(n.to_string().as_bytes());
+        push_usize_ascii(out, n);
         out.push(sep);
     }
     if let Some(off) = byte_off {
-        out.extend_from_slice(off.to_string().as_bytes());
+        push_usize_ascii(out, off);
         out.push(sep);
     }
 }
 
-/// Split `data` into `(byte_offset, line_without_trailing_lf)` pairs.
+/// Split `data` into `(byte_offset, line_without_trailing_lf, raw_line_len)` triples.
 /// Empty input produces 0 lines; trailing `\n` does not create an extra empty line.
-fn iter_lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+fn iter_lines(data: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
     let mut pos = 0;
     std::iter::from_fn(move || {
         if pos >= data.len() {
@@ -416,13 +598,15 @@ fn iter_lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
         match memchr::memchr(b'\n', &data[pos..]) {
             Some(rel) => {
                 let line = &data[start..start + rel];
-                pos = start + rel + 1;
-                Some((start, line))
+                let raw_len = rel + 1;
+                pos = start + raw_len;
+                Some((line, raw_len))
             }
             None => {
                 let line = &data[start..];
+                let raw_len = line.len();
                 pos = data.len();
-                Some((start, line))
+                Some((line, raw_len))
             }
         }
     })
@@ -438,172 +622,271 @@ struct SearchState {
     printed_any_line: bool,
 }
 
+/// Unified per-file line scanner shared by in-memory buffer search, streaming VFS file search,
+/// and streaming stdin search so binary handling, `-m`, `-l`/`-L`/`-c`/`-q`, `-o`, and `-A/-B/-C`
+/// behave identically across every input source.
+struct GrepFileScanner<'a> {
+    display_name: &'a str,
+    re: Option<&'a CompiledGrepRegex>,
+    opts: &'a GrepOptions,
+    show_filename: bool,
+    fast_mode: bool,
+    has_context: bool,
+    binary: bool,
+    suppressed_all: bool,
+    stopped: bool,
+    quit_zero: bool,
+    match_count: usize,
+    line_no: usize,
+    byte_off: usize,
+    before_buf: VecDeque<(usize, usize, Vec<u8>)>,
+    after_remaining: usize,
+    last_printed_line: Option<usize>,
+}
+
+impl<'a> GrepFileScanner<'a> {
+    fn new(
+        display_name: &'a str,
+        re: Option<&'a CompiledGrepRegex>,
+        opts: &'a GrepOptions,
+        show_filename: bool,
+        first_chunk: &[u8],
+    ) -> Self {
+        let binary = opts.max_count != Some(0)
+            && opts.binary_mode != BinaryMode::Text
+            && is_probably_binary(first_chunk);
+        let suppressed_all =
+            opts.max_count == Some(0) || (binary && opts.binary_mode == BinaryMode::WithoutMatch);
+        let fast_mode =
+            opts.quiet || opts.files_with_matches || opts.files_without_match || opts.count_only;
+        let has_context = !fast_mode && (opts.before_context > 0 || opts.after_context > 0);
+        let before_buf = if !fast_mode && opts.before_context > 0 {
+            VecDeque::with_capacity(opts.before_context.min(4096))
+        } else {
+            VecDeque::new()
+        };
+        Self {
+            display_name,
+            re,
+            opts,
+            show_filename,
+            fast_mode,
+            has_context,
+            binary,
+            suppressed_all,
+            stopped: suppressed_all,
+            quit_zero: false,
+            match_count: 0,
+            line_no: 0,
+            byte_off: 0,
+            before_buf,
+            after_remaining: 0,
+            last_printed_line: None,
+        }
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    #[inline]
+    fn quit_zero(&self) -> bool {
+        self.quit_zero
+    }
+
+    fn emit_filename(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.display_name.as_bytes());
+        out.push(if self.opts.null_after_filename {
+            0
+        } else {
+            b'\n'
+        });
+    }
+
+    fn emit_count(&self, out: &mut Vec<u8>, count: usize) {
+        write_prefix(
+            out,
+            self.display_name,
+            self.show_filename,
+            None,
+            None,
+            b':',
+            self.opts.null_after_filename,
+        );
+        push_usize_ascii(out, count);
+        out.push(b'\n');
+    }
+
+    fn emit_line(
+        &self,
+        out: &mut Vec<u8>,
+        state: &mut SearchState,
+        line_no: usize,
+        byte_off: usize,
+        sep: u8,
+        content: &[u8],
+    ) {
+        write_prefix(
+            out,
+            self.display_name,
+            self.show_filename,
+            self.opts.line_number.then_some(line_no),
+            self.opts.byte_offset.then_some(byte_off),
+            sep,
+            self.opts.null_after_filename,
+        );
+        out.extend_from_slice(content);
+        out.push(b'\n');
+        state.printed_any_line = true;
+    }
+
+    fn feed_line(
+        &mut self,
+        line: &[u8],
+        raw_byte_len: usize,
+        state: &mut SearchState,
+        out: &mut Vec<u8>,
+    ) {
+        if self.stopped {
+            return;
+        }
+        let line_byte_off = self.byte_off;
+        self.line_no += 1;
+        self.byte_off += raw_byte_len;
+        let line_no = self.line_no;
+
+        if self.fast_mode {
+            if line_matches(self.re, line, self.opts) {
+                self.match_count += 1;
+                if self.opts.quiet {
+                    state.any_matched = true;
+                    self.quit_zero = true;
+                    self.stopped = true;
+                    return;
+                }
+                if self.opts.files_with_matches || self.opts.files_without_match {
+                    self.stopped = true;
+                    return;
+                }
+                if let Some(max) = self.opts.max_count
+                    && self.match_count >= max
+                {
+                    self.stopped = true;
+                }
+            }
+            return;
+        }
+
+        if line_matches(self.re, line, self.opts) {
+            self.match_count += 1;
+            state.any_matched = true;
+            if self.binary {
+                out.extend_from_slice(
+                    format!("grep: {}: binary file matches\n", self.display_name).as_bytes(),
+                );
+                state.printed_any_line = true;
+                self.stopped = true;
+                return;
+            }
+            if self.has_context && !self.opts.no_group_separator && state.printed_any_line {
+                let first_to_print = self
+                    .before_buf
+                    .front()
+                    .map(|(ln, _, _)| *ln)
+                    .unwrap_or(line_no);
+                let contiguous = self
+                    .last_printed_line
+                    .is_some_and(|prev| first_to_print <= prev + 1);
+                if !contiguous {
+                    out.extend_from_slice(b"--\n");
+                }
+            }
+            while let Some((ctx_no, ctx_off, ctx_line)) = self.before_buf.pop_front() {
+                if self.last_printed_line.is_some_and(|prev| ctx_no <= prev) {
+                    continue;
+                }
+                self.emit_line(out, state, ctx_no, ctx_off, b'-', &ctx_line);
+                self.last_printed_line = Some(ctx_no);
+            }
+            if self.opts.only_matching && !self.opts.invert_match {
+                for (ms, me) in line_only_matches(self.re, line, self.opts) {
+                    self.emit_line(out, state, line_no, line_byte_off + ms, b':', &line[ms..me]);
+                }
+            } else {
+                self.emit_line(out, state, line_no, line_byte_off, b':', line);
+            }
+            self.last_printed_line = Some(line_no);
+            self.after_remaining = self.opts.after_context;
+            if let Some(max) = self.opts.max_count
+                && self.match_count >= max
+            {
+                self.stopped = true;
+            }
+        } else if self.after_remaining > 0 {
+            self.after_remaining -= 1;
+            self.emit_line(out, state, line_no, line_byte_off, b'-', line);
+            self.last_printed_line = Some(line_no);
+        } else if self.opts.before_context > 0 {
+            if self.before_buf.len() == self.opts.before_context {
+                self.before_buf.pop_front();
+            }
+            self.before_buf
+                .push_back((line_no, line_byte_off, line.to_vec()));
+        }
+    }
+
+    fn finish(&self, state: &mut SearchState, out: &mut Vec<u8>) {
+        if self.quit_zero {
+            return;
+        }
+        if self.suppressed_all {
+            if self.opts.files_without_match {
+                self.emit_filename(out);
+            } else if self.opts.count_only {
+                self.emit_count(out, 0);
+            }
+            return;
+        }
+        if self.fast_mode {
+            if self.match_count > 0 {
+                state.any_matched = true;
+            }
+            if self.opts.files_with_matches {
+                if self.match_count > 0 {
+                    self.emit_filename(out);
+                }
+            } else if self.opts.files_without_match {
+                if self.match_count == 0 {
+                    self.emit_filename(out);
+                }
+            } else if self.opts.count_only {
+                self.emit_count(out, self.match_count);
+            }
+        }
+    }
+}
+
 fn search_buffer(
     data: &[u8],
     display_name: &str,
-    re: Option<&Regex>,
+    re: Option<&CompiledGrepRegex>,
     opts: &GrepOptions,
     show_filename: bool,
     state: &mut SearchState,
     out: &mut Vec<u8>,
 ) -> bool {
-    let emit_filename = |out: &mut Vec<u8>| {
-        out.extend_from_slice(display_name.as_bytes());
-        out.push(if opts.null_after_filename { 0 } else { b'\n' });
-    };
-    let emit_count = |out: &mut Vec<u8>, n: usize| {
-        write_prefix(
-            out,
-            display_name,
-            show_filename,
-            None,
-            None,
-            b':',
-            opts.null_after_filename,
-        );
-        out.extend_from_slice(n.to_string().as_bytes());
-        out.push(b'\n');
-    };
-    let emit_line = |out: &mut Vec<u8>,
-                     state: &mut SearchState,
-                     line_no: usize,
-                     byte_off: usize,
-                     sep: u8,
-                     content: &[u8]| {
-        write_prefix(
-            out,
-            display_name,
-            show_filename,
-            opts.line_number.then_some(line_no),
-            opts.byte_offset.then_some(byte_off),
-            sep,
-            opts.null_after_filename,
-        );
-        out.extend_from_slice(content);
-        out.push(b'\n');
-        state.printed_any_line = true;
-    };
-
-    let binary = opts.max_count != Some(0)
-        && opts.binary_mode != BinaryMode::Text
-        && is_probably_binary(data);
-    if opts.max_count == Some(0) || (binary && opts.binary_mode == BinaryMode::WithoutMatch) {
-        if opts.files_without_match {
-            emit_filename(out);
-        } else if opts.count_only {
-            emit_count(out, 0);
-        }
-        return false;
-    }
-
-    // Fast modes: -q, -l, -L, -c
-    if opts.quiet || opts.files_with_matches || opts.files_without_match || opts.count_only {
-        let mut match_count: usize = 0;
-        for (_, line) in iter_lines(data) {
-            if line_matches(re, line, opts) {
-                match_count += 1;
-                if opts.quiet {
-                    state.any_matched = true;
-                    return true;
-                }
-                if opts.files_with_matches || opts.files_without_match {
-                    break;
-                }
-                if let Some(max) = opts.max_count
-                    && match_count >= max
-                {
-                    break;
-                }
-            }
-        }
-        if match_count > 0 {
-            state.any_matched = true;
-        }
-        if opts.files_with_matches {
-            if match_count > 0 {
-                emit_filename(out);
-            }
-        } else if opts.files_without_match {
-            if match_count == 0 {
-                emit_filename(out);
-            }
-        } else if opts.count_only {
-            emit_count(out, match_count);
-        }
-        return false;
-    }
-
-    // Standard output mode (with optional -o, -n, -b, -A/-B/-C, -m)
-    let has_context = opts.before_context > 0 || opts.after_context > 0;
-    let mut before_buf: VecDeque<(usize, usize, &[u8])> =
-        VecDeque::with_capacity(opts.before_context.min(4096));
-    let mut after_remaining: usize = 0;
-    let mut last_printed_line: Option<usize> = None;
-    let mut match_count: usize = 0;
-
-    for (idx, (byte_off, line)) in iter_lines(data).enumerate() {
-        let line_no = idx + 1;
-        let is_match = line_matches(re, line, opts);
-
-        if is_match {
-            match_count += 1;
-            state.any_matched = true;
-
-            if binary {
-                out.extend_from_slice(
-                    format!("grep: {display_name}: binary file matches\n").as_bytes(),
-                );
-                state.printed_any_line = true;
-                return false;
-            }
-
-            // Emit `--` separator when context is active and there is a gap from the previous group.
-            if has_context && !opts.no_group_separator && state.printed_any_line {
-                let first_to_print = before_buf.front().map(|(n, _, _)| *n).unwrap_or(line_no);
-                let contiguous = last_printed_line.is_some_and(|prev| first_to_print <= prev + 1);
-                if !contiguous {
-                    out.extend_from_slice(b"--\n");
-                }
-            }
-
-            // Flush buffered `-B` context lines.
-            while let Some((ctx_no, ctx_off, ctx_line)) = before_buf.pop_front() {
-                if last_printed_line.is_some_and(|prev| ctx_no <= prev) {
-                    continue;
-                }
-                emit_line(out, state, ctx_no, ctx_off, b'-', ctx_line);
-                last_printed_line = Some(ctx_no);
-            }
-
-            if opts.only_matching && !opts.invert_match {
-                for (ms, me) in line_only_matches(re, line, opts) {
-                    emit_line(out, state, line_no, byte_off + ms, b':', &line[ms..me]);
-                }
-            } else {
-                emit_line(out, state, line_no, byte_off, b':', line);
-            }
-
-            last_printed_line = Some(line_no);
-            after_remaining = opts.after_context;
-
-            if let Some(max) = opts.max_count
-                && match_count >= max
-            {
+    let mut scanner = GrepFileScanner::new(display_name, re, opts, show_filename, data);
+    if !scanner.is_stopped() {
+        for (line, raw_len) in iter_lines(data) {
+            scanner.feed_line(line, raw_len, state, out);
+            if scanner.is_stopped() {
                 break;
             }
-        } else if after_remaining > 0 {
-            after_remaining -= 1;
-            emit_line(out, state, line_no, byte_off, b'-', line);
-            last_printed_line = Some(line_no);
-        } else if opts.before_context > 0 {
-            if before_buf.len() == opts.before_context {
-                before_buf.pop_front();
-            }
-            before_buf.push_back((line_no, byte_off, line));
         }
     }
-
-    false
+    scanner.finish(state, out);
+    scanner.quit_zero()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,12 +897,39 @@ enum StreamSearchOutcome {
     Cancelled,
 }
 
+enum GrepStreamSource<'a> {
+    Pipe(&'a BytePipe),
+    Vfs(VfsChunkReader),
+}
+
+impl GrepStreamSource<'_> {
+    async fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, nanocell_vfs::VfsError> {
+        match self {
+            Self::Pipe(pipe) => {
+                let res = std::future::poll_fn(|cx| pipe.poll_read_slice(cx, buf)).await;
+                Ok(match res {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                })
+            }
+            Self::Vfs(reader) => reader.read_chunk(buf),
+        }
+    }
+
+    fn flush_threshold(&self) -> usize {
+        match self {
+            Self::Pipe(_) => 1,
+            Self::Vfs(_) => 32 * 1024,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn search_vfs_file(
+async fn search_stream(
     ctx: &ChildRunContext,
-    vfs_path: &str,
+    mut source: GrepStreamSource<'_>,
     display_name: &str,
-    re: Option<&Regex>,
+    re: Option<&CompiledGrepRegex>,
     opts: &GrepOptions,
     show_filename: bool,
     state: &mut SearchState,
@@ -627,57 +937,8 @@ async fn search_vfs_file(
     err_buf: &mut Vec<u8>,
     stdout_pipe: &BytePipe,
 ) -> StreamSearchOutcome {
-    let mut reader = match VfsChunkReader::open(ctx, vfs_path, 0, None) {
-        Ok(r) => r,
-        Err(e) => {
-            state.had_error = true;
-            if !opts.no_messages {
-                err_buf
-                    .extend_from_slice(format!("grep: {display_name}: {}\n", e.message).as_bytes());
-            }
-            return StreamSearchOutcome::Continue;
-        }
-    };
-
-    let emit_filename = |out: &mut Vec<u8>| {
-        out.extend_from_slice(display_name.as_bytes());
-        out.push(if opts.null_after_filename { 0 } else { b'\n' });
-    };
-    let emit_count = |out: &mut Vec<u8>, count: usize| {
-        write_prefix(
-            out,
-            display_name,
-            show_filename,
-            None,
-            None,
-            b':',
-            opts.null_after_filename,
-        );
-        out.extend_from_slice(count.to_string().as_bytes());
-        out.push(b'\n');
-    };
-    let emit_line = |out: &mut Vec<u8>,
-                     state: &mut SearchState,
-                     line_no: usize,
-                     byte_off: usize,
-                     sep: u8,
-                     content: &[u8]| {
-        write_prefix(
-            out,
-            display_name,
-            show_filename,
-            opts.line_number.then_some(line_no),
-            opts.byte_offset.then_some(byte_off),
-            sep,
-            opts.null_after_filename,
-        );
-        out.extend_from_slice(content);
-        out.push(b'\n');
-        state.printed_any_line = true;
-    };
-
-    let mut buf = [0u8; 64 * 1024];
-    let first_n = match reader.read_chunk(&mut buf) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let first_n = match source.read_chunk(&mut buf).await {
         Ok(n) => n,
         Err(e) => {
             state.had_error = true;
@@ -689,35 +950,17 @@ async fn search_vfs_file(
         }
     };
 
-    let binary = opts.max_count != Some(0)
-        && opts.binary_mode != BinaryMode::Text
-        && is_probably_binary(&buf[..first_n]);
-    if opts.max_count == Some(0) || (binary && opts.binary_mode == BinaryMode::WithoutMatch) {
-        if opts.files_without_match {
-            emit_filename(out_buf);
-        } else if opts.count_only {
-            emit_count(out_buf, 0);
-        }
+    let mut scanner =
+        GrepFileScanner::new(display_name, re, opts, show_filename, &buf[..first_n]);
+    if scanner.is_stopped() {
+        scanner.finish(state, out_buf);
         return StreamSearchOutcome::Continue;
     }
 
-    let fast_mode =
-        opts.quiet || opts.files_with_matches || opts.files_without_match || opts.count_only;
-    let has_context = !fast_mode && (opts.before_context > 0 || opts.after_context > 0);
-    let mut before_buf: VecDeque<(usize, usize, Vec<u8>)> = if !fast_mode && opts.before_context > 0
-    {
-        VecDeque::with_capacity(opts.before_context.min(4096))
-    } else {
-        VecDeque::new()
-    };
-    let mut after_remaining: usize = 0;
-    let mut last_printed_line: Option<usize> = None;
-    let mut match_count: usize = 0;
-    let mut line_no: usize = 0;
-    let mut byte_off: usize = 0;
+    let flush_threshold = source.flush_threshold();
     let mut pending: Vec<u8> = Vec::new();
+    let mut scan_from = 0usize;
     let mut first_chunk = Some(first_n);
-    let mut stop_file = false;
 
     loop {
         if ctx.is_cancelled() {
@@ -728,7 +971,7 @@ async fn search_vfs_file(
         }
         let n = match first_chunk.take() {
             Some(n) => n,
-            None => match reader.read_chunk(&mut buf) {
+            None => match source.read_chunk(&mut buf).await {
                 Ok(n) => n,
                 Err(e) => {
                     state.had_error = true;
@@ -746,187 +989,87 @@ async fn search_vfs_file(
         }
 
         let mut consumed = 0usize;
-        while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
-            let line = &pending[consumed..consumed + rel];
-            let line_byte_off = byte_off;
-            line_no += 1;
-            byte_off += rel + 1;
-            consumed += rel + 1;
-
-            if fast_mode {
-                if line_matches(re, line, opts) {
-                    match_count += 1;
-                    if opts.quiet {
-                        state.any_matched = true;
-                        return StreamSearchOutcome::QuitZero;
-                    }
-                    if opts.files_with_matches || opts.files_without_match {
-                        stop_file = true;
-                        break;
-                    }
-                    if let Some(max) = opts.max_count
-                        && match_count >= max
-                    {
-                        stop_file = true;
-                        break;
-                    }
-                }
-            } else {
-                let is_match = line_matches(re, line, opts);
-                if is_match {
-                    match_count += 1;
-                    state.any_matched = true;
-                    if binary {
-                        out_buf.extend_from_slice(
-                            format!("grep: {display_name}: binary file matches\n").as_bytes(),
-                        );
-                        state.printed_any_line = true;
-                        stop_file = true;
-                        break;
-                    }
-                    if has_context && !opts.no_group_separator && state.printed_any_line {
-                        let first_to_print =
-                            before_buf.front().map(|(ln, _, _)| *ln).unwrap_or(line_no);
-                        let contiguous =
-                            last_printed_line.is_some_and(|prev| first_to_print <= prev + 1);
-                        if !contiguous {
-                            out_buf.extend_from_slice(b"--\n");
-                        }
-                    }
-                    while let Some((ctx_no, ctx_off, ctx_line)) = before_buf.pop_front() {
-                        if last_printed_line.is_some_and(|prev| ctx_no <= prev) {
-                            continue;
-                        }
-                        emit_line(out_buf, state, ctx_no, ctx_off, b'-', &ctx_line);
-                        last_printed_line = Some(ctx_no);
-                    }
-                    if opts.only_matching && !opts.invert_match {
-                        for (ms, me) in line_only_matches(re, line, opts) {
-                            emit_line(
-                                out_buf,
-                                state,
-                                line_no,
-                                line_byte_off + ms,
-                                b':',
-                                &line[ms..me],
-                            );
-                        }
-                    } else {
-                        emit_line(out_buf, state, line_no, line_byte_off, b':', line);
-                    }
-                    last_printed_line = Some(line_no);
-                    after_remaining = opts.after_context;
-                    if let Some(max) = opts.max_count
-                        && match_count >= max
-                    {
-                        stop_file = true;
-                        break;
-                    }
-                } else if after_remaining > 0 {
-                    after_remaining -= 1;
-                    emit_line(out_buf, state, line_no, line_byte_off, b'-', line);
-                    last_printed_line = Some(line_no);
-                } else if opts.before_context > 0 {
-                    if before_buf.len() == opts.before_context {
-                        before_buf.pop_front();
-                    }
-                    before_buf.push_back((line_no, line_byte_off, line.to_vec()));
-                }
+        while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+            let nl_pos = scan_from + rel;
+            let line = &pending[consumed..nl_pos];
+            let raw_len = nl_pos - consumed + 1;
+            consumed = nl_pos + 1;
+            scan_from = consumed;
+            scanner.feed_line(line, raw_len, state, out_buf);
+            if scanner.is_stopped() {
+                break;
             }
         }
         if consumed > 0 {
             pending.drain(..consumed);
         }
-        if out_buf.len() >= 32 * 1024 {
+        scan_from = pending.len();
+        if scanner.quit_zero() {
+            return StreamSearchOutcome::QuitZero;
+        }
+        if out_buf.len() >= flush_threshold {
             if !stdout_pipe.write_all_async(out_buf).await {
                 out_buf.clear();
                 return StreamSearchOutcome::BrokenPipe;
             }
             out_buf.clear();
         }
-        if stop_file {
+        if scanner.is_stopped() {
             break;
         }
         if n == 0 {
             if !pending.is_empty() {
-                let line = &pending[..];
-                let line_byte_off = byte_off;
-                line_no += 1;
-                if fast_mode {
-                    if line_matches(re, line, opts) {
-                        match_count += 1;
-                        if opts.quiet {
-                            state.any_matched = true;
-                            return StreamSearchOutcome::QuitZero;
-                        }
-                    }
-                } else {
-                    let is_match = line_matches(re, line, opts);
-                    if is_match {
-                        state.any_matched = true;
-                        if binary {
-                            out_buf.extend_from_slice(
-                                format!("grep: {display_name}: binary file matches\n").as_bytes(),
-                            );
-                            state.printed_any_line = true;
-                        } else {
-                            if has_context && !opts.no_group_separator && state.printed_any_line {
-                                let first_to_print =
-                                    before_buf.front().map(|(ln, _, _)| *ln).unwrap_or(line_no);
-                                let contiguous = last_printed_line
-                                    .is_some_and(|prev| first_to_print <= prev + 1);
-                                if !contiguous {
-                                    out_buf.extend_from_slice(b"--\n");
-                                }
-                            }
-                            while let Some((ctx_no, ctx_off, ctx_line)) = before_buf.pop_front() {
-                                if last_printed_line.is_some_and(|prev| ctx_no <= prev) {
-                                    continue;
-                                }
-                                emit_line(out_buf, state, ctx_no, ctx_off, b'-', &ctx_line);
-                                last_printed_line = Some(ctx_no);
-                            }
-                            if opts.only_matching && !opts.invert_match {
-                                for (ms, me) in line_only_matches(re, line, opts) {
-                                    emit_line(
-                                        out_buf,
-                                        state,
-                                        line_no,
-                                        line_byte_off + ms,
-                                        b':',
-                                        &line[ms..me],
-                                    );
-                                }
-                            } else {
-                                emit_line(out_buf, state, line_no, line_byte_off, b':', line);
-                            }
-                        }
-                    } else if after_remaining > 0 {
-                        emit_line(out_buf, state, line_no, line_byte_off, b'-', line);
-                    }
+                let len = pending.len();
+                scanner.feed_line(&pending, len, state, out_buf);
+                if scanner.quit_zero() {
+                    return StreamSearchOutcome::QuitZero;
                 }
             }
             break;
         }
     }
 
-    if fast_mode {
-        if match_count > 0 {
-            state.any_matched = true;
-        }
-        if opts.files_with_matches {
-            if match_count > 0 {
-                emit_filename(out_buf);
-            }
-        } else if opts.files_without_match {
-            if match_count == 0 {
-                emit_filename(out_buf);
-            }
-        } else if opts.count_only {
-            emit_count(out_buf, match_count);
-        }
-    }
+    scanner.finish(state, out_buf);
     StreamSearchOutcome::Continue
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_vfs_file(
+    ctx: &ChildRunContext,
+    vfs_path: &str,
+    display_name: &str,
+    re: Option<&CompiledGrepRegex>,
+    opts: &GrepOptions,
+    show_filename: bool,
+    state: &mut SearchState,
+    out_buf: &mut Vec<u8>,
+    err_buf: &mut Vec<u8>,
+    stdout_pipe: &BytePipe,
+) -> StreamSearchOutcome {
+    let reader = match VfsChunkReader::open(ctx, vfs_path, 0, None) {
+        Ok(r) => r,
+        Err(e) => {
+            state.had_error = true;
+            if !opts.no_messages {
+                err_buf
+                    .extend_from_slice(format!("grep: {display_name}: {}\n", e.message).as_bytes());
+            }
+            return StreamSearchOutcome::Continue;
+        }
+    };
+    search_stream(
+        ctx,
+        GrepStreamSource::Vfs(reader),
+        display_name,
+        re,
+        opts,
+        show_filename,
+        state,
+        out_buf,
+        err_buf,
+        stdout_pipe,
+    )
+    .await
 }
 
 /// Engine-native GNU-compatible `grep` running directly on the VFS (0 Wasm instantiation overhead).
@@ -1061,170 +1204,41 @@ async fn run_grep_inner(
         }
 
         if op == "-" {
-            if !stdin_consumed
-                && opts.before_context == 0
-                && opts.after_context == 0
-                && !opts.files_without_match
-                && !opts.count_only
-                && opts.binary_mode != BinaryMode::WithoutMatch
-            {
+            if !stdin_consumed {
                 stdin_consumed = true;
-                let mut buf = [0u8; 64 * 1024];
-                let mut pending: Vec<u8> = Vec::new();
-                let mut line_no = 0usize;
-                let mut byte_off = 0usize;
-                let mut match_count = 0usize;
-                let mut broken_pipe = false;
-                loop {
-                    if ctx.is_cancelled() {
+                match search_stream(
+                    ctx,
+                    GrepStreamSource::Pipe(stdin_pipe),
+                    stdin_label,
+                    regex.as_ref(),
+                    &opts,
+                    show_filename,
+                    &mut state,
+                    &mut out_buf,
+                    &mut err_buf,
+                    stdout_pipe,
+                )
+                .await
+                {
+                    StreamSearchOutcome::QuitZero => return Ok(0),
+                    StreamSearchOutcome::BrokenPipe => return Ok(141),
+                    StreamSearchOutcome::Cancelled => {
                         return Ok(if ctx.abort_flag.load(std::sync::atomic::Ordering::Relaxed) {
                             130
                         } else {
                             124
                         });
                     }
-                    if stdout_pipe.is_read_closed() || stdout_pipe.had_broken_pipe() {
-                        broken_pipe = true;
-                        break;
-                    }
-                    let res =
-                        std::future::poll_fn(|cx| stdin_pipe.poll_read_slice(cx, &mut buf)).await;
-                    let n = match res {
-                        Ok(0) | Err(_) => 0,
-                        Ok(n) => n,
-                    };
-                    if n > 0 {
-                        pending.extend_from_slice(&buf[..n]);
-                    }
-                    let mut consumed = 0usize;
-                    while let Some(rel) = memchr::memchr(b'\n', &pending[consumed..]) {
-                        let line = &pending[consumed..consumed + rel];
-                        let line_byte_off = byte_off;
-                        line_no += 1;
-                        byte_off += rel + 1;
-                        consumed += rel + 1;
-
-                        if opts.max_count == Some(0) {
-                            continue;
-                        }
-                        if line_matches(regex.as_ref(), line, &opts) {
-                            match_count += 1;
-                            state.any_matched = true;
-                            if opts.quiet {
-                                return Ok(0);
-                            }
-                            if opts.files_with_matches {
-                                out_buf.extend_from_slice(stdin_label.as_bytes());
-                                out_buf.push(if opts.null_after_filename { 0 } else { b'\n' });
-                                let _ = stdout_pipe.write_all_async(&out_buf).await;
-                                out_buf.clear();
-                                return Ok(0);
-                            }
-                            if opts.only_matching && !opts.invert_match {
-                                for (ms, me) in line_only_matches(regex.as_ref(), line, &opts) {
-                                    write_prefix(
-                                        &mut out_buf,
-                                        stdin_label,
-                                        show_filename,
-                                        opts.line_number.then_some(line_no),
-                                        opts.byte_offset.then_some(line_byte_off + ms),
-                                        b':',
-                                        opts.null_after_filename,
-                                    );
-                                    out_buf.extend_from_slice(&line[ms..me]);
-                                    out_buf.push(b'\n');
-                                }
-                            } else {
-                                write_prefix(
-                                    &mut out_buf,
-                                    stdin_label,
-                                    show_filename,
-                                    opts.line_number.then_some(line_no),
-                                    opts.byte_offset.then_some(line_byte_off),
-                                    b':',
-                                    opts.null_after_filename,
-                                );
-                                out_buf.extend_from_slice(line);
-                                out_buf.push(b'\n');
-                            }
-                            state.printed_any_line = true;
-                            if let Some(max) = opts.max_count
-                                && match_count >= max
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    if consumed > 0 {
-                        pending.drain(..consumed);
-                    }
-                    if !out_buf.is_empty() {
-                        if !stdout_pipe.write_all_async(&out_buf).await {
-                            broken_pipe = true;
-                            out_buf.clear();
-                            break;
-                        }
-                        out_buf.clear();
-                    }
-                    if let Some(max) = opts.max_count
-                        && match_count >= max
-                    {
-                        break;
-                    }
-                    if n == 0 {
-                        if !pending.is_empty() && opts.max_count != Some(0) {
-                            line_no += 1;
-                            if line_matches(regex.as_ref(), &pending, &opts) {
-                                state.any_matched = true;
-                                if opts.quiet {
-                                    return Ok(0);
-                                }
-                                if opts.files_with_matches {
-                                    out_buf.extend_from_slice(stdin_label.as_bytes());
-                                    out_buf.push(if opts.null_after_filename { 0 } else { b'\n' });
-                                } else if opts.only_matching && !opts.invert_match {
-                                    for (ms, me) in
-                                        line_only_matches(regex.as_ref(), &pending, &opts)
-                                    {
-                                        write_prefix(
-                                            &mut out_buf,
-                                            stdin_label,
-                                            show_filename,
-                                            opts.line_number.then_some(line_no),
-                                            opts.byte_offset.then_some(byte_off + ms),
-                                            b':',
-                                            opts.null_after_filename,
-                                        );
-                                        out_buf.extend_from_slice(&pending[ms..me]);
-                                        out_buf.push(b'\n');
-                                    }
-                                } else {
-                                    write_prefix(
-                                        &mut out_buf,
-                                        stdin_label,
-                                        show_filename,
-                                        opts.line_number.then_some(line_no),
-                                        opts.byte_offset.then_some(byte_off),
-                                        b':',
-                                        opts.null_after_filename,
-                                    );
-                                    out_buf.extend_from_slice(&pending);
-                                    out_buf.push(b'\n');
-                                }
-                                state.printed_any_line = true;
-                            }
-                        }
-                        break;
-                    }
+                    StreamSearchOutcome::Continue => {}
                 }
-                if broken_pipe {
-                    return Ok(141);
+                if !out_buf.is_empty() {
+                    if !stdout_pipe.write_all_async(&out_buf).await {
+                        return Ok(141);
+                    }
+                    out_buf.clear();
                 }
-                continue;
-            }
-            let data = drain_stdin_once(stdin_pipe, &mut stdin_consumed).await;
-            if search_buffer(
-                &data,
+            } else if search_buffer(
+                &[],
                 stdin_label,
                 regex.as_ref(),
                 &opts,
@@ -1237,30 +1251,39 @@ async fn run_grep_inner(
             continue;
         }
 
-        if let Some(data) = try_read_pipe_source(
-            &ctx.cwd,
-            op,
-            stdin_pipe,
-            &mut stdin_consumed,
-            Some(extra_fds),
-        )
-        .await
+        // Stream `/dev/fd/<n>` pipes directly instead of draining all bytes into RAM first.
+        let full = resolve_path(&ctx.cwd, op);
+        if let Some(rest) = full.strip_prefix("/dev/fd/")
+            && let Ok(fd_num) = rest.parse::<u32>()
+            && let Some((pipe, _)) = extra_fds.get(&fd_num)
         {
-            if search_buffer(
-                &data,
+            match search_stream(
+                ctx,
+                GrepStreamSource::Pipe(pipe),
                 op,
                 regex.as_ref(),
                 &opts,
                 show_filename,
                 &mut state,
                 &mut out_buf,
-            ) {
-                return Ok(0);
+                &mut err_buf,
+                stdout_pipe,
+            )
+            .await
+            {
+                StreamSearchOutcome::QuitZero => {
+                    pipe.close_read();
+                    return Ok(0);
+                }
+                StreamSearchOutcome::BrokenPipe | StreamSearchOutcome::Cancelled => {
+                    pipe.close_read();
+                    break;
+                }
+                StreamSearchOutcome::Continue => {}
             }
             continue;
         }
 
-        let full = resolve_path(&ctx.cwd, op);
         let stat_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.stat(&full));
         match stat_res {
             Err(e) => {
@@ -1514,5 +1537,98 @@ mod tests {
         let mut out_o = Vec::new();
         search_buffer(data, "f.txt", re_o.as_ref(), &opts_o, false, &mut state_o, &mut out_o);
         assert_eq!(String::from_utf8(out_o).unwrap(), "2:foo\n6:foo\n");
+    }
+
+    #[test]
+    fn word_regexp_handles_alternating_prefixes_and_repeated_punctuation() {
+        let args: Vec<String> = ["-E", "-w", "fo|foo"].iter().map(|s| s.to_string()).collect();
+        let opts = parse_grep_options(&args).unwrap();
+        let re = compile_patterns(&opts).unwrap();
+        assert!(line_matches(re.as_ref(), b"foo", &opts));
+        assert!(line_matches(re.as_ref(), b"bar foo baz", &opts));
+        assert!(!line_matches(re.as_ref(), b"foob", &opts));
+
+        let args_ow: Vec<String> = ["-E", "-o", "-w", "fo|foo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let opts_ow = parse_grep_options(&args_ow).unwrap();
+        let re_ow = compile_patterns(&opts_ow).unwrap();
+        assert_eq!(
+            line_only_matches(re_ow.as_ref(), b"foo fo", &opts_ow),
+            vec![(0, 3), (4, 6)]
+        );
+
+        let args_dash: Vec<String> = ["-o", "-w", "-"].iter().map(|s| s.to_string()).collect();
+        let opts_dash = parse_grep_options(&args_dash).unwrap();
+        let re_dash = compile_patterns(&opts_dash).unwrap();
+        assert_eq!(
+            line_only_matches(re_dash.as_ref(), b"---", &opts_dash),
+            vec![(0, 1), (1, 2), (2, 3)]
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_l_with_stdin_and_file_scans_both_operands() {
+        use crate::fs_p3::DEFAULT_MAX_OPEN_HANDLES;
+        use crate::net::{NetworkBlockTracker, NetworkPolicy};
+        use crate::registry::DEFAULT_MEMORY_LIMIT_BYTES;
+        use nanocell_vfs::{
+            DefaultDevicesOptions, MemoryVfs, WriteFileOptions, create_default_device_registry,
+        };
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::AtomicBool;
+
+        let vfs: crate::fs_p3::SharedVfs = Arc::new(Mutex::new(Box::new(MemoryVfs::new())));
+        vfs.lock()
+            .unwrap()
+            .write_file("/file2.txt", b"hello foo world\n", WriteFileOptions::default())
+            .unwrap();
+
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let ctx = ChildRunContext {
+            engine,
+            vfs,
+            devices: Arc::new(create_default_device_registry(
+                DefaultDevicesOptions::default(),
+            )),
+            device_policy: None,
+            cwd: "/".to_string(),
+            env: Vec::new(),
+            max_open_handles: DEFAULT_MAX_OPEN_HANDLES,
+            max_output_bytes: 256 * 1024,
+            memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+            memory_budget: None,
+            deadline: None,
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            network_policy: Arc::new(NetworkPolicy::from_legacy_allow(false)),
+            network_blocks: Arc::new(NetworkBlockTracker::default()),
+        };
+
+        let stdin = BytePipe::from_bytes(b"foo in stdin\n");
+        let stdout = BytePipe::new(None);
+        let stderr = BytePipe::new(None);
+        let code = run_grep_builtin(
+            &ctx,
+            &[
+                "-l".into(),
+                "foo".into(),
+                "-".into(),
+                "/file2.txt".into(),
+            ],
+            true,
+            false,
+            stdin,
+            stdout.clone(),
+            stderr,
+            BTreeMap::new(),
+        )
+        .await;
+        assert_eq!(code, 0);
+        stdout.close_write();
+        let out = String::from_utf8(stdout.drain_all_async().await).unwrap();
+        assert_eq!(out, "(standard input)\n/file2.txt\n");
     }
 }

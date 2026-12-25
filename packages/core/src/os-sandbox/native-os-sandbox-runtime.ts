@@ -465,12 +465,26 @@ export class NativeOsSandboxRuntime implements OsSandboxRuntimeLike {
 
     const { hostWorkDir, tmpDir } = await this.ensureInitialized();
 
+    const shellBin = isExecutableAvailable('/bin/bash') ? '/bin/bash' : '/bin/sh';
     const commandArgv: readonly string[] =
       typeof commandOrArgv === 'string'
-        ? ['/bin/sh', '-c', commandOrArgv]
+        ? opts.args && opts.args.length > 0
+          ? [shellBin, '-c', commandOrArgv, path.posix.basename(shellBin), ...opts.args]
+          : [shellBin, '-c', commandOrArgv]
         : commandOrArgv;
 
-    const derived = deriveHostPolicyPaths(this.host, hostWorkDir, this.vfsBasePrefix);
+    const effectiveHost = opts.policyOverride
+      ? new WasiHost({
+          vfs: this.host.rawVfs,
+          policy: opts.policyOverride,
+          commandBus: this.host.commandBus,
+          devices: this.host.devices,
+          onAudit: opts.policyOverride.onAudit ?? this.onAudit,
+        })
+      : this.host;
+    const effectiveNetwork = opts.allowNetwork ?? this.network;
+
+    const derived = deriveHostPolicyPaths(effectiveHost, hostWorkDir, this.vfsBasePrefix);
     const readOnlyPaths = [...this.extraReadOnlyPaths, ...derived.readOnlyPaths];
     const writablePaths = [...this.extraWritablePaths, ...derived.writablePaths];
     const denyPaths = [...this.denyPaths, ...derived.denyPaths];
@@ -503,7 +517,7 @@ export class NativeOsSandboxRuntime implements OsSandboxRuntimeLike {
         workDir: hostWorkDir,
         tmpDir,
         workDirReadOnly: derived.workspaceReadOnly,
-        network: this.network,
+        network: effectiveNetwork,
         readOnlyPaths,
         writablePaths,
         denyPaths,
@@ -521,7 +535,7 @@ export class NativeOsSandboxRuntime implements OsSandboxRuntimeLike {
         mountPath: this.mountPath,
         guestCwd: execCwd,
         workDirReadOnly: derived.workspaceReadOnly,
-        network: this.network,
+        network: effectiveNetwork,
         readOnlyPaths,
         writablePaths,
         denyPaths,
@@ -536,9 +550,10 @@ export class NativeOsSandboxRuntime implements OsSandboxRuntimeLike {
       componentName: `os-sandbox:${this.driver}`,
       auditArgs: commandArgv,
       snapshotLabel: '__os_sandbox_atomic',
-      host: this.host,
+      host: effectiveHost,
       stageMirror: this.stageMirror,
-      onAudit: this.onAudit,
+      vfsOverride: opts.policyOverride ? effectiveHost.vfs : undefined,
+      onAudit: opts.policyOverride?.onAudit ?? this.onAudit,
       spawnBin,
       spawnArgs,
       spawnCwd,
