@@ -356,8 +356,11 @@ impl Default for OsFsPolicy {
 /// Command input for an OS Sandbox execution.
 #[derive(Debug, Clone)]
 pub enum OsCommand {
-    /// Raw shell script string (executed via `/bin/sh -c` on POSIX or `cmd.exe /d /s /c` on Windows).
+    /// Raw shell script string (executed via `/bin/bash -c` or `/bin/sh -c` on POSIX,
+    /// or `cmd.exe /d /s /c` on Windows).
     Shell(String),
+    /// Raw shell script string together with POSIX positional arguments (`$1`, `$2`, ...).
+    ShellWithArgs { script: String, args: Vec<String> },
     /// Explicit executable + arguments vector (bypassing shell interpolation).
     Argv(Vec<String>),
 }

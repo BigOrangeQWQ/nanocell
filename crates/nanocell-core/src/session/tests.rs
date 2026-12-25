@@ -1943,8 +1943,8 @@ fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and
     })
     .unwrap();
 
-    let session = rt
-        .create_session(SessionConfig {
+    let session = Arc::new(
+        rt.create_session(SessionConfig {
             os: Some(nanocell_os::OsSandboxConfig {
                 enabled: true,
                 backend: nanocell_os::OsSandboxBackendKind::WasmOs,
@@ -1965,7 +1965,8 @@ fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and
             }),
             ..SessionConfig::default()
         })
-        .unwrap();
+        .unwrap(),
+    );
 
     // 1. Lazy status & virtual `/usr/bin` advertises BusyBox OS commands.
     let st0 = session.os_status();
@@ -1996,10 +1997,26 @@ fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and
             g.push(ev);
         }
     })));
+    let session_for_cli = Arc::clone(&session);
     session.set_cli_handler_with_commands(
-        vec!["host-ping".to_string()],
-        Some(Arc::new(|req| {
+        vec!["host-ping".to_string(), "host-mount".to_string()],
+        Some(Arc::new(move |req| {
+            let sess_cb = Arc::clone(&session_for_cli);
             Box::pin(async move {
+                if req.command == "host-mount" {
+                    let mut files = BTreeMap::new();
+                    files.insert("live.txt".to_string(), "reentrant-9p-ok".to_string());
+                    let _ = sess_cb.mount(MountSpec::VirtualFiles {
+                        guest_path: "/reentrant_os".to_string(),
+                        files,
+                        mode: Some(0o644),
+                    });
+                    return Some(nanocell_engine::HostCommandResponse {
+                        exit_code: 0,
+                        stdout: b"mounted-live\n".to_vec(),
+                        stderr: Vec::new(),
+                    });
+                }
                 Some(nanocell_engine::HostCommandResponse {
                     exit_code: 0,
                     stdout: format!("pong:{}\n", req.args.join(",")).into_bytes(),
@@ -2024,12 +2041,14 @@ fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and
         .unwrap();
     assert_eq!(ts_res.exit_code, 0, "stderr: {}", ts_res.stderr);
 
-    // Direct auto-route (`uname -s` matches POSIX OS heuristic) + host-ping + shared VFS write.
+    // Direct auto-route (`uname -s` matches POSIX OS heuristic) + host-ping + reentrant
+    // `host-mount` (verifying non-deadlocking live 9P mount sync) + shared VFS write + args.
     let os_res = rt
         .block_on(session.exec(
             SessionExecRequest {
-                code: "uname -s && cat /work/shared.txt && echo '' && host-ping alpha && echo from-wasm-os > /work/os_reply.txt"
+                code: "uname -s && cat /work/shared.txt && echo '' && host-ping \"$1\" && host-mount && cat /reentrant_os/live.txt && echo '' && echo from-wasm-os > /work/os_reply.txt"
                     .to_string(),
+                args: vec!["alpha".to_string()],
                 runtime: ExecRuntime::Auto,
                 timeout_ms: Some(30_000),
                 ..SessionExecRequest::default()
@@ -2044,6 +2063,26 @@ fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and
     assert!(os_res.stdout.contains("Linux"), "stdout={}", os_res.stdout);
     assert!(os_res.stdout.contains("from-core-ts"), "stdout={}", os_res.stdout);
     assert!(os_res.stdout.contains("pong:alpha"), "stdout={}", os_res.stdout);
+    assert!(os_res.stdout.contains("mounted-live"), "stdout={}", os_res.stdout);
+    assert!(os_res.stdout.contains("reentrant-9p-ok"), "stdout={}", os_res.stdout);
+
+    // Quoted OS keywords (`echo "free memory"`) must stay in Core Bash, not route to OS.
+    if has_brush {
+        let stay_core = rt
+            .block_on(session.exec(
+                SessionExecRequest {
+                    code: "echo \"free memory\"".to_string(),
+                    runtime: ExecRuntime::Auto,
+                    timeout_ms: Some(15_000),
+                    ..SessionExecRequest::default()
+                },
+                Vec::new(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(stay_core.runtime, "bash");
+        assert_eq!(stay_core.stdout.trim(), "free memory");
+    }
 
     let py_res = rt
         .block_on(session.exec(

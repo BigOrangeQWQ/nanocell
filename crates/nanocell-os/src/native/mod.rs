@@ -17,6 +17,8 @@ use crate::config::{
     NativeOsConfig, NativeOsDriver, NativeOsDriverSelector, OsError, OsExecOutput, OsExecRequest,
     OsResult,
 };
+#[cfg(unix)]
+use crate::router::wrap_non_shell_shebang_script;
 use crate::vfs_sync::{
     VfsStageMirror, canonicalize_clean, derive_host_policy_paths, join_host_rel, rel_from_prefix,
     remove_dir_with_retries,
@@ -363,8 +365,27 @@ impl NativeOsSandbox {
         #[cfg(unix)]
         {
             let _ = allow_private_networks;
+            let shell_path = detect_posix_shell();
+            let shell_name = shell_path.rsplit('/').next().unwrap_or("sh");
             let command_argv = match req.command {
-                OsCommand::Shell(script) => vec!["/bin/sh".to_string(), "-c".to_string(), script],
+                OsCommand::Shell(script) => {
+                    let effective = wrap_non_shell_shebang_script(&script).unwrap_or(script);
+                    vec![shell_path.to_string(), "-c".to_string(), effective]
+                }
+                OsCommand::ShellWithArgs { script, args } => {
+                    let effective = wrap_non_shell_shebang_script(&script).unwrap_or(script);
+                    if args.is_empty() {
+                        vec![shell_path.to_string(), "-c".to_string(), effective]
+                    } else {
+                        let mut argv = Vec::with_capacity(4 + args.len());
+                        argv.push(shell_path.to_string());
+                        argv.push("-c".to_string());
+                        argv.push(effective);
+                        argv.push(shell_name.to_string());
+                        argv.extend(args);
+                        argv
+                    }
+                }
                 OsCommand::Argv(argv) => {
                     if argv.is_empty() {
                         return Err(OsError::invalid_arg("OS Sandbox argv cannot be empty"));
@@ -550,6 +571,21 @@ impl NativeOsSandbox {
             ))
         }
     }
+}
+
+#[cfg(unix)]
+fn detect_posix_shell() -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+
+    for candidate in ["/bin/bash", "/usr/bin/bash"] {
+        if let Ok(meta) = fs::metadata(candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            return candidate;
+        }
+    }
+    "/bin/sh"
 }
 
 fn path_is_within(candidate: &Path, root: &Path) -> bool {

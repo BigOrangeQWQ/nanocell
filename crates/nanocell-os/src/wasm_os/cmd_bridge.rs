@@ -36,7 +36,9 @@ const MAX_CMD_CONNS: usize = 16;
 const MAX_CMD_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Commands that must NEVER be shadowed inside the Linux guest by host-command shims.
-const EXCLUDED_GUEST_COMMANDS: &[&str] = &["kwcmd", "kwbox", "node", "qjs", "python", "python3"];
+const EXCLUDED_GUEST_COMMANDS: &[&str] = &[
+    "kwcmd", "kwbox", "node", "qjs", "js", "ts", "tsx", "python", "python3",
+];
 
 /// Callback invoked after a host command finishes so the VM can flush guest 9P caches if
 /// the host command mutated the shared VFS.
@@ -320,7 +322,11 @@ impl CmdBridgeServer {
 }
 
 pub(crate) fn is_valid_bridge_command(name: &str) -> bool {
-    if name.is_empty() || name.len() > 64 || EXCLUDED_GUEST_COMMANDS.contains(&name) {
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with("host.")
+        || EXCLUDED_GUEST_COMMANDS.contains(&name)
+    {
         return false;
     }
     let bytes = name.as_bytes();
@@ -363,8 +369,12 @@ mod tests {
         assert!(!is_valid_bridge_command("kwcmd"));
         assert!(!is_valid_bridge_command("node"));
         assert!(!is_valid_bridge_command("qjs"));
+        assert!(!is_valid_bridge_command("js"));
+        assert!(!is_valid_bridge_command("ts"));
+        assert!(!is_valid_bridge_command("tsx"));
         assert!(!is_valid_bridge_command("python"));
         assert!(!is_valid_bridge_command("python3"));
+        assert!(!is_valid_bridge_command("host.mount"));
         assert!(!is_valid_bridge_command("../escape"));
         assert!(!is_valid_bridge_command("-flag"));
     }

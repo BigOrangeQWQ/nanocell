@@ -16,7 +16,7 @@ use nanocell_os::{
     WasmOsSandboxParams, detect_configured_native_driver, has_explicit_os_directive,
     resolve_os_backend,
 };
-use nanocell_vfs::{is_normalized_subpath_or_equal, normalize_path};
+use nanocell_vfs::{FileType, MountVfs, Vfs, is_normalized_subpath_or_equal, normalize_path};
 
 use crate::error::{CoreError, CoreResult};
 use crate::mount::MountInfo;
@@ -38,6 +38,7 @@ pub(crate) struct SessionOsManager {
     native_driver: Option<NativeOsDriver>,
     mount_path: String,
     work_dir: String,
+    home_dir: String,
     default_vfs: SharedVfs,
     raw_vfs: SharedVfs,
     default_network_policy: RwLock<Arc<NetworkPolicy>>,
@@ -53,6 +54,7 @@ impl SessionOsManager {
     pub(crate) fn new(
         config: OsSandboxConfig,
         work_dir: String,
+        home_dir: String,
         default_vfs: SharedVfs,
         raw_vfs: SharedVfs,
         default_network_policy: Arc<NetworkPolicy>,
@@ -120,6 +122,7 @@ impl SessionOsManager {
             native_driver,
             mount_path,
             work_dir,
+            home_dir,
             default_vfs,
             raw_vfs,
             default_network_policy: RwLock::new(default_network_policy),
@@ -295,6 +298,7 @@ impl SessionOsManager {
             config: self.config.wasm_os.clone(),
             mount_path: self.mount_path.clone(),
             vfs_base_prefix: self.work_dir.clone(),
+            home_dir: (self.mount_path == self.work_dir).then(|| self.home_dir.clone()),
             extra_mounts,
             default_vfs: Arc::clone(&self.default_vfs),
             default_network_policy: default_net,
@@ -405,7 +409,8 @@ impl SessionOsManager {
 
         match backend {
             ResolvedOsBackend::WasmOs => {
-                let sb = self.ensure_wasm_sandbox(extra_mounts)?;
+                let sb = self.ensure_wasm_sandbox(extra_mounts.clone())?;
+                let _ = sb.sync_extra_mounts(extra_mounts);
                 Ok(sb.exec(req, Some(exec_vfs))?)
             }
             ResolvedOsBackend::Native => {
@@ -456,39 +461,112 @@ pub(crate) fn translate_os_cwd(cwd: &str, work_dir: &str, mount_path: &str) -> S
     }
 }
 
-/// Collect active session mounts outside `work_dir` that should be mounted into the Wasm-Linux
-/// guest via 9P2000.L, skipping Core-only virtual directories and `/tmp`.
+/// Linux OS root paths that must never be shadowed by 9P mounts.
+const OS_RESERVED_ROOT_PATHS: &[&str] = &[
+    "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys",
+    "/tmp", "/usr", "/var",
+];
+
+/// Kernel-owned subtrees where even nested 9P mounts are disallowed.
+const OS_KERNEL_PREFIXES: &[&str] = &["/dev", "/proc", "/run", "/sys", "/tmp"];
+
+fn is_mountable_os_path(path: &str) -> bool {
+    let Ok(norm) = normalize_path(path) else {
+        return false;
+    };
+    if OS_RESERVED_ROOT_PATHS.contains(&norm.as_str()) {
+        return false;
+    }
+    !OS_KERNEL_PREFIXES
+        .iter()
+        .any(|prefix| is_normalized_subpath_or_equal(&norm, prefix))
+}
+
+/// Collect active session mounts, `$HOME`, `/usr/lib/nanocell`, and user-created non-OS
+/// top-level VFS directories that should be mirrored into the Wasm-Linux guest via 9P2000.L.
 pub(crate) fn collect_os_extra_mounts(
+    mount_root: &Arc<Mutex<MountVfs>>,
     mounts: &[MountInfo],
     work_dir: &str,
+    mount_path: &str,
+    home_dir: &str,
     ptc_tools_dir: &str,
 ) -> Vec<(String, String)> {
     if work_dir == "/" {
         return Vec::new();
     }
     let work_prefix = format!("{work_dir}/");
+    let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
+    let push_one_to_one = |path: &str,
+                           seen: &mut std::collections::BTreeSet<String>,
+                           out: &mut Vec<(String, String)>| {
+        if path == work_dir
+            || path.starts_with(&work_prefix)
+            || path == "/usr/bin"
+            || !is_mountable_os_path(path)
+        {
+            return;
+        }
+        if seen.insert(path.to_string()) {
+            out.push((path.to_string(), path.to_string()));
+        }
+    };
+
     for m in mounts {
         let gp = m.guest_path.as_str();
-        if gp == "/"
-            || gp == work_dir
-            || gp.starts_with(&work_prefix)
-            || gp == "/tmp"
-            || gp == "/usr/bin"
-            || gp == "/usr/lib/nanocell"
-            || gp.starts_with("/usr/lib/nanocell/")
-            || gp == ptc_tools_dir
-            || gp == "/dev"
-            || gp.starts_with("/dev/")
-        {
+        if gp == ptc_tools_dir {
             continue;
         }
-        out.push((gp.to_string(), gp.to_string()));
+        push_one_to_one(gp, &mut seen, &mut out);
+    }
+
+    if work_dir == mount_path
+        && let Ok(mut root) = mount_root.lock()
+    {
+        if is_mountable_os_path(home_dir) && root.exists(home_dir) {
+            push_one_to_one(home_dir, &mut seen, &mut out);
+        }
+        if root.exists("/usr/lib/nanocell") {
+            push_one_to_one("/usr/lib/nanocell", &mut seen, &mut out);
+        }
+        if let Ok(entries) = root.readdir("/") {
+            for entry in entries {
+                if entry.file_type != FileType::Dir {
+                    continue;
+                }
+                let top = format!("/{}", entry.name);
+                if !is_mountable_os_path(&top) {
+                    continue;
+                }
+                if top == "/home" {
+                    if let Ok(subs) = root.readdir("/home") {
+                        for sub in subs {
+                            if sub.file_type == FileType::Dir && sub.name != "user" {
+                                push_one_to_one(&format!("/home/{}", sub.name), &mut seen, &mut out);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Skip `/data` (often occupied by persistent ext4 disk) and empty standard mount stubs.
+                if top == "/data" && !seen.contains("/data") {
+                    continue;
+                }
+                if matches!(top.as_str(), "/mnt" | "/media" | "/opt" | "/srv" | "/inbox")
+                    && !seen.contains(&top)
+                    && root.readdir(&top).is_ok_and(|e| e.is_empty())
+                {
+                    continue;
+                }
+                push_one_to_one(&top, &mut seen, &mut out);
+            }
+        }
     }
     out
 }
 
-/// Strip a leading `#!os` or `# @runtime os` directive line so both POSIX `/bin/sh` and
+/// Strip a leading `#!os` or `# @runtime os` directive line so both POSIX shells and
 /// Windows `cmd.exe` execute the script body cleanly.
 pub(crate) fn strip_leading_os_directive(script: &str) -> String {
     if !has_explicit_os_directive(script) {
@@ -508,13 +586,7 @@ pub(crate) fn build_os_shell_command(
     is_posix: bool,
 ) -> OsCommand {
     if !args.is_empty() && is_posix {
-        let mut argv = Vec::with_capacity(4 + args.len());
-        argv.push("/bin/sh".to_string());
-        argv.push("-c".to_string());
-        argv.push(script);
-        argv.push("sh".to_string());
-        argv.extend(args);
-        OsCommand::Argv(argv)
+        OsCommand::ShellWithArgs { script, args }
     } else {
         OsCommand::Shell(script)
     }

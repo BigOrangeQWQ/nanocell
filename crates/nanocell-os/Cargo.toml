@@ -29,7 +29,6 @@ nanocell-vfs.workspace = true
 nanocell-engine.workspace = true
 serde.workspace = true
 sha2.workspace = true
-regex = "1"
 tempfile = "3"
 uuid.workspace = true
 

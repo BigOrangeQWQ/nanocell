@@ -31,6 +31,7 @@ pub use paths::{
 };
 pub use router::{
     ShellRoute, has_explicit_core_directive, has_explicit_os_directive, select_shell_route,
+    select_shell_route_with_devices, wrap_non_shell_shebang_script,
 };
 pub use vfs_sync::{DerivedHostPolicyPaths, VfsStageMirror, derive_host_policy_paths};
 #[cfg(feature = "wasm-os")]

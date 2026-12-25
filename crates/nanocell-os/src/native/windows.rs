@@ -1091,7 +1091,7 @@ fn build_windows_command_line(
     tmp_dir: &Path,
 ) -> OsResult<(Vec<u16>, TempBatchFile)> {
     match command {
-        OsCommand::Shell(script) => {
+        OsCommand::Shell(script) | OsCommand::ShellWithArgs { script, .. } => {
             if script.contains('\0') {
                 return Err(OsError::invalid_arg(
                     "OS Sandbox shell command must not contain NUL bytes",

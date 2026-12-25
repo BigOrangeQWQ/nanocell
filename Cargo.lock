@@ -1849,7 +1849,6 @@ dependencies = [
  "libc",
  "nanocell-engine",
  "nanocell-vfs",
- "regex",
  "rusqlite",
  "serde",
  "serde_json",

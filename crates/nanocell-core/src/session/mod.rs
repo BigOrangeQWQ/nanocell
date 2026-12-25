@@ -356,6 +356,7 @@ impl NanocellRuntime {
                 Some(Arc::new(SessionOsManager::new(
                     os_cfg,
                     work_dir.clone(),
+                    home_dir.clone(),
                     default_vfs,
                     raw_vfs,
                     Arc::clone(&initial_network_policy),
@@ -638,7 +639,19 @@ impl NanocellSession {
     }
 
     fn collect_extra_os_mounts(&self) -> Vec<(String, String)> {
-        collect_os_extra_mounts(&self.mounts.list(), &self.work_dir, &self.ptc_tools_dir)
+        let mount_path = self
+            .os_manager
+            .as_ref()
+            .map(|m| m.mount_path())
+            .unwrap_or(self.work_dir.as_str());
+        collect_os_extra_mounts(
+            &self.mount_root,
+            &self.mounts.list(),
+            &self.work_dir,
+            mount_path,
+            &self.home_dir,
+            &self.ptc_tools_dir,
+        )
     }
 
     /// Return current OS Sandbox availability, resolved backend/driver, boot state, and JIT telemetry.
