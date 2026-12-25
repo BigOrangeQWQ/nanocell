@@ -2031,25 +2031,28 @@ fn session_wasm_os_integrates_lazy_boot_shared_vfs_routing_escalation_policy_and
         Some(Arc::new(move |req| {
             let sess_cb = Arc::clone(&session_for_cli);
             Box::pin(async move {
-                if req.command == "host-mount" {
-                    let mut files = BTreeMap::new();
-                    files.insert("live.txt".to_string(), "reentrant-9p-ok".to_string());
-                    let _ = sess_cb.mount(MountSpec::VirtualFiles {
-                        guest_path: "/reentrant_os".to_string(),
-                        files,
-                        mode: Some(0o644),
-                    });
-                    return Some(nanocell_engine::HostCommandResponse {
+                match req.command.as_str() {
+                    "host-mount" => {
+                        let mut files = BTreeMap::new();
+                        files.insert("live.txt".to_string(), "reentrant-9p-ok".to_string());
+                        let _ = sess_cb.mount(MountSpec::VirtualFiles {
+                            guest_path: "/reentrant_os".to_string(),
+                            files,
+                            mode: Some(0o644),
+                        });
+                        Some(nanocell_engine::HostCommandResponse {
+                            exit_code: 0,
+                            stdout: b"mounted-live\n".to_vec(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    "host-ping" => Some(nanocell_engine::HostCommandResponse {
                         exit_code: 0,
-                        stdout: b"mounted-live\n".to_vec(),
+                        stdout: format!("pong:{}\n", req.args.join(",")).into_bytes(),
                         stderr: Vec::new(),
-                    });
+                    }),
+                    _ => None,
                 }
-                Some(nanocell_engine::HostCommandResponse {
-                    exit_code: 0,
-                    stdout: format!("pong:{}\n", req.args.join(",")).into_bytes(),
-                    stderr: Vec::new(),
-                })
             })
         })),
     );
