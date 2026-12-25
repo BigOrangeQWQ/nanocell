@@ -406,8 +406,10 @@ impl DiskJitCache {
             }
             let mut hash = [0u8; 32];
             hash.copy_from_slice(&hdr[0..32]);
-            let len = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
-            let checksum = u64::from_le_bytes(hdr[36..44].try_into().unwrap());
+            let len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
+            let checksum = u64::from_le_bytes([
+                hdr[36], hdr[37], hdr[38], hdr[39], hdr[40], hdr[41], hdr[42], hdr[43],
+            ]);
             let payload_len = len as usize;
             if payload_len == 0 || payload_len > MAX_DISK_JIT_ENTRY_BYTES {
                 stopped_on_corruption = true;
