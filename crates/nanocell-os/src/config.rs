@@ -273,6 +273,22 @@ pub struct JitStatsSnapshot {
     pub freed: u64,
     pub failed: u64,
     pub compile_ms: f64,
+    #[serde(default)]
+    pub tier0_compiled: u64,
+    #[serde(default)]
+    pub tier1_upgraded: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub disk_cache_hits: u64,
+    #[serde(default)]
+    pub tier1_queue_depth: u64,
+    #[serde(default)]
+    pub tier1_dropped: u64,
+    #[serde(default)]
+    pub tier1_deduped: u64,
+    #[serde(default)]
+    pub negative_cache_hits: u64,
 }
 
 /// Lifecycle control actions accepted by `nanocell_session_os_control`.

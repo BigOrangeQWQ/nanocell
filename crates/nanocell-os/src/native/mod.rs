@@ -16,7 +16,7 @@ use crate::config::{
 };
 #[cfg(unix)]
 use crate::router::wrap_non_shell_shebang_script;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use crate::vfs_sync::{join_host_rel, rel_from_prefix};
 use crate::vfs_sync::{
     VfsStageMirror, canonicalize_clean, derive_host_policy_paths, remove_dir_with_retries,
@@ -270,19 +270,9 @@ impl NativeOsSandbox {
         let effective_network =
             self.config.network && req.network_policy.allow_network && !default_deny_blocks_all;
 
-        // Merge config-level extra paths + derived policy rules sorted shallowest-to-deepest.
-        let mut ordered_rules: Vec<(PathBuf, FsAccessLevel)> = Vec::new();
-        for p in &self.config.extra_writable_paths {
-            ordered_rules.push((p.clone(), FsAccessLevel::Rw));
-        }
-        for p in &self.config.extra_read_only_paths {
-            ordered_rules.push((p.clone(), FsAccessLevel::Ro));
-        }
-        for p in &self.config.deny_paths {
-            ordered_rules.push((p.clone(), FsAccessLevel::Deny));
-        }
-        ordered_rules.extend(derived.ordered_rules.clone());
-        ordered_rules.sort_by_key(|(p, _)| (p.components().count(), p.as_os_str().len()));
+        // Merge canonicalized config-level extra paths + derived policy rules sorted
+        // shallowest-to-deepest, breaking ties with stricter rules last (`Rw < Ro < List < Deny`).
+        let ordered_rules = merge_and_sort_ordered_rules(&self.config, &derived.ordered_rules);
 
         let exec_result = self.dispatch_platform_exec(
             &host_work_dir,
@@ -400,8 +390,7 @@ impl NativeOsSandbox {
                         .seatbelt_binary
                         .as_deref()
                         .unwrap_or_else(|| Path::new("/usr/bin/sandbox-exec"));
-                    let mut args = vec!["-p".to_string(), profile];
-                    args.extend(command_argv);
+                    let args = build_seatbelt_exec_args(profile, command_argv);
                     let cwd = self.resolve_host_cwd(req.cwd.as_deref(), host_work_dir);
                     let out = unix::run_unix_sandbox_process(
                         bin,
@@ -419,11 +408,12 @@ impl NativeOsSandbox {
                     Ok((out, rollback_on_nonzero))
                 }
                 NativeOsDriver::Bwrap => {
-                    let guest_cwd = req
-                        .cwd
-                        .as_deref()
-                        .and_then(|c| normalize_path(c).ok())
-                        .unwrap_or_else(|| self.mount_path.clone());
+                    let guest_cwd = resolve_bwrap_guest_cwd(
+                        &self.mount_path,
+                        req.cwd.as_deref(),
+                        host_work_dir,
+                        workspace_access,
+                    );
                     let bin = self
                         .config
                         .bwrap_binary
@@ -476,6 +466,69 @@ impl NativeOsSandbox {
     }
 }
 
+fn merge_and_sort_ordered_rules(
+    config: &NativeOsConfig,
+    derived_rules: &[(PathBuf, FsAccessLevel)],
+) -> Vec<(PathBuf, FsAccessLevel)> {
+    let mut ordered_rules: Vec<(PathBuf, FsAccessLevel)> = Vec::new();
+    for p in &config.extra_writable_paths {
+        ordered_rules.push((unix::canonicalize_best_effort(p), FsAccessLevel::Rw));
+    }
+    for p in &config.extra_read_only_paths {
+        ordered_rules.push((unix::canonicalize_best_effort(p), FsAccessLevel::Ro));
+    }
+    for p in &config.deny_paths {
+        ordered_rules.push((unix::canonicalize_best_effort(p), FsAccessLevel::Deny));
+    }
+    ordered_rules.extend(derived_rules.iter().cloned());
+    ordered_rules.sort_by_key(|(p, access)| unix::rule_sort_key(p, *access));
+    ordered_rules
+}
+
+#[cfg(any(unix, test))]
+fn build_seatbelt_exec_args(profile: String, command_argv: Vec<String>) -> Vec<String> {
+    let mut args = Vec::with_capacity(3 + command_argv.len());
+    args.push("-p".to_string());
+    args.push(profile);
+    args.push("--".to_string());
+    args.extend(command_argv);
+    args
+}
+
+#[cfg(any(unix, test))]
+fn resolve_bwrap_guest_cwd(
+    mount_path: &str,
+    requested_cwd: Option<&str>,
+    host_work_dir: &Path,
+    workspace_access: FsAccessLevel,
+) -> String {
+    if matches!(workspace_access, FsAccessLevel::Deny | FsAccessLevel::List) {
+        return mount_path.to_string();
+    }
+    let Some(raw) = requested_cwd else {
+        return mount_path.to_string();
+    };
+    let Ok(norm) = normalize_path(raw) else {
+        return mount_path.to_string();
+    };
+    if norm == mount_path {
+        return mount_path.to_string();
+    }
+    if let Some(rel) = rel_from_prefix(&norm, mount_path)
+        && !rel.is_empty()
+        && let Ok(candidate) = join_host_rel(host_work_dir, rel)
+        && let Ok(real_candidate) = fs::canonicalize(&candidate)
+        && real_candidate.is_dir()
+    {
+        let clean_candidate = canonicalize_clean(&real_candidate);
+        let clean_root = canonicalize_clean(host_work_dir);
+        if path_is_within(&clean_candidate, &clean_root) {
+            return norm;
+        }
+    }
+    mount_path.to_string()
+}
+
 #[cfg(unix)]
 fn detect_posix_shell() -> &'static str {
     use std::os::unix::fs::PermissionsExt;
@@ -491,7 +544,7 @@ fn detect_posix_shell() -> &'static str {
     "/bin/sh"
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 fn path_is_within(candidate: &Path, root: &Path) -> bool {
     candidate == root || candidate.starts_with(root)
 }
@@ -499,6 +552,108 @@ fn path_is_within(candidate: &Path, root: &Path) -> bool {
 impl Drop for NativeOsSandbox {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seatbelt_exec_args_include_double_dash_terminator() {
+        let args = build_seatbelt_exec_args(
+            "(version 1)\n(deny default)\n".to_string(),
+            vec!["-p".to_string(), "arg".to_string()],
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-p".to_string(),
+                "(version 1)\n(deny default)\n".to_string(),
+                "--".to_string(),
+                "-p".to_string(),
+                "arg".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_and_sort_canonicalizes_config_paths_and_orders_strictest_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        let deep = sub.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+
+        let cfg = NativeOsConfig {
+            extra_writable_paths: vec![tmp.path().join(".").join("sub")],
+            extra_read_only_paths: vec![tmp.path().join("sub").join("deep").join("..")],
+            deny_paths: vec![sub.clone()],
+            ..NativeOsConfig::default()
+        };
+        let derived = vec![(deep.clone(), FsAccessLevel::List)];
+        let merged = merge_and_sort_ordered_rules(&cfg, &derived);
+        let canon_sub = unix::canonicalize_best_effort(&sub);
+
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0], (canon_sub.clone(), FsAccessLevel::Rw));
+        assert_eq!(merged[1], (canon_sub.clone(), FsAccessLevel::Ro));
+        assert_eq!(merged[2], (canon_sub, FsAccessLevel::Deny));
+        assert_eq!(merged[3], (deep, FsAccessLevel::List));
+    }
+
+    #[test]
+    fn bwrap_guest_cwd_is_confined_to_mount_path_and_existing_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let sub = ws.join("sub");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("file.txt"), b"x").unwrap();
+
+        assert_eq!(
+            resolve_bwrap_guest_cwd("/work", Some("/work/sub"), &ws, FsAccessLevel::Rw),
+            "/work/sub"
+        );
+        assert_eq!(
+            resolve_bwrap_guest_cwd("/work", Some("/work/sub"), &ws, FsAccessLevel::Ro),
+            "/work/sub"
+        );
+        // Deny / List workspaces mount empty tmpfs, so cwd must fall back to mount_path.
+        assert_eq!(
+            resolve_bwrap_guest_cwd("/work", Some("/work/sub"), &ws, FsAccessLevel::Deny),
+            "/work"
+        );
+        assert_eq!(
+            resolve_bwrap_guest_cwd("/work", Some("/work/sub"), &ws, FsAccessLevel::List),
+            "/work"
+        );
+        // Outside mount_path, path traversal, nonexistent dir, or regular file fall back.
+        assert_eq!(
+            resolve_bwrap_guest_cwd("/work", Some("/etc"), &ws, FsAccessLevel::Rw),
+            "/work"
+        );
+        assert_eq!(
+            resolve_bwrap_guest_cwd("/work", Some("/work/../etc"), &ws, FsAccessLevel::Rw),
+            "/work"
+        );
+        assert_eq!(
+            resolve_bwrap_guest_cwd("/work", Some("/work/missing"), &ws, FsAccessLevel::Rw),
+            "/work"
+        );
+        assert_eq!(
+            resolve_bwrap_guest_cwd("/work", Some("/work/file.txt"), &ws, FsAccessLevel::Rw),
+            "/work"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+            assert_eq!(
+                resolve_bwrap_guest_cwd("/work", Some("/work/escape_link"), &ws, FsAccessLevel::Rw),
+                "/work"
+            );
+        }
     }
 }
 

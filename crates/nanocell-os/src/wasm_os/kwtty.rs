@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use nanocell_engine::{BoundedCapture, OutputChunkCallback};
 use wasmtime::{Result, bail, format_err};
 
-use crate::wasm_os::vsock::{VsockHost, VsockStream};
+use crate::wasm_os::vsock::{VsockHost, VsockStream, WriteInterruptibleOutcome};
 
 pub(crate) const TTY_PORT: u32 = 1022;
 const TTY_VERSION: u16 = 1;
@@ -131,7 +131,7 @@ fn encode_open_payload(
 
     for (k, v) in env {
         if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
-            continue;
+            bail!("kwtty invalid env entry {k:?}");
         }
         let kv = format!("{k}={v}");
         push_opt(&mut out, 2, kv.as_bytes())?;
@@ -155,10 +155,20 @@ fn encode_open_payload(
     // pipes = true (separate stdout/stderr, non-PTY)
     push_opt(&mut out, 133, &[])?;
 
-    let u = user.unwrap_or("");
-    if u.contains('\0') || u.contains(':') || u.contains('\n') {
-        bail!("kwtty invalid user {u:?}");
-    }
+    let u = match user {
+        Some(u) => {
+            if u.is_empty()
+                || u.len() > 64
+                || u.contains('\0')
+                || u.contains(':')
+                || u.contains('\n')
+            {
+                bail!("kwtty invalid user {u:?}");
+            }
+            u
+        }
+        None => "",
+    };
     let user_tag = if u.is_empty() || u == "root" || u == "0" {
         7
     } else {
@@ -189,27 +199,34 @@ fn is_aborted(flag: Option<&Arc<AtomicBool>>) -> bool {
     flag.is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
+enum ReadExactOutcome {
+    Complete,
+    TimedOut { read: usize },
+    Aborted { read: usize },
+}
+
 enum ReadFrameOutcome {
     Frame(u8, u8, Vec<u8>),
-    TimedOut,
-    Aborted,
+    TimedOut { mid_frame: bool },
+    Aborted { mid_frame: bool },
 }
 
 fn read_exact_interruptible(
     stream: &VsockStream,
-    mut buf: &mut [u8],
+    buf: &mut [u8],
     deadline: Option<Instant>,
     abort_flag: Option<&Arc<AtomicBool>>,
-) -> io::Result<Result<(), bool>> {
-    while !buf.is_empty() {
+) -> io::Result<ReadExactOutcome> {
+    let mut read = 0usize;
+    while read < buf.len() {
         if is_aborted(abort_flag) {
-            return Ok(Err(true)); // aborted
+            return Ok(ReadExactOutcome::Aborted { read });
         }
         let now = Instant::now();
         if let Some(dl) = deadline
             && now >= dl
         {
-            return Ok(Err(false)); // timed out
+            return Ok(ReadExactOutcome::TimedOut { read });
         }
         let slice_dl = match (deadline, abort_flag) {
             (Some(dl), Some(_)) => Some(dl.min(now + POLL_SLICE)),
@@ -217,14 +234,14 @@ fn read_exact_interruptible(
             (None, Some(_)) => Some(now + POLL_SLICE),
             (None, None) => None,
         };
-        match stream.read_chunk(buf, slice_dl) {
+        match stream.read_chunk(&mut buf[read..], slice_dl) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "vsock unexpected EOF",
                 ));
             }
-            Ok(n) => buf = &mut buf[n..],
+            Ok(n) => read += n,
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 // Loop back to check abort_flag and overall deadline.
                 continue;
@@ -232,7 +249,7 @@ fn read_exact_interruptible(
             Err(e) => return Err(e),
         }
     }
-    Ok(Ok(()))
+    Ok(ReadExactOutcome::Complete)
 }
 
 fn read_frame_interruptible(
@@ -242,17 +259,29 @@ fn read_frame_interruptible(
 ) -> io::Result<ReadFrameOutcome> {
     let mut hdr = [0u8; 4];
     match read_exact_interruptible(stream, &mut hdr, deadline, abort_flag)? {
-        Ok(()) => {}
-        Err(true) => return Ok(ReadFrameOutcome::Aborted),
-        Err(false) => return Ok(ReadFrameOutcome::TimedOut),
+        ReadExactOutcome::Complete => {}
+        ReadExactOutcome::Aborted { read } => {
+            return Ok(ReadFrameOutcome::Aborted {
+                mid_frame: read > 0,
+            });
+        }
+        ReadExactOutcome::TimedOut { read } => {
+            return Ok(ReadFrameOutcome::TimedOut {
+                mid_frame: read > 0,
+            });
+        }
     }
     let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
     let mut payload = vec![0u8; len];
     if len > 0 {
         match read_exact_interruptible(stream, &mut payload, deadline, abort_flag)? {
-            Ok(()) => {}
-            Err(true) => return Ok(ReadFrameOutcome::Aborted),
-            Err(false) => return Ok(ReadFrameOutcome::TimedOut),
+            ReadExactOutcome::Complete => {}
+            ReadExactOutcome::Aborted { .. } => {
+                return Ok(ReadFrameOutcome::Aborted { mid_frame: true });
+            }
+            ReadExactOutcome::TimedOut { .. } => {
+                return Ok(ReadFrameOutcome::TimedOut { mid_frame: true });
+            }
         }
     }
     Ok(ReadFrameOutcome::Frame(hdr[0], hdr[1], payload))
@@ -260,6 +289,12 @@ fn read_frame_interruptible(
 
 enum HandshakeOutcome<T> {
     Ready(T),
+    TimedOut,
+    Aborted,
+}
+
+enum OpenedOutcome {
+    Ready,
     TimedOut,
     Aborted,
 }
@@ -281,13 +316,19 @@ fn connect_kwtty_retry(
             }
             bail!("kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}");
         }
-        let slice = (connect_limit - now).min(Duration::from_millis(250));
-        match vsock.connect(TTY_PORT, slice) {
+        let remaining = connect_limit - now;
+        match vsock.connect_interruptible(TTY_PORT, remaining, abort_flag) {
             Ok(stream) => return Ok(HandshakeOutcome::Ready(stream)),
-            Err(e)
-                if e.kind() == io::ErrorKind::ConnectionRefused
-                    || e.kind() == io::ErrorKind::TimedOut =>
-            {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                return Ok(HandshakeOutcome::Aborted);
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                if deadline.is_some() {
+                    return Ok(HandshakeOutcome::TimedOut);
+                }
+                bail!("kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}");
+            }
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                 let sleep_for = Duration::from_millis(15)
                     .min(connect_limit.saturating_duration_since(Instant::now()));
                 if sleep_for.is_zero() {
@@ -309,7 +350,7 @@ fn read_opened(
     stream: &VsockStream,
     deadline: Option<Instant>,
     abort_flag: Option<&Arc<AtomicBool>>,
-) -> Result<HandshakeOutcome<()>> {
+) -> Result<OpenedOutcome> {
     loop {
         match read_frame_interruptible(stream, deadline, abort_flag)
             .map_err(|e| format_err!("kwtty failed reading OPENED: {e}"))?
@@ -322,21 +363,25 @@ fn read_opened(
                 if ver != TTY_VERSION {
                     bail!("kwtty unsupported version {ver}");
                 }
-                return Ok(HandshakeOutcome::Ready(()));
+                return Ok(OpenedOutcome::Ready);
             }
             ReadFrameOutcome::Frame(FRAME_ERROR, _, payload) => {
                 bail!("kwtty: {}", sanitize_error_msg(&payload));
             }
             ReadFrameOutcome::Frame(ftype, flags, _) => {
-                if ftype == FRAME_DATA || ftype == FRAME_EXIT || (flags & 1) != 0 {
+                if ftype == FRAME_DATA
+                    || ftype == FRAME_STDERR
+                    || ftype == FRAME_EXIT
+                    || (flags & 1) != 0
+                {
                     bail!("kwtty unexpected frame {ftype} before OPENED");
                 }
             }
-            ReadFrameOutcome::TimedOut => {
-                return Ok(HandshakeOutcome::TimedOut);
+            ReadFrameOutcome::TimedOut { .. } => {
+                return Ok(OpenedOutcome::TimedOut);
             }
-            ReadFrameOutcome::Aborted => {
-                return Ok(HandshakeOutcome::Aborted);
+            ReadFrameOutcome::Aborted { .. } => {
+                return Ok(OpenedOutcome::Aborted);
             }
         }
     }
@@ -355,10 +400,22 @@ fn cancelled_result(timed_out: bool, aborted: bool) -> KwttyExecResult {
     }
 }
 
-fn signal_kill_and_reset(stream: &VsockStream) {
+fn signal_kill_and_reset(stream: &VsockStream, rx_mid_frame: bool, tx_dirty: bool) {
+    if tx_dirty {
+        // A partial frame was left on the TX stream; sending FRAME_SIGNAL would be
+        // misinterpreted as payload bytes, so reset the stream directly.
+        stream.reset();
+        return;
+    }
     if let Ok(kill) = encode_frame(FRAME_SIGNAL, 1, b"KILL") {
         let deadline = Instant::now() + Duration::from_millis(150);
         let _ = stream.write_all_deadline(&kill, Some(deadline));
+    }
+    if rx_mid_frame {
+        // The RX stream stopped mid-frame, so draining via frame parsing could
+        // misinterpret arbitrary payload bytes as FRAME_EXIT.
+        stream.reset();
+        return;
     }
     // Wait briefly for the guest process to tear down cleanly before resetting the vsock stream.
     let grace = Instant::now() + Duration::from_millis(250);
@@ -414,25 +471,36 @@ pub(crate) fn exec_subprocess(
     };
 
     let open_dl = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
-    if let Err(e) = stream.write_all_deadline(&open_frame, Some(open_dl)) {
-        stream.reset();
-        if e.kind() == io::ErrorKind::TimedOut && deadline.is_some() {
-            return Ok(cancelled_result(true, false));
+    match stream.write_all_interruptible(&open_frame, Some(open_dl), opts.abort_flag.as_ref()) {
+        Ok(WriteInterruptibleOutcome::Completed) => {}
+        Ok(WriteInterruptibleOutcome::Interrupted { .. }) => {
+            stream.reset();
+            return Ok(cancelled_result(false, true));
         }
-        return Err(format_err!("kwtty write OPEN failed: {e}"));
+        Ok(WriteInterruptibleOutcome::TimedOut { .. }) => {
+            stream.reset();
+            if deadline.is_some() {
+                return Ok(cancelled_result(true, false));
+            }
+            bail!("kwtty write OPEN timed out");
+        }
+        Err(e) => {
+            stream.reset();
+            return Err(format_err!("kwtty write OPEN failed: {e}"));
+        }
     }
 
     match read_opened(&stream, Some(open_dl), opts.abort_flag.as_ref()) {
-        Ok(HandshakeOutcome::Ready(())) => {}
-        Ok(HandshakeOutcome::TimedOut) => {
-            signal_kill_and_reset(&stream);
+        Ok(OpenedOutcome::Ready) => {}
+        Ok(OpenedOutcome::TimedOut) => {
+            stream.reset();
             if deadline.is_some() {
                 return Ok(cancelled_result(true, false));
             }
             bail!("kwtty: timed out waiting for OPENED handshake");
         }
-        Ok(HandshakeOutcome::Aborted) => {
-            signal_kill_and_reset(&stream);
+        Ok(OpenedOutcome::Aborted) => {
+            stream.reset();
             return Ok(cancelled_result(false, true));
         }
         Err(e) => {
@@ -443,54 +511,53 @@ pub(crate) fn exec_subprocess(
 
     let stop_stdin = Arc::new(AtomicBool::new(false));
     let stop_stdin_tx = Arc::clone(&stop_stdin);
+    let partial_frame_sent = Arc::new(AtomicBool::new(false));
+    let partial_frame_tx = Arc::clone(&partial_frame_sent);
     let stdin_data = opts.stdin.clone();
     let tx_stream = stream.clone();
-    let tx_handle = std::thread::Builder::new()
-        .name("nanocell-kwtty-stdin".into())
-        .spawn(move || {
-            let write_interruptible = |frame: &[u8]| -> bool {
-                if stop_stdin_tx.load(Ordering::Acquire) {
-                    return false;
-                }
-                let slice_dl = match deadline {
-                    Some(dl) => Some(dl.min(Instant::now() + Duration::from_millis(100))),
-                    None => Some(Instant::now() + Duration::from_millis(100)),
-                };
-                match tx_stream.write_all_deadline(frame, slice_dl) {
-                    Ok(()) => true,
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                        if stop_stdin_tx.load(Ordering::Acquire)
-                            || deadline.is_some_and(|dl| Instant::now() >= dl)
-                        {
-                            return false;
+    let mut tx_handle = Some(
+        std::thread::Builder::new()
+            .name("nanocell-kwtty-stdin".into())
+            .spawn(move || {
+                let write_interruptible = |frame: &[u8]| -> bool {
+                    match tx_stream.write_all_interruptible(frame, deadline, Some(&stop_stdin_tx)) {
+                        Ok(WriteInterruptibleOutcome::Completed) => true,
+                        Ok(WriteInterruptibleOutcome::Interrupted { written })
+                        | Ok(WriteInterruptibleOutcome::TimedOut { written }) => {
+                            if written > 0 && written < frame.len() {
+                                partial_frame_tx.store(true, Ordering::Release);
+                            }
+                            false
                         }
-                        tx_stream.write_all_deadline(frame, deadline).is_ok()
+                        Err(_) => {
+                            partial_frame_tx.store(true, Ordering::Release);
+                            false
+                        }
                     }
-                    Err(_) => false,
+                };
+                if let Some(bytes) = stdin_data {
+                    for chunk in bytes.chunks(TTY_MAX_WRITE) {
+                        if stop_stdin_tx.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Ok(frame) = encode_frame(FRAME_DATA, 0, chunk)
+                            && !write_interruptible(&frame)
+                        {
+                            return;
+                        }
+                    }
                 }
-            };
-            if let Some(bytes) = stdin_data {
-                for chunk in bytes.chunks(TTY_MAX_WRITE) {
-                    if stop_stdin_tx.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if let Ok(frame) = encode_frame(FRAME_DATA, 0, chunk)
-                        && !write_interruptible(&frame)
-                    {
-                        return;
-                    }
+                if !stop_stdin_tx.load(Ordering::Acquire)
+                    && let Ok(eof) = encode_frame(FRAME_STDIN_EOF, 0, &[])
+                {
+                    let _ = write_interruptible(&eof);
                 }
-            }
-            if !stop_stdin_tx.load(Ordering::Acquire)
-                && let Ok(eof) = encode_frame(FRAME_STDIN_EOF, 0, &[])
-            {
-                let _ = write_interruptible(&eof);
-            }
-        })
-        .map_err(|e| {
-            stream.reset();
-            format_err!("kwtty: failed to spawn stdin thread: {e}")
-        })?;
+            })
+            .map_err(|e| {
+                stream.reset();
+                format_err!("kwtty: failed to spawn stdin thread: {e}")
+            })?,
+    );
 
     let capture_cap = if opts.capture_output {
         opts.max_output_bytes
@@ -528,19 +595,33 @@ pub(crate) fn exec_subprocess(
                         }
                     }
                 }
+                FRAME_OPEN => {
+                    stop_stdin.store(true, Ordering::Release);
+                    stream.reset();
+                    loop_err = Some(format_err!(
+                        "kwtty protocol error: unexpected duplicate OPENED frame"
+                    ));
+                    break;
+                }
                 FRAME_EXIT => {
-                    if payload.len() >= 2 {
-                        match payload[0] {
-                            0 => exit_code = Some(i32::from(payload[1])),
-                            1 => signal = Some(i32::from(payload[1])),
-                            _ => {}
-                        }
+                    if payload.len() < 3 || payload[0] > 1 {
+                        stop_stdin.store(true, Ordering::Release);
+                        stream.reset();
+                        loop_err = Some(format_err!(
+                            "kwtty protocol error: malformed EXIT frame"
+                        ));
+                        break;
+                    }
+                    match payload[0] {
+                        0 => exit_code = Some(i32::from(payload[1])),
+                        1 => signal = Some(i32::from(payload[1])),
+                        _ => unreachable!(),
                     }
                     break;
                 }
                 FRAME_ERROR => {
                     stop_stdin.store(true, Ordering::Release);
-                    stream.reset();
+                    stream.close();
                     loop_err = Some(format_err!("kwtty: {}", sanitize_error_msg(&payload)));
                     break;
                 }
@@ -553,20 +634,34 @@ pub(crate) fn exec_subprocess(
                     }
                 }
             },
-            Ok(ReadFrameOutcome::TimedOut) => {
+            Ok(ReadFrameOutcome::TimedOut { mid_frame }) => {
                 timed_out = true;
                 exit_code = Some(124);
                 signal = Some(9);
                 stop_stdin.store(true, Ordering::Release);
-                signal_kill_and_reset(&stream);
+                if let Some(handle) = tx_handle.take() {
+                    let _ = handle.join();
+                }
+                signal_kill_and_reset(
+                    &stream,
+                    mid_frame,
+                    partial_frame_sent.load(Ordering::Acquire),
+                );
                 break;
             }
-            Ok(ReadFrameOutcome::Aborted) => {
+            Ok(ReadFrameOutcome::Aborted { mid_frame }) => {
                 aborted = true;
                 exit_code = Some(130);
                 signal = Some(9);
                 stop_stdin.store(true, Ordering::Release);
-                signal_kill_and_reset(&stream);
+                if let Some(handle) = tx_handle.take() {
+                    let _ = handle.join();
+                }
+                signal_kill_and_reset(
+                    &stream,
+                    mid_frame,
+                    partial_frame_sent.load(Ordering::Acquire),
+                );
                 break;
             }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
@@ -590,7 +685,9 @@ pub(crate) fn exec_subprocess(
     if loop_err.is_none() && !timed_out && !aborted {
         stream.close();
     }
-    let _ = tx_handle.join();
+    if let Some(handle) = tx_handle.take() {
+        let _ = handle.join();
+    }
     if let Some(err) = loop_err {
         return Err(err);
     }
@@ -622,7 +719,6 @@ mod tests {
 
         let mut env = BTreeMap::new();
         env.insert("OK".to_string(), "1".to_string());
-        env.insert("BAD=KEY".to_string(), "2".to_string());
         let p_root = encode_open_payload(
             "/bin/sh",
             &["-c".to_string(), "echo hi".to_string()],
@@ -655,6 +751,24 @@ mod tests {
                 .is_err()
         );
         assert!(encode_open_payload("/bin/sh", &[], None, Some("a:b"), &BTreeMap::new()).is_err());
+        assert!(encode_open_payload("/bin/sh", &[], None, Some(""), &BTreeMap::new()).is_err());
+        assert!(
+            encode_open_payload("/bin/sh", &[], None, Some(&"a".repeat(65)), &BTreeMap::new())
+                .is_err()
+        );
+        for (k, v) in [
+            ("", "1"),
+            ("BAD=KEY", "2"),
+            ("BAD\0KEY", "3"),
+            ("OK", "BAD\0VAL"),
+        ] {
+            let mut bad_env = BTreeMap::new();
+            bad_env.insert(k.to_string(), v.to_string());
+            assert!(
+                encode_open_payload("/bin/sh", &[], None, None, &bad_env).is_err(),
+                "expected invalid env ({k:?}, {v:?}) to fail"
+            );
+        }
     }
 
     #[test]
@@ -674,6 +788,424 @@ mod tests {
         let res = exec_subprocess(&vsock, &timeout_opts).unwrap();
         assert!(res.timed_out);
         assert_eq!(res.exit_code, Some(124));
+
+        vsock.shutdown();
+    }
+
+    #[test]
+    fn read_frame_tracks_mid_frame_and_signal_kill_respects_rx_and_tx_framing() {
+        use crate::wasm_os::vsock::{
+            VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VsockHeader,
+        };
+        use std::sync::Mutex;
+
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65_536);
+
+        let stream_slot = Arc::new(Mutex::new(None::<VsockStream>));
+        let stream_slot_clone = Arc::clone(&stream_slot);
+        vsock.listen_with_limit(TTY_PORT, 4, move |s| {
+            *stream_slot_clone.lock().unwrap() = Some(s);
+        });
+
+        let req = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 40_001,
+            dst_port: TTY_PORT,
+            len: 0,
+            pkt_type: 1,
+            op: 1, // OP_REQUEST
+            flags: 0,
+            buf_alloc: 262_144,
+            fwd_cnt: 0,
+        };
+        vsock.driver_send(&req.encode(&[]));
+        let _ = vsock.driver_recv().expect("OP_RESPONSE");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = loop {
+            if let Some(s) = stream_slot.lock().unwrap().take() {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+
+        // Timeout with zero bytes read -> mid_frame == false.
+        let out = read_frame_interruptible(
+            &stream,
+            Some(Instant::now() + Duration::from_millis(20)),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(out, ReadFrameOutcome::TimedOut { mid_frame: false }));
+
+        // Feed partial payload (4-byte header advertising 10 bytes + 2 bytes of payload).
+        let rw = VsockHeader { op: 5, ..req };
+        let partial = [FRAME_DATA, 0, 10, 0, b'a', b'b'];
+        vsock.driver_send(&rw.encode(&partial));
+        let out = read_frame_interruptible(
+            &stream,
+            Some(Instant::now() + Duration::from_millis(30)),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(out, ReadFrameOutcome::TimedOut { mid_frame: true }));
+
+        // Feed a spoofed FRAME_EXIT inside the remaining payload bytes; signal_kill_and_reset
+        // with rx_mid_frame=true must send FRAME_SIGNAL then immediately OP_RST (NOT OP_SHUTDOWN).
+        let spoofed_exit = encode_frame(FRAME_EXIT, 0, &[0, 0]).unwrap();
+        vsock.driver_send(&rw.encode(&spoofed_exit));
+
+        signal_kill_and_reset(&stream, true, false);
+        let mut saw_kill = false;
+        let mut saw_rst = false;
+        let mut saw_shutdown = false;
+        while let Some(pkt) = vsock.driver_recv() {
+            let h = VsockHeader::decode(&pkt).unwrap();
+            if h.op == 5 && pkt.len() > VSOCK_HEADER_SIZE {
+                let body = &pkt[VSOCK_HEADER_SIZE..];
+                if body.first() == Some(&FRAME_SIGNAL) {
+                    saw_kill = true;
+                }
+            } else if h.op == 3 {
+                saw_rst = true;
+            } else if h.op == 4 {
+                saw_shutdown = true;
+            }
+        }
+        assert!(saw_kill, "expected FRAME_SIGNAL when TX is clean");
+        assert!(saw_rst, "expected OP_RST when RX stopped mid-frame");
+        assert!(!saw_shutdown, "must not treat payload bytes as FRAME_EXIT");
+
+        vsock.shutdown();
+    }
+
+    #[test]
+    fn abort_during_blocked_stdin_does_not_deadlock_or_corrupt_framing() {
+        use crate::wasm_os::vsock::{
+            VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VsockHeader,
+        };
+
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65_536);
+
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_bg = Arc::clone(&abort);
+        let vsock_bg = Arc::clone(&vsock);
+
+        // Simulate guest kwtty accepting OPEN with tiny credit (just enough for OPEN + partial stdin),
+        // then stalling credit while host tries to write stdin.
+        let guest = std::thread::spawn(move || {
+            let mut host_port = None;
+            let mut seen_rw_bytes = 0usize;
+            let mut saw_partial_stdin = false;
+            let mut saw_kill_after_partial = false;
+            let mut saw_rst = false;
+            let mut opened_sent = false;
+            let open_deadline = Instant::now() + Duration::from_secs(3);
+
+            while Instant::now() < open_deadline {
+                if let Some(pkt) = vsock_bg.driver_recv() {
+                    let h = VsockHeader::decode(&pkt).unwrap();
+                    match h.op {
+                        1 => {
+                            // OP_REQUEST -> send OP_RESPONSE with small credit (only 256 bytes).
+                            host_port = Some(h.src_port);
+                            let resp = VsockHeader {
+                                src_cid: VSOCK_GUEST_CID,
+                                dst_cid: VSOCK_HOST_CID,
+                                src_port: TTY_PORT,
+                                dst_port: h.src_port,
+                                len: 0,
+                                pkt_type: 1,
+                                op: 2, // OP_RESPONSE
+                                flags: 0,
+                                buf_alloc: 256,
+                                fwd_cnt: 0,
+                            };
+                            vsock_bg.driver_send(&resp.encode(&[]));
+                        }
+                        5 => {
+                            let body = &pkt[VSOCK_HEADER_SIZE..];
+                            seen_rw_bytes += body.len();
+                            if !opened_sent && body.first() == Some(&FRAME_OPEN) {
+                                opened_sent = true;
+                                let mut opened = vec![0u8; OPENED_SIZE];
+                                opened[0..2].copy_from_slice(&TTY_VERSION.to_le_bytes());
+                                let opened_frame = encode_frame(FRAME_OPEN, 0, &opened).unwrap();
+                                let rw = VsockHeader {
+                                    src_cid: VSOCK_GUEST_CID,
+                                    dst_cid: VSOCK_HOST_CID,
+                                    src_port: TTY_PORT,
+                                    dst_port: host_port.unwrap(),
+                                    len: 0,
+                                    pkt_type: 1,
+                                    op: 5,
+                                    flags: 0,
+                                    buf_alloc: 256,
+                                    fwd_cnt: 0,
+                                };
+                                vsock_bg.driver_send(&rw.encode(&opened_frame));
+                            } else if opened_sent && !saw_partial_stdin && body.first() == Some(&FRAME_DATA) {
+                                // Partial stdin frame has been queued and credit is now exhausted;
+                                // trigger abort while the stdin thread is blocked waiting for credit.
+                                saw_partial_stdin = true;
+                                abort_bg.store(true, Ordering::Release);
+                            } else if saw_partial_stdin && body.starts_with(&[FRAME_SIGNAL, 1, 4, 0]) {
+                                saw_kill_after_partial = true;
+                            }
+                        }
+                        3 => {
+                            saw_rst = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            (seen_rw_bytes, saw_partial_stdin, saw_kill_after_partial, saw_rst)
+        });
+
+        let mut opts = KwttyExecOptions::simple("/bin/cat", Vec::<String>::new());
+        opts.stdin = Some(vec![b'Z'; 4096]);
+        opts.timeout_ms = None;
+        opts.abort_flag = Some(abort);
+
+        let started = Instant::now();
+        let res = exec_subprocess(&vsock, &opts).unwrap();
+        let (seen_rw_bytes, saw_partial_stdin, saw_kill_after_partial, saw_rst) =
+            guest.join().unwrap();
+
+        assert!(res.aborted);
+        assert_eq!(res.exit_code, Some(130));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "abort during stalled stdin must not deadlock"
+        );
+        assert!(seen_rw_bytes > 0);
+        assert!(saw_partial_stdin, "expected partial stdin frame before abort");
+        assert!(
+            !saw_kill_after_partial,
+            "must not inject FRAME_SIGNAL after a partial stdin frame"
+        );
+        assert!(saw_rst, "expected OP_RST on dirty TX abort");
+
+        vsock.shutdown();
+    }
+
+    fn run_mock_kwtty_guest(
+        vsock: &Arc<VsockHost>,
+        post_open_frames: Vec<Vec<u8>>,
+        send_opened: bool,
+    ) -> std::thread::JoinHandle<(bool, bool, bool)> {
+        use crate::wasm_os::vsock::{
+            VSOCK_GUEST_CID, VSOCK_HEADER_SIZE, VSOCK_HOST_CID, VsockHeader,
+        };
+        let vsock_bg = Arc::clone(vsock);
+        std::thread::spawn(move || {
+            let mut host_port = None;
+            let mut saw_signal = false;
+            let mut saw_rst = false;
+            let mut saw_shutdown = false;
+            let mut sent_reply = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Some(pkt) = vsock_bg.driver_recv() {
+                    let h = VsockHeader::decode(&pkt).unwrap();
+                    match h.op {
+                        1 => {
+                            host_port = Some(h.src_port);
+                            let resp = VsockHeader {
+                                src_cid: VSOCK_GUEST_CID,
+                                dst_cid: VSOCK_HOST_CID,
+                                src_port: TTY_PORT,
+                                dst_port: h.src_port,
+                                len: 0,
+                                pkt_type: 1,
+                                op: 2,
+                                flags: 0,
+                                buf_alloc: 262_144,
+                                fwd_cnt: 0,
+                            };
+                            vsock_bg.driver_send(&resp.encode(&[]));
+                        }
+                        5 => {
+                            let body = &pkt[VSOCK_HEADER_SIZE..];
+                            if body.first() == Some(&FRAME_SIGNAL) {
+                                saw_signal = true;
+                            }
+                            if !sent_reply && body.first() == Some(&FRAME_OPEN) {
+                                sent_reply = true;
+                                let rw = VsockHeader {
+                                    src_cid: VSOCK_GUEST_CID,
+                                    dst_cid: VSOCK_HOST_CID,
+                                    src_port: TTY_PORT,
+                                    dst_port: host_port.unwrap(),
+                                    len: 0,
+                                    pkt_type: 1,
+                                    op: 5,
+                                    flags: 0,
+                                    buf_alloc: 262_144,
+                                    fwd_cnt: 0,
+                                };
+                                if send_opened {
+                                    let mut opened = vec![0u8; OPENED_SIZE];
+                                    opened[0..2].copy_from_slice(&TTY_VERSION.to_le_bytes());
+                                    let f = encode_frame(FRAME_OPEN, 0, &opened).unwrap();
+                                    vsock_bg.driver_send(&rw.encode(&f));
+                                }
+                                for frame in &post_open_frames {
+                                    vsock_bg.driver_send(&rw.encode(frame));
+                                }
+                            }
+                        }
+                        3 => {
+                            saw_rst = true;
+                            break;
+                        }
+                        4 => {
+                            saw_shutdown = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            (saw_signal, saw_rst, saw_shutdown)
+        })
+    }
+
+    #[test]
+    fn rejects_malformed_exit_duplicate_open_and_early_stderr() {
+        // 1. Malformed EXIT (short payload & invalid kind > 1) -> error + OP_RST.
+        for bad_exit in [vec![0u8, 0], vec![2u8, 0, 0]] {
+            let vsock = VsockHost::new(Arc::new(|| {}));
+            vsock.driver_init(3, 65_536);
+            let frame = encode_frame(FRAME_EXIT, 0, &bad_exit).unwrap();
+            let guest = run_mock_kwtty_guest(&vsock, vec![frame], true);
+            let opts = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+            let err = exec_subprocess(&vsock, &opts).unwrap_err();
+            let (_, saw_rst, _) = guest.join().unwrap();
+            assert!(
+                err.to_string().contains("malformed EXIT frame"),
+                "unexpected error: {err}"
+            );
+            assert!(saw_rst, "expected OP_RST on malformed EXIT");
+            vsock.shutdown();
+        }
+
+        // 2. Duplicate FRAME_OPEN after OPENED -> error + OP_RST.
+        {
+            let vsock = VsockHost::new(Arc::new(|| {}));
+            vsock.driver_init(3, 65_536);
+            let mut dup = vec![0u8; OPENED_SIZE];
+            dup[0..2].copy_from_slice(&TTY_VERSION.to_le_bytes());
+            let frame = encode_frame(FRAME_OPEN, 0, &dup).unwrap();
+            let guest = run_mock_kwtty_guest(&vsock, vec![frame], true);
+            let opts = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+            let err = exec_subprocess(&vsock, &opts).unwrap_err();
+            let (_, saw_rst, _) = guest.join().unwrap();
+            assert!(
+                err.to_string().contains("duplicate OPENED frame"),
+                "unexpected error: {err}"
+            );
+            assert!(saw_rst, "expected OP_RST on duplicate OPENED");
+            vsock.shutdown();
+        }
+
+        // 3. Early FRAME_STDERR before OPENED -> error + OP_RST.
+        {
+            let vsock = VsockHost::new(Arc::new(|| {}));
+            vsock.driver_init(3, 65_536);
+            let frame = encode_frame(FRAME_STDERR, 0, b"early").unwrap();
+            let guest = run_mock_kwtty_guest(&vsock, vec![frame], false);
+            let opts = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+            let err = exec_subprocess(&vsock, &opts).unwrap_err();
+            let (_, saw_rst, _) = guest.join().unwrap();
+            assert!(
+                err.to_string().contains("unexpected frame 8 before OPENED"),
+                "unexpected error: {err}"
+            );
+            assert!(saw_rst, "expected OP_RST on early STDERR");
+            vsock.shutdown();
+        }
+
+        // 4. FRAME_ERROR after OPENED closes gracefully (OP_SHUTDOWN, not OP_RST).
+        {
+            let vsock = VsockHost::new(Arc::new(|| {}));
+            vsock.driver_init(3, 65_536);
+            let frame = encode_frame(FRAME_ERROR, 0, b"boom").unwrap();
+            let guest = run_mock_kwtty_guest(&vsock, vec![frame], true);
+            let opts = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+            let err = exec_subprocess(&vsock, &opts).unwrap_err();
+            let (_, saw_rst, saw_shutdown) = guest.join().unwrap();
+            assert!(err.to_string().contains("boom"), "unexpected error: {err}");
+            assert!(saw_shutdown, "expected graceful OP_SHUTDOWN on post-OPENED FRAME_ERROR");
+            assert!(!saw_rst, "must not reset on post-OPENED FRAME_ERROR");
+            vsock.shutdown();
+        }
+    }
+
+    #[test]
+    fn invalid_env_and_user_rejected_before_connect() {
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65_536);
+
+        let mut opts_env = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+        opts_env.env.insert("BAD=NAME".to_string(), "1".to_string());
+        assert!(exec_subprocess(&vsock, &opts_env).is_err());
+        assert!(
+            vsock.driver_recv().is_none(),
+            "invalid env must fail before dialing vsock"
+        );
+
+        let mut opts_user = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+        opts_user.user = Some(String::new());
+        assert!(exec_subprocess(&vsock, &opts_user).is_err());
+        assert!(
+            vsock.driver_recv().is_none(),
+            "empty user must fail before dialing vsock"
+        );
+
+        vsock.shutdown();
+    }
+
+    #[test]
+    fn read_opened_abort_resets_without_sending_frame_signal() {
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        vsock.driver_init(3, 65_536);
+
+        // Guest accepts connect and receives OPEN, but never sends OPENED.
+        let guest = run_mock_kwtty_guest(&vsock, Vec::new(), false);
+
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_bg = Arc::clone(&abort);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            abort_bg.store(true, Ordering::Release);
+        });
+
+        let mut opts = KwttyExecOptions::simple("/bin/true", Vec::<String>::new());
+        opts.timeout_ms = Some(5_000);
+        opts.abort_flag = Some(abort);
+
+        let res = exec_subprocess(&vsock, &opts).unwrap();
+        trigger.join().unwrap();
+        let (saw_signal, saw_rst, _) = guest.join().unwrap();
+
+        assert!(res.aborted);
+        assert_eq!(res.exit_code, Some(130));
+        assert!(saw_rst, "expected OP_RST on pre-OPENED abort");
+        assert!(
+            !saw_signal,
+            "must NOT send FRAME_SIGNAL before session is OPENED"
+        );
 
         vsock.shutdown();
     }

@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -63,12 +65,30 @@ pub struct BwrapArgsSpec {
 }
 
 fn sbpl_escape(path: &str) -> String {
-    path.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn normalize_sbpl_path_str(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.contains('\0') {
         return None;
+    }
+    if raw.starts_with('/') {
+        return nanocell_vfs::normalize_path(raw).ok();
     }
     let trimmed = raw.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -86,27 +106,99 @@ fn emit_sbpl_path_matcher(path: &str) -> String {
     }
 }
 
-fn canonicalize_longest_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return Some(real);
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path;
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        if let Ok(real_parent) = std::fs::canonicalize(parent) {
-            let mut combined = real_parent;
-            for seg in tail.into_iter().rev() {
-                combined.push(seg);
-            }
-            return Some(combined);
+fn emit_sbpl_literal_matcher(path: &str) -> String {
+    format!("  (literal \"{}\")", sbpl_escape(path))
+}
+
+fn strip_win_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with("UNC\\")
+        {
+            return PathBuf::from(stripped);
         }
-        cur = parent;
     }
-    None
+    path
+}
+
+/// Canonicalize the longest existing ancestor of `path` and append any non-existent suffix cleanly.
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() || path.to_string_lossy().starts_with('/') {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Ok(real) = std::fs::canonicalize(&abs) {
+        return strip_win_verbatim(real);
+    }
+
+    let mut resolved = PathBuf::new();
+    let mut diverged = false;
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
+            std::path::Component::RootDir => resolved.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !diverged {
+                    resolved.push("..");
+                    if let Ok(real) = std::fs::canonicalize(&resolved) {
+                        resolved = strip_win_verbatim(real);
+                        continue;
+                    }
+                    resolved.pop();
+                    diverged = true;
+                }
+                if resolved
+                    .components()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    resolved.pop();
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                resolved.push(seg);
+                if !diverged {
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(real) => resolved = strip_win_verbatim(real),
+                        Err(_) => diverged = true,
+                    }
+                }
+            }
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        abs
+    } else {
+        resolved
+    }
+}
+
+/// Rank access levels from loosest to strictest so stricter rules break ties after looser rules.
+pub(crate) fn access_rank(access: FsAccessLevel) -> u8 {
+    match access {
+        FsAccessLevel::Rw => 0,
+        FsAccessLevel::Ro => 1,
+        FsAccessLevel::List => 2,
+        FsAccessLevel::Deny => 3,
+    }
+}
+
+/// Sort key ordering rules shallowest-to-deepest on their canonicalized path, breaking ties
+/// by path length and stricter access level (`Rw < Ro < List < Deny`).
+pub(crate) fn rule_sort_key(path: &Path, access: FsAccessLevel) -> (usize, usize, u8) {
+    let canonical = canonicalize_best_effort(path);
+    (
+        canonical.components().count(),
+        canonical.as_os_str().len(),
+        access_rank(access),
+    )
 }
 
 fn expand_mac_path_variants(path: &Path) -> Vec<String> {
@@ -119,19 +211,19 @@ fn expand_mac_path_variants(path: &Path) -> Vec<String> {
         path.to_path_buf()
     };
     let mut out = BTreeSet::new();
-    if let Some(abs) = normalize_sbpl_path_str(&abs_path.to_string_lossy()) {
-        out.insert(abs.clone());
-        for prefix in ["/var", "/tmp", "/etc"] {
-            if abs == prefix || abs.starts_with(&format!("{prefix}/")) {
-                out.insert(format!("/private{abs}"));
+    let mut insert_with_private = |p: &str| {
+        if let Some(norm) = normalize_sbpl_path_str(p) {
+            for prefix in ["/var", "/tmp", "/etc"] {
+                if norm == prefix || norm.starts_with(&format!("{prefix}/")) {
+                    out.insert(format!("/private{norm}"));
+                }
             }
+            out.insert(norm);
         }
-    }
-    if let Some(real) = canonicalize_longest_existing_ancestor(&abs_path)
-        && let Some(norm_real) = normalize_sbpl_path_str(&real.to_string_lossy())
-    {
-        out.insert(norm_real);
-    }
+    };
+    insert_with_private(&abs_path.to_string_lossy());
+    let real = canonicalize_best_effort(&abs_path);
+    insert_with_private(&real.to_string_lossy());
     out.into_iter().collect()
 }
 
@@ -216,6 +308,16 @@ pub fn build_seatbelt_profile(spec: &SeatbeltProfileSpec) -> String {
                     lines.push(emit_sbpl_path_matcher(v));
                 }
                 lines.push(")".to_string());
+                lines.push("(allow file-read-metadata".to_string());
+                for v in &variants {
+                    lines.push(emit_sbpl_path_matcher(v));
+                }
+                lines.push(")".to_string());
+                lines.push("(allow file-read-data".to_string());
+                for v in &variants {
+                    lines.push(emit_sbpl_literal_matcher(v));
+                }
+                lines.push(")".to_string());
             }
             FsAccessLevel::Deny => {
                 lines.push("(deny file-read* file-write*".to_string());
@@ -227,9 +329,15 @@ pub fn build_seatbelt_profile(spec: &SeatbeltProfileSpec) -> String {
         }
     };
 
-    emit_access(&mut lines, &spec.work_dir, spec.workspace_access);
+    let mut all_rules: Vec<(&Path, FsAccessLevel)> =
+        Vec::with_capacity(spec.ordered_rules.len() + 1);
+    all_rules.push((spec.work_dir.as_path(), spec.workspace_access));
     for (p, access) in &spec.ordered_rules {
-        emit_access(&mut lines, p, *access);
+        all_rules.push((p.as_path(), *access));
+    }
+    all_rules.sort_by_key(|(p, access)| rule_sort_key(p, *access));
+    for (p, access) in all_rules {
+        emit_access(&mut lines, p, access);
     }
 
     let mut profile = lines.join("\n");
@@ -237,22 +345,37 @@ pub fn build_seatbelt_profile(spec: &SeatbeltProfileSpec) -> String {
     profile
 }
 
-fn map_bwrap_guest_dest(host_path: &Path, host_work_dir: &Path, mount_path: &str) -> String {
-    if let Ok(rel) = host_path.strip_prefix(host_work_dir) {
-        let mut guest = mount_path.trim_end_matches('/').to_string();
-        for comp in rel.components() {
-            if let std::path::Component::Normal(seg) = comp {
-                guest.push('/');
-                guest.push_str(&seg.to_string_lossy());
-            }
+fn join_guest_mount(mount_path: &str, rel: &Path) -> String {
+    let mut guest = mount_path.trim_end_matches('/').to_string();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            guest.push('/');
+            guest.push_str(&seg.to_string_lossy());
         }
-        if guest.is_empty() {
-            "/".to_string()
-        } else {
-            guest
-        }
+    }
+    if guest.is_empty() {
+        "/".to_string()
     } else {
-        host_path.to_string_lossy().into_owned()
+        guest
+    }
+}
+
+fn map_bwrap_guest_dest(host_path: &Path, host_work_dir: &Path, mount_path: &str) -> String {
+    let canon_work = canonicalize_best_effort(host_work_dir);
+    if std::fs::symlink_metadata(host_path).is_ok_and(|m| m.file_type().is_symlink())
+        && let Some(parent) = host_path.parent()
+        && let Some(name) = host_path.file_name()
+    {
+        let host_at_link = canonicalize_best_effort(parent).join(name);
+        if let Ok(rel) = host_at_link.strip_prefix(&canon_work) {
+            return join_guest_mount(mount_path, rel);
+        }
+    }
+    let canon_host = canonicalize_best_effort(host_path);
+    if let Ok(rel) = canon_host.strip_prefix(&canon_work) {
+        join_guest_mount(mount_path, rel)
+    } else {
+        canon_host.to_string_lossy().into_owned()
     }
 }
 
@@ -306,10 +429,19 @@ pub fn build_bwrap_args(spec: &BwrapArgsSpec) -> Vec<String> {
         FsAccessLevel::Deny | FsAccessLevel::List => {
             args.push("--tmpfs".into());
             args.push(spec.mount_path.clone());
+            args.push("--remount-ro".into());
+            args.push(spec.mount_path.clone());
         }
     }
 
-    for (host_path, access) in &spec.ordered_rules {
+    let mut sorted_rules: Vec<(&Path, FsAccessLevel)> = spec
+        .ordered_rules
+        .iter()
+        .map(|(p, a)| (p.as_path(), *a))
+        .collect();
+    sorted_rules.sort_by_key(|(p, a)| rule_sort_key(p, *a));
+
+    for (host_path, access) in sorted_rules {
         let src = host_path.to_string_lossy().into_owned();
         let dst = map_bwrap_guest_dest(host_path, &spec.host_work_dir, &spec.mount_path);
         match access {
@@ -324,16 +456,26 @@ pub fn build_bwrap_args(spec: &BwrapArgsSpec) -> Vec<String> {
                 args.push(dst);
             }
             FsAccessLevel::Deny | FsAccessLevel::List => {
-                // Use `symlink_metadata` so symlinks aren't followed; skip non-existent host paths
-                // so read-only parents don't cause `bwrap` mount creation failures.
-                if let Ok(meta) = std::fs::symlink_metadata(host_path) {
-                    if meta.file_type().is_dir() {
-                        args.push("--tmpfs".into());
-                        args.push(dst);
+                // Inspect `symlink_metadata` first so missing paths and broken symlinks are
+                // skipped cleanly without crashing `bwrap` (`ENOENT`/`ENOTDIR`). For symlinks,
+                // follow via `fs::metadata` to distinguish directory vs file targets.
+                if let Ok(sym_meta) = std::fs::symlink_metadata(host_path) {
+                    let target_meta = if sym_meta.file_type().is_symlink() {
+                        std::fs::metadata(host_path).ok()
                     } else {
-                        args.push("--ro-bind".into());
-                        args.push("/dev/null".into());
-                        args.push(dst);
+                        Some(sym_meta)
+                    };
+                    if let Some(meta) = target_meta {
+                        if meta.is_dir() {
+                            args.push("--tmpfs".into());
+                            args.push(dst.clone());
+                            args.push("--remount-ro".into());
+                            args.push(dst);
+                        } else {
+                            args.push("--ro-bind".into());
+                            args.push("/dev/null".into());
+                            args.push(dst);
+                        }
                     }
                 }
             }
@@ -535,23 +677,36 @@ pub fn run_unix_sandbox_process(
         .map_err(|e| OsError::runtime(format!("spawn native OS sandbox {spawn_bin:?}: {e}")))?;
     let pid = child.id() as libc::pid_t;
 
-    let stdin_handle = child.stdin.take().map(|pipe| {
-        std::thread::spawn(move || write_stdin_nosigpipe(pipe, stdin_bytes))
+    let (stdin_tx, stdin_rx) = std::sync::mpsc::channel();
+    let stdin_handle = child.stdin.take().and_then(|pipe| {
+        if stdin_bytes.is_empty() {
+            drop(pipe);
+            None
+        } else {
+            Some(std::thread::spawn(move || {
+                write_stdin_nosigpipe(pipe, stdin_bytes);
+                let _ = stdin_tx.send(());
+            }))
+        }
     });
 
+    let stdout_buf = Arc::new(Mutex::new((Vec::new(), false)));
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     let stdout_handle = child.stdout.take().map(|pipe| {
+        let buf_ref = Arc::clone(&stdout_buf);
         std::thread::spawn(move || {
-            let res = read_pipe_bounded(pipe, max_output_bytes, capture_output, on_stdout_chunk);
-            let _ = stdout_tx.send(res);
+            read_pipe_bounded(pipe, max_output_bytes, capture_output, on_stdout_chunk, &buf_ref);
+            let _ = stdout_tx.send(());
         })
     });
 
+    let stderr_buf = Arc::new(Mutex::new((Vec::new(), false)));
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
     let stderr_handle = child.stderr.take().map(|pipe| {
+        let buf_ref = Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            let res = read_pipe_bounded(pipe, max_output_bytes, capture_output, on_stderr_chunk);
-            let _ = stderr_tx.send(res);
+            read_pipe_bounded(pipe, max_output_bytes, capture_output, on_stderr_chunk, &buf_ref);
+            let _ = stderr_tx.send(());
         })
     });
 
@@ -568,9 +723,7 @@ pub fn run_unix_sandbox_process(
             Err(e) => {
                 kill_unix_group(pid, &mut child);
                 let _ = child.wait();
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
+                drop(stdin_handle);
                 return Err(OsError::runtime(format!("wait native OS sandbox: {e}")));
             }
         }
@@ -594,30 +747,41 @@ pub fn run_unix_sandbox_process(
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    if let Some(h) = stdin_handle {
+    // Unconditionally kill any lingering members of the child's process group (e.g.,
+    // backgrounded descendants holding inherited stdout/stderr/stdin pipes open).
+    kill_unix_group(pid, &mut child);
+
+    // Never do an unbounded `stdin_handle.join()` — detached grandchildren (`setsid`) may hold
+    // stdin open unread. Only wait briefly when the child exited normally, otherwise detach.
+    if let Some(h) = stdin_handle
+        && !timed_out
+        && !aborted
+        && matches!(
+            stdin_rx.recv_timeout(Duration::from_millis(50)),
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        )
+    {
         let _ = h.join();
     }
-    let drain_timeout = if timed_out || aborted {
-        Some(Duration::from_secs(2))
+
+    // Always enforce a bounded drain wait on stdout/stderr so orphaned `setsid` descendants
+    // holding inherited pipes can never hang execution indefinitely.
+    let grace = Duration::from_millis(500);
+    let now = Instant::now();
+    let drain_deadline = if timed_out || aborted {
+        now + grace
     } else {
-        None
-    };
-    let (stdout_bytes, stdout_truncated) = match (stdout_handle, drain_timeout) {
-        (Some(h), None) => {
-            let _ = h.join();
-            stdout_rx.try_recv().unwrap_or_default()
+        match deadline {
+            Some(d) => d.min(now + grace),
+            None => now + grace,
         }
-        (Some(_), Some(wait)) => stdout_rx.recv_timeout(wait).unwrap_or_default(),
-        (None, _) => (Vec::new(), false),
     };
-    let (stderr_bytes, stderr_truncated) = match (stderr_handle, drain_timeout) {
-        (Some(h), None) => {
-            let _ = h.join();
-            stderr_rx.try_recv().unwrap_or_default()
-        }
-        (Some(_), Some(wait)) => stderr_rx.recv_timeout(wait).unwrap_or_default(),
-        (None, _) => (Vec::new(), false),
-    };
+    let drain_abort = if aborted { None } else { abort_flag.as_ref() };
+
+    let (stdout_bytes, stdout_truncated) =
+        drain_pipe_result(&stdout_rx, stdout_handle, &stdout_buf, drain_deadline, drain_abort);
+    let (stderr_bytes, stderr_truncated) =
+        drain_pipe_result(&stderr_rx, stderr_handle, &stderr_buf, drain_deadline, drain_abort);
 
     let signal = if timed_out || aborted {
         status.signal().or(Some(9))
@@ -661,14 +825,56 @@ fn kill_unix_group(pid: libc::pid_t, child: &mut std::process::Child) {
 }
 
 #[cfg(unix)]
+fn drain_pipe_result(
+    rx: &std::sync::mpsc::Receiver<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    buf: &Mutex<(Vec<u8>, bool)>,
+    drain_deadline: Instant,
+    abort_flag: Option<&Arc<AtomicBool>>,
+) -> (Vec<u8>, bool) {
+    let Some(h) = handle else {
+        return (Vec::new(), false);
+    };
+    let mut finished = matches!(
+        rx.try_recv(),
+        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+    while !finished {
+        let now = Instant::now();
+        if now >= drain_deadline {
+            break;
+        }
+        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            finished = matches!(
+                rx.try_recv(),
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+            break;
+        }
+        let step = (drain_deadline - now).min(Duration::from_millis(10));
+        match rx.recv_timeout(step) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                finished = true;
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    if finished {
+        let _ = h.join();
+    }
+    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+#[cfg(unix)]
 fn read_pipe_bounded<R: Read>(
     mut reader: R,
     max_bytes: usize,
     capture_output: bool,
     callback: Option<OutputChunkCallback>,
-) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut truncated = false;
+    shared_buf: &Mutex<(Vec<u8>, bool)>,
+) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
@@ -679,15 +885,17 @@ fn read_pipe_bounded<R: Read>(
                     cb(chunk);
                 }
                 if capture_output {
+                    let mut guard = shared_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ref mut out, ref mut truncated) = *guard;
                     if out.len() < max_bytes {
                         let remaining = max_bytes - out.len();
                         let take = remaining.min(chunk.len());
                         out.extend_from_slice(&chunk[..take]);
                         if take < chunk.len() {
-                            truncated = true;
+                            *truncated = true;
                         }
                     } else {
-                        truncated = true;
+                        *truncated = true;
                     }
                 }
             }
@@ -695,7 +903,6 @@ fn read_pipe_bounded<R: Read>(
             Err(_) => break,
         }
     }
-    (out, truncated)
 }
 
 #[cfg(test)]
@@ -749,8 +956,8 @@ mod tests {
             env: BTreeMap::from([("FOO".to_string(), "bar".to_string())]),
             command_argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
         });
-        assert!(args.contains(&"--unshare-net".to_string()));
-        assert!(args.contains(&"--clearenv".to_string()));
+        assert!(args.iter().any(|i| i == "--unshare-net"));
+        assert!(args.iter().any(|i| i == "--clearenv"));
         let ro_idx = args
             .windows(3)
             .position(|w| w[0] == "--ro-bind-try" && w[1] == ro_dir.to_string_lossy() && w[2] == "/work/ro")
@@ -767,7 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_denied_workspace_mounts_tmpfs() {
+    fn bwrap_denied_workspace_mounts_readonly_tmpfs() {
         let args = build_bwrap_args(&BwrapArgsSpec {
             host_work_dir: PathBuf::from("/host/ws"),
             mount_path: "/work".to_string(),
@@ -778,7 +985,186 @@ mod tests {
             env: BTreeMap::new(),
             command_argv: vec!["/bin/sh".into(), "-c".into(), "ls".into()],
         });
-        assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/work"));
+        assert!(args.windows(4).any(|w| {
+            w[0] == "--tmpfs" && w[1] == "/work" && w[2] == "--remount-ro" && w[3] == "/work"
+        }));
         assert!(!args.iter().any(|a| a == "/host/ws"));
+    }
+
+    #[test]
+    fn sbpl_escape_handles_newlines_and_control_chars_safely() {
+        let escaped = sbpl_escape("/tmp/dir\nwith\rcontrol\tchars\"\\");
+        assert!(!escaped.contains('\n'));
+        assert!(!escaped.contains('\r'));
+        assert!(!escaped.contains('\t'));
+        assert_eq!(escaped, r#"/tmp/dir\nwith\rcontrol\tchars\"\\"#);
+        assert_eq!(sbpl_escape("a\0b"), r"a\0b");
+
+        let profile = build_seatbelt_profile(&SeatbeltProfileSpec {
+            work_dir: PathBuf::from("/tmp/ws\ninjected"),
+            tmp_dir: PathBuf::from("/tmp/os-tmp"),
+            workspace_access: FsAccessLevel::Rw,
+            network: false,
+            ordered_rules: Vec::new(),
+        });
+        assert!(profile.contains(r#"(subpath "/private/tmp/ws\ninjected")"#));
+        assert!(!profile.contains("ws\ninjected"));
+    }
+
+    #[test]
+    fn seatbelt_list_access_allows_directory_literal_and_metadata_only() {
+        let profile = build_seatbelt_profile(&SeatbeltProfileSpec {
+            work_dir: PathBuf::from("/tmp/ws"),
+            tmp_dir: PathBuf::from("/tmp/os-tmp"),
+            workspace_access: FsAccessLevel::Rw,
+            network: false,
+            ordered_rules: vec![(PathBuf::from("/tmp/ws/listonly"), FsAccessLevel::List)],
+        });
+        let deny_idx = profile
+            .find("(deny file-read-data file-write*\n  (subpath \"/private/tmp/ws/listonly\")")
+            .expect("List must deny subpath read-data and write*");
+        let meta_idx = profile
+            .find("(allow file-read-metadata\n  (subpath \"/private/tmp/ws/listonly\")")
+            .expect("List must allow subpath file-read-metadata");
+        let lit_idx = profile
+            .find("(allow file-read-data\n  (literal \"/private/tmp/ws/listonly\")")
+            .expect("List must allow literal file-read-data on directory itself");
+        assert!(deny_idx < meta_idx);
+        assert!(meta_idx < lit_idx);
+    }
+
+    #[test]
+    fn seatbelt_sorts_work_dir_after_shallower_ancestor_rule_and_breaks_ties_strictest_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let target = ws.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let uncanon_target = ws.join(".").join("target");
+
+        let profile = build_seatbelt_profile(&SeatbeltProfileSpec {
+            work_dir: ws.clone(),
+            tmp_dir: tmp.path().join("os-tmp"),
+            workspace_access: FsAccessLevel::Rw,
+            network: false,
+            ordered_rules: vec![
+                // Shallower ancestor rule must appear BEFORE work_dir so it cannot clobber work_dir.
+                (tmp.path().to_path_buf(), FsAccessLevel::Ro),
+                // Same canonical path with conflicting access levels: Deny must be emitted after Rw.
+                (target.clone(), FsAccessLevel::Deny),
+                (uncanon_target, FsAccessLevel::Rw),
+            ],
+        });
+
+        let first_parent_variant = expand_mac_path_variants(tmp.path())
+            .into_iter()
+            .next()
+            .unwrap();
+        let first_ws_variant = expand_mac_path_variants(&ws).into_iter().next().unwrap();
+        let first_target_variant = expand_mac_path_variants(&target)
+            .into_iter()
+            .next()
+            .unwrap();
+
+        let ancestor_ro = profile
+            .find(&format!(
+                "(deny file-write*\n  (subpath \"{}\")",
+                sbpl_escape(&first_parent_variant)
+            ))
+            .expect("ancestor Ro rule");
+        let ws_rw = profile
+            .find(&format!(
+                "(allow file-read* file-write*\n  (subpath \"{}\")",
+                sbpl_escape(&first_ws_variant)
+            ))
+            .expect("work_dir Rw rule");
+        let target_rw = profile
+            .find(&format!(
+                "(allow file-read* file-write*\n  (subpath \"{}\")",
+                sbpl_escape(&first_target_variant)
+            ))
+            .expect("target Rw rule");
+        let target_deny = profile
+            .find(&format!(
+                "(deny file-read* file-write*\n  (subpath \"{}\")",
+                sbpl_escape(&first_target_variant)
+            ))
+            .expect("target Deny rule");
+
+        assert!(ancestor_ro < ws_rw);
+        assert!(ws_rw < target_rw);
+        assert!(target_rw < target_deny);
+    }
+
+    #[test]
+    fn bwrap_remounts_denied_dirs_readonly_and_handles_symlinks_and_uncanon_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sec_dir = tmp.path().join("secrets");
+        let real_dir = tmp.path().join("real_dir");
+        let real_file = tmp.path().join("real_file.txt");
+        std::fs::create_dir_all(&sec_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(&real_file, b"hi").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_dir, tmp.path().join("link_dir")).unwrap();
+            std::os::unix::fs::symlink(&real_file, tmp.path().join("link_file")).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("missing"), tmp.path().join("broken_link"))
+                .unwrap();
+        }
+
+        let mut rules = vec![
+            (tmp.path().join(".").join("secrets"), FsAccessLevel::Deny),
+            (tmp.path().join("secrets"), FsAccessLevel::Rw),
+        ];
+        #[cfg(unix)]
+        {
+            rules.push((tmp.path().join("link_dir"), FsAccessLevel::Deny));
+            rules.push((tmp.path().join("link_file"), FsAccessLevel::Deny));
+            rules.push((tmp.path().join("broken_link"), FsAccessLevel::Deny));
+        }
+
+        let args = build_bwrap_args(&BwrapArgsSpec {
+            host_work_dir: canonicalize_best_effort(tmp.path()),
+            mount_path: "/work".to_string(),
+            guest_cwd: "/work".to_string(),
+            workspace_access: FsAccessLevel::Rw,
+            network: false,
+            ordered_rules: rules,
+            env: BTreeMap::new(),
+            command_argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+        });
+
+        let rw_idx = args
+            .windows(3)
+            .position(|w| w[0] == "--bind-try" && w[2] == "/work/secrets")
+            .expect("Rw bind for /work/secrets");
+        let deny_idx = args
+            .windows(4)
+            .position(|w| {
+                w[0] == "--tmpfs"
+                    && w[1] == "/work/secrets"
+                    && w[2] == "--remount-ro"
+                    && w[3] == "/work/secrets"
+            })
+            .expect("Deny remount-ro tmpfs for /work/secrets");
+        assert!(rw_idx < deny_idx, "stricter Deny rule must follow Rw rule");
+
+        #[cfg(unix)]
+        {
+            assert!(args.windows(4).any(|w| {
+                w[0] == "--tmpfs"
+                    && w[1] == "/work/link_dir"
+                    && w[2] == "--remount-ro"
+                    && w[3] == "/work/link_dir"
+            }));
+            assert!(args.windows(3).any(|w| {
+                w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == "/work/link_file"
+            }));
+            assert!(
+                !args.iter().any(|a| a.contains("broken_link")),
+                "broken symlink must be skipped safely so bwrap does not crash"
+            );
+        }
     }
 }
