@@ -1,0 +1,68 @@
+name: Brush WASI Shell
+
+on:
+  workflow_dispatch:
+    inputs:
+      brush_repo:
+        description: 'GitHub repo (owner/name) for brush-core/brush-builtins fork'
+        required: true
+        type: string
+      brush_ref:
+        description: 'Git ref (branch/tag/SHA) to check out from brush_repo'
+        required: false
+        type: string
+        default: 'main'
+      nightly_toolchain:
+        description: 'Rust nightly toolchain channel/date for wasm32-wasip3'
+        required: false
+        type: string
+        default: 'nightly'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-brush:
+    name: Build brush.wasm (wasm32-wasip3)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout nanocell
+        uses: actions/checkout@v4
+        with:
+          path: nanocell
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Checkout brush source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.brush_repo }}
+          ref: ${{ inputs.brush_ref || 'main' }}
+          path: brush
+
+      - name: Setup WASI 0.3 toolchain
+        uses: ./nanocell/.github/actions/setup-wasi-toolchain
+        with:
+          toolchain: ${{ inputs.nightly_toolchain }}
+          cache-key: nanocell-brush
+          workspaces: nanocell/crates/nanocell-brush
+
+      - name: Cross-compile & optimize brush.wasm
+        working-directory: nanocell
+        env:
+          NIGHTLY_TOOLCHAIN: ${{ inputs.nightly_toolchain }}
+        run: |
+          node scripts/build-brush-wasm.mjs \
+            --brush-dir ../brush \
+            --toolchain "$NIGHTLY_TOOLCHAIN" \
+            --out-dir dist/brush
+
+      - name: Upload built brush.wasm
+        uses: actions/upload-artifact@v4
+        with:
+          name: brush-wasm
+          path: nanocell/dist/brush/brush.wasm
+          if-no-files-found: error

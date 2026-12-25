@@ -1,8 +1,0 @@
-package nanocell:curl@0.1.0;
-
-/// Tiny CLI world: the Rust `wasm32-wasip3` target supplies the
-/// `wasi:cli/command` imports/exports, and this world adds exactly one
-/// capability: outgoing HTTP requests.
-world curl {
-  import wasi:http/client@0.3.0;
-}

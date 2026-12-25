@@ -12,9 +12,9 @@
  *     `toolbox-v0.3.1`, `toolbox-v0.3.2`, ...) without requiring a Nanocell bump.
  *
  * Suites:
- *   - `base`   -> `packages/toolbox/wasm/`        (15 core WASI 0.3 components)
- *   - `office` -> `packages/toolbox-office/wasm/` (9 office/pdf/media components)
- *   - `typst`  -> `packages/toolbox-typst/wasm/`  (1 typst component)
+ *   - `base`   -> `dist/toolbox-wasm/base/`   (14 WASI 0.3 CLI components + brush.wasm)
+ *   - `office` -> `dist/toolbox-wasm/office/` (11 office/pdf/media components)
+ *   - `typst`  -> `dist/toolbox-wasm/typst/`  (1 typst component)
  *   - `all`    -> all three suites (default)
  *
  * Usage:
@@ -37,7 +37,8 @@ function resolveDefaultTrack() {
   return m ? `${m[1]}.${m[2]}` : '0.0';
 }
 
-const DEFAULT_REPO = process.env.NANOCELL_TOOLBOX_REPO || 'nanocell-labs/nanocell';
+const DEFAULT_REPO = process.env.NANOCELL_TOOLBOX_REPO || 'nanocell-labs/wasi-toolbox';
+const LEGACY_FALLBACK_REPO = 'nanocell-labs/nanocell';
 const DEFAULT_TRACK = resolveDefaultTrack();
 const STAMP_FILE = '.toolbox-sha256';
 
@@ -45,22 +46,22 @@ const SUITES = {
   base: {
     assetPrefix: 'nanocell-toolbox-',
     assetPattern: /^nanocell-toolbox-(?!office-|typst-).+\.tar\.gz$/,
-    destDir: path.join(repoRoot, 'packages/toolbox/wasm'),
+    destDir: path.join(repoRoot, 'dist/toolbox-wasm/base'),
     manifestPath: null,
-    expectedCount: 15,
+    expectedCount: 14,
   },
   office: {
     assetPrefix: 'nanocell-toolbox-office-',
     assetPattern: /^nanocell-toolbox-office-.+\.tar\.gz$/,
-    destDir: path.join(repoRoot, 'packages/toolbox-office/wasm'),
-    manifestPath: path.join(repoRoot, 'packages/toolbox-office/nanocell-toolbox.toml'),
+    destDir: path.join(repoRoot, 'dist/toolbox-wasm/office'),
+    manifestPath: null,
     expectedCount: 11,
   },
   typst: {
     assetPrefix: 'nanocell-toolbox-typst-',
     assetPattern: /^nanocell-toolbox-typst-.+\.tar\.gz$/,
-    destDir: path.join(repoRoot, 'packages/toolbox-typst/wasm'),
-    manifestPath: path.join(repoRoot, 'packages/toolbox-typst/nanocell-toolbox.toml'),
+    destDir: path.join(repoRoot, 'dist/toolbox-wasm/typst'),
+    manifestPath: null,
     expectedCount: 1,
   },
 };
@@ -183,13 +184,16 @@ function buildAuthHeaders() {
   return headers;
 }
 
-async function resolveTagForTrack(repo, track, allowFallback) {
+async function resolveTagForTrack(repo, track, allowFallback, { ignoreNotFound = false } = {}) {
   const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100`, {
     headers: {
       ...buildAuthHeaders(),
       Accept: 'application/vnd.github+json',
     },
   });
+  if (res.status === 404 && ignoreNotFound) {
+    return null;
+  }
   if (!res.ok) {
     throw new Error(
       `HTTP ${res.status} querying releases for ${repo} to resolve track 'toolbox-v${track}.*'`
@@ -251,6 +255,19 @@ function parseChecksums(text) {
     }
   }
   return map;
+}
+
+function findFileRecursive(dir, filename) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = findFileRecursive(full, filename);
+      if (found) return found;
+    } else if (entry.name === filename) {
+      return full;
+    }
+  }
+  return null;
 }
 
 function findLocalAsset(dirPath, assetPattern) {
@@ -346,9 +363,22 @@ async function main() {
     syncManifests,
   } = parseArgs(process.argv.slice(2));
 
+  let resolvedRepo = repo;
   let tag = explicitTag;
   if (!fromDir && !tag) {
-    tag = await resolveTagForTrack(repo, track, allowFallback);
+    tag = await resolveTagForTrack(resolvedRepo, track, allowFallback, {
+      ignoreNotFound: resolvedRepo !== LEGACY_FALLBACK_REPO,
+    });
+    if (!tag && resolvedRepo !== LEGACY_FALLBACK_REPO) {
+      const legacyTag = await resolveTagForTrack(LEGACY_FALLBACK_REPO, track, allowFallback);
+      if (legacyTag) {
+        console.log(
+          `[fetch-toolbox] No accessible toolbox release in ${resolvedRepo}; falling back to ${LEGACY_FALLBACK_REPO}@${legacyTag}.`
+        );
+        resolvedRepo = LEGACY_FALLBACK_REPO;
+        tag = legacyTag;
+      }
+    }
     if (!tag) {
       if (allowMissing) {
         console.log(
@@ -366,7 +396,7 @@ async function main() {
   try {
     let checksums = null;
     const baseUrl = tag
-      ? `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}`
+      ? `https://github.com/${resolvedRepo}/releases/download/${encodeURIComponent(tag)}`
       : null;
 
     if (fromDir) {
@@ -461,6 +491,31 @@ async function main() {
       console.log(
         `[fetch-toolbox] (${suiteName}) installed ${count} .wasm components (${actualSha.slice(0, 12)}) -> ${path.relative(repoRoot, spec.destDir)}`
       );
+    }
+
+    // Ensure `brush.wasm` (owned by `nanocell-labs/nanocell`) is present alongside base CLI tools
+    // when the base suite was fetched from `nanocell-labs/wasi-toolbox` (which omits `brush.wasm`).
+    if (!fromDir && suiteList.includes('base')) {
+      const brushPath = path.join(SUITES.base.destDir, 'brush.wasm');
+      if (!fs.existsSync(brushPath)) {
+        const brushTag = await resolveTagForTrack(LEGACY_FALLBACK_REPO, track, true);
+        if (brushTag) {
+          const brushVer = brushTag.replace(/^toolbox-v?/, '').replace(/^v/, '');
+          const legacyArchive = path.join(tmpDir, `legacy-base-${brushVer}.tar.gz`);
+          const legacyUrl = `https://github.com/${LEGACY_FALLBACK_REPO}/releases/download/${encodeURIComponent(brushTag)}/nanocell-toolbox-${brushVer}.tar.gz`;
+          console.log(`[fetch-toolbox] (brush) fetching brush.wasm from ${LEGACY_FALLBACK_REPO}@${brushTag}`);
+          const ok = await downloadFile(legacyUrl, legacyArchive, { allowMissing: true });
+          if (ok) {
+            const extractDir = path.join(tmpDir, 'brush-extract');
+            extractArchive(legacyArchive, extractDir);
+            const foundBrush = findFileRecursive(extractDir, 'brush.wasm');
+            if (foundBrush) {
+              fs.copyFileSync(foundBrush, brushPath);
+              console.log(`[fetch-toolbox] (brush) installed brush.wasm -> ${path.relative(repoRoot, brushPath)}`);
+            }
+          }
+        }
+      }
     }
 
     if (syncManifests) {

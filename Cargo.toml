@@ -6,18 +6,9 @@ members = [
     "crates/nanocell-core",
     "crates/nanocell-ffi",
     "crates/nanocell-napi",
-    "crates/nanocell-curl",
-    "crates/nanocell-xh",
-    "crates/nanocell-wasi-init-cwd",
 ]
 exclude = [
-    "wasi/archive",
-    "wasi/bc",
-    "wasi/brush",
-    "wasi/find",
-    "wasi/git",
-    "wasi/jaq",
-    "wasi/strings",
+    "crates/nanocell-brush",
 ]
 
 [workspace.package]

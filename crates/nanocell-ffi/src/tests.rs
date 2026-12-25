@@ -1103,7 +1103,7 @@ fn c_abi_v3_teardown_drain_and_cancel_propagation() {
 #[test]
 fn c_abi_v3_wasip3_cli_reentrancy_devices_and_binary_stdout() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/toolbox/wasm");
+        .join("../../dist/toolbox-wasm/base");
     let strings_path = wasm_dir.join("strings.wasm");
     if !wasm_dir.join("brush.wasm").exists() || !strings_path.exists() {
         return;
@@ -1311,7 +1311,7 @@ fn c_abi_v3_wasip3_cli_reentrancy_devices_and_binary_stdout() {
 #[test]
 fn c_abi_v3_abort_all_cancels_inflight_cli_callback() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/toolbox/wasm");
+        .join("../../dist/toolbox-wasm/base");
     if !wasm_dir.join("brush.wasm").exists() {
         return;
     }
@@ -1767,7 +1767,7 @@ fn c_abi_v3_toolbox_metadata_ptc_restore_usage_and_memory_exclude_from_diff() {
 #[test]
 fn c_abi_v3_runtime_validation_audit_schema_and_streaming_escalation_hint() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/toolbox/wasm");
+        .join("../../dist/toolbox-wasm/base");
     if !wasm_dir.join("brush.wasm").exists() {
         return;
     }

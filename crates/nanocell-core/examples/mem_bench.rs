@@ -283,7 +283,7 @@ fn summarize_growth(
 }
 
 fn default_wasm_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/toolbox/wasm")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/toolbox-wasm/base")
 }
 
 fn make_runtime(wasm_dir: Option<PathBuf>, aot_cache: bool) -> NanocellRuntime {

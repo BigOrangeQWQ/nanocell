@@ -8,7 +8,7 @@ use nanocell_core::{
 };
 
 fn toolbox_wasm_dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/toolbox/wasm");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/toolbox-wasm/base");
     dir.join("brush.wasm").exists().then_some(dir)
 }
 
