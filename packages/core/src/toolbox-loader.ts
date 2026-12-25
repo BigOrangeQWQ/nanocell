@@ -27,6 +27,7 @@ const PROTECTED_CORE_COMMANDS = new Set([
 export interface ToolPackComponentPtcSpec {
   readonly enabled: boolean;
   readonly namespace?: string;
+  readonly extraNamespaces?: readonly string[];
 }
 
 export interface ToolPackComponentCapabilities {
@@ -37,6 +38,7 @@ export interface ToolPackComponentManifest {
   readonly id: string;
   readonly wasm: string;
   readonly componentName?: string;
+  readonly multicallArgv0?: string;
   readonly sha256?: string;
   readonly commands: readonly string[];
   readonly aliases: readonly string[];
@@ -172,14 +174,17 @@ function normalizeManifestObject(raw: TomlTable, manifestPath: string): ToolPack
     const aliases = asStringArray(c.aliases);
     const componentName =
       asOptionalString(c.component_name ?? c.componentName) ?? `nanocell-toolbox-${id}-${cid}`;
+    const multicallArgv0 = asOptionalString(c.multicall_argv0 ?? c.multicallArgv0);
     const sha256 = asOptionalString(c.sha256);
 
     let ptc: ToolPackComponentPtcSpec | undefined;
     if (c.ptc && typeof c.ptc === 'object' && !Array.isArray(c.ptc)) {
       const p = c.ptc as TomlTable;
+      const extraNamespaces = asStringArray(p.extra_namespaces ?? p.extraNamespaces);
       ptc = {
         enabled: p.enabled !== false,
         namespace: asOptionalString(p.namespace),
+        ...(extraNamespaces.length > 0 ? { extraNamespaces: Object.freeze(extraNamespaces) } : {}),
       };
     }
 
@@ -195,6 +200,7 @@ function normalizeManifestObject(raw: TomlTable, manifestPath: string): ToolPack
       id: cid,
       wasm,
       componentName,
+      ...(multicallArgv0 !== undefined ? { multicallArgv0 } : {}),
       sha256,
       commands: Object.freeze(commands),
       aliases: Object.freeze(aliases),

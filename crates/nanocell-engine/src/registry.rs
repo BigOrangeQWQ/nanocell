@@ -269,13 +269,15 @@ pub const NATIVE_BUILTIN_COMMANDS: &[&str] = &[
     "which", "xargs",
 ];
 
-/// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/`.
+/// Standalone WASI 0.3 RIIR CLI tools bundled in `wasm/` (static fallback when no
+/// `nanocell-toolbox.toml` / `toolbox-manifest.json` manifest is present).
 pub const WASM_TOOLBOX_COMMANDS: &[&str] = &[
     "7z", "7za", "awk", "bc", "bunzip2", "bzcat", "bzip2", "cmp", "column", "curl", "diff",
-    "dos2unix", "file", "find", "git", "gron", "gunzip", "gzip", "http", "https", "iconv", "jaq",
-    "jo", "jq", "lsar", "ouch", "patch", "rev", "rg", "sed", "strings", "tar", "tomlq", "unar",
-    "unix2dos", "unxz", "unzip", "unzstd", "wget", "xh", "xmllint", "xmlstarlet", "xq", "xxd",
-    "xz", "xzcat", "yq", "zcat", "zip", "zstd", "zstdcat",
+    "dos2unix", "envsubst", "file", "find", "git", "gron", "gunzip", "gzip", "html2md", "htmlq",
+    "http", "https", "iconv", "jaq", "jo", "jq", "lsar", "ouch", "patch", "rev", "rg", "sed",
+    "semver", "strings", "tar", "tomlq", "tree", "ulid", "unar", "unix2dos", "unxz", "unzip",
+    "unzstd", "urldecode", "urlencode", "uuid", "uuidgen", "wget", "xh", "xmllint", "xmlstarlet",
+    "xq", "xxd", "xz", "xzcat", "yq", "zcat", "zip", "zstd", "zstdcat",
 ];
 
 /// Sorted deduplicated union of all default toolbox commands.
@@ -947,6 +949,40 @@ impl EngineRegistry {
                 .or_insert(BinarySpec::ShellBuiltin);
         }
 
+        // 1. Prefer declarative manifest self-discovery (`nanocell-toolbox.toml` or
+        //    `toolbox-manifest.json` in `wasm_dir` or its parent package root) so new or
+        //    consolidated components in `@nanocell/toolbox` take effect without host edits.
+        if let Some(discovered) = crate::manifest::discover_toolbox_manifest(wasm_dir) {
+            for comp in discovered {
+                if off(&comp.file) || off(&comp.id) || !comp.wasm_path.exists() {
+                    continue;
+                }
+                let pre = if comp.needs_http {
+                    self.make_lazy_http_child_pre(&comp.component_name, comp.wasm_path)
+                } else {
+                    self.make_lazy_child_pre(&comp.component_name, comp.wasm_path)
+                };
+                if comp.file == "rg.wasm" {
+                    g.entry("rg".to_string())
+                        .or_insert_with(|| BinarySpec::RgWrapper { rg_pre: pre });
+                    continue;
+                }
+                for cmd in comp.commands.iter().chain(comp.aliases.iter()) {
+                    let argv_prefix = match &comp.multicall_argv0 {
+                        Some(argv0) => vec![argv0.clone(), cmd.clone()],
+                        None => vec![cmd.clone()],
+                    };
+                    g.entry(cmd.clone()).or_insert_with(|| BinarySpec::Direct {
+                        pre: Arc::clone(&pre),
+                        argv_prefix,
+                        component_name: comp.component_name.clone(),
+                    });
+                }
+            }
+            return Ok(Vec::new());
+        }
+
+        // 2. Backwards-compatible static fallback for legacy toolbox directories without a manifest.
         for spec in TOOLBOX_SPECS {
             let path = wasm_dir.join(spec.file);
             if off(spec.file) || !path.exists() {
@@ -1084,6 +1120,8 @@ const TOOLBOX_SPECS: &[ToolboxSpec] = &[
         multicall_argv0: None,
         commands: &[
             "iconv", "dos2unix", "unix2dos", "jo", "gron", "patch", "file", "xxd", "column", "rev",
+            "strings", "tree", "envsubst", "uuidgen", "uuid", "ulid", "urlencode", "urldecode",
+            "semver",
         ],
         needs_http: false,
     },
@@ -1091,14 +1129,14 @@ const TOOLBOX_SPECS: &[ToolboxSpec] = &[
         file: "xml.wasm",
         component_name: "nanocell-xml",
         multicall_argv0: None,
-        commands: &["xmllint", "xmlstarlet"],
+        commands: &["xmllint", "xmlstarlet", "htmlq", "html2md"],
         needs_http: false,
     },
     ToolboxSpec {
         file: "curl.wasm",
         component_name: "nanocell-curl",
         multicall_argv0: None,
-        commands: &["curl"],
+        commands: &["curl", "wget", "xh", "http", "https"],
         needs_http: true,
     },
     ToolboxSpec {
@@ -1157,7 +1195,54 @@ mod tests {
             .flat_map(|s| s.commands.iter().copied())
             .collect();
         expected_wasm.sort_unstable();
+        expected_wasm.dedup();
         assert_eq!(WASM_TOOLBOX_COMMANDS, expected_wasm.as_slice());
+    }
+
+    #[test]
+    fn registry_autodiscovers_commands_and_aliases_from_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wasm_dir = tmp.path().join("wasm");
+        std::fs::create_dir_all(&wasm_dir).unwrap();
+        std::fs::write(wasm_dir.join("custom-pack.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+        std::fs::write(wasm_dir.join("disabled-pack.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+        std::fs::write(
+            tmp.path().join("nanocell-toolbox.toml"),
+            r#"
+schema_version = 1
+id = "base"
+name = "@nanocell/toolbox"
+version = "0.3.2"
+abi = "wasip3"
+
+[[components]]
+id = "custom"
+wasm = "wasm/custom-pack.wasm"
+component_name = "nanocell-custom-pack"
+commands = ["brand-new-cmd", "second-cmd"]
+aliases = ["brand-alias"]
+capabilities = { network = false }
+
+[[components]]
+id = "disabled-one"
+wasm = "wasm/disabled-pack.wasm"
+component_name = "nanocell-disabled"
+commands = ["should-not-register"]
+"#,
+        )
+        .unwrap();
+
+        let engine = Engine::default();
+        let cache = AotCache::new(None).unwrap();
+        let registry = EngineRegistry::new(engine, cache).unwrap();
+        registry
+            .register_default_toolbox_filtered(&wasm_dir, &["disabled-one".to_string()])
+            .unwrap();
+
+        assert!(registry.has("brand-new-cmd"));
+        assert!(registry.has("second-cmd"));
+        assert!(registry.has("brand-alias"));
+        assert!(!registry.has("should-not-register"));
     }
 
     #[test]

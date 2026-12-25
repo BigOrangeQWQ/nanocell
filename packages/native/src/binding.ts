@@ -570,7 +570,7 @@ export interface NativeAddonBinding {
     maxConcurrent?: number,
     defaultMaxBinaryInputBytes?: number
   ) => NativePtcRegistryHandle;
-  getToolboxMetadata(): JsToolboxMetadata;
+  getToolboxMetadata(wasmDir?: string): JsToolboxMetadata;
   execQuickjs(
     code: string,
     opts?: JsQuickJsExecOptions,
