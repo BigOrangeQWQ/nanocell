@@ -38,24 +38,24 @@ pub fn detect_native_driver(
     {
         let bin = bwrap_binary.unwrap_or_else(|| Path::new("bwrap"));
         let has_bwrap = unix::is_bwrap_functional(bin);
-        return match selector {
+        match selector {
             NativeOsDriverSelector::Auto | NativeOsDriverSelector::Bwrap if has_bwrap => {
                 Some(NativeOsDriver::Bwrap)
             }
             _ => None,
-        };
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
         let bin = seatbelt_binary.unwrap_or_else(|| Path::new("/usr/bin/sandbox-exec"));
         let has_seatbelt = unix::is_unix_executable_available(bin);
-        return match selector {
+        match selector {
             NativeOsDriverSelector::Auto | NativeOsDriverSelector::Seatbelt if has_seatbelt => {
                 Some(NativeOsDriver::Seatbelt)
             }
             _ => None,
-        };
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
