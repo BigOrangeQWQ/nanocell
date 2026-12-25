@@ -1115,7 +1115,11 @@ fn c_abi_v3_teardown_drain_and_cancel_propagation() {
 fn c_abi_v3_wasip3_cli_reentrancy_devices_and_binary_stdout() {
     let wasm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../dist/toolbox-wasm/base");
-    let strings_path = wasm_dir.join("strings.wasm");
+    let (strings_path, use_multicall_utils) = if wasm_dir.join("strings.wasm").exists() {
+        (wasm_dir.join("strings.wasm"), false)
+    } else {
+        (wasm_dir.join("utils.wasm"), true)
+    };
     if !wasm_dir.join("brush.wasm").exists() || !strings_path.exists() {
         return;
     }
@@ -1145,7 +1149,11 @@ fn c_abi_v3_wasip3_cli_reentrancy_devices_and_binary_stdout() {
 
         let cmd = b"ffi-strings";
         let path_str = strings_path.to_string_lossy();
-        let opts = br#"{"aliases":["ffi-str-alias"]}"#;
+        let opts: &[u8] = if use_multicall_utils {
+            br#"{"aliases":["ffi-str-alias"],"argvPrefix":["strings"]}"#
+        } else {
+            br#"{"aliases":["ffi-str-alias"]}"#
+        };
         let stats_buf = nanocell_runtime_register_wasip3_file(
             rt,
             cmd.as_ptr(),
