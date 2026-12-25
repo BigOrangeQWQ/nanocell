@@ -781,4 +781,62 @@ mod tests {
         let (_, fast_after_recompile) = cache.try_fast_stat_key(&engine, &cache_dir, &wasm_copy);
         assert!(fast_after_recompile.is_some());
     }
+
+    #[test]
+    fn aot_cache_isolates_engine_configs_and_self_heals_corrupted_cwasm() {
+        // Minimal valid empty WebAssembly component binary (magic + component version 0x0001000d).
+        const EMPTY_COMPONENT: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("aot-cache");
+        let wasm_path = tmp.path().join("empty.wasm");
+        fs::write(&wasm_path, EMPTY_COMPONENT).unwrap();
+
+        let mut cfg_threads_on = wasmtime::Config::new();
+        cfg_threads_on.wasm_component_model(true);
+        cfg_threads_on.wasm_component_model_async(true);
+        cfg_threads_on.wasm_threads(true);
+        let engine_on = Engine::new(&cfg_threads_on).unwrap();
+
+        let mut cfg_threads_off = wasmtime::Config::new();
+        cfg_threads_off.wasm_component_model(true);
+        cfg_threads_off.wasm_component_model_async(true);
+        cfg_threads_off.wasm_threads(false);
+        let engine_off = Engine::new(&cfg_threads_off).unwrap();
+
+        let cache = AotCache::new(Some(cache_dir.clone())).unwrap();
+        let key_on = cache.cache_key_from_bytes(&engine_on, EMPTY_COMPONENT);
+        let key_off = cache.cache_key_from_bytes(&engine_off, EMPTY_COMPONENT);
+        assert_ne!(
+            key_on, key_off,
+            "different Wasmtime engine features must produce distinct AOT cache keys"
+        );
+
+        // 1. Cold load with engine_on populates cache + stat index, then warm load hits.
+        let (_, s1) = cache.load_from_file(&engine_on, "empty", &wasm_path).unwrap();
+        assert!(!s1.cache_hit);
+        assert!(s1.compile_ms.is_some());
+        let (_, s2) = cache.load_from_file(&engine_on, "empty", &wasm_path).unwrap();
+        assert!(s2.cache_hit);
+        assert!(s2.compile_ms.is_none());
+
+        // 2. Corrupting the cached `.cwasm` on disk self-heals instead of failing deserialize_file.
+        let cwasm_on = cache_dir.join(format!("{key_on}.cwasm"));
+        fs::write(&cwasm_on, b"corrupted-cwasm-payload").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&cwasm_on, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, healed) = cache.load_from_file(&engine_on, "empty", &wasm_path).unwrap();
+        assert!(!healed.cache_hit, "corrupted .cwasm must trigger recompile");
+        assert!(healed.compile_ms.is_some());
+        let (_, after_heal) = cache.load_from_file(&engine_on, "empty", &wasm_path).unwrap();
+        assert!(after_heal.cache_hit, "repaired .cwasm must hit cache");
+
+        // 3. engine_off in the same cache directory compiles into its own key without colliding.
+        let (_, s_off_cold) = cache.load_from_file(&engine_off, "empty", &wasm_path).unwrap();
+        assert!(!s_off_cold.cache_hit);
+        let (_, s_off_warm) = cache.load_from_file(&engine_off, "empty", &wasm_path).unwrap();
+        assert!(s_off_warm.cache_hit);
+        let (_, s_on_still_warm) = cache.load_from_file(&engine_on, "empty", &wasm_path).unwrap();
+        assert!(s_on_still_warm.cache_hit);
+    }
 }

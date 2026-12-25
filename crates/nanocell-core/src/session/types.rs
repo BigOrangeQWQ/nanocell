@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nanocell_engine::NetworkPolicy;
+use nanocell_os::OsSandboxConfig;
 use nanocell_vfs::{FsAccessLevel, FsPolicyRule, VfsQuota};
 use serde::{Deserialize, Serialize};
 
@@ -38,11 +39,11 @@ where
     Ok(Option::<ExecRuntime>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Target runtime requested for a Core Sandbox execution.
+/// Target runtime requested for a sandbox execution.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecRuntime {
-    /// Automatic selection (defaults to WASI Bash).
+    /// Automatic selection (defaults to WASI Bash; routes/escalates to OS Sandbox when enabled).
     #[default]
     Auto,
     /// QuickJS-NG with Oxc TypeScript type stripping.
@@ -53,6 +54,8 @@ pub enum ExecRuntime {
     Py,
     /// Wasmtime WASI 0.3 Brush Bash + Rust CLI toolbox.
     Bash,
+    /// Optional outer OS Sandbox (`wasm-os` or `native`).
+    Os,
 }
 
 /// Backing store for a session's root VFS.
@@ -171,7 +174,12 @@ pub struct RuntimeConfig {
     /// Epoch ticker interval in milliseconds for hard timeouts. Default: `10`.
     #[serde(default)]
     pub epoch_tick_ms: Option<u64>,
-    /// Default Wasm linear memory limit in bytes per WASI store.
+    /// Shared elastic memory pool ceiling across all concurrent WASI stores in bytes.
+    /// Default: `512 MiB`.
+    #[serde(default)]
+    pub total_memory_limit_bytes: Option<usize>,
+    /// Default Wasm linear memory limit in bytes per WASI store (derived from the elastic pool,
+    /// default `256 MiB`).
     pub default_memory_limit_bytes: Option<usize>,
     /// Enable Wasmtime's pooling allocator for sub-millisecond instance reuse. Default: `false`.
     #[serde(default)]
@@ -196,6 +204,7 @@ impl Default for RuntimeConfig {
             aot_cache: true,
             aot_cache_dir: None,
             epoch_tick_ms: None,
+            total_memory_limit_bytes: None,
             default_memory_limit_bytes: None,
             pooling_allocator: None,
             disabled_wasm: Vec::new(),
@@ -204,6 +213,18 @@ impl Default for RuntimeConfig {
             clean_staging_root_on_start: false,
         }
     }
+}
+
+/// Process-wide runtime telemetry snapshot returned by [`crate::NanocellRuntime::stats`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStats {
+    /// Configured shared elastic memory pool ceiling in bytes.
+    pub total_memory_limit_bytes: usize,
+    /// Configured default per-store Wasm linear memory limit in bytes.
+    pub default_memory_limit_bytes: usize,
+    /// Bytes currently claimed across all live WASI stores (0 when idle).
+    pub memory_used_bytes: usize,
 }
 
 /// Per-session sandbox workspace configuration.
@@ -226,6 +247,9 @@ pub struct SessionConfig {
     /// `TZ` for executions unless overridden per-call in `env`. Defaults to host local timezone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// Default environment variables injected into every execution unless overridden per-call.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// Optional VFS storage quota (max total bytes, max files, max single file size).
     pub quota: Option<VfsQuota>,
     /// Optional declarative mounts attached on startup.
@@ -247,7 +271,7 @@ pub struct SessionConfig {
     /// are active in Bash pipelines. Default: `true`.
     #[serde(default = "default_true")]
     pub register_shell_interpreters: bool,
-    /// Execution memory limit in bytes (default 32 MiB for QuickJS/Monty, 128 MiB for WASI).
+    /// Execution memory limit in bytes (default 32 MiB for QuickJS/Monty, 256 MiB for WASI).
     pub memory_limit_bytes: Option<usize>,
     /// Default stdout/stderr output capture limit in bytes. Default: 256 KiB.
     pub max_output_bytes: Option<usize>,
@@ -274,6 +298,10 @@ pub struct SessionConfig {
     /// module extensions/overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_py_stdlib_dir: Option<PathBuf>,
+    /// Optional outer OS Sandbox configuration (`None` or `{ enabled: false }` keeps OS Sandbox
+    /// disabled with zero startup overhead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<OsSandboxConfig>,
 }
 
 impl SessionConfig {
@@ -291,6 +319,7 @@ impl Default for SessionConfig {
             work_dir: default_work_dir(),
             home_dir: default_home_dir(),
             timezone: None,
+            env: BTreeMap::new(),
             quota: None,
             mounts: Vec::new(),
             files: BTreeMap::new(),
@@ -306,6 +335,7 @@ impl Default for SessionConfig {
             preset_ptc_tools: None,
             extra_js_stdlib_dir: None,
             extra_py_stdlib_dir: None,
+            os: None,
         }
     }
 }
@@ -371,6 +401,10 @@ pub struct SessionExecRequest {
     pub quickjs: Option<SessionQuickJsOptions>,
     #[serde(default)]
     pub monty: Option<SessionMontyOptions>,
+    /// Allow automatic Core Sandbox -> OS Sandbox routing/escalation when a POSIX OS Sandbox
+    /// backend is enabled. Default: `true`.
+    #[serde(default = "default_true")]
+    pub fallback_to_os: bool,
 }
 
 impl Default for SessionExecRequest {
@@ -393,6 +427,7 @@ impl Default for SessionExecRequest {
             network_policy_override: None,
             quickjs: None,
             monty: None,
+            fallback_to_os: true,
         }
     }
 }
@@ -420,6 +455,10 @@ pub struct SessionExecMeta {
     pub network_blocked_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
 }
 
 /// Binary-safe three-channel execution result returned by [`crate::NanocellSession::exec_raw`].
@@ -430,7 +469,8 @@ pub struct SessionExecRawResult {
     pub stderr_bytes: Vec<u8>,
 }
 
-/// Unified UTF-8 execution result across Core Sandbox runtimes (`ts`, `js`, `py`, `bash`).
+/// Unified UTF-8 execution result across Core Sandbox (`ts`, `js`, `py`, `bash`) and
+/// OS Sandbox (`os`) runtimes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionExecResult {
@@ -455,6 +495,12 @@ pub struct SessionExecResult {
     /// due to an unsupported command, flag, protocol, or language feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_hint: Option<String>,
+    /// Core Sandbox runtime that triggered automatic escalation (`"bash"`, `"ts"`, `"js"`, or `"py"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<String>,
+    /// Optional POSIX termination signal number when terminated by a signal in the OS Sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
 }
 
 /// Minimal strict RFC 4648 base64 decoder (ignores ASCII whitespace) for seeded binary files.

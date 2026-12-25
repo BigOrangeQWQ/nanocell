@@ -18,6 +18,54 @@ use crate::types::{
 const MAX_SYMLINK_DEPTH: usize = 40;
 const ROOT_INO: i64 = 1;
 const MEM_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_MEMORY_FILE_BYTES: usize = 512 * 1024 * 1024;
+
+fn err_mem_file_too_large(target_len: usize, path: Option<&str>, syscall: &str) -> VfsError {
+    let mut err = VfsError::new(
+        VfsErrorCode::Efbig,
+        format!("file size {target_len} exceeds in-memory VFS limit {MAX_MEMORY_FILE_BYTES}"),
+    )
+    .with_syscall(syscall);
+    if let Some(p) = path {
+        err = err.with_path(p);
+    }
+    err
+}
+
+fn err_mem_oom(path: Option<&str>, syscall: &str) -> VfsError {
+    let mut err = VfsError::new(
+        VfsErrorCode::Enospc,
+        "failed to allocate memory for in-memory VFS file",
+    )
+    .with_syscall(syscall);
+    if let Some(p) = path {
+        err = err.with_path(p);
+    }
+    err
+}
+
+fn make_chunk_mut_fallible<'a>(
+    slot: &'a mut Arc<Vec<u8>>,
+    target_len: usize,
+    path: Option<&str>,
+    syscall: &str,
+) -> VfsResult<&'a mut Vec<u8>> {
+    if Arc::strong_count(slot) > 1 {
+        let mut cloned = Vec::new();
+        let cap = slot.len().max(target_len);
+        cloned
+            .try_reserve_exact(cap)
+            .map_err(|_| err_mem_oom(path, syscall))?;
+        cloned.extend_from_slice(slot);
+        *slot = Arc::new(cloned);
+    }
+    let buf = Arc::make_mut(slot);
+    if target_len > buf.len() {
+        buf.try_reserve(target_len - buf.len())
+            .map_err(|_| err_mem_oom(path, syscall))?;
+    }
+    Ok(buf)
+}
 
 fn zero_chunk() -> Arc<Vec<u8>> {
     static ZERO: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
@@ -35,18 +83,29 @@ struct ChunkedBytes {
 }
 
 impl ChunkedBytes {
-    fn from_slice(data: &[u8]) -> Self {
-        if data.is_empty() {
-            return Self::default();
+    fn try_from_slice(data: &[u8], path: Option<&str>, syscall: &str) -> VfsResult<Self> {
+        if data.len() > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(data.len(), path, syscall));
         }
-        let chunks = data
-            .chunks(MEM_CHUNK_SIZE)
-            .map(|c| Arc::new(c.to_vec()))
-            .collect();
-        Self {
+        if data.is_empty() {
+            return Ok(Self::default());
+        }
+        let needed = data.len().div_ceil(MEM_CHUNK_SIZE);
+        let mut chunks = Vec::new();
+        chunks
+            .try_reserve_exact(needed)
+            .map_err(|_| err_mem_oom(path, syscall))?;
+        for c in data.chunks(MEM_CHUNK_SIZE) {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(c.len())
+                .map_err(|_| err_mem_oom(path, syscall))?;
+            buf.extend_from_slice(c);
+            chunks.push(Arc::new(buf));
+        }
+        Ok(Self {
             chunks,
             len: data.len(),
-        }
+        })
     }
 
     #[inline]
@@ -112,14 +171,17 @@ impl ChunkedBytes {
         out
     }
 
-    fn resize(&mut self, new_len: usize) {
+    fn try_resize(&mut self, new_len: usize, path: Option<&str>, syscall: &str) -> VfsResult<()> {
+        if new_len > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(new_len, path, syscall));
+        }
         if new_len == self.len {
-            return;
+            return Ok(());
         }
         if new_len == 0 {
             self.chunks.clear();
             self.len = 0;
-            return;
+            return Ok(());
         }
         if new_len < self.len {
             let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
@@ -128,42 +190,72 @@ impl ChunkedBytes {
             if let Some(last) = self.chunks.last_mut()
                 && last.len() != tail_len
             {
-                Arc::make_mut(last).truncate(tail_len);
+                let buf = make_chunk_mut_fallible(last, tail_len, path, syscall)?;
+                buf.truncate(tail_len);
             }
             self.len = new_len;
-            return;
+            return Ok(());
         }
-        // Grow with zero bytes: pad existing partial tail chunk, share static zero chunks
-        // for full middle chunks, and append a zero tail chunk if needed.
+        // Grow with zero bytes: reserve chunk vector capacity up front, pad existing partial
+        // tail chunk, share static zero chunks for full middle chunks, and append a zero tail.
+        let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
+        self.chunks
+            .try_reserve(needed_chunks.saturating_sub(self.chunks.len()))
+            .map_err(|_| err_mem_oom(path, syscall))?;
         let num_chunks = self.chunks.len();
         if let Some(last) = self.chunks.last_mut()
             && last.len() < MEM_CHUNK_SIZE
         {
             let target = (new_len - (num_chunks - 1) * MEM_CHUNK_SIZE).min(MEM_CHUNK_SIZE);
-            Arc::make_mut(last).resize(target, 0);
+            let buf = make_chunk_mut_fallible(last, target, path, syscall)?;
+            buf.resize(target, 0);
         }
-        let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
         while self.chunks.len() < needed_chunks {
             let chunk_base = self.chunks.len() * MEM_CHUNK_SIZE;
             let rem = new_len - chunk_base;
             if rem >= MEM_CHUNK_SIZE {
                 self.chunks.push(zero_chunk());
             } else {
-                self.chunks.push(Arc::new(vec![0u8; rem]));
+                let mut tail = Vec::new();
+                tail.try_reserve_exact(rem)
+                    .map_err(|_| err_mem_oom(path, syscall))?;
+                tail.resize(rem, 0);
+                self.chunks.push(Arc::new(tail));
             }
         }
         self.len = new_len;
+        Ok(())
     }
 
-    fn write_at(&mut self, off: usize, data: &[u8]) {
+    fn try_write_at(
+        &mut self,
+        off: usize,
+        data: &[u8],
+        path: Option<&str>,
+        syscall: &str,
+    ) -> VfsResult<()> {
         if data.is_empty() {
-            return;
+            return Ok(());
         }
-        let end = off + data.len();
-        if off > self.len {
-            self.resize(off);
+        let end = off.checked_add(data.len()).ok_or_else(|| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_syscall(syscall);
+            if let Some(p) = path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        if end > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(end, path, syscall));
         }
         let new_len = self.len.max(end);
+        let needed_chunks = new_len.div_ceil(MEM_CHUNK_SIZE);
+        self.chunks
+            .try_reserve(needed_chunks.saturating_sub(self.chunks.len()))
+            .map_err(|_| err_mem_oom(path, syscall))?;
+        if off > self.len {
+            self.try_resize(off, path, syscall)?;
+        }
         let start_chunk = off / MEM_CHUNK_SIZE;
         let end_chunk = (end - 1) / MEM_CHUNK_SIZE;
         // Ensure chunk slots exist up to `end_chunk` (will be filled right below).
@@ -181,9 +273,14 @@ impl ChunkedBytes {
 
             if w_start == 0 && w_end == target_len {
                 // Full-chunk overwrite: replace directly without copying previous chunk bytes.
-                self.chunks[cidx] = Arc::new(data[src_start..src_start + copy_len].to_vec());
+                let mut fresh = Vec::new();
+                fresh
+                    .try_reserve_exact(copy_len)
+                    .map_err(|_| err_mem_oom(path, syscall))?;
+                fresh.extend_from_slice(&data[src_start..src_start + copy_len]);
+                self.chunks[cidx] = Arc::new(fresh);
             } else {
-                let buf = Arc::make_mut(&mut self.chunks[cidx]);
+                let buf = make_chunk_mut_fallible(&mut self.chunks[cidx], target_len, path, syscall)?;
                 if buf.len() < target_len {
                     buf.resize(target_len, 0);
                 }
@@ -191,6 +288,7 @@ impl ChunkedBytes {
             }
         }
         self.len = new_len;
+        Ok(())
     }
 }
 
@@ -749,7 +847,8 @@ impl MemoryVfs {
         opts: WriteFileOptions,
         depth: usize,
     ) -> VfsResult<()> {
-        self.write_file_chunked_inner(path, ChunkedBytes::from_slice(data), None, opts, depth)
+        let chunked = ChunkedBytes::try_from_slice(data, Some(path), "writeFile")?;
+        self.write_file_chunked_inner(path, chunked, None, opts, depth)
     }
 
     fn write_file_chunked_inner(
@@ -858,6 +957,7 @@ impl MemoryVfs {
         offset: u64,
         data: &[u8],
         change_path: &str,
+        err_path: Option<&str>,
         syscall: &str,
     ) -> VfsResult<usize> {
         let node = self.state.nodes.get(&ino).ok_or_else(|| {
@@ -865,26 +965,42 @@ impl MemoryVfs {
                 .with_syscall(syscall)
         })?;
         if node.file_type == FileType::Dir {
-            return Err(
-                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
-                    .with_syscall(syscall),
-            );
+            let mut err = VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            return Err(err);
         }
         let off = usize::try_from(offset).map_err(|_| {
-            VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
-                .with_syscall(syscall)
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
         })?;
-        let _end = off.checked_add(data.len()).ok_or_else(|| {
-            VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
-                .with_syscall(syscall)
+        let end = off.checked_add(data.len()).ok_or_else(|| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "write offset + length overflow")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
         })?;
         if data.is_empty() {
             return Ok(0);
         }
+        if end > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(end, err_path, syscall));
+        }
+        {
+            let node = self.node_mut(ino)?;
+            node.data.try_write_at(off, data, err_path, syscall)?;
+        }
         let now = now_ms();
         let rev = self.next_rev(change_path, VfsChangeOp::Modify, FileType::File, now);
         let node = self.node_mut(ino)?;
-        node.data.write_at(off, data);
         node.cached_hash = None;
         node.mtime_ms = now;
         node.ctime_ms = now;
@@ -897,10 +1013,16 @@ impl MemoryVfs {
         ino: i64,
         length: u64,
         change_path: &str,
+        err_path: Option<&str>,
         syscall: &str,
     ) -> VfsResult<()> {
         let new_len = usize::try_from(length).map_err(|_| {
-            VfsError::new(VfsErrorCode::Efbig, "truncate length overflow").with_syscall(syscall)
+            let mut err =
+                VfsError::new(VfsErrorCode::Efbig, "truncate length overflow").with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
         })?;
         let old_len = {
             let node = self.state.nodes.get(&ino).ok_or_else(|| {
@@ -908,20 +1030,29 @@ impl MemoryVfs {
                     .with_syscall(syscall)
             })?;
             if node.file_type == FileType::Dir {
-                return Err(
+                let mut err =
                     VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
-                        .with_syscall(syscall),
-                );
+                        .with_syscall(syscall);
+                if let Some(p) = err_path {
+                    err = err.with_path(p);
+                }
+                return Err(err);
             }
             node.data.len()
         };
+        if new_len > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(new_len, err_path, syscall));
+        }
         if new_len == old_len {
             return Ok(());
+        }
+        {
+            let node = self.node_mut(ino)?;
+            node.data.try_resize(new_len, err_path, syscall)?;
         }
         let now = now_ms();
         let rev = self.next_rev(change_path, VfsChangeOp::Modify, FileType::File, now);
         let node = self.node_mut(ino)?;
-        node.data.resize(new_len);
         node.cached_hash = None;
         node.mtime_ms = now;
         node.ctime_ms = now;
@@ -960,7 +1091,7 @@ impl Vfs for MemoryVfs {
                     );
                 }
                 let size = node.size();
-                self.write_inode_at_named(ino, size, data, &canonical, "appendFile")?;
+                self.write_inode_at_named(ino, size, data, &canonical, Some(path), "appendFile")?;
                 Ok(())
             }
             Err(e) if e.is_code(VfsErrorCode::Enoent) => {
@@ -972,7 +1103,7 @@ impl Vfs for MemoryVfs {
 
     fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
         let (ino, canonical) = self.resolve_ino(path, true, 0)?;
-        self.truncate_inode_named(ino, length, &canonical, "truncate")
+        self.truncate_inode_named(ino, length, &canonical, Some(path), "truncate")
     }
 
     fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
@@ -987,7 +1118,7 @@ impl Vfs for MemoryVfs {
 
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
         let (ino, canonical) = self.resolve_ino(path, true, 0)?;
-        self.write_inode_at_named(ino, offset, data, &canonical, "writeAt")
+        self.write_inode_at_named(ino, offset, data, &canonical, Some(path), "writeAt")
     }
 
     fn mkdir(&mut self, path: &str, opts: MkdirOptions) -> VfsResult<()> {
@@ -1798,7 +1929,7 @@ impl Vfs for MemoryVfs {
 
     fn write_inode_at(&mut self, ino: i64, offset: u64, data: &[u8]) -> VfsResult<usize> {
         let path = format!("<ino:{ino}>");
-        self.write_inode_at_named(ino, offset, data, &path, "writeInodeAt")
+        self.write_inode_at_named(ino, offset, data, &path, None, "writeInodeAt")
     }
 
     fn append_inode(&mut self, ino: i64, data: &[u8]) -> VfsResult<usize> {
@@ -1808,7 +1939,7 @@ impl Vfs for MemoryVfs {
 
     fn truncate_inode(&mut self, ino: i64, length: u64) -> VfsResult<()> {
         let path = format!("<ino:{ino}>");
-        self.truncate_inode_named(ino, length, &path, "truncateInode")
+        self.truncate_inode_named(ino, length, &path, None, "truncateInode")
     }
 
     fn readdir_inode(&mut self, ino: i64) -> VfsResult<Vec<VfsDirent>> {

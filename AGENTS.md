@@ -6,7 +6,7 @@ Guidance for AI coding agents and contributors working in the `nanocell` reposit
 
 Nanocell is a local-first, containerless sandbox for AI agents built on a **two-layer execution model** (**Core Sandbox** + optional **OS Sandbox**) over a single transactional SQLite POSIX virtual filesystem:
 
-- **Core Sandbox (`core`)**: Unified pure-Rust in-process sandbox (`crates/nanocell-core`, `crates/nanocell-engine`, exposed via `@nanocell/native`, `@nanocell/core`, and C-ABI v3 `crates/nanocell-ffi`):
+- **Core Sandbox (`core`)**: Unified pure-Rust in-process sandbox (`crates/nanocell-core`, `crates/nanocell-engine`, exposed via `@nanocell/native`, `@nanocell/core`, and C-ABI v4 `crates/nanocell-ffi`):
   - In-process TypeScript/JavaScript via QuickJS-NG + Oxc (`runtime: 'ts' | 'js'`) and Python 3 via Pydantic Monty (`runtime: 'py'`), with memory limits, CPU preemption, binary-safe PTC, and VFS stdlib (`/usr/lib/nanocell`).
   - Native WASI 0.3 Bash 5 shell (`crates/nanocell-brush`) + pure-Rust WASI 0.3 CLI components (`coreutils`, `rg`, `sed`, `awk`, `diffutils`, `jaq`, `find`, `archive`/`tar`, `bc`, `strings`, `curl`, `wget`, `xh`, `git`, plus engine-native builtins and direct Rust shell-to-interpreter bridges for `python3`/`python` & `node`/`qjs`/`js`/`ts`/`tsx`) shipped via `@nanocell/toolbox` (`nanocell-labs/wasi-toolbox`) and executed on Wasmtime 51 (`runtime: 'bash'`).
 - **OS Sandbox (`os`, optional outer fallback)**: Lazy on-demand OS/Linux fallback (`runtime: 'os'`) for workloads unsupported by the Core Sandbox:
@@ -18,8 +18,9 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
 
 - `crates/nanocell-vfs` — Rust SQLite/Memory/Overlay/Mount/Policy VFS & DevFS.
 - `crates/nanocell-engine` — Wasmtime 51 WASI 0.3 engine, AOT cache, process pipes, epoch preemption, and native async builtins (`xargs`, `gzip`/`gunzip`/`zcat`, `grep`, etc.).
-- `crates/nanocell-core` — Pure-Rust Core Sandbox orchestrator (QuickJS/Monty + Wasmtime Bash/WASI, binary-safe PTC, staged external tools, network policy).
-- `crates/nanocell-ffi` — Panic-safe C-ABI v3 dynamic library (`nanocell_ffi.{dll,so,dylib}`) and header (`include/nanocell_ffi.h`) for non-Node hosts (C#, C/C++, Go, Python).
+- `crates/nanocell-os` — Pure-Rust OS Sandbox backends (`wasm-os` portable Wasm-Linux `unkernel` on Wasmtime 51 with Cranelift JIT enabled by default; `native` Linux `bwrap` and macOS `seatbelt`).
+- `crates/nanocell-core` — Pure-Rust Core Sandbox + OS Sandbox orchestrator (QuickJS/Monty + Wasmtime Bash/WASI + `nanocell-os`, binary-safe PTC, staged external tools, network policy).
+- `crates/nanocell-ffi` — Panic-safe C-ABI v4 dynamic library (`nanocell_ffi.{dll,so,dylib}`) and header (`include/nanocell_ffi.h`) for non-Node hosts (C#, C/C++, Go, Python).
 - `crates/nanocell-napi` — N-API v3 bindings exposed as `@nanocell/native`.
 - `crates/nanocell-brush` — Core WASI 0.3 Bash 5 base shell component (`brush.wasm`, excluded from host workspace; built via `pnpm build:brush:wasm`).
 - `packages/native` — JS wrapper & platform optionalDependencies (`packages/native/npm/*`).
@@ -44,7 +45,7 @@ pnpm --filter @nanocell/native build:native   # Rebuild Rust N-API addon after e
 pnpm build                     # Build all workspace TS packages
 pnpm typecheck                 # Typecheck all workspace packages
 
-# Cross-language C-ABI v3 FFI SDK & smoke tests
+# Cross-language C-ABI v4 FFI SDK & WASI toolbox bundles
 pnpm verify:ffi                # Verify crates/nanocell-ffi exports match include/nanocell_ffi.h
 pnpm verify:changelog          # Verify CHANGELOG.md release notes format
 pnpm build:ffi                 # Build and archive nanocell-ffi SDK bundle into dist/ffi/
@@ -70,7 +71,7 @@ pnpm version:set <semver>      # Sync all package.json files, Cargo.toml workspa
 - **Public SDK style**: Keep `@nanocell/core` organized under Style 1 namespaces (`cell.exec*`, `cell.fs.*` + `cell.fs.privileged.*`, `cell.ptc.*`, `cell.plugins.*`, `cell.os.*`, `cell.seedFiles`, `cell.skills`, `cell.load`, `cell.atomic`, `cell.snapshot`/`rollback`/`diff`, `cell.mount`/`unmount`/`listMounts`/`requestMount`). Always enforce `PolicyVfs` by default on `cell.fs.*` and require explicit `{ privileged: true }` or `cell.fs.privileged.*` to bypass policy.
 - **CLI minimalism**: Keep the CLI focused on the 5 persistent-sandbox commands (`exec`, `mount`, `unmount`, `pull`, `swap`), supporting host `stdin`/`stdout` pipes, `exec -f/--file`, `-c/--config`, `--runtime`, `--no-os`, and `--os-backend`.
 - **Single-profile releases & CI-built WASI toolboxes**: Release builds use `[profile.release]` (Fat LTO + `opt-level = 3` + `strip = "symbols"`, preserving `panic = "unwind"` for FFI panic safety). Pre-optimized (`wasm-opt -Os`/`-Oz`) `.wasm` components are **not** committed to Git; `.github/workflows/toolbox.yml` builds changed WASI components incrementally and publishes immutable `toolbox-v<x>.<y>.<z>` GitHub Pre-releases (`x.y` stays synced with Nanocell via `pnpm version:set`, while `z` auto-increments independently per WASI rebuild). Local dev (`pnpm toolbox:fetch`), `ci.yml`, and `release.yml` automatically resolve the highest `toolbox-v<x>.<y>.<z>` for the current `x.y` track (see `docs/adr/0005-single-profile-release-architecture.md`).
-- **Native / WASI changes**: Whenever editing `crates/*`, rebuild the local native addon (`pnpm --filter @nanocell/native build:native`) before running `pnpm test`. When editing `crates/nanocell-ffi`, keep `include/nanocell_ffi.h` and `docs/ffi-abi-v3{,.zh-CN}.md` in sync and run `pnpm verify:ffi` + `pnpm test:ffi:smoke`.
+- **Native / WASI changes**: Whenever editing `crates/*`, rebuild the local native addon (`pnpm --filter @nanocell/native build:native`) before running `pnpm test`. When editing `crates/nanocell-ffi`, keep `include/nanocell_ffi.h` and `docs/ffi-abi-v4{,.zh-CN}.md` in sync and run `pnpm verify:ffi` + `pnpm test:ffi:smoke`.
 - **Rust CLI argument parsing (`lexopt`)**: All native Rust builtins in `crates/nanocell-engine` (and new Rust CLI tools) MUST parse flags and positional arguments with `lexopt` (`lexopt::Parser::from_args(...)` and shared helpers `lexopt_str` / `lexopt_val_str` in `crates/nanocell-engine/src/builtins/mod.rs`) instead of ad-hoc hand-rolled `while i < args.len()` / `for a in args` loops. When a tool requires non-POSIX single-dash long flags (e.g. `sqlite3 -json`, `xxd -ps`) or negative numeric/duration operands (e.g. `dadd 2026-01-01 -5d`), normalize those tokens cleanly before passing them to `lexopt::Parser::from_args(...)`.
 - **Reuse upstream tools & crates**: For WASI 0.3 `.wasm` tools and native Rust builtins, reuse upstream Rust binaries/projects whenever possible and prefer battle-tested crates (e.g. `diffy`, `bigdecimal`, `jiff`, `encoding_rs`, `rusqlite`, `lexopt`) over hand-rolling large parsers, diff engines, or big-number arithmetic.
 - **Cold-AOT test stability**: Tests that enforce tight `timeoutMs` limits on Wasmtime executions should warm up `brush.wasm` / `coreutils.wasm` first (or use generous vitest `testTimeout`) so parallel CI runners do not flake during cold Cranelift compilation.

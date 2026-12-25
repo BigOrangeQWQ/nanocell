@@ -324,7 +324,9 @@ impl Drop for NanocellEngine {
 impl NanocellEngine {
     pub fn new(opts: EngineOptions) -> Result<Self> {
         let total_mem_limit = opts.total_memory_limit_bytes.max(64 * 1024);
-        let default_mem_limit = opts.default_memory_limit_bytes.min(total_mem_limit);
+        let default_mem_limit = opts
+            .default_memory_limit_bytes
+            .clamp(64 * 1024, total_mem_limit);
         let engine = build_wasmtime_engine(opts.pooling_allocator, default_mem_limit)?;
         let cache = if opts.aot_cache {
             let dir = opts
@@ -389,6 +391,11 @@ impl NanocellEngine {
     /// Current shared elastic memory pool ceiling in bytes.
     pub fn total_memory_limit_bytes(&self) -> usize {
         self.memory_budget.limit_bytes()
+    }
+
+    /// Configured default per-store Wasm linear memory cap in bytes.
+    pub fn default_memory_limit_bytes(&self) -> usize {
+        self.default_memory_limit_bytes
     }
 
     /// Dynamically adjust the shared elastic memory pool ceiling in bytes.

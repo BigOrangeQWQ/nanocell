@@ -25,8 +25,10 @@ pub use fs_p3::{
 pub use net::{
     DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_TIMEOUT_MS,
     DomainPattern, HttpClientError, HttpErrorKind, HttpRequest, HttpResponse, IpCidr,
-    NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy, execute_http_request,
-    is_private_or_reserved_ip, send_request_with_policy, send_request_with_policy_tracked,
+    NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy, ParsedHttpProxy, build_tls_connector,
+    establish_http_connect_tunnel, establish_http_connect_tunnel_sync, execute_http_request,
+    is_private_or_reserved_ip, parse_http_proxy, send_request_with_policy,
+    send_request_with_policy_tracked, strip_host_brackets, tls_server_name_from_host,
     unwrap_mapped_ip,
 };
 pub use pipes::{

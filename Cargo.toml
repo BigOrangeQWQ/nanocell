@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/nanocell-vfs",
     "crates/nanocell-engine",
+    "crates/nanocell-os",
     "crates/nanocell-core",
     "crates/nanocell-ffi",
     "crates/nanocell-napi",
@@ -19,6 +20,7 @@ license = "MIT"
 [workspace.dependencies]
 nanocell-vfs = { path = "crates/nanocell-vfs" }
 nanocell-engine = { path = "crates/nanocell-engine" }
+nanocell-os = { path = "crates/nanocell-os" }
 nanocell-core = { path = "crates/nanocell-core" }
 rusqlite = { version = "0.37", features = ["bundled", "limits", "hooks"] }
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +29,7 @@ sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 getrandom = "0.3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util"] }
-wasmtime = { version = "51.0.1", default-features = false, features = ["std", "runtime", "async", "component-model", "component-model-async", "cranelift", "pooling-allocator", "parallel-compilation"] }
+wasmtime = { version = "51.0.1", default-features = false, features = ["std", "runtime", "async", "component-model", "component-model-async", "cranelift", "pooling-allocator", "parallel-compilation", "threads"] }
 wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p2", "p3"] }
 wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = ["p3", "default-send-request"] }
 libc = "0.2"

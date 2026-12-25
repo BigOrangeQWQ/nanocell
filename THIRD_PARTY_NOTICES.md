@@ -37,11 +37,12 @@ This repository builds the Nanocell Core Sandbox runtime (Rust VFS, Wasmtime WAS
 
 ---
 
-## 3. Optional External Dependencies (Not Bundled)
+## 3. Optional External Dependencies & Protocol Attribution (Not Bundled)
 
-| Package | License | Notes |
+| Package / Project | License | Notes |
 | --- | --- | --- |
-| `unkernel` (optional OS Sandbox via `@nanocell/runtime-wasm-os`) | MIT AND GPL-2.0-only | **Not bundled** in this repository. Installed separately by users who opt in to OS Sandbox Wasm-Linux execution. Its Linux kernel image is subject to `GPL-2.0-only`. |
+| [pithings/unkernel](https://github.com/pithings/unkernel) (`unkernel` guest kernel & distros, optional OS Sandbox) | MIT (host SDK/protocol) AND GPL-2.0-only (Linux kernel image) | **Not bundled** in this repository or in `nanocell_ffi` binaries. Loaded externally by path or downloaded on demand when users opt in to OS Sandbox Wasm-Linux execution. Its Linux kernel image is subject to `GPL-2.0-only`. |
+| [NJannasch/unkernel-rs](https://github.com/NJannasch/unkernel-rs) | MIT OR Apache-2.0 | Host-side Wasmtime micro-VM protocol reference (`KWP1` patcher, atomic-wait rewrite, `kw_host_jit_*`, virtio-vsock, `kwtty`, 9P2000.L, SLiRP NAT) informing `crates/nanocell-os/src/wasm_os/`. |
 
 ---
 
