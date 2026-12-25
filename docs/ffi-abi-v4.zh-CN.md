@@ -400,7 +400,7 @@ typedef void (*NanocellCliCallback)(
 ```
 
 - 同时生效于 Core Sandbox（`fetch`、`curl`/`wget`/`xh`、Python `http.client`/`urllib`/`requests`、WASI 0.3 插件）与 **Wasm-Linux Backend** 的 Guest IPv4 网络（SLiRP NAT）。
-- 在 **Native OS Backend** 下，网络策略在 OS 隔离边界做粗粒度控制：`allowNetwork: false`（或 `defaultDeny: true` 且 `allowDomains`/`allowCidrs` 均为空）按 fail-closed 原则直接在 OS 级禁用联网（Linux `--unshare-net`、macOS Seatbelt 禁止网络、Windows AppContainer 不授予 `internetClient` 能力）；Windows AppContainer 在 `blockPrivateNetworks: true` 时还会去掉 `privateNetworkClientServer` 能力。细粒度的域名、CIDR 与 HTTP 代理过滤需通过 **Core Sandbox** 或 **Wasm-Linux Backend**（`wasm-os`）执行。
+- 在 **Native OS Backend** 下，网络策略在 OS 隔离边界做粗粒度控制：`allowNetwork: false`（或 `defaultDeny: true` 且 `allowDomains`/`allowCidrs` 均为空）按 fail-closed 原则直接在 OS 级禁用联网（Linux `bwrap` 使用 `--unshare-net`，macOS Seatbelt 禁止网络）。细粒度的域名、CIDR 与 HTTP 代理过滤需通过 **Core Sandbox** 或 **Wasm-Linux Backend**（`wasm-os`）执行。
 - 判定优先级（高到低）：`allowNetwork == false` → `denyDomains`/`denyCidrs` → `allowDomains`/`allowCidrs` → `blockPrivateNetworks` → `defaultDeny`。
 - 向 `nanocell_session_set_network_policy` 传 `policy_json_len == 0` 返回 `NANOCELL_ERR_INVALID_ARG`；传 `"{}"` 重置为默认策略。
 
@@ -434,24 +434,21 @@ typedef void (*NanocellCliCallback)(
     "extraWritablePaths": [],
     "denyPaths": [],
     "bwrapBinary": null,
-    "seatbeltBinary": null,
-    "maxProcesses": 64,
-    "memoryLimitBytes": null
+    "seatbeltBinary": null
   }
 }
 ```
 
 - **`backend`**：
   - `"wasm-os"`（默认）：可移植纯 Rust **Wasm-Linux Backend**，在 Wasmtime 51 上运行完整 Linux 微虚拟机（`unkernel`），默认开启 Cranelift Guest JIT（`jit: true`），通过 9P2000.L 直连 Nanocell `SharedVfs`/`PolicyVfs`（自动镜像 `homeDir`、`/usr/lib/nanocell`、动态挂载与非系统顶层 VFS 目录，并在覆写 `PATH` 时保留 `/run/kw/bin`）、优先使用 `/bin/bash` 并支持非 Shell 内联 Shebang 包装、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 稀疏盘持久化（`persist`）以及 vsock `kwbox cmd` 宿主命令桥接（支持回调中重入 `nanocell_session_mount` 零死锁实时同步 9P 挂载）。外部 `unkernel.wasm`（GPL-2.0-only）与 Linux rootfs 镜像绝不静态打包进 MIT 发布二进制，支持通过 `bundlePath`/`distroPath`（`offline: true`）本地加载，或按需下载并校验 SHA-256 缓存至 `<cacheDir>/os-images`。
-  - `"native"`：宿主进程级 **Native OS Backend** —— Linux `bwrap`、macOS `seatbelt`（`/usr/bin/sandbox-exec`）或零驱动用户态 Windows `AppContainer` + `Job Object` + NTFS ACL（无需管理员权限或内核驱动签名）。
-  - `"auto"`：Linux/macOS 优先选择 `native`（不可用时回退 `wasm-os`），Windows 默认选择 `wasm-os` 以保持 POSIX/Linux 脚本跨平台一致。
+  - `"native"`：**Native OS Backend** —— 支持 Linux `bwrap` 与 macOS `seatbelt`（`/usr/bin/sandbox-exec`）；在 Windows 上当前不可用（`status` 返回 `available: false`，`boot`/`warmup` 或显式 OS 执行返回 `OS_SANDBOX_UNAVAILABLE`）。
+  - `"auto"`：检测到可用宿主驱动时优先选择 `native`，否则自动回退至 `"wasm-os"`（Windows 上自动回退为 `"wasm-os"`）。
 - **配置校验与后端专属字段**：
   - `mountPath`：默认 `"/work"`；设为 `"/"` 时会在 `nanocell_session_create` 阶段立即返回 `NANOCELL_ERR_INVALID_ARG`。
   - `wasmOs.memoryMib`：虚拟机内存上限（单位 MiB，范围 `48..=2048`，默认 `256`），创建 Session 时即校验。
   - `wasmOs.cpus`：虚拟 CPU 核数（范围 `1..=16`，默认 `1`），创建 Session 时即校验。
   - `wasmOs.persist`：`bool | string | null`（`true` 或省略时使用 `<dataDir>/os` 下按发行版划分的默认 SQLite 稀疏盘；`false` 禁用持久化；非空字符串显式指定磁盘文件路径，路径不可用时直接报错，不静默回退）。
-  - `native.maxProcesses` 与 `native.memoryLimitBytes`：仅在 Windows 通过 Job Object 生效，Unix（`bwrap` / `seatbelt`）忽略这两个字段。
-- **POSIX 自动路由保护**：Core → OS 自动路由采用 Shell 词法命令位解析（自动跳过注释、引号字面量与 heredoc），且仅当实际解析的 OS 后端兼容 POSIX（`wasm-os`、`bwrap`、`seatbelt`）时才启用；Windows `AppContainer`（`driver: "appcontainer"`）仅承接显式 `runtime: "os"` / `#!os` 执行，绝不误拦截 POSIX Bash/JS/Python 脚本。
+- **POSIX 自动路由**：Core → OS 自动路由采用 Shell 词法命令位解析（自动跳过注释、引号字面量与 heredoc），在任意 OS Sandbox 后端（`wasm-os`、`bwrap` 或 `seatbelt`）启用且可用时自动生效。
 - **`nanocell_session_os_control` 响应（`OsSandboxStatus`）**：
 
 ```json
@@ -585,7 +582,7 @@ typedef void (*NanocellCliCallback)(
 
 | 能力 | TypeScript SDK（`@nanocell/core`） | C-ABI FFI v4（`nanocell-ffi`） | 设计理由 |
 | :--- | :--- | :--- | :--- |
-| **OS Sandbox** 外层沙箱 | `@nanocell/runtime-wasm-os`（Node.js 24+ JSPI）、`NativeOsSandboxRuntime`（Unix）、`DockerRuntime` | 纯 Rust `crates/nanocell-os`（基于 Wasmtime 51 + Cranelift JIT 的 `wasm-os`，以及支持 `bwrap`/`seatbelt`/Windows `AppContainer` 的 `native`） | 零 Node.js 依赖、跨平台 Linux 与零驱动 Windows 原生隔离；显式 Docker 边车仍由宿主按需组合（[ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)） |
+| **OS Sandbox** 外层沙箱 | `@nanocell/runtime-wasm-os`（Node.js 24+ JSPI）、`NativeOsSandboxRuntime`（Unix）、`DockerRuntime` | 纯 Rust `crates/nanocell-os`（基于 Wasmtime 51 + Cranelift JIT 的 `wasm-os`，以及支持 `bwrap`/`seatbelt` 的 `native`） | 零 Node.js 依赖与统一的跨平台 POSIX 语义；显式 Docker 边车仍由宿主按需组合（[ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)） |
 | 独立 VFS 句柄 | 额外导出独立 `NativeVfs`、`OverlayVfs`、`MountVfs` | 仅以 `NanocellSessionHandle` 为唯一聚合根 | 消除跨 FFI 借用悬挂与异构 GC 析构序风险（[ADR 0001](./adr/0001-session-centric-ffi-aggregate.md)） |
 | 策略隔离视图 | `cell.withPolicy(policy)` 返回 `NanocellPolicyView` 对象 | `nanocell_session_set_fs_policy` + `SessionExecRequest.fsPolicyOverride` | 维持扁平句柄拓扑，同时支持同 Session 并发执行不同策略（[ADR 0003](./adr/0003-policy-override-over-view-handles.md)） |
 | Overlay 目标选择 | 省略 `guestPath` 时隐式回退至 `primary_mount` | 强制显式传入 `guest_path`，且拒绝非 `cow` 挂载 | 避免多挂载场景下误写回或静默空提交 |

@@ -19,7 +19,7 @@ The portable **OS Sandbox** backend running a Linux userland inside a WebAssembl
 _Avoid_: Linux VM, unkernel backend, JSPI backend
 
 **Native OS Backend**:
-The host-process **OS Sandbox** backend isolating host executables through operating-system sandboxing primitives without a guest Linux kernel.
+The **OS Sandbox** backend providing an isolated POSIX execution environment through the host operating system's native sandboxing or OS-level subsystem facilities rather than a WebAssembly virtual machine.
 _Avoid_: Host driver, local sandbox, OS driver
 
 **Runtime**:

@@ -401,7 +401,7 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
 ```
 
 - Enforced across Core Sandbox (`fetch`, `curl`/`wget`/`xh`, Python `http.client`/`urllib`/`requests`, WASI 0.3 plugins) AND **Wasm-Linux Backend** guest IPv4 networking (SLiRP NAT).
-- On the **Native OS Backend**, network enforcement is intentionally coarse-grained at OS isolation boundaries: `allowNetwork: false` (or `defaultDeny: true` with both `allowDomains` and `allowCidrs` empty) fails closed by disabling OS-level networking (`--unshare-net` on Linux, Seatbelt network deny on macOS, omitted `internetClient` capability on Windows AppContainer); on Windows AppContainer, `blockPrivateNetworks: true` also omits the `privateNetworkClientServer` capability. Fine-grained per-domain, per-CIDR, or HTTP proxy filtering requires **Core Sandbox** or the **Wasm-Linux Backend** (`wasm-os`).
+- On the **Native OS Backend**, network enforcement is intentionally coarse-grained at OS isolation boundaries: `allowNetwork: false` (or `defaultDeny: true` with both `allowDomains` and `allowCidrs` empty) fails closed by disabling OS-level networking (`--unshare-net` on Linux `bwrap`, Seatbelt network deny on macOS). Fine-grained per-domain, per-CIDR, or HTTP proxy filtering requires **Core Sandbox** or the **Wasm-Linux Backend** (`wasm-os`).
 - Evaluation order (highest to lowest): `allowNetwork == false` → `denyDomains`/`denyCidrs` → `allowDomains`/`allowCidrs` → `blockPrivateNetworks` → `defaultDeny`.
 - Passing `policy_json_len == 0` to `nanocell_session_set_network_policy` returns `NANOCELL_ERR_INVALID_ARG`; pass `"{}"` to reset to defaults.
 
@@ -435,24 +435,21 @@ All fields are optional; passing `NULL` / `0` (or `"{}"`) uses defaults. See §4
     "extraWritablePaths": [],
     "denyPaths": [],
     "bwrapBinary": null,
-    "seatbeltBinary": null,
-    "maxProcesses": 64,
-    "memoryLimitBytes": null
+    "seatbeltBinary": null
   }
 }
 ```
 
 - **`backend`**:
   - `"wasm-os"` (default): Portable pure-Rust **Wasm-Linux Backend** running a real Linux micro-VM (`unkernel`) on Wasmtime 51 with Cranelift guest JIT enabled by default (`jit: true`), direct 9P2000.L over Nanocell's `SharedVfs`/`PolicyVfs` (automatically mirroring `homeDir`, `/usr/lib/nanocell`, dynamic mounts, and non-OS top-level VFS directories while preserving `/run/kw/bin` on `PATH` overrides), `/bin/bash` preference with non-shell inline shebang wrapping, SLiRP NAT over `NetworkPolicy`, compact SQLite sparse persistent disk (`persist`), and `kwbox cmd` host command bridge (with deadlock-free live 9P mount sync on reentrant `nanocell_session_mount`). External `unkernel.wasm` (GPL-2.0-only) and Linux rootfs images are never bundled into MIT release binaries; load from local `bundlePath`/`distroPath` (`offline: true`) or let Nanocell download on demand with SHA-256 verification into `<cacheDir>/os-images`.
-  - `"native"`: Host-process **Native OS Backend** — Linux `bwrap`, macOS `seatbelt` (`/usr/bin/sandbox-exec`), or zero-driver user-mode Windows `AppContainer` + `Job Object` + NTFS ACL (no admin privileges or signed kernel driver required).
-  - `"auto"`: Selects `native` on Linux/macOS (falling back to `wasm-os`), and selects `wasm-os` on Windows so POSIX/Linux workloads remain portable by default.
+  - `"native"`: **Native OS Backend** — Linux `bwrap` and macOS `seatbelt` (`/usr/bin/sandbox-exec`). Unavailable on Windows (reports `available: false` in `status` and returns `OS_SANDBOX_UNAVAILABLE` on `boot`, `warmup`, or explicit OS execution).
+  - `"auto"`: Prefers `native` when a supported host driver is available, otherwise falls back to `"wasm-os"` (resolving to `"wasm-os"` on Windows).
 - **Configuration validation & backend-specific fields**:
   - `mountPath`: defaults to `"/work"`; `mountPath: "/"` is rejected eagerly at `nanocell_session_create` with `NANOCELL_ERR_INVALID_ARG`.
   - `wasmOs.memoryMib`: guest RAM in MiB (`48..=2048`, default `256`), validated eagerly at `nanocell_session_create`.
   - `wasmOs.cpus`: virtual CPU count (`1..=16`, default `1`), validated eagerly at `nanocell_session_create`.
   - `wasmOs.persist`: `bool | string | null` (`true` / omitted enables default per-distro SQLite sparse disk under `<dataDir>/os`, `false` disables persistence, and a non-empty string opens that explicit disk path — returning an error if unusable instead of silently falling back).
-  - `native.maxProcesses` & `native.memoryLimitBytes`: enforced on Windows via Job Object limits; ignored on Unix (`bwrap` / `seatbelt`).
-- **POSIX auto-routing safety**: Automatic Core → OS routing uses a shell-aware command-position tokenizer (skipping comments, quoted strings, and heredocs) and ONLY engages when the resolved OS backend is POSIX-compatible (`wasm-os`, `bwrap`, or `seatbelt`). Windows `AppContainer` (`driver: "appcontainer"`) executes explicit `runtime: "os"` / `#!os` commands and never intercepts POSIX Bash/JS/Python scripts.
+- **POSIX auto-routing**: Automatic Core → OS routing uses a shell-aware command-position tokenizer (skipping comments, quoted strings, and heredocs) and engages whenever an OS Sandbox backend (`wasm-os`, `bwrap`, or `seatbelt`) is enabled and available.
 - **`nanocell_session_os_control` response (`OsSandboxStatus`)**:
 
 ```json
@@ -586,7 +583,7 @@ Hosts porting patterns from `@nanocell/core` should note these deliberate C-ABI 
 
 | Capability | TypeScript SDK (`@nanocell/core`) | C-ABI FFI v4 (`nanocell-ffi`) | Rationale |
 | :--- | :--- | :--- | :--- |
-| **OS Sandbox** outer layer | `@nanocell/runtime-wasm-os` (Node.js 24+ JSPI), `NativeOsSandboxRuntime` (Unix), `DockerRuntime` | Pure-Rust `crates/nanocell-os` (`wasm-os` on Wasmtime 51 with Cranelift JIT + `native` `bwrap`/`seatbelt`/Windows `AppContainer`) | Zero Node.js dependency, portable Linux + zero-driver Windows native isolation; explicit Docker sidecars stay host-composed ([ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)) |
+| **OS Sandbox** outer layer | `@nanocell/runtime-wasm-os` (Node.js 24+ JSPI), `NativeOsSandboxRuntime` (Unix), `DockerRuntime` | Pure-Rust `crates/nanocell-os` (`wasm-os` on Wasmtime 51 with Cranelift JIT + `native` `bwrap`/`seatbelt`) | Zero Node.js dependency and uniform cross-platform POSIX semantics; explicit Docker sidecars stay host-composed ([ADR 0006](./adr/0006-rust-os-sandbox-and-ffi-v4.md)) |
 | Standalone VFS handles | Exports standalone `NativeVfs`, `OverlayVfs`, `MountVfs` | Session-centric only (`NanocellSessionHandle`) | Avoids cross-FFI dangling borrows & foreign-GC ordering bugs ([ADR 0001](./adr/0001-session-centric-ffi-aggregate.md)) |
 | Scoped policy views | `cell.withPolicy(policy)` returns a `NanocellPolicyView` | `nanocell_session_set_fs_policy` + `SessionExecRequest.fsPolicyOverride` | Flat handle graph; concurrent zero-copy per-exec policy isolation ([ADR 0003](./adr/0003-policy-override-over-view-handles.md)) |
 | Overlay target selection | Optional `guestPath` falls back to implicit `primary_mount` | Explicit `guest_path` required; rejects non-`cow` mounts | Prevents silent empty commits or wrong-mount writes when multiple overlays exist |

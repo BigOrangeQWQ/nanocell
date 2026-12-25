@@ -700,9 +700,9 @@ int32_t nanocell_session_set_fs_policy(
  * Enforcement scope:
  * - **Core Sandbox** and **Wasm-Linux OS Sandbox (`wasm-os`)**: Full domain/CIDR/SSRF/proxy enforcement;
  *   updating the policy immediately resets any live Wasm-Linux TCP connections that violate the new policy.
- * - **Native OS Sandbox (`native`)**: Coarse OS-level enforcement (`allowNetwork: false` disables OS networking;
- *   `defaultDeny: true` with empty allowlists fails closed; Windows AppContainer omits
- *   `privateNetworkClientServer` when `blockPrivateNetworks: true`).
+ * - **Native OS Sandbox (`native`)**: Coarse OS-level enforcement (`allowNetwork: false` or
+ *   `defaultDeny: true` with empty allowlists fails closed by disabling OS networking on
+ *   Linux `bwrap` and macOS `seatbelt`).
  *
  * Domain patterns accept exact hosts (`"example.com"`) or wildcard suffixes (`"*.example.com"` / `".example.com"`).
  * CIDR entries accept IPv4/IPv6 CIDR notation (`"192.0.2.0/24"`, `"2001:db8::/32"`) or bare IPs (`"10.0.0.1"` -> `/32`).
@@ -765,7 +765,7 @@ NanocellBuffer nanocell_session_list_commands(
  * whereas passing `"{}"` (missing required `"action"`) fails with `NANOCELL_ERR_INVALID_ARG`.
  *
  * Response JSON (`OsSandboxStatus`):
- * `{ "enabled": bool, "available": bool, "backend"?: "wasm-os"|"native", "driver"?: "bwrap"|"seatbelt"|"appcontainer", "booted": bool, "distro"?: string, "jit"?: { "enabled": bool, "compiled": uint64, "live": uint64, "maxLive": uint64, "freed": uint64, "failed": uint64, "compileMs": double } }`.
+ * `{ "enabled": bool, "available": bool, "backend"?: "wasm-os"|"native", "driver"?: "bwrap"|"seatbelt", "booted": bool, "distro"?: string, "jit"?: { "enabled": bool, "compiled": uint64, "live": uint64, "maxLive": uint64, "freed": uint64, "failed": uint64, "compileMs": double } }`.
  *
  * When OS Sandbox is disabled or unavailable:
  * - `"status"` succeeds with `enabled: false` / `available: false`.

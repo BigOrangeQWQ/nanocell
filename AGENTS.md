@@ -18,7 +18,7 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
 
 - `crates/nanocell-vfs` — Rust SQLite/Memory/Overlay/Mount/Policy VFS & DevFS.
 - `crates/nanocell-engine` — Wasmtime 51 WASI 0.3 engine, AOT cache, process pipes, epoch preemption, and native async builtins (`xargs`, `gzip`/`gunzip`/`zcat`, `grep`, etc.).
-- `crates/nanocell-os` — Pure-Rust OS Sandbox backends (`wasm-os` portable Wasm-Linux `unkernel` on Wasmtime 51 with Cranelift JIT enabled by default; `native` Linux `bwrap`, macOS `seatbelt`, and zero-driver Windows `AppContainer` + `Job Object`).
+- `crates/nanocell-os` — Pure-Rust OS Sandbox backends (`wasm-os` portable Wasm-Linux `unkernel` on Wasmtime 51 with Cranelift JIT enabled by default; `native` Linux `bwrap` and macOS `seatbelt`).
 - `crates/nanocell-core` — Pure-Rust Core Sandbox + OS Sandbox orchestrator (QuickJS/Monty + Wasmtime Bash/WASI + `nanocell-os`, binary-safe PTC, staged external tools, network policy).
 - `crates/nanocell-ffi` — Panic-safe C-ABI v4 dynamic library (`nanocell_ffi.{dll,so,dylib}`) and header (`include/nanocell_ffi.h`) for non-Node hosts (C#, C/C++, Go, Python).
 - `crates/nanocell-napi` — N-API v3 bindings exposed as `@nanocell/native`.
