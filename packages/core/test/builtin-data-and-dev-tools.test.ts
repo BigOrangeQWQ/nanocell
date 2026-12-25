@@ -2,22 +2,33 @@ import { describe, expect, it } from 'vitest';
 import { createNanocell, getToolboxMetadata, selectShellRuntime } from '../src/index.js';
 
 describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML ergonomics', () => {
-  it('registers iconv/dos2unix/unix2dos/jo/gron/patch/sqlite3 as native builtins and bc/yq/tomlq/xq on wasm toolbox', () => {
+  it('registers sqlite3 as native builtin and bc/yq/tomlq/xq/iconv/dos2unix/unix2dos/jo/gron/patch/file/xxd/column/rev/xmllint/xmlstarlet on wasm toolbox', () => {
     const meta = getToolboxMetadata();
     expect(meta.wasmFiles).toContain('bc.wasm');
+    expect(meta.wasmFiles).toContain('utils.wasm');
+    expect(meta.wasmFiles).toContain('xml.wasm');
+    expect(meta.nativeBuiltinCommands).toContain('sqlite3');
+    expect(selectShellRuntime('sqlite3 --help', 'auto', { osAvailable: true })).toBe('bash');
     for (const cmd of [
+      'bc',
+      'jq',
+      'jaq',
+      'yq',
+      'tomlq',
+      'xq',
       'iconv',
       'dos2unix',
       'unix2dos',
       'jo',
       'gron',
       'patch',
-      'sqlite3',
+      'file',
+      'xxd',
+      'column',
+      'rev',
+      'xmllint',
+      'xmlstarlet',
     ]) {
-      expect(meta.nativeBuiltinCommands).toContain(cmd);
-      expect(selectShellRuntime(`${cmd} --help`, 'auto', { osAvailable: true })).toBe('bash');
-    }
-    for (const cmd of ['bc', 'jq', 'jaq', 'yq', 'tomlq', 'xq']) {
       expect(meta.wasmToolboxCommands).toContain(cmd);
       expect(selectShellRuntime(`${cmd} --help`, 'auto', { osAvailable: true })).toBe('bash');
     }
@@ -185,6 +196,50 @@ describe('Built-in data, encoding, patching, calculator, SQLite, and JSON/YAML e
           users: [{ role: 'admin' }, { role: 'dev' }],
         },
       });
+    }
+  );
+
+  it(
+    'supports ZIP+XML (OOXML) inspection, validation, formatting, XPath, and in-place editing via xmllint and xmlstarlet',
+    { timeout: 60_000 },
+    async () => {
+      await using cell = createNanocell({ os: false });
+      const docxXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+        '<w:body><w:p><w:r><w:t xml:space="preserve">Hello </w:t></w:r><w:r><w:t>World</w:t></w:r></w:p></w:body>' +
+        '</w:document>';
+      await cell.seedFiles({
+        '/work/src/word/document.xml': docxXml,
+      });
+
+      const res = await cell.exec(
+        [
+          'cd /work/src && zip -q /work/sample.docx word/document.xml',
+          'mkdir -p /work/unpacked && unzip -q /work/sample.docx -d /work/unpacked',
+          'xmllint --noout /work/unpacked/word/document.xml',
+          'xmlstarlet el -u /work/unpacked/word/document.xml | tail -n 1',
+          'xmlstarlet ed -L -u "//w:r[2]/w:t" -v "Nanocell" /work/unpacked/word/document.xml',
+          'xmllint --noout /work/unpacked/word/document.xml',
+          'cd /work/unpacked && zip -q /work/edited.docx word/document.xml',
+          'mkdir -p /work/verify && unzip -q /work/edited.docx -d /work/verify',
+          'xmlstarlet sel -t -m "//w:p" -v "string(.)" -n /work/verify/word/document.xml',
+        ].join(' && '),
+        { runtime: 'bash' }
+      );
+      expect(res.exitCode, res.stderr).toBe(0);
+      expect(res.stdout.trim().split('\n')).toEqual([
+        'w:document/w:body/w:p/w:r/w:t',
+        'Hello Nanocell',
+      ]);
+
+      // XXE / entity declaration is blocked safely
+      const xxe = await cell.exec(
+        `printf '<!DOCTYPE x [<!ENTITY a "b">]><r>&a;</r>' | xmllint --noout -`,
+        { runtime: 'bash' }
+      );
+      expect(xxe.exitCode).toBe(1);
+      expect(xxe.stderr).toContain('XXE');
     }
   );
 });

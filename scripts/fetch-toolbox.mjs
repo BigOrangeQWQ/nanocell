@@ -12,7 +12,7 @@
  *     `toolbox-v0.3.1`, `toolbox-v0.3.2`, ...) without requiring a Nanocell bump.
  *
  * Suites:
- *   - `base`   -> `dist/toolbox-wasm/base/`   (14 WASI 0.3 CLI components + brush.wasm)
+ *   - `base`   -> `dist/toolbox-wasm/base/`   (16 WASI 0.3 CLI components + brush.wasm)
  *   - `office` -> `dist/toolbox-wasm/office/` (11 office/pdf/media components)
  *   - `typst`  -> `dist/toolbox-wasm/typst/`  (1 typst component)
  *   - `all`    -> all three suites (default)
@@ -48,7 +48,7 @@ const SUITES = {
     assetPattern: /^nanocell-toolbox-(?!office-|typst-).+\.tar\.gz$/,
     destDir: path.join(repoRoot, 'dist/toolbox-wasm/base'),
     manifestPath: null,
-    expectedCount: 14,
+    expectedCount: 16,
   },
   office: {
     assetPrefix: 'nanocell-toolbox-office-',
