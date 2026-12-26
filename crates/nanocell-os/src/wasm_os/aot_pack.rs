@@ -419,18 +419,6 @@ impl AotExecResult {
     }
 }
 
-struct Sha256StdHasher<'a>(&'a mut Sha256);
-
-impl Hasher for Sha256StdHasher<'_> {
-    fn finish(&self) -> u64 {
-        0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-}
-
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -440,24 +428,14 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex_encode(&digest)
+    crate::wasm_os::artifacts::sha256_hex(bytes)
 }
 
 /// Stable 16-hex-char engine compatibility tag incorporating host arch/OS and
-/// Wasmtime's `Engine::precompile_compatibility_hash()` (identical to
+/// Wasmtime's `Engine::precompile_compatibility_hash()` (delegates to
 /// `artifacts::engine_compat_tag`).
 pub fn engine_compat_tag(engine: &Engine) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(std::env::consts::ARCH.as_bytes());
-    hasher.update(b"-");
-    hasher.update(std::env::consts::OS.as_bytes());
-    hasher.update(b"|");
-    engine
-        .precompile_compatibility_hash()
-        .hash(&mut Sha256StdHasher(&mut hasher));
-    let digest = hasher.finalize();
-    hex_encode(&digest[..8])
+    crate::wasm_os::artifacts::engine_compat_tag(engine)
 }
 
 /// Construct a stock Wasmtime 52.0.1 `Config` compatible with whole-ELF v2

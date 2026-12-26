@@ -37,7 +37,7 @@ use std::fmt;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -72,35 +72,8 @@ pub const TIGHT_512_MAX_IDLE_THREADS: usize = 4;
 /// Brief spin count before entering the OS kernel wait syscall (`futex` / `__ulock_wait`).
 const BRIEF_SPIN_ITERS: u32 = 32;
 
-// ---------------------------------------------------------------------------
-// Panic-free local synchronization helpers (self-contained)
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[inline]
-fn condvar_wait<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
-}
-
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
-#[inline]
-fn condvar_wait_timeout<'a, T>(
-    cv: &Condvar,
-    guard: MutexGuard<'a, T>,
-    dur: Duration,
-) -> (MutexGuard<'a, T>, bool) {
-    match cv.wait_timeout(guard, dur) {
-        Ok((g, res)) => (g, res.timed_out()),
-        Err(e) => {
-            let (g, res) = e.into_inner();
-            (g, res.timed_out())
-        }
-    }
-}
+#[allow(unused_imports)]
+use crate::wasm_os::sync_util::{condvar_wait, condvar_wait_timeout, lock_or_recover};
 
 #[inline]
 fn parse_truthy_env(raw: &str) -> bool {

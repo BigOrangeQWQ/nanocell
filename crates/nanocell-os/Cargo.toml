@@ -8,6 +8,7 @@ description = "Pure-Rust OS Sandbox backends for Nanocell (Native OS Sandbox wit
 [features]
 default = ["wasm-os", "native", "kwaccel-ring"]
 native = []
+# Retained as a backwards-compatible alias; `ring` is enabled whenever `wasm-os` is active.
 kwaccel-ring = ["dep:ring"]
 wasm-os = [
     "dep:bytes",
@@ -16,6 +17,8 @@ wasm-os = [
     "dep:http",
     "dep:http-body-util",
     "dep:hyper",
+    "dep:lz4_flex",
+    "dep:ring",
     "dep:rusqlite",
     "dep:serde_json",
     "dep:tokio",
@@ -23,6 +26,8 @@ wasm-os = [
     "dep:wasm-encoder",
     "dep:wasmparser",
     "dep:wasmtime",
+    "dep:x25519-dalek",
+    "dep:zstd",
     "wasmtime/async",
     "wasmtime/gc",
     "wasmtime/gc-null",
@@ -48,6 +53,7 @@ getrandom = { workspace = true, optional = true }
 http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["client", "http1"], optional = true }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"], optional = true }
 ring = { version = "0.17", optional = true }
 rusqlite = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -56,6 +62,8 @@ url = { version = "2", optional = true }
 wasm-encoder = { version = "0.264", default-features = false, features = ["std", "wasmparser"], optional = true }
 wasmparser = { version = "0.264", optional = true }
 wasmtime = { workspace = true, optional = true }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"], optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -65,6 +73,3 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
 ] }
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("kwaccel-zstd"))'] }

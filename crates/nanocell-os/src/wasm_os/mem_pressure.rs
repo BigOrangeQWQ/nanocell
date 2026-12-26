@@ -37,9 +37,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 /// Environment variable overriding the detected container/host memory budget in MiB.
@@ -82,39 +80,9 @@ pub const STAGE_ADMISSION_GATE: u8 = 4;
 /// (typically `0x7fff_ffff_ffff_f000` = `9_223_372_036_854_771_712` on 64-bit Linux).
 const CGROUP_UNLIMITED_THRESHOLD_BYTES: u64 = 1u64 << 58; // 256 PiB
 
-// ---------------------------------------------------------------------------
-// Panic-free local synchronization helpers (self-contained for standalone use)
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[inline]
-fn read_or_recover<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    rw.read().unwrap_or_else(|e| e.into_inner())
-}
-
-#[inline]
-fn write_or_recover<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    rw.write().unwrap_or_else(|e| e.into_inner())
-}
-
-#[inline]
-fn condvar_wait_timeout<'a, T>(
-    cv: &Condvar,
-    guard: MutexGuard<'a, T>,
-    dur: Duration,
-) -> (MutexGuard<'a, T>, bool) {
-    match cv.wait_timeout(guard, dur) {
-        Ok((g, res)) => (g, res.timed_out()),
-        Err(e) => {
-            let (g, res) = e.into_inner();
-            (g, res.timed_out())
-        }
-    }
-}
+use crate::wasm_os::sync_util::{
+    condvar_wait_timeout, lock_or_recover, read_or_recover, write_or_recover,
+};
 
 // ---------------------------------------------------------------------------
 // Memory Profiles & Recommended Knobs
