@@ -2775,10 +2775,12 @@ mod tests {
         // Issue `MMU_OP_DISCARD` across a range that intentionally includes partial leading/trailing
         // sub-pages inside the guard frames: inward alignment must discard ONLY the aligned 32 MiB
         // burst (plus unmap its `memory 1` alias) while leaving guard sentinels 100% untouched!
+        // Use a strictly sub-page margin (`4096` on 16/64 KiB hosts, `gran / 2` on 4 KiB hosts).
+        let partial = if gran > 4096 { 4096 } else { gran / 2 };
         let rc = aperture.handle_op(
             MMU_OP_DISCARD,
-            burst_off.saturating_sub(4096),
-            BURST_BYTES as u64 + 8192,
+            burst_off.saturating_sub(partial),
+            BURST_BYTES as u64 + 2 * partial,
             0,
         );
         assert_eq!(rc, 1);
