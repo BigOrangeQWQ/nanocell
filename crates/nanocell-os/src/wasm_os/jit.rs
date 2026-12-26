@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak, mpsc};
 use std::thread::ThreadId;
 use std::time::Instant;
@@ -3174,11 +3174,60 @@ struct JitInner {
     stats: JitStatsSnapshot,
 }
 
+/// Process-wide count of live JIT core instances currently held inside Wasmtime `Store`s.
+/// Guarded against [`crate::wasm_os::vm::shared_engine_jit_instance_cap`] so JIT block
+/// instantiations can never exhaust Wasmtime's pooling core-instance slots and starve
+/// Linux kernel task `Store` creation (`fork`/`clone`/vCPU bringup).
+static GLOBAL_JIT_LIVE_INSTANCES: AtomicUsize = AtomicUsize::new(0);
+
+fn take_global_jit_instances(max_count: usize, cap: usize) -> usize {
+    if max_count == 0 || cap == 0 {
+        return 0;
+    }
+    let mut cur = GLOBAL_JIT_LIVE_INSTANCES.load(Ordering::Relaxed);
+    loop {
+        let avail = cap.saturating_sub(cur);
+        if avail == 0 {
+            return 0;
+        }
+        let grant = max_count.min(avail);
+        match GLOBAL_JIT_LIVE_INSTANCES.compare_exchange_weak(
+            cur,
+            cur + grant,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return grant,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn release_global_jit_instances(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let mut cur = GLOBAL_JIT_LIVE_INSTANCES.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(count);
+        match GLOBAL_JIT_LIVE_INSTANCES.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 pub(crate) struct JitBudget {
     live_slots: usize,
     input_bytes: usize,
     native_bytes: usize,
     instances: usize,
+    global_instance_cap: usize,
     cross_vcpu_index: Arc<SharedCrossVcpuJitIndex>,
 }
 
@@ -3189,23 +3238,36 @@ impl Default for JitBudget {
             input_bytes: 0,
             native_bytes: 0,
             instances: 0,
+            global_instance_cap: crate::wasm_os::vm::shared_engine_jit_instance_cap(),
             cross_vcpu_index: Arc::new(SharedCrossVcpuJitIndex::new()),
         }
     }
 }
 
 impl JitBudget {
+    #[cfg(test)]
+    fn with_global_instance_cap(global_instance_cap: usize) -> Self {
+        Self {
+            global_instance_cap,
+            ..Self::default()
+        }
+    }
+
     fn accepts(&self, len: usize) -> bool {
         len > 0
             && len <= MAX_JIT_MODULE_BYTES
             && self.live_slots < MAX_LIVE_JIT_SLOTS
             && len <= MAX_JIT_INPUT_BYTES.saturating_sub(self.input_bytes)
             && self.instances < MAX_JIT_INSTANCES
+            && GLOBAL_JIT_LIVE_INSTANCES.load(Ordering::Relaxed) < self.global_instance_cap
             && self.native_bytes < MAX_JIT_NATIVE_BYTES
     }
 
     fn take_instance(&mut self) -> bool {
         if self.instances >= MAX_JIT_INSTANCES {
+            return false;
+        }
+        if take_global_jit_instances(1, self.global_instance_cap) == 0 {
             return false;
         }
         self.instances += 1;
@@ -3214,14 +3276,17 @@ impl JitBudget {
 
     /// Reserve up to `max_count` instance permits in a single mutex acquisition for batched sync.
     fn take_instances_up_to(&mut self, max_count: usize) -> usize {
-        let avail = MAX_JIT_INSTANCES.saturating_sub(self.instances);
-        let granted = max_count.min(avail);
+        let local_avail = MAX_JIT_INSTANCES.saturating_sub(self.instances);
+        let want = max_count.min(local_avail);
+        let granted = take_global_jit_instances(want, self.global_instance_cap);
         self.instances += granted;
         granted
     }
 
     fn release_instances(&mut self, count: usize) {
-        self.instances = self.instances.saturating_sub(count);
+        let released = count.min(self.instances);
+        self.instances -= released;
+        release_global_jit_instances(released);
     }
 
     fn release_slot(&mut self, input_bytes: usize, native_bytes: usize) {
@@ -5773,6 +5838,28 @@ mod tests {
         budget.lock().unwrap().native_bytes = 4096;
         budget.lock().unwrap().release_native_bytes(4096);
         assert_eq!(budget.lock().unwrap().native_bytes, 0);
+    }
+
+    #[test]
+    fn jit_budget_respects_global_pooling_cap_and_releases_on_drop() {
+        // Verify pooling headroom reservation math across tight, medium, large, and OnDemand.
+        assert_eq!(crate::wasm_os::vm::jit_instance_cap_for_pool(None), usize::MAX);
+        assert_eq!(crate::wasm_os::vm::jit_instance_cap_for_pool(Some(128)), 64);
+        assert_eq!(crate::wasm_os::vm::jit_instance_cap_for_pool(Some(256)), 128);
+        assert_eq!(crate::wasm_os::vm::jit_instance_cap_for_pool(Some(1024)), 768);
+        assert_eq!(crate::wasm_os::vm::jit_instance_cap_for_pool(Some(16_384)), 14_336);
+
+        let base = GLOBAL_JIT_LIVE_INSTANCES.load(Ordering::Acquire);
+        let budget = Arc::new(Mutex::new(JitBudget::with_global_instance_cap(base + 3)));
+        {
+            let mut task_jit = TaskJitState::with_budget(Arc::clone(&budget));
+            assert_eq!(budget.lock().unwrap().take_instances_up_to(5), 3);
+            assert!(!budget.lock().unwrap().take_instance());
+            assert!(!budget.lock().unwrap().accepts(64));
+            task_jit.live_instances = 3;
+        }
+        assert_eq!(budget.lock().unwrap().instances, 0);
+        assert!(budget.lock().unwrap().accepts(64));
     }
 
     fn build_const_jit_wasm(ret_val: i32, trap: bool) -> Vec<u8> {
