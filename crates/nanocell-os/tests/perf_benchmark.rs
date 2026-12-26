@@ -84,6 +84,7 @@ fn make_sandbox(
             jit,
             network: false,
             offline: true,
+            ..WasmOsConfig::default()
         },
         mount_path: "/work".to_string(),
         vfs_base_prefix: "/work".to_string(),

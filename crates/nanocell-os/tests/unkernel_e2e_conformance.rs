@@ -100,6 +100,7 @@ fn make_sandbox(
             artifact_base_url: None,
             offline: true,
             network,
+            ..WasmOsConfig::default()
         },
         mount_path: "/work".to_string(),
         vfs_base_prefix: "/work".to_string(),
