@@ -3,11 +3,12 @@ name = "nanocell-os"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust OS Sandbox backends for Nanocell (Native OS Sandbox with Linux bwrap and macOS Seatbelt, and Wasm-Linux unkernel on Wasmtime 51)"
+description = "Pure-Rust OS Sandbox backends for Nanocell (Native OS Sandbox with Linux bwrap and macOS Seatbelt, and Wasm-Linux unkernel on Wasmtime 52)"
 
 [features]
-default = ["wasm-os", "native"]
+default = ["wasm-os", "native", "kwaccel-ring"]
 native = []
+kwaccel-ring = ["dep:ring"]
 wasm-os = [
     "dep:bytes",
     "dep:flate2",
@@ -22,7 +23,16 @@ wasm-os = [
     "dep:wasm-encoder",
     "dep:wasmparser",
     "dep:wasmtime",
+    "wasmtime/async",
+    "wasmtime/gc",
+    "wasmtime/gc-null",
 ]
+# Opt-in Wasm 3.0 stack-switching (stock Wasmtime 52.0.1 `stack-switching` feature;
+# runtime-activated on Unix x86_64, clean HostTaskFiberFallback on ARM64/Windows).
+wasm-stack-switching = ["wasm-os", "wasmtime/stack-switching"]
+# Opt-in Intel MPK / PKU pooled-memory striping (stock Wasmtime 52.0.1
+# `memory-protection-keys` feature; runtime-activated on Linux x86_64 with CPUID PKU).
+wasm-mpk = ["wasm-os", "wasmtime/memory-protection-keys"]
 
 [dependencies]
 nanocell-vfs.workspace = true
@@ -38,6 +48,7 @@ getrandom = { workspace = true, optional = true }
 http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["client", "http1"], optional = true }
+ring = { version = "0.17", optional = true }
 rusqlite = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
@@ -54,3 +65,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
 ] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("kwaccel-zstd"))'] }

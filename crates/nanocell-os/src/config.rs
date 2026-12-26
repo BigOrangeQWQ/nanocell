@@ -1,13 +1,24 @@
 //! Configuration, control, status, and execution payload types for the pure-Rust OS Sandbox.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use nanocell_engine::{HostCommandHandler, NetworkPolicy, OutputChunkCallback};
 use nanocell_vfs::{FsAccessLevel, FsPolicyRule};
 use serde::{Deserialize, Serialize};
+
+/// Minimum allowed host-backed guest swap capacity in MiB.
+pub const MIN_SWAP_MIB: u32 = 256;
+/// Default host-backed guest swap capacity in MiB when omitted by the user.
+pub const DEFAULT_SWAP_MIB: u32 = 256;
+/// Maximum allowed host-backed guest swap capacity in MiB (`16 GiB`).
+pub const MAX_SWAP_MIB: u32 = 16_384;
+/// Environment variable overriding guest swap capacity in MiB (must be in `256..=16384`).
+pub const ENV_SWAP_MIB: &str = "NANOCELL_OS_SWAP_MIB";
+/// Environment variable overriding the host cache directory for sparse swap backing files.
+pub const ENV_SWAP_DIR: &str = "NANOCELL_OS_SWAP_DIR";
 
 fn default_true() -> bool {
     true
@@ -138,6 +149,15 @@ pub struct WasmOsConfig {
     /// Enable guest networking through the `NetworkPolicy`-enforced SLiRP NAT stack. Default: `true`.
     #[serde(default = "default_true")]
     pub network: bool,
+    /// Host-backed sparse swap capacity in MiB (`256..=16384`, default `256`).
+    /// Any explicit value below `256` (including `0`) is rejected with `InvalidArg`.
+    /// Also configurable via `NANOCELL_OS_SWAP_MIB`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_mib: Option<u32>,
+    /// Host cache directory for sparse swap backing files (defaults to `<cache_root>/swap`
+    /// or `NANOCELL_OS_SWAP_DIR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_cache_dir: Option<PathBuf>,
 }
 
 impl WasmOsConfig {
@@ -156,6 +176,74 @@ impl WasmOsConfig {
             })
             .unwrap_or_else(|| "debian".to_string())
     }
+
+    /// Resolve and validate the effective host-backed swap capacity in MiB
+    /// (`self.swap_mib` -> `NANOCELL_OS_SWAP_MIB` -> `DEFAULT_SWAP_MIB` (`256`)).
+    ///
+    /// Any explicit value below [`MIN_SWAP_MIB`] (`256`, including `0`) or above [`MAX_SWAP_MIB`]
+    /// (`16384`) is rejected immediately with [`OsError::invalid_arg`].
+    pub fn effective_swap_mib(&self) -> OsResult<u32> {
+        self.effective_swap_mib_with(|k| std::env::var(k).ok())
+    }
+
+    fn effective_swap_mib_with<F>(&self, get_env: F) -> OsResult<u32>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let resolved = if let Some(explicit) = self.swap_mib {
+            explicit
+        } else if let Some(raw) = get_env(ENV_SWAP_MIB) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                DEFAULT_SWAP_MIB
+            } else {
+                trimmed.parse::<u32>().map_err(|_| {
+                    OsError::invalid_arg(format!(
+                        "{ENV_SWAP_MIB} must be an integer in {MIN_SWAP_MIB}..={MAX_SWAP_MIB}, got {trimmed:?}"
+                    ))
+                })?
+            }
+        } else {
+            DEFAULT_SWAP_MIB
+        };
+
+        if resolved < MIN_SWAP_MIB {
+            return Err(OsError::invalid_arg(format!(
+                "wasmOs.swapMib must be at least {MIN_SWAP_MIB} MiB (got {resolved})"
+            )));
+        }
+        if resolved > MAX_SWAP_MIB {
+            return Err(OsError::invalid_arg(format!(
+                "wasmOs.swapMib must be at most {MAX_SWAP_MIB} MiB (got {resolved})"
+            )));
+        }
+        Ok(resolved)
+    }
+
+    /// Resolve the host cache directory for sparse swap backing files
+    /// (`self.swap_cache_dir` -> `NANOCELL_OS_SWAP_DIR` -> `<cache_root>/swap`).
+    pub fn effective_swap_cache_dir(&self, cache_root: &Path) -> PathBuf {
+        self.effective_swap_cache_dir_with(cache_root, |k| std::env::var(k).ok())
+    }
+
+    fn effective_swap_cache_dir_with<F>(&self, cache_root: &Path, get_env: F) -> PathBuf
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(ref p) = self.swap_cache_dir {
+            let s = p.to_string_lossy();
+            if !s.trim().is_empty() {
+                return crate::paths::expand_tilde(p);
+            }
+        }
+        if let Some(raw) = get_env(ENV_SWAP_DIR) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return crate::paths::expand_tilde(Path::new(trimmed));
+            }
+        }
+        cache_root.join("swap")
+    }
 }
 
 impl Default for WasmOsConfig {
@@ -172,6 +260,8 @@ impl Default for WasmOsConfig {
             artifact_base_url: None,
             offline: false,
             network: true,
+            swap_mib: None,
+            swap_cache_dir: None,
         }
     }
 }
@@ -449,3 +539,85 @@ impl std::fmt::Display for OsError {
 impl std::error::Error for OsError {}
 
 pub type OsResult<T> = Result<T, OsError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_os_config_swap_defaults_and_validation() {
+        let cfg = WasmOsConfig::default();
+        assert_eq!(cfg.swap_mib, None);
+        assert_eq!(cfg.swap_cache_dir, None);
+        assert_eq!(
+            cfg.effective_swap_mib_with(|_| None).unwrap(),
+            DEFAULT_SWAP_MIB
+        );
+        assert_eq!(
+            cfg.effective_swap_cache_dir_with(Path::new("/var/cache/nc"), |_| None),
+            PathBuf::from("/var/cache/nc/swap")
+        );
+
+        let custom = WasmOsConfig {
+            swap_mib: Some(512),
+            swap_cache_dir: Some(PathBuf::from("/tmp/nc-swap")),
+            ..WasmOsConfig::default()
+        };
+        assert_eq!(custom.effective_swap_mib_with(|_| None).unwrap(), 512);
+        assert_eq!(
+            custom.effective_swap_cache_dir_with(Path::new("/var/cache/nc"), |_| None),
+            PathBuf::from("/tmp/nc-swap")
+        );
+
+        // Explicit values < 256 (including 0, 64, 128, 255) or > 16384 MUST be rejected.
+        for bad in [0u32, 1, 64, 128, 255, MAX_SWAP_MIB + 1] {
+            let bad_cfg = WasmOsConfig {
+                swap_mib: Some(bad),
+                ..WasmOsConfig::default()
+            };
+            let err = bad_cfg.effective_swap_mib_with(|_| None).unwrap_err();
+            assert_eq!(err.kind, OsErrorKind::InvalidArg);
+        }
+
+        // Environment variable overrides work and also enforce >= 256.
+        let env_ok = WasmOsConfig::default()
+            .effective_swap_mib_with(|k| (k == ENV_SWAP_MIB).then(|| "1024".to_string()))
+            .unwrap();
+        assert_eq!(env_ok, 1024);
+
+        let env_bad = WasmOsConfig::default()
+            .effective_swap_mib_with(|k| (k == ENV_SWAP_MIB).then(|| "128".to_string()))
+            .unwrap_err();
+        assert_eq!(env_bad.kind, OsErrorKind::InvalidArg);
+
+        let env_dir = WasmOsConfig::default().effective_swap_cache_dir_with(
+            Path::new("/var/cache/nc"),
+            |k| (k == ENV_SWAP_DIR).then(|| "/tmp/env-swap".to_string()),
+        );
+        assert_eq!(env_dir, PathBuf::from("/tmp/env-swap"));
+    }
+
+    #[cfg(feature = "wasm-os")]
+    #[test]
+    fn wasm_os_config_swap_serde_backwards_compatible() {
+        let legacy: WasmOsConfig = serde_json::from_str(r#"{"distro":"alpine"}"#).unwrap();
+        assert_eq!(legacy.swap_mib, None);
+        assert_eq!(legacy.swap_cache_dir, None);
+
+        let s_default = serde_json::to_string(&WasmOsConfig::default()).unwrap();
+        assert!(!s_default.contains("swapMib"));
+        assert!(!s_default.contains("swapCacheDir"));
+
+        let custom = WasmOsConfig {
+            swap_mib: Some(512),
+            swap_cache_dir: Some(PathBuf::from("/tmp/nc-swap")),
+            ..WasmOsConfig::default()
+        };
+        let s_custom = serde_json::to_string(&custom).unwrap();
+        assert!(s_custom.contains("\"swapMib\":512"));
+        assert!(s_custom.contains("\"swapCacheDir\":\"/tmp/nc-swap\""));
+        let roundtrip: WasmOsConfig = serde_json::from_str(&s_custom).unwrap();
+        assert_eq!(roundtrip.swap_mib, Some(512));
+        assert_eq!(roundtrip.swap_cache_dir, Some(PathBuf::from("/tmp/nc-swap")));
+    }
+}

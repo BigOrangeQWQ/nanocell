@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use wasmtime::{Result, bail, format_err};
 
+use crate::wasm_os::dax_ro;
+use crate::wasm_os::io_ring;
 use crate::wasm_os::sync_util::{
     fill_random_best_effort, lock_or_recover, read_or_recover, write_or_recover,
 };
@@ -25,6 +27,7 @@ pub(crate) const F_FLUSH: u32 = 2;
 pub(crate) const F_DISCARD: u32 = 4;
 pub(crate) const F_WRITE_ZEROES: u32 = 8;
 pub(crate) const F_ANY_CPU: u32 = 16;
+pub(crate) const F_ANY_CPU_RW: u32 = 32;
 
 pub(crate) const COMPACT_BLOCK_SIZE: usize = 4096;
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -33,10 +36,20 @@ const KWSPARSE_MAGIC: &[u8; 8] = b"KWSPARS1";
 const KWSPARSE_HEADER: usize = 24;
 const MAX_DISK_SIZE: u64 = 64 << 30;
 const MAX_MEM_COW_BLOCKS: usize = (256 << 20) / COMPACT_BLOCK_SIZE;
-const DIRTY_FLUSH_THRESHOLD: usize = 512;
+/// Bounded dirty-block write-back coalescing threshold (2048 × 4 KiB = 8 MiB per disk).
+/// Writes flush automatically once dirty entries exceed this bound, or atomically on `flush()`/`Drop`.
+const DIRTY_FLUSH_THRESHOLD: usize = 2048;
+/// Bounded recycled 4 KiB block buffer pool per disk (max 512 × 4 KiB = 2 MiB) to eliminate
+/// per-block heap allocator churn on hot sequential writes.
+const MAX_FREE_BLOCK_BUFS: usize = 512;
 const CLEAN_BLOCK_CACHE_CAPACITY: usize = 1024;
 const CLEAN_CACHE_SHARDS: usize = 16;
 const CLEAN_SHARD_CAPACITY: usize = CLEAN_BLOCK_CACHE_CAPACITY / CLEAN_CACHE_SHARDS;
+const SQLITE_READ_BATCH_MAX: u64 = 64;
+const SQLITE_UPSERT_BATCH_ROWS: usize = 16;
+const SQLITE_UPSERT_BATCH_SQL: &str = "INSERT OR REPLACE INTO blocks (idx, data) VALUES \
+    (?1,?2),(?3,?4),(?5,?6),(?7,?8),(?9,?10),(?11,?12),(?13,?14),(?15,?16),\
+    (?17,?18),(?19,?20),(?21,?22),(?23,?24),(?25,?26),(?27,?28),(?29,?30),(?31,?32)";
 
 /// Host block device bridged to `wasm_driver_block_*`.
 pub(crate) trait BlockDevice: Send + Sync {
@@ -606,6 +619,8 @@ impl BlockDevice for ReadOnlyFileDisk {
             sink(&mmap.as_slice()[off as usize..end as usize]);
             return Ok(());
         }
+        #[cfg(not(unix))]
+        let _ = end;
         let mut scratch = [0u8; 65_536];
         let mut cur_off = off;
         let mut remaining = len;
@@ -669,6 +684,10 @@ impl BlockDevice for RawFileDisk {
 
     fn read_only(&self) -> bool {
         false
+    }
+
+    fn flags(&self) -> u32 {
+        F_FLUSH | F_DISCARD | F_WRITE_ZEROES | F_ANY_CPU_RW
     }
 
     fn read_at(&self, off: u64, dst: &mut [u8]) -> io::Result<()> {
@@ -776,6 +795,10 @@ impl BlockDevice for MemCowDisk {
 
     fn read_only(&self) -> bool {
         false
+    }
+
+    fn flags(&self) -> u32 {
+        F_FLUSH | F_DISCARD | F_WRITE_ZEROES | F_ANY_CPU_RW
     }
 
     fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> io::Result<()> {
@@ -1028,20 +1051,24 @@ impl CleanBlockCache {
         slot.referenced = true;
     }
 
-    fn insert_boxed(&mut self, blk: u64, data: Box<[u8; COMPACT_BLOCK_SIZE]>) {
+    fn insert_boxed(
+        &mut self,
+        blk: u64,
+        data: Box<[u8; COMPACT_BLOCK_SIZE]>,
+    ) -> Option<Box<[u8; COMPACT_BLOCK_SIZE]>> {
         if let Some(&slot_idx) = self.index.get(&blk) {
             let slot = &mut self.slots[slot_idx];
-            slot.data = data;
+            let old = std::mem::replace(&mut slot.data, data);
             slot.referenced = true;
-            return;
+            return Some(old);
         }
         if let Some(slot_idx) = self.free_slots.pop() {
             let slot = &mut self.slots[slot_idx];
             slot.blk = Some(blk);
-            slot.data = data;
+            let old = std::mem::replace(&mut slot.data, data);
             slot.referenced = true;
             self.index.insert(blk, slot_idx);
-            return;
+            return Some(old);
         }
         if self.slots.len() < self.capacity {
             let slot_idx = self.slots.len();
@@ -1051,21 +1078,30 @@ impl CleanBlockCache {
                 data,
             });
             self.index.insert(blk, slot_idx);
-            return;
+            return None;
         }
         let slot_idx = self.evict_slot(blk);
         let slot = &mut self.slots[slot_idx];
-        slot.data = data;
+        let old = std::mem::replace(&mut slot.data, data);
         slot.referenced = true;
+        Some(old)
     }
 
     #[inline]
-    fn invalidate(&mut self, blk: u64) {
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn invalidate(&mut self, blk: u64) -> bool {
         if let Some(slot_idx) = self.index.remove(&blk) {
             let slot = &mut self.slots[slot_idx];
             slot.blk = None;
             slot.referenced = false;
             self.free_slots.push(slot_idx);
+            true
+        } else {
+            false
         }
     }
 
@@ -1081,6 +1117,43 @@ struct DirtyStateMap {
     closed: bool,
     stored: HashSet<u64>,
     dirty: HashMap<u64, DirtyState>,
+    /// Snapshot of dirty blocks currently committing to SQLite while `dirty` is unlocked for
+    /// concurrent readers/writers. Checked after `dirty` so newer writes override in-flight ones.
+    flushing: Option<Arc<HashMap<u64, DirtyState>>>,
+    /// Bounded recycled 4 KiB block buffers to avoid allocator churn across sequential writes.
+    free_bufs: Vec<Box<[u8; COMPACT_BLOCK_SIZE]>>,
+}
+
+impl DirtyStateMap {
+    #[inline]
+    fn alloc_buf(&mut self) -> Box<[u8; COMPACT_BLOCK_SIZE]> {
+        self.free_bufs
+            .pop()
+            .unwrap_or_else(|| Box::new([0u8; COMPACT_BLOCK_SIZE]))
+    }
+
+    #[inline]
+    fn recycle_buf(&mut self, buf: Box<[u8; COMPACT_BLOCK_SIZE]>) {
+        if self.free_bufs.len() < MAX_FREE_BLOCK_BUFS {
+            self.free_bufs.push(buf);
+        }
+    }
+
+    #[inline]
+    fn get_pending(&self, blk: u64) -> Option<&DirtyState> {
+        self.dirty
+            .get(&blk)
+            .or_else(|| self.flushing.as_ref().and_then(|f| f.get(&blk)))
+    }
+
+    #[inline]
+    fn is_stored_or_flushing_data(&self, blk: u64) -> bool {
+        self.stored.contains(&blk)
+            || self
+                .flushing
+                .as_ref()
+                .is_some_and(|f| matches!(f.get(&blk), Some(DirtyState::Data(_))))
+    }
 }
 
 struct SqliteDbInner {
@@ -1098,24 +1171,34 @@ enum SqliteReadKind {
 /// `packages/runtime-wasm-os/src/sqlite-overlay-store.ts`.
 ///
 /// Strict lock ordering (never violate to prevent deadlocks):
-/// `dirty (RwLock) -> db (Mutex) -> clean_shards[i] (Mutex)`
+/// `flush_lock (Mutex) -> dirty (RwLock) -> db (Mutex) -> clean_shards[i] (Mutex)`
 pub(crate) struct SqliteCowDisk {
     size: u64,
+    flush_lock: Mutex<()>,
     dirty: RwLock<DirtyStateMap>,
     db: Mutex<SqliteDbInner>,
     clean_shards: [Mutex<CleanBlockCache>; CLEAN_CACHE_SHARDS],
+    clean_shard_counts: [AtomicUsize; CLEAN_CACHE_SHARDS],
     lock: Mutex<Option<DiskLockGuard>>,
 }
 
 fn init_sqlite_schema(conn: &Connection) -> rusqlite::Result<()> {
+    // `PRAGMA page_size = 16384` only takes effect on newly created empty databases before
+    // tables are created (existing 4 KiB-page persistent disks keep their page size unchanged
+    // and remain 100% compatible). Fitting 3x 4 KiB blocks inline per 16 KiB B-tree leaf page
+    // eliminates SQLite overflow pages and halves WAL write amplification.
+    // `PRAGMA locking_mode = EXCLUSIVE` is safe because `SqliteCowDisk` holds `<path>.lock`
+    // exclusively for the lifetime of the open connection.
     conn.execute_batch(
-        "PRAGMA page_size = 4096;
+        "PRAGMA page_size = 16384;
          PRAGMA auto_vacuum = INCREMENTAL;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         PRAGMA locking_mode = EXCLUSIVE;
+         PRAGMA wal_autocheckpoint = 4096;
          PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;
+         PRAGMA cache_size = -32000;
          PRAGMA mmap_size = 67108864;
          CREATE TABLE IF NOT EXISTS meta (
              key TEXT PRIMARY KEY,
@@ -1269,10 +1352,13 @@ impl SqliteCowDisk {
 
         Ok(Self {
             size,
+            flush_lock: Mutex::new(()),
             dirty: RwLock::new(DirtyStateMap {
                 closed: false,
                 stored,
                 dirty: HashMap::new(),
+                flushing: None,
+                free_bufs: Vec::new(),
             }),
             db: Mutex::new(SqliteDbInner {
                 conn: Some(conn),
@@ -1281,6 +1367,7 @@ impl SqliteCowDisk {
             clean_shards: std::array::from_fn(|_| {
                 Mutex::new(CleanBlockCache::new(CLEAN_SHARD_CAPACITY))
             }),
+            clean_shard_counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             lock: Mutex::new(Some(lock)),
         })
     }
@@ -1291,13 +1378,16 @@ impl SqliteCowDisk {
     }
 
     /// Invalidate every block in `start_blk..=end_blk` whose shard bit is set in `touched_shards`,
-    /// locking each touched clean-cache shard at most once with zero heap allocation.
+    /// skipping empty clean-cache shards lock-free and locking each non-empty shard at most once.
     fn invalidate_clean_range(&self, start_blk: u64, end_blk: u64, mut touched_shards: u16) {
         const _: () = assert!(CLEAN_CACHE_SHARDS == 16);
         let mask = (CLEAN_CACHE_SHARDS as u64) - 1;
         while touched_shards != 0 {
             let shard = touched_shards.trailing_zeros() as usize;
             touched_shards &= touched_shards - 1;
+            if self.clean_shard_counts[shard].load(Ordering::Relaxed) == 0 {
+                continue;
+            }
             let delta = ((shard as u64) + (CLEAN_CACHE_SHARDS as u64) - (start_blk & mask)) & mask;
             let Some(mut blk) = start_blk.checked_add(delta) else {
                 continue;
@@ -1311,8 +1401,37 @@ impl SqliteCowDisk {
                         _ => break,
                     }
                 }
+                self.clean_shard_counts[shard].store(cache.len(), Ordering::Relaxed);
             }
         }
+    }
+
+    /// Reclaim memory from clean read-cache shards and recycled dirty buffers under Stage 2
+    /// host memory pressure.
+    #[allow(dead_code)]
+    pub(crate) fn trim_clean_cache(&self, target_bytes: usize) -> usize {
+        let mut reclaimed = 0usize;
+        for shard_idx in 0..CLEAN_CACHE_SHARDS {
+            if reclaimed >= target_bytes && target_bytes > 0 {
+                break;
+            }
+            if self.clean_shard_counts[shard_idx].load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let mut cache = lock_or_recover(&self.clean_shards[shard_idx]);
+            let freed_slots = cache.slots.len();
+            cache.clear();
+            self.clean_shard_counts[shard_idx].store(0, Ordering::Relaxed);
+            reclaimed = reclaimed.saturating_add(freed_slots * COMPACT_BLOCK_SIZE);
+        }
+        if target_bytes == 0 || reclaimed < target_bytes {
+            let mut state = write_or_recover(&self.dirty);
+            let freed_bufs = state.free_bufs.len();
+            state.free_bufs.clear();
+            state.free_bufs.shrink_to_fit();
+            reclaimed = reclaimed.saturating_add(freed_bufs * COMPACT_BLOCK_SIZE);
+        }
+        reclaimed
     }
 
     fn query_block_from_db(
@@ -1369,6 +1488,67 @@ impl SqliteCowDisk {
         }
     }
 
+    /// Read a contiguous range `[start_blk..=end_blk]` from SQLite in one B-tree range scan
+    /// under a single `db` lock, returning each present block's `(blk, Some(data) | None /* empty zero */)`.
+    fn query_blocks_range_from_db(
+        db: &SqliteDbInner,
+        start_blk: u64,
+        end_blk: u64,
+        out: &mut Vec<(u64, Option<Box<[u8; COMPACT_BLOCK_SIZE]>>)>,
+    ) -> io::Result<()> {
+        out.clear();
+        let conn = db
+            .conn
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"))?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT idx, data FROM blocks WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx",
+            )
+            .map_err(|e| io::Error::other(format!("sqlite prepare block range read: {e}")))?;
+        let mut rows = stmt
+            .query(params![start_blk as i64, end_blk as i64])
+            .map_err(|e| io::Error::other(format!("sqlite block range read failed: {e}")))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| io::Error::other(format!("sqlite block range read failed: {e}")))?
+        {
+            let idx = row
+                .get::<_, i64>(0)
+                .map_err(|e| io::Error::other(format!("sqlite block range idx failed: {e}")))?;
+            if idx < 0 {
+                continue;
+            }
+            let blk = idx as u64;
+            let blob = row
+                .get_ref(1)
+                .map_err(|e| io::Error::other(format!("sqlite block range read failed: {e}")))?
+                .as_blob()
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt sqlite disk block {blk}: {e}"),
+                    )
+                })?;
+            if blob.is_empty() {
+                out.push((blk, None));
+            } else if blob.len() != COMPACT_BLOCK_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "corrupt sqlite disk block {blk}: expected {COMPACT_BLOCK_SIZE} bytes, got {}",
+                        blob.len()
+                    ),
+                ));
+            } else {
+                let mut buf = Box::new([0u8; COMPACT_BLOCK_SIZE]);
+                buf.copy_from_slice(blob);
+                out.push((blk, Some(buf)));
+            }
+        }
+        Ok(())
+    }
+
     /// Read a single 4 KiB block while the caller holds `self.dirty` (read or write).
     /// Lock ordering: caller holds `dirty` -> checks `clean_shards[shard]` -> on miss releases
     /// shard lock, acquires `db`, releases `db`, then re-acquires `clean_shards[shard]` to populate.
@@ -1381,7 +1561,7 @@ impl SqliteCowDisk {
         if state.closed {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
         }
-        if let Some(ds) = state.dirty.get(&blk) {
+        if let Some(ds) = state.get_pending(blk) {
             match ds {
                 DirtyState::Data(buf) => dst.copy_from_slice(buf.as_slice()),
                 DirtyState::Deleted => dst.fill(0),
@@ -1408,82 +1588,167 @@ impl SqliteCowDisk {
         };
         match kind {
             SqliteReadKind::Data => {
-                lock_or_recover(shard).insert_slice(blk, dst);
+                let mut cache = lock_or_recover(shard);
+                cache.insert_slice(blk, dst);
+                self.clean_shard_counts[Self::shard_index(blk)]
+                    .store(cache.len(), Ordering::Relaxed);
             }
             SqliteReadKind::EmptyZero => {
-                lock_or_recover(shard).insert_zero(blk);
+                let mut cache = lock_or_recover(shard);
+                cache.insert_zero(blk);
+                self.clean_shard_counts[Self::shard_index(blk)]
+                    .store(cache.len(), Ordering::Relaxed);
             }
             SqliteReadKind::Missing => {}
         }
         Ok(())
     }
 
-    /// Flush all dirty blocks to SQLite while the caller holds `self.dirty.write()`.
-    /// Lock ordering: `dirty (write) -> db` (released) -> `clean_shards[i]` (one at a time).
-    fn flush_locked(&self, state: &mut DirtyStateMap) -> io::Result<()> {
-        if state.closed {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
+    /// Commit `batch` to SQLite in ascending `idx` B-tree order using multi-row batched
+    /// `INSERT OR REPLACE` and contiguous range `DELETE` statements inside a single atomic
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction, without holding `self.dirty`.
+    fn commit_batch_to_sqlite(&self, batch: &HashMap<u64, DirtyState>) -> io::Result<()> {
+        let mut upserts: Vec<(u64, &[u8])> = Vec::with_capacity(batch.len());
+        let mut deletes: Vec<u64> = Vec::new();
+        for (&idx, ds) in batch {
+            match ds {
+                DirtyState::Data(buf) => upserts.push((idx, buf.as_slice())),
+                DirtyState::Deleted => deletes.push(idx),
+            }
         }
-        if state.dirty.is_empty() {
-            return Ok(());
-        }
-        let mut had_deletes = false;
+        // Ascending `INTEGER PRIMARY KEY` order hits SQLite's right-edge sequential B-tree
+        // append fast path (minimal page splits, optimal fill factor, smaller WAL).
+        upserts.sort_unstable_by_key(|&(idx, _)| idx);
+        deletes.sort_unstable();
+        let had_deletes = !deletes.is_empty();
+
+        let mut db = lock_or_recover(&self.db);
+        let next_gen = db.generation.saturating_add(1);
         {
-            let mut db = lock_or_recover(&self.db);
-            let next_gen = db.generation.saturating_add(1);
+            let conn = db
+                .conn
+                .as_mut()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"))?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| io::Error::other(format!("sqlite begin tx: {e}")))?;
             {
-                let conn = db
-                    .conn
-                    .as_mut()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"))?;
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| io::Error::other(format!("sqlite begin tx: {e}")))?;
-                {
-                    let mut upsert = tx
-                        .prepare_cached(
-                            "INSERT OR REPLACE INTO blocks (idx, data) VALUES (?1, ?2)",
-                        )
-                        .map_err(|e| io::Error::other(format!("sqlite prepare upsert: {e}")))?;
-                    let mut del = tx
-                        .prepare_cached("DELETE FROM blocks WHERE idx = ?1")
-                        .map_err(|e| io::Error::other(format!("sqlite prepare delete: {e}")))?;
-                    // Dirty blocks are already normalized on write: Data(_) is guaranteed non-zero.
-                    for (&idx, ds) in &state.dirty {
-                        match ds {
-                            DirtyState::Data(buf) => {
-                                upsert
-                                    .execute(params![idx as i64, buf.as_slice()])
-                                    .map_err(|e| io::Error::other(format!("sqlite upsert: {e}")))?;
-                            }
-                            DirtyState::Deleted => {
-                                del.execute(params![idx as i64])
-                                    .map_err(|e| io::Error::other(format!("sqlite delete: {e}")))?;
-                                had_deletes = true;
-                            }
+                if upserts.len() >= SQLITE_UPSERT_BATCH_ROWS {
+                    let mut upsert_batch = tx
+                        .prepare_cached(SQLITE_UPSERT_BATCH_SQL)
+                        .map_err(|e| io::Error::other(format!("sqlite prepare batch upsert: {e}")))?;
+                    for chunk in upserts.chunks_exact(SQLITE_UPSERT_BATCH_ROWS) {
+                        for (slot, &(idx, slice)) in chunk.iter().enumerate() {
+                            let param_base = slot * 2 + 1;
+                            upsert_batch
+                                .raw_bind_parameter(param_base, idx as i64)
+                                .map_err(|e| io::Error::other(format!("sqlite bind idx: {e}")))?;
+                            upsert_batch
+                                .raw_bind_parameter(param_base + 1, slice)
+                                .map_err(|e| io::Error::other(format!("sqlite bind data: {e}")))?;
                         }
+                        upsert_batch
+                            .raw_execute()
+                            .map_err(|e| io::Error::other(format!("sqlite batch upsert: {e}")))?;
                     }
                 }
-                tx.execute(
-                    "INSERT OR REPLACE INTO meta (key, val) VALUES ('gen', ?1)",
-                    params![next_gen.to_string()],
-                )
-                .map_err(|e| io::Error::other(format!("sqlite meta gen: {e}")))?;
-                tx.commit()
-                    .map_err(|e| io::Error::other(format!("sqlite commit: {e}")))?;
+                let rem_start =
+                    (upserts.len() / SQLITE_UPSERT_BATCH_ROWS) * SQLITE_UPSERT_BATCH_ROWS;
+                if rem_start < upserts.len() {
+                    let mut upsert_one = tx
+                        .prepare_cached("INSERT OR REPLACE INTO blocks (idx, data) VALUES (?1, ?2)")
+                        .map_err(|e| io::Error::other(format!("sqlite prepare upsert: {e}")))?;
+                    for &(idx, slice) in &upserts[rem_start..] {
+                        upsert_one
+                            .execute(params![idx as i64, slice])
+                            .map_err(|e| io::Error::other(format!("sqlite upsert: {e}")))?;
+                    }
+                }
+                if !deletes.is_empty() {
+                    let mut del_one = tx
+                        .prepare_cached("DELETE FROM blocks WHERE idx = ?1")
+                        .map_err(|e| io::Error::other(format!("sqlite prepare delete: {e}")))?;
+                    let mut del_range = tx
+                        .prepare_cached("DELETE FROM blocks WHERE idx >= ?1 AND idx <= ?2")
+                        .map_err(|e| {
+                            io::Error::other(format!("sqlite prepare range delete: {e}"))
+                        })?;
+                    let mut i = 0usize;
+                    while i < deletes.len() {
+                        let lo = deletes[i];
+                        let mut hi = lo;
+                        while i + 1 < deletes.len() && deletes[i + 1] == hi + 1 {
+                            i += 1;
+                            hi = deletes[i];
+                        }
+                        if hi == lo {
+                            del_one
+                                .execute(params![lo as i64])
+                                .map_err(|e| io::Error::other(format!("sqlite delete: {e}")))?;
+                        } else {
+                            del_range
+                                .execute(params![lo as i64, hi as i64])
+                                .map_err(|e| {
+                                    io::Error::other(format!("sqlite range delete: {e}"))
+                                })?;
+                        }
+                        i += 1;
+                    }
+                }
             }
-            db.generation = next_gen;
-            if had_deletes && let Some(conn) = db.conn.as_ref() {
-                let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, val) VALUES ('gen', ?1)",
+                params![next_gen.to_string()],
+            )
+            .map_err(|e| io::Error::other(format!("sqlite meta gen: {e}")))?;
+            tx.commit()
+                .map_err(|e| io::Error::other(format!("sqlite commit: {e}")))?;
+        }
+        db.generation = next_gen;
+        if had_deletes && let Some(conn) = db.conn.as_ref() {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        }
+        Ok(())
+    }
+
+    /// Non-blocking flush: swaps `dirty` into `flushing` under a brief write lock, releases
+    /// `dirty` during the SQLite transaction so concurrent readers proceed unblocked with full
+    /// atomic visibility, then re-acquires `dirty` briefly to promote committed blocks.
+    fn flush_nonblocking(&self) -> io::Result<()> {
+        let _flush_guard = lock_or_recover(&self.flush_lock);
+        let batch = {
+            let mut state = write_or_recover(&self.dirty);
+            if state.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
             }
+            if state.dirty.is_empty() {
+                return Ok(());
+            }
+            let batch = Arc::new(std::mem::take(&mut state.dirty));
+            state.flushing = Some(Arc::clone(&batch));
+            batch
+        };
+
+        let commit_res = self.commit_batch_to_sqlite(&batch);
+
+        let mut state = write_or_recover(&self.dirty);
+        state.flushing = None;
+        let owned_batch = Arc::try_unwrap(batch)
+            .ok()
+            .expect("flushing batch has no external Arc references while dirty write lock is held");
+
+        if let Err(err) = commit_res {
+            // Roll back uncommitted entries into `state.dirty` without clobbering newer writes.
+            for (idx, ds) in owned_batch {
+                state.dirty.entry(idx).or_insert(ds);
+            }
+            return Err(err);
         }
 
-        // Update in-memory dirty/stored/clean_shards tracking only after SQLite commit succeeds.
-        // Group updates by clean-cache shard so each touched shard mutex is acquired at most once.
-        let drained = std::mem::take(&mut state.dirty);
         let mut by_shard: [Vec<(u64, DirtyState)>; CLEAN_CACHE_SHARDS] =
             std::array::from_fn(|_| Vec::new());
-        for (idx, ds) in drained {
+        let mut recycled: Vec<Box<[u8; COMPACT_BLOCK_SIZE]>> = Vec::new();
+        for (idx, ds) in owned_batch {
             match &ds {
                 DirtyState::Data(_) => {
                     state.stored.insert(idx);
@@ -1492,7 +1757,30 @@ impl SqliteCowDisk {
                     state.stored.remove(&idx);
                 }
             }
-            by_shard[Self::shard_index(idx)].push((idx, ds));
+            // Only populate clean cache if no concurrent writer overwrote `idx` during commit.
+            if !state.dirty.contains_key(&idx) {
+                let shard = Self::shard_index(idx);
+                // Cap clean-cache data insertions per shard to shard capacity so huge sequential
+                // flushes don't churn the Clock cache; recycle excess buffers into `free_bufs`.
+                match ds {
+                    DirtyState::Data(buf) => {
+                        if by_shard[shard].len() < CLEAN_SHARD_CAPACITY {
+                            by_shard[shard].push((idx, DirtyState::Data(buf)));
+                        } else if recycled.len() + state.free_bufs.len() < MAX_FREE_BLOCK_BUFS {
+                            recycled.push(buf);
+                        }
+                    }
+                    DirtyState::Deleted => {
+                        if self.clean_shard_counts[shard].load(Ordering::Relaxed) > 0 {
+                            by_shard[shard].push((idx, DirtyState::Deleted));
+                        }
+                    }
+                }
+            } else if let DirtyState::Data(buf) = ds
+                && recycled.len() + state.free_bufs.len() < MAX_FREE_BLOCK_BUFS
+            {
+                recycled.push(buf);
+            }
         }
         for (shard_idx, entries) in by_shard.into_iter().enumerate() {
             if entries.is_empty() {
@@ -1501,10 +1789,22 @@ impl SqliteCowDisk {
             let mut cache = lock_or_recover(&self.clean_shards[shard_idx]);
             for (idx, ds) in entries {
                 match ds {
-                    DirtyState::Data(buf) => cache.insert_boxed(idx, buf),
-                    DirtyState::Deleted => cache.invalidate(idx),
+                    DirtyState::Data(buf) => {
+                        if let Some(old) = cache.insert_boxed(idx, buf)
+                            && recycled.len() + state.free_bufs.len() < MAX_FREE_BLOCK_BUFS
+                        {
+                            recycled.push(old);
+                        }
+                    }
+                    DirtyState::Deleted => {
+                        cache.invalidate(idx);
+                    }
                 }
             }
+            self.clean_shard_counts[shard_idx].store(cache.len(), Ordering::Relaxed);
+        }
+        for buf in recycled {
+            state.recycle_buf(buf);
         }
         Ok(())
     }
@@ -1517,6 +1817,10 @@ impl BlockDevice for SqliteCowDisk {
 
     fn read_only(&self) -> bool {
         false
+    }
+
+    fn flags(&self) -> u32 {
+        F_FLUSH | F_DISCARD | F_WRITE_ZEROES | F_ANY_CPU_RW
     }
 
     fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> io::Result<()> {
@@ -1567,12 +1871,13 @@ impl BlockDevice for SqliteCowDisk {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disk closed"));
         }
         let mut scratch = [0u8; COMPACT_BLOCK_SIZE];
+        let mut batch_rows: Vec<(u64, Option<Box<[u8; COMPACT_BLOCK_SIZE]>>)> = Vec::new();
         let mut zero_run = 0usize;
         while len > 0 {
             let blk = off / COMPACT_BLOCK_SIZE as u64;
             let in_blk = (off % COMPACT_BLOCK_SIZE as u64) as usize;
             let take = (COMPACT_BLOCK_SIZE - in_blk).min(len);
-            if let Some(ds) = state.dirty.get(&blk) {
+            if let Some(ds) = state.get_pending(blk) {
                 match ds {
                     DirtyState::Data(buf) => {
                         if zero_run > 0 {
@@ -1603,6 +1908,59 @@ impl BlockDevice for SqliteCowDisk {
                     }
                 };
                 if !hit {
+                    // Check if at least one more contiguous stored block in this request is also
+                    // cold so we can batch the whole run in a single SQLite B-tree range scan.
+                    let last_req_blk = (off + len as u64 - 1) / COMPACT_BLOCK_SIZE as u64;
+                    let max_batch_end = last_req_blk.min(blk.saturating_add(SQLITE_READ_BATCH_MAX - 1));
+                    let mut run_end = blk;
+                    while run_end < max_batch_end {
+                        let next_blk = run_end + 1;
+                        if state.get_pending(next_blk).is_some()
+                            || !state.stored.contains(&next_blk)
+                        {
+                            break;
+                        }
+                        run_end = next_blk;
+                    }
+                    if run_end > blk {
+                        {
+                            let db = lock_or_recover(&self.db);
+                            Self::query_blocks_range_from_db(&db, blk, run_end, &mut batch_rows)?;
+                        }
+                        let mut row_pos = 0usize;
+                        for cur_blk in blk..=run_end {
+                            let cur_in_blk = (off % COMPACT_BLOCK_SIZE as u64) as usize;
+                            let cur_take = (COMPACT_BLOCK_SIZE - cur_in_blk).min(len);
+                            let cur_shard = &self.clean_shards[Self::shard_index(cur_blk)];
+                            if row_pos < batch_rows.len() && batch_rows[row_pos].0 == cur_blk {
+                                let (_, entry) = &mut batch_rows[row_pos];
+                                row_pos += 1;
+                                if let Some(boxed) = entry.take() {
+                                    if zero_run > 0 {
+                                        zero_sink(zero_run);
+                                        zero_run = 0;
+                                    }
+                                    sink(&boxed[cur_in_blk..cur_in_blk + cur_take]);
+                                    let mut cache = lock_or_recover(cur_shard);
+                                    let _ = cache.insert_boxed(cur_blk, boxed);
+                                    self.clean_shard_counts[Self::shard_index(cur_blk)]
+                                        .store(cache.len(), Ordering::Relaxed);
+                                } else {
+                                    zero_run += cur_take;
+                                    let mut cache = lock_or_recover(cur_shard);
+                                    cache.insert_zero(cur_blk);
+                                    self.clean_shard_counts[Self::shard_index(cur_blk)]
+                                        .store(cache.len(), Ordering::Relaxed);
+                                }
+                            } else {
+                                zero_run += cur_take;
+                            }
+                            off += cur_take as u64;
+                            len -= cur_take;
+                        }
+                        continue;
+                    }
+
                     let kind = {
                         let db = lock_or_recover(&self.db);
                         Self::query_block_from_db(&db, blk, &mut scratch)?
@@ -1614,11 +1972,17 @@ impl BlockDevice for SqliteCowDisk {
                                 zero_run = 0;
                             }
                             sink(&scratch[in_blk..in_blk + take]);
-                            lock_or_recover(shard).insert_slice(blk, &scratch);
+                            let mut cache = lock_or_recover(shard);
+                            cache.insert_slice(blk, &scratch);
+                            self.clean_shard_counts[Self::shard_index(blk)]
+                                .store(cache.len(), Ordering::Relaxed);
                         }
                         SqliteReadKind::EmptyZero => {
                             zero_run += take;
-                            lock_or_recover(shard).insert_zero(blk);
+                            let mut cache = lock_or_recover(shard);
+                            cache.insert_zero(blk);
+                            self.clean_shard_counts[Self::shard_index(blk)]
+                                .store(cache.len(), Ordering::Relaxed);
                         }
                         SqliteReadKind::Missing => {
                             zero_run += take;
@@ -1659,7 +2023,7 @@ impl BlockDevice for SqliteCowDisk {
                 let take = (COMPACT_BLOCK_SIZE - in_blk).min(src.len());
                 if in_blk == 0 && take == COMPACT_BLOCK_SIZE {
                     if is_zero_slice(&src[..take]) {
-                        if state.stored.contains(&blk) {
+                        if state.is_stored_or_flushing_data(blk) {
                             state.dirty.insert(blk, DirtyState::Deleted);
                         } else {
                             state.dirty.remove(&blk);
@@ -1667,25 +2031,30 @@ impl BlockDevice for SqliteCowDisk {
                     } else if let Some(DirtyState::Data(buf)) = state.dirty.get_mut(&blk) {
                         buf.copy_from_slice(&src[..take]);
                     } else {
-                        let mut buf = Box::new([0u8; COMPACT_BLOCK_SIZE]);
+                        let mut buf = state.alloc_buf();
                         buf.copy_from_slice(&src[..take]);
                         state.dirty.insert(blk, DirtyState::Data(buf));
                     }
                 } else if let Some(DirtyState::Data(buf)) = state.dirty.get_mut(&blk) {
                     buf[in_blk..in_blk + take].copy_from_slice(&src[..take]);
                     if is_zero_slice(buf.as_slice()) {
-                        if state.stored.contains(&blk) {
-                            state.dirty.insert(blk, DirtyState::Deleted);
-                        } else {
-                            state.dirty.remove(&blk);
+                        if state.is_stored_or_flushing_data(blk) {
+                            if let Some(DirtyState::Data(old)) =
+                                state.dirty.insert(blk, DirtyState::Deleted)
+                            {
+                                state.recycle_buf(old);
+                            }
+                        } else if let Some(DirtyState::Data(old)) = state.dirty.remove(&blk) {
+                            state.recycle_buf(old);
                         }
                     }
                 } else {
-                    let mut buf = Box::new([0u8; COMPACT_BLOCK_SIZE]);
+                    let mut buf = state.alloc_buf();
                     self.read_block_with_dirty_lock(&state, blk, &mut buf)?;
                     buf[in_blk..in_blk + take].copy_from_slice(&src[..take]);
                     if is_zero_slice(buf.as_slice()) {
-                        if state.stored.contains(&blk) {
+                        state.recycle_buf(buf);
+                        if state.is_stored_or_flushing_data(blk) {
                             state.dirty.insert(blk, DirtyState::Deleted);
                         } else {
                             state.dirty.remove(&blk);
@@ -1708,15 +2077,16 @@ impl BlockDevice for SqliteCowDisk {
             self.invalidate_clean_range(start_blk, last_touched, touched_shards);
         }
         loop_res?;
-        if state.dirty.len() >= DIRTY_FLUSH_THRESHOLD {
-            self.flush_locked(&mut state)?;
+        let need_flush = state.dirty.len() > DIRTY_FLUSH_THRESHOLD;
+        drop(state);
+        if need_flush {
+            self.flush_nonblocking()?;
         }
         Ok(())
     }
 
     fn flush(&self) -> io::Result<()> {
-        let mut state = write_or_recover(&self.dirty);
-        self.flush_locked(&mut state)
+        self.flush_nonblocking()
     }
 
     fn discard(&self, off: u64, len: u64) -> io::Result<()> {
@@ -1750,7 +2120,7 @@ impl BlockDevice for SqliteCowDisk {
                 let in_blk = (off % COMPACT_BLOCK_SIZE as u64) as usize;
                 let take = ((COMPACT_BLOCK_SIZE - in_blk) as u64).min(len) as usize;
                 if in_blk == 0 && take == COMPACT_BLOCK_SIZE {
-                    if state.stored.contains(&blk) {
+                    if state.is_stored_or_flushing_data(blk) {
                         state.dirty.insert(blk, DirtyState::Deleted);
                         mark_touched(blk);
                     } else if state.dirty.remove(&blk).is_some() {
@@ -1759,19 +2129,19 @@ impl BlockDevice for SqliteCowDisk {
                 } else if let Some(DirtyState::Data(buf)) = state.dirty.get_mut(&blk) {
                     buf[in_blk..in_blk + take].fill(0);
                     if is_zero_slice(buf.as_slice()) {
-                        if state.stored.contains(&blk) {
+                        if state.is_stored_or_flushing_data(blk) {
                             state.dirty.insert(blk, DirtyState::Deleted);
                         } else {
                             state.dirty.remove(&blk);
                         }
                     }
                     mark_touched(blk);
-                } else if state.dirty.contains_key(&blk) || state.stored.contains(&blk) {
+                } else if state.get_pending(blk).is_some() || state.stored.contains(&blk) {
                     let mut buf = Box::new([0u8; COMPACT_BLOCK_SIZE]);
                     self.read_block_with_dirty_lock(&state, blk, &mut buf)?;
                     buf[in_blk..in_blk + take].fill(0);
                     if is_zero_slice(buf.as_slice()) {
-                        if state.stored.contains(&blk) {
+                        if state.is_stored_or_flushing_data(blk) {
                             state.dirty.insert(blk, DirtyState::Deleted);
                         } else {
                             state.dirty.remove(&blk);
@@ -1790,22 +2160,29 @@ impl BlockDevice for SqliteCowDisk {
             self.invalidate_clean_range(start_blk, last_touched, touched_shards);
         }
         loop_res?;
-        if state.dirty.len() >= DIRTY_FLUSH_THRESHOLD {
-            self.flush_locked(&mut state)?;
+        let need_flush = state.dirty.len() > DIRTY_FLUSH_THRESHOLD;
+        drop(state);
+        if need_flush {
+            self.flush_nonblocking()?;
         }
         Ok(())
     }
 
     fn close(&self) {
+        let _ = self.flush_nonblocking();
         let conn_to_close = {
+            let _flush_guard = lock_or_recover(&self.flush_lock);
             let mut state = write_or_recover(&self.dirty);
-            if !state.closed {
-                let _ = self.flush_locked(&mut state);
-                state.closed = true;
+            if !state.closed && !state.dirty.is_empty() {
+                let batch = std::mem::take(&mut state.dirty);
+                let _ = self.commit_batch_to_sqlite(&batch);
             }
+            state.closed = true;
+            state.free_bufs.clear();
             let conn = lock_or_recover(&self.db).conn.take();
-            for shard in &self.clean_shards {
+            for (idx, shard) in self.clean_shards.iter().enumerate() {
                 lock_or_recover(shard).clear();
+                self.clean_shard_counts[idx].store(0, Ordering::Relaxed);
             }
             conn
         };
@@ -1843,6 +2220,585 @@ pub(crate) fn open_persistent_data_disk(
     }
     let disk = SqliteCowDisk::open_locked(disk_path, template, lock)?;
     Ok(Arc::new(disk))
+}
+
+/// Open an empty 64-shard sparse in-memory [`BlockDevice`] (`EphemeralRamDisk`) with a hard
+/// `quota_bytes` resident memory cap, `0.00 ms` flush, and zero SQLite overhead for ephemeral
+/// scratch disks.
+#[allow(dead_code)]
+pub(crate) fn open_ephemeral_ram_disk(
+    size_bytes: u64,
+    quota_bytes: usize,
+) -> Result<Arc<dyn BlockDevice>> {
+    let disk = super::ram_disk::EphemeralRamDisk::new(size_bytes, quota_bytes)?;
+    Ok(Arc::new(disk))
+}
+
+/// Open an ephemeral 64-shard sparse in-memory [`BlockDevice`] seeded from a `KWSPARS1`
+/// (raw or gzip) template while enforcing a hard `quota_bytes` resident memory cap.
+#[allow(dead_code)]
+pub(crate) fn open_ephemeral_ram_disk_from_kwsparse(
+    template: &[u8],
+    quota_bytes: usize,
+) -> Result<Arc<dyn BlockDevice>> {
+    let disk = super::ram_disk::EphemeralRamDisk::from_kwsparse(template, quota_bytes)?;
+    Ok(Arc::new(disk))
+}
+
+/// Open a lazy on-demand HTTP-Range sparse-file EROFS [`BlockDevice`] (`LazyRangeDisk`) with
+/// zero-overhead passthrough to `BlockDevice` (`F_RO | F_ANY_CPU`).
+#[allow(dead_code)]
+pub(crate) fn open_lazy_erofs_disk(
+    config: super::lazy_erofs::LazyRangeDiskConfig,
+    fetcher: Arc<dyn super::lazy_erofs::ChunkFetcher>,
+) -> Result<Arc<dyn BlockDevice>> {
+    let disk = super::lazy_erofs::LazyRangeDisk::open(config, fetcher)?;
+    Ok(Arc::new(disk))
+}
+
+// ==================== DAX Zero-Double-Cache Read-Only Disk (/dev/wda) ====================
+
+#[allow(dead_code)]
+enum DaxDiskBacking {
+    /// Active zero-copy `MAP_SHARED | PROT_READ` DAX window with transparent fallback if all
+    /// aperture slots are momentarily pinned (`DaxError::AllSlotsPinned`).
+    Dax {
+        window: dax_ro::DaxRoWindow,
+        fallback: ReadOnlyFileDisk,
+    },
+    /// Automatic fallback when running on non-zero-copy hosts (e.g. Windows), empty files, or
+    /// when the supplied [`dax_ro::DaxAperture`] is full/unavailable.
+    Fallback(ReadOnlyFileDisk),
+}
+
+/// Read-only [`BlockDevice`] backed by [`dax_ro::DaxRoWindow`] + [`dax_ro::DaxAperture`] with
+/// automatic fallback to [`ReadOnlyFileDisk`].
+///
+/// Maps read-only `.erofs` images (`alpine.erofs`, `debian.erofs`) through a deduplicated
+/// [`dax_ro::DaxFileHandle`] into hardware-enforced `PROT_READ` `MAP_SHARED` OS page-cache
+/// slots so multiple concurrent VMs share a single physical OS page-cache copy with zero `pread`
+/// syscalls and zero per-VM buffer duplication.
+#[allow(dead_code)]
+pub(crate) struct DaxReadOnlyFileDisk {
+    handle: Arc<dax_ro::DaxFileHandle>,
+    backing: DaxDiskBacking,
+}
+
+#[allow(dead_code)]
+impl DaxReadOnlyFileDisk {
+    /// Open `path` strictly read-only via the shared [`dax_ro::DaxFileHandle`] registry and attach
+    /// it to `aperture` (or a fresh owned `DaxAperture` when `None`), falling back cleanly to
+    /// [`ReadOnlyFileDisk`] on Windows or when the aperture is unavailable/full.
+    pub(crate) fn open(
+        path: &Path,
+        aperture: Option<Arc<dax_ro::DaxAperture>>,
+    ) -> Result<Self> {
+        let handle = dax_ro::DaxFileHandle::open_shared(path)
+            .map_err(|e| format_err!("open DAX read-only disk {}: {e}", path.display()))?;
+        Self::from_handle(handle, aperture)
+    }
+
+    /// Wrap an already-opened read-only host [`File`] in a [`DaxReadOnlyFileDisk`], deduplicating
+    /// by inode on Unix and automatically falling back to [`ReadOnlyFileDisk`] if DAX is
+    /// unavailable.
+    pub(crate) fn from_file(
+        file: Arc<File>,
+        aperture: Option<Arc<dax_ro::DaxAperture>>,
+    ) -> Result<Self> {
+        let handle = dax_ro::DaxFileHandle::from_file(file)
+            .map_err(|e| format_err!("register DAX read-only disk file: {e}"))?;
+        Self::from_handle(handle, aperture)
+    }
+
+    /// Attach an existing shared [`dax_ro::DaxFileHandle`] into `aperture` (or a new owned
+    /// default aperture when `None`), automatically falling back to [`ReadOnlyFileDisk`] on
+    /// non-zero-copy platforms, zero-byte files, or when aperture registration fails.
+    pub(crate) fn from_handle(
+        handle: Arc<dax_ro::DaxFileHandle>,
+        aperture: Option<Arc<dax_ro::DaxAperture>>,
+    ) -> Result<Self> {
+        let fallback = ReadOnlyFileDisk::from_file(Arc::clone(handle.file()))?;
+        let backing = if dax_ro::supports_zero_copy_dax() && !handle.is_empty() {
+            let resolved_aperture = match aperture {
+                Some(ap) => Some(ap),
+                None => dax_ro::DaxAperture::new_owned(dax_ro::DaxConfig::tiny_256())
+                    .ok()
+                    .map(Arc::new),
+            };
+            match resolved_aperture
+                .and_then(|ap| dax_ro::DaxRoWindow::attach(ap, Arc::clone(&handle)).ok())
+            {
+                Some(window) => DaxDiskBacking::Dax { window, fallback },
+                None => DaxDiskBacking::Fallback(fallback),
+            }
+        } else {
+            DaxDiskBacking::Fallback(fallback)
+        };
+        Ok(Self { handle, backing })
+    }
+
+    /// Shared deduplicated [`dax_ro::DaxFileHandle`] backing this read-only disk.
+    #[inline]
+    pub(crate) fn file_handle(&self) -> &Arc<dax_ro::DaxFileHandle> {
+        &self.handle
+    }
+
+    /// Returns `true` when zero-copy `PROT_READ` DAX window reads are active (`false` in fallback
+    /// mode).
+    #[inline]
+    pub(crate) fn is_dax_active(&self) -> bool {
+        matches!(self.backing, DaxDiskBacking::Dax { .. })
+    }
+
+    /// Expose [`dax_ro::DaxWindowInfo`] so guest/host code can map read-only blocks zero-copy
+    /// directly from the shared DAX aperture (`None` when running in fallback mode).
+    #[inline]
+    pub(crate) fn dax_window_info(&self) -> Option<dax_ro::DaxWindowInfo> {
+        match &self.backing {
+            DaxDiskBacking::Dax { window, .. } => Some(window.window_info()),
+            DaxDiskBacking::Fallback(_) => None,
+        }
+    }
+
+    /// Access the underlying [`dax_ro::DaxRoWindow`] when DAX is active.
+    #[inline]
+    pub(crate) fn dax_window(&self) -> Option<&dax_ro::DaxRoWindow> {
+        match &self.backing {
+            DaxDiskBacking::Dax { window, .. } => Some(window),
+            DaxDiskBacking::Fallback(_) => None,
+        }
+    }
+
+    /// Snapshot live DAX telemetry from the bound aperture (`None` when running in fallback mode).
+    #[inline]
+    pub(crate) fn dax_stats(&self) -> Option<dax_ro::DaxStatsSnapshot> {
+        match &self.backing {
+            DaxDiskBacking::Dax { window, .. } => Some(window.stats()),
+            DaxDiskBacking::Fallback(_) => None,
+        }
+    }
+}
+
+impl BlockDevice for DaxReadOnlyFileDisk {
+    fn size(&self) -> u64 {
+        self.handle.len()
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn flags(&self) -> u32 {
+        F_RO | F_ANY_CPU
+    }
+
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> io::Result<()> {
+        match &self.backing {
+            DaxDiskBacking::Dax { window, fallback } => match window.read_at(off, dst) {
+                Ok(()) => Ok(()),
+                Err(dax_ro::DaxError::AllSlotsPinned) => fallback.read_at(off, dst),
+                Err(dax_ro::DaxError::OutOfBounds { .. }) => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading DAX block device",
+                )),
+                Err(dax_ro::DaxError::Io(e)) => Err(e),
+                Err(other) => Err(io::Error::other(other.to_string())),
+            },
+            DaxDiskBacking::Fallback(fallback) => fallback.read_at(off, dst),
+        }
+    }
+
+    fn read_streaming(
+        &self,
+        off: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]),
+        zero_sink: &mut dyn FnMut(usize),
+    ) -> io::Result<()> {
+        match &self.backing {
+            DaxDiskBacking::Dax { window, fallback } => {
+                let mut emitted = 0usize;
+                match window.read_streaming(off, len, &mut |chunk| {
+                    emitted += chunk.len();
+                    sink(chunk);
+                }) {
+                    Ok(()) => Ok(()),
+                    Err(dax_ro::DaxError::AllSlotsPinned) => fallback.read_streaming(
+                        off + emitted as u64,
+                        len - emitted,
+                        sink,
+                        zero_sink,
+                    ),
+                    Err(dax_ro::DaxError::OutOfBounds { .. }) => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "read outside disk",
+                    )),
+                    Err(dax_ro::DaxError::Io(e)) => Err(e),
+                    Err(other) => Err(io::Error::other(other.to_string())),
+                }
+            }
+            DaxDiskBacking::Fallback(fallback) => {
+                fallback.read_streaming(off, len, sink, zero_sink)
+            }
+        }
+    }
+
+    fn write_at(&self, _off: u64, _src: &[u8]) -> io::Result<()> {
+        Err(erofs_error())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn discard(&self, _off: u64, _len: u64) -> io::Result<()> {
+        Err(erofs_error())
+    }
+
+    fn write_zeroes(&self, _off: u64, _len: u64) -> io::Result<()> {
+        Err(erofs_error())
+    }
+
+    fn close(&self) {}
+}
+
+/// Open a read-only `.erofs` image as a zero-double-cache [`DaxReadOnlyFileDisk`] (automatically
+/// sharing one deduplicated [`dax_ro::DaxFileHandle`] and host OS page-cache copy across
+/// concurrent VMs, with clean automatic fallback to [`ReadOnlyFileDisk`] on Windows or when DAX
+/// aperture resources are unavailable).
+#[allow(dead_code)]
+pub(crate) fn open_dax_readonly_disk(
+    path: &Path,
+    aperture: Option<Arc<dax_ro::DaxAperture>>,
+) -> Result<Arc<DaxReadOnlyFileDisk>> {
+    Ok(Arc::new(DaxReadOnlyFileDisk::open(path, aperture)?))
+}
+
+// ==================== Lock-Free Shared I/O Ring Block Adapter & Driver ====================
+
+#[allow(dead_code)]
+#[inline]
+fn io_error_to_linux_errno(err: &io::Error) -> i32 {
+    #[cfg(unix)]
+    if let Some(raw) = err.raw_os_error() {
+        if raw == libc::EROFS {
+            return io_ring::EROFS;
+        }
+        if raw == libc::ENOSPC {
+            return io_ring::ENOSPC;
+        }
+        if raw == libc::EINVAL {
+            return io_ring::EINVAL;
+        }
+        if raw == libc::EAGAIN {
+            return io_ring::EAGAIN;
+        }
+        if raw == libc::ENODEV {
+            return io_ring::ENODEV;
+        }
+        if raw == libc::EFAULT {
+            return io_ring::EFAULT;
+        }
+        if raw == libc::EOPNOTSUPP {
+            return io_ring::EOPNOTSUPP;
+        }
+        if raw == libc::EMSGSIZE {
+            return io_ring::EMSGSIZE;
+        }
+    }
+    match err.kind() {
+        io::ErrorKind::StorageFull => io_ring::ENOSPC,
+        io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied => io_ring::EROFS,
+        io::ErrorKind::InvalidInput => io_ring::EINVAL,
+        io::ErrorKind::WouldBlock => io_ring::EAGAIN,
+        io::ErrorKind::Unsupported => io_ring::EOPNOTSUPP,
+        _ => io_ring::EIO,
+    }
+}
+
+/// Atomic runtime telemetry snapshot for [`IoRingBlockAdapter`] / [`IoRingBlockDriver`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IoRingBlockStats {
+    pub ops_drained: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub flushes: u64,
+    pub discards: u64,
+    pub write_zeroes: u64,
+    pub kicks: u64,
+    pub irqs_raised: u64,
+    pub irqs_suppressed: u64,
+}
+
+/// Lock-free [`io_ring::IoRingBlockBackend`] adapter draining batched [`io_ring::IoSqe`] commands
+/// (`READ` / `WRITE` / `FLUSH` / `DISCARD` / `WRITE_ZEROES` / `NOP`) directly against any slice of
+/// `Arc<dyn BlockDevice>` with zero per-op host-call lock overhead.
+#[allow(dead_code)]
+pub(crate) struct IoRingBlockAdapter {
+    devices: Box<[Arc<dyn BlockDevice>]>,
+    ops_drained: AtomicU64,
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+    flushes: AtomicU64,
+    discards: AtomicU64,
+    write_zeroes: AtomicU64,
+    kicks: AtomicU64,
+    irqs_raised: AtomicU64,
+    irqs_suppressed: AtomicU64,
+}
+
+#[allow(dead_code)]
+impl IoRingBlockAdapter {
+    /// Construct a multi-device block I/O ring adapter (`dev_id = 0..devices.len()`).
+    pub(crate) fn new(devices: Vec<Arc<dyn BlockDevice>>) -> Self {
+        Self {
+            devices: devices.into_boxed_slice(),
+            ops_drained: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+            flushes: AtomicU64::new(0),
+            discards: AtomicU64::new(0),
+            write_zeroes: AtomicU64::new(0),
+            kicks: AtomicU64::new(0),
+            irqs_raised: AtomicU64::new(0),
+            irqs_suppressed: AtomicU64::new(0),
+        }
+    }
+
+    /// Construct a single-device block I/O ring adapter bound to `dev_id = 0`.
+    pub(crate) fn single(dev: Arc<dyn BlockDevice>) -> Self {
+        Self::new(vec![dev])
+    }
+
+    /// Number of attached block devices (`dev_id < device_count()`).
+    #[inline]
+    pub(crate) fn device_count(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// Drain up to `max_batch` block SQEs in one-shot `kick()` mode (bracketing execution with
+    /// `RING_F_HOST_POLLING` + Dekker re-check and adaptive `RING_F_EVENT_IDX` /
+    /// `RING_F_GUEST_NEED_IRQ` IRQ suppression).
+    pub(crate) fn drain_ring(
+        &self,
+        ring: &io_ring::SharedIoRing<'_>,
+        max_batch: u32,
+    ) -> io_ring::KickReport {
+        self.kicks.fetch_add(1, Ordering::Relaxed);
+        let report = ring.drain_block_batch(self, max_batch);
+        self.record_report(report);
+        report
+    }
+
+    /// Drain up to `max_batch` block SQEs while the caller holds `RING_F_HOST_POLLING` across
+    /// continuous polling iterations (suppressing guest kicks with zero polling-flag churn).
+    pub(crate) fn drain_ring_polling(
+        &self,
+        ring: &io_ring::SharedIoRing<'_>,
+        max_batch: u32,
+    ) -> io_ring::KickReport {
+        let report = ring.drain_block_batch_with_mode(self, max_batch, false);
+        self.record_report(report);
+        report
+    }
+
+    /// Drain all currently pending block SQEs in bounded batches of `max_batch`, accumulating
+    /// completion counts and preserving any coalesced `need_guest_irq` requirement.
+    pub(crate) fn drain_all(
+        &self,
+        ring: &io_ring::SharedIoRing<'_>,
+        max_batch: u32,
+    ) -> io_ring::KickReport {
+        let mut total = io_ring::KickReport::default();
+        loop {
+            let step = self.drain_ring(ring, max_batch);
+            total.drained = total.drained.saturating_add(step.drained);
+            total.posted_cqes = total.posted_cqes.saturating_add(step.posted_cqes);
+            total.fault_rejects = total.fault_rejects.saturating_add(step.fault_rejects);
+            total.need_guest_irq |= step.need_guest_irq;
+            total.more_sqes_pending = step.more_sqes_pending;
+            if step.drained == 0 || !step.more_sqes_pending {
+                break;
+            }
+        }
+        total
+    }
+
+    #[inline]
+    fn record_report(&self, report: io_ring::KickReport) {
+        if report.drained > 0 {
+            self.ops_drained
+                .fetch_add(u64::from(report.drained), Ordering::Relaxed);
+        }
+        if report.posted_cqes > 0 {
+            if report.need_guest_irq {
+                self.irqs_raised.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.irqs_suppressed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Snapshot current block I/O ring adapter telemetry.
+    pub(crate) fn stats(&self) -> IoRingBlockStats {
+        IoRingBlockStats {
+            ops_drained: self.ops_drained.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            flushes: self.flushes.load(Ordering::Relaxed),
+            discards: self.discards.load(Ordering::Relaxed),
+            write_zeroes: self.write_zeroes.load(Ordering::Relaxed),
+            kicks: self.kicks.load(Ordering::Relaxed),
+            irqs_raised: self.irqs_raised.load(Ordering::Relaxed),
+            irqs_suppressed: self.irqs_suppressed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl io_ring::IoRingBlockBackend for IoRingBlockAdapter {
+    #[inline]
+    fn disk_size(&self, dev_id: u16) -> Option<u64> {
+        self.devices.get(dev_id as usize).map(|d| d.size())
+    }
+
+    #[inline]
+    fn is_read_only(&self, dev_id: u16) -> bool {
+        self.devices
+            .get(dev_id as usize)
+            .is_none_or(|d| d.read_only())
+    }
+
+    fn read_streaming(
+        &self,
+        dev_id: u16,
+        off: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]),
+        zero_sink: &mut dyn FnMut(usize),
+    ) -> std::result::Result<(), i32> {
+        let dev = self
+            .devices
+            .get(dev_id as usize)
+            .ok_or(io_ring::ENODEV)?;
+        dev.read_streaming(off, len, sink, zero_sink)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
+        self.bytes_read.fetch_add(len as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn write_at(
+        &self,
+        dev_id: u16,
+        off: u64,
+        src: &[u8],
+    ) -> std::result::Result<(), i32> {
+        let dev = self
+            .devices
+            .get(dev_id as usize)
+            .ok_or(io_ring::ENODEV)?;
+        dev.write_at(off, src)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
+        self.bytes_written
+            .fetch_add(src.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn flush(&self, dev_id: u16) -> std::result::Result<(), i32> {
+        let dev = self
+            .devices
+            .get(dev_id as usize)
+            .ok_or(io_ring::ENODEV)?;
+        dev.flush().map_err(|e| io_error_to_linux_errno(&e))?;
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn discard(&self, dev_id: u16, off: u64, len: u64) -> std::result::Result<(), i32> {
+        let dev = self
+            .devices
+            .get(dev_id as usize)
+            .ok_or(io_ring::ENODEV)?;
+        dev.discard(off, len)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
+        self.discards.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn write_zeroes(&self, dev_id: u16, off: u64, len: u64) -> std::result::Result<(), i32> {
+        let dev = self
+            .devices
+            .get(dev_id as usize)
+            .ok_or(io_ring::ENODEV)?;
+        dev.write_zeroes(off, len)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
+        self.write_zeroes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Composable block I/O ring driver combining [`IoRingBlockAdapter`] with a coalesced guest IRQ
+/// delivery hook (`WASM_IRQ_IO_RING`).
+#[allow(dead_code)]
+pub(crate) struct IoRingBlockDriver {
+    adapter: IoRingBlockAdapter,
+    raise_irq: Arc<dyn Fn() + Send + Sync>,
+    max_batch: u32,
+}
+
+#[allow(dead_code)]
+impl IoRingBlockDriver {
+    pub(crate) fn new(
+        devices: Vec<Arc<dyn BlockDevice>>,
+        raise_irq: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            adapter: IoRingBlockAdapter::new(devices),
+            raise_irq,
+            max_batch: io_ring::IO_RING_MAX_BATCH,
+        }
+    }
+
+    pub(crate) fn single(
+        dev: Arc<dyn BlockDevice>,
+        raise_irq: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self::new(vec![dev], raise_irq)
+    }
+
+    pub(crate) fn with_max_batch(mut self, max_batch: u32) -> Self {
+        self.max_batch = max_batch.clamp(1, io_ring::IO_RING_MAX_CAP);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn adapter(&self) -> &IoRingBlockAdapter {
+        &self.adapter
+    }
+
+    /// Handle a guest `wasm_io_ring_kick()` call: drains a batch of SQEs directly against the
+    /// bound [`BlockDevice`]s and fires `raise_irq` only when `report.need_guest_irq` is `true`.
+    pub(crate) fn handle_kick(&self, ring: &io_ring::SharedIoRing<'_>) -> io_ring::KickReport {
+        let report = self.adapter.drain_ring(ring, self.max_batch);
+        if report.need_guest_irq {
+            (self.raise_irq)();
+        }
+        report
+    }
+
+    /// Execute one non-blocking host-polling drain step while `RING_F_HOST_POLLING` is active.
+    pub(crate) fn poll_once(&self, ring: &io_ring::SharedIoRing<'_>) -> io_ring::KickReport {
+        let report = self.adapter.drain_ring_polling(ring, self.max_batch);
+        if report.need_guest_irq {
+            (self.raise_irq)();
+        }
+        report
+    }
+
+    #[inline]
+    pub(crate) fn stats(&self) -> IoRingBlockStats {
+        self.adapter.stats()
+    }
 }
 
 #[cfg(test)]
@@ -2619,5 +3575,796 @@ mod tests {
             h.join().expect("concurrent batched shard worker panicked");
         }
         disk.close();
+    }
+
+    #[test]
+    fn sqlite_cow_disk_batched_cold_range_read_and_inflight_flush_zero_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_path = dir.path().join("sqlite-batch-inflight.img");
+        let tpl = sample_kwsparse_blocks(128);
+        let lock = DiskLockGuard::acquire(&disk_path).unwrap();
+        let disk = SqliteCowDisk::open_locked(&disk_path, &tpl, lock).unwrap();
+
+        // Clear seeded blocks so blocks 3 and 28 are unstored zeroes.
+        disk.write_zeroes(0, 128 * COMPACT_BLOCK_SIZE as u64).unwrap();
+        disk.flush().unwrap();
+
+        // 1. Write 24 contiguous blocks with distinct patterns, flush to SQLite, and drop clean
+        //    caches so `read_streaming` exercises the batched SQLite range query.
+        let mut expected = vec![0u8; 24 * COMPACT_BLOCK_SIZE];
+        for blk in 0..24usize {
+            let pat = ((blk + 1) * 7) as u8;
+            expected[blk * COMPACT_BLOCK_SIZE..(blk + 1) * COMPACT_BLOCK_SIZE].fill(pat);
+        }
+        disk.write_at(4 * COMPACT_BLOCK_SIZE as u64, &expected).unwrap();
+        disk.flush().unwrap();
+        for shard in &disk.clean_shards {
+            shard.lock().unwrap().clear();
+        }
+
+        let streamed = std::cell::RefCell::new(Vec::with_capacity(
+            expected.len() + 2 * COMPACT_BLOCK_SIZE,
+        ));
+        disk.read_streaming(
+            3 * COMPACT_BLOCK_SIZE as u64,
+            26 * COMPACT_BLOCK_SIZE,
+            &mut |bytes| streamed.borrow_mut().extend_from_slice(bytes),
+            &mut |zlen| {
+                let mut v = streamed.borrow_mut();
+                let new_len = v.len() + zlen;
+                v.resize(new_len, 0);
+            },
+        )
+        .unwrap();
+        let streamed = streamed.into_inner();
+        assert!(is_zero_slice(&streamed[..COMPACT_BLOCK_SIZE]));
+        assert_eq!(
+            &streamed[COMPACT_BLOCK_SIZE..COMPACT_BLOCK_SIZE + expected.len()],
+            expected.as_slice()
+        );
+        assert!(is_zero_slice(
+            &streamed[COMPACT_BLOCK_SIZE + expected.len()..]
+        ));
+
+        // 2. Simulate an in-flight flush of an unstored block `blk = 40` while a concurrent writer
+        //    zeros `blk = 40` via `write_at`: `dirty` must record `DirtyState::Deleted` so the
+        //    block does not resurrect after the in-flight batch commits.
+        let blk = 40u64;
+        let mut inflight = HashMap::new();
+        inflight.insert(blk, DirtyState::Data(Box::new([0xCC; COMPACT_BLOCK_SIZE])));
+        {
+            let mut st = disk.dirty.write().unwrap();
+            assert!(!st.stored.contains(&blk));
+            st.flushing = Some(Arc::new(inflight));
+        }
+
+        let mut read_back = [0u8; COMPACT_BLOCK_SIZE];
+        disk.read_at(blk * COMPACT_BLOCK_SIZE as u64, &mut read_back)
+            .unwrap();
+        assert_eq!(read_back, [0xCC; COMPACT_BLOCK_SIZE]);
+
+        let zeroes = [0u8; COMPACT_BLOCK_SIZE];
+        disk.write_at(blk * COMPACT_BLOCK_SIZE as u64, &zeroes)
+            .unwrap();
+        {
+            let mut st = disk.dirty.write().unwrap();
+            assert!(
+                matches!(st.dirty.get(&blk), Some(DirtyState::Deleted)),
+                "zero-writing a block present in `flushing` must record DirtyState::Deleted"
+            );
+            // Simulate completion of the in-flight commit inserting `blk` into `stored`.
+            st.flushing = None;
+            st.stored.insert(blk);
+        }
+
+        disk.read_at(blk * COMPACT_BLOCK_SIZE as u64, &mut read_back)
+            .unwrap();
+        assert_eq!(read_back, [0u8; COMPACT_BLOCK_SIZE]);
+        disk.flush().unwrap();
+        assert!(!disk.dirty.read().unwrap().stored.contains(&blk));
+        disk.close();
+    }
+
+    #[test]
+    fn writable_and_readonly_disks_advertise_any_cpu_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let tpl = sample_kwsparse();
+
+        // ReadOnlyFileDisk advertises F_RO | F_ANY_CPU (never F_ANY_CPU_RW).
+        let ro_path = dir.path().join("ro.img");
+        fs::write(&ro_path, vec![0u8; COMPACT_BLOCK_SIZE]).unwrap();
+        let ro = ReadOnlyFileDisk::from_file(Arc::new(File::open(&ro_path).unwrap())).unwrap();
+        assert_eq!(ro.flags(), F_RO | F_ANY_CPU);
+
+        // RawFileDisk advertises F_ANY_CPU_RW.
+        let raw_path = dir.path().join("raw.img");
+        fs::write(&raw_path, vec![0u8; COMPACT_BLOCK_SIZE]).unwrap();
+        let raw = open_persistent_data_disk(&raw_path, &tpl).unwrap();
+        assert_ne!(raw.flags() & F_ANY_CPU_RW, 0);
+        assert_eq!(raw.flags() & F_RO, 0);
+        raw.close();
+
+        // SqliteCowDisk advertises F_ANY_CPU_RW.
+        let sqlite_path = dir.path().join("cow.sqlite");
+        let sqlite = open_persistent_data_disk(&sqlite_path, &tpl).unwrap();
+        assert_ne!(sqlite.flags() & F_ANY_CPU_RW, 0);
+        assert_eq!(sqlite.flags() & F_RO, 0);
+        sqlite.close();
+
+        // MemCowDisk advertises F_ANY_CPU_RW.
+        let mem = MemCowDisk::from_kwsparse(&tpl).unwrap();
+        assert_ne!(mem.flags() & F_ANY_CPU_RW, 0);
+        assert_eq!(mem.flags() & F_RO, 0);
+    }
+
+    #[test]
+    fn open_ephemeral_ram_disk_implements_block_device_sparse_rw_discard_and_quota() {
+        let size = 1024 * 1024u64; // 1 MiB virtual scratch disk
+        let quota = 3 * COMPACT_BLOCK_SIZE; // 3 blocks (12 KiB) hard RAM quota
+        let disk = open_ephemeral_ram_disk(size, quota).unwrap();
+
+        assert_eq!(disk.size(), size);
+        assert!(!disk.read_only());
+        assert_eq!(
+            disk.flags(),
+            F_FLUSH | F_DISCARD | F_WRITE_ZEROES | F_ANY_CPU_RW
+        );
+
+        // Sparse hole reads return all zeroes without consuming quota.
+        let mut hole = vec![0xAAu8; 8192];
+        disk.read_at(COMPACT_BLOCK_SIZE as u64 * 10, &mut hole)
+            .unwrap();
+        assert!(hole.iter().all(|&b| b == 0));
+
+        // Write 3 distinct non-zero blocks -> fills exact quota.
+        let blk0 = [0x11u8; COMPACT_BLOCK_SIZE];
+        let blk1 = [0x22u8; COMPACT_BLOCK_SIZE];
+        let blk2 = [0x33u8; COMPACT_BLOCK_SIZE];
+        disk.write_at(0, &blk0).unwrap();
+        disk.write_at(COMPACT_BLOCK_SIZE as u64, &blk1).unwrap();
+        disk.write_at(COMPACT_BLOCK_SIZE as u64 * 2, &blk2).unwrap();
+
+        let mut verify = [0u8; COMPACT_BLOCK_SIZE];
+        disk.read_at(COMPACT_BLOCK_SIZE as u64, &mut verify).unwrap();
+        assert_eq!(verify, blk1);
+
+        // 4th distinct block must fail with StorageFull (hard quota enforced).
+        let err = disk
+            .write_at(COMPACT_BLOCK_SIZE as u64 * 3, &[0x44u8; COMPACT_BLOCK_SIZE])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+
+        // Flush is an instant 0.00 ms no-op.
+        disk.flush().unwrap();
+
+        // Discarding block 1 reclaims quota immediately so block 3 succeeds.
+        disk.discard(COMPACT_BLOCK_SIZE as u64, COMPACT_BLOCK_SIZE as u64)
+            .unwrap();
+        disk.read_at(COMPACT_BLOCK_SIZE as u64, &mut verify).unwrap();
+        assert!(is_zero_slice(&verify));
+
+        let blk3 = [0x44u8; COMPACT_BLOCK_SIZE];
+        disk.write_at(COMPACT_BLOCK_SIZE as u64 * 3, &blk3).unwrap();
+        disk.read_at(COMPACT_BLOCK_SIZE as u64 * 3, &mut verify)
+            .unwrap();
+        assert_eq!(verify, blk3);
+
+        // Seeded KWSPARS1 ephemeral RAM disk constructor.
+        let tpl = sample_kwsparse();
+        let seeded = open_ephemeral_ram_disk_from_kwsparse(&tpl, 2 * COMPACT_BLOCK_SIZE).unwrap();
+        let mut greeting = [0u8; 5];
+        seeded
+            .read_at(COMPACT_BLOCK_SIZE as u64, &mut greeting)
+            .unwrap();
+        assert_eq!(&greeting, b"hello");
+
+        disk.close();
+        seeded.close();
+    }
+
+    #[test]
+    fn open_lazy_erofs_disk_returns_readonly_block_device() {
+        struct SliceFetcher(Vec<u8>);
+        impl super::super::lazy_erofs::ChunkFetcher for SliceFetcher {
+            fn fetch_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+                let start = offset as usize;
+                Ok(self.0[start..start + len].to_vec())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..(16 * 1024)).map(|i| ((i * 37) & 0xFF) as u8).collect();
+        let mut cfg = super::super::lazy_erofs::LazyRangeDiskConfig::from_base_path(
+            dir.path().join("lazy-test"),
+            data.len() as u64,
+        );
+        cfg.chunk_size = 4096;
+        cfg.fsync_bitmap = false;
+
+        let dev = open_lazy_erofs_disk(cfg, Arc::new(SliceFetcher(data.clone()))).unwrap();
+        assert_eq!(dev.size(), data.len() as u64);
+        assert!(dev.read_only());
+        assert_eq!(dev.flags(), F_RO | F_ANY_CPU);
+
+        let mut out = vec![0u8; 5000];
+        dev.read_at(1000, &mut out).unwrap();
+        assert_eq!(out, &data[1000..6000]);
+        assert!(dev.write_at(0, b"nope").is_err());
+        dev.close();
+    }
+
+    #[test]
+    fn dax_readonly_disk_shares_file_handle_and_physical_pages_across_two_vms() {
+        let dir = tempfile::tempdir().unwrap();
+        let erofs_path = dir.path().join("alpine.erofs");
+        let slot_bytes = dax_ro::os_page_size().max(dax_ro::DEFAULT_SLOT_BYTES);
+        let total_len = slot_bytes * 2 + 1234;
+        let mut image: Vec<u8> = (0..total_len)
+            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 7)) as u8)
+            .collect();
+        let sentinel_off = 256usize;
+        image[sentinel_off..sentinel_off + 8].copy_from_slice(b"EROFSDAX");
+        fs::write(&erofs_path, &image).unwrap();
+
+        // Two concurrent VMs independently opening the same `.erofs` image with separate apertures.
+        let vm1 = open_dax_readonly_disk(&erofs_path, None).unwrap();
+        let vm2 = open_dax_readonly_disk(&erofs_path, None).unwrap();
+
+        // Exact same deduplicated `DaxFileHandle` & underlying `File` shared across both VMs!
+        assert!(Arc::ptr_eq(vm1.file_handle(), vm2.file_handle()));
+        assert!(Arc::ptr_eq(vm1.file_handle().file(), vm2.file_handle().file()));
+        assert_eq!(vm1.size(), total_len as u64);
+        assert!(vm1.read_only());
+        assert_eq!(vm1.flags(), F_RO | F_ANY_CPU);
+
+        if dax_ro::supports_zero_copy_dax() {
+            assert!(vm1.is_dax_active());
+            assert!(vm2.is_dax_active());
+            let info1 = vm1.dax_window_info().expect("VM 1 DAX window info");
+            let info2 = vm2.dax_window_info().expect("VM 2 DAX window info");
+            assert!(info1.zero_copy_active);
+            assert!(info2.zero_copy_active);
+            assert_eq!(info1.file_len, total_len as u64);
+            assert_eq!(info2.file_len, total_len as u64);
+            assert_ne!(info1.host_base_addr, info2.host_base_addr);
+        }
+
+        // Cross-slot unaligned read + tail read on both VMs directly from pinned PROT_READ slices.
+        let cross_off = (slot_bytes - 333) as u64;
+        let cross_len = slot_bytes + 333 + 1234;
+        let mut buf1 = vec![0u8; cross_len];
+        let mut buf2 = vec![0u8; cross_len];
+        vm1.read_at(cross_off, &mut buf1).unwrap();
+        vm2.read_at(cross_off, &mut buf2).unwrap();
+        assert_eq!(buf1, &image[cross_off as usize..]);
+        assert_eq!(buf2, &image[cross_off as usize..]);
+
+        // Zero-copy `read_streaming` across full image matches byte-for-byte.
+        let streamed = std::cell::RefCell::new(Vec::with_capacity(total_len));
+        vm1.read_streaming(
+            0,
+            total_len,
+            &mut |chunk| streamed.borrow_mut().extend_from_slice(chunk),
+            &mut |z| {
+                let mut v = streamed.borrow_mut();
+                let new_len = v.len() + z;
+                v.resize(new_len, 0);
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed.into_inner(), image);
+
+        // Read-only immutability enforced across write_at / discard / write_zeroes.
+        assert!(vm1.write_at(0, b"corrupt!").is_err());
+        assert!(vm1.discard(0, 4096).is_err());
+        assert!(vm1.write_zeroes(0, 4096).is_err());
+        vm1.flush().unwrap();
+
+        // Live OS physical page-cache sharing proof on Unix: pinning slot 0 in both VMs and
+        // mutating the host file in-place makes the update instantaneously visible in BOTH VMs'
+        // already-pinned `PROT_READ` slices with 0 `pread` syscalls!
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "linux", target_pointer_width = "64")
+        ))]
+        {
+            let pin1 = vm1
+                .dax_window()
+                .unwrap()
+                .map_and_pin_slot(0, slot_bytes)
+                .unwrap();
+            let pin2 = vm2
+                .dax_window()
+                .unwrap()
+                .map_and_pin_slot(0, slot_bytes)
+                .unwrap();
+            assert_ne!(pin1.as_ptr(), pin2.as_ptr());
+            assert_eq!(&pin1.as_slice()[sentinel_off..sentinel_off + 8], b"EROFSDAX");
+            assert_eq!(&pin2.as_slice()[sentinel_off..sentinel_off + 8], b"EROFSDAX");
+
+            {
+                let mut writer = OpenOptions::new().write(true).open(&erofs_path).unwrap();
+                writer.seek(SeekFrom::Start(sentinel_off as u64)).unwrap();
+                writer.write_all(b"1PHYSPAG").unwrap();
+                writer.flush().unwrap();
+            }
+            assert_eq!(&pin1.as_slice()[sentinel_off..sentinel_off + 8], b"1PHYSPAG");
+            assert_eq!(&pin2.as_slice()[sentinel_off..sentinel_off + 8], b"1PHYSPAG");
+
+            let st1 = vm1.dax_stats().unwrap();
+            assert!(st1.dax_hits >= 1);
+            assert!(st1.bytes_saved_vs_copy >= total_len as u64);
+        }
+
+        vm1.close();
+        vm2.close();
+    }
+
+    #[test]
+    fn dax_readonly_disk_falls_back_gracefully_when_aperture_is_full_or_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot_bytes = dax_ro::os_page_size().max(dax_ro::DEFAULT_SLOT_BYTES);
+
+        // 1. Empty 0-byte image falls back cleanly to ReadOnlyFileDisk without error.
+        let empty_path = dir.path().join("empty.erofs");
+        File::create(&empty_path).unwrap();
+        let empty_disk = open_dax_readonly_disk(&empty_path, None).unwrap();
+        assert!(!empty_disk.is_dax_active());
+        assert!(empty_disk.dax_window_info().is_none());
+        assert_eq!(empty_disk.size(), 0);
+
+        // 2. Single-slot aperture whose only slot is pinned: `DaxReadOnlyFileDisk::read_at` and
+        //    `read_streaming` transparently fall back instead of failing with `AllSlotsPinned`!
+        let img_path = dir.path().join("pinned-fallback.erofs");
+        let data: Vec<u8> = (0..(slot_bytes * 2)).map(|i| (i.wrapping_mul(13)) as u8).collect();
+        fs::write(&img_path, &data).unwrap();
+
+        let tiny_cfg = dax_ro::DaxConfig::new(slot_bytes, slot_bytes).unwrap();
+        let tiny_ap = Arc::new(dax_ro::DaxAperture::new_owned(tiny_cfg).unwrap());
+        let disk = open_dax_readonly_disk(&img_path, Some(Arc::clone(&tiny_ap))).unwrap();
+
+        if let Some(win) = disk.dax_window() {
+            // Pin the only slot in the aperture with chunk 0.
+            let _pin = win.map_and_pin_slot(0, slot_bytes).unwrap();
+            // Reading chunk 1 would fail with `AllSlotsPinned` in DAX, so fallback must serve it!
+            let mut chunk1 = vec![0u8; slot_bytes];
+            disk.read_at(slot_bytes as u64, &mut chunk1).unwrap();
+            assert_eq!(chunk1, &data[slot_bytes..]);
+
+            // Cross-slot streaming read spanning pinned slot 0 + fallback slot 1 must emit exact bytes.
+            let streamed = std::cell::RefCell::new(Vec::with_capacity(data.len()));
+            disk.read_streaming(
+                0,
+                data.len(),
+                &mut |s| streamed.borrow_mut().extend_from_slice(s),
+                &mut |z| {
+                    let mut v = streamed.borrow_mut();
+                    let n = v.len() + z;
+                    v.resize(n, 0);
+                },
+            )
+            .unwrap();
+            assert_eq!(streamed.into_inner(), data);
+        }
+    }
+
+    #[test]
+    fn io_ring_block_adapter_end_to_end_with_dax_ro_mem_cow_and_ephemeral_ram_disk() {
+        use std::sync::atomic::AtomicU8;
+
+        #[repr(align(128))]
+        struct AlignedPage([AtomicU8; 4096]);
+        let pages: Vec<AlignedPage> = (0..64)
+            .map(|_| AlignedPage(std::array::from_fn(|_| AtomicU8::new(0))))
+            .collect();
+        // SAFETY: `AlignedPage` is `#[repr(align(128))]` wrapping `[AtomicU8; 4096]` (size 4096,
+        // exact multiple of 128), so `Vec<AlignedPage>` is contiguous in memory.
+        let mem: &[AtomicU8] = unsafe {
+            std::slice::from_raw_parts(pages[0].0.as_ptr(), pages.len() * 4096)
+        };
+        let ring_base = 4096usize;
+        let data_base = 32_768usize;
+        let ring = io_ring::SharedIoRing::init_in_place(
+            mem,
+            ring_base,
+            64,
+            64,
+            io_ring::IO_RING_F_BLOCK | io_ring::IO_RING_F_IRQ_SUPPRESS,
+        )
+        .unwrap();
+        let mut guest = io_ring::GuestIoRing::attach(mem, ring_base).unwrap();
+
+        // dev 0: DAX RO EROFS disk
+        let dir = tempfile::tempdir().unwrap();
+        let ro_path = dir.path().join("ro.erofs");
+        let ro_bytes: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 29) & 0xFF) as u8).collect();
+        fs::write(&ro_path, &ro_bytes).unwrap();
+        let dev0: Arc<dyn BlockDevice> = open_dax_readonly_disk(&ro_path, None).unwrap();
+
+        // dev 1: MemCowDisk
+        let dev1: Arc<dyn BlockDevice> = Arc::new(MemCowDisk::from_kwsparse(&sample_kwsparse()).unwrap());
+
+        // dev 2: EphemeralRamDisk (1 MiB logical, 2-block = 8 KiB quota)
+        let dev2: Arc<dyn BlockDevice> = open_ephemeral_ram_disk(1024 * 1024, 2 * COMPACT_BLOCK_SIZE).unwrap();
+
+        let irqs = Arc::new(AtomicU64::new(0));
+        let irqs_c = Arc::clone(&irqs);
+        let driver = IoRingBlockDriver::new(
+            vec![dev0, dev1, dev2],
+            Arc::new(move || {
+                irqs_c.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+
+        let write_pat: Vec<u8> = (0..4096).map(|i| (i ^ 0x5C) as u8).collect();
+        ring.memory().write_bytes(data_base, &write_pat);
+
+        let ro_dst = data_base + 8192;
+        let mem_dst = data_base + 16_384;
+        let ram_dst = data_base + 24_576;
+        let zero_dst = data_base + 32_768;
+
+        // Arm event_idx = 8 so 1 coalesced IRQ fires on the 9-op batch!
+        assert!(guest.arm_irq_at_event_idx(8));
+
+        // 1) Read 4096 B from DAX RO dev 0 @ offset 4096
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_READ,
+            flags: 0,
+            dev_id: 0,
+            len: 4096,
+            user_data: 1,
+            guest_addr: ro_dst as u64,
+            offset_or_port: 4096,
+        }));
+        // 2) Write to DAX RO dev 0 -> -EROFS
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_WRITE,
+            flags: 0,
+            dev_id: 0,
+            len: 512,
+            user_data: 2,
+            guest_addr: data_base as u64,
+            offset_or_port: 0,
+        }));
+        // 3) Write 4096 B to MemCowDisk dev 1 @ sector 0
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_WRITE,
+            flags: io_ring::SQE_F_OFFSET_SECTORS,
+            dev_id: 1,
+            len: 4096,
+            user_data: 3,
+            guest_addr: data_base as u64,
+            offset_or_port: 0,
+        }));
+        // 4) Read back 4096 B from MemCowDisk dev 1
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_READ,
+            flags: 0,
+            dev_id: 1,
+            len: 4096,
+            user_data: 4,
+            guest_addr: mem_dst as u64,
+            offset_or_port: 0,
+        }));
+        // 5) Write 4096 B to EphemeralRamDisk dev 2 @ block 0 + block 1 (fills 8 KiB quota)
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_WRITE,
+            flags: 0,
+            dev_id: 2,
+            len: 4096,
+            user_data: 5,
+            guest_addr: data_base as u64,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_WRITE,
+            flags: 0,
+            dev_id: 2,
+            len: 4096,
+            user_data: 6,
+            guest_addr: data_base as u64,
+            offset_or_port: 4096,
+        }));
+        // 7) 3rd distinct block write on dev 2 exceeds 8 KiB quota -> -ENOSPC
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_WRITE,
+            flags: 0,
+            dev_id: 2,
+            len: 4096,
+            user_data: 7,
+            guest_addr: data_base as u64,
+            offset_or_port: 8192,
+        }));
+        // 8) Discard block 0 on dev 2 and read back -> CQE_F_ZERO_FILLED
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_DISCARD,
+            flags: 0,
+            dev_id: 2,
+            len: 4096,
+            user_data: 8,
+            guest_addr: 0,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_READ,
+            flags: 0,
+            dev_id: 2,
+            len: 4096,
+            user_data: 9,
+            guest_addr: zero_dst as u64,
+            offset_or_port: 0,
+        }));
+
+        assert!(guest.submit_need_kick());
+        let rep = driver.handle_kick(&ring);
+        assert_eq!(rep.drained, 9);
+        assert_eq!(rep.posted_cqes, 9);
+        assert!(rep.need_guest_irq);
+        assert_eq!(irqs.load(Ordering::Relaxed), 1);
+
+        let mut cqes = [io_ring::IoCqe::default(); 16];
+        assert_eq!(guest.drain_cqes(&mut cqes), 9);
+        assert_eq!(cqes[0].res, 4096);
+        assert_eq!(cqes[1].res, -io_ring::EROFS);
+        assert_eq!(cqes[2].res, 4096);
+        assert_eq!(cqes[3].res, 4096);
+        assert_eq!(cqes[4].res, 4096);
+        assert_eq!(cqes[5].res, 4096);
+        assert_eq!(cqes[6].res, -io_ring::ENOSPC);
+        assert_eq!(cqes[7].res, 0);
+        assert_eq!(cqes[8].res, 4096);
+        assert_ne!(cqes[8].flags & io_ring::CQE_F_ZERO_FILLED, 0);
+
+        // Verify byte-exact payloads + flush + read back block 1 on dev 2 + OOB -EFAULT.
+        let mut got_ro = vec![0u8; 4096];
+        ring.memory().read_bytes(ro_dst, &mut got_ro);
+        assert_eq!(got_ro, &ro_bytes[4096..8192]);
+
+        let mut got_mem = vec![0u8; 4096];
+        ring.memory().read_bytes(mem_dst, &mut got_mem);
+        assert_eq!(got_mem, write_pat);
+
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_READ,
+            flags: 0,
+            dev_id: 2,
+            len: 4096,
+            user_data: 10,
+            guest_addr: ram_dst as u64,
+            offset_or_port: 4096,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_FLUSH,
+            flags: 0,
+            dev_id: 2,
+            len: 0,
+            user_data: 11,
+            guest_addr: 0,
+            offset_or_port: 0,
+        }));
+        assert!(guest.try_stage_sqe(io_ring::IoSqe {
+            opcode: io_ring::OP_BLK_READ,
+            flags: 0,
+            dev_id: 0,
+            len: 4096,
+            user_data: 12,
+            guest_addr: (mem.len() as u64) - 64,
+            offset_or_port: 0,
+        }));
+        guest.disarm_irq();
+        let _ = guest.submit_need_kick();
+        let rep2 = driver.handle_kick(&ring);
+        assert_eq!(rep2.drained, 3);
+        assert_eq!(rep2.fault_rejects, 1);
+        assert!(!rep2.need_guest_irq);
+        assert_eq!(irqs.load(Ordering::Relaxed), 1);
+
+        assert_eq!(guest.drain_cqes(&mut cqes), 3);
+        assert_eq!(cqes[0].res, 4096);
+        assert_eq!(cqes[1].res, 0);
+        assert_eq!(cqes[2].res, -io_ring::EFAULT);
+
+        let mut got_ram = vec![0u8; 4096];
+        ring.memory().read_bytes(ram_dst, &mut got_ram);
+        assert_eq!(got_ram, write_pat);
+
+        let st = driver.stats();
+        assert_eq!(st.ops_drained, 12);
+        assert_eq!(st.flushes, 1);
+        assert_eq!(st.discards, 1);
+        assert_eq!(st.irqs_raised, 1);
+        assert_eq!(st.irqs_suppressed, 1);
+    }
+
+    #[test]
+    fn sqlite_cow_disk_8mib_seq_write_throughput_and_discard_bench() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_path = dir.path().join("bench-8mib.sqlite");
+        const TOTAL_BYTES: usize = 8 * 1024 * 1024;
+        const TOTAL_BLOCKS: usize = TOTAL_BYTES / COMPACT_BLOCK_SIZE; // 2048 blocks
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let tpl = sample_kwsparse_blocks(TOTAL_BLOCKS + 64);
+
+        let disk = open_persistent_data_disk(&disk_path, &tpl).unwrap();
+        let mut payload = vec![0u8; TOTAL_BYTES];
+        for (i, chunk) in payload.chunks_exact_mut(COMPACT_BLOCK_SIZE).enumerate() {
+            let tag = ((i as u64).wrapping_add(1)).to_le_bytes();
+            chunk[..8].copy_from_slice(&tag);
+            chunk[COMPACT_BLOCK_SIZE - 8..].copy_from_slice(&tag);
+            chunk[64] = ((i * 31 + 7) & 0xFF) as u8 | 1;
+        }
+
+        // Measure 3 rounds of 8 MiB sequential 64 KiB writes + atomic flush().
+        let mut best_mib_s = 0.0f64;
+        let mut last_write_ms = 0.0f64;
+        let mut last_flush_ms = 0.0f64;
+        for round in 0..3u8 {
+            if round > 0 {
+                for chunk in payload.chunks_exact_mut(COMPACT_BLOCK_SIZE) {
+                    chunk[16] = round;
+                }
+            }
+            let t0 = Instant::now();
+            for (ci, chunk) in payload.chunks_exact(CHUNK_BYTES).enumerate() {
+                disk.write_at((ci * CHUNK_BYTES) as u64, chunk).unwrap();
+            }
+            let write_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let tf = Instant::now();
+            disk.flush().unwrap();
+            let flush_ms = tf.elapsed().as_secs_f64() * 1000.0;
+            let total_ms = write_ms + flush_ms;
+            let mib_s = 8.0 / (total_ms / 1000.0).max(1e-9);
+            best_mib_s = best_mib_s.max(mib_s);
+            last_write_ms = write_ms;
+            last_flush_ms = flush_ms;
+            eprintln!(
+                "[sqlite_cow_disk 8MiB] round={round} write={write_ms:.2}ms flush={flush_ms:.2}ms total={total_ms:.2}ms => {mib_s:.1} MiB/s (db={} KiB)",
+                fs::metadata(&disk_path).map(|m| m.len() / 1024).unwrap_or(0)
+            );
+        }
+
+        // Verify full 8 MiB readback integrity after reopen!
+        disk.close();
+        drop(disk);
+        let reopened = open_persistent_data_disk(&disk_path, &tpl).unwrap();
+        let mut readback = vec![0u8; TOTAL_BYTES];
+        reopened.read_at(0, &mut readback).unwrap();
+        assert_eq!(readback, payload, "8 MiB write+flush must persist byte-for-byte");
+
+        // Measure 8 MiB contiguous discard() + flush() and verify zeroed!
+        let td = Instant::now();
+        reopened.discard(0, TOTAL_BYTES as u64).unwrap();
+        reopened.flush().unwrap();
+        let discard_ms = td.elapsed().as_secs_f64() * 1000.0;
+        reopened.read_at(0, &mut readback).unwrap();
+        assert!(is_zero_slice(&readback), "discarded 8 MiB must read as zeroes");
+        reopened.close();
+        eprintln!(
+            "[sqlite_cow_disk 8MiB] best={best_mib_s:.1} MiB/s (last write={last_write_ms:.2}ms flush={last_flush_ms:.2}ms) discard+flush={discard_ms:.2}ms"
+        );
+    }
+
+    #[test]
+    fn io_ring_block_batched_benchmark_mem_cow_and_ephemeral_ram_disk() {
+        use std::sync::atomic::AtomicU8;
+
+        const BATCHES: usize = 256;
+        const BATCH_SIZE: usize = 64;
+        const TOTAL_OPS: usize = BATCHES * BATCH_SIZE; // 16,384 ops (64 MiB per disk)
+        const IO_LEN: usize = COMPACT_BLOCK_SIZE; // 4 KiB
+        const DISK_BLOCKS: usize = 64; // 256 KiB working set
+
+        #[repr(align(128))]
+        struct AlignedPage([AtomicU8; 4096]);
+        let pages: Vec<AlignedPage> = (0..128)
+            .map(|_| AlignedPage(std::array::from_fn(|_| AtomicU8::new(0))))
+            .collect();
+        // SAFETY: `AlignedPage` is `#[repr(align(128))]` wrapping `[AtomicU8; 4096]` (size 4096,
+        // exact multiple of 128), so `Vec<AlignedPage>` is contiguous in memory.
+        let mem: &[AtomicU8] = unsafe {
+            std::slice::from_raw_parts(pages[0].0.as_ptr(), pages.len() * 4096)
+        };
+        let ring_base = 4096usize;
+        let data_base = 65_536usize;
+
+        let run_bench = |name: &str, dev: Arc<dyn BlockDevice>| -> (f64, f64, u64, u64) {
+            // Seed 64 non-zero 4 KiB blocks.
+            for blk in 0..DISK_BLOCKS {
+                let block = [(blk as u8).wrapping_mul(17) ^ 0xA5; IO_LEN];
+                dev.write_at((blk * IO_LEN) as u64, &block).unwrap();
+            }
+
+            let ring = io_ring::SharedIoRing::init_in_place(
+                mem,
+                ring_base,
+                64,
+                64,
+                io_ring::IO_RING_F_BLOCK | io_ring::IO_RING_F_IRQ_SUPPRESS,
+            )
+            .unwrap();
+            let mut guest = io_ring::GuestIoRing::attach(mem, ring_base).unwrap();
+            let irqs = Arc::new(AtomicU64::new(0));
+            let irqs_c = Arc::clone(&irqs);
+            let driver = IoRingBlockDriver::single(
+                dev,
+                Arc::new(move || {
+                    irqs_c.fetch_add(1, Ordering::Relaxed);
+                }),
+            );
+
+            let mut cqe_buf = [io_ring::IoCqe::default(); BATCH_SIZE];
+            let mut kicks = 0u64;
+
+            // Adaptive event_idx + polling: arm 1 coalesced IRQ at the very end, zero per-op kicks!
+            let start = Instant::now();
+            ring.set_host_polling(true);
+            for b in 0..BATCHES {
+                if b + 1 == BATCHES {
+                    let target = guest.cq_head().wrapping_add((BATCH_SIZE - 1) as u32);
+                    assert!(guest.arm_irq_at_event_idx(target));
+                } else {
+                    guest.disarm_irq();
+                }
+                for i in 0..BATCH_SIZE {
+                    let blk = (b + i) % DISK_BLOCKS;
+                    assert!(guest.try_stage_sqe(io_ring::IoSqe {
+                        opcode: io_ring::OP_BLK_READ,
+                        flags: 0,
+                        dev_id: 0,
+                        len: IO_LEN as u32,
+                        user_data: (b * BATCH_SIZE + i) as u64,
+                        guest_addr: (data_base + i * IO_LEN) as u64,
+                        offset_or_port: (blk * IO_LEN) as u64,
+                    }));
+                }
+                if guest.submit_need_kick() {
+                    kicks += 1;
+                }
+                let rep = driver.poll_once(&ring);
+                assert_eq!(rep.drained as usize, BATCH_SIZE);
+                assert_eq!(guest.drain_cqes(&mut cqe_buf), BATCH_SIZE);
+                assert_eq!(cqe_buf[0].res, IO_LEN as i32);
+            }
+            ring.set_host_polling(false);
+            let elapsed = start.elapsed();
+
+            // Spot-check byte-exact content of the final read slot.
+            let mut verify = [0u8; IO_LEN];
+            let last_blk = ((BATCHES - 1) + (BATCH_SIZE - 1)) % DISK_BLOCKS;
+            ring.memory()
+                .read_bytes(data_base + (BATCH_SIZE - 1) * IO_LEN, &mut verify);
+            assert_eq!(verify, [(last_blk as u8).wrapping_mul(17) ^ 0xA5; IO_LEN]);
+
+            let total_bytes = (TOTAL_OPS * IO_LEN) as f64;
+            let gb_per_s = total_bytes / elapsed.as_secs_f64() / 1e9;
+            let st = ring.stats();
+            let total_irqs = irqs.load(Ordering::Relaxed);
+            assert_eq!(total_irqs, 1, "{name}: expected exactly 1 coalesced final IRQ");
+            assert_eq!(st.cq_irqs_suppressed as usize, BATCHES - 1);
+            let kick_reduction_pct = 100.0 * (1.0 - (kicks as f64 / TOTAL_OPS as f64));
+            let irq_reduction_pct = 100.0 * (1.0 - (total_irqs as f64 / TOTAL_OPS as f64));
+            assert!(kick_reduction_pct >= 99.0);
+            assert!(irq_reduction_pct >= 99.0);
+            eprintln!(
+                "[io_ring block bench | {name}] ops={TOTAL_OPS} ({:.0} MiB) elapsed={:.2}ms throughput={gb_per_s:.2} GB/s kicks={kicks}/{TOTAL_OPS} ({kick_reduction_pct:.2}% reduction) irqs={total_irqs}/{TOTAL_OPS} ({irq_reduction_pct:.2}% reduction)",
+                total_bytes / (1024.0 * 1024.0),
+                elapsed.as_secs_f64() * 1e3,
+            );
+            (gb_per_s, irq_reduction_pct, kicks, total_irqs)
+        };
+
+        let mem_cow: Arc<dyn BlockDevice> =
+            Arc::new(MemCowDisk::from_kwsparse(&sample_kwsparse_blocks(DISK_BLOCKS)).unwrap());
+        let ram_disk = open_ephemeral_ram_disk(
+            (DISK_BLOCKS * IO_LEN) as u64,
+            DISK_BLOCKS * IO_LEN,
+        )
+        .unwrap();
+
+        let (mem_gbs, mem_irq_red, _, _) = run_bench("MemCowDisk", mem_cow);
+        let (ram_gbs, ram_irq_red, _, _) = run_bench("EphemeralRamDisk", ram_disk);
+        assert!(mem_gbs > 0.0 && ram_gbs > 0.0);
+        assert!(mem_irq_red >= 99.9 && ram_irq_red >= 99.9);
     }
 }

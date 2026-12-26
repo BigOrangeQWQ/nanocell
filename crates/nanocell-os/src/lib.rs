@@ -17,10 +17,11 @@ pub mod vfs_sync;
 pub mod wasm_os;
 
 pub use config::{
-    JitStatsSnapshot, NativeOsConfig, NativeOsDriver, NativeOsDriverSelector, OsCapabilitiesInfo,
-    OsCommand, OsControlAction, OsControlRequest, OsError, OsErrorKind, OsExecOutput,
-    OsExecRequest, OsFsPolicy, OsPersistSetting, OsResult, OsSandboxBackendKind, OsSandboxConfig,
-    OsSandboxStatus, ResolvedOsBackend, WasmOsConfig,
+    DEFAULT_SWAP_MIB, ENV_SWAP_DIR, ENV_SWAP_MIB, JitStatsSnapshot, MAX_SWAP_MIB, MIN_SWAP_MIB,
+    NativeOsConfig, NativeOsDriver, NativeOsDriverSelector, OsCapabilitiesInfo, OsCommand,
+    OsControlAction, OsControlRequest, OsError, OsErrorKind, OsExecOutput, OsExecRequest,
+    OsFsPolicy, OsPersistSetting, OsResult, OsSandboxBackendKind, OsSandboxConfig, OsSandboxStatus,
+    ResolvedOsBackend, WasmOsConfig,
 };
 #[cfg(feature = "native")]
 pub use native::{NativeOsSandbox, detect_native_driver};
@@ -34,7 +35,7 @@ pub use router::{
 };
 pub use vfs_sync::{DerivedHostPolicyPaths, VfsStageMirror, derive_host_policy_paths};
 #[cfg(feature = "wasm-os")]
-pub use wasm_os::{P9ProfileSnapshot, WasmOsSandbox, WasmOsSandboxParams};
+pub use wasm_os::{P9ProfileSnapshot, SwapDiskStatsSnapshot, WasmOsSandbox, WasmOsSandboxParams};
 
 /// Detect whether the Wasm-Linux (`wasm-os`) backend is compiled into this binary.
 pub fn is_wasm_os_compiled() -> bool {
