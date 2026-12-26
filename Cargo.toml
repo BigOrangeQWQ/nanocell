@@ -29,9 +29,9 @@ sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 getrandom = "0.3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util"] }
-wasmtime = { version = "51.0.1", default-features = false, features = ["std", "runtime", "async", "component-model", "component-model-async", "cranelift", "pooling-allocator", "parallel-compilation", "threads"] }
-wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p2", "p3"] }
-wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = ["p3", "default-send-request"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["std", "runtime", "async", "component-model", "component-model-async", "cranelift", "pooling-allocator", "parallel-compilation", "threads"] }
+wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi-http = { version = "52.0.1", default-features = false, features = ["p3", "default-send-request"] }
 libc = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 jiff = { version = "1", features = ["tzdb-bundle-always"] }

@@ -11,3 +11,4 @@ crates/nanocell-brush/target/
 /target/
 .cache/
 .pnpm-store/
+wasi/
