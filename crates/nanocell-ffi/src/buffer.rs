@@ -280,7 +280,8 @@ pub(crate) fn raw_bytes_parts(bytes: &[u8]) -> (*const u8, usize) {
     }
 }
 
-/// Parses a UTF-8 JSON payload from a raw FFI byte slice into `T`.
+/// Parses a UTF-8 JSON payload from a raw FFI byte slice into `T` in a single pass
+/// (avoiding a separate upfront UTF-8 scan before JSON tokenization).
 ///
 /// # Safety
 /// Same memory validity preconditions as [`bytes_from_raw`].
@@ -289,8 +290,8 @@ pub(crate) unsafe fn parse_json_raw<T: DeserializeOwned>(
     len: usize,
     label: &str,
 ) -> CoreResult<T> {
-    let raw = unsafe { str_from_raw(ptr, len) }?;
-    serde_json::from_str::<T>(raw)
+    let bytes = unsafe { bytes_from_raw(ptr, len) }?;
+    serde_json::from_slice::<T>(bytes)
         .map_err(|e| CoreError::invalid_arg(format!("invalid {label} JSON: {e}")))
 }
 
@@ -314,8 +315,8 @@ pub(crate) fn to_json_buffer<T: Serialize + ?Sized>(
     val: &T,
     label: &str,
 ) -> CoreResult<NanocellBuffer> {
-    serde_json::to_string(val)
-        .map(NanocellBuffer::from_string)
+    serde_json::to_vec(val)
+        .map(NanocellBuffer::from_vec)
         .map_err(|e| CoreError::runtime(format!("failed to serialize {label}: {e}")))
 }
 

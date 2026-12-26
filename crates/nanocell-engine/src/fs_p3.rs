@@ -481,24 +481,26 @@ fn resolve_at(
     Ok(resolve_rel_path(base, path))
 }
 
-fn with_resolved_at<U, R>(
-    store: &Accessor<U, NanocellFsData>,
-    fd: &Resource<NanocellDescriptor>,
-    path: &str,
-    f: impl FnOnce(&mut NanocellFsView<'_>, String) -> wasmtime::Result<Result<R, ErrorCode>>,
-) -> wasmtime::Result<Result<R, ErrorCode>> {
-    store.with(|mut s| {
-        let mut view = s.get();
-        let target = match resolve_at(&view, fd, path)? {
-            Ok(t) => t,
-            Err(ec) => return Ok(Err(ec)),
-        };
-        f(&mut view, target)
-    })
+#[inline]
+fn resolve_clean_into_stack(base: &str, path: &str, stack_buf: &mut [u8; 512]) -> Option<usize> {
+    if !is_clean_relative_path(path) {
+        return None;
+    }
+    let base_len = if base == "/" { 0 } else { base.len() };
+    let total = base_len + 1 + path.len();
+    if total > stack_buf.len() {
+        return None;
+    }
+    if base_len > 0 {
+        stack_buf[..base_len].copy_from_slice(base.as_bytes());
+    }
+    stack_buf[base_len] = b'/';
+    stack_buf[base_len + 1..total].copy_from_slice(path.as_bytes());
+    Some(total)
 }
 
 /// Zero-allocation stack-buffer variant of `with_resolved_at` for operations (`stat_at`,
-/// `metadata_hash_at`, `unlink_file_at`, etc.) that only borrow `&str` and never store an owned path.
+/// `open_at`, `metadata_hash_at`, `unlink_file_at`, etc.) that only borrow `&str` on the hot path.
 fn with_resolved_at_ref<U, R>(
     store: &Accessor<U, NanocellFsData>,
     fd: &Resource<NanocellDescriptor>,
@@ -508,25 +510,7 @@ fn with_resolved_at_ref<U, R>(
     store.with(|mut s| {
         let mut view = s.get();
         let mut stack_buf = [0u8; 512];
-        let stack_len: Option<usize> = {
-            let base = view.table.get(fd)?.path.as_str();
-            if is_clean_relative_path(path) {
-                let base_len = if base == "/" { 0 } else { base.len() };
-                let total = base_len + 1 + path.len();
-                if total <= stack_buf.len() {
-                    if base_len > 0 {
-                        stack_buf[..base_len].copy_from_slice(base.as_bytes());
-                    }
-                    stack_buf[base_len] = b'/';
-                    stack_buf[base_len + 1..total].copy_from_slice(path.as_bytes());
-                    Some(total)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
+        let stack_len = resolve_clean_into_stack(view.table.get(fd)?.path.as_str(), path, &mut stack_buf);
         if let Some(len) = stack_len {
             // SAFETY: `base` and `path` are valid UTF-8 and `'/'` is ASCII.
             let target = unsafe { std::str::from_utf8_unchecked(&stack_buf[..len]) };
@@ -540,23 +524,45 @@ fn with_resolved_at_ref<U, R>(
     })
 }
 
-fn with_resolved_pair<U, R>(
+fn with_resolved_pair_ref<U, R>(
     store: &Accessor<U, NanocellFsData>,
     fd1: &Resource<NanocellDescriptor>,
     path1: &str,
     fd2: &Resource<NanocellDescriptor>,
     path2: &str,
-    f: impl FnOnce(&mut NanocellFsView<'_>, String, String) -> wasmtime::Result<Result<R, ErrorCode>>,
+    f: impl FnOnce(&mut NanocellFsView<'_>, &str, &str) -> wasmtime::Result<Result<R, ErrorCode>>,
 ) -> wasmtime::Result<Result<R, ErrorCode>> {
     store.with(|mut s| {
         let mut view = s.get();
-        let t1 = match resolve_at(&view, fd1, path1)? {
-            Ok(t) => t,
-            Err(ec) => return Ok(Err(ec)),
+        let mut buf1 = [0u8; 512];
+        let mut buf2 = [0u8; 512];
+        let len1 = resolve_clean_into_stack(view.table.get(fd1)?.path.as_str(), path1, &mut buf1);
+        let len2 = resolve_clean_into_stack(view.table.get(fd2)?.path.as_str(), path2, &mut buf2);
+        let owned1 = if len1.is_none() {
+            match resolve_at(&view, fd1, path1)? {
+                Ok(t) => Some(t),
+                Err(ec) => return Ok(Err(ec)),
+            }
+        } else {
+            None
         };
-        let t2 = match resolve_at(&view, fd2, path2)? {
-            Ok(t) => t,
-            Err(ec) => return Ok(Err(ec)),
+        let owned2 = if len2.is_none() {
+            match resolve_at(&view, fd2, path2)? {
+                Ok(t) => Some(t),
+                Err(ec) => return Ok(Err(ec)),
+            }
+        } else {
+            None
+        };
+        let t1 = match len1 {
+            // SAFETY: `base` and `path1` are valid UTF-8 and `'/'` is ASCII.
+            Some(n) => unsafe { std::str::from_utf8_unchecked(&buf1[..n]) },
+            None => owned1.as_deref().unwrap(),
+        };
+        let t2 = match len2 {
+            // SAFETY: `base` and `path2` are valid UTF-8 and `'/'` is ASCII.
+            Some(n) => unsafe { std::str::from_utf8_unchecked(&buf2[..n]) },
+            None => owned2.as_deref().unwrap(),
         };
         f(&mut view, t1, t2)
     })
@@ -613,7 +619,7 @@ macro_rules! vfs_path_op {
         })
     };
     ($store:expr, $fd1:expr, $p1:expr, $fd2:expr, $p2:expr, |$g:ident, $t1:ident, $t2:ident| $body:expr) => {
-        with_resolved_pair($store, $fd1, $p1, $fd2, $p2, |view, $t1, $t2| {
+        with_resolved_pair_ref($store, $fd1, $p1, $fd2, $p2, |view, $t1, $t2| {
             let mut $g = match crate::lock_vfs(&view.state.vfs) {
                 Ok(g) => g,
                 Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
@@ -824,7 +830,7 @@ enum WriteSink {
     Vfs {
         vfs: SharedVfs,
         ino: Option<i64>,
-        path: String,
+        path: Option<String>,
         offset: Option<u64>, // None = append
     },
     Device(Arc<Mutex<Box<dyn VirtualDeviceInstance>>>),
@@ -871,13 +877,13 @@ impl<D> StreamConsumer<D> for ByteWriteConsumer {
                     }
                     (Some(i), None) => g.append_inode(i, bytes).map(|_| ()),
                     (None, Some(off)) => {
-                        let r = g.write_at(path, off, bytes);
+                        let r = g.write_at(path.as_deref().unwrap_or(""), off, bytes);
                         if r.is_ok() {
                             *offset = Some(off + n as u64);
                         }
                         r.map(|_| ())
                     }
-                    (None, None) => g.append_file(path, bytes),
+                    (None, None) => g.append_file(path.as_deref().unwrap_or(""), bytes),
                 });
                 match res {
                     Ok(()) => {
@@ -968,10 +974,14 @@ impl preopens::Host for NanocellFsView<'_> {
     ) -> wasmtime::Result<Vec<(Resource<NanocellDescriptor>, String)>> {
         let dir_flags =
             DescriptorFlags::READ | DescriptorFlags::WRITE | DescriptorFlags::MUTATE_DIRECTORY;
+        let mut out = Vec::with_capacity(1);
+        if self.state.single_root_preopen || self.state.cwd == "/" {
+            self.push_vfs_preopen(&mut out, "/".to_string(), "/".to_string(), dir_flags)?
+                .map_err(|e| wasmtime::format_err!("preopen /: {e:?}"))?;
+            return Ok(out);
+        }
         let cwd = normalize_path(&self.state.cwd).unwrap_or_else(|_| "/".to_string());
-
-        let mut out = Vec::new();
-        if self.state.single_root_preopen || cwd == "/" {
+        if cwd == "/" {
             self.push_vfs_preopen(&mut out, "/".to_string(), "/".to_string(), dir_flags)?
                 .map_err(|e| wasmtime::format_err!("preopen /: {e:?}"))?;
             return Ok(out);
@@ -1150,40 +1160,63 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                         // probe `remaining + 1` bytes in one VFS lock so `n < probe_len` proves
                         // true EOF even under concurrent writes, delivering data + EOF in one
                         // WASI ABI round-trip without `oneshot::channel` or `Future` polling.
-                        let probe_len = if offset <= sz {
-                            ((sz - offset) as usize)
-                                .saturating_add(1)
-                                .min(SMALL_FILE_INLINE_MAX as usize + 1)
-                        } else {
-                            1
-                        };
-                        let mut buf = vec![0u8; probe_len];
-                        let read_res = crate::vfs_read_inode_or_path(
-                            &view.state.vfs,
-                            *ino,
-                            &desc.path,
-                            offset,
-                            &mut buf,
-                        );
-                        match read_res {
-                            Ok(0) => Ok(ReadStart::Empty),
-                            Ok(n) if n < probe_len => {
-                                buf.truncate(n);
-                                Ok(ReadStart::Inline(buf))
+                        if offset >= sz {
+                            // Zero-allocation stack probe for empty files and trailing EOF reads.
+                            let mut probe = [0u8; 1];
+                            match crate::vfs_read_inode_or_path(
+                                &view.state.vfs,
+                                *ino,
+                                &desc.path,
+                                offset,
+                                &mut probe,
+                            ) {
+                                Ok(0) => Ok(ReadStart::Empty),
+                                Ok(_) => Ok(ReadStart::Stream(ReadSource::Vfs {
+                                    vfs: Arc::clone(&view.state.vfs),
+                                    ino: *ino,
+                                    path: if ino.is_some() {
+                                        None
+                                    } else {
+                                        Some(desc.path.clone())
+                                    },
+                                    offset: offset + 1,
+                                    prefetched: Some((probe.to_vec(), 0)),
+                                    done: false,
+                                })),
+                                Err(e) => Err(vfs_err_to_wasi(e)),
                             }
-                            Ok(n) => Ok(ReadStart::Stream(ReadSource::Vfs {
-                                vfs: Arc::clone(&view.state.vfs),
-                                ino: *ino,
-                                path: if ino.is_some() {
-                                    None
-                                } else {
-                                    Some(desc.path.clone())
-                                },
-                                offset: offset + n as u64,
-                                prefetched: Some((buf, 0)),
-                                done: false,
-                            })),
-                            Err(e) => Err(vfs_err_to_wasi(e)),
+                        } else {
+                            let probe_len = ((sz - offset) as usize)
+                                .saturating_add(1)
+                                .min(SMALL_FILE_INLINE_MAX as usize + 1);
+                            let mut buf = vec![0u8; probe_len];
+                            let read_res = crate::vfs_read_inode_or_path(
+                                &view.state.vfs,
+                                *ino,
+                                &desc.path,
+                                offset,
+                                &mut buf,
+                            );
+                            match read_res {
+                                Ok(0) => Ok(ReadStart::Empty),
+                                Ok(n) if n < probe_len => {
+                                    buf.truncate(n);
+                                    Ok(ReadStart::Inline(buf))
+                                }
+                                Ok(n) => Ok(ReadStart::Stream(ReadSource::Vfs {
+                                    vfs: Arc::clone(&view.state.vfs),
+                                    ino: *ino,
+                                    path: if ino.is_some() {
+                                        None
+                                    } else {
+                                        Some(desc.path.clone())
+                                    },
+                                    offset: offset + n as u64,
+                                    prefetched: Some((buf, 0)),
+                                    done: false,
+                                })),
+                                Err(e) => Err(vfs_err_to_wasi(e)),
+                            }
                         }
                     } else {
                         Ok(ReadStart::Stream(ReadSource::Vfs {
@@ -1275,7 +1308,15 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             let desc = view.table.get(&fd)?;
             let dir_path = desc.path.as_str();
 
-            let dev_entries = view.state.devices.list_directory(dir_path);
+            let may_have_dev = view.state.devices.has_non_dev_paths()
+                || dir_path == "/"
+                || dir_path == "/dev"
+                || dir_path.starts_with("/dev/");
+            let dev_entries = if may_have_dev {
+                view.state.devices.list_directory(dir_path)
+            } else {
+                Vec::new()
+            };
             let has_extra_fds = dir_path == "/dev/fd" && !view.state.dev_io.extra_fds.is_empty();
 
             if dev_entries.is_empty() && !has_extra_fds {
@@ -1568,21 +1609,21 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
         atime: NewTimestamp,
         mtime: NewTimestamp,
     ) -> wasmtime::Result<Result<(), ErrorCode>> {
-        with_resolved_at(store, &fd, &path, |view, target| {
-            if !matches!(classify_target(view.state, &target), TargetKind::Vfs) {
+        with_resolved_at_ref(store, &fd, &path, |view, target| {
+            if !matches!(classify_target(view.state, target), TargetKind::Vfs) {
                 return Ok(Ok(()));
             }
             let mut g = match crate::lock_vfs(&view.state.vfs) {
                 Ok(g) => g,
                 Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
             };
-            let st = match vfs_stat_flags(&mut g, &target, path_flags) {
+            let st = match vfs_stat_flags(&mut g, target, path_flags) {
                 Ok(st) => st,
                 Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
             };
             let new_atime = resolve_new_timestamp(atime, st.atime_ms);
             let new_mtime = resolve_new_timestamp(mtime, st.mtime_ms);
-            Ok(g.utimes(&target, new_atime, new_mtime)
+            Ok(g.utimes(target, new_atime, new_mtime)
                 .map_err(vfs_err_to_wasi))
         })
     }
@@ -1607,23 +1648,26 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
         open_flags: OpenFlags,
         flags: DescriptorFlags,
     ) -> wasmtime::Result<Result<Resource<NanocellDescriptor>, ErrorCode>> {
-        with_resolved_at(store, &fd, &path, |view, target| {
+        with_resolved_at_ref(store, &fd, &path, |view, target| {
             let wants_write =
                 flags.contains(DescriptorFlags::WRITE) || open_flags.contains(OpenFlags::TRUNCATE);
             let alloc_push =
                 |view: &mut NanocellFsView<'_>,
-                 target: String,
+                 target: &str,
                  backing: DescriptorBacking|
                  -> wasmtime::Result<Result<Resource<NanocellDescriptor>, ErrorCode>> {
-                    match view.state.alloc_descriptor(target, flags, backing) {
+                    match view
+                        .state
+                        .alloc_descriptor(target.to_owned(), flags, backing)
+                    {
                         Ok(d) => Ok(Ok(view.table.push(d)?)),
                         Err(ec) => Ok(Err(ec)),
                     }
                 };
 
             // 1. Live per-process stdio / `/dev/fd/<n>` pipes (takes precedence over static registry)
-            if let Some(backing) = try_open_process_dev_io(view.state, &target) {
-                if let Err(ec) = view.state.check_device_policy(&target, wants_write) {
+            if let Some(backing) = try_open_process_dev_io(view.state, target) {
+                if let Err(ec) = view.state.check_device_policy(target, wants_write) {
                     return Ok(Err(ec));
                 }
                 if open_flags.contains(OpenFlags::DIRECTORY) {
@@ -1633,9 +1677,9 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             }
 
             // 2. Registered virtual devices & virtual directories
-            match classify_target(view.state, &target) {
+            match classify_target(view.state, target) {
                 TargetKind::Device(spec) => {
-                    if let Err(ec) = view.state.check_device_policy(&target, wants_write) {
+                    if let Err(ec) = view.state.check_device_policy(target, wants_write) {
                         return Ok(Err(ec));
                     }
                     if open_flags.contains(OpenFlags::DIRECTORY) {
@@ -1667,13 +1711,13 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     );
                 }
                 TargetKind::VirtualDir => {
-                    if let Err(ec) = view.state.check_device_policy(&target, wants_write) {
+                    if let Err(ec) = view.state.check_device_policy(target, wants_write) {
                         return Ok(Err(ec));
                     }
                     if wants_write {
                         return Ok(Err(ErrorCode::IsDirectory));
                     }
-                    if !crate::vfs_exists(&view.state.vfs, &target) {
+                    if !crate::vfs_exists(&view.state.vfs, target) {
                         return alloc_push(view, target, DescriptorBacking::VirtualDir);
                     }
                 }
@@ -1694,7 +1738,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     && !open_flags.contains(OpenFlags::TRUNCATE)
                     && g.supports_inode()
                 {
-                    match g.open_inode_with_stat(&target, follow, wants_read, wants_write_flag) {
+                    match g.open_inode_with_stat(target, follow, wants_read, wants_write_flag) {
                         Ok((ino, st)) => {
                             if open_flags.contains(OpenFlags::DIRECTORY)
                                 && st.file_type != FileType::Dir
@@ -1713,7 +1757,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                         Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
                     }
                 } else {
-                    match vfs_stat_flags(&mut g, &target, path_flags) {
+                    match vfs_stat_flags(&mut g, target, path_flags) {
                         Ok(st) => {
                             if open_flags.contains(OpenFlags::CREATE)
                                 && open_flags.contains(OpenFlags::EXCLUSIVE)
@@ -1731,12 +1775,12 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                             let ro_size =
                                 (!wants_write && st.file_type == FileType::File).then_some(st.size);
                             if open_flags.contains(OpenFlags::TRUNCATE) {
-                                if let Err(e) = g.truncate(&target, 0) {
+                                if let Err(e) = g.truncate(target, 0) {
                                     return Ok(Err(vfs_err_to_wasi(e)));
                                 }
                                 let ino = if g.supports_inode() {
                                     match g.open_inode_with_mode(
-                                        &target,
+                                        target,
                                         follow,
                                         wants_read,
                                         wants_write_flag,
@@ -1751,7 +1795,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                             } else if g.supports_inode() {
                                 let check_read = st.file_type != FileType::Dir && wants_read;
                                 let ino = match g.open_inode_with_mode(
-                                    &target,
+                                    target,
                                     follow,
                                     check_read,
                                     wants_write_flag,
@@ -1762,11 +1806,11 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                                 (ino, Some(st.file_type), ro_size)
                             } else {
                                 if wants_write_flag {
-                                    if let Err(e) = g.write_at(&target, 0, &[]) {
+                                    if let Err(e) = g.write_at(target, 0, &[]) {
                                         return Ok(Err(vfs_err_to_wasi(e)));
                                     }
                                 } else if st.file_type != FileType::Dir && wants_read {
-                                    if let Err(e) = g.read_at(&target, 0, 0) {
+                                    if let Err(e) = g.read_at(target, 0, 0) {
                                         return Ok(Err(vfs_err_to_wasi(e)));
                                     }
                                 }
@@ -1779,12 +1823,12 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                             {
                                 return Ok(Err(ErrorCode::NoEntry));
                             }
-                            if let Err(we) = g.write_file(&target, &[], WriteFileOptions::default())
+                            if let Err(we) = g.write_file(target, &[], WriteFileOptions::default())
                             {
                                 return Ok(Err(vfs_err_to_wasi(we)));
                             }
                             let ino = if g.supports_inode() {
-                                g.open_inode_with_mode(&target, true, wants_read, wants_write_flag)
+                                g.open_inode_with_mode(target, true, wants_read, wants_write_flag)
                                     .ok()
                             } else {
                                 None
@@ -1894,11 +1938,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     upper: 1,
                 })),
                 DescriptorBacking::Vfs { ino: None, .. } => {
-                    let mut g = match crate::lock_vfs(&view.state.vfs) {
-                        Ok(g) => g,
-                        Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
-                    };
-                    match g.stat(&desc.path) {
+                    match crate::vfs_stat(&view.state.vfs, &desc.path) {
                         Ok(st) => Ok(Ok(MetadataHashValue {
                             lower: st.ino as u64,
                             upper: 1,
@@ -1927,11 +1967,12 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                     upper: 2,
                 }));
             }
-            let mut g = match crate::lock_vfs(&view.state.vfs) {
-                Ok(g) => g,
-                Err(e) => return Ok(Err(vfs_err_to_wasi(e))),
+            let st_res = if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
+                crate::vfs_stat(&view.state.vfs, target)
+            } else {
+                crate::vfs_lstat(&view.state.vfs, target)
             };
-            match vfs_stat_flags(&mut g, target, path_flags) {
+            match st_res {
                 Ok(st) => Ok(Ok(MetadataHashValue {
                     lower: st.ino as u64,
                     upper: 1,
@@ -1969,7 +2010,11 @@ fn write_stream_impl<U>(
             DescriptorBacking::Vfs { ino, .. } => Ok(WriteSink::Vfs {
                 vfs: Arc::clone(&view.state.vfs),
                 ino: *ino,
-                path: desc.path.clone(),
+                path: if ino.is_some() {
+                    None
+                } else {
+                    Some(desc.path.clone())
+                },
                 offset,
             }),
             DescriptorBacking::VirtualDir => Err(ErrorCode::IsDirectory),

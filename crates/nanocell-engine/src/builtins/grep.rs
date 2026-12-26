@@ -933,12 +933,14 @@ async fn search_stream(
     opts: &GrepOptions,
     show_filename: bool,
     state: &mut SearchState,
+    read_buf: &mut [u8],
+    pending: &mut Vec<u8>,
     out_buf: &mut Vec<u8>,
     err_buf: &mut Vec<u8>,
     stdout_pipe: &BytePipe,
 ) -> StreamSearchOutcome {
-    let mut buf = vec![0u8; 64 * 1024];
-    let first_n = match source.read_chunk(&mut buf).await {
+    pending.clear();
+    let first_n = match source.read_chunk(read_buf).await {
         Ok(n) => n,
         Err(e) => {
             state.had_error = true;
@@ -951,14 +953,13 @@ async fn search_stream(
     };
 
     let mut scanner =
-        GrepFileScanner::new(display_name, re, opts, show_filename, &buf[..first_n]);
+        GrepFileScanner::new(display_name, re, opts, show_filename, &read_buf[..first_n]);
     if scanner.is_stopped() {
         scanner.finish(state, out_buf);
         return StreamSearchOutcome::Continue;
     }
 
     let flush_threshold = source.flush_threshold();
-    let mut pending: Vec<u8> = Vec::new();
     let mut scan_from = 0usize;
     let mut first_chunk = Some(first_n);
 
@@ -971,7 +972,7 @@ async fn search_stream(
         }
         let n = match first_chunk.take() {
             Some(n) => n,
-            None => match source.read_chunk(&mut buf).await {
+            None => match source.read_chunk(read_buf).await {
                 Ok(n) => n,
                 Err(e) => {
                     state.had_error = true;
@@ -985,25 +986,47 @@ async fn search_stream(
             },
         };
         if n > 0 {
-            pending.extend_from_slice(&buf[..n]);
-        }
-
-        let mut consumed = 0usize;
-        while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
-            let nl_pos = scan_from + rel;
-            let line = &pending[consumed..nl_pos];
-            let raw_len = nl_pos - consumed + 1;
-            consumed = nl_pos + 1;
-            scan_from = consumed;
-            scanner.feed_line(line, raw_len, state, out_buf);
-            if scanner.is_stopped() {
-                break;
+            let chunk = &read_buf[..n];
+            if pending.is_empty() {
+                // Zero-copy fast path: scan complete lines directly in `read_buf[..n]` and only
+                // copy the trailing partial line into `pending`.
+                let mut consumed = 0usize;
+                while let Some(rel) = memchr::memchr(b'\n', &chunk[consumed..]) {
+                    let nl_pos = consumed + rel;
+                    let line = &chunk[consumed..nl_pos];
+                    let raw_len = nl_pos - consumed + 1;
+                    consumed = nl_pos + 1;
+                    scanner.feed_line(line, raw_len, state, out_buf);
+                    if scanner.is_stopped() {
+                        break;
+                    }
+                }
+                if !scanner.is_stopped() && consumed < chunk.len() {
+                    pending.extend_from_slice(&chunk[consumed..]);
+                    scan_from = pending.len();
+                } else {
+                    scan_from = 0;
+                }
+            } else {
+                pending.extend_from_slice(chunk);
+                let mut consumed = 0usize;
+                while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+                    let nl_pos = scan_from + rel;
+                    let line = &pending[consumed..nl_pos];
+                    let raw_len = nl_pos - consumed + 1;
+                    consumed = nl_pos + 1;
+                    scan_from = consumed;
+                    scanner.feed_line(line, raw_len, state, out_buf);
+                    if scanner.is_stopped() {
+                        break;
+                    }
+                }
+                if consumed > 0 {
+                    pending.drain(..consumed);
+                }
+                scan_from = pending.len();
             }
         }
-        if consumed > 0 {
-            pending.drain(..consumed);
-        }
-        scan_from = pending.len();
         if scanner.quit_zero() {
             return StreamSearchOutcome::QuitZero;
         }
@@ -1020,7 +1043,7 @@ async fn search_stream(
         if n == 0 {
             if !pending.is_empty() {
                 let len = pending.len();
-                scanner.feed_line(&pending, len, state, out_buf);
+                scanner.feed_line(pending, len, state, out_buf);
                 if scanner.quit_zero() {
                     return StreamSearchOutcome::QuitZero;
                 }
@@ -1042,6 +1065,8 @@ async fn search_vfs_file(
     opts: &GrepOptions,
     show_filename: bool,
     state: &mut SearchState,
+    read_buf: &mut [u8],
+    pending: &mut Vec<u8>,
     out_buf: &mut Vec<u8>,
     err_buf: &mut Vec<u8>,
     stdout_pipe: &BytePipe,
@@ -1065,6 +1090,8 @@ async fn search_vfs_file(
         opts,
         show_filename,
         state,
+        read_buf,
+        pending,
         out_buf,
         err_buf,
         stdout_pipe,
@@ -1186,6 +1213,8 @@ async fn run_grep_inner(
         had_error: false,
         printed_any_line: false,
     };
+    let mut read_buf = vec![0u8; 64 * 1024];
+    let mut pending: Vec<u8> = Vec::new();
     let mut out_buf: Vec<u8> = Vec::new();
     let mut err_buf: Vec<u8> = Vec::new();
 
@@ -1212,6 +1241,8 @@ async fn run_grep_inner(
                     &opts,
                     show_filename,
                     &mut state,
+                    &mut read_buf,
+                    &mut pending,
                     &mut out_buf,
                     &mut err_buf,
                     stdout_pipe,
@@ -1263,6 +1294,8 @@ async fn run_grep_inner(
                 &opts,
                 show_filename,
                 &mut state,
+                &mut read_buf,
+                &mut pending,
                 &mut out_buf,
                 &mut err_buf,
                 stdout_pipe,
@@ -1381,6 +1414,8 @@ async fn run_grep_inner(
                                     &opts,
                                     show_filename,
                                     &mut state,
+                                    &mut read_buf,
+                                    &mut pending,
                                     &mut out_buf,
                                     &mut err_buf,
                                     stdout_pipe,
@@ -1429,6 +1464,8 @@ async fn run_grep_inner(
                     &opts,
                     show_filename,
                     &mut state,
+                    &mut read_buf,
+                    &mut pending,
                     &mut out_buf,
                     &mut err_buf,
                     stdout_pipe,

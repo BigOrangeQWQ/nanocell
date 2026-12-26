@@ -254,6 +254,7 @@ pub(crate) struct MicroBatcher {
     buf: Vec<u8>,
     last_flush: Instant,
     tsfn: Arc<JsChunkTsfn>,
+    warm_capacity: bool,
 }
 
 impl MicroBatcher {
@@ -262,6 +263,7 @@ impl MicroBatcher {
             buf: Vec::new(),
             last_flush: Instant::now(),
             tsfn: Arc::new(tsfn),
+            warm_capacity: false,
         }
     }
 
@@ -277,17 +279,26 @@ impl MicroBatcher {
             self.last_flush = Instant::now();
             return;
         }
+        if self.buf.capacity() == 0 && self.warm_capacity {
+            self.buf.reserve(STREAM_BATCH_BYTES);
+        }
         self.buf.extend_from_slice(data);
-        if self.buf.len() >= STREAM_BATCH_BYTES
-            || self.last_flush.elapsed() >= Duration::from_millis(STREAM_BATCH_FLUSH_MS)
-        {
+        if self.buf.len() >= STREAM_BATCH_BYTES {
+            self.warm_capacity = true;
+            self.flush();
+        } else if self.last_flush.elapsed() >= Duration::from_millis(STREAM_BATCH_FLUSH_MS) {
             self.flush();
         }
     }
 
     fn flush(&mut self) {
         if !self.buf.is_empty() {
-            let batch = std::mem::take(&mut self.buf);
+            let next_buf = if self.warm_capacity {
+                Vec::with_capacity(STREAM_BATCH_BYTES)
+            } else {
+                Vec::new()
+            };
+            let batch = std::mem::replace(&mut self.buf, next_buf);
             let _ = self
                 .tsfn
                 .call(Buffer::from(batch), ThreadsafeFunctionCallMode::NonBlocking);
@@ -632,20 +643,19 @@ impl NativeEngine {
             stdout_batcher = out_b;
             stderr_batcher = err_b;
 
-            let audit_events = Arc::new(Mutex::new(Vec::<JsEngineAuditEvent>::new()));
-            let audit_tsfn_opt = o.on_audit;
-            if audit_tsfn_opt.is_some() {
+            if let Some(audit_tsfn) = o.on_audit {
+                let audit_events = Arc::new(Mutex::new(Vec::<JsEngineAuditEvent>::new()));
                 let events_cb = Arc::clone(&audit_events);
                 exec_opts.on_audit = Some(Arc::new(move |ev: EngineAuditEvent| {
                     if let Ok(mut guard) = events_cb.lock() {
                         guard.push(ev.into());
                     }
                 }));
+                pending_audit = Some((audit_tsfn, audit_events));
             }
             exec_opts.host_handler = make_host_handler(o.host_handler);
             ptc_handler_opt = make_ptc_handler(o.ptc_handler);
             ptc_tools_display_dir = o.ptc_tools_display_dir;
-            pending_audit = audit_tsfn_opt.map(|tsfn| (tsfn, audit_events));
         }
 
         let display_dir = normalize_display_tools_dir(ptc_tools_display_dir.as_deref());

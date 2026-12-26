@@ -14,7 +14,7 @@ use wasmtime::{Engine, Result};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-pub const ENGINE_CONFIG_TAG: &str = "wasmtime-51.0.1-p3-cow-epoch-size-nogc-v2";
+pub const ENGINE_CONFIG_TAG: &str = "wasmtime-52.0.1-p3-cow-epoch-size-nogc-v2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WasmStatFingerprint {

@@ -5,6 +5,7 @@ mod sqlite_vfs_bridge;
 pub mod time;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::ops::AddAssign;
 use std::sync::Arc;
 
@@ -206,17 +207,24 @@ impl VfsChunkReader {
         max_bytes: Option<usize>,
     ) -> Result<Self, VfsError> {
         let open_ino = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
-            let st = g.stat(full_path)?;
-            if st.file_type == FileType::Dir {
-                return Err(VfsError::new(VfsErrorCode::Eisdir, "Is a directory")
-                    .with_path(full_path));
-            }
-            let ino = if g.supports_inode() {
-                g.open_inode(full_path, true).ok()
+            if g.supports_inode() {
+                let (ino, st) = g.open_inode_with_stat(full_path, true, true, false)?;
+                if st.file_type == FileType::Dir {
+                    g.close_inode(ino);
+                    return Err(
+                        VfsError::new(VfsErrorCode::Eisdir, "Is a directory").with_path(full_path)
+                    );
+                }
+                Ok(Some(ino))
             } else {
-                None
-            };
-            Ok(ino)
+                let st = g.stat(full_path)?;
+                if st.file_type == FileType::Dir {
+                    return Err(
+                        VfsError::new(VfsErrorCode::Eisdir, "Is a directory").with_path(full_path)
+                    );
+                }
+                Ok(None)
+            }
         })?;
         Ok(Self {
             vfs: Arc::clone(&ctx.vfs),
@@ -419,26 +427,50 @@ async fn stream_lines_source(
             },
         };
         if n > 0 {
-            pending.extend_from_slice(&buf[..n]);
-        }
-        let mut consumed = 0usize;
-        while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
-            let nl_pos = scan_from + rel;
-            on_line(&pending[consumed..nl_pos], true, out);
-            consumed = nl_pos + 1;
-            scan_from = consumed;
-            if out.len() >= 32 * 1024 {
-                if !stdout.write_all_async(out.as_bytes()).await {
-                    out.clear();
-                    return StreamLinesOutcome::BrokenPipe;
+            let chunk = &buf[..n];
+            if pending.is_empty() {
+                // Zero-copy direct scan over `chunk`; only buffer a tiny trailing partial line.
+                let mut consumed = 0usize;
+                while let Some(rel) = memchr::memchr(b'\n', &chunk[consumed..]) {
+                    let nl_pos = consumed + rel;
+                    on_line(&chunk[consumed..nl_pos], true, out);
+                    consumed = nl_pos + 1;
+                    if out.len() >= 32 * 1024 {
+                        if !stdout.write_all_async(out.as_bytes()).await {
+                            out.clear();
+                            return StreamLinesOutcome::BrokenPipe;
+                        }
+                        out.clear();
+                    }
                 }
-                out.clear();
+                if consumed < chunk.len() {
+                    pending.extend_from_slice(&chunk[consumed..]);
+                    scan_from = pending.len();
+                } else {
+                    scan_from = 0;
+                }
+            } else {
+                pending.extend_from_slice(chunk);
+                let mut consumed = 0usize;
+                while let Some(rel) = memchr::memchr(b'\n', &pending[scan_from..]) {
+                    let nl_pos = scan_from + rel;
+                    on_line(&pending[consumed..nl_pos], true, out);
+                    consumed = nl_pos + 1;
+                    scan_from = consumed;
+                    if out.len() >= 32 * 1024 {
+                        if !stdout.write_all_async(out.as_bytes()).await {
+                            out.clear();
+                            return StreamLinesOutcome::BrokenPipe;
+                        }
+                        out.clear();
+                    }
+                }
+                if consumed > 0 {
+                    pending.drain(..consumed);
+                }
+                scan_from = pending.len();
             }
         }
-        if consumed > 0 {
-            pending.drain(..consumed);
-        }
-        scan_from = pending.len();
         if out.len() >= flush_threshold {
             if !stdout.write_all_async(out.as_bytes()).await {
                 out.clear();
@@ -559,34 +591,56 @@ fn format_gnu_file_type(st: &VfsStat) -> &'static str {
     }
 }
 
-fn format_stat(fmt: &str, name: &str, st: &VfsStat) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = fmt.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '%' && i + 1 < chars.len() {
-            i += 1;
-            match chars[i] {
+fn format_stat(fmt: &str, name: &str, st: &VfsStat, out: &mut String) {
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            let Some(spec) = chars.next() else {
+                out.push('%');
+                break;
+            };
+            match spec {
                 '%' => out.push('%'),
                 'n' => out.push_str(name),
-                's' => out.push_str(&st.size.to_string()),
-                'a' => out.push_str(&format!("{:o}", st.mode & 0o7777)),
+                's' => {
+                    let _ = write!(out, "{}", st.size);
+                }
+                'a' => {
+                    let _ = write!(out, "{:o}", st.mode & 0o7777);
+                }
                 'F' => out.push_str(format_gnu_file_type(st)),
-                'u' => out.push_str(&st.uid.to_string()),
-                'g' => out.push_str(&st.gid.to_string()),
-                'h' => out.push_str(&st.nlink.to_string()),
-                'i' => out.push_str(&st.ino.to_string()),
-                'X' => out.push_str(&(st.atime_ms / 1000).to_string()),
-                'Y' => out.push_str(&(st.mtime_ms / 1000).to_string()),
-                'Z' => out.push_str(&(st.ctime_ms / 1000).to_string()),
+                'u' => {
+                    let _ = write!(out, "{}", st.uid);
+                }
+                'g' => {
+                    let _ = write!(out, "{}", st.gid);
+                }
+                'h' => {
+                    let _ = write!(out, "{}", st.nlink);
+                }
+                'i' => {
+                    let _ = write!(out, "{}", st.ino);
+                }
+                'X' => {
+                    let _ = write!(out, "{}", st.atime_ms / 1000);
+                }
+                'Y' => {
+                    let _ = write!(out, "{}", st.mtime_ms / 1000);
+                }
+                'Z' => {
+                    let _ = write!(out, "{}", st.ctime_ms / 1000);
+                }
                 other => {
                     out.push('%');
                     out.push(other);
                 }
             }
-        } else if chars[i] == '\\' && i + 1 < chars.len() {
-            i += 1;
-            match chars[i] {
+        } else if ch == '\\' {
+            let Some(esc) = chars.next() else {
+                out.push('\\');
+                break;
+            };
+            match esc {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
                 '\\' => out.push('\\'),
@@ -596,11 +650,9 @@ fn format_stat(fmt: &str, name: &str, st: &VfsStat) -> String {
                 }
             }
         } else {
-            out.push(chars[i]);
+            out.push(ch);
         }
-        i += 1;
     }
-    out
 }
 
 async fn run_stat(
@@ -639,27 +691,26 @@ async fn run_stat(
     let mut out = String::new();
     for f in &files {
         let full = resolve_path(&ctx.cwd, f);
-        let st_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| {
-            if dereference {
-                g.stat(&full)
-            } else {
-                g.lstat(&full)
-            }
-        });
+        let st_res = if dereference {
+            crate::vfs_stat(&ctx.vfs, &full)
+        } else {
+            crate::vfs_lstat(&ctx.vfs, &full)
+        };
         match st_res {
             Ok(st) => {
                 if let Some(fmt) = &format {
-                    out.push_str(&format_stat(fmt, f, &st));
+                    format_stat(fmt, f, &st, &mut out);
                     if trailing_newline {
                         out.push('\n');
                     }
                 } else {
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "  File: {f}\n  Size: {}\t{}\nAccess: ({:04o})\n",
                         st.size,
                         format_gnu_file_type(&st),
                         st.mode & 0o7777
-                    ));
+                    );
                 }
             }
             Err(e) => {
@@ -936,12 +987,17 @@ fn format_nl_line(
         _ => !line.is_empty(),
     };
     if should_number {
-        let num_str = match format {
-            "ln" => format!("{:<width$}", *line_no, width = width),
-            "rz" => format!("{:0>width$}", *line_no, width = width),
-            _ => format!("{:>width$}", *line_no, width = width),
-        };
-        out.push_str(&num_str);
+        match format {
+            "ln" => {
+                let _ = write!(out, "{:<width$}", *line_no, width = width);
+            }
+            "rz" => {
+                let _ = write!(out, "{:0>width$}", *line_no, width = width);
+            }
+            _ => {
+                let _ = write!(out, "{:>width$}", *line_no, width = width);
+            }
+        }
         out.push_str(sep);
         out.push_str(line);
         out.push('\n');
@@ -1066,11 +1122,59 @@ impl StreamingWc {
         }
     }
 
+    fn push_ascii_fast(&mut self, bytes: &[u8]) {
+        self.counts.chars += bytes.len() as u64;
+        let mut lines = self.counts.lines;
+        let mut words = self.counts.words;
+        let mut max_len = self.counts.max_line_len;
+        let mut cur_len = self.cur_line_len;
+        let mut in_word = self.in_word;
+        for &b in bytes {
+            if b == b'\n' {
+                lines += 1;
+                if cur_len > max_len {
+                    max_len = cur_len;
+                }
+                cur_len = 0;
+                in_word = false;
+            } else if b == b' ' {
+                cur_len += 1;
+                in_word = false;
+            } else if b > b' ' && b < 0x7f {
+                cur_len += 1;
+                if !in_word {
+                    in_word = true;
+                    words += 1;
+                }
+            } else {
+                // Control characters (0x00..0x1f, 0x7f): `\t`, `\r`, `\x0b`, `\x0c`, etc.
+                if b == b'\t' {
+                    cur_len = (cur_len / 8 + 1) * 8;
+                    in_word = false;
+                } else if matches!(b, 0x0b | 0x0c | b'\r') {
+                    in_word = false;
+                } else if !in_word {
+                    in_word = true;
+                    words += 1;
+                }
+            }
+        }
+        self.counts.lines = lines;
+        self.counts.words = words;
+        self.counts.max_line_len = max_len;
+        self.cur_line_len = cur_len;
+        self.in_word = in_word;
+    }
+
     fn push_bytes(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
         self.counts.bytes += chunk.len() as u64;
+        if self.pending_len == 0 && chunk.is_ascii() {
+            self.push_ascii_fast(chunk);
+            return;
+        }
 
         let mut slice = chunk;
         if self.pending_len > 0 {
@@ -1215,20 +1319,25 @@ fn count_wc_vfs_file(ctx: &ChildRunContext, path: &str, mode: WcMode) -> Result<
     if matches!(mode, WcMode::BytesOnly) {
         let size = crate::lock_vfs(&ctx.vfs)
             .and_then(|mut g| {
-                let st = g.stat(&full)?;
-                if st.file_type == FileType::Dir {
-                    return Err(
-                        VfsError::new(VfsErrorCode::Eisdir, "Is a directory").with_path(&full)
-                    );
-                }
-                // Enforce PolicyVfs content-read permission without reading file contents.
                 if g.supports_inode() {
-                    let ino = g.open_inode_with_mode(&full, true, true, false)?;
+                    let (ino, st) = g.open_inode_with_stat(&full, true, true, false)?;
                     g.close_inode(ino);
+                    if st.file_type == FileType::Dir {
+                        return Err(
+                            VfsError::new(VfsErrorCode::Eisdir, "Is a directory").with_path(&full)
+                        );
+                    }
+                    Ok(st.size)
                 } else {
+                    let st = g.stat(&full)?;
+                    if st.file_type == FileType::Dir {
+                        return Err(
+                            VfsError::new(VfsErrorCode::Eisdir, "Is a directory").with_path(&full)
+                        );
+                    }
                     let _ = g.read_at(&full, 0, 0)?;
+                    Ok(st.size)
                 }
-                Ok(st.size)
             })
             .map_err(|e| BuiltinErr::msg(format!("{path}: {}", e.message)))?;
         return Ok(WcCounts {
@@ -1399,42 +1508,41 @@ async fn run_wc(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> B
         num_digits(total.bytes).max(1)
     };
 
-    let format_row = |c: &WcCounts, name: Option<&str>| -> String {
-        let mut vals = Vec::with_capacity(num_cols);
+    let write_row = |out: &mut String, c: &WcCounts, name: Option<&str>| {
+        let mut first = true;
+        let mut push_col = |val: u64| {
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            let _ = write!(out, "{val:>width$}");
+        };
         if show_lines {
-            vals.push(c.lines);
+            push_col(c.lines);
         }
         if show_words {
-            vals.push(c.words);
+            push_col(c.words);
         }
         if show_chars {
-            vals.push(c.chars);
+            push_col(c.chars);
         }
         if show_bytes {
-            vals.push(c.bytes);
+            push_col(c.bytes);
         }
         if show_max_len {
-            vals.push(c.max_line_len);
-        }
-        let mut line = String::new();
-        for (idx, v) in vals.iter().enumerate() {
-            if idx > 0 {
-                line.push(' ');
-            }
-            line.push_str(&format!("{:>width$}", v, width = width));
+            push_col(c.max_line_len);
         }
         if let Some(n) = name {
-            line.push(' ');
-            line.push_str(n);
+            out.push(' ');
+            out.push_str(n);
         }
-        line.push('\n');
-        line
+        out.push('\n');
     };
 
     let mut out = String::new();
     if total_mode != "only" {
         for (name, c) in &entries {
-            out.push_str(&format_row(c, name.as_deref()));
+            write_row(&mut out, c, name.as_deref());
         }
     }
     let show_total = match total_mode.as_str() {
@@ -1444,7 +1552,7 @@ async fn run_wc(ctx: &ChildRunContext, args: &[String], io: &BuiltinIo<'_>) -> B
     };
     if show_total {
         let label = (total_mode != "only").then_some("total");
-        out.push_str(&format_row(&total, label));
+        write_row(&mut out, &total, label);
     }
 
     if !out.is_empty() {
@@ -1681,7 +1789,7 @@ async fn run_readlink(
             Some(m) => canonicalize_vfs_path(ctx, f, m),
             None => {
                 let full = resolve_path(&ctx.cwd, f);
-                crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.readlink(&full))
+                crate::vfs_readlink(&ctx.vfs, &full)
             }
         };
         match res {
@@ -1836,5 +1944,34 @@ mod wc_streaming_tests {
         let bc = bad_wc.finish();
         assert_eq!(bc.bytes, 6);
         assert_eq!(bc.lines, 1);
+    }
+
+    #[test]
+    fn streaming_wc_ascii_fast_path_matches_char_path_for_all_ascii_bytes() {
+        // Exhaustively cover every ASCII byte 0x00..=0x7f including controls, tabs, CR, VT, FF, DEL.
+        let mut sample = Vec::with_capacity(512);
+        for b in 0u8..=0x7f {
+            sample.push(b);
+            if b % 13 == 0 {
+                sample.push(b'a');
+            }
+            if b % 17 == 0 {
+                sample.push(b'\n');
+            }
+        }
+        let mut fast = StreamingWc::default();
+        fast.push_bytes(&sample);
+        let fast_c = fast.finish();
+
+        let mut slow = StreamingWc::default();
+        slow.counts.bytes = sample.len() as u64;
+        slow.push_str(std::str::from_utf8(&sample).unwrap());
+        let slow_c = slow.finish();
+
+        assert_eq!(fast_c.lines, slow_c.lines);
+        assert_eq!(fast_c.words, slow_c.words);
+        assert_eq!(fast_c.chars, slow_c.chars);
+        assert_eq!(fast_c.bytes, slow_c.bytes);
+        assert_eq!(fast_c.max_line_len, slow_c.max_line_len);
     }
 }

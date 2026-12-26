@@ -2779,3 +2779,66 @@ fn borrowed_dto_serialization_matches_exact_json_schema() {
         })
     );
 }
+
+#[test]
+fn lock_free_callback_gate_concurrent_stress_drains_without_lost_wakeups() {
+    use crate::callback::CallbackGate;
+
+    for _round in 0..32 {
+        let gate = Arc::new(CallbackGate::new());
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered_any = Arc::new(std::sync::Barrier::new(5));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let g = Arc::clone(&gate);
+            let act = Arc::clone(&active);
+            let bar = Arc::clone(&entered_any);
+            workers.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut count = 0usize;
+                while let Some(_guard) = g.try_enter() {
+                    act.fetch_add(1, Ordering::AcqRel);
+                    count += 1;
+                    if count % 64 == 0 {
+                        std::thread::yield_now();
+                    }
+                    act.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        entered_any.wait();
+        std::thread::yield_now();
+        gate.deactivate_and_wait();
+        assert!(gate.is_closed());
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            0,
+            "active callback count must be 0 immediately after deactivate_and_wait returns"
+        );
+        assert!(gate.try_enter().is_none());
+        for w in workers {
+            w.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn single_pass_parse_json_raw_rejects_invalid_utf8_and_capabilities_schema_matches() {
+    unsafe {
+        let mut err = NanocellBuffer::empty();
+        let bad_utf8: &[u8] = b"{\"workDir\":\"/\xFF\"}";
+        let rt = nanocell_runtime_create(std::ptr::null(), 0, &mut err);
+        assert!(!rt.is_null());
+        let sess = nanocell_session_create(rt, bad_utf8.as_ptr(), bad_utf8.len(), &mut err);
+        assert!(sess.is_null(), "invalid UTF-8 JSON must be rejected");
+        let err_val = parse_buf_json(err);
+        assert_eq!(err_val["kind"], "invalid_arg");
+        nanocell_runtime_destroy(rt);
+
+        let caps = parse_buf_json(nanocell_ffi_capabilities_json());
+        assert_eq!(caps["abiVersion"], NANOCELL_FFI_ABI_VERSION);
+        assert_eq!(caps["ptc"], true);
+        assert_eq!(caps["binarySafePtc"], true);
+        assert!(caps["toolbox"]["defaultCommands"].is_array());
+    }
+}

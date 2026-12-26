@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use nanocell_core::{
@@ -20,10 +20,18 @@ use crate::runtime::NanocellCancelToken;
 use crate::session::NanocellSessionHandle;
 use crate::{NANOCELL_ERR_INVALID_ARG, NANOCELL_ERR_PANIC, NANOCELL_OK};
 
-/// Coordinates host callback lifetimes so `user_data` is never dereferenced after a handler
-/// is replaced, cleared, or its owning session/execution finishes.
+/// High-bit flag marking a [`CallbackGate`] closed; remaining bits track active in-flight calls.
+const CALLBACK_GATE_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+
+/// Lock-free reader-drain gate coordinating host callback lifetimes so `user_data` is never
+/// dereferenced after a handler is replaced, cleared, or its owning session/execution finishes.
+///
+/// Hot paths (`try_enter`, `CallbackEnterGuard::drop`, and idle `deactivate_and_wait`) use
+/// pure atomic operations with zero mutex contention; `wait_lock` + `cv` are touched only
+/// when teardown must block waiting for an in-flight callback to exit.
 pub(crate) struct CallbackGate {
-    state: Mutex<(bool, usize)>,
+    state: AtomicUsize,
+    wait_lock: Mutex<()>,
     cv: Condvar,
     cancelled: Arc<AtomicBool>,
 }
@@ -34,9 +42,15 @@ pub(crate) struct CallbackEnterGuard<'a> {
 
 impl Drop for CallbackEnterGuard<'_> {
     fn drop(&mut self) {
-        let mut guard = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.1 = guard.1.saturating_sub(1);
-        if guard.1 == 0 {
+        let prev = self.gate.state.fetch_sub(1, Ordering::AcqRel);
+        if prev == (CALLBACK_GATE_CLOSED_BIT | 1) {
+            // Last in-flight callback exiting after close was signaled: acquire `wait_lock`
+            // before notifying so `deactivate_and_wait` can never miss the wakeup.
+            let _guard = self
+                .gate
+                .wait_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.gate.cv.notify_all();
         }
     }
@@ -53,7 +67,8 @@ impl Drop for CancelOnDrop {
 impl CallbackGate {
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new((true, 0)),
+            state: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
             cv: Condvar::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -63,21 +78,41 @@ impl CallbackGate {
         Arc::clone(&self.cancelled)
     }
 
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & CALLBACK_GATE_CLOSED_BIT) != 0
+    }
+
+    #[inline]
     pub(crate) fn try_enter(&self) -> Option<CallbackEnterGuard<'_>> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.0 {
-            return None;
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & CALLBACK_GATE_CLOSED_BIT) != 0 {
+                return None;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(CallbackEnterGuard { gate: self }),
+                Err(next) => cur = next,
+            }
         }
-        guard.1 += 1;
-        Some(CallbackEnterGuard { gate: self })
     }
 
     /// Prevent future entries, signal cancellation, and block until in-flight calls return.
     pub(crate) fn deactivate_and_wait(&self) {
         self.cancelled.store(true, Ordering::Release);
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = false;
-        while guard.1 > 0 {
+        let prev = self
+            .state
+            .fetch_or(CALLBACK_GATE_CLOSED_BIT, Ordering::AcqRel);
+        if (prev & !CALLBACK_GATE_CLOSED_BIT) == 0 {
+            return;
+        }
+        let mut guard = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (self.state.load(Ordering::Acquire) & !CALLBACK_GATE_CLOSED_BIT) != 0 {
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -257,8 +292,8 @@ pub unsafe extern "C" fn nanocell_reply_set_json(
     // SAFETY: Caller guarantees `reply_sink` and `(json_ptr, json_len)` are valid for this call.
     unsafe {
         with_sink(reply_sink, |sink| {
-            sink.response = Some(match str_from_raw(json_ptr, json_len) {
-                Ok(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            sink.response = Some(match bytes_from_raw(json_ptr, json_len) {
+                Ok(raw) => match serde_json::from_slice::<serde_json::Value>(raw) {
                     Ok(val) => PtcToolResponse::ok_json(val),
                     Err(e) => PtcToolResponse::err(format!(
                         "invalid JSON returned by host tool callback: {e}"
@@ -440,8 +475,7 @@ pub unsafe extern "C" fn nanocell_session_set_audit_handler(
                     let Some(_guard) = gate_c.try_enter() else {
                         return;
                     };
-                    if let Ok(json) = serde_json::to_string(&ev) {
-                        let bytes = json.as_bytes();
+                    if let Ok(bytes) = serde_json::to_vec(&ev) {
                         cb(ud.as_ptr(), bytes.as_ptr(), bytes.len());
                     }
                 })
@@ -474,6 +508,11 @@ pub unsafe extern "C" fn nanocell_session_ptc_set_handler(
                 Arc::new(move |req: PtcToolRequest| {
                     let gate_c = Arc::clone(&gate_for_cb);
                     Box::pin(async move {
+                        if gate_c.is_closed() {
+                            return Some(PtcToolResponse::err(
+                                "host PTC callback cancelled during session teardown",
+                            ));
+                        }
                         let meta_json = match serialize_ptc_callback_meta(&req) {
                             Ok(s) => s,
                             Err(e) => {
@@ -543,7 +582,12 @@ pub unsafe extern "C" fn nanocell_session_staged_set_handler(
                 Arc::new(move |inv: StagedInvocation| {
                     let gate_c = Arc::clone(&gate_for_cb);
                     Box::pin(async move {
-                        let inv_json = match serde_json::to_string(&inv) {
+                        if gate_c.is_closed() {
+                            return PtcToolResponse::err(
+                                "host staged callback cancelled during session teardown",
+                            );
+                        }
+                        let inv_json = match serde_json::to_vec(&inv) {
                             Ok(s) => s,
                             Err(e) => {
                                 return PtcToolResponse::err(format!(
@@ -559,9 +603,14 @@ pub unsafe extern "C" fn nanocell_session_staged_set_handler(
                                 );
                             };
                             let mut sink = NanocellReplySink { response: None };
-                            let bytes = inv_json.as_bytes();
                             let tok = NanocellCancelToken { inner: cancel_token };
-                            cb(ud.as_ptr(), bytes.as_ptr(), bytes.len(), &tok, &mut sink);
+                            cb(
+                                ud.as_ptr(),
+                                inv_json.as_ptr(),
+                                inv_json.len(),
+                                &tok,
+                                &mut sink,
+                            );
                             sink.response.unwrap_or_else(|| {
                                 PtcToolResponse::err("staged tool callback returned no reply")
                             })
@@ -631,6 +680,14 @@ pub unsafe extern "C" fn nanocell_session_cli_set_handler(
                             let h: HostCommandHandler = Arc::new(move |req: HostCommandRequest| {
                                 let gate_c = Arc::clone(&gate_for_cb);
                                 Box::pin(async move {
+                                    if gate_c.is_closed() {
+                                        return Some(HostCommandResponse {
+                                            exit_code: 125,
+                                            stdout: Vec::new(),
+                                            stderr: b"host shell command cancelled during teardown\n"
+                                                .to_vec(),
+                                        });
+                                    }
                                     let req_json = match serialize_cli_callback_req(&req) {
                                         Ok(s) => s,
                                         Err(e) => {

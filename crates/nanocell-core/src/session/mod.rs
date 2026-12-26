@@ -42,7 +42,7 @@ use nanocell_vfs::{
 
 use self::os_bridge::{
     SessionOsManager, build_escalated_js_command, build_escalated_py_command,
-    build_os_shell_command, collect_os_extra_mounts, is_missing_in_os_sandbox,
+    build_os_shell_command, collect_os_extra_mounts_locked, is_missing_in_os_sandbox,
     strip_leading_os_directive, translate_os_cwd, with_posix_default_path,
 };
 
@@ -386,6 +386,7 @@ impl NanocellRuntime {
             register_shell_interpreters: config.register_shell_interpreters,
             network_policy: RwLock::new(initial_network_policy),
             os_manager,
+            os_extra_mounts_cache: Mutex::new(None),
             ptc_registry: Arc::new(PtcRegistry::with_limits(
                 max_concurrent_ptc,
                 max_ptc_binary_input_bytes,
@@ -467,6 +468,8 @@ pub struct NanocellSession {
     register_shell_interpreters: bool,
     network_policy: RwLock<Arc<NetworkPolicy>>,
     os_manager: Option<Arc<SessionOsManager>>,
+    /// Cached result of `collect_os_extra_mounts_locked`, keyed by `(mount_root_rev, mount_table_version)`.
+    os_extra_mounts_cache: Mutex<Option<(i64, u64, Vec<(String, String)>)>>,
     ptc_registry: Arc<PtcRegistry>,
     wit_ptc_registry: Arc<WitPtcRegistry>,
     staged_registry: Arc<StagedToolRegistry>,
@@ -639,19 +642,42 @@ impl NanocellSession {
     }
 
     fn collect_extra_os_mounts(&self) -> Vec<(String, String)> {
+        if self.work_dir == "/" {
+            return Vec::new();
+        }
         let mount_path = self
             .os_manager
             .as_ref()
             .map(|m| m.mount_path())
             .unwrap_or(self.work_dir.as_str());
-        collect_os_extra_mounts(
-            &self.mount_root,
-            &self.mounts.list(),
+        let Ok(mut root) = self.mount_root.lock() else {
+            return Vec::new();
+        };
+        let rev = root.get_rev().ok();
+        let mt_ver = root.mount_table_version();
+        if let Some(r) = rev
+            && let Ok(cache) = self.os_extra_mounts_cache.lock()
+            && let Some((cached_rev, cached_mt_ver, ref cached_mounts)) = *cache
+            && cached_rev == r
+            && cached_mt_ver == mt_ver
+        {
+            return cached_mounts.clone();
+        }
+        let mounts_list = self.mounts.list();
+        let computed = collect_os_extra_mounts_locked(
+            &mut root,
+            &mounts_list,
             &self.work_dir,
             mount_path,
             &self.home_dir,
             &self.ptc_tools_dir,
-        )
+        );
+        if let Some(r) = rev
+            && let Ok(mut cache) = self.os_extra_mounts_cache.lock()
+        {
+            *cache = Some((r, mt_ver, computed.clone()));
+        }
+        computed
     }
 
     /// Return current OS Sandbox availability, resolved backend/driver, boot state, and JIT telemetry.
@@ -2788,12 +2814,13 @@ struct OsExecContext {
     escalated_from: Option<String>,
 }
 
-/// RAII snapshot guard taken before Core Sandbox execution when automatic Core -> OS escalation
-/// is possible. Rolls back partial Core writes only when explicitly escalating; otherwise simply
-/// deletes the temporary snapshot on drop so normal Core mutations stay intact.
+/// RAII lazy snapshot guard armed before Core Sandbox execution when automatic Core -> OS
+/// escalation is possible. Individual tracked mounts are snapshotted lazily immediately before
+/// their first mutation (zero snapshot work on read-only Core commands); rolls back only
+/// mutated mounts when escalating, and disarms without rollback on normal Core completion.
 struct EscalationSnapshotGuard {
     mount_root: Arc<VfsRwLock<MountVfs>>,
-    snap_id: Option<String>,
+    lazy_id: Option<u64>,
 }
 
 impl EscalationSnapshotGuard {
@@ -2801,55 +2828,54 @@ impl EscalationSnapshotGuard {
         if !enabled {
             return Ok(Self {
                 mount_root: Arc::clone(mount_root),
-                snap_id: None,
+                lazy_id: None,
             });
         }
         let mut g = mount_root
             .lock()
             .map_err(|_| CoreError::runtime("mount table mutex poisoned"))?;
-        let snap = g.snapshot(Some("__nanocell_os_escalation"))?;
+        let id = g.arm_lazy_snapshot(Some("__nanocell_os_escalation"));
         Ok(Self {
             mount_root: Arc::clone(mount_root),
-            snap_id: Some(snap.id),
+            lazy_id: Some(id),
         })
     }
 
     fn rollback_keep(&self) {
-        let Some(id) = self.snap_id.as_deref() else {
+        let Some(id) = self.lazy_id else {
             return;
         };
         if let Ok(mut g) = self.mount_root.lock() {
-            let _ = g.rollback(id);
+            let _ = g.rollback_lazy_snapshot(id, false);
         }
     }
 
     fn delete(&mut self) {
-        let Some(id) = self.snap_id.take() else {
+        let Some(id) = self.lazy_id.take() else {
             return;
         };
         if let Ok(mut g) = self.mount_root.lock() {
-            let _ = g.delete_snapshot(&id);
+            g.disarm_lazy_snapshot(id);
         }
     }
 
     fn rollback_and_delete(&mut self) {
-        let Some(id) = self.snap_id.take() else {
+        let Some(id) = self.lazy_id.take() else {
             return;
         };
         if let Ok(mut g) = self.mount_root.lock() {
-            let _ = g.rollback(&id);
-            let _ = g.delete_snapshot(&id);
+            let _ = g.rollback_lazy_snapshot(id, true);
         }
     }
 }
 
 impl Drop for EscalationSnapshotGuard {
     fn drop(&mut self) {
-        let Some(id) = self.snap_id.take() else {
+        let Some(id) = self.lazy_id.take() else {
             return;
         };
         if let Ok(mut g) = self.mount_root.lock() {
-            let _ = g.delete_snapshot(&id);
+            g.disarm_lazy_snapshot(id);
         }
     }
 }

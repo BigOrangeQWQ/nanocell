@@ -8,7 +8,7 @@
 //! cancellation on timeout/abort).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use nanocell_engine::{
@@ -76,25 +76,42 @@ impl Default for ShellBridgeConfig {
 /// (e.g. on bash timeout, `AbortSignal`, or shell teardown).
 struct AbortOnDrop {
     script_abort: ScriptAbortHandle,
-    pump_handles: Vec<tokio::task::AbortHandle>,
+    stdout_streamer: Arc<LazyPipeStreamer>,
+    stderr_streamer: Arc<LazyPipeStreamer>,
 }
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.script_abort.abort();
-        for h in &self.pump_handles {
-            h.abort();
-        }
+        self.stdout_streamer.abort();
+        self.stderr_streamer.abort();
     }
 }
 
-fn strip_leading_shebang(source: &str) -> &str {
+/// Convert owned stdin bytes to a UTF-8 `String` without copying when already valid UTF-8.
+#[inline]
+fn bytes_into_utf8_lossy(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+/// Strip a leading `#!...` shebang line in-place without cloning when no shebang is present.
+#[inline]
+fn strip_leading_shebang_owned(mut source: String) -> String {
     if !source.starts_with("#!") {
         return source;
     }
     match source.find('\n') {
-        Some(nl) => &source[nl..],
-        None => "",
+        Some(nl) => {
+            source.drain(..nl);
+            source
+        }
+        None => {
+            source.clear();
+            source
+        }
     }
 }
 
@@ -113,21 +130,90 @@ fn remaining_timeout_ms(deadline: Option<Instant>) -> Result<Option<u64>, i32> {
     Ok(Some(rem_ms.saturating_add(5_000)))
 }
 
-fn spawn_pipe_streamer(pipe: BytePipe) -> (OutputChunkCallback, tokio::task::JoinHandle<()>) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let cb: OutputChunkCallback = Arc::new(move |chunk: &[u8]| {
-        if !chunk.is_empty() {
-            let _ = tx.send(chunk.to_vec());
-        }
-    });
-    let pump = tokio::spawn(async move {
-        while let Some(chunk) = rx.recv().await {
-            if !pipe.write_all_async(&chunk).await {
-                break;
+struct LazyStreamerState {
+    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    pump: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Hybrid synchronous/async `BytePipe` streamer: writes chunks directly into `BytePipe` with
+/// zero channel/task/buffer allocations on the common path, and lazily promotes to a FIFO
+/// async pump task only if the pipe hits high-water backpressure (`try_write_chunk == Ok(false)`).
+struct LazyPipeStreamer {
+    pipe: BytePipe,
+    state: Mutex<LazyStreamerState>,
+    tokio_handle: tokio::runtime::Handle,
+}
+
+impl LazyPipeStreamer {
+    fn new(pipe: BytePipe) -> Arc<Self> {
+        Arc::new(Self {
+            pipe,
+            state: Mutex::new(LazyStreamerState {
+                tx: None,
+                pump: None,
+            }),
+            tokio_handle: tokio::runtime::Handle::current(),
+        })
+    }
+
+    fn callback(self: &Arc<Self>) -> OutputChunkCallback {
+        let this = Arc::clone(self);
+        Arc::new(move |chunk: &[u8]| {
+            if chunk.is_empty() {
+                return;
             }
+            let mut guard = match this.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if let Some(ref tx) = guard.tx {
+                let _ = tx.send(chunk.to_vec());
+                return;
+            }
+            match this.pipe.try_write_chunk(chunk) {
+                Ok(true) | Err(_) => {}
+                Ok(false) => {
+                    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                    let _ = tx.send(chunk.to_vec());
+                    let pipe = this.pipe.clone();
+                    let pump = this.tokio_handle.spawn(async move {
+                        while let Some(buf) = rx.recv().await {
+                            if !pipe.write_all_async(&buf).await {
+                                break;
+                            }
+                        }
+                    });
+                    guard.tx = Some(tx);
+                    guard.pump = Some(pump);
+                }
+            }
+        })
+    }
+
+    async fn finish(&self) {
+        let pump = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            guard.tx = None;
+            guard.pump.take()
+        };
+        if let Some(jh) = pump {
+            let _ = jh.await;
         }
-    });
-    (cb, pump)
+    }
+
+    fn abort(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.tx = None;
+        if let Some(jh) = guard.pump.take() {
+            jh.abort();
+        }
+    }
 }
 
 /// Extended policy, handler, and catalog propagation options alongside [`ShellBridgeConfig`].
@@ -154,6 +240,28 @@ impl Default for ShellBridgeExtra {
     }
 }
 
+fn create_monty_handler_shared(
+    cfg: Arc<ShellBridgeConfig>,
+    extra: Arc<ShellBridgeExtra>,
+) -> NativeCommandHandler {
+    Arc::new(move |inv: NativeCommandInvocation| {
+        let cfg = Arc::clone(&cfg);
+        let extra = Arc::clone(&extra);
+        Box::pin(async move { run_monty_command(inv, &cfg, &extra).await })
+    })
+}
+
+fn create_quickjs_handler_shared(
+    cfg: Arc<ShellBridgeConfig>,
+    extra: Arc<ShellBridgeExtra>,
+) -> NativeCommandHandler {
+    Arc::new(move |inv: NativeCommandInvocation| {
+        let cfg = Arc::clone(&cfg);
+        let extra = Arc::clone(&extra);
+        Box::pin(async move { run_quickjs_command(inv, &cfg, &extra).await })
+    })
+}
+
 /// Create a `NativeCommandHandler` executing `python3` / `python` directly on in-process Monty.
 pub fn create_monty_native_command(cfg: ShellBridgeConfig) -> NativeCommandHandler {
     create_monty_native_command_with_extra(cfg, ShellBridgeExtra::default())
@@ -164,13 +272,7 @@ pub fn create_monty_native_command_with_extra(
     cfg: ShellBridgeConfig,
     extra: ShellBridgeExtra,
 ) -> NativeCommandHandler {
-    let cfg = Arc::new(cfg);
-    let extra = Arc::new(extra);
-    Arc::new(move |inv: NativeCommandInvocation| {
-        let cfg = Arc::clone(&cfg);
-        let extra = Arc::clone(&extra);
-        Box::pin(async move { run_monty_command(inv, &cfg, &extra).await })
-    })
+    create_monty_handler_shared(Arc::new(cfg), Arc::new(extra))
 }
 
 /// Create a `NativeCommandHandler` executing `node` / `qjs` / `js` / `ts` / `tsx` directly on QuickJS.
@@ -183,13 +285,7 @@ pub fn create_quickjs_native_command_with_extra(
     cfg: ShellBridgeConfig,
     extra: ShellBridgeExtra,
 ) -> NativeCommandHandler {
-    let cfg = Arc::new(cfg);
-    let extra = Arc::new(extra);
-    Arc::new(move |inv: NativeCommandInvocation| {
-        let cfg = Arc::clone(&cfg);
-        let extra = Arc::clone(&extra);
-        Box::pin(async move { run_quickjs_command(inv, &cfg, &extra).await })
-    })
+    create_quickjs_handler_shared(Arc::new(cfg), Arc::new(extra))
 }
 
 /// Register Monty (`python3`, `python`) and QuickJS (`node`, `qjs`, `js`, `ts`, `tsx`)
@@ -200,21 +296,77 @@ pub fn register_shell_interpreters(
     enable_python: bool,
     enable_js: bool,
 ) {
-    let extra = ShellBridgeExtra {
+    if !enable_python && !enable_js {
+        return;
+    }
+    let cfg = Arc::new(cfg);
+    let extra = Arc::new(ShellBridgeExtra {
         enable_python,
         enable_js,
         ..ShellBridgeExtra::default()
-    };
+    });
     if enable_python {
-        let py_handler = create_monty_native_command_with_extra(cfg.clone(), extra.clone());
+        let py_handler = create_monty_handler_shared(Arc::clone(&cfg), Arc::clone(&extra));
         for &cmd in PYTHON_BRIDGE_COMMANDS {
             registry.register_native_command(cmd, "nanocell-monty", Arc::clone(&py_handler));
         }
     }
     if enable_js {
-        let js_handler = create_quickjs_native_command_with_extra(cfg, extra);
+        let js_handler = create_quickjs_handler_shared(cfg, extra);
         for &cmd in QUICKJS_BRIDGE_COMMANDS {
             registry.register_native_command(cmd, "nanocell-quickjs", Arc::clone(&js_handler));
+        }
+    }
+}
+
+/// Insert per-execution embedded interpreter overrides directly into `target` without cloning
+/// `ShellBridgeConfig`/`ShellBridgeExtra` or allocating an intermediate `HashMap`.
+///
+/// Explicit caller entries already present in `target` always take precedence.
+pub(crate) fn insert_shell_interpreter_overrides_with_extra(
+    target: &mut HashMap<String, Option<NativeCommandHandler>>,
+    cfg: ShellBridgeConfig,
+    extra: ShellBridgeExtra,
+) {
+    if !extra.register_shell_interpreters {
+        return;
+    }
+    let need_py =
+        extra.enable_python && PYTHON_BRIDGE_COMMANDS.iter().any(|&cmd| !target.contains_key(cmd));
+    let need_js =
+        extra.enable_js && QUICKJS_BRIDGE_COMMANDS.iter().any(|&cmd| !target.contains_key(cmd));
+    if !need_py && !need_js {
+        return;
+    }
+
+    let reserve_len = (if need_py {
+        PYTHON_BRIDGE_COMMANDS.len()
+    } else {
+        0
+    }) + (if need_js {
+        QUICKJS_BRIDGE_COMMANDS.len()
+    } else {
+        0
+    });
+    target.reserve(reserve_len);
+
+    let cfg = Arc::new(cfg);
+    let extra = Arc::new(extra);
+
+    if need_py {
+        let py_handler = create_monty_handler_shared(Arc::clone(&cfg), Arc::clone(&extra));
+        for &cmd in PYTHON_BRIDGE_COMMANDS {
+            if !target.contains_key(cmd) {
+                target.insert(cmd.to_string(), Some(Arc::clone(&py_handler)));
+            }
+        }
+    }
+    if need_js {
+        let js_handler = create_quickjs_handler_shared(cfg, extra);
+        for &cmd in QUICKJS_BRIDGE_COMMANDS {
+            if !target.contains_key(cmd) {
+                target.insert(cmd.to_string(), Some(Arc::clone(&js_handler)));
+            }
         }
     }
 }
@@ -242,18 +394,7 @@ pub fn build_shell_interpreter_overrides_with_extra(
     extra: ShellBridgeExtra,
 ) -> HashMap<String, Option<NativeCommandHandler>> {
     let mut map = HashMap::new();
-    if extra.register_shell_interpreters && extra.enable_python {
-        let py_handler = create_monty_native_command_with_extra(cfg.clone(), extra.clone());
-        for &cmd in PYTHON_BRIDGE_COMMANDS {
-            map.insert(cmd.to_string(), Some(Arc::clone(&py_handler)));
-        }
-    }
-    if extra.register_shell_interpreters && extra.enable_js {
-        let js_handler = create_quickjs_native_command_with_extra(cfg, extra);
-        for &cmd in QUICKJS_BRIDGE_COMMANDS {
-            map.insert(cmd.to_string(), Some(Arc::clone(&js_handler)));
-        }
-    }
+    insert_shell_interpreter_overrides_with_extra(&mut map, cfg, extra);
     map
 }
 
@@ -267,7 +408,7 @@ async fn run_monty_command(
     let cwd = if inv.ctx.cwd.is_empty() {
         "/".to_string()
     } else {
-        inv.ctx.cwd.clone()
+        inv.ctx.cwd
     };
 
     let mut inline_code: Option<String> = None;
@@ -381,7 +522,7 @@ async fn run_monty_command(
     }
 
     let stdin_bytes = inv.stdin.drain_all_async().await;
-    let stdin_text = String::from_utf8_lossy(&stdin_bytes).into_owned();
+    let stdin_text = bytes_into_utf8_lossy(stdin_bytes);
 
     let (source, script_name, argv, guest_stdin) = if let Some(code) = inline_code {
         let mut av = Vec::with_capacity(1 + script_args.len());
@@ -439,12 +580,15 @@ async fn run_monty_command(
         Err(code) => return code,
     };
 
-    let (stdout_cb, stdout_pump) = spawn_pipe_streamer(inv.stdout.clone());
-    let (stderr_cb, stderr_pump) = spawn_pipe_streamer(inv.stderr.clone());
+    let stdout_streamer = LazyPipeStreamer::new(inv.stdout.clone());
+    let stderr_streamer = LazyPipeStreamer::new(inv.stderr.clone());
+    let stdout_cb = stdout_streamer.callback();
+    let stderr_cb = stderr_streamer.callback();
     let script_abort = ScriptAbortHandle::new();
-    let mut guard = AbortOnDrop {
+    let _guard = AbortOnDrop {
         script_abort: script_abort.clone(),
-        pump_handles: vec![stdout_pump.abort_handle(), stderr_pump.abort_handle()],
+        stdout_streamer: Arc::clone(&stdout_streamer),
+        stderr_streamer: Arc::clone(&stderr_streamer),
     };
 
     let env_map: BTreeMap<String, String> = inv.ctx.env.into_iter().collect();
@@ -520,9 +664,8 @@ async fn run_monty_command(
     .await;
 
     // Wait for all streamed chunks to flush into the pipes before returning exit code.
-    let _ = stdout_pump.await;
-    let _ = stderr_pump.await;
-    guard.pump_handles.clear();
+    stdout_streamer.finish().await;
+    stderr_streamer.finish().await;
 
     match res {
         Ok(r) => {
@@ -554,7 +697,7 @@ async fn run_quickjs_command(
     let cwd = if inv.ctx.cwd.is_empty() {
         "/".to_string()
     } else {
-        inv.ctx.cwd.clone()
+        inv.ctx.cwd
     };
 
     let mut eval_code: Option<String> = None;
@@ -649,7 +792,7 @@ async fn run_quickjs_command(
     }
 
     let stdin_bytes = inv.stdin.drain_all_async().await;
-    let stdin_text = String::from_utf8_lossy(&stdin_bytes).into_owned();
+    let stdin_text = bytes_into_utf8_lossy(stdin_bytes);
 
     let (source, filename, argv, guest_stdin) = if let Some(code) = eval_code {
         let src = if print_expr {
@@ -683,7 +826,7 @@ async fn run_quickjs_command(
         };
         match read_res {
             Ok(raw) => {
-                let src = strip_leading_shebang(&raw).to_string();
+                let src = strip_leading_shebang_owned(raw);
                 let mut av = Vec::with_capacity(2 + script_args.len());
                 av.push(prog.clone());
                 av.push(sp.clone());
@@ -701,7 +844,7 @@ async fn run_quickjs_command(
             }
         }
     } else if !stdin_text.is_empty() {
-        let src = strip_leading_shebang(&stdin_text).to_string();
+        let src = strip_leading_shebang_owned(stdin_text);
         let mut av = Vec::with_capacity(1 + script_args.len());
         av.push(prog.clone());
         av.extend(script_args);
@@ -726,12 +869,15 @@ async fn run_quickjs_command(
         "ts"
     };
 
-    let (stdout_cb, stdout_pump) = spawn_pipe_streamer(inv.stdout.clone());
-    let (stderr_cb, stderr_pump) = spawn_pipe_streamer(inv.stderr.clone());
+    let stdout_streamer = LazyPipeStreamer::new(inv.stdout.clone());
+    let stderr_streamer = LazyPipeStreamer::new(inv.stderr.clone());
+    let stdout_cb = stdout_streamer.callback();
+    let stderr_cb = stderr_streamer.callback();
     let script_abort = ScriptAbortHandle::new();
-    let mut guard = AbortOnDrop {
+    let _guard = AbortOnDrop {
         script_abort: script_abort.clone(),
-        pump_handles: vec![stdout_pump.abort_handle(), stderr_pump.abort_handle()],
+        stdout_streamer: Arc::clone(&stdout_streamer),
+        stderr_streamer: Arc::clone(&stderr_streamer),
     };
 
     let env_map: BTreeMap<String, String> = inv.ctx.env.into_iter().collect();
@@ -782,9 +928,8 @@ async fn run_quickjs_command(
     )
     .await;
 
-    let _ = stdout_pump.await;
-    let _ = stderr_pump.await;
-    guard.pump_handles.clear();
+    stdout_streamer.finish().await;
+    stderr_streamer.finish().await;
 
     match res {
         Ok(r) => {
@@ -803,5 +948,75 @@ async fn run_quickjs_command(
                 .await;
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lazy_pipe_streamer_handles_fast_path_and_backpressure_fifo() {
+        // Fast path: fits inside BytePipe high-water mark (zero async pump spawned)
+        let pipe = BytePipe::new(None);
+        let streamer = LazyPipeStreamer::new(pipe.clone());
+        let cb = streamer.callback();
+        cb(b"hello ");
+        cb(b"world");
+        drop(cb);
+        streamer.finish().await;
+        pipe.close_write();
+        assert_eq!(pipe.drain_all_async().await, b"hello world");
+
+        // Backpressure path: exceed high-water (1024 B) so it promotes to async FIFO pump
+        let small_pipe = BytePipe::with_capacity(1024, None);
+        let reader_pipe = small_pipe.clone();
+        let reader = tokio::spawn(async move { reader_pipe.drain_all_async().await });
+
+        let streamer = LazyPipeStreamer::new(small_pipe.clone());
+        let cb = streamer.callback();
+        let mut expected = Vec::new();
+        for i in 0u32..40 {
+            let chunk = format!("line-{i:04}-{}\n", "x".repeat(120));
+            expected.extend_from_slice(chunk.as_bytes());
+            cb(chunk.as_bytes());
+        }
+        drop(cb);
+        streamer.finish().await;
+        small_pipe.close_write();
+        let got = reader.await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn strip_shebang_owned_and_insert_overrides_preserve_caller_precedence() {
+        assert_eq!(
+            strip_leading_shebang_owned("#!/usr/bin/env node\nconsole.log(1)".to_string()),
+            "\nconsole.log(1)"
+        );
+        assert_eq!(
+            strip_leading_shebang_owned("#!/usr/bin/env node".to_string()),
+            ""
+        );
+        assert_eq!(
+            strip_leading_shebang_owned("console.log(1)".to_string()),
+            "console.log(1)"
+        );
+
+        let mut map = HashMap::new();
+        map.insert("python3".to_string(), None);
+        insert_shell_interpreter_overrides_with_extra(
+            &mut map,
+            ShellBridgeConfig::default(),
+            ShellBridgeExtra::default(),
+        );
+        // Caller's `None` mask for `python3` must be preserved while other bridges are populated.
+        assert!(map.get("python3").unwrap().is_none());
+        assert!(map.get("python").unwrap().is_some());
+        assert!(map.get("node").unwrap().is_some());
+        assert_eq!(
+            map.len(),
+            PYTHON_BRIDGE_COMMANDS.len() + QUICKJS_BRIDGE_COMMANDS.len()
+        );
     }
 }

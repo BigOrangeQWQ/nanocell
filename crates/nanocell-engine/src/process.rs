@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -173,12 +173,14 @@ impl Drop for ChildPipeClose {
     }
 }
 
+const EXIT_CODE_RUNNING: i64 = i64::MIN;
+
 pub struct HostChild {
     stdin: Option<BytePipe>,
     stdout: Option<BytePipe>,
     stderr: Option<BytePipe>,
     extra_fds: BTreeMap<u32, (BytePipe, FdMode)>,
-    exit_code: Arc<Mutex<Option<i32>>>,
+    exit_code: Arc<AtomicI64>,
     task: JoinHandle<()>,
 }
 
@@ -309,8 +311,13 @@ pub(crate) fn parse_shebang_line(line: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn resolve_physical_cwd(vfs: &SharedVfs, raw_cwd: &str) -> String {
-    let base = if raw_cwd.is_empty() { "/" } else { raw_cwd };
-    let norm = normalize_path(base).unwrap_or_else(|_| "/".to_string());
+    if raw_cwd.is_empty() || raw_cwd == "/" {
+        return "/".to_string();
+    }
+    let norm = normalize_path(raw_cwd).unwrap_or_else(|_| "/".to_string());
+    if norm == "/" {
+        return norm;
+    }
     vfs.lock()
         .ok()
         .and_then(|mut g| g.realpath(&norm).ok())
@@ -338,12 +345,13 @@ fn resolve_shebang_path(
     if full == "/usr/bin" || full.starts_with("/usr/bin/") {
         return None;
     }
-    let mut guard = vfs.lock().ok()?;
-    let stat = guard.stat(&full).ok()?;
+    let stat = crate::vfs_stat(vfs, &full).ok()?;
     if stat.file_type != FileType::File || stat.mode & 0o111 == 0 {
         return None;
     }
-    let bytes = guard.read_at(&full, 0, 256).ok()?;
+    let mut head_buf = [0u8; 256];
+    let n = crate::vfs_read_at_into(vfs, &full, 0, &mut head_buf).ok()?;
+    let bytes = &head_buf[..n];
     if bytes.len() < 2 || &bytes[..2] != b"#!" {
         return None;
     }
@@ -431,9 +439,14 @@ pub(crate) fn build_effective_bash_script(
     pos_args: &[String],
     body: &str,
 ) -> String {
-    let mut script = String::new();
+    if cwd == "/" && prelude_lines.is_empty() && pos_args.is_empty() {
+        return body.to_string();
+    }
+    let mut script = String::with_capacity(body.len() + cwd.len() + 32);
     if cwd != "/" {
-        script.push_str(&format!("cd {} || exit $?\n", shell_single_quote(cwd)));
+        script.push_str("cd ");
+        script.push_str(&shell_single_quote(cwd));
+        script.push_str(" || exit $?\n");
     }
     for line in prelude_lines {
         script.push_str(line);
@@ -477,13 +490,15 @@ pub(crate) fn build_brush_store(
     engine: &Engine,
     params: BrushStoreParams,
 ) -> (Store<BrushState>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    // `brush.wasm` always uses `single_root_preopen(true)`, so `NanocellFsState.env` is unused.
+    let _ = params.env;
     let fs_state = NanocellFsState::new(
         params.vfs,
         params.devices,
         params.dev_io,
         params.device_policy,
         "/".to_string(),
-        params.env,
+        Vec::new(),
         params.max_open_handles,
     )
     .with_single_root_preopen(true);
@@ -557,14 +572,16 @@ impl ProcessDispatcher {
         }
     }
 
-    fn resolve(&self, cmd_name: &str) -> Option<BinarySpec> {
+    fn resolve(&self, cmd_name: &str) -> Option<Arc<BinarySpec>> {
         if let Some(override_spec) = self.native_commands.get(cmd_name) {
-            return override_spec.as_ref().map(|handler| BinarySpec::NativeCommand {
-                handler: Arc::clone(handler),
-                name: cmd_name.to_string(),
+            return override_spec.as_ref().map(|handler| {
+                Arc::new(BinarySpec::NativeCommand {
+                    handler: Arc::clone(handler),
+                    name: cmd_name.to_string(),
+                })
             });
         }
-        self.registry.get(cmd_name)
+        self.registry.get_arc(cmd_name)
     }
 
     async fn run_host_fallback(
@@ -641,9 +658,7 @@ impl ProcessDispatcher {
                 } else {
                     join_path(&[&ctx.cwd, cmd]).unwrap_or_else(|_| cmd.clone())
                 };
-                let ok = crate::lock_vfs(&ctx.vfs)
-                    .and_then(|mut g| g.stat(&full))
-                    .is_ok_and(|st| {
+                let ok = crate::vfs_stat(&ctx.vfs, &full).is_ok_and(|st| {
                     st.file_type == FileType::File
                         && (st.mode & 0o111 != 0
                             || full.starts_with("/usr/bin/")
@@ -666,9 +681,7 @@ impl ProcessDispatcher {
                     };
                     let cand_vfs =
                         join_path(&[&dir_vfs, cmd]).unwrap_or_else(|_| format!("{dir_vfs}/{cmd}"));
-                    let ok = crate::lock_vfs(&ctx.vfs)
-                        .and_then(|mut g| g.stat(&cand_vfs))
-                        .is_ok_and(|st| {
+                    let ok = crate::vfs_stat(&ctx.vfs, &cand_vfs).is_ok_and(|st| {
                         st.file_type == FileType::File
                             && (st.mode & 0o111 != 0
                                 || cand_vfs.starts_with("/usr/bin/")
@@ -929,7 +942,7 @@ impl ProcessDispatcher {
             } else {
                 join_path(&[&ctx.cwd, script_path]).unwrap_or_else(|_| script_path.clone())
             };
-            let read_res = crate::lock_vfs(&ctx.vfs).and_then(|mut g| g.read_file(&full));
+            let read_res = crate::vfs_read_file(&ctx.vfs, &full);
             let bytes = match read_res {
                 Ok(b) => b,
                 Err(e) => {
@@ -981,7 +994,7 @@ impl ProcessDispatcher {
                 devices: Arc::clone(&ctx.devices),
                 dev_io,
                 device_policy: ctx.device_policy.clone(),
-                env: ctx.env.clone(),
+                env: Vec::new(),
                 max_open_handles: ctx.max_open_handles,
                 registry: Arc::clone(&self.registry),
                 brush_pre: Arc::clone(&self.brush_pre),
@@ -1018,7 +1031,7 @@ impl ProcessDispatcher {
     /// guaranteeing identical WASI/native/builtin command semantics across all entry points.
     fn dispatch<'a>(
         &'a self,
-        spec: BinarySpec,
+        spec: Arc<BinarySpec>,
         ctx: ChildRunContext,
         cmd_name: &'a str,
         args: &'a [String],
@@ -1026,7 +1039,7 @@ impl ProcessDispatcher {
         err_prefix: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send + 'a>> {
         Box::pin(async move {
-            match spec {
+            match spec.as_ref() {
                 BinarySpec::Direct {
                     pre,
                     argv_prefix,
@@ -1034,7 +1047,7 @@ impl ProcessDispatcher {
                 } => match pre.resolve().await {
                     Ok(resolved) => {
                         let mut full_args = Vec::with_capacity(argv_prefix.len() + args.len());
-                        full_args.extend(argv_prefix);
+                        full_args.extend(argv_prefix.iter().cloned());
                         full_args.extend(args.iter().cloned());
                         run_child_component(
                             &resolved,
@@ -1123,7 +1136,7 @@ impl ProcessDispatcher {
                 BinarySpec::ShellBuiltin => self.run_shell_builtin(&ctx, cmd_name, args, io).await,
                 BinarySpec::NativeBuiltin(kind) => {
                     run_native_builtin(
-                        kind,
+                        *kind,
                         &ctx,
                         args,
                         io.stdin,
@@ -2074,7 +2087,10 @@ impl process::Host for BrushState {
         let dispatcher = ProcessDispatcher::from_brush_state(self);
         let mut cmd_name = resolve_command_name(&req).to_string();
         let mut resolved_cwd: Option<String> = None;
-        if req.argv0.contains('/') || req.program.contains('/') {
+        let needs_shebang_check = |raw: &str| {
+            !raw.is_empty() && raw.contains('/') && !raw.starts_with("/usr/bin/")
+        };
+        if needs_shebang_check(&req.argv0) || needs_shebang_check(&req.program) {
             let cwd = resolve_physical_cwd(&self.fs.vfs, &req.cwd);
             if let Some((interpreter, args)) = resolve_shebang_program(&self.fs.vfs, &cwd, &req) {
                 cmd_name = interpreter;
@@ -2157,10 +2173,12 @@ impl process::Host for BrushState {
             extra_fds_child.insert(fd, (pipe, child_writable));
         }
 
-        let exit_code = Arc::new(Mutex::new(None));
+        let exit_code = Arc::new(AtomicI64::new(EXIT_CODE_RUNNING));
         let exit_code_task = Arc::clone(&exit_code);
         let notifier = self.notifier.clone();
         let cwd = resolved_cwd.unwrap_or_else(|| resolve_physical_cwd(&self.fs.vfs, &req.cwd));
+        let req_args = req.args;
+        let req_env = req.env;
 
         let task = if let Some(spec) = binary_spec {
             let child_devices: Arc<VirtualDeviceRegistry> = if extra_fds_child.is_empty() {
@@ -2175,7 +2193,7 @@ impl process::Host for BrushState {
                 devices: child_devices,
                 device_policy: self.fs.device_policy.clone(),
                 cwd,
-                env: req.env.clone(),
+                env: req_env,
                 max_open_handles: self.fs.max_open_handles,
                 max_output_bytes: self.max_output_bytes,
                 memory_limit_bytes: self.memory_limit_bytes,
@@ -2185,7 +2203,6 @@ impl process::Host for BrushState {
                 network_policy: Arc::clone(&self.network_policy),
                 network_blocks: Arc::clone(&self.network_blocks),
             };
-            let req_args = req.args.clone();
             let io = SpawnIo {
                 stdin: stdin_for_task,
                 stdout: stdout_for_task.clone(),
@@ -2205,14 +2222,11 @@ impl process::Host for BrushState {
                     code
                 };
                 drop(close_guards);
-                *crate::lock_or_recover(&exit_code_task) = Some(code);
+                exit_code_task.store(code as i64, Ordering::Release);
                 notifier.bump();
             })
         } else {
             // Fallback to host command bus callback (e.g. JS `node`, `qjs`, custom tools)
-            let req_args = req.args.clone();
-            let req_env = req.env.clone();
-
             tokio::spawn(async move {
                 let stdin_bytes = stdin_for_task.drain_all_async().await;
                 let host_req = HostCommandRequest {
@@ -2231,7 +2245,7 @@ impl process::Host for BrushState {
                     )
                     .await;
                 drop(close_guards);
-                *crate::lock_or_recover(&exit_code_task) = Some(code);
+                exit_code_task.store(code as i64, Ordering::Release);
                 notifier.bump();
             })
         };
@@ -2309,7 +2323,19 @@ impl process::Host for BrushState {
 
 impl<U> process::HostWithStore<U> for ProcessData {
     async fn wait_progress(store: &Accessor<U, Self>, since_seq: u64) -> wasmtime::Result<u64> {
-        let mut rx = store.with(|mut view| view.get().progress_rx.clone());
+        let fast = store.with(|mut view| {
+            let state = view.get();
+            let cur = state.notifier.seq();
+            if cur > since_seq {
+                Ok(cur)
+            } else {
+                Err(state.progress_rx.clone())
+            }
+        });
+        let mut rx = match fast {
+            Ok(cur) => return Ok(cur),
+            Err(rx) => rx,
+        };
         // Bound the suspension so single-threaded guest local tasks inside `brush.wasm`
         // (e.g. `echo`/`printf`/subshells waiting to close a pipe FD) can never deadlock
         // permanently if host child pollers enter `wait_progress` before the local task runs.
@@ -2409,8 +2435,8 @@ impl process::HostChild for BrushState {
 
     fn try_wait(&mut self, self_: Resource<HostChild>) -> wasmtime::Result<Option<i32>> {
         let child = self.table.get(&self_)?;
-        let code = *crate::lock_or_recover(&child.exit_code);
-        Ok(code)
+        let raw = child.exit_code.load(Ordering::Acquire);
+        Ok((raw != EXIT_CODE_RUNNING).then_some(raw as i32))
     }
 
     fn drop(&mut self, rep: Resource<HostChild>) -> wasmtime::Result<()> {

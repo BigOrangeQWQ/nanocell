@@ -5,7 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::future::poll_fn;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
 
 use nanocell_engine::{HttpErrorKind, OutputChunkCallback, SharedVfs, align_utf8_boundary};
@@ -23,6 +23,9 @@ thread_local! {
 }
 
 static MONTY_ALLOCATOR_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Process-wide count of threads currently inside a [`MontyAllocGuard`].
+/// Allows non-Monty allocations to bypass dynamic TLS lookups with a single relaxed load.
+static ACTIVE_MONTY_TRACKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns `true` if [`MontyTrackingAllocator`] is active as the process global allocator.
 pub fn is_monty_allocator_installed() -> bool {
@@ -86,7 +89,10 @@ unsafe impl GlobalAlloc for MontyTrackingAllocator {
         }
         // SAFETY: Forwarded directly to the system allocator with caller-verified layout.
         let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() && TRACK_MONTY_ALLOC.with(Cell::get) {
+        if !ptr.is_null()
+            && ACTIVE_MONTY_TRACKERS.load(Ordering::Relaxed) != 0
+            && TRACK_MONTY_ALLOC.with(Cell::get)
+        {
             let sz = layout.size();
             monty_types::LIVE_MEMORY.fetch_add(sz, Ordering::Relaxed);
             THREAD_MONTY_BYTES.with(|c| c.set(c.get().saturating_add(sz)));
@@ -96,7 +102,7 @@ unsafe impl GlobalAlloc for MontyTrackingAllocator {
 
     #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if TRACK_MONTY_ALLOC.with(Cell::get) {
+        if ACTIVE_MONTY_TRACKERS.load(Ordering::Relaxed) != 0 && TRACK_MONTY_ALLOC.with(Cell::get) {
             let sz = layout.size();
             saturating_sub_live(sz);
             THREAD_MONTY_BYTES.with(|c| c.set(c.get().saturating_sub(sz)));
@@ -109,7 +115,10 @@ unsafe impl GlobalAlloc for MontyTrackingAllocator {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: Forwarded directly to the system allocator with caller-verified layout.
         let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() && TRACK_MONTY_ALLOC.with(Cell::get) {
+        if !ptr.is_null()
+            && ACTIVE_MONTY_TRACKERS.load(Ordering::Relaxed) != 0
+            && TRACK_MONTY_ALLOC.with(Cell::get)
+        {
             let sz = layout.size();
             monty_types::LIVE_MEMORY.fetch_add(sz, Ordering::Relaxed);
             THREAD_MONTY_BYTES.with(|c| c.set(c.get().saturating_add(sz)));
@@ -121,7 +130,10 @@ unsafe impl GlobalAlloc for MontyTrackingAllocator {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: Forwarded directly to the system allocator with caller-verified pointer and sizes.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() && TRACK_MONTY_ALLOC.with(Cell::get) {
+        if !new_ptr.is_null()
+            && ACTIVE_MONTY_TRACKERS.load(Ordering::Relaxed) != 0
+            && TRACK_MONTY_ALLOC.with(Cell::get)
+        {
             let old_sz = layout.size();
             if new_size >= old_sz {
                 let diff = new_size - old_sz;
@@ -144,6 +156,7 @@ impl MontyAllocGuard {
     pub fn enter() -> Self {
         monty_types::BASELINE_MEMORY.store(0, Ordering::Relaxed);
         THREAD_MONTY_BYTES.with(|c| c.set(0));
+        ACTIVE_MONTY_TRACKERS.fetch_add(1, Ordering::Relaxed);
         TRACK_MONTY_ALLOC.with(|c| c.set(true));
         Self
     }
@@ -152,6 +165,7 @@ impl MontyAllocGuard {
 impl Drop for MontyAllocGuard {
     fn drop(&mut self) {
         TRACK_MONTY_ALLOC.with(|c| c.set(false));
+        ACTIVE_MONTY_TRACKERS.fetch_sub(1, Ordering::Relaxed);
         let residual = THREAD_MONTY_BYTES.with(|c| c.replace(0));
         if residual > 0 {
             saturating_sub_live(residual);
@@ -213,19 +227,50 @@ impl ScriptAbortHandle {
     }
 }
 
+#[derive(Debug)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+#[derive(Debug, Clone)]
+enum CancelParent {
+    Inner(Arc<CancelInner>),
+    External(Arc<AtomicBool>, Option<Arc<Notify>>),
+}
+
+impl CancelParent {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Inner(inner) => inner.cancelled.load(Ordering::Acquire),
+            Self::External(flag, _) => flag.load(Ordering::Acquire),
+        }
+    }
+
+    #[inline]
+    fn notify(&self) -> Option<&Notify> {
+        match self {
+            Self::Inner(inner) => Some(&inner.notify),
+            Self::External(_, n) => n.as_deref(),
+        }
+    }
+}
+
 /// Lock-free, cloneable cooperative cancellation token supporting parent-to-child propagation.
 #[derive(Debug, Clone)]
 pub struct CancelToken {
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-    parents: Vec<(Arc<AtomicBool>, Option<Arc<Notify>>)>,
+    inner: Arc<CancelInner>,
+    parents: Vec<CancelParent>,
 }
 
 impl Default for CancelToken {
     fn default() -> Self {
         Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            notify: Arc::new(Notify::new()),
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                notify: Notify::new(),
+            }),
             parents: Vec::new(),
         }
     }
@@ -237,23 +282,26 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        self.inner.cancelled.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
     }
 
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-            || self.parents.iter().any(|(p, _)| p.load(Ordering::Acquire))
+        self.inner.cancelled.load(Ordering::Acquire)
+            || self.parents.iter().any(CancelParent::is_cancelled)
     }
 
     /// Create a child token that observes this token and all of its ancestors.
     pub fn child(&self) -> Self {
         let mut parents = Vec::with_capacity(self.parents.len() + 1);
         parents.extend(self.parents.iter().cloned());
-        parents.push((Arc::clone(&self.cancelled), Some(Arc::clone(&self.notify))));
+        parents.push(CancelParent::Inner(Arc::clone(&self.inner)));
         Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            notify: Arc::new(Notify::new()),
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                notify: Notify::new(),
+            }),
             parents,
         }
     }
@@ -261,15 +309,17 @@ impl CancelToken {
     /// Return a cloned token that also observes an external atomic flag.
     pub fn with_parent_flag(&self, flag: Arc<AtomicBool>) -> Self {
         let mut next = self.clone();
-        next.parents.push((flag, None));
+        next.parents.push(CancelParent::External(flag, None));
         next
     }
 
     /// Return a cloned token that also observes a [`ScriptAbortHandle`] with zero-polling wakeups.
     pub fn with_parent_abort(&self, abort: &ScriptAbortHandle) -> Self {
         let mut next = self.clone();
-        next.parents
-            .push((abort.flag(), Some(abort.notify_handle())));
+        next.parents.push(CancelParent::External(
+            abort.flag(),
+            Some(abort.notify_handle()),
+        ));
         next
     }
 
@@ -279,23 +329,32 @@ impl CancelToken {
     /// notify handles, falling back to a short periodic check only if a raw atomic flag
     /// was attached via [`Self::with_parent_flag`].
     pub async fn cancelled(&self) {
-        let has_unnotified_parent = self.parents.iter().any(|(_, n)| n.is_none());
-        let mut notifies: Vec<Arc<Notify>> = Vec::with_capacity(1 + self.parents.len());
-        notifies.push(Arc::clone(&self.notify));
-        for (_, n) in &self.parents {
-            if let Some(n) = n {
-                notifies.push(Arc::clone(n));
+        // Zero-allocation fast path when this token has no ancestors.
+        if self.parents.is_empty() {
+            loop {
+                let notified = self.inner.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.inner.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
             }
         }
+
+        let has_unnotified_parent = self.parents.iter().any(|p| p.notify().is_none());
 
         loop {
             if self.is_cancelled() {
                 return;
             }
-            let mut futs: Vec<_> = notifies
-                .iter()
-                .map(|n| Box::pin(n.notified()))
-                .collect();
+            let mut futs = Vec::with_capacity(1 + self.parents.len());
+            futs.push(Box::pin(self.inner.notify.notified()));
+            for parent in &self.parents {
+                if let Some(n) = parent.notify() {
+                    futs.push(Box::pin(n.notified()));
+                }
+            }
             for f in &mut futs {
                 f.as_mut().enable();
             }
@@ -381,17 +440,25 @@ impl ScriptOutputCapture {
     }
 
     pub fn into_parts(self) -> (String, bool) {
-        let len = align_utf8_boundary(&self.buf, self.buf.len());
-        let text = String::from_utf8_lossy(&self.buf[..len]).into_owned();
-        (text, self.truncated)
+        (owned_bytes_to_utf8_string(self.buf), self.truncated)
     }
 
     pub fn take_parts(&mut self) -> (String, bool) {
         let buf = std::mem::take(&mut self.buf);
-        let len = align_utf8_boundary(&buf, buf.len());
-        let text = String::from_utf8_lossy(&buf[..len]).into_owned();
         let truncated = std::mem::replace(&mut self.truncated, false);
-        (text, truncated)
+        (owned_bytes_to_utf8_string(buf), truncated)
+    }
+}
+
+/// Convert an owned byte buffer truncated to a valid trailing UTF-8 boundary into a `String`
+/// with zero copy when valid UTF-8, falling back to lossy conversion only on invalid sequences.
+#[inline]
+fn owned_bytes_to_utf8_string(mut buf: Vec<u8>) -> String {
+    let len = align_utf8_boundary(&buf, buf.len());
+    buf.truncate(len);
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     }
 }
 
@@ -576,5 +643,33 @@ mod tests {
         let long_seg = "a".repeat(300);
         assert!(resolve_vfs_path("/work", &long_seg).is_err());
         assert!(resolve_vfs_path("/work", &format!("/{long_seg}")).is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_token_and_output_capture_preserve_semantics() {
+        // Zero-alloc root cancel fast path + child propagation
+        let root = CancelToken::new();
+        let child = root.child();
+        let root_clone = root.clone();
+        let waiter = tokio::spawn(async move { root_clone.cancelled().await });
+        let child_clone = child.clone();
+        let child_waiter = tokio::spawn(async move { child_clone.cancelled().await });
+        tokio::task::yield_now().await;
+        assert!(!child.is_cancelled());
+        root.cancel();
+        waiter.await.unwrap();
+        child_waiter.await.unwrap();
+        assert!(child.is_cancelled());
+
+        // Output capture valid UTF-8 zero-copy + invalid UTF-8 lossy fallback + boundary alignment
+        let mut cap = ScriptOutputCapture::new(16, None);
+        cap.push("hello world".as_bytes());
+        assert_eq!(cap.into_parts(), ("hello world".to_string(), false));
+
+        let mut cap_lossy = ScriptOutputCapture::new(32, None);
+        cap_lossy.push(&[b'a', 0xff, b'b']);
+        let (s, trunc) = cap_lossy.into_parts();
+        assert!(!trunc);
+        assert_eq!(s, "a\u{FFFD}b");
     }
 }

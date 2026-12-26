@@ -725,7 +725,7 @@ pub unsafe extern "C" fn nanocell_session_ptc_inspect(
                         let query = req.query.as_deref().unwrap_or("");
                         let opts = nanocell_core::PtcSearchOptions {
                             limit: req.limit.unwrap_or(nanocell_core::DEFAULT_PTC_SEARCH_LIMIT),
-                            namespace: req.namespace.clone(),
+                            namespace: req.namespace,
                             include_preset: req.include_preset.unwrap_or(true),
                         };
                         to_json_buffer(
@@ -737,7 +737,7 @@ pub unsafe extern "C" fn nanocell_session_ptc_inspect(
                         let query = req.query.as_deref().unwrap_or("");
                         let opts = nanocell_core::PtcSearchOptions {
                             limit: req.limit.unwrap_or(nanocell_core::DEFAULT_PTC_SEARCH_LIMIT),
-                            namespace: req.namespace.clone(),
+                            namespace: req.namespace,
                             include_preset: req.include_preset.unwrap_or(true),
                         };
                         let fmt = req.format.as_deref().unwrap_or("agent");
@@ -747,7 +747,7 @@ pub unsafe extern "C" fn nanocell_session_ptc_inspect(
                     }
                     "schemas" => {
                         let opts = nanocell_core::PtcSchemaExportOptions {
-                            namespace: req.namespace.clone(),
+                            namespace: req.namespace,
                             strict: req.strict.unwrap_or(false),
                             include_search_tool: req.include_search_tool.unwrap_or(false),
                         };

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -137,12 +137,12 @@ impl VirtualDeviceSpec for JsVirtualDeviceSpec {
 /// `/dev/random`, `/dev/tty`) plus optional custom JS devices bridged via `ThreadsafeFunction`.
 #[napi]
 pub struct NativeDeviceRegistry {
-    inner: Mutex<Arc<VirtualDeviceRegistry>>,
+    inner: RwLock<Arc<VirtualDeviceRegistry>>,
 }
 
 impl NativeDeviceRegistry {
     pub(crate) fn snapshot_arc(&self) -> Arc<VirtualDeviceRegistry> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&guard)
     }
 }
@@ -155,7 +155,7 @@ impl NativeDeviceRegistry {
             random_seed: random_seed.map(|s| s as u64),
         });
         Self {
-            inner: Mutex::new(Arc::new(reg)),
+            inner: RwLock::new(Arc::new(reg)),
         }
     }
 
@@ -179,7 +179,7 @@ impl NativeDeviceRegistry {
         });
         let mut guard = self
             .inner
-            .lock()
+            .write()
             .map_err(|_| Error::new(Status::GenericFailure, "device registry lock poisoned"))?;
         Arc::make_mut(&mut *guard)
             .register(&device_path, spec)
@@ -191,7 +191,7 @@ impl NativeDeviceRegistry {
     pub fn unregister(&self, device_path: String) -> Result<bool> {
         let mut guard = self
             .inner
-            .lock()
+            .write()
             .map_err(|_| Error::new(Status::GenericFailure, "device registry lock poisoned"))?;
         Arc::make_mut(&mut *guard)
             .unregister(&device_path)
@@ -201,7 +201,7 @@ impl NativeDeviceRegistry {
     /// Deterministically drop all registered devices (including JS `ThreadsafeFunction` handlers).
     #[napi]
     pub fn close(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.inner.write() {
             *guard = Arc::new(VirtualDeviceRegistry::new());
         }
     }

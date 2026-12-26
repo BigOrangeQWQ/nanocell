@@ -189,7 +189,7 @@ pub type StagedToolFuture = Pin<Box<dyn Future<Output = PtcToolResponse> + Send>
 pub type StagedToolHandler = Arc<dyn Fn(StagedInvocation) -> StagedToolFuture + Send + Sync>;
 
 struct RegisteredStagedTool {
-    spec: StagedToolSpec,
+    spec: Arc<StagedToolSpec>,
     semaphore: Arc<Semaphore>,
 }
 
@@ -223,7 +223,7 @@ impl StagedToolRegistry {
                 guard.insert(
                     name,
                     RegisteredStagedTool {
-                        spec,
+                        spec: Arc::new(spec),
                         semaphore: Arc::new(Semaphore::new(permits)),
                     },
                 );
@@ -245,7 +245,13 @@ impl StagedToolRegistry {
                     }
                     _ => Arc::new(Semaphore::new(permits)),
                 };
-                next.insert(name, RegisteredStagedTool { spec, semaphore });
+                next.insert(
+                    name,
+                    RegisteredStagedTool {
+                        spec: Arc::new(spec),
+                        semaphore,
+                    },
+                );
             }
             *guard = next;
         }
@@ -317,7 +323,7 @@ impl StagedToolRegistry {
         let (spec, sem) = {
             let guard = self.tools.read().ok()?;
             let entry = guard.get(tool_name)?;
-            (entry.spec.clone(), Arc::clone(&entry.semaphore))
+            (Arc::clone(&entry.spec), Arc::clone(&entry.semaphore))
         };
         if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Some(PtcToolResponse::err(format!(
@@ -357,7 +363,7 @@ impl StagedToolRegistry {
     async fn run_isolated(
         &self,
         vfs: &SharedVfs,
-        spec: StagedToolSpec,
+        spec: Arc<StagedToolSpec>,
         handler: StagedToolHandler,
         raw_args: Value,
         cwd: String,
@@ -372,7 +378,7 @@ impl StagedToolRegistry {
         // 1 & 2. Export VFS inputs on a blocking worker so Tokio async threads are never stalled.
         let vfs_prep = Arc::clone(vfs);
         let staging_root = self.staging_root.clone();
-        let spec_prep = spec.clone();
+        let spec_prep = Arc::clone(&spec);
         let prepared = match tokio::task::spawn_blocking(move || {
             prepare_staging(&vfs_prep, &spec_prep, raw_args, &cwd, staging_root.as_deref())
         })
@@ -391,26 +397,27 @@ impl StagedToolRegistry {
             output_specs,
         } = prepared;
         invocation.cancel_token = tool_cancel.clone();
-        let temp_dir = Arc::new(temp_dir);
 
-        // 3. Keep `temp_dir` and `permit` alive inside the spawned handler task so a timeout
-        // never deletes files under a still-running external process or bypasses `max_concurrent`.
-        let temp_for_task = Arc::clone(&temp_dir);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<PtcToolResponse>();
+        // 3. Transfer exclusive `temp_dir` ownership into the handler task and return it over
+        // the oneshot channel on normal completion. This guarantees:
+        // - A timeout never deletes files under a still-running external process or bypasses `permit`.
+        // - Normal completions avoid an extra `Arc` + redundant `spawn_blocking` drop.
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<(PtcToolResponse, RetryingTempDir)>();
         tokio::spawn(async move {
             let _permit = permit;
             let resp = handler(invocation).await;
-            let _ = done_tx.send(resp);
-            let _ = tokio::task::spawn_blocking(move || drop(temp_for_task)).await;
+            if let Err((_, td)) = done_tx.send((resp, temp_dir)) {
+                let _ = tokio::task::spawn_blocking(move || drop(td)).await;
+            }
         });
 
-        let host_resp = if spec.limits.timeout_ms > 0 {
+        let (host_resp, temp_dir) = if spec.limits.timeout_ms > 0 {
             match tokio::time::timeout(Duration::from_millis(spec.limits.timeout_ms), done_rx).await
             {
-                Ok(Ok(resp)) => resp,
+                Ok(Ok(pair)) => pair,
                 Ok(Err(_)) => {
                     tool_cancel.cancel();
-                    drop_temp_dir_blocking(temp_dir);
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' handler terminated unexpectedly",
                         spec.name
@@ -418,8 +425,8 @@ impl StagedToolRegistry {
                 }
                 Err(_) => {
                     // Signal cancellation immediately so the host callback can kill child processes.
+                    // The spawned task still owns `temp_dir` and will clean it up on a blocking worker.
                     tool_cancel.cancel();
-                    drop_temp_dir_blocking(temp_dir);
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' timed out after {} ms",
                         spec.name, spec.limits.timeout_ms
@@ -428,10 +435,9 @@ impl StagedToolRegistry {
             }
         } else {
             match done_rx.await {
-                Ok(resp) => resp,
+                Ok(pair) => pair,
                 Err(_) => {
                     tool_cancel.cancel();
-                    drop_temp_dir_blocking(temp_dir);
                     return PtcToolResponse::err(format!(
                         "staged external tool '{}' handler terminated unexpectedly",
                         spec.name
@@ -556,12 +562,6 @@ impl Drop for RetryingTempDir {
     }
 }
 
-/// Offload `Arc<RetryingTempDir>` drop onto Tokio's blocking pool so async worker threads
-/// never block on `remove_dir_all` + retry sleeps if this was the last strong reference.
-fn drop_temp_dir_blocking(temp_dir: Arc<RetryingTempDir>) {
-    tokio::task::spawn_blocking(move || drop(temp_dir));
-}
-
 struct PreparedStaging {
     temp_dir: RetryingTempDir,
     invocation: StagedInvocation,
@@ -601,29 +601,31 @@ fn prepare_staging(
     let mut counter = 0usize;
 
     for pf in &spec.path_fields {
-        let field_val = get_json_path(&staged_args, &pf.field).cloned();
-        let Some(val) = field_val else {
-            if pf.required {
-                return Err(format!(
-                    "missing required path field '{}' for tool '{}'",
-                    pf.field, spec.name
-                ));
-            }
-            continue;
-        };
-        if val.is_null() {
-            if pf.required {
-                return Err(format!("required path field '{}' cannot be null", pf.field));
-            }
-            continue;
-        }
-
         match pf.role {
             StagedPathRole::InputFile => {
-                let raw_path = val
-                    .as_str()
-                    .ok_or_else(|| format!("field '{}' must be a VFS file path string", pf.field))?;
-                let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let vfs_path = match get_json_path(&staged_args, &pf.field) {
+                    None => {
+                        if pf.required {
+                            return Err(format!(
+                                "missing required path field '{}' for tool '{}'",
+                                pf.field, spec.name
+                            ));
+                        }
+                        continue;
+                    }
+                    Some(Value::Null) => {
+                        if pf.required {
+                            return Err(format!("required path field '{}' cannot be null", pf.field));
+                        }
+                        continue;
+                    }
+                    Some(val) => {
+                        let raw_path = val.as_str().ok_or_else(|| {
+                            format!("field '{}' must be a VFS file path string", pf.field)
+                        })?;
+                        validate_user_vfs_path(cwd, raw_path)?
+                    }
+                };
                 let staged_file = if let Some(existing) = exported_files.get(&vfs_path) {
                     existing.clone()
                 } else {
@@ -648,10 +650,29 @@ fn prepare_staging(
                 );
             }
             StagedPathRole::InputDir => {
-                let raw_path = val.as_str().ok_or_else(|| {
-                    format!("field '{}' must be a VFS directory path string", pf.field)
-                })?;
-                let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let vfs_path = match get_json_path(&staged_args, &pf.field) {
+                    None => {
+                        if pf.required {
+                            return Err(format!(
+                                "missing required path field '{}' for tool '{}'",
+                                pf.field, spec.name
+                            ));
+                        }
+                        continue;
+                    }
+                    Some(Value::Null) => {
+                        if pf.required {
+                            return Err(format!("required path field '{}' cannot be null", pf.field));
+                        }
+                        continue;
+                    }
+                    Some(val) => {
+                        let raw_path = val.as_str().ok_or_else(|| {
+                            format!("field '{}' must be a VFS directory path string", pf.field)
+                        })?;
+                        validate_user_vfs_path(cwd, raw_path)?
+                    }
+                };
                 let staged_dir = if let Some(existing) = exported_dirs.get(&vfs_path) {
                     existing.clone()
                 } else {
@@ -676,15 +697,41 @@ fn prepare_staging(
                 );
             }
             StagedPathRole::InputFileArray => {
-                let arr = val.as_array().ok_or_else(|| {
-                    format!("field '{}' must be an array of VFS file paths", pf.field)
-                })?;
-                let mut rewritten = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let raw_path = item.as_str().ok_or_else(|| {
-                        format!("every element of '{}' must be a VFS file path string", pf.field)
-                    })?;
-                    let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let vfs_paths = match get_json_path(&staged_args, &pf.field) {
+                    None => {
+                        if pf.required {
+                            return Err(format!(
+                                "missing required path field '{}' for tool '{}'",
+                                pf.field, spec.name
+                            ));
+                        }
+                        continue;
+                    }
+                    Some(Value::Null) => {
+                        if pf.required {
+                            return Err(format!("required path field '{}' cannot be null", pf.field));
+                        }
+                        continue;
+                    }
+                    Some(val) => {
+                        let arr = val.as_array().ok_or_else(|| {
+                            format!("field '{}' must be an array of VFS file paths", pf.field)
+                        })?;
+                        let mut paths = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let raw_path = item.as_str().ok_or_else(|| {
+                                format!(
+                                    "every element of '{}' must be a VFS file path string",
+                                    pf.field
+                                )
+                            })?;
+                            paths.push(validate_user_vfs_path(cwd, raw_path)?);
+                        }
+                        paths
+                    }
+                };
+                let mut rewritten = Vec::with_capacity(vfs_paths.len());
+                for vfs_path in vfs_paths {
                     let staged_file = if let Some(existing) = exported_files.get(&vfs_path) {
                         existing.clone()
                     } else {
@@ -707,10 +754,29 @@ fn prepare_staging(
                 let _ = set_json_path(&mut staged_args, &pf.field, Value::Array(rewritten));
             }
             StagedPathRole::OutputFile => {
-                let raw_path = val.as_str().ok_or_else(|| {
-                    format!("field '{}' must be a VFS output path string", pf.field)
-                })?;
-                let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let vfs_path = match get_json_path(&staged_args, &pf.field) {
+                    None => {
+                        if pf.required {
+                            return Err(format!(
+                                "missing required path field '{}' for tool '{}'",
+                                pf.field, spec.name
+                            ));
+                        }
+                        continue;
+                    }
+                    Some(Value::Null) => {
+                        if pf.required {
+                            return Err(format!("required path field '{}' cannot be null", pf.field));
+                        }
+                        continue;
+                    }
+                    Some(val) => {
+                        let raw_path = val.as_str().ok_or_else(|| {
+                            format!("field '{}' must be a VFS output path string", pf.field)
+                        })?;
+                        validate_user_vfs_path(cwd, raw_path)?
+                    }
+                };
                 let safe_name = sanitize_filename(&vfs_path, "output.bin");
                 let staged_target = staging_path.join(format!("out_{counter}_{safe_name}"));
                 counter += 1;
@@ -723,10 +789,32 @@ fn prepare_staging(
                 );
             }
             StagedPathRole::OutputDir => {
-                let raw_path = val.as_str().ok_or_else(|| {
-                    format!("field '{}' must be a VFS output directory path string", pf.field)
-                })?;
-                let vfs_path = validate_user_vfs_path(cwd, raw_path)?;
+                let vfs_path = match get_json_path(&staged_args, &pf.field) {
+                    None => {
+                        if pf.required {
+                            return Err(format!(
+                                "missing required path field '{}' for tool '{}'",
+                                pf.field, spec.name
+                            ));
+                        }
+                        continue;
+                    }
+                    Some(Value::Null) => {
+                        if pf.required {
+                            return Err(format!("required path field '{}' cannot be null", pf.field));
+                        }
+                        continue;
+                    }
+                    Some(val) => {
+                        let raw_path = val.as_str().ok_or_else(|| {
+                            format!(
+                                "field '{}' must be a VFS output directory path string",
+                                pf.field
+                            )
+                        })?;
+                        validate_user_vfs_path(cwd, raw_path)?
+                    }
+                };
                 let staged_dir = staging_path.join(format!("outdir_{counter}"));
                 std::fs::create_dir_all(&staged_dir)
                     .map_err(|e| format!("failed to create staged output directory: {e}"))?;
@@ -781,32 +869,22 @@ fn validate_user_vfs_path(cwd: &str, raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+#[inline]
 fn is_windows_reserved_stem(stem: &str) -> bool {
-    matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let b = stem.as_bytes();
+    match b.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            matches!(b[3], b'1'..=b'9')
+                && (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+        }
+        _ => false,
+    }
 }
 
 fn sanitize_filename(vfs_path: &str, fallback: &str) -> String {
@@ -816,16 +894,15 @@ fn sanitize_filename(vfs_path: &str, fallback: &str) -> String {
         .unwrap_or(fallback)
         .trim();
     let clean_chars = |s: &str, max_len: usize| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(max_len)
-            .collect()
+        let mut out = String::with_capacity(max_len.min(s.len()));
+        for c in s.chars().take(max_len) {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                out.push(c);
+            } else {
+                out.push('_');
+            }
+        }
+        out
     };
     let trimmed_dots = base.trim_matches('.');
     if trimmed_dots.is_empty() {
@@ -1034,10 +1111,16 @@ fn export_vfs_dir(
     Ok(dest_root)
 }
 
-fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+fn read_bounded_file(
+    path: &Path,
+    size_hint: u64,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path)
         .map_err(|e| format!("failed opening staged output '{label}': {e}"))?;
-    let mut out = Vec::new();
+    let cap = usize::try_from(size_hint.min(max_bytes)).unwrap_or(0);
+    let mut out = Vec::with_capacity(cap);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| format!("failed reading staged output '{label}': {e}"))?;
@@ -1088,7 +1171,12 @@ fn commit_staged_outputs(
                         limits.max_output_files
                     ));
                 }
-                let data = read_bounded_file(host_path, limits.max_output_file_bytes, vfs_target)?;
+                let data = read_bounded_file(
+                    host_path,
+                    meta.len(),
+                    limits.max_output_file_bytes,
+                    vfs_target,
+                )?;
                 total_bytes = total_bytes.saturating_add(data.len() as u64);
                 if total_bytes > limits.max_total_output_bytes {
                     return Err(format!(
@@ -1198,11 +1286,13 @@ fn collect_staged_dir_files(
             let rel = path
                 .strip_prefix(root)
                 .map_err(|_| "staged file escaped output root".to_string())?;
-            let rel_posix = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
+            let mut rel_posix = String::new();
+            for comp in rel.components() {
+                if !rel_posix.is_empty() {
+                    rel_posix.push('/');
+                }
+                rel_posix.push_str(&comp.as_os_str().to_string_lossy());
+            }
             let vfs_target = if vfs_dir == "/" {
                 format!("/{rel_posix}")
             } else {
@@ -1210,7 +1300,8 @@ fn collect_staged_dir_files(
             };
             let normalized = normalize_path(&vfs_target)
                 .map_err(|e| format!("invalid staged output target path '{vfs_target}': {e}"))?;
-            let bytes = read_bounded_file(&path, limits.max_output_file_bytes, &rel_posix)?;
+            let bytes =
+                read_bounded_file(&path, meta.len(), limits.max_output_file_bytes, &rel_posix)?;
             *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
             if *total_bytes > limits.max_total_output_bytes {
                 return Err(format!(
@@ -1233,19 +1324,28 @@ fn get_json_path<'a>(root: &'a Value, dot_path: &str) -> Option<&'a Value> {
 }
 
 fn set_json_path(root: &mut Value, dot_path: &str, new_val: Value) -> bool {
-    let segs: Vec<&str> = dot_path.split('.').collect();
-    if segs.is_empty() {
+    if dot_path.is_empty() {
         return false;
     }
+    let (parent_path, leaf) = match dot_path.rsplit_once('.') {
+        Some((p, l)) => (Some(p), l),
+        None => (None, dot_path),
+    };
     let mut cur = root;
-    for seg in &segs[..segs.len() - 1] {
-        let Some(next) = cur.get_mut(*seg) else {
-            return false;
-        };
-        cur = next;
+    if let Some(p) = parent_path {
+        for seg in p.split('.') {
+            let Some(next) = cur.get_mut(seg) else {
+                return false;
+            };
+            cur = next;
+        }
     }
     if let Some(obj) = cur.as_object_mut() {
-        obj.insert(segs[segs.len() - 1].to_string(), new_val);
+        if let Some(slot) = obj.get_mut(leaf) {
+            *slot = new_val;
+        } else {
+            obj.insert(leaf.to_string(), new_val);
+        }
         true
     } else {
         false

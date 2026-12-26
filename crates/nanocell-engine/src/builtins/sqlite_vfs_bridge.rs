@@ -294,15 +294,7 @@ unsafe extern "C" fn io_read(
                 inode,
                 ..
             } => {
-                let Ok(mut vfs) = session.vfs.lock() else {
-                    dst.fill(0);
-                    return ffi::SQLITE_IOERR_READ;
-                };
-                let res = if let Some(ino) = *inode {
-                    vfs.read_inode_at_into(ino, offset, dst)
-                } else {
-                    vfs.read_at_into(vfs_path, offset, dst)
-                };
+                let res = crate::vfs_read_inode_or_path(&session.vfs, *inode, vfs_path, offset, dst);
                 match res {
                     Ok(n) => {
                         if n < len {
@@ -478,18 +470,9 @@ unsafe extern "C" fn io_file_size(
                 vfs_path,
                 inode,
                 ..
-            } => {
-                let Ok(mut vfs) = session.vfs.lock() else {
-                    return ffi::SQLITE_IOERR_FSTAT;
-                };
-                let res = if let Some(ino) = *inode {
-                    vfs.stat_inode(ino)
-                } else {
-                    vfs.stat(vfs_path)
-                };
-                res.map(|st| st.size)
-                    .map_err(|e| map_vfs_err_to_sqlite(e.code, false))
-            }
+            } => crate::vfs_stat_inode_or_path(&session.vfs, *inode, vfs_path)
+                .map(|st| st.size)
+                .map_err(|e| map_vfs_err_to_sqlite(e.code, false)),
             FileBackend::NamedMem { session, key, .. } => {
                 let Ok(map) = session.mem_files.lock() else {
                     return ffi::SQLITE_IOERR_FSTAT;
@@ -792,11 +775,7 @@ unsafe extern "C" fn vfs_access(
                 .map(|m| m.contains_key(&vfs_path))
                 .unwrap_or(false)
         } else {
-            session
-                .vfs
-                .lock()
-                .map(|mut v| v.exists(&vfs_path))
-                .unwrap_or(false)
+            crate::vfs_exists(&session.vfs, &vfs_path)
         };
         unsafe { *p_res_out = if exists { 1 } else { 0 } };
         ffi::SQLITE_OK
