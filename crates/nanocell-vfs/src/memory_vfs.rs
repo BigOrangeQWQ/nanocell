@@ -662,6 +662,9 @@ impl MemoryVfs {
         if norm == "/" {
             return Ok(ROOT_INO);
         }
+        let mut cur_node = self.state.nodes.get(&ROOT_INO).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, "no such file or directory").with_path(input_path)
+        })?;
         let mut cur_ino = ROOT_INO;
         let mut acc_end = 0usize;
         let mut rest = &norm[1..];
@@ -669,17 +672,13 @@ impl MemoryVfs {
         while !rest.is_empty() {
             let (part, remaining) = next_segment(rest);
             let is_last = remaining.is_empty();
-            let parent = self.state.nodes.get(&cur_ino).ok_or_else(|| {
-                VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
-                    .with_path(input_path)
-            })?;
-            if parent.file_type != FileType::Dir {
+            if cur_node.file_type != FileType::Dir {
                 let err_path = if acc_end == 0 { "/" } else { &norm[..acc_end] };
                 return Err(
                     VfsError::new(VfsErrorCode::Enotdir, "not a directory").with_path(err_path),
                 );
             }
-            let &child_ino = parent.children.get(part).ok_or_else(|| {
+            let &child_ino = cur_node.children.get(part).ok_or_else(|| {
                 VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
                     .with_path(input_path)
             })?;
@@ -697,6 +696,7 @@ impl MemoryVfs {
             }
 
             cur_ino = child_ino;
+            cur_node = child;
             rest = remaining;
         }
         Ok(cur_ino)
@@ -1023,6 +1023,195 @@ impl MemoryVfs {
         node.ctime_ms = now;
         node.rev = rev;
         Ok(data.len())
+    }
+
+    fn copy_inode_range_named(
+        &mut self,
+        src_ino: i64,
+        src_off: u64,
+        dst_ino: i64,
+        dst_off: u64,
+        len: u64,
+        change_path: &str,
+        err_path: Option<&str>,
+        syscall: &str,
+    ) -> VfsResult<u64> {
+        let src_node = self.state.nodes.get(&src_ino).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {src_ino}"))
+                .with_syscall(syscall)
+        })?;
+        if src_node.file_type == FileType::Dir {
+            let mut err = VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            return Err(err);
+        }
+        let dst_node = self.state.nodes.get(&dst_ino).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {dst_ino}"))
+                .with_syscall(syscall)
+        })?;
+        if dst_node.file_type == FileType::Dir {
+            let mut err = VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            return Err(err);
+        }
+        let src_size = src_node.size();
+        let old_dst_size = dst_node.size();
+        if len == 0 || src_off >= src_size {
+            return Ok(0);
+        }
+        let to_copy_u64 = len.min(src_size - src_off);
+        let src_off_usize = usize::try_from(src_off).map_err(|_| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "copy offset overflow")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        let dst_off_usize = usize::try_from(dst_off).map_err(|_| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "copy offset overflow")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        let to_copy = usize::try_from(to_copy_u64).map_err(|_| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "copy length overflow")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        let dst_end = dst_off_usize.checked_add(to_copy).ok_or_else(|| {
+            let mut err = VfsError::new(VfsErrorCode::Efbig, "copy offset + length overflow")
+                .with_syscall(syscall);
+            if let Some(p) = err_path {
+                err = err.with_path(p);
+            }
+            err
+        })?;
+        if dst_end > MAX_MEMORY_FILE_BYTES {
+            return Err(err_mem_file_too_large(dst_end, err_path, syscall));
+        }
+        if src_ino == dst_ino {
+            let src_end = src_off + to_copy_u64;
+            if src_end > dst_off && src_off < dst_off + to_copy_u64 {
+                let mut err = VfsError::new(
+                    VfsErrorCode::Einval,
+                    "overlapping copy_file_range on same file",
+                )
+                .with_syscall(syscall);
+                if let Some(p) = err_path {
+                    err = err.with_path(p);
+                }
+                return Err(err);
+            }
+        }
+
+        let new_cached_hash: Option<String>;
+        if src_off == 0 && dst_off == 0 && to_copy_u64 == src_size && old_dst_size <= to_copy_u64 {
+            // O(chunks) whole-file Arc clone (zero byte copies).
+            let (cloned_data, cloned_hash) = {
+                let s = &self.state.nodes[&src_ino];
+                (s.data.clone(), s.cached_hash.clone())
+            };
+            let d = self.node_mut(dst_ino)?;
+            d.data = cloned_data;
+            new_cached_hash = cloned_hash;
+        } else if src_off_usize.is_multiple_of(MEM_CHUNK_SIZE)
+            && dst_off_usize.is_multiple_of(MEM_CHUNK_SIZE)
+        {
+            // O(chunks) chunk-aligned Arc clone (zero byte copies for all full chunks + EOF tail).
+            let src_start_idx = src_off_usize / MEM_CHUNK_SIZE;
+            let dst_start_idx = dst_off_usize / MEM_CHUNK_SIZE;
+            let full_chunks = to_copy / MEM_CHUNK_SIZE;
+            let tail_bytes = to_copy % MEM_CHUNK_SIZE;
+            let tail_is_arc = tail_bytes > 0
+                && src_off + to_copy_u64 == src_size
+                && (dst_end as u64) >= old_dst_size;
+            let arc_chunks = full_chunks + usize::from(tail_is_arc);
+
+            let cloned_arcs: Vec<Arc<Vec<u8>>> = {
+                let s = &self.state.nodes[&src_ino];
+                s.data.chunks[src_start_idx..src_start_idx + arc_chunks]
+                    .iter()
+                    .map(Arc::clone)
+                    .collect()
+            };
+            let tail_chunk_opt: Option<Arc<Vec<u8>>> = if tail_bytes > 0 && !tail_is_arc {
+                let s = &self.state.nodes[&src_ino];
+                Some(Arc::clone(&s.data.chunks[src_start_idx + full_chunks]))
+            } else {
+                None
+            };
+
+            let d = self.node_mut(dst_ino)?;
+            if dst_off_usize > d.data.len {
+                d.data.try_resize(dst_off_usize, err_path, syscall)?;
+            }
+            let target_slots = dst_start_idx + arc_chunks;
+            if target_slots > d.data.chunks.len() {
+                d.data
+                    .chunks
+                    .try_reserve(target_slots - d.data.chunks.len())
+                    .map_err(|_| err_mem_oom(err_path, syscall))?;
+                while d.data.chunks.len() < target_slots {
+                    d.data.chunks.push(Arc::new(Vec::new()));
+                }
+            }
+            for (i, ch) in cloned_arcs.into_iter().enumerate() {
+                d.data.chunks[dst_start_idx + i] = ch;
+            }
+            let arc_covered_end =
+                dst_off_usize + if tail_is_arc { to_copy } else { full_chunks * MEM_CHUNK_SIZE };
+            if arc_covered_end > d.data.len {
+                d.data.len = arc_covered_end;
+            }
+            if let Some(tail_arc) = tail_chunk_opt {
+                d.data.try_write_at(
+                    dst_off_usize + full_chunks * MEM_CHUNK_SIZE,
+                    &tail_arc[..tail_bytes],
+                    err_path,
+                    syscall,
+                )?;
+            }
+            new_cached_hash = None;
+        } else {
+            // Unaligned copy: clone source ChunkedBytes handle (O(chunks) Arc) so same-inode
+            // non-overlapping reads never conflict with `&mut` dst borrow.
+            let src_snapshot = self.state.nodes[&src_ino].data.clone();
+            let mut buf = vec![0u8; to_copy.min(MEM_CHUNK_SIZE)];
+            let d = self.node_mut(dst_ino)?;
+            let mut copied = 0usize;
+            while copied < to_copy {
+                let step = (to_copy - copied).min(buf.len());
+                let n = src_snapshot.read_at_into(src_off_usize + copied, &mut buf[..step]);
+                if n == 0 {
+                    break;
+                }
+                d.data
+                    .try_write_at(dst_off_usize + copied, &buf[..n], err_path, syscall)?;
+                copied += n;
+            }
+            new_cached_hash = None;
+        }
+
+        let now = now_ms();
+        let rev = self.next_rev(change_path, VfsChangeOp::Modify, FileType::File, now);
+        let d = self.node_mut(dst_ino)?;
+        d.cached_hash = new_cached_hash;
+        d.mtime_ms = now;
+        d.ctime_ms = now;
+        d.rev = rev;
+        Ok(to_copy_u64)
     }
 
     fn truncate_inode_named(
@@ -1470,18 +1659,23 @@ impl Vfs for MemoryVfs {
     }
 
     fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
+        self.copy_file_reflink(src, dst).map(|_| ())
+    }
+
+    fn copy_file_reflink(&mut self, src: &str, dst: &str) -> VfsResult<u64> {
         let (src_ino, _) = self.resolve_ino(src, true, 0)?;
-        let (data, mode, cached_hash) = {
+        let (data, size, mode, cached_hash) = {
             let node = &self.state.nodes[&src_ino];
             if node.file_type == FileType::Dir {
                 return Err(
                     VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
                         .with_path(src)
-                        .with_syscall("copyFile"),
+                        .with_syscall("copyFileReflink"),
                 );
             }
             (
                 node.data.clone(),
+                node.size(),
                 node.mode,
                 node.cached_hash.clone(),
             )
@@ -1495,6 +1689,57 @@ impl Vfs for MemoryVfs {
                 recursive: false,
             },
             0,
+        )?;
+        Ok(size)
+    }
+
+    fn copy_file_range(
+        &mut self,
+        src: &str,
+        src_off: u64,
+        dst: &str,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        let (src_ino, _) = self.resolve_ino(src, true, 0)?;
+        if self.state.nodes[&src_ino].file_type == FileType::Dir {
+            return Err(
+                VfsError::new(VfsErrorCode::Eisdir, "illegal operation on a directory")
+                    .with_path(src)
+                    .with_syscall("copyFileRange"),
+            );
+        }
+        let (dst_ino, dst_canonical) = self.resolve_ino(dst, true, 0)?;
+        self.copy_inode_range_named(
+            src_ino,
+            src_off,
+            dst_ino,
+            dst_off,
+            len,
+            &dst_canonical,
+            Some(dst),
+            "copyFileRange",
+        )
+    }
+
+    fn copy_inode_range(
+        &mut self,
+        src_ino: i64,
+        src_off: u64,
+        dst_ino: i64,
+        dst_off: u64,
+        len: u64,
+    ) -> VfsResult<u64> {
+        let change_path = format!("inode:{dst_ino}");
+        self.copy_inode_range_named(
+            src_ino,
+            src_off,
+            dst_ino,
+            dst_off,
+            len,
+            &change_path,
+            None,
+            "copyInodeRange",
         )
     }
 
@@ -1876,6 +2121,10 @@ impl Vfs for MemoryVfs {
         !self.has_symlinks
     }
 
+    fn path_has_no_symlinks(&self, _norm_path: &str) -> bool {
+        !self.has_symlinks
+    }
+
     fn supports_inode(&self) -> bool {
         true
     }
@@ -2034,6 +2283,61 @@ impl Vfs for MemoryVfs {
         Ok(Some(node.data.to_vec()))
     }
 
+    fn probe_path_shared(
+        &self,
+        norm_path: &str,
+        follow_last: bool,
+    ) -> VfsResult<Option<PathResolveOutcome>> {
+        if norm_path == "/" {
+            let root = self.node(ROOT_INO)?;
+            return Ok(Some(PathResolveOutcome::Direct {
+                stat: Some(root.to_stat()),
+            }));
+        }
+        let Some(mut cur_node) = self.state.nodes.get(&ROOT_INO) else {
+            return Ok(Some(PathResolveOutcome::Direct { stat: None }));
+        };
+        let mut acc_end = 0usize;
+        let mut rest = &norm_path[1..];
+        while !rest.is_empty() {
+            let (part, remaining) = next_segment(rest);
+            let is_last = remaining.is_empty();
+            if cur_node.file_type != FileType::Dir {
+                return Ok(Some(PathResolveOutcome::NotDir {
+                    at_path: if acc_end == 0 {
+                        "/".to_string()
+                    } else {
+                        norm_path[..acc_end].to_string()
+                    },
+                }));
+            }
+            let Some(&child_ino) = cur_node.children.get(part) else {
+                return Ok(Some(PathResolveOutcome::Direct { stat: None }));
+            };
+            let Some(child) = self.state.nodes.get(&child_ino) else {
+                return Ok(Some(PathResolveOutcome::Direct { stat: None }));
+            };
+            acc_end += 1 + part.len();
+            if child.file_type == FileType::Symlink && (!is_last || follow_last) {
+                return Ok(Some(PathResolveOutcome::Symlink {
+                    link_path: norm_path[..acc_end].to_string(),
+                    target: child.target.clone().unwrap_or_default(),
+                    remaining: remaining.to_string(),
+                    mount_local: false,
+                }));
+            }
+            cur_node = child;
+            rest = remaining;
+        }
+        Ok(Some(PathResolveOutcome::Direct {
+            stat: Some(cur_node.to_stat()),
+        }))
+    }
+
+    fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
+        Ok(Some(self.state.rev))
+    }
+
     fn read_inode_at(&mut self, ino: i64, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
         let node = self.state.nodes.get(&ino).ok_or_else(|| {
             VfsError::new(VfsErrorCode::Enoent, format!("invalid inode: {ino}"))
@@ -2086,50 +2390,103 @@ impl Vfs for MemoryVfs {
     }
 
     fn probe_path(&mut self, norm_path: &str, follow_last: bool) -> VfsResult<PathResolveOutcome> {
-        if norm_path == "/" {
-            let root = self.node(ROOT_INO)?;
-            return Ok(PathResolveOutcome::Direct {
-                stat: Some(root.to_stat()),
-            });
+        Ok(self
+            .probe_path_shared(norm_path, follow_last)?
+            .expect("MemoryVfs::probe_path_shared always returns Some"))
+    }
+}
+
+#[cfg(test)]
+mod reflink_tests {
+    use super::*;
+
+    #[test]
+    fn memory_vfs_reflink_and_aligned_range_share_arcs_with_cow_isolation() {
+        let mut vfs = MemoryVfs::new();
+        let size = 16 * 1024 * 1024;
+        let mut payload = vec![0u8; size];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) ^ (i >> 8)) as u8;
         }
-        let mut cur_ino = ROOT_INO;
-        let mut acc_end = 0usize;
-        let mut rest = &norm_path[1..];
-        while !rest.is_empty() {
-            let (part, remaining) = next_segment(rest);
-            let is_last = remaining.is_empty();
-            let Some(parent) = self.state.nodes.get(&cur_ino) else {
-                return Ok(PathResolveOutcome::Direct { stat: None });
-            };
-            if parent.file_type != FileType::Dir {
-                return Ok(PathResolveOutcome::NotDir {
-                    at_path: if acc_end == 0 {
-                        "/".to_string()
-                    } else {
-                        norm_path[..acc_end].to_string()
-                    },
-                });
-            }
-            let Some(&child_ino) = parent.children.get(part) else {
-                return Ok(PathResolveOutcome::Direct { stat: None });
-            };
-            let Some(child) = self.state.nodes.get(&child_ino) else {
-                return Ok(PathResolveOutcome::Direct { stat: None });
-            };
-            acc_end += 1 + part.len();
-            if child.file_type == FileType::Symlink && (!is_last || follow_last) {
-                return Ok(PathResolveOutcome::Symlink {
-                    link_path: norm_path[..acc_end].to_string(),
-                    target: child.target.clone().unwrap_or_default(),
-                    remaining: remaining.to_string(),
-                    mount_local: false,
-                });
-            }
-            cur_ino = child_ino;
-            rest = remaining;
-        }
-        Ok(PathResolveOutcome::Direct {
-            stat: self.state.nodes.get(&cur_ino).map(MemNode::to_stat),
-        })
+        vfs.write_file(
+            "/src.bin",
+            &payload,
+            WriteFileOptions {
+                mode: Some(0o755),
+                recursive: false,
+            },
+        )
+        .unwrap();
+
+        let rev_before = vfs.get_rev().unwrap();
+        let copied = vfs.copy_file_reflink("/src.bin", "/dst.bin").unwrap();
+        assert_eq!(copied, size as u64);
+        assert!(vfs.get_rev().unwrap() > rev_before);
+        assert_eq!(vfs.stat("/dst.bin").unwrap().mode, 0o755);
+
+        // Verify zero-copy Arc sharing across all 256 chunks.
+        let src_ino = vfs.resolve_ino_only("/src.bin", true, 0).unwrap();
+        let dst_ino = vfs.resolve_ino_only("/dst.bin", true, 0).unwrap();
+        assert!(Arc::ptr_eq(
+            &vfs.state.nodes[&src_ino].data.chunks[0],
+            &vfs.state.nodes[&dst_ino].data.chunks[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &vfs.state.nodes[&src_ino].data.chunks[255],
+            &vfs.state.nodes[&dst_ino].data.chunks[255]
+        ));
+
+        // Aligned copy_file_range shares chunks via Arc too.
+        vfs.write_file("/partial.bin", &[], WriteFileOptions::default())
+            .unwrap();
+        let n = vfs
+            .copy_file_range(
+                "/src.bin",
+                MEM_CHUNK_SIZE as u64,
+                "/partial.bin",
+                MEM_CHUNK_SIZE as u64,
+                (MEM_CHUNK_SIZE * 4) as u64,
+            )
+            .unwrap();
+        assert_eq!(n, (MEM_CHUNK_SIZE * 4) as u64);
+        let p_ino = vfs.resolve_ino_only("/partial.bin", true, 0).unwrap();
+        assert!(Arc::ptr_eq(
+            &vfs.state.nodes[&src_ino].data.chunks[1],
+            &vfs.state.nodes[&p_ino].data.chunks[1]
+        ));
+
+        // CoW mutation on dst isolates chunk 0 while keeping chunk 1 shared; deleting src keeps dst.
+        vfs.write_at("/dst.bin", 0, &[payload[0] ^ 0xaa]).unwrap();
+        assert!(!Arc::ptr_eq(
+            &vfs.state.nodes[&src_ino].data.chunks[0],
+            &vfs.state.nodes[&dst_ino].data.chunks[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &vfs.state.nodes[&src_ino].data.chunks[1],
+            &vfs.state.nodes[&dst_ino].data.chunks[1]
+        ));
+        vfs.unlink("/src.bin").unwrap();
+        assert_eq!(
+            vfs.read_at("/dst.bin", 0, 1).unwrap(),
+            vec![payload[0] ^ 0xaa]
+        );
+        assert_eq!(
+            vfs.read_at("/dst.bin", MEM_CHUNK_SIZE as u64, 16).unwrap(),
+            payload[MEM_CHUNK_SIZE..MEM_CHUNK_SIZE + 16]
+        );
+
+        // Unaligned copy & overlapping same-file EINVAL.
+        let overlap = vfs
+            .copy_file_range("/dst.bin", 0, "/dst.bin", 10, 100)
+            .unwrap_err();
+        assert!(overlap.is_code(VfsErrorCode::Einval));
+        let unaligned = vfs
+            .copy_file_range("/dst.bin", 13, "/partial.bin", 7, 1024)
+            .unwrap();
+        assert_eq!(unaligned, 1024);
+        assert_eq!(
+            vfs.read_at("/partial.bin", 7, 1024).unwrap(),
+            vfs.read_at("/dst.bin", 13, 1024).unwrap()
+        );
     }
 }

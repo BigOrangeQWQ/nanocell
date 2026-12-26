@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::error::{VfsError, VfsErrorCode, VfsResult};
 use crate::overlay_vfs::{
     ScopedDirFdCache, host_meta_to_file_type, host_meta_to_vfs_stat, is_supported_host_meta,
-    lexical_resolve_abs, open_host_file_safe, path_starts_with_root, read_host_file_safe,
-    read_os_file_at_into, read_os_file_at_into_shared,
+    lexical_resolve, lexical_resolve_abs, open_host_file_safe, path_starts_with_root,
+    read_host_file_safe, read_os_file_at_into, read_os_file_at_into_shared,
 };
 #[cfg(unix)]
 use crate::overlay_vfs::{
@@ -128,6 +128,50 @@ impl HostRoVfs {
 
     pub fn lower_dir(&self) -> &Path {
         &self.lower_dir_real
+    }
+
+    fn to_lower_path_checked(&self, norm_path: &str) -> VfsResult<PathBuf> {
+        let rel = if norm_path == "/" { "" } else { &norm_path[1..] };
+        let joined = lexical_resolve(&self.lower_dir_real, rel);
+        if !path_starts_with_root(&joined, &self.lower_dir_real) {
+            return Err(
+                VfsError::new(VfsErrorCode::Eacces, "path escapes lowerDir boundary")
+                    .with_path(norm_path),
+            );
+        }
+        Ok(joined)
+    }
+
+    fn read_host_dir_entries(host_path: &Path) -> VfsResult<Vec<VfsDirent>> {
+        let mut out = Vec::new();
+        for dent in fs::read_dir(host_path)? {
+            let Ok(dent) = dent else { continue };
+            let name = match dent.file_name().into_string() {
+                Ok(s) => s,
+                Err(os) => os.to_string_lossy().into_owned(),
+            };
+            let ft = match dent.file_type() {
+                Ok(t) if t.is_symlink() => FileType::Symlink,
+                Ok(t) if t.is_dir() => FileType::Dir,
+                Ok(t) if t.is_file() => FileType::File,
+                Ok(_) => continue,
+                Err(_) => match fs::symlink_metadata(dent.path()) {
+                    Ok(m) if is_supported_host_meta(&m) => host_meta_to_file_type(&m),
+                    _ => continue,
+                },
+            };
+            #[cfg(unix)]
+            let ino = dent.ino() as i64;
+            #[cfg(not(unix))]
+            let ino = 0i64;
+            out.push(VfsDirent {
+                name,
+                file_type: ft,
+                ino,
+            });
+        }
+        out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
     }
 
     fn ro_err(path: &str, syscall: &str) -> VfsError {
@@ -651,6 +695,21 @@ impl Vfs for HostRoVfs {
         Err(Self::ro_err(dst, "copyFile"))
     }
 
+    fn copy_file_reflink(&mut self, _src: &str, dst: &str) -> VfsResult<u64> {
+        Err(Self::ro_err(dst, "copyFileReflink"))
+    }
+
+    fn copy_file_range(
+        &mut self,
+        _src: &str,
+        _src_off: u64,
+        dst: &str,
+        _dst_off: u64,
+        _len: u64,
+    ) -> VfsResult<u64> {
+        Err(Self::ro_err(dst, "copyFileRange"))
+    }
+
     fn chmod(&mut self, path: &str, _mode: u32) -> VfsResult<()> {
         Err(Self::ro_err(path, "chmod"))
     }
@@ -1158,6 +1217,90 @@ impl Vfs for HostRoVfs {
             );
         }
         Ok(Some(read_host_file_safe(&host_path, path)?))
+    }
+
+    fn probe_path_shared(
+        &self,
+        norm_path: &str,
+        follow_last: bool,
+    ) -> VfsResult<Option<PathResolveOutcome>> {
+        #[cfg(unix)]
+        if norm_path != "/" && self.dir_cache.is_active() {
+            let (parent_vfs, leaf_name) = split_normalized_parent(norm_path);
+            if let Some(dir_fd) = self.dir_cache.get(parent_vfs) {
+                match fstatat_host_direct(dir_fd, leaf_name, follow_last, norm_path)? {
+                    HostStatAttempt::Stat(st) => {
+                        return Ok(Some(PathResolveOutcome::Direct { stat: Some(st) }));
+                    }
+                    HostStatAttempt::NotFound => {
+                        return Ok(Some(PathResolveOutcome::Direct { stat: None }));
+                    }
+                    HostStatAttempt::Fallback => {}
+                }
+            }
+        }
+        match self.probe_single_pass(norm_path, follow_last)? {
+            RoProbeResult::Entry { meta, .. } => Ok(Some(PathResolveOutcome::Direct {
+                stat: Some(host_meta_to_vfs_stat(&meta)),
+            })),
+            RoProbeResult::Missing => Ok(Some(PathResolveOutcome::Direct { stat: None })),
+            RoProbeResult::Symlink {
+                link_path,
+                target,
+                remaining,
+            } => Ok(Some(PathResolveOutcome::Symlink {
+                link_path,
+                target,
+                remaining,
+                mount_local: true,
+            })),
+            RoProbeResult::NotDir { at_path } => Ok(Some(PathResolveOutcome::NotDir { at_path })),
+        }
+    }
+
+    fn read_at_into_probed_shared(
+        &self,
+        norm_path: &str,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> VfsResult<Option<usize>> {
+        let host_path = self.to_lower_path_checked(norm_path)?;
+        let (f, meta) = open_host_file_safe(&host_path, norm_path)?;
+        if dst.is_empty() || offset >= meta.len() {
+            return Ok(Some(0));
+        }
+        Ok(Some(read_os_file_at_into_shared(&f, offset, dst)?))
+    }
+
+    fn read_file_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<u8>>> {
+        let host_path = self.to_lower_path_checked(norm_path)?;
+        Ok(Some(read_host_file_safe(&host_path, norm_path)?))
+    }
+
+    fn readdir_probed_shared(&self, norm_path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+        let host_path = self.to_lower_path_checked(norm_path)?;
+        let meta = fs::symlink_metadata(&host_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                VfsError::new(VfsErrorCode::Enoent, "no such file or directory")
+                    .with_path(norm_path)
+                    .with_syscall("readdir")
+            } else {
+                e.into()
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return self.readdir_shared(norm_path);
+        }
+        if !meta.is_dir() {
+            return Err(VfsError::new(VfsErrorCode::Enotdir, "not a directory")
+                .with_path(norm_path)
+                .with_syscall("readdir"));
+        }
+        Ok(Some(Self::read_host_dir_entries(&host_path)?))
+    }
+
+    fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
+        Ok(Some(0))
     }
 
     fn write_inode_at(&mut self, ino: i64, _offset: u64, _data: &[u8]) -> VfsResult<usize> {
